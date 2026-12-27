@@ -862,10 +862,7 @@ pub(crate) mod blocking {
             wakes: Arc::default(),
             room_awaited: false,
         };
-        let clock = opened.clock;
-        let ws = WebSocket::from_upgraded_with_clock(stream, &[], opened.connection, move || {
-            clock.now()
-        });
+        let ws = WebSocket::from_upgraded_with_clock(stream, &[], opened.connection, opened.clock);
         Ok((ws, opened.protocol))
     }
 
@@ -1070,7 +1067,7 @@ pub(crate) mod blocking {
         fn until(&self, way: Way, timeout: Option<Duration>) -> Until {
             let timeout = timeout.unwrap_or(Duration::MAX);
             let own = Cutoff::after(Arc::clone(&self.clock), timeout).end();
-            self.waits.until(way, own, || self.clock.now())
+            self.waits.until(way, own, &self.clock)
         }
 
         fn output<T>(
@@ -1084,7 +1081,8 @@ pub(crate) mod blocking {
             let done = match until {
                 None => attempt(&self.wakes, poll).ok_or_else(|| self.waits.no_room()),
                 Some(until) => {
-                    wait(&self.clock, &until, poll).ok_or_else(|| self.waits.no_room_by(&until))
+                    let done = wait(&self.clock, until.end(), until.bar(), poll);
+                    done.ok_or_else(|| self.waits.no_room_by(&until))
                 }
             };
             match done {
@@ -1131,25 +1129,34 @@ pub(crate) mod blocking {
     /// caller's bytes and gave none, but the stream may have moved: TLS sends
     /// what it still holds and begins its close before it waits. It keeps how
     /// far it got, so the same call made again goes on from there. None says that
-    /// the time is over. What the stream itself calls a timeout is its end.
+    /// the time is over. Past `bar`, which is not before `end`, nothing is polled.
+    /// What the stream itself calls a timeout is its end.
     fn wait<T>(
         clock: &Arc<dyn Clock>,
-        until: &Until,
+        end: Deadline,
+        bar: Deadline,
         mut poll: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,
     ) -> Option<io::Result<T>> {
-        let end = until.end();
         let mut alarm = Cutoff::after(Arc::clone(clock), Duration::MAX).alarm();
         alarm.set(end);
         future::block_on(poll_fn(|cx| {
-            if !until.last_look() && end.passed(clock.now()) {
-                // Past the end nothing is begun.
-                return Poll::Ready(None);
-            }
             // Poll I/O first, even at expiry. A ready write has taken
             // bytes the caller would send twice if Cutoff::race turned
             // that success into a timeout.
-            if let Poll::Ready(done) = poll_stream(poll(cx), cx) {
-                return Poll::Ready(Some(done));
+            for left in (0..crate::tuning::TURN).rev() {
+                if bar != Deadline::NEVER && bar.passed(clock.now()) {
+                    return Poll::Ready(None);
+                }
+                let polled = poll(cx);
+                // That is no answer, so at expiry it is not silence either.
+                let cut = matches!(&polled, Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted);
+                if cut && left > 0 {
+                    continue;
+                }
+                if let Poll::Ready(done) = poll_stream(polled, cx) {
+                    return Poll::Ready(Some(done));
+                }
+                break;
             }
             alarm.poll(cx).map(|()| None)
         }))
@@ -1188,7 +1195,8 @@ pub(crate) mod blocking {
                 }
                 done
             } else {
-                wait(&self.clock, &until, poll)
+                // What has come by the end is found, whatever may be written then.
+                wait(&self.clock, until.end(), Deadline::NEVER, poll)
             };
             done.unwrap_or_else(|| {
                 Err(if suspended || until.bounded() {
@@ -1279,9 +1287,9 @@ pub(crate) mod blocking {
         }
     }
 
-    /// It pends, and wakes whoever polls it at once, as often as it says.
+    /// As often as it says it pends, and wakes whoever polls it at once, or is interrupted.
     #[cfg(test)]
-    struct Yields(usize);
+    struct Yields(usize, bool);
     #[cfg(test)]
     impl Yields {
         fn poll(&mut self, cx: &Context<'_>) -> Poll<io::Result<usize>> {
@@ -1289,6 +1297,9 @@ pub(crate) mod blocking {
                 return Poll::Ready(Ok(1));
             }
             self.0 -= 1;
+            if self.1 {
+                return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
+            }
             cx.waker().wake_by_ref();
             Poll::Pending
         }
@@ -1326,7 +1337,7 @@ pub(crate) mod blocking {
     fn a_yield_is_no_silence_and_no_trap() {
         use io::{ErrorKind, Read, Write};
         for (yields, found) in [(40, true), (usize::MAX, false)] {
-            let mut stream = stream(Yields(yields));
+            let mut stream = stream(Yields(yields, false));
             let no_room = stream.write(b"x").unwrap_err();
             let read = straumr_time::without_waiting(&no_room, || stream.read(&mut [0])).unwrap();
             assert_eq!(read.is_ok(), found, "{read:?}");
@@ -1335,6 +1346,33 @@ pub(crate) mod blocking {
         let no_room = stream.write(b"x").unwrap_err();
         let read = straumr_time::without_waiting(&no_room, || stream.read(&mut [0])).unwrap();
         assert_eq!(read.unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+
+    /// Also if the time is up already. One that says nothing else still has an end.
+    #[test]
+    fn an_interrupted_read_is_no_silence_at_the_end() {
+        use io::{ErrorKind, Read};
+        for (cuts, found) in [(3, Ok(1)), (usize::MAX, Err(ErrorKind::TimedOut))] {
+            let mut stream = stream(Yields(cuts, true));
+            stream.set_read_timeout(Some(Duration::ZERO));
+            assert_eq!(stream.read(&mut [0]).map_err(|e| e.kind()), found);
+        }
+    }
+
+    /// The time can run out during the attempt that is interrupted.
+    #[test]
+    fn an_interrupted_write_is_not_made_again_past_the_bar() {
+        let hand = straumr_test_support::HandClock::new();
+        let clock = hand.handle();
+        let end = Deadline::after(clock.now(), Duration::from_secs(1));
+        let mut calls = 0;
+        let done = wait(&clock, end, end, |_| {
+            calls += 1;
+            hand.advance(Duration::from_secs(1));
+            Poll::Ready(Err::<(), _>(io::ErrorKind::Interrupted.into()))
+        });
+        assert!(done.is_none());
+        assert_eq!(calls, 1);
     }
 
     /// A call in between may send what pended. With that the wake is gone that a wait
@@ -1386,6 +1424,31 @@ pub(crate) mod blocking {
             Step::Blocked
         });
         assert!(matches!(ended, Exchanged::Done(())));
+    }
+
+    /// Past the close deadline nothing more is written, and the peer's Close is still found.
+    #[test]
+    fn a_bound_that_bars_writes_bars_no_read() {
+        use io::{ErrorKind, Read, Write};
+        let clock = Driver::Blocking.clock();
+        let passed = straumr_time::Bound {
+            end: Deadline::at(clock.now()),
+            clock,
+            last_look: false,
+            alone: false,
+        };
+        // budget: fixed: one byte of a test
+        let mut stream = stream(futures_lite::io::Cursor::new(vec![42]));
+        stream.write_timeout = None;
+        let mut operation = straumr_time::Operation::default();
+        let mut byte = [0];
+        let read = operation.within(Some(passed.clone()), || stream.read(&mut byte));
+        assert_eq!((read.unwrap(), byte), (1, [42]));
+        let error = operation
+            .within(Some(passed), || stream.write(b"x"))
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::WouldBlock);
+        assert!(operation.cut(&error));
     }
 
     #[test]

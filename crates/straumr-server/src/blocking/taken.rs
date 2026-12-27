@@ -67,7 +67,7 @@ impl Taken<'_> {
                 }
             };
         }
-        match self.complete(&until, true, look, attempt)? {
+        match self.complete(&until, Deadline::NEVER, look, attempt)? {
             Some(done) => Ok(done),
             None if until.bounded() => Err(self.waits.nothing_by(&until)),
             None => Err(expired()),
@@ -90,7 +90,7 @@ impl Taken<'_> {
             };
         }
         let until = self.until(Way::Write, timeout);
-        self.complete(&until, until.last_look(), look, attempt)?
+        self.complete(&until, until.bar(), look, attempt)?
             .ok_or_else(|| self.waits.no_room_by(&until))
     }
 
@@ -119,7 +119,7 @@ impl Taken<'_> {
 
     fn until(&self, way: Way, timeout: Duration) -> Until {
         let own = Deadline::after(self.clock.now(), timeout);
-        self.waits.until(way, own, || self.clock.now())
+        self.waits.until(way, own, &self.clock)
     }
 
     /// The time an attempt begins at, and when the connection ends, which is later.
@@ -137,13 +137,13 @@ impl Taken<'_> {
         }
     }
 
-    /// None once the time is over. With `last_look` that is only said of an attempt that began
-    /// after the end, since the process can have been stopped meanwhile, and without it no
-    /// attempt is begun after that.
+    /// None once the time is over. That is only said of an attempt that began after the end,
+    /// since the process can have been stopped meanwhile. But after `bar`, which is not before
+    /// the end, no attempt is begun.
     fn complete<T>(
         &self,
         until: &Until,
-        last_look: bool,
+        bar: Deadline,
         mut look: impl FnMut() -> io::Result<Deadline>,
         mut attempt: impl FnMut() -> io::Result<Attempt<T>>,
     ) -> io::Result<Option<T>> {
@@ -152,10 +152,10 @@ impl Taken<'_> {
         let mut in_vain = 0_u8;
         loop {
             let (began, outer) = self.begin(&mut look)?;
-            let over = until.end().passed(began);
-            if over && !last_look {
+            if bar.passed(began) {
                 return Ok(None);
             }
+            let over = until.end().passed(began);
             let flags = match attempt().map_err(for_application)? {
                 Attempt::Done(done) => return Ok(Some(done)),
                 Attempt::Later(flags) => flags,

@@ -64,16 +64,60 @@ impl<S: futures_io::AsyncRead + futures_io::AsyncWrite + Unpin> Wire<S> for Futu
     }
 }
 
-/// Read once, retrying an interrupted read.
-fn read_some<S, W: Wire<S>>(
+/// How often calls of the transport in one direction are made again at once within a poll,
+/// because they were interrupted. That says nothing: neither that something moved nor that
+/// there is nothing to read or no room. So it is asked again, but a transport that is
+/// interrupted every time must not keep timers from running.
+struct Again(usize);
+
+impl Default for Again {
+    fn default() -> Self {
+        Self(crate::tls::limits::ASYNC_POLL_BUDGET)
+    }
+}
+
+impl Again {
+    /// Whether to make the call again now.
+    fn now(&mut self) -> bool {
+        let left = self.0 > 0;
+        self.0 = self.0.saturating_sub(1);
+        left
+    }
+
+    /// Ready to make it again now. Otherwise the task is woken to do it in its next poll.
+    fn poll(&mut self, cx: &Context<'_>) -> Poll<()> {
+        if self.now() {
+            return Poll::Ready(());
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
+/// What one look for input came to.
+enum Look {
+    Got(io::Result<usize>),
+    /// The transport has nothing now, and wakes the task.
+    Nothing,
+    /// It has not said, and the task looks again in its next poll.
+    Later,
+}
+
+fn look<S, W: Wire<S>>(
     io: &mut S,
     cx: &mut Context<'_>,
     buf: &mut [u8],
-) -> Poll<io::Result<usize>> {
+    again: &mut Again,
+) -> Look {
     loop {
-        match ready!(W::read(io, cx, buf)) {
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            result => return Poll::Ready(result),
+        match W::read(io, cx, buf) {
+            Poll::Ready(Err(e)) if e.kind() == ErrorKind::Interrupted => {
+                if again.poll(cx).is_pending() {
+                    return Look::Later;
+                }
+            }
+            Poll::Ready(result) => return Look::Got(result),
+            Poll::Pending => return Look::Nothing,
         }
     }
 }
@@ -109,6 +153,8 @@ pub(super) struct Waiting {
     /// A pending read after lost output has given the reactor a turn, and no
     /// input has come since.
     retried: bool,
+    /// Reads after lost output that ended in nothing but interruptions, since input came.
+    unheard: usize,
 }
 
 struct Waiter {
@@ -350,7 +396,7 @@ impl<S> TlsStream<S> {
         step: &Step,
         storage: &mut Vec<u8>,
     ) -> Poll<io::Result<Next>> {
-        match self.drain_wire::<W>(cx) {
+        match self.drain_wire::<W>(cx, &mut Again::default()) {
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Ready(Ok(())) if matches!(step, Step::Complete) => {
                 return Poll::Ready(Ok(Next::Done));
@@ -361,12 +407,16 @@ impl<S> TlsStream<S> {
             // The peer has closed, so reading cannot help; only the
             // pending write can still make progress. Returning Pending
             // is sound because `drain_wire` returned Pending from the
-            // transport's write or flush, which registered the waker.
+            // transport's write or flush, which registered the waker, or
+            // has woken it after too many interruptions.
             Poll::Pending if self.conn.received_close_notify() => return Poll::Pending,
             _ => (),
         }
         storage.resize(self.read_size(), 0);
-        let result = ready!(read_some::<S, W>(&mut self.io, cx, storage));
+        let result = match look::<S, W>(&mut self.io, cx, storage, &mut Again::default()) {
+            Look::Got(result) => result,
+            Look::Nothing | Look::Later => return Poll::Pending,
+        };
         storage.truncate(self.heard(result)?);
         Poll::Ready(Ok(Next::Input))
     }
@@ -374,7 +424,11 @@ impl<S> TlsStream<S> {
     // Keep the ciphertext and cursor across Pending, including when the
     // calling future is cancelled and another one takes over. A failure is
     // permanent since part of a record may be gone.
-    fn drain_wire<W: Wire<S>>(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn drain_wire<W: Wire<S>>(
+        &mut self,
+        cx: &mut Context<'_>,
+        again: &mut Again,
+    ) -> Poll<io::Result<()>> {
         loop {
             self.output.check()?;
             self.restock();
@@ -389,7 +443,7 @@ impl<S> TlsStream<S> {
                         self.flush_owed = true;
                         self.waiting.moved = true;
                     }
-                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) if e.kind() == ErrorKind::Interrupted => ready!(again.poll(cx)),
                     Err(e) => return Poll::Ready(Err(self.fail_output(e))),
                 }
             } else if self.flush_owed {
@@ -398,7 +452,7 @@ impl<S> TlsStream<S> {
                         self.flush_owed = false;
                         self.waiting.moved = true;
                     }
-                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) if e.kind() == ErrorKind::Interrupted => ready!(again.poll(cx)),
                     Err(e) => return Poll::Ready(Err(self.fail_output(e))),
                 }
             } else if !self.say_goodbye()? {
@@ -409,15 +463,20 @@ impl<S> TlsStream<S> {
 
     /// [`drain_wire`](Self::drain_wire) for one side of an open stream. If the
     /// other one waits too, the transport is given a waker for both.
-    fn drain<W: Wire<S>>(&mut self, cx: &mut Context<'_>, side: Side) -> Poll<io::Result<()>> {
+    fn drain<W: Wire<S>>(
+        &mut self,
+        cx: &mut Context<'_>,
+        side: Side,
+        again: &mut Again,
+    ) -> Poll<io::Result<()>> {
         let other = &self.waiting.waiters[side.other() as usize];
         match other {
             Some(other) if !other.waker.will_wake(cx.waker()) => {
                 let both = Both([other.waker.clone(), cx.waker().clone()]);
                 let both = Waker::from(alloc::sync::Arc::new(both));
-                self.drain_wire::<W>(&mut Context::from_waker(&both))
+                self.drain_wire::<W>(&mut Context::from_waker(&both), again)
             }
-            _ => self.drain_wire::<W>(cx),
+            _ => self.drain_wire::<W>(cx, again),
         }
     }
 
@@ -486,9 +545,11 @@ impl<S> TlsStream<S> {
 
     // The caller sees the protocol error, so there is no later poll to
     // finish this write. Offer the queued alert to the transport once,
-    // behind whatever part of an earlier record is still unsent.
+    // behind whatever part of an earlier record is still unsent. For the
+    // same reason nobody is woken after too many interruptions.
     fn send_last_alert<W: Wire<S>>(&mut self, cx: &mut Context<'_>) {
-        let interrupted = |e: &io::Error| e.kind() == ErrorKind::Interrupted;
+        let mut again = Again::default();
+        let mut interrupted = |e: &io::Error| e.kind() == ErrorKind::Interrupted && again.now();
         self.wire.refill(&mut self.conn);
         if self.wire.drained() && !self.flush_owed {
             return;
@@ -503,11 +564,26 @@ impl<S> TlsStream<S> {
         while matches!(W::flush(&mut self.io, cx), Poll::Ready(Err(e)) if interrupted(&e)) {}
     }
 
-    fn receive_async<W: Wire<S>>(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn receive_async<W: Wire<S>>(
+        &mut self,
+        cx: &mut Context<'_>,
+        again: &mut Again,
+    ) -> Poll<io::Result<()>> {
         let mut storage = [0; DRIVER_READ_CHUNK];
         let size = self.read_size();
-        let result = match read_some::<S, W>(&mut self.io, cx, &mut storage[..size]) {
-            Poll::Pending => {
+        let result = match look::<S, W>(&mut self.io, cx, &mut storage[..size], again) {
+            // There may be input, so this is no reason to report lost output. But the
+            // search for the peer's last words has to end.
+            Look::Later => {
+                if self.lost_output().is_some() {
+                    self.waiting.unheard += 1;
+                    if self.waiting.unheard > crate::tls::limits::ASYNC_POLL_BUDGET {
+                        self.no_input_ready()?;
+                    }
+                }
+                return Poll::Pending;
+            }
+            Look::Nothing => {
                 // A failed write can beat the reactor's notice of the peer's
                 // last input. Retry without waiting for a socket wake, once
                 // until input comes, so that this ends.
@@ -529,18 +605,18 @@ impl<S> TlsStream<S> {
             }
             // Pending is how this transport says to come again. A timeout is
             // the end of its connection, and is kept like that of a write.
-            Poll::Ready(Err(error)) => {
+            Look::Got(Err(error)) => {
                 self.no_input_ready()?;
                 self.end_input(Failure::output(error));
                 return Poll::Ready(self.input.check());
             }
-            Poll::Ready(result) => result,
+            Look::Got(result) => result,
         };
         let n = self.heard(result)?;
         // The next pending read can be put off for the same reasons as the
         // first: Tokio holds back a task that has read much in one poll, and
         // forgets that a socket is readable once a read did not fill its buffer.
-        self.waiting.retried = false;
+        (self.waiting.retried, self.waiting.unheard) = (false, 0);
         let usable = !self.output.is_set();
         let result = self.feed(&storage[..n]);
         if usable && matches!(&result, Err(error) if Self::tells_peer(error)) {
@@ -579,6 +655,8 @@ impl<S> TlsStream<S> {
         put: impl FnOnce(&[u8]) -> usize,
     ) -> Poll<io::Result<()>> {
         let mut reads = 0;
+        // Output that is interrupted all the time does not keep this from looking for input.
+        let (mut writing, mut reading) = (Again::default(), Again::default());
         loop {
             // Make progress in both directions even when both peers have
             // filled the underlying transport's write buffers. A failure is
@@ -586,7 +664,7 @@ impl<S> TlsStream<S> {
             // After the end only the answer to it is a reader's business.
             let blocked = (!self.eof || self.answering)
                 && self.output_owed()
-                && self.drain::<W>(cx, Side::Reader).is_pending();
+                && self.drain::<W>(cx, Side::Reader, &mut writing).is_pending();
             if self.eof {
                 // Our answering close_notify, if one is owed, is waited for: nobody
                 // may poll the stream again after its end, and the peer waits
@@ -612,7 +690,7 @@ impl<S> TlsStream<S> {
                 return Poll::Pending;
             }
             reads += 1;
-            let received = ready!(self.receive_async::<W>(cx));
+            let received = ready!(self.receive_async::<W>(cx, &mut reading));
             self.received(received)?;
         }
     }
@@ -628,13 +706,14 @@ impl<S> TlsStream<S> {
     ) -> Poll<io::Result<usize>> {
         self.attend(cx, Side::Writer, |s, cx| {
             s.writable()?;
+            let mut again = Again::default();
             // At most one record is queued, so a slow peer holds the writer
             // back.
-            ready!(s.drain::<W>(cx, Side::Writer))?;
+            ready!(s.drain::<W>(cx, Side::Writer, &mut again))?;
             let n = buf.len().min(DRIVER_WRITE_CHUNK);
             if n != 0 {
                 s.conn.send(&buf[..n]).map_err(invalid)?;
-                drop(s.drain::<W>(cx, Side::Writer));
+                drop(s.drain::<W>(cx, Side::Writer, &mut again));
             }
             Poll::Ready(Ok(n))
         })
@@ -652,15 +731,20 @@ impl<S> TlsStream<S> {
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
         self.attend(cx, Side::Writer, |s, cx| {
-            ready!(s.drain::<W>(cx, Side::Writer))?;
-            s.flush_transport::<W>(cx)
+            let mut again = Again::default();
+            ready!(s.drain::<W>(cx, Side::Writer, &mut again))?;
+            s.flush_transport::<W>(cx, &mut again)
         })
     }
 
-    fn flush_transport<W: Wire<S>>(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn flush_transport<W: Wire<S>>(
+        &mut self,
+        cx: &mut Context<'_>,
+        again: &mut Again,
+    ) -> Poll<io::Result<()>> {
         loop {
             match ready!(W::flush(&mut self.io, cx)) {
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::Interrupted => ready!(again.poll(cx)),
                 result => return Poll::Ready(result.map_err(|e| self.fail_output(e))),
             }
         }
@@ -673,18 +757,19 @@ impl<S> TlsStream<S> {
             // Dropping it ends the connection.
             s.output.check()?;
             s.ask_goodbye();
-            ready!(s.drain::<W>(cx, Side::Writer))?;
+            let mut again = Again::default();
+            ready!(s.drain::<W>(cx, Side::Writer, &mut again))?;
             while s.ending == Ending::Open {
                 match ready!(W::close(&mut s.io, cx)) {
                     Ok(()) => s.ending = Ending::Closed,
                     // The peer was first, and nothing is left to shut down.
                     Err(e) if e.kind() == ErrorKind::NotConnected => s.ending = Ending::Unsure,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) if e.kind() == ErrorKind::Interrupted => ready!(again.poll(cx)),
                     Err(e) => return Poll::Ready(Err(s.fail_output(e))),
                 }
             }
             if s.ending == Ending::Unsure {
-                ready!(s.flush_transport::<W>(cx))?;
+                ready!(s.flush_transport::<W>(cx, &mut again))?;
                 s.ending = Ending::Closed;
             }
             Poll::Ready(Ok(()))

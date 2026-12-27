@@ -90,17 +90,27 @@ pub fn ended_by(error: &io::Error) -> Option<&io::Error> {
     Some(&over.0)
 }
 
-/// The result of polling a stream whose only wait is [`Poll::Pending`].
-/// Retry interruptions on the next poll, giving the deadline a turn.
-/// A timeout returned by the stream itself is final, as in [`over`].
-pub fn poll_stream<T>(result: Poll<io::Result<T>>, cx: &Context<'_>) -> Poll<io::Result<T>> {
+/// The result of polling anything that can be interrupted, whose call is then made again at
+/// the next poll. That one is asked for here, so timers and other tasks have their turn first,
+/// also if every call is interrupted. Any other result is returned as it is.
+///
+/// This `Pending` does not say that there was nothing. Whoever concludes something from that,
+/// such as that the peer is silent, has to look for the interruption itself.
+pub fn poll_again<T>(result: Poll<io::Result<T>>, cx: &Context<'_>) -> Poll<io::Result<T>> {
     match result {
         Poll::Ready(Err(error)) if error.kind() == ErrorKind::Interrupted => {
             cx.waker().wake_by_ref();
             Poll::Pending
         }
-        other => other.map_err(over),
+        other => other,
     }
+}
+
+/// The result of polling a stream whose only wait is [`Poll::Pending`]: an interrupted call
+/// is made again as in [`poll_again`], and a timeout returned by the stream itself is final, as
+/// in [`over`].
+pub fn poll_stream<T>(result: Poll<io::Result<T>>, cx: &Context<'_>) -> Poll<io::Result<T>> {
+    poll_again(result, cx).map_err(over)
 }
 
 #[cfg(test)]
@@ -170,6 +180,8 @@ mod tests {
                 kind
             );
         }
+        let timeout = poll_again::<()>(Poll::Ready(Err(ErrorKind::TimedOut.into())), &cx);
+        assert!(matches!(timeout, Poll::Ready(Err(e)) if e.kind() == ErrorKind::TimedOut));
         assert!(!notified.0.load(Ordering::Relaxed));
         assert!(fail(ErrorKind::Interrupted).is_pending());
         assert!(notified.0.load(Ordering::Relaxed));

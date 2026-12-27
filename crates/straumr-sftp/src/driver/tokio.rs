@@ -29,7 +29,7 @@ use straumr_base::Lock;
 use ::tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use ::tokio::process::{ChildStdin, ChildStdout};
 pub use straumr_time::TokioClock;
-use straumr_time::{Alarm, Clock, Cutoff, Deadline};
+use straumr_time::{Alarm, Clock, Cutoff, Deadline, poll_again};
 
 use crate::api::shared_methods;
 use crate::client::Client;
@@ -130,18 +130,6 @@ struct Pipes {
     failure: Option<PipeFailure>,
 }
 
-/// Retry an interrupted operation on the next poll so even repeated
-/// interruptions give the session clock a turn.
-fn retry<T>(result: Poll<io::Result<T>>, cx: &Context<'_>) -> Poll<io::Result<T>> {
-    match result {
-        Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        }
-        other => other,
-    }
-}
-
 impl Pipes {
     /// Write until there is nothing left or the pipe is full. Ready when all
     /// is written and flushed, or cannot be.
@@ -151,7 +139,7 @@ impl Pipes {
         {
             let output = session.output();
             let chunk = &output[..output.len().min(crate::limits::IO_BUFFER)];
-            let result = ready!(retry(write.as_mut().poll_write(cx, chunk), cx));
+            let result = ready!(poll_again(write.as_mut().poll_write(cx, chunk), cx));
             match result.and_then(|n| crate::transport::checked_write(n, chunk.len())) {
                 Ok(count) => {
                     session.consume_output(count);
@@ -170,7 +158,7 @@ impl Pipes {
         if let Some(write) = &mut self.write
             && self.unflushed
         {
-            if let Err(error) = ready!(retry(write.as_mut().poll_flush(cx), cx)) {
+            if let Err(error) = ready!(poll_again(write.as_mut().poll_flush(cx), cx)) {
                 self.failure
                     .get_or_insert(PipeFailure::new(PipeOp::FlushInput, error));
                 self.write = None;
@@ -209,7 +197,7 @@ impl Transport for Pipes {
             return Poll::Ready(Err(StepError::End(TransportEnd::Ended)));
         };
         let mut buf = ReadBuf::new(&mut self.buf);
-        match retry(read.as_mut().poll_read(cx, &mut buf), cx) {
+        match poll_again(read.as_mut().poll_read(cx, &mut buf), cx) {
             Poll::Ready(Ok(())) if !buf.filled().is_empty() => {
                 return Poll::Ready(session.receive_input(buf.filled()).map_err(Into::into));
             }
@@ -247,7 +235,7 @@ impl Transport for Pipes {
         // many is an error.
         while let Some(read) = &mut self.read {
             let mut buf = ReadBuf::new(&mut self.buf);
-            match retry(read.as_mut().poll_read(cx, &mut buf), cx) {
+            match poll_again(read.as_mut().poll_read(cx, &mut buf), cx) {
                 Poll::Ready(Ok(())) if !buf.filled().is_empty() => {
                     session.receive_input(buf.filled())?;
                 }
@@ -324,7 +312,7 @@ impl Transport for Pipes {
         }
         self.finished = true;
         if let Some(write) = &mut self.write {
-            if let Err(error) = ready!(retry(write.as_mut().poll_shutdown(cx), cx)) {
+            if let Err(error) = ready!(poll_again(write.as_mut().poll_shutdown(cx), cx)) {
                 self.failure
                     .get_or_insert(PipeFailure::new(PipeOp::ShutdownInput, error));
                 self.write = None;
@@ -387,18 +375,21 @@ struct Async<T>(T);
 impl<T: AsyncRead + Unpin> Source for Async<T> {
     fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
         let mut buf = ReadBuf::new(buf);
-        ready!(retry(Pin::new(&mut self.0).poll_read(cx, &mut buf), cx))?;
+        ready!(poll_again(
+            Pin::new(&mut self.0).poll_read(cx, &mut buf),
+            cx
+        ))?;
         Poll::Ready(Ok(buf.filled().len()))
     }
 }
 
 impl<T: AsyncWrite + Unpin> Sink for Async<T> {
     fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        retry(Pin::new(&mut self.0).poll_write(cx, buf), cx)
+        poll_again(Pin::new(&mut self.0).poll_write(cx, buf), cx)
     }
 
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        retry(Pin::new(&mut self.0).poll_flush(cx), cx)
+        poll_again(Pin::new(&mut self.0).poll_flush(cx), cx)
     }
 }
 

@@ -1426,8 +1426,7 @@ impl Heard {
                 attempt.network();
                 Poll::Pending
             }
-            // The driver tries again at once: nothing has ended.
-            Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => Poll::Ready(Err(e)),
+            // Never `Interrupted`, which a `NetworkStream` keeps to itself.
             Poll::Ready(result) => {
                 attempt.local();
                 Poll::Ready(result.map_err(|e| io::Error::new(e.kind(), Wire(e))))

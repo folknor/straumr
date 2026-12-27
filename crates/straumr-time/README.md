@@ -53,7 +53,7 @@ read. A stream that a timeout has ended must not: `over` wraps `TimedOut` and
 
 A polled stream waits with `Poll::Pending` alone, so any timeout it returns is
 terminal: `poll_stream` applies `over` and retries `Interrupted` on the next
-poll.
+poll. `poll_again` does only the latter, for whoever deals with the timeouts itself.
 
 `without_waiting` lets a layered blocking stream (such as TLS) look for input
 without blocking when its output has no room, and `Waits` lets custom blocking
@@ -63,7 +63,9 @@ transports participate in that mechanism. When a write finds no room,
 
 `Operation` lets a driver with timers of its own have a blocking read or write return by a
 `Bound`, through the same layers, and tells that from a timeout of the transport, which is
-kept for the next call. A transport takes part by asking `Waits::until` before it waits.
+kept for the next call. A transport takes part by asking `Waits::until` before it waits, and
+begins no write after `Until::bar`. If driver and transport go by the `same_time`, a wait ends exactly
+with the bound, and otherwise it can end a little late.
 
 ## Features
 

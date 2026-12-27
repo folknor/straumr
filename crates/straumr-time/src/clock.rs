@@ -37,6 +37,14 @@ pub trait Clock: Send + Sync {
     }
 }
 
+/// Whether an instant of one clock is known to be the same time on the other: they are one
+/// and the same, or both [keep the system's time](Clock::keeps_system_time). No otherwise,
+/// also if they only look alike.
+#[must_use]
+pub fn same_time(one: &Arc<dyn Clock>, other: &Arc<dyn Clock>) -> bool {
+    Arc::ptr_eq(one, other) || (one.keeps_system_time() && other.keeps_system_time())
+}
+
 /// The time by the calendar, for certificates, dates in messages and the like. It can
 /// be set, so nothing is measured by it.
 ///

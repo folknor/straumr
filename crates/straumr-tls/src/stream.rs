@@ -71,9 +71,10 @@ use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 /// same way from then on, after the data that was decrypted before. Unless TLS
 /// itself failed, writes still work after that.
 ///
-/// A transport that says [`Interrupted`](ErrorKind::Interrupted) is asked again at
-/// once, and nobody hears of it. This stream does not know what timeout the
-/// transport has, so the transport has to keep the time across interruptions. A
+/// A transport that says [`Interrupted`](ErrorKind::Interrupted) is asked again, and nobody
+/// hears of it. An asynchronous stream does that a limited number of times in a poll and goes on
+/// in the next, so a timeout around it still holds. A blocking one asks at once each time. It
+/// does not know what timeout the transport has, so the transport has to keep the time across interruptions. A
 /// `TcpStream` does not: each call has the whole timeout again, and on Linux every
 /// signal with a handler ends the wait of a socket that has a timeout, even with
 /// `SA_RESTART`, and so does stopping the process and continuing it. If that happens more

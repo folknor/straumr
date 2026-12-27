@@ -63,6 +63,10 @@ struct Pipe {
     alert: Option<AlertDescription>,
     /// With it a driver can have this wait for nothing.
     waits: Option<Waits>,
+    /// How many of the next reads, writes with flushes, and closes are interrupted, and how many
+    /// were.
+    interrupts: [usize; 3],
+    interrupted: [usize; 3],
     /// How often a read and a write found nothing to do and could have waited.
     waited: [usize; 2],
 }
@@ -96,6 +100,8 @@ impl Pipe {
             refused: false,
             alert: None,
             waits: None,
+            interrupts: [0; 3],
+            interrupted: [0; 3],
             waited: [0; 2],
         }
     }
@@ -115,6 +121,15 @@ impl Pipe {
             self.waited[way] += 1;
         }
     }
+    fn interrupt(&mut self, way: usize) -> io::Result<()> {
+        if self.interrupts[way] == 0 {
+            return Ok(());
+        }
+        self.interrupts[way] -= 1;
+        self.interrupted[way] += 1;
+        assert!(self.interrupted[way] < 100_000, "one poll never ends");
+        Err(ErrorKind::Interrupted.into())
+    }
     fn give_way(&mut self) {
         if self.broken {
             self.suspended = self.waits.as_ref().map(Waits::suspended);
@@ -128,6 +143,7 @@ impl Pipe {
 
 impl Read for Pipe {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.interrupt(0)?;
         self.reads += 1;
         if self.inbox.is_empty() {
             if self.ended {
@@ -147,6 +163,7 @@ impl Read for Pipe {
 }
 impl Write for Pipe {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.interrupt(1)?;
         if self.room == 0 {
             self.refused = true;
             self.wait(1);
@@ -171,6 +188,7 @@ impl Write for Pipe {
     )]
     fn flush(&mut self) -> io::Result<()> {
         self.give_way();
+        self.interrupt(1)?;
         if let Some(kind) = self.flushes.pop_front() {
             return Err(kind.into());
         }
@@ -1622,6 +1640,7 @@ mod sides {
             Self::poll(io, cx, 1, Write::flush)
         }
         fn close(io: &mut Pipe, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            io.interrupt(2)?;
             io.closes += 1;
             io.flushes.extend(core::mem::take(&mut io.lost));
             let kind = core::mem::replace(&mut io.closing, ErrorKind::NotConnected);
@@ -2167,6 +2186,123 @@ mod sides {
         let interrupted = ErrorKind::Interrupted;
         s.get_mut().flushes = VecDeque::from([interrupted, interrupted]);
         assert!(matches!(tasks.flush(&mut s), Poll::Ready(Ok(()))));
+    }
+
+    /// What each call was interrupted since the last look.
+    fn cuts(s: &mut TlsStream<Pipe>) -> [usize; 3] {
+        core::mem::take(&mut s.get_mut().interrupted)
+    }
+    const ONCE: usize = crate::tls::limits::ASYNC_POLL_BUDGET + 1;
+
+    /// One poll ends, and asks for the next one.
+    #[test]
+    fn interruptions_without_end_give_others_a_turn() {
+        let (tasks, mut s) = (Tasks::new(), open(TLS13));
+        s.get_mut().interrupts = [usize::MAX; 3];
+        for _ in 0..3 {
+            assert!(tasks.read(&mut s).is_pending());
+            assert!(tasks.woken().0);
+            assert_eq!(cuts(&mut s), [ONCE, 0, 0]);
+            assert!(tasks.flush(&mut s).is_pending());
+            assert!(tasks.woken().1);
+            assert_eq!(cuts(&mut s), [0, ONCE, 0]);
+        }
+        // The engine has it, so it is taken, and nobody may offer it again.
+        assert!(matches!(tasks.write(&mut s, b"x"), Poll::Ready(Ok(1))));
+        assert_eq!(cuts(&mut s), [0, ONCE, 0]);
+        assert!(tasks.write(&mut s, b"y").is_pending());
+        tasks.woken();
+        // A reader has it to send as well, and looks for input all the same. Both hear.
+        assert!(tasks.read(&mut s).is_pending());
+        assert_eq!(tasks.woken(), (true, true));
+        assert_eq!(cuts(&mut s)[0], ONCE);
+        s.get_mut().interrupts[1] = 0;
+        assert!(tasks.close(&mut s).is_pending());
+        assert!(tasks.woken().1);
+        assert_eq!(cuts(&mut s), [0, 0, ONCE]);
+        s.get_mut().interrupts = [0; 3];
+        assert!(tasks.close(&mut s).is_ready());
+        assert!(s.get_ref().peer.received_close_notify());
+    }
+
+    /// Every record costs another look for room, and each of these has one attempt left.
+    #[test]
+    fn interrupted_output_does_not_multiply_with_the_input() {
+        let (tasks, mut s) = (Tasks::new(), open(TLS13));
+        s.get_mut().interrupts[1] = usize::MAX;
+        assert!(tasks.write(&mut s, b"x").is_ready());
+        cuts(&mut s);
+        s.get_mut().say(b"answer");
+        s.get_mut().piece = 1;
+        assert!(matches!(tasks.read(&mut s), Poll::Ready(Ok(()))));
+        assert!(cuts(&mut s)[1] <= ONCE * 2);
+    }
+
+    /// It does not say that nothing has come, so what was lost is not told yet.
+    #[test]
+    fn an_interrupted_read_after_a_failed_write_is_not_the_end() {
+        let (tasks, mut s) = (Tasks::new(), open(TLS13));
+        s.get_mut().full = ErrorKind::BrokenPipe;
+        room(&mut s, 0);
+        assert!(matches!(tasks.write(&mut s, b"x"), Poll::Ready(Ok(1))));
+        s.get_mut().interrupts[0] = ONCE * 3;
+        for _ in 0..3 {
+            tasks.woken();
+            assert!(tasks.read(&mut s).is_pending());
+            assert!(tasks.woken().0);
+        }
+        s.get_mut().say(b"answer");
+        assert!(matches!(tasks.read(&mut s), Poll::Ready(Ok(()))));
+        assert!(tasks.read(&mut s).is_pending());
+        assert_eq!(failed(tasks.read(&mut s)), ErrorKind::BrokenPipe);
+    }
+
+    /// Nothing else comes, and the reader hears of the loss in the end.
+    #[test]
+    fn interruptions_without_end_hide_no_failed_write() {
+        let (tasks, mut s) = (Tasks::new(), open(TLS13));
+        s.get_mut().full = ErrorKind::BrokenPipe;
+        room(&mut s, 0);
+        assert!(matches!(tasks.write(&mut s, b"x"), Poll::Ready(Ok(1))));
+        s.get_mut().interrupts[0] = usize::MAX;
+        for _ in 1..ONCE {
+            tasks.woken();
+            assert!(tasks.read(&mut s).is_pending());
+            assert!(tasks.woken().0);
+        }
+        assert_eq!(failed(tasks.read(&mut s)), ErrorKind::BrokenPipe);
+    }
+
+    /// The end of the peer's output comes with an answer to send.
+    #[test]
+    fn an_end_waits_for_an_answer_that_is_interrupted() {
+        let (tasks, mut s) = (Tasks::new(), open(TLS12));
+        s.get_mut().peer.close().unwrap();
+        s.get_mut().collect();
+        s.get_mut().interrupts[1] = ONCE * 2;
+        for _ in 0..2 {
+            assert!(tasks.read(&mut s).is_pending());
+            assert!(tasks.woken().0);
+        }
+        assert!(matches!(tasks.read(&mut s), Poll::Ready(Ok(()))));
+        assert!(s.get_ref().peer.received_close_notify());
+    }
+
+    /// Interruptions of every call are nobody's business. Only the last alert is given up after
+    /// too many of them, since nobody polls again who could send it.
+    #[test]
+    fn an_interrupted_handshake_goes_on() {
+        for cuts in [5, 100] {
+            let (conn, mut pipe) = unsigned(Fault::Refuses, true, false);
+            pipe.interrupts = [cuts; 3];
+            let pipe = Lent(Rc::new(RefCell::new(pipe)));
+            let shaking = TlsStream::handshake::<Lone>(pipe.clone(), conn);
+            let error = finish(shaking, || ()).unwrap_err();
+            let error = Error::of(&error).unwrap();
+            assert!(matches!(error, Error::SignerFailed(_)), "{error:?}");
+            let told = (cuts < ONCE).then_some(AlertDescription::InternalError);
+            assert_eq!(pipe.0.borrow().alert, told);
+        }
     }
 
     #[test]

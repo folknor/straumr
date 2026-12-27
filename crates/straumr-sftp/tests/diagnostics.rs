@@ -160,6 +160,39 @@ async fn session_events() {
     }
 }
 
+/// The system has given the connection up.
+struct Dead;
+impl io::Read for Dead {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(ErrorKind::TimedOut.into())
+    }
+}
+impl AsyncRead for Dead {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Poll::Ready(Err(ErrorKind::TimedOut.into()))
+    }
+}
+
+/// That is no limit of the session's, and the event says what the system said.
+fn check_dead(error: Error) {
+    let Error::Connect(failure) = error else {
+        panic!("{error:?}")
+    };
+    assert_eq!(
+        failure.io.unwrap().source.kind(),
+        ErrorKind::ConnectionAborted
+    );
+    let told = Event::SftpPipeFailed {
+        op: PipeOp::ReadOutput,
+        kind: ErrorKind::TimedOut,
+    };
+    assert!(events().contains(&told));
+}
+
 #[test]
 fn both_drivers_report_session_and_pipe_events() {
     straumr_diagnostics::set_observer(|event| EVENTS.lock().unwrap().push(event)).unwrap();
@@ -198,7 +231,11 @@ fn both_drivers_report_session_and_pipe_events() {
             .await;
             check(result.unwrap_err());
         }
+        let dead =
+            straumr_sftp::tokio::Sftp::from_io(Dead, tokio::io::sink(), SessionOptions::default());
+        check_dead(dead.await.unwrap_err());
     });
+    check_dead(Sftp::from_io(Dead, io::sink(), None, SessionOptions::default()).unwrap_err());
 
     tokio::runtime::Builder::new_current_thread()
         .enable_time()

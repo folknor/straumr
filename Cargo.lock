@@ -1522,6 +1522,7 @@ dependencies = [
 name = "straumr-family-tests"
 version = "0.0.1"
 dependencies = [
+ "futures-lite",
  "rustix",
  "straumr-base",
  "straumr-crypto",

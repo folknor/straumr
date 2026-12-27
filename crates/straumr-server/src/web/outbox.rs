@@ -270,7 +270,7 @@ impl Outbox {
 
     /// Whether an instant of this clock is one of its own.
     pub fn keeps(&self, clock: &Arc<dyn Clock>) -> bool {
-        crate::clock::same(clock, &self.clock)
+        straumr_time::same_time(clock, &self.clock)
     }
     /// See [`Clocks::look`](crate::Clocks::look).
     pub fn look(&self) -> Duration {

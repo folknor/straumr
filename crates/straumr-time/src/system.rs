@@ -6,6 +6,7 @@ use std::{
     future::Future,
     io,
     pin::Pin,
+    sync::{Arc, LazyLock},
     task::{Context, Poll, Waker},
     thread,
     time::{Duration, Instant, SystemTime},
@@ -25,6 +26,15 @@ use straumr_base::{
 /// sleep of this clock.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemClock;
+
+impl SystemClock {
+    /// One handle for everybody.
+    #[must_use]
+    pub fn shared() -> &'static Arc<dyn Clock> {
+        static SHARED: LazyLock<Arc<dyn Clock>> = LazyLock::new(|| Arc::new(SystemClock));
+        &SHARED
+    }
+}
 
 impl Clock for SystemClock {
     fn now(&self) -> Instant {
@@ -243,7 +253,6 @@ mod tests {
         panic::{AssertUnwindSafe, catch_unwind},
         pin::pin,
         sync::{
-            Arc,
             atomic::{AtomicUsize, Ordering},
             mpsc,
         },

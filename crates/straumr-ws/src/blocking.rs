@@ -104,8 +104,8 @@
 //! An upgraded stream of `straumr-server` ends a read early when its server stops. That is an
 //! [`Error::is_timeout`] too, of whatever call was reading, and says nothing about the peer.
 //!
-//! The time is that of `std::time::Instant`, unless the connection was given another clock. That
-//! one has to go on together with the clock of the stream, or the timers come late.
+//! The time is that of `std::time::Instant`, unless the connection was given another clock. Give it
+//! that of the stream. Any other has to go on together with it, or the timers come late.
 //!
 //! ## The end
 //!
@@ -146,7 +146,8 @@ use std::{
 
 use straumr_time::sockets::PACE;
 use straumr_time::{
-    Bound, Deadline, Exchanged, Operation, Step as Next, Way, exchange, without_waiting,
+    Bound, Clock, Deadline, Exchanged, Operation, Step as Next, SystemClock, Way, exchange,
+    without_waiting,
 };
 pub use straumr_time::{Socket, TimedSocket};
 
@@ -208,8 +209,7 @@ impl<'a, S> By<'a, S> {
             self.in_time()?;
             let bound = Bound {
                 end: self.end,
-                // real-time: see the type.
-                clock: Arc::new(Instant::now),
+                clock: Arc::clone(SystemClock::shared()),
                 last_look: false,
                 alone: self.alone,
             };
@@ -639,7 +639,7 @@ pub struct WebSocket<S> {
     stream: S,
     driver: Driver,
     start: Instant,
-    clock: Arc<dyn Fn() -> Instant + Send + Sync>,
+    clock: Arc<dyn Clock>,
 }
 
 /// The reads and the writes of one call.
@@ -681,30 +681,30 @@ impl<S: Read + Write> WebSocket<S> {
     /// # Ok::<(), straumr_ws::Error>(())
     /// ```
     pub fn from_upgraded(stream: S, leftover: &[u8], connection: Connection) -> Self {
-        // real-time: the default, beside the way to give another.
-        Self::from_upgraded_with_clock(stream, leftover, connection, Instant::now)
+        let clock = Arc::clone(SystemClock::shared());
+        Self::from_upgraded_with_clock(stream, leftover, connection, clock)
     }
 
-    /// Continues an upgraded stream using a caller-supplied monotonic clock, that of the
-    /// stream if it has one. It is only read, since the stream is what waits here: that is
-    /// why this takes no [`Clock`](crate::Clock).
+    /// Continues an upgraded stream using a caller-supplied monotonic clock. If the stream has
+    /// one, give that very handle: the stream sees that it is the same, and ends its waits
+    /// exactly when a timer is due. With another clock a wait can end late, by as long as this
+    /// thread is held up between two looks. It is only read, since the stream is what waits here.
     pub fn from_upgraded_with_clock(
         stream: S,
         leftover: &[u8],
         connection: Connection,
-        clock: impl Fn() -> Instant + Send + Sync + 'static,
+        clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
             stream,
             driver: Driver::new(connection, leftover),
-            start: clock(),
-            // budget: fixed: one clock handle
-            clock: Arc::new(clock),
+            start: clock.now(),
+            clock,
         }
     }
 
     fn elapsed(&self) -> Duration {
-        crate::ending::elapsed(self.start, (self.clock)())
+        crate::ending::elapsed(self.start, self.clock.now())
     }
 
     fn pump<T>(

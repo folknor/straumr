@@ -1,7 +1,7 @@
 #[cfg(unix)]
 use crate::sockets::{SAMPLE, timespec};
 use crate::{
-    Deadline, Waits, Watch, Way, over,
+    Deadline, SystemClock, Until, Waits, Watch, Way, over,
     sockets::{PACE, READABLE, STEP, first, no_linger, wait},
 };
 use rustix::event::PollFlags;
@@ -203,14 +203,23 @@ impl<S: Socket> TimedSocket<S> {
         if buf.is_empty() {
             return Ok(0);
         }
-        // real-time: the system does the waiting.
-        let until = self.waits.until(Way::Read, end, Instant::now);
-        let read = self.call(READABLE, until.end(), true, |socket| socket.read(buf));
+        self.read_by(
+            buf,
+            &self
+                .waits
+                .until_given(Way::Read, end, SystemClock::shared()),
+        )
+    }
+
+    fn read_by(&self, buf: &mut [u8], until: &Until) -> io::Result<usize> {
+        let read = self.call(READABLE, until.end(), Deadline::NEVER, |socket| {
+            socket.read(buf)
+        });
         read.map_err(|error| match error.kind() {
             ErrorKind::WouldBlock => {
                 self.waits
-                    .no_input(&until, || Box::new(BothWays(Arc::downgrade(&self.socket))));
-                self.waits.nothing_by(&until)
+                    .no_input(until, || Box::new(BothWays(Arc::downgrade(&self.socket))));
+                self.waits.nothing_by(until)
             }
             _ => error,
         })
@@ -220,26 +229,31 @@ impl<S: Socket> TimedSocket<S> {
     /// `end` has passed it begins nothing, though there may be room by now. What it had
     /// begun by then can still succeed.
     pub fn write_until(&mut self, data: &[u8], end: Deadline) -> io::Result<usize> {
-        self.write_by(data, end, false)
+        self.write_by(data, end, true)
     }
 
-    fn write_by(&mut self, data: &[u8], end: Deadline, look_again: bool) -> io::Result<usize> {
+    /// By a deadline that the call was `given`, or by the write timeout.
+    fn write_by(&mut self, data: &[u8], end: Deadline, given: bool) -> io::Result<usize> {
         if data.is_empty() {
             return Ok(0);
         }
         let data = first(data);
         if self.waits.suspended() {
             // It does not wait, so nothing but the socket ends it.
-            let written = self.call(PollFlags::OUT, end, look_again, |socket| socket.write(data));
+            let bar = if given { end } else { Deadline::NEVER };
+            let written = self.call(PollFlags::OUT, end, bar, |socket| socket.write(data));
             return written.map_err(|error| match error.kind() {
                 ErrorKind::WouldBlock => self.waits.no_room(),
                 _ => error,
             });
         }
-        // real-time: the system does the waiting.
-        let until = self.waits.until(Way::Write, end, Instant::now);
-        let look_again = look_again && until.last_look();
-        let written = self.call(PollFlags::OUT, until.end(), look_again, |socket| {
+        let clock = SystemClock::shared();
+        let until = if given {
+            self.waits.until_given(Way::Write, end, clock)
+        } else {
+            self.waits.until(Way::Write, end, clock)
+        };
+        let written = self.call(PollFlags::OUT, until.end(), until.bar(), |socket| {
             socket.write(data)
         });
         written.map_err(|error| match error.kind() {
@@ -252,7 +266,7 @@ impl<S: Socket> TimedSocket<S> {
         &self,
         flags: PollFlags,
         end: Deadline,
-        look_again: bool,
+        bar: Deadline,
         op: impl FnMut(&S) -> io::Result<usize>,
     ) -> io::Result<usize> {
         let steps = OnSocket {
@@ -260,7 +274,7 @@ impl<S: Socket> TimedSocket<S> {
             flags,
             op,
         };
-        complete(steps, end, look_again, !self.waits.suspended())
+        complete(steps, end, bar, !self.waits.suspended())
     }
 }
 
@@ -294,13 +308,20 @@ fn end(timeout: Option<Duration>) -> Deadline {
 
 impl<S: Socket> Read for TimedSocket<S> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.read_until(buf, end(self.read_timeout))
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let end = end(self.read_timeout);
+        self.read_by(
+            buf,
+            &self.waits.until(Way::Read, end, SystemClock::shared()),
+        )
     }
 }
 
 impl<S: Socket> Write for TimedSocket<S> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.write_by(data, end(self.write_timeout), true)
+        self.write_by(data, end(self.write_timeout), false)
     }
     /// A socket keeps nothing back.
     fn flush(&mut self) -> io::Result<()> {
@@ -323,13 +344,12 @@ trait Steps<T> {
 /// comes back to here, where `end` is known, and starts nothing over.
 ///
 /// "Not now" is only said of an attempt that began after `end`: the process can have
-/// been stopped at any point, and what came meanwhile is no silence. Without
-/// `look_again` no attempt is begun once `end` was seen to have passed. If it `may_wait`
-/// not, the first "not now" is the answer.
+/// been stopped at any point, and what came meanwhile is no silence. But no attempt is
+/// begun once `bar` was seen to have passed, which is not before `end`. If it `may_wait` not, the first "not now" is the answer.
 fn complete<T>(
     mut steps: impl Steps<T>,
     end: Deadline,
-    look_again: bool,
+    bar: Deadline,
     may_wait: bool,
 ) -> io::Result<T> {
     let not_now = || Err(ErrorKind::WouldBlock.into());
@@ -338,7 +358,7 @@ fn complete<T>(
     let (mut at_once, mut in_vain) = (false, 0_u8);
     loop {
         let began = steps.now();
-        if !look_again && end.passed(began) {
+        if bar.passed(began) {
             return not_now();
         }
         match steps.attempt() {
@@ -493,7 +513,8 @@ mod tests {
             limits: &mut limits,
         };
         let end = Deadline::after(start, MS * timeout);
-        let result = complete(script, end, look_again, may_wait).map_err(|error| error.kind());
+        let bar = if look_again { Deadline::NEVER } else { end };
+        let result = complete(script, end, bar, may_wait).map_err(|error| error.kind());
         assert!(steps.is_empty(), "left over: {steps:?}");
         (result, limits.iter().map(Duration::as_millis).collect())
     }
@@ -556,6 +577,33 @@ mod tests {
         assert_eq!(run(100, false, &steps).0, Err(WouldBlock));
         // What was begun in time counts, however late it ends.
         assert_eq!(run(100, false, &[Attempt(5000, Ok(3))]).0, Ok(3));
+    }
+
+    /// A bound around leaves out the timeout that is set, and not the end of one call.
+    #[test]
+    fn only_a_timeout_that_is_set_can_be_left_out() {
+        let (mut near, _far) = pair();
+        near.set_read_timeout(Some(Duration::ZERO));
+        let mut took = |given: bool| {
+            let start = Instant::now();
+            let bound = crate::Bound {
+                end: Deadline::after(start, MS * 30),
+                clock: Arc::clone(SystemClock::shared()),
+                last_look: true,
+                alone: true,
+            };
+            let mut read = crate::Operation::default();
+            let error = read.within(Some(bound), || {
+                if given {
+                    near.read_until(&mut [0], Deadline::at(start))
+                } else {
+                    near.read(&mut [0])
+                }
+            });
+            (read.cut(&error.unwrap_err()), start.elapsed() >= MS * 30)
+        };
+        assert_eq!(took(false), (true, true));
+        assert!(!took(true).0);
     }
 
     #[test]

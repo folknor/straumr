@@ -667,7 +667,7 @@ impl blocking::Stream for Channel {
     }
     fn end_at(&mut self, clock: &Arc<dyn Clock>, end: Deadline) {
         let own = &mut self.tls.get_mut().clock;
-        if !crate::clock::same(clock, own) {
+        if !straumr_time::same_time(clock, own) {
             *own = Arc::clone(clock);
         }
         self.end = end;

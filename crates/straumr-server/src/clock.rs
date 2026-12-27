@@ -64,8 +64,9 @@ impl Clocks {
     /// The monotonic clock, or the system's if there is none.
     #[must_use]
     pub fn clock(&self) -> &Arc<dyn Clock> {
-        static SYSTEM: LazyLock<Arc<dyn Clock>> = LazyLock::new(|| Arc::new(SystemClock));
-        self.monotonic.as_ref().unwrap_or(&SYSTEM)
+        self.monotonic
+            .as_ref()
+            .unwrap_or_else(|| SystemClock::shared())
     }
 
     /// The monotonic time.
@@ -90,12 +91,6 @@ impl Clocks {
     pub(crate) fn look(&self) -> std::time::Duration {
         look(&**self.clock())
     }
-}
-
-/// Whether an instant of one is the same time on the other, as far as anybody can tell.
-#[cfg(any(feature = "web", feature = "tls"))]
-pub(crate) fn same(one: &Arc<dyn Clock>, other: &Arc<dyn Clock>) -> bool {
-    Arc::ptr_eq(one, other) || (one.keeps_system_time() && other.keeps_system_time())
 }
 
 /// See [`Clocks::look`].

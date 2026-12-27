@@ -4,10 +4,7 @@
 use std::{
     io::{self, Read, Write},
     pin::{Pin, pin},
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::atomic::{AtomicUsize, Ordering},
     task::{Context, Poll, Waker},
 };
 use straumr_diagnostics::Event;
@@ -119,11 +116,8 @@ fn engine(role: Role, room: Room) {
 fn blocking_driver(role: Role, room: Room) {
     let (conn, close) = end(role);
     let hand = HandClock::new();
-    let clock = Arc::clone(&hand);
     let mut ws =
-        blocking::WebSocket::from_upgraded_with_clock(Silent(room), close, conn, move || {
-            clock.time()
-        });
+        blocking::WebSocket::from_upgraded_with_clock(Silent(room), close, conn, hand.handle());
     let first = ws.read();
     assert_eq!(first.is_ok(), room == Room::Everything, "{first:?}");
     assert_eq!(reported(), 0, "{role:?} {room:?}");

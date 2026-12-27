@@ -586,7 +586,9 @@ pub struct StopFailure {
 pub struct PipeFailure {
     /// The operation.
     pub operation: PipeOp,
-    /// What the system, or a caller's own reader or writer, said.
+    /// What the system, or a caller's own reader or writer, said. A timeout of the connection
+    /// itself has ended that, and is a `ConnectionAborted` with the original as its source: it is
+    /// no limit of the session. [`straumr_time::ended_by`] finds it.
     pub source: IoCause,
 }
 
@@ -600,6 +602,14 @@ impl PipeFailure {
 
     /// For whoever holds a lock, and calls [`PipeFailure::report`] after that.
     pub(crate) fn untold(operation: PipeOp, error: io::Error) -> Self {
+        let error = match operation {
+            PipeOp::ReadOutput
+            | PipeOp::WriteInput
+            | PipeOp::FlushInput
+            | PipeOp::ShutdownInput => straumr_time::over(error),
+            // The process is no stream, and what it says besides is not the connection.
+            _ => error,
+        };
         Self {
             operation,
             source: error.into(),
@@ -607,9 +617,11 @@ impl PipeFailure {
     }
 
     pub(crate) fn report(&self) {
+        // The event has no source to look for the original in.
+        let said = straumr_time::ended_by(&self.source).unwrap_or(&self.source);
         straumr_diagnostics::report!(straumr_diagnostics::Event::SftpPipeFailed {
             op: self.operation,
-            kind: self.source.kind(),
+            kind: said.kind(),
         });
     }
 }
@@ -1302,6 +1314,25 @@ mod tests {
             assert!(!shown.contains(&source), "{shown}");
             // The cause of a caller's own error is only there for who asks.
             assert!(!format!("{error:?} {error:#?}").contains("sent1nel"));
+        }
+    }
+
+    /// The end of a connection is no limit that ran out. A process is no connection.
+    #[test]
+    fn a_timeout_of_the_connection_is_its_end() {
+        use io::ErrorKind::{ConnectionAborted, TimedOut};
+        for (operation, kind) in [
+            (PipeOp::ReadOutput, ConnectionAborted),
+            (PipeOp::WriteInput, ConnectionAborted),
+            (PipeOp::FlushInput, ConnectionAborted),
+            (PipeOp::ShutdownInput, ConnectionAborted),
+            (PipeOp::ReadStderr, TimedOut),
+            (PipeOp::Wait, TimedOut),
+        ] {
+            let failure = PipeFailure::untold(operation, TimedOut.into());
+            assert_eq!(failure.source.kind(), kind, "{operation:?}");
+            let original = straumr_time::ended_by(&failure.source);
+            assert_eq!(original.is_some(), kind == ConnectionAborted);
         }
     }
 

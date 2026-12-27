@@ -211,7 +211,10 @@ pub(crate) const REJECTED_EARLY_DATA_BUDGET: usize = 32 * 1024;
 
 /// Times an asynchronous driver reads from a transport that is always ready
 /// before it yields to the executor with a self-wake, so one busy
-/// connection cannot keep timers and other tasks from running.
+/// connection cannot keep timers and other tasks from running. A call that is
+/// interrupted is made again at once this often in a poll, or in a step of the
+/// handshake, and in each direction. Beyond that each further look for room in
+/// the same poll makes one attempt.
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
 pub(crate) const ASYNC_POLL_BUDGET: usize = 32;
 

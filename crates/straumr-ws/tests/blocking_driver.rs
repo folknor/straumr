@@ -465,7 +465,7 @@ fn closing<S: Read + Write>(stream: S) -> (WebSocket<S>, Arc<HandClock>) {
     let clock = HandClock::new();
     let time = Arc::clone(&clock);
     let conn = Connection::server().with_keepalive(Keepalive::new().with_close_timeout(CLOSING));
-    let ws = WebSocket::from_upgraded_with_clock(stream, &[], conn, move || time.time());
+    let ws = WebSocket::from_upgraded_with_clock(stream, &[], conn, time.handle());
     (ws, clock)
 }
 
@@ -801,7 +801,7 @@ fn test_driver_clock_includes_first_wait_after_upgrade() {
             SlowRead(Arc::clone(&clock), tail),
             &client_frame(1, false, b"a"),
             Connection::server(),
-            move || clock.time(),
+            clock.handle(),
         );
         if complete {
             assert_eq!(ws.read().unwrap(), Message::text("ab"));
@@ -818,7 +818,7 @@ type Event = Box<dyn FnOnce(&Wire)>;
 
 /// What a socket without room does, step by step. Every wait takes the next event.
 struct Wire {
-    now: Cell<Instant>,
+    now: Arc<HandClock>,
     room: Cell<usize>,
     written: RefCell<Vec<u8>>,
     input: RefCell<VecDeque<Vec<u8>>>,
@@ -847,7 +847,7 @@ struct BothWays {
 struct Watching(Rc<Wire>);
 impl Watch for Watching {
     fn now(&self) -> Instant {
-        self.0.now.get()
+        self.0.now.time()
     }
     fn pause(&self, length: Duration) {
         self.0.now.set(self.now() + length);
@@ -874,8 +874,8 @@ impl Read for BothWays {
         let piece = self.wire.input.borrow_mut().pop_front();
         let Some(piece) = piece else {
             assert!(self.waits.suspended(), "this waits for input alone");
-            let own = straumr_time::Deadline::after(self.wire.now.get(), self.read_timeout);
-            let until = self.waits.until(Way::Read, own, || self.wire.now.get());
+            let own = straumr_time::Deadline::after(self.wire.now.time(), self.read_timeout);
+            let until = self.waits.until(Way::Read, own, &self.wire.now.handle());
             self.waits
                 .no_input(&until, || Box::new(Watching(Rc::clone(&self.wire))));
             if let Some(event) = self.wire.after_read.take() {
@@ -924,7 +924,7 @@ impl Write for BothWays {
 /// With a message of eight bytes sent, of which three have left.
 fn stuck(read_timeout: Duration) -> (WebSocket<BothWays>, Rc<Wire>) {
     let wire = Rc::new(Wire {
-        now: Cell::new(Instant::now()),
+        now: HandClock::new(),
         room: Cell::new(3),
         written: RefCell::default(),
         input: RefCell::default(),
@@ -984,15 +984,15 @@ fn test_blocking_read_sends_the_rest_of_a_message() {
 fn test_blocking_read_timeout_holds_while_output_is_stuck() {
     let second = Duration::from_secs(1);
     let (mut ws, wire) = stuck(second * 3);
-    let start = wire.now.get();
-    let nothing = || Box::new(move |wire: &Wire| wire.now.set(wire.now.get() + second)) as Event;
+    let start = wire.now.time();
+    let nothing = || Box::new(move |wire: &Wire| wire.now.set(wire.now.time() + second)) as Event;
     events(&wire, [nothing(), nothing()]);
     assert!(ws.read().unwrap_err().is_timeout());
-    assert_eq!(wire.now.get() - start, second * 3);
+    assert_eq!(wire.now.time() - start, second * 3);
     assert_eq!(wire.late_writes.get(), 1);
     // And again, for the whole time.
     assert!(ws.read().unwrap_err().is_timeout());
-    assert_eq!(wire.now.get() - start, second * 6);
+    assert_eq!(wire.now.time() - start, second * 6);
 }
 
 /// It comes when the time is up, behind the read that found nothing.
@@ -1005,12 +1005,11 @@ fn test_blocking_last_look_comes_after_the_last_write() {
         // An idle timeout that has passed for anybody who takes this for silence.
         let conn = Connection::server()
             .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(5)));
-        let mut ws =
-            WebSocket::from_upgraded_with_clock(ws.into_inner(), &[], conn, move || time.time());
+        let mut ws = WebSocket::from_upgraded_with_clock(ws.into_inner(), &[], conn, time.handle());
         assert!(ws.send_text("x").unwrap_err().is_timeout());
         clock.advance(Duration::from_secs(60));
         *wire.after_read.borrow_mut() = Some(Box::new(|wire| {
-            wire.now.set(wire.now.get() + Duration::from_secs(9));
+            wire.now.set(wire.now.time() + Duration::from_secs(9));
             let input = client_frame(1, true, b"here");
             wire.input.borrow_mut().push_back(input);
             // A write in the last look would show.
@@ -1101,7 +1100,7 @@ fn test_blocking_recall_is_returned_and_is_no_silence() {
         };
         let idle = Keepalive::new().with_idle_timeout(Duration::from_secs(5));
         let conn = Connection::server().with_keepalive(idle);
-        WebSocket::from_upgraded_with_clock(stream, &[], conn, move || clock.time())
+        WebSocket::from_upgraded_with_clock(stream, &[], conn, clock.handle())
     };
     let recalled = |error: Error| {
         assert!(error.is_timeout());
@@ -1231,8 +1230,7 @@ fn test_blocking_close_deadline_within_a_stuck_write_ends_the_reading() {
     let conn = Connection::server()
         .with_limits(Limits::new().with_close_search(0))
         .with_keepalive(Keepalive::new().with_close_timeout(CLOSING));
-    let mut ws =
-        WebSocket::from_upgraded_with_clock(ws.into_inner(), &[], conn, move || time.time());
+    let mut ws = WebSocket::from_upgraded_with_clock(ws.into_inner(), &[], conn, time.handle());
     assert!(ws.close(CloseCode::NORMAL, "").unwrap_err().is_timeout());
     let close = client_frame(8, true, &close_payload(1000, ""));
     wire.input.borrow_mut().push_back(close);
@@ -1252,8 +1250,7 @@ fn test_blocking_interrupted_exchange_keeps_the_time() {
     let time = Arc::clone(&clock);
     let conn = Connection::server()
         .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(5)));
-    let mut ws =
-        WebSocket::from_upgraded_with_clock(ws.into_inner(), &[], conn, move || time.time());
+    let mut ws = WebSocket::from_upgraded_with_clock(ws.into_inner(), &[], conn, time.handle());
     assert!(ws.send_text("x").unwrap_err().is_timeout());
     let interrupts = Cell::new(0);
     *wire.interrupt.borrow_mut() = Some(Box::new(move || {
@@ -1364,7 +1361,6 @@ fn test_blocking_read_timeout_is_kept_across_a_ping() {
 #[test]
 fn test_blocking_keepalive_can_be_changed() {
     let time = HandClock::new();
-    let clock = Arc::clone(&time);
     let mut script = Script::default();
     for _ in 0..3 {
         script
@@ -1372,9 +1368,7 @@ fn test_blocking_keepalive_can_be_changed() {
             .push_back(Err(io::ErrorKind::WouldBlock.into()));
     }
     let mut ws =
-        WebSocket::from_upgraded_with_clock(script, &[], Connection::server(), move || {
-            clock.time()
-        });
+        WebSocket::from_upgraded_with_clock(script, &[], Connection::server(), time.handle());
     let second = Duration::from_secs(1);
     assert!(ws.read().unwrap_err().is_timeout());
     time.advance(second * 100);

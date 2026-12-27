@@ -5,7 +5,6 @@
 use std::{
     io::{ErrorKind, Read, Write},
     net::{TcpListener, TcpStream},
-    sync::Arc,
     thread,
     time::Duration,
 };
@@ -114,9 +113,8 @@ fn talk<C, P>(
     P: Read + Write + Send + 'static,
 {
     let clock = HandClock::new();
-    let time = Arc::clone(&clock);
     let connection = ClientHandshake::try_new().unwrap().connection().unwrap();
-    let mut ws = WebSocket::from_upgraded_with_clock(client, &[], connection, move || time.time());
+    let mut ws = WebSocket::from_upgraded_with_clock(client, &[], connection, clock.handle());
     ws.set_keepalive(Keepalive::new().with_idle_timeout(IDLE));
     let mut peer = WebSocket::from_upgraded(server, &[], straumr_ws::Connection::server());
 

@@ -2060,14 +2060,13 @@ impl<E: Engine> Session<E> {
         changed
     }
 
-    /// Offers the output queue to the transport. False if that takes no more bytes from
-    /// now on.
+    /// Offers the output queue to the transport.
     fn write(
         &mut self,
         cx: &mut Context<'_>,
         io: &mut Box<dyn Duplex>,
         time: &dyn Fn() -> Instant,
-    ) -> Poll<bool> {
+    ) -> Poll<Offer> {
         self.offered = true;
         match Pin::new(io).poll_write(cx, self.wire.output()) {
             Poll::Pending => {
@@ -2077,17 +2076,21 @@ impl<E: Engine> Session<E> {
             Poll::Ready(Ok(0)) => {
                 self.offered = false;
                 self.die(io::ErrorKind::WriteZero.into());
-                Poll::Ready(false)
+                Poll::Ready(Offer::Failed)
             }
             Poll::Ready(Ok(n)) => {
                 self.written(n, time());
                 self.offered = false;
-                Poll::Ready(true)
+                Poll::Ready(Offer::Taken)
+            }
+            Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                self.offered = false;
+                Poll::Ready(Offer::Interrupted)
             }
             Poll::Ready(Err(e)) => {
                 self.wire.write_failed();
                 self.die(e);
-                Poll::Ready(false)
+                Poll::Ready(Offer::Failed)
             }
         }
     }
@@ -2191,6 +2194,14 @@ impl<E: Engine> Session<E> {
             x.idle_end = Deadline::after(now, self.cfg.idle_timeout);
         }
     }
+}
+/// What became of output that the transport was offered.
+enum Offer {
+    Taken,
+    /// It took nothing, and can be asked again at once.
+    Interrupted,
+    /// It takes no more bytes from now on.
+    Failed,
 }
 /// Also if the task goes away in the middle. The exchanges under way go after this,
 /// and with them their callers are told.
@@ -2305,6 +2316,8 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
     let mut buf = vec![0; READ_BLOCK];
     let mut flush = false;
     let mut retried_read = false;
+    // Interrupted reads since a write failed and nothing was read.
+    let mut cut_reads = 0;
     // The error is one that this side has found in what the peer did.
     let mut fault = false;
     let result: Result<()> = std::future::poll_fn(|cx| {
@@ -2317,7 +2330,9 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
             // reads the time again. Or a request could go out that is too
             // late, or progress count from before it was made.
             let begun = clock.now();
-            let mut progress = false;
+            // Another step can lead to something, though this one need not have.
+            let mut again = false;
+            let mut unheard = false;
             let Some(next) = s.tick(begun)? else {
                 return Poll::Ready(Ok(()));
             };
@@ -2328,7 +2343,7 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
                 Some(Poll::Ready(Ok(0))) => return Poll::Ready(s.ended(now)),
                 Some(Poll::Ready(Ok(n))) => {
                     // What lies behind it can be put off like the first of it.
-                    retried_read = false;
+                    (retried_read, cut_reads) = (false, 0);
                     if let Err(error) = s.received(&buf[..n], now) {
                         // What failed first is what the exchanges are told, and
                         // the other can be from a hook of a forward proxy.
@@ -2336,7 +2351,24 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
                         fault = true;
                         return Poll::Ready(Err(s.dead.take().unwrap_or(error)));
                     }
-                    progress = true;
+                    again = true;
+                }
+                // The transport of a connector may say so, and nothing is known then: not
+                // that the wire is clear for the next request, nor that the peer is
+                // silent. So it is asked again, and only the last step of a poll judges all
+                // the same, or interruptions without end would put off every limit. A
+                // request that waits for a clear wire waits on, for as long as its caller does.
+                Some(Poll::Ready(Err(e))) if e.kind() == io::ErrorKind::Interrupted => {
+                    // The search for why a write failed has to end by itself.
+                    if s.dead.is_some() {
+                        cut_reads += 1;
+                    }
+                    if cut_reads >= PUMP_STEPS_PER_POLL
+                        && let Some(dead) = s.dead.take()
+                    {
+                        return Poll::Ready(Err(dead));
+                    }
+                    (again, unheard) = (true, true);
                 }
                 Some(Poll::Ready(Err(e))) => {
                     s.broken = true;
@@ -2377,12 +2409,17 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
             // there is room for. On a wire that is used in turns those bytes
             // would pass for the answer to the next request. So that begins
             // only when a read has found nothing.
-            let clear = s.wire.exclusive().is_none() || !progress;
+            let clear = s.wire.exclusive().is_none() || !again;
             // An upload that was refused dropped its reader, which is one of
             // the caller's too.
-            progress |= clear && s.take(clock.now());
+            again |= clear && s.take(clock.now());
             if s.dead.is_none() {
-                progress |= s.uploads(cx, &|| clock.now());
+                // The answer can lie there that makes a body needless whose time to wait for
+                // a 100 is up. The last step of a poll goes on all the same, or interruptions
+                // without end would hold back every upload.
+                if !unheard || left == 0 {
+                    again |= s.uploads(cx, &|| clock.now());
+                }
                 if !s.wire.output().is_empty() {
                     s.before_write()?;
                     // The caller's reader and the hook can take their time.
@@ -2390,11 +2427,12 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
                         continue;
                     }
                     match s.write(cx, io, &|| clock.now()) {
-                        Poll::Ready(false) => continue,
-                        Poll::Ready(true) => {
+                        Poll::Ready(Offer::Failed) => continue,
+                        Poll::Ready(Offer::Taken) => {
                             flush = true;
-                            progress = true;
+                            again = true;
                         }
+                        Poll::Ready(Offer::Interrupted) => again = true,
                         Poll::Pending => {}
                     }
                 }
@@ -2403,7 +2441,10 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
                         Poll::Ready(Ok(())) => {
                             flush = false;
                             // The answer to it can be ready to read.
-                            progress = true;
+                            again = true;
+                        }
+                        Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                            again = true;
                         }
                         Poll::Ready(Err(e)) => {
                             s.die(e);
@@ -2415,9 +2456,9 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
             }
             // Not before everything that was ready is done, but once in every
             // poll: others on the connection may always have more.
-            if !progress || left == 0 {
+            if !again || left == 0 {
                 let verdict = s.judge(begun, clock.now()).inspect_err(|_| fault = true)?;
-                if progress || verdict.acted {
+                if again || verdict.acted {
                     continue;
                 }
                 // Never arms no timer: the wakers registered above are all
@@ -2472,6 +2513,10 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
     }
 }
 
+fn interrupted<T>(result: &Poll<io::Result<T>>) -> bool {
+    matches!(result, Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted)
+}
+
 /// Closes the transport, which over TLS tells the peer that this end was meant. A
 /// transport that is dropped says nothing. What the engine still has to write stays
 /// where it is: there is nobody left whom it is for. What the transport had taken
@@ -2495,8 +2540,16 @@ async fn goodbye(
         if std::mem::replace(&mut tried, true) && (slot.wanted() || alarm.cutoff().expired()) {
             return Poll::Ready(());
         }
-        // It can fail only by not closing, which its drop does as well.
-        if Pin::new(&mut *io).poll_close(cx).is_ready() || hurry || slot.wanted() {
+        // It can fail only by not closing, which its drop does as well. An interruption is no
+        // attempt.
+        let mut closed = Pin::new(&mut *io).poll_close(cx);
+        for _ in 1..PUMP_STEPS_PER_POLL {
+            if !interrupted(&closed) {
+                break;
+            }
+            closed = Pin::new(&mut *io).poll_close(cx);
+        }
+        if hurry || slot.wanted() || straumr_time::poll_again(closed, cx).is_ready() {
             return Poll::Ready(());
         }
         alarm.poll(cx)
@@ -2536,21 +2589,23 @@ async fn farewell<E: Engine>(
                     }
                 } else if !flushed {
                     let step = io.as_mut().poll_flush(cx);
-                    flushed = step.is_ready();
+                    flushed = step.is_ready() && !interrupted(&step);
                     step
                 } else {
                     let step = io.as_mut().poll_close(cx);
-                    writing = step.is_pending();
+                    writing = step.is_pending() || interrupted(&step);
                     step
                 };
                 match step {
                     Poll::Ready(Ok(())) => progress = true,
+                    step if interrupted(&step) => progress = true,
                     Poll::Ready(Err(_)) => return Poll::Ready(()),
                     Poll::Pending => {}
                 }
             }
             if reading {
                 match Pin::new(&mut *io).poll_read(cx, buf) {
+                    read if interrupted(&read) => progress = true,
                     Poll::Ready(Ok(n)) => {
                         reading = n > 0;
                         left = left.saturating_sub(n);
@@ -3690,8 +3745,21 @@ mod tests {
         /// What a read gives behind the input, and after the failure above if there
         /// is to be one.
         ends: Option<TlsError>,
+        /// How many of the next reads, writes, flushes and closes are interrupted, and how
+        /// many were.
+        interrupts: [usize; 4],
+        interrupted: [usize; 4],
     }
     impl Scripted {
+        fn interrupt(&mut self, way: usize) -> io::Result<()> {
+            if self.interrupts[way] == 0 {
+                return Ok(());
+            }
+            self.interrupts[way] -= 1;
+            self.interrupted[way] += 1;
+            assert!(self.interrupted[way] < 100_000, "one poll never ends");
+            Err(io::ErrorKind::Interrupted.into())
+        }
         fn broken(&mut self) -> io::Result<()> {
             assert!(!self.broke, "written to after a failure");
             let Some(parts) = self.breaks.take() else {
@@ -3729,6 +3797,7 @@ mod tests {
             let mut s = self.0.lock().unwrap();
             let stall = Duration::from_secs(std::mem::take(&mut s.stall));
             s.now += stall;
+            s.interrupt(0)?;
             let Some(mut part) = s.input.pop_front() else {
                 let broken = s.breaks.is_none();
                 return match s.ends.take_if(|_| broken) {
@@ -3759,6 +3828,7 @@ mod tests {
             if !s.writes || s.room == 0 {
                 return Poll::Pending;
             }
+            s.interrupt(1)?;
             s.broken()?;
             let n = bytes.len().min(s.room);
             s.room -= n;
@@ -3770,6 +3840,7 @@ mod tests {
             if !s.flushes {
                 return Poll::Pending;
             }
+            s.interrupt(2)?;
             s.broken()?;
             let behind = s.behind_flush.take();
             s.input.extend(behind);
@@ -3778,6 +3849,7 @@ mod tests {
         fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
             let mut s = self.0.lock().unwrap();
             assert!(!s.broke, "closed after a failure");
+            s.interrupt(3)?;
             s.closes += 1;
             if let Some(act) = s.at_close.take() {
                 drop(s);
@@ -3826,6 +3898,13 @@ mod tests {
         fn closes(&self) -> usize {
             self.script.0.lock().unwrap().closes
         }
+        fn interrupt(&self, interrupts: [usize; 4]) {
+            self.script.0.lock().unwrap().interrupts = interrupts;
+        }
+        /// How many calls were interrupted since the last time.
+        fn interrupted(&self) -> [usize; 4] {
+            std::mem::take(&mut self.script.0.lock().unwrap().interrupted)
+        }
     }
     /// A pump that has not run yet, with one request in its queue. The times
     /// are those of the default configuration, in seconds.
@@ -3862,6 +3941,8 @@ mod tests {
             breaks_with: None,
             broke: false,
             ends: None,
+            interrupts: [0; 4],
+            interrupted: [0; 4],
         })));
         work.io = Box::new(script.clone());
         work.session.tls_peer = Some(TlsPeer::Origin);
@@ -4209,6 +4290,119 @@ mod tests {
         p.run();
         let (_, mut reader) = call.answer().unwrap();
         assert_eq!(take(&mut reader, n).unwrap(), vec![b'x'; n]);
+    }
+
+    /// An interrupted read has not found the wire clear, so what lies behind it is not taken
+    /// for the answer to a request that goes out now.
+    #[test]
+    fn no_request_goes_out_on_the_word_of_an_interrupted_read() {
+        let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+        p.run();
+        p.push(b"HTTP/1.1 204 No Content\r\n\r\n");
+        p.run();
+        drop(call.answer().unwrap());
+        let sent = p.output();
+        let second = p.entry.reserve().unwrap();
+        let mut call = queued(second, Deadline::NEVER, Body::empty());
+        p.interrupt([usize::MAX, 0, 0, 0]);
+        for _ in 0..3 {
+            assert!(p.turn());
+            assert_eq!(p.interrupted()[0], PUMP_STEPS_PER_POLL);
+        }
+        p.push(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        p.interrupt([3, 0, 0, 0]);
+        p.run();
+        assert_eq!(p.output(), sent);
+        assert!(call.answer().is_err());
+        assert_eq!(call.pipe.progress.dispatch(), Dispatch::NotSent);
+    }
+
+    /// The peer has not been silent as far as anybody knows, but interruptions without end
+    /// do not keep it from being judged.
+    #[test]
+    fn interrupted_reads_come_before_the_verdict_and_do_not_put_it_off() {
+        for endless in [false, true] {
+            let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+            p.run();
+            p.pass(HEAD);
+            p.push(b"HTTP/1.1 204 No Content\r\n\r\n");
+            p.interrupt([if endless { usize::MAX } else { 3 }, 0, 0, 0]);
+            p.turn();
+            if endless {
+                assert_eq!(call.refusal(), ErrorKind::HeadTimeout);
+            } else {
+                assert_eq!(call.answer().unwrap().0.status.as_u16(), 204);
+            }
+        }
+    }
+
+    /// Nothing has failed, and nothing has gone out.
+    #[test]
+    fn interrupted_writes_and_flushes_are_made_again() {
+        for given_up in [true, false] {
+            let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+            p.interrupt([0, usize::MAX, 0, 0]);
+            for _ in 0..3 {
+                assert!(p.turn());
+                assert!((1..=PUMP_STEPS_PER_POLL).contains(&p.interrupted()[1]));
+            }
+            if given_up {
+                p.pump = Box::pin(std::future::pending());
+                assert_eq!(evidence(&call).dispatch, Dispatch::NotSent);
+                continue;
+            }
+            p.interrupt([0, 3, 3, 5]);
+            p.run();
+            assert_eq!(p.interrupted()[1..3], [3, 3]);
+            assert!(p.output().ends_with(b"\r\n\r\n"));
+            p.push(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+            p.run();
+            assert_eq!(call.answer().unwrap().0.status.as_u16(), 204);
+            assert_eq!((p.done, p.closes(), p.interrupted()[3]), (true, 1, 5));
+        }
+    }
+
+    /// Attempts that took nothing are no sign of the peer, and give it no more time.
+    #[test]
+    fn a_ping_that_is_interrupted_does_not_put_off_its_limit() {
+        let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
+        p.push(&SETTINGS);
+        p.run();
+        p.interrupt([0, usize::MAX, 0, 0]);
+        p.pass(IDLE);
+        p.turn();
+        assert!(p.interrupted()[1] > 0);
+        p.pass(PING);
+        p.turn();
+        assert_eq!(call.refusal(), ErrorKind::PingTimeout);
+    }
+
+    /// The alert or the answer that explains a failed write can lie behind them. The search
+    /// for it ends all the same, whatever limits there are.
+    #[test]
+    fn interrupted_reads_after_a_failed_write_are_no_silence_and_have_an_end() {
+        let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+        p.script.0.lock().unwrap().breaks = Some(Vec::new());
+        assert!(p.turn());
+        p.interrupt([PUMP_STEPS_PER_POLL / 2, 0, 0, 0]);
+        p.push(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n");
+        p.run();
+        assert_eq!(call.answer().unwrap().0.status.as_u16(), 413);
+
+        // HTTP/2 writes at once. The first read is before the write that fails, and the
+        // others count over both polls.
+        let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
+        p.script.0.lock().unwrap().breaks = Some(Vec::new());
+        let early = PUMP_STEPS_PER_POLL / 2;
+        p.interrupt([early, 0, 0, 0]);
+        assert!(p.turn());
+        assert!(p.script.0.lock().unwrap().broke);
+        assert_eq!(p.interrupted()[0], early);
+        p.interrupt([usize::MAX, 0, 0, 0]);
+        p.run();
+        assert!(p.done);
+        assert_eq!(p.interrupted()[0], PUMP_STEPS_PER_POLL - (early - 1));
+        assert_eq!(call.refusal(), ErrorKind::Transport);
     }
 
     fn evidence(call: &Call) -> Evidence {
@@ -4625,7 +4819,7 @@ mod tests {
         let mut cx = Context::from_waker(std::task::Waker::noop());
         let now = w.now;
         let wrote = w.work.session.write(&mut cx, &mut io, &|| now);
-        assert_eq!(wrote, Poll::Ready(false));
+        assert!(matches!(wrote, Poll::Ready(Offer::Failed)));
         drop(w);
         assert_eq!(evidence(&call).dispatch, Dispatch::NotSent);
     }
@@ -5497,6 +5691,24 @@ mod tests {
         let call = queued_as(first, Deadline::NEVER, body, true);
         (pump_of(w), call)
     }
+    /// The time to wait for a 100 is up, and the refusal is there behind an interruption.
+    #[test]
+    fn an_interrupted_read_releases_no_body() {
+        for endless in [false, true] {
+            let (mut p, mut call) = expecting(h1, Body::bytes(b"~~~"));
+            p.run();
+            p.pass(1);
+            p.push(b"HTTP/1.1 413 No\r\nContent-Length: 0\r\n\r\n");
+            p.interrupt([if endless { usize::MAX } else { 1 }, 0, 0, 0]);
+            p.turn();
+            p.turn();
+            assert_eq!(p.output().ends_with(b"~~~"), endless);
+            if !endless {
+                assert_eq!(call.answer().unwrap().0.status.as_u16(), 413);
+            }
+        }
+    }
+
     /// Nobody asked for the body, and the server has decided without it. That the
     /// reader is ready at last changes nothing about the answer.
     #[test]
