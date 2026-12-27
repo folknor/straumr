@@ -1,7 +1,7 @@
 use alloc::boxed::Box;
 use core::cmp::Ordering;
 
-use super::Error;
+use super::{Error, Fault};
 use straumr_crypto::der::Reader;
 
 // Certificates bound the magnitude. External CRLs, OCSP and platform paths
@@ -57,8 +57,14 @@ impl SerialNumber {
         Self(Magnitude::new(bytes))
     }
 
-    pub(super) fn issuable(&self) -> bool {
-        self.is_positive() && self.0.fits_integer()
+    pub(super) fn check_for_issuing(&self) -> Result<(), Error> {
+        if !self.is_positive() {
+            return Err(Error::Malformed(Fault::SerialZero));
+        }
+        if !self.0.fits_integer() {
+            return Err(Error::Malformed(Fault::SerialTooWide));
+        }
+        Ok(())
     }
 
     pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Error> {

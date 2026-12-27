@@ -12,8 +12,9 @@ use core::ops::Range;
 
 use super::cert::{check_extensions, names_from_strings, parse_general_names};
 use super::extension::{self, Extension, Extensions, GeneralName};
+use super::fault::{ExtensionsField, NameField};
 use super::signed::{Envelope, KeptSignature, Signed, place};
-use super::{CertSigner, Error, Name, ToName, oid};
+use super::{CertSigner, Error, Fault, Name, ToName, oid};
 use straumr_crypto::der::{
     Oid, Reader, encode_bit_string, encode_context, encode_integer, encode_oid, encode_sequence,
     encode_tlv, pem_decode, pem_encode, tag,
@@ -64,9 +65,9 @@ impl<'a> Frame<'a> {
         // RFC 2986 §4.1 defines `version INTEGER { v1(0) } (v1,...)` and no
         // later revision has added a value.
         if info.read_integer_bytes()? != [0] {
-            return Err(Error::Malformed);
+            return Err(Error::Malformed(Fault::RequestVersion));
         }
-        let subject = Name::decode(&mut info)?;
+        let subject = Name::decode(NameField::Subject, &mut info)?;
         let spki = info.read_element()?;
         SubjectPublicKeyInfo::from_der(spki)?;
         // RFC 2986 §4.1 requires the final [0] IMPLICIT SET OF even
@@ -95,15 +96,15 @@ fn requested_extensions(mut attributes: Reader<'_>) -> Result<Extensions<'_>, Er
         let mut values = attribute.read_set_of()?;
         attribute.finish()?;
         if values.is_empty() {
-            return Err(Error::Malformed);
+            return Err(Error::Malformed(Fault::EmptyAttribute));
         }
         if id != oid::EXTENSION_REQUEST {
             continue;
         }
-        let extensions = Extensions::read(&mut values)?;
+        let extensions = Extensions::read(ExtensionsField::Request, &mut values)?;
         values.finish()?;
         if !requested.is_empty() {
-            return Err(Error::Malformed);
+            return Err(Error::Malformed(Fault::DuplicateExtensionRequest));
         }
         requested = extensions;
     }
@@ -228,9 +229,9 @@ impl CertificationRequest {
         extensions: &[Extension],
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<Self, Error> {
-        let subject = subject.to_name()?;
-        subject.check_for_signing()?;
-        check_extensions(extensions)?;
+        let subject = subject.to_field(NameField::Subject)?;
+        subject.check_for_signing(NameField::Subject)?;
+        check_extensions(ExtensionsField::Request, extensions)?;
         Self::from_der(sign(signer, &subject, extensions, rng)?)
     }
 
@@ -344,6 +345,7 @@ impl CertificationRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::x509::fault::{ExtensionsRule, NameRule, TextName};
     use crate::x509::{Certificate, DistinguishedName, Time, Validity};
     use straumr_crypto::der::OidBuf;
     use straumr_crypto::ec::BoxedEcdsaPrivateKey;
@@ -419,7 +421,10 @@ mod tests {
         assert_eq!(&der[off..off + 3], &[0x02, 0x01, 0x00]);
         let mut bad = der.clone();
         bad[off + 2] = 0x01;
-        assert_eq!(CertificationRequest::from_der(bad), Err(Error::Malformed));
+        assert_eq!(
+            CertificationRequest::from_der(bad),
+            Err(Error::Malformed(Fault::RequestVersion))
+        );
         // The untouched request still parses.
         CertificationRequest::from_der(der).unwrap();
     }
@@ -522,7 +527,13 @@ mod tests {
             Err(Error::LimitExceeded(ParseLimit::Extensions))
         );
         let repeated = [&ids[..64], &[0]].concat();
-        assert_eq!(request(&repeated), Err(Error::Malformed));
+        assert_eq!(
+            request(&repeated),
+            Err(Error::Malformed(Fault::Extensions(
+                ExtensionsField::Request,
+                ExtensionsRule::Duplicate
+            )))
+        );
     }
 
     #[test]
@@ -540,7 +551,10 @@ mod tests {
         exts[0] = exts[3].clone();
         assert_eq!(
             CertificationRequest::create_with_extensions(&signer, &name, &exts),
-            Err(Error::Malformed)
+            Err(Error::Malformed(Fault::Extensions(
+                ExtensionsField::Request,
+                ExtensionsRule::Duplicate
+            )))
         );
     }
 
@@ -564,10 +578,19 @@ mod tests {
             let exts = [first, second.clone()];
             // The signature is good, and no reason to go on.
             let der = sign(&signer, &name, &exts, &mut OsRng).unwrap();
-            assert_eq!(CertificationRequest::from_der(der), Err(Error::Malformed));
+            assert_eq!(
+                CertificationRequest::from_der(der),
+                Err(Error::Malformed(Fault::Extensions(
+                    ExtensionsField::Request,
+                    ExtensionsRule::Duplicate
+                )))
+            );
             assert_eq!(
                 CertificationRequest::create_with_extensions(&signer, &name, &exts),
-                Err(Error::Malformed)
+                Err(Error::Malformed(Fault::Extensions(
+                    ExtensionsField::Request,
+                    ExtensionsRule::Duplicate
+                )))
             );
         }
     }
@@ -649,7 +672,7 @@ mod tests {
         let subject = DistinguishedName::common_name("x").to_name().unwrap();
         for bad in ["", " ", "a..b", "a.*.example", "10.1", "010.0.0.1"] {
             let refused = CertificationRequest::create(&signer, &subject, &["a.example", bad]);
-            assert_eq!(refused, Err(Error::Malformed), "{bad:?}");
+            assert_eq!(refused, Err(Error::Malformed(Fault::HostName)), "{bad:?}");
         }
         let san = |entries: &[Vec<u8>]| Extension {
             oid: oid::SUBJECT_ALT_NAME.into(),
@@ -662,7 +685,11 @@ mod tests {
         ));
         let foreign = encode_tlv(0x88, &[0x2b, 6, 1]);
         for (ext, signed, read) in [
-            (san(&[]), false, Some(Error::Malformed)),
+            (
+                san(&[]),
+                false,
+                Some(Error::Malformed(Fault::EmptyAltNames)),
+            ),
             // Others can read it.
             (
                 san(&[dns("a.example").to_der(), foreign.clone()]),
@@ -672,8 +699,9 @@ mod tests {
             (
                 san(&[foreign, dns("").to_der()]),
                 false,
-                Some(Error::Malformed),
+                Some(Error::Malformed(Fault::AltNameBlank(TextName::Dns))),
             ),
+            // This one can be read, and is not signed.
             (san(&[encode_tlv(0xa4, &blank)]), false, None),
         ] {
             let exts = core::slice::from_ref(&ext);
@@ -684,20 +712,32 @@ mod tests {
             assert_eq!(csr.requested_alt_names().err(), read, "{ext:02x?}");
             assert_eq!(
                 issue(&signer, &csr).err(),
-                Some(read.unwrap_or(Error::Malformed))
+                Some(read.unwrap_or(Error::Malformed(Fault::Name(
+                    NameField::AltName,
+                    NameRule::Blank
+                ))))
             );
         }
 
         // A subject that is there and names nobody, beside a host.
         let blank = Name::from_der(&blank).unwrap();
         let hosts = ["a.example"];
-        assert!(CertificationRequest::create(&signer, &blank, &hosts).is_err());
+        assert_eq!(
+            CertificationRequest::create(&signer, &blank, &hosts),
+            Err(NameField::Subject.breaks(NameRule::Blank))
+        );
         let names = names_from_strings(&hosts, true).unwrap();
         let exts = [extension::subject_alt_name(&names).unwrap()];
         let csr = CertificationRequest::from_der(sign(&signer, &blank, &exts, &mut OsRng).unwrap())
             .unwrap();
         assert_eq!(*csr.subject(), blank);
-        assert_eq!(issue(&signer, &csr).err(), Some(Error::Malformed));
+        assert_eq!(
+            issue(&signer, &csr).err(),
+            Some(Error::Malformed(Fault::Name(
+                NameField::Subject,
+                NameRule::Blank
+            )))
+        );
     }
 
     /// The `extensionRequest` attribute is read as strictly as a
@@ -754,7 +794,10 @@ mod tests {
         );
         assert_eq!(
             build(&encode_boolean(false), &[], &[], &[]),
-            Err(Error::Malformed)
+            Err(Error::Malformed(Fault::Extensions(
+                ExtensionsField::Request,
+                ExtensionsRule::CriticalFalse
+            )))
         );
         // A NULL after extnValue inside the Extension SEQUENCE.
         assert!(build(&[], &encode_null(), &[], &[]).is_err());
@@ -800,7 +843,10 @@ mod tests {
         assert!(read(&[]).is_err());
         assert!(read(&[ordered, straumr_crypto::der::encode_null()].concat()).is_err());
         assert!(read(&encode_context(0, &[b, a].concat())).is_err());
-        assert!(read(&encode_context(0, &attr(1, &[]))).is_err());
+        assert_eq!(
+            read(&encode_context(0, &attr(1, &[]))),
+            Err(Error::Malformed(Fault::EmptyAttribute))
+        );
         // The tag number of a value that nobody here knows can be one that nothing here uses.
         let high = attr(1, &[0x9f, 0x1f, 1, 0]);
         assert!(read(&encode_context(0, &high)).unwrap().is_empty());
@@ -817,7 +863,10 @@ mod tests {
                 .concat(),
             )
         };
-        assert!(read(&encode_context(0, &request(&[]))).is_err());
+        assert_eq!(
+            read(&encode_context(0, &request(&[]))),
+            Err(ExtensionsField::Request.breaks(ExtensionsRule::Empty))
+        );
         let mut repeated = [
             request(&extension::basic_constraints(false, None).unwrap().to_der()),
             request(
@@ -827,7 +876,10 @@ mod tests {
             ),
         ];
         repeated.sort();
-        assert!(read(&encode_context(0, &repeated.concat())).is_err());
+        assert_eq!(
+            read(&encode_context(0, &repeated.concat())),
+            Err(Error::Malformed(Fault::DuplicateExtensionRequest))
+        );
     }
 
     /// What is signed can be read, by the reader here as well.

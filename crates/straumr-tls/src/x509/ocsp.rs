@@ -72,11 +72,12 @@ use core::ops::{Bound, Range};
 use straumr_crypto::algorithm_oid;
 
 use super::extension::Extensions;
+use super::fault::{ExtensionsField, NameField, TimeField, TimeRule};
 use super::signed::{Envelope, KeptSignature, Signed, Unverified, place};
 use super::time::Window;
 use super::{
-    CertSigner, Certificate, CrlReason, Error, Extension, Name, SerialNumber, SignatureAlgId,
-    SignatureAlgorithmIdentifier, Time, UnsupportedExtension, oid,
+    CertSigner, Certificate, CrlReason, Error, Extension, Fault, Name, SerialNumber,
+    SignatureAlgId, SignatureAlgorithmIdentifier, Time, UnsupportedExtension, oid,
 };
 use crate::signature_registry::SignaturePolicy;
 use straumr_crypto::der::{
@@ -229,14 +230,14 @@ impl<'a> ResponderId<&'a [u8]> {
             let name = value.read_element()?;
             // It is compared as it is encoded, so a value in it of a type that is not read
             // here is no matter. Everything else that is wrong with a name is.
-            match Name::skip(&mut Reader::new(name)) {
+            match Name::skip(NameField::Responder, &mut Reader::new(name)) {
                 Ok(()) | Err(Error::UnsupportedName) => Self::Name(name),
                 Err(error) => return Err(error),
             }
         } else if choice == tag::context(2) {
             Self::Key(value.read_octet_string()?)
         } else {
-            return Err(Error::Malformed);
+            return Err(Error::Malformed(Fault::ResponderChoice));
         };
         value.finish()?;
         Ok(id)
@@ -263,13 +264,14 @@ fn read_answer(der: &[u8]) -> Result<&[u8], OcspError> {
     let mut fields = Reader::only_sequence(der)?;
     let status = fields.read_enumerated()?;
     if status != SUCCESSFUL {
-        let status = OcspErrorStatus::from_u8(status)?;
+        let status =
+            OcspErrorStatus::from_u8(status).ok_or(Error::Malformed(Fault::OcspResponseStatus))?;
         // RFC 6960 §4.2.1: with an error the `responseBytes` are not set.
         fields.finish()?;
         return Err(OcspError::Unsuccessful(status));
     }
     if fields.is_empty() {
-        return Err(Error::Malformed.into());
+        return Err(Error::Malformed(Fault::OcspNoResponse).into());
     }
     let mut wrapper = Reader::new(fields.read_tlv(tag::context(0))?);
     fields.finish()?;
@@ -329,18 +331,18 @@ impl<'a> Basic<'a> {
         if data.peek_tag() == Some(tag::context(0)) {
             let mut version = Reader::new(data.read_tlv(tag::context(0))?);
             if version.read_integer_bytes()? != [0] {
-                return Err(Error::Malformed.into());
+                return Err(Error::Malformed(Fault::OcspVersion).into());
             }
             version.finish()?;
         }
         let responder = ResponderId::read(&mut data)?;
-        let produced_at = read_generalized_time(&mut data)?;
+        let produced_at = read_generalized_time(TimeField::ProducedAt, &mut data)?;
         let mut list = data.read_sequence()?;
         let mut rows = Vec::new();
         while !list.is_empty() {
             rows.push(read_single_response(&mut list)?);
         }
-        let extensions = Extensions::read_last_field(data, 1)?;
+        let extensions = Extensions::read_last_field(ExtensionsField::OcspResponse, data, 1)?;
         let mut nonce = Ok(None);
         for extension in extensions.iter() {
             if extension.id == oid::ID_PKIX_OCSP_NONCE {
@@ -377,7 +379,7 @@ fn read_nonce(value: &[u8]) -> Result<&[u8], Error> {
     let mut value = Reader::new(value);
     let nonce = value.read_octet_string()?;
     value.finish()?;
-    check_nonce(nonce, MIN_RESPONSE_NONCE)?;
+    check_response_nonce(nonce)?;
     Ok(nonce)
 }
 
@@ -985,8 +987,8 @@ fn check_current(
 }
 
 /// RFC 6960 requires GeneralizedTime even for years representable by UTCTime.
-fn read_generalized_time(r: &mut Reader<'_>) -> Result<Time, Error> {
-    super::time::read_time_as(r, tag::GENERALIZED_TIME)
+fn read_generalized_time(field: TimeField, r: &mut Reader<'_>) -> Result<Time, Error> {
+    super::time::read_time_as(field, r, tag::GENERALIZED_TIME)
 }
 
 /// Reads one `SingleResponse` row.
@@ -1016,20 +1018,20 @@ fn read_single_response(reader: &mut Reader<'_>) -> Result<OcspSingleResponse, O
         // [0] IMPLICIT NULL - primitive, empty body.
         t if t == tag::context_primitive(0) => {
             if !status_body.is_empty() {
-                return Err(Error::Malformed.into());
+                return Err(Error::Malformed(Fault::OcspGoodContents).into());
             }
             OcspCertStatus::Good
         }
         // [1] IMPLICIT SEQUENCE - RevokedInfo (constructed).
         t if t == tag::context(1) => {
             let mut ri = Reader::new(status_body);
-            let revocation_time = read_generalized_time(&mut ri)?;
+            let revocation_time = read_generalized_time(TimeField::RevocationTime, &mut ri)?;
             let mut reason = None;
             if !ri.is_empty() && ri.peek_tag() == Some(tag::context(0)) {
                 // [0] EXPLICIT CRLReason ::= ENUMERATED
                 let body = ri.read_tlv(tag::context(0))?;
                 let mut br = Reader::new(body);
-                reason = Some(CrlReason::from_u8(br.read_enumerated()?)?);
+                reason = Some(CrlReason::read(&mut br)?);
                 br.finish()?;
             }
             // No trailing bytes inside RevokedInfo after the optional reason.
@@ -1042,22 +1044,22 @@ fn read_single_response(reader: &mut Reader<'_>) -> Result<OcspSingleResponse, O
         // [2] IMPLICIT NULL - primitive, empty body.
         t if t == tag::context_primitive(2) => {
             if !status_body.is_empty() {
-                return Err(Error::Malformed.into());
+                return Err(Error::Malformed(Fault::OcspUnknownContents).into());
             }
             OcspCertStatus::Unknown
         }
-        _ => return Err(Error::Malformed.into()),
+        _ => return Err(Error::Malformed(Fault::OcspCertStatus).into()),
     };
 
     // thisUpdate (GeneralizedTime).
-    let this_update = read_generalized_time(&mut s)?;
+    let this_update = read_generalized_time(TimeField::ThisUpdate, &mut s)?;
 
     let mut next_update = None;
     if !s.is_empty() && s.peek_tag() == Some(tag::context(0)) {
         // [0] EXPLICIT GeneralizedTime
         let body = s.read_tlv(tag::context(0))?;
         let mut nr = Reader::new(body);
-        next_update = Some(read_generalized_time(&mut nr)?);
+        next_update = Some(read_generalized_time(TimeField::NextUpdate, &mut nr)?);
         nr.finish()?;
     }
     // singleExtensions [1] EXPLICIT Extensions OPTIONAL. The values are not
@@ -1067,7 +1069,7 @@ fn read_single_response(reader: &mut Reader<'_>) -> Result<OcspSingleResponse, O
     // `unknown`), so any critical one must reject rather than be
     // laundered into an unqualified answer. That goes for a nonce as well:
     // it belongs to the response (§4.4.1), and nobody compares one that is here.
-    let extensions = Extensions::read_last_field(s, 1)?;
+    let extensions = Extensions::read_last_field(ExtensionsField::OcspSingleResponse, s, 1)?;
     if let Some(extension) = extensions.iter().find(|extension| extension.critical) {
         return Err(OcspError::UnsupportedSingleExtension(extension.id.into()));
     }
@@ -1156,9 +1158,9 @@ impl CertId {
     }
 }
 
-fn check_nonce(bytes: &[u8], minimum: usize) -> Result<(), Error> {
-    if !(minimum..=MAX_NONCE).contains(&bytes.len()) {
-        return Err(Error::Malformed);
+fn check_response_nonce(bytes: &[u8]) -> Result<(), Error> {
+    if !(MIN_RESPONSE_NONCE..=MAX_NONCE).contains(&bytes.len()) {
+        return Err(Error::Malformed(Fault::ResponseNonceLength));
     }
     Ok(())
 }
@@ -1236,8 +1238,16 @@ impl OcspResponseBuilder {
         next_update: Option<Time>,
         status: OcspCertStatus,
     ) -> Result<Self, Error> {
+        for (field, time) in [
+            (TimeField::ThisUpdate, Some(&this_update)),
+            (TimeField::NextUpdate, next_update.as_ref()),
+        ] {
+            if time.is_some_and(|time| time.to_unix_checked().is_none()) {
+                return Err(field.breaks(TimeRule::BeforeEpoch));
+            }
+        }
         check_current((&this_update, next_update.as_ref()), None, &this_update)
-            .map_err(|_| Error::Malformed)?;
+            .map_err(|_| Error::Malformed(Fault::OcspWindow))?;
         Ok(OcspResponseBuilder {
             id: CertId::new(leaf, issuer)?,
             status,
@@ -1301,7 +1311,7 @@ impl OcspResponseBuilder {
     /// Per RFC 9654 §2.1 the nonce body must be 1-128 octets; anything else is
     /// rejected by this setter.
     pub fn nonce(mut self, nonce: &[u8]) -> Result<Self, Error> {
-        check_nonce(nonce, MIN_RESPONSE_NONCE)?;
+        check_response_nonce(nonce)?;
         self.nonce = Some(nonce.to_vec());
         Ok(self)
     }
@@ -1354,7 +1364,9 @@ impl OcspResponseBuilder {
                 reason,
             } => {
                 let mut ri = Vec::new();
-                ri.extend_from_slice(&revocation_time.to_generalized_time()?);
+                ri.extend_from_slice(
+                    &revocation_time.to_generalized_time(TimeField::RevocationTime)?,
+                );
                 if let Some(r) = reason {
                     let enumerated = straumr_crypto::der::encode_enumerated(*r as u8);
                     ri.extend_from_slice(&encode_context(0, &enumerated));
@@ -1369,9 +1381,14 @@ impl OcspResponseBuilder {
         let mut sr = Vec::new();
         sr.extend_from_slice(&cert_id);
         sr.extend_from_slice(&cert_status);
-        sr.extend_from_slice(&self.this_update.to_generalized_time()?);
+        sr.extend_from_slice(
+            &self
+                .this_update
+                .to_generalized_time(TimeField::ThisUpdate)?,
+        );
         if let Some(nu) = &self.next_update {
-            sr.extend_from_slice(&encode_context(0, &nu.to_generalized_time()?));
+            let time = nu.to_generalized_time(TimeField::NextUpdate)?;
+            sr.extend_from_slice(&encode_context(0, &time));
         }
         let single_response = encode_sequence(&sr);
 
@@ -1400,7 +1417,7 @@ impl OcspResponseBuilder {
         let produced_at = self.produced_at.as_ref().unwrap_or(&self.this_update);
         let mut td = Vec::new();
         td.extend_from_slice(&responder_id);
-        td.extend_from_slice(&produced_at.to_generalized_time()?);
+        td.extend_from_slice(&produced_at.to_generalized_time(TimeField::ProducedAt)?);
         td.extend_from_slice(&responses);
         if let Some(bytes) = &self.nonce {
             let extensions = super::extension::encode_extensions(&[nonce_extension(bytes)]);
@@ -1540,7 +1557,9 @@ impl OcspRequestBuilder {
     /// response, preventing replay of a stale-but-still-fresh-looking
     /// stapled response.
     pub fn nonce(mut self, nonce: &[u8]) -> Result<Self, Error> {
-        check_nonce(nonce, MIN_REQUEST_NONCE)?;
+        if !(MIN_REQUEST_NONCE..=MAX_NONCE).contains(&nonce.len()) {
+            return Err(Error::Malformed(Fault::RequestNonceLength));
+        }
         self.nonce = Some(nonce.to_vec());
         Ok(self)
     }
@@ -1602,6 +1621,7 @@ impl OcspRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::x509::fault::NameRule;
     use crate::x509::{
         CertSigner, Certificate, DistinguishedName, Extension, KeyPurpose, Time, Validity,
         extension,
@@ -2350,7 +2370,7 @@ mod tests {
                 encode_octet_string(&sha1(bits)),
                 encode_tlv(tag::INTEGER, body),
             ];
-            let time = from.to_generalized_time().unwrap();
+            let time = from.to_generalized_time(TimeField::Time).unwrap();
             let status = match status {
                 OcspCertStatus::Good => encode_tlv(tag::context_primitive(0), &[]),
                 _ => encode_tlv(tag::context(1), &time),
@@ -2360,7 +2380,7 @@ mod tests {
         let respond = |rows: &[Vec<u8>]| {
             let data = [
                 encode_context(2, &encode_octet_string(&sha1(bits))),
-                from.to_generalized_time().unwrap(),
+                from.to_generalized_time(TimeField::Time).unwrap(),
                 encode_sequence(&rows.concat()),
             ];
             let tbs = encode_sequence(&data.concat());
@@ -2535,7 +2555,7 @@ mod tests {
         let respond = |rows: &[Vec<u8>]| {
             let named = sha1(issuer.subject_public_key_bits().unwrap());
             let mut data = encode_context(2, &encode_octet_string(&named));
-            data.extend_from_slice(&from.to_generalized_time().unwrap());
+            data.extend_from_slice(&from.to_generalized_time(TimeField::Time).unwrap());
             data.extend_from_slice(&encode_sequence(&rows.concat()));
             let tbs = encode_sequence(&data);
             let signer = CertSigner::Rsa(&key);
@@ -2606,14 +2626,18 @@ mod tests {
         let before = Time::utc(2025, 12, 31, 23, 59, 59);
         let after = Time::utc(2026, 1, 1, 0, 0, 1);
         let (ancient, first) = (Time::utc(1969, 12, 31, 23, 59, 59), Time::from_unix(0));
-        for (this_update, next_update, fine) in [
-            (&from, None, true),
-            (&from, Some(&after), true),
-            (&from, Some(&from), false),
-            (&from, Some(&before), false),
-            (&first, None, true),
-            (&ancient, None, false),
-            (&ancient, Some(&after), false),
+        let too_early = Fault::Time(TimeField::ThisUpdate, TimeRule::BeforeEpoch);
+        let next_too_early = Fault::Time(TimeField::NextUpdate, TimeRule::BeforeEpoch);
+        for (this_update, next_update, fault) in [
+            (&from, None, None),
+            (&from, Some(&after), None),
+            (&from, Some(&from), Some(Fault::OcspWindow)),
+            (&from, Some(&before), Some(Fault::OcspWindow)),
+            (&first, None, None),
+            (&ancient, None, Some(too_early)),
+            (&ancient, Some(&after), Some(too_early)),
+            // What is before 1970 counts before what is in the wrong order.
+            (&from, Some(&ancient), Some(next_too_early)),
         ] {
             let good =
                 OcspResponseBuilder::good(&leaf, &issuer, *this_update, next_update.copied());
@@ -2626,11 +2650,14 @@ mod tests {
                 None,
             );
             for builder in [good, revoked] {
-                let expected = (!fine).then_some(Error::Malformed);
+                let expected = fault.map(Error::Malformed);
                 assert_eq!(builder.as_ref().err(), expected.as_ref());
                 if let Ok(builder) = builder {
                     let prepared = builder.prepare(SignatureAlgId::RsaPkcs1Sha256).unwrap();
-                    assert_eq!(prepared.finish(&[]).err(), Some(Error::Malformed));
+                    assert_eq!(
+                        prepared.finish(&[]).err(),
+                        Some(Error::Malformed(Fault::EmptySignature))
+                    );
                 }
             }
         }
@@ -2664,10 +2691,14 @@ mod tests {
             spelled_out.check_for_cert(&leaf, &issuer, &at),
             Ok(OcspCertStatus::Good)
         );
-        for version in [encode_integer(&[1]), [&v1[..], &v1].concat(), Vec::new()] {
+        assert_eq!(
+            OcspResponse::from_der(with_version(&encode_integer(&[1]))),
+            Err(OcspError::Invalid(Error::Malformed(Fault::OcspVersion)))
+        );
+        for version in [[&v1[..], &v1].concat(), Vec::new()] {
             assert!(matches!(
                 OcspResponse::from_der(with_version(&version)),
-                Err(OcspError::Invalid(_))
+                Err(OcspError::Invalid(Error::Der(_)))
             ));
         }
     }
@@ -2715,7 +2746,7 @@ mod tests {
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
         let mut sr = cert_id;
         sr.extend_from_slice(&encode_tlv(tag::context_primitive(0), &[])); // good [0] IMPLICIT NULL
-        sr.extend_from_slice(&now.to_generalized_time().unwrap()); // thisUpdate
+        sr.extend_from_slice(&now.to_generalized_time(TimeField::Time).unwrap()); // thisUpdate
         if !single_exts.is_empty() {
             sr.extend_from_slice(&encode_context(1, &ext_block(single_exts)));
         }
@@ -2723,7 +2754,7 @@ mod tests {
 
         // responderID byKey [2] EXPLICIT KeyHash.
         let mut td = encode_context(2, &encode_octet_string(&[0x33u8; 20]));
-        td.extend_from_slice(&now.to_generalized_time().unwrap()); // producedAt
+        td.extend_from_slice(&now.to_generalized_time(TimeField::Time).unwrap()); // producedAt
         td.extend_from_slice(&responses);
         if !response_exts.is_empty() {
             td.extend_from_slice(&encode_context(1, &ext_block(response_exts)));
@@ -2901,20 +2932,84 @@ mod tests {
         ] {
             assert_eq!(read(fine), Ok(()), "{fine:02x?}");
         }
-        for bad in [
-            Vec::new(),
-            encode_integer(&[1]),
-            encode_sequence(&encode_tlv(tag::SET, &[])),
-            with(oid::COMMON_NAME, &encode_tlv(tag::UTF8_STRING, b"\n")),
-            with(oid::COMMON_NAME, &encode_null()),
-            [foreign, encode_null()].concat(),
-            hiding,
+        for (bad, rule) in [
+            (Vec::new(), None),
+            (encode_integer(&[1]), None),
+            (
+                encode_sequence(&encode_tlv(tag::SET, &[])),
+                Some(NameRule::EmptyRdn),
+            ),
+            (
+                with(oid::COMMON_NAME, &encode_tlv(tag::UTF8_STRING, b"\n")),
+                Some(NameRule::Control),
+            ),
+            (
+                with(oid::COMMON_NAME, &encode_null()),
+                Some(NameRule::NotText),
+            ),
+            ([foreign, encode_null()].concat(), None),
+            (hiding, Some(NameRule::EmptyRdn)),
         ] {
-            let refused = read(&bad);
-            assert!(
-                matches!(refused, Err(OcspError::Invalid(_))),
-                "{bad:02x?} {refused:?}"
-            );
+            let Err(OcspError::Invalid(refused)) = read(&bad) else {
+                panic!("{bad:02x?}");
+            };
+            match rule {
+                Some(rule) => assert_eq!(refused, NameField::Responder.breaks(rule)),
+                None => assert!(matches!(refused, Error::Der(_)), "{bad:02x?} {refused:?}"),
+            }
+        }
+        let neither = encode_context(3, &encode_sequence(&[]));
+        assert_eq!(
+            ResponderId::read(&mut Reader::new(&neither)).err(),
+            Some(Error::Malformed(Fault::ResponderChoice))
+        );
+    }
+
+    /// Each part of a row by the rule that it breaks.
+    #[test]
+    fn a_broken_row_says_what_is_wrong_with_it() {
+        let hash = encode_octet_string(&[1; 20]);
+        let id = [
+            algorithm_identifier(algorithm_oid::ID_SHA1, true),
+            hash.clone(),
+            hash,
+            encode_integer(&[7]),
+        ];
+        let id = encode_sequence(&id.concat());
+        let read = |parts: &[&[u8]]| {
+            let row = encode_sequence(&[&id[..], &parts.concat()].concat());
+            match read_single_response(&mut Reader::new(&row)) {
+                Ok(_) => None,
+                Err(OcspError::Invalid(error)) => Some(error),
+                Err(error) => panic!("{error:?}"),
+            }
+        };
+        let at = Time::utc(2026, 1, 1, 0, 0, 0);
+        // The same moment in the type that certificates use, and OCSP does not.
+        let short = at.to_der_choice(TimeField::Time).unwrap();
+        let at = at.to_generalized_time(TimeField::Time).unwrap();
+        let good = [0x80, 0];
+        assert_eq!(read(&[&good, &at]), None);
+        let wrong_type = |field| Fault::Time(field, TimeRule::Type);
+        let reason = encode_context(0, &straumr_crypto::der::encode_enumerated(7));
+        let revoked = [
+            encode_context(1, &short),
+            encode_context(1, &[&at[..], &reason].concat()),
+        ];
+        let next = encode_context(0, &short);
+        for (parts, fault) in [
+            (vec![&[0x80, 1, 0][..], &at], Fault::OcspGoodContents),
+            (vec![&[0x82, 1, 0], &at], Fault::OcspUnknownContents),
+            (vec![&[0x83, 0], &at], Fault::OcspCertStatus),
+            (
+                vec![&revoked[0], &at],
+                wrong_type(TimeField::RevocationTime),
+            ),
+            (vec![&revoked[1], &at], Fault::RevocationReason),
+            (vec![&good, &short], wrong_type(TimeField::ThisUpdate)),
+            (vec![&good, &at, &next], wrong_type(TimeField::NextUpdate)),
+        ] {
+            assert_eq!(read(&parts), Some(Error::Malformed(fault)), "{parts:02x?}");
         }
     }
 
@@ -2946,7 +3041,7 @@ mod tests {
             (algorithm_oid::ID_SHA256, false),
         ] {
             let id = [&algorithm_identifier_with(hash, &number)[..], named];
-            let time = at.to_generalized_time().unwrap();
+            let time = at.to_generalized_time(TimeField::Time).unwrap();
             let revoked = encode_tlv(tag::context(1), &time);
             let other = [encode_sequence(&id.concat()), revoked, time];
             let other = encode_sequence(&other.concat());
@@ -3032,7 +3127,9 @@ mod tests {
         let body = encode_sequence(&encode_tlv(0x0a, &[4]));
         assert_eq!(
             OcspResponse::from_der(body),
-            Err(OcspError::Invalid(Error::Malformed))
+            Err(OcspError::Invalid(Error::Malformed(
+                Fault::OcspResponseStatus
+            )))
         );
     }
 
@@ -3080,7 +3177,7 @@ mod tests {
             (
                 "nothing in it",
                 [&status(0), &[], &[]],
-                Some(OcspError::Invalid(Error::Malformed)),
+                Some(OcspError::Invalid(Error::Malformed(Fault::OcspNoResponse))),
             ),
             ("more after it", [&status(0), body, &null], trailing()),
             ("an error with a body", [&status(3), body, &[]], trailing()),
@@ -3156,7 +3253,9 @@ mod tests {
         );
         assert_eq!(
             damaged.check_for_cert_with_nonce(&leaf, &issuer, &at, b"asked"),
-            Err(OcspCheckError::InvalidNonce(Error::Malformed))
+            Err(OcspCheckError::InvalidNonce(Error::Malformed(
+                Fault::ResponseNonceLength
+            )))
         );
     }
 
@@ -3362,7 +3461,10 @@ mod tests {
         let r = OcspRequestBuilder::new(&leaf, &issuer)
             .unwrap()
             .nonce(&too_long);
-        assert!(matches!(r, Err(Error::Malformed)));
+        assert!(matches!(
+            r,
+            Err(Error::Malformed(Fault::RequestNonceLength))
+        ));
     }
 
     #[test]
@@ -3371,7 +3473,10 @@ mod tests {
         let r = OcspRequestBuilder::new(&leaf, &issuer)
             .unwrap()
             .nonce(&[0; 31]);
-        assert!(matches!(r, Err(Error::Malformed)));
+        assert!(matches!(
+            r,
+            Err(Error::Malformed(Fault::RequestNonceLength))
+        ));
     }
 
     #[test]
@@ -3379,7 +3484,10 @@ mod tests {
         let (issuer, leaf, _) = issuer_and_leaf();
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
         let response = OcspResponseBuilder::good(&leaf, &issuer, now, None).unwrap();
-        assert!(matches!(response.clone().nonce(&[]), Err(Error::Malformed)));
+        assert!(matches!(
+            response.clone().nonce(&[]),
+            Err(Error::Malformed(Fault::ResponseNonceLength))
+        ));
         assert!(response.nonce(&[0]).is_ok());
         let request = OcspRequestBuilder::new(&leaf, &issuer).unwrap();
         assert!(request.nonce(&[0; 32]).is_ok());
@@ -3392,7 +3500,10 @@ mod tests {
         let r = OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
             .unwrap()
             .nonce(&too_long);
-        assert!(matches!(r, Err(Error::Malformed)));
+        assert!(matches!(
+            r,
+            Err(Error::Malformed(Fault::ResponseNonceLength))
+        ));
     }
 
     #[test]
@@ -3494,7 +3605,11 @@ mod tests {
         let (issuer, leaf, issuer_key) = issuer_and_leaf();
         let signer = CertSigner::Rsa(&issuer_key);
         let now = Time::utc(2026, 1, 2, 0, 0, 0);
-        for field in [b"20260102000000Z", b"20260101000000Z", b"20260108000000Z"] {
+        for (field, at) in [
+            (b"20260102000000Z", TimeField::ProducedAt),
+            (b"20260101000000Z", TimeField::ThisUpdate),
+            (b"20260108000000Z", TimeField::NextUpdate),
+        ] {
             let mut prepared = OcspResponseBuilder::good(
                 &leaf,
                 &issuer,
@@ -3513,7 +3628,10 @@ mod tests {
                 .unwrap();
             prepared.tbs[offset + 4..offset + 6].copy_from_slice(b"13");
             let signature = signer.sign(prepared.tbs()).unwrap();
-            assert_eq!(prepared.finish(&signature).err(), Some(Error::Malformed));
+            assert_eq!(
+                prepared.finish(&signature).err(),
+                Some(Error::Malformed(Fault::Time(at, TimeRule::Month)))
+            );
         }
     }
 

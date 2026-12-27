@@ -4,7 +4,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::net::IpAddr;
 
-use super::{Error, Name};
+use super::fault::{ConstraintList, ConstraintRule, TextName};
+use super::{Error, Fault, Name};
 use straumr_crypto::der::{Reader, tag};
 
 byte_enum! {
@@ -152,8 +153,28 @@ impl IpSubtree {
     /// Refuses prefixes longer than the address.
     pub fn new(address: IpAddr, prefix: u8) -> Result<Self, Error> {
         if prefix > if address.is_ipv4() { 32 } else { 128 } {
-            return Err(Error::Malformed);
+            return Err(Error::Malformed(Fault::SubtreePrefix));
         }
+        Ok(Self { address, prefix })
+    }
+
+    /// Reads `address || mask` (RFC 5280 §4.2.1.10): 8 bytes for IPv4 (4+4) or 32 bytes for
+    /// IPv6 (16+16). The mask MUST be in CIDR form - contiguous high-order 1-bits followed by
+    /// contiguous low-order 0-bits (RFC 5280 §4.2.1.10 cites RFC 4632 for the CIDR notation).
+    /// A non-contiguous mask such as 0xff00ff00 is rejected; otherwise an issuing CA could
+    /// smuggle a constraint that matches in mask-space but rules out hosts the operator never
+    /// intended to forbid (or vice versa).
+    fn read(value: &[u8]) -> Result<Self, ConstraintRule> {
+        let (address, mask) = value.split_at(value.len() / 2);
+        if address.len() != mask.len() {
+            return Err(ConstraintRule::AddressLength);
+        }
+        if !is_contiguous_cidr_mask(mask) {
+            return Err(ConstraintRule::Mask);
+        }
+        let address = ip_address(address).ok_or(ConstraintRule::AddressLength)?;
+        // The address has 16 octets at most, and so has the mask.
+        let prefix = mask.iter().map(|byte| ones(*byte)).sum();
         Ok(Self { address, prefix })
     }
 
@@ -178,16 +199,16 @@ impl IpSubtree {
     }
 }
 
-pub(super) fn ip_address(bytes: &[u8]) -> Result<IpAddr, Error> {
-    match bytes.len() {
-        4 => Ok(IpAddr::from(
-            <[u8; 4]>::try_from(bytes).map_err(|_| Error::Malformed)?,
-        )),
-        16 => Ok(IpAddr::from(
-            <[u8; 16]>::try_from(bytes).map_err(|_| Error::Malformed)?,
-        )),
-        _ => Err(Error::Malformed),
+fn ones(octet: u8) -> u8 {
+    u8::try_from(octet.count_ones()).expect("an octet has eight bits")
+}
+
+/// The address in 4 or 16 octets.
+pub(super) fn ip_address(bytes: &[u8]) -> Option<IpAddr> {
+    if let Ok(v4) = <[u8; 4]>::try_from(bytes) {
+        return Some(v4.into());
     }
+    <[u8; 16]>::try_from(bytes).ok().map(IpAddr::from)
 }
 
 /// Parsed `nameConstraints` extension (RFC 5280 §4.2.1.10).
@@ -257,19 +278,19 @@ pub(super) fn parse_name_constraints(value: &[u8]) -> Result<NameConstraints, Er
     if seq.peek_tag() == Some(tag::context(0)) {
         any_subtrees = true;
         let body = seq.read_tlv(tag::context(0))?;
-        parse_subtrees(body, &mut out.permitted)?;
+        parse_subtrees(ConstraintList::Permitted, body, &mut out.permitted)?;
     }
     if seq.peek_tag() == Some(tag::context(1)) {
         any_subtrees = true;
         let body = seq.read_tlv(tag::context(1))?;
-        parse_subtrees(body, &mut out.excluded)?;
+        parse_subtrees(ConstraintList::Excluded, body, &mut out.excluded)?;
     }
     seq.finish()?;
     // RFC 5280 §4.2.1.10: "Conforming CAs MUST NOT issue certificates where
     // name constraints is an empty sequence. That is, either the
     // permittedSubtrees field or the excludedSubtrees MUST be present."
     if !any_subtrees {
-        return Err(Error::Malformed);
+        return Err(Error::Malformed(Fault::EmptyNameConstraints));
     }
     Ok(out)
 }
@@ -304,24 +325,26 @@ pub(super) fn is_contiguous_cidr_mask(mask: &[u8]) -> bool {
     true
 }
 
-/// Validates an IA5String body carrying a name (a dNSName, rfc822Name or
-/// uniformResourceIdentifier): every byte must be printable ASCII
+/// An IA5String body carrying a name (a dNSName, rfc822Name or
+/// uniformResourceIdentifier), if every byte is printable ASCII
 /// (`0x20..=0x7E`). Control characters (NUL, newline, ...) and DEL have no
 /// place in a name and can confuse a downstream matcher or log sink; a byte
 /// above `0x7E` is not IA5 at all.
-pub(super) fn ia5_name(value: &[u8]) -> Result<&str, Error> {
-    if value.iter().any(|b| !(0x20..=0x7E).contains(b)) {
-        return Err(Error::Malformed);
-    }
-    // Every byte is 0x20..=0x7E, so this is valid UTF-8.
-    core::str::from_utf8(value).map_err(|_| Error::Malformed)
+pub(super) fn ia5_name(value: &[u8]) -> Option<&str> {
+    let printable = value.iter().all(|b| (0x20..=0x7E).contains(b));
+    printable.then(|| core::str::from_utf8(value).expect("printable ASCII is UTF-8"))
 }
 
 /// Parses a `GeneralSubtrees` (`SEQUENCE OF GeneralSubtree`) body into `out`.
 /// `GeneralSubtree ::= SEQUENCE { base GeneralName, minimum [0] DEFAULT 0,
 /// maximum [1] OPTIONAL }`. RFC 5280 §4.2.1.10 forbids both `minimum` (when
 /// not zero) and `maximum` - we refuse anything non-default.
-pub(super) fn parse_subtrees(body: &[u8], out: &mut NameSubtrees) -> Result<(), Error> {
+pub(super) fn parse_subtrees(
+    list: ConstraintList,
+    body: &[u8],
+    out: &mut NameSubtrees,
+) -> Result<(), Error> {
+    let text = |form, value| ia5_name(value).ok_or_else(|| list.breaks(ConstraintRule::Text(form)));
     let mut r = Reader::new(body);
     // RFC 5280 §4.2.1.10: `GeneralSubtrees ::= SEQUENCE SIZE (1..MAX) OF
     // GeneralSubtree`. A present-but-empty permittedSubtrees would otherwise
@@ -329,14 +352,14 @@ pub(super) fn parse_subtrees(body: &[u8], out: &mut NameSubtrees) -> Result<(), 
     // the only sane reading of an empty permitted set is that nothing is
     // permitted. Refuse the malformed encoding outright.
     if r.is_empty() {
-        return Err(Error::Malformed);
+        return Err(list.breaks(ConstraintRule::Empty));
     }
     while !r.is_empty() {
         let mut subtree = r.read_sequence()?;
         let (t, value) = subtree.read_any()?;
         use GeneralNameForm as Form;
-        match Form::decode(t)? {
-            Form::Email => out.email.push(ia5_name(value)?.into()),
+        match Form::decode(t).ok_or_else(|| list.breaks(ConstraintRule::Form))? {
+            Form::Email => out.email.push(text(TextName::Email, value)?.into()),
             // dNSName [2] IMPLICIT IA5String → primitive context 0x82.
             Form::Dns => {
                 // Mirror the SAN dNSName validation in `dns_san_name` for
@@ -353,40 +376,25 @@ pub(super) fn parse_subtrees(body: &[u8], out: &mut NameSubtrees) -> Result<(), 
                 // to forbid DNS names entirely (and a permitted `""` allows
                 // them all). It is accepted with exactly those semantics
                 // rather than making the certificate Malformed.
-                out.dns.push(ia5_name(value)?.into());
+                out.dns.push(text(TextName::Dns, value)?.into());
             }
             // directoryName [4] EXPLICIT Name → constructed context 0xA4
             // wrapping the `Name` SEQUENCE. The Name must decode as an
             // RDNSequence so the RDN-prefix matcher never meets bytes it
             // cannot split; an empty Name is legal (it is a prefix of every
             // name, so it permits / excludes all distinguished names).
-            Form::Directory => out.directory.push(Name::from_der(value)?),
+            Form::Directory => {
+                let name = Name::from_field(list.name_field(), value)?;
+                out.directory.push(name);
+            }
             // uniformResourceIdentifier [6] IMPLICIT IA5String → primitive
             // context 0x86. Constrains the host part of a URI (RFC 5280
             // §4.2.1.10).
-            Form::Uri => out.uri.push(ia5_name(value)?.into()),
+            Form::Uri => out.uri.push(text(TextName::Uri, value)?.into()),
             // iPAddress [7] IMPLICIT OCTET STRING → primitive context 0x87.
-            // RFC 5280 §4.2.1.10: constraint is `address || mask`,
-            // 8 bytes for IPv4 (4+4) or 32 bytes for IPv6 (16+16). The mask
-            // MUST be in CIDR form - contiguous high-order 1-bits followed
-            // by contiguous low-order 0-bits (RFC 5280 §4.2.1.10 cites
-            // RFC 4632 for the CIDR notation). A non-contiguous mask such
-            // as 0xff00ff00 is rejected; otherwise an issuing CA could
-            // smuggle a constraint that matches in mask-space but rules
-            // out hosts the operator never intended to forbid (or vice
-            // versa).
-            Form::Ip => {
-                let (address, mask) = value.split_at(value.len() / 2);
-                if address.len() != mask.len() || !is_contiguous_cidr_mask(mask) {
-                    return Err(Error::Malformed);
-                }
-                let address = ip_address(address)?;
-                let prefix = mask.iter().map(|byte| byte.count_ones()).sum::<u32>();
-                out.ip.push(IpSubtree::new(
-                    address,
-                    u8::try_from(prefix).map_err(|_| Error::Malformed)?,
-                )?);
-            }
+            Form::Ip => out
+                .ip
+                .push(IpSubtree::read(value).map_err(|rule| list.breaks(rule))?),
             // otherName [0], x400Address [3], ediPartyName [5] (all
             // constructed) and registeredID [8] (primitive OID): forms this
             // crate cannot match. Record the form; the validator rejects a
@@ -401,7 +409,7 @@ pub(super) fn parse_subtrees(body: &[u8], out: &mut NameSubtrees) -> Result<(), 
         // never encodes explicitly); maximum MUST be absent. Anything else is
         // non-conformant.
         if !subtree.is_empty() {
-            return Err(Error::Malformed);
+            return Err(list.breaks(ConstraintRule::Trailing));
         }
     }
     Ok(())

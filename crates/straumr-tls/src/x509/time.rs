@@ -5,6 +5,7 @@ use core::fmt;
 use core::ops::Bound;
 
 use super::Error;
+use super::fault::{TimeField, TimeRule};
 use straumr_crypto::der::{Reader, encode_sequence, tag};
 
 /// A validated UTC instant with one-second precision. The signed offset
@@ -37,14 +38,26 @@ impl Time {
         minute: u8,
         second: u8,
     ) -> Result<Self, Error> {
-        let year = u16::try_from(year).map_err(|_| Error::Malformed)?;
-        if !(1..=9999).contains(&year)
-            || !(1..=days_in_month(year, month)).contains(&day)
-            || hour > 23
-            || minute > 59
-            || second > 59
-        {
-            return Err(Error::Malformed);
+        Self::from_calendar(year, [month, day, hour, minute, second])
+            .map_err(|rule| TimeField::Time.breaks(rule))
+    }
+
+    fn from_calendar(
+        year: u64,
+        [month, day, hour, minute, second]: [u8; 5],
+    ) -> Result<Self, TimeRule> {
+        let year = u16::try_from(year).map_err(|_| TimeRule::Year)?;
+        if !(1..=9999).contains(&year) {
+            return Err(TimeRule::Year);
+        }
+        if !(1..=12).contains(&month) {
+            return Err(TimeRule::Month);
+        }
+        if !(1..=days_in_month(year, month)).contains(&day) {
+            return Err(TimeRule::Day);
+        }
+        if hour > 23 || minute > 59 || second > 59 {
+            return Err(TimeRule::TimeOfDay);
         }
         let days = days_from_civil(i64::from(year), month, day);
         let seconds = i128::from(days) * 86400
@@ -74,43 +87,44 @@ impl Time {
         u64::try_from(self.seconds).ok()
     }
 
-    pub(super) fn from_repr(s: &str) -> Result<Self, Error> {
-        let b = s.as_bytes();
+    fn from_repr(b: &[u8]) -> Result<Self, TimeRule> {
         if b.last() != Some(&b'Z') {
-            return Err(Error::Malformed);
+            return Err(TimeRule::UtcSuffix);
         }
-        let pair = |i| two(b, i).ok_or(Error::Malformed);
+        let pair = |i| two(b, i).ok_or(TimeRule::Digits);
         let (year, off) = match b.len() {
             13 => {
                 let yy = u64::from(pair(0)?);
                 (if yy < 50 { 2000 + yy } else { 1900 + yy }, 2)
             }
             15 => (u64::from(pair(0)?) * 100 + u64::from(pair(2)?), 4),
-            _ => return Err(Error::Malformed),
+            _ => return Err(TimeRule::Length),
         };
-        Self::utc_checked(
+        Self::from_calendar(
             year,
-            pair(off)?,
-            pair(off + 2)?,
-            pair(off + 4)?,
-            pair(off + 6)?,
-            pair(off + 8)?,
+            [
+                pair(off)?,
+                pair(off + 2)?,
+                pair(off + 4)?,
+                pair(off + 6)?,
+                pair(off + 8)?,
+            ],
         )
     }
 
     /// OCSP always requires a four-digit year.
-    pub(super) fn to_generalized_time(self) -> Result<Vec<u8>, Error> {
-        self.encode(false)
+    pub(super) fn to_generalized_time(self, field: TimeField) -> Result<Vec<u8>, Error> {
+        self.encode(field, false)
     }
 
-    pub(crate) fn to_der_choice(self) -> Result<Vec<u8>, Error> {
-        self.encode(true)
+    pub(crate) fn to_der_choice(self, field: TimeField) -> Result<Vec<u8>, Error> {
+        self.encode(field, true)
     }
 
-    fn encode(self, allow_short: bool) -> Result<Vec<u8>, Error> {
+    fn encode(self, field: TimeField, allow_short: bool) -> Result<Vec<u8>, Error> {
         let (year, month, day, tod) = self.calendar();
         if year > 9999 {
-            return Err(Error::Malformed);
+            return Err(field.breaks(TimeRule::Year));
         }
         let mut text = [b'0'; 15];
         text[14] = b'Z';
@@ -123,9 +137,7 @@ impl Time {
             tod / 60 % 60,
             tod % 60,
         ]) {
-            let n = u8::try_from(n).map_err(|_| Error::Malformed)?;
-            pair[0] += n / 10;
-            pair[1] += n % 10;
+            *pair = two_digits(n);
         }
         let (kind, start) = if allow_short && (1950..=2049).contains(&year) {
             (tag::UTC_TIME, 2)
@@ -181,6 +193,12 @@ fn digit(b: &[u8], i: usize) -> Option<u8> {
 
 fn two(b: &[u8], i: usize) -> Option<u8> {
     Some(digit(b, i)? * 10 + digit(b, i + 1)?)
+}
+
+/// The digits of a number below 100: half of a year up to 9999, or a part of a day.
+fn two_digits(n: i128) -> [u8; 2] {
+    let n = u8::try_from(n).expect("below 100");
+    [b'0' + n / 10, b'0' + n % 10]
 }
 
 /// Converts `(year, month, day)` to a day count since 1970-01-01 using Howard
@@ -269,8 +287,8 @@ impl Validity {
     pub(crate) fn to_der(&self) -> Result<Vec<u8>, Error> {
         Ok(encode_sequence(
             &[
-                self.not_before.to_der_choice()?,
-                self.not_after.to_der_choice()?,
+                self.not_before.to_der_choice(TimeField::NotBefore)?,
+                self.not_after.to_der_choice(TimeField::NotAfter)?,
             ]
             .concat(),
         ))
@@ -278,8 +296,8 @@ impl Validity {
 
     pub(crate) fn decode(reader: &mut Reader) -> Result<Self, Error> {
         let mut seq = reader.read_sequence()?;
-        let not_before = read_time(&mut seq)?;
-        let not_after = read_time(&mut seq)?;
+        let not_before = read_time(TimeField::NotBefore, &mut seq)?;
+        let not_after = read_time(TimeField::NotAfter, &mut seq)?;
         // Strict DER (X.690 §11): the Validity SEQUENCE holds exactly the two
         // Times. Trailing bytes inside it would otherwise be silently ignored,
         // letting two parsers disagree about what was signed.
@@ -297,26 +315,24 @@ impl Validity {
 /// and `GeneralizedTime` (0x18) exactly the 15-byte `YYYYMMDDHHMMSSZ` form.
 /// RFC 5280 §4.1.2.5 binds each format to its tag, so a mismatched pair -
 /// e.g. a 13-byte body under the GeneralizedTime tag - is rejected up front.
-pub(super) fn read_time(reader: &mut Reader) -> Result<Time, Error> {
-    let tag = reader.peek_tag().ok_or(Error::Malformed)?;
-    read_time_as(reader, tag)
+pub(super) fn read_time(field: TimeField, reader: &mut Reader) -> Result<Time, Error> {
+    let tag = reader
+        .peek_tag()
+        .ok_or_else(|| field.breaks(TimeRule::Missing))?;
+    read_time_as(field, reader, tag)
 }
 
-pub(super) fn read_time_as(reader: &mut Reader, t: u8) -> Result<Time, Error> {
+pub(super) fn read_time_as(field: TimeField, reader: &mut Reader, t: u8) -> Result<Time, Error> {
     let (actual, value) = reader.read_any()?;
-    if actual != t {
-        return Err(Error::Malformed);
-    }
     let expected_len = match t {
-        tag::UTC_TIME => 13,
-        tag::GENERALIZED_TIME => 15,
-        _ => return Err(Error::Malformed),
+        tag::UTC_TIME if actual == t => 13,
+        tag::GENERALIZED_TIME if actual == t => 15,
+        _ => return Err(field.breaks(TimeRule::Type)),
     };
     if value.len() != expected_len {
-        return Err(Error::Malformed);
+        return Err(field.breaks(TimeRule::Length));
     }
-    let s = core::str::from_utf8(value).map_err(|_| Error::Malformed)?;
-    Time::from_repr(s)
+    Time::from_repr(value).map_err(|rule| field.breaks(rule))
 }
 
 #[cfg(test)]
@@ -363,13 +379,19 @@ mod tests {
             (9999, tag::GENERALIZED_TIME),
         ] {
             let time = Time::utc(year, 12, 31, 23, 59, 59);
-            let encoded = time.to_der_choice().unwrap();
+            let encoded = time.to_der_choice(TimeField::Time).unwrap();
             assert_eq!(encoded[0], kind);
-            assert_eq!(read_time(&mut Reader::new(&encoded)), Ok(time));
-            let full = time.to_generalized_time().unwrap();
+            assert_eq!(
+                read_time(TimeField::Time, &mut Reader::new(&encoded)),
+                Ok(time)
+            );
+            let full = time.to_generalized_time(TimeField::Time).unwrap();
             assert_eq!(full[0], tag::GENERALIZED_TIME);
             assert_eq!(&full[2..], time.to_string().as_bytes());
-            assert_eq!(read_time(&mut Reader::new(&full)), Ok(time));
+            assert_eq!(
+                read_time(TimeField::Time, &mut Reader::new(&full)),
+                Ok(time)
+            );
         }
         assert_eq!(
             Time::utc(1969, 12, 31, 23, 59, 59).to_string(),
@@ -414,22 +436,22 @@ mod tests {
             Time::LAST_UTC_SECOND,
         ] {
             let time = Time::from_unix(s);
-            let der = time.to_der_choice().unwrap();
-            let parsed = read_time(&mut Reader::new(&der)).unwrap();
+            let der = time.to_der_choice(TimeField::Time).unwrap();
+            let parsed = read_time(TimeField::Time, &mut Reader::new(&der)).unwrap();
             assert_eq!(parsed, time);
             assert_eq!(parsed.to_unix_checked(), Some(s));
         }
         // GeneralizedTime path: 4-digit year reaches beyond the UTCTime
         // window.
         assert_eq!(
-            Time::from_repr("20210101000000Z")
+            Time::from_repr(b"20210101000000Z")
                 .unwrap()
                 .to_unix_checked()
                 .unwrap(),
             1_609_459_200
         );
         assert_eq!(
-            Time::from_repr("20500101000000Z")
+            Time::from_repr(b"20500101000000Z")
                 .unwrap()
                 .to_unix_checked()
                 .unwrap(),
@@ -453,21 +475,23 @@ mod tests {
     #[test]
     fn to_der_choice_picks_utctime_or_generalized() {
         // 1950-2049 ⇒ UTCTime (tag 0x17). 13-byte body.
-        let utc = Time::utc(2024, 1, 1, 0, 0, 0).to_der_choice().unwrap();
+        let utc = Time::utc(2024, 1, 1, 0, 0, 0)
+            .to_der_choice(TimeField::Time)
+            .unwrap();
         assert_eq!(utc[0], tag::UTC_TIME);
         assert_eq!(utc[1] as usize, 13);
         // 2050+ ⇒ GeneralizedTime (tag 0x18). 15-byte body.
-        let g = Time::from_repr("20500101000000Z")
+        let g = Time::from_repr(b"20500101000000Z")
             .unwrap()
-            .to_der_choice()
+            .to_der_choice(TimeField::Time)
             .unwrap();
         assert_eq!(g[0], tag::GENERALIZED_TIME);
         assert_eq!(g[1] as usize, 15);
         // A Time built as a 4-digit-year string but inside the UTCTime window
         // emits UTCTime per RFC 5280 §5.1.2.4.
-        let utc2 = Time::from_repr("20240101000000Z")
+        let utc2 = Time::from_repr(b"20240101000000Z")
             .unwrap()
-            .to_der_choice()
+            .to_der_choice(TimeField::Time)
             .unwrap();
         assert_eq!(utc2[0], tag::UTC_TIME);
         assert_eq!(utc2[1] as usize, 13);
@@ -480,10 +504,10 @@ mod tests {
         // which re-parses as 1980.
         let t = Time::utc(2080, 1, 31, 12, 0, 0);
         assert_eq!(t.to_string(), "20800131120000Z");
-        let der = t.to_der_choice().unwrap();
+        let der = t.to_der_choice(TimeField::Time).unwrap();
         assert_eq!(der[0], tag::GENERALIZED_TIME);
         assert_eq!(der[1] as usize, 15);
-        let parsed = read_time(&mut Reader::new(&der)).unwrap();
+        let parsed = read_time(TimeField::Time, &mut Reader::new(&der)).unwrap();
         assert_eq!(parsed.to_unix_checked(), t.to_unix_checked());
         assert_eq!(parsed.to_string(), "20800131120000Z");
         // 1900 (below the UTCTime window) also takes the GeneralizedTime form.
@@ -532,31 +556,31 @@ mod tests {
             Time::utc_checked(1950, 1, 1, 0, 0, 0).unwrap(),
             Time::utc_checked(1900, 1, 1, 0, 0, 0).unwrap(),
         ] {
-            assert_eq!(Time::from_repr(&t.to_string()).unwrap(), t);
+            assert_eq!(Time::from_repr(t.to_string().as_bytes()).unwrap(), t);
         }
     }
 
     #[test]
     fn components_rejects_out_of_range_fields() {
         // Month 13 is impossible.
-        assert!(Time::from_repr("240001000000Z").is_err());
-        assert!(Time::from_repr("241301000000Z").is_err());
+        assert!(Time::from_repr(b"240001000000Z").is_err());
+        assert!(Time::from_repr(b"241301000000Z").is_err());
         // Day 32 is impossible.
-        assert!(Time::from_repr("240132000000Z").is_err());
+        assert!(Time::from_repr(b"240132000000Z").is_err());
         // Hour 25, minute 60, second 60 are all out of range.
-        assert!(Time::from_repr("240101250000Z").is_err());
-        assert!(Time::from_repr("240101006000Z").is_err());
-        assert!(Time::from_repr("240101000060Z").is_err());
+        assert!(Time::from_repr(b"240101250000Z").is_err());
+        assert!(Time::from_repr(b"240101006000Z").is_err());
+        assert!(Time::from_repr(b"240101000060Z").is_err());
         // April has 30 days, not 31.
-        assert!(Time::from_repr("240431000000Z").is_err());
+        assert!(Time::from_repr(b"240431000000Z").is_err());
         // Feb 29 is valid in leap years, invalid otherwise.
-        assert!(Time::from_repr("240229000000Z").is_ok()); // 2024 leap
-        assert!(Time::from_repr("250229000000Z").is_err()); // 2025 not leap
+        assert!(Time::from_repr(b"240229000000Z").is_ok()); // 2024 leap
+        assert!(Time::from_repr(b"250229000000Z").is_err()); // 2025 not leap
         // GeneralizedTime form: 1900 is not a leap year (century not /400).
-        assert!(Time::from_repr("20240229000000Z").is_ok());
-        assert!(Time::from_repr("19000229000000Z").is_err());
+        assert!(Time::from_repr(b"20240229000000Z").is_ok());
+        assert!(Time::from_repr(b"19000229000000Z").is_err());
         // 2000 is a leap year (divisible by 400).
-        assert!(Time::from_repr("20000229000000Z").is_ok());
+        assert!(Time::from_repr(b"20000229000000Z").is_ok());
         let invalid = encode_sequence(
             &[
                 encode_string(tag::UTC_TIME, "240101000000Z"),
@@ -567,22 +591,72 @@ mod tests {
         assert!(Validity::decode(&mut Reader::new(&invalid)).is_err());
     }
 
+    /// Which of two times it is, and what is wrong with it.
+    #[test]
+    fn a_time_says_which_rule_it_breaks() {
+        use TimeRule::{Day, Digits, Length, Month, TimeOfDay, Type, UtcSuffix, Year};
+        let good = encode_string(tag::UTC_TIME, "240101000000Z");
+        let read = |times: &[&[u8]]| {
+            let der = encode_sequence(&times.concat());
+            Validity::decode(&mut Reader::new(&der)).err()
+        };
+        assert_eq!(read(&[&good, &good]), None);
+        for (tag, text, rule) in [
+            (tag::UTC_TIME, "241301000000Z", Month),
+            (tag::UTC_TIME, "240001000000Z", Month),
+            (tag::UTC_TIME, "240230000000Z", Day),
+            (tag::UTC_TIME, "240100000000Z", Day),
+            (tag::UTC_TIME, "240101240000Z", TimeOfDay),
+            (tag::UTC_TIME, "240101000060Z", TimeOfDay),
+            (tag::UTC_TIME, "2401010000Z", Length),
+            (tag::UTC_TIME, "20240101000000Z", Length),
+            (tag::UTC_TIME, "2401010000000", UtcSuffix),
+            (tag::UTC_TIME, "24010100000xZ", Digits),
+            (tag::GENERALIZED_TIME, "00000101000000Z", Year),
+            (tag::GENERALIZED_TIME, "20241301000000Z", Month),
+            (tag::GENERALIZED_TIME, "20240101000000.5Z", Length),
+            (tag::UTF8_STRING, "240101000000Z", Type),
+        ] {
+            let bad = encode_string(tag, text);
+            let not_before = Some(TimeField::NotBefore.breaks(rule));
+            assert_eq!(read(&[&bad, &good]), not_before, "{text}");
+            assert_eq!(read(&[&bad, &bad]), not_before, "{text}");
+            let not_after = Some(TimeField::NotAfter.breaks(rule));
+            assert_eq!(read(&[&good, &bad]), not_after, "{text}");
+        }
+        let missing = |field: TimeField| Some(field.breaks(TimeRule::Missing));
+        assert_eq!(read(&[]), missing(TimeField::NotBefore));
+        assert_eq!(read(&[&good]), missing(TimeField::NotAfter));
+
+        // One that is written, and one that is made from numbers.
+        let late = Time::from_unix(Time::LAST_UTC_SECOND + 1);
+        let early = Time::from_unix(0);
+        for (validity, field) in [
+            (Validity::new(late, late), TimeField::NotBefore),
+            (Validity::new(early, late), TimeField::NotAfter),
+        ] {
+            assert_eq!(validity.to_der(), Err(field.breaks(Year)));
+        }
+        let made = Time::utc_checked(2024, 2, 30, 0, 0, 0);
+        assert_eq!(made, Err(TimeField::Time.breaks(Day)));
+    }
+
     #[test]
     fn utctime_century_rule_and_generalized() {
         // UTCTime: YY < 50 => 20YY, so 49 (2049) sorts after 24 (2024).
         let v = Validity::new(
-            Time::from_repr("240101000000Z").unwrap(),
-            Time::from_repr("490101000000Z").unwrap(),
+            Time::from_repr(b"240101000000Z").unwrap(),
+            Time::from_repr(b"490101000000Z").unwrap(),
         );
         assert!(v.accepts(&Time::utc(2030, 6, 1, 0, 0, 0)));
         // A GeneralizedTime instant compares correctly against UTCTime bounds.
-        assert!(v.accepts(&Time::from_repr("20300601000000Z").unwrap()));
-        assert!(!v.accepts(&Time::from_repr("20500101000000Z").unwrap()));
+        assert!(v.accepts(&Time::from_repr(b"20300601000000Z").unwrap()));
+        assert!(!v.accepts(&Time::from_repr(b"20500101000000Z").unwrap()));
     }
 
     #[test]
     fn non_digit_year_is_rejected_before_widening() {
-        assert!(Time::from_repr("--0101000000Z").is_err());
+        assert!(Time::from_repr(b"--0101000000Z").is_err());
     }
 
     #[test]
@@ -590,24 +664,31 @@ mod tests {
         // RFC 5280 §4.1.2.5 binds the body format to the tag. The correct
         // pairings parse...
         let ok_utc = encode_string(tag::UTC_TIME, "240101000000Z");
-        assert!(read_time_as(&mut Reader::new(&ok_utc), tag::GENERALIZED_TIME).is_err());
-        let t = read_time(&mut Reader::new(&ok_utc)).unwrap();
+        assert!(
+            read_time_as(
+                TimeField::Time,
+                &mut Reader::new(&ok_utc),
+                tag::GENERALIZED_TIME
+            )
+            .is_err()
+        );
+        let t = read_time(TimeField::Time, &mut Reader::new(&ok_utc)).unwrap();
         assert_eq!(t.to_unix_checked(), Some(1_704_067_200)); // 2024-01-01
         let ok_gen = encode_string(tag::GENERALIZED_TIME, "20240101000000Z");
-        let t = read_time(&mut Reader::new(&ok_gen)).unwrap();
+        let t = read_time(TimeField::Time, &mut Reader::new(&ok_gen)).unwrap();
         assert_eq!(t.to_unix_checked(), Some(1_704_067_200));
         // ...a 13-byte (UTCTime-shaped) body under the GeneralizedTime tag is
         // rejected up front - otherwise the century rule would silently apply
         // to a GeneralizedTime, shifting the year by ±100...
         let bad_gen = encode_string(tag::GENERALIZED_TIME, "240101000000Z");
-        assert!(read_time(&mut Reader::new(&bad_gen)).is_err());
+        assert!(read_time(TimeField::Time, &mut Reader::new(&bad_gen)).is_err());
         // ...a 15-byte (GeneralizedTime-shaped) body under the UTCTime tag is
         // rejected too...
         let bad_utc = encode_string(tag::UTC_TIME, "20240101000000Z");
-        assert!(read_time(&mut Reader::new(&bad_utc)).is_err());
+        assert!(read_time(TimeField::Time, &mut Reader::new(&bad_utc)).is_err());
         // ...and any other tag (here UTF8String) never parses as a Time.
         let other = encode_string(tag::UTF8_STRING, "240101000000Z");
-        assert!(read_time(&mut Reader::new(&other)).is_err());
+        assert!(read_time(TimeField::Time, &mut Reader::new(&other)).is_err());
     }
 
     #[test]
@@ -648,14 +729,14 @@ mod tests {
 
     #[test]
     fn only_real_instants_reach_unix_conversion() {
-        assert!(Time::from_repr("garbage").is_err());
+        assert!(Time::from_repr(b"garbage").is_err());
         assert_eq!(Time::utc(1969, 12, 31, 23, 59, 59).to_unix_checked(), None);
         assert_eq!(Time::from_unix(0).to_unix_checked(), Some(0));
         for seconds in [253_402_300_800, u64::MAX] {
             let t = Time::from_unix(seconds);
             assert_eq!(t.to_unix_checked(), Some(seconds));
-            assert!(t.to_der_choice().is_err());
-            assert!(t.to_generalized_time().is_err());
+            assert!(t.to_der_choice(TimeField::Time).is_err());
+            assert!(t.to_generalized_time(TimeField::Time).is_err());
         }
         // A clock can say it all the same, and then a year has more than four digits.
         let last = Time::from_unix(Time::LAST_UTC_SECOND);

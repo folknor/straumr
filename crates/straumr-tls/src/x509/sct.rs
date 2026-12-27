@@ -35,7 +35,8 @@
 use alloc::vec::Vec;
 use straumr_crypto::algorithm_oid;
 
-use super::{Certificate, Error, ParseLimit, Time, oid};
+use super::fault::SctField;
+use super::{Certificate, Error, Fault, ParseLimit, Time, oid};
 use crate::tls::codec::ReadCursor;
 use straumr_crypto::der::Reader;
 use straumr_crypto::ec::CurveId;
@@ -222,24 +223,30 @@ pub struct CheckedScts {
 /// [`MAX_SCTS`] entries, of whatever version. One of version 1 that cannot be read
 /// is [`Error::Malformed`], and so is the list.
 pub fn parse_sct_list(body: &[u8]) -> Result<Vec<ListedSct>, Error> {
-    // Its reader says no more than that it cannot be decoded.
-    let malformed = |_| Error::Malformed;
     let mut r = ReadCursor::new(body);
-    let mut entries = ReadCursor::new(r.vec_u16().map_err(malformed)?);
+    let mut entries = ReadCursor::new(r.vec_u16().map_err(short(SctField::List))?);
     // The declared list length must consume the whole body exactly.
-    r.expect_empty().map_err(malformed)?;
+    if !r.is_empty() {
+        return Err(Error::Malformed(Fault::SctListTrailing));
+    }
     let mut out = Vec::new();
     while !entries.is_empty() {
         if out.len() == MAX_SCTS {
             return Err(Error::LimitExceeded(ParseLimit::Scts));
         }
-        let entry = entries.vec_u16().map_err(malformed)?;
-        out.push(parse_listed_sct(entry).map_err(malformed)?);
+        let entry = entries.vec_u16().map_err(short(SctField::Entry))?;
+        out.push(parse_listed_sct(entry)?);
     }
     if out.is_empty() {
-        return Err(Error::Malformed);
+        return Err(Error::Malformed(Fault::EmptySctList));
     }
     Ok(out)
+}
+
+/// The cursor is that of TLS, and only its caller knows what was to be read. A read can fail
+/// for nothing but a lack of bytes.
+fn short(field: SctField) -> impl FnOnce(crate::tls::Error) -> Error {
+    move |_| Error::Malformed(Fault::SctShort(field))
 }
 
 /// Strips the DER `OCTET STRING` wrapper from an embedded-SCT extension value
@@ -254,24 +261,26 @@ pub fn sct_list_from_extension(ext_value: &[u8]) -> Result<Vec<ListedSct>, Error
 }
 
 /// Parses one `SerializedSCT` (RFC 6962 §3.2).
-fn parse_listed_sct(entry: &[u8]) -> Result<ListedSct, crate::tls::Error> {
+fn parse_listed_sct(entry: &[u8]) -> Result<ListedSct, Error> {
     let mut r = ReadCursor::new(entry);
-    let version = r.u8()?;
+    let version = r.u8().map_err(short(SctField::Version))?;
     if version != 0 {
         return Ok(ListedSct::Unsupported { version });
     }
     let mut log_id = [0; 32];
-    log_id.copy_from_slice(r.take(32)?);
+    log_id.copy_from_slice(r.take(32).map_err(short(SctField::LogId))?);
     let mut timestamp = [0; 8];
-    timestamp.copy_from_slice(r.take(8)?);
-    let extensions = r.vec_u16()?.to_vec();
+    timestamp.copy_from_slice(r.take(8).map_err(short(SctField::Timestamp))?);
+    let extensions = r.vec_u16().map_err(short(SctField::Extensions))?.to_vec();
     // digitally-signed: SignatureAndHashAlgorithm { hash, signature } then
     // opaque signature<0..2^16-1>.
-    let sig_hash = r.u8()?;
-    let sig_alg = r.u8()?;
-    let signature = r.vec_u16()?.to_vec();
+    let sig_hash = r.u8().map_err(short(SctField::HashAlgorithm))?;
+    let sig_alg = r.u8().map_err(short(SctField::SignatureAlgorithm))?;
+    let signature = r.vec_u16().map_err(short(SctField::Signature))?.to_vec();
     // RFC 6962 §3.2: nothing follows the signature inside one SerializedSCT.
-    r.expect_empty()?;
+    if !r.is_empty() {
+        return Err(Error::Malformed(Fault::SctTrailing));
+    }
     Ok(ListedSct::V1(Sct {
         log_id,
         timestamp: u64::from_be_bytes(timestamp),
@@ -330,11 +339,14 @@ impl Sct {
     }
 
     fn signed_data(&self, issuer_spki: Option<&[u8]>, entry: &[u8]) -> Result<Vec<u8>, Error> {
-        let len = u32::try_from(entry.len()).map_err(|_| Error::Malformed)?;
-        if !(1..=0xff_ffff).contains(&len) {
-            return Err(Error::Malformed);
-        }
-        let extensions_len = wire_len(self.extensions.len())?;
+        let len = match u32::try_from(entry.len()) {
+            Ok(len @ 1..=0xff_ffff) => len,
+            _ if issuer_spki.is_some() => {
+                return Err(Error::Malformed(Fault::SctPrecertificateLength));
+            }
+            _ => return Err(Error::Malformed(Fault::SctCertificateLength)),
+        };
+        let extensions_len = wire_len(self.extensions.len(), Fault::SctExtensionsLength)?;
         let mut out = Vec::with_capacity(49 + entry.len() + self.extensions.len());
         out.push(0); // version v1
         out.push(0); // signature_type = certificate_timestamp
@@ -414,8 +426,8 @@ impl Sct {
 
     fn encode(&self, out: &mut Vec<u8>) -> Result<[u8; 2], Error> {
         let start = out.len();
-        let extensions_len = wire_len(self.extensions.len())?;
-        let signature_len = wire_len(self.signature.len())?;
+        let extensions_len = wire_len(self.extensions.len(), Fault::SctExtensionsLength)?;
+        let signature_len = wire_len(self.signature.len(), Fault::SctSignatureLength)?;
         out.push(0); // version v1
         out.extend_from_slice(&self.log_id);
         out.extend_from_slice(&self.timestamp.to_be_bytes());
@@ -425,7 +437,7 @@ impl Sct {
         out.push(self.sig_alg);
         out.extend_from_slice(&signature_len);
         out.extend_from_slice(&self.signature);
-        wire_len(out.len() - start)
+        wire_len(out.len() - start, Fault::SctEntryLength)
     }
 }
 
@@ -435,7 +447,7 @@ impl Sct {
 /// than are read is [`Error::LimitExceeded`].
 pub fn serialize_sct_list(scts: &[Sct]) -> Result<Vec<u8>, Error> {
     if scts.is_empty() {
-        return Err(Error::Malformed);
+        return Err(Error::Malformed(Fault::EmptySctList));
     }
     if scts.len() > MAX_SCTS {
         return Err(Error::LimitExceeded(ParseLimit::Scts));
@@ -446,15 +458,15 @@ pub fn serialize_sct_list(scts: &[Sct]) -> Result<Vec<u8>, Error> {
         out.extend_from_slice(&[0, 0]);
         let len = sct.encode(&mut out)?;
         out[start..start + 2].copy_from_slice(&len);
-        let total = wire_len(out.len() - 2)?;
+        let total = wire_len(out.len() - 2, Fault::SctListLength)?;
         out[..2].copy_from_slice(&total);
     }
     Ok(out)
 }
 
-fn wire_len(len: usize) -> Result<[u8; 2], Error> {
+fn wire_len(len: usize, too_long: Fault) -> Result<[u8; 2], Error> {
     Ok(u16::try_from(len)
-        .map_err(|_| Error::Malformed)?
+        .map_err(|_| Error::Malformed(too_long))?
         .to_be_bytes())
 }
 
@@ -558,6 +570,7 @@ mod tests {
     use super::*;
     use crate::test_util::rsa_test_key_a;
     use crate::x509::extension;
+    use crate::x509::fault::{ExtensionsField, ExtensionsRule};
     use crate::x509::{
         CertSigner, Certificate, DistinguishedName, Extension, GeneralName, Validity,
     };
@@ -699,13 +712,23 @@ mod tests {
         let of = |n: usize| list_of(&unknown[..3 * n]);
         assert_eq!(parse_sct_list(&of(MAX_SCTS)).unwrap().len(), MAX_SCTS);
         assert_eq!(parse_sct_list(&of(MAX_SCTS + 1)).unwrap_err(), too_many);
-        assert_eq!(serialize_sct_list(&[]), Err(Error::Malformed));
-        assert_eq!(parse_sct_list(&[0, 0]).unwrap_err(), Error::Malformed);
+        assert_eq!(
+            serialize_sct_list(&[]),
+            Err(Error::Malformed(Fault::EmptySctList))
+        );
+        assert_eq!(
+            parse_sct_list(&[0, 0]).unwrap_err(),
+            Error::Malformed(Fault::EmptySctList)
+        );
     }
 
     /// The framing of a list around `entries` with theirs.
     fn list_of(entries: &[u8]) -> Vec<u8> {
-        [&wire_len(entries.len()).unwrap()[..], entries].concat()
+        [
+            &wire_len(entries.len(), Fault::SctListLength).unwrap()[..],
+            entries,
+        ]
+        .concat()
     }
 
     /// Each entry stands by itself, so a newer one takes nothing from those beside it
@@ -738,10 +761,65 @@ mod tests {
         assert_eq!(checked.logs, [*log.log.log_id()]);
 
         let mut cut_off = known[..known.len() - 1].to_vec();
-        cut_off[..2].copy_from_slice(&wire_len(known.len() - 3).unwrap());
-        for broken in [&[0, 0][..], &cut_off, &[0, 2, 9]] {
+        cut_off[..2].copy_from_slice(&wire_len(known.len() - 3, Fault::SctEntryLength).unwrap());
+        for (broken, field) in [
+            (&[0, 0][..], SctField::Version),
+            (&cut_off, SctField::Signature),
+            (&[0, 2, 9], SctField::Entry),
+        ] {
+            let fault = Fault::SctShort(field);
             let list = list_of(&[known, broken].concat());
-            assert_eq!(parse_sct_list(&list).unwrap_err(), Error::Malformed);
+            assert_eq!(parse_sct_list(&list).unwrap_err(), Error::Malformed(fault));
+        }
+    }
+
+    /// A list that ends too early says in which part, and one that goes on says after what.
+    /// That there are too many entries is found before the next of them is looked at.
+    #[test]
+    fn a_list_that_is_cut_off_says_where() {
+        let refused = |list: &[u8]| parse_sct_list(list).unwrap_err();
+        let short = |field| Error::Malformed(Fault::SctShort(field));
+        for list in [&[][..], &[0], &[0, 3, 0, 1]] {
+            assert_eq!(refused(list), short(SctField::List), "{list:?}");
+        }
+        let after = Error::Malformed(Fault::SctListTrailing);
+        assert_eq!(refused(&[0, 3, 0, 1, 9, 0]), after);
+
+        let framed = |entry: &[u8]| {
+            let length = wire_len(entry.len(), Fault::SctEntryLength).unwrap();
+            [&length[..], entry].concat()
+        };
+        let parts = [
+            (SctField::Version, vec![0]),
+            (SctField::LogId, vec![7; 32]),
+            (SctField::Timestamp, vec![0; 8]),
+            (SctField::Extensions, vec![0, 1, 5]),
+            (SctField::HashAlgorithm, vec![4]),
+            (SctField::SignatureAlgorithm, vec![3]),
+            (SctField::Signature, vec![0, 1, 9]),
+        ];
+        let mut entry = Vec::new();
+        for (field, part) in parts {
+            for octet in part {
+                assert_eq!(refused(&list_of(&framed(&entry))), short(field));
+                entry.push(octet);
+            }
+        }
+        assert_eq!(parse_sct_list(&list_of(&framed(&entry))).unwrap().len(), 1);
+        entry.push(0);
+        let after = Error::Malformed(Fault::SctTrailing);
+        assert_eq!(refused(&list_of(&framed(&entry))), after);
+
+        let full = [[0, 1, 9]; MAX_SCTS].concat();
+        for (broken, field) in [
+            (&[0][..], SctField::Entry),
+            (&[0, 2, 0], SctField::Entry),
+            (&[0, 0], SctField::Version),
+        ] {
+            let last = list_of(&[&full[3..], broken].concat());
+            assert_eq!(refused(&last), short(field));
+            let one_more = list_of(&[&full[..], broken].concat());
+            assert_eq!(refused(&one_more), Error::LimitExceeded(ParseLimit::Scts));
         }
     }
 
@@ -827,30 +905,39 @@ mod tests {
         sct.extensions.push(42);
         assert_eq!(
             serialize_sct_list(core::slice::from_ref(&sct)),
-            Err(Error::Malformed)
+            Err(Error::Malformed(Fault::SctListLength))
         );
         sct.extensions.push(42);
         assert_eq!(sct.to_bytes().unwrap().len(), max);
         sct.signature.push(42);
-        assert_eq!(sct.to_bytes(), Err(Error::Malformed));
+        assert_eq!(sct.to_bytes(), Err(Error::Malformed(Fault::SctEntryLength)));
         sct.signature.resize(max + 1, 42);
-        assert_eq!(sct.to_bytes(), Err(Error::Malformed));
+        assert_eq!(
+            sct.to_bytes(),
+            Err(Error::Malformed(Fault::SctSignatureLength))
+        );
     }
 
     #[test]
     fn signed_entries_check_their_wire_lengths() {
         let log = make_test_log(b"lengths");
         let mut sct = sign_sct(&log, 1, b"data");
-        assert_eq!(sct.signed_data_for_x509(&[]), Err(Error::Malformed));
+        assert_eq!(
+            sct.signed_data_for_x509(&[]),
+            Err(Error::Malformed(Fault::SctCertificateLength))
+        );
         let entry = vec![0; 1 << 24];
         assert_eq!(
             sct.signed_data_for_precert(b"issuer", &entry),
-            Err(Error::Malformed)
+            Err(Error::Malformed(Fault::SctPrecertificateLength))
         );
         let signed = sct.signed_data_for_x509(&entry[..0x01_0203]).unwrap();
         assert_eq!(&signed[12..15], &[1, 2, 3]);
         sct.extensions.resize(1 << 16, 0);
-        assert_eq!(sct.signed_data_for_x509(b"cert"), Err(Error::Malformed));
+        assert_eq!(
+            sct.signed_data_for_x509(b"cert"),
+            Err(Error::Malformed(Fault::SctExtensionsLength))
+        );
         assert_eq!(
             standalone(&sct, b"cert", &[log.log], &Time::from_unix(1)),
             SctVerification::Malformed
@@ -924,7 +1011,13 @@ mod tests {
         let tbs = straumr_crypto::der::encode_sequence(&tbs);
         let der = [&tbs[..], outer.remaining()].concat();
         let bad = Certificate::from_der(straumr_crypto::der::encode_sequence(&der)).unwrap();
-        assert_eq!(reconstruct_precert_tbs(&bad), Err(Error::Malformed));
+        assert_eq!(
+            reconstruct_precert_tbs(&bad),
+            Err(Error::Malformed(Fault::Extensions(
+                ExtensionsField::Certificate,
+                ExtensionsRule::Duplicate
+            )))
+        );
     }
 
     #[test]

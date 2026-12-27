@@ -176,9 +176,15 @@ fn loopback_identities_are_for_a_time_that_comes() {
     let never = Validity::new(Time::from_unix(2), Time::from_unix(1));
     let set = ParameterSet::MlDsa44;
     let refused = Certificate::loopback_server_with_rng(&never, &[], &mut Untouched);
-    assert!(matches!(refused, Err(Error::Malformed)));
+    assert!(matches!(
+        refused,
+        Err(Error::Malformed(Fault::ValidityOrder))
+    ));
     let refused = Certificate::loopback_mldsa_with_rng(set, &never, &[], &mut Untouched);
-    assert!(matches!(refused, Err(Error::Malformed)));
+    assert!(matches!(
+        refused,
+        Err(Error::Malformed(Fault::ValidityOrder))
+    ));
 
     let names = ["host.test", "::1"];
     let (ec, _) = Certificate::loopback_server_with_rng(&validity(), &names, &mut rng()).unwrap();
@@ -351,7 +357,7 @@ fn an_unreadable_key_usage_is_a_fault_of_mldsa_issuers_only() {
             core::slice::from_ref(&unreadable),
         )
         .unwrap();
-        assert_eq!(root.key_usage(), Err(Error::Malformed));
+        assert_eq!(root.key_usage(), Err(Error::Malformed(Fault::KeyUsageBits)));
         let public = AnyPublicKey::Ecdsa(leaf_key.public_key());
         let leaf =
             Certificate::issue_with_extensions(&issuer, &ca, &ee, &public, &validity(), 2, &[])
@@ -367,10 +373,13 @@ fn an_unreadable_key_usage_is_a_fault_of_mldsa_issuers_only() {
         let chain = [&leaf, &root].map(|cert| cert.to_der().to_vec()).to_vec();
         let identity = Identity::new(chain, SigningKey::Ecdsa(leaf_key.clone())).err();
         if judged {
-            assert_eq!(status, Err(OcspCheckError::X509(Error::Malformed)));
+            assert_eq!(
+                status,
+                Err(OcspCheckError::X509(Error::Malformed(Fault::KeyUsageBits)))
+            );
             let fault = ConfigError::IdentityCertificate {
                 index: 1,
-                cause: Error::Malformed,
+                cause: Error::Malformed(Fault::KeyUsageBits),
             };
             assert_eq!(identity, Some(fault));
         } else {

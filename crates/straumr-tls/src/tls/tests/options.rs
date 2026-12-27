@@ -1777,7 +1777,7 @@ pub(super) fn store_of(crl: Vec<u8>) -> crate::tls::CrlStore {
 #[test]
 fn an_unreadable_stapled_crl_is_refused() {
     use crate::tls::StoreError;
-    use crate::x509::CrlError;
+    use crate::x509::{CrlError, Fault as Rule};
     let s = Stapling::new(b"unreadable-crl-ca");
     let garbage = vec![0x30, 0x00];
     // The outer algorithm is no longer the inner one: the last arc of
@@ -1821,12 +1821,13 @@ fn an_unreadable_stapled_crl_is_refused() {
         body.extend_from_slice(&encode_bit_string(&[]));
         encode_sequence(&body)
     };
-    let malformed = StoreError::Crl(CrlError::Invalid(crate::x509::Error::Malformed));
+    let malformed =
+        |fault| StoreError::Crl(CrlError::Invalid(crate::x509::Error::Malformed(fault)));
 
     let reasons: [&dyn Fn(&StoreError) -> bool; 6] = [
         &|refusal| matches!(refusal, StoreError::Crl(CrlError::Invalid(_))),
-        &|refusal| *refusal == malformed,
-        &|refusal| *refusal == malformed,
+        &|refusal| *refusal == malformed(Rule::CrlWindow),
+        &|refusal| *refusal == malformed(Rule::EmptySignature),
         &|refusal| *refusal == StoreError::Crl(CrlError::AlgorithmMismatch),
         &|refusal| extension(refusal, 28),
         &|refusal| extension(refusal, 99),

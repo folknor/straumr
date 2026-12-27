@@ -75,21 +75,24 @@ impl<'a> Frame<'a> {
         let tbs = Tbs::read(tbs)?;
         let serial = tbs.serial()?;
         if tbs.algorithm != *algorithm {
-            return Err(Error::Malformed);
+            return Err(Error::Malformed(Fault::SignatureAlgorithms));
         }
         let validity = tbs.validity()?;
-        if tbs.issuer == EMPTY_NAME || !validity.is_ordered() {
-            return Err(Error::Malformed);
+        if tbs.issuer == EMPTY_NAME {
+            return Err(NameField::Issuer.breaks(NameRule::Empty));
+        }
+        if !validity.is_ordered() {
+            return Err(Error::Malformed(Fault::ValidityOrder));
         }
         let (common_name, subject_emails) = read_subject(&mut Reader::new(tbs.subject))?;
         if SubjectPublicKeyInfo::from_der(tbs.spki)?.key.is_empty() {
-            return Err(Error::Malformed);
+            return Err(Error::Malformed(Fault::EmptyPublicKey));
         }
         let extensions = tbs.extensions()?;
         if tbs.subject == EMPTY_NAME {
             let names = extensions.get(oid::SUBJECT_ALT_NAME);
             if !names.is_some_and(|names| names.critical) {
-                return Err(Error::Malformed);
+                return Err(Error::Malformed(Fault::EmptySubject));
             }
         }
         Ok(Self {
@@ -133,7 +136,7 @@ pub(in crate::x509::cert) fn check_tbs_for_signing(
 /// it. Not a rule of [`Frame::read_tbs`], since it goes by what extensions say.
 fn check_empty_subject(status: CaStatus, usage: KeyUsage) -> Result<(), Error> {
     if status.needs_subject(usage) {
-        return Err(Error::Malformed);
+        return Err(Error::Malformed(Fault::NamelessAuthority));
     }
     Ok(())
 }
@@ -209,8 +212,8 @@ impl<'a> SubjectAltNames<'a> {
         match form {
             Form::Dns => self.dns.push(dns_san_name(value)?),
             Form::Ip => self.ips.push(ip_san_name(value)?),
-            Form::Email => self.emails.push(ia5_san_name(value)?),
-            Form::Uri => self.uris.push(ia5_san_name(value)?),
+            Form::Email => self.emails.push(ia5_san_name(TextName::Email, value)?),
+            Form::Uri => self.uris.push(ia5_san_name(TextName::Uri, value)?),
             Form::Directory => self.directory.push(directory_san_name(value)?),
             Form::RegisteredId | Form::Other | Form::X400 | Form::EdiParty => {
                 check_unread_name(form, value)?;
@@ -232,7 +235,8 @@ impl<'a> SubjectAltNames<'a> {
         let checked = walk_general_names(der, |form, value| {
             names.add(form, value, false)?;
             if form == Form::Directory {
-                Name::from_der(directory_san_name(value)?)?.check_for_signing()?;
+                Name::from_checked_der(directory_san_name(value)?)
+                    .check_for_signing(NameField::AltName)?;
             }
             Ok(())
         });

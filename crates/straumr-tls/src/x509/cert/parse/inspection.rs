@@ -71,9 +71,12 @@ impl Fields {
     }
 
     fn check_issuer(&self, der: &[u8]) -> Result<(), Error> {
-        *self
-            .issuer_check
-            .get_or_init(|| Name::skip(&mut Reader::new(&der[self.issuer.clone()])))
+        *self.issuer_check.get_or_init(|| {
+            Name::skip(
+                NameField::Issuer,
+                &mut Reader::new(&der[self.issuer.clone()]),
+            )
+        })
     }
 
     pub(super) fn issuer_name(&self, der: &[u8]) -> Result<Name, Error> {
@@ -93,7 +96,10 @@ impl Fields {
     pub(super) fn check_names_and_validity(&self, der: &[u8]) -> Result<(), Error> {
         *self.subject_check.get_or_init(|| {
             self.validity(der)?;
-            Name::skip(&mut Reader::new(&der[self.subject.clone()]))
+            Name::skip(
+                NameField::Subject,
+                &mut Reader::new(&der[self.subject.clone()]),
+            )
         })
     }
 

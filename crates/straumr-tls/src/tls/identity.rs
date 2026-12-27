@@ -8,7 +8,7 @@ use super::signer::HandshakeSigner;
 use super::{CertChain, CrlStore, ProtocolVersion};
 use crate::signature_registry::{SignaturePolicy, Use, find_by_tls_scheme};
 use crate::x509::cert::{ParsedCert, certifies};
-use crate::x509::{Certificate, KeyUsageBit, OcspResponse};
+use crate::x509::{Certificate, Fault, KeyUsageBit, OcspResponse};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use straumr_crypto::ec::BoxedEcdsaPrivateKey;
@@ -212,7 +212,7 @@ impl Identity {
                     if usage.forbidden_for(key).is_some() {
                         return Err(ConfigError::IdentityCertificate {
                             index,
-                            cause: crate::x509::Error::Malformed,
+                            cause: crate::x509::Error::Malformed(Fault::MlDsaKeyUsage),
                         });
                     }
                 }
@@ -682,7 +682,7 @@ mod tests {
             (
                 whole,
                 Ku::KEY_AGREEMENT,
-                fault(1, crate::x509::Error::Malformed),
+                fault(1, crate::x509::Error::Malformed(Fault::MlDsaKeyUsage)),
             ),
             (whole - 1, Ku::KEY_AGREEMENT, None),
         ] {

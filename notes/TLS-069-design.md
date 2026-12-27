@@ -1,7 +1,7 @@
 # TLS and X.509 errors
 
-The design has four links. The first two, local failures and limits, have landed. TLS-006 and
-TLS-069 remain open. Each grammar needs its own review of first faults.
+The design has four links. The first three, local failures, limits and the X.509 grammar, have
+landed. TLS-069 remains open. Each grammar needs its own review of first faults.
 
 ## Rules across links
 
@@ -39,14 +39,26 @@ What the last link must leave alone: the count of extensions comes after the typ
 duplicates, the bound on the cookie extension after the key share and before its form, and the live engine has its
 chance before an undecided client is charged.
 
-## 3. TLS-006, X.509 grammar
+## 3. X.509 grammar (landed)
 
-Replace unit Malformed with `Malformed(Fault)` across inspection, strict
-readers, builders and conversions. Preserve lazy inspection and the separate
-strict path of f790a1d, cause handling of c4741e8, and duplicate-before-limit
-order for X.509 extensions. Check the SCT list's TLS cursor boundary and the
-certificate and issuer candidate conversions. Pin the precise rule through
-the wrappers, including Limbo expectations. A builder can also fail here.
+`x509::Error::Malformed(Fault)` names the rule, in `x509/fault.rs`. `Fault` is `Copy`, closed inside the
+crate and non-exhaustive outside, has a sentence for `Display`, holds nothing of the peer's, and is no
+`std::error::Error` and so no `source()`. A rule with one field is one flat variant. A grammar that
+several fields share is a pair of field and rule, such as `Name(NameField, NameRule)`.
+
+What the last link can take over from it:
+
+- The shared reader gets the field as an argument from its caller and puts it into the error once.
+  Nobody renames it later, neither an accessor nor a cache. So `subject()` can answer with a rule about the
+  issuer, which it read first.
+- One macro makes the text of a unit variant its rustdoc as well as its `Display`. A variant with fields has both.
+- A helper that can break one rule only returns an `Option` or the bare rule, and its caller makes
+  the error. That is how the order of the checks stays visible at the site.
+- `x509/sct.rs` reads with the cursor of the TLS codec and maps each read by itself (`short(SctField)`). That
+  holds because `take`, `u8` and `vec_u16` fail for nothing but a lack of bytes, and trailing bytes are
+  asked for with `is_empty`. A cursor that is told its field can replace `short`.
+- `CertificateRejection::Malformed` in the diagnostics stays a bare class. The exact rule is in
+  the returned error, if there is one: that of an intermediate that is skipped on the way to a good path is told nowhere.
 
 ## 4. TLS-069, TLS grammar
 

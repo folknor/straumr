@@ -16,7 +16,7 @@
 //! §8.1 lets it differ).
 
 use super::SignatureAlgorithm;
-use crate::x509::{Error, SignatureParams};
+use crate::x509::{Error, Fault, SignatureParams};
 use straumr_crypto::algorithm_oid;
 use straumr_crypto::der::Oid;
 use straumr_crypto::hash::{HashId, IdentifiedDigest};
@@ -99,6 +99,11 @@ fn rsa_key(key: &AnyPublicKey, use_: KeyUse) -> Result<&BoxedRsaPublicKey, Error
     }
 }
 
+/// For a length of the salt that no modulus has room for.
+fn no_salt(_: core::num::TryFromIntError) -> Error {
+    Error::Malformed(Fault::PssParameters)
+}
+
 /// Bind the key check and verification to the same digest, MGF and salt.
 fn verify_pss<D: IdentifiedDigest, M: IdentifiedDigest>(
     key: &AnyPublicKey,
@@ -110,7 +115,7 @@ fn verify_pss<D: IdentifiedDigest, M: IdentifiedDigest>(
     let spec = PssSpec::<Mgf1Scheme<D, M>>::new(salt);
     // The key restricts a minimum. The signature fixes an exact length,
     // including when its profile selects the digest width.
-    let salt_len = u32::try_from(spec.salt_len()).map_err(|_| Error::Malformed)?;
+    let salt_len = u32::try_from(spec.salt_len()).map_err(no_salt)?;
     let key = rsa_key(
         key,
         KeyUse::Pss {
@@ -172,7 +177,7 @@ macro_rules! rsa_pss_entry {
                 if p.hash != <$digest as IdentifiedDigest>::ID || p.trailer_field != 1 {
                     return Err(Error::UnsupportedAlgorithm);
                 }
-                let salt = PssSalt::Exact(usize::try_from(p.salt_len).map_err(|_| Error::Malformed)?);
+                let salt = PssSalt::Exact(usize::try_from(p.salt_len).map_err(no_salt)?);
                 straumr_crypto::with_digest!(p.mgf1_hash, M => {
                     verify_pss::<$digest, M>(key, $rsae, salt, message, signature)
                 })

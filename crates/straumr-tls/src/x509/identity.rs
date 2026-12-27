@@ -1,6 +1,7 @@
 //! Application-facing certificate helpers.
 use super::{
-    CertSigner, Certificate, DistinguishedName, Error, KeyUsageBits, Validity, extension, oid,
+    CertSigner, Certificate, DistinguishedName, Error, Fault, KeyUsageBits, Validity, extension,
+    oid,
 };
 use alloc::{string::ToString, vec, vec::Vec};
 use core::net::Ipv4Addr;
@@ -108,7 +109,7 @@ fn loopback_extensions(
 ) -> Result<Vec<super::Extension>, Error> {
     // Before anything is drawn for it. It is refused on issuing in any case.
     if !validity.is_ordered() {
-        return Err(Error::Malformed);
+        return Err(Error::Malformed(Fault::ValidityOrder));
     }
     let mut hosts = vec!["127.0.0.1"];
     hosts.extend_from_slice(extra_names);

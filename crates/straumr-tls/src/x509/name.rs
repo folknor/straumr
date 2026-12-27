@@ -3,6 +3,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use super::fault::{NameField, NameRule, PartyNameRule};
 use super::{Error, oid};
 use straumr_crypto::der::{
     Oid, Reader, encode_oid, encode_sequence, encode_string, encode_tlv, is_canonical_bit_string,
@@ -29,8 +30,13 @@ pub struct Name {
 impl Name {
     /// Reads one DER `Name` with nothing after it.
     pub fn from_der(der: &[u8]) -> Result<Self, Error> {
+        Self::from_field(NameField::Name, der)
+    }
+
+    /// [`from_der`](Self::from_der) for whoever knows where the name stands.
+    pub(crate) fn from_field(field: NameField, der: &[u8]) -> Result<Self, Error> {
         let mut reader = Reader::new(der);
-        Self::skip(&mut reader)?;
+        Self::skip(field, &mut reader)?;
         reader.finish()?;
         Ok(Self::from_checked_der(der))
     }
@@ -41,14 +47,14 @@ impl Name {
     }
 
     /// Reads the `Name` that comes next in `reader`.
-    pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Self, Error> {
-        Self::from_der(reader.read_element()?)
+    pub(crate) fn decode(field: NameField, reader: &mut Reader<'_>) -> Result<Self, Error> {
+        Self::from_field(field, reader.read_element()?)
     }
 
     /// Reads past one `Name` with the checks of [`Self::from_der`], for whoever
     /// only has to refuse a malformed one.
-    pub(crate) fn skip(reader: &mut Reader<'_>) -> Result<(), Error> {
-        walk(reader, |_, _| Ok(()))
+    pub(crate) fn skip(field: NameField, reader: &mut Reader<'_>) -> Result<(), Error> {
+        walk(field, reader, |_, _| Ok(()))
     }
 
     /// The DER encoding.
@@ -65,10 +71,10 @@ impl Name {
     /// of them. It names nobody, and unlike an empty one it does not say so: a
     /// `subjectAltName` cannot stand in for it, and it falls under constraints on
     /// names. See [`walk`] for why it can be read.
-    pub(crate) fn check_for_signing(&self) -> Result<(), Error> {
+    pub(crate) fn check_for_signing(&self, field: NameField) -> Result<(), Error> {
         let blank = |a: NameAttribute<'_>| matches!(a.value(), NameValue::Text(t) if is_blank(&t));
         if !self.is_empty() && self.attributes().all(blank) {
-            return Err(Error::Malformed);
+            return Err(field.breaks(NameRule::Blank));
         }
         Ok(())
     }
@@ -77,13 +83,17 @@ impl Name {
     /// attributes. Nearly always that is one.
     pub fn rdns(&self) -> impl Iterator<Item = Vec<NameAttribute<'_>>> {
         let mut rdns: Vec<Vec<NameAttribute<'_>>> = Vec::new();
-        walk(&mut Reader::new(&self.der), |rdn, attribute| {
-            if rdn == rdns.len() {
-                rdns.push(Vec::new());
-            }
-            rdns[rdn].push(attribute);
-            Ok(())
-        })
+        walk(
+            NameField::Name,
+            &mut Reader::new(&self.der),
+            |rdn, attribute| {
+                if rdn == rdns.len() {
+                    rdns.push(Vec::new());
+                }
+                rdns[rdn].push(attribute);
+                Ok(())
+            },
+        )
         .expect("a name is read when it is made");
         rdns.into_iter()
     }
@@ -155,33 +165,43 @@ impl core::fmt::Debug for NameAttribute<'_> {
 pub trait ToName: sealed::Sealed {
     /// The name. It fails for a [`DistinguishedName`] with a part that is blank or
     /// has a character that its attribute cannot hold.
-    fn to_name(&self) -> Result<Name, Error>;
+    fn to_name(&self) -> Result<Name, Error> {
+        self.to_field(NameField::Name)
+    }
 }
 
 mod sealed {
-    pub trait Sealed {}
-    impl Sealed for super::Name {}
-    impl Sealed for super::DistinguishedName {}
-    impl<T: Sealed + ?Sized> Sealed for &T {}
-}
+    use super::{DistinguishedName, Error, Name, NameField};
 
-impl ToName for Name {
-    fn to_name(&self) -> Result<Name, Error> {
-        Ok(self.clone())
+    pub trait Sealed {
+        /// The name for this field, which is what an error speaks of.
+        fn to_field(&self, field: NameField) -> Result<Name, Error>;
+    }
+
+    impl Sealed for Name {
+        fn to_field(&self, _: NameField) -> Result<Name, Error> {
+            Ok(self.clone())
+        }
+    }
+
+    impl Sealed for DistinguishedName {
+        fn to_field(&self, field: NameField) -> Result<Name, Error> {
+            self.write(field)
+        }
+    }
+
+    impl<T: Sealed + ?Sized> Sealed for &T {
+        fn to_field(&self, field: NameField) -> Result<Name, Error> {
+            (**self).to_field(field)
+        }
     }
 }
 
-impl ToName for DistinguishedName {
-    fn to_name(&self) -> Result<Name, Error> {
-        DistinguishedName::to_name(self)
-    }
-}
+impl ToName for Name {}
 
-impl<T: ToName + ?Sized> ToName for &T {
-    fn to_name(&self) -> Result<Name, Error> {
-        (**self).to_name()
-    }
-}
+impl ToName for DistinguishedName {}
+
+impl<T: ToName + ?Sized> ToName for &T {}
 
 /// The common parts of a new name, to write a [`Name`] from. Each takes a
 /// relative distinguished name of its own, in the order of the fields here.
@@ -254,6 +274,10 @@ impl DistinguishedName {
     /// space (RFC 5280 appendix A.1 asks for a character at least). Leave such a
     /// part `None`.
     pub fn to_name(&self) -> Result<Name, Error> {
+        self.write(NameField::Name)
+    }
+
+    fn write(&self, field: NameField) -> Result<Name, Error> {
         let parts = [
             &self.country,
             &self.organization,
@@ -262,9 +286,9 @@ impl DistinguishedName {
             &self.email_address,
         ];
         if parts.into_iter().flatten().any(|part| is_blank(part)) {
-            return Err(Error::Malformed);
+            return Err(field.breaks(NameRule::BlankPart));
         }
-        Name::from_der(&self.to_der())
+        Name::from_field(field, &self.to_der())
     }
 
     /// The DER of it, whether or not it can be read again.
@@ -295,16 +319,17 @@ impl DistinguishedName {
 pub(crate) fn read_subject(
     reader: &mut Reader<'_>,
 ) -> Result<(Option<String>, Vec<String>), Error> {
+    let field = NameField::Subject;
     let mut common_name = None;
     let mut emails = Vec::new();
-    walk(reader, |_, attribute| {
+    walk(field, reader, |_, attribute| {
+        let text = || {
+            decode_directory_string(attribute.tag, attribute.contents)
+                .map_err(|fault| field.breaks(fault.in_name()))
+        };
         match attribute.oid {
-            oid::COMMON_NAME => {
-                common_name = Some(decode_directory_string(attribute.tag, attribute.contents)?);
-            }
-            oid::EMAIL_ADDRESS => {
-                emails.push(decode_directory_string(attribute.tag, attribute.contents)?);
-            }
+            oid::COMMON_NAME => common_name = Some(text()?),
+            oid::EMAIL_ADDRESS => emails.push(text()?),
             _ => {}
         }
         Ok(())
@@ -326,6 +351,7 @@ pub(crate) fn read_subject(
 /// count it like any other. What is signed here is held to more, see
 /// [`Name::check_for_signing`].
 fn walk<'a>(
+    field: NameField,
     reader: &mut Reader<'a>,
     mut f: impl FnMut(usize, NameAttribute<'a>) -> Result<(), Error>,
 ) -> Result<(), Error> {
@@ -338,7 +364,7 @@ fn walk<'a>(
         // make two differently named certificates look the same.
         let mut set = seq.read_set_of()?;
         if set.is_empty() {
-            return Err(Error::Malformed);
+            return Err(field.breaks(NameRule::EmptyRdn));
         }
         while !set.is_empty() {
             let mut atv = set.read_sequence()?;
@@ -349,17 +375,18 @@ fn walk<'a>(
             // Strict DER: exactly `SEQUENCE { type, value }`.
             atv.finish()?;
             let kind = match ValueKind::of(oid, value_der[0]) {
-                Err(Error::UnsupportedName) => {
+                Err(NoValue::Unsupported) => {
                     unsupported = true;
                     continue;
                 }
-                kind => kind?,
+                Err(NoValue::NotText) => return Err(field.breaks(NameRule::NotText)),
+                Ok(kind) => kind,
             };
             let (tag, contents) = Reader::new(value_der).read_any()?;
             match kind {
-                ValueKind::Text => check_text(tag, contents)?,
+                ValueKind::Text => check_text(tag, contents).map_err(|rule| field.breaks(rule))?,
                 ValueKind::Bits if is_canonical_bit_string(contents) => {}
-                ValueKind::Bits => return Err(Error::Malformed),
+                ValueKind::Bits => return Err(field.breaks(NameRule::BitString)),
             }
             f(
                 rdn,
@@ -383,7 +410,7 @@ fn walk<'a>(
 /// Control characters have no place in a name. They allow spoofing and log
 /// injection where it is shown. Issuer and subject are linked by their raw
 /// bytes and do not depend on this.
-fn check_text(tag: u8, value: &[u8]) -> Result<(), Error> {
+fn check_text(tag: u8, value: &[u8]) -> Result<(), NameRule> {
     let mut control = false;
     if matches!(
         tag,
@@ -394,10 +421,11 @@ fn check_text(tag: u8, value: &[u8]) -> Result<(), Error> {
         // (`char::is_control`, category Cc) are C0 and DEL.
         control = value.iter().any(|&b| b < 0x20 || b == 0x7f);
     } else {
-        for_each_directory_char(tag, value, |c| control |= c.is_control())?;
+        for_each_directory_char(tag, value, |c| control |= c.is_control())
+            .map_err(NoString::in_name)?;
     }
     if control {
-        return Err(Error::Malformed);
+        return Err(NameRule::Control);
     }
     Ok(())
 }
@@ -416,8 +444,16 @@ enum ValueKind {
     Bits,
 }
 
+/// Why a value has no [`ValueKind`].
+enum NoValue {
+    /// The attribute is a string, and this is none.
+    NotText,
+    /// Nobody here knows the type.
+    Unsupported,
+}
+
 impl ValueKind {
-    fn of(oid: Oid<'_>, tag: u8) -> Result<Self, Error> {
+    fn of(oid: Oid<'_>, tag: u8) -> Result<Self, NoValue> {
         match (oid, tag) {
             (
                 _,
@@ -437,8 +473,8 @@ impl ValueKind {
                 | oid::COUNTRY
                 | oid::EMAIL_ADDRESS,
                 _,
-            ) => Err(Error::Malformed),
-            _ => Err(Error::UnsupportedName),
+            ) => Err(NoValue::NotText),
+            _ => Err(NoValue::Unsupported),
         }
     }
 }
@@ -465,11 +501,12 @@ impl core::fmt::Debug for NameValue<'_> {
 }
 
 impl<'a> NameValue<'a> {
-    pub(crate) fn decode(oid: Oid<'_>, tag: u8, value: &'a [u8]) -> Result<Self, Error> {
-        Self::read(ValueKind::of(oid, tag)?, tag, value)
+    /// The value of an attribute of this type, if it can be read.
+    pub(crate) fn decode(oid: Oid<'_>, tag: u8, value: &'a [u8]) -> Option<Self> {
+        Self::read(ValueKind::of(oid, tag).ok()?, tag, value).ok()
     }
 
-    fn read(kind: ValueKind, tag: u8, value: &'a [u8]) -> Result<Self, Error> {
+    fn read(kind: ValueKind, tag: u8, value: &'a [u8]) -> Result<Self, NoString> {
         Ok(match kind {
             ValueKind::Text => Self::Text(decode_directory_string(tag, value)?),
             ValueKind::Bits => Self::Bits(value),
@@ -477,11 +514,30 @@ impl<'a> NameValue<'a> {
     }
 }
 
+/// Why some bytes are no directory string.
+#[derive(Clone, Copy, Debug)]
+enum NoString {
+    /// The tag is of no type of string that is read here.
+    Type,
+    /// They are nothing that a string of this type can hold.
+    Encoding,
+}
+
+impl NoString {
+    /// The rule that a name breaks with it.
+    fn in_name(self) -> NameRule {
+        match self {
+            Self::Type => NameRule::NotText,
+            Self::Encoding => NameRule::Encoding,
+        }
+    }
+}
+
 /// Decodes an X.501 attribute value according to its ASN.1 string `tag`,
 /// transcoding the wide string types to `String` rather than reinterpreting
 /// their raw bytes as UTF-8 (which would silently mis-render and enable
 /// display spoofing). Unrecognized / non-string tags are rejected.
-fn decode_directory_string(tag: u8, value: &[u8]) -> Result<String, Error> {
+fn decode_directory_string(tag: u8, value: &[u8]) -> Result<String, NoString> {
     let mut s = String::new();
     for_each_directory_char(tag, value, |c| s.push(c))?;
     Ok(s)
@@ -490,22 +546,32 @@ fn decode_directory_string(tag: u8, value: &[u8]) -> Result<String, Error> {
 /// Checks a `DirectoryString` that nobody reads: one of its five types, with at
 /// least one character. As in a [`Name`] there is no control character, and a
 /// PrintableString can have the characters that issuers put there regardless.
-pub(crate) fn check_directory_string(tag: u8, value: &[u8]) -> Result<(), Error> {
-    let mut bad = tag == tag::IA5_STRING || value.is_empty();
+pub(crate) fn check_directory_string(tag: u8, value: &[u8]) -> Result<(), PartyNameRule> {
+    let mut broken = if tag == tag::IA5_STRING {
+        Some(PartyNameRule::Type)
+    } else {
+        value.is_empty().then_some(PartyNameRule::Empty)
+    };
     for_each_directory_char(tag, value, |c| {
-        // A BMPString has no surrogate pairs.
-        bad |= c.is_control() || (tag == tag::BMP_STRING && c > '\u{ffff}');
+        let rule = if c.is_control() {
+            Some(PartyNameRule::Control)
+        } else {
+            // A BMPString has no surrogate pairs.
+            (tag == tag::BMP_STRING && c > '\u{ffff}').then_some(PartyNameRule::Supplementary)
+        };
+        broken = broken.or(rule);
+    })
+    .map_err(|fault| match fault {
+        NoString::Type => PartyNameRule::Type,
+        NoString::Encoding => PartyNameRule::Encoding,
     })?;
-    if bad {
-        return Err(Error::Malformed);
-    }
-    Ok(())
+    broken.map_or(Ok(()), Err)
 }
 
 /// The decoding behind [`decode_directory_string`]: feeds each character of
 /// the attribute value to `f`, or fails on a malformed value or an
 /// unaccepted tag. Shared with [`check_text`], which builds no string.
-fn for_each_directory_char(tag: u8, value: &[u8], mut f: impl FnMut(char)) -> Result<(), Error> {
+fn for_each_directory_char(tag: u8, value: &[u8], mut f: impl FnMut(char)) -> Result<(), NoString> {
     match tag {
         // Both are repertoires within ASCII. A byte above it has no meaning
         // there, and one reader takes it for UTF-8 and another for Latin-1.
@@ -513,13 +579,13 @@ fn for_each_directory_char(tag: u8, value: &[u8], mut f: impl FnMut(char)) -> Re
         // `@`, `&` and `_` into it, which everybody reads the same way.
         tag::PRINTABLE_STRING | tag::IA5_STRING => {
             if !value.is_ascii() {
-                return Err(Error::Malformed);
+                return Err(NoString::Encoding);
             }
             value.iter().for_each(|&b| f(b as char));
         }
         tag::UTF8_STRING => {
             core::str::from_utf8(value)
-                .map_err(|_| Error::Malformed)?
+                .map_err(|_| NoString::Encoding)?
                 .chars()
                 .for_each(f);
         }
@@ -527,7 +593,7 @@ fn for_each_directory_char(tag: u8, value: &[u8], mut f: impl FnMut(char)) -> Re
         // ill-formed (lone-surrogate) sequence.
         tag::BMP_STRING => {
             if !value.len().is_multiple_of(2) {
-                return Err(Error::Malformed);
+                return Err(NoString::Encoding);
             }
             let units = value
                 .as_chunks::<2>()
@@ -536,18 +602,18 @@ fn for_each_directory_char(tag: u8, value: &[u8], mut f: impl FnMut(char)) -> Re
                 .copied()
                 .map(u16::from_be_bytes);
             for c in char::decode_utf16(units) {
-                f(c.map_err(|_| Error::Malformed)?);
+                f(c.map_err(|_| NoString::Encoding)?);
             }
         }
         // UniversalString: UTF-32BE scalar values. Reject lengths that aren't a
         // multiple of four and any value that isn't a valid Unicode scalar.
         tag::UNIVERSAL_STRING => {
             if !value.len().is_multiple_of(4) {
-                return Err(Error::Malformed);
+                return Err(NoString::Encoding);
             }
             for &c in value.as_chunks::<4>().0 {
                 let cp = u32::from_be_bytes(c);
-                f(char::from_u32(cp).ok_or(Error::Malformed)?);
+                f(char::from_u32(cp).ok_or(NoString::Encoding)?);
             }
         }
         // TeletexString (T.61) has no single portable mapping; in practice CAs
@@ -556,7 +622,7 @@ fn for_each_directory_char(tag: u8, value: &[u8], mut f: impl FnMut(char)) -> Re
         // multi-byte charset or treating it as UTF-8.
         tag::TELETEX_STRING => value.iter().for_each(|&b| f(b as char)),
         // Any other tag is not a directory string we accept.
-        _ => return Err(Error::Malformed),
+        _ => return Err(NoString::Type),
     }
     Ok(())
 }
@@ -570,9 +636,10 @@ fn rdn(attr_oid: Oid<'_>, value_tag: u8, value: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::x509::Fault;
 
     fn decode(reader: &mut Reader<'_>) -> Result<Name, Error> {
-        Name::decode(reader)
+        Name::decode(NameField::Subject, reader)
     }
 
     /// The text of the last attribute of this type.
@@ -628,7 +695,7 @@ mod tests {
             let mut b = Reader::new(der);
             let mut c = Reader::new(der);
             let d = decode(&mut a);
-            let s = Name::skip(&mut b);
+            let s = Name::skip(NameField::Subject, &mut b);
             let subject = read_subject(&mut c);
             assert_eq!(d.is_ok(), s.is_ok(), "name {der:02x?}");
             assert_eq!(subject.as_ref().err(), s.as_ref().err());
@@ -679,15 +746,63 @@ mod tests {
             (UID, tag::BIT_STRING, &[0, 0x80][..], Ok(())),
             (UID, tag::BIT_STRING, &[7, 0x80], Ok(())),
             (UID, tag::BIT_STRING, &[0], Ok(())),
-            (UID, tag::BIT_STRING, &[7, 0x81], Err(Error::Malformed)),
-            (UID, tag::BIT_STRING, &[8, 0], Err(Error::Malformed)),
-            (UID, tag::BIT_STRING, &[1], Err(Error::Malformed)),
-            (UID, tag::BIT_STRING, &[], Err(Error::Malformed)),
+            (
+                UID,
+                tag::BIT_STRING,
+                &[7, 0x81],
+                Err(Error::Malformed(Fault::Name(
+                    NameField::Name,
+                    NameRule::BitString,
+                ))),
+            ),
+            (
+                UID,
+                tag::BIT_STRING,
+                &[8, 0],
+                Err(Error::Malformed(Fault::Name(
+                    NameField::Name,
+                    NameRule::BitString,
+                ))),
+            ),
+            (
+                UID,
+                tag::BIT_STRING,
+                &[1],
+                Err(Error::Malformed(Fault::Name(
+                    NameField::Name,
+                    NameRule::BitString,
+                ))),
+            ),
+            (
+                UID,
+                tag::BIT_STRING,
+                &[],
+                Err(Error::Malformed(Fault::Name(
+                    NameField::Name,
+                    NameRule::BitString,
+                ))),
+            ),
             (UID, tag::UTF8_STRING, b"as text", Ok(())),
-            (UID, tag::UTF8_STRING, b"\n", Err(Error::Malformed)),
+            (
+                UID,
+                tag::UTF8_STRING,
+                b"\n",
+                Err(Error::Malformed(Fault::Name(
+                    NameField::Name,
+                    NameRule::Control,
+                ))),
+            ),
             (UID, tag::INTEGER, &[1], Err(Error::UnsupportedName)),
             (PRIVATE, tag::UTF8_STRING, b"text", Ok(())),
-            (PRIVATE, tag::UTF8_STRING, b"\xff", Err(Error::Malformed)),
+            (
+                PRIVATE,
+                tag::UTF8_STRING,
+                b"\xff",
+                Err(Error::Malformed(Fault::Name(
+                    NameField::Name,
+                    NameRule::Encoding,
+                ))),
+            ),
             (
                 PRIVATE,
                 tag::BIT_STRING,
@@ -699,13 +814,19 @@ mod tests {
                 oid::COMMON_NAME,
                 tag::BIT_STRING,
                 &[0, 1],
-                Err(Error::Malformed),
+                Err(Error::Malformed(Fault::Name(
+                    NameField::Name,
+                    NameRule::NotText,
+                ))),
             ),
             (
                 oid::EMAIL_ADDRESS,
                 tag::OCTET_STRING,
                 b"a@b",
-                Err(Error::Malformed),
+                Err(Error::Malformed(Fault::Name(
+                    NameField::Name,
+                    NameRule::NotText,
+                ))),
             ),
         ] {
             let der = name_with(id, tag_byte, value);
@@ -760,14 +881,29 @@ mod tests {
         };
         let far = high(POSTAL_ADDRESS, &[0x9f, 0x1f, 1, 0]);
         assert_eq!(read(&[&far, &good]), Some(Error::UnsupportedName));
-        for bad in [
-            high(oid::COMMON_NAME, &[0x9f, 0x1f, 1, 0]),
-            encode_tlv(tag::SET, &[]),
-            one(oid::COMMON_NAME, tag::UTF8_STRING, b"\n"),
-            one(oid::X500_UNIQUE_IDENTIFIER, tag::BIT_STRING, &[8, 0]),
+        for (bad, rule) in [
+            (
+                high(oid::COMMON_NAME, &[0x9f, 0x1f, 1, 0]),
+                NameRule::NotText,
+            ),
+            (encode_tlv(tag::SET, &[]), NameRule::EmptyRdn),
+            (
+                one(oid::COMMON_NAME, tag::UTF8_STRING, b"\n"),
+                NameRule::Control,
+            ),
+            (
+                one(oid::X500_UNIQUE_IDENTIFIER, tag::BIT_STRING, &[8, 0]),
+                NameRule::BitString,
+            ),
         ] {
-            assert_eq!(read(&[&foreign, &bad]), Some(Error::Malformed));
-            assert_eq!(read(&[&bad, &foreign]), Some(Error::Malformed));
+            assert_eq!(
+                read(&[&foreign, &bad]),
+                Some(Error::Malformed(Fault::Name(NameField::Name, rule)))
+            );
+            assert_eq!(
+                read(&[&bad, &foreign]),
+                Some(Error::Malformed(Fault::Name(NameField::Name, rule)))
+            );
         }
     }
 
@@ -862,18 +998,30 @@ mod tests {
                 .ends_with(&encode_string(tag::IA5_STRING, "alice@example.com"))
         );
         assert!(DistinguishedName::new().to_name().unwrap().is_empty());
-        for bad in [
-            DistinguishedName::common_name("two\nlines"),
-            DistinguishedName::new().with_country("\u{d8}"),
-            DistinguishedName::new().with_email_address("a@b\u{fc}cher.example"),
-            DistinguishedName::common_name(""),
-            DistinguishedName::common_name(" \u{a0}"),
-            dn.clone().with_country(""),
-            dn.clone().with_organization(""),
-            dn.clone().with_organizational_unit(" "),
-            dn.with_email_address(""),
+        use NameRule::{BlankPart, Control, Encoding};
+        let cn = DistinguishedName::common_name;
+        for (bad, rule) in [
+            (cn("two\nlines"), Control),
+            (DistinguishedName::new().with_country("\u{d8}"), Encoding),
+            (
+                DistinguishedName::new().with_email_address("a@b\u{fc}cher.example"),
+                Encoding,
+            ),
+            (cn(""), BlankPart),
+            (cn(" \u{a0}"), BlankPart),
+            (dn.clone().with_country(""), BlankPart),
+            (dn.clone().with_organization(""), BlankPart),
+            (dn.clone().with_organizational_unit(" "), BlankPart),
+            (dn.with_email_address(""), BlankPart),
         ] {
-            assert!(bad.to_name().is_err(), "{bad:?}");
+            // Whoever writes it for a field hears of the field.
+            let named = |field| Err(Error::Malformed(Fault::Name(field, rule)));
+            assert_eq!(bad.to_name(), named(NameField::Name));
+            for written in [&bad as &dyn ToName, &&bad] {
+                assert_eq!(ToName::to_name(written), named(NameField::Name));
+                let subject = written.to_field(NameField::Subject);
+                assert_eq!(subject, named(NameField::Subject));
+            }
         }
     }
 
@@ -899,14 +1047,24 @@ mod tests {
             read(&[&cn(tag::UNIVERSAL_STRING, &[0, 0, 0, b' '])]),
         ] {
             assert!(!blank.is_empty());
-            assert_eq!(blank.check_for_signing(), Err(Error::Malformed));
+            assert_eq!(
+                blank.check_for_signing(NameField::Issuer),
+                Err(Error::Malformed(Fault::Name(
+                    NameField::Issuer,
+                    NameRule::Blank
+                )))
+            );
         }
         for named in [
             read(&[]),
             read(&[&one(oid::ORGANIZATION, tag::UTF8_STRING, b"Corp"), &empty]),
             read(&[&one(UID, tag::BIT_STRING, &[0])]),
         ] {
-            assert_eq!(named.check_for_signing(), Ok(()), "{named:?}");
+            assert_eq!(
+                named.check_for_signing(NameField::Issuer),
+                Ok(()),
+                "{named:?}"
+            );
         }
     }
 

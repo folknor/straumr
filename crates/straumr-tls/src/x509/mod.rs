@@ -19,11 +19,11 @@ macro_rules! byte_enum {
 
         impl $name {
             $(#[$method])*
-            $vis fn $decode(byte: u8) -> Result<Self, Error> {
+            $vis fn $decode(byte: u8) -> Option<Self> {
                 $(if byte == Self::$variant as u8 {
-                    return Ok(Self::$variant);
+                    return Some(Self::$variant);
                 })*
-                Err(Error::Malformed)
+                None
             }
         }
     };
@@ -36,6 +36,7 @@ pub(crate) mod cert;
 mod crl;
 mod csr;
 pub mod extension;
+pub mod fault;
 pub(crate) mod limits;
 mod name;
 mod name_constraints;
@@ -57,6 +58,7 @@ pub use extension::{
     ExtendedKeyUsage, Extension, GeneralName, KeyPurpose, KeyUsage, KeyUsageBit, KeyUsageBits,
     PolicyOid,
 };
+pub use fault::Fault;
 pub use name::{DistinguishedName, Name, NameAttribute, NameValue, ToName};
 pub(crate) use name::{EMPTY_NAME, check_directory_string, read_subject};
 pub use name_constraints::{
@@ -101,8 +103,10 @@ pub enum Error {
     /// The [`SignaturePolicy`](crate::signature_registry::SignaturePolicy) does not permit a
     /// key of this kind or size. No signature was checked with it.
     DisallowedKey,
-    /// A structural problem in the certificate.
-    Malformed,
+    /// A certificate, a request, a CRL, an OCSP response or a list of SCTs, or what was given
+    /// to write one from, breaks this rule. A failure of the DER reader is [`Der`](Self::Der). Some rules here are
+    /// of DER too, where the reader of the structure checks them.
+    Malformed(Fault),
     /// It has more entries of a kind than this crate reads, which says nothing
     /// about whether it is sound.
     LimitExceeded(ParseLimit),
@@ -157,7 +161,8 @@ impl From<straumr_crypto::keys::PublicKeyError> for Error {
             PublicKeyError::Ec(cause) => Error::Ec(cause),
             PublicKeyError::MlDsa(cause) => Error::MlDsa(cause),
             PublicKeyError::UnsupportedAlgorithm => Error::UnsupportedAlgorithm,
-            PublicKeyError::Malformed => Error::Malformed,
+            // It does not say which rule.
+            PublicKeyError::Malformed => Error::Malformed(Fault::PublicKey),
         }
     }
 }
@@ -177,7 +182,7 @@ impl core::fmt::Display for Error {
                 f.write_str("the signature policy does not permit the signature algorithm")
             }
             Error::DisallowedKey => f.write_str("the signature policy does not permit the key"),
-            Error::Malformed => f.write_str("malformed X.509 structure"),
+            Error::Malformed(fault) => core::fmt::Display::fmt(fault, f),
             Error::LimitExceeded(limit) => f.write_str(match limit {
                 ParseLimit::Extensions => "more X.509 extensions than are read",
                 ParseLimit::CertificatePolicies => "more certificate policies than are read",

@@ -1403,7 +1403,11 @@ mod tests {
         // It lists 42, and is signed as it is, whatever its number.
         let list = |number: Option<&[u8]>, spoiled: bool| {
             let algorithm = signer.algorithm_identifier();
-            let date = |year| Time::utc(year, 1, 1, 0, 0, 0).to_der_choice().unwrap();
+            let date = |year| {
+                Time::utc(year, 1, 1, 0, 0, 0)
+                    .to_der_choice(crate::x509::fault::TimeField::Time)
+                    .unwrap()
+            };
             let entry = encode_sequence(&[encode_integer(&[42]), date(2026)].concat());
             let mut tbs = [
                 encode_integer(&[1]),
@@ -2284,7 +2288,9 @@ mod tests {
         let algid_sha1 = algorithm_identifier(algorithm_oid::SHA1_WITH_RSA, true);
         // Revoked-certificates SEQUENCE: one entry { serial=99, revoked_at }.
         let serial = straumr_crypto::der::encode_integer(&[99]);
-        let revoked_at = Time::utc(2026, 1, 2, 0, 0, 0).to_der_choice().unwrap();
+        let revoked_at = Time::utc(2026, 1, 2, 0, 0, 0)
+            .to_der_choice(crate::x509::fault::TimeField::Time)
+            .unwrap();
         let entry = encode_sequence(&[serial, revoked_at].concat());
         // Build the TBS body manually so we can splice in a revoked entry
         // (the in-tree `CrlBuilder` always uses the signer's chosen algid,
@@ -2294,7 +2300,11 @@ mod tests {
         body.extend_from_slice(&straumr_crypto::der::encode_integer(&[1])); // version v2
         body.extend_from_slice(&algid_sha1);
         body.extend_from_slice(&ca_name.to_der());
-        body.extend_from_slice(&Time::utc(2026, 1, 1, 0, 0, 0).to_der_choice().unwrap());
+        body.extend_from_slice(
+            &Time::utc(2026, 1, 1, 0, 0, 0)
+                .to_der_choice(crate::x509::fault::TimeField::Time)
+                .unwrap(),
+        );
         body.extend_from_slice(&encode_sequence(&entry));
         // crlExtensions [0] { cRLNumber 1 }.
         body.extend_from_slice(&[

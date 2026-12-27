@@ -460,14 +460,14 @@ fn dn_rdns(name_der: &[u8]) -> Directory<'_> {
             atv.finish().ok()?;
             // Framed already, so what fails here is a tag number that no known type has.
             let value = straumr_crypto::der::Reader::new(der).read_any();
-            let value = value.map(|(t, v)| NameValue::decode(ty, t, v));
+            let value = value.ok().and_then(|(t, v)| NameValue::decode(ty, t, v));
             atvs.push(Attribute {
                 oid: ty,
                 der,
                 value: match value {
-                    Ok(Ok(NameValue::Text(s))) => normalize_dir_string(&s).map(NameValue::Text),
-                    Ok(Ok(bits @ NameValue::Bits(_))) => Some(bits),
-                    Ok(Err(_)) | Err(_) => None,
+                    Some(NameValue::Text(s)) => normalize_dir_string(&s).map(NameValue::Text),
+                    Some(bits @ NameValue::Bits(_)) => Some(bits),
+                    None => None,
                 },
             });
         }

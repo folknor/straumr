@@ -21,7 +21,7 @@ const REFUSED: &[(&str, &str, &str)] = &[
     (
         "rfc5280::crl::crlnumber-critical",
         "crl 0",
-        "Crl(Invalid(Malformed))",
+        "Crl(Invalid(Malformed(CriticalCrlNumber)))",
     ),
     (
         "rfc5280::crl::crl-unknown-critical-extension",
@@ -36,12 +36,12 @@ const REFUSED: &[(&str, &str, &str)] = &[
     (
         "rfc5280::nc::invalid-ipv4-address",
         "root 0",
-        "Certificate(Malformed)",
+        "Certificate(Malformed(Constraint(Permitted, Mask)))",
     ),
     (
         "rfc5280::nc::invalid-ipv6-address",
         "root 0",
-        "Certificate(Malformed)",
+        "Certificate(Malformed(Constraint(Permitted, Mask)))",
     ),
     (
         "rfc5280::serial::negative",
@@ -52,7 +52,7 @@ const REFUSED: &[(&str, &str, &str)] = &[
     (
         "rfc5280::ca-empty-subject",
         "root 0",
-        "Certificate(Malformed)",
+        "Certificate(Malformed(EmptySubject))",
     ),
     (
         "rfc5280::unknown-critical-extension-root",
@@ -67,12 +67,12 @@ const REFUSED: &[(&str, &str, &str)] = &[
     (
         "rfc5280::root-inconsistent-ca-extensions",
         "root 0",
-        "Certificate(Malformed)",
+        "Certificate(Malformed(KeyUsageEmpty))",
     ),
     (
         "webpki::crl::crl-duplicate-revoked-serial",
         "crl 0",
-        "Crl(Invalid(Malformed))",
+        "Crl(Invalid(Malformed(CrlDuplicateSerial)))",
     ),
     (
         "webpki::explicit-curve",

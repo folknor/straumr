@@ -38,10 +38,11 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use super::extension::{ExtensionRef, Extensions};
+use super::fault::{ExtensionsField, NameField, NameRule, TimeField};
 use super::signed::{Envelope, KeptSignature, Signed, place};
 use super::time::read_time;
 use super::{
-    CertSigner, CrlNumber, Error, Name, SerialNumber, SignatureAlgId, Time, ToName,
+    CertSigner, CrlNumber, Error, Fault, Name, SerialNumber, SignatureAlgId, Time, ToName,
     UnsupportedExtension, oid,
 };
 use crate::signature_registry::SignaturePolicy;
@@ -82,7 +83,7 @@ byte_enum! {
     }
 
     /// Parses a single-byte ENUMERATED value into a `CrlReason`. Returns
-    /// `Err(Error::Malformed)` for values outside the set defined in
+    /// `None` for values outside the set defined in
     /// RFC 5280 §5.3.1 (value 7 is reserved; values ≥ 11 are unassigned).
     /// Callers that want a permissive mapping can `.unwrap_or(Unspecified)`
     /// explicitly.
@@ -90,10 +91,15 @@ byte_enum! {
 }
 
 impl CrlReason {
+    /// Reads the ENUMERATED that comes next in `reader`.
+    pub(super) fn read(reader: &mut Reader<'_>) -> Result<Self, Error> {
+        Self::from_u8(reader.read_enumerated()?).ok_or(Error::Malformed(Fault::RevocationReason))
+    }
+
     /// RFC 5280 §5.3.1 reserves removeFromCRL for a change to a base CRL.
     fn in_complete_crl(self) -> Result<Self, Error> {
         match self {
-            Self::RemoveFromCRL => Err(Error::Malformed),
+            Self::RemoveFromCRL => Err(Error::Malformed(Fault::RemoveFromCrl)),
             reason => Ok(reason),
         }
     }
@@ -224,11 +230,11 @@ impl CrlBuilder {
     /// §5.1.2.5 requires a `nextUpdate` as well: by then there is a newer
     /// list, and after it this one counts for nothing any more.
     pub fn new(issuer: &dyn ToName, this_update: Time, next_update: Time) -> Result<Self, Error> {
-        let issuer = issuer.to_name()?;
+        let issuer = issuer.to_field(NameField::Issuer)?;
         if issuer.is_empty() {
-            return Err(Error::Malformed);
+            return Err(NameField::Issuer.breaks(NameRule::Empty));
         }
-        issuer.check_for_signing()?;
+        issuer.check_for_signing(NameField::Issuer)?;
         check_window(&this_update, Some(&next_update))?;
         Ok(CrlBuilder {
             issuer,
@@ -347,7 +353,7 @@ fn check_window(this_update: &Time, next_update: Option<&Time>) -> Result<(), Er
     if this_update.current_through(next_update, this_update) {
         Ok(())
     } else {
-        Err(Error::Malformed)
+        Err(Error::Malformed(Fault::CrlWindow))
     }
 }
 
@@ -365,7 +371,9 @@ fn crl_reason_extension(reason: CrlReason) -> super::Extension {
 /// Encodes one row of `revokedCertificates`.
 fn encode_revoked(entry: &RevokedCertificate) -> Result<Vec<u8>, Error> {
     let serial = encode_integer(entry.serial.magnitude());
-    let rdate = entry.revocation_date.to_der_choice()?;
+    let rdate = entry
+        .revocation_date
+        .to_der_choice(TimeField::RevocationDate)?;
     let mut body = Vec::new();
     body.extend_from_slice(&serial);
     body.extend_from_slice(&rdate);
@@ -405,16 +413,16 @@ fn encode_tbs_cert_list(
     let mut serials: Vec<&[u8]> = entries.iter().map(|e| e.serial.magnitude()).collect();
     serials.sort_unstable();
     if serials.windows(2).any(|w| w[0] == w[1]) {
-        return Err(Error::Malformed);
+        return Err(Error::Malformed(Fault::CrlDuplicateSerial));
     }
     let mut body = Vec::new();
     // version = v2 (1) - required when extensions or v2 fields are present.
     body.extend_from_slice(&encode_integer(&[1]));
     body.extend_from_slice(algid);
     body.extend_from_slice(issuer_der);
-    body.extend_from_slice(&this_update.to_der_choice()?);
+    body.extend_from_slice(&this_update.to_der_choice(TimeField::ThisUpdate)?);
     if let Some(n) = next_update {
-        body.extend_from_slice(&n.to_der_choice()?);
+        body.extend_from_slice(&n.to_der_choice(TimeField::NextUpdate)?);
     }
     if !entries.is_empty() {
         let mut list = Vec::new();
@@ -426,7 +434,7 @@ fn encode_tbs_cert_list(
     // `crlExtensions [0] EXPLICIT Extensions OPTIONAL`.
     if let Some(number) = crl_number {
         if !number.issuable() {
-            return Err(Error::Malformed);
+            return Err(Error::Malformed(Fault::CrlNumberTooWide));
         }
         let exts = super::extension::encode_extensions(&[crl_number_extension(number.magnitude())]);
         body.extend_from_slice(&encode_context(0, &exts));
@@ -454,7 +462,7 @@ impl<'a> Frame<'a> {
         // RFC 5280 §5.1.2.1: absent, or v2 (1). There is no encoding of v1.
         let has_version = seq.peek_tag() == Some(tag::INTEGER);
         if has_version && seq.read_integer_bytes()? != [1] {
-            return Err(Error::Malformed.into());
+            return Err(Error::Malformed(Fault::CrlVersion).into());
         }
         // RFC 5280 §5.1.1.2: both MUST be the same, parameters included. Which of them is
         // weak would otherwise be up to whoever changed the one that is not signed.
@@ -462,13 +470,15 @@ impl<'a> Frame<'a> {
             return Err(CrlError::AlgorithmMismatch);
         }
         // Whoever has the list goes by its issuer to say which certificates it is about.
-        let issuer = Name::decode(&mut seq).map_err(CrlError::Issuer)?;
+        let issuer = Name::decode(NameField::Issuer, &mut seq).map_err(CrlError::Issuer)?;
         if issuer.is_empty() {
-            return Err(CrlError::Issuer(Error::Malformed));
+            return Err(CrlError::Issuer(NameField::Issuer.breaks(NameRule::Empty)));
         }
-        let this_update = read_time(&mut seq)?;
+        let this_update = read_time(TimeField::ThisUpdate, &mut seq)?;
         let next_update = match seq.peek_tag() {
-            Some(tag::UTC_TIME | tag::GENERALIZED_TIME) => Some(read_time(&mut seq)?),
+            Some(tag::UTC_TIME | tag::GENERALIZED_TIME) => {
+                Some(read_time(TimeField::NextUpdate, &mut seq)?)
+            }
             _ => None,
         };
         check_window(&this_update, next_update.as_ref())?;
@@ -489,12 +499,12 @@ impl<'a> Frame<'a> {
             has_extensions |= entry.has_extensions;
             serials.push(entry.magnitude);
         }
-        let extensions = Extensions::read_last_field(seq, 0)?;
+        let extensions = Extensions::read_last_field(ExtensionsField::Crl, seq, 0)?;
         has_extensions |= !extensions.is_empty();
         // RFC 5280 §5.1.2.1: with extensions the version MUST be there. To a reader that
         // goes by the version there are none in this list, and a critical one is no matter.
         if has_extensions && !has_version {
-            return Err(Error::Malformed.into());
+            return Err(Error::Malformed(Fault::CrlExtensionsVersion).into());
         }
         Ok(Self {
             signed,
@@ -523,11 +533,11 @@ impl<'a> Entry<'a> {
         // Minimal DER, so one sign pad at most, as SerialNumber::read.
         let body = entry.read_unsigned_integer_bytes()?;
         let magnitude = SerialNumber::without_sign_pad(body);
-        let revocation_date = read_time(&mut entry)?;
+        let revocation_date = read_time(TimeField::RevocationDate, &mut entry)?;
         let extensions = if entry.is_empty() {
             Extensions::default()
         } else {
-            Extensions::read(&mut entry)?
+            Extensions::read(ExtensionsField::CrlEntry, &mut entry)?
         };
         entry.finish()?;
         let mut reason = None;
@@ -545,11 +555,16 @@ impl<'a> Entry<'a> {
             } else if id == oid::CRL_REASON_CODE || id == oid::INVALIDITY_DATE {
                 // RFC 5280 §§5.3.1, 5.3.2: these are non-critical. The date is a hint.
                 if critical {
-                    return Err(Error::Malformed.into());
+                    let fault = if id == oid::CRL_REASON_CODE {
+                        Fault::CriticalReason
+                    } else {
+                        Fault::CriticalInvalidityDate
+                    };
+                    return Err(Error::Malformed(fault).into());
                 }
                 if id == oid::CRL_REASON_CODE {
                     let mut value = Reader::new(value);
-                    let code = CrlReason::from_u8(value.read_enumerated()?)?;
+                    let code = CrlReason::read(&mut value)?;
                     value.finish()?;
                     reason = Some(code.in_complete_crl()?);
                 }
@@ -617,7 +632,12 @@ fn read_crl_extensions(
             // Recognized informational extensions. RFC 5280 mandates these
             // be non-critical; a critical instance is malformed.
             if critical {
-                return Err(Error::Malformed.into());
+                let fault = if id == oid::CRL_NUMBER {
+                    Fault::CriticalCrlNumber
+                } else {
+                    Fault::CriticalAuthorityKeyIdentifier
+                };
+                return Err(Error::Malformed(fault).into());
             }
             if id == oid::CRL_NUMBER {
                 // A bad number disqualifies the list at policy evaluation.
@@ -674,7 +694,7 @@ impl CertificateRevocationList {
         // 589; rustls-webpki and x509-limbo reject it too).
         serials.sort_unstable();
         if serials.windows(2).any(|w| w[0] == w[1]) {
-            return Err(Error::Malformed.into());
+            return Err(Error::Malformed(Fault::CrlDuplicateSerial).into());
         }
         let listed = Listed {
             issuer,
@@ -801,6 +821,7 @@ impl CertificateRevocationList {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::x509::fault::{ExtensionsRule, TimeRule};
     use crate::x509::{CertSigner, DistinguishedName, Validity};
     use straumr_crypto::algorithm_oid;
     use straumr_crypto::der::algorithm_identifier;
@@ -1174,7 +1195,9 @@ mod tests {
                 .revoke(SerialNumber::from_magnitude(second), at, None);
             assert!(matches!(
                 b.sign(&CertSigner::Rsa(&key)),
-                Err(CrlError::Invalid(Error::Malformed))
+                Err(CrlError::Invalid(Error::Malformed(
+                    Fault::CrlDuplicateSerial
+                )))
             ));
         }
         let mut b = CrlBuilder::new(
@@ -1187,7 +1210,7 @@ mod tests {
             .revoke(SerialNumber::from_magnitude(&[0x00, 0x05]), at, None);
         assert!(matches!(
             b.prepare(SignatureAlgId::RsaPkcs1Sha256).map(drop),
-            Err(Error::Malformed)
+            Err(Error::Malformed(Fault::CrlDuplicateSerial))
         ));
     }
 
@@ -1195,7 +1218,9 @@ mod tests {
     /// these INTEGER bodies as its serials, in this order.
     fn wire_crl(serials: &[&[u8]]) -> Vec<u8> {
         let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
-        let rdate = Time::utc(2026, 1, 2, 0, 0, 0).to_der_choice().unwrap();
+        let rdate = Time::utc(2026, 1, 2, 0, 0, 0)
+            .to_der_choice(TimeField::Time)
+            .unwrap();
         let mut list = Vec::new();
         for body in serials {
             let entry = [encode_tlv(0x02, body), rdate.clone()].concat();
@@ -1205,7 +1230,11 @@ mod tests {
         tbs.extend_from_slice(&encode_integer(&[1]));
         tbs.extend_from_slice(&algid);
         tbs.extend_from_slice(&issuer_dn().to_der());
-        tbs.extend_from_slice(&Time::utc(2026, 1, 1, 0, 0, 0).to_der_choice().unwrap());
+        tbs.extend_from_slice(
+            &Time::utc(2026, 1, 1, 0, 0, 0)
+                .to_der_choice(TimeField::Time)
+                .unwrap(),
+        );
         tbs.extend_from_slice(&encode_sequence(&list));
         let tbs = encode_sequence(&tbs);
         encode_sequence(&[tbs, algid, encode_bit_string(&[0])].concat())
@@ -1291,7 +1320,9 @@ mod tests {
         let wire: [&[u8]; 4] = [&[0x05], &[0x01], &[0x00, 0x90], &[0x05]];
         assert!(matches!(
             CertificateRevocationList::from_der(wire_crl(&wire)),
-            Err(CrlError::Invalid(Error::Malformed))
+            Err(CrlError::Invalid(Error::Malformed(
+                Fault::CrlDuplicateSerial
+            )))
         ));
         let unique: [&[u8]; 3] = [&[0x05], &[0x01], &[0x00, 0x90]];
         assert!(CertificateRevocationList::from_der(wire_crl(&unique)).is_ok());
@@ -1310,7 +1341,11 @@ mod tests {
         body.extend_from_slice(&encode_integer(&[99])); // bogus version
         body.extend_from_slice(&algid);
         body.extend_from_slice(&dn.to_der());
-        body.extend_from_slice(&Time::utc(2026, 1, 1, 0, 0, 0).to_der_choice().unwrap());
+        body.extend_from_slice(
+            &Time::utc(2026, 1, 1, 0, 0, 0)
+                .to_der_choice(TimeField::Time)
+                .unwrap(),
+        );
         let tbs = encode_sequence(&body);
         let sig = signer.sign(&tbs).unwrap();
         let der = encode_sequence(&[tbs, algid, encode_bit_string(&sig)].concat());
@@ -1318,7 +1353,7 @@ mod tests {
         // Fail closed at the boundary.
         assert!(matches!(
             CertificateRevocationList::from_der(der),
-            Err(CrlError::Invalid(Error::Malformed))
+            Err(CrlError::Invalid(Error::Malformed(Fault::CrlVersion)))
         ));
     }
 
@@ -1333,7 +1368,9 @@ mod tests {
 
         // Build a revoked-cert entry by hand.
         let serial = encode_integer(&[0x07]);
-        let rdate = Time::utc(2026, 1, 2, 0, 0, 0).to_der_choice().unwrap();
+        let rdate = Time::utc(2026, 1, 2, 0, 0, 0)
+            .to_der_choice(TimeField::Time)
+            .unwrap();
         let enumerated = encode_tlv(0x0a, &[0xff]);
         let mut ext_body = encode_oid(oid::CRL_REASON_CODE);
         ext_body.extend_from_slice(&encode_octet_string(&enumerated));
@@ -1350,7 +1387,11 @@ mod tests {
         tbs_body.extend_from_slice(&encode_integer(&[1]));
         tbs_body.extend_from_slice(&algid);
         tbs_body.extend_from_slice(&dn.to_der());
-        tbs_body.extend_from_slice(&Time::utc(2026, 1, 1, 0, 0, 0).to_der_choice().unwrap());
+        tbs_body.extend_from_slice(
+            &Time::utc(2026, 1, 1, 0, 0, 0)
+                .to_der_choice(TimeField::Time)
+                .unwrap(),
+        );
         tbs_body.extend_from_slice(&revoked_seq);
         let tbs = encode_sequence(&tbs_body);
         let sig = signer.sign(&tbs).unwrap();
@@ -1359,7 +1400,7 @@ mod tests {
         // Refused when the CRL is made: the entries are checked there.
         assert!(matches!(
             CertificateRevocationList::from_der(der),
-            Err(CrlError::Invalid(Error::Malformed))
+            Err(CrlError::Invalid(Error::Malformed(Fault::RevocationReason)))
         ));
     }
 
@@ -1383,14 +1424,22 @@ mod tests {
         };
         let exts = encode_sequence(&[reason_ext(1), reason_ext(0)].concat());
         let mut entry = encode_integer(&[0x07]);
-        entry.extend_from_slice(&Time::utc(2026, 1, 2, 0, 0, 0).to_der_choice().unwrap());
+        entry.extend_from_slice(
+            &Time::utc(2026, 1, 2, 0, 0, 0)
+                .to_der_choice(TimeField::Time)
+                .unwrap(),
+        );
         entry.extend_from_slice(&exts);
         let revoked_seq = encode_sequence(&encode_sequence(&entry));
 
         let mut tbs_body = encode_integer(&[1]);
         tbs_body.extend_from_slice(&algid);
         tbs_body.extend_from_slice(&dn.to_der());
-        tbs_body.extend_from_slice(&Time::utc(2026, 1, 1, 0, 0, 0).to_der_choice().unwrap());
+        tbs_body.extend_from_slice(
+            &Time::utc(2026, 1, 1, 0, 0, 0)
+                .to_der_choice(TimeField::Time)
+                .unwrap(),
+        );
         tbs_body.extend_from_slice(&revoked_seq);
         let tbs = encode_sequence(&tbs_body);
         let sig = signer.sign(&tbs).unwrap();
@@ -1399,7 +1448,10 @@ mod tests {
         // Refused when the CRL is made: the entries are checked there.
         assert!(matches!(
             CertificateRevocationList::from_der(der),
-            Err(CrlError::Invalid(Error::Malformed))
+            Err(CrlError::Invalid(Error::Malformed(Fault::Extensions(
+                ExtensionsField::CrlEntry,
+                ExtensionsRule::Duplicate
+            ))))
         ));
     }
 
@@ -1431,7 +1483,11 @@ mod tests {
         tbs_body.extend_from_slice(&encode_integer(&[1]));
         tbs_body.extend_from_slice(&algid);
         tbs_body.extend_from_slice(&dn.to_der());
-        tbs_body.extend_from_slice(&Time::utc(2026, 1, 1, 0, 0, 0).to_der_choice().unwrap());
+        tbs_body.extend_from_slice(
+            &Time::utc(2026, 1, 1, 0, 0, 0)
+                .to_der_choice(TimeField::Time)
+                .unwrap(),
+        );
         tbs_body.extend_from_slice(before);
         if !exts.is_empty() {
             // crlExtensions [0] EXPLICIT Extensions.
@@ -1485,7 +1541,10 @@ mod tests {
                 matches!(
                     CertificateRevocationList::from_der(crl_der_with_splices(before, exts, after)),
                     Err(CrlError::Invalid(
-                        Error::Malformed | Error::Der(straumr_crypto::der::Error::TrailingData)
+                        Error::Malformed(Fault::Extensions(
+                            ExtensionsField::Crl,
+                            ExtensionsRule::Unexpected
+                        )) | Error::Der(straumr_crypto::der::Error::TrailingData)
                     ))
                 ),
                 "{what}"
@@ -1560,7 +1619,11 @@ mod tests {
 
     fn with_entry_extension(ext: &[u8]) -> Result<CertificateRevocationList, CrlError> {
         let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
-        let date = |month| Time::utc(2026, month, 1, 0, 0, 0).to_der_choice().unwrap();
+        let date = |month| {
+            Time::utc(2026, month, 1, 0, 0, 0)
+                .to_der_choice(TimeField::Time)
+                .unwrap()
+        };
         let entry = [encode_integer(&[7]), date(2), encode_sequence(ext)].concat();
         let tbs = [
             encode_integer(&[1]),
@@ -1574,12 +1637,67 @@ mod tests {
         CertificateRevocationList::from_der(encode_sequence(&crl))
     }
 
+    /// Each date and the issuer by its own name, in what is read and in what is written.
+    #[test]
+    fn a_broken_field_of_a_crl_is_named() {
+        use TimeField::{NextUpdate, RevocationDate, ThisUpdate};
+        let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
+        let good = Time::utc(2026, 1, 1, 0, 0, 0)
+            .to_der_choice(TimeField::Time)
+            .unwrap();
+        let bad = encode_tlv(tag::UTC_TIME, b"261301000000Z");
+        let read = |issuer: &DistinguishedName, broken: Option<TimeField>| {
+            let date = |field| if broken == Some(field) { &bad } else { &good };
+            let entry = [encode_integer(&[7]), date(RevocationDate).clone()].concat();
+            let tbs = [
+                encode_integer(&[1]),
+                algid.clone(),
+                issuer.to_der(),
+                date(ThisUpdate).clone(),
+                date(NextUpdate).clone(),
+                encode_sequence(&encode_sequence(&entry)),
+            ];
+            let tbs = encode_sequence(&tbs.concat());
+            let crl = [tbs, algid.clone(), encode_bit_string(&[0])].concat();
+            CertificateRevocationList::from_der(encode_sequence(&crl)).map(drop)
+        };
+        assert_eq!(read(&issuer_dn(), None), Ok(()));
+        for (issuer, rule) in [
+            (DistinguishedName::new(), NameRule::Empty),
+            (DistinguishedName::common_name("\n"), NameRule::Control),
+        ] {
+            let refused = CrlError::Issuer(NameField::Issuer.breaks(rule));
+            assert_eq!(read(&issuer, None), Err(refused));
+        }
+
+        let from = Time::from_unix(0);
+        let late = Time::from_unix(Time::LAST_UTC_SECOND + 1);
+        let write = |this_update, next_update, date| {
+            let mut list = CrlBuilder::new(&issuer_dn(), this_update, next_update).unwrap();
+            list.revoke(SerialNumber::from_magnitude(&[7]), date, None);
+            list.prepare(SignatureAlgId::RsaPkcs1Sha256).err()
+        };
+        assert_eq!(write(from, from, from), None);
+        for (field, written) in [
+            (ThisUpdate, write(late, late, from)),
+            (NextUpdate, write(from, late, from)),
+            (RevocationDate, write(from, from, late)),
+        ] {
+            let month = field.breaks(TimeRule::Month);
+            assert_eq!(
+                read(&issuer_dn(), Some(field)),
+                Err(CrlError::Invalid(month))
+            );
+            assert_eq!(written, Some(field.breaks(TimeRule::Year)));
+        }
+    }
+
     #[test]
     fn removal_belongs_only_in_a_delta_crl() {
         let removal = CrlReason::RemoveFromCRL;
         assert_eq!(
             with_entry_extension(&crl_reason_extension(removal).to_der()),
-            Err(CrlError::Invalid(Error::Malformed))
+            Err(CrlError::Invalid(Error::Malformed(Fault::RemoveFromCrl)))
         );
         let hold = CrlReason::CertificateHold;
         let crl = with_entry_extension(&crl_reason_extension(hold).to_der()).unwrap();
@@ -1591,7 +1709,7 @@ mod tests {
         builder.revoke(SerialNumber::from_magnitude(&[7]), at, Some(removal));
         assert!(matches!(
             builder.prepare(SignatureAlgId::RsaPkcs1Sha256),
-            Err(Error::Malformed)
+            Err(Error::Malformed(Fault::RemoveFromCrl))
         ));
     }
 
@@ -1622,13 +1740,16 @@ mod tests {
     fn what_is_known_and_never_critical_is_refused_as_critical() {
         let reason = crl_reason_extension(CrlReason::KeyCompromise).value;
         let date = Time::utc(2026, 1, 1, 0, 0, 0)
-            .to_generalized_time()
+            .to_generalized_time(TimeField::Time)
             .unwrap();
-        for (id, value) in [(oid::CRL_REASON_CODE, reason), (oid::INVALIDITY_DATE, date)] {
+        for (id, value, fault) in [
+            (oid::CRL_REASON_CODE, reason, Fault::CriticalReason),
+            (oid::INVALIDITY_DATE, date, Fault::CriticalInvalidityDate),
+        ] {
             with_entry_extension(&ext(id, false, &value)).unwrap();
             assert_eq!(
                 with_entry_extension(&ext(id, true, &value)),
-                Err(CrlError::Invalid(Error::Malformed))
+                Err(CrlError::Invalid(Error::Malformed(fault)))
             );
         }
         let key = encode_sequence(&[]);
@@ -1637,7 +1758,12 @@ mod tests {
             CertificateRevocationList::from_der(crl_der_with_extensions(&extension))
         };
         of(false).unwrap();
-        assert_eq!(of(true), Err(CrlError::Invalid(Error::Malformed)));
+        assert_eq!(
+            of(true),
+            Err(CrlError::Invalid(Error::Malformed(
+                Fault::CriticalAuthorityKeyIdentifier
+            )))
+        );
     }
 
     #[test]
@@ -1711,7 +1837,7 @@ mod tests {
             b.crl_number(n);
             assert!(matches!(
                 b.prepare(SignatureAlgId::RsaPkcs1Sha256),
-                Err(Error::Malformed)
+                Err(Error::Malformed(Fault::CrlNumberTooWide))
             ));
         }
     }
@@ -1790,7 +1916,9 @@ mod tests {
         ));
         assert!(matches!(
             CertificateRevocationList::from_der(der),
-            Err(CrlError::Invalid(Error::Malformed))
+            Err(CrlError::Invalid(Error::Malformed(
+                Fault::CriticalCrlNumber
+            )))
         ));
     }
 
@@ -1815,12 +1943,15 @@ mod tests {
     fn a_crl_does_not_end_before_it_begins() {
         let begins = Time::utc(2026, 1, 1, 0, 0, 0);
         for (ends, expected) in [
-            (Time::utc(2025, 12, 31, 23, 59, 59), Err(Error::Malformed)),
+            (
+                Time::utc(2025, 12, 31, 23, 59, 59),
+                Err(Error::Malformed(Fault::CrlWindow)),
+            ),
             (begins, Ok(())),
         ] {
             let built = CrlBuilder::new(&issuer_dn(), begins, ends);
             assert_eq!(built.map(drop), expected);
-            let next = ends.to_der_choice().unwrap();
+            let next = ends.to_der_choice(TimeField::Time).unwrap();
             let read = CertificateRevocationList::from_der(crl_der_with_splices(&next, &[], &[]));
             assert_eq!(read.map(drop), expected.map_err(CrlError::Invalid));
         }
@@ -1838,7 +1969,7 @@ mod tests {
         let unsigned = encode_sequence(&[tbs, algorithm, encode_bit_string(&[])].concat());
         assert_eq!(
             CertificateRevocationList::from_der(unsigned),
-            Err(CrlError::Invalid(Error::Malformed))
+            Err(CrlError::Invalid(Error::Malformed(Fault::EmptySignature)))
         );
     }
 
@@ -1855,13 +1986,28 @@ mod tests {
         };
         assert_eq!(new(&issuer_dn()), Ok(()));
         assert_eq!(new(&issuer_dn().to_name().unwrap()), Ok(()));
-        assert_eq!(new(&DistinguishedName::new()), Err(Error::Malformed));
+        assert_eq!(
+            new(&DistinguishedName::new()),
+            Err(Error::Malformed(Fault::Name(
+                NameField::Issuer,
+                NameRule::Empty
+            )))
+        );
         assert_eq!(
             new(&DistinguishedName::common_name("two\nlines")),
-            Err(Error::Malformed)
+            Err(Error::Malformed(Fault::Name(
+                NameField::Issuer,
+                NameRule::Control
+            )))
         );
         let blank = DistinguishedName::common_name(" ").to_der();
         let blank = Name::from_der(&blank).unwrap();
-        assert_eq!(new(&blank), Err(Error::Malformed));
+        assert_eq!(
+            new(&blank),
+            Err(Error::Malformed(Fault::Name(
+                NameField::Issuer,
+                NameRule::Blank
+            )))
+        );
     }
 }

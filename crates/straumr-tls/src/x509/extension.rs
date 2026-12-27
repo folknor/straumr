@@ -10,8 +10,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::net::IpAddr;
 
+use super::fault::{ConstraintList, ConstraintRule, ExtensionsField, ExtensionsRule, TextName};
 use super::name_constraints::ia5_name;
-use super::{CaStatus, Error, GeneralNameForm, Name, ParseLimit, oid};
+use super::{CaStatus, Error, Fault, GeneralNameForm, Name, ParseLimit, oid};
 use straumr_crypto::der::{
     Oid, OidBuf, Reader, encode_boolean, encode_context, encode_integer, encode_octet_string,
     encode_oid, encode_sequence, encode_tlv, tag,
@@ -288,6 +289,16 @@ impl KeyUsageBits {
     pub fn is_empty(&self) -> bool {
         self.0 == 0
     }
+
+    /// The BIT STRING that ends with the last bit that is set.
+    fn to_der(self) -> Vec<u8> {
+        let [first, second] = self.0.to_le_bytes();
+        let last = if second == 0 { first } else { second };
+        let unused = u8::try_from(last.trailing_zeros()).expect("an octet has eight bits");
+        let value = [unused, first, second];
+        let len = if second == 0 { 2 } else { 3 };
+        encode_tlv(tag::BIT_STRING, &value[..len])
+    }
 }
 
 impl core::ops::BitOr for KeyUsageBits {
@@ -313,7 +324,7 @@ impl core::ops::BitOrAssign for KeyUsageBits {
 /// A path length requires a CA.
 pub fn basic_constraints(is_ca: bool, path_len: Option<u32>) -> Result<Extension, Error> {
     if !is_ca && path_len.is_some() {
-        return Err(Error::Malformed);
+        return Err(Error::Malformed(Fault::PathLengthWithoutCa));
     }
     let mut body = Vec::new();
     if is_ca {
@@ -344,17 +355,12 @@ pub fn basic_constraints(is_ca: bool, path_len: Option<u32>) -> Result<Extension
 /// At least one usage must be set.
 pub fn key_usage(bits: KeyUsageBits) -> Result<Extension, Error> {
     if bits.is_empty() {
-        return Err(Error::Malformed);
+        return Err(Error::Malformed(Fault::KeyUsageEmpty));
     }
-    let [first, second] = bits.0.to_le_bytes();
-    let last = if second == 0 { first } else { second };
-    let unused = u8::try_from(last.trailing_zeros()).map_err(|_| Error::Malformed)?;
-    let value = [unused, first, second];
-    let len = if second == 0 { 2 } else { 3 };
     Ok(Extension {
         oid: OidBuf::from_static(oid::KEY_USAGE),
         critical: true,
-        value: encode_tlv(tag::BIT_STRING, &value[..len]),
+        value: bits.to_der(),
     })
 }
 
@@ -366,7 +372,7 @@ pub fn key_usage(bits: KeyUsageBits) -> Result<Extension, Error> {
 /// At least one purpose is required.
 pub fn extended_key_usage(oids: &[Oid<'_>]) -> Result<Extension, Error> {
     if oids.is_empty() {
-        return Err(Error::Malformed);
+        return Err(Error::Malformed(Fault::EmptyExtendedKeyUsage));
     }
     let mut body = Vec::new();
     for &o in oids {
@@ -456,16 +462,16 @@ pub fn name_constraints(
     excluded: &[GeneralName],
 ) -> Result<Extension, Error> {
     if permitted.is_empty() && excluded.is_empty() {
-        return Err(Error::Malformed);
+        return Err(Error::Malformed(Fault::EmptyNameConstraints));
     }
     let mut body = Vec::new();
     if !permitted.is_empty() {
-        let subtrees = encode_subtrees(permitted)?;
+        let subtrees = encode_subtrees(ConstraintList::Permitted, permitted)?;
         // permittedSubtrees [0] IMPLICIT GeneralSubtrees → constructed context 0xA0.
         body.extend_from_slice(&encode_tlv(tag::context(0), &subtrees));
     }
     if !excluded.is_empty() {
-        let subtrees = encode_subtrees(excluded)?;
+        let subtrees = encode_subtrees(ConstraintList::Excluded, excluded)?;
         // excludedSubtrees [1] IMPLICIT GeneralSubtrees → constructed context 0xA1.
         body.extend_from_slice(&encode_tlv(tag::context(1), &subtrees));
     }
@@ -476,25 +482,35 @@ pub fn name_constraints(
     })
 }
 
-fn encode_subtrees(names: &[GeneralName]) -> Result<Vec<u8>, Error> {
+fn encode_subtrees(list: ConstraintList, names: &[GeneralName]) -> Result<Vec<u8>, Error> {
     // GeneralSubtrees ::= SEQUENCE SIZE (1..MAX) OF GeneralSubtree
     // GeneralSubtree ::= SEQUENCE { base GeneralName, minimum [0] DEFAULT 0, maximum [1] OPTIONAL }
     // We only emit `base`; minimum defaults to 0 (and per RFC 5280 §4.2.1.10
     // MUST NOT be set to anything else).
     let mut out = Vec::new();
     for n in names {
+        let text = match n {
+            GeneralName::Dns(s) => Some((TextName::Dns, s)),
+            GeneralName::Email(s) => Some((TextName::Email, s)),
+            GeneralName::Uri(s) => Some((TextName::Uri, s)),
+            GeneralName::Ip(_) | GeneralName::DirectoryName(_) => None,
+        };
+        if let Some((form, s)) = text
+            && ia5_name(s.as_bytes()).is_none()
+        {
+            return Err(list.breaks(ConstraintRule::Text(form)));
+        }
         // A constraint carries address || mask, whereas a SAN carries just the address.
         let base = match n {
             GeneralName::Ip(IpAddr::V4(ip)) => host_subtree(&ip.octets()),
             GeneralName::Ip(IpAddr::V6(ip)) if ip.to_ipv4_mapped().is_some() => {
-                return Err(Error::Malformed);
+                return Err(list.breaks(ConstraintRule::MappedAddress));
             }
             GeneralName::Ip(IpAddr::V6(ip)) => host_subtree(&ip.octets()),
-            GeneralName::Dns(s) | GeneralName::Email(s) | GeneralName::Uri(s) => {
-                ia5_name(s.as_bytes())?;
-                n.to_der()
-            }
-            GeneralName::DirectoryName(_) => n.to_der(),
+            GeneralName::Dns(_)
+            | GeneralName::Email(_)
+            | GeneralName::Uri(_)
+            | GeneralName::DirectoryName(_) => n.to_der(),
         };
         out.extend_from_slice(&encode_sequence(&base));
     }
@@ -517,7 +533,7 @@ fn host_subtree(ip: &[u8]) -> Vec<u8> {
 /// Refuses an empty list, duplicate identifiers or more entries than the reader accepts.
 pub fn certificate_policies(policy_oids: &[&PolicyOid]) -> Result<Extension, Error> {
     if policy_oids.is_empty() {
-        return Err(Error::Malformed);
+        return Err(Error::Malformed(Fault::EmptyPolicies));
     }
     if policy_oids.len() > super::limits::VERIFY_LIMITS.policy_entries {
         return Err(Error::LimitExceeded(ParseLimit::CertificatePolicies));
@@ -525,7 +541,7 @@ pub fn certificate_policies(policy_oids: &[&PolicyOid]) -> Result<Extension, Err
     let mut body = Vec::new();
     for (i, o) in policy_oids.iter().enumerate() {
         if policy_oids[..i].contains(o) {
-            return Err(Error::Malformed);
+            return Err(Error::Malformed(Fault::DuplicatePolicy));
         }
         // PolicyInformation ::= SEQUENCE { policyIdentifier OID, policyQualifiers? ... }
         body.extend_from_slice(&encode_sequence(&encode_oid(o.oid())));
@@ -546,16 +562,14 @@ pub fn certificate_policies(policy_oids: &[&PolicyOid]) -> Result<Extension, Err
 /// Refuses an empty list, anyPolicy on either side or more pairs than the reader accepts.
 pub fn policy_mappings(pairs: &[(&PolicyOid, &PolicyOid)]) -> Result<Extension, Error> {
     if pairs.is_empty() {
-        return Err(Error::Malformed);
+        return Err(Error::Malformed(Fault::EmptyPolicyMappings));
     }
     if pairs.len() > super::limits::VERIFY_LIMITS.policy_entries {
         return Err(Error::LimitExceeded(ParseLimit::PolicyMappings));
     }
     let mut body = Vec::new();
     for &(issuer, subject) in pairs {
-        if issuer.oid() == oid::ANY_POLICY || subject.oid() == oid::ANY_POLICY {
-            return Err(Error::Malformed);
-        }
+        check_mapping(issuer.oid(), subject.oid())?;
         // PolicyMapping ::= SEQUENCE { issuerDomainPolicy OID,
         //                              subjectDomainPolicy OID }
         let pair = [encode_oid(issuer.oid()), encode_oid(subject.oid())].concat();
@@ -566,6 +580,17 @@ pub fn policy_mappings(pairs: &[(&PolicyOid, &PolicyOid)]) -> Result<Extension, 
         critical: true,
         value: encode_sequence(&body),
     })
+}
+
+/// RFC 5280 §4.2.1.5: neither domain policy may be anyPolicy.
+pub(super) fn check_mapping(issuer: Oid<'_>, subject: Oid<'_>) -> Result<(), Error> {
+    if issuer == oid::ANY_POLICY {
+        return Err(Error::Malformed(Fault::MappedFromAnyPolicy));
+    }
+    if subject == oid::ANY_POLICY {
+        return Err(Error::Malformed(Fault::MappedToAnyPolicy));
+    }
+    Ok(())
 }
 
 /// `policyConstraints` (RFC 5280 §4.2.1.11). `require_explicit` and
@@ -580,7 +605,7 @@ pub fn policy_constraints(
     inhibit_mapping: Option<u32>,
 ) -> Result<Extension, Error> {
     if require_explicit.is_none() && inhibit_mapping.is_none() {
-        return Err(Error::Malformed);
+        return Err(Error::Malformed(Fault::EmptyPolicyConstraints));
     }
     let mut body = Vec::new();
     // requireExplicitPolicy [0] IMPLICIT SkipCerts - IMPLICIT INTEGER, so the
@@ -625,12 +650,14 @@ pub fn inhibit_any_policy(skip_certs: u32) -> Extension {
 /// URL syntax is up to the caller.
 pub fn crl_distribution_points(urls: &[&str]) -> Result<Extension, Error> {
     if urls.is_empty() {
-        return Err(Error::Malformed);
+        return Err(Error::Malformed(Fault::EmptyDistributionPoints));
     }
     let mut body = Vec::new();
     for url in urls {
-        if ia5_name(url.as_bytes())?.trim().is_empty() {
-            return Err(Error::Malformed);
+        let text =
+            ia5_name(url.as_bytes()).ok_or(Error::Malformed(Fault::DistributionPointText))?;
+        if text.trim().is_empty() {
+            return Err(Error::Malformed(Fault::DistributionPointBlank));
         }
         // GeneralName::uniformResourceIdentifier [6] IA5String → tag 0x86.
         let gn = encode_tlv(GeneralNameForm::Uri as u8, url.as_bytes());
@@ -698,12 +725,15 @@ pub(crate) struct ExtensionRef<'a> {
 }
 
 impl<'a> ExtensionRef<'a> {
-    fn read(list: &mut Reader<'a>) -> Result<Self, Error> {
+    fn read(field: ExtensionsField, list: &mut Reader<'a>) -> Result<Self, Error> {
         let before = list.remaining();
         let mut fields = list.read_sequence()?;
         let der = &before[..before.len() - list.remaining().len()];
         let id = fields.read_oid()?;
-        let critical = read_default_false_boolean(&mut fields)?;
+        let critical = read_default_false_boolean(
+            &mut fields,
+            Fault::Extensions(field, ExtensionsRule::CriticalFalse),
+        )?;
         let value = fields.read_octet_string()?;
         fields.finish()?;
         Ok(Self {
@@ -736,16 +766,16 @@ pub(crate) struct Extensions<'a>(&'a [u8]);
 
 impl<'a> Extensions<'a> {
     /// Reads the `Extensions` that come next in `reader`.
-    pub(crate) fn read(reader: &mut Reader<'a>) -> Result<Self, Error> {
+    pub(crate) fn read(field: ExtensionsField, reader: &mut Reader<'a>) -> Result<Self, Error> {
         let mut rest = reader.read_sequence()?;
         let list = rest.remaining();
         // `SEQUENCE SIZE (1..MAX)` (RFC 5280 §4.1): whoever has none leaves the field out.
         if rest.is_empty() {
-            return Err(Error::Malformed);
+            return Err(field.breaks(ExtensionsRule::Empty));
         }
-        let first = ExtensionRef::read(&mut rest)?;
+        let first = ExtensionRef::read(field, &mut rest)?;
         if !rest.is_empty() {
-            Self::check_others(first.id, rest)?;
+            Self::check_others(field, first.id, rest)?;
         }
         Ok(Self(list))
     }
@@ -756,14 +786,18 @@ impl<'a> Extensions<'a> {
     ///
     /// A function of its own, because an entry of a CRL nearly always has one extension and
     /// there are many entries.
-    fn check_others(first: Oid<'a>, mut rest: Reader<'a>) -> Result<(), Error> {
+    fn check_others(
+        field: ExtensionsField,
+        first: Oid<'a>,
+        mut rest: Reader<'a>,
+    ) -> Result<(), Error> {
         let mut seen = [first; MAX_EXTENSIONS];
         let mut count = 1;
         while !rest.is_empty() {
-            let id = ExtensionRef::read(&mut rest)?.id;
+            let id = ExtensionRef::read(field, &mut rest)?.id;
             // A duplicate is a defect and the limit is ours, so the defect is reported.
             if seen[..count].contains(&id) {
-                return Err(Error::Malformed);
+                return Err(field.breaks(ExtensionsRule::Duplicate));
             }
             *seen
                 .get_mut(count)
@@ -778,16 +812,20 @@ impl<'a> Extensions<'a> {
     ///
     /// Any other element is refused. To take it for the end of the structure would hide
     /// every extension that comes after it, critical ones included.
-    pub(crate) fn read_last_field(mut rest: Reader<'a>, number: u8) -> Result<Self, Error> {
+    pub(crate) fn read_last_field(
+        field: ExtensionsField,
+        mut rest: Reader<'a>,
+        number: u8,
+    ) -> Result<Self, Error> {
         let Some(found) = rest.peek_tag() else {
             return Ok(Self::default());
         };
         if found != tag::context(number) {
-            return Err(Error::Malformed);
+            return Err(field.breaks(ExtensionsRule::Unexpected));
         }
         let mut wrapper = Reader::new(rest.read_tlv(found)?);
         rest.finish()?;
-        let extensions = Self::read(&mut wrapper)?;
+        let extensions = Self::read(field, &mut wrapper)?;
         wrapper.finish()?;
         Ok(extensions)
     }
@@ -810,26 +848,28 @@ impl<'a> Extensions<'a> {
 }
 
 fn read_again<'a>(list: &mut Reader<'a>) -> ExtensionRef<'a> {
-    ExtensionRef::read(list).expect("every extension is read when the list is made")
+    // Whose list it is only matters to an error, and there is none.
+    ExtensionRef::read(ExtensionsField::Certificate, list)
+        .expect("every extension is read when the list is made")
 }
 
 /// Reads a `BOOLEAN DEFAULT FALSE` field at the reader's current position: an
 /// `Extension`'s `critical` and `BasicConstraints`' `cA`.
 ///
 /// Absent yields `false`, `TRUE` yields `true`. An explicit `FALSE` is
-/// [`Error::Malformed`]: DER (X.690 §11.5) forbids encoding a value equal
+/// `spelled_out`: DER (X.690 §11.5) forbids encoding a value equal
 /// to its DEFAULT, and a decoder that tolerates it accepts an encoding a
 /// strict peer rejects - the kind of disagreement that lets two parsers
 /// read different policy from the same bytes. The embedded root bundle
 /// and the fixtures all omit the default, so there is nothing to grandfather.
-fn read_default_false_boolean(r: &mut Reader<'_>) -> Result<bool, Error> {
+fn read_default_false_boolean(r: &mut Reader<'_>, spelled_out: Fault) -> Result<bool, Error> {
     if r.peek_tag() != Some(tag::BOOLEAN) {
         return Ok(false);
     }
     if r.read_boolean()? {
         Ok(true)
     } else {
-        Err(Error::Malformed)
+        Err(Error::Malformed(spelled_out))
     }
 }
 
@@ -837,7 +877,7 @@ fn read_default_false_boolean(r: &mut Reader<'_>) -> Result<bool, Error> {
 pub(super) fn parse_ca_status(value: &[u8]) -> Result<CaStatus, Error> {
     let mut seq = Reader::only_sequence(value)?;
     // `cA BOOLEAN DEFAULT FALSE`: an explicit FALSE is not DER.
-    let is_ca = read_default_false_boolean(&mut seq)?;
+    let is_ca = read_default_false_boolean(&mut seq, Fault::CaFalse)?;
     let path_len = if !seq.is_empty() {
         Some(certificate_count(seq.read_tlv(tag::INTEGER)?)?)
     } else {
@@ -848,7 +888,7 @@ pub(super) fn parse_ca_status(value: &[u8]) -> Result<CaStatus, Error> {
     // cert carrying one is malformed - reject it rather than
     // let two parsers disagree on what it means.
     if !is_ca && path_len.is_some() {
-        return Err(Error::Malformed);
+        return Err(Error::Malformed(Fault::PathLengthWithoutCa));
     }
     // No trailing bytes inside the BasicConstraints SEQUENCE,
     // and nothing after it inside the extnValue.
@@ -908,23 +948,43 @@ mod tests {
     #[test]
     fn builders_refuse_missing_or_conflicting_fields() {
         let policy = PolicyOid::from_static(straumr_crypto::oid!(1, 2, 3));
-        for result in [
-            basic_constraints(false, Some(0)),
-            key_usage(KeyUsageBits::empty()),
-            extended_key_usage(&[]),
-            subject_alt_name(&[]),
-            name_constraints(&[], &[]),
-            certificate_policies(&[]),
-            certificate_policies(&[&policy, &policy]),
-            policy_mappings(&[]),
-            policy_mappings(&[(&policy, &PolicyOid::ANY)]),
-            policy_mappings(&[(&PolicyOid::ANY, &policy)]),
-            policy_constraints(None, None),
-            crl_distribution_points(&[]),
-            crl_distribution_points(&[""]),
-            crl_distribution_points(&[" "]),
+        let any = &PolicyOid::ANY;
+        for (result, fault) in [
+            (
+                basic_constraints(false, Some(0)),
+                Fault::PathLengthWithoutCa,
+            ),
+            (key_usage(KeyUsageBits::empty()), Fault::KeyUsageEmpty),
+            (extended_key_usage(&[]), Fault::EmptyExtendedKeyUsage),
+            (subject_alt_name(&[]), Fault::EmptyAltNames),
+            (name_constraints(&[], &[]), Fault::EmptyNameConstraints),
+            (certificate_policies(&[]), Fault::EmptyPolicies),
+            (
+                certificate_policies(&[&policy, &policy]),
+                Fault::DuplicatePolicy,
+            ),
+            (policy_mappings(&[]), Fault::EmptyPolicyMappings),
+            (policy_mappings(&[(&policy, any)]), Fault::MappedToAnyPolicy),
+            (
+                policy_mappings(&[(any, &policy)]),
+                Fault::MappedFromAnyPolicy,
+            ),
+            (policy_mappings(&[(any, any)]), Fault::MappedFromAnyPolicy),
+            (
+                policy_constraints(None, None),
+                Fault::EmptyPolicyConstraints,
+            ),
+            (crl_distribution_points(&[]), Fault::EmptyDistributionPoints),
+            (
+                crl_distribution_points(&[""]),
+                Fault::DistributionPointBlank,
+            ),
+            (
+                crl_distribution_points(&[" "]),
+                Fault::DistributionPointBlank,
+            ),
         ] {
-            assert_eq!(result, Err(Error::Malformed));
+            assert_eq!(result, Err(Error::Malformed(fault)));
         }
     }
 
@@ -934,8 +994,20 @@ mod tests {
     fn a_mapped_address_is_no_constraint() {
         let v4 = core::net::Ipv4Addr::new(192, 0, 2, 1);
         let mapped = [GeneralName::Ip(v4.to_ipv6_mapped().into())];
-        assert_eq!(name_constraints(&mapped, &[]), Err(Error::Malformed));
-        assert_eq!(name_constraints(&[], &mapped), Err(Error::Malformed));
+        assert_eq!(
+            name_constraints(&mapped, &[]),
+            Err(Error::Malformed(Fault::Constraint(
+                ConstraintList::Permitted,
+                ConstraintRule::MappedAddress
+            )))
+        );
+        assert_eq!(
+            name_constraints(&[], &mapped),
+            Err(Error::Malformed(Fault::Constraint(
+                ConstraintList::Excluded,
+                ConstraintRule::MappedAddress
+            )))
+        );
         let plain = [
             GeneralName::Ip(v4.into()),
             GeneralName::Ip(core::net::Ipv6Addr::LOCALHOST.into()),
@@ -946,20 +1018,33 @@ mod tests {
     #[test]
     fn ia5_fields_require_printable_ascii() {
         for bad in ["é", "a\0b", "a\nb", "\x7f"] {
-            for name in [GeneralName::Dns, GeneralName::Email, GeneralName::Uri] {
+            for (name, form) in [
+                (GeneralName::Dns as fn(String) -> GeneralName, TextName::Dns),
+                (GeneralName::Email, TextName::Email),
+                (GeneralName::Uri, TextName::Uri),
+            ] {
                 assert_eq!(
                     name_constraints(&[name(bad.into())], &[]),
-                    Err(Error::Malformed)
+                    Err(Error::Malformed(Fault::Constraint(
+                        ConstraintList::Permitted,
+                        ConstraintRule::Text(form)
+                    )))
                 );
                 assert_eq!(
                     name_constraints(&[], &[name(bad.into())]),
-                    Err(Error::Malformed)
+                    Err(Error::Malformed(Fault::Constraint(
+                        ConstraintList::Excluded,
+                        ConstraintRule::Text(form)
+                    )))
                 );
-                assert_eq!(subject_alt_name(&[name(bad.into())]), Err(Error::Malformed));
+                assert_eq!(
+                    subject_alt_name(&[name(bad.into())]),
+                    Err(Error::Malformed(Fault::AltNameText(form)))
+                );
             }
             assert_eq!(
                 crl_distribution_points(&["http://a.test", bad]),
-                Err(Error::Malformed)
+                Err(Error::Malformed(Fault::DistributionPointText))
             );
         }
     }

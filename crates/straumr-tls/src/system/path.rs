@@ -8,6 +8,7 @@ use crate::tls::pki::{TrustAnchor, is_p256, supplied_path};
 use crate::tls::{CertificateError, CertificateReason, IssuerPolicy, VerifierError};
 use crate::x509::cert::parse_key_usage;
 use crate::x509::extension::Extensions;
+use crate::x509::fault::ExtensionsField;
 use crate::x509::{KeyUsage, SerialNumber, SignatureAlgorithmIdentifier, oid};
 use alloc::vec::Vec;
 use straumr_crypto::der::{Reader, tag};
@@ -241,7 +242,7 @@ impl<'a> Parts<'a> {
                 rest.read_element().ok()?;
             }
         }
-        let extensions = Extensions::read_last_field(rest, 3).ok()?;
+        let extensions = Extensions::read_last_field(ExtensionsField::Certificate, rest, 3).ok()?;
         match extensions.get(oid::KEY_USAGE) {
             Some(usage) => parse_key_usage(usage.value).ok(),
             None => Some(KeyUsage::Absent),

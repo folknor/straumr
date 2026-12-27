@@ -1212,7 +1212,12 @@ mod tests {
                 ChainPurpose::Server
             )
             .verify(&[mismatched.to_der().to_vec()])),
-            Fault::at(Reason::Malformed(Some(crate::x509::Error::Malformed)), 0)
+            Fault::at(
+                Reason::Malformed(Some(crate::x509::Error::Malformed(
+                    crate::x509::Fault::SignatureAlgorithms
+                ))),
+                0
+            )
         );
     }
 

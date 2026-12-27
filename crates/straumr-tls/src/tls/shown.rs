@@ -423,15 +423,20 @@ mod tests {
             .rposition(|part| part == sha1)
             .unwrap();
         twofold[outer + sha1.len() - 3] = 11;
-        for bad in [twofold, vec![0x30, 0], vec![1]] {
+        let differ = Error::Malformed(crate::x509::Fault::SignatureAlgorithms);
+        for (bad, rule) in [
+            (twofold, Some(differ)),
+            (vec![0x30, 0], None),
+            (vec![1], None),
+        ] {
             let error = Identity::new(vec![good.clone(), bad], key.clone()).err();
             let Some(ConfigError::IdentityCertificate { index: 1, cause }) = error else {
                 panic!("{error:?}")
             };
-            assert!(
-                matches!(cause, Error::Malformed | Error::Der(_)),
-                "{cause:?}"
-            );
+            match rule {
+                Some(rule) => assert_eq!(cause, rule),
+                None => assert!(matches!(cause, Error::Der(_)), "{cause:?}"),
+            }
         }
     }
 }

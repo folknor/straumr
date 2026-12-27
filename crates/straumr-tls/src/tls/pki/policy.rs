@@ -494,6 +494,7 @@ mod tests {
     use super::*;
     use crate::signature_registry::SignaturePolicy;
     use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
+    use crate::tls::AlertDescription;
     use crate::tls::pki::search::{ChainPurpose, CheckTime, Verifier};
     use crate::tls::pki::store::RootCertStore;
     use crate::tls::pki::test_support::validity;
@@ -751,7 +752,7 @@ mod tests {
         let plain = extension::certificate_policies(&[POLICY_A]).unwrap();
         let cps = straumr_crypto::oid!(1, 3, 6, 1, 5, 5, 7, 2, 1);
         let unknown = straumr_crypto::oid!(1, 2, 3, 4);
-        let malformed = crate::x509::Error::Malformed;
+        let malformed = crate::x509::Error::Malformed(crate::x509::Fault::CriticalQualifier);
         let no_string = crate::x509::Error::Der(straumr_crypto::der::Error::Malformed);
         let [.., long] = crate::x509::oid::of_any_size();
         for (qualifier, value, critical, refused) in [
@@ -781,7 +782,9 @@ mod tests {
                 if refused.is_none() {
                     assert_eq!(verdict, Ok(()));
                 } else {
-                    assert_eq!(why(verdict), fault);
+                    let error = verdict.unwrap_err();
+                    assert_eq!(error.alert(), AlertDescription::BadCertificate);
+                    assert_eq!(why_err(error), fault);
                 }
             }
         }

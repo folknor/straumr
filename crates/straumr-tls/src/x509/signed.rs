@@ -2,7 +2,7 @@
 //! algorithm, signature }` (the `SIGNED` of RFC 5280 §4.1.1, §5.1.1, RFC 2986 §4.2 and RFC
 //! 6960 §4.2.1). It is read here and nowhere else.
 
-use super::{Error, SignatureAlgorithmIdentifier, SignatureParams};
+use super::{Error, Fault, SignatureAlgorithmIdentifier, SignatureParams};
 use crate::signature_registry::{self, SignaturePolicy};
 use core::ops::Range;
 use straumr_crypto::der::{AlgorithmIdentifier, Oid, OidBuf, Reader};
@@ -51,7 +51,7 @@ impl<'a> Envelope<'a> {
     /// Refuses one without a signature.
     pub(crate) fn signed(self) -> Result<Signed<'a>, Error> {
         if self.signature.is_empty() {
-            return Err(Error::Malformed);
+            return Err(Error::Malformed(Fault::EmptySignature));
         }
         Ok(Signed(self))
     }
@@ -147,7 +147,7 @@ impl KeptEnvelope {
 
     pub(super) fn signed_within<'a>(&'a self, whole: &'a [u8]) -> Result<Evidence<'a>, Error> {
         if self.signature.is_empty() {
-            return Err(Error::Malformed);
+            return Err(Error::Malformed(Fault::EmptySignature));
         }
         Ok(self.evidence(whole))
     }

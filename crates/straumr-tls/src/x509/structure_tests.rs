@@ -2,9 +2,10 @@
 //! extensions. Here the same faults are put into each of them, and each has to give the same
 //! answer.
 
+use super::fault::{ExtensionsField, ExtensionsRule, TimeField};
 use super::{
     Certificate, CertificateRevocationList, CertificationRequest, CrlError, DistinguishedName,
-    Error, OcspError, OcspResponse, ParseLimit, Time, Validity, oid,
+    Error, Fault, OcspError, OcspResponse, ParseLimit, Time, Validity, oid,
 };
 use alloc::vec;
 use alloc::vec::Vec;
@@ -84,8 +85,8 @@ impl Object {
     fn to_der(&self) -> Vec<u8> {
         let name = DistinguishedName::common_name("structure").to_der();
         let key = encode_sequence(&[algorithm(&[]), encode_bit_string(&[4, 5])].concat());
-        let generalized = at(1).to_generalized_time().unwrap();
-        let date = at(1).to_der_choice().unwrap();
+        let generalized = at(1).to_generalized_time(TimeField::Time).unwrap();
+        let date = at(1).to_der_choice(TimeField::Time).unwrap();
         let list = |fields: &[&[u8]]| encode_sequence(&encode_sequence(&fields.concat()));
         let (version, inner, field, entry) = (
             &self.version[..],
@@ -165,7 +166,7 @@ impl Object {
                 .map(drop)
                 .map_err(|error| match error {
                     CrlError::Invalid(error) | CrlError::Issuer(error) => error,
-                    CrlError::AlgorithmMismatch => Error::Malformed,
+                    CrlError::AlgorithmMismatch => Error::Malformed(Fault::SignatureAlgorithms),
                     error => panic!("{error:?}"),
                 }),
             Kind::Response => OcspResponse::from_der(der)
@@ -199,6 +200,17 @@ const PLACES: [Place; 6] = [
 ];
 
 impl Place {
+    fn field(self) -> ExtensionsField {
+        match self {
+            Self::Certificate => ExtensionsField::Certificate,
+            Self::Request => ExtensionsField::Request,
+            Self::Crl => ExtensionsField::Crl,
+            Self::CrlEntry => ExtensionsField::CrlEntry,
+            Self::Response => ExtensionsField::OcspResponse,
+            Self::Row => ExtensionsField::OcspSingleResponse,
+        }
+    }
+
     /// An object with `list` where the extensions go, inside what wraps them, and `after`
     /// next to that.
     fn with(self, list: &[u8], after: &[u8]) -> Object {
@@ -239,7 +251,17 @@ fn extension(id: Oid<'_>, fields: &[&[u8]]) -> Vec<u8> {
 /// bytes. There is one rule for what a list of them is.
 #[test]
 fn a_list_of_extensions_is_the_same_everywhere() {
-    const MALFORMED: Result<(), Option<Error>> = Err(Some(Error::Malformed));
+    /// The answer about the list in this place, which names the place.
+    #[derive(Clone, Copy)]
+    enum Answer {
+        Fine,
+        Breaks(ExtensionsRule),
+        TooMany,
+        /// No DER, and which error of it that is does not matter here.
+        NoDer,
+    }
+    use Answer::{Breaks, Fine, NoDer, TooMany};
+    use ExtensionsRule::{CriticalFalse, Duplicate, Empty};
     let value = encode_octet_string(&[5, 0]);
     let null = encode_null();
     let plain = |id| extension(private(id).as_oid(), &[&value]);
@@ -247,68 +269,79 @@ fn a_list_of_extensions_is_the_same_everywhere() {
     let long = oid::of_any_size().map(|id| extension(id.as_oid(), &[&value]));
     let odd = |fields: &[&[u8]]| extension(private(1).as_oid(), fields);
     for (what, list, expected) in [
-        ("one", plain(1), Ok(())),
-        ("two", many(&mut [2, 1].into_iter()), Ok(())),
-        ("none", vec![], MALFORMED),
-        ("the same twice", many(&mut [1, 1].into_iter()), MALFORMED),
-        ("twice, apart", many(&mut [1, 2, 1].into_iter()), MALFORMED),
+        ("one", plain(1), Fine),
+        ("two", many(&mut [2, 1].into_iter()), Fine),
+        ("none", vec![], Breaks(Empty)),
+        (
+            "the same twice",
+            many(&mut [1, 1].into_iter()),
+            Breaks(Duplicate),
+        ),
+        (
+            "twice, apart",
+            many(&mut [1, 2, 1].into_iter()),
+            Breaks(Duplicate),
+        ),
         (
             "twice at the end",
             many(&mut [1, 2, 2].into_iter()),
-            MALFORMED,
+            Breaks(Duplicate),
         ),
         (
             "not critical, spelled out",
             odd(&[&encode_boolean(false), &value]),
-            MALFORMED,
+            Breaks(CriticalFalse),
         ),
         (
             "critical in another spelling",
             odd(&[&encode_tlv(tag::BOOLEAN, &[1]), &value]),
-            Err(None),
+            NoDer,
         ),
         (
             "critical twice",
             odd(&[&[1, 1, 0xff, 1, 1, 0xff], &value]),
-            Err(None),
+            NoDer,
         ),
-        ("no value", odd(&[]), Err(None)),
-        ("no OCTET STRING", odd(&[&null]), Err(None)),
-        ("more after the value", odd(&[&value, &null]), Err(None)),
-        ("no SEQUENCE", encode_tlv(tag::SET, &plain(1)), Err(None)),
+        ("no value", odd(&[]), NoDer),
+        ("no OCTET STRING", odd(&[&null]), NoDer),
+        ("more after the value", odd(&[&value, &null]), NoDer),
+        ("no SEQUENCE", encode_tlv(tag::SET, &plain(1)), NoDer),
         (
             "no extension after one",
             [plain(1), null.clone()].concat(),
-            Err(None),
+            NoDer,
         ),
-        ("as many as are read", many(&mut (0..64)), Ok(())),
-        (
-            "one more",
-            many(&mut (0..65)),
-            Err(Some(Error::LimitExceeded(ParseLimit::Extensions))),
-        ),
+        ("as many as are read", many(&mut (0..64)), Fine),
+        ("one more", many(&mut (0..65)), TooMany),
         // The limit is ours and the repetition a defect.
         (
             "one more, a repeated one",
             many(&mut (0..64).chain([0])),
-            MALFORMED,
+            Breaks(Duplicate),
         ),
-        ("long identifiers", long.concat(), Ok(())),
+        ("long identifiers", long.concat(), Fine),
         (
             "a long one twice",
             [&long.concat()[..], &long[0]].concat(),
-            MALFORMED,
+            Breaks(Duplicate),
         ),
     ] {
         let list = encode_sequence(&list);
         let answers = PLACES.map(|place| place.with(&list, &[]).read());
         for (place, answer) in PLACES.into_iter().zip(answers) {
-            match expected {
-                Err(None) => assert!(answer.is_err(), "{what} in {place:?}"),
-                Err(Some(error)) => assert_eq!(answer, Err(error), "{what} in {place:?}"),
-                Ok(()) => assert_eq!(answer, Ok(()), "{what} in {place:?}"),
-            }
-            assert_eq!(answer, answers[0], "{what} in {place:?}");
+            let expected = match expected {
+                Fine => Ok(()),
+                Breaks(rule) => {
+                    let fault = Fault::Extensions(place.field(), rule);
+                    Err(Error::Malformed(fault))
+                }
+                TooMany => Err(Error::LimitExceeded(ParseLimit::Extensions)),
+                NoDer => {
+                    assert!(matches!(answer, Err(Error::Der(_))), "{what} in {place:?}");
+                    answers[0]
+                }
+            };
+            assert_eq!(answer, expected, "{what} in {place:?}");
         }
     }
 
@@ -337,8 +370,16 @@ fn a_list_of_extensions_is_the_same_everywhere() {
             *target = [encode_context(number, &null), field].concat();
             object.read()
         };
-        assert!(hidden(6, Vec::new()).is_err(), "{place:?}");
-        assert!(hidden(6, encode_context(3, &list)).is_err(), "{place:?}");
+        for hidden in [hidden(6, Vec::new()), hidden(6, encode_context(3, &list))] {
+            match place {
+                // Neither has a field of its own for the list.
+                Place::Request | Place::CrlEntry => assert!(hidden.is_err(), "{place:?}"),
+                _ => {
+                    let fault = Fault::Extensions(place.field(), ExtensionsRule::Unexpected);
+                    assert_eq!(hidden, Err(Error::Malformed(fault)));
+                }
+            }
+        }
     }
 }
 
@@ -386,7 +427,7 @@ fn an_envelope_is_the_same_everywhere() {
                 object.outer = algorithm(outer);
             });
             let expected = match kind {
-                Kind::Certificate | Kind::Crl => Err(Error::Malformed),
+                Kind::Certificate | Kind::Crl => Err(Error::Malformed(Fault::SignatureAlgorithms)),
                 Kind::Request | Kind::Response => Ok(()),
             };
             assert_eq!(mixed, expected, "{kind:?}");
@@ -395,7 +436,7 @@ fn an_envelope_is_the_same_everywhere() {
         assert!(read(&|object| object.tag = tag::SET).is_err(), "{kind:?}");
         assert_eq!(
             read(&|object| object.signature = encode_bit_string(&[])),
-            Err(Error::Malformed),
+            Err(Error::Malformed(Fault::EmptySignature)),
             "{kind:?}"
         );
         for signature in [
@@ -475,21 +516,45 @@ fn only_versions_that_are_known_are_read() {
         assert_eq!(read.read().is_ok(), fine, "{kind:?} {version:02x?}");
     }
 
+    for (kind, version, fault) in [
+        (
+            Kind::Certificate,
+            wrapped(&number(0)),
+            Fault::CertificateVersion,
+        ),
+        (
+            Kind::Certificate,
+            wrapped(&number(3)),
+            Fault::CertificateVersion,
+        ),
+        (Kind::Request, number(1), Fault::RequestVersion),
+        (Kind::Crl, number(0), Fault::CrlVersion),
+        (Kind::Crl, number(2), Fault::CrlVersion),
+        (Kind::Response, wrapped(&number(1)), Fault::OcspVersion),
+    ] {
+        let object = Object {
+            version,
+            ..Object::new(kind)
+        };
+        assert_eq!(object.read(), Err(Error::Malformed(fault)), "{kind:?}");
+    }
+
     // Extensions came with v3 of a certificate and v2 of a CRL.
     let list = encode_sequence(&extension(
         private(1).as_oid(),
         &[&encode_octet_string(&[])],
     ));
-    for (place, version) in [
-        (Place::Certificate, vec![]),
-        (Place::Certificate, wrapped(&number(1))),
-        (Place::Crl, vec![]),
-        (Place::CrlEntry, vec![]),
+    let (old_certificate, old_crl) = (Fault::ExtensionsVersion, Fault::CrlExtensionsVersion);
+    for (place, version, fault) in [
+        (Place::Certificate, vec![], old_certificate),
+        (Place::Certificate, wrapped(&number(1)), old_certificate),
+        (Place::Crl, vec![], old_crl),
+        (Place::CrlEntry, vec![], old_crl),
     ] {
         let object = place.with(&list, &[]);
         assert_eq!(object.read(), Ok(()), "{place:?}");
         let old = Object { version, ..object };
-        assert_eq!(old.read(), Err(Error::Malformed), "{place:?}");
+        assert_eq!(old.read(), Err(Error::Malformed(fault)), "{place:?}");
     }
 }
 
@@ -515,9 +580,18 @@ fn an_unsigned_certificate_can_be_inspected_and_not_verified() {
     assert_eq!(cert.signature_algorithm_oid().unwrap(), private(1));
     let key = crate::test_util::rsa_test_key_a();
     let key = straumr_crypto::keys::AnyPublicKey::Rsa(key.public_key().clone());
-    assert_eq!(cert.verify_signature_with(&key), Err(Error::Malformed));
-    assert_eq!(cert.check_well_formed(), Err(Error::Malformed));
-    assert_eq!(Certificate::parse_der(&der), Err(Error::Malformed));
+    assert_eq!(
+        cert.verify_signature_with(&key),
+        Err(Error::Malformed(Fault::EmptySignature))
+    );
+    assert_eq!(
+        cert.check_well_formed(),
+        Err(Error::Malformed(Fault::EmptySignature))
+    );
+    assert_eq!(
+        Certificate::parse_der(&der),
+        Err(Error::Malformed(Fault::EmptySignature))
+    );
 }
 
 /// The log signed what the certificate says without its SCTs, down to the byte (RFC 6962

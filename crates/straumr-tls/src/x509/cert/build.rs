@@ -5,9 +5,10 @@ use alloc::vec::Vec;
 
 use super::parse::check_tbs_for_signing;
 use super::{Certificate, SubjectAltNames};
+use crate::x509::fault::{ExtensionsField, ExtensionsRule, NameField};
 use crate::x509::{
-    CertSigner, Error, Extension, GeneralName, Name, ParseLimit, SerialNumber, SignatureAlgId,
-    ToName, Validity, VerifiedRequest,
+    CertSigner, Error, Extension, Fault, GeneralName, Name, ParseLimit, SerialNumber,
+    SignatureAlgId, ToName, Validity, VerifiedRequest,
 };
 use crate::x509::{extension, oid};
 use straumr_crypto::der::{encode_bit_string, encode_context, encode_integer, encode_sequence};
@@ -16,7 +17,7 @@ use straumr_crypto::rsa::{BoxedRsaPrivateKey, BoxedRsaPublicKey};
 
 /// The names of a certificate or request from strings: addresses, and DNS names
 /// as [`ReferenceName`](crate::ident::ReferenceName) maps them. What is neither
-/// is [`Error::Malformed`]. Loopback identities accept only concrete hosts.
+/// is [`Fault::HostName`]. Loopback identities accept only concrete hosts.
 /// Issuers and requests can additionally certify an entire leftmost wildcard
 /// label.
 pub(in crate::x509) fn names_from_strings(
@@ -29,12 +30,15 @@ pub(in crate::x509) fn names_from_strings(
     for &host in names {
         let wildcard = allow_wildcards && host.starts_with("*.");
         let value = if wildcard { &host[2..] } else { host };
-        let san = match ReferenceName::parse(value).ok_or(Error::Malformed)? {
+        let name = ReferenceName::parse(value).ok_or(Error::Malformed(Fault::HostName))?;
+        let san = match name {
             ReferenceName::Dns(dns) if wildcard => {
                 GeneralName::Dns(alloc::format!("*.{}", dns.as_str()))
             }
             ReferenceName::Dns(dns) => GeneralName::Dns(dns.into()),
-            ReferenceName::Ip(_) if wildcard => return Err(Error::Malformed),
+            ReferenceName::Ip(_) if wildcard => {
+                return Err(Error::Malformed(Fault::WildcardAddress));
+            }
             ReferenceName::Ip(ip) => GeneralName::Ip(ip),
         };
         if !result.contains(&san) {
@@ -60,8 +64,15 @@ fn normalized_certificate_names() {
             GeneralName::Dns("*.example.org".into()),
         ]
     );
-    assert!(names_from_strings(&hosts, false).is_err());
-    assert!(names_from_strings(&["*.127.0.0.1"], true).is_err());
+    let refused = |names: &[&str], wildcards| names_from_strings(names, wildcards).err();
+    assert_eq!(
+        refused(&hosts, false),
+        Some(Error::Malformed(Fault::HostName))
+    );
+    assert_eq!(
+        refused(&["*.127.0.0.1"], true),
+        Some(Error::Malformed(Fault::WildcardAddress))
+    );
 }
 
 /// A critical basicConstraints and, if there are `names`, a non-critical
@@ -114,10 +125,13 @@ pub(crate) fn build_tbs_raw(
 /// Refuses to sign, in a certificate or a request, an extension that comes twice
 /// (RFC 5280 §4.2), more of them than are read here, and a `subjectAltName` with an
 /// entry that is malformed or names nobody (§4.2.1.6).
-pub(in crate::x509) fn check_extensions(extensions: &[Extension]) -> Result<(), Error> {
+pub(in crate::x509) fn check_extensions(
+    field: ExtensionsField,
+    extensions: &[Extension],
+) -> Result<(), Error> {
     let mut seen = BTreeSet::new();
     if !extensions.iter().all(|e| seen.insert(e.oid.as_oid())) {
-        return Err(Error::Malformed);
+        return Err(field.breaks(ExtensionsRule::Duplicate));
     }
     if extensions.len() > extension::MAX_EXTENSIONS {
         return Err(Error::LimitExceeded(ParseLimit::Extensions));
@@ -170,12 +184,10 @@ impl PreparedCertificate {
         serial: SerialNumber,
         extensions: &[Extension],
     ) -> Result<Self, Error> {
-        if !serial.issuable() {
-            return Err(Error::Malformed);
-        }
-        issuer.check_for_signing()?;
-        subject.check_for_signing()?;
-        check_extensions(extensions)?;
+        serial.check_for_issuing()?;
+        issuer.check_for_signing(NameField::Issuer)?;
+        subject.check_for_signing(NameField::Subject)?;
+        check_extensions(ExtensionsField::Certificate, extensions)?;
         let tbs = build_tbs_raw(
             serial,
             issuer.to_der(),
@@ -276,7 +288,7 @@ impl Certificate {
         serial: impl Into<SerialNumber>,
         is_ca: bool,
     ) -> Result<Certificate, Error> {
-        let name = subject.to_name()?;
+        let name = subject.to_field(NameField::Subject)?;
         Self::issue(key, &name, &name, key.public_key(), validity, serial, is_ca)
     }
 
@@ -293,7 +305,7 @@ impl Certificate {
     ) -> Result<Certificate, Error> {
         let signer = CertSigner::try_from(key)?;
         let subject_key = signer.public_key();
-        let name = subject.to_name()?;
+        let name = subject.to_field(NameField::Subject)?;
         Self::issue_general(
             &signer,
             &name,
@@ -347,7 +359,7 @@ impl Certificate {
         is_ca: bool,
         dns_names: &[&str],
     ) -> Result<PreparedCertificate, Error> {
-        let subject = subject.to_name()?;
+        let subject = subject.to_field(NameField::Subject)?;
         let exts = default_extensions(&subject, is_ca, &names_from_strings(dns_names, true)?)?;
         Self::prepare(
             sig_alg,
@@ -442,8 +454,8 @@ impl Certificate {
         // All of them end here, so what is issued in one step is what would be prepared.
         PreparedCertificate::new(
             sig_alg.algorithm_identifier(),
-            &issuer.to_name()?,
-            &subject.to_name()?,
+            &issuer.to_field(NameField::Issuer)?,
+            &subject.to_field(NameField::Subject)?,
             subject_key,
             validity,
             serial.into(),
@@ -460,7 +472,7 @@ impl Certificate {
         serial: impl Into<SerialNumber>,
         extensions: &[Extension],
     ) -> Result<Certificate, Error> {
-        let (key, name) = (signer.public_key(), subject.to_name()?);
+        let (key, name) = (signer.public_key(), subject.to_field(NameField::Subject)?);
         Self::issue_with_extensions(signer, &name, &name, &key, validity, serial, extensions)
     }
 
@@ -474,7 +486,7 @@ impl Certificate {
         is_ca: bool,
         dns_names: &[&str],
     ) -> Result<Certificate, Error> {
-        let (key, name) = (signer.public_key(), subject.to_name()?);
+        let (key, name) = (signer.public_key(), subject.to_field(NameField::Subject)?);
         Self::issue_general(
             signer, &name, &name, &key, validity, serial, is_ca, dns_names,
         )
@@ -535,7 +547,8 @@ impl Certificate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::x509::{CertificationRequest, DistinguishedName, Time};
+    use crate::x509::fault::{NameRule, PartyNameField, PartyNameRule, TextName};
+    use crate::x509::{CertificationRequest, DistinguishedName, GeneralNameForm, Time};
     use straumr_crypto::der::Oid;
 
     #[test]
@@ -552,9 +565,13 @@ mod tests {
             assert_eq!(cert.serial_number(), Ok(number));
             cert.verify_signature_with(&signer.public_key()).unwrap();
         }
-        for bytes in [&[0][..], &[0x80; 20], &[1; 21]] {
+        for (bytes, fault) in [
+            (&[0][..], Fault::SerialZero),
+            (&[0x80; 20], Fault::SerialTooWide),
+            (&[1; 21], Fault::SerialTooWide),
+        ] {
             let number = SerialNumber::from_magnitude(bytes);
-            assert_eq!(issue(number.clone()), Err(Error::Malformed));
+            assert_eq!(issue(number.clone()), Err(Error::Malformed(fault)));
             assert!(matches!(
                 Certificate::prepare(
                     SignatureAlgId::EcdsaSha384,
@@ -565,7 +582,7 @@ mod tests {
                     number,
                     &[]
                 ),
-                Err(Error::Malformed)
+                Err(Error::Malformed(refused)) if refused == fault
             ));
         }
     }
@@ -628,7 +645,11 @@ mod tests {
             (alloc::vec![usage(Ku::KEY_CERT_SIGN)], true),
         ] {
             let extensions = [&extra[..], core::slice::from_ref(&san)].concat();
-            let expected = if signs { Err(Error::Malformed) } else { Ok(()) };
+            let expected = if signs {
+                Err(Error::Malformed(Fault::NamelessAuthority))
+            } else {
+                Ok(())
+            };
             assert_eq!(issue(&empty, &extensions), expected, "{extra:?}");
             assert_eq!(read(&empty, &extensions), expected, "{extra:?}");
             assert_eq!(issue(&cn("named"), &extensions), Ok(()));
@@ -663,7 +684,10 @@ mod tests {
                     is_ca,
                 ),
             ] {
-                assert_eq!(issued.err(), is_ca.then_some(Error::Malformed));
+                assert_eq!(
+                    issued.err(),
+                    is_ca.then_some(Error::Malformed(Fault::NamelessAuthority))
+                );
             }
         }
     }
@@ -716,27 +740,33 @@ mod tests {
         let host = || Dns("host.example".into());
         let empty = DistinguishedName::new().to_name().unwrap();
         let mapped = core::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped().octets();
-        for bad in [
-            Dns(String::new()),
-            Dns(" ".into()),
-            Dns("::1".into()),
-            Dns("10.0.0.1".into()),
-            Email(String::new()),
-            Email("  ".into()),
-            Uri(String::new()),
-            Uri(" ".into()),
-            Ip(mapped.into()),
-            GeneralName::DirectoryName(empty),
+        let blank = Fault::AltNameBlank;
+        for (bad, fault) in [
+            (Dns(String::new()), blank(TextName::Dns)),
+            (Dns(" ".into()), blank(TextName::Dns)),
+            (Dns("::1".into()), Fault::DnsNameIsAddress),
+            (Dns("10.0.0.1".into()), Fault::DnsNameIsAddress),
+            (Dns("a..example".into()), Fault::DnsNameLabel),
+            (Dns("a\nb".into()), Fault::AltNameText(TextName::Dns)),
+            (Email(String::new()), blank(TextName::Email)),
+            (Email("  ".into()), blank(TextName::Email)),
+            (Uri(String::new()), blank(TextName::Uri)),
+            (Uri(" ".into()), blank(TextName::Uri)),
+            (Ip(mapped.into()), Fault::MappedAltAddress),
+            (
+                GeneralName::DirectoryName(empty),
+                Fault::Name(NameField::AltName, NameRule::Empty),
+            ),
         ] {
             assert_eq!(
                 extension::subject_alt_name(&[host(), bad.clone()]),
-                Err(Error::Malformed)
+                Err(Error::Malformed(fault))
             );
             for critical in [false, true] {
                 let san = raw(critical, &[host().to_der(), bad.to_der()]);
                 let refused = issue(core::slice::from_ref(&san)).err();
-                assert_eq!(refused, Some(Error::Malformed), "{bad:?}");
-                assert_eq!(read(&san), Err(Error::Malformed), "{bad:?}");
+                assert_eq!(refused, Some(Error::Malformed(fault)), "{bad:?}");
+                assert_eq!(read(&san), Err(Error::Malformed(fault)), "{bad:?}");
             }
         }
         assert!(issue(&[raw(false, &[])]).is_err());
@@ -785,8 +815,14 @@ mod tests {
                 let bad = Dns(String::new()).to_der();
                 for entries in [[entry.clone(), bad.clone()], [bad, entry.clone()]] {
                     let hiding = raw(is_critical, &entries);
-                    assert_eq!(read(&hiding), Err(Error::Malformed));
-                    assert_eq!(issue(&[hiding]).err(), Some(Error::Malformed));
+                    assert_eq!(
+                        read(&hiding),
+                        Err(Error::Malformed(Fault::AltNameBlank(TextName::Dns)))
+                    );
+                    assert_eq!(
+                        issue(&[hiding]).err(),
+                        Some(Error::Malformed(Fault::AltNameBlank(TextName::Dns)))
+                    );
                 }
                 let mut trailing = san;
                 trailing.value.extend([5, 0]);
@@ -842,11 +878,78 @@ mod tests {
             let expected = Error::Der(straumr_crypto::der::Error::Malformed);
             assert_eq!(read(&san), Err(expected));
         }
-        for form in [0xa0, 0x81, 0x82, 0xa3, 0xa5, 0x86, 0x87, 0x88] {
+        // A rule that is broken is told, in each way to read the list and beside a name that
+        // is only unsupported.
+        let name = |rule| Fault::Name(NameField::AltName, rule);
+        let part = |field, rule| Fault::PartyName(field, rule);
+        let party_name = |rule| part(PartyNameField::PartyName, rule);
+        for (bad, fault) in [
+            (directory(&empty_rdn), name(NameRule::EmptyRdn)),
+            (
+                directory(&rdn(
+                    oid::COMMON_NAME,
+                    encode_string(tag::UTF8_STRING, "\n"),
+                )),
+                name(NameRule::Control),
+            ),
+            (encode_tlv(0xa3, &[0x30, 0, 0x30, 0]), Fault::X400Attributes),
+            (encode_tlv(0xa3, &[0x30, 0, 0x31, 0]), Fault::X400Extensions),
+            (
+                party(&[0xa0, 2, tag::UTF8_STRING, 0, 0xa1, 2, tag::UTF8_STRING, 0]),
+                part(PartyNameField::NameAssigner, PartyNameRule::Empty),
+            ),
+            (
+                party(&[0xa1, 3, tag::PRINTABLE_STRING, 1, 0]),
+                party_name(PartyNameRule::Control),
+            ),
+            (
+                party(&[0xa1, 6, 0x1e, 4, 0xd8, 0x3d, 0xde, 0]),
+                party_name(PartyNameRule::Supplementary),
+            ),
+            (
+                party(&[0xa1, 2, tag::UTF8_STRING, 0]),
+                party_name(PartyNameRule::Empty),
+            ),
+            (
+                party(&[0xa1, 3, tag::UTF8_STRING, 1, 0xff]),
+                party_name(PartyNameRule::Encoding),
+            ),
+            (
+                party(&[0xa1, 3, tag::IA5_STRING, 1, b'x']),
+                party_name(PartyNameRule::Type),
+            ),
+            (encode_tlv(0x89, b"x"), Fault::AltNameForm),
+            (encode_tlv(0x87, &[10, 0, 0]), Fault::AltAddressLength),
+        ] {
+            let foreign = directory(&postal_address);
+            for entries in [
+                alloc::vec![bad.clone()],
+                alloc::vec![foreign.clone(), bad.clone()],
+                alloc::vec![bad, foreign],
+            ] {
+                let san = raw(false, &entries);
+                assert_eq!(read(&san), Err(Error::Malformed(fault)));
+                assert_eq!(issue(&[san]).err(), Some(Error::Malformed(fault)));
+            }
+        }
+        for (form, fault) in [
+            (0xa0, Fault::EmptyAltName(GeneralNameForm::Other)),
+            (0x81, blank(TextName::Email)),
+            (0x82, blank(TextName::Dns)),
+            (0xa3, Fault::EmptyAltName(GeneralNameForm::X400)),
+            (0xa5, Fault::EmptyAltName(GeneralNameForm::EdiParty)),
+            (0x86, blank(TextName::Uri)),
+            (0x87, Fault::AltAddressLength),
+            (0x88, Fault::EmptyAltName(GeneralNameForm::RegisteredId)),
+        ] {
             for is_critical in [false, true] {
                 let san = raw(is_critical, &[encode_tlv(form, &[])]);
-                assert_eq!(read(&san), Err(Error::Malformed), "{form:02x}");
-                assert_eq!(issue(&[san]).err(), Some(Error::Malformed), "{form:02x}");
+                assert_eq!(read(&san), Err(Error::Malformed(fault)), "{form:02x}");
+                assert_eq!(
+                    issue(&[san]).err(),
+                    Some(Error::Malformed(fault)),
+                    "{form:02x}"
+                );
             }
         }
 
@@ -854,7 +957,13 @@ mod tests {
         let blank = cn(" ").to_der();
         let san = raw(false, &[encode_tlv(0xa4, &blank)]);
         assert_eq!(read(&san), Ok(()));
-        assert_eq!(issue(&[san]).err(), Some(Error::Malformed));
+        assert_eq!(
+            issue(&[san]).err(),
+            Some(Error::Malformed(Fault::Name(
+                NameField::AltName,
+                NameRule::Blank
+            )))
+        );
 
         let trailing = [
             encode_sequence(&postal_address),
@@ -942,15 +1051,24 @@ mod tests {
         assert!(issue(&ca, &cn("leaf").with_organization(" "), 1, san).is_err());
         let blank = Name::from_der(&cn("").to_der()).unwrap();
         let ca = ca.to_name().unwrap();
-        for (issuer, subject) in [(&ca, &blank), (&blank, &ca)] {
+        for (issuer, subject, field) in [
+            (&ca, &blank, NameField::Subject),
+            (&blank, &ca, NameField::Issuer),
+        ] {
             let issued = Certificate::issue_with_extensions(
                 &signer, issuer, subject, &public, &validity, 1, san,
             );
-            assert_eq!(issued.err(), Some(Error::Malformed));
+            assert_eq!(
+                issued.err(),
+                Some(Error::Malformed(Fault::Name(field, NameRule::Blank)))
+            );
             let algorithm = SignatureAlgId::EcdsaSha384;
             let prepared =
                 Certificate::prepare(algorithm, issuer, subject, &public, &validity, 1, san);
-            assert_eq!(prepared.err(), Some(Error::Malformed));
+            assert_eq!(
+                prepared.err(),
+                Some(Error::Malformed(Fault::Name(field, NameRule::Blank)))
+            );
         }
         // It is still read.
         let algorithm = signer.algorithm_identifier();
@@ -1086,13 +1204,15 @@ mod tests {
 
             let twice = [&sound.extensions[..], &sound.extensions].concat();
             let too_many = filled(sound.extensions.clone(), 65);
+            // The repeated one is the last of them, beyond where the count is over.
+            let both = [&too_many[..], &too_many[64..]].concat();
             for (order, expected) in [
                 (
                     Order {
                         validity: Validity::new(at(2034), at(2024)),
                         ..sound.clone()
                     },
-                    Error::Malformed,
+                    Error::Malformed(Fault::ValidityOrder),
                 ),
                 (
                     Order {
@@ -1103,10 +1223,23 @@ mod tests {
                 ),
                 (
                     Order {
+                        extensions: both,
+                        ..sound.clone()
+                    },
+                    Error::Malformed(Fault::Extensions(
+                        ExtensionsField::Certificate,
+                        ExtensionsRule::Duplicate,
+                    )),
+                ),
+                (
+                    Order {
                         extensions: twice,
                         ..sound.clone()
                     },
-                    Error::Malformed,
+                    Error::Malformed(Fault::Extensions(
+                        ExtensionsField::Certificate,
+                        ExtensionsRule::Duplicate,
+                    )),
                 ),
                 (
                     Order {
@@ -1123,14 +1256,14 @@ mod tests {
                         issuer: DistinguishedName::new(),
                         ..sound.clone()
                     },
-                    Error::Malformed,
+                    Error::Malformed(Fault::Name(NameField::Issuer, NameRule::Empty)),
                 ),
                 (
                     Order {
                         serial: 0,
                         ..sound.clone()
                     },
-                    Error::Malformed,
+                    Error::Malformed(Fault::SerialZero),
                 ),
             ] {
                 assert_eq!(issue(&order).err(), Some(expected));
@@ -1146,7 +1279,10 @@ mod tests {
                 sound.serial,
                 &sound.extensions,
             );
-            assert_eq!(prepared.unwrap().finish(&[]).err(), Some(Error::Malformed));
+            assert_eq!(
+                prepared.unwrap().finish(&[]).err(),
+                Some(Error::Malformed(Fault::EmptySignature))
+            );
         }
     }
 
@@ -1388,7 +1524,7 @@ mod tests {
                 false
             )
             .err(),
-            Some(Error::Malformed)
+            Some(Error::Malformed(Fault::EmptySubject))
         );
     }
 }

@@ -8,13 +8,14 @@ use super::{CaStatus, Certificate};
 use crate::ident::{has_empty_dns_label, looks_like_ip_literal};
 use crate::x509::extension::{
     ExtendedKeyUsage, Extension, Extensions, KeyUsage, KeyUsageBits, certificate_count,
-    parse_ca_status,
+    check_mapping, parse_ca_status,
 };
+use crate::x509::fault::{ExtensionsField, NameField, NameRule, PartyNameField, TextName};
 use crate::x509::name_constraints::{ia5_name, parse_name_constraints};
 use crate::x509::signed::{Envelope, Signed};
 use crate::x509::{
-    EMPTY_NAME, Error, GeneralName, KeyPurpose, Name, NameConstraints, ParseLimit, PolicyOid,
-    SerialNumber, SignatureAlgorithmIdentifier, Validity, check_directory_string, oid,
+    EMPTY_NAME, Error, Fault, GeneralName, KeyPurpose, Name, NameConstraints, ParseLimit,
+    PolicyOid, SerialNumber, SignatureAlgorithmIdentifier, Validity, check_directory_string, oid,
 };
 use crate::x509::{GeneralNameForm as Form, GeneralNameForms};
 use straumr_crypto::der::{
@@ -68,7 +69,7 @@ impl<'a> Tbs<'a> {
             match number {
                 [1] => 2,
                 [2] => 3,
-                _ => return Err(Error::Malformed),
+                _ => return Err(Error::Malformed(Fault::CertificateVersion)),
             }
         } else {
             1
@@ -91,13 +92,13 @@ impl<'a> Tbs<'a> {
         let body = straumr_crypto::der::unsigned_integer(self.serial)?;
         let magnitude = SerialNumber::without_sign_pad(body);
         if magnitude.len() > 20 {
-            return Err(Error::Malformed);
+            return Err(Error::Malformed(Fault::SerialTooLong));
         }
         Ok(SerialNumber::from_magnitude(magnitude))
     }
 
     fn validity(&self) -> Result<Validity, Error> {
-        Name::skip(&mut Reader::new(self.issuer))?;
+        Name::skip(NameField::Issuer, &mut Reader::new(self.issuer))?;
         Validity::decode(&mut Reader::new(self.validity))
     }
 
@@ -109,16 +110,30 @@ impl<'a> Tbs<'a> {
     ) -> Result<(&'a [u8], Extensions<'a>), Error> {
         // issuerUniqueID [1] and subjectUniqueID [2] are IMPLICIT BIT STRINGs, each at
         // most once and in that order, and RFC 5280 §4.1.2.8 has none in v1.
-        for tag in [tag::context_primitive(1), tag::context_primitive(2)] {
+        for (tag, too_old, no_bits) in [
+            (
+                tag::context_primitive(1),
+                Fault::IssuerUniqueIdVersion,
+                Fault::IssuerUniqueIdBits,
+            ),
+            (
+                tag::context_primitive(2),
+                Fault::SubjectUniqueIdVersion,
+                Fault::SubjectUniqueIdBits,
+            ),
+        ] {
             if rest.peek_tag() == Some(tag) {
                 let raw = rest.read_tlv(tag)?;
-                if version == 1 || !is_canonical_bit_string(raw) {
-                    return Err(Error::Malformed);
+                if version == 1 {
+                    return Err(Error::Malformed(too_old));
+                }
+                if !is_canonical_bit_string(raw) {
+                    return Err(Error::Malformed(no_bits));
                 }
             }
         }
         let before = &fields[..fields.len() - rest.remaining().len()];
-        let extensions = Extensions::read_last_field(rest, 3)?;
+        let extensions = Extensions::read_last_field(ExtensionsField::Certificate, rest, 3)?;
         // RFC 5280 §4.1.2.1: extensions MUST only appear in v3 certificates.
         // Reject any v1 / v2 certificate that carries an `[3] extensions`
         // block - historically a downgrade vector when a verifier was
@@ -126,7 +141,7 @@ impl<'a> Tbs<'a> {
         // keyUsage, ...) from a cert it then treated as pre-v3 and so
         // exempted from extension-driven policy.
         if version < 3 && !extensions.is_empty() {
-            return Err(Error::Malformed);
+            return Err(Error::Malformed(Fault::ExtensionsVersion));
         }
         Ok((before, extensions))
     }
@@ -200,7 +215,7 @@ impl Certificate {
     fn consistent(&self) -> Result<&Inspection, Error> {
         let inspection = self.inspection()?;
         if !self.tbs()?.consistent {
-            return Err(Error::Malformed);
+            return Err(Error::Malformed(Fault::SignatureAlgorithms));
         }
         Ok(inspection)
     }
@@ -355,7 +370,7 @@ impl Certificate {
     /// As mandated by RFC 5280 §4.1.1.2, this first confirms the outer
     /// `signatureAlgorithm` is byte-identical to the inner
     /// `TBSCertificate.signature` AlgorithmIdentifier (returning
-    /// [`Error::Malformed`] otherwise), closing the signature-algorithm-
+    /// [`Fault::SignatureAlgorithms`] otherwise), closing the signature-algorithm-
     /// confusion gap where an attacker pairs a strong inner algid with a weak
     /// (attacker-controlled) outer one. An empty signature is [`Error::Malformed`] too.
     ///
@@ -485,7 +500,7 @@ impl Certificate {
     /// `Malformed`.
     pub fn subject_alt_emails(&self) -> Result<Vec<String>, Error> {
         self.alt_names(|form, value| {
-            let email = (form == Form::Email).then(|| ia5_san_name(value));
+            let email = (form == Form::Email).then(|| ia5_san_name(TextName::Email, value));
             Ok(email.transpose()?.map(String::from))
         })
     }
@@ -496,7 +511,7 @@ impl Certificate {
     /// alone, else the certificate is `Malformed`.
     pub fn subject_alt_uris(&self) -> Result<Vec<String>, Error> {
         self.alt_names(|form, value| {
-            let uri = (form == Form::Uri).then(|| ia5_san_name(value));
+            let uri = (form == Form::Uri).then(|| ia5_san_name(TextName::Uri, value));
             Ok(uri.transpose()?.map(String::from))
         })
     }
@@ -507,7 +522,7 @@ impl Certificate {
     pub fn subject_alt_directory_names(&self) -> Result<Vec<Name>, Error> {
         self.alt_names(|form, value| {
             let name = (form == Form::Directory).then(|| directory_san_name(value));
-            name.transpose()?.map(Name::from_der).transpose()
+            Ok(name.transpose()?.map(Name::from_checked_der))
         })
     }
 
@@ -749,7 +764,7 @@ fn parse_certificate_policies(value: &[u8], critical: bool) -> Result<Vec<Policy
     // RFC 5280 §4.2.1.4: `certificatePolicies ::= SEQUENCE SIZE
     // (1..MAX) OF PolicyInformation` - an empty list is malformed.
     if seq.is_empty() {
-        return Err(Error::Malformed);
+        return Err(Error::Malformed(Fault::EmptyPolicies));
     }
     // PolicyInformation ::= SEQUENCE { policyIdentifier OID,
     //   policyQualifiers SEQUENCE OF .. OPTIONAL }
@@ -761,7 +776,7 @@ fn parse_certificate_policies(value: &[u8], critical: bool) -> Result<Vec<Policy
         // vector (two validators disagreeing on which entry wins),
         // so reject it.
         if oids.contains(&pid) {
-            return Err(Error::Malformed);
+            return Err(Error::Malformed(Fault::DuplicatePolicy));
         }
         if oids.len() >= crate::x509::limits::VERIFY_LIMITS.policy_entries {
             return Err(Error::LimitExceeded(ParseLimit::CertificatePolicies));
@@ -772,7 +787,7 @@ fn parse_certificate_policies(value: &[u8], critical: bool) -> Result<Vec<Policy
         if !pi.is_empty() {
             let mut qualifiers = pi.read_sequence()?;
             if qualifiers.is_empty() {
-                return Err(Error::Malformed);
+                return Err(Error::Malformed(Fault::EmptyQualifiers));
             }
             while !qualifiers.is_empty() {
                 let mut qualifier = qualifiers.read_sequence()?;
@@ -780,7 +795,7 @@ fn parse_certificate_policies(value: &[u8], critical: bool) -> Result<Vec<Policy
                 if QUALIFIERS.contains(&id) {
                     qualifier.read_element()?;
                 } else if critical {
-                    return Err(Error::Malformed);
+                    return Err(Error::Malformed(Fault::CriticalQualifier));
                 } else {
                     // Its type is up to the identifier, so any tag will do.
                     qualifier.read_unknown()?;
@@ -799,17 +814,14 @@ fn parse_policy_mappings(value: &[u8]) -> Result<Vec<(PolicyOid, PolicyOid)>, Er
     let mut seq = Reader::only_sequence(value)?;
     if seq.is_empty() {
         // SEQUENCE SIZE (1..MAX): an empty mapping list is malformed.
-        return Err(Error::Malformed);
+        return Err(Error::Malformed(Fault::EmptyPolicyMappings));
     }
     while !seq.is_empty() {
         let mut m = seq.read_sequence()?;
         let issuer = m.read_oid()?;
         let subject = m.read_oid()?;
         m.finish()?;
-        // RFC 5280 §4.2.1.5: neither domain policy may be anyPolicy.
-        if issuer == oid::ANY_POLICY || subject == oid::ANY_POLICY {
-            return Err(Error::Malformed);
-        }
+        check_mapping(issuer, subject)?;
         if pairs.len() >= crate::x509::limits::VERIFY_LIMITS.policy_entries {
             return Err(Error::LimitExceeded(ParseLimit::PolicyMappings));
         }
@@ -844,7 +856,7 @@ fn parse_policy_constraints(value: &[u8]) -> Result<(Option<u32>, Option<u32>), 
     // RFC 5280 §4.2.1.11: the extension MUST carry at least one
     // of the two fields - an empty SEQUENCE is malformed.
     if require.is_none() && inhibit.is_none() {
-        return Err(Error::Malformed);
+        return Err(Error::Malformed(Fault::EmptyPolicyConstraints));
     }
 
     Ok((require, inhibit))
@@ -866,12 +878,12 @@ pub(crate) fn parse_key_usage(value: &[u8]) -> Result<KeyUsage, Error> {
     // not for `keyUsage`).
     let mut r = Reader::new(value);
     let raw = r.read_tlv(tag::BIT_STRING)?;
+    let refuse = |fault| Err(Error::Malformed(fault));
     if !straumr_crypto::der::is_canonical_bit_string(raw) {
-        return Err(Error::Malformed);
+        return refuse(Fault::KeyUsageBits);
     }
     let unused = raw[0];
     let bytes = &raw[1..];
-    // Equality with the trailing-zero count also checks that all unused bits are zero.
     // DER §11.2.2 (named bit list): trailing zero bits are
     // removed, so the final content octet is never 0x00 and
     // `KeyUsage` (nine named bits) never needs more than two
@@ -879,13 +891,18 @@ pub(crate) fn parse_key_usage(value: &[u8]) -> Result<KeyUsage, Error> {
     // not define or pads with zero octets a strict decoder
     // would not emit - reject both rather than silently ignore
     // the extra octets.
-    if bytes.len() > 2
-        || bytes
-            .last()
-            .is_none_or(|b| b.trailing_zeros() != u32::from(unused))
-        || bytes.get(1).is_some_and(|b| *b != 0x80)
-    {
-        return Err(Error::Malformed);
+    if bytes.len() > 2 {
+        return refuse(Fault::KeyUsageLength);
+    }
+    let Some(last) = bytes.last() else {
+        return refuse(Fault::KeyUsageEmpty);
+    };
+    // Equality with the trailing-zero count also checks that all unused bits are zero.
+    if last.trailing_zeros() != u32::from(unused) {
+        return refuse(Fault::KeyUsagePadding);
+    }
+    if bytes.get(1).is_some_and(|b| *b != 0x80) {
+        return refuse(Fault::KeyUsageUndefined);
     }
     let mask = u16::from_le_bytes([bytes[0], bytes.get(1).copied().unwrap_or_default()]);
     // No trailing bytes after the BIT STRING inside extnValue.
@@ -901,7 +918,7 @@ fn parse_extended_key_usages(value: &[u8]) -> Result<ExtendedKeyUsage, Error> {
     // (1..MAX) OF KeyPurposeId`. An empty list is malformed -
     // absence of the extension is represented separately.
     if seq.is_empty() {
-        return Err(Error::Malformed);
+        return Err(Error::Malformed(Fault::EmptyExtendedKeyUsage));
     }
     while !seq.is_empty() {
         out.push(KeyPurpose::from(OidBuf::from(seq.read_oid()?)));
@@ -928,9 +945,12 @@ fn parse_extended_key_usages(value: &[u8]) -> Result<ExtendedKeyUsage, Error> {
 ///   [`Certificate::subject_alt_ips`];
 /// * have no empty label ([`has_empty_dns_label`]): `a..b`, `.a`, `a..`.
 pub(crate) fn dns_san_name(value: &[u8]) -> Result<&str, Error> {
-    let s = ia5_san_name(value)?;
-    if looks_like_ip_literal(s) || has_empty_dns_label(s) {
-        return Err(Error::Malformed);
+    let s = ia5_san_name(TextName::Dns, value)?;
+    if looks_like_ip_literal(s) {
+        return Err(Error::Malformed(Fault::DnsNameIsAddress));
+    }
+    if has_empty_dns_label(s) {
+        return Err(Error::Malformed(Fault::DnsNameLabel));
     }
     Ok(s)
 }
@@ -945,10 +965,10 @@ pub(in crate::x509) fn parse_general_names(der: &[u8]) -> Result<Vec<GeneralName
         out.push(match form {
             Form::Dns => GeneralName::Dns(dns_san_name(value)?.into()),
             Form::Ip => GeneralName::Ip(ip_san_name(value)?),
-            Form::Email => GeneralName::Email(ia5_san_name(value)?.into()),
-            Form::Uri => GeneralName::Uri(ia5_san_name(value)?.into()),
+            Form::Email => GeneralName::Email(ia5_san_name(TextName::Email, value)?.into()),
+            Form::Uri => GeneralName::Uri(ia5_san_name(TextName::Uri, value)?.into()),
             Form::Directory => {
-                GeneralName::DirectoryName(Name::from_der(directory_san_name(value)?)?)
+                GeneralName::DirectoryName(Name::from_checked_der(directory_san_name(value)?))
             }
             Form::RegisteredId | Form::Other | Form::X400 | Form::EdiParty => {
                 check_unread_name(form, value)?;
@@ -976,12 +996,13 @@ fn walk_general_names<'a>(
     // RFC 5280 §4.2.1.6: `GeneralNames ::= SEQUENCE SIZE (1..MAX) OF
     // GeneralName` - an empty subjectAltName is malformed.
     if seq.is_empty() {
-        return Err(Error::Malformed);
+        return Err(Error::Malformed(Fault::EmptyAltNames));
     }
     let mut unsupported = false;
     while !seq.is_empty() {
         let (t, value) = seq.read_any()?;
-        match f(Form::decode(t)?, value) {
+        let form = Form::decode(t).ok_or(Error::Malformed(Fault::AltNameForm))?;
+        match f(form, value) {
             Err(Error::UnsupportedName) => unsupported = true,
             read => read?,
         }
@@ -997,14 +1018,14 @@ fn walk_general_names<'a>(
 /// its type and is not looked into. Of an `x400Address` only the outline is.
 fn check_unread_name(form: Form, value: &[u8]) -> Result<(), Error> {
     if value.is_empty() {
-        return Err(Error::Malformed);
-    }
-    if form == Form::RegisteredId {
-        Oid::from_body(value)?;
-        return Ok(());
+        return Err(Error::Malformed(Fault::EmptyAltName(form)));
     }
     let mut r = Reader::new(value);
     match form {
+        Form::RegisteredId => {
+            Oid::from_body(value)?;
+            return Ok(());
+        }
         // SEQUENCE { type-id OID, value [0] EXPLICIT ANY }
         Form::Other => {
             r.read_oid()?;
@@ -1015,28 +1036,29 @@ fn check_unread_name(form: Form, value: &[u8]) -> Result<(), Error> {
         // SEQUENCE { nameAssigner [0] DirectoryString OPTIONAL,
         //            partyName    [1] DirectoryString }
         Form::EdiParty => {
-            let string = |der| {
+            let string = |field, der| {
                 let mut string = Reader::new(der);
                 let (tag, text) = string.read_any()?;
                 string.finish()?;
                 check_directory_string(tag, text)
+                    .map_err(|rule| Error::Malformed(Fault::PartyName(field, rule)))
             };
             if r.peek_tag() == Some(tag::context(0)) {
-                string(r.read_tlv(tag::context(0))?)?;
+                string(PartyNameField::NameAssigner, r.read_tlv(tag::context(0))?)?;
             }
-            string(r.read_tlv(tag::context(1))?)?;
+            string(PartyNameField::PartyName, r.read_tlv(tag::context(1))?)?;
         }
         // SEQUENCE { SEQUENCE, SEQUENCE SIZE (1..) OF OPTIONAL,
         //            SET SIZE (1..) OF OPTIONAL }
         Form::X400 => {
             r.read_sequence()?;
             if r.peek_tag() == Some(tag::SEQUENCE) && r.read_sequence()?.is_empty() {
-                return Err(Error::Malformed);
+                return Err(Error::Malformed(Fault::X400Attributes));
             }
             if r.peek_tag() == Some(tag::SET) {
                 let mut extended = r.read_set_of()?;
                 if extended.is_empty() {
-                    return Err(Error::Malformed);
+                    return Err(Error::Malformed(Fault::X400Extensions));
                 }
                 // ExtensionAttribute ::= SEQUENCE { .. }
                 while !extended.is_empty() {
@@ -1044,9 +1066,8 @@ fn check_unread_name(form: Form, value: &[u8]) -> Result<(), Error> {
                 }
             }
         }
-        // The caller reads these itself.
-        Form::RegisteredId | Form::Dns | Form::Ip | Form::Email | Form::Uri | Form::Directory => {
-            return Err(Error::Malformed);
+        Form::Dns | Form::Ip | Form::Email | Form::Uri | Form::Directory => {
+            unreachable!("the caller reads this form itself: {form:?}");
         }
     }
     Ok(r.finish()?)
@@ -1057,11 +1078,11 @@ fn check_unread_name(form: Form, value: &[u8]) -> Result<(), Error> {
 /// blank. RFC 5280 §4.2.1.6 allows no empty entry and names `" "` too. A
 /// constraint may legitimately be empty (a dNSName `""` covers every host); a
 /// presented name may not.
-fn ia5_san_name(value: &[u8]) -> Result<&str, Error> {
+fn ia5_san_name(form: TextName, value: &[u8]) -> Result<&str, Error> {
     if value.iter().all(|&b| b == b' ') {
-        return Err(Error::Malformed);
+        return Err(Error::Malformed(Fault::AltNameBlank(form)));
     }
-    ia5_name(value)
+    ia5_name(value).ok_or(Error::Malformed(Fault::AltNameText(form)))
 }
 
 /// The `Name` TLV in a directoryName entry, `[4]` EXPLICIT. As a constraint an
@@ -1074,18 +1095,19 @@ fn directory_san_name(value: &[u8]) -> Result<&[u8], Error> {
     let name = reader.read_element()?;
     reader.finish()?;
     if name == EMPTY_NAME {
-        return Err(Error::Malformed);
+        return Err(NameField::AltName.breaks(NameRule::Empty));
     }
-    Name::skip(&mut Reader::new(name))?;
+    Name::skip(NameField::AltName, &mut Reader::new(name))?;
     Ok(name)
 }
 
 /// A mapped IPv6 SAN can match an IPv4 endpoint while escaping an
 /// IPv4 constraint. Refuse it in every SAN reader, including issuance.
 fn ip_san_name(value: &[u8]) -> Result<IpAddr, Error> {
-    let ip = crate::x509::name_constraints::ip_address(value)?;
+    let ip = crate::x509::name_constraints::ip_address(value)
+        .ok_or(Error::Malformed(Fault::AltAddressLength))?;
     if matches!(ip,IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some()) {
-        return Err(Error::Malformed);
+        return Err(Error::Malformed(Fault::MappedAltAddress));
     }
     Ok(ip)
 }
@@ -1098,6 +1120,7 @@ mod tests {
     use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
     use crate::x509::Time;
     use crate::x509::cert::build_tbs_raw;
+    use crate::x509::fault::{ConstraintList, ConstraintRule, ExtensionsRule, TimeField, TimeRule};
     use crate::x509::name_constraints::{self, NameSubtrees};
     use crate::x509::{DistinguishedName, DnsSubtree, EmailSubtree, HostSubtree, IpSubtree};
     use crate::x509::{cert::CaRole, extension};
@@ -1421,18 +1444,24 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         // The cert embeds its own (signing) key, so verify against that.
         let pub_key = cert.subject_public_key().unwrap();
 
-        assert!(matches!(cert.consistent(), Err(Error::Malformed)));
+        assert!(matches!(
+            cert.consistent(),
+            Err(Error::Malformed(Fault::SignatureAlgorithms))
+        ));
         assert!(matches!(
             cert.verify_signature_with(&pub_key),
-            Err(Error::Malformed)
+            Err(Error::Malformed(Fault::SignatureAlgorithms))
         ));
         // This policy does not have the outer one, and that is not what is wrong.
         let modern = crate::signature_registry::SignaturePolicy::modern();
         assert_eq!(
             cert.verify_signature_with_policy(&pub_key, &modern),
-            Err(Error::Malformed)
+            Err(Error::Malformed(Fault::SignatureAlgorithms))
         );
-        assert_eq!(cert.check_well_formed(), Err(Error::Malformed));
+        assert_eq!(
+            cert.check_well_formed(),
+            Err(Error::Malformed(Fault::SignatureAlgorithms))
+        );
     }
 
     /// Every field that it names is looked at, whatever the algorithms are. Each
@@ -1528,12 +1557,14 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
             Ok(())
         );
 
-        for serial in [&[][..], &[0x80], &[0, 1], &[1; 21]] {
-            assert!(
-                check(&|f| f.serial = serial.to_vec()).is_err(),
-                "{serial:?}"
-            );
+        for serial in [&[][..], &[0x80], &[0, 1]] {
+            let refused = check(&|f| f.serial = serial.to_vec());
+            assert!(matches!(refused, Err(Error::Der(_))), "{serial:?}");
         }
+        assert_eq!(
+            check(&|f| f.serial = vec![1; 21]),
+            Err(Error::Malformed(Fault::SerialTooLong))
+        );
         // Equal in both places, and still no AlgorithmIdentifier.
         for bad in [
             empty.clone(),
@@ -1546,11 +1577,18 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
             assert!(check(&|f| f.algorithm = bad.clone()).is_err(), "{bad:02x?}");
             assert!(check(&|f| f.spki[0] = bad.clone()).is_err(), "{bad:02x?}");
         }
-        for (unused, bytes) in [(0, &[][..]), (1, &[2])] {
-            let bad = encode_tlv(tag::BIT_STRING, &[&[unused], bytes].concat());
-            assert!(check(&|f| f.signature = bad.clone()).is_err(), "{bad:?}");
-            assert!(check(&|f| f.spki[1] = bad.clone()).is_err(), "{bad:?}");
-        }
+        let nothing = encode_tlv(tag::BIT_STRING, &[0]);
+        assert_eq!(
+            check(&|f| f.signature = nothing.clone()),
+            Err(Error::Malformed(Fault::EmptySignature))
+        );
+        assert_eq!(
+            check(&|f| f.spki[1] = nothing.clone()),
+            Err(Error::Malformed(Fault::EmptyPublicKey))
+        );
+        let partial = encode_tlv(tag::BIT_STRING, &[1, 2]);
+        assert!(check(&|f| f.signature = partial.clone()).is_err());
+        assert!(check(&|f| f.spki[1] = partial.clone()).is_err());
         for spki in [
             vec![algorithm(&[])],
             vec![algorithm(&[]), null.clone()],
@@ -1560,15 +1598,21 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         }
         assert_eq!(
             check(&|f| core::mem::swap(&mut f.validity.not_before, &mut f.validity.not_after)),
-            Err(Error::Malformed)
+            Err(Error::Malformed(Fault::ValidityOrder))
         );
-        assert_eq!(check(&|f| f.issuer = empty.clone()), Err(Error::Malformed));
+        assert_eq!(
+            check(&|f| f.issuer = empty.clone()),
+            Err(Error::Malformed(Fault::Name(
+                NameField::Issuer,
+                NameRule::Empty
+            )))
+        );
         for critical in [false, true] {
             san.critical = critical;
             let expected = if critical {
                 Ok(())
             } else {
-                Err(Error::Malformed)
+                Err(Error::Malformed(Fault::EmptySubject))
             };
             let nameless = |f: &mut Fields| {
                 f.subject = empty.clone();
@@ -1576,7 +1620,10 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
             };
             assert_eq!(check(&nameless), expected);
         }
-        assert_eq!(check(&|f| f.subject = empty.clone()), Err(Error::Malformed));
+        assert_eq!(
+            check(&|f| f.subject = empty.clone()),
+            Err(Error::Malformed(Fault::EmptySubject))
+        );
         let names = |bad: &str| {
             let names = ["a.example", bad].map(|name| GeneralName::Dns(name.into()));
             Extension {
@@ -1589,8 +1636,13 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
             check(&|f| f.extensions = vec![names("a_b.example")]),
             Ok(())
         );
-        for bad in ["", "a..example", "10.0.0.1", "a\nb.example"] {
-            let expected = Err(Error::Malformed);
+        for (bad, fault) in [
+            ("", Fault::AltNameBlank(TextName::Dns)),
+            ("a..example", Fault::DnsNameLabel),
+            ("10.0.0.1", Fault::DnsNameIsAddress),
+            ("a\nb.example", Fault::AltNameText(TextName::Dns)),
+        ] {
+            let expected = Err(Error::Malformed(fault));
             assert_eq!(
                 check(&|f| f.extensions = vec![names(bad)]),
                 expected,
@@ -1647,8 +1699,14 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
             not_after,
         } = validity();
         let cert = build(&Validity::new(not_after, not_before));
-        assert_eq!(cert.check_well_formed(), Err(Error::Malformed));
-        assert_eq!(Certificate::parse_der(cert.to_der()), Err(Error::Malformed));
+        assert_eq!(
+            cert.check_well_formed(),
+            Err(Error::Malformed(Fault::ValidityOrder))
+        );
+        assert_eq!(
+            Certificate::parse_der(cert.to_der()),
+            Err(Error::Malformed(Fault::ValidityOrder))
+        );
     }
 
     /// Assembles `Certificate { tbs, outer_algid, sig }` around a hand-built
@@ -1836,10 +1894,13 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
                 .hash,
             straumr_crypto::hash::HashId::Sha384
         );
-        assert!(matches!(cert.consistent(), Err(Error::Malformed)));
+        assert!(matches!(
+            cert.consistent(),
+            Err(Error::Malformed(Fault::SignatureAlgorithms))
+        ));
         assert!(matches!(
             cert.verify_signature_with(&pub_key),
-            Err(Error::Malformed)
+            Err(Error::Malformed(Fault::SignatureAlgorithms))
         ));
         // Consistent parameters: the same signature verifies.
         let cert = assemble_rsa_cert(&outer, &outer, |tbs| {
@@ -2287,7 +2348,10 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         };
         let cert = Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, &[ext])
             .unwrap();
-        assert!(matches!(cert.key_usage(), Err(Error::Malformed)));
+        assert!(matches!(
+            cert.key_usage(),
+            Err(Error::Malformed(Fault::KeyUsageBits))
+        ));
     }
 
     #[test]
@@ -2315,7 +2379,10 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         };
         let cert = Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, &[ext])
             .unwrap();
-        assert!(matches!(cert.key_usage(), Err(Error::Malformed)));
+        assert!(matches!(
+            cert.key_usage(),
+            Err(Error::Malformed(Fault::KeyUsageBits))
+        ));
 
         // A named bit list must omit all seven trailing zeros.
         let good_bs = encode_tlv(tag::BIT_STRING, &[0x07, 0x80]);
@@ -2623,19 +2690,153 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let read = |value: &[u8]| {
             let mut out = NameSubtrees::default();
             let body = subtree_of(&straumr_crypto::der::encode_tlv(0x87, value), &[]);
-            name_constraints::parse_subtrees(&body, &mut out).map(|()| out.ip)
+            name_constraints::parse_subtrees(ConstraintList::Permitted, &body, &mut out)
+                .map(|()| out.ip)
         };
         let v4 = [192, 0, 2, 0, 0xff, 0xff, 0xff, 0];
         let network = IpSubtree::new([192, 0, 2, 0].into(), 24).unwrap();
         assert_eq!(read(&v4), Ok(vec![network]));
-        assert_eq!(read(&[&v4[..], &[0]].concat()), Err(Error::Malformed));
-        assert_eq!(read(&v4[..7]), Err(Error::Malformed));
+        assert_eq!(
+            read(&[&v4[..], &[0]].concat()),
+            Err(Error::Malformed(Fault::Constraint(
+                ConstraintList::Permitted,
+                ConstraintRule::AddressLength
+            )))
+        );
+        assert_eq!(
+            read(&v4[..7]),
+            Err(Error::Malformed(Fault::Constraint(
+                ConstraintList::Permitted,
+                ConstraintRule::AddressLength
+            )))
+        );
 
         let v6 = [[0x20; 16], [0; 16]].concat();
         let network = IpSubtree::new([0x20; 16].into(), 0).unwrap();
         assert_eq!(read(&v6), Ok(vec![network]));
-        assert_eq!(read(&[&v6[..], &[0]].concat()), Err(Error::Malformed));
-        assert_eq!(read(&v6[..31]), Err(Error::Malformed));
+        assert_eq!(
+            read(&[&v6[..], &[0]].concat()),
+            Err(Error::Malformed(Fault::Constraint(
+                ConstraintList::Permitted,
+                ConstraintRule::AddressLength
+            )))
+        );
+        assert_eq!(
+            read(&v6[..31]),
+            Err(Error::Malformed(Fault::Constraint(
+                ConstraintList::Permitted,
+                ConstraintRule::AddressLength
+            )))
+        );
+    }
+
+    /// What is wrong with a subtree is told of the list that it is in.
+    #[test]
+    fn a_broken_subtree_says_in_which_list_it_is() {
+        use straumr_crypto::der::{encode_context, encode_tlv};
+        let good = subtree_of(&encode_tlv(0x82, b"a.example"), &[]);
+        let mapped = core::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped().octets();
+        let mapped = [&mapped[..], &[0xff; 16]].concat();
+        for (number, list, field) in [
+            (0, ConstraintList::Permitted, NameField::PermittedSubtree),
+            (1, ConstraintList::Excluded, NameField::ExcludedSubtree),
+        ] {
+            let read = |subtrees: &[u8]| {
+                let value = encode_sequence(&encode_context(number, subtrees));
+                name_constraints::parse_name_constraints(&value).err()
+            };
+            assert_eq!(read(&good), None);
+            assert_eq!(read(&[]), Some(list.breaks(ConstraintRule::Empty)));
+            let text = ConstraintRule::Text;
+            for (base, trailing, rule) in [
+                (encode_tlv(0x82, b"a\0"), &[][..], text(TextName::Dns)),
+                (encode_tlv(0x81, b"a\n"), &[], text(TextName::Email)),
+                (encode_tlv(0x86, b"\xc3\xa9"), &[], text(TextName::Uri)),
+                (encode_tlv(0x89, b"x"), &[], ConstraintRule::Form),
+                (
+                    encode_tlv(0x87, &[10, 0, 0, 0]),
+                    &[],
+                    ConstraintRule::AddressLength,
+                ),
+                (
+                    encode_tlv(0x87, &[10, 0, 0, 0, 0xff, 0, 0xff, 0]),
+                    &[],
+                    ConstraintRule::Mask,
+                ),
+                // A minimum, spelled out, and a maximum.
+                (
+                    encode_tlv(0x82, b"a"),
+                    &[0x80, 1, 0],
+                    ConstraintRule::Trailing,
+                ),
+                (
+                    encode_tlv(0x82, b"a"),
+                    &[0x81, 1, 5],
+                    ConstraintRule::Trailing,
+                ),
+            ] {
+                let bad = subtree_of(&base, trailing);
+                for subtrees in [bad.clone(), [good.clone(), bad].concat()] {
+                    assert_eq!(read(&subtrees), Some(list.breaks(rule)), "{subtrees:02x?}");
+                }
+            }
+            let name = org_name(tag::UTF8_STRING, "Co\u{0}rp");
+            assert_eq!(
+                read(&subtree_of(&encode_tlv(0xa4, &name), &[])),
+                Some(field.breaks(NameRule::Control))
+            );
+            // A reader takes it, and nobody here writes it.
+            assert_eq!(read(&subtree_of(&encode_tlv(0x87, &mapped), &[])), None);
+        }
+        assert_eq!(
+            IpSubtree::new([10, 0, 0, 0].into(), 33),
+            Err(Error::Malformed(Fault::SubtreePrefix))
+        );
+    }
+
+    /// The readers know the rules of the builders, which write none of these.
+    #[test]
+    fn a_broken_policy_extension_says_what_is_wrong_with_it() {
+        let one = encode_oid(straumr_crypto::oid!(1, 2, 3));
+        let any = encode_oid(oid::ANY_POLICY);
+        let list = |entries: &[Vec<u8>]| encode_sequence(&entries.concat());
+        let nothing = encode_sequence(&[]);
+        let unknown = list(&[encode_sequence(&one)]);
+        for (value, critical, fault) in [
+            (nothing.clone(), false, Fault::EmptyPolicies),
+            (
+                list(&[encode_sequence(&one), encode_sequence(&one)]),
+                false,
+                Fault::DuplicatePolicy,
+            ),
+            (
+                list(&[list(&[one.clone(), nothing.clone()])]),
+                false,
+                Fault::EmptyQualifiers,
+            ),
+            (
+                list(&[list(&[one.clone(), unknown])]),
+                true,
+                Fault::CriticalQualifier,
+            ),
+        ] {
+            let read = parse_certificate_policies(&value, critical);
+            assert_eq!(read.err(), Some(Error::Malformed(fault)), "{value:02x?}");
+        }
+        let mapped = |from: &Vec<u8>, to: &Vec<u8>| list(&[list(&[from.clone(), to.clone()])]);
+        for (value, fault) in [
+            (nothing.clone(), Fault::EmptyPolicyMappings),
+            (mapped(&any, &one), Fault::MappedFromAnyPolicy),
+            (mapped(&one, &any), Fault::MappedToAnyPolicy),
+            (mapped(&any, &any), Fault::MappedFromAnyPolicy),
+        ] {
+            let read = parse_policy_mappings(&value);
+            assert_eq!(read.err(), Some(Error::Malformed(fault)), "{value:02x?}");
+        }
+        assert_eq!(
+            parse_policy_constraints(&nothing).err(),
+            Some(Error::Malformed(Fault::EmptyPolicyConstraints))
+        );
     }
 
     #[test]
@@ -2646,7 +2847,10 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         // constrains nothing and must be rejected, not parsed as a vacuous
         // (no-op) constraint.
         let body = encode_sequence(&[]);
-        assert!(name_constraints::parse_name_constraints(&body).is_err());
+        assert_eq!(
+            name_constraints::parse_name_constraints(&body),
+            Err(Error::Malformed(Fault::EmptyNameConstraints))
+        );
         // A NameConstraints with one real subtree still parses.
         let dns = b"example.com";
         let mut dns_tlv = alloc::vec::Vec::new();
@@ -2684,14 +2888,26 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         };
 
         let cert = forge_cert_with_version_and_exts(2, &[ext(oid::EXT_KEY_USAGE)]);
-        assert!(matches!(cert.extended_key_usages(), Err(Error::Malformed)));
+        assert!(matches!(
+            cert.extended_key_usages(),
+            Err(Error::Malformed(Fault::EmptyExtendedKeyUsage))
+        ));
 
         let cert = forge_cert_with_version_and_exts(2, &[ext(oid::SUBJECT_ALT_NAME)]);
-        assert!(matches!(cert.subject_alt_names(), Err(Error::Malformed)));
-        assert!(matches!(cert.subject_alt_ips(), Err(Error::Malformed)));
+        assert!(matches!(
+            cert.subject_alt_names(),
+            Err(Error::Malformed(Fault::EmptyAltNames))
+        ));
+        assert!(matches!(
+            cert.subject_alt_ips(),
+            Err(Error::Malformed(Fault::EmptyAltNames))
+        ));
 
         let cert = forge_cert_with_version_and_exts(2, &[ext(oid::CERTIFICATE_POLICIES)]);
-        assert!(matches!(cert.certificate_policies(), Err(Error::Malformed)));
+        assert!(matches!(
+            cert.certificate_policies(),
+            Err(Error::Malformed(Fault::EmptyPolicies))
+        ));
 
         // permittedSubtrees [0] present but empty.
         let body = encode_sequence(&[0xA0, 0x00]);
@@ -2723,20 +2939,44 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let ext = extension::basic_constraints(true, None).unwrap();
         let cert = forge_cert_with_version_and_exts(0, &[ext]);
         // Every accessor that goes by an extension must reject.
-        assert!(matches!(cert.subject_alt_names(), Err(Error::Malformed)));
-        assert!(matches!(cert.ca_status(), Err(Error::Malformed)));
-        assert!(matches!(cert.extensions(), Err(Error::Malformed)));
-        assert!(matches!(cert.check_well_formed(), Err(Error::Malformed)));
+        assert!(matches!(
+            cert.subject_alt_names(),
+            Err(Error::Malformed(Fault::ExtensionsVersion))
+        ));
+        assert!(matches!(
+            cert.ca_status(),
+            Err(Error::Malformed(Fault::ExtensionsVersion))
+        ));
+        assert!(matches!(
+            cert.extensions(),
+            Err(Error::Malformed(Fault::ExtensionsVersion))
+        ));
+        assert!(matches!(
+            cert.check_well_formed(),
+            Err(Error::Malformed(Fault::ExtensionsVersion))
+        ));
     }
 
     #[test]
     fn v2_cert_with_extensions_is_rejected() {
         let ext = extension::basic_constraints(false, None).unwrap();
         let cert = forge_cert_with_version_and_exts(1, &[ext]);
-        assert!(matches!(cert.subject_alt_names(), Err(Error::Malformed)));
-        assert!(matches!(cert.ca_status(), Err(Error::Malformed)));
-        assert!(matches!(cert.extensions(), Err(Error::Malformed)));
-        assert!(matches!(cert.check_well_formed(), Err(Error::Malformed)));
+        assert!(matches!(
+            cert.subject_alt_names(),
+            Err(Error::Malformed(Fault::ExtensionsVersion))
+        ));
+        assert!(matches!(
+            cert.ca_status(),
+            Err(Error::Malformed(Fault::ExtensionsVersion))
+        ));
+        assert!(matches!(
+            cert.extensions(),
+            Err(Error::Malformed(Fault::ExtensionsVersion))
+        ));
+        assert!(matches!(
+            cert.check_well_formed(),
+            Err(Error::Malformed(Fault::ExtensionsVersion))
+        ));
     }
 
     #[test]
@@ -2815,7 +3055,10 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         fn structural<T>(r: &Result<T, Error>) -> bool {
             matches!(
                 r,
-                Err(Error::Malformed | Error::Der(straumr_crypto::der::Error::TrailingData))
+                Err(Error::Malformed(Fault::Extensions(
+                    ExtensionsField::Certificate,
+                    ExtensionsRule::Unexpected
+                )) | Error::Der(straumr_crypto::der::Error::TrailingData))
             )
         }
         let assert_malformed = |cert: &Certificate, what: &str| {
@@ -2889,11 +3132,22 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
                 strict
             };
             assert_eq!(read(&[]), Ok(()));
-            for tag in [0x81, 0x82] {
+            for (tag, too_old, no_bits) in [
+                (
+                    0x81,
+                    Fault::IssuerUniqueIdVersion,
+                    Fault::IssuerUniqueIdBits,
+                ),
+                (
+                    0x82,
+                    Fault::SubjectUniqueIdVersion,
+                    Fault::SubjectUniqueIdBits,
+                ),
+            ] {
                 // Empty, whole octets, and three bits of an octet that are not used.
                 for good in [&[0][..], &[0, 0xaa], &[3, 0xa0]] {
                     let expected = if version == 0 {
-                        Err(Error::Malformed)
+                        Err(Error::Malformed(too_old))
                     } else {
                         Ok(())
                     };
@@ -2902,7 +3156,15 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
                 }
                 for bad in [&[][..], &[1], &[3, 0xa1], &[8, 0]] {
                     let id = straumr_crypto::der::encode_tlv(tag, bad);
-                    assert_eq!(read(&id), Err(Error::Malformed), "{id:02x?}");
+                    assert_eq!(
+                        read(&id),
+                        Err(Error::Malformed(if version == 0 {
+                            too_old
+                        } else {
+                            no_bits
+                        })),
+                        "{id:02x?}"
+                    );
                 }
             }
         }
@@ -2942,7 +3204,10 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let sig = key.sign_pkcs1v15::<Sha256>(&tbs).unwrap();
         let der = encode_sequence(&[tbs, algid, encode_bit_string(&sig)].concat());
         let cert = Certificate::owned(der);
-        assert!(matches!(cert.serial_number(), Err(Error::Malformed)));
+        assert!(matches!(
+            cert.serial_number(),
+            Err(Error::Malformed(Fault::SerialTooLong))
+        ));
     }
 
     #[test]
@@ -3067,8 +3332,42 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     /// needs is sound, and that it got somewhere says nothing for the certificate.
     #[test]
     fn inspection_does_not_change_what_is_refused_first() {
+        use straumr_crypto::der::{encode_context, encode_integer, encode_null, encode_string};
+        // What this crate does not read.
+        let unsupported = [Error::UnsupportedName; 2];
+        first_refusals(
+            &encode_null(),
+            unsupported,
+            &[],
+            Error::UnsupportedAlgorithm,
+        );
+        // What breaks a rule. A rule names the field that broke it, also to whoever asked for
+        // another field.
+        let digest = algorithm_identifier(algorithm_oid::ID_SHA256, true);
+        let mask = [encode_oid(algorithm_oid::ID_MGF1), digest.clone()].concat();
+        let default_salt = [
+            encode_context(0, &digest),
+            encode_context(1, &encode_sequence(&mask)),
+            encode_context(2, &encode_integer(&[20])),
+        ];
+        first_refusals(
+            &encode_string(tag::UTF8_STRING, "\n"),
+            [NameField::Issuer, NameField::Subject].map(|field| field.breaks(NameRule::Control)),
+            &encode_sequence(&default_salt.concat()),
+            Error::Malformed(Fault::PssParameters),
+        );
+    }
+
+    /// [`inspection_does_not_change_what_is_refused_first`] for one value that spoils a name, the
+    /// issuer and the subject in turn, and one that spoils the parameters of the algorithm.
+    fn first_refusals(
+        spoilt: &[u8],
+        [issuer, subject]: [Error; 2],
+        spoilt_parameters: &[u8],
+        parameters: Error,
+    ) {
         use crate::tls::{RootCertStore, StoreError};
-        use straumr_crypto::der::{Error as DerError, encode_null, encode_string, encode_tlv};
+        use straumr_crypto::der::{Error as DerError, encode_string, encode_tlv};
         use straumr_crypto::mldsa;
 
         const SERIAL: usize = 0;
@@ -3081,18 +3380,18 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         // In the order in which they are found. No two neighbours have the same error.
         let faults = [
             Error::Der(DerError::Malformed),
-            Error::Malformed,
-            Error::UnsupportedName,
-            Error::Malformed,
-            Error::UnsupportedName,
-            Error::UnsupportedAlgorithm,
+            Error::Malformed(Fault::SignatureAlgorithms),
+            issuer,
+            Error::Malformed(Fault::Time(TimeField::NotAfter, TimeRule::Month)),
+            subject,
+            parameters,
             Error::MlDsa(mldsa::Error::InvalidKey),
         ];
 
         let key = rsa_test_key_a();
         let build = |has: &dyn Fn(usize) -> bool| {
             let name = DistinguishedName::common_name("faults").to_der();
-            let foreign = [encode_oid(straumr_crypto::oid!(1, 2, 3, 6)), encode_null()];
+            let foreign = [&encode_oid(straumr_crypto::oid!(1, 2, 3, 6))[..], spoilt];
             let foreign = encode_tlv(tag::SET, &encode_sequence(&foreign.concat()));
             let foreign = encode_sequence(&foreign);
             let name = |bad| if bad { foreign.clone() } else { name.clone() };
@@ -3104,7 +3403,8 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
                 validity().to_der().unwrap()
             };
             let algorithm = if has(PARAMETERS) {
-                encode_sequence(&encode_oid(algorithm_oid::ID_RSASSA_PSS))
+                let id = encode_oid(algorithm_oid::ID_RSASSA_PSS);
+                encode_sequence(&[&id[..], spoilt_parameters].concat())
             } else {
                 algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true)
             };
@@ -3199,13 +3499,67 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         }
         for policy in [&modern, &nothing] {
             let both = [MISMATCH, PARAMETERS];
-            assert_eq!(verify(&both, &other, policy), Err(Error::Malformed));
-            let refused = Err(Error::UnsupportedAlgorithm);
-            assert_eq!(verify(&[PARAMETERS], &other, policy), refused);
+            assert_eq!(
+                verify(&both, &other, policy),
+                Err(Error::Malformed(Fault::SignatureAlgorithms))
+            );
+            assert_eq!(verify(&[PARAMETERS], &other, policy), Err(parameters));
         }
         let refused = Err(Error::DisallowedAlgorithm);
         assert_eq!(verify(&[], &other, &nothing), refused);
         assert!(matches!(verify(&[], &other, &modern), Err(Error::Rsa(_))));
+    }
+
+    /// Both dates are read before it is asked whether there is an issuer, and only then in which
+    /// order they are.
+    #[test]
+    fn an_empty_issuer_comes_between_the_dates_and_their_order() {
+        use straumr_crypto::der::{encode_context, encode_integer, encode_string};
+        let algorithm = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
+        let read = |issuer: &DistinguishedName, dates: [&str; 2]| {
+            let dates = dates.map(|date| encode_string(tag::UTC_TIME, date));
+            let tbs = [
+                encode_context(0, &encode_integer(&[2])),
+                encode_integer(&[1]),
+                algorithm.clone(),
+                issuer.to_der(),
+                encode_sequence(&dates.concat()),
+                DistinguishedName::common_name("leaf").to_der(),
+                AnyPublicKey::Rsa(rsa_test_key_a().public_key().clone()).to_spki_der(),
+            ];
+            let signature = encode_bit_string(&[1]);
+            let der = [encode_sequence(&tbs.concat()), algorithm.clone(), signature].concat();
+            let cert = Certificate::from_der(encode_sequence(&der)).unwrap();
+            let strict = Certificate::parse_der(cert.to_der()).err();
+            assert_eq!(cert.check_well_formed().err(), strict);
+            strict
+        };
+        let (first, last) = ("240101000000Z", "340101000000Z");
+        let impossible = "241301000000Z";
+        let month = |field: TimeField| Some(field.breaks(TimeRule::Month));
+        let nobody = Some(NameField::Issuer.breaks(NameRule::Empty));
+        let order = Some(Error::Malformed(Fault::ValidityOrder));
+        let (empty, named) = (
+            DistinguishedName::new(),
+            DistinguishedName::common_name("ca"),
+        );
+        for (dates, with_none, with_one) in [
+            ([first, last], nobody, None),
+            ([last, first], nobody, order),
+            (
+                [impossible, impossible],
+                month(TimeField::NotBefore),
+                month(TimeField::NotBefore),
+            ),
+            (
+                [last, impossible],
+                month(TimeField::NotAfter),
+                month(TimeField::NotAfter),
+            ),
+        ] {
+            assert_eq!(read(&empty, dates), with_none, "{dates:?}");
+            assert_eq!(read(&named, dates), with_one, "{dates:?}");
+        }
     }
 
     // X509-3: RFC 5280 §4.2 - at most one occurrence of any extension OID.
@@ -3218,10 +3572,34 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         // Version 2 (=v3) so the version check is satisfied and the duplicate
         // detection (not the version gate) is what fires.
         let cert = forge_cert_with_version_and_exts(2, &[dup_a, dup_b]);
-        assert!(matches!(cert.ca_status(), Err(Error::Malformed)));
-        assert!(matches!(cert.subject_alt_names(), Err(Error::Malformed)));
-        assert!(matches!(cert.extensions(), Err(Error::Malformed)));
-        assert!(matches!(cert.check_well_formed(), Err(Error::Malformed)));
+        assert!(matches!(
+            cert.ca_status(),
+            Err(Error::Malformed(Fault::Extensions(
+                ExtensionsField::Certificate,
+                ExtensionsRule::Duplicate
+            )))
+        ));
+        assert!(matches!(
+            cert.subject_alt_names(),
+            Err(Error::Malformed(Fault::Extensions(
+                ExtensionsField::Certificate,
+                ExtensionsRule::Duplicate
+            )))
+        ));
+        assert!(matches!(
+            cert.extensions(),
+            Err(Error::Malformed(Fault::Extensions(
+                ExtensionsField::Certificate,
+                ExtensionsRule::Duplicate
+            )))
+        ));
+        assert!(matches!(
+            cert.check_well_formed(),
+            Err(Error::Malformed(Fault::Extensions(
+                ExtensionsField::Certificate,
+                ExtensionsRule::Duplicate
+            )))
+        ));
     }
 
     #[test]
@@ -3294,7 +3672,13 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         assert_eq!(cert.extensions().unwrap(), exts);
         for ext in exts {
             let twice = forge_cert_with_version_and_exts(2, &[ext.clone(), ext]);
-            assert_eq!(twice.check_well_formed(), Err(Error::Malformed));
+            assert_eq!(
+                twice.check_well_formed(),
+                Err(Error::Malformed(Fault::Extensions(
+                    ExtensionsField::Certificate,
+                    ExtensionsRule::Duplicate
+                )))
+            );
         }
     }
 
@@ -3351,7 +3735,8 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
             let body = dns_subtree(bad);
             let mut out = NameSubtrees::default();
             assert!(
-                name_constraints::parse_subtrees(&body, &mut out).is_err(),
+                name_constraints::parse_subtrees(ConstraintList::Permitted, &body, &mut out)
+                    .is_err(),
                 "should reject {bad:?}"
             );
         }
@@ -3361,7 +3746,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         // and be carried through to the matcher, not rejected as Malformed.
         let body = dns_subtree(b"");
         let mut out = NameSubtrees::default();
-        name_constraints::parse_subtrees(&body, &mut out).unwrap();
+        name_constraints::parse_subtrees(ConstraintList::Permitted, &body, &mut out).unwrap();
         assert_eq!(out.dns, alloc::vec![DnsSubtree::Any]);
         assert_eq!(out.unsupported_forms, GeneralNameForms::default());
     }
@@ -3370,7 +3755,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     fn name_constraint_dns_subtree_accepts_normal_name() {
         let body = dns_subtree(b".example.com");
         let mut out = NameSubtrees::default();
-        name_constraints::parse_subtrees(&body, &mut out).unwrap();
+        name_constraints::parse_subtrees(ConstraintList::Permitted, &body, &mut out).unwrap();
         assert_eq!(
             out.dns,
             alloc::vec![DnsSubtree::Subdomains(".example.com".into())]
@@ -3424,7 +3809,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         ]
         .concat();
         let mut out = NameSubtrees::default();
-        name_constraints::parse_subtrees(&body, &mut out).unwrap();
+        name_constraints::parse_subtrees(ConstraintList::Permitted, &body, &mut out).unwrap();
         assert_eq!(
             out.email,
             alloc::vec![EmailSubtree::Host(HostSubtree::Subdomains(
@@ -3474,6 +3859,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         // An empty directoryName (a prefix of every name) is legal.
         let mut out = NameSubtrees::default();
         name_constraints::parse_subtrees(
+            ConstraintList::Permitted,
             &subtree_of(&encode_tlv(0xA4, &encode_sequence(&[])), &[]),
             &mut out,
         )
@@ -3489,6 +3875,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         // minimum [0] = 1
         assert!(
             name_constraints::parse_subtrees(
+                ConstraintList::Permitted,
                 &subtree_of(&base, &[0x80, 0x01, 0x01]),
                 &mut NameSubtrees::default()
             )
@@ -3497,6 +3884,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         // minimum [0] = 0, explicitly encoded (non-DER for a DEFAULT value)
         assert!(
             name_constraints::parse_subtrees(
+                ConstraintList::Permitted,
                 &subtree_of(&base, &[0x80, 0x01, 0x00]),
                 &mut NameSubtrees::default()
             )
@@ -3505,14 +3893,19 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         // maximum [1] = 5
         assert!(
             name_constraints::parse_subtrees(
+                ConstraintList::Permitted,
                 &subtree_of(&base, &[0x81, 0x01, 0x05]),
                 &mut NameSubtrees::default()
             )
             .is_err()
         );
         // Sanity: without either the same subtree parses.
-        name_constraints::parse_subtrees(&subtree_of(&base, &[]), &mut NameSubtrees::default())
-            .unwrap();
+        name_constraints::parse_subtrees(
+            ConstraintList::Permitted,
+            &subtree_of(&base, &[]),
+            &mut NameSubtrees::default(),
+        )
+        .unwrap();
     }
 
     /// A directoryName subtree must wrap exactly one well-formed `Name`.
@@ -3549,13 +3942,25 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         for name in bad {
             let body = subtree_of(&encode_tlv(0xA4, &name), &[]);
             assert!(
-                name_constraints::parse_subtrees(&body, &mut NameSubtrees::default()).is_err(),
+                name_constraints::parse_subtrees(
+                    ConstraintList::Permitted,
+                    &body,
+                    &mut NameSubtrees::default()
+                )
+                .is_err(),
                 "should reject {name:02x?}"
             );
         }
         // A primitive [4] is not how an EXPLICIT Name is encoded.
         let body = subtree_of(&encode_tlv(0x84, &org_name(tag::UTF8_STRING, "Corp")), &[]);
-        assert!(name_constraints::parse_subtrees(&body, &mut NameSubtrees::default()).is_err());
+        assert!(
+            name_constraints::parse_subtrees(
+                ConstraintList::Permitted,
+                &body,
+                &mut NameSubtrees::default()
+            )
+            .is_err()
+        );
     }
 
     /// rfc822Name / URI subtrees follow the dNSName byte rules; a tag that
@@ -3571,7 +3976,12 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
             ] {
                 let body = subtree_of(&encode_tlv(t, bad), &[]);
                 assert!(
-                    name_constraints::parse_subtrees(&body, &mut NameSubtrees::default()).is_err(),
+                    name_constraints::parse_subtrees(
+                        ConstraintList::Permitted,
+                        &body,
+                        &mut NameSubtrees::default()
+                    )
+                    .is_err(),
                     "tag {t:02x} should reject {bad:?}"
                 );
             }
@@ -3579,7 +3989,12 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         for t in [0x89u8, 0x80, 0xA1, 0xA2, 0xA6, 0xA7, 0xA8] {
             let body = subtree_of(&encode_tlv(t, b"x"), &[]);
             assert!(
-                name_constraints::parse_subtrees(&body, &mut NameSubtrees::default()).is_err(),
+                name_constraints::parse_subtrees(
+                    ConstraintList::Permitted,
+                    &body,
+                    &mut NameSubtrees::default()
+                )
+                .is_err(),
                 "tag {t:02x} should be malformed"
             );
         }
@@ -3664,15 +4079,27 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
             &[raw_san(&[encode_tlv(0xA4, &encode_sequence(&[]))])],
         );
         let directory = cert.subject_alt_directory_names();
-        assert_eq!(directory, Err(Error::Malformed));
+        assert_eq!(
+            directory,
+            Err(Error::Malformed(Fault::Name(
+                NameField::AltName,
+                NameRule::Empty
+            )))
+        );
         let cert = forge_cert_with_version_and_exts(2, &[raw_san(&[encode_tlv(0x81, b"")])]);
-        assert!(matches!(cert.subject_alt_emails(), Err(Error::Malformed)));
+        assert!(matches!(
+            cert.subject_alt_emails(),
+            Err(Error::Malformed(Fault::AltNameBlank(TextName::Email)))
+        ));
         assert!(matches!(
             Certificate::decode_checked(cert.to_der()),
-            Err(Error::Malformed)
+            Err(Error::Malformed(Fault::AltNameBlank(TextName::Email)))
         ));
         let cert = forge_cert_with_version_and_exts(2, &[raw_san(&[encode_tlv(0x86, b"a\x00")])]);
-        assert!(matches!(cert.subject_alt_uris(), Err(Error::Malformed)));
+        assert!(matches!(
+            cert.subject_alt_uris(),
+            Err(Error::Malformed(Fault::AltNameText(TextName::Uri)))
+        ));
         let cert = forge_cert_with_version_and_exts(
             2,
             &[raw_san(&[encode_tlv(0xA4, &encode_tlv(tag::SET, &[]))])],
@@ -3729,7 +4156,10 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         };
         let cert = Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, &[ext])
             .unwrap();
-        assert!(matches!(cert.ca_status(), Err(Error::Malformed)));
+        assert!(matches!(
+            cert.ca_status(),
+            Err(Error::Malformed(Fault::CaFalse))
+        ));
         // The canonical empty SEQUENCE still reads as CA:FALSE.
         let cert = Certificate::self_signed_with_extensions(
             &signer,
@@ -3762,8 +4192,20 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         };
         let field = |ext: Vec<u8>| encode_context(3, &encode_sequence(&ext));
         let bad = forge_v3_cert_with_splices(&[], &[], &field(raw_ext(&encode_boolean(false))));
-        assert!(matches!(bad.extensions(), Err(Error::Malformed)));
-        assert!(matches!(bad.check_well_formed(), Err(Error::Malformed)));
+        assert!(matches!(
+            bad.extensions(),
+            Err(Error::Malformed(Fault::Extensions(
+                ExtensionsField::Certificate,
+                ExtensionsRule::CriticalFalse
+            )))
+        ));
+        assert!(matches!(
+            bad.check_well_formed(),
+            Err(Error::Malformed(Fault::Extensions(
+                ExtensionsField::Certificate,
+                ExtensionsRule::CriticalFalse
+            )))
+        ));
         let good = forge_v3_cert_with_splices(&[], &[], &field(raw_ext(&encode_boolean(true))));
         assert!(good.extensions().unwrap()[0].critical);
         let good = forge_v3_cert_with_splices(&[], &[], &field(raw_ext(&[])));
@@ -3795,11 +4237,14 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
                 .key_usage()
         };
         // Trailing zero octet.
-        assert!(matches!(with(&[0x07, 0x80, 0x00]), Err(Error::Malformed)));
+        assert!(matches!(
+            with(&[0x07, 0x80, 0x00]),
+            Err(Error::Malformed(Fault::KeyUsagePadding))
+        ));
         // Three content octets, even with a defined-looking pattern.
         assert!(matches!(
             with(&[0x07, 0x80, 0x80, 0x80]),
-            Err(Error::Malformed)
+            Err(Error::Malformed(Fault::KeyUsageLength))
         ));
         // Minimal encodings of the same usages parse.
         assert_eq!(
@@ -3812,8 +4257,14 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         );
         // RFC 5280 requires at least one asserted bit. Named bit lists
         // must also encode the exact number of unused bits.
-        assert!(with(&[0x00]).is_err());
-        assert!(with(&[0x01, 0x80]).is_err());
+        for (value, fault) in [
+            (&[0x00][..], Fault::KeyUsageEmpty),
+            (&[0x01, 0x80], Fault::KeyUsagePadding),
+            (&[0x06, 0x80, 0x40], Fault::KeyUsageUndefined),
+            (&[0x06, 0x80, 0xc0], Fault::KeyUsageUndefined),
+        ] {
+            assert_eq!(with(value), Err(Error::Malformed(fault)), "{value:02x?}");
+        }
     }
 
     /// A 512-bit RSA self-signed certificate made by OpenSSL 3.5

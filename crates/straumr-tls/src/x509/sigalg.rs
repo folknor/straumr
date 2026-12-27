@@ -14,9 +14,9 @@
 
 use straumr_crypto::algorithm_oid;
 
-use super::{Error, oid};
+use super::{Error, Fault, oid};
 use straumr_crypto::der::{AlgorithmIdentifier, Oid};
-use straumr_crypto::keys::PssParams;
+use straumr_crypto::keys::{PssParams, PublicKeyError};
 
 /// The parameters a signature `AlgorithmIdentifier` carries, as far as they
 /// affect verification.
@@ -116,7 +116,7 @@ impl<'a> SignatureAlgorithmIdentifier<'a> {
             if algorithm.raw_parameters().is_none() {
                 return Err(Error::UnsupportedAlgorithm);
             }
-            SignatureParams::RsaPss(PssParams::from_algorithm(algorithm)?)
+            SignatureParams::RsaPss(PssParams::from_algorithm(algorithm).map_err(in_signature)?)
         } else {
             // All of pkcs-1 but RSASSA-PSS has a `NULL` or nothing, and only that has one.
             if is_directly_below(oid, oid::PKCS1_ARC) {
@@ -146,6 +146,14 @@ impl<'a> SignatureAlgorithmIdentifier<'a> {
             SignatureParams::RsaPss(p) => Some(p),
             SignatureParams::None => None,
         }
+    }
+}
+
+/// The reader of the parameters is that of public keys, and here there is none.
+fn in_signature(error: PublicKeyError) -> Error {
+    match error {
+        PublicKeyError::Malformed => Error::Malformed(Fault::PssParameters),
+        error => error.into(),
     }
 }
 
@@ -257,7 +265,7 @@ mod tests {
             pss_params_with_trailer(algorithm_oid::ID_SHA256, algorithm_oid::ID_SHA256, 32, 2);
         assert_eq!(
             SignatureAlgorithmIdentifier::from_der(&pss_algid(&bad_trailer)).err(),
-            Some(Error::Malformed)
+            Some(Error::Malformed(Fault::PssParameters))
         );
     }
 
@@ -330,11 +338,11 @@ mod tests {
             ),
             (
                 pss_params(algorithm_oid::ID_SHA256, algorithm_oid::ID_SHA256, 20),
-                Err(Error::Malformed),
+                Err(Error::Malformed(Fault::PssParameters)),
             ),
             (
                 pss_params_with_trailer(algorithm_oid::ID_SHA256, algorithm_oid::ID_SHA256, 32, 2),
-                Err(Error::Malformed),
+                Err(Error::Malformed(Fault::PssParameters)),
             ),
             // What follows the structure is looked at before what is in it.
             (
@@ -356,7 +364,14 @@ mod tests {
             ),
         ] {
             assert_eq!(in_signature(&params), expected, "{params:02x?}");
-            let restricted = expected.map(PssRestriction::Restricted);
+            // The rule is the same, and it is told of the key that has the parameters.
+            let restricted =
+                expected
+                    .map(PssRestriction::Restricted)
+                    .map_err(|error| match error {
+                        Error::Malformed(_) => Error::Malformed(Fault::PublicKey),
+                        error => error,
+                    });
             assert_eq!(in_key(&params), restricted, "{params:02x?}");
         }
     }
