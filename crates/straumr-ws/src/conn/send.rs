@@ -50,6 +50,8 @@ fn unsent(error: WsError) -> WsError {
 /// All positions are offsets into this queue, adjusted together on advance.
 pub(super) struct OutputQueue {
     endpoint: Endpoint,
+    /// The number of the connection.
+    connection: u64,
     out: WipedVec,
     out_pos: usize,
     /// Where the last automatic Pong starts in `out`, while it is the last
@@ -237,7 +239,7 @@ impl OutputQueue {
         self.out.truncate(start);
         self.pong_at = None;
         if self.deferred.is_some() {
-            crate::reports::Report::PongSuppressed.send();
+            crate::reports::Report::PongSuppressed.send(self.connection);
         }
         if self.pong_fits(payload.len()) {
             self.deferred = None;
@@ -339,13 +341,14 @@ pub(super) struct Writer {
 }
 
 impl Writer {
-    pub(super) fn new(endpoint: Endpoint) -> Self {
+    pub(super) fn new(endpoint: Endpoint, connection: u64) -> Self {
         Self {
             phase: Phase::Open(InputEnd::Reading),
             sending: None,
             messages_out: 0,
             queue: OutputQueue {
                 endpoint,
+                connection,
                 out: WipedVec::default(),
                 out_pos: 0,
                 pong_at: None,
@@ -355,6 +358,10 @@ impl Writer {
                 bytes_out: 0,
             },
         }
+    }
+
+    pub(super) fn connection(&self) -> u64 {
+        self.queue.connection
     }
 
     pub(super) fn role(&self) -> Role {
@@ -545,7 +552,7 @@ impl Writer {
             let _queued = self.queue_close(Some(code), "");
         }
         self.end(ClosedBy::Failed);
-        crate::reports::Report::failed(self.role(), &e);
+        crate::reports::Report::failed(self.connection(), self.role(), &e);
         e
     }
 

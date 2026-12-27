@@ -1,4 +1,5 @@
 //! TLS errors and alerts.
+use straumr_diagnostics::{TlsFailure, TlsFailureLimit};
 
 /// The wire severity of a TLS alert. TLS 1.3 infers severity from the description.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -309,6 +310,26 @@ impl TlsLimit {
             | Self::WriteKeyRecords
             | Self::ReadKeyRecords
             | Self::SentKeyUpdates => A::InternalError,
+        }
+    }
+
+    fn diagnostic(self) -> TlsFailureLimit {
+        match self {
+            Self::ClientHello => TlsFailureLimit::ClientHello,
+            Self::VersionSelection => TlsFailureLimit::VersionSelection,
+            Self::Extensions => TlsFailureLimit::Extensions,
+            Self::HandshakeReassembly => TlsFailureLimit::HandshakeReassembly,
+            Self::RetryCookie => TlsFailureLimit::RetryCookie,
+            Self::EarlyDataSkip => TlsFailureLimit::EarlyDataSkip,
+            Self::EarlyDataSkipAfterRetry => TlsFailureLimit::EarlyDataSkipAfterRetry,
+            Self::QuietMessages => TlsFailureLimit::QuietMessages,
+            Self::EmptyApplicationRecords => TlsFailureLimit::EmptyApplicationRecords,
+            Self::ConsecutiveKeyUpdates => TlsFailureLimit::ConsecutiveKeyUpdates,
+            Self::QuietBytes => TlsFailureLimit::QuietBytes,
+            Self::UnreadPlaintext => TlsFailureLimit::UnreadPlaintext,
+            Self::WriteKeyRecords => TlsFailureLimit::WriteKeyRecords,
+            Self::ReadKeyRecords => TlsFailureLimit::ReadKeyRecords,
+            Self::SentKeyUpdates => TlsFailureLimit::SentKeyUpdates,
         }
     }
 
@@ -752,6 +773,57 @@ impl Error {
         }
     }
 
+    /// The failure as the diagnostics have it. Nothing here tells of one: whoever runs the
+    /// connection does, and says with it which connection that was.
+    pub fn diagnostic(&self) -> TlsFailure {
+        use straumr_diagnostics::TlsMismatch as Mismatch;
+        match self {
+            Self::AlertReceived(alert) => TlsFailure::PeerAlert(alert.as_u8()),
+            Self::OfferRefused(refusal) => TlsFailure::OfferRefused(refusal.alert().as_u8()),
+            Self::Certificate(refusal) => TlsFailure::Certificate {
+                judgement: refusal.judgement(),
+                cause: refusal.reason().diagnostic(),
+            },
+            Self::CertificateRequired => TlsFailure::CertificateRequired,
+            Self::NothingInCommon(what) => TlsFailure::NothingInCommon(match what {
+                Negotiated::Group => Mismatch::Group,
+                Negotiated::CipherSuite => Mismatch::CipherSuite,
+                Negotiated::SignatureScheme => Mismatch::SignatureScheme,
+                Negotiated::PskOnly => Mismatch::PskOnly,
+            }),
+            Self::UnsupportedVersion(_) => TlsFailure::NothingInCommon(Mismatch::Version),
+            Self::NoApplicationProtocol => TlsFailure::NothingInCommon(Mismatch::Protocol),
+            Self::ExtendedMasterSecretRequired => {
+                TlsFailure::NothingInCommon(Mismatch::ExtendedMasterSecret)
+            }
+            Self::InappropriateFallback => TlsFailure::InappropriateFallback,
+            Self::NotTls => TlsFailure::NotTls,
+            Self::Protocol(fault) => TlsFailure::Protocol {
+                alert: fault.alert().as_u8(),
+            },
+            Self::BadRecordMac => TlsFailure::RecordAuthentication,
+            Self::PeerSignatureInvalid(_) => TlsFailure::PeerSignature,
+            Self::DisallowedSignature { .. } => TlsFailure::PeerSignatureDisallowed,
+            Self::FinishedInvalid => TlsFailure::Finished,
+            Self::Limit(limit) => TlsFailure::Limit(limit.diagnostic()),
+            Self::Truncated => TlsFailure::Truncated,
+            Self::VerifierUnavailable(_) => TlsFailure::VerifierUnavailable,
+            Self::NoVerificationTime => TlsFailure::NoTime,
+            Self::Entropy(_) => TlsFailure::Entropy,
+            Self::RsaSigning(_) | Self::SignerFailed(_) => TlsFailure::Signer,
+            Self::OwnSignatureInvalid => TlsFailure::OwnSignature,
+            Self::MissingServerName
+            | Self::UnsupportedKeyType
+            | Self::UnsupportedSignatureScheme(_) => TlsFailure::Configuration,
+            Self::Exporter(_)
+            | Self::OutputQueued
+            | Self::InappropriateState
+            | Self::ManualSignatureRequired
+            | Self::OutputBufferFull => TlsFailure::Misuse,
+            Self::Internal(_) => TlsFailure::Internal,
+        }
+    }
+
     /// The fatal alert for a local failure, shared across roles and versions.
     /// Drivers handle peer alerts and recoverable backpressure without sending
     /// a reply. Local API and configuration failures have no peer cause.
@@ -911,6 +983,59 @@ mod tests {
         ] {
             assert_eq!(error.peer_alert(), None);
             assert!(!SaidByPeer::marks(&error), "{error:?}");
+        }
+    }
+
+    /// What a peer can bring about is for debugging. What is wrong on this side is louder.
+    #[test]
+    fn the_diagnostics_tell_whose_failure_it_was() {
+        use super::{InternalFault, Negotiated, TlsLimit};
+        use crate::tls::SignerFailure;
+        use straumr_diagnostics::{
+            CertificateRejection, Level, TlsFailure as F, TlsFailureLimit, TlsMismatch,
+        };
+        let signer = Error::SignerFailed(SignerFailure::new(std::io::Error::other("no token")));
+        for (error, expected, level) in [
+            (
+                Error::AlertReceived(A::UnknownCa),
+                F::PeerAlert(48),
+                Level::Debug,
+            ),
+            (
+                Error::Certificate(Reason::Expired.into()),
+                F::Certificate {
+                    judgement: None,
+                    cause: CertificateRejection::Expired,
+                },
+                Level::Debug,
+            ),
+            (
+                Error::NothingInCommon(Negotiated::Group),
+                F::NothingInCommon(TlsMismatch::Group),
+                Level::Debug,
+            ),
+            (
+                Error::NoApplicationProtocol,
+                F::NothingInCommon(TlsMismatch::Protocol),
+                Level::Debug,
+            ),
+            (
+                Error::Limit(TlsLimit::ClientHello),
+                F::Limit(TlsFailureLimit::ClientHello),
+                Level::Debug,
+            ),
+            (Error::Truncated, F::Truncated, Level::Debug),
+            (signer, F::Signer, Level::Warn),
+            (Error::NoVerificationTime, F::NoTime, Level::Warn),
+            (Error::OwnSignatureInvalid, F::OwnSignature, Level::Error),
+            (
+                Error::Internal(InternalFault::SecondRetry),
+                F::Internal,
+                Level::Error,
+            ),
+        ] {
+            let told = error.diagnostic();
+            assert_eq!((told, told.level()), (expected, level), "{error:?}");
         }
     }
 

@@ -38,7 +38,7 @@
 //! that is gone neither the socket nor the bytes stay behind for a thread to
 //! come by.
 use super::{
-    park::{Interest, Poller, Reason, Times},
+    park::{Interest, Key, Poller, Reason, Times},
     sync::Job,
 };
 use crate::{
@@ -67,7 +67,7 @@ use straumr_time::Clock;
 pub(crate) struct Outbox {
     socket: Endpoint,
     /// The connection's in the poller, too.
-    key: u64,
+    key: Key,
     poller: Weak<Poller>,
     /// Not the slot: a pump that is late to look must not keep it taken.
     stop: ShutdownHandle,
@@ -133,7 +133,7 @@ impl Outbox {
     }
 
     pub fn new(
-        (socket, key): (Endpoint, u64),
+        (socket, key): (Endpoint, Key),
         poller: &Arc<Poller>,
         stop: ShutdownHandle,
         total: Deadline,
@@ -231,7 +231,7 @@ impl Outbox {
     fn end(&self) {
         self.socket.end();
         if let Some(poller) = self.poller.upgrade() {
-            poller.hurry(self.key);
+            poller.hurry(self.key.id);
         }
     }
 
@@ -466,7 +466,7 @@ impl Outbox {
         drop(state);
         // One that is running or about to be registered sees the mark.
         if let Some(poller) = self.poller.upgrade() {
-            poller.forget(self.key);
+            poller.forget(self.key.id);
         }
     }
 
@@ -664,11 +664,11 @@ impl Pump {
             (state.over, state.failed.is_some())
         };
         if over {
-            poller.forget(outbox.key);
+            poller.forget(outbox.key.id);
         } else if failed {
-            poller.hurry(outbox.key);
+            poller.hurry(outbox.key.id);
         } else if outbox.stop.deadline() != stop {
-            poller.recall(outbox.key, serial);
+            poller.recall(outbox.key.id, serial);
         }
     }
 
@@ -816,7 +816,7 @@ mod tests {
             let threads = Threads::default();
             let (poller, watcher) = Poller::start(system(), threads.clone(), retry).unwrap();
             let outbox = Outbox::new(
-                (socket.clone(), KEY),
+                (socket.clone(), KEY.into()),
                 &poller,
                 ShutdownHandle::detached(),
                 Deadline::NEVER,
@@ -925,7 +925,7 @@ mod tests {
             let socket = Endpoint::Unix(Arc::new(near));
             let mut rig = Rig::new(usize::MAX, Duration::MAX);
             rig.outbox = Outbox::new(
-                (socket.clone(), KEY),
+                (socket.clone(), KEY.into()),
                 &rig.poller,
                 ShutdownHandle::detached(),
                 Deadline::NEVER,
@@ -1218,7 +1218,7 @@ mod tests {
     fn a_failure_is_named_once_and_for_what_ended_the_connection() {
         let rig = Rig::new(usize::MAX, SOON);
         let outbox = Outbox::new(
-            (rig.socket.clone(), KEY),
+            (rig.socket.clone(), KEY.into()),
             &rig.poller,
             ShutdownHandle::detached(),
             Deadline::at(Instant::now()),
@@ -1301,7 +1301,7 @@ mod tests {
             let rig = Rig::new(usize::MAX, Duration::MAX);
             rig.outbox.stop.set_drain(SHORT);
             let outbox = Outbox::new(
-                (rig.socket.clone(), KEY),
+                (rig.socket.clone(), KEY.into()),
                 &rig.poller,
                 rig.outbox.stop.clone(),
                 Deadline::NEVER,
@@ -1338,7 +1338,7 @@ mod tests {
         let rig = Rig::new(usize::MAX, Duration::MAX);
         for registered in [true, false] {
             let outbox = Outbox::new(
-                (rig.socket.clone(), KEY),
+                (rig.socket.clone(), KEY.into()),
                 &rig.poller,
                 ShutdownHandle::detached(),
                 Deadline::NEVER,
@@ -1442,7 +1442,7 @@ mod tests {
         thread::spawn(move || {
             let rig = Rig::new(BLOCK, SOON);
             let outbox = Outbox::new(
-                (rig.socket.clone(), KEY),
+                (rig.socket.clone(), KEY.into()),
                 &rig.poller,
                 ShutdownHandle::detached(),
                 Deadline::NEVER,

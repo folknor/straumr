@@ -57,6 +57,63 @@ breaking: raise the requirements on all straumr crates together.
   host is out of descriptors or memory is `DialError::Local`, with that as the error. It counted as a name that does not
   resolve, so the proxy was marked down and the next route tried, which can be a direct one. glibc says of a
   process that may open nothing more that the name does not exist.
+- **straumr-proxy**: `Resolver::with_pac_tls` and `ProxyConnector::with_pac_tls` say how the HTTPS servers of PAC
+  scripts are authenticated where Boa runs them, for one with a certificate of a private authority. Only the
+  compiled-in roots counted, whatever the connector trusts. `shared_system()` fetches scripts by the trust of
+  the machine. `HttpConnector::shared_without_roots` no longer says that it makes no TLS connection for a script.
+- **straumr-proxy**: What went wrong on this side is no longer remembered as a fault of a PAC script or of the
+  settings: a TLS policy that cannot be used, a host out of descriptors or memory, or a lost thread that read a
+  helper's output. The next lookup tries again.
+- **straumr-proxy**: On Unix a PAC script in Boa that asks for a name while this host is out of descriptors or memory
+  is still told that there is none, but that is not kept for `dns_ttl` any more, and a script that was loaded
+  with it is loaded again.
+- **straumr-proxy**: **Breaking changes**: `ScriptFailure::WorkerStart` and `NativePacFailure::CfNetworkThread`
+  hold the system's error, which is their source. Both types are no longer `Clone`, `Copy` or comparable.
+- **straumr-http**: A request could begin on a reused TLS 1.2 connection whose server had said goodbye and
+  took nothing any more, and failed there, as one that may have been sent. The streams of `TlsPolicy::connect` and
+  `TlsSession::open` no longer wait with their end until our answer to that goodbye is out, nor do those of
+  **straumr-proxy** to an `https` proxy too. Close such a stream, and do not only drop it. A connector that opens a
+  `TlsStream` of its own needs `end_before_answer`.
+- **straumr-ws**: The blocking stream of `dial` looks once more when its time is up, and again if that read was
+  put off. It could report a timeout with input there. On Tokio, a read that TLS below put off is no silence
+  of the peer. Over a stream that is not Tokio's, a task that has used its share of a turn is woken again, where its
+  timers could sleep on. After a failed write, an opening looks for the server's answer behind a read
+  that was put off, and ends if every read is interrupted.
+- **straumr-ws**: `ClientOpening`, and with it every client here, wipes what it collects of the server's answer
+  from memory, and a `Refusal` the values of its fields. They can hold a cookie.
+- **straumr-diagnostics** and every crate that reports to it: An event says which connection, session or
+  server it is about, by a number that is unique in the process. **Breaking changes**: all events of HTTP
+  connections, WebSockets and SFTP sessions have one, and so has `ProxyRoute`. `Event::subject()` gives it for any
+  event and `Event::judgement()` that of a certificate's judgement. `ServerEvicted` comes for each
+  connection, and `ServerPollRegistrationFailed`, `ServerTaskPanicked` and the events of the stub have a
+  `ServerConnection`. `ServerRequestTimeout` has `id` and `listener`, `ServerRejected` a `total`, and the
+  events about a process its `pid`.
+- **straumr-diagnostics**: A failure of TLS is told as what it is, in the same words by every crate: an alert
+  with its code, a refused certificate, nothing in common, a broken rule, a limit, a signer that failed and so on.
+  A failure of this side is a warning, and one of its key or of the engine an error. **Breaking
+  changes**: `ServerCause::Tls`, `ProxyRouteFailure::ProxyTls` and the new `ProxyOriginTlsFailure` hold it.
+  `HttpTlsFailed` is gone, since the end of the connection or of its dial says the same.
+  `CertificateRejection::Malformed` has the field and the rule that were broken, also for an intermediate that
+  another path did without. `tls::Error::diagnostic()` of **straumr-tls** gives the words for a connection of your own.
+- **straumr-tls**: A TLS 1.2 server without a certificate, and a list of too many, are told as
+  `TlsPeerRefused` like any other refusal.
+- **straumr-http**: `HttpDialFailed` comes once for a dial, with its number, stage and cause, where every address refused
+  for one. It said nothing but that there was a failure. `HttpFailure` has the kind of an I/O error and tells
+  silence, no route and a refusal apart. `HttpRetirement` tells a closed pool, a request that was given up at the
+  handover (both were `PoolDropped`) and an origin over the limit apart. **Breaking changes**:
+  `DialContext` holds the `DialOptions` and the number of the connection, `Target::context` replaces
+  `Target::options`, and `resolve` and `dial` are methods of it. `Error::connection()` gives the number, also of a dial that failed.
+- **straumr-proxy**: **Breaking changes**: `Lookup::context` and `Dial::context` replace `options`. A PAC script
+  whose name no server could say anything about is `ProxyPacShortage::NameUnavailable`, and a helper that
+  the application reaped `ProxySettingsFailure::Reaped`. `ProxyOriginTlsFailed` always has a route, and is not told of a policy
+  that gives no session.
+- **straumr-ws**: `Connection::id()` and `ServerHandshake::connection()` give the number that the events have.
+  **Breaking changes**: `AcceptPolicy::upgrade` takes that of the HTTP server's connection, or zero for a new one,
+  `AcceptPolicy::connection` takes the request, and an `Acceptor` is for one opening and no longer `Clone`.
+- **straumr-sftp**: `Sftp::session()` and `Error::session()` give the number that the events have. **Breaking
+  change**: `Error::Protocol` has the fields `violation` and `session`.
+- **straumr-server**: **Breaking changes**: `ListenerEvent::PollRegistrationFailed` has a `listener`, and
+  `TaskPanicked` the `id`, `peer` and `listener` of its connection.
 
 - **straumr-tls**: A server, `peek_client_hello` and `ClientHelloPeeker` refuse a `server_name` with an
   empty host name, an entry that is cut off or two names of one type. They took the first name and
@@ -87,6 +144,11 @@ breaking: raise the requirements on all straumr crates together.
   for. `Error::UnsupportedVersion` holds a `VersionFault`, which says why there is no version to speak.
   `tls::ExtensionType` is public. What is refused, and which alert is sent, is unchanged.
 
+- **straumr-tls**: **Breaking changes**: a signature algorithm is a `signature_registry::AlgorithmId` and no trait
+  object. `verify`, `verify_with_params` and `x509_oid` are its methods. `find_by_oid`, `find_by_tls_scheme`
+  and `resolve` return it, `SignaturePolicy::permits` takes it, and `AlgorithmId::ALL` replaces `ALGORITHMS`. The trait
+  `SignatureAlgorithm` and `find_by_id` are gone. In `x509::SignatureAlgId`, `RsaPkcs1`, `RsaPss` and
+  `Ecdsa` have a `HashId`, so `EcdsaSha256` is `Ecdsa(HashId::Sha256)`. What is accepted is as before.
 - **straumr-tls**: A malformed certificate, request, CRL, OCSP response or list of SCTs is told by the rule
   that it breaks. **Breaking change** for error matching: `x509::Error::Malformed` holds an `x509::Fault`,
   such as `EmptyAltNames` or `Name(NameField::Issuer, NameRule::Control)`, and its message is the sentence of the

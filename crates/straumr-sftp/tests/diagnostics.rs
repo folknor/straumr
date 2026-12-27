@@ -116,9 +116,10 @@ async fn session_events() {
                 }
                 let path = RemotePath::new("/").unwrap();
                 let error = client.stat(&path).await.unwrap_err();
+                assert_eq!(error.session(), Some(client.session()));
                 match error {
                     Error::Closed(_) => assert_eq!(reason, SftpEnd::Transport),
-                    Error::Protocol(_) => assert_eq!(reason, SftpEnd::Protocol),
+                    Error::Protocol { .. } => assert_eq!(reason, SftpEnd::Protocol),
                     Error::TimedOut { limit, .. } => assert_eq!(reason, SftpEnd::TimedOut(limit)),
                     other => panic!("{other:?}"),
                 }
@@ -142,13 +143,17 @@ async fn session_events() {
         PipeOp::ShutdownInput,
     ] {
         let result = Sftp::from_io(VERSION, FailedInput(op), SessionOptions::default()).await;
-        if op == PipeOp::ShutdownInput {
-            result.unwrap().close().await.unwrap_err();
+        let (known, error) = if op == PipeOp::ShutdownInput {
+            let sftp = result.unwrap();
+            (Some(sftp.session()), sftp.close().await.unwrap_err())
         } else {
-            result.unwrap_err();
-        }
+            (None, result.unwrap_err())
+        };
+        let session = error.session().unwrap();
+        assert!(known.is_none_or(|known| known == session));
         let seen = events();
         let failure = Event::SftpPipeFailed {
+            session,
             op,
             kind: ErrorKind::BrokenPipe,
         };
@@ -183,10 +188,11 @@ fn check_dead(error: Error) {
         panic!("{error:?}")
     };
     assert_eq!(
-        failure.io.unwrap().source.kind(),
+        failure.io.as_ref().unwrap().source.kind(),
         ErrorKind::ConnectionAborted
     );
     let told = Event::SftpPipeFailed {
+        session: failure.session().unwrap(),
         op: PipeOp::ReadOutput,
         kind: ErrorKind::TimedOut,
     };
@@ -206,14 +212,15 @@ fn both_drivers_report_session_and_pipe_events() {
             events().as_slice(),
             [
                 Event::SftpPipeFailed {
+                    session: one,
                     op: PipeOp::ReadOutput,
                     kind: ErrorKind::InvalidData,
                 },
                 Event::SftpEnded {
+                    session: two,
                     reason: SftpEnd::Connect,
-                    ..
                 }
-            ]
+            ] if one == two && error.session() == Some(*one)
         ));
     };
     check(Sftp::from_io(Broken(true), io::sink(), None, SessionOptions::default()).unwrap_err());
@@ -260,19 +267,26 @@ fn both_drivers_report_session_and_pipe_events() {
             ]);
             command
         };
-        let check = || {
+        // The process was killed for it, and all that is told has the number of the session.
+        let check = |session| {
             let events = events();
-            let late = Event::SftpShutdownTimedOut { timeout };
+            let late = Event::SftpShutdownTimedOut { session, timeout };
             assert_eq!(events.iter().filter(|event| **event == late).count(), 1);
+            let killed = |event: &&Event| matches!(event, Event::SftpProcessStopRequested { session: whose, pid: 1.. } if *whose == session);
+            assert_eq!(events.iter().filter(killed).count(), 1, "{events:?}");
         };
         let sftp = Sftp::from_command(stays(), options.clone()).unwrap();
+        let session = sftp.session();
         sftp.close().unwrap();
-        check();
-        runtime.block_on(async {
+        check(session);
+        let session = runtime.block_on(async {
             let sftp = straumr_sftp::tokio::Sftp::from_command(stays(), options);
-            sftp.await.unwrap().close().await.unwrap();
+            let sftp = sftp.await.unwrap();
+            let session = sftp.session();
+            sftp.close().await.unwrap();
+            session
         });
-        check();
+        check(session);
 
         // Given up while the process is waited for. That its input was closed is no end
         // of the connection by itself.

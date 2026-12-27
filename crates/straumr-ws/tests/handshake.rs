@@ -868,7 +868,7 @@ fn http_upgrade_pairs_the_negotiated_fields_with_policy_limits() {
     };
     let request = head.view();
     assert_eq!(
-        AcceptPolicy::new().upgrade(&request).unwrap_err(),
+        AcceptPolicy::new().upgrade(&request, 0).unwrap_err(),
         RequestRefusal::Policy(straumr_ws::PolicyRefusal::Origin)
     );
     let policy = AcceptPolicy::new()
@@ -876,7 +876,7 @@ fn http_upgrade_pairs_the_negotiated_fields_with_policy_limits() {
         .with_required_protocols(&["superchat", "chat"])
         .unwrap()
         .with_limits(straumr_ws::Limits::new().with_max_message(8192));
-    let (response, connection) = policy.upgrade(&request).unwrap().into_parts();
+    let (response, connection) = policy.upgrade(&request, 0).unwrap().into_parts();
     assert_eq!(response.status(), 101);
     assert_eq!(
         response.header_fields().collect::<Vec<_>>(),

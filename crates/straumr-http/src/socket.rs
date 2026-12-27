@@ -11,7 +11,7 @@ mod unix;
 pub use connect::{DialError, Wait, Waits};
 #[cfg(all(unix, feature = "high-level-client"))]
 pub(crate) use connect::{connect_unix, unix_address};
-pub use options::{DialOptions, Resolve, Resolver, known_host};
+pub use options::{DialContext, DialOptions, Resolve, Resolver, known_host};
 #[cfg(feature = "blocking")]
 pub use reactor::AsyncIoStream;
 pub use tuning::{DEFAULT_ATTEMPT_DELAY, DEFAULT_CONNECT_TIMEOUT, DEFAULT_TCP_KEEPALIVE, DnsPool};
@@ -102,6 +102,7 @@ impl DnsPool {
     /// Asks the system, and returns what it says, also if that is nothing.
     async fn lookup(
         &self,
+        connection: u64,
         host: &str,
         port: u16,
         waits: &Waits,
@@ -115,7 +116,9 @@ impl DnsPool {
         let place = match self.0.try_take() {
             Some(place) => place,
             None => {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::HttpLookupQueued);
+                straumr_diagnostics::report!(straumr_diagnostics::Event::HttpLookupQueued {
+                    connection
+                });
                 self.0.take().await
             }
         };
@@ -178,6 +181,7 @@ fn interleave(list: Vec<SocketAddr>) -> Vec<SocketAddr> {
 type Attempt<T> = Pin<Box<dyn Future<Output = Result<T, DialError>> + Send>>;
 
 async fn race<T>(
+    connection: u64,
     list: Vec<SocketAddr>,
     delay: Duration,
     cutoff: &Cutoff,
@@ -234,7 +238,9 @@ async fn race<T>(
                 let dialled = attempt.poll(cx);
                 let first = !std::mem::replace(&mut started, true);
                 if !first {
-                    straumr_diagnostics::report!(straumr_diagnostics::Event::HttpAlternateAddress);
+                    straumr_diagnostics::report!(
+                        straumr_diagnostics::Event::HttpAlternateAddress { connection }
+                    );
                 }
                 let all_tried = waiting.len() == 0;
                 if (first || all_tried) && !matches!(failed, Some(DialError::Local(_))) {
@@ -287,8 +293,8 @@ mod tests {
         futures_lite::future::block_on(async {
             let start = Instant::now();
             let waits = Waits::default();
-            let options = DialOptions::default();
-            let s = options
+            let context = DialContext::new(DialOptions::default());
+            let s = context
                 .dial(vec![dead, live], Driver::Blocking, &long(), &waits)
                 .await
                 .unwrap();
@@ -298,7 +304,7 @@ mod tests {
                 (vec![dead], io::ErrorKind::ConnectionRefused),
                 (vec![], io::ErrorKind::NotFound),
             ] {
-                let error = options
+                let error = context
                     .dial(list, Driver::Blocking, &long(), &waits)
                     .await
                     .unwrap_err();
@@ -355,7 +361,7 @@ mod tests {
                 }
             };
             let delay = Duration::from_secs(60);
-            let result = block_on(poll_once(race(list, delay, &long(), &waits, connect)));
+            let result = block_on(poll_once(race(1, list, delay, &long(), &waits, connect)));
             let last = *heard.lock().unwrap().last().unwrap();
             (result, last)
         };
@@ -460,7 +466,7 @@ mod tests {
                 })
             };
             let delay = Duration::from_secs(60);
-            let result = block_on(poll_once(race(list, delay, &cutoff, &waits, connect)));
+            let result = block_on(poll_once(race(1, list, delay, &cutoff, &waits, connect)));
             let got = match result.expect("nothing to wait for").unwrap_err() {
                 DialError::Expired => "expired",
                 DialError::Local(_) => "local",
@@ -517,7 +523,7 @@ mod tests {
             let heard = Arc::new(Mutex::new(Vec::new()));
             let log = Arc::clone(&heard);
             let waits = Waits::new(move |w| log.lock().unwrap().push(w));
-            let mut dial = Box::pin(race(list, delay, &cutoff, &waits, connect));
+            let mut dial = Box::pin(race(1, list, delay, &cutoff, &waits, connect));
             // More polls than there are steps to take.
             block_on(async {
                 for _ in 0..8 {
@@ -563,7 +569,7 @@ mod tests {
         let delay = Duration::from_secs(1);
         let cutoff = Cutoff::after(Driver::Tokio.clock(), Duration::from_millis(1500));
         let waits = Waits::default();
-        let mut dial = Box::pin(race(list, delay, &cutoff, &waits, connect));
+        let mut dial = Box::pin(race(1, list, delay, &cutoff, &waits, connect));
         assert!(poll_once(&mut dial).await.is_none());
         tokio::time::advance(delay).await;
         assert!(poll_once(&mut dial).await.is_none());
@@ -586,8 +592,12 @@ mod tests {
         let loopback: Vec<SocketAddr> =
             vec!["127.0.0.1:8".parse().unwrap(), "[::1]:8".parse().unwrap()];
         for name in ["localhost", "LocalHost.", "app.localhost", "a.b.localhost."] {
-            let got = futures_lite::future::block_on(options.resolve(name, 8, &Waits::default()))
-                .unwrap();
+            let got = futures_lite::future::block_on(DialContext::new(options.clone()).resolve(
+                name,
+                8,
+                &Waits::default(),
+            ))
+            .unwrap();
             assert_eq!(got, loopback, "{name}");
         }
         for name in ["localhost.example", "notlocalhost", "localhostx"] {
@@ -658,9 +668,17 @@ mod tests {
         let heard = std::sync::Arc::new(std::sync::Mutex::new(None));
         let log = std::sync::Arc::clone(&heard);
         let waits = Waits::new(move |w| *log.lock().unwrap() = Some(w));
-        assert!(block_on(poll_once(options.resolve("example.invalid", 80, &waits))).is_none());
+        assert!(
+            block_on(poll_once(DialContext::new(options.clone()).resolve(
+                "example.invalid",
+                80,
+                &waits
+            )))
+            .is_none()
+        );
         assert_eq!(*heard.lock().unwrap(), Some(Wait::Local));
-        let local = block_on(options.resolve("localhost", 80, &waits)).unwrap();
+        let local =
+            block_on(DialContext::new(options.clone()).resolve("localhost", 80, &waits)).unwrap();
         assert_eq!(local.len(), 2);
     }
 }

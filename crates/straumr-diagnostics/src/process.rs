@@ -102,11 +102,15 @@ pub fn is_gone(error: &io::Error) -> bool {
 }
 
 trait Process {
+    fn id(&self) -> u32;
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>>;
     fn kill(&mut self) -> io::Result<()>;
 }
 
 impl Process for Child {
+    fn id(&self) -> u32 {
+        self.id()
+    }
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         self.try_wait()
     }
@@ -156,7 +160,7 @@ fn look_at_all<P: Process>(
             Ok(None) => {
                 if !one.outlives && at >= one.mark {
                     one.outlives = true;
-                    late.push(one.owner);
+                    late.push((one.owner, one.process.id()));
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -165,6 +169,7 @@ fn look_at_all<P: Process>(
             Err(error) => {
                 events.push(Event::ProcessStopFailed {
                     owner: one.owner,
+                    pid: one.process.id(),
                     op: ProcessStopOp::Reap,
                     kind: error.kind(),
                 });
@@ -182,7 +187,7 @@ fn look_at_all<P: Process>(
     let count = waiting.iter().filter(|one| one.outlives).count();
     events.extend(
         late.into_iter()
-            .map(|owner| Event::ProcessOutlivesKill { owner, count }),
+            .map(|(owner, pid)| Event::ProcessOutlivesKill { owner, pid, count }),
     );
     events
 }
@@ -243,9 +248,11 @@ impl<P: Process + Send + 'static> Desk<P> {
     }
 
     fn stop(&self, mut process: P, kept: Option<Kept>, owner: ProcessOwner) -> Stopped {
+        let pid = process.id();
         let failed = |op, error: &io::Error| {
             crate::report!(Event::ProcessStopFailed {
                 owner,
+                pid,
                 op,
                 kind: error.kind(),
             });
@@ -389,7 +396,8 @@ mod tests {
     };
 
     const HELPER: ProcessOwner = ProcessOwner::ProxyHelper;
-    const SESSION: ProcessOwner = ProcessOwner::SftpSession;
+    const SESSION: ProcessOwner = ProcessOwner::SftpSession(3);
+    const PID: u32 = 7;
 
     fn refused() -> io::Error {
         io::ErrorKind::PermissionDenied.into()
@@ -419,6 +427,9 @@ mod tests {
     }
 
     impl Process for Script {
+        fn id(&self) -> u32 {
+            PID
+        }
         fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
             if self.answers.len() > 1 {
                 self.answers.remove(0)()
@@ -442,6 +453,9 @@ mod tests {
     /// Ends when it is told to.
     struct Stuck(Arc<AtomicBool>);
     impl Process for Stuck {
+        fn id(&self) -> u32 {
+            PID
+        }
         fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
             Ok(self.0.load(SeqCst).then(over))
         }
@@ -460,7 +474,10 @@ mod tests {
             .into_iter()
             .map(|event| match event {
                 Event::ProcessStopFailed {
-                    owner: HELPER, op, ..
+                    owner: HELPER,
+                    pid: PID,
+                    op,
+                    ..
                 } => op,
                 other => panic!("{other:?}"),
             })
@@ -531,7 +548,11 @@ mod tests {
     fn those_that_outlive_their_kill_are_told_once_and_counted_together() {
         // real-time: only a place to count from.
         let start = Instant::now();
-        let late = |owner, count| Event::ProcessOutlivesKill { owner, count };
+        let late = |owner, count| Event::ProcessOutlivesKill {
+            owner,
+            pid: PID,
+            count,
+        };
         let mut all = vec![
             waiting(&[RUNS], HELPER, start),
             waiting(&[RUNS, RUNS, ENDED], SESSION, start),
@@ -571,6 +592,7 @@ mod tests {
         all.push(waiting(&[UNKNOWN], SESSION, start));
         let lost = Event::ProcessStopFailed {
             owner: SESSION,
+            pid: PID,
             op: ProcessStopOp::Reap,
             kind: io::ErrorKind::PermissionDenied,
         };
@@ -624,6 +646,7 @@ mod tests {
         let start = Instant::now();
         let late = |count| Event::ProcessOutlivesKill {
             owner: HELPER,
+            pid: PID,
             count,
         };
         assert_eq!(DESK.post(Vec::new(), start, |_| unreachable!()), None);

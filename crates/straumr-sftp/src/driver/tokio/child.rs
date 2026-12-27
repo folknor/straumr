@@ -33,6 +33,8 @@ type Process = Arc<Lock<Option<std::process::Child>>>;
 /// Kills the process when it is dropped, unless [`Child::forget`] was called.
 pub(super) struct Child {
     process: Process,
+    /// The number of the session.
+    session: u64,
     reaper: Reaper,
     runtime: Handle,
     watch: Option<JoinHandle<()>>,
@@ -52,7 +54,11 @@ impl Child {
     /// Start the process, to be waited for on the current runtime.
     ///
     /// All else that `command` holds, such as a file for the process, is let go.
-    pub(super) fn spawn(reaper: Reaper, mut command: Command) -> io::Result<(Self, Stdio)> {
+    pub(super) fn spawn(
+        reaper: Reaper,
+        mut command: Command,
+        session: u64,
+    ) -> io::Result<(Self, Stdio)> {
         // Panics outside a runtime, so it comes first.
         let runtime = Handle::current();
         let mut process = command.spawn()?;
@@ -65,6 +71,7 @@ impl Child {
         };
         let child = Self {
             process: Arc::new(Lock::new(Some(process))),
+            session,
             reaper,
             runtime,
             watch: None,
@@ -100,7 +107,7 @@ impl Child {
     /// Return the first error.
     pub(super) fn stop(&mut self) -> Option<StopFailure> {
         let process = self.take()?;
-        crate::process::stop(self.reaper, process)
+        crate::process::stop(self.reaper, process, self.session)
     }
 
     /// Leave the process alone. There is none any more.
@@ -256,7 +263,7 @@ mod tests {
                     let mut command = straumr_test_support::require_peer("sleep");
                     command.arg("30");
                     let reaper = crate::process::reaper().unwrap();
-                    let (_child, stdio) = Child::spawn(reaper, command).unwrap();
+                    let (_child, stdio) = Child::spawn(reaper, command, 1).unwrap();
                     Pid::from_raw(stdio.pid.cast_signed()).unwrap()
                 })
                 .collect()
@@ -285,6 +292,7 @@ mod tests {
         let _entered = runtime.enter();
         let child = |process| Child {
             process,
+            session: 1,
             reaper: crate::process::reaper().unwrap(),
             runtime: Handle::current(),
             watch: None,

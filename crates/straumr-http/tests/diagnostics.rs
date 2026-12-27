@@ -15,7 +15,7 @@ use straumr_test_support::Peer;
 const LIMIT: Duration = Duration::from_secs(10);
 
 /// Serve one response with this content, and read it.
-fn fetch(coding: &str, content: &[u8]) -> Option<ErrorKind> {
+fn fetch(coding: &str, content: &[u8]) -> Option<(ErrorKind, u64)> {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let length = content.len();
@@ -44,7 +44,8 @@ fn fetch(coding: &str, content: &[u8]) -> Option<ErrorKind> {
         .and_then(BlockingResponse::bytes);
     drop(client);
     server.join().unwrap();
-    read.err().map(|error| error.kind())
+    read.err()
+        .map(|error| (error.kind(), error.connection().unwrap()))
 }
 
 /// Each refused body is told once, with its coding and the reason that the error has.
@@ -109,9 +110,14 @@ fn a_refused_coding_is_reported_once_with_its_reason() {
             window,
         ),
     ] {
-        assert_eq!(fetch(name, content), Some(kind), "{coding:?} {cause:?}");
+        let (refused, connection) = fetch(name, content).unwrap();
+        assert_eq!(refused, kind, "{coding:?} {cause:?}");
         let events = std::mem::take(&mut *EVENTS.lock().unwrap());
-        let expected = [Event::HttpDecodeRejected { coding, cause }];
+        let expected = [Event::HttpDecodeRejected {
+            connection,
+            coding,
+            cause,
+        }];
         assert!(events == expected, "{events:?}, expected {expected:?}");
     }
     // Content that is what it says, and content nobody decodes.

@@ -407,7 +407,7 @@ mod tests {
             Arc::clone(&self.waiting).join(0)
         }
         fn open(&self) -> (Entry, Reservation, Line) {
-            let opened = Entry::open(1, None, None);
+            let opened = Entry::open(1, 1, None, None);
             let waiting = Arc::clone(&self.waiting);
             opened.0.join(Arc::clone(&self.room), waiting, &self.count);
             opened

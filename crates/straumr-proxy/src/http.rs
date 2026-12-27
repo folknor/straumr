@@ -7,11 +7,15 @@ use crate::{
     route::Way,
     unclaimed::Unclaimed,
 };
+use straumr_diagnostics::{
+    Event, HttpFailure, ProxyOriginTlsFailure, ProxyRoute, TlsCause, report,
+};
 use straumr_http::{
     Connect, ConnectStage, Connector, Cutoff, Deadline, Dispatch, Duplex, Error as HttpError,
     ErrorKind, ForwardExchange, ForwardProxy, LocalKind, OriginSession, PreparedForward, TlsPeer,
     Transport, TransportRoute,
 };
+use straumr_tls::failure_cause;
 
 /// A [`ProxyConnector`] for the HTTP client and the WebSocket dialer. CONNECT by default.
 /// Opt into absolute form with [Self::forward_http].
@@ -150,12 +154,10 @@ impl HttpConnector {
         } else {
             session.await
         };
-        let session = session
-            .inspect_err(|e| origin_failure(None, e))
-            .map_err(ConnectError::without_route)?;
+        let session = session.map_err(ConnectError::without_route)?;
         let means = Means {
             driver: request.driver,
-            options: request.options.clone(),
+            context: request.context.clone(),
             needs_socket: false,
         };
         let opened = self.routes.open(target, request.address, means, plan);
@@ -192,7 +194,7 @@ impl HttpConnector {
             open(session, tunnel).await
         };
         let transport = transport
-            .inspect_err(|e| origin_failure(Some(way.place), e))
+            .inspect_err(|e| origin_failure(way.place, e))
             .map_err(|e| way.failed(e))?;
         Ok(Transport {
             // Without TLS of the origin's own, its errors are the tunnel's.
@@ -204,10 +206,14 @@ impl HttpConnector {
 async fn open(session: OriginSession, io: impl Duplex + 'static) -> crate::Result<Transport> {
     session.open(io).await.map_err(Error::OriginTls)
 }
-fn origin_failure(route: Option<straumr_diagnostics::ProxyRoute>, error: &Error) {
-    straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyOriginTlsFailed {
+fn origin_failure(route: ProxyRoute, error: &Error) {
+    report!(Event::ProxyOriginTlsFailed {
         route,
-        timeout: matches!(error, Error::Timeout { .. })
+        cause: match error {
+            Error::Timeout { .. } => ProxyOriginTlsFailure::Timeout,
+            Error::OriginTls(source) => ProxyOriginTlsFailure::Failed(failure_cause(source)),
+            _ => ProxyOriginTlsFailure::Failed(TlsCause::Unknown),
+        }
     });
 }
 /// What a forwarded request is reported with.
@@ -260,7 +266,7 @@ impl ForwardExchange for Prepared {
         // The turn is over before the observer is called.
         let verdict = login.response(status, challenges, asked);
         if status == straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyForward407 {
+            report!(Event::ProxyForward407 {
                 route: call.way.place,
                 complete: asked == Dispatch::Sent,
                 rejected: matches!(&verdict, Err(Error::AuthenticationRejected { .. })),
@@ -336,8 +342,18 @@ fn stage(error: &Error) -> ConnectStage {
 fn http_error(error: ConnectError) -> HttpError {
     let kind = http_kind(error.error());
     let tls = error.tls().map(|(peer, tls)| (peer, tls.clone()));
+    let told = match error.error() {
+        Error::Dial { source, .. } => Some(source.diagnostic()),
+        Error::ProxyTls { source, .. } => Some(HttpFailure::ProxyTls(failure_cause(source))),
+        Error::OriginTls(source) => Some(HttpFailure::OriginTls(failure_cause(source))),
+        _ => None,
+    };
     // The `Debug` of this crate's errors quotes nobody.
     let failure = HttpError::with_plain_source(kind, error);
+    let failure = match told {
+        Some(told) => failure.told_as(told),
+        None => failure,
+    };
     match tls {
         Some((peer, tls)) => failure.with_tls(peer, tls),
         None => failure,

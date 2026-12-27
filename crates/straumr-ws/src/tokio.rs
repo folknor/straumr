@@ -772,11 +772,12 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let late = || io::Error::from(io::ErrorKind::TimedOut);
+    let connection = straumr_diagnostics::next_connection_id();
     // Only this race decides what the caller hears. A refusal that came out of it stands,
     // whatever becomes of the time after that.
     let opened = {
         let mut io = TokioIo(&mut stream, deadline);
-        let opening = pin!(opening::accept(&mut io, policy));
+        let opening = pin!(opening::accept(&mut io, policy, connection));
         deadline.race(opening, Unopened::Failed(late())).await
     };
     let accepted = match opened {
@@ -785,7 +786,7 @@ where
         Err(Unopened::Refused(refused, response)) => {
             let mut io = TokioIo(&mut stream, deadline);
             let sent = deadline.race(opening::send(&mut io, &response), late());
-            if opening::told(&sent.await) {
+            if opening::told(&sent.await, connection) {
                 let end = deadline.within(crate::tuning::GOODBYE_TIME);
                 let mut io = TokioIo(&mut stream, &end);
                 let goodbye = async {
@@ -984,14 +985,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     /// # Examples
     ///
     /// ```
-    /// use straumr_ws::{AcceptPolicy, Message, tokio::WebSocket};
+    /// use straumr_ws::{Connection, Message, tokio::WebSocket};
     ///
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() -> Result<(), straumr_ws::Error> {
     /// let (_client, stream) = tokio::io::duplex(1024);
     /// // A masked "Hello" that arrived with the request head.
     /// let leftover = [0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58];
-    /// let mut ws = WebSocket::from_upgraded(stream, &leftover, AcceptPolicy::new().connection());
+    /// let mut ws = WebSocket::from_upgraded(stream, &leftover, Connection::server());
     /// assert_eq!(ws.recv().await.transpose()?, Some(Message::text("Hello")));
     /// # Ok(())
     /// # }
@@ -1049,7 +1050,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let (a, b) = tokio::io::duplex(1024);
-    /// let server = WebSocket::from_upgraded(a, &[], AcceptPolicy::new().connection());
+    /// let server = WebSocket::from_upgraded(a, &[], Connection::server());
     /// let (recv, send) = server.split();
     /// assert_eq!(send.stats().frames_in, 0);
     /// assert_eq!(recv.state(), send.state());
@@ -1529,15 +1530,17 @@ fn observer_can_access_the_other_half_after_a_turn() {
     assert!(matches!(
         SEEN.take().as_slice(),
         [straumr_diagnostics::Event::WsRefusalWriteFailed {
-            kind: io::ErrorKind::BrokenPipe
+            connection: 1..,
+            kind: io::ErrorKind::BrokenPipe,
         }]
     ));
     assert!(!DROPPED.get());
+    const NUMBER: u64 = u64::MAX;
     let ready = recv.access().receive(&mut cx, |_, _| {
         for &report in Reports::ALL {
-            report.send();
+            report.send(NUMBER);
             let inner = Reports::begin();
-            report.send();
+            report.send(NUMBER);
             inner.finish();
         }
         SEEN.with_borrow(|seen| assert!(seen.is_empty()));
@@ -1550,6 +1553,12 @@ fn observer_can_access_the_other_half_after_a_turn() {
     let seen = SEEN.take();
     assert_eq!(seen.len(), Reports::ALL.len() * 2);
     for &report in Reports::ALL {
-        assert_eq!(seen.iter().filter(|&&e| e == report.event()).count(), 2);
+        let known = seen.iter().filter(|&&e| e == report.event(NUMBER));
+        let unknown = seen.iter().filter(|&&e| e == report.event(0));
+        let expected = match report.event(0) == report.event(NUMBER) {
+            true => 4,
+            false => 2,
+        };
+        assert_eq!(known.count() + unknown.count(), expected);
     }
 }

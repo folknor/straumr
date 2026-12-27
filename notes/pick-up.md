@@ -51,7 +51,7 @@ have been reviewed, and 60abfb9, the one reader of certificates, CRLs and OCSP r
 
 ## The queue
 
-Not scouted, and picked as the next ones worth it: SHR-005, SHR-006, TOOL-046.
+Not scouted, and picked as the next one worth it: TOOL-046.
 
 A small one that can go along with anything near it: TOOL-048.
 

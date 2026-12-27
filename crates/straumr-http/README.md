@@ -176,10 +176,11 @@ on invalid settings.
   range-based downloads and Drive/Graph-style resumable uploads.
 - **Lookups and dials**: `Config::resolver`, `ClientLimits::dns`,
   `ClientLimits::attempt_delay` and `Config::tcp_keepalive` reach every connector
-  as `Target::options`. The built-in ones and `straumr-proxy`'s go by them.
+  in `Target::context`, with the number that the connection has in the diagnostics. The
+  built-in ones and `straumr-proxy`'s go by them.
 - **Custom connectors**: Implement `Connector` to supply a custom `Transport`.
   The client ends it at the connect timeout. One that wraps another passes the
-  target on, and with it the options and the deadline.
+  target on, and with it the context and the deadline.
   `Target::preferred_protocol` is what to ask for: over TLS the head of the ALPN
   offer, and on `http` what to speak.
   Its `route` is a `TransportRoute`: `Origin` with the negotiated `Protocol` for a

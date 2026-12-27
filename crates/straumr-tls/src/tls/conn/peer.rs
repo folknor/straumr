@@ -7,6 +7,7 @@
 //! so both versions run one sequence of checks.
 
 use crate::signature_registry::{SignaturePolicy, Use};
+use crate::tls::codec::{CertificateFormat, CertificateList};
 use crate::tls::config::{ChainStatus, NameCheck};
 use crate::tls::pki::search::{ChainPurpose, CheckTime, Verifier};
 use crate::tls::pki::{
@@ -129,6 +130,37 @@ pub(crate) fn verify_server(
     Ok(path.leaf_key)
 }
 
+/// The certificates that the peer sent, at the side that is `role`. The list alone can be
+/// refused, for its length, and that is a judgement like any other. A list that breaks the
+/// rules of TLS is none.
+///
+/// Whatever refuses the list, it is told here and nowhere else.
+pub(super) fn certificate_list(
+    body: &[u8],
+    format: CertificateFormat,
+    role: TlsRole,
+) -> Result<CertificateList<'_>, Error> {
+    refused_unread(role, CertificateList::decode(body, format))
+}
+
+/// The chain of a TLS 1.2 server, which has to have one. That version lets the list be empty,
+/// so to have sent none is a refusal of the certificate and no fault of the message.
+pub(crate) fn server_chain12(body: &[u8]) -> Result<crate::tls::CertChain, Error> {
+    let list = certificate_list(body, CertificateFormat::Tls12, TlsRole::Client)?;
+    let chain = crate::tls::CertChain::new(list.into_chain());
+    let missing = || Fault::from(CertificateReason::Missing).into();
+    refused_unread(TlsRole::Client, chain.ok_or_else(missing))
+}
+
+/// A judgement that ends before anything is looked at. One that goes on is begun by
+/// [`judge_server`] or [`judge_client`], so nothing is numbered here if there is no refusal.
+fn refused_unread<T>(role: TlsRole, result: Result<T, Error>) -> Result<T, Error> {
+    match result {
+        Err(refused @ Error::Certificate(_)) => Judgement::begin().settle(role, Err(refused)),
+        other => other,
+    }
+}
+
 /// What a server identified itself with in a handshake, unjudged.
 pub(super) struct ServerEvidence<'a> {
     pub(super) chain: &'a crate::tls::CertChain,
@@ -144,7 +176,7 @@ pub(super) struct ServerEvidence<'a> {
 /// verifier is asked. That is a fault of the handshake, and nothing is said against
 /// the certificate.
 ///
-/// Whatever refuses the certificate, it is told here and nowhere else.
+/// Whatever refuses the certificate once its list was taken, it is told here and nowhere else.
 pub(super) fn judge_server(
     common: &crate::tls::opts::ClientCommon,
     name: Option<&crate::tls::ReferenceName>,
@@ -207,7 +239,7 @@ fn server_verdict(
 /// client-auth `roots`, then the caller's verifier, at one reading of the
 /// clock. Returns the leaf key its `CertificateVerify` is then checked under.
 ///
-/// Whatever refuses the certificate, it is told here and nowhere else.
+/// Whatever refuses the certificate once its list was taken, it is told here and nowhere else.
 pub(super) fn judge_client(
     common: &crate::tls::opts::EngineCommon,
     roots: &RootCertStore,

@@ -340,7 +340,7 @@ impl CertificateReason {
     pub(crate) fn diagnostic(&self) -> CertificateRejection {
         use CertificateRejection as Cause;
         match self {
-            Self::Malformed(_) => Cause::Malformed,
+            Self::Malformed(cause) => Cause::Malformed(super::rule::named(cause.as_ref())),
             Self::InvalidSerial => Cause::InvalidSerial,
             Self::DisallowedKey => Cause::DisallowedKey,
             Self::P256Issuer => Cause::P256Issuer,

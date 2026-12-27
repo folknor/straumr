@@ -89,6 +89,11 @@ never slices inside a character, rests on reading and on one test. What a run co
 that lacks one of its boundaries, or a text that takes far longer than its length accounts for. The same commit changed
 what reads PEM for `jose` and for `CrlStore::add_pem`, which `private_keys` and `crl` reach.
 
+5903e4b3 changed `parse_certificate_policies` in `crates/straumr-tls/src/x509/cert/parse.rs`: an unknown qualifier in a
+critical extension is no longer refused at once but framed and read past, so bytes reach the reader behind it that did
+not before, and strict decoding accepts more certificates. `x509` has `Certificate::parse_der` and the comparison of it
+with inspection.
+
 From `devtools/fuzz`: `python3 run_all.py 10 - der pem keys private_keys pbes2 x509 csr crl ocsp sct mldsa_der`
 
 Bench: N/A
@@ -120,6 +125,10 @@ does, which the same two targets reach. It also gave the asynchronous driver of 
 concludes after that. No target gives those two a transport that is interrupted, so only the tests cover them. A target
 for them needs `Interrupted` among the answers of the scripted transport of an asynchronous `TlsStream`, and has to be
 written before there is anything to run.
+
+6673aff8 rewrote the same two once more: the drivers ask a stream through `straumr_time::ask`, a read that was put off is
+told apart from an empty one, and the pump judges and uploads after so many steps counted across polls. Such a target
+needs a transport that puts a read off among its answers too.
 
 From `devtools/fuzz-ws`: `python3 run_all.py 60 1 blocking_driver async_driver`
 
@@ -158,7 +167,7 @@ From `devtools/fuzz`: `python3 run_all.py 10 - client_hello p384_mlkem1024_clien
 
 Bench: N/A
 
-## TOOL-054 - Fuzz the frames of HTTP/2 and the heads made from parts since ef8f5ccc
+## TOOL-054 - Fuzz the frames of HTTP/2, and the heads made from parts or changed, since ef8f5ccc
 
 A run for the user to start; agents do not. Only the seeds and saved inputs have been replayed against what ef8f5ccc
 changed.
@@ -173,7 +182,14 @@ could.
 it, but varies one value only. No target reaches `OwnedResponseHead::build`, which `ClientHandshake::verify` uses, or
 varies the names, the start line or the limits of `OwnedRequestHead::build`. Only tests cover those.
 
-From `devtools/fuzz`: `python3 run_all.py 10 - h2_client h2_server`
+339b7275 added `OwnedRequestHead::set_headers` (`raw.rs`), which changes the fields of a head and reads it again through
+the scanner of the wire (`scan` in `parse/parts.rs`), and no target reaches it. What to look for: the result of a change
+is equal to what `parse_request_head` makes of the same lines written out, or both refuse, and a refused change leaves the
+head as it was. The target would take a head and a list of names with and without values. It needs a new arm in
+`devtools/fuzz/src/main.rs` first, best together with the names, start lines and limits of `OwnedRequestHead::build`.
+
+From `devtools/fuzz`: `python3 run_all.py 10 - h2_client h2_server`, and once it is written
+`python3 run_all.py 10 - NAME_OF_THE_NEW_TARGET`.
 
 From `devtools/fuzz-ws`: `python3 run_all.py 60 1 handshake_key`
 

@@ -92,7 +92,12 @@ fn a_connection_that_fails_while_idle_tells_why() {
         assert!(body.is_empty());
         answered.send(()).unwrap();
         let event = events.recv_timeout(LIMIT).unwrap();
+        let Event::HttpConnectionRetired { connection, .. } = event else {
+            unreachable!("{event:?}")
+        };
+        assert_ne!(connection, 0);
         let expected = Event::HttpConnectionRetired {
+            connection,
             reason,
             failure,
             code,
@@ -130,6 +135,7 @@ fn a_connection_that_fails_while_idle_tells_why() {
     assert_eq!(
         events.recv_timeout(LIMIT).unwrap(),
         Event::HttpConnectionRetired {
+            connection: error.connection().unwrap(),
             reason: Retirement::Failure,
             failure: Some(HttpFailure::Protocol),
             code: None,

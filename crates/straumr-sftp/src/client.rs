@@ -51,7 +51,7 @@ fn end_reason(error: &Error) -> SftpEnd {
         Error::Authentication(_) => SftpEnd::Authentication,
         Error::TimedOut { limit, .. } => SftpEnd::TimedOut(*limit),
         Error::Closed(_) => SftpEnd::Transport,
-        Error::Protocol(_) => SftpEnd::Protocol,
+        Error::Protocol { .. } => SftpEnd::Protocol,
         _ => SftpEnd::Local,
     }
 }
@@ -145,7 +145,7 @@ impl<T: Transport> Client<T> {
         ssh: Option<Arc<Lock<ProcessFailure>>>,
     ) -> Result<Self> {
         let mut client = Self {
-            session: Session::new(),
+            session: Session::numbered(transport.session()),
             transport,
             limits: Limits::default(),
             dropped_files: Arc::default(),
@@ -174,7 +174,7 @@ impl<T: Transport> Client<T> {
                 client.idle_left = Some(client.options.idle_timeout.get());
                 client.ssh = None;
                 report!(Event::SftpStarted {
-                    session: client.session.identity()
+                    session: client.session.id()
                 });
                 Ok(client)
             }
@@ -215,7 +215,7 @@ impl<T: Transport> Client<T> {
             return;
         }
         report!(Event::SftpEnded {
-            session: self.session.identity(),
+            session: self.session.id(),
             reason,
         });
     }
@@ -231,6 +231,10 @@ impl<T: Transport> Client<T> {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.session.id()
     }
 
     pub(crate) fn extensions(&self) -> &Extensions {
@@ -744,7 +748,7 @@ impl<T: Transport> Client<T> {
                 Err(self.fail(Reason::Timeout(Timeout::Deadline)).await)
             }
             // The session ended over something else, which is still to be told.
-            Err(Over::Late) => Err(timed_out(Timeout::Deadline).into()),
+            Err(Over::Late) => Err(timed_out(Timeout::Deadline, self.session.id()).into()),
             Err(Over::Ended) => Err(self.ended().await),
             // Take the replies that still come. The end follows them, or the
             // idle timeout.
@@ -868,7 +872,11 @@ impl<T: Transport> Client<T> {
         self.settle().await?;
         match self.call(request).await? {
             (op, Ok(name)) => {
-                RemotePath::new(name).map_err(|_| Error::Protocol(Violation::BadPath(op)).into())
+                let session = Some(self.session.id());
+                RemotePath::new(name).map_err(|_| {
+                    let violation = Violation::BadPath(op);
+                    Error::Protocol { violation, session }.into()
+                })
             }
             (op, Err(status)) => Err(refused(op, &status, path)),
         }
@@ -1448,10 +1456,12 @@ impl<T: Transport> Client<T> {
             }
             self.die();
             self.transport.abort();
+            let session = self.session.id();
             self.report_end(SftpEnd::Closed);
             // The observer is somebody else's code, and the process is stopped by now.
             if late {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::SftpShutdownTimedOut {
+                    session,
                     timeout: until.left(start),
                 });
             }
@@ -1491,11 +1501,11 @@ impl<T: Transport> Client<T> {
 /// The handle of a file that the server says it has opened is always there.
 const NO_HANDLE: Error = Error::Internal(crate::InternalFault::MissingHandle);
 
-fn timed_out(limit: Timeout) -> Error {
+fn timed_out(limit: Timeout, session: u64) -> Error {
     Error::TimedOut {
         limit,
         duration: None,
-        failure: Failure::default(),
+        failure: Failure::of(session),
     }
 }
 
@@ -1540,6 +1550,10 @@ mod end_tests {
     }
 
     impl Transport for Script {
+        fn session(&self) -> u64 {
+            5
+        }
+
         fn now(&self) -> Instant {
             Instant::now()
         }
@@ -1623,7 +1637,7 @@ mod end_tests {
         let ssh = ssh.map(|said| {
             let mut login = Login::new(true, true, false);
             login.started(Some(7));
-            let state = Lock::new(ProcessFailure::new(true, Some(login)));
+            let state = Lock::new(ProcessFailure::new(5, true, Some(login)));
             crate::process::record(&state, said, Ok(said.len()));
             Arc::new(state)
         });

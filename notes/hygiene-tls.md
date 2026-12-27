@@ -125,25 +125,6 @@ that finds each number of `VERIFY_LIMITS` in that section, as `public_suffix.rs`
 
 Bench: N/A
 
-## TLS-038 - Two refusals before the judgement of a certificate give no event
-
-*Paths relative to `crates/straumr-tls/src/tls/`. From reading, not run.*
-
-`TlsPeerRefused` is told where a judgement ends, by `Judgement::settle` in `pki/judgement.rs`. Two refusals
-that are an `Error::Certificate` come before there is a judgement, and no event has them:
-
-- When a TLS 1.2 server sends an empty certificate list, `on_certificate` in `conn/client12.rs` returns
-  `CertificateReason::Missing`. The TLS 1.3 client refuses the same input as a protocol fault, with a
-  `decode_error` alert.
-- In `codec/certificate.rs`, `CertificateList::decode` rejects a list of more than 64 certificates
-  with `CertificateReason::Limit(PathLimit::CertificateCount)` before the engine judges the chain.
-
-Move: let the TLS 1.2 client keep an `Option<CertChain>` and have `judge_server` refuse none. For the second, either the
-decoder says that there are too many without calling that a refused certificate, or it goes with SHR-006, whose event for
-the end of a connection would have both.
-
-Bench: N/A
-
 ## TLS-050 - Production never has a policy requirement, and tests run another verifier
 
 *From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
@@ -390,17 +371,6 @@ Move: say what the code does in both.
 
 Bench: N/A
 
-## TLS-122 - The reader of public keys does not say which rule a key breaks
-
-`PublicKeyError::Malformed` of straumr-crypto (`keys/public.rs`) is a unit variant and stands for several rules: in
-RSASSA-PSS parameters a salt length that spells its default out and a trailer field other than 1, and in an X25519 key
-the wrong length. So `x509::Fault` of straumr-tls can only say `PublicKey` or `PssParameters`, while every other
-malformed X.509 structure is told by its exact rule. Any peer or file with such a key meets it.
-
-Move: a closed enum of rules in the variant, as `x509::Fault` is, which straumr-tls hands on.
-
-Bench: N/A
-
 ## TLS-123 - The reader of SCT lists has a second cursor in the TLS codec
 
 *Paths relative to `crates/straumr-tls/src/`.*
@@ -443,5 +413,28 @@ The loader in `roots.rs` takes a file whose first byte is `0x30` for DER, since 
 also ASCII `0`, so a PEM bundle whose text before the first block starts with that digit is refused as a whole.
 
 Move: take a file for DER only if it reads as one certificate, or has no PEM block.
+
+Bench: N/A
+
+## TLS-127 - A critical `subjectAltName` with a form of name that is not read makes the certificate unreadable
+
+*Paths relative to `crates/straumr-tls/src/`. From reading, not run.*
+
+`SubjectAltNames::add` in `x509/cert/parse/checked.rs` frames an `otherName`, `x400Address`, `ediPartyName` or
+`registeredID` and records its form. If the extension is critical it then gives `x509::Error::UnsupportedName`. So
+`Certificate::parse_der` refuses the certificate, a peer's is `CertificateReason::Malformed(Some(UnsupportedName))`, "the
+certificate cannot be read", and `Identity::new` refuses a leaf of our own that peers can read, such as a client
+certificate with an empty subject and one critical `otherName`. The error also hides what is wrong in a later extension
+or in the key. The same contents without the critical bit are read. It takes a certificate with such a SAN, which some
+client certificates for Windows logon have, though mostly not critical.
+
+Move: `add` loses its `critical`, and `CaRole::check_critical_extensions` (`x509/mod.rs`) refuses a critical
+`subjectAltName` whose `forms` have one of the four, with `UnsupportedCritical`, as it does for every other critical
+extension that cannot be processed. `UnsupportedName` stays for a `directoryName` with a value of an unknown type, for
+`parse_general_names` and for requests. It changes what `parse_der` and `Identity::new` accept. Hostname verification,
+the rules for an empty subject and the name constraints were read for it, and none relies on the refusal. A test needs a
+critical SAN with a matching DNS name beside the `otherName`: without one the hostname check refuses the certificate
+anyway and hides a missing role check. Two tests in `x509/cert/build.rs` pin the present behaviour, and the last sentence
+on X.509 structures in `reference/error-model.md` names this exception and goes with it.
 
 Bench: N/A

@@ -53,40 +53,23 @@ family test that feeds both with one environment.
 
 Bench: N/A
 
-## EDGE-011 - Fetching a script over HTTPS trusts what cannot be changed
+## EDGE-019 - Four error types repeat what can happen to a thread of a proxy lookup
 
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
+*Paths relative to `crates/straumr-proxy/src/`.*
 
-In `pac/script/cache/fetch.rs`, `fetch` builds a direct `ProxyConnector` with the
-default `TlsPolicy`. It follows up to three redirects and sets no user agent. On Linux
-a PAC server signed by a private CA outside the default roots fails verification even
-if the caller supplies that CA through `with_proxy_tls` or `with_origin_tls`. The
-caller can use `SettingsSource::reader` to fetch the text or use `native-roots` with
-the CA installed.
+Work on a thread of its own (`aside.rs`) can find no place, be refused the thread, or lose it. `FileFailure`,
+`SettingsProgramFailure` and `MacOsSettingsFailure` each have a variant for each of the three (`ReaderCapacity`,
+`WorkerStart`, `Stopped`), and `NativePacFailure` has `CfNetworkCapacity`, `CfNetworkThread` and `CfNetworkPanicked`. So
+the conversion from `Unanswered`, the text, `Debug`, `source` and what `says` makes of them (`cache_settings_error` in
+`resolver.rs` for macOS) are written out for each type, and the first three once more in `resolver/news.rs`.
 
-Let the caller supply a policy through `ResolverBuilder::pac_tls` or inject a fetcher
-so tests can supply scripts without running servers. The `Network` rustdoc excludes
-resolver traffic.
-
-`fetch` also disables each HTTP timeout separately. A new timeout in `Config` would
-apply here by default. A `Config::without_limits()` method in straumr-http could keep
-the list in one place.
-
-Bench: N/A
-
-## EDGE-019 - Some failures of a proxy reader still lose their cause
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-The settings helper retains output and wait errors, and the macOS settings reader
-retains thread start errors. The following `Copy` variants still discard the cause of a failed
-thread start. They are `NativePacFailure::CfNetworkThread` and `ScriptFailure::WorkerStart`.
-
-In `aside.rs`, all file readers share the conversions from `Unanswered` and `Unread` to
-`FileFailure`. The helper and macOS readers each map `Unanswered` to their own variants
-for an expired deadline, a stopped worker, a failed thread start or a full reader pool.
-Give `SettingsProgramFailure` and `MacOsSettingsFailure` a shared type for those
-failures and their messages.
+Move, agreed in a spar: a public `WorkerFailure { Capacity, Stopped, Start(io::Error) }`, held by one variant
+`Worker(WorkerFailure)` in each of the four types, and `Unanswered` as `Expired` or `Worker(WorkerFailure)`. Each type
+keeps a deadline of its own, since time can also run out where there was no thread, as in `read_name` of `pac/wpad.rs`
+on the BSDs. `SettingsProgramFailure::ReadOutput(None)` stays apart from a lost supervisor. The text has to fit behind
+the name of a file as well as behind a colon. `ScriptFailure` stays out: a lost script thread is `Engine`, and is
+remembered if it was lost while the script was loaded. It waited only for `resolver/news.rs` and `pac/script/names.rs`,
+which belonged to other work.
 
 Bench: N/A
 
@@ -160,5 +143,44 @@ for work that is queued on the same pool. If every thread of the pool does, none
 `docs/proxy-discovery.md` says so under "Events of a lookup".
 
 Move: report outside of the pool, and still report when the caller has dropped its future.
+
+Bench: N/A
+
+## EDGE-090 - A PAC script is told that a name is missing when this host could not look it up
+
+*Paths relative to `crates/straumr-proxy/src/pac/script/`.*
+
+A lookup that fails for want of something on this host is `Unresolved::Local`, also where glibc says that the name does
+not exist. It is not kept, and a script that was loaded with it is loaded again. But `resolve` in `names.rs` still
+tells the script in that moment that the name does not exist, with the event `NameLookup`, so the script can answer
+`DIRECT`. Without a place or a thread for the lookup the function throws instead, and the lookup of the route ends in
+`ScriptFailure::Limit` if the script does not catch it.
+
+It takes a process at its limit of open files or memory, or a resolver that fails with `EAI_SYSTEM`, and a script on the
+portable engine that asks for a name in that moment.
+
+Move, agreed in a spar: throw for `Local`, and for a lookup whose thread panicked, with an event of its own in
+straumr-diagnostics. That holds for every `Local`, `EAI_SYSTEM` included, and the guide has to say so ("Names that a
+script asks for" in `docs/proxy-discovery.md`). `settle` in `names.rs` has to tell such a refusal from a lookup that never
+began. One that `harvest` finds later throws nothing, and only makes the load stale. Within one load or call the script
+is told the same again, but not past its deadline, which goes first. A script that catches the exception decides for
+itself, as it does now for the other shortages.
+
+Bench: N/A
+
+## EDGE-091 - A caller that is not polled can keep others from trying a proxy login
+
+*Paths relative to `crates/straumr-proxy/src/`. From reading, not run.*
+
+`logins.rs` lets one unproven password attempt through at a time, by an `async_lock::Mutex` for each login
+(`entry.gate.lock_arc().await` in `turn`), and the `Permit` holds the guard while the attempt goes on in its caller's
+future. If that future is kept and not polled, in a `select!` for one, during the attempt, the pause before it or the
+wait for the turn, all other connections that need the same login wait until their own deadline. It takes a login that
+is not proven yet and a caller that starts a connection and parks it.
+
+The gate for dials of straumr-http lets a turn pass on from a caller that is not polled. That does not carry over as it
+is: a turn that goes on to the next while an attempt is open could send a wrong password twice, which this gate exists to
+prevent. The other gates of that kind in the crate, `Turn` in `work.rs` and `reporting` in `resolver/news.rs`, were not
+looked into.
 
 Bench: N/A

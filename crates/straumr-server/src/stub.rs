@@ -181,6 +181,7 @@ impl Reply {
         let (plan, response) =
             crate::exchange::head_out(conn, candidate, date.as_ref(), &mut out, |failed| {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::ServerStubFailed {
+                    connection: driver.io.connection(),
                     kind: failed.error.kind(),
                 });
             })?;
@@ -330,19 +331,20 @@ impl Stub {
                 .serve(move |slot, origin| {
                     let driver =
                         Driver::new(config.clone(), origin.start, Some(slot), Whose::default());
+                    let connection = driver.io.connection();
                     let result = driver.drive(&mut slot.socket(), &|head, _| {
                         let head = head.to_owned();
                         let mut pending = Incomplete::start(&tracker);
                         let rules = &rules;
                         let log = &log;
                         Decision::ReadBody(move |body, _: &Context<'_>| {
-                            Ok(pending.complete(head, body, rules, log))
+                            Ok(pending.complete(connection, head, body, rules, log))
                         })
                     });
                     if let Err(failed) = result {
                         let kind = failed.error.kind();
                         straumr_diagnostics::report!(
-                            straumr_diagnostics::Event::ServerStubFailed { kind }
+                            straumr_diagnostics::Event::ServerStubFailed { connection, kind }
                         );
                     }
                     || {}
@@ -446,6 +448,7 @@ impl<'a> Incomplete<'a> {
 
     fn complete(
         &mut self,
+        connection: straumr_diagnostics::ServerConnection,
         head: OwnedRequestHead,
         body: Result<Vec<u8>, BodyError>,
         rules: &[Rule],
@@ -494,7 +497,9 @@ impl<'a> Incomplete<'a> {
             }
         }
         if chosen.is_none() {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::ServerStubUnmatched);
+            straumr_diagnostics::report!(straumr_diagnostics::Event::ServerStubUnmatched {
+                connection
+            });
         }
         reply
     }

@@ -826,7 +826,9 @@ fn panics(listener: usize) -> Vec<(u64, straumr_diagnostics::ServerPhase)> {
                 let seen = (connection.listener, connection.id, phase);
                 SEEN.lock().unwrap().push(seen);
             }
-            if matches!(event, Event::ServerTaskPanicked { server: 1.. }) {
+            if let Event::ServerTaskPanicked { connection } = event {
+                assert!(connection.server != 0 && connection.id != 0);
+                assert_eq!(connection.listener, 0);
                 TASKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
         })

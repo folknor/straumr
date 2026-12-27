@@ -146,7 +146,7 @@ impl Connection {
         };
         let transport = match why {
             GiveUp::CloseTimeout => {
-                crate::reports::Report::CloseTimeout.send();
+                crate::reports::Report::CloseTimeout.send(self.id());
                 TransportEnd::TimedOut
             }
             GiveUp::Transport => TransportEnd::Broken,

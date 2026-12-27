@@ -679,7 +679,7 @@ let _ = straumr_diagnostics::set_observer(|event| {
 - `log` (which enables `observer`) forwards every event to the `log` crate with
   target `straumr`, using `Event::level()` (`Debug`, `Warn`, or `Error`).
 
-`Event` values carry typed fields only (connection IDs, stages, counts, numeric
+`Event` values carry typed fields only (numbers of connections and sessions, stages, counts, numeric
 protocol codes, `io::ErrorKind`) and no peer-provided text, credentials, URLs,
 paths, message bodies, or raw errors. The one exception is `HttpInvariant`, which
 names the place in straumr's source where the HTTP client broke an invariant of its
@@ -693,8 +693,32 @@ rule in [its own events](#server-events-straumr-server). An HTTP client reports 
 connection as `HttpConnectionRetired`, with the kind of failure. A response that it refuses
 while an HTTP/2 connection goes on is only in the error of its request.
 
+A `connection` in an event is a number that no other connection in the process has, of a client or
+of a server. A client's connection has it from its dial on, so the events of a lookup, of the routes of
+a proxy, of HTTP and of a WebSocket on it can be put together. `straumr_http::Error::connection()`
+gives the number of the connection that a request was given, or of the dial that failed,
+so an error in a log leads to the events about it. A connector or `Network` of your own finds it in the
+`DialContext` that it gets. `Event::subject()` says what any event is about: a
+connection, an SFTP session, the judgement of a certificate or a server. No event names a host.
+Keep the name beside the number if you need it.
+
+What a call returns to the code that made it is not told as an event too. What is shared or can outlive its
+caller tells how it ended, once: a dial of the HTTP client's pool, a connection, a judgement. A single
+attempt within something larger, which can still succeed, tells its own failure, as a route of a proxy
+does. So one connection that could not be made can give a `ProxyRouteFailed` for each route and one
+`HttpDialFailed`, and the sum of them counts nothing.
+
+TLS has the same words everywhere. `ServerFailed` has a `ServerCause::Tls`, and an `HttpFailure` an
+`OriginTls`, `ProxyTls` or `PacTls`, with a `TlsFailure`: an alert of the peer, a refused certificate,
+nothing in common, a broken rule and so on. `straumr-tls` itself reports no failure as such, since only
+who runs the connection knows which one it was. `tls::Error::diagnostic()` gives the same for an
+error of your own connection. A failure of this side, such as a signer that did not answer, makes
+the event a warning, and one of its key or of the TLS engine an error.
+
 An SFTP driver reports `SftpStarted` when the session is ready for use and `SftpEnded` once
-when it ends. The number `session` joins the two within the process. An opening that fails
+when it ends. Every event of a session has its number, `session`, which is unique in the process.
+`Sftp::session()` gives it, and `straumr_sftp::Error::session()` for an error that ended a session or
+kept one from opening. An opening that fails
 during the handshake has only the end, with the same SSH verdict or connect timeout as the
 error. If you drop the future of a connect on Tokio during the handshake, the end is `Dropped`,
 or what had ended the opening by then. A session that opened can end while a call still has a successful answer to return.
@@ -706,11 +730,11 @@ of a pipe, and for each failed look at whether the process has ended while the s
 warning if it is about the process or its standard error, and otherwise at debug, since a server that
 goes away shows like that. The operation and the timeout in `SftpEnd::TimedOut` have the same types as
 `straumr_sftp::PipeOp` and `straumr_sftp::Timeout`. `ProcessStopFailed` is a kill or a reap that failed,
-of the process of a session or of a settings helper, with the `owner`, always a warning. Its `op` has the
+of the process of a session or of a settings helper, with the `owner` and the `pid`, always a warning. Its `op` has the
 type of `straumr_sftp::StopOp`.
 
-What a call returns to the code that made it is not an event as well. A refused certificate is
-one, since the handshake that finds it is often many layers below whoever would ask:
+A refused certificate is an event, since the handshake that finds it is often many layers below
+whoever would ask:
 
 - `TlsPeerRefused`: a handshake judged the certificate of its peer and refused it, whether that was
   the built-in verification, Windows or macOS, a rule of `straumr-tls` on top of theirs, or a verifier of
@@ -732,8 +756,8 @@ one, since the handshake that finds it is often many layers below whoever would 
   decides, so it mostly comes for servers that are accepted. The number of these checks is their `search`.
 
 All of these have a number, `judgement`. A handshake judges its peer once, so the number holds together what
-is said about one peer. `CertificateError::judgement()` has it too, which is the way from a
-connection to its events. The details also have the number of their `search`, since a verifier of
+is said about one peer. `CertificateError::judgement()` has it too, and so has the event of the connection
+that failed for it. `Event::judgement()` finds it in either. The details also have the number of their `search`, since a verifier of
 yours can have the same peer checked against several policies, each with its own store of CRLs. If you ask a
 `CertificatePolicy` directly, its details have a number of their own, and only the error
 says how it ended.
@@ -748,14 +772,28 @@ The event says nothing about whether a reply reached the client.
 returns an earlier write error. It gives the local `role` and the `cause`. A buffer allocation
 that ends the connection is a warning. A refused send that leaves the connection usable gives
 no such event. `WsCloseTimeout` and `WsWriteTimeout` report separate deadlines, so a connection
-can have both a failure and a timeout while draining. The Tokio driver counts engine and policy
+can have both a failure and a timeout while draining. The Tokio driver collects engine and policy
 events during a poll and delivers them after the outermost poll returns the connection, in no guaranteed order.
+
+Every event of a WebSocket has the number of its connection, which `straumr_ws::Connection::id()` gives
+as well. For one that `straumr-ws` dialled it is that of the dial. Pass the `id` of the HTTP server's
+connection (`req.info.id` in `straumr-server`) to `AcceptPolicy::upgrade`, and the events of the
+WebSocket go on under the number that the server's have. Zero there, and every opening on a stream of your own,
+gives a new number. An event itself has zero only if one poll had more different things to tell than the Tokio
+driver keeps apart, which takes a stream that drives other connections.
 
 Some events say what no error does:
 
 - `HttpConnectionRetired` has the `reason` that first kept a connection from taking more
-  requests, the kind of `failure` it ended with if there was one, and the `code` of the
+  requests, the `failure` it ended with if there was one, and the `code` of the
   peer's last `GOAWAY`.
+- `HttpDialFailed`: a dial of the client's pool gave no connection, with the `stage` if the connector
+  said one, and the `cause`. It comes once, however many requests waited for that dial. Each of the others has a
+  `HttpDialFailureReused`, with the same number. A dial that is given up, as when the time of its only
+  request is over, can end without an event.
+- `HttpOriginEvicted`: the pool had as many origins as `limits.origins` permits and forgot one. It has the
+  count of `connections` that were there for it, and each that was open is also retired as
+  `EvictedForOriginLimit`.
 - `HttpReplay`: the client is about to make a request again under `Replay::StaleConnection`.
   `failure` is the kind of failure of the first attempt. The response, or the error if the
   second attempt fails too, has that failure in `lost_attempts()`.
@@ -793,7 +831,7 @@ Some events say what no error does:
 - `SftpShutdownTimedOut`: closing a session took longer than `shutdown_timeout`. At debug, since every
   request had its answer.
 - `ProcessOutlivesKill`, at `Warn`: a process is still there five seconds after its kill. Once for
-  each, with the `count` of all that are waited for and were seen to outlive theirs. At most 256 such
+  each, with its `pid` and the `count` of all that are waited for and were seen to outlive theirs. At most 256 such
   reports wait to be told, and then the oldest is left out.
 - `ServerPathLockUnavailable`: a Unix socket was bound, or is about to be removed, without
   the lock that keeps two servers from doing so at the same moment. `WouldBlock` means that
@@ -857,14 +895,15 @@ reported in redacted form to `straumr-diagnostics` (`ServerListening`, one for e
 `ServerRejected`, `ServerAcceptFailed`, `ServerAcceptRetry`, `ServerRecovered`, `ServerFailed`,
 `ServerPanicked`, `ServerLingerLimit`, `ServerRefused`, `ServerPollWaitFailed`,
 `ServerPollWaitFatal`, `ServerPollRegistrationFailed`, `ServerEvicted`, `ServerStopping`,
-`ServerDrained`, `ServerTaskPanicked`). The one exception is `NoThread`, since
+`ServerDrained`, `ServerTaskPanicked`). An `Evicted` has the connections that were chosen at once, and
+there is a `ServerEvicted` for each of them. The one exception is `NoThread`, since
 `ThreadStartFailed` has said so there already. Use `straumr-diagnostics` for unified
 stack-wide metrics and logs, and `with_events` when you need the server's
 `Peer`, `FailureCause`, or full `io::Error` cause chain.
 
 Some things only the diagnostics hear. `ServerAccepted` comes for each connection that got a
 place, and in a small channel would take the room of the failures. `ServerRequestTimeout` comes from
-the layer of `App::request_timeout`, which knows no server. `ServerEventsDropped` is above, and
+the layer of `App::request_timeout`, which knows the connection and the listener but no server. `ServerEventsDropped` is above, and
 `ServerIdentityAges` [below](#a-certificate-that-ages). `ServerPathLockUnavailable` and
 `ServerSocketCleanupFailed` are about a path, and `EntropyUnavailable` can come before there is a
 server.
@@ -908,7 +947,8 @@ diagnostics it is a warning too, so that whoever hears of the one hears of the o
 somebody connects. The end of a `NoThread` or of a `PollRegistrationFailed` is not told.
 
 `ServerFailed.cause` preserves the failure category without payloads.
-Application and internal failures log at Warn, other connection failures at Debug.
+Application and internal failures log at Warn, a failure of TLS as said above, and other connection
+failures at Debug.
 
 #### A certificate that ages
 

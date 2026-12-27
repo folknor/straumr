@@ -205,7 +205,13 @@ fn broken<T>(result: Result<T>) -> bool {
 }
 
 fn is_break(error: &Error) -> bool {
-    matches!(error, Error::Protocol(Violation::MessageLength(0)))
+    matches!(
+        error,
+        Error::Protocol {
+            violation: Violation::MessageLength(0),
+            ..
+        }
+    )
 }
 
 #[test]
@@ -1390,7 +1396,7 @@ fn a_status_no_server_may_send_confirms_nothing() {
             };
             assert!(matches!(
                 *source,
-                Error::Protocol(Violation::ClientStatus(Op::Remove, got)) if got == code
+                Error::Protocol { violation: Violation::ClientStatus(Op::Remove, got), .. } if got == code
             ));
             assert!(!sftp.is_usable());
         }
@@ -1586,7 +1592,7 @@ fn an_endless_delivery_does_not_keep_a_dead_connection() {
             }
             let result = stat(&mut sftp).await;
             assert!(
-                matches!(result, Err(Error::Protocol(_) | Error::Closed(_))),
+                matches!(result, Err(Error::Protocol { .. } | Error::Closed(_))),
                 "{result:?}"
             );
         });

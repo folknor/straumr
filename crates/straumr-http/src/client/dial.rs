@@ -25,6 +25,8 @@ type Work = Pin<Box<dyn Future<Output = Result<Transport>> + Send>>;
 pub(super) struct Dial {
     /// Weak, and what the [`Bell`] has is too: a connector can keep the waker.
     gate: Weak<Gate>,
+    /// The number of the connection.
+    connection: u64,
     state: Lock<State>,
     waker: Waker,
 }
@@ -95,9 +97,7 @@ impl Wake for Bell {
 struct Helping<'a>(&'a Dial);
 impl Drop for Helping<'_> {
     fn drop(&mut self) {
-        self.0.settle(Outcome::Failed(Error::new(ErrorKind::Local(
-            LocalKind::Task,
-        ))));
+        self.0.lost(Error::new(ErrorKind::Local(LocalKind::Task)));
     }
 }
 
@@ -129,18 +129,20 @@ impl Dial {
         }
     }
 
-    fn settle(&self, outcome: Outcome) {
+    /// False if it had ended already.
+    fn settle(&self, outcome: Outcome) -> bool {
         let mut state = self.state.lock();
         if matches!(state.stage, Stage::Closed | Stage::Over(_)) {
             drop(state);
             discard(outcome);
-            return;
+            return false;
         }
         let before = std::mem::replace(&mut state.stage, Stage::Over(outcome));
         let caller = state.caller.take();
         drop(state);
         discard(before);
         wake_all(caller);
+        true
     }
 
     /// Polls the work once in place of the caller, if that has not done so for too long since
@@ -187,10 +189,7 @@ impl Dial {
                         ticket.hand_over(transport, Deadline::after(now, HANDOVER_TIME));
                         Outcome::Elsewhere
                     }
-                    Err(error) => {
-                        ticket.failed(error.clone());
-                        Outcome::Failed(error)
-                    }
+                    Err(error) => Outcome::Failed(ticket.failed(error)),
                 }
             }
             Err(panic) => {
@@ -206,7 +205,11 @@ impl Dial {
 
     /// Nobody looks after it any more.
     pub fn lost(&self, error: Error) {
-        self.settle(Outcome::Failed(error));
+        let error = error.of_dial(self.connection);
+        let event = error.dial_failed();
+        if self.settle(Outcome::Failed(error)) {
+            straumr_diagnostics::report!(event);
+        }
     }
 
     fn poll(&self, cx: &mut Context<'_>) -> Poll<Result<Dialed>> {
@@ -248,8 +251,7 @@ impl Dial {
             Err(error) => {
                 // Before it is made this request's own, and before the clock is read: this
                 // can wake others and drop what is not ours.
-                ticket.failed(error.clone());
-                Err(error)
+                Err(ticket.failed(error))
             }
         })
     }
@@ -302,6 +304,7 @@ impl Dialing {
         let dial = Arc::new_cyclic(|dial| Dial {
             waker: Arc::new(Bell(Weak::clone(dial))).into(),
             gate,
+            connection: ticket.connection(),
             state: Lock::new(State {
                 stage: Stage::Out,
                 ready: false,

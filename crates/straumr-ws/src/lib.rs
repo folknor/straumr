@@ -65,7 +65,7 @@
 //!     // Add each to a `101 Switching Protocols` response.
 //!     # let _ = (name, value);
 //! }
-//! let connection = policy.connection();
+//! let connection = policy.connection(&handshake);
 //! // blocking::WebSocket::from_upgraded(stream, &leftover, connection)
 //! # let _ = connection;
 //! # Ok::<(), Box<dyn std::error::Error>>(())

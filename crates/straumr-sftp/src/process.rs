@@ -16,6 +16,8 @@ use crate::login::{Login, Verdict};
 /// No Debug, which would show the output.
 #[derive(Default)]
 pub(crate) struct ProcessFailure {
+    /// The number of the session.
+    session: u64,
     exit: Option<ExitStatus>,
     wait_error: Option<PipeFailure>,
     tail: Tail,
@@ -75,7 +77,8 @@ impl Tail {
 /// The observer and the waker are somebody else's code, which can ask here again.
 /// They are called without the lock.
 pub(crate) fn record(state: &Lock<ProcessFailure>, buf: &[u8], result: io::Result<usize>) -> bool {
-    let result = result.map_err(|error| PipeFailure::new(PipeOp::ReadStderr, error));
+    let session = state.lock().session;
+    let result = result.map_err(|error| PipeFailure::new(session, PipeOp::ReadStderr, error));
     let mut state = state.lock();
     let ended = state.record_read(buf, result);
     let new_host_key = state.login.as_mut().is_some_and(Login::take_new_host_key);
@@ -83,7 +86,7 @@ pub(crate) fn record(state: &Lock<ProcessFailure>, buf: &[u8], result: io::Resul
     let waker = if ended { state.waker.take() } else { None };
     drop(state);
     if new_host_key {
-        straumr_diagnostics::report!(straumr_diagnostics::Event::SftpHostKeyAccepted);
+        straumr_diagnostics::report!(straumr_diagnostics::Event::SftpHostKeyAccepted { session });
     }
     #[cfg(feature = "tokio")]
     if let Some(waker) = waker {
@@ -126,8 +129,9 @@ pub(crate) fn observe(
         Err(error) => {
             let failure = PipeFailure::untold(PipeOp::Wait, error);
             known.wait_error = Some(failure.clone());
+            let session = known.session;
             drop(known);
-            failure.report();
+            failure.report(session);
             state.lock()
         }
     }
@@ -146,8 +150,9 @@ pub(crate) fn retire(state: &Lock<ProcessFailure>) -> bool {
 
 impl ProcessFailure {
     /// Without a pipe there is no end of it to wait for.
-    pub(crate) fn new(collects_stderr: bool, login: Option<Login>) -> Self {
+    pub(crate) fn new(session: u64, collects_stderr: bool, login: Option<Login>) -> Self {
         Self {
+            session,
             ended: !collects_stderr,
             login,
             ..Self::default()
@@ -217,6 +222,7 @@ impl ProcessFailure {
             }
         };
         Failure {
+            session: self.session,
             exit_code: self.exit.and_then(|exit| exit.code()),
             #[cfg(unix)]
             signal: self
@@ -264,10 +270,14 @@ pub(crate) fn reaper() -> crate::Result<Reaper> {
 }
 
 /// Kill the process unless it has ended, and have it reaped. Returns the first error.
-pub(crate) fn stop(reaper: Reaper, child: Child) -> Option<StopFailure> {
-    let stopped = reaper.stop(child, None, ProcessOwner::SftpSession);
+pub(crate) fn stop(reaper: Reaper, child: Child, session: u64) -> Option<StopFailure> {
+    let pid = child.id();
+    let stopped = reaper.stop(child, None, ProcessOwner::SftpSession(session));
     if stopped.killed {
-        straumr_diagnostics::report!(straumr_diagnostics::Event::SftpProcessStopRequested);
+        straumr_diagnostics::report!(straumr_diagnostics::Event::SftpProcessStopRequested {
+            session,
+            pid
+        });
     }
     stopped.failure.map(|(operation, error)| StopFailure {
         operation,
@@ -355,7 +365,7 @@ mod tests {
     /// kept too.
     #[test]
     fn a_verdict_outlives_the_text_it_was_read_from() {
-        let mut state = ProcessFailure::new(true, Some(Login::new(true, true, false)));
+        let mut state = ProcessFailure::new(1, true, Some(Login::new(true, true, false)));
         state.started(Some(7));
         state.push(b"sshconnect2.c:verify_host_key_callback():1 (pid=7): no\r\n");
         assert_eq!(state.failure().message, "no");
@@ -368,7 +378,7 @@ mod tests {
 
     #[test]
     fn an_option_hint_survives_the_stderr_tail() {
-        let mut state = ProcessFailure::new(true, Some(Login::new(false, true, false)));
+        let mut state = ProcessFailure::new(1, true, Some(Login::new(false, true, false)));
         state.push(b"command-line: line 0: Bad configuration option: permitremoteopen\n");
         state.push(&vec![b'x'; STDERR_TAIL * 2]);
         state.push(b"\nthe end");
@@ -385,7 +395,7 @@ mod tests {
     #[test]
     fn the_verdict_is_that_of_the_last_words() {
         let refusal = b"sshconnect2.c:verify_host_key_callback():1 (pid=7): no\r\n";
-        let mut state = ProcessFailure::new(true, Some(Login::new(true, true, false)));
+        let mut state = ProcessFailure::new(1, true, Some(Login::new(true, true, false)));
         state.started(Some(7));
         assert_eq!(state.last_words().message, "");
         assert!(!state.record_read(refusal, Ok(refusal.len())));
@@ -397,7 +407,7 @@ mod tests {
     /// The tail is not longer for the line that is still held back.
     #[test]
     fn a_line_without_an_end_counts_for_the_limit() {
-        let mut state = ProcessFailure::new(true, Some(Login::new(true, true, false)));
+        let mut state = ProcessFailure::new(1, true, Some(Login::new(true, true, false)));
         state.push(b"cut\n");
         for _ in 0..STDERR_TAIL / 16 - 1 {
             state.push(b"fifteen letters\n");

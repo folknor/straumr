@@ -840,7 +840,12 @@ impl<R: RngCore + straumr_crypto::rng::CryptoRng> ServerConnection12<R> {
         if msg_type != hs_type::CERTIFICATE {
             return Err(Fault::OutOfTurn(Message::of(msg_type), Due::Certificate).into());
         }
-        let chain = CertificateList::decode(body, CertificateFormat::Tls12)?.into_chain();
+        let chain = super::peer::certificate_list(
+            body,
+            CertificateFormat::Tls12,
+            straumr_diagnostics::TlsRole::Server,
+        )?
+        .into_chain();
         let policy = self
             .config
             .common

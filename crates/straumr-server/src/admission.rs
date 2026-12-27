@@ -161,7 +161,16 @@ pub(crate) enum Stage {
     Busy,
 }
 
+/// A connection that has to make room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Victim {
+    pub id: u64,
+    pub listener: usize,
+}
+
 struct Place<W> {
+    /// The number of its listener.
+    listener: usize,
     stage: Stage,
     /// It has to go, for good. That made room for everybody in the queue up to
     /// this number, and for nobody who came later: it may take its time.
@@ -220,8 +229,9 @@ impl<W> Places<W> {
         Stage::Head(Deadline::after(now, self.grace))
     }
     /// The time for the first head starts here, any handshake included.
-    pub fn admit(&mut self, id: u64, now: Instant, holder: W) {
+    pub fn admit(&mut self, id: u64, listener: usize, now: Instant, holder: W) {
         let place = Place {
+            listener,
             stage: self.head(now),
             evicted: None,
             holder,
@@ -282,7 +292,7 @@ impl<W> Places<W> {
         demand: Option<Demand>,
         limit: usize,
         now: Instant,
-    ) -> (Vec<u64>, Deadline) {
+    ) -> (Vec<Victim>, Deadline) {
         self.uncovered = false;
         let Some(demand) = demand else {
             return (Vec::new(), Deadline::NEVER);
@@ -318,10 +328,12 @@ impl<W> Places<W> {
         ready.sort_unstable();
         ready.truncate(wanted);
         self.uncovered = ready.len() < wanted;
-        let victims: Vec<_> = ready.into_iter().map(|(.., id)| id).collect();
-        for id in &victims {
-            let place = self.held.get_mut(id).expect("chosen from these");
+        let mut victims = Vec::with_capacity(ready.len());
+        for (.., id) in ready {
+            let place = self.held.get_mut(&id).expect("chosen from these");
             place.evicted = Some(demand.last);
+            let listener = place.listener;
+            victims.push(Victim { id, listener });
         }
         let next = if self.uncovered {
             next
@@ -422,9 +434,19 @@ mod tests {
             ..Places::default()
         };
         for id in 1..=n {
-            places.admit(id, now, ());
+            places.admit(id, 0, now, ());
         }
         places
+    }
+    /// Who has to go, by number.
+    fn evict(
+        places: &mut Places<()>,
+        demand: Option<Demand>,
+        limit: usize,
+        now: Instant,
+    ) -> (Vec<u64>, Deadline) {
+        let (victims, next) = places.evict(demand, limit, now);
+        (victims.into_iter().map(|victim| victim.id).collect(), next)
     }
     fn waiting(first: u64, last: u64) -> Option<Demand> {
         Some(Demand { first, last })
@@ -438,15 +460,18 @@ mod tests {
         assert!(places.enter(4, Stage::Idle(now)).kept);
         assert!(places.enter(5, Stage::Busy).kept);
         let limit = 5;
-        assert_eq!(places.evict(None, limit, now), (vec![], Deadline::NEVER));
+        assert_eq!(
+            evict(&mut places, None, limit, now),
+            (vec![], Deadline::NEVER)
+        );
         // Free places come first.
-        let covered = places.evict(waiting(0, 1), limit + 2, now);
+        let covered = evict(&mut places, waiting(0, 1), limit + 2, now);
         assert_eq!(covered, (vec![], Deadline::NEVER));
 
         // Although the others have been there for longer.
         let late = now + STEP * 3;
-        assert_eq!(places.evict(waiting(0, 0), limit, late).0, [4]);
-        assert_eq!(places.evict(waiting(0, 2), limit, late).0, [3, 1]);
+        assert_eq!(evict(&mut places, waiting(0, 0), limit, late).0, [4]);
+        assert_eq!(evict(&mut places, waiting(0, 2), limit, late).0, [3, 1]);
         assert!(!places.enter(1, Stage::Busy).kept);
         assert!(places.close(1) && places.evicted(1));
         assert!(!places.close(2));
@@ -458,7 +483,7 @@ mod tests {
         let now = Instant::now();
         let mut places = places(now, 1);
         let from = Deadline::at(now + STEP * 2);
-        let none = |places: &mut Places<()>, at| places.evict(waiting(0, 0), 1, at);
+        let none = |places: &mut Places<()>, at| evict(places, waiting(0, 0), 1, at);
         assert_eq!(none(&mut places, now), (vec![], from));
         // Handing it to the application ends that, and it is asked for the next.
         let entered = places.enter(1, Stage::Busy);
@@ -473,9 +498,9 @@ mod tests {
         assert_eq!(none(&mut places, later + STEP * 2).0, [1]);
 
         places.grace = Duration::MAX;
-        places.admit(2, now, ());
+        places.admit(2, 0, now, ());
         let far = now + MAX_WAIT * 99;
-        let left = places.evict(waiting(5, 5), 2, far);
+        let left = evict(&mut places, waiting(5, 5), 2, far);
         assert_eq!(left, (vec![], Deadline::NEVER));
     }
 
@@ -486,9 +511,9 @@ mod tests {
         let mut places = places(now, 1);
         let later = now + STEP;
         assert!(places.enter(1, Stage::Idle(later)).kept);
-        let asked = places.evict(waiting(0, 0), 1, now);
+        let asked = evict(&mut places, waiting(0, 0), 1, now);
         assert_eq!(asked, (vec![], Deadline::at(later)));
-        assert_eq!(places.evict(waiting(0, 0), 1, later).0, [1]);
+        assert_eq!(evict(&mut places, waiting(0, 0), 1, later).0, [1]);
     }
 
     /// One that never leaves would otherwise count for everybody to come.
@@ -497,12 +522,12 @@ mod tests {
         let now = Instant::now();
         let late = now + STEP * 2;
         let mut places = places(now, 3);
-        assert_eq!(places.evict(waiting(0, 1), 3, late).0, [1, 2]);
-        assert_eq!(places.evict(waiting(0, 1), 3, late).0, [0; 0]);
+        assert_eq!(evict(&mut places, waiting(0, 1), 3, late).0, [1, 2]);
+        assert_eq!(evict(&mut places, waiting(0, 1), 3, late).0, [0; 0]);
         // The first of them had enough. The other still counts on it.
-        assert_eq!(places.evict(waiting(1, 1), 3, late).0, [0; 0]);
-        assert_eq!(places.evict(waiting(2, 2), 3, late).0, [3]);
-        assert_eq!(places.evict(waiting(3, 3), 3, late).0, [0; 0]);
+        assert_eq!(evict(&mut places, waiting(1, 1), 3, late).0, [0; 0]);
+        assert_eq!(evict(&mut places, waiting(2, 2), 3, late).0, [3]);
+        assert_eq!(evict(&mut places, waiting(3, 3), 3, late).0, [0; 0]);
         assert_eq!(places.remove(1), Some(()));
         assert_eq!((places.len(), places.free(3)), (2, 1));
     }
@@ -514,14 +539,14 @@ mod tests {
         let now = Instant::now();
         let late = now + STEP * 2;
         let mut places = places(now, 4);
-        assert_eq!(places.evict(waiting(0, 1), 4, late).0, [1, 2]);
+        assert_eq!(evict(&mut places, waiting(0, 1), 4, late).0, [1, 2]);
         assert!(places.enter(3, Stage::Busy).kept);
         assert!(places.enter(4, Stage::Busy).kept);
-        assert_eq!(places.evict(waiting(1, 2), 4, late).0, [0; 0]);
+        assert_eq!(evict(&mut places, waiting(1, 2), 4, late).0, [0; 0]);
         // So the accept loop is told as soon as somebody could go.
         assert!(places.enter(4, Stage::Idle(late)).wake);
-        assert_eq!(places.evict(waiting(1, 2), 4, late).0, [4]);
-        assert_eq!(places.evict(waiting(1, 2), 4, late).0, [0; 0]);
+        assert_eq!(evict(&mut places, waiting(1, 2), 4, late).0, [4]);
+        assert_eq!(evict(&mut places, waiting(1, 2), 4, late).0, [0; 0]);
     }
 
     /// Connection 2 leaves before 1, so its place goes to the first peer. The second
@@ -536,17 +561,17 @@ mod tests {
             for id in 1..=if idle { 3 } else { 2 } {
                 assert!(places.enter(id, Stage::Idle(now)).kept);
             }
-            assert_eq!(places.evict(waiting(0, 0), 3, late).0, [1]);
-            assert_eq!(places.evict(waiting(0, 1), 3, late).0, [2]);
+            assert_eq!(evict(&mut places, waiting(0, 0), 3, late).0, [1]);
+            assert_eq!(evict(&mut places, waiting(0, 1), 3, late).0, [2]);
             assert!(places.remove(2).is_some());
-            places.admit(4, late, ());
-            assert_eq!(places.evict(waiting(1, 1), 3, late).0, [3]);
+            places.admit(4, 0, late, ());
+            assert_eq!(evict(&mut places, waiting(1, 1), 3, late).0, [3]);
             assert!(places.remove(3).is_some());
-            places.admit(5, late, ());
+            places.admit(5, 0, late, ());
 
             assert!(places.remove(1).is_some());
             assert!(places.enter(4, Stage::Idle(late)).kept);
-            let third = places.evict(waiting(2, 2), 3, late);
+            let third = evict(&mut places, waiting(2, 2), 3, late);
             assert_eq!(third, (vec![], Deadline::NEVER));
         }
     }
@@ -570,7 +595,7 @@ mod tests {
         };
         let at = now + STEP * 99;
         let one = |places: &mut Places<()>, first, last| {
-            let gone = places.evict(waiting(first, last), limit, at).0;
+            let gone = evict(places, waiting(first, last), limit, at).0;
             assert_eq!(gone.len(), 1);
             gone[0]
         };
@@ -581,22 +606,22 @@ mod tests {
             let quick = one(&mut places, peer - 1, peer);
             assert!(places.remove(quick).is_some());
             let id = limit as u64 + peer;
-            places.admit(id, now, ());
+            places.admit(id, 0, now, ());
             idle(&mut places, id);
             slow.push(one(&mut places, peer, peer));
         }
         // The last of them is quick as well.
         assert!(places.remove(slow.pop().unwrap()).is_some());
-        places.admit(99, now, ());
+        places.admit(99, 0, now, ());
         for id in slow {
             assert!(places.remove(id).is_some());
         }
         assert_eq!(places.free(limit), limit - 1);
 
         let mut places = full();
-        let all = places.evict(waiting(0, 3), limit, at).0;
+        let all = evict(&mut places, waiting(0, 3), limit, at).0;
         assert_eq!(all.len(), limit);
-        assert_eq!(places.evict(None, limit, at).0, [0; 0]);
+        assert_eq!(evict(&mut places, None, limit, at).0, [0; 0]);
         for id in all {
             assert!(places.remove(id).is_some());
         }

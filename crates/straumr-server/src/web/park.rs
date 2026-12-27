@@ -71,6 +71,21 @@ impl Interest {
     }
 }
 
+/// Whom a registration is for.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Key {
+    /// The number of the connection, by which it is found again.
+    pub id: u64,
+    /// That of its listener.
+    pub listener: usize,
+}
+#[cfg(test)]
+impl From<u64> for Key {
+    fn from(id: u64) -> Self {
+        Self { id, listener: 0 }
+    }
+}
+
 pub(crate) type Task = Box<dyn FnOnce(Reason) + Send>;
 
 /// When a parked connection runs again by itself. The first two are of the server's clock.
@@ -336,12 +351,13 @@ impl Poller {
     /// instead. So only a thread of the server's may call this.
     pub fn park(
         &self,
-        key: u64,
+        key: impl Into<Key>,
         socket: Endpoint,
         interest: Interest,
         mut times: Times,
         task: Task,
     ) -> u64 {
+        let Key { id: key, listener } = key.into();
         let mut table = self.table();
         if table.closed {
             drop(table);
@@ -400,7 +416,11 @@ impl Poller {
         drop(table);
         debug_assert!(old.is_none(), "parked twice");
         if let Some((error, _open)) = report {
-            let event = ListenerEvent::PollRegistrationFailed { id: key, error };
+            let event = ListenerEvent::PollRegistrationFailed {
+                id: key,
+                listener,
+                error,
+            };
             self.events().emit(event);
         }
         serial
@@ -780,7 +800,7 @@ fn web_diagnostics_reach_the_observer() {
         | Event::ServerPathLockUnavailable { .. }
         | Event::ServerSocketCleanupFailed { .. }
         | Event::ServerEvicted { .. }
-        | Event::ServerRequestTimeout => {
+        | Event::ServerRequestTimeout { .. } => {
             EVENTS.with(|events| events.borrow_mut().push(event));
         }
         _ => {}
@@ -791,6 +811,7 @@ fn web_diagnostics_reach_the_observer() {
     let events = poller.events();
     events.emit(ListenerEvent::PollRegistrationFailed {
         id: 42,
+        listener: 5,
         error: kind.into(),
     });
     let mut waits = Failing::default();
@@ -798,10 +819,14 @@ fn web_diagnostics_reach_the_observer() {
         poller.wait_failed(&mut waits, kind.into());
     }
     let server = 0;
+    let connection = |id, listener| straumr_diagnostics::ServerConnection {
+        server,
+        id,
+        listener,
+    };
     let expected = vec![
         Event::ServerPollRegistrationFailed {
-            server,
-            id: 42,
+            connection: connection(42, 5),
             kind,
         },
         Event::ServerPollWaitFailed {
@@ -830,10 +855,11 @@ fn web_diagnostics_reach_the_observer() {
     let expected = {
         let mut app = super::App::default();
         app.request_timeout(Duration::ZERO);
-        let request = super::Request::build(crate::Method::GET, "/")
+        let mut request = super::Request::build(crate::Method::GET, "/")
             .header("host", "a")
             .body("")
             .unwrap();
+        (request.info.id, request.info.listener) = (7, 2);
         let reply = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
@@ -843,8 +869,10 @@ fn web_diagnostics_reach_the_observer() {
         assert_eq!(reply.response().status(), 503);
         super::runtime::evict_idle_connection();
         let mut events = expected;
-        events.push(Event::ServerRequestTimeout);
-        events.push(Event::ServerEvicted { server, count: 1 });
+        events.push(Event::ServerRequestTimeout { id: 7, listener: 2 });
+        events.push(Event::ServerEvicted {
+            connection: connection(1, 3),
+        });
         events
     };
     EVENTS.with(|events| assert_eq!(*events.borrow(), expected));
@@ -1624,6 +1652,10 @@ mod tests {
         let (_other, taken) = pair();
         let park = |key, socket: &Endpoint, interest| {
             let task = Box::new(drop);
+            let key = Key {
+                id: key,
+                listener: 9,
+            };
             poller.park(key, socket.clone(), interest, Times::default(), task);
         };
         park(1, &refused, Interest::Input);
@@ -1634,8 +1666,12 @@ mod tests {
         park(6, &refused, Interest::Input);
         for expected in [1, 6] {
             match events.try_recv().unwrap() {
-                ListenerEvent::PollRegistrationFailed { id, error } => {
-                    assert_eq!(id, expected);
+                ListenerEvent::PollRegistrationFailed {
+                    id,
+                    listener,
+                    error,
+                } => {
+                    assert_eq!((id, listener), (expected, 9));
                     assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
                 }
                 other => panic!("{other:?}"),

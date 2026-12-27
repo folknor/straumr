@@ -1160,7 +1160,10 @@ mod tests {
         let (poller, watcher) =
             Poller::start(system(), Threads::default(), crate::DEFAULT_POLL_RETRY).unwrap();
         let outbox = Outbox::new(
-            (Endpoint::Tcp(Arc::clone(&wire.socket), Security::Plain), 1),
+            (
+                Endpoint::Tcp(Arc::clone(&wire.socket), Security::Plain),
+                1.into(),
+            ),
             &poller,
             blocking::ShutdownHandle::detached(),
             Deadline::NEVER,
@@ -1190,7 +1193,7 @@ mod tests {
             Poller::start(system(), Threads::default(), crate::DEFAULT_POLL_RETRY).unwrap();
         let security = Security::Plain;
         let outbox = Outbox::new(
-            (Endpoint::Tcp(Arc::clone(&wire.socket), security), 1),
+            (Endpoint::Tcp(Arc::clone(&wire.socket), security), 1.into()),
             &poller,
             blocking::ShutdownHandle::detached(),
             Deadline::NEVER,

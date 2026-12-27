@@ -134,7 +134,9 @@ mod held {
 #[cfg(all(test, feature = "observer"))]
 mod tests {
     use super::*;
-    use crate::Event::{self, HttpDialFailed as Dial, HttpGoAway as Away, HttpPingTimeout as Ping};
+    use crate::Event::{
+        self, EntropyUnavailable as One, RsaBlindingCacheBusy as Two, TlsServerSelected12 as Three,
+    };
     use std::{
         panic::{AssertUnwindSafe, catch_unwind},
         sync::mpsc,
@@ -149,20 +151,20 @@ mod tests {
     #[test]
     fn the_innermost_gathers_and_a_panic_ends_that() {
         let told = outer(|| {
-            crate::report!(Away);
-            let ((), inner) = gather(|| crate::report!(Ping));
-            assert_eq!(inner, [Ping]);
+            crate::report!(Two);
+            let ((), inner) = gather(|| crate::report!(Three));
+            assert_eq!(inner, [Three]);
             let broken = AssertUnwindSafe(|| {
                 gather(|| {
-                    crate::report!(Ping);
+                    crate::report!(Three);
                     panic!("the work")
                 })
             });
             assert!(catch_unwind(broken).is_err());
-            crate::report!(Dial);
+            crate::report!(One);
         });
-        assert_eq!(told, [Away, Dial]);
-        assert!(!is_open() && !hold(Ping));
+        assert_eq!(told, [Two, One]);
+        assert!(!is_open() && !hold(Three));
     }
 
     /// As long as the work lasts, and after that where the work itself would tell. A thread
@@ -172,20 +174,20 @@ mod tests {
         let (go, wait) = mpsc::channel::<()>();
         let told = outer(|| {
             let (late, inner) = gather(|| {
-                let first = thread::spawn(carry(|| crate::report!(Away)));
+                let first = thread::spawn(carry(|| crate::report!(Two)));
                 first.join().unwrap();
                 let alone = thread::spawn(|| assert!(!is_open()));
                 alone.join().unwrap();
                 thread::spawn(carry(move || {
                     wait.recv().unwrap();
-                    crate::report!(Ping);
+                    crate::report!(Three);
                 }))
             });
-            assert_eq!(inner, [Away]);
+            assert_eq!(inner, [Two]);
             go.send(()).unwrap();
             late.join().unwrap();
         });
-        assert_eq!(told, [Ping]);
+        assert_eq!(told, [Three]);
     }
 
     /// A thread that serves others is back where it was, also after a panic.
@@ -193,14 +195,14 @@ mod tests {
     fn a_thread_carries_no_longer_than_the_work_lasts() {
         let told = outer(|| {
             let ((plain, broken), _) =
-                gather(|| (carry(|| crate::report!(Away)), carry(|| panic!("the work"))));
+                gather(|| (carry(|| crate::report!(Two)), carry(|| panic!("the work"))));
             let ((), other) = gather(|| {
                 plain();
                 assert!(catch_unwind(AssertUnwindSafe(broken)).is_err());
-                crate::report!(Dial);
+                crate::report!(One);
             });
-            assert_eq!(other, [Dial]);
+            assert_eq!(other, [One]);
         });
-        assert_eq!(told, [Away]);
+        assert_eq!(told, [Two]);
     }
 }

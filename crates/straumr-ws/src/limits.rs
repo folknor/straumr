@@ -109,7 +109,8 @@ impl core::fmt::Display for Budget {
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Limits {
-    frame: Option<u64>,
+    /// Never zero, and `None` follows `message`. In this type that takes no more room.
+    frame: Option<core::num::NonZeroU64>,
     message: u64,
     /// Outgoing frame payload size, when set.
     send_frame: u64,
@@ -204,7 +205,7 @@ impl Limits {
                 max: u64::MAX,
             });
         }
-        self.frame = Some(bytes);
+        self.frame = core::num::NonZeroU64::new(bytes);
         Ok(self)
     }
 
@@ -237,7 +238,7 @@ impl Limits {
     #[must_use]
     pub const fn max_frame(&self) -> u64 {
         match self.frame {
-            Some(bytes) => bytes,
+            Some(bytes) => bytes.get(),
             None if self.message < MAX_CONTROL_PAYLOAD as u64 => MAX_CONTROL_PAYLOAD as u64,
             None => self.message,
         }

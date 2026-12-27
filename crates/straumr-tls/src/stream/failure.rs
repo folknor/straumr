@@ -69,6 +69,16 @@ pub fn transport_error(error: &io::Error) -> Option<&io::Error> {
     Some(&payload.0)
 }
 
+/// Whose failure the error of a TLS stream was, in the words of the diagnostics.
+#[doc(hidden)]
+pub fn failure_cause(error: &io::Error) -> straumr_diagnostics::TlsCause {
+    use straumr_diagnostics::TlsCause;
+    match Error::of(error) {
+        Some(error) => TlsCause::Tls(error.diagnostic()),
+        None => TlsCause::Transport(transport_error(error).unwrap_or(error).kind()),
+    }
+}
+
 #[derive(Clone)]
 pub(super) enum Failure {
     /// Of TLS itself.

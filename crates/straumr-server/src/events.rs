@@ -11,6 +11,7 @@
 use crate::exchange::UploadState;
 use crate::{
     BodyError, Peer, Phase,
+    admission::Victim,
     failure::{Failed, FailureCause, shown},
 };
 #[cfg(feature = "web")]
@@ -33,14 +34,14 @@ pub use straumr_diagnostics::ServerStreak as Streak;
 pub use straumr_diagnostics::ServerWaitsFor as WaitsFor;
 
 /// The number for one more connection. The servers of this crate number theirs in this way, a
-/// peer that is rejected as well, so no two connections of a process have the same one. Take
+/// peer that is rejected as well, and so do the clients of the family, so no two connections of a
+/// process have the same one. Take
 /// one for the `id` of a connection that you have accepted yourself, and it is told from
 /// theirs in the diagnostics and in the log of an application that several of them share.
 ///
 /// The first is one. Zero is for what has no connection.
 pub fn next_connection_id() -> u64 {
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    count(&LAST)
+    straumr_diagnostics::next_connection_id()
 }
 
 /// Best-effort reports. The `id` of a connection is from [`next_connection_id`], or
@@ -137,7 +138,11 @@ pub enum ListenerEvent {
     /// again, which is not told: `id` is the connection that began it, and others can be
     /// affected.
     #[cfg(feature = "web")]
-    PollRegistrationFailed { id: u64, error: io::Error },
+    PollRegistrationFailed {
+        id: u64,
+        listener: usize,
+        error: io::Error,
+    },
     /// These connections, which had nothing to do or were slow with a request, have to
     /// close, since other peers wait for a place. That is no failure of theirs.
     Evicted { ids: Vec<u64> },
@@ -154,7 +159,11 @@ pub enum ListenerEvent {
     /// The task of a connection has panicked outside of anything that is told as
     /// [`Panicked`](Self::Panicked), such as in the `Drop` of what it held.
     #[cfg(feature = "tokio")]
-    TaskPanicked,
+    TaskPanicked {
+        id: u64,
+        peer: Peer,
+        listener: usize,
+    },
 }
 /// One listener, in [`ListenerEvent::Listening`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -288,9 +297,14 @@ impl fmt::Debug for ListenerEvent {
                 f.debug_struct("PollWaitFatal").field("kind", kind).finish()
             }
             #[cfg(feature = "web")]
-            Self::PollRegistrationFailed { id, error } => f
+            Self::PollRegistrationFailed {
+                id,
+                listener,
+                error,
+            } => f
                 .debug_struct("PollRegistrationFailed")
                 .field("id", id)
+                .field("listener", listener)
                 .field("error", &shown(error))
                 .finish(),
             Self::Evicted { ids } => f.debug_struct("Evicted").field("ids", ids).finish(),
@@ -302,7 +316,12 @@ impl fmt::Debug for ListenerEvent {
                 .field("survivors", survivors)
                 .finish(),
             #[cfg(feature = "tokio")]
-            Self::TaskPanicked => f.write_str("TaskPanicked"),
+            Self::TaskPanicked { id, peer, listener } => f
+                .debug_struct("TaskPanicked")
+                .field("id", id)
+                .field("peer", peer)
+                .field("listener", listener)
+                .finish(),
         }
     }
 }
@@ -330,11 +349,19 @@ impl ListenerEvent {
         Some(match self {
             // One for each listener, see `report`.
             Self::Listening { .. } => return None,
+            // One for each connection, see `EventSink::evicted`.
+            Self::Evicted { .. } => return None,
             // Whatever has tried to start it has reported that, every time.
             #[cfg(feature = "web")]
             Self::NoThread { .. } => return None,
-            Self::Rejected { id, listener, .. } => Event::ServerRejected {
+            Self::Rejected {
+                id,
+                listener,
+                total,
+                ..
+            } => Event::ServerRejected {
                 connection: connection(id, listener),
+                total: *total,
             },
             Self::AcceptFailed { listener, kind } => Event::ServerAcceptFailed {
                 server,
@@ -399,14 +426,13 @@ impl ListenerEvent {
                 kind: *kind,
             },
             #[cfg(feature = "web")]
-            Self::PollRegistrationFailed { id, error } => Event::ServerPollRegistrationFailed {
-                server,
-                id: *id,
+            Self::PollRegistrationFailed {
+                id,
+                listener,
+                error,
+            } => Event::ServerPollRegistrationFailed {
+                connection: connection(id, listener),
                 kind: error.kind(),
-            },
-            Self::Evicted { ids } => Event::ServerEvicted {
-                server,
-                count: ids.len(),
             },
             Self::Stopping { forced } => Event::ServerStopping {
                 server,
@@ -417,7 +443,9 @@ impl ListenerEvent {
                 survivors: *survivors,
             },
             #[cfg(feature = "tokio")]
-            Self::TaskPanicked => Event::ServerTaskPanicked { server },
+            Self::TaskPanicked { id, listener, .. } => Event::ServerTaskPanicked {
+                connection: connection(id, listener),
+            },
         })
     }
 }
@@ -586,11 +614,24 @@ impl EventSink {
             },
         });
     }
-    /// Connections that have to make room, if there are any.
-    pub(crate) fn evicted(&self, ids: Vec<u64>) {
-        if !ids.is_empty() {
-            self.emit(ListenerEvent::Evicted { ids });
+    /// Connections that have to make room, if there are any. The channel has them in one
+    /// event, and the diagnostics one for each.
+    pub(crate) fn evicted(&self, victims: &[Victim]) {
+        if victims.is_empty() {
+            return;
         }
+        for &Victim { id, listener } in victims {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::ServerEvicted {
+                connection: straumr_diagnostics::ServerConnection {
+                    server: self.counts.server,
+                    id,
+                    listener,
+                },
+            });
+        }
+        self.emit(ListenerEvent::Evicted {
+            ids: victims.iter().map(|victim| victim.id).collect(),
+        });
     }
     pub(crate) fn weak(&self) -> WeakSink {
         WeakSink {
@@ -661,6 +702,16 @@ pub(crate) struct Whose {
     pub exchange: Option<Arc<UploadState>>,
 }
 impl Whose {
+    /// For an event of the diagnostics.
+    #[cfg(feature = "stub")]
+    pub fn connection(&self) -> straumr_diagnostics::ServerConnection {
+        let counts = self.events.counts.as_ref();
+        straumr_diagnostics::ServerConnection {
+            server: counts.map_or(0, |counts| counts.server),
+            id: self.id,
+            listener: self.listener,
+        }
+    }
     pub fn failure(&self, phase: Phase, failed: Failed) {
         self.events.emit(ListenerEvent::Failure {
             id: self.id,

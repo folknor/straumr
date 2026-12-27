@@ -28,9 +28,9 @@
 //! close rules run in [`record12::drive`].
 
 use super::common::{CloseReason, Closed};
+use crate::tls::SupportedCipherSuite;
 #[cfg(test)]
 use crate::tls::limits::MAX_HANDSHAKE_REASSEMBLY;
-use crate::tls::{CertificateError, CertificateReason, SupportedCipherSuite};
 
 use crate::tls::SigningKey;
 
@@ -958,11 +958,7 @@ impl ClientConnection12 {
         // Kept unjudged. The chain, the staple that may follow and the
         // caller's verifier are judged together at `ServerKeyExchange`, whose
         // signature is the first use of the leaf key.
-        let chain = CertificateList::decode(body, CertificateFormat::Tls12)?.into_chain();
-        self.cert_chain = Some(
-            crate::tls::CertChain::new(chain)
-                .ok_or_else(|| CertificateError::new(CertificateReason::Missing))?,
-        );
+        self.cert_chain = Some(super::peer::server_chain12(body)?);
         self.transcript.update(raw);
         // RFC 6066 §8: a server that echoed `status_request` may send a
         // `CertificateStatus` next.

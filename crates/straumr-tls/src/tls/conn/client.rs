@@ -1109,7 +1109,11 @@ impl ClientConnection {
             };
             return Err(Fault::OutOfTurn(Message::of(msg_type), due).into());
         }
-        let entries = CertificateList::decode(body, CertificateFormat::Tls13Server)?;
+        let entries = super::peer::certificate_list(
+            body,
+            CertificateFormat::Tls13Server,
+            straumr_diagnostics::TlsRole::Client,
+        )?;
         // RFC 8446 §4.4.2.4: an empty list from a server is `decode_error`.
         if entries.len() == 0 {
             let list = Message::Certificate.field(Field::Certificates);

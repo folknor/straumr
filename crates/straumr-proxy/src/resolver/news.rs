@@ -165,9 +165,8 @@ fn of_program(cause: &SettingsProgramFailure) -> Failure {
         Program::Stopped | Program::ReadOutput(None) => Failure::Stopped,
         Program::MissingOutput => Failure::Io(io::ErrorKind::BrokenPipe),
         Program::ReaderCapacity => Failure::ReaderCapacity,
-        Program::ReadOutput(Some(e)) | Program::Wait(e) | Program::Reaped(e) => {
-            Failure::Io(e.kind())
-        }
+        Program::ReadOutput(Some(e)) | Program::Wait(e) => Failure::Io(e.kind()),
+        Program::Reaped(e) => Failure::Reaped(e.kind()),
         Program::Deadline => Failure::Deadline,
         Program::OutputLimit => Failure::TooLong,
         Program::InvalidUtf8 => Failure::Unreadable,
@@ -199,6 +198,20 @@ fn of_macos(cause: &MacOsSettingsFailure) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The remedy is another one than for a pipe that failed: `SIGCHLD` is not to be ignored.
+    #[test]
+    fn a_program_that_somebody_else_reaped_is_told_as_that() {
+        let gone = || io::Error::from(io::ErrorKind::NotFound);
+        let told = |cause| {
+            let program = SettingsHelper::Gsettings;
+            failure(&Error::SettingsProgram { program, cause }).1
+        };
+        let reaped = told(SettingsProgramFailure::Reaped(gone()));
+        assert_eq!(reaped, Failure::Reaped(io::ErrorKind::NotFound));
+        let waited = told(SettingsProgramFailure::Wait(gone()));
+        assert_eq!(waited, Failure::Io(io::ErrorKind::NotFound));
+    }
 
     /// Whoever reports has nothing to do with a read whose result is not there yet.
     #[test]

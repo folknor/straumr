@@ -135,7 +135,7 @@ mod tests {
 
     fn state() -> Arc<Lock<ProcessFailure>> {
         let login = Some(Login::new(true, true, false));
-        Arc::new(Lock::new(ProcessFailure::new(true, login)))
+        Arc::new(Lock::new(ProcessFailure::new(1, true, login)))
     }
 
     #[test]

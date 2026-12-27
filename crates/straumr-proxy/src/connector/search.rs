@@ -218,6 +218,10 @@ impl<'a> Search<'a> {
         Err(ConnectError::new(failed.error, Some(failed.route), others))
     }
 
+    fn place(&self, index: usize) -> ProxyRoute {
+        place(self.means.context.connection(), self.routes, index)
+    }
+
     fn now(&self) -> Instant {
         self.plan.end.clock().now()
     }
@@ -274,7 +278,7 @@ impl<'a> Search<'a> {
                     Arc::clone(&attempt),
                     &connector.shared.down,
                     proxy,
-                    place(self.routes, index),
+                    self.place(index),
                     target,
                     self.reader,
                 ));
@@ -304,7 +308,7 @@ impl<'a> Search<'a> {
         let now = self.now();
         let winner = self.running.remove(i);
         let index = winner.index;
-        let place = place(self.routes, index);
+        let place = self.place(index);
         let over = self.take_over(now, |_| true);
         self.give_up(over);
         // Those that still had their turn have not failed.
@@ -449,7 +453,7 @@ impl<'a> Search<'a> {
     }
 
     fn tell(&mut self, running: &Running<'a>, error: Error, unanswered: Option<Duration>) {
-        let place = place(self.routes, running.index);
+        let place = self.place(running.index);
         if let Some(cause) = route_failure(&error) {
             report!(Event::ProxyRouteFailed {
                 route: place,

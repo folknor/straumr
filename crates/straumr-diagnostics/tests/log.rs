@@ -3,8 +3,8 @@
 use std::sync::Mutex;
 use straumr_diagnostics::{
     Event, LOG_TARGET, Level, ProcessOwner, ProcessStopOp, ProxyHelperQuery as Query,
-    ProxyPacShortage as Shortage, ServerStreak, SftpPipeOp, TlsVerifierLimit, emit, enabled,
-    enabled_for, gather,
+    ProxyPacShortage as Shortage, ServerCause, ServerConnection, ServerPhase, ServerStreak,
+    SftpPipeOp, TlsFailure, TlsVerifierLimit, emit, enabled, enabled_for, gather,
 };
 
 // Keep the process-wide logger separate from tests that install an observer.
@@ -38,10 +38,22 @@ fn each_event_level_can_enable_diagnostics() {
         cause,
     };
     let pipe = |op| Event::SftpPipeFailed {
+        session: 1,
         op,
         kind: std::io::ErrorKind::BrokenPipe,
     };
     let server = 1;
+    let connection = ServerConnection {
+        server,
+        id: 2,
+        listener: 0,
+    };
+    let handshake = |failure| Event::ServerFailed {
+        connection,
+        cause: ServerCause::Tls(failure),
+        phase: ServerPhase::Handshake,
+        kind: std::io::ErrorKind::InvalidData,
+    };
     let drained = |survivors| Event::ServerDrained { server, survivors };
     let accepting = |fails| {
         let listener = 0;
@@ -68,13 +80,15 @@ fn each_event_level_can_enable_diagnostics() {
             log::Level::Warn,
             Event::ProcessOutlivesKill {
                 owner: ProcessOwner::ProxyHelper,
+                pid: 7,
                 count: 1,
             },
         ),
         (
             log::Level::Warn,
             Event::ProcessStopFailed {
-                owner: ProcessOwner::SftpSession,
+                owner: ProcessOwner::SftpSession(1),
+                pid: 7,
                 op: ProcessStopOp::Kill,
                 kind: std::io::ErrorKind::PermissionDenied,
             },
@@ -82,6 +96,7 @@ fn each_event_level_can_enable_diagnostics() {
         (
             log::Level::Debug,
             Event::SftpShutdownTimedOut {
+                session: 1,
                 timeout: std::time::Duration::from_secs(5),
             },
         ),
@@ -91,7 +106,10 @@ fn each_event_level_can_enable_diagnostics() {
         (log::Level::Debug, failed(Query::NetworkManagerSettings, 8)),
         (log::Level::Warn, short(Shortage::NameTimeout)),
         (log::Level::Debug, short(Shortage::NamePending)),
-        (log::Level::Error, Event::ServerTaskPanicked { server: 1 }),
+        (log::Level::Error, Event::ServerTaskPanicked { connection }),
+        (log::Level::Error, handshake(TlsFailure::OwnSignature)),
+        (log::Level::Warn, handshake(TlsFailure::Signer)),
+        (log::Level::Debug, handshake(TlsFailure::NotTls)),
         (
             log::Level::Error,
             Event::HttpInvariant {
@@ -108,7 +126,7 @@ fn each_event_level_can_enable_diagnostics() {
                 since: None,
             },
         ),
-        (log::Level::Debug, Event::HttpPingTimeout),
+        (log::Level::Debug, Event::HttpPingTimeout { connection: 1 }),
         (log::Level::Debug, drained(0)),
         (log::Level::Warn, drained(1)),
         // Whoever has heard that it failed hears this too.

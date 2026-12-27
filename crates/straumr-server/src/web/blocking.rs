@@ -71,7 +71,7 @@ use super::{
     drive::{Cut, Found, Runs, Wire, drive},
     h2,
     outbox::{Outbox, Owner, Rest},
-    park::{Interest, Poller, Reason, Times},
+    park::{Interest, Key, Poller, Reason, Times},
 };
 use crate::{
     BodyError, Cancelled, InvalidSetting, ListenerEvent, Phase, ServerConn,
@@ -403,7 +403,7 @@ impl Worker {
             Upgrade::Session(open) => {
                 let clock = self.config.transport.clocks.clock();
                 let outbox = Outbox::new(
-                    (slot.socket().clone(), slot.whose.id),
+                    (slot.socket().clone(), park_key(slot)),
                     &self.poller,
                     slot.handle(),
                     total,
@@ -427,6 +427,14 @@ impl Worker {
             #[cfg(feature = "tokio")]
             Upgrade::Tokio(_) => unreachable!("refused before the 101"),
         }
+    }
+}
+
+/// As the poller knows the connection.
+fn park_key(slot: &Slot) -> Key {
+    Key {
+        id: slot.whose.id,
+        listener: slot.whose.listener,
     }
 }
 
@@ -872,7 +880,7 @@ impl Exec {
                 let poller = std::sync::Arc::<_>::clone(&self.poller);
                 let (id, handle) = (self.slot.whose.id, self.slot.handle());
                 poller.park(
-                    id,
+                    park_key(&self.slot),
                     self.slot.socket().clone(),
                     interest,
                     times,
@@ -910,7 +918,7 @@ impl Exec {
             let (poller, call) = (Arc::clone(&self.poller), Arc::clone(&self.call));
             let handle = self.slot.handle();
             poller.park(
-                call.key,
+                park_key(&self.slot),
                 self.slot.socket().clone(),
                 interest,
                 times,
@@ -2048,7 +2056,7 @@ mod tests {
             let cell = Arc::new(ParkCell::default());
             let life = Life::new(&Config::default().transport, Instant::now(), Some(&slot));
             let outbox = Outbox::new(
-                (slot.socket().clone(), 1),
+                (slot.socket().clone(), 1.into()),
                 &poller,
                 slot.handle(),
                 Deadline::NEVER,
@@ -2117,7 +2125,7 @@ mod tests {
         )
         .unwrap();
         let outbox = Outbox::new(
-            (slot.socket().clone(), 1),
+            (slot.socket().clone(), 1.into()),
             &poller,
             slot.handle(),
             Deadline::NEVER,

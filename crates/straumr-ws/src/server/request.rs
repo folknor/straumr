@@ -46,8 +46,10 @@ use crate::{
 /// assert!(response.starts_with(b"HTTP/1.1 101 Switching Protocols\r\n"));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct ServerHandshake {
+    /// Not a part of what was asked, so two requests can be equal with others.
+    connection: u64,
     accept: AcceptKey,
     buf: WipedText,
     target: Range<usize>,
@@ -58,11 +60,36 @@ pub struct ServerHandshake {
     protocols: Range<usize>,
 }
 
+/// Whether the same was asked, on whichever connection.
+impl PartialEq for ServerHandshake {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            connection: _,
+            accept,
+            buf,
+            target,
+            host,
+            endpoint,
+            origin,
+            protocols,
+        } = self;
+        *accept == other.accept
+            && *buf == other.buf
+            && *target == other.target
+            && *host == other.host
+            && *endpoint == other.endpoint
+            && *origin == other.origin
+            && *protocols == other.protocols
+    }
+}
+impl Eq for ServerHandshake {}
+
 /// Shows how long the target is and how many subprotocols were offered. Either
 /// can carry a token, the latter from a browser that has no other way.
 impl fmt::Debug for ServerHandshake {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServerHandshake")
+            .field("connection", &self.connection)
             .field("target_bytes", &self.target().len())
             .field("host_bytes", &self.host().len())
             .field("origin_bytes", &self.origin().map(str::len))
@@ -158,6 +185,11 @@ impl ServerHandshake {
     ///
     /// As [`Self::from_request`]. The wire version must be exactly HTTP/1.1.
     pub fn from_http(request: &RequestHead<'_>) -> Result<Self, RequestRefusal> {
+        Self::numbered(request, 0)
+    }
+
+    /// On the connection with this number, or a new one if it is zero.
+    pub(crate) fn numbered(request: &RequestHead<'_>, number: u64) -> Result<Self, RequestRefusal> {
         if !head::is_http11(&request.raw()) {
             return Err(RequestRefusal::MalformedHead);
         }
@@ -283,6 +315,7 @@ impl ServerHandshake {
             offered.end = push(b",")?.end;
         }
         Ok(Self {
+            connection: crate::conn::numbered(number),
             accept: accept_key(key),
             buf,
             target,
@@ -331,11 +364,19 @@ impl ServerHandshake {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn from_head(bytes: &[u8]) -> Result<Option<(Self, usize)>, RequestRefusal> {
-        HeadReader::new().read_server(bytes)
+        HeadReader::new().read_server(bytes, 0)
     }
 
     pub(super) fn authority(&self) -> HostPort<'_> {
         self.endpoint.view(self.host())
+    }
+
+    /// The number that the diagnostic events about this opening have, and those about the
+    /// [`Connection`] that comes of it. It is new, or that of the connection that the HTTP server
+    /// gave to [`AcceptPolicy::upgrade`]. Clones have the same.
+    #[must_use]
+    pub fn connection(&self) -> u64 {
+        self.connection
     }
 
     /// The `Sec-WebSocket-Accept` value for this request.
@@ -452,7 +493,7 @@ impl ServerHandshake {
     ) -> Result<Connection, RequestRefusal> {
         let decision = policy.check(self)?;
         decision.write_response(out);
-        Ok(policy.connection())
+        Ok(policy.connection(self))
     }
 }
 
@@ -486,13 +527,14 @@ impl HeadReader<RequestRefusal> {
         &mut self,
         bytes: &[u8],
     ) -> Result<Option<(ServerHandshake, usize)>, HeadReadError<RequestRefusal>> {
-        self.read(bytes.len(), |reader| reader.read_server(bytes))
+        self.read(bytes.len(), |reader| reader.read_server(bytes, 0))
     }
 
     // One-shot reads and driver-owned, append-only buffers need no misuse check.
     pub(crate) fn read_server(
         &mut self,
         bytes: &[u8],
+        connection: u64,
     ) -> Result<Option<(ServerHandshake, usize)>, RequestRefusal> {
         let Parsed::Complete { head, len } = self
             .scan
@@ -501,7 +543,10 @@ impl HeadReader<RequestRefusal> {
         else {
             return Ok(None);
         };
-        Ok(Some((ServerHandshake::from_http(&head.view())?, len)))
+        Ok(Some((
+            ServerHandshake::numbered(&head.view(), connection)?,
+            len,
+        )))
     }
 }
 #[cfg(test)]

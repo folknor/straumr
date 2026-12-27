@@ -550,6 +550,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct Failure {
+    /// Zero for none.
+    pub(crate) session: u64,
     /// Evidence for recognizing SSH login messages. Absent for custom transports.
     pub login_marks: Option<crate::LoginMarks>,
     /// An option refusal seen before any observed login success. Shared stderr
@@ -594,9 +596,9 @@ pub struct PipeFailure {
 
 impl PipeFailure {
     /// Tell of a failure and keep it.
-    pub(crate) fn new(operation: PipeOp, error: io::Error) -> Self {
+    pub(crate) fn new(session: u64, operation: PipeOp, error: io::Error) -> Self {
         let failure = Self::untold(operation, error);
-        failure.report();
+        failure.report(session);
         failure
     }
 
@@ -616,10 +618,11 @@ impl PipeFailure {
         }
     }
 
-    pub(crate) fn report(&self) {
+    pub(crate) fn report(&self, session: u64) {
         // The event has no source to look for the original in.
         let said = straumr_time::ended_by(&self.source).unwrap_or(&self.source);
         straumr_diagnostics::report!(straumr_diagnostics::Event::SftpPipeFailed {
+            session,
             op: self.operation,
             kind: said.kind(),
         });
@@ -627,6 +630,19 @@ impl PipeFailure {
 }
 
 impl Failure {
+    /// Nothing is known yet but whose failure it is.
+    pub(crate) fn of(session: u64) -> Self {
+        Self {
+            session,
+            ..Self::default()
+        }
+    }
+
+    /// The number of the session that failed, as the diagnostic events about it have it.
+    pub fn session(&self) -> Option<u64> {
+        (self.session != 0).then_some(self.session)
+    }
+
     fn is_silent(&self) -> bool {
         self.exit_code.is_none()
             && self.signal.is_none()
@@ -740,7 +756,8 @@ impl fmt::Display for InternalFault {
 /// No error says which host it is about, and neither does a session. A caller with several
 /// sessions has to keep the name beside each and add it to what it logs. Only the caller has
 /// it in every case: a connect that fails leaves no session to ask, and a session made from
-/// a command was told no host.
+/// a command was told no host. [`Error::session`] leads from an error that ended a session,
+/// or kept it from opening, to the diagnostic events about that session.
 ///
 /// If the session ends before the server has answered a request that changes
 /// something, the error is [`Error::Unconfirmed`], or for the rename of an atomic
@@ -831,7 +848,13 @@ pub enum Error {
     /// An earlier failure ended this session. Connect again.
     Disconnected,
     /// The server broke the protocol.
-    Protocol(Violation),
+    Protocol {
+        /// How.
+        violation: Violation,
+        /// The number of the session, or `None` from a
+        /// [`Decoder`](crate::proto::Decoder) that is in none.
+        session: Option<u64>,
+    },
     /// A directory listing contained an unsafe name.
     UnsafeName(ForeignText),
     /// The server refused a request.
@@ -982,6 +1005,34 @@ impl Error {
         self.status() == Some(StatusCode::PermissionDenied)
     }
 
+    /// The number of the session that this error ended or kept from opening, as the diagnostic
+    /// events about it have it. `None` for one that is about a single call or its arguments,
+    /// that came before there was a connection to speak SFTP on, or that only repeats that
+    /// the session is over.
+    pub fn session(&self) -> Option<u64> {
+        match self {
+            Error::Connect(failure)
+            | Error::HostKey(failure)
+            | Error::Authentication(failure)
+            | Error::TimedOut { failure, .. }
+            | Error::Closed(failure) => failure.session(),
+            Error::Protocol { session, .. } => *session,
+            Error::CommitUnknown { source, .. }
+            | Error::Unconfirmed { source, .. }
+            | Error::PartialWrite { source, .. } => source.session(),
+            Error::Unsettled { source, .. } => source.as_deref().and_then(Error::session),
+            _ => None,
+        }
+    }
+
+    /// Say whose this is, if that was not known where it was made.
+    pub(crate) fn in_session(mut self, id: u64) -> Self {
+        if let Self::Protocol { session, .. } = &mut self {
+            session.get_or_insert(id);
+        }
+        self
+    }
+
     /// The server's status code, if it answered with one.
     pub fn status(&self) -> Option<StatusCode> {
         match self {
@@ -1041,7 +1092,7 @@ impl fmt::Display for Error {
             Error::UnsafeName(name) => {
                 write!(f, "a directory listing holds the unsafe name \"{name}\"")
             }
-            Error::Protocol(violation) => write!(f, "SFTP protocol error: {violation}"),
+            Error::Protocol { violation, .. } => write!(f, "SFTP protocol error: {violation}"),
             Error::Status {
                 code,
                 message,
@@ -1162,7 +1213,7 @@ impl From<Error> for io::Error {
             Error::TimedOut { .. } => io::ErrorKind::TimedOut,
             Error::Closed(_) => io::ErrorKind::ConnectionAborted,
             Error::Disconnected => io::ErrorKind::NotConnected,
-            Error::Protocol(_)
+            Error::Protocol { .. }
             | Error::UnsafeName(_)
             | Error::Changed(_)
             | Error::SizeMismatch { .. } => io::ErrorKind::InvalidData,
@@ -1190,7 +1241,10 @@ impl From<Error> for io::Error {
 }
 
 pub(crate) fn protocol(violation: Violation) -> Error {
-    Error::Protocol(violation)
+    Error::Protocol {
+        violation,
+        session: None,
+    }
 }
 
 /// An error on its way to the caller, and whether it holds what ended the

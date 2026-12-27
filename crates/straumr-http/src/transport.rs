@@ -57,9 +57,9 @@ pub struct Target {
     /// is spoken from the first byte, and HTTP/2 is prior knowledge.
     pub preferred_protocol: Protocol,
     /// For every lookup and every dial on the way to the origin, that of a proxy
-    /// included. A connector that has another one do the work passes them on with the
+    /// included. A connector that has another one do the work passes it on with the
     /// target.
-    pub options: DialOptions,
+    pub context: DialContext,
     pub driver: Driver,
     /// The time for resolution, every route and both TLS layers together,
     /// with the clock that all of them are judged by.
@@ -302,8 +302,8 @@ pub trait Connector: Send + Sync {
         false
     }
 
-    /// The [options](Target::options) of the target are what the caller has set. A
-    /// connector that looks names up or dials goes by them.
+    /// The [context](Target::context) of the target has what the caller has set for lookups and
+    /// dials. A connector that looks names up or dials does it with that.
     ///
     /// It can leave it to [`Target::connect`] to end it at the target's deadline, which
     /// is then a timeout in [`ConnectStage::Connector`]. One that wants to report which
@@ -355,7 +355,7 @@ impl Connector for Direct {
 /// `https` URL still authenticates that host with the TLS policy. Timeouts
 /// apply as over TCP. On Linux, output that waits for a server that has shut down
 /// reading fails without one too. The socket path replaces the TCP address, and the
-/// [options](Target::options) for lookups and TCP have no effect.
+/// [options](DialContext::options) for lookups and TCP have no effect.
 #[cfg(unix)]
 #[derive(Clone)]
 pub struct Unix {
@@ -457,7 +457,7 @@ impl Target {
                 });
                 let lookup = async {
                     let (host, port) = (self.origin.dial_host(), self.origin.port());
-                    let list = self.options.resolve(host, port, &waits).await;
+                    let list = self.context.resolve(host, port, &waits).await;
                     list.map_err(|e| Error::from_dial(stage, e))
                 };
                 self.phase(stage, lookup).await.map_err(|error| {
@@ -481,7 +481,7 @@ impl Target {
         let stage = ConnectStage::Dial;
         self.phase(stage, async {
             let waits = socket::Waits::default();
-            let dial = self.options.dial(list, self.driver, &self.deadline, &waits);
+            let dial = self.context.dial(list, self.driver, &self.deadline, &waits);
             let socket = dial.await;
             // A dial that expired did so at this very deadline.
             socket.map_err(|e| Error::from_dial(stage, e).of_deadline(self.deadline.end()))
@@ -665,7 +665,7 @@ mod tests {
             origin: OriginHost::from_url(Url::parse(url).unwrap()).unwrap(),
             address: Some("127.0.0.1:1".parse().unwrap()),
             preferred_protocol: Protocol::Http1,
-            options: DialOptions::default(),
+            context: DialContext::new(DialOptions::default()),
             driver: Driver::Blocking,
             deadline: Cutoff::after(Driver::Blocking.clock(), Duration::from_secs(1)),
             requirement: RouteRequirement::Any,

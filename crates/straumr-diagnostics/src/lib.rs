@@ -16,11 +16,15 @@
 mod gather;
 #[doc(hidden)]
 pub mod process;
+mod subject;
 mod thread;
+mod tls;
 #[doc(hidden)]
 pub use gather::{carry, gather};
+pub use subject::EventSubject;
 #[doc(hidden)]
 pub use thread::{NamedThread, ThreadHandle};
+pub use tls::{CertificateFault, TlsCause, TlsFailure, TlsFailureLimit, TlsMismatch};
 
 /// Whether this build includes event dispatch, for drivers that defer reports.
 #[doc(hidden)]
@@ -105,8 +109,8 @@ impl std::fmt::Display for SftpPipeOp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProcessOwner {
-    /// An SFTP session, which mostly speaks through `ssh`.
-    SftpSession,
+    /// The SFTP session with this number, which mostly speaks through `ssh`.
+    SftpSession(u64),
     /// Reading proxy settings, by a program such as `gsettings`.
     ProxyHelper,
 }
@@ -182,8 +186,17 @@ pub enum Event {
     /// A request for random bytes failed. The caller may recover or return an
     /// error.
     EntropyUnavailable,
-    HttpAlternateAddress,
+    /// A dial has begun to try another address of its host, beside the first or after it.
+    HttpAlternateAddress {
+        connection: u64,
+    },
+    /// A connection of an HTTP client takes no more requests, and those that it had are over.
+    ///
+    /// Events of a client have the number of the connection that they are about, from its dial
+    /// on. No other connection of the process has it, those of a server included. The `Error` of a
+    /// request has it too.
     HttpConnectionRetired {
+        connection: u64,
         /// What first kept it from taking more requests.
         reason: HttpRetirement,
         /// What failed, if the connection ended in a failure. That can come after
@@ -194,12 +207,31 @@ pub enum Event {
     },
     /// The content of a response could not be decoded. Its framing was fine.
     HttpDecodeRejected {
+        /// The one that the response came over.
+        connection: u64,
         coding: HttpCoding,
         cause: HttpDecodeRejection,
     },
-    HttpDialFailed,
-    HttpDialFailureReused,
-    HttpGoAway,
+    /// A dial of a client's pool gave no connection. Told once for each, however many requests
+    /// waited for it, and not for one that was given up. A connector can have told of the parts,
+    /// as with [`ProxyRouteFailed`](Self::ProxyRouteFailed), so do not add those up with this.
+    HttpDialFailed {
+        /// The number that the connection would have had.
+        connection: u64,
+        /// `None` if the connector did not say.
+        stage: Option<HttpDialStage>,
+        cause: HttpFailure,
+    },
+    /// A request had waited for the dial of another one, and failed with it.
+    HttpDialFailureReused {
+        /// That of the dial.
+        connection: u64,
+    },
+    HttpGoAway {
+        connection: u64,
+        /// The HTTP/2 error code that the peer gave.
+        code: u32,
+    },
     /// The HTTP client broke an invariant of its own, at this place in its source.
     /// The file is as the compiler was given it, as in the message of a panic.
     /// This is a bug in straumr. Please report it.
@@ -208,19 +240,28 @@ pub enum Event {
         line: u32,
     },
     /// A host lookup has to wait, since as many as the client permits are under way.
-    HttpLookupQueued,
-    HttpOriginEvicted,
-    HttpPingTimeout,
-    HttpTlsFailed {
-        certificate: bool,
-        kind: std::io::ErrorKind,
+    HttpLookupQueued {
+        connection: u64,
+    },
+    /// The pool gave up an origin, since it may have no more of them. This is about the pool, and
+    /// each connection that was still open tells of its own end.
+    HttpOriginEvicted {
+        /// So many were in the pool for it. Some can have been about to end already.
+        connections: usize,
+    },
+    HttpPingTimeout {
+        connection: u64,
     },
     HttpRedirect {
+        /// The one that the redirect came over, and not that of the next request.
+        connection: u64,
         cross_origin: bool,
     },
     /// The client is about to make a request again, since the pooled connection that it
     /// was given was gone. Only one that is set to do so does.
     HttpReplay {
+        /// The one that was gone.
+        connection: u64,
         /// How the first attempt failed.
         failure: HttpFailure,
     },
@@ -232,6 +273,8 @@ pub enum Event {
     /// more, and the oldest is left out.
     ProcessOutlivesKill {
         owner: ProcessOwner,
+        /// The number that the system gave the process.
+        pid: u32,
         /// So many are waited for that were seen to outlive their kill, of every owner and this one
         /// included. No event says that one of them has ended after all.
         count: usize,
@@ -241,6 +284,8 @@ pub enum Event {
     /// reported as [`ProcessOutlivesKill`](Self::ProcessOutlivesKill) is.
     ProcessStopFailed {
         owner: ProcessOwner,
+        /// The number that the system gave the process. Another one can have it by now.
+        pid: u32,
         op: ProcessStopOp,
         kind: std::io::ErrorKind,
     },
@@ -293,11 +338,11 @@ pub enum Event {
     ProxyLookupFailed {
         cause: ProxyLookupFailure,
     },
-    /// Origin TLS under the proxy connector, including its deadline.
+    /// TLS with the origin failed over a route that was open. A policy that gives no session has
+    /// no event of its own: nothing was tried then, and the caller has the error.
     ProxyOriginTlsFailed {
-        /// `None` if TLS could not be set up, which is before a route is looked for.
-        route: Option<ProxyRoute>,
-        timeout: bool,
+        route: ProxyRoute,
+        cause: ProxyOriginTlsFailure,
     },
     /// A forwarded request received 407, even if returned as a response.
     /// A completed request need not have carried a login.
@@ -421,10 +466,10 @@ pub enum Event {
         phase: ServerPhase,
         kind: std::io::ErrorKind,
     },
-    /// So many connections were told to make room for peers that wait.
+    /// This connection was told to make room for a peer that waits. There is one for each that
+    /// was, however many were chosen at once.
     ServerEvicted {
-        server: u64,
-        count: usize,
+        connection: ServerConnection,
     },
     /// The certificate that a TLS acceptor was given to serve is out of its time, or will be soon.
     /// The clock of this host can be what is wrong. Told when the acceptor gets it or when a
@@ -442,9 +487,10 @@ pub enum Event {
         transport: ServerTransport,
         security: ServerSecurity,
     },
+    /// The system does not watch the socket of a parked connection. Once per streak: this is the
+    /// connection that began it.
     ServerPollRegistrationFailed {
-        server: u64,
-        id: u64,
+        connection: ServerConnection,
         kind: std::io::ErrorKind,
     },
     /// A Unix socket was bound or is about to be removed without the lock that keeps
@@ -489,10 +535,19 @@ pub enum Event {
         connection: ServerConnection,
         cause: ServerRefusal,
     },
+    /// There was no place for this peer.
     ServerRejected {
         connection: ServerConnection,
+        /// So many were turned away by this server, this one included.
+        total: u64,
     },
-    ServerRequestTimeout,
+    /// A request took longer than `App::request_timeout` gives it. It has the numbers of its
+    /// connection and listener, both zero for a request made in the process. The layer that
+    /// found it out does not know the server.
+    ServerRequestTimeout {
+        id: u64,
+        listener: usize,
+    },
     /// The file of a Unix socket is still there although its server has ended.
     ServerSocketCleanupFailed {
         kind: std::io::ErrorKind,
@@ -502,14 +557,28 @@ pub enum Event {
         forced: bool,
     },
     ServerStubFailed {
+        connection: ServerConnection,
         kind: std::io::ErrorKind,
     },
-    ServerStubUnmatched,
-    ServerTaskPanicked {
-        server: u64,
+    ServerStubUnmatched {
+        connection: ServerConnection,
     },
-    SftpCloseRefused,
-    SftpHostKeyAccepted,
+    /// The task of a connection has panicked outside of anything that is told as
+    /// [`ServerPanicked`](Self::ServerPanicked).
+    ServerTaskPanicked {
+        connection: ServerConnection,
+    },
+    /// The server refused to close a file.
+    ///
+    /// Every event of a session has its number, which is unique in the process and counts from
+    /// one. The session says it too, and so does an error that ended one.
+    SftpCloseRefused {
+        session: u64,
+    },
+    /// `ssh` has taken a host key that it did not know.
+    SftpHostKeyAccepted {
+        session: u64,
+    },
     /// A driver finished opening a usable session.
     SftpStarted {
         session: u64,
@@ -519,8 +588,14 @@ pub enum Event {
         session: u64,
         reason: SftpEnd,
     },
-    SftpProcessStopRequested,
+    /// The process of a session was still there when the session ended, and was killed.
+    SftpProcessStopRequested {
+        session: u64,
+        /// The number that the system gave the process.
+        pid: u32,
+    },
     SftpPipeFailed {
+        session: u64,
         op: SftpPipeOp,
         kind: std::io::ErrorKind,
     },
@@ -528,10 +603,12 @@ pub enum Event {
     /// all the same. Every request had its answer by then. A process that still runs is told to
     /// end.
     SftpShutdownTimedOut {
+        session: u64,
         timeout: std::time::Duration,
     },
     /// An interrupted upload may have left its temporary file on the server.
     SftpUploadTemporaryRetained {
+        session: u64,
         /// The client knows the temporary file remains.
         confirmed: bool,
     },
@@ -648,22 +725,36 @@ pub enum Event {
         /// The time since that event, if there was one.
         since: Option<std::time::Duration>,
     },
-    WsCloseTimeout,
+    /// The closing handshake, or the output behind it, took longer than it may.
+    ///
+    /// Events of a WebSocket have the number of its connection: the one that the client dialled
+    /// or the HTTP server accepted, or a new one if nobody gave it one. The connection says it
+    /// too. It is zero if one call of the tokio driver had more to tell than it keeps apart.
+    WsCloseTimeout {
+        connection: u64,
+    },
     /// The engine failed the connection, once, even if a driver returns an
     /// earlier I/O error. Transport deadlines are reported separately.
     WsFailed {
+        connection: u64,
         role: WsRole,
         cause: WsFailure,
     },
     /// One negative policy check, whether or not a response was sent.
     WsRefused {
+        connection: u64,
         cause: WsRefusal,
     },
-    WsPongSuppressed,
+    WsPongSuppressed {
+        connection: u64,
+    },
     WsRefusalWriteFailed {
+        connection: u64,
         kind: std::io::ErrorKind,
     },
-    WsWriteTimeout,
+    WsWriteTimeout {
+        connection: u64,
+    },
 }
 
 /// The side of a TLS connection that a configuration is for.
@@ -748,29 +839,64 @@ pub enum HttpRetirement {
     IdleLimit,
     EvictedForHost,
     EvictedForClient,
+    /// The pool may have no more origins.
+    EvictedForOriginLimit,
     /// The pump finished successfully while still accepting reservations.
     PumpEnded,
-    PoolDropped,
+    /// The pool that had it is gone, with the client or with the origin.
+    PoolClosed,
+    /// It never came into the pool: its request was given up as it was handed over.
+    AdmissionAbandoned,
     PeerClosed,
     Failure,
 }
 
-/// What ended a client connection that failed, by the kind of its error.
+/// How far a dial had got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HttpDialStage {
+    /// Waiting for its place in the pool.
+    Pool,
+    /// Looking up the host that is dialled.
+    Resolve,
+    /// Opening a connection to one of its addresses.
+    Dial,
+    /// TLS with the origin.
+    Tls,
+    /// In what a connector does besides, such as speaking to a proxy.
+    Connector,
+}
+
+/// What ended a client connection that failed, or a request on one. A limit, a truncated message
+/// and the total timeout are said to be that whatever else was found with them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HttpFailure {
     /// A limit of the client was reached.
     Limit,
-    /// This host failed.
-    Local,
-    OriginTls,
-    ProxyTls,
+    /// This host failed, and what the system said, if it was that.
+    Local(Option<std::io::ErrorKind>),
+    /// TLS with the origin.
+    OriginTls(TlsCause),
+    /// TLS with the proxy.
+    ProxyTls(TlsCause),
+    /// TLS with the server of a PAC script.
+    PacTls(TlsCause),
+    /// The policy for TLS gave no session, and nothing was dialled.
+    TlsSetup,
+    /// The proxy failed in another way, or its settings did.
     Proxy,
+    /// The name did not resolve, or the peer or the way to it refused the connection.
+    Unreachable(std::io::ErrorKind),
+    /// This host has no way to any of the addresses.
+    NoRoute(std::io::ErrorKind),
+    /// The system gave up waiting for an answer.
+    Silent(std::io::ErrorKind),
     Timeout,
     /// An HTTP/2 ping got no answer in time.
     PingTimeout,
     /// The connection broke.
-    Transport,
+    Transport(Option<std::io::ErrorKind>),
     /// The peer broke the rules of HTTP.
     Protocol,
     /// The connection ended before a message did.
@@ -779,6 +905,37 @@ pub enum HttpFailure {
     GoAway,
     /// Something of a single request or its body.
     Request,
+}
+
+impl HttpFailure {
+    /// As [`TlsFailure::level`], and debug for all that is not TLS.
+    pub const fn level(self) -> Level {
+        match self {
+            Self::OriginTls(cause) | Self::ProxyTls(cause) | Self::PacTls(cause) => cause.level(),
+            _ => Level::Debug,
+        }
+    }
+
+    /// As [`TlsFailure::judgement`].
+    pub const fn judgement(self) -> Option<u64> {
+        match self {
+            Self::OriginTls(cause) | Self::ProxyTls(cause) | Self::PacTls(cause) => {
+                cause.judgement()
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The number for one more connection, whoever makes it. The clients, the servers and the proxy
+/// connector take theirs from here, so no two connections of a process have the same one. The
+/// first is one, and zero is none.
+#[doc(hidden)]
+pub fn next_connection_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    // Not even one for each nanosecond would come to the end of them in centuries.
+    LAST.fetch_add(1, Relaxed) + 1
 }
 
 /// The connection that an event of a server is about.
@@ -858,7 +1015,7 @@ pub enum ServerCause {
     Limit,
     Cancelled,
     Transport,
-    Tls,
+    Tls(TlsFailure),
     Application,
     Internal,
 }
@@ -926,6 +1083,23 @@ impl Event {
     #[deny(clippy::wildcard_enum_match_arm)]
     pub const fn level(self) -> Level {
         match self {
+            Self::ServerFailed {
+                cause: ServerCause::Tls(failure),
+                ..
+            } => failure.level(),
+            Self::HttpConnectionRetired {
+                failure: Some(failure),
+                ..
+            }
+            | Self::HttpDialFailed { cause: failure, .. } => failure.level(),
+            Self::ProxyRouteFailed {
+                cause: ProxyRouteFailure::ProxyTls(cause),
+                ..
+            }
+            | Self::ProxyOriginTlsFailed {
+                cause: ProxyOriginTlsFailure::Failed(cause),
+                ..
+            } => cause.level(),
             // The service is not in use, or the lookup that is still under way was told
             // of when it began to be late.
             Self::ProxyHelperFailed {
@@ -986,8 +1160,8 @@ impl Event {
             | Self::ServerPollRegistrationFailed { .. }
             | Self::ServerPollWaitFailed { .. }
             | Self::ServerSocketCleanupFailed { .. }
-            | Self::SftpCloseRefused
-            | Self::SftpHostKeyAccepted
+            | Self::SftpCloseRefused { .. }
+            | Self::SftpHostKeyAccepted { .. }
             | Self::SftpPipeFailed { .. }
             | Self::SftpUploadTemporaryRetained { .. }
             | Self::ThreadStartFailed { .. }
@@ -996,16 +1170,14 @@ impl Event {
             | Self::TlsKeyLogEnabled { .. }
             | Self::TlsKeyLogFailed { .. }
             | Self::TlsVerifierLimitReached { .. } => Level::Warn,
-            Self::HttpAlternateAddress
+            Self::HttpAlternateAddress { .. }
             | Self::HttpConnectionRetired { .. }
             | Self::HttpDecodeRejected { .. }
-            | Self::HttpDialFailed
-            | Self::HttpDialFailureReused
-            | Self::HttpGoAway
-            | Self::HttpLookupQueued
-            | Self::HttpOriginEvicted
-            | Self::HttpPingTimeout
-            | Self::HttpTlsFailed { .. }
+            | Self::HttpDialFailureReused { .. }
+            | Self::HttpGoAway { .. }
+            | Self::HttpLookupQueued { .. }
+            | Self::HttpOriginEvicted { .. }
+            | Self::HttpPingTimeout { .. }
             | Self::HttpRedirect { .. }
             | Self::HttpReplay { .. }
             | Self::ProxyAnsweredAgain { .. }
@@ -1029,13 +1201,13 @@ impl Event {
             | Self::ServerListening { .. }
             | Self::ServerRefused { .. }
             | Self::ServerRejected { .. }
-            | Self::ServerRequestTimeout
+            | Self::ServerRequestTimeout { .. }
             | Self::ServerStopping { .. }
             | Self::ServerStubFailed { .. }
-            | Self::ServerStubUnmatched
+            | Self::ServerStubUnmatched { .. }
             | Self::SftpStarted { .. }
             | Self::SftpEnded { .. }
-            | Self::SftpProcessStopRequested
+            | Self::SftpProcessStopRequested { .. }
             // The peer or the way to it was slow, and nothing is lost. A process that does not end has events
             // of its own.
             | Self::SftpShutdownTimedOut { .. }
@@ -1047,12 +1219,12 @@ impl Event {
             | Self::TlsServerSelected12
             | Self::TlsStapleSkipped { .. }
             | Self::TlsSystemVerdict { .. }
-            | Self::WsCloseTimeout
+            | Self::WsCloseTimeout { .. }
             | Self::WsFailed { .. }
             | Self::WsRefused { .. }
-            | Self::WsPongSuppressed
+            | Self::WsPongSuppressed { .. }
             | Self::WsRefusalWriteFailed { .. }
-            | Self::WsWriteTimeout => Level::Debug,
+            | Self::WsWriteTimeout { .. } => Level::Debug,
         }
     }
 }
@@ -1062,6 +1234,9 @@ impl Event {
 /// this does not say which proxy it is beyond that.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProxyRoute {
+    /// The number of the connection that is opened, whichever route it takes in the end. An HTTP
+    /// client and the diagnostics of whatever goes over it use the same.
+    pub connection: u64,
     /// From 0.
     pub index: usize,
     /// The length of the list, direct routes included.
@@ -1119,6 +1294,9 @@ pub enum ProxySettingsFailure {
     ReaderCapacity,
     Deadline,
     Io(std::io::ErrorKind),
+    /// Something else in this program has reaped the one that knows them, or `SIGCHLD` is
+    /// ignored, so nobody can tell how that one ended.
+    Reaped(std::io::ErrorKind),
     TooLong,
     /// What was read makes no sense.
     Unreadable,
@@ -1164,10 +1342,12 @@ pub enum ProxyPacShortage {
     /// The same for a name that was asked for earlier. The resolver is still at it, and
     /// nobody waited for it again.
     NamePending,
-    /// The lookup failed for a reason of this host, such as too many open files, or the
-    /// resolver could not say anything about the name, as when no name server answers. To
-    /// the script the name does not exist.
+    /// The lookup failed for a reason of this host, such as too many open files. To the script
+    /// the name does not exist.
     NameLookup,
+    /// The resolver could not say anything about the name, as when no name server answers.
+    /// To the script the name does not exist, and it is asked for again after a pause.
+    NameUnavailable,
     /// No lookup began, since as many as there may be are not over yet. The script got an
     /// exception.
     NameCapacity,
@@ -1217,9 +1397,7 @@ pub enum ProxyRouteFailure {
     LocalSocket(std::io::ErrorKind),
     Io(std::io::ErrorKind),
     Timeout,
-    ProxyTls {
-        certificate: bool,
-    },
+    ProxyTls(TlsCause),
     Authentication,
     HttpRefusal(u16),
     /// The reply code of a SOCKS proxy, whose meaning depends on the version.
@@ -1239,12 +1417,22 @@ pub enum ProxyRouteFailure {
     Misuse,
 }
 
+/// Why there is no TLS with an origin over a route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProxyOriginTlsFailure {
+    /// The time for the connection was over.
+    Timeout,
+    Failed(TlsCause),
+}
+
 /// Why a peer certificate could not be used as a path candidate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CertificateRejection {
     RejectedIssuer,
-    Malformed,
+    /// It cannot be read, for this rule.
+    Malformed(CertificateFault),
     InvalidSerial,
     DisallowedKey,
     /// An issuer has a P-256 key, and the issuer policy does not accept that.
@@ -1477,7 +1665,7 @@ mod tests {
         let evaluated = Cell::new(false);
         report!({
             evaluated.set(true);
-            Event::HttpGoAway
+            Event::RsaBlindingCacheBusy
         });
         assert!(!evaluated.get());
     }

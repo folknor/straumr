@@ -135,10 +135,18 @@ pub fn accept(bytes: &[u8]) -> Result<Option<Accepted>, RequestRefusal> {
 /// assert!(accepted.expect("complete").response.starts_with(b"HTTP/1.1 101 "));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-#[derive(Clone, Debug, Default)]
+#[derive(Debug)]
 pub struct Acceptor {
+    /// The number of the connection.
+    connection: u64,
     reader: HeadReader<RequestRefusal>,
     policy: AcceptPolicy,
+}
+
+impl Default for Acceptor {
+    fn default() -> Self {
+        Self::with_policy(AcceptPolicy::new())
+    }
 }
 
 impl Acceptor {
@@ -159,9 +167,17 @@ impl Acceptor {
     /// See [`Acceptor`].
     #[must_use]
     pub fn with_policy(policy: AcceptPolicy) -> Self {
+        Self::numbered(policy, straumr_diagnostics::next_connection_id())
+    }
+
+    pub(crate) fn numbered(policy: AcceptPolicy, connection: u64) -> Self {
         let mut reader = HeadReader::new();
         reader.max_request = policy.max_request_head();
-        Self { reader, policy }
+        Self {
+            connection,
+            reader,
+            policy,
+        }
     }
 
     pub(crate) fn reply(
@@ -189,12 +205,15 @@ impl Acceptor {
         &mut self,
         bytes: &[u8],
     ) -> Result<Option<Accepted>, HeadReadError<RequestRefusal>> {
-        let parsed = self.reader.server(bytes)?;
+        let connection = self.connection;
+        let parsed = self
+            .reader
+            .read(bytes.len(), |reader| reader.read_server(bytes, connection))?;
         self.finish(bytes, parsed).map_err(HeadReadError::Rejected)
     }
 
     fn read_growing(&mut self, bytes: &[u8]) -> Result<Option<Accepted>, RequestRefusal> {
-        let parsed = self.reader.read_server(bytes)?;
+        let parsed = self.reader.read_server(bytes, self.connection)?;
         self.finish(bytes, parsed)
     }
 

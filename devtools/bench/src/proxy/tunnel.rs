@@ -30,7 +30,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
-use straumr_http::socket::{DialOptions, Waits};
+use straumr_http::socket::{DialContext, DialOptions, Waits};
 use straumr_proxy::{
     Cutoff, Dial, Dialling, Driver, Found, Looking, Lookup, Network, NetworkStream, ProxyConnector,
     Resolver, Route, SystemClock, Target, TimedSocket, WithCauses,
@@ -267,10 +267,10 @@ impl Way {
         }
         if self.is_bare() {
             let end = Cutoff::after(Arc::new(SystemClock), LIMIT);
-            let options = DialOptions::default();
+            let context = DialContext::new(DialOptions::default());
             let list = vec![self.address];
             let waits = Waits::default();
-            let socket = options.dial(list, Driver::Blocking, &end, &waits).await;
+            let socket = context.dial(list, Driver::Blocking, &end, &waits).await;
             let socket = socket.map_err(|e| WithCauses(&e).to_string())?;
             return measure(&mut Futures(socket), work, phases).await;
         }

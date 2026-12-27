@@ -111,6 +111,11 @@ compaction and drop.
 - `OwnedRequestHead::wipe` zeroes the bytes on request only, so a head dropped on an
   error path, or cloned, is not wiped. The docs say it. A type that wipes on drop
   would not need them to.
+- `OwnedRequestHead::set_path` splices a longer path into the vector. If that has to
+  grow, the old allocation is freed as it is, with any `authorization` or `cookie`,
+  and a later `wipe` of the head does not reach it. `set_headers` makes its vector in
+  one piece and zeroes the one that it replaces. The rustdoc of `wipe` promises only
+  the head's own bytes. It takes an `App::rewrite_path` that makes a path longer.
 
 Move: decide whether this is a feature. If so, a setting on `Limits` or `Config`
 that the drivers pass on, and the same for HTTP/2. If not, remove it: it costs a
@@ -154,26 +159,18 @@ Bench: N/A
 
 *From `http-client`; paths relative to `crates/straumr-http/src/`.*
 
-- `HttpDialFailed` has no field. It is sent at one place, `DialTicket::failed`, which holds the `Error`.
-  `HttpTlsFailed` has the `io::ErrorKind`, `ProxyRouteFailed` a whole enum.
-- `HttpGoAway` has no code, although `h2::ErrorCode` is a number and the module says that events can include
-  "numeric protocol codes".
-- `HttpPingTimeout` is a warning. The other timeouts (connect, head, idle, total) are no event at all.
-  Neither is a request that is refused for `PoolFull`, the first thing to look for when a client is slow under
+A dial, a connection and a replay are told with a cause (`Error::diagnostic`). What is left:
+
+- `HttpPingTimeout` is an event. The head, idle and total timeouts of a request are none by themselves, and
+  neither is a request that is refused for `PoolFull`, the first thing to look for when a client is slow under
   load.
 - `HttpRedirect` is sent for a redirect that is followed. One that is refused, which is the unusual one, is
   not reported.
 - `HttpConnectionRetired` has no counterpart for a connection that was opened, so reuse cannot be computed
   from the events. An HTTP/2 client that is served by a fallback to HTTP/1.1 is not told either.
-- `HttpTlsFailed` is sent for a session that could not be built, with `certificate: false`, and for a
-  handshake that failed. It is not sent for one that the deadline ended, and does not say whether it was the
-  proxy's or the origin's.
 
-Repair: one method of this crate that turns an `Error` into its event, called where a request's failure is
-settled (`Hop::failure`) and where a connection ends. Then every kind has one level and one form.
-
-Enforce: an exhaustive `match` over `ErrorKind` in that method, and a textlint in the shape of
-`diagnostic-facade-owner` that keeps `report!(..Http..)` in the owning file.
+A failure that a call returns to its caller is not told as an event (`docs/timeouts-and-errors.md`), so the first two
+need a reason why an operator has to hear of them beside the caller, or this entry is closed with a comment.
 
 Bench: N/A
 
@@ -407,29 +404,6 @@ operations only on the first. For `Source`, separate `Unstarted` and `Started`.
 Enforcement: `brokkr.toml` has the precedent, `tls-engine-no-expect-set`, which forbids
 `expect("... set ...")` in the TLS engines for just this reason. The same rule fits
 `src/web/**` once these are gone.
-
-Bench: N/A
-
-## HTTP-169 - A CONNECT over HTTP/2 with a target that is too long is answered with 431, not 414
-
-*Paths relative to `crates/straumr-http-core/src/h2/`. From reading, not run.*
-
-`over_budget` in `conn/fields.rs` picks the status for a field list over its budget. For every other request it takes the
-length of `:path`, which `HeaderList` keeps even when the value is not stored. For `CONNECT` it looks `:authority` up,
-and `:protocol` to tell an extended one, and neither is there if the field that broke the budget was discarded. An
-authority that is too long by itself is then told as a header list that is too large. An extended `CONNECT` whose
-`:protocol` was discarded is judged by its authority in place of its path, which can be wrong either way: 431 for a
-path that is too long, or 414 for one that is not.
-
-Move: in `hpack/mod.rs`, one private struct for what `HeaderList` remembers of fields that were not stored: the method
-as now, with its wiping, and the length of the first `:path`, `:authority` and `:protocol`. `clear` resets it as a
-whole. One accessor in place of `path_len` takes an enum of those three and gives the length of the first, stored or
-not; a stored one always came first. `method()` stays apart, since it gives bytes too. `NAME_ROOM` becomes the length of
-`:authority`, or a Huffman-coded name of either is not recognised. `over_budget` does not ask whether
-`connect_protocol` is on: without it a `:protocol` is malformed, and HTTP/1.1 has nothing to compare with. Two cases
-for the table in `a_request_over_a_limit_of_http1_has_the_error_that_it_has_there`, with a start line of 64 and a list
-of 100: a `CONNECT` to an authority of 54 bytes, and an extended one to `x` with a path of 61. The test of the decoder,
-`the_first_method_and_path_are_known_without_room_for_them`, takes the two new names as well.
 
 Bench: N/A
 

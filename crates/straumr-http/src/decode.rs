@@ -109,7 +109,8 @@ fn coding(headers: &HeaderMap) -> Option<ContentCoding> {
     found
 }
 
-pub(super) fn reader(headers: &mut HeaderMap, source: Reader) -> Reader {
+/// `connection` is the number of the one that the body comes over.
+pub(super) fn reader(headers: &mut HeaderMap, source: Reader, connection: u64) -> Reader {
     let Some(coding) = coding(headers) else {
         return source;
     };
@@ -117,6 +118,7 @@ pub(super) fn reader(headers: &mut HeaderMap, source: Reader) -> Reader {
     headers.remove(CONTENT_ENCODING);
     let input = BufReader::with_capacity(crate::limits::DECODE_BUFFER, source);
     Box::new(Decoded {
+        connection,
         coding,
         state: State::Initial(input),
     })
@@ -149,18 +151,16 @@ fn decoder(coding: ContentCoding, input: BufReader<Reader>) -> Result<Reader> {
     };
     Ok(decoded)
 }
-/// Everything that is wrong with the coding of a body passes here, also what a
-/// decoder says by itself, which `Decoded` translates. A failure of the
-/// transport does not.
+/// Everything that is wrong with the coding of a body is made here, and `Decoded` tells
+/// of it. A failure of the transport is not.
 fn fault(reason: DecodeError) -> io::Error {
-    report(reason);
     let kind = match reason {
         DecodeError::Window { .. } => ErrorKind::Limit(LimitKind::DecoderWindow),
         _ => ErrorKind::Decode,
     };
     Error::with_source(kind, reason).into()
 }
-fn report(reason: DecodeError) {
+fn report(connection: u64, reason: DecodeError) {
     use straumr_diagnostics::{Event, HttpCoding, HttpDecodeRejection as Cause};
     let (coding, cause) = match reason {
         DecodeError::Corrupt(coding) => (coding, Cause::Corrupt),
@@ -178,10 +178,15 @@ fn report(reason: DecodeError) {
         // It has no decoder that could refuse anything.
         ContentCoding::Identity => return,
     };
-    straumr_diagnostics::report!(Event::HttpDecodeRejected { coding, cause });
+    straumr_diagnostics::report!(Event::HttpDecodeRejected {
+        connection,
+        coding,
+        cause
+    });
 }
 /// What a decoder says is replaced: its text is not ours to pass on.
 struct Decoded {
+    connection: u64,
     coding: ContentCoding,
     state: State,
 }
@@ -197,7 +202,7 @@ impl AsyncRead for Decoded {
         cx: &mut Context<'_>,
         out: &mut [u8],
     ) -> Poll<io::Result<usize>> {
-        let coding = self.coding;
+        let (coding, connection) = (self.coding, self.connection);
         // Only the framed reader can confirm an empty body. Peek without
         // consuming anything, so even a one-byte prefix goes to the decoder.
         let decoded = loop {
@@ -217,16 +222,22 @@ impl AsyncRead for Decoded {
             }
         };
         Pin::new(decoded).poll_read(cx, out).map_err(|e| {
-            if e.get_ref()
-                .is_some_and(<dyn std::error::Error + Send + Sync>::is::<Error>)
-            {
-                return e;
-            }
-            fault(if e.kind() == io::ErrorKind::UnexpectedEof {
-                DecodeError::EndsEarly(coding)
+            let ours = e.get_ref().and_then(|e| e.downcast_ref::<Error>());
+            let (reason, e) = if let Some(ours) = ours {
+                let reason = std::error::Error::source(ours);
+                (reason.and_then(|reason| reason.downcast_ref()).copied(), e)
             } else {
-                DecodeError::Corrupt(coding)
-            })
+                let reason = if e.kind() == io::ErrorKind::UnexpectedEof {
+                    DecodeError::EndsEarly(coding)
+                } else {
+                    DecodeError::Corrupt(coding)
+                };
+                (Some(reason), fault(reason))
+            };
+            if let Some(reason) = reason {
+                report(connection, reason);
+            }
+            e
         })
     }
 }
@@ -386,7 +397,7 @@ mod tests {
     fn oversized_zstd_window_is_a_limit() {
         // Non-single-segment frame with window log 25 and a final empty block.
         let frame = vec![0x28u8, 0xb5, 0x2f, 0xfd, 0, 0x78, 1, 0, 0];
-        let mut body = reader(&mut map(&["zstd"]), Box::new(Cursor::new(frame)));
+        let mut body = reader(&mut map(&["zstd"]), Box::new(Cursor::new(frame)), 1);
         let io = block_on(body.read_to_end(&mut Vec::new())).unwrap_err();
         let error = io.get_ref().unwrap().downcast_ref::<Error>().unwrap();
         assert_eq!(error.kind(), ErrorKind::Limit(LimitKind::DecoderWindow));
@@ -397,7 +408,7 @@ mod tests {
         for advertised in ACCEPTED_CODINGS.split(',').map(str::trim) {
             let mut headers = HeaderMap::new();
             headers.insert(CONTENT_ENCODING, HeaderValue::from_str(advertised).unwrap());
-            let mut decoded = reader(&mut headers, Box::new(Cursor::new(Vec::<u8>::new())));
+            let mut decoded = reader(&mut headers, Box::new(Cursor::new(Vec::<u8>::new())), 1);
             assert_eq!(block_on(decoded.read(&mut [0])).unwrap(), 0, "{advertised}");
             assert!(!headers.contains_key(CONTENT_ENCODING), "{advertised}");
         }
@@ -426,14 +437,14 @@ mod tests {
             let before = h.clone();
             let source: Reader = Box::new(Cursor::new(b"\x00raw\xff".to_vec()));
             let mut out = Vec::new();
-            block_on(reader(&mut h, source).read_to_end(&mut out)).unwrap();
+            block_on(reader(&mut h, source, 1).read_to_end(&mut out)).unwrap();
             assert_eq!(out, b"\x00raw\xff", "{fields:?}");
             assert_eq!(h, before, "{fields:?}");
         }
         // A known coding is undone and its headers go.
         let mut h = map(&["x-gzip"]);
         let source: Reader = Box::new(Cursor::new(Vec::new()));
-        let _ = reader(&mut h, source);
+        let _ = reader(&mut h, source, 1);
         assert!(!h.contains_key(CONTENT_ENCODING) && !h.contains_key(CONTENT_LENGTH));
     }
     /// One byte at a time, each only when asked again.
@@ -476,7 +487,7 @@ mod tests {
                 cut,
             };
             let mut out = Vec::new();
-            let mut body = reader(&mut map(&[coding]), Box::new(source));
+            let mut body = reader(&mut map(&[coding]), Box::new(source), 1);
             let end = block_on(body.read_to_end(&mut out));
             assert!(out.is_empty());
             end.map_err(|e| Error::from_body(e).kind())
@@ -505,7 +516,7 @@ mod tests {
                 let mut h = HeaderMap::new();
                 h.insert(CONTENT_ENCODING,HeaderValue::from_static(coding));
                 let source = bounded(Box::new(Cursor::new(bytes.clone())),WireBytes(split as u64));
-                let mut stream = reader(&mut h,source).take(4096);
+                let mut stream = reader(&mut h,source,1).take(4096);
                 let mut output = Vec::new();
                 drop(block_on(stream.read_to_end(&mut output)));
                 prop_assert!(output.len()<=4096);

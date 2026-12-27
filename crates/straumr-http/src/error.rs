@@ -1,6 +1,7 @@
 use crate::{SocksReply, StatusCode, socket::DialError, tls::TlsPeer};
 use std::{error::Error as StdError, fmt, io, sync::Arc};
 use straumr_base::{Shown, panics::Contained};
+use straumr_diagnostics::{HttpDialStage, HttpFailure, TlsCause};
 use straumr_http_core::h2::{self, conn::PeerGoAway, frame::StreamId};
 use straumr_time::Deadline;
 use straumr_tls::tls;
@@ -24,6 +25,18 @@ pub enum ConnectStage {
     /// cut short before it could. The built-in ones are cut short by the total
     /// timeout.
     Connector,
+}
+
+impl ConnectStage {
+    fn diagnostic(self) -> HttpDialStage {
+        match self {
+            Self::Pool => HttpDialStage::Pool,
+            Self::Resolve => HttpDialStage::Resolve,
+            Self::Dial => HttpDialStage::Dial,
+            Self::Tls => HttpDialStage::Tls,
+            Self::Connector => HttpDialStage::Connector,
+        }
+    }
 }
 
 /// Which places a request found none free of. Each is a setting, except that the
@@ -251,6 +264,8 @@ pub enum Dispatch {
 /// never got to a client.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Evidence {
+    /// The number of the connection. Zero for none.
+    pub connection: u64,
     pub dispatch: Dispatch,
     pub unprocessed: bool,
     pub reused: Option<bool>,
@@ -312,6 +327,14 @@ impl Cause {
     }
 }
 
+/// What is known of the cause beside its type.
+enum Known {
+    /// See [`Error::with_tls`].
+    Tls(TlsPeer, tls::Error),
+    /// See [`Error::told_as`].
+    Told(HttpFailure),
+}
+
 /// A client failure. Compare [Self::kind] for classification. The same
 /// kind can describe failures on different hops, streams or dispatch paths.
 ///
@@ -324,7 +347,7 @@ pub struct Error {
     kind: ErrorKind,
     source: Option<Cause>,
     /// It can have a cause that a signer or a verifier of the caller's gave.
-    tls: Option<Held<(TlsPeer, tls::Error)>>,
+    known: Option<Held<Known>>,
     origin: Option<Arc<url::Origin>>,
     stream: Option<StreamId>,
     connect_stage: Option<ConnectStage>,
@@ -345,7 +368,7 @@ impl Error {
         Self {
             kind,
             source: None,
-            tls: None,
+            known: None,
             origin: None,
             stream: None,
             connect_stage: None,
@@ -406,10 +429,20 @@ impl Error {
         Self::with_source(ErrorKind::of_dial(&error), error).at_stage(stage)
     }
 
+    /// What the diagnostics are to say of this error, whose source is a type that only the
+    /// connector knows. Known TLS goes before it.
+    #[doc(hidden)]
+    pub fn told_as(mut self, failure: HttpFailure) -> Self {
+        if self.tls().is_none() {
+            self.known = Some(Contained::new(Arc::new(Known::Told(failure))));
+        }
+        self
+    }
+
     /// Records the TLS error behind this one, and whose TLS it is. For an error
     /// with another source than the TLS stream's own, see [`Self::from_tls`].
     pub fn with_tls(mut self, peer: TlsPeer, error: tls::Error) -> Self {
-        self.tls = Some(Contained::new(Arc::new((peer, error))));
+        self.known = Some(Contained::new(Arc::new(Known::Tls(peer, error))));
         self
     }
 
@@ -451,8 +484,9 @@ impl Error {
             };
         }
         Self {
-            tls: self.tls.clone(),
+            known: self.known.clone(),
             connect_stage: self.connect_stage,
+            evidence: self.evidence,
             ..Self::caused(ErrorKind::TotalTimeout, Arc::new(self), true)
         }
     }
@@ -524,7 +558,7 @@ impl Error {
         match failure {
             None => Self::new(kind),
             Some(failure) => Self {
-                tls: failure.tls.clone(),
+                known: failure.known.clone(),
                 ..Self::caused(kind, Arc::new(failure.clone()), true)
             },
         }
@@ -605,6 +639,92 @@ impl Error {
         )
     }
 
+    /// The failure in the words of the diagnostics. What this client judged by itself comes
+    /// first, then what TLS or a dial is known to have said, and last the kind alone.
+    pub(crate) fn diagnostic(&self) -> HttpFailure {
+        use ErrorKind as Kind;
+        match self.kind {
+            Kind::Limit(_) => return HttpFailure::Limit,
+            Kind::Truncated => return HttpFailure::Truncated,
+            Kind::TotalTimeout => return HttpFailure::Timeout,
+            Kind::TlsSetup => return HttpFailure::TlsSetup,
+            _ => {}
+        }
+        if let Some((peer, error)) = self.tls() {
+            let cause = TlsCause::Tls(error.diagnostic());
+            return match peer {
+                TlsPeer::Origin => HttpFailure::OriginTls(cause),
+                TlsPeer::Proxy => HttpFailure::ProxyTls(cause),
+                TlsPeer::PacServer => HttpFailure::PacTls(cause),
+            };
+        }
+        let source = self.source.as_ref().map(Cause::error);
+        if let Some(dial) = source.and_then(|source| source.downcast_ref()) {
+            return DialError::diagnostic(dial);
+        }
+        if let Some(Known::Told(told)) = self.known() {
+            return *told;
+        }
+        let io = source.and_then(|source| source.downcast_ref::<io::Error>());
+        let under_tls = || io.map_or(TlsCause::Unknown, straumr_tls::failure_cause);
+        let kind = io.map(io::Error::kind);
+        match self.kind {
+            Kind::Limit(_) => HttpFailure::Limit,
+            Kind::Truncated => HttpFailure::Truncated,
+            Kind::TlsSetup => HttpFailure::TlsSetup,
+            Kind::Local(_) => HttpFailure::Local(kind),
+            Kind::OriginCertificate | Kind::OriginTls => HttpFailure::OriginTls(under_tls()),
+            Kind::ProxyCertificate | Kind::ProxyTls => HttpFailure::ProxyTls(under_tls()),
+            Kind::Proxy
+            | Kind::ProxyAuthenticationRequired
+            | Kind::ProxyAuthenticationRejected
+            | Kind::ProxyRefused(_)
+            | Kind::Socks(_) => HttpFailure::Proxy,
+            Kind::ConnectTimeout | Kind::IdleTimeout | Kind::TotalTimeout | Kind::HeadTimeout => {
+                HttpFailure::Timeout
+            }
+            Kind::PingTimeout => HttpFailure::PingTimeout,
+            Kind::Connect | Kind::ConnectionClosed | Kind::Transport | Kind::Io => {
+                HttpFailure::Transport(kind)
+            }
+            Kind::Protocol => HttpFailure::Protocol,
+            Kind::Reset(_) => HttpFailure::Reset,
+            Kind::GoAway(_) => HttpFailure::GoAway,
+            Kind::Invalid
+            | Kind::PoolFull(_)
+            | Kind::RequestBody
+            | Kind::UploadCutShort
+            | Kind::Decode
+            | Kind::Resume
+            | Kind::Json => HttpFailure::Request,
+        }
+    }
+
+    /// The dial of the connection with this number failed with this, whatever the connector's
+    /// error says of another one.
+    pub(crate) fn of_dial(mut self, connection: u64) -> Self {
+        let (_, evidence) = crate::session::Progress::evidence(None, &[]);
+        self.evidence = Some(Evidence {
+            connection,
+            ..evidence
+        });
+        self
+    }
+
+    /// See [`Self::of_dial`]. Zero for none.
+    pub(crate) fn dial(&self) -> u64 {
+        self.evidence.map_or(0, |known| known.connection)
+    }
+
+    /// The end of that dial.
+    pub(crate) fn dial_failed(&self) -> straumr_diagnostics::Event {
+        straumr_diagnostics::Event::HttpDialFailed {
+            connection: self.dial(),
+            stage: self.connect_stage.map(ConnectStage::diagnostic),
+            cause: self.diagnostic(),
+        }
+    }
+
     /// The connection phase, when it is known. A total timeout has one as well if
     /// it ended the request while that was getting a connection.
     pub fn connect_stage(&self) -> Option<ConnectStage> {
@@ -621,7 +741,14 @@ impl Error {
     /// `source()` to [`transport_error`](straumr_tls::transport_error) and what
     /// comes out to [`tls::Error::of`].
     pub fn tls(&self) -> Option<(TlsPeer, &tls::Error)> {
-        self.tls.as_ref().map(|tls| (tls.0, &tls.1))
+        match self.known()? {
+            Known::Tls(peer, error) => Some((*peer, error)),
+            Known::Told(_) => None,
+        }
+    }
+
+    fn known(&self) -> Option<&Known> {
+        self.known.as_ref().map(|known| &***known)
     }
 
     /// The failing hop's origin, excluding credentials, path and query. `None` for
@@ -655,7 +782,8 @@ impl Error {
 
     /// What this request is known to have come to replaces whatever the error
     /// says of another one: it can be the error of any request, handed in by a
-    /// connector or a forward proxy.
+    /// connector or a forward proxy. Only the number of the dial that it failed with stays, if it
+    /// got no connection.
     pub(crate) fn of(
         mut self,
         origin: &Arc<url::Origin>,
@@ -665,7 +793,14 @@ impl Error {
     ) -> Self {
         self.origin = Some(Arc::clone(origin));
         self.stream = stream;
-        self.evidence = Some(evidence);
+        let connection = match evidence.connection {
+            0 => self.dial(),
+            given => given,
+        };
+        self.evidence = Some(Evidence {
+            connection,
+            ..evidence
+        });
         self.lost = (!lost.is_empty()).then(|| Arc::new(lost.to_vec()));
         self
     }
@@ -739,6 +874,16 @@ impl Error {
         self.evidence?.goaway
     }
 
+    /// The number of the connection that the request was given a place on, whether or not it
+    /// began there, or of the one whose dial it failed with, its own or another request's that it
+    /// waited for. The diagnostic events about that connection have the same, and no other
+    /// connection of the process does. `None` if there was none, or if that is not known.
+    /// After a redirect it is about the last request.
+    pub fn connection(&self) -> Option<u64> {
+        let connection = self.dial();
+        (connection != 0).then_some(connection)
+    }
+
     /// Whether an earlier hop already returned a redirect that was followed.
     pub fn redirected(&self) -> bool {
         self.evidence.is_some_and(|known| known.redirected)
@@ -763,8 +908,8 @@ impl fmt::Debug for Error {
         if let Some(stage) = &self.connect_stage {
             out.field("connect_stage", stage);
         }
-        if let Some(tls) = &self.tls {
-            out.field("tls", &***tls);
+        if let Some(tls) = &self.tls() {
+            out.field("tls", tls);
         }
         if let Some(stream) = &self.stream {
             out.field("stream", stream);
@@ -1086,6 +1231,7 @@ mod tests {
         }
         let known = |dispatch, unprocessed| {
             let known = Evidence {
+                connection: 1,
                 dispatch,
                 unprocessed,
                 reused: Some(true),
@@ -1129,6 +1275,7 @@ mod tests {
         let origin = Arc::new(url::Origin::new_opaque());
         for (kind, said) in [(ErrorKind::Transport, true), (ErrorKind::Decode, false)] {
             let known = Evidence {
+                connection: 1,
                 dispatch: Dispatch::Sent,
                 unprocessed: false,
                 reused: None,

@@ -462,6 +462,9 @@ struct Connecting {
     stage: Option<ConnectStage>,
     /// Of the last dial, which can go on while the request is not polled.
     connects: Arc<AtomicBool>,
+    /// The number of the connection that is dialled for this request. Zero if none is, and
+    /// once it has one.
+    dial: u64,
 }
 
 impl Connecting {
@@ -602,6 +605,7 @@ impl Client {
         // Once more if the dial was ended for this caller while nobody polled it.
         let (stream, ticket) = loop {
             call.stage = Some(ConnectStage::Pool);
+            call.dial = 0;
             let checkout = self.pool.checkout(
                 &origin,
                 preferred,
@@ -618,6 +622,7 @@ impl Client {
                 Checkout::Dialed(stream, ticket) => break (stream, ticket),
                 Checkout::Dial(ticket) => ticket,
             };
+            call.dial = ticket.connection();
             let (address, loopback) = match route {
                 Route::Configured(addr) => (addr, false),
                 Route::Loopback(addr) => (addr, true),
@@ -627,12 +632,15 @@ impl Client {
                 deadline: deadline.clone(),
                 address,
                 preferred_protocol: preferred,
-                options: DialOptions {
-                    resolver: cfg.resolver.clone(),
-                    dns: cfg.limits.dns.clone(),
-                    attempt_delay: cfg.limits.attempt_delay,
-                    keepalive: cfg.tcp_keepalive,
-                },
+                context: DialContext::numbered(
+                    call.dial,
+                    DialOptions {
+                        resolver: cfg.resolver.clone(),
+                        dns: cfg.limits.dns.clone(),
+                        attempt_delay: cfg.limits.attempt_delay,
+                        keepalive: cfg.tcp_keepalive,
+                    },
+                ),
                 driver: self.driver,
                 requirement: RouteRequirement::Any,
             };
@@ -654,10 +662,12 @@ impl Client {
             }
         };
         call.connects = Arc::default();
+        call.dial = ticket.connection();
         // If this took too long, the connection is there for another request.
         let connected = ticket.connected(stream, cfg, total.clock());
         let reservation = in_time(total, &deadline, connected)?;
         call.stage = None;
+        call.dial = 0;
         Ok((reservation, false))
     }
 
@@ -698,6 +708,7 @@ impl Client {
             },
             stage: None,
             connects: Arc::default(),
+            dial: 0,
         };
         let timeout = req.timeout.unwrap_or(self.cfg.total_timeout);
         let total = match outer {
@@ -713,8 +724,13 @@ impl Client {
                 Error::new(ErrorKind::TotalTimeout),
             )
             .await;
-        within_total(&total, result)
-            .map_err(|error| call.hop.failure(error.timed_out_in(call.stage())))
+        within_total(&total, result).map_err(|error| {
+            let error = match error.dial() {
+                0 => error.of_dial(call.dial),
+                _ => error,
+            };
+            call.hop.failure(error.timed_out_in(call.stage()))
+        })
     }
     async fn follow(
         &self,
@@ -770,7 +786,8 @@ impl Client {
                         return Err(error);
                     };
                     straumr_diagnostics::report!(straumr_diagnostics::Event::HttpReplay {
-                        failure: session::failure(&error)
+                        connection: progress.connection(),
+                        failure: error.diagnostic()
                     });
                     hop.lose(error);
                     after = loss.retired.unwrap_or_else(|| self.pool.lost());
@@ -788,6 +805,7 @@ impl Client {
                     cross_origin,
                 } => {
                     straumr_diagnostics::report!(straumr_diagnostics::Event::HttpRedirect {
+                        connection: progress.connection(),
                         cross_origin
                     });
                     drop(reader);
@@ -806,7 +824,7 @@ impl Client {
                 decode::bounded(reader, cfg.wire_limit)
             };
             let reader = if sent.decode(head.status) {
-                decode::reader(&mut head.headers, reader)
+                decode::reader(&mut head.headers, reader, progress.connection())
             } else {
                 reader
             };

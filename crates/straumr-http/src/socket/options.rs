@@ -89,7 +89,40 @@ impl fmt::Debug for DialOptions {
     }
 }
 
-impl DialOptions {
+/// What one connection is dialled with: the options, and the number that the connection has in
+/// the diagnostics from its first step on. No other connection of the process has it. Clones are
+/// for the same connection.
+///
+/// Its lookups and dials belong together, so make one for each connection. A connector is given
+/// one with its `Target`.
+#[derive(Clone, Debug)]
+pub struct DialContext {
+    connection: u64,
+    options: DialOptions,
+}
+
+impl DialContext {
+    /// For a new connection.
+    pub fn new(options: DialOptions) -> Self {
+        Self::numbered(straumr_diagnostics::next_connection_id(), options)
+    }
+
+    /// For the one that has this number already.
+    pub(crate) fn numbered(connection: u64, options: DialOptions) -> Self {
+        Self {
+            connection,
+            options,
+        }
+    }
+
+    pub fn connection(&self) -> u64 {
+        self.connection
+    }
+
+    pub fn options(&self) -> &DialOptions {
+        &self.options
+    }
+
     /// The addresses of a host, at least one. `waits` hears nothing for a
     /// [known host](known_host).
     pub async fn resolve(
@@ -101,7 +134,7 @@ impl DialOptions {
         if let Some(list) = known_host(host, port) {
             return Ok(list);
         }
-        let list = if let Some(resolver) = &self.resolver {
+        let list = if let Some(resolver) = &self.options.resolver {
             // Before the call, which can already do some of the work.
             waits.on(Wait::Resolver);
             match resolver.resolve(host, port).await {
@@ -109,7 +142,8 @@ impl DialOptions {
                 result => result,
             }
         } else {
-            self.dns.lookup(host, port, waits).await
+            let dns = &self.options.dns;
+            dns.lookup(self.connection, host, port, waits).await
         }?;
         if list.is_empty() {
             return Err(DialError::Unreachable(io::ErrorKind::NotFound.into()));
@@ -118,7 +152,7 @@ impl DialOptions {
     }
 
     /// The first address to accept wins. Another attempt joins whenever one fails or
-    /// [`Self::attempt_delay`] passes, as in RFC 8305. If none does, a
+    /// [`DialOptions::attempt_delay`] passes, as in RFC 8305. If none does, a
     /// [`DialError::Local`] among the failures is the result, then a
     /// [`DialError::Expired`], then a [`DialError::Silent`], then a
     /// [`DialError::Unreachable`], and finally [`DialError::NoRoute`]. Neither the order
@@ -137,7 +171,11 @@ impl DialOptions {
         cutoff: &Cutoff,
         waits: &Waits,
     ) -> Result<Socket, DialError> {
-        let keepalive = self.keepalive;
+        let DialOptions {
+            keepalive,
+            attempt_delay: delay,
+            ..
+        } = self.options;
         let connect = |addr| -> super::Attempt<Socket> {
             Box::pin(super::connect::connect(
                 addr,
@@ -146,6 +184,6 @@ impl DialOptions {
                 cutoff.clone(),
             ))
         };
-        super::race(list, self.attempt_delay, cutoff, waits, connect).await
+        super::race(self.connection, list, delay, cutoff, waits, connect).await
     }
 }

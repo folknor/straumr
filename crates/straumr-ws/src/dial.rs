@@ -16,9 +16,9 @@ use futures_lite::{AsyncRead, AsyncWrite, future};
 use straumr_base::panics::{contain, discard};
 use straumr_crypto::rng::{EntropySource, OsRng};
 use straumr_http::{
-    ConnectStage, Connector, DialOptions, Direct, Driver, Duplex, Error as HttpError, ErrorKind,
-    InvalidRequest, LocalKind, Protocol, Resolver, Target, TlsPeer, TlsPolicy, Transport,
-    TransportRoute,
+    ConnectStage, Connector, DialContext, DialOptions, Direct, Driver, Duplex, Error as HttpError,
+    ErrorKind, InvalidRequest, LocalKind, Protocol, Resolver, Target, TlsPeer, TlsPolicy,
+    Transport, TransportRoute,
     socket::DnsPool,
     straumr_tls::tls::{Error as TlsError, HandshakeInfo},
 };
@@ -324,13 +324,16 @@ impl Dialer {
         // All that can be wrong with the request, before anything is dialled.
         let url = WsUrl::parse(url).map_err(DialError::Url)?;
         let source = Arc::clone(&self.entropy);
-        let client = ClientOpening::with_entropy(handshake, url.authority(), url.target(), source)
+        // One number for the connection and for the WebSocket on it.
+        let context = DialContext::new(self.options.clone());
+        let (host, path) = (url.authority(), url.target());
+        let client = ClientOpening::numbered(handshake, host, path, source, context.connection())
             .map_err(opening_error)?;
         let target = Target {
             origin: url.origin,
             address: self.address,
             preferred_protocol: Protocol::Http1,
-            options: self.options.clone(),
+            context,
             driver,
             deadline,
             requirement: straumr_http::RouteRequirement::Tunnel,

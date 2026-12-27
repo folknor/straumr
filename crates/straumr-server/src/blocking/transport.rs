@@ -82,6 +82,11 @@ impl Conn {
         self.life.slot.as_deref()
     }
 
+    /// Whose events are told here, for the diagnostics.
+    #[cfg(feature = "stub")]
+    pub(crate) fn connection(&self) -> straumr_diagnostics::ServerConnection {
+        self.whose.connection()
+    }
     pub(super) fn id(&self) -> u64 {
         self.whose.id
     }

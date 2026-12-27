@@ -5,7 +5,7 @@ use super::endpoint::{Bell, Endpoint, Security, Source};
 use super::*;
 use crate::{
     ListenerError, ListenerEvent, Peer, Streak, WaitsFor,
-    admission::{AcceptBackoff, AdmissionQueue, Demand, Places, Stage},
+    admission::{AcceptBackoff, AdmissionQueue, Demand, Places, Stage, Victim},
     events::{Counts, Failing, next_connection_id},
 };
 use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
@@ -296,14 +296,14 @@ impl ShutdownHandle {
 
     /// Have connections make room for whoever waits at `now`. Which ones, and
     /// when to ask again if those are not enough.
-    fn evict(&self, demand: Option<Demand>, limit: usize, now: Instant) -> (Vec<u64>, Deadline) {
+    fn evict(&self, demand: Option<Demand>, limit: usize, now: Instant) -> (Vec<Victim>, Deadline) {
         let mut state = self.lock();
         if state.stopped() {
             return (Vec::new(), Deadline::NEVER);
         }
         let (evicted, next) = state.places.evict(demand, limit, now);
-        for &id in &evicted {
-            let entry = state.places.holder_mut(id);
+        for victim in &evicted {
+            let entry = state.places.holder_mut(victim.id);
             entry.expect("selected under registry lock").wake(false);
         }
         drop(state);
@@ -311,8 +311,8 @@ impl ShutdownHandle {
         {
             let hook = self.0.on_evict.lock().clone();
             if let Some(hook) = hook {
-                for &id in &evicted {
-                    hook(id);
+                for victim in &evicted {
+                    hook(victim.id);
                 }
             }
         }
@@ -783,7 +783,7 @@ impl Slot {
             polite: false,
             shut: false,
         };
-        events.stop.lock().places.admit(1, Instant::now(), entry);
+        events.stop.lock().places.admit(1, 0, Instant::now(), entry);
         Self {
             whose: Whose {
                 id: 1,
@@ -1130,7 +1130,7 @@ impl Listen {
             let now = waiting.expire(|| stop.now(), |peer| self.reject(peer.id, &peer.origin));
             let limit = self.admission.max_connections;
             let (evicted, next) = stop.evict(waiting.demand(), limit, now);
-            self.events.sink.evicted(evicted);
+            self.events.sink.evicted(&evicted);
             let mut quiet = true;
             // One peer from each listener in turn, so none starves another.
             for (source, state) in sources.iter_mut().enumerate() {
@@ -1286,7 +1286,9 @@ impl Listen {
                 polite: false,
                 shut: false,
             };
-            state.places.admit(peer.id, now, entry);
+            state
+                .places
+                .admit(peer.id, peer.origin.listener, now, entry);
         }
         let Waiting { id, socket, origin } = peer;
         self.events.sink.accepted(id, origin.listener);
@@ -1446,7 +1448,7 @@ fn the_listener_never_calls_the_clock_under_the_registry_lock() {
         polite: false,
         shut: false,
     };
-    stop.lock().places.admit(1, Instant::now(), entry);
+    stop.lock().places.admit(1, 0, Instant::now(), entry);
     stop.shutdown();
     assert_eq!(stop.wait(Duration::ZERO), 1);
 }
@@ -1465,7 +1467,7 @@ fn draining() -> (ShutdownHandle, straumr_test_support::Peer) {
         shut: false,
     };
     let stop = ShutdownHandle::detached();
-    stop.lock().places.admit(1, Instant::now(), entry);
+    stop.lock().places.admit(1, 0, Instant::now(), entry);
     stop.shutdown();
     (stop, peer)
 }

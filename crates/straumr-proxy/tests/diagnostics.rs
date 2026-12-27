@@ -7,8 +7,9 @@ use std::{
     time::Duration,
 };
 use straumr_diagnostics::{
-    Event, ProxyBypassList, ProxyLookupFailure as Cause, ProxyRoute, ProxyRouteFailure,
-    ProxyScheme, ProxySettingsFailure, ProxySettingsNews, ProxySettingsOrigin, set_observer,
+    Event, EventSubject, HttpDialStage, HttpFailure, ProxyBypassList, ProxyLookupFailure as Cause,
+    ProxyOriginTlsFailure, ProxyRoute, ProxyRouteFailure, ProxyScheme, ProxySettingsFailure,
+    ProxySettingsNews, ProxySettingsOrigin, TlsCause, TlsFailure, set_observer,
 };
 use straumr_http::{BlockingClient, Config, Request};
 use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver, Route, Target};
@@ -133,12 +134,18 @@ fn failures_before_and_after_route_attempts() {
                 | Event::ProxySettingsRead { .. }
                 | Event::ProxySettingsReadFailed { .. }
                 | Event::ProxySilentForTarget { .. }
+                | Event::HttpDialFailed { .. }
         ) {
             EVENTS.lock().unwrap().push(event);
         }
     })
     .unwrap();
     let one = |expected| assert_eq!(std::mem::take(&mut *EVENTS.lock().unwrap()), [expected]);
+    // Of the only one that is told of.
+    let connection = || match EVENTS.lock().unwrap()[0].subject() {
+        Some(EventSubject::Connection(connection)) => connection,
+        subject => panic!("{subject:?}"),
+    };
     let target = Target::parse("https://example.test").unwrap();
     let r = Resolver::builder()
         .environment([("HTTPS_PROXY", "secret:bad")])
@@ -212,24 +219,58 @@ fn failures_before_and_after_route_attempts() {
         ProxyConnector::new(Resolver::direct()).with_origin_tls(policy),
     ));
     assert!(c.send(Request::get("https://localhost/").unwrap()).is_err());
-    one(Event::ProxyOriginTlsFailed {
-        route: None,
-        timeout: false,
+    // Nothing was tried, so the pool tells of its dial and the connector of nothing.
+    let connection_number = connection();
+    one(Event::HttpDialFailed {
+        connection: connection_number,
+        stage: Some(HttpDialStage::Tls),
+        cause: HttpFailure::TlsSetup,
     });
     let origin = serve(|_| {});
     let c = client(HttpConnector::new(ProxyConnector::new(Resolver::direct())));
     assert!(
         c.send(Request::get(&format!("https://{origin}/")).unwrap())
-            .is_err()
+            .is_err_and(|error| error.connection() == Some(connection()))
     );
-    one(Event::ProxyOriginTlsFailed {
-        route: Some(ProxyRoute {
-            index: 0,
-            count: 1,
-            proxy: None,
-        }),
-        timeout: false,
-    });
+    let connection_number = connection();
+    let cause = TlsCause::Tls(TlsFailure::Truncated);
+    let told = [
+        Event::ProxyOriginTlsFailed {
+            route: ProxyRoute {
+                connection: connection_number,
+                index: 0,
+                count: 1,
+                proxy: None,
+            },
+            cause: ProxyOriginTlsFailure::Failed(cause),
+        },
+        Event::HttpDialFailed {
+            connection: connection_number,
+            stage: Some(HttpDialStage::Tls),
+            cause: HttpFailure::OriginTls(cause),
+        },
+    ];
+    assert_eq!(all(), told);
+    // What the dialler said gets through the connector's own error too.
+    let gone = straumr_test_support::ClosedPort::new().address();
+    let proxy = Proxy::parse(&format!("http://{gone}")).unwrap();
+    let routes = Resolver::routes(vec![Route::Proxy(proxy)]);
+    let c = client(HttpConnector::new(ProxyConnector::new(routes)));
+    let sent = c.send(Request::get("http://example.invalid/").unwrap());
+    let number = sent.err().unwrap().connection().unwrap();
+    let refused = std::io::ErrorKind::ConnectionRefused;
+    let told = all();
+    let failed = Event::HttpDialFailed {
+        connection: number,
+        stage: Some(HttpDialStage::Dial),
+        cause: HttpFailure::Unreachable(refused),
+    };
+    assert_eq!(told.last(), Some(&failed));
+    assert!(told.iter().any(|event| matches!(
+        event,
+        Event::ProxyRouteFailed { route, cause: ProxyRouteFailure::ProxyUnreachable(kind) }
+            if route.connection == number && *kind == refused
+    )));
     let proxy = serve(|mut peer| {
         head(&mut peer);
         peer.write_all(b"HTTP/1.1 407 Login\r\nContent-Length: 0\r\n\r\n")
@@ -249,6 +290,7 @@ fn failures_before_and_after_route_attempts() {
         assert_eq!(response.status, 407);
         one(Event::ProxyForward407 {
             route: ProxyRoute {
+                connection: connection(),
                 index: 0,
                 count: 1,
                 proxy: Some(ProxyScheme::Http),
@@ -371,6 +413,27 @@ fn entries_that_cannot_be_read(events: impl Fn() -> Vec<Event>) {
     assert_eq!(events(), [skipped(ProxyBypassList::Config, false)]);
 }
 
+/// All are about the same connection, whose number goes for the comparison.
+fn of_one_connection(mut events: Vec<Event>) -> Vec<Event> {
+    let of = events.first().map(|event| event.subject().unwrap());
+    for event in &mut events {
+        assert_eq!(event.subject(), of);
+        let (Event::ProxyAnsweredAgain { route }
+        | Event::ProxyFailedOver { route, .. }
+        | Event::ProxyMarkedDown { route, .. }
+        | Event::ProxyRouteFailed { route, .. }
+        | Event::ProxySilentForTarget { route, .. }) = event
+        else {
+            panic!("{event:?}");
+        };
+        let connection = std::mem::take(&mut route.connection);
+        if let Event::ProxySilentForTarget { opened_by, .. } = event {
+            assert_eq!(std::mem::take(&mut opened_by.connection), connection);
+        }
+    }
+    events
+}
+
 /// Two proxies, of which the first is not there, then silent for a target, then back.
 fn proxies_that_come_and_go(events: impl Fn() -> Vec<Event>) {
     use futures_lite::future::{block_on, poll_once};
@@ -474,9 +537,10 @@ fn proxies_that_come_and_go(events: impl Fn() -> Vec<Event>) {
             clock.advance(Duration::from_secs(seconds));
         }
         assert!(block_on(poll_once(&mut connect)).unwrap().is_ok());
-        events()
+        of_one_connection(events())
     };
     let route = |index| ProxyRoute {
+        connection: 0,
         index,
         count: 2,
         proxy: Some(ProxyScheme::Http),

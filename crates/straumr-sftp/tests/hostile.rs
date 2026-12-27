@@ -131,7 +131,7 @@ fn a_protocol_error_during_startup_is_reported_as_such() {
     ] {
         let error = scripted(quick(), move |_, write| write.write_all(&reply)).unwrap_err();
         assert!(
-            matches!(&error, Error::Protocol(m) if m.to_string().contains(text)),
+            matches!(&error, Error::Protocol { violation, .. } if violation.to_string().contains(text)),
             "{error}"
         );
     }
@@ -166,7 +166,7 @@ fn a_reply_to_an_unknown_request_ends_the_session() {
     });
     assert!(matches!(
         sftp.stat(common::remote("/a")),
-        Err(Error::Protocol(_))
+        Err(Error::Protocol { .. })
     ));
     assert!(!sftp.is_usable());
     assert!(matches!(
@@ -469,11 +469,11 @@ fn invalid_atomic_destinations_and_server_paths_are_rejected() {
     }
     assert!(matches!(
         sftp.real_path(common::remote(".")),
-        Err(Error::Protocol(_))
+        Err(Error::Protocol { .. })
     ));
     assert!(matches!(
         sftp.read_link(common::remote("link")),
-        Err(Error::Protocol(_))
+        Err(Error::Protocol { .. })
     ));
 }
 

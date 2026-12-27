@@ -4,19 +4,19 @@
 #![cfg(all(target_os = "linux", target_env = "gnu", feature = "blocking"))]
 use futures_lite::future::block_on;
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
-use straumr_http::socket::{DialError, DialOptions, Waits};
+use straumr_http::socket::{DialContext, DialError, DialOptions, Waits};
 
 /// glibc says that there is no such name, which would mark a proxy as down.
 #[test]
 fn a_host_without_descriptors_does_not_say_that_a_name_is_missing() {
-    let options = DialOptions::default();
+    let context = DialContext::new(DialOptions::default());
     let before = getrlimit(Resource::Nofile);
     let none = Rlimit {
         current: Some(3),
         maximum: before.maximum,
     };
     setrlimit(Resource::Nofile, none).unwrap();
-    let found = block_on(options.resolve("name.invalid", 80, &Waits::default()));
+    let found = block_on(context.resolve("name.invalid", 80, &Waits::default()));
     setrlimit(Resource::Nofile, before).unwrap();
     match found.unwrap_err() {
         DialError::Local(error) => {

@@ -131,8 +131,9 @@ async fn receive<T>(
 pub(crate) async fn accept(
     io: &mut impl OpeningIo,
     policy: &AcceptPolicy,
+    connection: u64,
 ) -> Result<Accepted, Unopened> {
-    let mut acceptor = Acceptor::with_policy(policy.clone());
+    let mut acceptor = Acceptor::numbered(policy.clone(), connection);
     let mut bytes = crate::conn::memory::WipedVec::default();
     let answer = receive(io, &ReadMode::Wait, |chunk| {
         // budget: max_head: at most one read beyond the head.
@@ -158,9 +159,10 @@ pub(crate) async fn accept(
 
 /// Whether a refusal went out. The refusal is the error that matters, so a failure to say
 /// it is only reported.
-pub(crate) fn told(sent: &io::Result<()>) -> bool {
+pub(crate) fn told(sent: &io::Result<()>, connection: u64) -> bool {
     if let Err(error) = sent {
         straumr_diagnostics::report!(straumr_diagnostics::Event::WsRefusalWriteFailed {
+            connection,
             kind: error.kind()
         });
     }

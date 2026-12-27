@@ -10,8 +10,8 @@ use straumr_time::without_waiting;
 
 mod failure;
 pub(crate) use failure::known;
-pub use failure::transport_error;
 use failure::{Failure, Latch, unmistaken};
+pub use failure::{failure_cause, transport_error};
 mod signing;
 pub use signing::{Awaited, SignerPause, SignerWait};
 

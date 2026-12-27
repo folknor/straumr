@@ -11,7 +11,7 @@ use std::{
 use straumr_http::{
     BlockingClient, Clock, Config, ConnectStage, Connector, Direct, ErrorKind, Request, Resolve,
     Sleep, SystemClock, TlsPolicy,
-    socket::{DialOptions, DnsPool, Wait, Waits},
+    socket::{DialContext, DialOptions, DnsPool, Wait, Waits},
 };
 use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver, Route};
 use straumr_ws as ws;
@@ -220,15 +220,15 @@ fn lookups_and_roots_wait_for_no_pool_of_the_runtime() {
             .enable_all()
             .build()
             .unwrap();
-        let options = DialOptions {
+        let context = DialContext::new(DialOptions {
             dns: DnsPool::new(NonZeroUsize::MIN),
             ..DialOptions::default()
-        };
+        });
         let policy = TlsPolicy::default();
         let (threads, names) = mpsc::channel();
         let (begun, has_begun) = mpsc::channel();
         let ask = |begun: Option<mpsc::Sender<()>>| {
-            let (options, policy, threads) = (options.clone(), policy.clone(), threads.clone());
+            let (context, policy, threads) = (context.clone(), policy.clone(), threads.clone());
             async move {
                 let waits = Waits::new(move |wait| {
                     if wait == Wait::Resolver {
@@ -239,7 +239,7 @@ fn lookups_and_roots_wait_for_no_pool_of_the_runtime() {
                         }
                     }
                 });
-                drop(options.resolve("a.invalid", 1, &waits).await);
+                drop(context.resolve("a.invalid", 1, &waits).await);
                 // Whether this host has any is not the question.
                 drop(policy.preload().await);
             }
@@ -268,10 +268,10 @@ fn every_connector_waits_for_the_clients_pool() {
     let (taken, is_taken) = mpsc::channel();
     let (release, released) = mpsc::channel::<()>();
     let released = Mutex::new(released);
-    let own = DialOptions {
+    let own = DialContext::new(DialOptions {
         dns: pool.clone(),
         ..DialOptions::default()
-    };
+    });
     let holder = thread::spawn(move || {
         let waits = Waits::new(move |wait| {
             // Said by the thread that is about to ask the system, which has the place.

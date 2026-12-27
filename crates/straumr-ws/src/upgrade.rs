@@ -19,6 +19,10 @@ impl AcceptPolicy {
     /// Validate the HTTP request and apply this policy before building a 101.
     /// Pass the request head through unchanged, including Origin and Host.
     ///
+    /// `connection` is the number that the HTTP server has for the connection, which is
+    /// `req.info.id` in straumr-server. The diagnostic events about the WebSocket then have the
+    /// same. Zero is for a server that has none, and gets a new one.
+    ///
     /// # Errors
     ///
     /// Return [`RequestRefusal::response`] to the peer on failure.
@@ -29,9 +33,9 @@ impl AcceptPolicy {
     /// use straumr_http_core::{RequestHead, Response};
     /// use straumr_ws::{AcceptPolicy, Connection, Endpoint, Transport};
     ///
-    /// fn route(head: &RequestHead<'_>) -> (Response, Option<Connection>) {
+    /// fn route(head: &RequestHead<'_>, connection: u64) -> (Response, Option<Connection>) {
     ///     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
-    ///     match policy.upgrade(head) {
+    ///     match policy.upgrade(head, connection) {
     ///         Ok(upgrade) => {
     ///             let (response, connection) = upgrade.into_parts();
     ///             (response, Some(connection))
@@ -40,12 +44,16 @@ impl AcceptPolicy {
     ///     }
     /// }
     /// ```
-    pub fn upgrade(&self, head: &RequestHead<'_>) -> Result<Upgrade, RequestRefusal> {
-        let request = ServerHandshake::from_http(head)?;
+    pub fn upgrade(
+        &self,
+        head: &RequestHead<'_>,
+        connection: u64,
+    ) -> Result<Upgrade, RequestRefusal> {
+        let request = ServerHandshake::numbered(head, connection)?;
         let decision = self.check(&request)?;
         Ok(Upgrade {
             response: decision.response(),
-            connection: self.connection(),
+            connection: self.connection(&request),
         })
     }
 }

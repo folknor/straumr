@@ -30,7 +30,9 @@ use std::{
 };
 use straumr_base::Lock;
 use straumr_diagnostics::{Event, ProxyRoute, report};
-use straumr_http::{Clock, Cutoff, DialOptions, Socks5Reply, SocksReply, socket::known_host};
+use straumr_http::{
+    Clock, Cutoff, DialContext, DialOptions, Socks5Reply, SocksReply, socket::known_host,
+};
 use straumr_time::TimedSocket;
 
 mod search;
@@ -392,9 +394,9 @@ impl Attempt {
         } else {
             let term = self.term();
             let end = self.plan.end.clone();
-            let options = means.options.clone();
+            let context = means.context.clone();
             let peer = (host, port);
-            let ask = Lookup::new(target, peer, needs_address, options, end, term.report());
+            let ask = Lookup::new(target, peer, needs_address, context, end, term.report());
             network.lookup(ask).await
         };
         let list = match found {
@@ -964,10 +966,10 @@ impl ProxyConnector {
         };
         let means = Means {
             driver,
-            options: DialOptions {
+            context: DialContext::new(DialOptions {
                 keepalive: self.keepalive,
                 ..DialOptions::default()
-            },
+            }),
             needs_socket,
         };
         let opened = self.open(target, None, means, plan);
@@ -1815,9 +1817,10 @@ fn selection_failure(error: Error, earlier: Option<Vec<FailedRoute>>) -> Connect
     ConnectError::new(error, None, Arc::new(earlier.unwrap_or_default()))
 }
 
-/// How an event names the route at `index`.
-fn place(routes: &[Route], index: usize) -> ProxyRoute {
+/// How an event names the route at `index`, for this connection.
+fn place(connection: u64, routes: &[Route], index: usize) -> ProxyRoute {
     ProxyRoute {
+        connection,
         index,
         count: routes.len(),
         proxy: match &routes[index] {
@@ -1850,9 +1853,7 @@ fn route_failure(error: &Error) -> Option<straumr_diagnostics::ProxyRouteFailure
             Cause::Io(straumr_time::ended_by(error).unwrap_or(error).kind())
         }
         Error::Timeout { .. } => Cause::Timeout,
-        Error::ProxyTls { fault, .. } => Cause::ProxyTls {
-            certificate: *fault == crate::ProxyTlsFault::Certificate,
-        },
+        Error::ProxyTls { source, .. } => Cause::ProxyTls(straumr_tls::failure_cause(source)),
         Error::ProxyTlsSetup(_) => Cause::Invalid,
         Error::AuthenticationRequired
         | Error::DigestCountExhausted
@@ -2195,6 +2196,21 @@ mod tests {
             assert_eq!(cause(&proxy_dial(dialled(kind.into()))), proxy);
             assert_eq!(cause(&origin_dial(dialled(kind.into()))), origin);
         }
+        // Of TLS with the proxy it is told whether that failed or the connection under it.
+        let tls = |source| Error::ProxyTls {
+            source,
+            fault: fault(&io::ErrorKind::ConnectionReset.into()),
+        };
+        let under = cause(&tls(io::ErrorKind::ConnectionReset.into()));
+        let reset = straumr_diagnostics::TlsCause::Transport(io::ErrorKind::ConnectionReset);
+        assert_eq!(under, Cause::ProxyTls(reset));
+        let cut = straumr_tls::tls::Error::Truncated;
+        let own = cause(&tls(io::Error::other(cut)));
+        let truncated = straumr_diagnostics::TlsFailure::Truncated;
+        assert_eq!(
+            own,
+            Cause::ProxyTls(straumr_diagnostics::TlsCause::Tls(truncated))
+        );
         // A socket that timed out is not one that somebody aborted.
         for kind in [io::ErrorKind::TimedOut, io::ErrorKind::ConnectionReset] {
             let error = Error::Io(straumr_time::over(kind.into()));

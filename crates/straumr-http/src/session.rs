@@ -33,7 +33,7 @@ mod waiting;
 pub(crate) use home::{Home, HomeId};
 
 use pipe::{Bin, Capacity, Ending, Expiry, Job, Line, Next};
-pub(crate) use pipe::{Entry, Head, Loss, Progress, Reservation, failure};
+pub(crate) use pipe::{Entry, Head, Loss, Progress, Reservation};
 pub(crate) use slots::{Slot, Slots};
 use waiting::Calls;
 pub(crate) use waiting::{Claim, Waiter, Waiting};
@@ -281,40 +281,6 @@ mod pipe {
         }
     }
 
-    /// The kind of a connection's error as diagnostics have it.
-    pub(crate) fn failure(error: &Error) -> HttpFailure {
-        use ErrorKind as Kind;
-        match error.kind() {
-            Kind::Limit(_) => HttpFailure::Limit,
-            Kind::Local(_) | Kind::TlsSetup => HttpFailure::Local,
-            Kind::OriginCertificate | Kind::OriginTls => HttpFailure::OriginTls,
-            Kind::ProxyCertificate | Kind::ProxyTls => HttpFailure::ProxyTls,
-            Kind::Proxy
-            | Kind::ProxyAuthenticationRequired
-            | Kind::ProxyAuthenticationRejected
-            | Kind::ProxyRefused(_)
-            | Kind::Socks(_) => HttpFailure::Proxy,
-            Kind::ConnectTimeout | Kind::IdleTimeout | Kind::TotalTimeout | Kind::HeadTimeout => {
-                HttpFailure::Timeout
-            }
-            Kind::PingTimeout => HttpFailure::PingTimeout,
-            Kind::Connect | Kind::ConnectionClosed | Kind::Transport | Kind::Io => {
-                HttpFailure::Transport
-            }
-            Kind::Protocol => HttpFailure::Protocol,
-            Kind::Truncated => HttpFailure::Truncated,
-            Kind::Reset(_) => HttpFailure::Reset,
-            Kind::GoAway(_) => HttpFailure::GoAway,
-            Kind::Invalid
-            | Kind::PoolFull(_)
-            | Kind::RequestBody
-            | Kind::UploadCutShort
-            | Kind::Decode
-            | Kind::Resume
-            | Kind::Json => HttpFailure::Request,
-        }
-    }
-
     /// How a connection ended for the requests that are still waiting.
     pub(super) struct Ending {
         /// For diagnostics, which hear of it even if nobody waits.
@@ -327,6 +293,8 @@ mod pipe {
 
     #[derive(Default)]
     pub(super) struct Capacity {
+        /// The number of the connection.
+        connection: u64,
         shared: Lock<Shared>,
         pub(super) wake: AtomicWaker,
         last_word: Weak<LastWord>,
@@ -469,6 +437,16 @@ mod pipe {
         pub(super) fn drain(&self, reason: Retirement) {
             self.lock().drain(reason);
         }
+        /// Nobody has the pool's side of it any more.
+        fn let_go(&self) {
+            let mut shared = self.lock();
+            let reason = if shared.site.is_some() {
+                Retirement::PoolClosed
+            } else {
+                Retirement::AdmissionAbandoned
+            };
+            shared.drain(reason);
+        }
         fn last_word(&self) -> Arc<LastWord> {
             self.last_word.upgrade().unwrap_or_default()
         }
@@ -597,7 +575,7 @@ mod pipe {
     fn entry_drop_preserves_explicit_retirement() {
         let mut state = ConnState::Open;
         state.drain(Retirement::EvictedForHost);
-        state.drain(Retirement::PoolDropped);
+        state.drain(Retirement::PoolClosed);
         assert_eq!(state, ConnState::Draining(Retirement::EvictedForHost));
     }
 
@@ -698,6 +676,7 @@ mod pipe {
     }
     impl Entry {
         pub(super) fn open(
+            connection: u64,
             limit: usize,
             single: Option<Retirement>,
             abandoned: Option<Retirement>,
@@ -706,6 +685,7 @@ mod pipe {
             let bin = Arc::<Bin>::default();
             bin.keep(Arc::clone(&last_word));
             let cap = Arc::new(Capacity {
+                connection,
                 last_word: Arc::downgrade(&last_word),
                 ..Capacity::default()
             });
@@ -801,10 +781,12 @@ mod pipe {
             shared.used += 1;
             shared.leases += 1;
             shared.idle_end = None;
+            let pipe = Arc::<Pipe>::default();
+            pipe.progress.on(self.cap.connection);
             Reservation {
                 hold: Hold(Arc::new(Place {
                     cap: self.capacity(),
-                    pipe: Arc::default(),
+                    pipe,
                     stage: Lock::new(Stage::Waiting),
                 })),
                 // The line is there: the connection still takes requests.
@@ -820,7 +802,7 @@ mod pipe {
     }
     impl Drop for Entry {
         fn drop(&mut self) {
-            self.cap.drain(Retirement::PoolDropped);
+            self.cap.let_go();
             self.cap.wake.wake();
         }
     }
@@ -838,6 +820,7 @@ mod pipe {
                 return;
             };
             straumr_diagnostics::report!(straumr_diagnostics::Event::HttpConnectionRetired {
+                connection: self.cap.connection,
                 reason: closed.reason,
                 failure: closed.failure,
                 code: closed.code,
@@ -856,7 +839,7 @@ mod pipe {
             // The task can disappear during runtime shutdown or an unwinding reader.
             let gone = Error::new(ErrorKind::Local(LocalKind::Task));
             let ending = Ending {
-                failure: failure(&gone),
+                failure: gone.diagnostic(),
                 refusal: Error::with_source(ErrorKind::ConnectionClosed, gone),
                 explained: false,
             };
@@ -1002,6 +985,8 @@ mod pipe {
     }
     #[derive(Clone, Copy, Default)]
     struct Record {
+        /// The number of the connection that it was given a place on. Zero for none.
+        connection: u64,
         /// A bodyless request has no upload even before its head is dispatched.
         upload_complete: bool,
         /// Set as soon as it is certain. That nothing was sent is recorded
@@ -1050,6 +1035,12 @@ mod pipe {
         fn lock(&self) -> std::sync::MutexGuard<'_, Record> {
             // Nothing under the lock can panic halfway.
             self.record.lock()
+        }
+        fn on(&self, connection: u64) {
+            self.lock().connection = connection;
+        }
+        pub(crate) fn connection(&self) -> u64 {
+            self.lock().connection
         }
         /// The first answer stays.
         pub(crate) fn finish(&self, dispatch: Dispatch) {
@@ -1125,6 +1116,7 @@ mod pipe {
                 .map(|progress| progress.dispatch().max(Dispatch::MaybeSent))
                 .fold(own, Dispatch::max);
             let evidence = Evidence {
+                connection: record.connection,
                 dispatch: furthest,
                 unprocessed: !redirected && record.unprocessed(),
                 reused: record.begun.map(|begun| begun.reused),
@@ -2275,7 +2267,8 @@ pub(super) fn spawn(
     };
     let forward = match transport.route {
         TransportRoute::Origin(Protocol::Http2) => {
-            let wire = http2::H2Engine::new(&cfg, clock.now());
+            let mut wire = http2::H2Engine::new(&cfg, clock.now());
+            wire.connection = slot.id();
             return launch(slot, wire, laid, cfg, home, clock, single);
         }
         TransportRoute::Origin(Protocol::Http1) => None,
@@ -2301,7 +2294,7 @@ fn launch<E: Engine>(
     clock: Arc<dyn Clock>,
     single: Option<Retirement>,
 ) -> Result<(Entry, Reservation)> {
-    let (entry, reservation, line) = Entry::open(wire.limit(), single, E::RESET);
+    let (entry, reservation, line) = Entry::open(slot.id(), wire.limit(), single, E::RESET);
     slot.serve(entry.capacity());
     let mut session = Session::new(wire, cfg, entry.capacity());
     session.tls_peer = laid.tls_peer;
@@ -2546,7 +2539,7 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
         Ok(()) => (Retirement::PumpEnded, None),
         Err(error) => {
             let ending = Ending {
-                failure: pipe::failure(error),
+                failure: error.diagnostic(),
                 refusal: s.refusal(error),
                 explained: error.is_peer_alert(),
             };
@@ -2723,7 +2716,7 @@ mod tests {
     #[test]
     fn retirement_blocks_reservations_and_preserves_the_first_reason() {
         for reason in [Retirement::ForwardProxy, Retirement::ReuseDisabled] {
-            let (entry, reservation, _line) = Entry::open(3, Some(reason), None);
+            let (entry, reservation, _line) = Entry::open(1, 3, Some(reason), None);
             let cap = entry.capacity();
             assert!(entry.reserve().is_none());
             // Looking at an empty queue does not use up the one request.
@@ -2737,7 +2730,7 @@ mod tests {
             assert_eq!(closed.reason, reason);
             assert!(cap.close(Retirement::Failure, None).is_none());
         }
-        let (entry, reservation, _line) = Entry::open(2, None, None);
+        let (entry, reservation, _line) = Entry::open(1, 2, None, None);
         let cap = entry.capacity();
         assert!(entry.reserve().is_some());
         cap.drain(Retirement::GoAway);
@@ -2772,7 +2765,7 @@ mod tests {
         cfg.limits.h2_streams = 1;
         let cfg = Settings::new(cfg).unwrap();
         let wire = engine(&cfg, now);
-        let (entry, first, line) = Entry::open(wire.limit(), None, E::RESET);
+        let (entry, first, line) = Entry::open(1, wire.limit(), None, E::RESET);
         let session = Session::new(wire, Arc::new(cfg), entry.capacity());
         let slots = Slots::new(1);
         let slot = slots.claim().unwrap();
@@ -2949,7 +2942,7 @@ mod tests {
         let mut call = w.sent(next, Body::empty());
         w.received(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
         let (_, reader) = call.answer().unwrap();
-        let (other, held, _line) = Entry::open(1, None, None);
+        let (other, held, _line) = Entry::open(1, 1, None, None);
         other.join(Arc::clone(&room), Arc::default(), &Arc::default());
         drop(held);
         assert!(other.idle());
@@ -3451,7 +3444,7 @@ mod tests {
             let retired = w
                 .entry
                 .capacity()
-                .close(Retirement::PoolDropped, None)
+                .close(Retirement::PoolClosed, None)
                 .map(|c| c.reason);
             assert_eq!(retired, Some(Retirement::Failure));
         }
@@ -3572,7 +3565,7 @@ mod tests {
             let reason = w
                 .entry
                 .capacity()
-                .close(Retirement::PoolDropped, None)
+                .close(Retirement::PoolClosed, None)
                 .map(|c| c.reason);
             assert_eq!(reason, Some(Retirement::Http1Reset));
         }
@@ -3793,7 +3786,7 @@ mod tests {
         let reason = w
             .entry
             .capacity()
-            .close(Retirement::PoolDropped, None)
+            .close(Retirement::PoolClosed, None)
             .map(|c| c.reason);
         assert_eq!(reason, Some(Retirement::StreamsExhausted));
 
@@ -3851,7 +3844,7 @@ mod tests {
         let start = Instant::now();
         let step = Duration::from_secs(1);
         let wire = http1::H1Engine::new(&cfg, None);
-        let (entry, first, _line) = Entry::open(wire.limit(), None, None);
+        let (entry, first, _line) = Entry::open(1, wire.limit(), None, None);
         let mut s = Session::new(wire, cfg, entry.capacity());
         // Nothing to expire while the first caller holds the connection. Its
         // reservation is dropped unused, and only then does the time run.
@@ -5052,7 +5045,7 @@ mod tests {
             }),
             ("no failure at all", Dispatch::NotSent, |p, other| {
                 give_up(other);
-                p.entry.capacity().drain(Retirement::PoolDropped);
+                p.entry.capacity().drain(Retirement::PoolClosed);
             }),
             ("the task is dropped", Dispatch::NotSent, |p, _| {
                 drop_the_task(p);
@@ -5322,7 +5315,7 @@ mod tests {
         let cfg = Settings::new(cfg).unwrap();
         let wire = http2::H2Engine::new(&cfg, now);
         let prefix = wire.output().len();
-        let (entry, first, _line) = Entry::open(wire.limit(), None, None);
+        let (entry, first, _line) = Entry::open(1, wire.limit(), None, None);
         let mut pump = Session::new(wire, Arc::new(cfg), entry.capacity());
         let mut cx = Context::from_waker(std::task::Waker::noop());
         let mut readers = Vec::new();
@@ -5769,7 +5762,7 @@ mod tests {
         let sent = p.output();
         p.pass(idle_time());
         assert_eq!(ended(p, 1, "expired"), sent);
-        for reason in [Retirement::EvictedForHost, Retirement::PoolDropped] {
+        for reason in [Retirement::EvictedForHost, Retirement::PoolClosed] {
             let p = pooled();
             p.entry.capacity().drain(reason);
             assert_eq!(ended(p, 1, "retired"), sent);
@@ -5809,7 +5802,7 @@ mod tests {
         p.push(&[0, 0, 1, 1, 5, 0, 0, 0, 1, 0x89]);
         p.run();
         drop(call);
-        p.entry.capacity().drain(Retirement::PoolDropped);
+        p.entry.capacity().drain(Retirement::PoolClosed);
         let output = ended(p, 1, "HTTP/2 retired");
         assert!(frames(&output).iter().all(|frame| frame.0 != 7));
     }
@@ -5819,7 +5812,7 @@ mod tests {
         let leaving = |early| {
             let mut p = pooled();
             p.script.0.lock().unwrap().early = early;
-            p.entry.capacity().drain(Retirement::PoolDropped);
+            p.entry.capacity().drain(Retirement::PoolClosed);
             p.run();
             assert_eq!((p.closes(), p.done), (1, early == 0));
             p
@@ -5853,7 +5846,7 @@ mod tests {
             script.early = usize::MAX;
             script.at_close = Some(Box::new(move || *came.lock().unwrap() = slots.claim()));
         }
-        p.entry.capacity().drain(Retirement::PoolDropped);
+        p.entry.capacity().drain(Retirement::PoolClosed);
         p.run();
         assert_eq!((p.closes(), p.done), (1, true));
         assert!(came.lock().unwrap().take().unwrap().granted());
@@ -5931,7 +5924,7 @@ mod tests {
                 continue;
             }
             drop(call);
-            p.entry.capacity().drain(Retirement::PoolDropped);
+            p.entry.capacity().drain(Retirement::PoolClosed);
             p.run();
             assert_eq!(p.closes(), 1);
             let unsent = taken.unwrap_or(0) == 0;
@@ -6278,7 +6271,7 @@ mod tests {
             let slot = slots.claim().unwrap();
             let free = Arc::new(AtomicBool::new(false));
             let cfg = Arc::new(Settings::new(Config::default()).unwrap());
-            let (entry, first, line) = Entry::open(1, None, None);
+            let (entry, first, line) = Entry::open(1, 1, None, None);
             slot.serve(entry.capacity());
             let call = (!idle).then(|| queued(first, Deadline::NEVER, Body::empty()));
             let session = Session::new(h1(&cfg, Instant::now()), cfg, entry.capacity());

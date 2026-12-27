@@ -456,9 +456,16 @@ impl ClientHandshake {
         &self,
         source: Arc<dyn EntropySource>,
     ) -> Result<Connection, crate::WsError> {
-        Ok(self
-            .settings
-            .apply(Connection::try_client_with_entropy(source)?))
+        self.numbered_connection(source, 0)
+    }
+
+    pub(crate) fn numbered_connection(
+        &self,
+        source: Arc<dyn EntropySource>,
+        id: u64,
+    ) -> Result<Connection, crate::WsError> {
+        let connection = Connection::numbered_client(source, id)?;
+        Ok(self.settings.apply(connection))
     }
 }
 /// Header names only: extra headers carry credentials (`Authorization`,

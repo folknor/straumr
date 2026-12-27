@@ -41,7 +41,7 @@ use super::{
 };
 use crate::{
     Cancelled, ConnectionError, EventSink, InvalidSetting, ListenerEvent, Phase, Security, Streak,
-    admission::{AcceptBackoff, AdmissionQueue, Demand, Places, Stage},
+    admission::{AcceptBackoff, AdmissionQueue, Demand, Places, Stage, Victim},
     blocking::transport::lingering,
     events::{Counts, Failing, next_connection_id},
     exchange::Goodbye,
@@ -50,6 +50,7 @@ use crate::{
 };
 use futures_lite::FutureExt as _;
 use std::{
+    collections::HashMap,
     future::{Future, pending, poll_fn},
     io,
     pin::Pin,
@@ -84,11 +85,13 @@ impl Pressure {
 
     /// Have connections make room for whoever waits. Which ones, and when to ask
     /// again, if those are not enough.
-    fn evict(&self, demand: Option<Demand>, limit: usize, now: Instant) -> (Vec<u64>, Deadline) {
+    fn evict(&self, demand: Option<Demand>, limit: usize, now: Instant) -> (Vec<Victim>, Deadline) {
         let mut places = self.lock();
         let (victims, next) = places.evict(demand, limit, now);
-        for &id in &victims {
-            let wake = places.holder(id).expect("selected under registry lock");
+        for victim in &victims {
+            let wake = places
+                .holder(victim.id)
+                .expect("selected under registry lock");
             wake.notify_one();
         }
         (victims, next)
@@ -98,13 +101,13 @@ impl Pressure {
 #[cfg(test)]
 pub(super) fn evict_idle_connection() {
     let pressure = Arc::new(Pressure::default());
-    let held = Held::admit(Arc::clone(&pressure), 1, crate::clock::system());
+    let held = Held::admit(Arc::clone(&pressure), (1, 3), crate::clock::system());
     let now = Instant::now();
     assert!(held.enter(Stage::Idle(now)));
     let mut pending = AdmissionQueue::new(crate::Admission::default(), None);
     pending.push(now, ()).unwrap();
     let (evicted, _) = pressure.evict(pending.demand(), 1, now);
-    EventSink::default().evicted(evicted);
+    EventSink::default().evicted(&evicted);
     assert!(held.evicted());
 }
 
@@ -118,10 +121,10 @@ struct Held {
 }
 
 impl Held {
-    fn admit(pressure: Arc<Pressure>, id: u64, clock: Arc<dyn Clock>) -> Self {
+    fn admit(pressure: Arc<Pressure>, (id, listener): (u64, usize), clock: Arc<dyn Clock>) -> Self {
         let wake = Arc::default();
         let now = clock.now();
-        pressure.lock().admit(id, now, Arc::clone(&wake));
+        pressure.lock().admit(id, listener, now, Arc::clone(&wake));
         Self {
             pressure,
             id,
@@ -889,7 +892,7 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> Result<Option<Handoff<S>>, ConnectionError> {
     let clock = own_clock(&mut cfg);
     // Nobody waits for the place of a connection without a listener.
-    let place = Held::admit(Arc::default(), info.id, Arc::clone(&clock));
+    let place = Held::admit(Arc::default(), (info.id, info.listener), Arc::clone(&clock));
     let whose = Whose {
         events: events.weak(),
         ..info.whose()
@@ -957,6 +960,7 @@ impl App {
         self.layer(move |req, next| async move {
             let clock = Arc::clone(&next.clock);
             let deadline = Deadline::after(clock.now(), budget);
+            let (id, listener) = (req.info.id, req.info.listener);
             if !deadline.passed(clock.now())
                 && let Some(reply) = within(&clock, deadline, next.run(req)).await
                 && !deadline.passed(clock.now())
@@ -964,7 +968,10 @@ impl App {
                 return reply;
             }
             // diagnostics only: a layer has no server, and `Reply::timed_out` tells the others.
-            straumr_diagnostics::report!(straumr_diagnostics::Event::ServerRequestTimeout);
+            straumr_diagnostics::report!(straumr_diagnostics::Event::ServerRequestTimeout {
+                id,
+                listener
+            });
             super::Reply::late()
         });
     }
@@ -1246,7 +1253,7 @@ impl Server {
         self.events.emit(ListenerEvent::Listening {
             listeners: on.collect(),
         });
-        let mut tasks = JoinSet::new();
+        let mut tasks = Tasks::default();
         // Closed once no request has a task any more.
         let (alive, requests) = async_channel::bounded(1);
         let cut = Arc::new(OnceLock::new());
@@ -1275,20 +1282,10 @@ impl Server {
         let mut cursor = 0;
         let mut alarm = alarm_of(&clock);
         let reject = |(_, peer, listener, id, _)| self.reject(id, peer, listener);
-        let ended = |result: Result<(), tokio::task::JoinError>| {
-            if let Err(error) = result {
-                // Or it was aborted.
-                if error.is_panic() {
-                    self.events.emit(ListenerEvent::TaskPanicked);
-                }
-                // With what it panicked with.
-                discard(error);
-            }
-        };
         let result = loop {
             let now = pending.expire(|| clock.now(), reject);
             let (evicted, next) = pressure.evict(pending.demand(), limit, now);
-            self.events.evicted(evicted);
+            self.events.evicted(&evicted);
             alarm.set(pending.next_deadline().min(next));
             // real-time: what the system had run out of comes back by its own.
             let now = Instant::now();
@@ -1301,10 +1298,7 @@ impl Server {
             let (stream, peer, listener, id, start) = tokio::select! {
                 biased;
                 _ = &mut shutdown => break Ok(()),
-                joined = tasks.join_next(), if !tasks.is_empty() => {
-                    joined.into_iter().for_each(ended);
-                    continue;
-                },
+                _ = tasks.join_next(&self.events), if !tasks.is_empty() => continue,
                 _ = poll_fn(|cx| alarm.poll(cx)) => continue,
                 _ = std::future::ready(()), if !pending.is_empty() && free() != 0 => {
                     let Some((stream, peer, listener, id, start)) = pending.admit(free(), || clock.now(), reject) else {
@@ -1385,7 +1379,7 @@ impl Server {
                 http2: cfg.http2.is_some(),
             };
             // Before the task, which may be dropped without ever running.
-            let place = Held::admit(Arc::clone(&pressure), id, Arc::clone(&clock));
+            let place = Held::admit(Arc::clone(&pressure), (id, listener), Arc::clone(&clock));
             let accept = Arc::clone(&accept);
             let threads = Threads::clone(&threads);
             let ends = Arc::new(Ends {
@@ -1394,7 +1388,7 @@ impl Server {
             });
             let alive = alive.clone();
             let tcp = self.config.transport.tcp;
-            tasks.spawn(async move {
+            tasks.spawn((id, peer, listener), async move {
                 let place = place;
                 // For as long as there may be something to report.
                 let _events = events;
@@ -1499,23 +1493,17 @@ impl Server {
         self.events.emit(ListenerEvent::Stopping { forced: false });
         let drained = Deadline::after(clock.now(), self.admission.drain_timeout);
         within(&clock, drained, async {
-            while let Some(result) = tasks.join_next().await {
-                ended(result);
-            }
+            while tasks.join_next(&self.events).await {}
         })
         .await;
         // Some may be done that nobody has looked at in time.
-        while let Some(result) = tasks.try_join_next() {
-            ended(result);
-        }
+        while tasks.try_join_next(&self.events) {}
         if !tasks.is_empty() {
             ending.force();
             ending.drained(tasks.len());
             let _first = cut.set(Cancelled::DrainExpired);
-            tasks.abort_all();
-            while let Some(result) = tasks.join_next().await {
-                ended(result);
-            }
+            tasks.running.abort_all();
+            while tasks.join_next(&self.events).await {}
         } else {
             ending.drained(0);
         }
@@ -1524,6 +1512,62 @@ impl Server {
         drop(alive);
         let _closed = requests.recv().await;
         result
+    }
+}
+/// The tasks of the connections, and whose each is: of one that has panicked nothing is left
+/// but its number in the runtime.
+#[derive(Default)]
+struct Tasks {
+    running: JoinSet<()>,
+    whose: HashMap<tokio::task::Id, (u64, Peer, usize)>,
+}
+impl Tasks {
+    fn len(&self) -> usize {
+        self.running.len()
+    }
+    fn is_empty(&self) -> bool {
+        self.running.is_empty()
+    }
+    fn spawn(
+        &mut self,
+        whose: (u64, Peer, usize),
+        connection: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let task = self.running.spawn(connection).id();
+        self.whose.insert(task, whose);
+    }
+    /// Waits for the next that is over. False if there is none.
+    async fn join_next(&mut self, events: &EventSink) -> bool {
+        let joined = self.running.join_next_with_id().await;
+        self.ended(joined, events)
+    }
+    fn try_join_next(&mut self, events: &EventSink) -> bool {
+        let joined = self.running.try_join_next_with_id();
+        self.ended(joined, events)
+    }
+    fn ended(
+        &mut self,
+        joined: Option<Result<(tokio::task::Id, ()), tokio::task::JoinError>>,
+        events: &EventSink,
+    ) -> bool {
+        let Some(joined) = joined else {
+            return false;
+        };
+        let task = match &joined {
+            Ok((task, ())) => *task,
+            Err(error) => error.id(),
+        };
+        let whose = self.whose.remove(&task);
+        if let Err(error) = joined {
+            // Or it was aborted.
+            if error.is_panic() {
+                let (id, peer, listener) = whose.unwrap_or_default();
+                events.emit(ListenerEvent::TaskPanicked { id, peer, listener });
+            }
+            // With what it panicked with.
+            discard(error);
+        }
+        true
     }
 }
 /// What an accept hook returned.
@@ -1805,7 +1849,7 @@ async fn a_reply_that_waits_for_its_end_is_not_over() {
     let (app, old) = unmeasured();
     let measured = b"GET /none HTTP/1.0\r\n\r\n";
     for (input, expected) in [(old, Phase::Response), (measured, Phase::Linger)] {
-        let place = Held::admit(Arc::default(), 1, system());
+        let place = Held::admit(Arc::default(), (1, 0), system());
         let (mut phase, mut ended) = (Phase::Setup, None);
         let host = Host {
             total: Deadline::NEVER,
@@ -2133,7 +2177,7 @@ async fn an_interruption_is_no_error_to_http2() {
         }
     }
     let info = ContextInfo::default();
-    let place = Held::admit(Arc::default(), info.id, system());
+    let place = Held::admit(Arc::default(), (info.id, info.listener), system());
     let (_sender, stop) = watch::channel(false);
     let mut socket = Socket {
         stream: Some(Fickle(false)),
@@ -2166,7 +2210,7 @@ async fn an_interruption_is_no_error_to_http2() {
 #[tokio::test]
 async fn idle_buffers_expire_even_with_empty_lines_ready() {
     let info = ContextInfo::default();
-    let place = Held::admit(Arc::default(), info.id, system());
+    let place = Held::admit(Arc::default(), (info.id, info.listener), system());
     let (_sender, stop) = watch::channel(false);
     let mut socket = Socket {
         stream: Some(tokio::io::join(&b"\r\n"[..], tokio::io::sink())),

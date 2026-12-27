@@ -556,7 +556,7 @@ const FOR_NOW: Found = Err(Unresolved::ForNow);
 /// without knowing. In between nobody asks, and each load and call says what it lacked.
 #[test]
 fn a_name_that_nobody_can_say_anything_about_is_asked_for_after_a_pause() {
-    let lacks = |loading| (loading, Shortage::NameLookup);
+    let lacks = |loading| (loading, Shortage::NameUnavailable);
     let both = format!(
         "{LOADED} var find = FindProxyForURL;
         FindProxyForURL = function () {{ return find() + isResolvable('office'); }};"

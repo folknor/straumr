@@ -41,6 +41,7 @@ mod name_constraints;
 mod platform_staples;
 mod policy;
 mod revocation;
+mod rule;
 pub(super) mod search;
 mod store;
 #[cfg(test)]

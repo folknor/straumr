@@ -1,0 +1,196 @@
+#![cfg(all(feature = "high-level-client", feature = "tokio"))]
+//! What is told of the dials of a pool, and by which number the caller finds it. The observer is
+//! one for the whole process, so this has a test binary of its own.
+
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use straumr_diagnostics::{
+    Event, EventSubject, HttpDialStage as Stage, HttpFailure, HttpRetirement as Retirement,
+};
+use straumr_http::{
+    Client, Config, Connect, ConnectStage, Connector, Error, ErrorKind, ProtocolPolicy, Request,
+    Resolve, Resolver, Target, socket::DialError,
+};
+use straumr_test_support::{ClosedPort, patience};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::Semaphore,
+};
+
+static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
+
+fn told() -> Vec<Event> {
+    std::mem::take(&mut *EVENTS.lock().unwrap())
+}
+
+fn client(change: impl FnOnce(&mut Config)) -> Client {
+    let mut config = Config {
+        total_timeout: Duration::from_secs(10),
+        ..Config::default()
+    };
+    change(&mut config);
+    Client::tokio(config)
+}
+
+fn get(url: &str) -> Request {
+    Request::get(url).unwrap()
+}
+
+#[tokio::test]
+async fn a_dial_is_told_by_the_number_that_its_callers_get() {
+    straumr_diagnostics::set_observer(|event| EVENTS.lock().unwrap().push(event)).unwrap();
+    every_address_refuses().await;
+    a_failure_that_two_share().await;
+    a_dial_that_is_given_up().await;
+    an_origin_that_makes_room().await;
+}
+
+struct Both(Vec<SocketAddr>);
+impl Resolver for Both {
+    fn resolve(&self, _: &str, _: u16) -> Resolve {
+        let list = self.0.clone();
+        Box::pin(async move { Ok(list) })
+    }
+}
+
+async fn every_address_refuses() {
+    let (one, two) = (ClosedPort::new(), ClosedPort::new());
+    let both = Both(vec![one.address(), two.address()]);
+    let client = client(|config| config.resolver = Some(Arc::new(both)));
+    let error = client.send(get("http://a.test/")).await.err().unwrap();
+    assert_eq!(error.connect_stage(), Some(ConnectStage::Dial));
+    let connection = error.connection().unwrap();
+    let failed = Event::HttpDialFailed {
+        connection,
+        stage: Some(Stage::Dial),
+        cause: HttpFailure::Unreachable(std::io::ErrorKind::ConnectionRefused),
+    };
+    assert_eq!(failed.subject(), Some(EventSubject::Connection(connection)));
+    assert_eq!(told(), [Event::HttpAlternateAddress { connection }, failed]);
+}
+
+/// Fails once it is let go, and keeps the number that it was given.
+struct Fails {
+    go: Semaphore,
+    given: Mutex<Vec<u64>>,
+}
+impl Connector for Fails {
+    fn connect(&self, target: Target) -> Connect<'_> {
+        self.given.lock().unwrap().push(target.context.connection());
+        Box::pin(async {
+            self.go.acquire().await.unwrap().forget();
+            let silent = DialError::Silent(std::io::ErrorKind::TimedOut.into());
+            Err(Error::with_source(ErrorKind::Connect, silent))
+        })
+    }
+}
+
+fn failing() -> Arc<Fails> {
+    Arc::new(Fails {
+        go: Semaphore::new(0),
+        given: Mutex::default(),
+    })
+}
+
+async fn a_failure_that_two_share() {
+    let connector = failing();
+    let client = client(|config| {
+        config.connector = Arc::<Fails>::clone(&connector);
+        config.protocol = ProtocolPolicy::Http2PriorKnowledgeOnHttp;
+    });
+    let (one, two, ()) = tokio::join!(
+        client.send(get("http://a.test/1")),
+        client.send(get("http://a.test/2")),
+        async { connector.go.add_permits(1) },
+    );
+    let [connection] = connector.given.lock().unwrap()[..] else {
+        panic!("one dial for both")
+    };
+    for error in [one.err().unwrap(), two.err().unwrap()] {
+        assert_eq!(error.kind(), ErrorKind::Connect);
+        assert_eq!(error.connection(), Some(connection));
+    }
+    let failed = Event::HttpDialFailed {
+        connection,
+        // It does not say.
+        stage: None,
+        cause: HttpFailure::Silent(std::io::ErrorKind::TimedOut),
+    };
+    assert_eq!(
+        told(),
+        [failed, Event::HttpDialFailureReused { connection }]
+    );
+}
+
+/// Nobody knows what would have become of it, and only its caller hears of it.
+async fn a_dial_that_is_given_up() {
+    let connector = failing();
+    let client = client(|config| {
+        config.connector = Arc::<Fails>::clone(&connector);
+        config.total_timeout = Duration::from_millis(50);
+    });
+    let error = client.send(get("http://a.test/")).await.err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::TotalTimeout);
+    let given = connector.given.lock().unwrap().clone();
+    assert_eq!(error.connection().into_iter().collect::<Vec<_>>(), given);
+    // Whether the connector was seen to run out of time first is a matter of the moment.
+    for event in told() {
+        assert!(
+            matches!(event, Event::HttpDialFailed { connection, cause: HttpFailure::Timeout, .. }
+                if given == [connection]),
+            "{event:?}"
+        );
+    }
+}
+
+async fn an_origin_that_makes_room() {
+    let client = client(|config| config.limits.origins = 1);
+    for number in 0..2 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = async {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(peer.read_u8().await.unwrap());
+            }
+            let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+            peer.write_all(reply).await.unwrap();
+            peer
+        };
+        let (response, peer) = tokio::join!(client.send(get(&url)), server);
+        assert!(response.unwrap().bytes().await.unwrap().is_empty());
+        let mut events = told();
+        if number == 0 {
+            assert_eq!(events, []);
+        } else {
+            // The connection of before ends in a task of its own.
+            let both = async {
+                while events.len() < 2 {
+                    tokio::task::yield_now().await;
+                    events.extend(told());
+                }
+            };
+            tokio::time::timeout(patience(), both).await.unwrap();
+            assert_eq!(events[0], Event::HttpOriginEvicted { connections: 1 });
+            assert!(matches!(
+                events[1..],
+                [Event::HttpConnectionRetired {
+                    connection: 1..,
+                    reason: Retirement::EvictedForOriginLimit,
+                    failure: None,
+                    code: None,
+                }]
+            ));
+        }
+        // It stays, so that nothing but the limit ends the connection.
+        tokio::spawn(async move {
+            let mut peer = peer;
+            drop(peer.read_u8().await);
+        });
+    }
+}

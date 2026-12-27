@@ -104,7 +104,7 @@ mod testing;
 mod transport;
 
 driver_items! {
-    pub use socket::{DialOptions, Driver, Resolve, Resolver};
+    pub use socket::{DialContext, DialOptions, Driver, Resolve, Resolver};
     pub use shown::SafeDebug;
     #[doc(hidden)]
     pub use shown::known;

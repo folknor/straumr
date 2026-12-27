@@ -154,6 +154,14 @@ pub(crate) enum Polled<T> {
     Closed,
 }
 
+/// The number of a connection, a new one if it has none.
+pub(crate) fn numbered(given: u64) -> u64 {
+    match given {
+        0 => straumr_diagnostics::next_connection_id(),
+        given => given,
+    }
+}
+
 enum Endpoint {
     Server,
     Client(MaskGen),
@@ -218,6 +226,7 @@ pub struct Connection {
 impl fmt::Debug for Connection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Connection")
+            .field("id", &self.id())
             .field("role", &self.writer.role())
             .field("state", &self.state())
             .field("buffered_input", &self.reader.buffered())
@@ -228,10 +237,11 @@ impl fmt::Debug for Connection {
 }
 
 impl Connection {
-    fn with_endpoint(endpoint: Endpoint) -> Self {
+    /// `id` is zero for a connection that has no number yet.
+    fn with_endpoint(endpoint: Endpoint, id: u64) -> Self {
         Self {
             reader: Reader::default(),
-            writer: Writer::new(endpoint),
+            writer: Writer::new(endpoint, numbered(id)),
             clock: Clock::default(),
         }
     }
@@ -246,7 +256,11 @@ impl Connection {
     /// ```
     #[must_use]
     pub fn server() -> Self {
-        Self::with_endpoint(Endpoint::Server)
+        Self::numbered_server(0)
+    }
+
+    pub(crate) fn numbered_server(id: u64) -> Self {
+        Self::with_endpoint(Endpoint::Server, id)
     }
 
     /// A client connection whose masking batches come from the caller's
@@ -256,8 +270,15 @@ impl Connection {
     ///
     /// [`WsError::RandomUnavailable`] when it cannot supply the first batch.
     pub fn try_client_with_entropy(source: Arc<dyn EntropySource>) -> Result<Self, WsError> {
+        Self::numbered_client(source, 0)
+    }
+
+    pub(crate) fn numbered_client(
+        source: Arc<dyn EntropySource>,
+        id: u64,
+    ) -> Result<Self, WsError> {
         let masks = MaskGen::from_source(source)?;
-        Ok(Self::with_endpoint(Endpoint::Client(masks)))
+        Ok(Self::with_endpoint(Endpoint::Client(masks), id))
     }
 
     /// The client end, with masking keys from the operating system's
@@ -307,6 +328,21 @@ impl Connection {
     #[must_use]
     pub fn limits(&self) -> &Limits {
         &self.writer.queue.limits
+    }
+
+    /// The number that the diagnostic events about this connection have. Nothing else in the
+    /// process has it but what this is a part of: the connection that was dialled for it, or that
+    /// an HTTP server gave to [`AcceptPolicy::upgrade`](crate::AcceptPolicy::upgrade).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_ws::Connection;
+    /// assert_ne!(Connection::server().id(), Connection::server().id());
+    /// ```
+    #[must_use]
+    pub fn id(&self) -> u64 {
+        self.writer.connection()
     }
 
     /// This end's role.

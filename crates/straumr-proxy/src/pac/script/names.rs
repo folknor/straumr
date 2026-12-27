@@ -64,19 +64,28 @@ impl Names {
     }
 
     /// Every end of a lookup passes here. Otherwise one that a call has read would be
-    /// news to nobody who was loaded without it.
-    fn settle(&mut self, host: &str, end: Result<Option<Answer>, NoAnswer>) -> Option<Vec<IpAddr>> {
+    /// news to nobody who was loaded without it. If nobody knows the name, this returns why.
+    fn settle(
+        &mut self,
+        host: &str,
+        end: Result<Option<Answer>, NoAnswer>,
+    ) -> Result<Vec<IpAddr>, Shortage> {
         let (at, list) = match end {
             Ok(Some((at, Ok(list)))) => (at, list),
             Ok(Some((at, Err(Unresolved::Missing)))) => (at, Vec::new()),
             // The script had better not be loaded again before there is a new lookup.
             Ok(Some((at, Err(Unresolved::ForNow)))) => {
                 self.entries.insert(host.into(), Entry::Failed(at));
-                return None;
+                return Err(Shortage::NameUnavailable);
             }
-            Ok(Some((_, Err(Unresolved::Local))) | None) | Err(_) => {
+            // It never began.
+            Ok(None) => {
                 self.lose(host);
-                return None;
+                return Err(Shortage::NameTimeout);
+            }
+            Ok(Some((_, Err(Unresolved::Local)))) | Err(_) => {
+                self.lose(host);
+                return Err(Shortage::NameLookup);
             }
         };
         // That it does not exist is what the script had assumed.
@@ -84,7 +93,7 @@ impl Names {
         self.stale |= doubted && !list.is_empty();
         self.entries
             .insert(host.into(), Entry::Known(at, list.clone()));
-        Some(list)
+        Ok(list)
     }
 
     /// Nothing is known of the name any more, not even that it is not known. A script that
@@ -106,7 +115,8 @@ impl Names {
         }
         for (host, end) in over {
             self.entries.remove(&host);
-            self.settle(&host, end);
+            // The next question tells what it lacks.
+            let _settled = self.settle(&host, end);
         }
     }
 
@@ -237,7 +247,7 @@ pub(super) fn resolve(host: &str) -> Result<Vec<IpAddr>, Refused> {
     };
     let failed = |names: &Names| matches!(names.entries.get(host), Some(Entry::Failed(_)));
     if NAMES.with_borrow(failed) {
-        let none = unknown(Shortage::NameLookup);
+        let none = unknown(Shortage::NameUnavailable);
         spend(|_| Some(()))?;
         return Ok(none);
     }
@@ -268,18 +278,9 @@ pub(super) fn resolve(host: &str) -> Result<Vec<IpAddr>, Refused> {
                 Shortage::NameTimeout
             })
         }
-        end => {
-            let begun = !matches!(end, Ok(None));
-            NAMES
-                .with_borrow_mut(|names| names.settle(host, end))
-                .unwrap_or_else(|| {
-                    unknown(if begun {
-                        Shortage::NameLookup
-                    } else {
-                        Shortage::NameTimeout
-                    })
-                })
-        }
+        end => NAMES
+            .with_borrow_mut(|names| names.settle(host, end))
+            .unwrap_or_else(unknown),
     };
     // An exhausted evaluation deadline must never produce a false DNS predicate.
     spend(|_| Some(()))?;

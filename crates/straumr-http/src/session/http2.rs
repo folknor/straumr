@@ -18,6 +18,8 @@ pub(super) struct H2Engine {
     /// The last `GOAWAY` was one that no peer may send. The core has it in place
     /// of the one before.
     raised: bool,
+    /// For the diagnostics.
+    pub(super) connection: u64,
 }
 
 impl H2Engine {
@@ -31,6 +33,7 @@ impl H2Engine {
             ping_end: None,
             probe_bytes: 0,
             raised: false,
+            connection: 0,
         }
     }
 }
@@ -286,8 +289,11 @@ impl Engine for H2Engine {
                     },
                 )
             }
-            Event::GoAway { .. } => {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::HttpGoAway);
+            Event::GoAway { code } => {
+                straumr_diagnostics::report!(straumr_diagnostics::Event::HttpGoAway {
+                    connection: self.connection,
+                    code: code.value(),
+                });
                 Step::Retire(Retirement::GoAway)
             }
             // The server has got too many responses wrong. The requests that are
@@ -312,7 +318,9 @@ impl Engine for H2Engine {
         };
         if let Some(end) = self.ping_end {
             if end.passed(asked) {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::HttpPingTimeout);
+                straumr_diagnostics::report!(straumr_diagnostics::Event::HttpPingTimeout {
+                    connection: self.connection
+                });
                 return Err(Error::new(ErrorKind::PingTimeout));
             }
             return Ok(end);

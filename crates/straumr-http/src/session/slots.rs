@@ -20,7 +20,6 @@ pub(crate) struct Slots {
 
 #[derive(Default)]
 struct Table {
-    last: u64,
     /// Without a connection while it is being dialed.
     held: BTreeMap<u64, Option<Arc<Capacity>>>,
     /// Not empty only while every slot is held.
@@ -57,8 +56,8 @@ impl Slots {
             let mut leaving = table.held.values().flatten().filter(|c| c.leaving());
             leaving.nth(table.queue.len())?;
         }
-        table.last += 1;
-        let id = table.last;
+        // What is dialled for this slot has the number from its first step on.
+        let id = straumr_diagnostics::next_connection_id();
         if free {
             table.held.insert(id, None);
         } else {
@@ -73,8 +72,8 @@ impl Slots {
 }
 
 impl Slot {
-    #[cfg(feature = "blocking")]
-    pub(super) fn id(&self) -> u64 {
+    /// The number of the connection that it is for.
+    pub(crate) fn id(&self) -> u64 {
         self.id
     }
 
@@ -173,7 +172,7 @@ mod tests {
         let slots = Slots::new(1);
         let held = slots.claim().unwrap();
         // Its connection takes no more requests.
-        let (entry, _, _line) = Entry::open(1, None, None);
+        let (entry, _, _line) = Entry::open(1, 1, None, None);
         held.serve(entry.capacity());
         drop(entry);
         let next = slots.claim().unwrap();
@@ -193,7 +192,7 @@ mod tests {
         let dialing = slots.claim().unwrap();
         let slot = slots.claim().unwrap();
         assert!(slots.claim().is_none(), "nothing is on its way back");
-        let (entry, reservation, _line) = Entry::open(1, None, None);
+        let (entry, reservation, _line) = Entry::open(1, 1, None, None);
         slot.serve(entry.capacity());
         assert!(slots.claim().is_none(), "the connection is in use");
         drop(reservation);
@@ -227,7 +226,7 @@ mod tests {
         let slots = Slots::new(2);
         let leaving = [(); 2].map(|()| {
             let slot = slots.claim().unwrap();
-            let (entry, _, _line) = Entry::open(1, None, None);
+            let (entry, _, _line) = Entry::open(1, 1, None, None);
             slot.serve(entry.capacity());
             slot
         });

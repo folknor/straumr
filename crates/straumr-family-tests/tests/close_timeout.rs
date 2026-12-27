@@ -153,7 +153,7 @@ fn tokio_driver(role: Role, room: Room) {
 #[test]
 fn a_close_timeout_is_reported_once_and_only_for_abandoned_output() {
     straumr_diagnostics::set_observer(|event| {
-        if event == Event::WsCloseTimeout {
+        if matches!(event, Event::WsCloseTimeout { .. }) {
             REPORTED.fetch_add(1, Ordering::Relaxed);
         }
     })

@@ -36,7 +36,7 @@ use crate::limits::{RECEIVE_BUFFER, SEND_BUFFER};
 use crate::local::{BlockingFile, open_blocking_upload};
 use crate::login::Login;
 use crate::process::ProcessFailure;
-use crate::session::Session;
+use crate::session::{Session, next_id};
 use crate::ssh::{SshConfig, ValidatedSshConfig};
 use crate::transport::{Blocking, StepError, Transport, TransportEnd, checked_read, checked_write};
 use crate::types::{
@@ -76,6 +76,8 @@ struct State {
 
 #[derive(Default)]
 struct Shared {
+    /// The number of the session.
+    session: u64,
     state: Lock<State>,
     changed: Signal,
 }
@@ -177,7 +179,7 @@ impl Shared {
                 .unwrap_or(Ok(0))
                 .and_then(|count| checked_read(count, buf.len()))
                 .unwrap_or_else(|error| {
-                    failure = Some(PipeFailure::new(PipeOp::ReadOutput, error));
+                    failure = Some(PipeFailure::new(self.session, PipeOp::ReadOutput, error));
                     0
                 });
             let mut state = self.lock();
@@ -259,7 +261,7 @@ impl Shared {
             }
             let count = result
                 .and_then(|n| checked_write(n, part.len()))
-                .map_err(|error| PipeFailure::new(PipeOp::WriteInput, error))?;
+                .map_err(|error| PipeFailure::new(self.session, PipeOp::WriteInput, error))?;
             rest = &rest[count..];
             self.tell(|state| {
                 state.writing = 0;
@@ -268,7 +270,7 @@ impl Shared {
         }
         self.attempt(|state| state.stop || state.output_stopped, || to.flush())
             .unwrap_or(Ok(()))
-            .map_err(|error| PipeFailure::new(PipeOp::FlushInput, error))
+            .map_err(|error| PipeFailure::new(self.session, PipeOp::FlushInput, error))
     }
 
     /// Collect the child's stderr into `tail` until it ends or the session stops.
@@ -436,8 +438,11 @@ struct Pipes {
 
 impl Pipes {
     /// Without threads or a process yet. Dropping it stops what was started.
-    fn new(clock: Arc<dyn Clock>) -> Self {
-        let shared = Arc::new(Shared::default());
+    fn new(clock: Arc<dyn Clock>, session: u64) -> Self {
+        let shared = Arc::new(Shared {
+            session,
+            ..Shared::default()
+        });
         Self {
             timer: Timer::new(clock, Waker::from(Arc::clone(&shared))),
             shared,
@@ -597,7 +602,7 @@ impl Pipes {
         if crate::process::retire(&stderr) {
             return None;
         }
-        crate::process::stop(reaper, child)
+        crate::process::stop(reaper, child, self.shared.session)
     }
 }
 
@@ -608,6 +613,10 @@ impl Drop for Pipes {
 }
 
 impl Transport for Pipes {
+    fn session(&self) -> u64 {
+        self.shared.session
+    }
+
     fn now(&self) -> Instant {
         self.timer.now()
     }
@@ -688,7 +697,7 @@ impl Transport for Pipes {
     fn known_failure(&mut self) -> Failure {
         let mut failure = match &mut self.process {
             Some(process) => process.observe().last_words(),
-            None => Failure::default(),
+            None => Failure::of(self.shared.session),
         };
         // Before stopping, which can make the threads fail as well.
         let own = self.shared.lock().failure.clone();
@@ -882,8 +891,9 @@ impl Sftp {
         default_program: bool,
     ) -> Result<Self> {
         let collects = stderr.is_none();
-        let tail = Arc::new(Lock::new(ProcessFailure::new(collects, login)));
-        let mut pipes = Pipes::new(clock);
+        let session = next_id();
+        let tail = Arc::new(Lock::new(ProcessFailure::new(session, collects, login)));
+        let mut pipes = Pipes::new(clock, session);
         let reaper = crate::process::reaper()?;
         let collector = collects.then(|| pipes.start_collector(&tail)).transpose()?;
         let (reader, writer) = pipes.start_io()?;
@@ -967,7 +977,7 @@ impl Sftp {
         options: SessionOptions,
     ) -> Result<Self> {
         let (clock, deadline) = begin(&options);
-        let mut pipes = Pipes::new(clock);
+        let mut pipes = Pipes::new(clock, next_id());
         if let Some(interrupt) = interrupt {
             pipes.interrupt = Some(worker(INTERRUPT_THREAD, move |()| interrupt())?);
         }
@@ -1043,6 +1053,7 @@ impl Sftp {
 impl std::fmt::Debug for Sftp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Sftp")
+            .field("session", &self.session())
             .field("usable", &self.is_usable())
             .finish_non_exhaustive()
     }
@@ -1100,7 +1111,7 @@ mod thread_tests {
             let mut session = Session::new();
             session.take_output();
             assert!(session.receive_input(VERSION).is_ok());
-            let mut pipes = Pipes::new(Arc::new(SystemClock));
+            let mut pipes = Pipes::new(Arc::new(SystemClock), 1);
             pipes.shared.lock().received = rest.to_vec();
             assert!(pipes.take_end(&mut session).is_none());
             pipes.shared.lock().read_ended = true;
@@ -1317,8 +1328,8 @@ mod tests {
 
         // Collected, left to a file, and stopped before the pipe was handed over.
         for (piped, given) in [(true, true), (false, false), (true, false)] {
-            let tail = Arc::new(Lock::new(ProcessFailure::new(piped, None)));
-            let mut pipes = Pipes::new(Arc::new(SystemClock));
+            let tail = Arc::new(Lock::new(ProcessFailure::new(1, piped, None)));
+            let mut pipes = Pipes::new(Arc::new(SystemClock), 1);
             let collector = piped.then(|| pipes.start_collector(&tail).unwrap());
             let file = (!piped).then(|| File::create(scratch.path().join("log")).unwrap());
             let mut command = straumr_test_support::require_peer("sleep");

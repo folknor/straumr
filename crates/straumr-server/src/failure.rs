@@ -448,9 +448,9 @@ pub enum FailureCause {
     Cancelled(Cancelled),
     /// The connection broke.
     Transport,
-    /// TLS with the client failed. The error says who refused what. A
+    /// TLS with the client failed, and how. The error beside it says it in full. A
     /// transport that was cut off is [`Transport`](Self::Transport).
-    Tls,
+    Tls(straumr_diagnostics::TlsFailure),
     /// The application's own: the error of a handler, a reply that cannot be
     /// sent, or a reply's body whose source failed, had another length or was
     /// silent for too long. Whatever code that has taken the connection over
@@ -479,7 +479,7 @@ impl FailureCause {
             Self::Limit | Self::OverLimit(_) => ServerCause::Limit,
             Self::Cancelled(_) => ServerCause::Cancelled,
             Self::Transport => ServerCause::Transport,
-            Self::Tls => ServerCause::Tls,
+            Self::Tls(failure) => ServerCause::Tls(*failure),
             Self::Application => ServerCause::Application,
             Self::Internal => ServerCause::Internal,
         }
@@ -503,8 +503,9 @@ impl FailureCause {
         #[cfg(feature = "tls")]
         {
             use straumr_tls::tls;
-            if tls::Error::of(error).is_some_and(|e| !matches!(e, tls::Error::Truncated)) {
-                return Self::Tls;
+            match tls::Error::of(error) {
+                Some(tls::Error::Truncated) | None => {}
+                Some(error) => return Self::Tls(error.diagnostic()),
             }
         }
         // The system's own timeouts as well, and those that have ended a stream,

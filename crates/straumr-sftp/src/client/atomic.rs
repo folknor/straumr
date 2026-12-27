@@ -106,6 +106,7 @@ impl<T: Transport> Client<T> {
         };
         if leftover != Leftover::None {
             straumr_diagnostics::report!(straumr_diagnostics::Event::SftpUploadTemporaryRetained {
+                session: self.session.id(),
                 confirmed: leftover == Leftover::Present
             });
         }

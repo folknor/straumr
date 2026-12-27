@@ -775,21 +775,30 @@ impl AcceptPolicy {
         &self.settings.limits
     }
 
-    /// A server [`Connection`] with this policy's limits and timeouts: for
+    /// The server [`Connection`] of a request, with this policy's limits and timeouts: for
     /// an HTTP server that wrote the `101` itself, after
-    /// [`check`](Self::check).
+    /// [`check`](Self::check). It has the [number](ServerHandshake::connection) of the request.
     ///
     /// # Examples
     ///
     /// ```
-    /// use straumr_ws::{AcceptPolicy, Limits};
+    /// use straumr_ws::{AcceptPolicy, Limits, ServerHandshake};
     ///
+    /// let request = ServerHandshake::from_request(&straumr_ws::Method::GET, "/", [
+    ///     ("Host", &b"a"[..]), ("Upgrade", b"websocket"), ("Connection", b"Upgrade"),
+    ///     ("Sec-WebSocket-Version", b"13"), ("Sec-WebSocket-Key", b"dGhlIHNhbXBsZSBub25jZQ=="),
+    /// ])?;
     /// let policy = AcceptPolicy::new().with_limits(Limits::new().with_max_message(64 * 1024));
-    /// assert_eq!(policy.connection().limits().max_message(), 64 * 1024);
+    /// policy.check(&request)?;
+    /// let connection = policy.connection(&request);
+    /// assert_eq!(connection.limits().max_message(), 64 * 1024);
+    /// assert_eq!(connection.id(), request.connection());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     #[must_use]
-    pub fn connection(&self) -> Connection {
-        self.settings.apply(Connection::server())
+    pub fn connection(&self, request: &ServerHandshake) -> Connection {
+        let connection = Connection::numbered_server(request.connection());
+        self.settings.apply(connection)
     }
 
     /// Decides on a validated request without writing anything: for an
@@ -823,7 +832,7 @@ impl AcceptPolicy {
         handshake: &'h ServerHandshake,
     ) -> Result<Decision<'h>, RequestRefusal> {
         self.judge(handshake).map_err(|cause| {
-            crate::reports::Report::Refused(cause).send();
+            crate::reports::Report::Refused(cause).send(handshake.connection());
             RequestRefusal::Policy(cause)
         })
     }

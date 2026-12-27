@@ -178,6 +178,67 @@ fn each_kind_of_refusal_of_a_server_is_told_once() {
     }
 }
 
+/// The list alone is refused before there is anything to look at, by either side and in either
+/// version. An empty one is a refusal only where TLS 1.2 lets a server send it: in TLS 1.3 it is
+/// a fault of the message, and a client may have nothing to show.
+#[test]
+fn a_list_that_is_refused_unread_is_told_once() {
+    use crate::tls::pki::MAX_CERTIFICATE_ENTRIES;
+    let ca = CaFixture::new(b"told-list-ca");
+    let (leaf, key) = ca.issue(b"told-list", HOST, 2, &validity());
+    let long = Identity::unchecked(vec![leaf.clone(); MAX_CERTIFICATE_ENTRIES + 1], key.clone());
+    let own = Identity::new(vec![leaf.clone()], key.clone()).unwrap();
+    for v in [V12, V13] {
+        for refuses in [TlsRole::Client, TlsRole::Server] {
+            let client_refuses = refuses == TlsRole::Client;
+            let sent = |by_server| {
+                if by_server == client_refuses {
+                    &long
+                } else {
+                    &own
+                }
+            };
+            let server = server_builder(v, v, vec![leaf.clone()], key.clone())
+                .identity(sent(true).clone())
+                .client_auth(ClientAuth::new(ca.roots(), true).unwrap())
+                .verification_time(now())
+                .build()
+                .unwrap();
+            let client = unverifying_client(v, v)
+                .identity(sent(false).clone())
+                .build()
+                .unwrap();
+            let (out, events) = observed(|| {
+                let mut client = Connection::client(&client).unwrap();
+                run(&mut client, &mut Connection::server(&server))
+            });
+            let error = if client_refuses {
+                out.client.unwrap_err()
+            } else {
+                out.server.unwrap_err()
+            };
+            assert_eq!(refused_once(&events, refuses, &error), []);
+            let refusal = error.certificate().unwrap();
+            assert_eq!(refusal.reason().diagnostic(), Cause::CertificateCountLimit);
+        }
+    }
+}
+
+/// No server of this crate can be made to send that.
+#[test]
+fn a_tls12_server_without_a_certificate_is_told() {
+    use crate::tls::conn::peer::server_chain12;
+    let (result, events) = observed(|| server_chain12(&[0, 0, 0]));
+    let error = result.unwrap_err();
+    assert_eq!(refused_once(&events, TlsRole::Client, &error), []);
+    let refusal = error.certificate().unwrap();
+    assert_eq!(refusal.reason().diagnostic(), Cause::Missing);
+    // What is no list is no certificate that was refused either.
+    let (result, events) = observed(|| server_chain12(&[0, 0]));
+    assert!(result.unwrap_err().certificate().is_none());
+    assert_eq!(events, []);
+}
+
 /// Decided after the search, and only TLS 1.3 has it.
 #[test]
 fn an_unreadable_stapled_crl_is_told() {
@@ -391,7 +452,11 @@ fn a_long_chain_of_junk_does_not_hide_the_end() {
         let Event::TlsCertificateRejected { index, cause, .. } = *event else {
             panic!("{event:?}");
         };
-        assert_eq!((index, cause), (at + 1, Cause::Malformed));
+        let rule = straumr_diagnostics::CertificateFault {
+            field: None,
+            rule: "Der.Truncated",
+        };
+        assert_eq!((index, cause), (at + 1, Cause::Malformed(rule)));
     }
 
     let name = crate::tls::ReferenceName::parse(HOST).unwrap();

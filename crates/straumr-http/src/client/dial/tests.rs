@@ -154,6 +154,7 @@ impl Scene {
                 },
                 stage: None,
                 connects: Arc::default(),
+                dial: 0,
             };
             let route = Route::Configured(None);
             client
@@ -295,6 +296,7 @@ async fn a_total_timeout_says_how_far_the_dial_came_without_its_caller() {
     let error = first.await.err().unwrap();
     assert_eq!(error.kind(), ErrorKind::TotalTimeout);
     assert_eq!(error.connect_stage(), Some(ConnectStage::Connector));
+    assert!(error.connection().is_some(), "that of its dial");
 }
 
 /// A connector that is not ready is left alone, however long it takes.

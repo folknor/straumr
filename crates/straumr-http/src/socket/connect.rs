@@ -40,6 +40,19 @@ pub enum DialError {
 }
 
 impl DialError {
+    /// The same in the words of the diagnostics.
+    #[doc(hidden)]
+    pub fn diagnostic(&self) -> straumr_diagnostics::HttpFailure {
+        use straumr_diagnostics::HttpFailure as Failure;
+        match self {
+            Self::Local(error) => Failure::Local(Some(error.kind())),
+            Self::NoRoute(error) => Failure::NoRoute(error.kind()),
+            Self::Unreachable(error) => Failure::Unreachable(error.kind()),
+            Self::Silent(error) => Failure::Silent(error.kind()),
+            Self::Expired => Failure::Timeout,
+        }
+    }
+
     /// Classify what the system reported for a socket or a lookup.
     fn of_system(e: io::Error) -> Self {
         match e.kind() {

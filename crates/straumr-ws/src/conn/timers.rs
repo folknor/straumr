@@ -356,7 +356,7 @@ impl Connection {
         }
         if self.write_overdue(begun) {
             self.output_moved();
-            crate::reports::Report::WriteTimeout.send();
+            crate::reports::Report::WriteTimeout.send(self.id());
             return true;
         }
         let begun = ClockMillis::new(ceil_millis(begun));

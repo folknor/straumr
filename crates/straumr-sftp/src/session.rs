@@ -272,7 +272,7 @@ struct Pending {
 
 /// The client side of one SFTP connection.
 pub struct Session {
-    identity: u64,
+    id: u64,
     decoder: Decoder,
     output: Vec<u8>,
     written: usize,
@@ -292,6 +292,7 @@ pub struct Session {
 impl fmt::Debug for Session {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Session")
+            .field("id", &self.id)
             .field("output", &Hidden(self.output.len()))
             .field("written", &self.written)
             .field("sent", &self.sent)
@@ -309,6 +310,12 @@ impl Default for Session {
     }
 }
 
+/// The number for one more session. The first is one, and zero is none.
+pub(crate) fn next_id() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
+}
+
 /// Only a failed receive can supply the session error of a transport.
 pub(crate) struct ReceiveError(Error);
 
@@ -321,11 +328,15 @@ impl ReceiveError {
 impl Session {
     /// A session whose opening message waits in [`Session::output`].
     pub fn new() -> Self {
-        static NEXT_IDENTITY: AtomicU64 = AtomicU64::new(0);
+        Self::numbered(next_id())
+    }
+
+    /// The same for a session whose number is known already, from [`next_id`].
+    pub(crate) fn numbered(id: u64) -> Self {
         let output = proto::init();
         Self {
             opening: output.len() as u64,
-            identity: NEXT_IDENTITY.fetch_add(1, Ordering::Relaxed),
+            id,
             decoder: Decoder::default(),
             output,
             written: 0,
@@ -339,8 +350,10 @@ impl Session {
         }
     }
 
-    pub(crate) fn identity(&self) -> u64 {
-        self.identity
+    /// The number of this session, which no other in the process has. The diagnostic events
+    /// about it have the same, and so does [`Error::session`].
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     /// Whether this session can continue exchanging messages.
@@ -427,7 +440,7 @@ impl Session {
         let (number, end) = self.queue(&call.request, call.expect, false)?;
         Ok(Ticket {
             number,
-            session: self.identity,
+            session: self.id,
             end,
             operation: call.request.operation(),
             project: call.project,
@@ -494,7 +507,9 @@ impl Session {
         if self.ended {
             return Err(Error::Disconnected);
         }
-        let result = self.receive_inner(bytes);
+        let result = self
+            .receive_inner(bytes)
+            .map_err(|error| error.in_session(self.id));
         self.ended = result.is_err();
         result
     }
@@ -578,7 +593,9 @@ impl Session {
             && let Answer::Status(status) = &answer
             && status.code != StatusCode::Ok
         {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::SftpCloseRefused);
+            straumr_diagnostics::report!(straumr_diagnostics::Event::SftpCloseRefused {
+                session: self.id
+            });
         }
         self.pending.remove(&id);
         if abandoned {
@@ -603,7 +620,7 @@ impl Session {
     }
 
     fn remove_reply<R>(&mut self, id: Ticket<R>) -> Option<std::result::Result<Answer, Status>> {
-        if id.session != self.identity || self.replies.get(&id.number)?.0 != id.end {
+        if id.session != self.id || self.replies.get(&id.number)?.0 != id.end {
             return None;
         }
         self.replies

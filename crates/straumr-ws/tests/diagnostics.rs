@@ -2,7 +2,7 @@
 mod common;
 
 use std::{cell::RefCell, time::Duration};
-use straumr_diagnostics::{Event, Level, WsFailure, set_observer};
+use straumr_diagnostics::{Event, EventSubject, Level, WsFailure, set_observer};
 use straumr_http_core::{ServerConn, ServerEvent};
 use straumr_ws::{
     AcceptPolicy, CloseCode, Connection, Keepalive, Limits, Millis, PolicyRefusal, RequestRefusal,
@@ -17,6 +17,14 @@ fn expect(events: &[Event]) {
     assert_eq!(EVENTS.take(), events);
     for event in events {
         assert_eq!(event.level(), Level::Debug);
+    }
+}
+
+/// The number of the connection that the only event is about.
+fn number() -> u64 {
+    match EVENTS.with_borrow(|events| events[0].subject()) {
+        Some(EventSubject::Connection(number)) => number,
+        subject => panic!("{subject:?}"),
     }
 }
 
@@ -43,13 +51,21 @@ fn policy() {
             hosts.check(&request).unwrap_err(),
             RequestRefusal::Policy(Host)
         );
-        expect(&[Event::WsRefused { cause: Host }]);
+        expect(&[Event::WsRefused {
+            connection: request.connection(),
+            cause: Host,
+        }]);
     }
     let refused = accept(wire).unwrap_err();
     assert_eq!(refused, RequestRefusal::Policy(Origin));
     refused.write_response(&mut Vec::new());
     assert_eq!(refused.response().status(), 403);
-    expect(&[Event::WsRefused { cause: Origin }]);
+    let connection = number();
+    assert_ne!(connection, request.connection());
+    expect(&[Event::WsRefused {
+        connection,
+        cause: Origin,
+    }]);
 
     let mut http = ServerConn::new();
     assert_eq!(http.feed(wire), wire.len());
@@ -57,10 +73,14 @@ fn policy() {
         panic!("missing head")
     };
     assert_eq!(
-        strict.upgrade(&head).unwrap_err(),
+        strict.upgrade(&head, 77).unwrap_err(),
         RequestRefusal::Policy(Origin)
     );
-    expect(&[Event::WsRefused { cause: Origin }]);
+    // The HTTP server's own.
+    expect(&[Event::WsRefused {
+        connection: 77,
+        cause: Origin,
+    }]);
 
     let local = String::from_utf8(wire.to_vec())
         .unwrap()
@@ -75,6 +95,7 @@ fn policy() {
     assert!(AcceptPolicy::new().check(&request).is_ok());
     assert!(accept(local.replace("Host: a", "Host: [").as_bytes()).is_err());
     expect(&[Event::WsRefused {
+        connection: request.connection(),
         cause: ProtocolRequired,
     }]);
 }
@@ -89,6 +110,7 @@ fn failures() {
     assert!(matches!(server.poll(), Ok(straumr_ws::Event::Closed)));
     server.wipe();
     expect(&[Event::WsFailed {
+        connection: server.id(),
         role: Role::Server,
         cause: WsFailure::Protocol,
     }]);
@@ -120,6 +142,7 @@ fn failures() {
         client.feed_eof();
         assert_eq!(client.poll().unwrap_err(), error);
         expect(&[Event::WsFailed {
+            connection: client.id(),
             role: Role::Client,
             cause,
         }]);
@@ -132,11 +155,14 @@ fn timers() {
     conn.on_time(Millis(0)).unwrap();
     assert_eq!(conn.on_time(Millis(1000)), Err(WsError::IdleTimeout));
     expect(&[Event::WsFailed {
+        connection: conn.id(),
         role: Role::Server,
         cause: WsFailure::IdleTimeout,
     }]);
     conn.on_time(Millis(6000)).unwrap();
-    expect(&[Event::WsCloseTimeout]);
+    expect(&[Event::WsCloseTimeout {
+        connection: conn.id(),
+    }]);
 
     let mut conn = Connection::server();
     conn.feed_all(&common::client_frame(2, false, b"partial"));
@@ -144,6 +170,7 @@ fn timers() {
     conn.on_time(Millis(0)).unwrap();
     assert_eq!(conn.on_time(Millis(60_000)), Err(WsError::MessageTimeout));
     expect(&[Event::WsFailed {
+        connection: conn.id(),
         role: Role::Server,
         cause: WsFailure::MessageTimeout,
     }]);

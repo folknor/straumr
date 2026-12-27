@@ -343,7 +343,8 @@ fn unknown_and_changed_host_keys_are_refused() {
         if let Event::SftpEnded { reason, .. } = event {
             ENDS.with_borrow_mut(|ends| ends.push(reason));
         }
-        if event == Event::SftpHostKeyAccepted {
+        if let Event::SftpHostKeyAccepted { session } = event {
+            assert_ne!(session, 0);
             ACCEPTED.fetch_add(1, Ordering::Relaxed);
         }
     })

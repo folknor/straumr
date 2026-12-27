@@ -225,7 +225,7 @@ fn a_tunnel_without_tls_to_the_origin_is_given_up() {
                 origin: OriginHost::from_url("https://localhost/".parse().unwrap()).unwrap(),
                 address: None,
                 preferred_protocol: Protocol::Http1,
-                options: straumr_http::DialOptions::default(),
+                context: straumr_http::DialContext::new(Default::default()),
                 driver: Driver::Blocking,
                 deadline: Cutoff::after(clock.handle(), Duration::MAX),
                 requirement: straumr_http::RouteRequirement::Any,

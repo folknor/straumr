@@ -496,7 +496,7 @@ fn every_truncated_or_extended_message_is_an_error() {
         let body = &bytes[4..];
         for length in 0..body.len() {
             match Message::decode(&body[..length]) {
-                Err(Error::Protocol(_)) => assert!(
+                Err(Error::Protocol { .. }) => assert!(
                     !shorter.contains(&length),
                     "{expected:?} may be cut to {length}"
                 ),
@@ -524,7 +524,7 @@ fn bad_lengths_are_refused_from_the_prefix_alone() {
     for length in [0, most + 1, u32::MAX] {
         let mut decoder = Decoder::default();
         let error = decoder.next_message(&mut &length.to_be_bytes()[..]);
-        assert!(matches!(error, Err(Error::Protocol(_))), "{length}");
+        assert!(matches!(error, Err(Error::Protocol { .. })), "{length}");
     }
     for length in [1, most] {
         let mut decoder = Decoder::default();
@@ -548,7 +548,7 @@ fn a_decoder_that_failed_stays_failed() {
                 }
             });
             assert!(
-                matches!(error, Some(Err(Error::Protocol(_)))),
+                matches!(error, Some(Err(Error::Protocol { .. }))),
                 "{bad:?} cut at {cut}: {error:?}"
             );
             for mut later in [&good[..], &[], &good] {
@@ -1002,7 +1002,10 @@ fn unfit_replies_end_the_session() {
         session.request(request).unwrap();
         session.take_output();
         let error = session.receive(&reply).unwrap_err();
-        assert!(matches!(error, Error::Protocol(_)), "{request:?}: {error}");
+        assert!(
+            matches!(error, Error::Protocol { .. }),
+            "{request:?}: {error}"
+        );
         assert!(!error.to_string().contains("not yet sent"));
         assert!(!session.is_usable());
         assert!(matches!(session.request(request), Err(Error::Disconnected)));
@@ -1330,7 +1333,10 @@ fn decoding_a_body_respects_the_same_packet_limit_as_the_stream() {
     let too_long = data(1, &vec![0; MAX_PACKET - 8]);
     assert!(matches!(
         Message::decode(&too_long[4..]),
-        Err(Error::Protocol(straumr_sftp::Violation::MessageLength(_)))
+        Err(Error::Protocol {
+            violation: straumr_sftp::Violation::MessageLength(_),
+            ..
+        })
     ));
 }
 

@@ -7,6 +7,13 @@
 // the boundary between awaiting in Tokio and polling once in the blocking API.
 macro_rules! shared_methods {
     ($run:ident, $adapter:ident, [$($read:tt)+], [$($write:tt)+] $(, $async:tt)?) => {
+        /// The number of this session, which no other in the process has. The diagnostic
+        /// events about it have the same, and so has [`Error::session`](crate::Error::session)
+        /// of the error that ends it.
+        pub fn session(&self) -> u64 {
+            self.client.id()
+        }
+
         /// The extensions the server listed, as name and data.
         pub fn extensions(&self) -> &$crate::proto::Extensions {
             self.client.extensions()

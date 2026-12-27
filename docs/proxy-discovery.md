@@ -82,12 +82,13 @@ its own socket options. A dynamic desktop origin is known only after a read.
 
 For failed opens, diagnostics report `ProxyLookupFailed` before a route can be
 tried and `ProxyRouteFailed` per failed attempt, including `LoginCapacity`.
-`ProxyOriginTlsFailed` has no `route` if the session could not be set up, and that of the
-connection if the handshake failed.
+`ProxyOriginTlsFailed` says that a route was open and TLS with the origin failed over it, and how. A
+policy for the origin that gives no session is only in the error, since nothing was tried.
 `ProxyForward407` reports whether the transport took the whole request and
 whether the exchange rejected a login, even with `refusals_as_responses()`.
 
-No event names a host. A `ProxyRoute` in one says which place a route has in the list that the
+No event names a host. A `ProxyRoute` in one has the number of the `connection` that is opened, by which
+the events of whatever goes over it can be found too, and says which place a route has in the list that the
 resolver gave for that connection, how long the list is, and the scheme of the proxy, or none for
 a direct route. Lists can differ from target to target, so the same place can be another proxy.
 What else is told of the settings:
@@ -464,13 +465,13 @@ say `DIRECT` if not. So while DNS is slow or broken, traffic can go past the pro
   answer uses that while it is fresh. Until then the script is told at once that the name
   does not exist, and waits no more once `dns_timeout` is over. The system's resolver decides how long it tries.
 - It can also end without an answer: no name server was there, or one had a failure or refused to say.
-  A script that asks is told that the name does not exist, and the event has the cause `NameLookup`. The
+  A script that asks is told that the name does not exist, and the event has the cause `NameUnavailable`. The
   name is asked for again by the first question that needs it after five seconds, or after
   `dns_ttl` if that is shorter. It can be sooner if the script asks for so many names that there is no room
   to remember this one, and all names are forgotten with the thread of the script: when it did not load, was
   set aside, or is not kept any longer (`PacTuning::script_ttl`). For some names a system says so each time, such as those of a
   zone whose name servers are broken. A failure for want of something on this host, such
-  as too many open files, is not remembered at all. On Unix the resolver itself often says of such
+  as too many open files, has the cause `NameLookup` and is not remembered at all. On Unix the resolver itself often says of such
   a lookup only that there is no such name. It counts as one of these if this host was seen to be
   out of descriptors or memory during it.
 - A script whose top level was told so is loaded again, without another fetch, before the
@@ -714,8 +715,8 @@ of `straumr-http`, or `with_resolver`, `with_dns_pool`, `with_attempt_delay` and
   host was seen to be out of descriptors or memory during it. On Unix the resolver itself often says of such a
   lookup only that there is no such name.
 - PAC scripts, and the fetch of one, use the system's resolver.
-- A `Network` of your own gets these settings with each request
-  (`Lookup::options`, `Dial::options`) and has to go by them itself, unless it
+- A `Network` of your own gets these settings with each request, and the number of the connection for
+  its diagnostics (`Lookup::context`, `Dial::context`), and has to go by them itself, unless it
   passes the request on to `SystemNetwork`.
 
 `ProxyConnector` without such a client uses the system's resolver, the shared

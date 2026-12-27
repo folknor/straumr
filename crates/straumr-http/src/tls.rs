@@ -3,7 +3,7 @@
 //!
 //! The HTTP drivers share this policy with the proxy and WebSocket dialers.
 //! It lives here because it loads the roots without holding up an executor,
-//! and connect reports HTTP diagnostics and enforces the offered ALPN list.
+//! and connect enforces the offered ALPN list.
 //! The TLS crate owns trust configuration and certificate verification.
 mod roots;
 
@@ -215,29 +215,24 @@ impl TlsPolicy {
     /// [`ConfigError::ManualSigner`](straumr_tls::tls::ConfigError::ManualSigner), since the
     /// drivers have nobody to ask. One with a `HandshakeSigner` is fine.
     pub async fn client(&self, name: &str, offer: &[&[u8]]) -> io::Result<TlsSession> {
-        let session = async {
-            let config = self.config(name, offer).await?;
-            if matches!(self.source, Source::Factory(_)) {
-                let expected = straumr_tls::tls::ReferenceName::parse(name)
-                    .ok_or_else(|| unusable(straumr_tls::tls::ConfigError::InvalidServerName))?;
-                if config.server_name() != Some(&expected) {
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput, WrongServerName));
-                }
-            }
-            config.check_automatic_signing().map_err(unusable)?;
-            let asked = |p: &Vec<u8>| offer.contains(&p.as_slice());
-            if !config.alpn_protocols().iter().all(asked) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    UnofferedProtocol,
-                ));
-            }
-            Connection::client(&config).map(TlsSession).map_err(invalid)
-        };
         // A factory can fail with an error about the certificate of somebody else.
-        session
-            .await
-            .inspect_err(|error| report_failure(false, error))
+        let config = self.config(name, offer).await?;
+        if matches!(self.source, Source::Factory(_)) {
+            let expected = straumr_tls::tls::ReferenceName::parse(name)
+                .ok_or_else(|| unusable(straumr_tls::tls::ConfigError::InvalidServerName))?;
+            if config.server_name() != Some(&expected) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, WrongServerName));
+            }
+        }
+        config.check_automatic_signing().map_err(unusable)?;
+        let asked = |p: &Vec<u8>| offer.contains(&p.as_slice());
+        if !config.alpn_protocols().iter().all(asked) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                UnofferedProtocol,
+            ));
+        }
+        Connection::client(&config).map(TlsSession).map_err(invalid)
     }
     /// Run the client handshake over a futures-io stream. A verifier that
     /// blocks runs off the executor. Apply the deadline to the whole future. The end of the
@@ -364,12 +359,7 @@ impl TlsSession {
         self,
         io: S,
     ) -> io::Result<TlsStream<S>> {
-        let opened = TlsStream::new_futures(io, self.0).await;
-        let mut stream = opened.inspect_err(|error| {
-            let refused = straumr_tls::tls::Error::of(error)
-                .is_some_and(|error| error.certificate().is_some());
-            report_failure(refused, error);
-        })?;
+        let mut stream = TlsStream::new_futures(io, self.0).await?;
         stream.end_before_answer();
         Ok(stream)
     }
@@ -378,13 +368,6 @@ impl TlsSession {
     pub fn into_connection(self) -> Connection {
         self.0
     }
-}
-
-fn report_failure(certificate: bool, error: &io::Error) {
-    straumr_diagnostics::report!(straumr_diagnostics::Event::HttpTlsFailed {
-        certificate,
-        kind: error.kind(),
-    });
 }
 
 fn unusable(e: straumr_tls::tls::ConfigError) -> io::Error {
@@ -506,7 +489,7 @@ mod tests {
         use crate::{Cutoff, Driver, socket};
         let long = Cutoff::after(Driver::Blocking.clock(), Duration::MAX);
         let waits = socket::Waits::default();
-        socket::DialOptions::default()
+        socket::DialContext::new(socket::DialOptions::default())
             .dial(vec![address], Driver::Blocking, &long, &waits)
             .await
             .unwrap()

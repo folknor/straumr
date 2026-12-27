@@ -70,7 +70,7 @@ impl Running {
                 } else {
                     Transport::Plain
                 }))
-                .upgrade(&req.head.view())
+                .upgrade(&req.head.view(), req.info.id)
                 .unwrap();
             let (session, tell) = (Arc::clone(&session), tell.clone());
             Reply::takeover(upgrade.into_parts().0, move |up: Upgraded<Stream>| {

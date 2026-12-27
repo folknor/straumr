@@ -37,7 +37,7 @@ use crate::error::{Failure, PipeFailure, PipeOp, Result, StopFailure};
 use crate::local::{TokioFile, open_tokio_upload};
 use crate::login::Login;
 use crate::process::ProcessFailure;
-use crate::session::Session;
+use crate::session::{Session, next_id};
 use crate::ssh::{SshConfig, ValidatedSshConfig};
 use crate::transport::{Sink, Source, StepError, Transport, TransportEnd};
 use crate::types::{
@@ -114,6 +114,8 @@ impl Process {
 }
 
 struct Pipes {
+    /// The number of the session.
+    session: u64,
     timer: Timer,
     /// Both are dropped when the session ends, which closes them, and the writer
     /// as soon as it fails.
@@ -149,8 +151,11 @@ impl Pipes {
                 // Replies to earlier requests may still come, and then the end
                 // of the other pipe. Closing this one lets the server get there.
                 Err(error) => {
-                    self.failure
-                        .get_or_insert(PipeFailure::new(PipeOp::WriteInput, error));
+                    self.failure.get_or_insert(PipeFailure::new(
+                        self.session,
+                        PipeOp::WriteInput,
+                        error,
+                    ));
                     self.write = None;
                 }
             }
@@ -159,8 +164,11 @@ impl Pipes {
             && self.unflushed
         {
             if let Err(error) = ready!(poll_again(write.as_mut().poll_flush(cx), cx)) {
-                self.failure
-                    .get_or_insert(PipeFailure::new(PipeOp::FlushInput, error));
+                self.failure.get_or_insert(PipeFailure::new(
+                    self.session,
+                    PipeOp::FlushInput,
+                    error,
+                ));
                 self.write = None;
             }
             self.unflushed = false;
@@ -170,6 +178,10 @@ impl Pipes {
 }
 
 impl Transport for Pipes {
+    fn session(&self) -> u64 {
+        self.session
+    }
+
     fn now(&self) -> Instant {
         self.timer.now()
     }
@@ -202,8 +214,11 @@ impl Transport for Pipes {
                 return Poll::Ready(session.receive_input(buf.filled()).map_err(Into::into));
             }
             Poll::Ready(Err(error)) => {
-                self.failure
-                    .get_or_insert(PipeFailure::new(PipeOp::ReadOutput, error));
+                self.failure.get_or_insert(PipeFailure::new(
+                    self.session,
+                    PipeOp::ReadOutput,
+                    error,
+                ));
                 return Poll::Ready(Err(StepError::End(TransportEnd::Ended)));
             }
             Poll::Ready(Ok(())) => {
@@ -240,8 +255,11 @@ impl Transport for Pipes {
                     session.receive_input(buf.filled())?;
                 }
                 Poll::Ready(Err(error)) => {
-                    self.failure
-                        .get_or_insert(PipeFailure::new(PipeOp::ReadOutput, error));
+                    self.failure.get_or_insert(PipeFailure::new(
+                        self.session,
+                        PipeOp::ReadOutput,
+                        error,
+                    ));
                     return Err(TransportEnd::Ended);
                 }
                 Poll::Ready(Ok(())) => {
@@ -277,7 +295,7 @@ impl Transport for Pipes {
     }
 
     fn known_failure(&mut self) -> Failure {
-        let mut failure = Failure::default();
+        let mut failure = Failure::of(self.session);
         if let Some(process) = &mut self.process {
             let mut state = crate::process::observe(&process.stderr, || process.child.try_wait());
             failure = state.last_words();
@@ -313,8 +331,11 @@ impl Transport for Pipes {
         self.finished = true;
         if let Some(write) = &mut self.write {
             if let Err(error) = ready!(poll_again(write.as_mut().poll_shutdown(cx), cx)) {
-                self.failure
-                    .get_or_insert(PipeFailure::new(PipeOp::ShutdownInput, error));
+                self.failure.get_or_insert(PipeFailure::new(
+                    self.session,
+                    PipeOp::ShutdownInput,
+                    error,
+                ));
                 self.write = None;
                 return Poll::Ready(Err(TransportEnd::Ended));
             }
@@ -536,8 +557,9 @@ impl Sftp {
         } else {
             None
         };
+        let session = next_id();
         // From here `child` owns the process: an error or a panic below kills it.
-        let (child, stdio) = child::Child::spawn(reaper, command)
+        let (child, stdio) = child::Child::spawn(reaper, command, session)
             .map_err(|source| crate::process::spawn_error(source, default_program))?;
         #[cfg(test)]
         child::faults::started();
@@ -559,7 +581,7 @@ impl Sftp {
                 "the stderr pipe is missing",
             )));
         }
-        let mut state = ProcessFailure::new(collects, login);
+        let mut state = ProcessFailure::new(session, collects, login);
         state.started(Some(stdio.pid));
         let tail = Arc::new(Lock::new(state));
         let stderr_task =
@@ -569,13 +591,13 @@ impl Sftp {
             Box::pin(stdin),
             Some(Process {
                 child,
-                stderr: Arc::clone(&tail),
+                stderr: tail,
                 stderr_task,
             }),
             options,
             timer,
             deadline,
-            Some(tail),
+            session,
         )
         .await
     }
@@ -595,7 +617,7 @@ impl Sftp {
             options,
             timer,
             deadline,
-            None,
+            next_id(),
         )
         .await
     }
@@ -607,9 +629,11 @@ impl Sftp {
         options: SessionOptions,
         timer: Timer,
         deadline: Deadline,
-        ssh: Option<Arc<Lock<ProcessFailure>>>,
+        session: u64,
     ) -> Result<Self> {
+        let ssh = process.as_ref().map(|process| Arc::clone(&process.stderr));
         let pipes = Pipes {
+            session,
             timer,
             read: Some(read),
             write: Some(write),
@@ -697,6 +721,7 @@ impl Sftp {
 impl std::fmt::Debug for Sftp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Sftp")
+            .field("session", &self.session())
             .field("usable", &self.is_usable())
             .finish_non_exhaustive()
     }

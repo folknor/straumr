@@ -209,13 +209,14 @@ fn test_memory_per_connection_matches_formula() {
     use straumr_diagnostics::{Event as Diagnostic, Level, WsFailure, WsRole};
     static FAILURES: AtomicUsize = AtomicUsize::new(0);
     straumr_diagnostics::set_observer(|event| {
-        assert_eq!(
+        assert!(matches!(
             event,
             Diagnostic::WsFailed {
                 role: WsRole::Server,
                 cause: WsFailure::AllocationFailed,
+                ..
             }
-        );
+        ));
         assert_eq!(event.level(), Level::Warn);
         FAILURES.fetch_add(1, Relaxed);
     })

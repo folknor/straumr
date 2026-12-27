@@ -12,7 +12,7 @@ use straumr_base::{
     Lock,
     panics::{discard, wake_all},
 };
-use straumr_diagnostics::HttpRetirement as Retirement;
+use straumr_diagnostics::{Event, HttpRetirement as Retirement, report};
 
 type Origins = HashMap<Arc<url::Origin>, Origin>;
 
@@ -280,11 +280,18 @@ impl DialTicket {
         Ok(reservation)
     }
 
+    /// The number that the connection has.
+    pub fn connection(&self) -> u64 {
+        self.slot.id()
+    }
+
     /// Whoever waits for this dial is given its failure too, unless that is only
     /// the end of the time that this request had, or may be: they have their own,
-    /// and go on to dial one after the other.
-    pub fn failed(self, error: Error) {
-        straumr_diagnostics::report!(straumr_diagnostics::Event::HttpDialFailed);
+    /// and go on to dial one after the other. The same error, with the number of the
+    /// connection, is returned for whoever's dial it was.
+    pub fn failed(self, error: Error) -> Error {
+        let error = error.of_dial(self.connection());
+        report!(error.dial_failed());
         // Detach the failed gate first. All who have a spot there get this answer, even if
         // another dial begins or ends before they run. A later checkout gets a fresh gate.
         let mut waiting = Vec::new();
@@ -299,7 +306,7 @@ impl DialTicket {
         }
         drop(self);
         wake_all(waiting);
-        drop(error);
+        error
     }
 }
 
@@ -345,7 +352,7 @@ impl Pool {
         route: Wanted,
         home: &Home,
         now: Instant,
-        evicted: &mut bool,
+        evicted: &mut Option<usize>,
     ) -> Result<Entered> {
         // Declared first, to be dropped without the lock.
         let mut waiter = None;
@@ -360,10 +367,10 @@ impl Pool {
                 .ok_or_else(|| full(PoolLimit::Origins))?;
             // Dropping the connections makes room at once.
             let removed = origins.remove(&victim).ok_or_else(Error::invariant)?;
+            *evicted = Some(removed.connections.len());
             for connection in removed.connections {
-                connection.entry.retire(Retirement::EvictedForClient);
+                connection.entry.retire(Retirement::EvictedForOriginLimit);
             }
-            *evicted = true;
         }
         let origin = origins
             .entry(Arc::clone(key))
@@ -446,9 +453,12 @@ impl Pool {
                         return Poll::Ready(match reused {
                             Some(reservation) => Ok(Checkout::Reused(reservation)),
                             None => {
-                                straumr_diagnostics::report!(
-                                    straumr_diagnostics::Event::HttpDialFailureReused
-                                );
+                                // Without a number no dial has failed: nobody is left to
+                                // look after them.
+                                let connection = error.dial();
+                                if connection != 0 {
+                                    report!(Event::HttpDialFailureReused { connection });
+                                }
                                 Err(error)
                             }
                         });
@@ -531,14 +541,14 @@ impl Pool {
         if deadline.end().passed(now) {
             return Err(timeout());
         }
-        let mut evicted = false;
+        let mut evicted = None;
         let route = Wanted {
             key: RouteKey(partition, home.id()),
             after,
         };
         let entered = self.enter(key, preferred, route, home, now, &mut evicted);
-        if evicted {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::HttpOriginEvicted);
+        if let Some(connections) = evicted {
+            report!(Event::HttpOriginEvicted { connections });
         }
         match entered? {
             Entered::Ahead(checkout) => Ok(checkout),
@@ -1715,7 +1725,7 @@ mod tests {
                     }
                     let home = home();
                     let route = Wanted { key: RouteKey(Shared, home.id()), after: 0 };
-                    let entered = self.pool.enter(&self.key, Protocol::Http2, route, &home, Instant::now(), &mut false);
+                    let entered = self.pool.enter(&self.key, Protocol::Http2, route, &home, Instant::now(), &mut None);
                     matches!(entered, Ok(Entered::Ahead(Checkout::Dial(ticket))) if ticket.slot.granted())
                 });
             }

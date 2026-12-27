@@ -1323,11 +1323,15 @@ fn a_buffered_reply_takes_no_write_for_its_head_alone() {
 #[cfg(feature = "tls")]
 #[test]
 fn a_refused_handshake_is_a_failure_of_tls() {
+    use straumr_diagnostics::TlsFailure;
     use straumr_server::tls::{Acceptor, Identity, straumr_tls::tls};
     let acceptor = Acceptor::new(Identity::self_signed(&["localhost"]).unwrap()).unwrap();
     // No TLS at all, and a client that has left.
     let greetings: [(&[u8], FailureCause); 2] = [
-        (b"GET / HTTP/1.1\r\n\r\n", FailureCause::Tls),
+        (
+            b"GET / HTTP/1.1\r\n\r\n",
+            FailureCause::Tls(TlsFailure::NotTls),
+        ),
         (b"", FailureCause::Transport),
     ];
     for (greeting, cause) in greetings {
@@ -1389,7 +1393,7 @@ fn a_refused_handshake_is_a_failure_of_tls() {
                 "{hooked:?}: {:?}",
                 failed.2
             );
-            if cause == FailureCause::Tls {
+            if matches!(cause, FailureCause::Tls(_)) {
                 assert!(tls::Error::of(&failed.2).is_some());
             }
         }

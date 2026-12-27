@@ -436,7 +436,8 @@ fn accept_by<S: Punctual>(
     alone: bool,
 ) -> Result<(WebSocket<S>, ServerHandshake), Error> {
     let mut opening = By::new(&mut stream, end, alone);
-    let accepted = match complete(opening::accept(&mut opening, policy)) {
+    let connection = straumr_diagnostics::next_connection_id();
+    let accepted = match complete(opening::accept(&mut opening, policy, connection)) {
         Ok(accepted) => {
             // The time can run out behind the last write.
             opening.in_time()?;
@@ -445,7 +446,7 @@ fn accept_by<S: Punctual>(
         Err(Unopened::Failed(error)) => return Err(error.into()),
         Err(Unopened::Refused(refused, response)) => {
             let sent = complete(opening::send(&mut opening, &response));
-            if opening::told(&sent.and_then(|()| opening.in_time())) {
+            if opening::told(&sent.and_then(|()| opening.in_time()), connection) {
                 // real-time: see `By`.
                 opening.end = end.min(Deadline::after(Instant::now(), crate::tuning::GOODBYE_TIME));
                 complete(opening::goodbye(&mut opening));

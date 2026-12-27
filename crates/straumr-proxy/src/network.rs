@@ -11,7 +11,7 @@ use std::{
 };
 use straumr_base::Lock;
 use straumr_http::{
-    Cutoff, DialOptions, Driver,
+    Cutoff, DialContext, Driver,
     socket::{Socket, Wait, Waits},
 };
 
@@ -123,7 +123,7 @@ macro_rules! peer {
 #[derive(Clone)]
 pub struct Lookup {
     peer: Peer,
-    options: DialOptions,
+    context: DialContext,
     needs_address: bool,
 }
 impl Lookup {
@@ -131,7 +131,7 @@ impl Lookup {
         target: DialTarget,
         (host, port): (&str, u16),
         needs_address: bool,
-        options: DialOptions,
+        context: DialContext,
         end: Cutoff,
         report: Report,
     ) -> Self {
@@ -143,15 +143,16 @@ impl Lookup {
                 end,
                 report,
             },
-            options,
+            context,
             needs_address,
         }
     }
     peer!();
-    /// What the client has set for lookups, such as a resolver of its own. [`SystemNetwork`]
-    /// goes by it. Another network that does not pass the request on has to do so itself.
-    pub fn options(&self) -> &DialOptions {
-        &self.options
+    /// The number of the connection that is opened, and what the client has set for lookups, such
+    /// as a resolver of its own. [`SystemNetwork`] goes by it. Another network that does not pass
+    /// the request on has to do so itself.
+    pub fn context(&self) -> &DialContext {
+        &self.context
     }
     /// The address itself is asked for, to be sent to a SOCKS proxy that takes no names.
     /// Otherwise it is only for [`Network::connect`].
@@ -209,10 +210,10 @@ impl Dial {
     pub fn driver(&self) -> Driver {
         self.means.driver
     }
-    /// What the client has set for connections: the TCP keepalive, and the time between
-    /// two addresses.
-    pub fn options(&self) -> &DialOptions {
-        &self.means.options
+    /// The number of the connection that is opened, and what the client has set for it: the TCP
+    /// keepalive, and the time between two addresses.
+    pub fn context(&self) -> &DialContext {
+        &self.means.context
     }
     /// Only a stream of [`SystemNetwork`] will do, since blocking code gets its socket.
     /// Any other fails with
@@ -254,7 +255,7 @@ impl Peer {
 #[derive(Clone)]
 pub(crate) struct Means {
     pub driver: Driver,
-    pub options: DialOptions,
+    pub context: DialContext,
     pub needs_socket: bool,
 }
 
@@ -336,7 +337,7 @@ impl Network for SystemNetwork {
         let term = ask.peer.report.part();
         Box::pin(async move {
             let waits = term.waits(ask.cutoff());
-            let lookup = ask.options.resolve(ask.host(), ask.port(), &waits);
+            let lookup = ask.context.resolve(ask.host(), ask.port(), &waits);
             let list = lookup.await?;
             Ok(Found::Addresses(list))
         })
@@ -349,10 +350,10 @@ impl Network for SystemNetwork {
                 return Err(DialError::Local(io::ErrorKind::InvalidInput.into()));
             }
             let Means {
-                driver, options, ..
+                driver, context, ..
             } = ask.means;
             let waits = term.waits(&ask.peer.end);
-            let dial = options.dial(ask.addresses, driver, &ask.peer.end, &waits);
+            let dial = context.dial(ask.addresses, driver, &ask.peer.end, &waits);
             let socket = dial.await?;
             Ok(NetworkStream(Kind::Socket(socket)))
         })

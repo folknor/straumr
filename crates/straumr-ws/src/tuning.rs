@@ -2,6 +2,10 @@
 
 /// Stream calls or immediate repolls per driver turn.
 pub(crate) const TURN: usize = 64;
+/// So many different things are told of one turn with the connection that each is about. A
+/// turn is that of one connection, and only a transport that drives others adds to it.
+#[cfg(feature = "tokio")]
+pub(crate) const REPORTS_KEPT: usize = 8;
 /// Stack buffer for opening and idle reads.
 pub(crate) const STACK_READ: usize = 4096;
 /// How long to wait for a refused client to close, and how much to throw away of what

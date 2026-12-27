@@ -41,6 +41,9 @@ impl From<ReceiveError> for StepError {
 /// every wake. What is then there counts, however late that is noticed: a
 /// confirmed change reported as a timeout would tell the caller less.
 pub(crate) trait Transport {
+    /// The number of the session that this is for.
+    fn session(&self) -> u64;
+
     /// The time of the session. Nothing else says when a deadline has passed.
     fn now(&self) -> Instant;
 
