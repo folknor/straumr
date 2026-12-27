@@ -2,7 +2,7 @@
 
 use std::sync::Mutex;
 use straumr_diagnostics::{
-    Event, LOG_TARGET, Level, ProxyHelperQuery as Query, ProxyPacShortage as Shortage,
+    Event, LOG_TARGET, Level, ProxyHelperQuery as Query, ProxyPacShortage as Shortage, SftpPipeOp,
     TlsVerifierLimit, emit, enabled, enabled_for,
 };
 
@@ -32,7 +32,15 @@ fn each_event_level_can_enable_diagnostics() {
         loading: false,
         cause,
     };
+    let pipe = |op| Event::SftpPipeFailed {
+        op,
+        kind: std::io::ErrorKind::BrokenPipe,
+    };
     for (level, event) in [
+        (log::Level::Debug, pipe(SftpPipeOp::ReadOutput)),
+        (log::Level::Debug, pipe(SftpPipeOp::WriteInput)),
+        (log::Level::Warn, pipe(SftpPipeOp::ReadStderr)),
+        (log::Level::Warn, pipe(SftpPipeOp::Kill)),
         (log::Level::Warn, failed(Query::GnomeSettings, 8)),
         (log::Level::Warn, failed(Query::NetworkManagerLease, 1)),
         (log::Level::Debug, failed(Query::NetworkManagerLease, 8)),

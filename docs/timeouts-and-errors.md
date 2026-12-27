@@ -664,12 +664,14 @@ while an HTTP/2 connection goes on is only in the error of its request.
 An SFTP driver reports `SftpStarted` when the session is ready for use and `SftpEnded` once
 when it ends. The number `session` joins the two within the process. An opening that fails
 during the handshake has only the end, with the same SSH verdict or connect timeout as the
-error. A session that opened can end while a call still has a successful answer to return.
+error. If you drop the future of a connect on Tokio during the handshake, the end is `Dropped`,
+or what had ended the opening by then. A session that opened can end while a call still has a successful answer to return.
 The first end counts, even if somebody closes or drops the client later. A close that runs
 out of time also has `SftpShutdownTimedOut`.
 
-`SftpPipeFailed` gives the operation and the I/O error kind for each failed pipe or process
-operation, including cleanup after the session. The operation and the timeout in
+`SftpPipeFailed` gives the operation and the I/O error kind for each read, write, flush or shutdown
+of a pipe and each wait, kill or reap of the process that fails, including cleanup after the session. It is a warning if it is about the process or its
+standard error, and otherwise at debug, since a server that goes away shows like that. The operation and the timeout in
 `SftpEnd::TimedOut` have the same types as `straumr_sftp::PipeOp` and `straumr_sftp::Timeout`.
 
 What a call returns to the code that made it is not an event as well. A refused certificate is

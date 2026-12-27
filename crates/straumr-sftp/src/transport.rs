@@ -75,9 +75,11 @@ pub(crate) trait Transport {
     /// can be answered.
     fn is_broken(&self) -> bool;
 
-    /// Whether nothing more can come, as far as is known: the server has ended, or
-    /// nothing can be sent and nothing sent before is unanswered.
-    fn is_over(&self, session: &mut Session) -> bool;
+    /// The end of the connection, if it is known that nothing more can be done with it:
+    /// the server has ended, or nothing can be sent, and nothing sent before is
+    /// unanswered. Bytes that are here and answer nothing are looked at first, since
+    /// they can say more. Output that [`Transport::poll_close`] has closed is no end.
+    fn take_end(&mut self, session: &mut Session) -> Option<TransportEnd>;
 
     /// Bytes the server's side has accepted. Any change is progress.
     fn bytes_written(&self) -> u64;

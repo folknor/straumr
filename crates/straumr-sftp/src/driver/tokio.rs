@@ -69,7 +69,7 @@ impl Timer {
 }
 
 struct Process {
-    /// Killed when this is dropped.
+    /// Killed when this is dropped, unless it is gone.
     child: child::Child,
     stderr: Arc<Lock<ProcessFailure>>,
     /// Reads standard error, unless that goes to a file of the caller.
@@ -95,11 +95,10 @@ impl Process {
         cx: &mut Context<'_>,
         enough: impl FnOnce(&ProcessFailure) -> bool,
     ) -> Poll<()> {
-        let exit = self.child.try_wait();
         // A waker is somebody else's code. It is cloned and dropped outside
         // the lock.
         let waker = cx.waker().clone();
-        let mut state = crate::process::observe_wait(&self.stderr, exit);
+        let mut state = crate::process::observe(&self.stderr, || self.child.try_wait());
         if enough(&state) {
             return Poll::Ready(());
         }
@@ -281,8 +280,8 @@ impl Transport for Pipes {
         self.write.is_none()
     }
 
-    fn is_over(&self, session: &mut Session) -> bool {
-        self.is_broken() && !session.awaits_reply()
+    fn take_end(&mut self, session: &mut Session) -> Option<TransportEnd> {
+        self.is_over(session).then_some(TransportEnd::Ended)
     }
 
     fn bytes_written(&self) -> u64 {
@@ -292,8 +291,7 @@ impl Transport for Pipes {
     fn known_failure(&mut self) -> Failure {
         let mut failure = Failure::default();
         if let Some(process) = &mut self.process {
-            let exit = process.child.try_wait();
-            let mut state = crate::process::observe_wait(&process.stderr, exit);
+            let mut state = crate::process::observe(&process.stderr, || process.child.try_wait());
             failure = state.last_words();
         }
         failure.io = self.failure.clone().or(failure.io);
@@ -346,12 +344,22 @@ impl Transport for Pipes {
 }
 
 impl Pipes {
+    /// Whether nothing can be sent any more and nothing is unanswered.
+    fn is_over(&self, session: &Session) -> bool {
+        // Output that `poll_close` has closed has not failed.
+        self.is_broken() && !self.finished && !session.awaits_reply()
+    }
+
     fn stop(&mut self) -> Option<PipeFailure> {
         self.timer.disarm();
         self.read = None;
         self.write = None;
         let mut process = self.process.take()?;
         process.stop_collecting();
+        if crate::process::retire(&process.stderr) {
+            process.child.forget();
+            return None;
+        }
         process.child.stop()
     }
 }
@@ -574,7 +582,7 @@ impl Sftp {
             options,
             timer,
             deadline,
-            Some(&*tail),
+            Some(tail),
         )
         .await
     }
@@ -606,7 +614,7 @@ impl Sftp {
         options: SessionOptions,
         timer: Timer,
         deadline: Deadline,
-        ssh: Option<&Lock<ProcessFailure>>,
+        ssh: Option<Arc<Lock<ProcessFailure>>>,
     ) -> Result<Self> {
         let pipes = Pipes {
             timer,
@@ -691,12 +699,6 @@ impl Sftp {
         [AsyncWrite + Unpin],
         async
     );
-}
-
-impl Drop for Sftp {
-    fn drop(&mut self) {
-        self.client.abort();
-    }
 }
 
 impl std::fmt::Debug for Sftp {

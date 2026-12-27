@@ -27,7 +27,7 @@ use crate::process::{Backoff, ProcessFailure};
 /// Shared with the tasks that wait for its end.
 type Process = Arc<Lock<std::process::Child>>;
 
-/// Kills the process when it is dropped.
+/// Kills the process when it is dropped, unless [`Child::forget`] was called.
 pub(super) struct Child {
     process: Process,
     runtime: Handle,
@@ -88,8 +88,12 @@ impl Child {
         if self.watch.is_none() {
             let (process, state) = (Arc::clone(&self.process), Arc::clone(state));
             self.watch = Some(self.runtime.spawn(async move {
-                let end = ended(&process).await;
-                crate::process::record_end(&state, end);
+                settled(|| {
+                    let known = crate::process::observe(&state, || look(&process));
+                    known.is_settled().then_some(())
+                })
+                .await;
+                crate::process::wake(&state);
             }));
         }
     }
@@ -104,18 +108,29 @@ impl Child {
         }
         let runtime = &self.runtime;
         crate::process::stop(
-            Killed(Arc::clone(&self.process)),
-            |killed| look(&killed.0),
-            |killed| with(&killed.0, std::process::Child::kill),
+            Arc::clone(&self.process),
+            |process| look(process),
+            |process| with(process, std::process::Child::kill),
             // On a runtime that is shut down this drops `killed`.
-            |killed| {
+            |process| {
+                let killed = Killed(Some(Arc::clone(&process)));
                 drop(runtime.spawn(async move {
-                    if let Err(error) = ended(&killed.0).await {
+                    let end = ended(&process).await;
+                    killed.settle();
+                    if let Err(error) = end {
                         crate::process::report_reap_failure(error);
                     }
                 }));
             },
         )
+    }
+
+    /// Leave the process alone. There is none any more.
+    pub(super) fn forget(&mut self) {
+        self.stopped = true;
+        if let Some(watch) = &self.watch {
+            watch.abort();
+        }
     }
 }
 
@@ -136,12 +151,17 @@ fn look(process: &Lock<std::process::Child>) -> io::Result<Option<ExitStatus>> {
     with(process, std::process::Child::try_wait)
 }
 
-/// Wait for the end of the process by asking again and again.
+/// Wait for the end of the process.
+async fn ended(process: &Lock<std::process::Child>) -> io::Result<ExitStatus> {
+    settled(|| look(process).transpose()).await
+}
+
+/// Wait for something about the process by asking again and again.
 ///
 /// On Unix the signal that a child has ended says when to ask, at once and even while
 /// the time of the runtime is paused. The pauses are for when it does not come: it
 /// cannot be registered, or somebody else has replaced its handler.
-async fn ended(process: &Lock<std::process::Child>) -> io::Result<ExitStatus> {
+async fn settled<T>(mut ask: impl FnMut() -> Option<T>) -> T {
     // Before the first look, so that no end falls between the two.
     #[cfg(unix)]
     let mut children = {
@@ -150,8 +170,8 @@ async fn ended(process: &Lock<std::process::Child>) -> io::Result<ExitStatus> {
     };
     let mut backoff = Backoff::default();
     loop {
-        if let Some(exit) = look(process)? {
-            return Ok(exit);
+        if let Some(answer) = ask() {
+            return answer;
         }
         #[expect(
             clippy::disallowed_methods,
@@ -176,15 +196,26 @@ async fn ended(process: &Lock<std::process::Child>) -> io::Result<ExitStatus> {
 /// A process that has been told to end. The runtime can go away before it has, and with
 /// that the task that waits for it. On Unix it is then not left behind as a zombie.
 /// Elsewhere nothing stays of a process once its handle is closed.
-struct Killed(Process);
+///
+/// Empty once that task has seen the end, or has failed to, which it tells itself.
+struct Killed(Option<Process>);
+
+impl Killed {
+    fn settle(mut self) {
+        drop(self.0.take());
+    }
+}
 
 #[cfg(unix)]
 impl Drop for Killed {
     fn drop(&mut self) {
-        // Nothing is said of an error here. If the wait has ended with one, its task
-        // reports that and then drops this, so it would be told twice.
-        if matches!(look(&self.0), Ok(None)) {
-            orphans::adopt(Arc::clone(&self.0));
+        let Some(process) = self.0.take() else {
+            return;
+        };
+        match look(&process) {
+            Ok(Some(_)) => {}
+            Ok(None) => orphans::adopt(process),
+            Err(error) => crate::process::report_reap_failure(error),
         }
     }
 }
@@ -368,6 +399,49 @@ mod tests {
         for pid in pids {
             is_reaped_soon(pid);
         }
+    }
+
+    /// Somebody else reaps the process, so no wait of ours can succeed.
+    #[test]
+    fn a_failed_reap_is_told_once_whoever_finds_out() {
+        use crate::process::told;
+        told::listen(|| {});
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        let steal = || {
+            let child = straumr_test_support::require_peer("true").spawn().unwrap();
+            rustix::process::waitpid(
+                Some(Pid::from_child(&child)),
+                rustix::process::WaitOptions::empty(),
+            )
+            .unwrap();
+            Arc::new(Lock::new(child))
+        };
+        // The runtime is gone before the task has had a turn.
+        drop(Killed(Some(steal())));
+        assert_eq!(told::ops(), [crate::PipeOp::Reap]);
+
+        let _entered = runtime.enter();
+        let child = |process| Child {
+            process,
+            runtime: Handle::current(),
+            watch: None,
+            stopped: false,
+        };
+        drop(child(steal()));
+        assert_eq!(told::ops(), [crate::PipeOp::Reap]);
+
+        // The session looks, and so does the task that waits for the end.
+        let state = Arc::new(Lock::new(ProcessFailure::default()));
+        let mut child = child(steal());
+        child.watch(&state);
+        runtime.block_on(child.watch.as_mut().unwrap()).unwrap();
+        let known = crate::process::observe(&state, || child.try_wait());
+        assert!(known.has_ended());
+        drop(known);
+        assert_eq!(told::ops(), [crate::PipeOp::Wait]);
+        child.forget();
+        drop(child);
+        assert_eq!(told::ops(), []);
     }
 
     /// The time of the runtime stands still, since there is always something to do.

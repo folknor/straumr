@@ -236,5 +236,26 @@ fn both_drivers_report_session_and_pipe_events() {
             sftp.await.unwrap().close().await.unwrap();
         });
         check();
+
+        // Given up while the process is waited for. That its input was closed is no end
+        // of the connection by itself.
+        runtime.block_on(async {
+            let sftp = straumr_sftp::tokio::Sftp::from_command(stays(), SessionOptions::default());
+            let close = sftp.await.unwrap().close();
+            let given_up = tokio::time::timeout(std::time::Duration::from_millis(300), close);
+            assert!(given_up.await.is_err());
+        });
+        let mut ends = events();
+        ends.retain(|event| matches!(event, Event::SftpEnded { .. }));
+        assert!(
+            matches!(
+                ends.as_slice(),
+                [Event::SftpEnded {
+                    reason: SftpEnd::Dropped,
+                    ..
+                }]
+            ),
+            "{ends:?}"
+        );
     }
 }

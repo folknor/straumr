@@ -140,7 +140,7 @@ pub enum SftpEnd {
     Local,
     /// The caller finished closing the session.
     Closed,
-    /// The caller dropped a session that was still open.
+    /// The caller dropped a session that was still open, or gave up opening one.
     Dropped,
 }
 
@@ -414,7 +414,7 @@ pub enum Event {
     SftpStarted {
         session: u64,
     },
-    /// The first end of a session, including a failed opening.
+    /// The first end of a session, including an opening that failed or was given up.
     SftpEnded {
         session: u64,
         reason: SftpEnd,
@@ -766,6 +766,16 @@ impl Event {
             }
             | Self::ProxyPacShortage {
                 cause: ProxyPacShortage::NamePending,
+                ..
+            }
+            // This is how it shows that the peer has gone. The rest is about a process of
+            // this host.
+            | Self::SftpPipeFailed {
+                op:
+                    SftpPipeOp::ReadOutput
+                    | SftpPipeOp::WriteInput
+                    | SftpPipeOp::FlushInput
+                    | SftpPipeOp::ShutdownInput,
                 ..
             } => Level::Debug,
             Self::RsaFault { .. }

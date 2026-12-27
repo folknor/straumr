@@ -423,8 +423,7 @@ struct Process {
 impl Process {
     /// Look at the process and at what is known of it.
     fn observe(&mut self) -> MutexGuard<'_, ProcessFailure> {
-        let result = self.child.try_wait();
-        crate::process::observe_wait(&self.stderr, result)
+        crate::process::observe(&self.stderr, || self.child.try_wait())
     }
 }
 
@@ -497,6 +496,14 @@ impl Pipes {
             }
         })?;
         Ok(keeper)
+    }
+
+    /// Whether nothing more can come that anybody waits for.
+    fn is_over(&self, session: &mut Session) -> bool {
+        let state = self.shared.lock();
+        let ended = state.read_ended && state.received.is_empty();
+        drop(state);
+        ended || self.shared.is_mute(session) && !session.awaits_reply()
     }
 
     /// Wait until a thread or the clock has something new, or `cap` of real
@@ -613,7 +620,14 @@ impl Pipes {
             // This is the caller's code and may block, so nobody waits for it.
             give(&interrupt, ());
         }
-        let Process { child, keeper, .. } = self.process.take()?;
+        let Process {
+            child,
+            stderr,
+            keeper,
+        } = self.process.take()?;
+        if crate::process::retire(&stderr) {
+            return None;
+        }
         crate::process::stop(child, look, Child::kill, |child| {
             give(&keeper, Chore::Reap(child));
         })
@@ -683,11 +697,21 @@ impl Transport for Pipes {
         state.write_failed || state.read_ended
     }
 
-    fn is_over(&self, session: &mut Session) -> bool {
-        let state = self.shared.lock();
-        let ended = state.read_ended && state.received.is_empty();
+    fn take_end(&mut self, session: &mut Session) -> Option<TransportEnd> {
+        let mute = self.shared.is_mute(session);
+        let mut state = self.shared.lock();
+        if state.read_ended && state.received.is_empty() {
+            return Some(TransportEnd::Ended);
+        }
+        if session.awaits_reply() || !state.read_ended && !mute {
+            return None;
+        }
+        // The reader runs ahead: it can have seen the end behind bytes that nobody has
+        // asked for.
+        let bytes = std::mem::take(&mut state.received);
         drop(state);
-        ended || self.shared.is_mute(session) && !session.awaits_reply()
+        let result = session.receive_input(&bytes);
+        Some(result.map_or_else(Into::into, |()| TransportEnd::Ended))
     }
 
     fn bytes_written(&self) -> u64 {
@@ -962,7 +986,7 @@ impl Sftp {
         }
         give(&reader, stdout);
         give(&writer, stdin);
-        Self::start(pipes, options, deadline, Some(&*tail))
+        Self::start(pipes, options, deadline, Some(tail))
     }
 
     /// Speak SFTP over a reader and a writer that are already connected to a
@@ -1004,7 +1028,7 @@ impl Sftp {
         pipes: Pipes,
         options: SessionOptions,
         deadline: Deadline,
-        ssh: Option<&Lock<ProcessFailure>>,
+        ssh: Option<Arc<Lock<ProcessFailure>>>,
     ) -> Result<Self> {
         run(Client::start(pipes, options, deadline, ssh))?.map(|client| Self { client })
     }
@@ -1056,12 +1080,6 @@ impl Sftp {
             upload_file(open, Blocking, path.borrow(), options, checkpoint)
         )
         .map_err(|error| error.with_local_path(local))
-    }
-}
-
-impl Drop for Sftp {
-    fn drop(&mut self) {
-        self.client.abort();
     }
 }
 
@@ -1122,6 +1140,33 @@ fn watched(test: impl FnOnce() + Send + 'static) {
 #[cfg(test)]
 mod thread_tests {
     use super::*;
+
+    /// The reader has run ahead to the end, and left bytes that answer nothing.
+    #[test]
+    fn what_came_before_a_known_end_is_looked_at() {
+        const VERSION: &[u8] = &[0, 0, 0, 5, 2, 0, 0, 0, 3];
+        for (rest, broken, mute) in [
+            (VERSION, true, false),
+            (VERSION, true, true),
+            (&[0], false, false),
+            (&[], false, false),
+        ] {
+            let mut session = Session::new();
+            session.take_output();
+            assert!(session.receive_input(VERSION).is_ok());
+            let mut pipes = Pipes::new(Arc::new(SystemClock));
+            pipes.shared.lock().received = rest.to_vec();
+            assert!(pipes.take_end(&mut session).is_none());
+            pipes.shared.lock().read_ended = true;
+            pipes.shared.lock().write_failed = mute;
+            let end = pipes.take_end(&mut session);
+            assert!(match end {
+                Some(TransportEnd::Session(_)) => broken,
+                Some(TransportEnd::Ended) => !broken,
+                None => false,
+            });
+        }
+    }
 
     /// Blocks in every call but a first read, and when it is dropped, until the
     /// other end of `free` is gone.

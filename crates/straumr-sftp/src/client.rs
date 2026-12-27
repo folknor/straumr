@@ -75,7 +75,7 @@ enum Reason {
     Local(Error),
 }
 
-pub(crate) struct Client<T> {
+pub(crate) struct Client<T: Transport> {
     session: Session,
     pub(crate) transport: T,
     options: SessionOptions,
@@ -91,6 +91,10 @@ pub(crate) struct Client<T> {
     end: Option<End>,
     /// Whether a call has returned `end` to the caller.
     told: bool,
+    /// Whether the observer has heard of the end.
+    reported: bool,
+    /// What `ssh` says of the login, until the session has opened.
+    ssh: Option<Arc<Lock<ProcessFailure>>>,
     /// On the driver's clock, as every time here.
     deadline: Deadline,
     /// What is left of the idle timeout since the last progress. Only
@@ -126,12 +130,19 @@ impl<T: Transport> Drop for Wait<'_, T> {
     }
 }
 
+/// However it goes: an opened session, or an opening that failed or was given up.
+impl<T: Transport> Drop for Client<T> {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
 impl<T: Transport> Client<T> {
     pub(crate) async fn start(
         transport: T,
         options: SessionOptions,
         deadline: Deadline,
-        ssh: Option<&Lock<ProcessFailure>>,
+        ssh: Option<Arc<Lock<ProcessFailure>>>,
     ) -> Result<Self> {
         let mut client = Self {
             session: Session::new(),
@@ -144,6 +155,8 @@ impl<T: Transport> Client<T> {
             interrupted: None,
             end: None,
             told: false,
+            reported: false,
+            ssh,
             deadline,
             idle_left: None,
             counted: (0, 0),
@@ -151,44 +164,56 @@ impl<T: Transport> Client<T> {
         };
         let mut result = client.handshake().await;
         client.notice_end();
-        // The last answer can have come together with the end. Where the blocking
-        // driver still holds bytes that came behind that answer, they are not taken
-        // here to find the end: no request is unanswered, so no answer is in them.
+        // The last answer can have come together with the end.
         if !client.is_usable() && result.is_ok() {
             result = Err(client.ended().await);
         }
-        let error = match result.map_err(|fault| fault.error) {
+        match result {
             Ok(()) => {
                 client.deadline = Deadline::NEVER;
                 client.idle_left = Some(client.options.idle_timeout.get());
+                client.ssh = None;
                 report!(Event::SftpStarted {
                     session: client.session.identity()
                 });
-                return Ok(client);
+                Ok(client)
             }
-            Err(Error::TimedOut { failure, .. }) => Error::TimedOut {
+            Err(fault) => {
+                let error = client.opening_error(fault.error);
+                client.report_end(end_reason(&error));
+                Err(error)
+            }
+        }
+    }
+
+    /// What it means for the opening that it ended with `error`.
+    fn opening_error(&self, error: Error) -> Error {
+        match error {
+            Error::TimedOut { failure, .. } => Error::TimedOut {
                 limit: Timeout::Connect,
-                duration: Some(client.options.connect_timeout.get()),
+                duration: Some(self.options.connect_timeout.get()),
                 failure,
             },
             // After the server has spoken SFTP, its messages can no longer be
             // those of ssh about the login.
-            Err(Error::Closed(failure)) if client.session.is_ready() => Error::Connect(failure),
-            Err(Error::Closed(failure)) => {
-                let verdict = ssh.and_then(|ssh| ssh.lock().verdict());
+            Error::Closed(failure) if self.session.is_ready() => Error::Connect(failure),
+            Error::Closed(failure) => {
+                let verdict = self.ssh.as_ref().and_then(|ssh| ssh.lock().verdict());
                 match verdict {
                     Some(Verdict::HostKey) => Error::HostKey(failure),
                     Some(Verdict::Denied) => Error::Authentication(failure),
                     None => Error::Connect(failure),
                 }
             }
-            Err(error) => error,
-        };
-        client.report_end(end_reason(&error));
-        Err(error)
+            error => error,
+        }
     }
 
-    fn report_end(&self, reason: SftpEnd) {
+    /// Tell of the end. The first one counts.
+    fn report_end(&mut self, reason: SftpEnd) {
+        if std::mem::replace(&mut self.reported, true) {
+            return;
+        }
         report!(Event::SftpEnded {
             session: self.session.identity(),
             reason,
@@ -343,8 +368,10 @@ impl<T: Transport> Client<T> {
     /// End the session if its connection is known to be over. The call that finds
     /// this has its answer, and the next one is told.
     fn notice_end(&mut self) {
-        if self.is_usable() && self.transport.is_over(&mut self.session) {
-            self.end_with(Reason::Transport(TransportEnd::Ended));
+        if self.is_usable()
+            && let Some(end) = self.transport.take_end(&mut self.session)
+        {
+            self.end_with(Reason::Transport(end));
         }
     }
 
@@ -382,14 +409,15 @@ impl<T: Transport> Client<T> {
             }
         });
         // Opening has its own deadline and can still learn the SSH verdict from
-        // the last words. Only start knows the error it will hand to the caller.
+        // the last words. Start tells of it, or the drop of a start that was given up.
         if self.idle_left.is_some()
             && let Some(end) = &self.end
         {
-            self.report_end(match end {
+            let reason = match end {
                 End::Finished(error) => end_reason(error),
                 End::Waiting(_) => SftpEnd::Transport,
-            });
+            };
+            self.report_end(reason);
         }
     }
 
@@ -1420,9 +1448,7 @@ impl<T: Transport> Client<T> {
             }
             self.die();
             self.transport.abort();
-            if self.end.is_none() {
-                self.report_end(SftpEnd::Closed);
-            }
+            self.report_end(SftpEnd::Closed);
             // The observer is somebody else's code, and the process is stopped by now.
             if late {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::SftpShutdownTimedOut {
@@ -1444,13 +1470,21 @@ impl<T: Transport> Client<T> {
         })
     }
 
-    pub(crate) fn abort(&mut self) {
-        let open = self.is_usable();
+    /// Nobody uses this any more. It can have ended before, with nobody told yet.
+    fn abort(&mut self) {
+        self.notice_end();
+        self.cut_words_short();
         self.die();
         self.transport.abort();
-        if open {
-            self.report_end(SftpEnd::Dropped);
-        }
+        let reason = match &self.end {
+            Some(End::Finished(error)) if self.idle_left.is_none() => {
+                end_reason(&self.opening_error(error.clone()))
+            }
+            Some(End::Finished(error)) => end_reason(error),
+            Some(End::Waiting(_)) => SftpEnd::Transport,
+            None => SftpEnd::Dropped,
+        };
+        self.report_end(reason);
     }
 }
 
@@ -1483,4 +1517,181 @@ fn refused(operation: Op, status: &Status, path: &RemotePath) -> Fault {
         path: path.clone(),
     }
     .into()
+}
+
+#[cfg(test)]
+mod end_tests {
+    use super::*;
+    use crate::login::Login;
+    use crate::process::told;
+    use std::collections::VecDeque;
+    use std::pin::pin;
+    use std::task::Waker;
+
+    const VERSION: &[u8] = &[0, 0, 0, 5, 2, 0, 0, 0, 3];
+
+    /// Gives one of `input` with each step, and then waits, or ends if it is `broken`.
+    #[derive(Default)]
+    struct Script {
+        input: VecDeque<&'static [u8]>,
+        broken: bool,
+        /// The process takes its time to end.
+        lingers: bool,
+    }
+
+    impl Transport for Script {
+        fn now(&self) -> Instant {
+            Instant::now()
+        }
+
+        fn disarm(&mut self) {}
+
+        fn poll_step(
+            &mut self,
+            _: &mut Context<'_>,
+            session: &mut Session,
+            _: Deadline,
+        ) -> Poll<std::result::Result<(), StepError>> {
+            session.take_output();
+            match self.input.pop_front() {
+                Some(bytes) => Poll::Ready(session.receive_input(bytes).map_err(Into::into)),
+                None if self.broken => Poll::Ready(Err(StepError::End(TransportEnd::Ended))),
+                None => Poll::Pending,
+            }
+        }
+
+        fn pump(
+            &mut self,
+            _: &mut Context<'_>,
+            _: &mut Session,
+        ) -> std::result::Result<(), TransportEnd> {
+            unreachable!()
+        }
+
+        fn poll_deadline(&mut self, _: &mut Context<'_>, _: Deadline) -> Poll<()> {
+            unreachable!()
+        }
+
+        fn stop_output(&mut self, _: &mut Session) {}
+
+        fn is_broken(&self) -> bool {
+            self.broken
+        }
+
+        fn take_end(&mut self, session: &mut Session) -> Option<TransportEnd> {
+            if !self.broken || session.awaits_reply() {
+                return None;
+            }
+            let rest = std::mem::take(&mut self.input);
+            let result = rest
+                .into_iter()
+                .try_for_each(|bytes| session.receive_input(bytes));
+            Some(result.map_or_else(Into::into, |()| TransportEnd::Ended))
+        }
+
+        fn bytes_written(&self) -> u64 {
+            0
+        }
+
+        fn known_failure(&mut self) -> Failure {
+            Failure::default()
+        }
+
+        fn poll_failure(&mut self, _: &mut Context<'_>, _: Deadline) -> Poll<Failure> {
+            if self.lingers {
+                Poll::Pending
+            } else {
+                Poll::Ready(Failure::default())
+            }
+        }
+
+        fn poll_close(
+            &mut self,
+            _: &mut Context<'_>,
+            _: &mut Session,
+            _: Deadline,
+        ) -> Poll<std::result::Result<bool, TransportEnd>> {
+            unreachable!()
+        }
+
+        fn abort(&mut self) {}
+    }
+
+    /// Poll an opening once, and drop it if that was not enough.
+    fn open(script: Script, ssh: Option<&'static [u8]>) -> Option<Result<Client<Script>>> {
+        told::listen(|| {});
+        let ssh = ssh.map(|said| {
+            let mut login = Login::new(true, true, false);
+            login.started(Some(7));
+            let state = Lock::new(ProcessFailure::new(true, Some(login)));
+            crate::process::record(&state, said, Ok(said.len()));
+            Arc::new(state)
+        });
+        let start = Client::start(script, SessionOptions::default(), Deadline::NEVER, ssh);
+        match pin!(start).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(result) => Some(result),
+            Poll::Pending => None,
+        }
+    }
+
+    /// Whether the session was told to begin, and each end that was told.
+    fn told() -> (bool, Vec<SftpEnd>) {
+        let mut began = false;
+        let mut ends = Vec::new();
+        for event in told::events() {
+            match event {
+                Event::SftpStarted { .. } => began = true,
+                Event::SftpEnded { reason, .. } => ends.push(reason),
+                _ => {}
+            }
+        }
+        (began, ends)
+    }
+
+    #[test]
+    fn a_drop_after_a_known_end_does_not_replace_it() {
+        for (broken, end) in [(false, SftpEnd::Dropped), (true, SftpEnd::Transport)] {
+            let script = Script {
+                input: [VERSION].into(),
+                ..Script::default()
+            };
+            let mut client = open(script, None).unwrap().unwrap();
+            client.transport.broken = broken;
+            drop(client);
+            assert_eq!(told(), (true, vec![end]));
+        }
+    }
+
+    /// A reader that runs ahead has seen the end, with bytes before it that nobody has
+    /// looked at.
+    #[test]
+    fn a_session_that_is_over_as_it_opens_does_not_begin() {
+        for (rest, end) in [(VERSION, SftpEnd::Protocol), (&[0], SftpEnd::Connect)] {
+            let script = Script {
+                input: [VERSION, rest].into(),
+                broken: true,
+                lingers: false,
+            };
+            assert!(open(script, None).unwrap().is_err());
+            assert_eq!(told(), (false, vec![end]));
+        }
+    }
+
+    #[test]
+    fn an_opening_that_is_given_up_has_an_end() {
+        const REFUSAL: &[u8] = b"sshconnect2.c:verify_host_key_callback():1 (pid=7): no\r\n";
+        for (broken, ssh, end) in [
+            (false, None, SftpEnd::Dropped),
+            (true, None, SftpEnd::Connect),
+            (true, Some(REFUSAL), SftpEnd::HostKey),
+        ] {
+            let script = Script {
+                broken,
+                lingers: true,
+                ..Script::default()
+            };
+            assert!(open(script, ssh).is_none());
+            assert_eq!(told(), (false, vec![end]));
+        }
+    }
 }

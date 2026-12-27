@@ -579,15 +579,26 @@ pub struct PipeFailure {
 }
 
 impl PipeFailure {
+    /// Tell of a failure and keep it.
     pub(crate) fn new(operation: PipeOp, error: io::Error) -> Self {
-        straumr_diagnostics::report!(straumr_diagnostics::Event::SftpPipeFailed {
-            op: operation,
-            kind: error.kind(),
-        });
+        let failure = Self::untold(operation, error);
+        failure.report();
+        failure
+    }
+
+    /// For whoever holds a lock, and calls [`PipeFailure::report`] after that.
+    pub(crate) fn untold(operation: PipeOp, error: io::Error) -> Self {
         Self {
             operation,
             source: error.into(),
         }
+    }
+
+    pub(crate) fn report(&self) {
+        straumr_diagnostics::report!(straumr_diagnostics::Event::SftpPipeFailed {
+            op: self.operation,
+            kind: self.source.kind(),
+        });
     }
 }
 
