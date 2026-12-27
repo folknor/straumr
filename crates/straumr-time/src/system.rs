@@ -198,7 +198,7 @@ impl Timers {
     }
 }
 
-struct SystemSleep {
+pub(crate) struct SystemSleep {
     timers: &'static Timers,
     at: Instant,
     /// Its entry, once it has been waited for.
@@ -212,6 +212,11 @@ impl SystemSleep {
             at,
             key: None,
         }
+    }
+    /// What [`SystemClock`] gives, but by its own type, which is `Sync`.
+    #[cfg(feature = "socket")]
+    pub(crate) fn until(at: Instant) -> Self {
+        Self::on(&TIMERS, at)
     }
 }
 

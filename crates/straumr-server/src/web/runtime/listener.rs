@@ -1,10 +1,10 @@
 //! Socket selection and setup for the shared Tokio admission loop.
-#[cfg(unix)]
-use super::Local;
 use super::{
     AcceptBackoff, Duration, Failed, Handshake, Instant, Peer, Ready, Stream, TcpListener,
     TcpStream, io,
 };
+#[cfg(unix)]
+use super::{Local, UnixStream};
 use crate::{ListenerTransport, ListensOn, Security};
 use std::task::{Context, Poll};
 
@@ -55,7 +55,8 @@ impl Listen for TcpListener {
 }
 #[cfg(unix)]
 impl Listen for tokio::net::UnixListener {
-    type Stream = tokio::net::UnixStream;
+    /// So that no way from here serves the bare socket.
+    type Stream = UnixStream;
     fn listens_on(&self, listener: usize, security: Security) -> ListensOn {
         ListensOn {
             listener,
@@ -64,7 +65,8 @@ impl Listen for tokio::net::UnixListener {
         }
     }
     fn poll(&self, cx: &mut Context<'_>) -> Poll<io::Result<(Self::Stream, Peer)>> {
-        self.poll_accept(cx).map_ok(|(s, _)| (s, Peer::Unix))
+        self.poll_accept(cx)
+            .map_ok(|(s, _)| (UnixStream::from(s), Peer::Unix))
     }
 }
 
@@ -84,7 +86,7 @@ pub(super) enum Accepted {
     #[cfg(feature = "tls")]
     Tls(TcpStream, crate::tls::Acceptor),
     #[cfg(unix)]
-    Unix(tokio::net::UnixStream),
+    Unix(UnixStream),
 }
 
 impl Listen for Listener {
@@ -141,7 +143,7 @@ impl Accepted {
                 });
             }
             #[cfg(unix)]
-            Self::Unix(stream) => Stream::new(super::UnixStream::from(stream)),
+            Self::Unix(stream) => Stream::new(stream),
         };
         Ok(Ready::from(stream))
     }
@@ -181,7 +183,7 @@ impl Setup for TcpStream {
     }
 }
 #[cfg(unix)]
-impl Setup for tokio::net::UnixStream {
+impl Setup for UnixStream {
     fn setup(&self, _: crate::TcpOptions, _: Duration) -> io::Result<()> {
         Ok(())
     }

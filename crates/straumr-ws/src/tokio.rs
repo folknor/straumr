@@ -66,6 +66,10 @@
 //! a receive writes too. [`set_keepalive`](WebSocket::set_keepalive) changes the other
 //! timers of an open connection.
 //!
+//! Linux does not say so if the peer of a Unix socket has shut down reading and keeps the
+//! socket, so a send over `tokio::net::UnixStream` waits then too. Put the socket into the
+//! `UnixStream` of this module first, and TLS over that. `dial` does it by itself.
+//!
 //! ## The end
 //!
 //! One deadline, the close timeout of the keepalive, runs from the first of
@@ -133,6 +137,8 @@ use ::tokio::{
 };
 
 pub use straumr_time::TokioClock;
+#[cfg(unix)]
+pub use straumr_time::UnixStream;
 use straumr_time::{Clock, Cutoff, Deadline, Sleep, over};
 use sync_wrapper::SyncWrapper;
 

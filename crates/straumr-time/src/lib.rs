@@ -15,6 +15,8 @@ mod system;
 #[doc(hidden)]
 pub mod tcp;
 mod timer;
+#[cfg(all(unix, feature = "socket", feature = "tokio"))]
+mod unix;
 mod waits;
 #[cfg(feature = "tokio")]
 pub use clock::TokioClock;
@@ -26,6 +28,8 @@ pub use over::{ended_by, lasting, over, poll_again, poll_stream};
 pub use socket::{Socket, TimedSocket};
 pub use system::SystemClock;
 pub use timer::{Timer, Wait};
+#[cfg(all(unix, feature = "socket", feature = "tokio"))]
+pub use unix::UnixStream;
 pub use waits::{
     Bound, Exchanged, Operation, Step, Until, Waits, Watch, Way, exchange, is_recalled, recalled,
     without_waiting,

@@ -1726,6 +1726,7 @@ dependencies = [
  "futures-sink",
  "futures-util",
  "proptest",
+ "socket2",
  "straumr-base",
  "straumr-crypto",
  "straumr-diagnostics",

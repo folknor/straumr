@@ -360,6 +360,27 @@ Wrap the socket in `straumr_time::TimedSocket` (enable `straumr-time` with
 Do not change the underlying socket's blocking mode after wrapping it, and do
 not wrap two clones of the same socket in separate `TimedSocket`s.
 
+## Unix sockets on Tokio and async-io: not the bare socket
+
+Linux does not wake a writer that waits for room in a Unix socket if the peer shuts down
+reading and keeps the socket, or if the write side was shut down. Over a bare
+`tokio::net::UnixStream` such a write waits until a timeout ends it, and for ever without one.
+Nothing above the socket can find out: not a WebSocket, TLS, or the HTTP client or server.
+
+Put the socket into one of these before anything else is done with it, and TLS over that. They
+try again every tenth of a second, and the write fails with `BrokenPipe`:
+
+- On Tokio `straumr_time::UnixStream` (enable `straumr-time` with
+  `features = ["socket", "tokio"]`; also re-exported as `straumr_ws::tokio::UnixStream` and
+  `straumr_server::web::runtime::UnixStream`).
+- On async-io `straumr_http::socket::AsyncIoUnixStream`, for a connector of your own on the
+  blocking driver.
+
+The connector `straumr_http::Unix` does this by itself, on both drivers and for
+`straumr-ws` as well, and so do the Unix listeners of `straumr-server`. After a write has failed,
+the HTTP client still tries to read an answer that is there already. It does not wait for one
+that the server sends later.
+
 ## Reading errors
 
 All crates follow [the error model](../reference/error-model.md):

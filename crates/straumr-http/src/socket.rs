@@ -6,6 +6,8 @@ mod options;
 #[cfg(feature = "blocking")]
 mod reactor;
 pub(crate) mod tuning;
+#[cfg(all(unix, feature = "blocking"))]
+mod unix;
 pub use connect::{DialError, Wait, Waits};
 #[cfg(all(unix, feature = "high-level-client"))]
 pub(crate) use connect::{connect_unix, unix_address};
@@ -13,6 +15,8 @@ pub use options::{DialOptions, Resolve, Resolver, known_host};
 #[cfg(feature = "blocking")]
 pub use reactor::AsyncIoStream;
 pub use tuning::{DEFAULT_ATTEMPT_DELAY, DEFAULT_CONNECT_TIMEOUT, DEFAULT_TCP_KEEPALIVE, DnsPool};
+#[cfg(all(unix, feature = "blocking"))]
+pub use unix::AsyncIoUnixStream;
 
 use std::{
     future::Future,

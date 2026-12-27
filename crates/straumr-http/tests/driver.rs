@@ -3066,6 +3066,82 @@ fn unix_socket_on_tokio() {
     assert!(serve.join().unwrap().contains("\r\nhost: daemon\r\n"));
 }
 
+/// Linux tells nobody who waits for room in a Unix socket that the peer has shut down reading.
+/// The client finds out without any timeout, on both drivers.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_upload_ends_if_a_unix_server_reads_no_more() {
+    use std::task::{Context, Poll};
+    /// Never at its end, and tells how often it was asked.
+    struct Endless(Arc<AtomicUsize>);
+    impl futures_lite::AsyncRead for Endless {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Poll::Ready(Ok(buf.len()))
+        }
+    }
+    let drivers = if cfg!(feature = "tokio") { 2 } else { 1 };
+    for on_tokio in [false, true].into_iter().take(drivers) {
+        let scratch = straumr_test_support::Scratch::new("driver-unix-room");
+        let path = scratch.path().join("s.sock");
+        let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::clone(&asked);
+        let (done, end) = std::sync::mpsc::channel::<()>();
+        let serve = thread::spawn(move || {
+            let mut s = Peer::new(l.accept().unwrap().0, LIMIT);
+            s.read_exact(&mut [0; 4]).unwrap();
+            // Nothing is asked of the body any more once the output has no room. A client
+            // that is held up for as long looks the same, and then fails at once. The tests of
+            // the two transports do not depend on that.
+            let mut last = 0;
+            straumr_test_support::eventually("a full socket", || {
+                // real-time: nothing tells that the client waits for room.
+                thread::sleep(T);
+                let now = reads.load(Ordering::Relaxed);
+                now > 0 && std::mem::replace(&mut last, now) == now
+            });
+            s.shutdown(std::net::Shutdown::Read).unwrap();
+            // The socket stays.
+            assert!(end.recv().is_err());
+        });
+        let error = straumr_test_support::watched(straumr_test_support::patience(), move || {
+            let config = Config {
+                connector: Arc::new(Unix::new(&path)),
+                connect_timeout: Duration::MAX,
+                head_timeout: Duration::MAX,
+                idle_timeout: Duration::MAX,
+                total_timeout: Duration::MAX,
+                ..Config::default()
+            };
+            let request = Request::new(Method::POST, "http://daemon/")
+                .unwrap()
+                .body(Body::stream(Endless(asked), None));
+            #[cfg(feature = "tokio")]
+            if on_tokio {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let sent = async { Client::tokio(config).send(request).await };
+                return runtime.block_on(sent).err().unwrap();
+            }
+            assert!(!on_tokio);
+            BlockingClient::new(config).send(request).err().unwrap()
+        });
+        assert_eq!(error.kind(), ErrorKind::Transport, "{error:?}");
+        let cause = std::error::Error::source(&error).unwrap();
+        let cause = cause.downcast_ref::<io::Error>().unwrap();
+        assert_eq!(cause.kind(), io::ErrorKind::BrokenPipe);
+        drop(done);
+        serve.join().unwrap();
+    }
+}
+
 #[test]
 fn buffered_helpers_have_a_separate_limit() {
     let cfg = Config {
@@ -3240,7 +3316,7 @@ fn driver_refuses_a_setting_that_no_request_can_work_with() {
             "limits.h2_streams",
             |c, n| c.limits.h2_streams = narrow(n),
             &[0],
-            &[1],
+            &[1, u32::MAX as usize],
         ),
         (
             "limits.h2_stream_window",
@@ -3264,7 +3340,7 @@ fn driver_refuses_a_setting_that_no_request_can_work_with() {
             "connect_timeout",
             |c, n| c.connect_timeout = Duration::from_nanos(n as u64),
             &[0],
-            &[1, u32::MAX as usize],
+            &[1],
         ),
     ];
     for protocol in [Protocol::Http1, Protocol::Http2] {

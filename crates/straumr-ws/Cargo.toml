@@ -68,6 +68,7 @@ straumr-test-support.workspace = true
 straumr-tls = { workspace = true, features = ["tokio"] }
 straumr-proxy = { workspace = true, features = ["http-connector"] }
 futures-util = { workspace = true, features = ["sink", "std"] }
+socket2.workspace = true
 proptest = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
 

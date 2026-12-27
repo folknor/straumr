@@ -4,6 +4,8 @@ use super::{Driver, Socket};
 use crate::Cutoff;
 use std::{fmt, io, net::SocketAddr, sync::Arc, time::Duration};
 use straumr_time::tcp::{Keepalive, exhausted};
+#[cfg(feature = "tokio")]
+use tokio_util::compat::TokioAsyncReadCompatExt;
 
 /// Why a lookup or a dial gave no connection, by whose failure it was. A
 /// caller that chooses between routes needs the difference: only a peer or a
@@ -342,10 +344,9 @@ macro_rules! on_tokio {
             .async_io(tokio::io::Interest::WRITABLE, || settled(&(&s).into()))
             .await
             .map_err(DialError::Local)??;
-        (tokio_util::compat::TokioAsyncReadCompatExt::compat(s), peer)
+        (s, peer)
     }};
 }
-
 pub(super) async fn connect(
     addr: SocketAddr,
     reactor: Driver,
@@ -366,8 +367,8 @@ pub(super) async fn connect(
             #[cfg(feature = "tokio")]
             Driver::Tokio => {
                 let (s, peer) = on_tokio!(stream, tokio::net::TcpStream);
-                check(&s.get_ref().into(), &peer)?;
-                Socket::Tokio(s)
+                check(&(&s).into(), &peer)?;
+                Socket::Tokio(s.compat())
             }
         })
     })
@@ -391,6 +392,9 @@ pub(crate) fn unix_address(path: &std::path::Path) -> Option<socket2::SockAddr> 
 
 /// As for TCP. A listener whose queue is full makes Linux say `WouldBlock` at
 /// once, which is the peer's failure and nothing to wait for.
+///
+/// What it gives finds out if there will never be room again, which the bare sockets of both
+/// runtimes do not.
 #[cfg(all(unix, feature = "high-level-client"))]
 pub(crate) async fn connect_unix(
     to: &socket2::SockAddr,
@@ -410,9 +414,12 @@ pub(crate) async fn connect_unix(
     let stream = std::os::unix::net::UnixStream::from(std::os::fd::OwnedFd::from(socket));
     Ok(match reactor {
         #[cfg(feature = "blocking")]
-        Driver::Blocking => Box::new(async_net::unix::UnixStream::from(on_async_io!(stream).0)),
+        Driver::Blocking => Box::new(super::AsyncIoUnixStream::from(on_async_io!(stream).0)),
         #[cfg(feature = "tokio")]
-        Driver::Tokio => Box::new(on_tokio!(stream, tokio::net::UnixStream).0),
+        Driver::Tokio => {
+            let socket = on_tokio!(stream, tokio::net::UnixStream).0;
+            Box::new(straumr_time::UnixStream::from(socket).compat())
+        }
     })
 }
 

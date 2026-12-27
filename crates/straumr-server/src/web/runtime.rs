@@ -1060,11 +1060,9 @@ mod listener;
 use listener::{Accepted, Listen, Setup, next_accept};
 pub use listener::{Listener, Listeners};
 mod stream;
+#[cfg(unix)]
+pub use straumr_time::UnixStream;
 pub use stream::Stream;
-#[cfg(unix)]
-mod unix;
-#[cfg(unix)]
-pub use unix::UnixStream;
 
 /// Serves an [`App`] on listeners. A reply made with
 /// [`Reply::takeover_tokio`](super::Reply::takeover_tokio) can take the connection over on
@@ -1218,7 +1216,7 @@ impl Server {
             listeners.into(),
             Security::Plain,
             shutdown,
-            |s: tokio::net::UnixStream, _| async { Ok(Ready::from(UnixStream::from(s))) },
+            |s: UnixStream, _| async { Ok(Ready::from(s)) },
         )
         .await
     }

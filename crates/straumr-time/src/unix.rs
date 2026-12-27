@@ -1,14 +1,16 @@
 //! A Unix socket on Tokio, whose writer hears that there will never be room again.
+use crate::{poll_again, sockets::Look};
 use rustix::net::{SendFlags, send};
 use std::{
     io::{self, IoSlice},
     os::fd::{AsFd, BorrowedFd},
     pin::Pin,
     task::{Context, Poll, ready},
-    time::Instant,
 };
-use straumr_time::{Clock, Sleep, SystemClock, sockets::SAMPLE};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    task::coop::has_budget_remaining,
+};
 
 /// Tokio's Unix socket, for output as well that finds no room.
 ///
@@ -17,13 +19,12 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 /// unless a timeout ends it. One to this looks again every tenth of a second, and fails with
 /// [`BrokenPipe`](io::ErrorKind::BrokenPipe).
 ///
-/// The [`Server`](super::Server) serves the connections of its Unix listeners over it. Give
-/// one to [`serve_connection`](super::serve_connection), or return it from the hook of
-/// [`tcp_with`](super::Server::tcp_with), if there is a Unix socket below:
+/// Only what holds the socket itself can look. So put a Unix socket into this before anything
+/// else is done with it, and TLS, a WebSocket or a server over this:
 ///
 /// ```no_run
 /// # async fn run(listener: tokio::net::UnixListener) -> std::io::Result<()> {
-/// use straumr_server::web::runtime::UnixStream;
+/// use straumr_time::UnixStream;
 ///
 /// let (socket, _) = listener.accept().await?;
 /// let stream = UnixStream::from(socket);
@@ -31,11 +32,11 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 /// # Ok(())
 /// # }
 /// ```
+///
+/// The servers of straumr-server and the Unix connector of straumr-http do so by themselves.
 pub struct UnixStream {
     socket: tokio::net::UnixStream,
-    /// When to look again. It stays over a write that goes well, so that a busy socket sets
-    /// no timer for each.
-    look: Option<Sleep>,
+    look: Look,
 }
 impl UnixStream {
     /// Tokio's socket alone. A write to that can wait for ever.
@@ -45,6 +46,21 @@ impl UnixStream {
     /// Who the peer is, as the system says.
     pub fn peer_cred(&self) -> io::Result<tokio::net::unix::UCred> {
         self.socket.peer_cred()
+    }
+    /// What becomes of a write of which Tokio said `written`. `data` is what the caller has,
+    /// or the first part of it.
+    fn written(
+        &mut self,
+        cx: &mut Context<'_>,
+        data: &[u8],
+        written: Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<usize>> {
+        // Without budget it is not room that is waited for: Tokio gives the budget back if the
+        // socket is not ready, so it has put the task off itself, and wakes it.
+        if written.is_pending() && has_budget_remaining() {
+            return self.poll_look(cx, data);
+        }
+        poll_again(written, cx)
     }
     /// Tokio had no room for `data`, and wakes the task once it hears of some. Try the socket
     /// itself if it is time to.
@@ -59,21 +75,20 @@ impl UnixStream {
         #[cfg(not(any(target_vendor = "apple", target_os = "redox")))]
         const FLAGS: SendFlags = SendFlags::DONTWAIT.union(SendFlags::NOSIGNAL);
         loop {
-            // real-time: it samples the socket. Tokio's time may be paused.
-            let next = || SystemClock.sleep_until(Instant::now() + SAMPLE);
-            let look = self.look.get_or_insert_with(next);
-            ready!(look.as_mut().poll(cx));
-            self.look = None;
+            ready!(self.look.poll_due(cx));
             match send(&self.socket, data, FLAGS).map_err(io::Error::from) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                sent => return Poll::Ready(sent),
+                sent => return poll_again(Poll::Ready(sent), cx),
             }
         }
     }
 }
 impl From<tokio::net::UnixStream> for UnixStream {
     fn from(socket: tokio::net::UnixStream) -> Self {
-        Self { socket, look: None }
+        Self {
+            socket,
+            look: Look::default(),
+        }
     }
 }
 impl AsFd for UnixStream {
@@ -104,10 +119,8 @@ impl AsyncWrite for UnixStream {
         if data.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        match Pin::new(&mut self.socket).poll_write(cx, data) {
-            Poll::Pending => self.poll_look(cx, data),
-            written => written,
-        }
+        let written = Pin::new(&mut self.socket).poll_write(cx, data);
+        self.written(cx, data, written)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.socket).poll_flush(cx)
@@ -126,10 +139,8 @@ impl AsyncWrite for UnixStream {
             return Poll::Ready(Ok(0));
         };
         let data = &data[first..];
-        match Pin::new(&mut self.socket).poll_write_vectored(cx, data) {
-            Poll::Pending => self.poll_look(cx, &data[0]),
-            written => written,
-        }
+        let written = Pin::new(&mut self.socket).poll_write_vectored(cx, data);
+        self.written(cx, &data[0], written)
     }
     fn is_write_vectored(&self) -> bool {
         self.socket.is_write_vectored()
@@ -139,7 +150,18 @@ impl AsyncWrite for UnixStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{future::poll_fn, net::Shutdown, time::Duration};
+    use crate::sockets::SAMPLE;
+    use std::{
+        future::{Future, poll_fn},
+        net::Shutdown,
+        pin::pin,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        task::{Wake, Waker},
+        time::Duration,
+    };
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         time::timeout,
@@ -147,6 +169,12 @@ mod tests {
 
     /// A test that hangs fails.
     const LONG: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn it_can_be_shared_as_tokios_can() {
+        fn both<T: Send + Sync + Unpin>() {}
+        both::<UnixStream>();
+    }
 
     /// With no room left.
     async fn full() -> (UnixStream, tokio::net::UnixStream, usize) {
@@ -156,7 +184,7 @@ mod tests {
         while let Some(n) = futures_lite::future::poll_once(near.write(&[1; 1 << 16])).await {
             sent += n.unwrap();
         }
-        assert!(near.look.is_some());
+        assert!(near.look.is_set());
         (near, far, sent)
     }
 
@@ -172,26 +200,31 @@ mod tests {
             for vectored in [false, true] {
                 let (mut near, far, _) = full().await;
                 let own = near.as_fd().try_clone_to_owned().unwrap();
-                let shut = async {
+                let peer = far.as_fd().try_clone_to_owned().unwrap();
+                // On a thread of its own, or its timer would wake the write as well.
+                let shut = std::thread::spawn(move || {
                     // The write waits by then, and has looked in vain.
-                    tokio::time::sleep(SAMPLE * 3 / 2).await;
+                    std::thread::sleep(SAMPLE * 3 / 2);
                     let (socket, side) = if by_the_peer {
-                        (far.as_fd(), Shutdown::Read)
+                        (peer, Shutdown::Read)
                     } else {
-                        (own.as_fd(), Shutdown::Write)
+                        (own, Shutdown::Write)
                     };
                     socket2::SockRef::from(&socket).shutdown(side).unwrap();
-                };
-                let write = async {
+                });
+                // In a task of its own, or the timeout would poll it once more at its end.
+                let write = tokio::spawn(async move {
                     if vectored {
                         near.write_vectored(&[IoSlice::new(b""), IoSlice::new(b"x")])
                             .await
                     } else {
                         near.write(b"x").await
                     }
-                };
-                let both = async { tokio::join!(write, shut).0 };
-                let ended = timeout(LONG, both).await.expect("nobody noticed");
+                });
+                let ended = timeout(LONG, write).await.expect("nobody noticed");
+                let ended = ended.unwrap();
+                shut.join().unwrap();
+                drop(far);
                 assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
             }
         }
@@ -205,7 +238,11 @@ mod tests {
         let mut taken = vec![0; 1 << 16];
         let first = far.read(&mut taken).await.unwrap();
         assert!(taken[..first].iter().all(|b| *b == 1));
-        let n = timeout(LONG, near.write(b"ab")).await.unwrap().unwrap();
+        let write = tokio::spawn(async move {
+            let n = near.write(b"ab").await.unwrap();
+            (near, n)
+        });
+        let (mut near, n) = timeout(LONG, write).await.unwrap().unwrap();
         assert!(n > 0);
         sent += n;
         let rest = vec![3; 1 << 20];
@@ -247,5 +284,49 @@ mod tests {
         });
         assert!(timeout(SAMPLE * 7 / 2, write).await.is_err());
         assert!((2..=6).contains(&polls), "{polls}");
+    }
+
+    /// Tokio puts off a task that has used its share of a turn. A look that is due does not go
+    /// past that, and the write goes on in the next turn with nothing else to wake it.
+    #[tokio::test]
+    async fn a_look_leaves_the_turn_to_others() {
+        let (mut near, mut far, sent) = full().await;
+        // The look is due, and has woken whoever set it.
+        tokio::time::sleep(SAMPLE * 3 / 2).await;
+        far.read_exact(&mut vec![0; sent]).await.unwrap();
+        // So has the reactor.
+        near.socket.writable().await.unwrap();
+        // Of this write alone, so that nothing else can pass for its wake.
+        let woken = Arc::new(Woken(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&woken));
+        poll_fn(|cx| {
+            while has_budget_remaining() {
+                let used = pin!(tokio::task::coop::consume_budget()).poll(cx);
+                assert!(used.is_ready());
+            }
+            let mut cx = Context::from_waker(&waker);
+            let written = Pin::new(&mut near).poll_write(&mut cx, b"x");
+            assert!(written.is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert!(near.look.is_set());
+        let wake = async {
+            while !woken.0.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        };
+        timeout(LONG, wake).await.expect("nobody wakes the write");
+        let nothing = far.try_read(&mut [0]).unwrap_err();
+        assert_eq!(nothing.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(near.write(b"x").await.unwrap(), 1);
+        assert_eq!(far.read(&mut [0; 2]).await.unwrap(), 1);
+    }
+
+    struct Woken(AtomicBool);
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
     }
 }

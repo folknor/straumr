@@ -342,7 +342,8 @@ impl Connector for Direct {
 /// Every connection goes to one Unix socket, such as a local daemon's API.
 /// The URL still names the host, which the request carries in `Host`, and an
 /// `https` URL still authenticates that host with the TLS policy. Timeouts
-/// apply as over TCP. The socket path replaces the TCP address, and the
+/// apply as over TCP. On Linux, output that waits for a server that has shut down
+/// reading fails without one too. The socket path replaces the TCP address, and the
 /// [options](Target::options) for lookups and TCP have no effect.
 #[cfg(unix)]
 #[derive(Clone)]

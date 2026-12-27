@@ -1,8 +1,9 @@
 //! What waiting for a non-blocking socket takes on each system, for whoever keeps the
 //! time: [`TimedSocket`](crate::TimedSocket) here, and the blocking drivers of
-//! straumr-server, which have a clock of their own and look for a stop between two waits.
+//! straumr-server, which have a clock of their own and look for a stop between two waits. And
+//! when the Unix sockets that are polled look again.
 //! Sibling crates depend on this hidden API under the same compatibility rules as the visible API.
-use crate::{MAX_WAIT, Socket};
+use crate::{MAX_WAIT, Socket, system::SystemSleep};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     fd::AsFd,
@@ -11,6 +12,8 @@ use rustix::{
 };
 use std::{
     io,
+    pin::Pin,
+    task::{Context, Poll, ready},
     time::{Duration, Instant},
 };
 
@@ -87,6 +90,34 @@ pub fn wait<S: Socket>(socket: &S, flags: PollFlags, limit: Duration) -> io::Res
         return Ok(false);
     }
     Ok(ready)
+}
+
+/// When somebody who is polled, and waits for room in a Unix socket, tries the socket again.
+///
+/// Linux tells no reactor that the write side was shut down, or that the peer reads no more. So
+/// while a write waits, whoever holds the socket makes another one by this, with what the
+/// caller has by then. It goes by the system's clock, whatever clock the driver above has.
+///
+/// It stays over a write that goes well, so that a busy socket sets no timer for each.
+#[derive(Default)]
+pub struct Look(Option<SystemSleep>);
+
+impl Look {
+    /// Ready if it is time to try the socket itself. If that finds no room either, ask again:
+    /// only `Pending` has set the next look, and wakes the task for it.
+    pub fn poll_due(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let sleep = self
+            .0
+            // real-time: it samples the socket. The driver's time may stand still.
+            .get_or_insert_with(|| SystemSleep::until(Instant::now() + SAMPLE));
+        ready!(Pin::new(sleep).poll(cx));
+        self.0 = None;
+        Poll::Ready(())
+    }
+    #[cfg(all(test, unix, feature = "tokio"))]
+    pub(crate) fn is_set(&self) -> bool {
+        self.0.is_some()
+    }
 }
 
 /// Turns lingering off, for a connected TCP socket. One that lingers makes whoever closes

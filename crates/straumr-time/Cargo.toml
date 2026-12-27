@@ -13,7 +13,7 @@ categories = ["date-and-time", "network-programming"]
 all-features = true
 
 [features]
-# `TokioClock`, the time of a Tokio runtime.
+# `TokioClock`, the time of a Tokio runtime. With `socket`, on Unix, `UnixStream` too.
 tokio = ["dep:tokio"]
 # `TimedSocket`, a socket for blocking code whose timeouts hold.
 socket = ["tcp"]
@@ -26,11 +26,11 @@ straumr-base.workspace = true
 straumr-diagnostics.workspace = true
 socket2 = { workspace = true, optional = true }
 rustix = { workspace = true, optional = true, features = ["event", "net"] }
-tokio = { workspace = true, optional = true, features = ["rt", "time"] }
+tokio = { workspace = true, optional = true, features = ["net", "rt", "time"] }
 
 [dev-dependencies]
 futures-lite.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "test-util", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }
 
 [lints]
 workspace = true

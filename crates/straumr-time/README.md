@@ -73,9 +73,12 @@ With no features enabled, `straumr-time` depends on `straumr-base` and
 `straumr-diagnostics` alone, which have no dependencies.
 
 - `tokio` -- adds `TokioClock`, a `Clock` backed by a Tokio runtime.
-- `socket` -- adds `TimedSocket`, a `TcpStream` (or `UnixStream` on Unix) for
-  blocking code whose timeouts hold across signals and leave the socket usable
+- `socket` -- adds `TimedSocket`, a `TcpStream` (or the standard library's `UnixStream` on
+  Unix) for blocking code whose timeouts hold across signals and leave the socket usable
   after a timeout.
+- `tokio` and `socket` together, on Unix -- add `straumr_time::UnixStream` around Tokio's. A
+  write that waits for room finds out that there will never be any, also without a timeout,
+  which Linux tells nobody.
 
 [Timeouts and errors](https://github.com/folknor/straumr/blob/main/docs/timeouts-and-errors.md)
 lists the timeouts of all the straumr crates.
