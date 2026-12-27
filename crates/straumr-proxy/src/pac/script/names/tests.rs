@@ -2,7 +2,7 @@ use super::super::{Event, PacScript, arm, gather};
 use super::*;
 use crate::{Error, PacScriptTuning, Result, ScriptFailure, Target};
 use futures_lite::future::block_on;
-use std::sync::{Mutex, atomic::AtomicUsize, atomic::Ordering::SeqCst, mpsc};
+use std::sync::{Mutex, atomic::AtomicBool, atomic::AtomicUsize, atomic::Ordering::SeqCst, mpsc};
 use straumr_test_support::{HandClock, eventually};
 
 const LONG: Duration = Duration::from_secs(60);
@@ -31,7 +31,10 @@ impl Slow {
             resolver: Arc::new(move |_| {
                 count.fetch_add(1, SeqCst);
                 moved.advance(tuning.dns_timeout);
-                wait.lock().unwrap().recv().unwrap()
+                // The test can be over, and a panic here would be printed beside the one
+                // that ended it.
+                let answer = wait.lock().unwrap().recv();
+                answer.unwrap_or_else(|_| Ok(Vec::new()))
             }),
             ..Runtime::default()
         };
@@ -49,11 +52,18 @@ impl Slow {
         PacScript::load_inline(text, LONG, self.runtime.clone()).unwrap()
     }
 }
+/// Its time stands still, so a lookup has its answer however late its thread gets to run.
 fn quick(resolver: impl Fn(&str) -> Found + Send + Sync + 'static) -> Runtime {
     Runtime {
+        clock: HandClock::new().handle(),
         resolver: Arc::new(resolver),
         ..Runtime::default()
     }
+}
+/// Arms a load or a call on the clock of the runtime that is set.
+fn arm_long(loading: bool) {
+    let clock = RUNTIME.with_borrow(|runtime| Arc::clone(&runtime.clock));
+    arm(Cutoff::after(clock, LONG), loading);
 }
 struct Answered {
     answer: Result<String>,
@@ -225,26 +235,74 @@ fn what_failed_here_is_asked_for_again_at_once() {
         }
         Ok(vec![OFFICE])
     }));
-    let deadline = || Cutoff::after(Arc::new(straumr_http::SystemClock), LONG);
-    arm(deadline(), false);
+    arm_long(false);
     for _ in 0..2 {
         assert!(resolve("office").unwrap().is_empty());
     }
     assert_eq!(short(), [Shortage::NameLookup]);
-    arm(deadline(), false);
+    arm_long(false);
     assert_eq!(resolve("office").unwrap(), [OFFICE]);
 
     // One that panics is no answer either, and nothing begins without time for it.
     RUNTIME.set(quick(|_| panic!("the resolver")));
-    arm(deadline(), false);
+    arm_long(false);
     assert!(resolve("other").unwrap().is_empty());
     assert_eq!(short(), [Shortage::NameLookup]);
     let mut none = quick(|_| panic!("asked"));
     none.tuning.dns_timeout = Duration::ZERO;
     RUNTIME.set(none);
-    arm(deadline(), true);
+    arm_long(true);
     assert!(resolve("third").unwrap().is_empty());
     assert_eq!(short(), [Shortage::NameTimeout]);
+    assert!(!NAMES.with_borrow_mut(Names::contradict_the_load));
+}
+
+/// A lookup whose thread gets to run when its time is up is never begun. Nobody knows more
+/// of the name then, so the script is to be loaded again, and that asks the resolver.
+#[test]
+fn a_lookup_that_never_began_is_asked_for_again() {
+    /// Its time passes just before the first thread of a lookup looks at it.
+    struct Late {
+        clock: Arc<HandClock>,
+        passed: AtomicBool,
+    }
+    impl straumr_http::Clock for Late {
+        fn now(&self) -> Instant {
+            let lookup = std::thread::current().name() == Some("straumr-aside");
+            if lookup && !self.passed.swap(true, SeqCst) {
+                self.clock.advance(PacScriptTuning::default().dns_timeout);
+            }
+            self.clock.time()
+        }
+        fn sleep_until(&self, at: Instant) -> straumr_http::Sleep {
+            self.clock.sleep_until(at)
+        }
+    }
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
+    RUNTIME.set(Runtime {
+        clock: Arc::new(Late {
+            clock: HandClock::new(),
+            passed: AtomicBool::new(false),
+        }),
+        ..quick(move |_| {
+            count.fetch_add(1, SeqCst);
+            Ok(vec![OFFICE])
+        })
+    });
+    NAMES.take();
+    arm_long(true);
+    assert!(resolve("office").unwrap().is_empty());
+    assert_eq!(short(), [Shortage::NameTimeout]);
+    // The wait can be over before the thread has said that it did not begin.
+    eventually("the end of the lookup", || {
+        NAMES.with_borrow_mut(Names::contradict_the_load)
+    });
+    assert_eq!(asked.load(SeqCst), 0);
+    NAMES.with_borrow_mut(Names::forget_doubts);
+    arm_long(true);
+    assert_eq!(resolve("office").unwrap(), [OFFICE]);
+    assert_eq!((asked.load(SeqCst), short()), (1, vec![]));
     assert!(!NAMES.with_borrow_mut(Names::contradict_the_load));
 }
 
@@ -254,7 +312,7 @@ const LOADED: &str = "var asked = 0, office = isResolvable('office');
 /// The script that was loaded without the answer is loaded again with it, and with it alone.
 #[test]
 fn a_load_without_an_answer_is_done_again_with_it() {
-    use Shortage::NameTimeout;
+    use Shortage::{NamePending, NameTimeout};
     let slow = Slow::new();
     let script = slow.script(LOADED);
     assert_eq!(told(&ask(&script)), Ok("DIRECT; 1"));
@@ -275,14 +333,32 @@ fn a_load_without_an_answer_is_done_again_with_it() {
     });
     assert_eq!(told(&ask(&script)), Ok("PROXY o:1; 2"));
 
-    // That there is no such name is what it had gone by.
+    // That there is no such name is what it had gone by. Each question asks for it too, so
+    // it tells whether the answer has been read.
+    let asks_again = format!(
+        "{LOADED} var find = FindProxyForURL;
+        FindProxyForURL = function () {{ return find() + isResolvable('office'); }};"
+    );
     let slow = Slow::new();
-    let script = slow.script(LOADED);
-    slow.answers.send(Ok(Vec::new())).unwrap();
-    for asked in 1..50 {
+    let script = slow.script(&asks_again);
+    let mut asked = 0;
+    let mut is_known = || {
+        asked += 1;
         let answered = ask(&script);
-        assert_eq!(told(&answered), Ok(format!("DIRECT; {asked}").as_str()));
-    }
+        assert_eq!(
+            told(&answered),
+            Ok(format!("DIRECT; {asked}false").as_str())
+        );
+        let causes = causes(&answered);
+        assert!(causes.is_empty() || causes == [(false, NamePending)]);
+        causes.is_empty()
+    };
+    // Once before the answer, so that the count of a script that is loaded again is seen to
+    // begin anew.
+    assert!(!is_known());
+    slow.answers.send(Ok(Vec::new())).unwrap();
+    eventually("the answer", &mut is_known);
+    assert!(is_known());
 
     // What this host lacked can be there the next time, without a lookup to wait for.
     let failing = AtomicUsize::new(0);
@@ -295,23 +371,18 @@ fn a_load_without_an_answer_is_done_again_with_it() {
 
     // A thread that begins anew tells of its load and of the question.
     let slow = Slow::new();
-    let text = format!(
-        "{LOADED} var find = FindProxyForURL;
-        FindProxyForURL = function () {{ return find() + isResolvable('office'); }};"
-    );
-    let script = slow.script(&text);
+    let script = slow.script(&asks_again);
     block_on(script.worker.enter()).state =
         super::super::State::Stuck(Cutoff::after(slow.clock.handle(), Duration::ZERO));
-    // The lookup of the first thread has the resolver, and this one waits behind it.
-    let clock = Arc::clone(&slow.clock);
-    let timeout = slow.runtime.tuning.dns_timeout;
-    clock.run_out(timeout, || true);
+    // Only the resolver moves the clock. By another hand the time could run out before the
+    // lookup has begun, and then none is pending for the question.
     let answered = ask(&script);
     assert_eq!(told(&answered), Ok("DIRECT; 1false"));
     assert_eq!(
         causes(&answered),
-        [(true, NameTimeout), (false, Shortage::NamePending)]
+        [(true, NameTimeout), (false, NamePending)]
     );
+    assert_eq!(slow.asked.load(SeqCst), 2);
 }
 
 /// Without the answer it had said `DIRECT`. That must not go on once it is known to rest

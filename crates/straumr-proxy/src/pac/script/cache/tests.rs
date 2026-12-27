@@ -59,30 +59,29 @@ fn script_dates_use_the_same_sources_on_load_calls_and_restart() {
 
 #[test]
 fn dns_releases_the_cache_before_calling_the_clock() {
-    struct Checking;
+    /// It stands still, so the lookup has its answer however late its thread gets to run.
+    struct Checking(Instant);
     impl straumr_http::Clock for Checking {
         fn now(&self) -> Instant {
             NAMES.with(|names| assert!(names.try_borrow_mut().is_ok()));
-            crate::testing::monotonic_now()
+            self.0
         }
         fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
             Box::pin(std::future::pending())
         }
     }
+    let clock: Arc<dyn straumr_http::Clock> = Arc::new(Checking(crate::testing::monotonic_now()));
+    let found = IpAddr::from([192, 0, 2, 1]);
     RUNTIME.set(Runtime {
-        clock: Arc::new(Checking),
+        clock: Arc::clone(&clock),
+        resolver: Arc::new(move |host| {
+            assert_eq!(host, "office");
+            Ok(vec![found])
+        }),
         ..Runtime::default()
     });
-    arm(
-        Cutoff::after(Arc::new(straumr_http::SystemClock), LONG),
-        false,
-    );
-    assert!(
-        resolve("localhost")
-            .unwrap()
-            .iter()
-            .any(IpAddr::is_loopback)
-    );
+    arm(Cutoff::after(clock, LONG), false);
+    assert_eq!(resolve("office").unwrap(), [found]);
 }
 
 #[test]
@@ -907,11 +906,14 @@ fn a_failed_answer_names_the_candidate_that_gave_the_script() {
 #[test]
 fn whoever_is_told_of_a_quarantine_can_ask_again() {
     let text = "function FindProxyForURL(u, h) { return 'DIRECT'; }";
-    let script = Arc::new(PacScript::new(text, LONG).unwrap());
+    // The script has the same clock, so its quarantine lasts for the whole test.
+    let clock = straumr_test_support::HandClock::new();
+    let tuning = crate::PacScriptTuning::default();
+    let script = PacScript::with_runtime(text, LONG, clock.handle(), tuning).unwrap();
+    let script = Arc::new(script);
     // A worker that hangs.
     let (hung, questions) = mpsc::channel();
     block_on(script.worker.enter()).state = State::Running(hung);
-    let clock = straumr_test_support::HandClock::new();
     let target = Target::parse("http://a.x/").unwrap();
     let places = Arc::new(async_lock::Semaphore::new(1));
     let pool = Runner::Pool(Arc::clone(&places));
@@ -1011,6 +1013,13 @@ fn a_thread_that_was_left_with_a_question_gets_no_other() {
     assert!(asked.is_err());
     assert_eq!(questions.iter().count(), 1);
     assert_eq!(script.find_proxy(&target).unwrap(), "DIRECT");
+}
+
+/// Asked directly, so that no clock ends the wait.
+#[test]
+fn the_resolver_of_the_system_knows_this_host() {
+    let found = (Runtime::default().resolver)("localhost").unwrap();
+    assert!(found.iter().any(IpAddr::is_loopback), "{found:?}");
 }
 
 #[test]
@@ -1211,21 +1220,27 @@ fn script_limits_can_be_off_or_huge() {
 }
 #[test]
 fn discovery_full_dns_cache_still_resolves_new_names() {
-    let now = crate::testing::monotonic_now();
-    arm(
-        Cutoff::after(Arc::new(straumr_http::SystemClock), LONG),
-        false,
-    );
+    // Its time stands still: no answer gets old, and the lookup has all the time it takes.
+    let clock = straumr_test_support::HandClock::new();
+    let (now, found) = (clock.time(), IpAddr::from([192, 0, 2, 1]));
+    RUNTIME.set(Runtime {
+        clock: clock.handle(),
+        resolver: Arc::new(move |host| {
+            assert_eq!(host, "office");
+            Ok(vec![found])
+        }),
+        ..Runtime::default()
+    });
+    arm(Cutoff::after(clock.handle(), LONG), false);
     NAMES.with_borrow_mut(|names| {
         for i in 0..limits::CACHED_NAMES {
             names.know(&format!("cached-{i}.test"), now, Vec::new());
         }
     });
-    let resolved = resolve("localhost").unwrap();
-    assert!(resolved.iter().any(IpAddr::is_loopback));
+    assert_eq!(resolve("office").unwrap(), [found]);
     NAMES.with_borrow(|names| {
         assert_eq!(names.len(), limits::CACHED_NAMES);
-        assert_eq!(names.known("localhost"), Some(resolved.as_slice()));
+        assert_eq!(names.known("office"), Some([found].as_slice()));
     });
 }
 
@@ -1262,7 +1277,8 @@ fn host_function_budget() {
 /// argument is made into text, which can run more of the script.
 #[test]
 fn no_host_function_begins_past_the_deadline() {
-    let clock: Arc<dyn straumr_http::Clock> = Arc::new(straumr_http::SystemClock);
+    // It stands still, so the cached name does not get old.
+    let clock = straumr_test_support::HandClock::new().handle();
     let time = |time| Cutoff::after(Arc::clone(&clock), time);
     let long = Duration::from_secs(60);
     RUNTIME.set(Runtime {
