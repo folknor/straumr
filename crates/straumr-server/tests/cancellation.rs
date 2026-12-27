@@ -12,6 +12,8 @@ use straumr_server::{
 };
 use straumr_test_support::Peer;
 
+mod lifecycle;
+
 const POST: &[u8] = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\nx";
 const TIME: Duration = Duration::from_secs(3);
 type Answer = Decision<fn(Result<Vec<u8>, BodyError>, &Context<'_>) -> Result<Response, Cancelled>>;
@@ -168,9 +170,9 @@ fn exercise(end: End, claim: bool) {
         End::Abort => Some((Phase::Completion, ErrorKind::ConnectionAborted)),
         End::Reply => None,
     };
+    let mut events = lifecycle::without_the_end(events);
     if let Some(expected) = expected {
-        let event = events.recv_timeout(TIME).unwrap();
-        match event {
+        match events.remove(0) {
             ListenerEvent::Failure {
                 phase,
                 error,

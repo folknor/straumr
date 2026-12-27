@@ -266,11 +266,19 @@ mod disk {
         format!("W/\"{coding}-local-{:016x}\"", hasher.finish())
     }
 
-    #[derive(Debug)]
-    struct FileError {
+    pub(crate) struct FileError {
         tail_bytes: usize,
         representation: ContentCoding,
         source: io::Error,
+    }
+    impl std::fmt::Debug for FileError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("FileError")
+                .field("tail_bytes", &self.tail_bytes)
+                .field("representation", &self.representation)
+                .field("source", &crate::failure::shown(&self.source))
+                .finish()
+        }
     }
     impl std::fmt::Display for FileError {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -503,3 +511,4 @@ mod disk {
     }
 }
 pub use disk::Directory;
+pub(crate) use disk::FileError;

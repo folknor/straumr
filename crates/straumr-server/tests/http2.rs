@@ -67,6 +67,8 @@ fn everywhere(test: impl Fn(At) + Sync) {
     assert!(failed.is_empty(), "{failed:?}");
 }
 
+mod lifecycle;
+
 struct Running {
     addr: SocketAddr,
     identity: Option<Identity>,
@@ -225,7 +227,7 @@ impl Running {
         if let Err(panic) = self.join.join() {
             std::panic::resume_unwind(panic);
         }
-        self.events.into_inner().unwrap().iter().collect()
+        lifecycle::without_the_end(self.events.into_inner().unwrap())
     }
 }
 

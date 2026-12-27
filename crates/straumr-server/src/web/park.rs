@@ -7,14 +7,20 @@
 //! [`Threads`], which reuses threads that have just finished.
 use super::sync::{Job, Threads};
 use crate::{
+    ListenerEvent, WaitsFor,
     blocking::endpoint::{Bell, Endpoint},
+    events::{Hold, WeakSink},
     time::Deadline,
 };
 use std::task::{Wake, Waker};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     io,
-    sync::{Arc, MutexGuard, Weak, mpsc},
+    sync::{
+        Arc, MutexGuard, Weak,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 use straumr_base::{Lock, Signal, panics::contain};
@@ -174,6 +180,8 @@ struct Table {
     done: bool,
     /// It has taken along whoever was there, and sees to nobody else.
     closed: bool,
+    /// The system took none of the last sockets that it was given for watching.
+    refusing: bool,
 }
 impl Table {
     fn claim(&mut self, key: u64) -> Option<Parked> {
@@ -224,6 +232,8 @@ pub(crate) struct Poller {
     sys: sys::Sys,
     table: Lock<Table>,
     rung: Rung,
+    /// A wait has failed, and none has succeeded since. Only the poller's thread asks.
+    failing: AtomicBool,
 }
 
 /// Wakes the poller's thread from its pause after a failed wait or a panic, as
@@ -264,28 +274,41 @@ impl Wake for Stir {
 }
 
 impl Poller {
-    /// Start the poller's thread. It ends once the [`Watcher`] is dropped.
-    pub fn start(
-        clock: Arc<dyn Clock>,
-        threads: Threads,
-        retry: Duration,
-    ) -> io::Result<(Arc<Self>, Watcher)> {
-        let poller = Arc::new(Self {
+    /// Without its thread.
+    fn idle(clock: Arc<dyn Clock>, threads: Threads, retry: Duration) -> io::Result<Arc<Self>> {
+        Ok(Arc::new(Self {
             clock,
             threads,
             retry: straumr_time::wait_step(retry),
             sys: sys::Sys::new()?,
             table: Lock::default(),
             rung: Rung::default(),
-        });
+            failing: AtomicBool::new(false),
+        }))
+    }
+
+    /// Start the poller's thread. It ends once the [`Watcher`] is dropped.
+    pub fn start(
+        clock: Arc<dyn Clock>,
+        threads: Threads,
+        retry: Duration,
+    ) -> io::Result<(Arc<Self>, Watcher)> {
+        let open = threads.events().hold();
+        let poller = Self::idle(clock, threads, retry)?;
         let watching = std::sync::Arc::<_>::clone(&poller);
         let (closed, closing) = mpsc::channel();
         straumr_diagnostics::NamedThread::new("poll").spawn(move || watching.run(closed))?;
         let watcher = Watcher {
             poller: Arc::clone(&poller),
             closing,
+            _open: open,
         };
         Ok((poller, watcher))
+    }
+
+    /// Of the server whose threads these are.
+    fn events(&self) -> &WeakSink {
+        self.threads.events()
     }
 
     /// Do not ask the clock under this: it is the application's, and may stop
@@ -336,7 +359,9 @@ impl Poller {
         let refused = if later || !interest.watches() {
             None
         } else {
-            self.sys.add(&socket, key, interest).err()
+            let refused = self.sys.add(&socket, key, interest).err();
+            let before = std::mem::replace(&mut table.refusing, refused.is_some());
+            refused.map(|error| (error, !before))
         };
         // An immediate retry could just park again. Keep the key so a
         // notification or stop can still find a refused registration.
@@ -376,10 +401,14 @@ impl Poller {
             self.wake();
         }
         let old = table.parked.insert(key, parked);
+        // Somebody else may run the connection to its end once the table is free.
+        let report =
+            refused.and_then(|(error, first)| first.then(|| (error, self.events().hold())));
         drop(table);
         debug_assert!(old.is_none(), "parked twice");
-        if let Some(error) = refused {
-            registration_failed(key, &error);
+        if let Some((error, _open)) = report {
+            let event = ListenerEvent::PollRegistrationFailed { id: key, error };
+            self.events().emit(event);
         }
         serial
     }
@@ -639,15 +668,20 @@ impl Poller {
             } else {
                 Duration::ZERO
             };
-            if let Err(error) = self.sys.wait(keys, timeout) {
-                wait_failed(&error);
-                // Even a permanent wait failure must leave this worker serving
-                // deadlines and notifications for already parked connections.
-                // Back off to avoid spinning while readiness is unavailable.
-                let Some(next) = self.plan(true) else {
-                    return;
-                };
-                self.rung.wait(left(next));
+            match self.sys.wait(keys, timeout) {
+                Ok(()) => self.failing.store(false, Ordering::Relaxed),
+                // It says nothing of the next wait. Whatever is due is due all the same.
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => {
+                    self.wait_failed(error);
+                    // Even a permanent wait failure must leave this worker serving
+                    // deadlines and notifications for already parked connections.
+                    // Back off to avoid spinning while readiness is unavailable.
+                    let Some(next) = self.plan(true) else {
+                        return;
+                    };
+                    self.rung.wait(left(next));
+                }
             }
             // Asked before anybody is claimed. What falls due from here on is
             // found in the next round.
@@ -656,6 +690,14 @@ impl Poller {
                 self.ready(key, now);
             }
             self.run_due(now);
+        }
+    }
+
+    fn wait_failed(&self, error: io::Error) {
+        if !self.failing.swap(true, Ordering::Relaxed) {
+            let waits_for = WaitsFor::Connections;
+            self.events()
+                .emit(ListenerEvent::PollWaitFailed { waits_for, error });
         }
     }
 
@@ -725,19 +767,6 @@ impl Poller {
     }
 }
 
-fn registration_failed(id: u64, error: &io::Error) {
-    straumr_diagnostics::report!(straumr_diagnostics::Event::ServerPollRegistrationFailed {
-        id,
-        kind: error.kind(),
-    });
-}
-
-fn wait_failed(error: &io::Error) {
-    straumr_diagnostics::report!(straumr_diagnostics::Event::ServerPollWaitFailed {
-        kind: error.kind(),
-    });
-}
-
 #[cfg(test)]
 #[test]
 fn web_diagnostics_reach_the_observer() {
@@ -760,8 +789,15 @@ fn web_diagnostics_reach_the_observer() {
     .expect("only observer in the unit test binary");
     let kind = io::ErrorKind::WouldBlock;
     let error = io::Error::from(kind);
-    registration_failed(42, &error);
-    wait_failed(&error);
+    let poller = Poller::idle(crate::clock::system(), Threads::default(), Duration::ZERO).unwrap();
+    let events = poller.events();
+    events.emit(ListenerEvent::PollRegistrationFailed {
+        id: 42,
+        error: kind.into(),
+    });
+    for _ in 0..2 {
+        poller.wait_failed(kind.into());
+    }
     let expected = vec![
         Event::ServerPollRegistrationFailed { id: 42, kind },
         Event::ServerPollWaitFailed { kind },
@@ -812,6 +848,9 @@ fn web_diagnostics_reach_the_observer() {
 pub(crate) struct Watcher {
     poller: Arc<Poller>,
     closing: mpsc::Receiver<()>,
+    /// The poller can have something to report until it has closed. It has no hold of the
+    /// channel itself, since whoever is left may know it for longer.
+    _open: Hold,
 }
 impl Drop for Watcher {
     fn drop(&mut self) {
@@ -1017,6 +1056,7 @@ mod tests {
             sys: sys::Sys::new().unwrap(),
             table: Lock::default(),
             rung: Rung::default(),
+            failing: AtomicBool::new(false),
         });
         let (_peer, socket) = pair();
         let past = Instant::now();
@@ -1042,6 +1082,7 @@ mod tests {
             sys: sys::Sys::new().unwrap(),
             table: Lock::default(),
             rung: Rung::default(),
+            failing: AtomicBool::new(false),
         });
         let (near, _far) = std::os::unix::net::UnixStream::pair().unwrap();
         near.set_nonblocking(true).unwrap();
@@ -1087,6 +1128,7 @@ mod tests {
             sys: sys::Sys::new().unwrap(),
             table: Lock::default(),
             rung: Rung::default(),
+            failing: AtomicBool::new(false),
         });
         let (mut peer, socket) = pair();
         peer.write_all(b"x").unwrap();
@@ -1288,6 +1330,7 @@ mod tests {
             sys: sys::Sys::new().unwrap(),
             table: Lock::default(),
             rung: Rung::default(),
+            failing: AtomicBool::new(false),
         });
         let (_peer, socket) = pair();
         poller.park(
@@ -1365,6 +1408,7 @@ mod tests {
             sys: sys::Sys::new().unwrap(),
             table: Lock::default(),
             rung: Rung::default(),
+            failing: AtomicBool::new(false),
         });
         assert!(POLLER.set(Arc::clone(&poller)).is_ok());
         let (done, waits) = mpsc::channel();
@@ -1375,6 +1419,7 @@ mod tests {
             let watcher = Watcher {
                 poller: Arc::clone(&poller),
                 closing,
+                _open: poller.events().hold(),
             };
             let (tx, rx) = mpsc::channel();
             for interest in [Interest::Input, Interest::Later] {
@@ -1558,6 +1603,47 @@ mod tests {
         drop(watcher);
     }
 
+    /// A connection that was not given to the system says nothing of the streak, and the
+    /// channel is open until the poller has closed, whoever else still knows it.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn refused_sockets_are_told_once_per_streak() {
+        let (tx, events) = mpsc::sync_channel(8);
+        let sink = crate::EventSink::new(tx);
+        let threads = Threads::of_server(Duration::ZERO, sink.weak());
+        let (poller, watcher) =
+            Poller::start(system(), threads.clone(), Duration::from_secs(60)).unwrap();
+        drop(sink);
+        // Epoll takes the same descriptor only once.
+        let (_peer, refused) = pair();
+        poller.sys.add(&refused, 99, Interest::Input).unwrap();
+        let (_other, taken) = pair();
+        let park = |key, socket: &Endpoint, interest| {
+            let task = Box::new(drop);
+            poller.park(key, socket.clone(), interest, Times::default(), task);
+        };
+        park(1, &refused, Interest::Input);
+        park(2, &taken, Interest::Called);
+        park(3, &taken, Interest::Later);
+        park(4, &refused, Interest::Input);
+        park(5, &taken, Interest::Input);
+        park(6, &refused, Interest::Input);
+        for expected in [1, 6] {
+            match events.try_recv().unwrap() {
+                ListenerEvent::PollRegistrationFailed { id, error } => {
+                    assert_eq!(id, expected);
+                    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(events.try_recv().unwrap_err(), mpsc::TryRecvError::Empty);
+        drop(watcher);
+        let end = events.try_recv().unwrap_err();
+        assert_eq!(end, mpsc::TryRecvError::Disconnected);
+        drop(threads);
+    }
+
     /// The wait in progress holds the sockets it began with.
     #[test]
     fn a_connection_taken_from_the_fallback_can_be_closed() {
@@ -1626,6 +1712,7 @@ mod tests {
             sys: sys::Sys::new().unwrap(),
             table: Lock::default(),
             rung: Rung::default(),
+            failing: AtomicBool::new(false),
         });
         let start = poller.now();
         let (tx, rx) = mpsc::channel();
@@ -1673,6 +1760,7 @@ mod tests {
             sys: sys::Sys::new().unwrap(),
             table: Lock::default(),
             rung: Rung::default(),
+            failing: AtomicBool::new(false),
         });
         let now = poller.now();
         let end = Some(now.clock + HOUR);

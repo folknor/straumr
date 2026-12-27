@@ -1,8 +1,10 @@
-//! What a server tells about its connections: to its own channel, if it has
-//! one, and in short to the process-wide diagnostics.
+//! What a server tells about itself and its connections: to its own channel, if it
+//! has one, and in short to the process-wide diagnostics. All of it goes through
+//! here, so that the channel misses nothing the diagnostics hear of this server but
+//! what [`EventSink::accepted`] says.
 //!
-//! The channel belongs to the driver, its connections, and a worker that still
-//! owes a report. Everybody else knows it weakly, so that a receiver hears the
+//! The channel belongs to the driver, its connections, its poller, and a worker that
+//! still owes a report. Everybody else knows it weakly, so that a receiver hears the
 //! end once the server is done and nothing is left to report, whatever requests
 //! the application has kept.
 #[cfg(feature = "web")]
@@ -90,6 +92,58 @@ pub enum ListenerEvent {
     NoThread {
         kind: io::ErrorKind,
     },
+    /// The system could not wait for these, and the server tries again after a pause.
+    /// Once per streak, until a wait has succeeded.
+    PollWaitFailed {
+        waits_for: WaitsFor,
+        error: io::Error,
+    },
+    /// The system cannot wait for the listeners, and never will. The server ends with
+    /// this error.
+    PollWaitFatal {
+        kind: io::ErrorKind,
+    },
+    /// The system does not watch the sockets of parked connections. Such a connection is
+    /// looked at now and then instead. Once per streak, until a socket was taken
+    /// again: `id` is the connection that began it, and others can be affected.
+    #[cfg(feature = "web")]
+    PollRegistrationFailed {
+        id: u64,
+        error: io::Error,
+    },
+    /// These connections, which had nothing to do or were slow with a request, have to
+    /// close, since other peers wait for a place. That is no failure of theirs.
+    Evicted {
+        ids: Vec<u64>,
+    },
+    /// The server takes nobody any more. With `forced` it cuts off whoever is left as
+    /// well: it was aborted, the time for the drain is over, or whatever ran it was dropped
+    /// or has panicked. A stop that is forced later is told twice, in this order.
+    ///
+    /// A server that was stopped before it began to listen says so once it does.
+    Stopping {
+        forced: bool,
+    },
+    /// The server waits no longer for its connections, of which this many were left. That is
+    /// how it was at that moment: some may be about to end, and what still runs can have
+    /// more to report. There is none from a server whose run was dropped or has panicked.
+    Drained {
+        survivors: usize,
+    },
+    /// The task of a connection has panicked outside of anything that is told as
+    /// [`Panicked`](Self::Panicked), such as in the `Drop` of what it held.
+    #[cfg(feature = "tokio")]
+    TaskPanicked,
+}
+/// What the server could not wait for, in [`ListenerEvent::PollWaitFailed`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WaitsFor {
+    /// New connections. Nobody is accepted meanwhile.
+    Listeners,
+    /// The connections that are parked without a thread. Their input is not noticed
+    /// meanwhile, but their times are.
+    Connections,
 }
 impl fmt::Debug for ListenerEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -162,6 +216,30 @@ impl fmt::Debug for ListenerEvent {
                 .finish(),
             #[cfg(feature = "web")]
             Self::NoThread { kind } => f.debug_struct("NoThread").field("kind", kind).finish(),
+            Self::PollWaitFailed { waits_for, error } => f
+                .debug_struct("PollWaitFailed")
+                .field("waits_for", waits_for)
+                .field("error", &shown(error))
+                .finish(),
+            Self::PollWaitFatal { kind } => {
+                f.debug_struct("PollWaitFatal").field("kind", kind).finish()
+            }
+            #[cfg(feature = "web")]
+            Self::PollRegistrationFailed { id, error } => f
+                .debug_struct("PollRegistrationFailed")
+                .field("id", id)
+                .field("error", &shown(error))
+                .finish(),
+            Self::Evicted { ids } => f.debug_struct("Evicted").field("ids", ids).finish(),
+            Self::Stopping { forced } => {
+                f.debug_struct("Stopping").field("forced", forced).finish()
+            }
+            Self::Drained { survivors } => f
+                .debug_struct("Drained")
+                .field("survivors", survivors)
+                .finish(),
+            #[cfg(feature = "tokio")]
+            Self::TaskPanicked => f.write_str("TaskPanicked"),
         }
     }
 }
@@ -217,6 +295,22 @@ impl ListenerEvent {
                 name: "worker",
                 kind: *kind,
             },
+            Self::PollWaitFailed { error, .. } => {
+                Event::ServerPollWaitFailed { kind: error.kind() }
+            }
+            Self::PollWaitFatal { kind } => Event::ServerPollWaitFatal { kind: *kind },
+            #[cfg(feature = "web")]
+            Self::PollRegistrationFailed { id, error } => Event::ServerPollRegistrationFailed {
+                id: *id,
+                kind: error.kind(),
+            },
+            Self::Evicted { ids } => Event::ServerEvicted { count: ids.len() },
+            Self::Stopping { forced } => Event::ServerStopping { forced: *forced },
+            Self::Drained { survivors } => Event::ServerDrained {
+                survivors: *survivors,
+            },
+            #[cfg(feature = "tokio")]
+            Self::TaskPanicked => Event::ServerTaskPanicked,
         }
     }
 }
@@ -303,6 +397,18 @@ impl EventSink {
             total,
         });
     }
+    /// A peer that got a place. This is for the diagnostics alone: there is one for each
+    /// connection that nothing is wrong with, and in a channel with little room they would
+    /// take that of the failures.
+    pub(crate) fn accepted(&self, id: u64, listener: usize) {
+        straumr_diagnostics::report!(straumr_diagnostics::Event::ServerAccepted { id, listener });
+    }
+    /// Connections that have to make room, if there are any.
+    pub(crate) fn evicted(&self, ids: Vec<u64>) {
+        if !ids.is_empty() {
+            self.emit(ListenerEvent::Evicted { ids });
+        }
+    }
     pub(crate) fn weak(&self) -> WeakSink {
         WeakSink {
             channel: self.channel.as_ref().map(Arc::downgrade),
@@ -329,7 +435,12 @@ impl WeakSink {
     fn channel(&self) -> Option<Arc<Channel>> {
         self.channel.as_ref().and_then(Weak::upgrade)
     }
-    fn emit(&self, event: ListenerEvent) {
+    /// Keeps the channel open for as long as a report is owed.
+    #[cfg(feature = "web")]
+    pub fn hold(&self) -> Hold {
+        Hold(self.channel())
+    }
+    pub fn emit(&self, event: ListenerEvent) {
         straumr_diagnostics::report!(event.diagnostic());
         self.send(event);
     }
@@ -346,6 +457,10 @@ impl WeakSink {
         self.send(ListenerEvent::NoThread { kind });
     }
 }
+
+/// See [`WeakSink::hold`]. Nothing is in it if there is no channel, or none any more.
+#[cfg(feature = "web")]
+pub(crate) struct Hold(#[expect(dead_code, reason = "held for its drop")] Option<Arc<Channel>>);
 
 /// The connection that something is reported for, and where to.
 #[derive(Clone, Default)]
@@ -433,7 +548,7 @@ impl Whose {
             busy.fetch_add(1, Ordering::AcqRel);
         }
         Owing {
-            _open: self.events.channel(),
+            _open: self.events.hold(),
             whose: self,
         }
     }
@@ -442,7 +557,7 @@ impl Whose {
 #[cfg(feature = "web")]
 pub(crate) struct Owing {
     whose: Whose,
-    _open: Option<Arc<Channel>>,
+    _open: Hold,
 }
 #[cfg(feature = "web")]
 impl Owing {

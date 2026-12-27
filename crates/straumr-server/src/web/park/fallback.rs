@@ -50,6 +50,7 @@ impl Sys {
     pub fn ring(&self) {
         self.bell.ring();
     }
+    /// An interruption is an error as well, of that kind.
     pub fn wait(&self, keys: &mut Vec<u64>, timeout: Duration) -> io::Result<()> {
         let set: Vec<(u64, Watched)> = {
             let mut set = self.set();
@@ -89,7 +90,7 @@ impl Sys {
             }
             let limit = timespec(timeout);
             match poll(&mut fds, Some(&limit)) {
-                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                Ok(_) => {}
                 Err(e) => return Err(e.into()),
             }
             let rung = !fds[0].revents().is_empty();

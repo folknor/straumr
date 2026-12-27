@@ -82,22 +82,16 @@ impl Pressure {
         self.places.lock()
     }
 
-    /// Have connections make room for whoever waits. When to ask again, if
-    /// those are not enough.
-    fn evict(&self, demand: Option<Demand>, limit: usize, now: Instant) -> Deadline {
+    /// Have connections make room for whoever waits. Which ones, and when to ask
+    /// again, if those are not enough.
+    fn evict(&self, demand: Option<Demand>, limit: usize, now: Instant) -> (Vec<u64>, Deadline) {
         let mut places = self.lock();
         let (victims, next) = places.evict(demand, limit, now);
         for &id in &victims {
             let wake = places.holder(id).expect("selected under registry lock");
             wake.notify_one();
         }
-        drop(places);
-        if !victims.is_empty() {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::ServerEvicted {
-                count: victims.len()
-            });
-        }
-        next
+        (victims, next)
     }
 }
 
@@ -109,7 +103,8 @@ pub(super) fn evict_idle_connection() {
     assert!(held.enter(Stage::Idle(now)));
     let mut pending = AdmissionQueue::new(crate::Admission::default(), None);
     pending.push(now, ()).unwrap();
-    pressure.evict(pending.demand(), 1, now);
+    let (evicted, _) = pressure.evict(pending.demand(), 1, now);
+    EventSink::default().evicted(evicted);
     assert!(held.evicted());
 }
 
@@ -982,6 +977,7 @@ impl App {
             {
                 return reply;
             }
+            // diagnostics only: a layer has no server, and `Reply::timed_out` tells the others.
             straumr_diagnostics::report!(straumr_diagnostics::Event::ServerRequestTimeout);
             super::Reply::late()
         });
@@ -1020,6 +1016,30 @@ impl<S> Drop for StopOnDrop<'_, S> {
             self.server.reject(id, peer, listener);
         }
         self.stop.send_replace(true);
+    }
+}
+
+/// Says that the server ends if nobody else does: whatever runs it was dropped, or has
+/// panicked. It goes after the tasks and the queue of the server.
+struct Farewell {
+    events: EventSink,
+    told: bool,
+}
+impl Farewell {
+    /// Whoever is left is cut off.
+    fn force(&mut self) {
+        if !std::mem::replace(&mut self.told, true) {
+            self.events.emit(ListenerEvent::Stopping { forced: true });
+        }
+    }
+    fn drained(&mut self, survivors: usize) {
+        self.told = true;
+        self.events.emit(ListenerEvent::Drained { survivors });
+    }
+}
+impl Drop for Farewell {
+    fn drop(&mut self) {
+        self.force();
     }
 }
 
@@ -1093,8 +1113,8 @@ impl Server {
         self.admission.validate_listeners(self.listener, count)
     }
 
-    /// Attach a bounded channel for what goes wrong, as on the blocking
-    /// servers. A receiver that is slow or gone loses events, which
+    /// Attach a bounded channel for what goes wrong and for the end of the server, as on
+    /// the blocking servers. A receiver that is slow or gone loses events, which
     /// [`AdmissionStats::dropped_events`] counts, and holds up nothing. The
     /// channel closes once the server is done, whatever the application still
     /// has of its requests. Only work on another thread that may still have a
@@ -1215,11 +1235,14 @@ impl Server {
         H: Fn(L::Stream, Handshake) -> F + Send + Sync + 'static,
         F: Future<Output = Result<Ready<S>, Failed>> + Send,
     {
-        use straumr_diagnostics::{Event as Diagnostic, report};
         let Listeners(listeners) = listeners;
         self.validate(listeners.len())?;
         let clock = own_clock(&mut self.config);
         let config = Arc::new(self.config.clone());
+        let mut ending = Farewell {
+            events: self.events.clone(),
+            told: false,
+        };
         let mut tasks = JoinSet::new();
         // Closed once no request has a task any more.
         let (alive, requests) = async_channel::bounded(1);
@@ -1251,14 +1274,18 @@ impl Server {
         let reject = |(_, peer, listener, id, _)| self.reject(id, peer, listener);
         let ended = |result: Result<(), tokio::task::JoinError>| {
             if let Err(error) = result {
-                report!(Diagnostic::ServerTaskPanicked);
+                // Or it was aborted.
+                if error.is_panic() {
+                    self.events.emit(ListenerEvent::TaskPanicked);
+                }
                 // With what it panicked with.
                 discard(error);
             }
         };
         let result = loop {
             let now = pending.expire(|| clock.now(), reject);
-            let next = pressure.evict(pending.demand(), limit, now);
+            let (evicted, next) = pressure.evict(pending.demand(), limit, now);
+            self.events.evicted(evicted);
             alarm.set(pending.next_deadline().min(next));
             // real-time: what the system had run out of comes back by its own.
             let now = Instant::now();
@@ -1327,7 +1354,7 @@ impl Server {
                     }
                 },
             };
-            report!(Diagnostic::ServerAccepted { id, listener });
+            self.events.accepted(id, listener);
             let mut rx = stop.subscribe();
             let info = ContextInfo {
                 peer,
@@ -1461,7 +1488,7 @@ impl Server {
         // address.
         drop(listeners);
         drop(signal);
-        report!(Diagnostic::ServerStopping { forced: false });
+        self.events.emit(ListenerEvent::Stopping { forced: false });
         let drained = Deadline::after(clock.now(), self.admission.drain_timeout);
         within(&clock, drained, async {
             while let Some(result) = tasks.join_next().await {
@@ -1474,17 +1501,15 @@ impl Server {
             ended(result);
         }
         if !tasks.is_empty() {
-            report!(Diagnostic::ServerStopping { forced: true });
-            report!(Diagnostic::ServerDrained {
-                survivors: tasks.len()
-            });
+            ending.force();
+            ending.drained(tasks.len());
             let _first = cut.set(Cancelled::DrainExpired);
             tasks.abort_all();
             while let Some(result) = tasks.join_next().await {
-                discard(result);
+                ended(result);
             }
         } else {
-            report!(Diagnostic::ServerDrained { survivors: 0 });
+            ending.drained(0);
         }
         // Those of HTTP/2 were told to end with their connections. Whoever waits
         // for the server may take away what they use.

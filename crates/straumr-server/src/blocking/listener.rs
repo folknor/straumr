@@ -4,7 +4,7 @@
 use super::endpoint::{Bell, Endpoint, Security, Source};
 use super::*;
 use crate::{
-    ListenerError, ListenerEvent, Peer,
+    ListenerError, ListenerEvent, Peer, WaitsFor,
     admission::{AdmissionQueue, Demand, Places, Stage},
     events::Counts,
 };
@@ -22,6 +22,16 @@ struct Registry {
     /// What a stop leaves the connections, once the server serves.
     drain: Duration,
     stop: Stop,
+    /// What the listener has yet to tell of the stop. Whoever stops the server may be
+    /// anywhere, and the server may have ended before that thread gets to run again. So it
+    /// only leaves word here, and the listener tells all of it, in order.
+    news: News,
+}
+
+#[derive(Clone, Copy, Default)]
+struct News {
+    stopping: bool,
+    forced: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -62,6 +72,7 @@ impl Default for Registry {
             places: Places::default(),
             drain: crate::Admission::default().drain_timeout,
             stop: Stop::No,
+            news: News::default(),
         }
     }
 }
@@ -204,12 +215,13 @@ impl ShutdownHandle {
             return;
         }
         state.stop = now.map_or(Stop::BeforeStart, Stop::Draining);
+        state.news.stopping = true;
         for entry in state.places.holders_mut() {
             if entry.reading_head {
                 entry.wake(false);
             }
         }
-        self.tell(state, false);
+        self.tell(state);
     }
 
     /// Stop immediately, cancel callbacks cooperatively and shut all sockets.
@@ -239,22 +251,32 @@ impl ShutdownHandle {
         if late && state.places.len() == 0 {
             return;
         }
+        state.news.forced = true;
         for entry in state.places.holders_mut() {
             entry.wake(true);
         }
-        self.tell(state, true);
+        self.tell(state);
     }
 
-    fn tell(&self, state: MutexGuard<'_, Registry>, forced: bool) {
+    fn tell(&self, state: MutexGuard<'_, Registry>) {
         self.0.changed.notify_all();
         drop(state);
         self.wake_accept();
-        straumr_diagnostics::report!(straumr_diagnostics::Event::ServerStopping { forced });
         #[cfg(feature = "web")]
         {
             let hook = self.0.on_stop.lock().clone();
             if let Some(hook) = hook {
                 hook();
+            }
+        }
+    }
+
+    /// Tell what there is to tell of a stop. Only the listener does.
+    fn publish(&self, sink: &EventSink) {
+        let News { stopping, forced } = std::mem::take(&mut self.lock().news);
+        for (is_news, forced) in [(stopping, false), (forced, true)] {
+            if is_news {
+                sink.emit(ListenerEvent::Stopping { forced });
             }
         }
     }
@@ -272,12 +294,12 @@ impl ShutdownHandle {
         *self.0.on_evict.lock() = Some(Arc::new(hook));
     }
 
-    /// Have connections make room for whoever waits at `now`. How many, and
+    /// Have connections make room for whoever waits at `now`. Which ones, and
     /// when to ask again if those are not enough.
-    fn evict(&self, demand: Option<Demand>, limit: usize, now: Instant) -> (usize, Deadline) {
+    fn evict(&self, demand: Option<Demand>, limit: usize, now: Instant) -> (Vec<u64>, Deadline) {
         let mut state = self.lock();
         if state.stopped() {
-            return (0, Deadline::NEVER);
+            return (Vec::new(), Deadline::NEVER);
         }
         let (evicted, next) = state.places.evict(demand, limit, now);
         for &id in &evicted {
@@ -294,7 +316,7 @@ impl ShutdownHandle {
                 }
             }
         }
-        (evicted.len(), next)
+        (evicted, next)
     }
 
     /// Give the connections `drain` for the rest of their work after a stop,
@@ -815,11 +837,14 @@ impl Drop for Registration {
     }
 }
 
-/// Cuts off whoever is left if the listener unwinds.
-struct Guard(ShutdownHandle);
+/// Cuts off whoever is left if the listener unwinds, and says so. The channel is open
+/// for as long as this is there.
+struct Guard(Events);
 impl Drop for Guard {
     fn drop(&mut self) {
-        self.0.cut(self.0.lock(), Reason::Forced);
+        let Events { stop, sink } = &self.0;
+        stop.cut(stop.lock(), Reason::Forced);
+        stop.publish(sink);
     }
 }
 
@@ -972,22 +997,21 @@ impl Listen {
         run: impl Fn(&Arc<Slot>, Origin) -> N + Send + Sync + 'static,
     ) -> io::Result<usize> {
         let stop = self.events.stop.clone();
-        let _guard = Guard(stop.clone());
+        let guard = Guard(self.events.clone());
         let result = self.accept(run);
         drop(stop.0.accept_wake.lock().take());
         stop.shutdown();
         let Self {
-            sources,
-            events,
-            behind,
-            ..
+            sources, behind, ..
         } = self;
-        drop((sources, events));
+        drop(sources);
+        stop.publish(&guard.0.sink);
         // A path is removed only if nobody listens there.
         drop(behind);
         let survivors = stop.drained();
         stop.cut(stop.lock(), Reason::Expired);
-        straumr_diagnostics::report!(straumr_diagnostics::Event::ServerDrained { survivors });
+        stop.publish(&guard.0.sink);
+        guard.0.sink.emit(ListenerEvent::Drained { survivors });
         result.map(|()| survivors)
     }
 
@@ -1031,6 +1055,8 @@ impl Listen {
             Arc::clone(stop.clock()),
             Arc::new(Rings(Arc::clone(&wake))).into(),
         );
+        // A wait has failed, and none has succeeded since.
+        let mut failing = false;
         while !stop.lock().stopped() {
             loop {
                 // Counted first: that may wait for a lock, and nobody whose
@@ -1050,10 +1076,8 @@ impl Listen {
             // Nobody goes for a peer whose time is up by the same clock.
             let now = waiting.expire(|| stop.now(), |peer| self.reject(peer.id, &peer.origin));
             let limit = self.admission.max_connections;
-            let (count, next) = stop.evict(waiting.demand(), limit, now);
-            if count != 0 {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::ServerEvicted { count });
-            }
+            let (evicted, next) = stop.evict(waiting.demand(), limit, now);
+            self.events.sink.evicted(evicted);
             let mut quiet = true;
             // One peer from each listener in turn, so none starves another.
             for (source, state) in sources.iter_mut().enumerate() {
@@ -1138,16 +1162,21 @@ impl Listen {
                 };
                 let limit = super::endpoint::timespec(timeout);
                 match poll(&mut fds, Some(&limit)) {
-                    Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                    Ok(_) => failing = false,
+                    // That says nothing of the next one.
+                    Err(rustix::io::Errno::INTR) => {}
                     Err(error) => {
                         let error = io::Error::from(error);
-                        use straumr_diagnostics::{Event, report};
-                        let kind = error.kind();
+                        let sink = &self.events.sink;
                         if !retryable_wait(&error) {
-                            report!(Event::ServerPollWaitFatal { kind });
+                            let kind = error.kind();
+                            sink.emit(ListenerEvent::PollWaitFatal { kind });
                             return Err(error);
                         }
-                        report!(Event::ServerPollWaitFailed { kind });
+                        if !std::mem::replace(&mut failing, true) {
+                            let waits_for = WaitsFor::Listeners;
+                            sink.emit(ListenerEvent::PollWaitFailed { waits_for, error });
+                        }
                         stop.pause(end, self.retry_at());
                         continue;
                     }
@@ -1197,10 +1226,7 @@ impl Listen {
             state.places.admit(peer.id, now, entry);
         }
         let Waiting { id, socket, origin } = peer;
-        straumr_diagnostics::report!(straumr_diagnostics::Event::ServerAccepted {
-            id,
-            listener: origin.source
-        });
+        self.events.sink.accepted(id, origin.source);
         let whose = Whose {
             id,
             peer: origin.peer,

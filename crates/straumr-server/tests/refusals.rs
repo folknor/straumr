@@ -14,6 +14,9 @@ use straumr_server::{
 };
 use straumr_test_support::Peer;
 
+mod lifecycle;
+use lifecycle::{End, split};
+
 const TIME: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,7 +85,13 @@ fn serve(
     client(addr);
     stop();
     join.join().unwrap();
-    (events.iter().collect(), counts())
+    let events: Vec<_> = events.iter().collect();
+    // With little room the end of the server can be lost as well.
+    let (rest, end) = split(events);
+    if room.is_some_and(|room| room > 1) {
+        assert_eq!(end, [End::Stopping, End::Drained]);
+    }
+    (rest, counts())
 }
 
 /// The status of each answer, all of one connection.
@@ -270,13 +279,14 @@ fn a_nested_call_counts_only_if_its_reply_is_used() {
 /// The count does not depend on whether anybody hears the events.
 #[test]
 fn refusals_are_counted_without_a_channel_and_beyond_its_room() {
+    // Three refusals, and that the server stops and has drained.
     for (kind, room, told, lost) in [
         (Kind::Threads, None, 0, 0),
         (Kind::Tokio, None, 0, 0),
-        (Kind::Threads, Some(1), 1, 2),
-        (Kind::Tokio, Some(1), 1, 2),
-        (Kind::Threads, Some(0), 0, 3),
-        (Kind::Tokio, Some(0), 0, 3),
+        (Kind::Threads, Some(1), 1, 4),
+        (Kind::Tokio, Some(1), 1, 4),
+        (Kind::Threads, Some(0), 0, 5),
+        (Kind::Tokio, Some(0), 0, 5),
     ] {
         let (events, counts) = serve(kind, app(), room, |addr| {
             assert_eq!(ask(addr, &["/place"; 3]), [503; 3]);

@@ -20,6 +20,9 @@ use straumr_tls::{
     tls::{ClientConfig, ClientPolicy, Connection, RootCertStore, Trust},
 };
 
+mod lifecycle;
+use lifecycle::without_the_end;
+
 const TIME: Duration = Duration::from_secs(8);
 const GRACE: Duration = Duration::from_millis(500);
 /// How long the handler of `/slow` takes.
@@ -206,8 +209,17 @@ impl Running {
     fn finish(self) -> Vec<ListenerEvent> {
         (self.stop)();
         self.join.join().unwrap();
-        self.events.into_inner().unwrap().iter().collect()
+        without_the_end(self.events.into_inner().unwrap())
     }
+}
+
+/// Whose places were given to others. Nothing else was reported.
+fn evicted(events: &[ListenerEvent]) -> Vec<u64> {
+    let ids = events.iter().flat_map(|event| match event {
+        ListenerEvent::Evicted { ids } => ids.clone(),
+        other => panic!("{other:?}"),
+    });
+    ids.collect()
 }
 
 /// Read one answer, which ends in "done".
@@ -316,7 +328,7 @@ fn a_peer_that_sends_no_request_makes_room() {
                     gone(&mut *old);
                     // That is no failure of anybody's.
                     let events = server.finish();
-                    assert!(events.is_empty(), "{at}: {events:?}");
+                    assert_eq!(evicted(&events), [1], "{at}");
                 });
             }
         });
@@ -370,7 +382,7 @@ fn an_idle_connection_goes_before_a_late_one() {
         late.write_all(REST).unwrap();
         served(&mut *late);
         let events = server.finish();
-        assert!(events.is_empty(), "{kind:?} tls={tls}: {events:?}");
+        assert_eq!(evicted(&events), [2], "{kind:?} tls={tls}");
     });
 }
 
@@ -396,7 +408,7 @@ fn a_request_in_progress_keeps_its_place() {
         // It was idle after that, and had to go.
         gone(&mut *busy);
         let events = server.finish();
-        assert!(events.is_empty(), "{kind:?} tls={tls}: {events:?}");
+        assert_eq!(evicted(&events), [1], "{kind:?} tls={tls}");
     });
 }
 
@@ -445,8 +457,7 @@ fn an_accept_hook_makes_room() {
         server.tcp_with(listener, done, accept).await.unwrap();
     });
     assert_eq!((CALLS.load(SeqCst), DROPS.load(SeqCst)), (2, 1));
-    let events: Vec<_> = events.iter().collect();
-    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(evicted(&without_the_end(events)), [1]);
 }
 
 /// The small server lets peers wait as the others do, so it makes room too.

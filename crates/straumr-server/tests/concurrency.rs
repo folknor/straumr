@@ -15,6 +15,8 @@ use straumr_server::{
 };
 use straumr_test_support::Peer;
 
+mod lifecycle;
+
 const TIME: Duration = Duration::from_secs(5);
 const SHORT: Duration = Duration::from_millis(150);
 
@@ -393,7 +395,19 @@ fn an_async_handler_that_never_ends_goes_with_its_connection() {
         if end != End::Abort {
             assert!(start.elapsed() >= SHORT);
         }
-        let event = events.recv_timeout(TIME).unwrap();
+        let mut rest = Vec::new();
+        let read = peer.read_to_end(&mut rest);
+        assert!(rest.is_empty(), "{end:?} {body} {read:?}");
+        // The serving thread is not the one that panics.
+        if end == End::Time {
+            server.finish();
+        } else {
+            server.ended();
+        }
+        let mut events = lifecycle::without_the_end(events);
+        // It is told once.
+        assert_eq!(events.len(), 1, "{end:?} {body}: {events:?}");
+        let event = events.remove(0);
         let told = match &event {
             ListenerEvent::Failure { phase, cause, .. } => Some((*phase, *cause)),
             _ => None,
@@ -408,17 +422,6 @@ fn an_async_handler_that_never_ends_goes_with_its_connection() {
             End::Abort => assert_eq!(told, cancelled(Phase::Handler, Cancelled::Forced)),
             End::Panic => assert!(matches!(event, ListenerEvent::Panicked { .. })),
         }
-        let mut rest = Vec::new();
-        let read = peer.read_to_end(&mut rest);
-        assert!(rest.is_empty(), "{end:?} {body} {read:?}");
-        // The serving thread is not the one that panics.
-        if end == End::Time {
-            server.finish();
-        } else {
-            server.ended();
-        }
-        // It is told once.
-        assert!(events.recv_timeout(TIME).is_err(), "{end:?} {body}");
     }
 }
 

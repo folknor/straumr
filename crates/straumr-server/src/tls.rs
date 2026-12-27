@@ -125,7 +125,7 @@ impl Error for IdentityError {
 }
 
 /// What is wrong with an [`Identity`] that no parser has judged.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Wrong(&'static str);
 impl std::fmt::Display for Wrong {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -281,6 +281,7 @@ impl Identity {
         let (cert, key) = Certificate::loopback_server_with_rng(&validity, names, rng)
             .inspect_err(|error| {
                 if matches!(error, straumr_tls::x509::Error::Entropy(_)) {
+                    // diagnostics only: no server has this identity yet.
                     straumr_diagnostics::report!(straumr_diagnostics::Event::EntropyUnavailable);
                 }
             })

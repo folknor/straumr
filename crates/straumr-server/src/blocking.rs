@@ -77,7 +77,7 @@
 use crate::time::Deadline;
 
 /// The blocking handler returned a streaming response.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct BufferedFinalRequired;
 
 impl std::fmt::Display for BufferedFinalRequired {

@@ -31,6 +31,9 @@ use straumr_server::{
 };
 use straumr_test_support::{AskedClock, Peer};
 
+mod lifecycle;
+use lifecycle::{End, split, without_the_end};
+
 const TIME: Duration = Duration::from_secs(10);
 const SHORT: Duration = Duration::from_millis(150);
 
@@ -83,7 +86,7 @@ fn serve<T: Send + 'static>(
         done
     };
     // It ends, so the channel is closed.
-    (done, events.iter().collect())
+    (done, without_the_end(events))
 }
 
 fn connect(addr: SocketAddr) -> Peer {
@@ -829,7 +832,7 @@ fn a_producer_does_not_hide_that_the_client_left() {
             ));
             stop.shutdown();
             assert_eq!(serving.join().unwrap(), 0);
-            assert!(events.iter().next().is_none());
+            assert!(without_the_end(events).is_empty());
         }
     }
 }
@@ -1010,7 +1013,7 @@ fn a_panic_of_an_upgrade_is_reported_wherever_its_stream_is() {
         drop(stream);
         stop.shutdown();
         assert_eq!(serving.join().unwrap(), 0);
-        assert!(events.iter().next().is_none(), "reported twice");
+        assert!(without_the_end(events).is_empty(), "reported twice");
     }
 }
 
@@ -1138,7 +1141,7 @@ fn a_broken_listener_leaves_the_others_serving() {
             .unwrap()
             .downcast_ref::<straumr_server::ListenerError>();
         assert_eq!(ended.unwrap().listener(), 1);
-        assert!(events.iter().next().is_none(), "reported twice");
+        assert!(without_the_end(events).is_empty(), "reported twice");
     }
 }
 
@@ -1190,7 +1193,10 @@ fn what_ends_an_upload_names_its_phase() {
             thread::sleep(SHORT);
             stop.abort();
             serving.join().unwrap();
-            let failed = failures(vec![events.recv_timeout(TIME).unwrap()]);
+            let (failed, end) = split(events.iter());
+            assert_eq!(end, [End::Forced, End::Drained]);
+            let failed = failures(failed);
+            assert_eq!(failed.len(), 1, "{failed:?}");
             (failed[0].0, failed[0].1)
         };
         assert_eq!(failed, expected);
@@ -1474,7 +1480,8 @@ fn what_finds_no_room_is_counted_on_tokio_too() {
         server.tcp(listener, stop).await.unwrap();
     });
     assert!(start.elapsed() < TIME);
-    assert_eq!(stats.dropped_events(), 2);
+    // Two failures, and that the server stops and has drained.
+    assert_eq!(stats.dropped_events(), 4);
     assert_eq!(events.iter().count(), 1);
 }
 
@@ -1675,7 +1682,7 @@ fn the_callbacks_of_a_tokio_server_answer_for_themselves() {
             let stop = async { drop(client.await.unwrap()) };
             server.tcp_with(listener, stop, accept).await.unwrap();
         });
-        let failed = failures(events.iter().collect());
+        let failed = failures(without_the_end(events));
         let expected = if hook {
             (Phase::Handshake, FailureCause::Application)
         } else {
@@ -1756,7 +1763,14 @@ fn a_tokio_server_says_what_it_has_cut_off() {
         });
         // It drops the tasks that nobody has waited for.
         drop(rt);
-        let failed = failures(events.iter().collect());
+        let (failed, end) = split(events);
+        let expected: &[End] = if dropped {
+            &[End::Forced]
+        } else {
+            &[End::Stopping, End::Forced, End::Drained]
+        };
+        assert_eq!(end, expected);
+        let failed = failures(failed);
         assert_eq!(failed.len(), 2, "{failed:?}");
         let reason = if dropped {
             Cancelled::Forced
@@ -1768,6 +1782,56 @@ fn a_tokio_server_says_what_it_has_cut_off() {
             assert_eq!(*cause, FailureCause::Cancelled(reason));
             assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
         }
+    }
+}
+
+/// Also one that drains already. It has not drained then, and does not say so.
+#[test]
+fn a_tokio_server_that_is_dropped_says_that_it_ends() {
+    for draining in [false, true] {
+        let (entered, mut running) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::default();
+        app.route(Method::GET, "/", BodyLimit(0), move |_| {
+            entered.send(()).unwrap();
+            std::future::pending::<Response>()
+        });
+        let (tx, events) = mpsc::sync_channel(8);
+        let mut server = runtime::Server::new(app).with_events(tx);
+        server.admission.drain_timeout = TIME;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let first = rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut peer = connect(listener.local_addr().unwrap());
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let stopped = async move { stopped.await.unwrap() };
+            let serving = tokio::spawn(server.tcp(listener, stopped));
+            peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+                .unwrap();
+            running.recv().await.unwrap();
+            let mut first = None;
+            if draining {
+                stop.send(()).unwrap();
+                while first.is_none() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    first = events.try_recv().ok();
+                }
+            }
+            serving.abort();
+            assert!(serving.await.unwrap_err().is_cancelled());
+            first
+        });
+        drop(rt);
+        let (rest, end) = split(first.into_iter().chain(events));
+        let expected: &[End] = if draining {
+            &[End::Stopping, End::Forced]
+        } else {
+            &[End::Forced]
+        };
+        assert_eq!(end, expected);
+        assert_eq!(failures(rest).len(), 1);
     }
 }
 
@@ -2004,8 +2068,10 @@ fn an_upload_that_is_cut_off_names_what_was_waited_for() {
                 }
             });
             drop(rt);
-            let mut events: Vec<_> = events.iter().collect();
+            let (mut events, end) = split(events);
             assert_eq!(events.len(), 1, "{at}: {events:?}");
+            let last = if dropped { End::Forced } else { End::Drained };
+            assert_eq!(end.last(), Some(&last), "{at}");
             if let ListenerEvent::Panicked { phase, .. } = events[0] {
                 assert!(path == "/panic" || matches!(fault, Fault::Read), "{at}");
                 assert_eq!(phase, expected, "{at}");
@@ -2038,7 +2104,7 @@ fn an_upload_that_is_cut_off_names_what_was_waited_for() {
         assert_eq!(seen.blocking_recv(), Some(Mark::Begun));
         stop.shutdown();
         serving.join().unwrap();
-        let failed = failures(events.iter().collect());
+        let failed = failures(without_the_end(events));
         assert_eq!(failed.len(), 1, "{path}: {failed:?}");
         assert_eq!(failed[0].0, Phase::Body, "{path}");
         let expected = FailureCause::Cancelled(Cancelled::DrainExpired);
@@ -2149,7 +2215,16 @@ fn a_blocking_server_says_why_it_has_cut_off_what_is_left() {
             stop.abort();
         }
         release.send(()).unwrap();
-        let failed = failures(vec![events.recv_timeout(TIME).expect(&at)]);
+        // The connection has the channel until it has ended as well.
+        let (failed, end) = split(events);
+        let expected: &[End] = if cut == Cut::Unwound {
+            &[End::Stopping, End::Forced]
+        } else {
+            &[End::Stopping, End::Forced, End::Drained]
+        };
+        assert_eq!(end, expected, "{at}");
+        let failed = failures(failed);
+        assert_eq!(failed.len(), 1, "{at}: {failed:?}");
         let reason = if cut == Cut::Expired {
             Cancelled::DrainExpired
         } else {
@@ -2222,8 +2297,10 @@ fn a_listener_that_panics_takes_no_parked_session_along() {
     let _another = connect(address);
     assert!(serving.join().is_err());
     assert_eq!(stop.wait(TIME), 0);
-    let mut told: Vec<_> = events
-        .try_iter()
+    let (told, end) = split(events.try_iter());
+    assert_eq!(end, [End::Forced]);
+    let mut told: Vec<_> = told
+        .into_iter()
         .map(|event| match event {
             ListenerEvent::Failure { id, cause, .. } => (id, cause),
             other => panic!("{other:?}"),

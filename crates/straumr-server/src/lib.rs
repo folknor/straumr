@@ -61,7 +61,7 @@ pub mod blocking;
 mod events;
 mod exchange;
 mod failure;
-pub use events::{EventSink, ListenerEvent};
+pub use events::{EventSink, ListenerEvent, WaitsFor};
 pub use exchange::{BLOCK, HandoffRefused, HeadErrors};
 #[cfg(feature = "web")]
 pub use failure::Http2Error;

@@ -226,6 +226,10 @@ impl Threads {
             barren: false.into(),
         }))
     }
+    /// Those of the server, if these are the threads of one.
+    pub(crate) fn events(&self) -> &WeakSink {
+        &self.0.events
+    }
     #[cfg(test)]
     pub(super) fn set_barren(&self, barren: bool) {
         self.0.barren.store(barren, Ordering::Relaxed);

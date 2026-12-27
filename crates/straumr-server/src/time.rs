@@ -22,7 +22,7 @@ pub(crate) const TAKEN_OVER_TIMEOUT: Duration = MAX_WAIT;
 /// Marks an error as a budget of the driver's that ran out on its own clock.
 /// The system says [`TimedOut`](io::ErrorKind::TimedOut) too, of a connection
 /// that is dead, and nobody is left there to answer.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Expired;
 impl fmt::Display for Expired {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -60,11 +60,18 @@ pub(crate) fn cancelled(error: &io::Error) -> Option<Cancelled> {
     said(error).get_ref()?.downcast_ref().copied()
 }
 
-/// What the socket said, if a TLS stream reports that as its own failure.
+/// What the socket said, if a TLS stream reports that as its own failure. Whether two
+/// sides have the error makes no difference, neither above TLS nor below it. This looks
+/// through one TLS stream and no further: what another one says is that one's business.
+///
+/// It is for whoever asks what has happened. The kind can be one that was never
+/// reported, such as `WouldBlock`, so nobody may take it for leave to try again.
 pub(crate) fn said(error: &io::Error) -> &io::Error {
+    use crate::failure::unshared;
+    let error = unshared(error);
     #[cfg(feature = "tls")]
     if let Some(below) = straumr_tls::transport_error(error) {
-        return below;
+        return unshared(below);
     }
     error
 }

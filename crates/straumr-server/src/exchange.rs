@@ -36,7 +36,7 @@ pub(crate) fn phase_timeout(error: &io::Error) -> bool {
 
 /// A handler answered with a 101, or a 2xx to CONNECT, that this driver
 /// cannot follow up. The client got a 500.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct HandoffRefused;
 
 impl std::fmt::Display for HandoffRefused {

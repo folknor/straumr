@@ -21,6 +21,8 @@ use straumr_ws::{
     AcceptPolicy, CloseCode, Connection, Endpoint, Message, Transport, blocking::WebSocket,
 };
 
+mod lifecycle;
+
 const TIME: Duration = Duration::from_secs(5);
 const SHORT: Duration = Duration::from_millis(200);
 
@@ -474,6 +476,12 @@ fn idle_peers_make_room_and_busy_ones_do_not() {
     assert!(start.elapsed() < SHORT);
     assert_eq!(waiting.read(&mut [0; 8]).unwrap_or(0), 0);
     assert!(start.elapsed() >= SHORT - Duration::from_millis(50));
+    // The one with nothing to do has gone for the second.
+    let evicted = events.recv_timeout(TIME).unwrap();
+    assert!(
+        matches!(&evicted, ListenerEvent::Evicted { ids } if ids[..] == [1]),
+        "{evicted:?}"
+    );
     for (rejected, expected) in [(4, 1), (3, 2)] {
         match events.recv_timeout(TIME).unwrap() {
             ListenerEvent::Rejected { id, total, .. } => {
@@ -1018,7 +1026,7 @@ fn a_parked_session_ends_with_a_write_that_has_no_time_left() {
         server.finish();
         let called = usize::from(!matches!(how, "opening" | "elsewhere"));
         assert_eq!(calls.try_iter().count(), called, "{how}");
-        assert!(events.try_recv().is_err(), "{how}");
+        assert!(lifecycle::without_the_end(events).is_empty(), "{how}");
     }
 }
 
@@ -1068,7 +1076,7 @@ fn a_parked_session_keeps_the_reason_it_had_before_its_output_failed() {
             other => panic!("{other:?}"),
         }
         server.finish();
-        assert!(events.try_recv().is_err());
+        assert!(lifecycle::without_the_end(events).is_empty());
     }
 }
 
@@ -1236,7 +1244,7 @@ fn a_session_that_is_done_with_has_sent_everything() {
             }
         }
         server.finish();
-        assert!(events.try_recv().is_err(), "{how}");
+        assert!(lifecycle::without_the_end(events).is_empty(), "{how}");
     }
 }
 

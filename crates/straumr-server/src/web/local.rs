@@ -35,6 +35,7 @@ impl PathLock {
     fn take_or_report(socket: &Path) -> Option<Self> {
         Self::take(socket, PATIENCE)
             .inspect_err(|error| {
+                // diagnostics only: this is for a path, before and after any server.
                 straumr_diagnostics::report!(
                     straumr_diagnostics::Event::ServerPathLockUnavailable { kind: error.kind() }
                 );
@@ -166,6 +167,7 @@ impl Drop for SocketFile {
 }
 
 pub(super) fn cleanup_failed(error: &io::Error) {
+    // diagnostics only: this is for a path, whether or not a server has served it.
     straumr_diagnostics::report!(straumr_diagnostics::Event::ServerSocketCleanupFailed {
         kind: error.kind()
     });

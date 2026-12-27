@@ -13,6 +13,39 @@ use straumr_test_support::Peer;
 type Answer = Decision<fn(Result<Vec<u8>, BodyError>) -> Response>;
 const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
 
+mod lifecycle;
+
+/// Whoever stops the server need not know of the channel, nor the other way round. The
+/// listener tells all of it once it runs.
+#[test]
+fn a_stop_from_before_the_channel_is_told_in_order() {
+    use lifecycle::End;
+    let stop_and_abort: [(&[bool], &[End]); 3] = [
+        (&[false], &[End::Stopping, End::Drained]),
+        (&[true], &[End::Forced, End::Drained]),
+        // Nobody was there to be cut off.
+        (&[false, true], &[End::Stopping, End::Drained]),
+    ];
+    for (calls, expected) in stop_and_abort {
+        let server = Server::bind("127.0.0.1:0", Config::default()).unwrap();
+        let stop = server.shutdown_handle();
+        for &abort in calls {
+            if abort {
+                stop.abort();
+            } else {
+                stop.shutdown();
+            }
+        }
+        let (tx, events) = mpsc::sync_channel(8);
+        assert_eq!(server.with_events(tx).serve(echo).unwrap(), 0);
+        // The handle is still there, and holds nothing open.
+        let (rest, end) = lifecycle::split(events);
+        assert!(rest.is_empty(), "{rest:?}");
+        assert_eq!(end, expected);
+        stop.abort();
+    }
+}
+
 fn echo(_: &RequestHead<'_>) -> Answer {
     Decision::ReadBody(|body| match body {
         Ok(bytes) => Response::new(straumr_server::FinalStatus::OK).body(bytes),
@@ -623,7 +656,7 @@ fn idle_partial_and_keep_alive_readers_wake_without_dispatch() {
         assert!(left == 0 || abort || drain.is_zero());
         assert_eq!(rx.iter().count(), 1);
         // The server closed them itself, which is no failure of theirs.
-        let failures: Vec<_> = failures.iter().collect();
+        let failures = lifecycle::without_the_end(failures);
         assert!(failures.is_empty(), "{failures:?}");
     }
 }
@@ -724,7 +757,8 @@ fn panic_and_invalid_output_are_observable_and_release_capacity() {
     }
     stop.shutdown();
     join.join().unwrap();
-    assert_eq!(stop.dropped_events(), 2);
+    // Two failures, and that the server stops and has drained.
+    assert_eq!(stop.dropped_events(), 4);
     assert!(
         matches!(rx.recv().unwrap(),ListenerEvent::Failure{phase:Phase::Response,error,..} if error.get_ref().and_then(|e| e.downcast_ref::<straumr_server::UsageError>())==Some(&straumr_server::UsageError::InvalidHeaderName))
     );
@@ -805,9 +839,11 @@ fn force_ends_an_in_progress_write() {
     stop.abort();
     assert_eq!(stop.wait(Duration::from_secs(2)), 0);
     join.join().unwrap();
+    let mut failures = lifecycle::without_the_end(rx);
     assert!(
-        matches!(rx.recv().unwrap(), ListenerEvent::Failure{phase:straumr_server::Phase::Response,cause:straumr_server::FailureCause::Cancelled(straumr_server::Cancelled::Forced),error,..} if error.kind()==io::ErrorKind::ConnectionAborted)
+        matches!(failures.remove(0), ListenerEvent::Failure{phase:straumr_server::Phase::Response,cause:straumr_server::FailureCause::Cancelled(straumr_server::Cancelled::Forced),error,..} if error.kind()==io::ErrorKind::ConnectionAborted)
     );
+    assert!(failures.is_empty(), "{failures:?}");
 }
 
 #[test]

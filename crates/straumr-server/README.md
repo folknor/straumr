@@ -462,6 +462,8 @@ Server::new(app).tcp(listener, stop).await?;
 Every listener accepts a bounded `SyncSender<ListenerEvent>` via `with_events`
 to report rejected connections, failures (with `Phase` and `FailureCause`), panics, and
 requests that the web server had no worker, place or stream for, without blocking the server.
+It also hears that the system cannot wait for sockets, which connections had to make room, that
+the server stops, and how many connections were left when it had drained.
 The shutdown handle, or `admission_stats()` of the Tokio server, exposes
 `rejected`, `refused`, and `dropped_events`. Each event the server cannot send because
 the channel is full or the receiver has been dropped adds one to `dropped_events`. Settings that

@@ -758,12 +758,10 @@ pub(crate) fn settle<T>(read: io::Result<T>, called_back: impl FnOnce() -> bool)
 }
 /// See [`Failed::cut_short`].
 pub(crate) fn cut_short(error: &io::Error) -> bool {
-    #[cfg(feature = "tls")]
-    let error = straumr_tls::transport_error(error).unwrap_or(error);
-    matches!(error.get_ref(), Some(payload) if payload.is::<CutShort>())
+    matches!(crate::time::said(error).get_ref(), Some(payload) if payload.is::<CutShort>())
 }
 /// This server gave up waiting for the peer, see [`Failed::cut_short`].
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct CutShort;
 impl fmt::Display for CutShort {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -779,7 +777,7 @@ impl From<CutShort> for io::Error {
 
 /// A source of a reply's body that let its budget pass.
 #[cfg(feature = "web")]
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct Silent;
 #[cfg(feature = "web")]
 impl fmt::Display for Silent {
@@ -817,45 +815,18 @@ impl Kept {
     pub fn share(&self) -> Arc<io::Error> {
         Arc::clone(&self.0)
     }
-    /// For the side that does not report it. What this server recognises by its
-    /// payload keeps that, and anything else is the source of this one. The text of the
-    /// original is somebody else's code and is not asked for.
+    /// For the side that does not report it. An error that [`ours!`] lists as copied has
+    /// a copy as its payload here, so everybody finds it where it was. Of any other the
+    /// original is the source of this one. Its text is somebody else's code and is not
+    /// asked for.
     pub fn told(&self) -> io::Error {
         let error = &*self.0;
         if let Some(code) = error.raw_os_error() {
             return io::Error::from_raw_os_error(code);
         }
-        if crate::time::is_expired(error) {
-            return crate::time::expired();
-        }
         let kind = lasting(error.kind());
-        if let Some(body) = BodyError::of(error) {
-            return io::Error::new(kind, body.clone());
-        }
-        if let Some(busy) = error.get_ref().and_then(|e| e.downcast_ref()) {
-            return io::Error::new(kind, crate::web::NoWorker::clone(busy));
-        }
-        if let Some(busy) = error.get_ref().and_then(|e| e.downcast_ref()) {
-            return io::Error::new(kind, crate::web::NoPlace::clone(busy));
-        }
-        if let Some(reason) = error.get_ref().and_then(|e| e.downcast_ref::<Cancelled>()) {
-            return io::Error::new(kind, *reason);
-        }
-        if let Some(broken) = error.get_ref().and_then(|e| e.downcast_ref::<Http2Error>()) {
-            return io::Error::new(kind, *broken);
-        }
-        if let Some(reset) = error.get_ref().and_then(|e| e.downcast_ref::<ResetCause>()) {
-            return io::Error::new(kind, *reset);
-        }
-        if let Some(usage) = error
-            .get_ref()
-            .and_then(|e| e.downcast_ref::<crate::UsageError>())
-        {
-            return io::Error::new(kind, *usage);
-        }
-        #[cfg(feature = "tls")]
-        if let Some(tls) = straumr_tls::tls::Error::of(error) {
-            return io::Error::new(kind, tls.clone());
+        if let Some(payload) = error.get_ref().and_then(|payload| copied(payload)) {
+            return io::Error::new(kind, payload);
         }
         io::Error::new(kind, self.clone())
     }
@@ -889,30 +860,76 @@ pub(crate) fn shown<'a>(error: &'a (dyn Error + 'static)) -> Shown<'a> {
     Shown::new(error, known)
 }
 
-/// The errors of this crate and of those below it, for [`shown`].
+/// The error that was shared, if this is what one side got of it. Its payload alone does not
+/// say that: whoever has the error can put that into another one, which has a kind of its own
+/// and is none of ours.
+pub(crate) fn unshared(error: &io::Error) -> &io::Error {
+    #[cfg(feature = "web")]
+    {
+        let mut error = error;
+        while let Some(Kept(original)) = error.get_ref().and_then(|e| e.downcast_ref())
+            && error.kind() == lasting(original.kind())
+        {
+            error = original;
+        }
+        error
+    }
+    #[cfg(not(feature = "web"))]
+    error
+}
+
+/// The error types of this crate, and what becomes of each if it is shown and if two sides
+/// have it. A new one goes into one of the groups:
+///
+/// - `copied`: its `Debug` quotes nobody, and it can be cloned. Both sides have it as the
+///   direct payload of their error.
+/// - `whole`: its `Debug` quotes nobody, but it holds what cannot be cloned. If it is shared,
+///   one side finds it as the source of a [`Kept`]. So nothing may look for one of these in an
+///   error that can have been shared.
+/// - `below`: of the crates below, which say themselves how it is shown. It is copied because
+///   this server or its applications look for it.
+///
+/// Wrappers around an I/O error that can be anybody's are in [`known`] and [`copied`]
+/// themselves.
 ///
 /// [`RouteError`](crate::router::RouteError) and [`MountError`](crate::router::MountError)
 /// identify a failed registration by printing the application's pattern or prefix.
-/// Keep both out of `known` since even an invalid input is printed in full.
-fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
-    #[cfg(any(windows, test))]
-    if let Some(crate::blocking::endpoint::WakeError(source)) = error.downcast_ref() {
-        return Some(Known::Around("WakeError", source));
-    }
-    #[cfg(feature = "web")]
-    if let Some(Kept(source)) = error.downcast_ref() {
-        return Some(Known::Around("Kept", source));
-    }
-    #[cfg(feature = "web")]
-    if let Some(crate::web::outbox::Failure(source)) = error.downcast_ref() {
-        return Some(Known::Around("Failure", source));
-    }
-    let known = straumr_base::plain!(error;
+/// Keep both out of here since even an invalid input is printed in full.
+macro_rules! ours {
+    (
+        copied: $($(#[$copied_if:meta])* $copied:ty),* ;
+        whole: $($(#[$whole_if:meta])* $whole:ty),* ;
+        below: $($(#[$below_if:meta])* $below:ty),* ;
+    ) => {
+        fn plain<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
+            straumr_base::plain!(error;
+                $($(#[$copied_if])* $copied,)*
+                $($(#[$whole_if])* $whole,)*
+            )
+        }
+        #[cfg(feature = "web")]
+        fn copied_plain(error: &(dyn Error + 'static)) -> Option<Box<dyn Error + Send + Sync>> {
+            $(
+                $(#[$copied_if])*
+                if let Some(error) = error.downcast_ref::<$copied>() {
+                    return Some(Box::new(error.clone()));
+                }
+            )*
+            $(
+                $(#[$below_if])*
+                if let Some(error) = error.downcast_ref::<$below>() {
+                    return Some(Box::new(error.clone()));
+                }
+            )*
+            None
+        }
+    };
+}
+ours! {
+    copied:
         BodyError,
         ContentError,
         Cancelled,
-        ConnectionError,
-        ListenerError,
         CutShort,
         crate::HandoffRefused,
         crate::InvalidSetting,
@@ -935,16 +952,57 @@ fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
         #[cfg(feature = "extract")]
         crate::web::extract::PathError,
         #[cfg(feature = "tls")]
+        crate::tls::Wrong;
+    whole:
+        ConnectionError,
+        ListenerError,
+        #[cfg(feature = "files")]
+        crate::web::files::FileError,
+        #[cfg(feature = "tls")]
         crate::tls::IdentityError,
         #[cfg(feature = "tls")]
         crate::tls::ReplaceError,
+        // Only the handshake and the outbox look for it, before anybody else has the error.
         #[cfg(feature = "tls")]
-        crate::tls::Wrong,
+        crate::tls::stream::WireTimeout;
+    below:
+        crate::UsageError,
+        #[cfg(feature = "web")]
+        ResetCause,
         #[cfg(feature = "tls")]
-        crate::tls::stream::WireTimeout,
-    )
-    .or_else(|| straumr_http_core::known(error))
-    .or_else(|| straumr_time::known(error));
+        straumr_tls::tls::Error;
+}
+
+/// A copy for whoever shares the error, see [`ours!`]. That of a wrapper holds the same
+/// original, so sharing an error again adds nothing to its chain.
+#[cfg(feature = "web")]
+fn copied(error: &(dyn Error + 'static)) -> Option<Box<dyn Error + Send + Sync>> {
+    if let Some(kept) = error.downcast_ref::<Kept>() {
+        return Some(Box::new(kept.clone()));
+    }
+    if let Some(failure) = error.downcast_ref::<crate::web::outbox::Failure>() {
+        return Some(Box::new(failure.clone()));
+    }
+    copied_plain(error)
+}
+
+/// The errors of this crate and of those below it, for [`shown`].
+fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
+    #[cfg(any(windows, test))]
+    if let Some(crate::blocking::endpoint::WakeError(source)) = error.downcast_ref() {
+        return Some(Known::Around("WakeError", source));
+    }
+    #[cfg(feature = "web")]
+    if let Some(Kept(source)) = error.downcast_ref() {
+        return Some(Known::Around("Kept", source));
+    }
+    #[cfg(feature = "web")]
+    if let Some(crate::web::outbox::Failure(source)) = error.downcast_ref() {
+        return Some(Known::Around("Failure", source));
+    }
+    let known = plain(error)
+        .or_else(|| straumr_http_core::known(error))
+        .or_else(|| straumr_time::known(error));
     #[cfg(feature = "tls")]
     let known = known.or_else(|| straumr_tls::known(error));
     known
@@ -1231,5 +1289,178 @@ mod tests {
         let source = told.get_ref().unwrap().source().unwrap();
         let source = source.downcast_ref::<io::Error>().unwrap();
         assert!(source.get_ref().unwrap().is::<Foreign>());
+    }
+
+    #[cfg(feature = "web")]
+    fn both_sides(error: io::Error) -> [io::Error; 2] {
+        let kept = Kept::new(error);
+        let told = kept.told();
+        // Whoever holds it on, the other side has something else.
+        let _holds = kept.clone();
+        [told, kept.into_error()]
+    }
+
+    #[cfg(feature = "web")]
+    #[test]
+    fn what_is_copied_is_the_payload_on_both_sides() {
+        fn check<T: Error + Send + Sync + 'static>(error: T) {
+            let text = format!("{error:?}");
+            for side in both_sides(io::Error::new(io::ErrorKind::WouldBlock, error)) {
+                assert_eq!(side.kind(), io::ErrorKind::Other);
+                let payload = side.get_ref().unwrap();
+                assert!(payload.is::<T>(), "{text}: {side:?}");
+                assert_eq!(format!("{payload:?}"), text);
+                assert!(format!("{:?}", shown(&side)).contains(&text), "{text}");
+            }
+        }
+        check(BodyError::TooLarge);
+        check(ContentError {
+            format: Format::Json,
+            malformed: true,
+            position: None,
+        });
+        check(Cancelled::Forced);
+        check(CutShort);
+        check(crate::HandoffRefused);
+        check(crate::InvalidSetting::NoListener);
+        check(crate::blocking::BufferedFinalRequired);
+        check(crate::time::Expired);
+        check(Http2Error::ResetsSpent);
+        check(Silent);
+        check(crate::web::NoWorker::Full);
+        check(crate::web::Refusal::from(crate::web::NoWorker::Full));
+        check(crate::UsageError::BodyLengthMismatch);
+        #[cfg(feature = "tls")]
+        check(straumr_tls::tls::Error::BadRecordMac);
+    }
+
+    /// It is there as the cause, and sharing it again puts nothing between.
+    #[cfg(feature = "web")]
+    #[test]
+    fn what_cannot_be_copied_is_the_cause_and_shown() {
+        let whole = || ListenerError::wrap(3, "accept", foreign());
+        let [told, reported] = both_sides(whole());
+        let [again, _] = both_sides(told);
+        for side in [reported, again] {
+            assert!(format!("{:?}", shown(&side)).contains("ListenerError"));
+            let kept = side.get_ref().unwrap();
+            assert!(kept.is::<Kept>());
+            let original = kept.source().unwrap().downcast_ref::<io::Error>().unwrap();
+            assert!(original.get_ref().unwrap().is::<ListenerError>());
+        }
+    }
+
+    /// By everybody who asks what has happened, however often it was shared.
+    #[cfg(feature = "web")]
+    #[test]
+    fn a_shared_error_says_what_happened() {
+        let shared = |error| {
+            let [told, _] = both_sides(error);
+            let [_, again] = both_sides(told);
+            again
+        };
+        let cut = Failed::wire(shared(CutShort.into()));
+        assert!(cut.cut_short() && cut.departure().is_none());
+
+        let over = |error| shared(straumr_time::over(error));
+        let late = Failed::wire(over(io::ErrorKind::TimedOut.into()));
+        assert_eq!(late.cause, FailureCause::Timeout);
+        assert!(late.departure().is_none());
+        // What is behind the end of a stream is not what ended this wait.
+        let expired = over(crate::time::expired());
+        assert!(!crate::time::is_expired(&expired));
+        assert!(!crate::exchange::phase_timeout(&expired));
+        let deadline = Failed::wire(over(Cancelled::ConnectionDeadline.into()));
+        assert_eq!(deadline.cause, FailureCause::Timeout);
+
+        for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::Interrupted] {
+            let foreign = shared(io::Error::new(kind, Foreign));
+            assert_eq!(foreign.kind(), io::ErrorKind::Other);
+            assert_eq!(unshared(&foreign).kind(), kind);
+        }
+    }
+
+    /// What has gone through TLS, with the sharing above it and below.
+    #[cfg(all(feature = "web", feature = "tls"))]
+    #[test]
+    fn a_shared_error_of_the_transport_says_what_happened() {
+        use std::io::Read;
+        use straumr_base::Lock;
+        use straumr_tls::{
+            TlsStream,
+            tls::{ClientConfig, ClientPolicy, Connection, RootCertStore, Trust},
+        };
+        /// Reads fail with the error, once there is one.
+        struct Fails(std::net::TcpStream, Arc<Lock<Option<io::Error>>>);
+        impl Read for Fails {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let failed = self.1.lock().take();
+                failed.map_or_else(|| self.0.read(buf), Err)
+            }
+        }
+        impl io::Write for Fails {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.0.write(data)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.0.flush()
+            }
+        }
+        let identity = crate::tls::Identity::self_signed(&["localhost"]).unwrap();
+        let mut roots = RootCertStore::new();
+        roots.add_pem(&identity.certificate_pem()).unwrap();
+        let client = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
+            .server_name("localhost")
+            .build()
+            .unwrap();
+        let acceptor = crate::tls::Acceptor::new(identity).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        // What a stream says once its transport has failed like this after the handshake.
+        let through = |error: io::Error| {
+            std::thread::scope(|scope| {
+                let peer = scope.spawn(|| {
+                    let tcp = std::net::TcpStream::connect(address).unwrap();
+                    TlsStream::new(tcp, Connection::client(&client).unwrap()).unwrap()
+                });
+                let fails = Arc::new(Lock::new(None));
+                let tcp = Fails(listener.accept().unwrap().0, Arc::clone(&fails));
+                let mut stream = TlsStream::new(tcp, acceptor.connection(false)).unwrap();
+                let _peer = peer.join().unwrap();
+                *fails.lock() = Some(error);
+                stream.read(&mut [0]).unwrap_err()
+            })
+        };
+        let forced = || io::Error::from(Cancelled::Forced);
+        assert!(straumr_tls::transport_error(&through(forced())).is_some());
+        for side in both_sides(through(forced())) {
+            assert_eq!(crate::time::cancelled(&side), Some(Cancelled::Forced));
+            assert_eq!(
+                FailureCause::wire(&side),
+                FailureCause::Cancelled(Cancelled::Forced)
+            );
+        }
+        for side in both_sides(through(CutShort.into())) {
+            assert!(cut_short(&side));
+        }
+        let over = || straumr_time::over(io::ErrorKind::TimedOut.into());
+        for side in both_sides(over()) {
+            assert_eq!(FailureCause::wire(&through(side)), FailureCause::Timeout);
+        }
+        // Another stream's TLS is not looked into.
+        let twice = through(through(forced()));
+        assert_eq!(crate::time::cancelled(&twice), None);
+    }
+
+    /// An application can take the payload out. What it says with that is its own.
+    #[cfg(feature = "web")]
+    #[test]
+    fn the_payload_of_a_shared_error_does_not_speak_for_another() {
+        let [told, _] = both_sides(io::Error::new(io::ErrorKind::BrokenPipe, Foreign));
+        assert!(goodbye(Err(told)).is_ok());
+        let [told, _] = both_sides(io::Error::new(io::ErrorKind::BrokenPipe, Foreign));
+        let other = io::Error::new(io::ErrorKind::InvalidData, told.into_inner().unwrap());
+        assert_eq!(unshared(&other).kind(), io::ErrorKind::InvalidData);
+        assert!(goodbye(Err(other)).is_err());
     }
 }
