@@ -819,6 +819,10 @@ pub(crate) mod blocking {
     /// keepalive. It can be used again: every call sends a fresh nonce in
     /// place of its own.
     ///
+    /// In async Tokio code, run both `dial` and all operations on the returned
+    /// WebSocket inside `tokio::task::spawn_blocking` to avoid blocking a task
+    /// that must yield before a TLS read can resume.
+    ///
     /// The deadline of `dialer` ends with this call. After it the keepalive runs by itself
     /// while [`WebSocket::read`] waits. [`Stream::set_read_timeout`] on
     /// [`get_mut`](WebSocket::get_mut) is for a read that is to return before anything comes.

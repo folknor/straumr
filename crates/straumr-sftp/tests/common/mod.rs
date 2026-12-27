@@ -292,13 +292,15 @@ pub fn process(rest: &str, arg: &std::path::Path) -> Command {
 pub fn closes_stderr() -> (Scratch, io::PipeReader, Command, std::fs::File) {
     let scratch = Scratch::new();
     let (reader, writer) = io::pipe().unwrap();
+    // Keep the shell holding stdout while cat drains stdin. The explicit exit
+    // prevents a shell from replacing itself with cat as its last command.
     let mut command = straumr_test_support::require_peer("sh");
     command
         .args([
             "-c",
             &format!(
                 "exec 2>&-; until [ -e \"$1\" ]; do sleep 0.02; done; \
-             {VERSION}; exec cat >/dev/null"
+             {VERSION}; cat >/dev/null; exit $?"
             ),
             "sh",
         ])

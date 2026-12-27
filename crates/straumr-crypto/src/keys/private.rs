@@ -44,8 +44,10 @@ pub enum PrivateKeyError {
     /// A key of a kind or on a curve, or an envelope with an algorithm, that is not
     /// supported or that the limits exclude.
     UnsupportedAlgorithm,
-    /// The structure is valid DER and breaks another rule.
-    Malformed,
+    /// The PEM label and the first tag disagree on whether the PKCS#8 key is encrypted.
+    PemLabelMismatch,
+    /// The PKCS#8 sequence starts with neither a version nor an encryption algorithm.
+    Pkcs8FirstTag,
     /// The key is encrypted and no password was given, see
     /// [`PrivateKeyReadOptions::password`].
     PasswordRequired,
@@ -87,7 +89,10 @@ impl core::fmt::Display for PrivateKeyError {
             Self::X25519(_) => "the X25519 private key cannot be used",
             Self::MlDsa(_) => "the ML-DSA private key cannot be used",
             Self::UnsupportedAlgorithm => "private key or encryption algorithm not supported",
-            Self::Malformed => "malformed private key",
+            Self::PemLabelMismatch => {
+                "the PEM label does not match the encryption indicated by the PKCS#8 body"
+            }
+            Self::Pkcs8FirstTag => "the PKCS#8 sequence must start with an INTEGER or a SEQUENCE",
             Self::PasswordRequired => "the encrypted private key requires a password",
             Self::Decryption(_) => "the encrypted private key was not decrypted",
         })
@@ -103,7 +108,10 @@ impl core::error::Error for PrivateKeyError {
             Self::X25519(cause) => Some(cause),
             Self::MlDsa(cause) => Some(cause),
             Self::Decryption(cause) => Some(cause),
-            Self::UnsupportedAlgorithm | Self::Malformed | Self::PasswordRequired => None,
+            Self::UnsupportedAlgorithm
+            | Self::PemLabelMismatch
+            | Self::Pkcs8FirstTag
+            | Self::PasswordRequired => None,
         }
     }
 }
@@ -290,7 +298,7 @@ impl AnyPrivateKey {
             _ => return Err(der_error(block.unwanted()).into()),
         };
         if is_encrypted_pkcs8(&der)? != encrypted {
-            return Err(PrivateKeyError::Malformed);
+            return Err(PrivateKeyError::PemLabelMismatch);
         }
         Self::load(&der, encrypted, &opts)
     }
@@ -327,7 +335,7 @@ fn is_encrypted_pkcs8(der: &[u8]) -> Result<bool, PrivateKeyError> {
     match seq.peek_tag() {
         Some(tag::INTEGER) => Ok(false),
         Some(tag::SEQUENCE) => Ok(true),
-        _ => Err(PrivateKeyError::Malformed),
+        _ => Err(PrivateKeyError::Pkcs8FirstTag),
     }
 }
 
@@ -383,8 +391,30 @@ mod tests {
         let commented = ["Convert to ENCRYPTED PRIVATE KEY after import.\n", &plain].concat();
         assert!(matches!(parse(&commented), Ok(AnyPrivateKey::X25519(_))));
         let mislabeled = pem_encode("ENCRYPTED PRIVATE KEY", &key.to_pkcs8_der());
-        assert!(parse(&mislabeled).is_err());
+        assert_eq!(
+            parse(&mislabeled).unwrap_err(),
+            PrivateKeyError::PemLabelMismatch
+        );
+        // The label is checked before asking for a password or reading the algorithm.
+        let envelope = pem_encode("PRIVATE KEY", &[0x30, 2, 0x30, 0]);
+        assert_eq!(
+            parse(&envelope).unwrap_err(),
+            PrivateKeyError::PemLabelMismatch
+        );
         assert!(parse(&[&plain, &mislabeled[..]].concat()).is_err());
+    }
+
+    #[test]
+    fn pkcs8_needs_a_first_tag_before_the_label_can_be_checked() {
+        for der in [&[0x30, 0][..], &[0x30, 2, 5, 0]] {
+            let pem = crate::der::pem_encode("PRIVATE KEY", der);
+            for result in [
+                AnyPrivateKey::from_pkcs8_der(der, PrivateKeyReadOptions::new()),
+                AnyPrivateKey::from_pem(&pem, PrivateKeyReadOptions::new()),
+            ] {
+                assert_eq!(result.unwrap_err(), PrivateKeyError::Pkcs8FirstTag);
+            }
+        }
     }
 
     /// Whatever private key it is, and only if there is one.
