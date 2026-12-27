@@ -269,6 +269,8 @@ fn a_stop_is_told_wherever_a_session_reads() {
                 assert!(client.read().unwrap().is_data());
             }
             assert!(client.read().unwrap().is_close());
+            // The server ends first. A client that is gone by then answers that with a reset.
+            assert_eq!(client.get_mut().read(&mut [0]).unwrap(), 0);
             drop(client);
             assert!(next(&told));
             server.finish();
