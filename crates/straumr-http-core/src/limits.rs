@@ -404,28 +404,43 @@ impl Default for Limits {
 
 impl Limits {
     /// How large an HTTP/2 field list has to be allowed to be so that it is
-    /// these limits that bind, for a head and for trailers. That counts 32 bytes
-    /// for each field, where a line of HTTP/1.1 has four for its colon, space and
-    /// end. A cookie that is one field of several costs 36 more than its place
-    /// in the one line that HTTP/1.1 has for all of them, so that is allowed for
-    /// each field there may be. Only more cookies than that can still make a
-    /// list too large whose rendering is within the limits.
+    /// these limits that bind, for a head and for trailers, whatever fields there
+    /// are, and with as many separate cookies beside them as there may be fields.
+    ///
+    /// Three things can still make a list too large whose rendering in HTTP/1.1 is
+    /// within the limits: more cookies than that, and two values that the
+    /// rendering leaves out. Those are a long `:protocol`, and a `host` beside
+    /// `:authority` that is longer than a field line may be.
     pub(crate) const fn field_list_size(&self) -> u32 {
-        const PER_FIELD: usize = 36;
-        /// The pseudo-fields beside their values.
+        /// A list counts 32 bytes for a field beside its name and value. A line has
+        /// four, for its colon, space and end.
+        const PER_LINE: usize = 28;
+        /// All cookies are one line in HTTP/1.1, where each has two bytes for
+        /// what separates it from the next. In a list each has its name and 32 bytes.
+        const PER_COOKIE: usize = 36;
+        /// The five pseudo-fields cost 198 bytes beside their values. The scheme
+        /// takes up to five, `CONNECT` is four longer than the `GET` it is written as,
+        /// and a `host` beside the authority costs 28 more than its line. That
+        /// leaves 21 for the name of a protocol.
         const PSEUDO: usize = 256;
-        const fn section(bytes: usize, fields: usize) -> usize {
-            // No line is shorter than four bytes.
-            let most = bytes / 4;
-            bytes + PER_FIELD * if fields < most { fields } else { most }
-        }
+        /// An empty value behind a name of one byte.
+        const SHORTEST_LINE: usize = 5;
+
+        let section = lower(self.header_bytes, self.max_head_bytes());
+        let line = lower(self.field_line, section);
+        // The worst that fits into the bytes. A cookie costs more than another field and
+        // takes less of them, so there are as many of those as there can be.
+        let cookies = lower(self.headers, line / 2);
+        let others = lower(self.headers, (section - 2 * cookies) / SHORTEST_LINE);
         // A host beside the authority is there twice, and written once.
-        let host = lower(
-            lower(self.field_line, self.header_bytes),
-            self.max_head_bytes(),
-        );
-        let head = section(self.max_head_bytes(), self.headers) + host + PSEUDO;
-        let trailers = section(self.max_trailer_bytes(), self.max_trailer_fields());
+        let head = self.max_head_bytes() + PER_COOKIE * cookies + PER_LINE * others + line + PSEUDO;
+        // Cookies are not joined in trailers.
+        let trailers = self.max_trailer_bytes()
+            + PER_LINE
+                * lower(
+                    self.max_trailer_fields(),
+                    self.max_trailer_bytes() / SHORTEST_LINE,
+                );
         let size = if head > trailers { head } else { trailers };
         // The caps on each keep this far below the most there is.
         if size > u32::MAX as usize {
@@ -1052,17 +1067,22 @@ mod tests {
     #[test]
     fn a_field_list_has_room_for_whatever_the_limits_allow() {
         let limits = Limits::new();
-        let head = 24 * 1024 + 100 * 36;
+        // As many cookies as fields, and as many others.
+        let head = 24 * 1024 + 100 * (36 + 28);
         assert_eq!(limits.field_list_size(), head + 8 * 1024 + 256);
         let trailers = limits.try_with_max_trailer_bytes(1 << 20).unwrap();
-        assert_eq!(trailers.field_list_size(), (1 << 20) + 100 * 36);
+        assert_eq!(trailers.field_list_size(), (1 << 20) + 100 * 28);
         // Many fields of nothing are no reason for a large list.
         let few = limits
             .try_with_max_headers(MAX_FIELDS)
             .and_then(|l| l.try_with_max_header_bytes(400))
             .and_then(|l| l.try_with_max_head_bytes(400))
             .unwrap();
-        assert_eq!(few.field_list_size(), 400 + 100 * 36 + 400 + 256);
+        assert_eq!(few.field_list_size(), 400 + 200 * 36 + 400 + 256);
+        // Only one line may be all cookies. The rest is for other fields.
+        let short = few.try_with_max_field_line(100).unwrap();
+        let worst = 50 * 36 + 60 * 28;
+        assert_eq!(short.field_list_size(), 400 + worst + 100 + 256);
         let most = limits
             .try_with_max_start_line(HARD_CAP)
             .and_then(|l| l.try_with_max_header_bytes(HARD_CAP))
@@ -1071,7 +1091,7 @@ mod tests {
             .unwrap();
         assert_eq!(most.field_list_size(), Limits::ceilings().field_list_size());
         let size = most.field_list_size() as usize;
-        assert_eq!(size, 3 * HARD_CAP + MAX_FIELDS * 36 + 256);
+        assert_eq!(size, 3 * HARD_CAP + MAX_FIELDS * (36 + 28) + 256);
     }
 
     #[test]
@@ -1223,7 +1243,7 @@ mod tests {
         }
         // The rest of a small head is not made up for by the ceilings.
         let list = Limits::for_head(1024).unwrap().field_list_size();
-        assert_eq!(list, 2 * 1024 + 256 * 36 + 256);
+        assert_eq!(list, 2 * 1024 + 512 * 36 + 256);
         let refused = |bytes| Limits::for_head(bytes).unwrap_err().setting;
         assert_eq!(refused(15), Setting::HeadBytes);
         assert_eq!(refused(HARD_CAP + 1), Setting::HeaderBytes);

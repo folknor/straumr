@@ -311,11 +311,14 @@ impl Config {
     /// can buffer this much decoded field data plus indexing overhead.
     ///
     /// Until it is set, it is as large as the
-    /// [`request_limits`](Self::request_limits) need, some 36 KiB with their
-    /// defaults, so that those decide what is too large. Only a request with
-    /// more fields than they allow, because its cookies come one by one, can be
-    /// over this and not over them. Set it to have a lower limit in HTTP/2, or
-    /// for what a client accepts. No response fits into less than can be set.
+    /// [`request_limits`](Self::request_limits) need, some 39 KiB with their
+    /// defaults, so that those decide what is too large. Three things can take
+    /// a request over this and not over them: more separate cookies than they
+    /// allow fields, a long `:protocol`, and a `host` beside `:authority` that is
+    /// longer than a field line may be. The last two have no place in the
+    /// HTTP/1.1 form, which is what they measure. Set it to have a lower limit in
+    /// HTTP/2, or for what a client accepts. No response fits into less than can be
+    /// set.
     ///
     /// A request over it is an [`OversizedHead`] to answer with `431`, or with
     /// `414` if its target alone is over the limit for that (and counts as a
@@ -672,7 +675,7 @@ fn documented_config_defaults() {
     assert_eq!(config.max_frame_size, 16_384);
     assert_eq!(config.header_table_size, 4096);
     assert_eq!(config.get_request_limits(), Limits::new());
-    assert_eq!(config.get_max_header_list_size(), 36_624);
+    assert_eq!(config.get_max_header_list_size(), 39_424);
     assert_eq!(config.max_interim, crate::Limits::new().max_interim());
     assert_eq!(config.get_max_header_block(), 64 * 1024);
     assert_eq!(config.get_max_continuations(), 36);

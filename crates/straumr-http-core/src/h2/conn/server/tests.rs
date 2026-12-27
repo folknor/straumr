@@ -410,7 +410,7 @@ fn test_server_preface_is_written_at_once() {
         [
             Out::Settings {
                 ack: false,
-                params: vec![(0x3, 100), (0x6, 36_624), (0x9, 1), (0x4, 256 * 1024)]
+                params: vec![(0x3, 100), (0x6, 39_424), (0x9, 1), (0x4, 256 * 1024)]
             },
             Out::Window {
                 stream: 0,
@@ -2861,6 +2861,83 @@ fn a_request_over_a_limit_of_http1_has_the_error_that_it_has_there() {
 }
 
 /// The next event, which has to be of an oversized request.
+/// The limits are exactly what each request takes in HTTP/1.1, and the size of the
+/// list is left to follow from them. It has room, and with a byte or a field less it
+/// is the limit of HTTP/1.1 that refuses.
+#[test]
+fn a_request_that_fits_the_limits_of_http1_fits_the_list() {
+    type Set = fn(Limits, usize) -> Result<Limits, crate::InvalidLimit>;
+    let port = format!("x:{}443", "0".repeat(30));
+    // Of each: the others and their value, the cookies and theirs, a `host` beside the
+    // authority, a protocol.
+    for (others, value, cookies, crumb, host, protocol) in [
+        (98, "v", 100, "a=b", None, None),
+        (98, "", 100, "", None, None),
+        (98, "v", 100, "a", Some("x"), None),
+        (98, "", 100, "", Some("x"), Some("websocket")),
+        (1, "", 3, "", Some(port.as_str()), Some("connect-udp")),
+        (0, "", 1, "", Some("x"), None),
+        (500, "", 0, "", None, None),
+        (0, "", 0, "", Some("x"), None),
+    ] {
+        let method = if protocol.is_some() { "CONNECT" } else { "GET" };
+        let mut all: Vec<(&[u8], &[u8])> = vec![(b":method", method.as_bytes())];
+        all.extend(protocol.map(|p| (&b":protocol"[..], p.as_bytes())));
+        all.extend([
+            (&b":scheme"[..], &b"https"[..]),
+            (b":authority", b"x"),
+            (b":path", b"/"),
+        ]);
+        all.extend(host.map(|h| (&b"host"[..], h.as_bytes())));
+        all.extend(vec![(&b"a"[..], value.as_bytes()); others]);
+        all.extend(vec![(&b"cookie"[..], crumb.as_bytes()); cookies]);
+
+        let line = "GET / HTTP/1.1\r\n".len();
+        let mut lines = vec!["host: x\r\n".len()];
+        lines.extend(vec![format!("a: {value}\r\n").len(); others]);
+        if cookies > 0 {
+            let joined = vec![crumb; cookies].join("; ");
+            lines.push(format!("cookie: {joined}\r\n").len());
+        }
+        let section = lines.iter().sum::<usize>() + 2;
+        // The longest `host` that may be there counts as a line too.
+        let sent = host.map_or(0, |h| format!("host: {h}\r\n").len());
+        let longest = lines.iter().copied().max().unwrap().max(sent);
+        let limits = Limits::new()
+            .try_with_max_start_line(line)
+            .and_then(|l| l.try_with_max_header_bytes(section))
+            .and_then(|l| l.try_with_max_headers(lines.len().max(cookies)))
+            .and_then(|l| l.try_with_max_field_line(longest))
+            .unwrap();
+        let ask = |limits: Limits| {
+            let config = Config::new().request_limits(limits).connect_protocol(true);
+            let (mut conn, _) = open(config);
+            run(&mut conn, &Client::bare().headers(1, &all, true).take())
+        };
+        let case = (others, cookies, crumb, host, protocol);
+        let taken = ask(limits);
+        assert!(
+            matches!(taken[..], [Ev::Request { stream: 1, .. }]),
+            "{case:?}: {taken:?}"
+        );
+        let head: Set = |l, n| l.try_with_max_head_bytes(n);
+        let bytes: Set = |l, n| l.try_with_max_header_bytes(n);
+        for (set, n, over) in [
+            (head, line + section - 1, crate::LimitKind::HeadBytes),
+            (bytes, section - 1, crate::LimitKind::HeaderBytes),
+        ] {
+            let refused = ask(set(limits, n).unwrap());
+            let [Ev::Oversized { reason, .. }] = refused[..] else {
+                panic!("{case:?}: {refused:?}");
+            };
+            let Rejection::OverLimit(reason) = reason else {
+                panic!("{case:?}: {reason:?}");
+            };
+            assert_eq!(reason.limit(), over, "{case:?}");
+        }
+    }
+}
+
 fn oversized(conn: &mut ServerConn) -> OversizedHead {
     match conn.poll() {
         Ok(Some(Event::Request {
