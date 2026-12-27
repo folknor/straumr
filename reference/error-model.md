@@ -56,7 +56,7 @@ knows both. Most faults this model was made for were in such conversions.
 8. **A stream says "go on" in one way**, see below.
 9. **An error type that can grow is `#[non_exhaustive]`, and every public one is `Send`
    and `Sync`**, one with a parameter if that is. `Dispatch`, `HeadReadError`,
-   `VerifierError` and `PublicKeyError` are closed on purpose:
+   `VerifierError`, `PublicKeyError` and `PssParamsError` are closed on purpose:
    whoever matches them has to deal with every case. So is `straumr_proxy::Step`, since
    a caller that passes over a step gets no further. Settings and other enums that are no errors are not
    bound by this.
@@ -294,7 +294,9 @@ most part, and are `UnsupportedVersion` with a `VersionFault`.
 What is wrong with an X.509 structure is `x509::Error::Malformed`, and its `Fault` names the field
 and the rule. Whoever reads the field names it, and nobody renames it on the way, so a question about one field of a
 certificate can fail over another that is read before it. `x509::Error::Der` has a failure of the DER reader. Rules
-of DER that the reader of a structure checks itself, such as a default that is spelled out, are a `Fault`. What this
+of DER that the reader of a structure checks itself, such as a default that is spelled out, are a `Fault`. So is a rule
+that straumr-crypto finds broken in the parameters of a key or a signature: it says which one, and straumr-tls adds
+whose parameters they are. What this
 crate only does not read has variants of its own. That a critical extension cannot be processed is no
 fault of the structure at all: the certificate is read, and whoever relies on it refuses it for the role that it has,
 as an `UnsupportedExtension`. A critical `subjectAltName` with a form of name that is not read is still an error of the reader,

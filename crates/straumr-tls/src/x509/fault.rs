@@ -8,6 +8,7 @@
 //! a peer sent.
 
 use super::{Error, GeneralNameForm};
+use straumr_crypto::keys::PssRule;
 
 /// Enums whose variants are described by the text that is printed. A variant with fields has
 /// them in its text.
@@ -55,8 +56,7 @@ described! {
         EmptyPublicKey = "the public key is empty",
         EmptySubject = "the subject is empty, and no critical subjectAltName is in its place",
         NamelessAuthority = "the subject of a CA, or of a signer of certificates or CRLs, is empty",
-        PublicKey = "the public key breaks a rule of its algorithm",
-        PssParameters = "the RSASSA-PSS parameters of the signature algorithm break a rule",
+        X25519KeyLength = "the X25519 public key does not have 32 octets",
         MlDsaKeyUsage = "the keyUsage has a usage that an ML-DSA key must not have",
 
         CaFalse = "the basicConstraints spell out that cA is FALSE",
@@ -133,6 +133,8 @@ described! {
         Name(field: NameField, rule: NameRule) = "{field} {rule}",
         /// A time breaks this rule.
         Time(field: TimeField, rule: TimeRule) = "{field} {rule}",
+        /// The parameters of RSASSA-PSS break this rule.
+        PssParameters(field: PssField, rule: PssRule) = "{field} {rule}",
         /// A list of extensions breaks this rule.
         Extensions(field: ExtensionsField, rule: ExtensionsRule) = "{field} {rule}",
         /// A list in the `nameConstraints` breaks this rule.
@@ -207,6 +209,14 @@ described! {
         Day = "is on a day that its month does not have",
         TimeOfDay = "is not between 00:00:00 and 23:59:59 on its day",
         BeforeEpoch = "is before 1970",
+    }
+}
+
+described! {
+    /// Where parameters of RSASSA-PSS stand.
+    PssField {
+        PublicKey = "the RSASSA-PSS parameters of the public key",
+        Signature = "the RSASSA-PSS parameters of the signature algorithm",
     }
 }
 
@@ -310,6 +320,12 @@ impl TimeField {
     }
 }
 
+impl PssField {
+    pub(super) fn breaks(self, rule: PssRule) -> Error {
+        Error::Malformed(Fault::PssParameters(self, rule))
+    }
+}
+
 impl ExtensionsField {
     pub(super) fn breaks(self, rule: ExtensionsRule) -> Error {
         Error::Malformed(Fault::Extensions(self, rule))
@@ -346,6 +362,10 @@ mod tests {
             (
                 Fault::Time(TimeField::NotAfter, TimeRule::Month),
                 "notAfter has a month outside of 1 to 12",
+            ),
+            (
+                Fault::PssParameters(PssField::Signature, PssRule::TrailerField),
+                "the RSASSA-PSS parameters of the signature algorithm have a trailerField that is not the DER encoding of 1",
             ),
             (
                 Fault::Constraint(

@@ -16,6 +16,7 @@ pub fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
         crate::kdf::HkdfError,
         crate::kdf::Pbkdf2Error,
         crate::keys::PrivateKeyError,
+        crate::keys::PssParamsError,
         crate::keys::PublicKeyError,
         crate::mldsa::Error,
         crate::mlkem::KeyValidationError,

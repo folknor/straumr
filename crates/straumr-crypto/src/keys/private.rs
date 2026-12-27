@@ -202,7 +202,8 @@ impl AnyPrivateKey {
     /// `openssl pkcs8 -topk8` writes.
     /// Anything else in its place is [`PrivateKeyError::Decryption`] with the cause: a
     /// wrong password, which cannot be told from a damaged file, or an iteration
-    /// count outside the limits. An algorithm this crate does not support, or
+    /// count outside the limits. In CBC mode a changed file can also be read as another
+    /// key, since nothing authenticates it (see [`pbes2`]). An algorithm this crate does not support, or
     /// that the limits exclude, yields
     /// [`PrivateKeyError::UnsupportedAlgorithm`], in the envelope as in the key.
     #[expect(

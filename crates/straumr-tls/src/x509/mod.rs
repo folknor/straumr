@@ -161,8 +161,8 @@ impl From<straumr_crypto::keys::PublicKeyError> for Error {
             PublicKeyError::Ec(cause) => Error::Ec(cause),
             PublicKeyError::MlDsa(cause) => Error::MlDsa(cause),
             PublicKeyError::UnsupportedAlgorithm => Error::UnsupportedAlgorithm,
-            // It does not say which rule.
-            PublicKeyError::Malformed => Error::Malformed(Fault::PublicKey),
+            PublicKeyError::PssParameters(rule) => fault::PssField::PublicKey.breaks(rule),
+            PublicKeyError::X25519Length => Error::Malformed(Fault::X25519KeyLength),
         }
     }
 }
@@ -307,6 +307,24 @@ mod error_tests {
         assert_eq!(make().err(), Some(Error::Entropy(RngError::Unavailable)));
         let short = straumr_crypto::rsa::Error::MessageTooLong;
         assert_eq!(Error::from(short), Error::Rsa(short));
+    }
+
+    #[test]
+    fn a_key_is_refused_by_the_rule_that_it_breaks() {
+        use super::Fault;
+        use super::fault::PssField;
+        use alloc::string::ToString;
+        use straumr_crypto::keys::{PssRule, PublicKeyError};
+        for (error, fault) in [
+            (
+                PublicKeyError::PssParameters(PssRule::SaltLengthTooWide),
+                Fault::PssParameters(PssField::PublicKey, PssRule::SaltLengthTooWide),
+            ),
+            (PublicKeyError::X25519Length, Fault::X25519KeyLength),
+        ] {
+            assert_eq!(Error::from(error), Error::Malformed(fault));
+            assert_eq!(error.to_string(), fault.to_string());
+        }
     }
 
     #[test]

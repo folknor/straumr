@@ -106,6 +106,7 @@ fn every_public_error_can_be_sent_and_shared() {
     error::<straumr_crypto::kdf::HkdfError>();
     error::<straumr_crypto::kdf::Pbkdf2Error>();
     error::<straumr_crypto::keys::PrivateKeyError>();
+    error::<straumr_crypto::keys::PssParamsError>();
     error::<straumr_crypto::keys::PublicKeyError>();
     error::<straumr_crypto::mldsa::Error>();
     error::<straumr_crypto::mlkem::KeyValidationError>();

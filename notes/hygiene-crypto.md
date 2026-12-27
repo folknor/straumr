@@ -180,17 +180,3 @@ or `Uint<9>` scalar with a private constructor would carry the validation in the
 type.
 
 Bench: COVERED - `brokkr bench signature --key ecdsa-p256,ecdsa-p384 --op sign,verify,keygen`, kv.us_per_op, and kv.allocations_per_op with `--build allocations`; `brokkr bench key-load --key ecdsa-p256,ecdsa-p384`, wall and the same allocations, for the import.
-
-## CRY-085 - Public PBES2 decryption can accept a wrong CBC password
-
-*Paths relative to `crates/straumr-crypto/src/`. From reading, not run.*
-
-The documentation for `CipherChoice::Aes256Cbc` in `der/pkcs8/pbes2.rs` says
-that the PKCS#8 parse checks integrity. The key readers call
-`decrypt_private_key`, which parses the plaintext. For CBC, the public functions
-`decrypt`, `decrypt_with_limits` and `decrypt_pem` accept any plaintext with
-valid padding. A wrong password can therefore yield a successful result. The
-test helper `synthetic_pkcs8` relies on this behavior. Document it on the
-variant and all three functions, or parse the plaintext there too.
-
-Bench: N/A

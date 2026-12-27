@@ -3357,7 +3357,9 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     /// needs is sound, and that it got somewhere says nothing for the certificate.
     #[test]
     fn inspection_does_not_change_what_is_refused_first() {
+        use crate::x509::fault::PssField;
         use straumr_crypto::der::{encode_context, encode_integer, encode_null, encode_string};
+        use straumr_crypto::keys::PssRule;
         // What this crate does not read.
         let unsupported = [Error::UnsupportedName; 2];
         first_refusals(
@@ -3379,7 +3381,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
             &encode_string(tag::UTF8_STRING, "\n"),
             [NameField::Issuer, NameField::Subject].map(|field| field.breaks(NameRule::Control)),
             &encode_sequence(&default_salt.concat()),
-            Error::Malformed(Fault::PssParameters),
+            PssField::Signature.breaks(PssRule::ExplicitDefaultSaltLength),
         );
     }
 

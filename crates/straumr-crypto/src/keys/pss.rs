@@ -2,7 +2,6 @@
 
 #[cfg(doc)]
 use super::AnyPublicKey;
-use super::PublicKeyError;
 use crate::algorithm_oid;
 use crate::der::{
     AlgorithmIdentifier, Error, Oid, Reader, algorithm_identifier, algorithm_identifier_with,
@@ -10,6 +9,73 @@ use crate::der::{
 };
 use crate::hash::HashId;
 use alloc::vec::Vec;
+
+/// Why the parameters of RSASSA-PSS cannot be read. Whose they are, a key's or a signature's,
+/// is for the reader of that to say.
+///
+/// Closed on purpose, as [`PublicKeyError`](super::PublicKeyError) is: whoever says what a key or
+/// a signature is refused for has to have an answer for each of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PssParamsError {
+    /// They are not valid DER, or not the structure that RFC 4055 gives them.
+    Der(Error),
+    /// A digest other than SHA-256, SHA-384 and SHA-512, such as the SHA-1 that is meant where none
+    /// is written, or a mask other than MGF1.
+    UnsupportedAlgorithm,
+    /// The structure is there, and a value in it breaks this rule.
+    Rule(PssRule),
+}
+
+impl From<Error> for PssParamsError {
+    fn from(cause: Error) -> Self {
+        Self::Der(cause)
+    }
+}
+
+impl core::fmt::Display for PssParamsError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Der(_) => f.write_str("the RSASSA-PSS parameters cannot be read"),
+            Self::UnsupportedAlgorithm => {
+                f.write_str("a digest or the mask in the RSASSA-PSS parameters is not supported")
+            }
+            Self::Rule(rule) => write!(f, "the RSASSA-PSS parameters {rule}"),
+        }
+    }
+}
+
+impl core::error::Error for PssParamsError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Der(cause) => Some(cause),
+            Self::UnsupportedAlgorithm | Self::Rule(_) => None,
+        }
+    }
+}
+
+/// A rule for the values in the parameters of RSASSA-PSS. Its text goes on from whatever names the
+/// parameters. Closed, so that a further rule is decided on wherever they are told apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PssRule {
+    /// The saltLength is written out though it is the default, 20, which DER leaves out.
+    ExplicitDefaultSaltLength,
+    /// The saltLength needs more than 32 bits. That is a limit of this crate, and no RSA modulus
+    /// that it reads has room for such a salt.
+    SaltLengthTooWide,
+    /// The trailerField is not the DER encoding of 1, the only value that RFC 4055 allows. It can
+    /// be a longer encoding of 1.
+    TrailerField,
+}
+
+impl core::fmt::Display for PssRule {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::ExplicitDefaultSaltLength => "spell out the default saltLength of 20",
+            Self::SaltLengthTooWide => "have a saltLength of more than 32 bits",
+            Self::TrailerField => "have a trailerField that is not the DER encoding of 1",
+        })
+    }
+}
 
 /// The `RSASSA-PSS-params` (RFC 4055 §3.1) an `id-RSASSA-PSS` SPKI carries
 /// when the issuer restricted the key to one parameter set.
@@ -52,25 +118,25 @@ impl PssParams {
     /// SHA-1 / MGF1-SHA-1 / saltLength 20 default, so an empty SEQUENCE names
     /// SHA-1 and is rejected as unsupported like any other that does,
     /// and a written saltLength of 20 is not DER. A `trailerField` other
-    /// than 1 is malformed. Its default may be written: RFC 4055 §3.1 has
-    /// every verifier accept both.
-    pub fn from_algorithm(algorithm: &AlgorithmIdentifier<'_>) -> Result<Self, PublicKeyError> {
+    /// than 1 breaks a rule too. Its default may be written: RFC 4055 §3.1 has
+    /// every verifier accept both. [`PssRule`] has these rules.
+    pub fn from_algorithm(algorithm: &AlgorithmIdentifier<'_>) -> Result<Self, PssParamsError> {
         let written = Written::read(algorithm)?;
         let hash = supported_hash(&written.hash)?;
         let mgf1_hash = written
             .mgf1_hash
-            .ok_or(PublicKeyError::UnsupportedAlgorithm)?;
+            .ok_or(PssParamsError::UnsupportedAlgorithm)?;
         let mgf1_hash = supported_hash(&mgf1_hash)?;
         let salt_len = match written.salt_len {
             None => 20,
-            // No modulus has room for a salt whose length needs more bits.
             Some(body) => match crate::der::unsigned_u32(body)? {
-                None | Some(20) => return Err(PublicKeyError::Malformed),
+                None => return Err(PssParamsError::Rule(PssRule::SaltLengthTooWide)),
+                Some(20) => return Err(PssParamsError::Rule(PssRule::ExplicitDefaultSaltLength)),
                 Some(len) => len,
             },
         };
         if !matches!(written.trailer_field, None | Some([1])) {
-            return Err(PublicKeyError::Malformed);
+            return Err(PssParamsError::Rule(PssRule::TrailerField));
         }
         Ok(PssParams {
             hash,
@@ -221,8 +287,8 @@ impl<'a> Written<'a> {
 
 /// The digest that `algorithm` names, with `NULL` or without parameters (RFC 4055 §2.1). What
 /// another digest has for parameters is no fault.
-fn supported_hash(algorithm: &AlgorithmIdentifier<'_>) -> Result<HashId, PublicKeyError> {
-    let hash = HashId::from_oid(algorithm.oid()).ok_or(PublicKeyError::UnsupportedAlgorithm)?;
+fn supported_hash(algorithm: &AlgorithmIdentifier<'_>) -> Result<HashId, PssParamsError> {
+    let hash = HashId::from_oid(algorithm.oid()).ok_or(PssParamsError::UnsupportedAlgorithm)?;
     algorithm.null_or_nothing()?;
     Ok(hash)
 }
@@ -247,7 +313,7 @@ mod tests {
             let algorithm = algorithm_identifier_with(algorithm_oid::ID_RSASSA_PSS, &der);
             let read = PssParams::from_algorithm(&AlgorithmIdentifier::from_der(&algorithm)?)?;
             assert_eq!(read.encode(), der);
-            Ok::<_, PublicKeyError>(read.salt_len)
+            Ok::<_, PssParamsError>(read.salt_len)
         };
         for (salt, len) in [
             (Some(&[0][..]), 0),
@@ -258,16 +324,90 @@ mod tests {
         ] {
             assert_eq!(read(salt), Ok(len), "{salt:?}");
         }
-        for salt in [
-            &[20][..],
-            &[0, 20],
-            &[0, 32],
-            &[0, 0, 0x80],
-            &[0x80],
-            &[],
-            &[1, 0, 0, 0, 0],
+        assert_eq!(read(Some(&[0, 0xff, 0xff, 0xff, 0xff])), Ok(u32::MAX));
+        let not_der = PssParamsError::Der(Error::Malformed);
+        let rule = PssParamsError::Rule;
+        for (salt, refused) in [
+            (&[20][..], rule(PssRule::ExplicitDefaultSaltLength)),
+            (&[0, 20], not_der),
+            (&[0, 32], not_der),
+            (&[0, 0, 0x80], not_der),
+            (&[0x80], not_der),
+            (&[], not_der),
+            (&[1, 0, 0, 0, 0], rule(PssRule::SaltLengthTooWide)),
         ] {
-            assert!(read(Some(salt)).is_err(), "{salt:?}");
+            assert_eq!(read(Some(salt)), Err(refused), "{salt:?}");
         }
+    }
+
+    /// The structure comes first, then the algorithms, then the salt length and the trailer field.
+    /// Certificates are refused for the first fault, so the order is part of the behaviour.
+    #[test]
+    fn of_several_faults_the_first_is_told() {
+        let digest = |oid| algorithm_identifier(oid, false);
+        let read = |hash, salt: &[u8], trailer: &[u8]| {
+            let mask = digest(algorithm_oid::ID_SHA256);
+            let mask = algorithm_identifier_with(algorithm_oid::ID_MGF1, &mask);
+            let fields = [
+                encode_context(0, &digest(hash)),
+                encode_context(1, &mask),
+                encode_context(2, &encode_tlv(tag::INTEGER, salt)),
+                encode_context(3, trailer),
+            ];
+            let params = encode_sequence(&fields.concat());
+            let algorithm = algorithm_identifier_with(algorithm_oid::ID_RSASSA_PSS, &params);
+            PssParams::from_algorithm(&AlgorithmIdentifier::from_der(&algorithm).unwrap())
+                .map(|params| params.salt_len)
+        };
+        let (known, foreign) = (algorithm_oid::ID_SHA256, algorithm_oid::ID_SHA1);
+        let integer = |body: &[u8]| encode_tlv(tag::INTEGER, body);
+        assert_eq!(read(known, &[32], &integer(&[1])), Ok(32));
+
+        let null = crate::der::encode_null();
+        let wrong_tag = PssParamsError::Der(Error::UnexpectedTag {
+            expected: tag::INTEGER,
+            found: tag::NULL,
+        });
+        assert_eq!(read(foreign, &[20], &null), Err(wrong_tag));
+        let unsupported = PssParamsError::UnsupportedAlgorithm;
+        assert_eq!(read(foreign, &[20], &integer(&[])), Err(unsupported));
+        let default = PssParamsError::Rule(PssRule::ExplicitDefaultSaltLength);
+        assert_eq!(read(known, &[20], &integer(&[2])), Err(default));
+        // The second is a 1 too, only not in DER.
+        for trailer in [&[2][..], &[0, 1], &[]] {
+            let refused = PssParamsError::Rule(PssRule::TrailerField);
+            assert_eq!(read(known, &[32], &integer(trailer)), Err(refused));
+        }
+    }
+
+    /// Nothing here says that there is a key, and only the reader of one does.
+    #[test]
+    fn parameters_are_told_without_a_key_until_one_has_them() {
+        use crate::keys::PublicKeyError;
+        use alloc::string::ToString;
+        use core::error::Error as _;
+        let cause = Error::Truncated;
+        for (error, in_key) in [
+            (PssParamsError::Der(cause), PublicKeyError::Der(cause)),
+            (
+                PssParamsError::UnsupportedAlgorithm,
+                PublicKeyError::UnsupportedAlgorithm,
+            ),
+            (
+                PssParamsError::Rule(PssRule::TrailerField),
+                PublicKeyError::PssParameters(PssRule::TrailerField),
+            ),
+        ] {
+            assert!(!error.to_string().contains("key"), "{error}");
+            assert_eq!(PublicKeyError::from(error), in_key);
+            let causes = [error.source(), in_key.source()];
+            let causes = causes.map(|cause| cause.and_then(|cause| cause.downcast_ref()));
+            let expected = matches!(error, PssParamsError::Der(_)).then_some(&cause);
+            assert_eq!(causes, [expected; 2]);
+        }
+        assert_eq!(
+            PublicKeyError::PssParameters(PssRule::ExplicitDefaultSaltLength).to_string(),
+            "the RSASSA-PSS parameters of the public key spell out the default saltLength of 20"
+        );
     }
 }

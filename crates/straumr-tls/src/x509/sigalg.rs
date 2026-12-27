@@ -14,9 +14,9 @@
 
 use straumr_crypto::algorithm_oid;
 
-use super::{Error, Fault, oid};
+use super::{Error, fault::PssField, oid};
 use straumr_crypto::der::{AlgorithmIdentifier, Oid};
-use straumr_crypto::keys::{PssParams, PublicKeyError};
+use straumr_crypto::keys::{PssParams, PssParamsError};
 
 /// The parameters a signature `AlgorithmIdentifier` carries, as far as they
 /// affect verification.
@@ -89,7 +89,7 @@ impl<'a> SignatureAlgorithmIdentifier<'a> {
     /// salt 20), any digest other than SHA-256/384/512, or a MGF other than
     /// MGF1 is [`Error::UnsupportedAlgorithm`]; a `trailerField` other than
     /// 1 and a `saltLength` that writes its default out are
-    /// [`Error::Malformed`] and trailing junk a DER error. The RFC 8702
+    /// [`Error::Malformed`] with that rule, and trailing junk a DER error. The RFC 8702
     /// `id-RSASSA-PSS-SHAKE128` / `-SHAKE256` identifiers must carry no
     /// parameters at all (§3.1).
     ///
@@ -149,11 +149,12 @@ impl<'a> SignatureAlgorithmIdentifier<'a> {
     }
 }
 
-/// The reader of the parameters is that of public keys, and here there is none.
-fn in_signature(error: PublicKeyError) -> Error {
+/// Keys have the same parameters and the same reader, which does not say whose they are.
+fn in_signature(error: PssParamsError) -> Error {
     match error {
-        PublicKeyError::Malformed => Error::Malformed(Fault::PssParameters),
-        error => error.into(),
+        PssParamsError::Der(cause) => Error::Der(cause),
+        PssParamsError::UnsupportedAlgorithm => Error::UnsupportedAlgorithm,
+        PssParamsError::Rule(rule) => PssField::Signature.breaks(rule),
     }
 }
 
@@ -190,13 +191,14 @@ pub(crate) fn uses_broken_hash(algorithm: &AlgorithmIdentifier<'_>) -> Result<bo
 
 #[cfg(test)]
 mod tests {
+    use super::super::Fault;
     use super::*;
     use alloc::vec::Vec;
     use straumr_crypto::der::{
         encode_context, encode_integer, encode_null, encode_oid, encode_sequence, tag,
     };
     use straumr_crypto::hash::HashId;
-    use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
+    use straumr_crypto::keys::{AnyPublicKey, PssRestriction, PssRule};
 
     fn pss_algid(params: &[u8]) -> Vec<u8> {
         encode_sequence(&[encode_oid(algorithm_oid::ID_RSASSA_PSS), params.to_vec()].concat())
@@ -265,7 +267,7 @@ mod tests {
             pss_params_with_trailer(algorithm_oid::ID_SHA256, algorithm_oid::ID_SHA256, 32, 2);
         assert_eq!(
             SignatureAlgorithmIdentifier::from_der(&pss_algid(&bad_trailer)).err(),
-            Some(Error::Malformed(Fault::PssParameters))
+            Some(PssField::Signature.breaks(PssRule::TrailerField))
         );
     }
 
@@ -338,11 +340,11 @@ mod tests {
             ),
             (
                 pss_params(algorithm_oid::ID_SHA256, algorithm_oid::ID_SHA256, 20),
-                Err(Error::Malformed(Fault::PssParameters)),
+                Err(PssField::Signature.breaks(PssRule::ExplicitDefaultSaltLength)),
             ),
             (
                 pss_params_with_trailer(algorithm_oid::ID_SHA256, algorithm_oid::ID_SHA256, 32, 2),
-                Err(Error::Malformed(Fault::PssParameters)),
+                Err(PssField::Signature.breaks(PssRule::TrailerField)),
             ),
             // What follows the structure is looked at before what is in it.
             (
@@ -369,7 +371,9 @@ mod tests {
                 expected
                     .map(PssRestriction::Restricted)
                     .map_err(|error| match error {
-                        Error::Malformed(_) => Error::Malformed(Fault::PublicKey),
+                        Error::Malformed(Fault::PssParameters(PssField::Signature, rule)) => {
+                            PssField::PublicKey.breaks(rule)
+                        }
                         error => error,
                     });
             assert_eq!(in_key(&params), restricted, "{params:02x?}");

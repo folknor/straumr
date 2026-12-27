@@ -4,7 +4,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::{PssParams, PssRestriction, SubjectPublicKeyInfo};
+use super::{PssParams, PssParamsError, PssRestriction, PssRule, SubjectPublicKeyInfo};
 use crate::algorithm_oid;
 use crate::der::{
     PemLabel, algorithm_identifier, algorithm_identifier_with, encode_bit_string, encode_sequence,
@@ -15,7 +15,7 @@ use crate::rsa::{BoxedRsaPublicKey, RsaPolicy};
 
 const SPKI_LABEL: PemLabel = PemLabel::PublicKey;
 
-/// Why a public key, or the parameters of an RSASSA-PSS one, cannot be read or used.
+/// Why a public key cannot be read or used.
 ///
 /// Closed on purpose, unlike most errors here: whoever says what a certificate is refused
 /// for has to have an answer for each of these.
@@ -32,8 +32,10 @@ pub enum PublicKeyError {
     /// A key of a kind, on a curve or with PSS parameters that are not supported, or one
     /// that cannot be used for what was asked.
     UnsupportedAlgorithm,
-    /// The structure is valid DER and breaks another rule.
-    Malformed,
+    /// The parameters that an RSASSA-PSS key is restricted to break this rule.
+    PssParameters(PssRule),
+    /// The X25519 key does not have 32 octets.
+    X25519Length,
 }
 
 impl From<crate::der::Error> for PublicKeyError {
@@ -48,6 +50,16 @@ impl From<crate::rsa::Error> for PublicKeyError {
     }
 }
 
+impl From<PssParamsError> for PublicKeyError {
+    fn from(error: PssParamsError) -> Self {
+        match error {
+            PssParamsError::Der(cause) => Self::Der(cause),
+            PssParamsError::UnsupportedAlgorithm => Self::UnsupportedAlgorithm,
+            PssParamsError::Rule(rule) => Self::PssParameters(rule),
+        }
+    }
+}
+
 impl core::fmt::Display for PublicKeyError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
@@ -56,7 +68,10 @@ impl core::fmt::Display for PublicKeyError {
             Self::Ec(_) => "the elliptic curve public key cannot be used",
             Self::MlDsa(_) => "the ML-DSA public key cannot be used",
             Self::UnsupportedAlgorithm => "public key algorithm or parameters not supported",
-            Self::Malformed => "malformed public key",
+            Self::PssParameters(rule) => {
+                return write!(f, "the RSASSA-PSS parameters of the public key {rule}");
+            }
+            Self::X25519Length => "the X25519 public key does not have 32 octets",
         })
     }
 }
@@ -68,7 +83,7 @@ impl core::error::Error for PublicKeyError {
             Self::Rsa(cause) => Some(cause),
             Self::Ec(cause) => Some(cause),
             Self::MlDsa(cause) => Some(cause),
-            Self::UnsupportedAlgorithm | Self::Malformed => None,
+            Self::UnsupportedAlgorithm | Self::PssParameters(_) | Self::X25519Length => None,
         }
     }
 }
@@ -209,7 +224,9 @@ impl AnyPublicKey {
             // RFC 8410 §3: AlgorithmIdentifier MUST be the bare OID - no
             // parameters at all.
             algorithm.no_parameters()?;
-            let bytes: [u8; 32] = key.try_into().map_err(|_| PublicKeyError::Malformed)?;
+            let Ok(bytes) = <[u8; 32]>::try_from(key) else {
+                return Err(PublicKeyError::X25519Length);
+            };
             Ok(AnyPublicKey::X25519(X25519PublicKey::from_bytes(bytes)))
         } else {
             Err(PublicKeyError::UnsupportedAlgorithm)
@@ -406,6 +423,25 @@ mod tests {
         assert!(AnyPublicKey::from_spki_der(&spki_padded).is_err());
     }
 
+    #[test]
+    fn an_x25519_key_of_another_length_is_told_by_that() {
+        use alloc::string::ToString;
+        let read = |length| {
+            let algorithm = algorithm_identifier(algorithm_oid::ID_X25519, false);
+            let key = encode_bit_string(&alloc::vec![9; length]);
+            AnyPublicKey::from_spki_der(&encode_sequence(&[algorithm, key].concat()))
+        };
+        assert!(matches!(read(32), Ok(AnyPublicKey::X25519(_))));
+        for length in [0, 31, 33] {
+            let error = read(length).err().unwrap();
+            assert_eq!(error, PublicKeyError::X25519Length);
+            assert_eq!(
+                error.to_string(),
+                "the X25519 public key does not have 32 octets"
+            );
+        }
+    }
+
     fn boxed_rsa_a() -> BoxedRsaPublicKey {
         let pk = rsa_test_key_a().public_key().clone();
         let mut n = [0u8; 256];
@@ -423,7 +459,7 @@ mod tests {
     /// restriction preserved - unrestricted, or the exact parameter set -
     /// and re-encodes byte-for-byte, never as `rsaEncryption`. Digests other
     /// than SHA-2 (the SHA-1 DER default included) are refused at parse time;
-    /// a `trailerField` other than 1 is malformed.
+    /// a `trailerField` other than 1 breaks a rule.
     #[test]
     fn rsa_pss_spki_roundtrip_preserves_restriction() {
         use crate::der::{encode_context, encode_integer, encode_null};
@@ -500,7 +536,7 @@ mod tests {
             AnyPublicKey::from_spki_der(&spki_with(no_mgf)).err(),
             Some(PublicKeyError::UnsupportedAlgorithm)
         );
-        // trailerField 2 is not a value RFC 4055 allows: malformed.
+        // trailerField 2 is not a value RFC 4055 allows.
         let bad_trailer = encode_sequence(
             &[
                 encode_context(0, &hash_algid(algorithm_oid::ID_SHA256)),
@@ -512,7 +548,7 @@ mod tests {
         );
         assert_eq!(
             AnyPublicKey::from_spki_der(&spki_with(bad_trailer)).err(),
-            Some(PublicKeyError::Malformed)
+            Some(PublicKeyError::PssParameters(PssRule::TrailerField))
         );
         // Trailing junk after the params inside the AlgorithmIdentifier.
         let mut junk = encode_sequence(

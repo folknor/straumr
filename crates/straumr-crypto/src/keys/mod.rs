@@ -12,7 +12,7 @@ mod pss;
 mod public;
 
 pub use private::{AnyPrivateKey, PrivateKeyError, PrivateKeyReadOptions};
-pub use pss::{PssParams, PssRestriction};
+pub use pss::{PssParams, PssParamsError, PssRestriction, PssRule};
 pub use public::{AnyPublicKey, PublicKeyError};
 
 use crate::der::{AlgorithmIdentifier, Error, Reader};

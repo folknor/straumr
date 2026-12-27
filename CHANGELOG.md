@@ -619,7 +619,16 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-crypto** and **straumr-tls**: **Breaking change**. The closed `PublicKeyError`
   enum gains `MlDsa`. An ML-DSA public key of the wrong length now gives
   `PublicKeyError::MlDsa(mldsa::Error::InvalidKey)`. Conversion to `x509::Error::MlDsa`
-  preserves that cause. An X25519 key of the wrong length still gives `PublicKeyError::Malformed`.
+  preserves that cause.
+- **straumr-crypto** and **straumr-tls**: A public key, or the RSASSA-PSS parameters of a signature, that
+  break a rule are told by it. **Breaking changes** for error matching: `PublicKeyError::PssParameters` with a
+  `PssRule`, and `X25519Length`, replace `Malformed`. `PssParams::from_algorithm` fails with a
+  `PssParamsError`, which does not speak of a key where a signature has the parameters. In `x509::Fault`,
+  `PssParameters` says whose they are and which rule it is, and `X25519KeyLength` is for the key. What is refused is unchanged.
+- **straumr-crypto**: The documentation of `der::pkcs8::pbes2` said that parsing checks the integrity of a
+  CBC envelope. Nothing does. `decrypt`, `decrypt_with_limits` and `decrypt_pem` do not parse, and about one wrong
+  password in 256 gives `Ok` with other octets. A reader of private keys refuses what is no key, but can take a
+  changed file for another key. The behaviour is unchanged.
 - **straumr-crypto**: **Breaking changes**: `ec::Error` tells apart what was `InvalidInput` or `Malformed`.
   A key file that is not valid DER or PEM is `Der`, with the cause as its source. A private scalar out of
   range, and a public key beside a private one that is not its own, whatever is in its place, are

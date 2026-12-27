@@ -30,6 +30,9 @@
 //! service that must open envelopes it did not produce should accept only
 //! GCM: [`Pbes2Limits::allow_cbc`] set to `false` refuses CBC envelopes as
 //! [`Error::UnsupportedAlgorithm`] before any key is derived.
+//!
+//! For the same reason an `Ok` from a CBC envelope proves nothing: see
+//! [`CipherChoice::Aes256Cbc`].
 #![deny(clippy::map_err_ignore)]
 
 use crate::algorithm_oid;
@@ -66,8 +69,10 @@ pub enum KdfChoice {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CipherChoice {
     /// AES-256 in CBC mode with PKCS#7 padding (RFC 8018 §A.4 aes256-CBC-PAD).
-    /// Most interoperable with legacy tools; no built-in authentication -
-    /// the PKCS#8 structural parse on decrypt is the integrity gate.
+    /// Most interoperable with legacy tools, and without authentication: a wrong
+    /// password or a changed envelope can decrypt to other octets without an
+    /// error. A reader of private keys refuses what is no key, but it can take a
+    /// changed file for another key.
     Aes256Cbc,
     /// AES-256 in GCM mode with 12-byte nonce + 16-byte tag (RFC 5084).
     /// Authenticated; recommended for new code.
@@ -119,7 +124,7 @@ pub struct Pbes2Limits {
     pub min_iterations: u32,
     /// The largest PBKDF2 iteration count accepted. The count is
     /// attacker-controlled, so without a cap a crafted blob can demand ~2.1
-    /// billion iterations of CPU work before the first integrity check.
+    /// billion iterations of CPU work before anything is decrypted.
     pub max_iterations: u32,
     /// Whether unauthenticated `aes256-CBC-PAD` envelopes are opened (see
     /// the module docs on padding oracles).
@@ -193,11 +198,11 @@ pub enum Error {
     /// HMAC-SHA-1), one with a key or tag length that is not, or CBC where
     /// [`Pbes2Limits::allow_cbc`] excludes it.
     UnsupportedAlgorithm,
-    /// AEAD authentication failed OR CBC padding was invalid OR the
-    /// derived key was somehow wrong. Returned as one variant to avoid a
-    /// padding oracle. A reader of private keys also returns it if what came
-    /// out is no `PrivateKeyInfo`. In short, the password is wrong or the
-    /// file is damaged.
+    /// The ciphertext has a length that it cannot have, its authentication
+    /// failed, or its CBC padding is invalid. A reader of private keys also
+    /// returns it if what came out is no `PrivateKeyInfo`. None of these is told
+    /// from another, on purpose: see the module docs on padding oracles. Check
+    /// the password, and the file for damage.
     Decryption,
     /// The PBKDF2 salt is shorter than the minimum accepted.
     WeakKdfParameters,
@@ -342,8 +347,12 @@ pub fn encrypt(
 }
 
 /// Decrypts the encrypted-PKCS#8 envelope with `password` under
-/// [`Pbes2Limits::DEFAULT`]. Returns what was encrypted. Whether that is a
-/// private key is for its reader to say.
+/// [`Pbes2Limits::DEFAULT`]. Returns the octets that come out. Whether they are
+/// a private key is for its reader to say.
+///
+/// From a CBC envelope, `Ok` says only that the padding was valid. A wrong
+/// password or a changed envelope can give it too, with other octets than were
+/// encrypted.
 pub fn decrypt(encrypted_pkcs8_der: &[u8], password: &[u8]) -> Result<SecretBytes, Error> {
     decrypt_with_limits(encrypted_pkcs8_der, password, &Pbes2Limits::DEFAULT)
 }
@@ -352,6 +361,9 @@ pub fn decrypt(encrypted_pkcs8_der: &[u8], password: &[u8]) -> Result<SecretByte
 /// what `limits` allows. The salt length, iteration count and CBC policy
 /// are checked before deriving a key. Empty salts and zero iterations are
 /// always rejected, as are salts above [`Pbes2Params::MAX_SALT_LEN`].
+///
+/// As with [`decrypt`], what comes out is not looked at, and from a CBC envelope
+/// `Ok` can come with a wrong password and other octets than were encrypted.
 pub fn decrypt_with_limits(
     encrypted_pkcs8_der: &[u8],
     password: &[u8],
@@ -451,7 +463,9 @@ pub fn encrypt_pem(
     ))
 }
 
-/// PEM-wrapped variant of [`decrypt`].
+/// PEM-wrapped variant of [`decrypt`]. What comes out is not looked at here
+/// either, and from a CBC envelope `Ok` can come with a wrong password and other
+/// octets than were encrypted.
 pub fn decrypt_pem(pem: &str, password: &[u8]) -> Result<SecretBytes, Error> {
     // It can be a key in the open under the wrong label.
     let der = pem_decode_secret(pem, PEM_LABEL)?;
@@ -670,7 +684,7 @@ mod tests {
         crate::test_util::drbg(seed, b"pbes2-test")
     }
 
-    /// Fake PKCS#8 payload - `decrypt` doesn't actually parse the
+    /// Fake PKCS#8 payload. `decrypt` goes by octets and does not parse the
     /// plaintext, so any byte string round-trips.
     fn synthetic_pkcs8() -> Vec<u8> {
         let mut v = Vec::new();
@@ -836,7 +850,7 @@ mod tests {
     }
 
     #[test]
-    fn wrong_password_rejected_cbc() {
+    fn invalid_padding_rejected_cbc() {
         let mut rng = test_rng(b"wrong-pw-cbc");
         let inner = synthetic_pkcs8();
         let params = Pbes2Params {
@@ -845,9 +859,79 @@ mod tests {
             salt_len: 16,
         };
         let blob = encrypt(&inner, b"correct", &params, &mut rng).unwrap();
-        // CBC has no MAC; wrong password yields garbled bytes whose padding
-        // is overwhelmingly likely to be invalid -> Decryption.
+        // This password yields garbled bytes with invalid padding. Not every wrong
+        // one does.
         assert_eq!(decrypt(&blob, b"wrong").map(|_| ()), Err(Error::Decryption));
+    }
+
+    /// CBC has no tag, so about one wrong password in 256 finds padding that is valid.
+    /// Whoever wants a key and not octets has them parsed.
+    #[test]
+    fn a_wrong_password_can_open_a_cbc_envelope() {
+        let inner = synthetic_pkcs8();
+        let params = Pbes2Params {
+            kdf: KdfChoice::Pbkdf2HmacSha256 { iterations: 10_000 },
+            cipher: CipherChoice::Aes256Cbc,
+            salt_len: 16,
+        };
+        let mut rng = test_rng(b"false-friend");
+        let blob = encrypt(&inner, b"correct", &params, &mut rng).unwrap();
+        // Found by trying "0", "1" and so on.
+        let wrong = b"254";
+        let limits = Pbes2Limits::DEFAULT;
+        let pem = pem_encode(PEM_LABEL, &blob);
+        for opened in [
+            decrypt(&blob, wrong),
+            decrypt_with_limits(&blob, wrong, &limits),
+            decrypt_pem(&pem, wrong),
+        ] {
+            assert_ne!(*opened.unwrap(), inner);
+        }
+        assert_eq!(
+            decrypt_private_key(&blob, wrong, &limits).map(|_| ()),
+            Err(Error::Decryption)
+        );
+    }
+
+    /// That what comes out is a sound key does not say that it is the one that was encrypted.
+    #[test]
+    fn a_changed_cbc_envelope_can_hold_another_key() {
+        use crate::ec::X25519PrivateKey;
+        use crate::keys::{AnyPrivateKey, PrivateKeyReadOptions};
+        let key = X25519PrivateKey::from_bytes(&[42; 32]);
+        for cipher in [CipherChoice::Aes256Cbc, CipherChoice::Aes256Gcm] {
+            let params = Pbes2Params {
+                kdf: KdfChoice::Pbkdf2HmacSha256 { iterations: 10_000 },
+                cipher,
+                salt_len: 16,
+            };
+            let mut rng = test_rng(b"another-key");
+            let mut blob = key
+                .to_pkcs8_der_encrypted(b"pass", &params, &mut rng)
+                .unwrap();
+            let read = |blob: &[u8]| {
+                AnyPrivateKey::from_pkcs8_der(blob, PrivateKeyReadOptions::new().password(b"pass"))
+                    .map(|key| match key {
+                        AnyPrivateKey::X25519(key) => *key.as_bytes(),
+                        other => panic!("{other:?}"),
+                    })
+            };
+            assert_eq!(read(&blob), Ok([42; 32]));
+            // The structure is in front of the key and as long as a block. The key has two and
+            // the padding one. A change in the first block of the key garbles that and one bit
+            // of the next, and the rest is as it was.
+            let blocks = blob.len() - 64;
+            blob[blocks + 16] ^= 1;
+            let changed = read(&blob);
+            if cipher == CipherChoice::Aes256Cbc {
+                assert_ne!(changed.unwrap(), [42; 32]);
+            } else {
+                assert_eq!(
+                    changed,
+                    Err(crate::keys::PrivateKeyError::Decryption(Error::Decryption))
+                );
+            }
+        }
     }
 
     #[test]
