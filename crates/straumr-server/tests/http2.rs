@@ -219,7 +219,7 @@ impl Running {
     }
     fn event(&self) -> ListenerEvent {
         let events = self.events.lock().unwrap();
-        events.recv_timeout(TIME).expect("nothing was reported")
+        lifecycle::next(&events, TIME)
     }
     /// Stop, and return what the server has reported.
     fn finish(self) -> Vec<ListenerEvent> {

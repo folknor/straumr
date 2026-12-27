@@ -820,7 +820,7 @@ fn a_producer_does_not_hide_that_the_client_left() {
             peer.read_exact(&mut [0; 9]).unwrap();
             // Unread data makes this a reset.
             drop(peer);
-            let first = events.recv_timeout(TIME).unwrap();
+            let first = lifecycle::next(&events, TIME);
             let failed = failures(vec![first]);
             assert_eq!(
                 (failed[0].0, failed[0].1),
@@ -1003,9 +1003,9 @@ fn a_panic_of_an_upgrade_is_reported_wherever_its_stream_is() {
         .unwrap();
         let stream = lent.recv_timeout(TIME).unwrap();
         assert!(matches!(
-            events.recv_timeout(TIME).unwrap(),
+            lifecycle::next(&events, TIME),
             ListenerEvent::Panicked {
-                id: 1,
+                id: 1..,
                 phase: Phase::Upgrade,
                 ..
             }
@@ -1065,7 +1065,7 @@ fn a_fatal_accept_error_is_told_before_the_drain_ends() {
         socket2::SockRef::from(&handle)
             .shutdown(Shutdown::Both)
             .unwrap();
-        let event = events.recv_timeout(TIME).unwrap();
+        let event = lifecycle::next(&events, TIME);
         assert!(
             matches!(
                 event,
@@ -1129,7 +1129,7 @@ fn a_broken_listener_leaves_the_others_serving() {
             socket2::SockRef::from(handle)
                 .shutdown(Shutdown::Both)
                 .unwrap();
-            let event = events.recv_timeout(TIME).unwrap();
+            let event = lifecycle::next(&events, TIME);
             assert!(
                 matches!(event, ListenerEvent::AcceptFailed { listener, .. } if listener == index),
                 "{event:?}"
@@ -1340,7 +1340,7 @@ fn a_refused_handshake_is_a_failure_of_tls() {
                 peer.write_all(greeting).unwrap();
                 peer.shutdown(Shutdown::Write).unwrap();
                 let _alert = peer.read_to_end(&mut Vec::new());
-                let event = events.recv_timeout(TIME).unwrap();
+                let event = lifecycle::next(&events, TIME);
                 failures(vec![event]).pop().unwrap()
             };
             let failed = if let Some(hooked) = hooked {
@@ -1480,9 +1480,13 @@ fn what_finds_no_room_is_counted_on_tokio_too() {
         server.tcp(listener, stop).await.unwrap();
     });
     assert!(start.elapsed() < TIME);
-    // Two failures, and that the server stops and has drained.
-    assert_eq!(stats.dropped_events(), 4);
-    assert_eq!(events.iter().count(), 1);
+    // Three failures, and that the server stops and has drained.
+    assert_eq!(stats.dropped_events(), 5);
+    let told: Vec<_> = events.iter().collect();
+    assert!(
+        matches!(told[..], [ListenerEvent::Listening { .. }]),
+        "{told:?}"
+    );
 }
 
 /// The error of another connection, whose budget has run out.
@@ -2307,8 +2311,12 @@ fn a_listener_that_panics_takes_no_parked_session_along() {
         })
         .collect();
     told.sort_by_key(|(id, _)| *id);
+    told.dedup_by_key(|(id, _)| *id);
     let forced = FailureCause::Cancelled(Cancelled::Forced);
-    assert_eq!(told, [(1, forced), (2, forced), (3, forced)]);
+    assert_eq!(
+        told.iter().map(|(_, cause)| *cause).collect::<Vec<_>>(),
+        [forced; 3]
+    );
     assert_eq!(dropped.try_iter().collect::<Vec<_>>(), [false; 3]);
     drop(peers);
 }

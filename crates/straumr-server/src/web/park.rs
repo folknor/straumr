@@ -7,20 +7,16 @@
 //! [`Threads`], which reuses threads that have just finished.
 use super::sync::{Job, Threads};
 use crate::{
-    ListenerEvent, WaitsFor,
+    ListenerEvent, Streak, WaitsFor,
     blocking::endpoint::{Bell, Endpoint},
-    events::{Hold, WeakSink},
+    events::{Failing, Hold, WeakSink},
     time::Deadline,
 };
 use std::task::{Wake, Waker};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     io,
-    sync::{
-        Arc, MutexGuard, Weak,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::{Arc, MutexGuard, Weak, mpsc},
     time::{Duration, Instant},
 };
 use straumr_base::{Lock, Signal, panics::contain};
@@ -232,8 +228,6 @@ pub(crate) struct Poller {
     sys: sys::Sys,
     table: Lock<Table>,
     rung: Rung,
-    /// A wait has failed, and none has succeeded since. Only the poller's thread asks.
-    failing: AtomicBool,
 }
 
 /// Wakes the poller's thread from its pause after a failed wait or a panic, as
@@ -283,7 +277,6 @@ impl Poller {
             sys: sys::Sys::new()?,
             table: Lock::default(),
             rung: Rung::default(),
-            failing: AtomicBool::new(false),
         }))
     }
 
@@ -594,9 +587,10 @@ impl Poller {
     /// The poller's thread. The clock may panic, which is a fault of the
     /// application's. It costs the others a pause, and nobody the watcher.
     fn run(self: &Arc<Self>, closed: mpsc::Sender<()>) {
-        let mut keys = Vec::new();
+        // Out here, since a streak goes on whatever has panicked.
+        let (mut keys, mut waits) = (Vec::new(), Failing::default());
         while !self.table().done {
-            contain(|| self.watch(&mut keys));
+            contain(|| self.watch(&mut keys, &mut waits));
             self.pause();
         }
         self.close(closed);
@@ -658,7 +652,7 @@ impl Poller {
 
     /// Until the poller is done. The `keys` of a round that panics are kept: the
     /// system names each only once. The sleep of the clock is not: it may be what has panicked.
-    fn watch(self: &Arc<Self>, keys: &mut Vec<u64>) {
+    fn watch(self: &Arc<Self>, keys: &mut Vec<u64>, waits: &mut Failing) {
         let waker = Waker::from(Arc::new(Stir(Arc::downgrade(self))));
         let mut timer = Timer::new(Arc::clone(&self.clock), waker);
         let mut left = |next: Until| timer.wait(next.clock).left(next.system).unwrap_or_default();
@@ -669,11 +663,16 @@ impl Poller {
                 Duration::ZERO
             };
             match self.sys.wait(keys, timeout) {
-                Ok(()) => self.failing.store(false, Ordering::Relaxed),
+                Ok(()) => {
+                    let waited = Streak::Wait(WaitsFor::Connections);
+                    if let Some(event) = waits.succeeded(waited) {
+                        self.events().emit(event);
+                    }
+                }
                 // It says nothing of the next wait. Whatever is due is due all the same.
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => {
-                    self.wait_failed(error);
+                    self.wait_failed(waits, error);
                     // Even a permanent wait failure must leave this worker serving
                     // deadlines and notifications for already parked connections.
                     // Back off to avoid spinning while readiness is unavailable.
@@ -693,8 +692,8 @@ impl Poller {
         }
     }
 
-    fn wait_failed(&self, error: io::Error) {
-        if !self.failing.swap(true, Ordering::Relaxed) {
+    fn wait_failed(&self, waits: &mut Failing, error: io::Error) {
+        if waits.failed() {
             let waits_for = WaitsFor::Connections;
             self.events()
                 .emit(ListenerEvent::PollWaitFailed { waits_for, error });
@@ -795,12 +794,22 @@ fn web_diagnostics_reach_the_observer() {
         id: 42,
         error: kind.into(),
     });
+    let mut waits = Failing::default();
     for _ in 0..2 {
-        poller.wait_failed(kind.into());
+        poller.wait_failed(&mut waits, kind.into());
     }
+    let server = 0;
     let expected = vec![
-        Event::ServerPollRegistrationFailed { id: 42, kind },
-        Event::ServerPollWaitFailed { kind },
+        Event::ServerPollRegistrationFailed {
+            server,
+            id: 42,
+            kind,
+        },
+        Event::ServerPollWaitFailed {
+            server,
+            waits_for: WaitsFor::Connections,
+            kind,
+        },
     ];
     #[cfg(unix)]
     let expected = {
@@ -835,7 +844,7 @@ fn web_diagnostics_reach_the_observer() {
         super::runtime::evict_idle_connection();
         let mut events = expected;
         events.push(Event::ServerRequestTimeout);
-        events.push(Event::ServerEvicted { count: 1 });
+        events.push(Event::ServerEvicted { server, count: 1 });
         events
     };
     EVENTS.with(|events| assert_eq!(*events.borrow(), expected));
@@ -1056,7 +1065,6 @@ mod tests {
             sys: sys::Sys::new().unwrap(),
             table: Lock::default(),
             rung: Rung::default(),
-            failing: AtomicBool::new(false),
         });
         let (_peer, socket) = pair();
         let past = Instant::now();
@@ -1082,7 +1090,6 @@ mod tests {
             sys: sys::Sys::new().unwrap(),
             table: Lock::default(),
             rung: Rung::default(),
-            failing: AtomicBool::new(false),
         });
         let (near, _far) = std::os::unix::net::UnixStream::pair().unwrap();
         near.set_nonblocking(true).unwrap();
@@ -1128,7 +1135,6 @@ mod tests {
             sys: sys::Sys::new().unwrap(),
             table: Lock::default(),
             rung: Rung::default(),
-            failing: AtomicBool::new(false),
         });
         let (mut peer, socket) = pair();
         peer.write_all(b"x").unwrap();
@@ -1330,7 +1336,6 @@ mod tests {
             sys: sys::Sys::new().unwrap(),
             table: Lock::default(),
             rung: Rung::default(),
-            failing: AtomicBool::new(false),
         });
         let (_peer, socket) = pair();
         poller.park(
@@ -1408,7 +1413,6 @@ mod tests {
             sys: sys::Sys::new().unwrap(),
             table: Lock::default(),
             rung: Rung::default(),
-            failing: AtomicBool::new(false),
         });
         assert!(POLLER.set(Arc::clone(&poller)).is_ok());
         let (done, waits) = mpsc::channel();
@@ -1712,7 +1716,6 @@ mod tests {
             sys: sys::Sys::new().unwrap(),
             table: Lock::default(),
             rung: Rung::default(),
-            failing: AtomicBool::new(false),
         });
         let start = poller.now();
         let (tx, rx) = mpsc::channel();
@@ -1760,7 +1763,6 @@ mod tests {
             sys: sys::Sys::new().unwrap(),
             table: Lock::default(),
             rung: Rung::default(),
-            failing: AtomicBool::new(false),
         });
         let now = poller.now();
         let end = Some(now.clock + HOUR);

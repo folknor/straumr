@@ -189,17 +189,27 @@ fn several_listeners_share_one_server() {
     let path = scratch.path().join("s.sock");
     #[cfg(unix)]
     let server = server.bind_unix(&path).unwrap();
-    // Listeners count from zero in the order they were added, and
+    // Listeners count from the first number in the order they were added, and
     // `Running::start` adds the last one.
-    let last = if cfg!(unix) { 2 } else { 1 };
+    let last = if cfg!(unix) { 12 } else { 11 };
+    let mut server = server;
+    server.listener = 10;
     let mut server = Running::start(server);
-    assert!(
-        server
-            .ask(&get("/"))
-            .ends_with(&format!("127.0.0.1 1 {last}"))
-    );
+    let mut ids = Vec::new();
+    // The number of the connection is between the two others.
+    let mut answered = |out: &str, peer: &str, listener: usize| {
+        let body = out.rsplit("\r\n").next().unwrap();
+        let parts: Vec<_> = body.split(' ').collect();
+        assert_eq!(
+            (parts[0], parts[2]),
+            (peer, &*listener.to_string()),
+            "{out}"
+        );
+        ids.push(parts[1].parse::<u64>().unwrap());
+    };
+    answered(&server.ask(&get("/")), "127.0.0.1", last);
     let first = std::mem::replace(&mut server.addr, other);
-    assert!(server.ask(&get("/")).ends_with("127.0.0.1 2 0"));
+    answered(&server.ask(&get("/")), "127.0.0.1", 10);
     #[cfg(unix)]
     {
         let mut peer = std::os::unix::net::UnixStream::connect(&path).unwrap();
@@ -207,8 +217,9 @@ fn several_listeners_share_one_server() {
         peer.shutdown(Shutdown::Write).unwrap();
         let mut out = String::new();
         peer.read_to_string(&mut out).unwrap();
-        assert!(out.ends_with("unix 3 1"), "{out}");
+        answered(&out, "unix", 11);
     }
+    assert!(ids[0] != 0 && ids.is_sorted_by(|a, b| a < b), "{ids:?}");
     server.finish();
     assert!(TcpStream::connect(first).is_err());
     #[cfg(unix)]
@@ -477,15 +488,19 @@ fn idle_peers_make_room_and_busy_ones_do_not() {
     assert_eq!(waiting.read(&mut [0; 8]).unwrap_or(0), 0);
     assert!(start.elapsed() >= SHORT - Duration::from_millis(50));
     // The one with nothing to do has gone for the second.
-    let evicted = events.recv_timeout(TIME).unwrap();
-    assert!(
-        matches!(&evicted, ListenerEvent::Evicted { ids } if ids[..] == [1]),
-        "{evicted:?}"
-    );
-    for (rejected, expected) in [(4, 1), (3, 2)] {
-        match events.recv_timeout(TIME).unwrap() {
+    let evicted = lifecycle::next(&events, TIME);
+    let ListenerEvent::Evicted { ids } = evicted else {
+        panic!("{evicted:?}")
+    };
+    let [first] = ids[..] else { panic!("{ids:?}") };
+    // The last that came is the first to be turned away.
+    let mut before = u64::MAX;
+    for expected in [1, 2] {
+        match lifecycle::next(&events, TIME) {
             ListenerEvent::Rejected { id, total, .. } => {
-                assert_eq!((id, total), (rejected, expected));
+                assert_eq!(total, expected);
+                assert!(first < id && id < before);
+                before = id;
             }
             other => panic!("{other:?}"),
         }
@@ -1012,7 +1027,7 @@ fn a_parked_session_ends_with_a_write_that_has_no_time_left() {
             stream
         });
         assert_eq!(peer.read(&mut [0]).unwrap(), 0, "{how}");
-        match events.recv_timeout(TIME).unwrap() {
+        match lifecycle::next(&events, TIME) {
             ListenerEvent::Failure { phase, cause, .. } => {
                 assert_eq!(
                     (phase, cause),
@@ -1057,7 +1072,7 @@ fn a_parked_session_keeps_the_reason_it_had_before_its_output_failed() {
             },
         );
         let _peer = connect(&server);
-        match events.recv_timeout(TIME).unwrap() {
+        match lifecycle::next(&events, TIME) {
             ListenerEvent::Failure {
                 phase,
                 cause,
@@ -1236,7 +1251,7 @@ fn a_session_that_is_done_with_has_sent_everything() {
             "{how}"
         );
         if how != "close" {
-            match events.recv_timeout(TIME).unwrap() {
+            match lifecycle::next(&events, TIME) {
                 ListenerEvent::Failure { error, .. } => {
                     assert_eq!(error.kind(), ErrorKind::InvalidData);
                 }
@@ -1272,7 +1287,7 @@ fn a_parked_session_ends_when_its_peer_takes_nothing_for_the_write_timeout() {
             },
         );
         let peer = connect(&server);
-        let ListenerEvent::Failure { phase, cause, .. } = events.recv_timeout(TIME).unwrap() else {
+        let ListenerEvent::Failure { phase, cause, .. } = lifecycle::next(&events, TIME) else {
             panic!("another event");
         };
         let expected = match total {
@@ -1582,7 +1597,7 @@ fn connection_deadline_ends_upload_without_retrying_the_read_slice() {
     peer.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\n")
         .unwrap();
     assert!(matches!(
-        events.recv_timeout(Duration::from_secs(1)).unwrap(),
+        lifecycle::next(&events, Duration::from_secs(1)),
         ListenerEvent::Failure {
             phase: Phase::Connection,
             cause: FailureCause::Cancelled(Cancelled::ConnectionDeadline),
@@ -1610,7 +1625,7 @@ fn connection_timeout_ends_the_waits_of_a_silent_peer() {
     assert!(session.read().is_err());
     assert!(start.elapsed() < TIME / 2, "the session outlived its time");
     assert!(matches!(
-        events.recv_timeout(TIME).unwrap(),
+        lifecycle::next(&events, TIME),
         ListenerEvent::Failure {
             phase: Phase::Connection,
             cause: FailureCause::Cancelled(Cancelled::ConnectionDeadline),
@@ -1677,7 +1692,7 @@ fn a_session_that_took_over_hears_that_its_time_is_up() {
     let timeouts = end.recv_timeout(TIME).expect("the session goes on");
     assert!((1..100).contains(&timeouts), "{timeouts}");
     assert!(matches!(
-        events.recv_timeout(TIME).unwrap(),
+        lifecycle::next(&events, TIME),
         ListenerEvent::Failure {
             cause: FailureCause::Cancelled(Cancelled::ConnectionDeadline),
             ..
@@ -1746,8 +1761,8 @@ fn connection_timeout_ends_the_wait_for_a_slot() {
     let mut waiting = server.connect();
     assert_eq!(waiting.read(&mut [0; 8]).unwrap(), 0);
     assert!(matches!(
-        events.recv_timeout(TIME).unwrap(),
-        ListenerEvent::Rejected { id: 2, .. }
+        lifecycle::next(&events, TIME),
+        ListenerEvent::Rejected { total: 1, .. }
     ));
     server.finish();
 }

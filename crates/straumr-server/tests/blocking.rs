@@ -263,10 +263,11 @@ fn test_connection_cap_and_shutdown_drain_deadline_under_load() {
         .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n")
         .unwrap();
     waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+    let mut last = 0;
     for total in 1..=8 {
         let mut excess = connect(addr);
         assert!(
-            matches!(rejection.recv_timeout(Duration::from_secs(2)).unwrap(), ListenerEvent::Rejected { id, total:n, .. } if total==n && id==n+1)
+            matches!(lifecycle::next(&rejection, Duration::from_secs(2)), ListenerEvent::Rejected { id, total:n, .. } if total==n && id>std::mem::replace(&mut last, id))
         );
         assert_eq!(excess.read(&mut [0]).unwrap(), 0);
     }
@@ -459,7 +460,7 @@ fn test_tcp_backpressure_ends_the_response_write() {
         thread::sleep(Duration::from_millis(30));
     }
     assert!(matches!(
-        finished.recv_timeout(Duration::from_secs(2)).unwrap(),
+        lifecycle::next(&finished, Duration::from_secs(2)),
         ListenerEvent::Failure {phase: straumr_server::Phase::Response,error,..} if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
     ));
     stop.shutdown();
@@ -726,6 +727,7 @@ fn panic_and_invalid_output_are_observable_and_release_capacity() {
     let (tx, rx) = mpsc::sync_channel(1);
     let join = thread::spawn(move || {
         server
+            .with_listener(5)
             .with_events(tx)
             .serve(|req| -> Answer {
                 if req.path() == "/" {
@@ -740,9 +742,10 @@ fn panic_and_invalid_output_are_observable_and_release_capacity() {
     let mut c = connect(addr);
     c.write_all(GET).unwrap();
     assert!(matches!(
-        rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        lifecycle::next(&rx, Duration::from_secs(2)),
         ListenerEvent::Panicked {
-            id: 1,
+            id: 1..,
+            listener: 5,
             phase: Phase::Handler,
             ..
         }
@@ -798,8 +801,12 @@ fn early_close_signals_cap_after_half_close_and_bounds_slow_uploads() {
     assert_eq!(stop.active(), 1);
     c.write_all(&[1; 4096]).unwrap();
     assert!(matches!(
-        rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-        ListenerEvent::LingerLimit { id: 1 }
+        lifecycle::next(&rx, Duration::from_secs(2)),
+        ListenerEvent::LingerLimit {
+            id: 1..,
+            peer: straumr_server::Peer::Tcp(_),
+            listener: 0,
+        }
     ));
     assert_eq!(stop.wait(Duration::from_secs(1)), 0);
     stop.shutdown();
@@ -888,8 +895,12 @@ fn late_reader_after_upload_over_discard_limit() {
     c.write_all(&[1; 4096]).unwrap();
     sent.send(()).unwrap();
     assert!(matches!(
-        rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-        ListenerEvent::LingerLimit { id: 1 }
+        lifecycle::next(&rx, Duration::from_secs(2)),
+        ListenerEvent::LingerLimit {
+            id: 1..,
+            peer: straumr_server::Peer::Tcp(_),
+            listener: 0,
+        }
     ));
     assert_eq!(stop.wait(Duration::from_secs(2)), 0);
     let mut out = Vec::new();
@@ -928,7 +939,7 @@ fn listener_classifies_head_failures_even_with_empty_responses() {
             peer.read_to_end(&mut response).unwrap();
             assert!(response.starts_with(b"HTTP/1.1 400 "));
         }
-        let event = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let event = lifecycle::next(&rx, Duration::from_secs(1));
         let ListenerEvent::Failure {
             phase: Phase::Head,
             cause,

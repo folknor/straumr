@@ -33,6 +33,7 @@
 //! reported as [`std::io::ErrorKind::UnexpectedEof`], and a response this side
 //! had to abandon is never followed by the alert, so the client can tell. One of TLS 1.2
 //! that has said goodbye itself may get it all the same, as the answer to that.
+use aging::Aging;
 use std::{error::Error, io, net::TcpStream, sync::Arc, time::Duration};
 use straumr_base::Lock;
 /// The cryptography, for the source of randomness that [`Identity::self_signed_with_sources`]
@@ -52,6 +53,7 @@ use straumr_tls::{
     x509::{Certificate, Time, Validity},
 };
 
+mod aging;
 pub(crate) mod stream;
 pub use stream::Stream;
 
@@ -256,7 +258,8 @@ impl Identity {
     /// Generate a P-384 key and a certificate for these DNS names and IP
     /// addresses. 127.0.0.1 is always included. It is valid from yesterday
     /// and for a year, so a process that lives longer has to renew it with
-    /// [`Acceptor::set_identity`].
+    /// [`Acceptor::set_identity`]. An acceptor whose certificate is not renewed in time
+    /// reports `ServerIdentityAges` to the diagnostics, and goes on serving it.
     pub fn self_signed(names: &[&str]) -> io::Result<Self> {
         Self::self_signed_with_sources(names, &straumr_time::SystemClock, &mut OsRng)
     }
@@ -411,6 +414,8 @@ struct Offers {
     /// With HTTP/2, unless the application has left that out.
     all: ServerConfig,
     http1: ServerConfig,
+    /// Shared with the offers before, if those had the same leaf.
+    aging: Arc<Aging>,
 }
 
 impl Acceptor {
@@ -451,7 +456,9 @@ impl Acceptor {
     /// whatever else the thread runs. Nobody here would sign by hand for a
     /// [`SigningKey::External`], so that is an error.
     pub fn with_config(config: &ServerConfig) -> io::Result<Self> {
-        Ok(Self(Arc::new(Lock::new(prepare(config)?))))
+        let offers = prepare(config, None)?;
+        offers.look();
+        Ok(Self(Arc::new(Lock::new(offers))))
     }
 
     /// Replace the certificate, what signs for it and all that is stapled to it. Handshakes
@@ -509,8 +516,8 @@ impl Acceptor {
     /// have still fits. The same `config` with a newer snapshot would undo what has changed. One
     /// that cannot be served is [`ReplaceError::Invalid`], also if the snapshot is old.
     pub fn replace(&self, since: &Snapshot, config: &ServerConfig) -> Result<(), ReplaceError> {
-        let next = prepare(config).map_err(ReplaceError::Invalid)?;
-        if self.publish(&since.0, next) {
+        let next = prepare(config, Some(&since.0)).map_err(ReplaceError::Invalid)?;
+        if self.publish(&since.0, &next) {
             Ok(())
         } else {
             Err(ReplaceError::Changed)
@@ -524,8 +531,8 @@ impl Acceptor {
     ) -> io::Result<()> {
         loop {
             let since = self.offers();
-            let next = prepare(&change(&since.all).map_err(invalid)?)?;
-            if self.publish(&since, next) {
+            let next = prepare(&change(&since.all).map_err(invalid)?, Some(&since))?;
+            if self.publish(&since, &next) {
                 return Ok(());
             }
         }
@@ -535,12 +542,19 @@ impl Acceptor {
     /// would make an old snapshot count again.
     ///
     /// Signers and verifiers are the application's, and nothing of that is dropped under the
-    /// lock: `since` keeps what is replaced, and a parameter outlives the guard.
-    fn publish(&self, since: &Arc<Offers>, next: Arc<Offers>) -> bool {
-        let mut offers = self.0.lock();
-        let unchanged = Arc::ptr_eq(&offers, since);
+    /// lock: `since` keeps what is replaced, and the caller has `next`. Their clock is
+    /// asked for the time after it, and only of what was installed.
+    fn publish(&self, since: &Arc<Offers>, next: &Arc<Offers>) -> bool {
+        let unchanged = {
+            let mut offers = self.0.lock();
+            let unchanged = Arc::ptr_eq(&offers, since);
+            if unchanged {
+                *offers = Arc::clone(next);
+            }
+            unchanged
+        };
         if unchanged {
-            *offers = next;
+            next.look();
         }
         unchanged
     }
@@ -553,6 +567,7 @@ impl Acceptor {
     pub(crate) fn connection(&self, http2: bool) -> Connection {
         // Building the connection must not hold up a change.
         let offers = self.offers();
+        offers.look();
         Connection::server(if http2 { &offers.all } else { &offers.http1 })
     }
 
@@ -627,11 +642,25 @@ impl Acceptor {
     }
 }
 
-fn prepare(config: &ServerConfig) -> io::Result<Arc<Offers>> {
+impl Offers {
+    fn look(&self) {
+        self.aging.look(&**self.all.clock());
+    }
+}
+
+/// `since` is what is served before.
+fn prepare(config: &ServerConfig, since: Option<&Offers>) -> io::Result<Arc<Offers>> {
     config.check_automatic_signing().map_err(invalid)?;
     let alpn = crate::exchange::listener_alpn(config.alpn_protocols())?;
     let offer = |alpn| config.to_builder().alpn(alpn).build().map_err(invalid);
+    let leaf = |config: &ServerConfig| config.identity().identity().chain().as_slice()[0].clone();
+    let own = leaf(config);
+    let aging = match since.filter(|since| leaf(&since.all) == own) {
+        Some(since) => Arc::clone(&since.aging),
+        None => Arc::new(Aging::of(own)),
+    };
     Ok(Arc::new(Offers {
+        aging,
         all: offer(alpn)?,
         http1: offer(vec![straumr_tls::ALPN_HTTP_11.to_vec()])?,
     }))

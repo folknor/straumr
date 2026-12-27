@@ -40,10 +40,10 @@ use super::{
     h2,
 };
 use crate::{
-    Cancelled, ConnectionError, EventSink, InvalidSetting, ListenerEvent, Phase,
+    Cancelled, ConnectionError, EventSink, InvalidSetting, ListenerEvent, Phase, Security, Streak,
     admission::{AcceptBackoff, AdmissionQueue, Demand, Places, Stage},
     blocking::transport::lingering,
-    events::Counts,
+    events::{Counts, Failing, next_connection_id},
     exchange::Goodbye,
     failure::{CutShort, Failed, departed, silent},
     time::{Deadline, expired, left},
@@ -1049,6 +1049,10 @@ impl Drop for Farewell {
 pub struct AdmissionStats(Arc<Counts>);
 
 impl AdmissionStats {
+    /// The number of this server in the process-wide diagnostics.
+    pub fn server(&self) -> u64 {
+        self.0.server()
+    }
     /// Accepted sockets refused during admission, including queued ones
     /// discarded on shutdown.
     pub fn rejected(&self) -> u64 {
@@ -1095,7 +1099,7 @@ pub struct Server {
 }
 impl Server {
     pub fn new(app: App) -> Self {
-        let admission_stats = AdmissionStats::default();
+        let admission_stats = AdmissionStats(Arc::new(Counts::of_server()));
         Self {
             app: Arc::new(app),
             config: Config::default(),
@@ -1119,7 +1123,8 @@ impl Server {
     /// channel closes once the server is done, whatever the application still
     /// has of its requests. Only work on another thread that may still have a
     /// panic to report holds it open for longer, see
-    /// [`EventSink`].
+    /// [`EventSink`]. Give each server a channel of its own: an event that is not about a
+    /// connection does not say whose it is.
     #[must_use]
     pub fn with_events(mut self, tx: SyncSender<ListenerEvent>) -> Self {
         self.events = self.events.with_channel(tx);
@@ -1142,6 +1147,7 @@ impl Server {
     ) -> io::Result<()> {
         self.run(
             Listeners(listeners.into_iter().collect()),
+            Security::Plain,
             shutdown,
             Accepted::open,
         )
@@ -1154,9 +1160,12 @@ impl Server {
         listeners: impl Into<Listeners<TcpListener>>,
         shutdown: impl Future<Output = ()>,
     ) -> io::Result<()> {
-        self.run(listeners.into(), shutdown, |s: TcpStream, _| async {
-            Ok(Ready::from(s))
-        })
+        self.run(
+            listeners.into(),
+            Security::Plain,
+            shutdown,
+            |s: TcpStream, _| async { Ok(Ready::from(s)) },
+        )
         .await
     }
     /// Serve HTTP over what `accept` makes of each TCP connection.
@@ -1182,6 +1191,7 @@ impl Server {
         let accept = Arc::new(accept);
         self.run(
             listeners.into(),
+            Security::Hook,
             shutdown,
             move |s, handshake: Handshake| {
                 let accept = Arc::clone(&accept);
@@ -1206,6 +1216,7 @@ impl Server {
     ) -> io::Result<()> {
         self.run(
             listeners.into(),
+            Security::Tls,
             shutdown,
             move |s, handshake: Handshake| handshake.open_tls(s, acceptor.clone()),
         )
@@ -1219,14 +1230,17 @@ impl Server {
     ) -> io::Result<()> {
         self.run(
             listeners.into(),
+            Security::Plain,
             shutdown,
             |s: tokio::net::UnixStream, _| async { Ok(Ready::from(UnixStream::from(s))) },
         )
         .await
     }
+    /// `security` is that of each listener that does not know its own.
     async fn run<L: Listen, S, H, F>(
         mut self,
         listeners: Listeners<L>,
+        security: Security,
         shutdown: impl Future<Output = ()>,
         accept: H,
     ) -> io::Result<()>
@@ -1243,6 +1257,11 @@ impl Server {
             events: self.events.clone(),
             told: false,
         };
+        let on = listeners.iter().enumerate();
+        let on = on.map(|(index, l)| l.listens_on(self.listener + index, security));
+        self.events.emit(ListenerEvent::Listening {
+            listeners: on.collect(),
+        });
         let mut tasks = JoinSet::new();
         // Closed once no request has a task any more.
         let (alive, requests) = async_channel::bounded(1);
@@ -1255,7 +1274,6 @@ impl Server {
         let free = || pressure.lock().free(limit);
         let accept = Arc::new(accept);
         let threads = Threads::of_server(self.worker_idle_timeout, self.events.weak());
-        let mut id = 0u64;
         tokio::pin!(shutdown);
         let mut signal = StopOnDrop {
             server: &self,
@@ -1268,6 +1286,7 @@ impl Server {
             .into_iter()
             .map(|listener| Some((listener, AcceptBackoff::default())))
             .collect();
+        let mut accepts: Vec<_> = listeners.iter().map(|_| Failing::default()).collect();
         let mut live = listeners.len();
         let mut cursor = 0;
         let mut alarm = alarm_of(&clock);
@@ -1318,7 +1337,11 @@ impl Server {
                         *retry = AcceptBackoff::default();
                         let listener = self.listener + index;
                         let start = clock.now();
-                        id = id.wrapping_add(1);
+                        let id = next_connection_id();
+                        // After `start`: the report is none of the peer's time.
+                        if let Some(event) = accepts[index].succeeded(Streak::Accept { listener }) {
+                            self.events.emit(event);
+                        }
                         if pending.is_empty() && free() != 0 {
                             (stream, peer, listener, id, start)
                         } else {
@@ -1331,7 +1354,8 @@ impl Server {
                     Err(e) if crate::blocking::listener::retryable_accept(&e) => {
                         let (_, retry) = listeners[index].as_mut().expect("polled listener");
                         // real-time: as above.
-                        if retry.fail(Instant::now(), self.admission.accept_retry) {
+                        retry.fail(Instant::now(), self.admission.accept_retry);
+                        if accepts[index].failed() {
                             let listener = self.listener + index;
                             self.events.emit(ListenerEvent::AcceptRetry { listener, error: e });
                         }

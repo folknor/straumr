@@ -279,11 +279,15 @@ impl Threads {
     }
     fn start(&self) -> io::Result<Worker> {
         let started = self.spawn();
-        let mut refusing = self.0.refusing.lock();
-        let before = std::mem::replace(&mut *refusing, started.is_err());
-        if !before && let Err(error) = &started {
+        let loss = {
+            let mut refusing = self.0.refusing.lock();
+            let before = std::mem::replace(&mut *refusing, started.is_err());
             // Under the lock, so that the events are in the order of the streaks.
-            self.0.events.no_thread(error.kind());
+            let refused = started.as_ref().err().filter(|_| !before);
+            refused.and_then(|error| self.0.events.no_thread(error.kind()))
+        };
+        if let Some(loss) = loss {
+            loss.report();
         }
         started
     }

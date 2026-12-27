@@ -5,7 +5,7 @@
 //! Windows leaves a socket unusable once one of them ran out. Nor would a
 //! flag per call, since macOS ignores `MSG_DONTWAIT` in a send.
 use super::{Duration, Shutdown, Stream, TcpStream, io};
-use crate::Peer;
+use crate::{ListenerTransport, ListensOn, Peer};
 use rustix::event::{PollFd, PollFlags};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -137,6 +137,13 @@ pub(crate) enum Security {
 }
 
 impl Security {
+    fn told(&self) -> crate::Security {
+        match self {
+            Self::Plain => crate::Security::Plain,
+            #[cfg(feature = "tls")]
+            Self::Tls(_) => crate::Security::Tls,
+        }
+    }
     fn wake(&self, force: bool) -> Option<Shutdown> {
         if force {
             return Some(Shutdown::Both);
@@ -354,6 +361,22 @@ impl Source {
             Self::Tcp(listener, _) => listener.set_nonblocking(true),
             #[cfg(unix)]
             Self::Unix(listener) => listener.set_nonblocking(true),
+        }
+    }
+    /// What there is to tell of it, as this listener.
+    pub(super) fn listens_on(&self, listener: usize) -> ListensOn {
+        let (transport, security) = match self {
+            Self::Tcp(socket, security) => {
+                let address = socket.local_addr().ok();
+                (ListenerTransport::Tcp { address }, security.told())
+            }
+            #[cfg(unix)]
+            Self::Unix(_) => (ListenerTransport::Unix, crate::Security::Plain),
+        };
+        ListensOn {
+            listener,
+            transport,
+            security,
         }
     }
     pub(super) fn accept(&self) -> io::Result<(Endpoint, Peer)> {

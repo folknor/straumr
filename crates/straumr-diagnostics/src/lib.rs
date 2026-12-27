@@ -384,32 +384,66 @@ pub enum Event {
     },
     /// This listener accepts nobody any more. The others go on, and the server
     /// ends with the last one.
+    ///
+    /// Events of a server have its number, which is unique in the process and counts from
+    /// one. [`ServerListening`](Self::ServerListening) says what it listens on. Zero is no
+    /// server of straumr's, as for a stream that the application has accepted itself.
     ServerAcceptFailed {
+        server: u64,
         listener: usize,
         kind: std::io::ErrorKind,
     },
+    /// This listener could not accept, and tries again. Once per streak, whose end is
+    /// [`ServerRecovered`](Self::ServerRecovered).
     ServerAcceptRetry {
+        server: u64,
+        listener: usize,
         kind: std::io::ErrorKind,
     },
     ServerAccepted {
-        id: u64,
-        listener: usize,
+        connection: ServerConnection,
     },
     ServerDrained {
+        server: u64,
         survivors: usize,
     },
+    /// The channel for the events of a server was full, so its reader has missed some. Told
+    /// for the first one, and then each time that their number has doubled.
+    ServerEventsDropped {
+        server: u64,
+        /// So many were lost for that reason, by this server, or by the one `EventSink` and its
+        /// clones if there is no server.
+        total: u64,
+    },
     ServerFailed {
-        id: u64,
-        listener: usize,
+        connection: ServerConnection,
         cause: ServerCause,
         phase: ServerPhase,
         kind: std::io::ErrorKind,
     },
     /// So many connections were told to make room for peers that wait.
     ServerEvicted {
+        server: u64,
         count: usize,
     },
+    /// The certificate that a TLS acceptor was given to serve is out of its time, or will be soon.
+    /// The clock of this host can be what is wrong. Told when the acceptor gets it or when a
+    /// handshake begins, once for each `stage` for as long as the acceptor keeps it.
+    ServerIdentityAges {
+        stage: ServerIdentityStage,
+        /// In seconds since 1970, as is the other. Zero if it is earlier.
+        not_before: u64,
+        not_after: u64,
+    },
+    /// A server is ready to accept on this listener. There is one for each that it has.
+    ServerListening {
+        server: u64,
+        listener: usize,
+        transport: ServerTransport,
+        security: ServerSecurity,
+    },
     ServerPollRegistrationFailed {
+        server: u64,
         id: u64,
         kind: std::io::ErrorKind,
     },
@@ -422,29 +456,41 @@ pub enum Event {
     },
     /// The listener loop is ending.
     ServerPollWaitFatal {
+        server: u64,
         kind: std::io::ErrorKind,
     },
-    /// The wait will be retried.
+    /// The wait will be retried. Once per streak, whose end is
+    /// [`ServerRecovered`](Self::ServerRecovered).
     ServerPollWaitFailed {
+        server: u64,
+        waits_for: ServerWaitsFor,
         kind: std::io::ErrorKind,
     },
     ServerLingerLimit {
-        id: u64,
+        connection: ServerConnection,
     },
     ServerPanicked {
-        id: u64,
-        listener: usize,
+        connection: ServerConnection,
         phase: ServerPhase,
+    },
+    /// What had failed has succeeded again, after a
+    /// [`ServerAcceptRetry`](Self::ServerAcceptRetry) or a
+    /// [`ServerPollWaitFailed`](Self::ServerPollWaitFailed).
+    ServerRecovered {
+        server: u64,
+        from: ServerStreak,
+        /// From the first failure to this success. It need not have been out of order for
+        /// all of that: a listener has a success to show only once somebody connects.
+        since_first_failure: std::time::Duration,
     },
     /// There was no room for a request, or a stream of HTTP/2, which was turned away for it.
     /// Told once for each. What the client got can be another answer.
     ServerRefused {
-        id: u64,
-        listener: usize,
+        connection: ServerConnection,
         cause: ServerRefusal,
     },
     ServerRejected {
-        id: u64,
+        connection: ServerConnection,
     },
     ServerRequestTimeout,
     /// The file of a Unix socket is still there although its server has ended.
@@ -452,13 +498,16 @@ pub enum Event {
         kind: std::io::ErrorKind,
     },
     ServerStopping {
+        server: u64,
         forced: bool,
     },
     ServerStubFailed {
         kind: std::io::ErrorKind,
     },
     ServerStubUnmatched,
-    ServerTaskPanicked,
+    ServerTaskPanicked {
+        server: u64,
+    },
     SftpCloseRefused,
     SftpHostKeyAccepted,
     /// A driver finished opening a usable session.
@@ -732,6 +781,72 @@ pub enum HttpFailure {
     Request,
 }
 
+/// The connection that an event of a server is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerConnection {
+    /// The server that has accepted it. Zero if the application did that itself.
+    pub server: u64,
+    /// Unique in the process, whichever server it is. One that the application has accepted has
+    /// the number that it was given there.
+    pub id: u64,
+    /// The number of its listener, which the application can choose for each server.
+    pub listener: usize,
+}
+
+/// What a server listens on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ServerTransport {
+    Tcp {
+        /// `None` if the system does not say.
+        port: Option<u16>,
+    },
+    Unix,
+}
+
+/// What a server puts between a listener and HTTP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ServerSecurity {
+    Plain,
+    Tls,
+    /// A hook of the application's opens each connection, by TLS or not.
+    Hook,
+}
+
+/// What a server could not wait for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ServerWaitsFor {
+    /// New connections. Nobody is accepted meanwhile.
+    Listeners,
+    /// The connections that are parked without a thread. Their input is not noticed
+    /// meanwhile, but their times are.
+    Connections,
+}
+
+/// What had failed, once or several times in a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ServerStreak {
+    /// Accepting on this listener.
+    Accept { listener: usize },
+    /// Waiting for these.
+    Wait(ServerWaitsFor),
+}
+
+/// Where a certificate is in its time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ServerIdentityStage {
+    /// It has yet to begin.
+    NotYetValid,
+    /// Less than a tenth of it is left.
+    Ending,
+    /// It is over.
+    Expired,
+}
+
 /// The server's classification of a failure, without error payloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -804,7 +919,9 @@ impl Event {
     /// Severity used by the log adapter and available to observers.
     /// Errors indicate bugs, panics, fatal listener failures, or a private key
     /// or processor that gives wrong results. Warnings call for operator attention
-    /// to host resources, configuration or data loss. Routine activity and
+    /// to host resources, configuration or data loss, and one of them says that a server has
+    /// recovered from what another had warned of, so that whoever hears of the one hears of the
+    /// other. Routine activity and
     /// peer-triggered failures stay at debug, including transport timeouts.
     #[deny(clippy::wildcard_enum_match_arm)]
     pub const fn level(self) -> Level {
@@ -835,10 +952,15 @@ impl Event {
             | Self::ServerPollWaitFatal { .. }
             | Self::HttpInvariant { .. }
             | Self::ServerPanicked { .. }
-            | Self::ServerTaskPanicked => Level::Error,
+            | Self::ServerTaskPanicked { .. } => Level::Error,
             Self::ProxySettingsReadFailed { .. }
-            | Self::ServerDrained { survivors: 1.. }
-            | Self::ServerStopping { forced: true }
+            | Self::ServerDrained {
+                survivors: 1.., ..
+            }
+            | Self::ServerEventsDropped { .. }
+            | Self::ServerIdentityAges { .. }
+            | Self::ServerRecovered { .. }
+            | Self::ServerStopping { forced: true, .. }
             | Self::ServerFailed {
                 cause: ServerCause::Internal | ServerCause::Application,
                 ..
@@ -904,6 +1026,7 @@ impl Event {
             | Self::ServerFailed { .. }
             | Self::ServerEvicted { .. }
             | Self::ServerLingerLimit { .. }
+            | Self::ServerListening { .. }
             | Self::ServerRefused { .. }
             | Self::ServerRejected { .. }
             | Self::ServerRequestTimeout
@@ -1041,8 +1164,9 @@ pub enum ProxyPacShortage {
     /// The same for a name that was asked for earlier. The resolver is still at it, and
     /// nobody waited for it again.
     NamePending,
-    /// The lookup failed for a reason of this host, such as too many open files. To the
-    /// script the name does not exist.
+    /// The lookup failed for a reason of this host, such as too many open files, or the
+    /// resolver could not say anything about the name, as when no name server answers. To
+    /// the script the name does not exist.
     NameLookup,
     /// No lookup began, since as many as there may be are not over yet. The script got an
     /// exception.

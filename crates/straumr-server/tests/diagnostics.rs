@@ -1,0 +1,314 @@
+//! What the process-wide diagnostics hear of several servers, and whose it is.
+#![cfg(all(feature = "web", feature = "tokio", feature = "tls"))]
+use std::{
+    io::{Read, Write},
+    net::{SocketAddr, TcpListener},
+    sync::{Arc, Mutex, Once, mpsc},
+    thread,
+    time::Duration,
+};
+use straumr_diagnostics::{
+    Event, ServerConnection, ServerIdentityStage as Stage, ServerSecurity, ServerTransport,
+};
+use straumr_server::{
+    BodyError, BodyLimit, FinalStatus, ListenerEvent, ListenerTransport, Method, Response,
+    Security,
+    blocking::{self, Decision},
+    next_connection_id,
+    tls::{Acceptor, Identity, straumr_tls::tls::ServerConfig},
+    web::{self, App, runtime},
+};
+use straumr_test_support::{HandClock, Peer, patience};
+use straumr_tls::{
+    tls::ServerPolicy,
+    x509::{Certificate, Time, Validity},
+};
+
+static SEEN: Mutex<Vec<Event>> = Mutex::new(Vec::new());
+
+fn listen() {
+    static INSTALLED: Once = Once::new();
+    INSTALLED.call_once(|| {
+        straumr_diagnostics::set_observer(|event| SEEN.lock().unwrap().push(event))
+            .expect("the only observer of this binary");
+    });
+}
+/// What `of` makes of all events so far.
+fn seen<T>(of: impl Fn(Event) -> Option<T>) -> Vec<T> {
+    SEEN.lock().unwrap().iter().filter_map(|&e| of(e)).collect()
+}
+
+/// Says which connection and which listener it was.
+fn app() -> App {
+    let mut app = App::default();
+    app.route(Method::GET, "/", BodyLimit(0), |req| async move {
+        let body = format!("{} {}", req.info.id, req.info.listener);
+        Response::text(FinalStatus::OK, &body)
+    });
+    app
+}
+const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
+fn ask(addr: SocketAddr) -> (u64, usize) {
+    let mut peer = Peer::connect(addr, patience());
+    peer.write_all(GET).unwrap();
+    let mut out = String::new();
+    peer.read_to_string(&mut out).unwrap();
+    let body = out.rsplit("\r\n").next().unwrap();
+    let (id, listener) = body.split_once(' ').expect(&out);
+    (id.parse().unwrap(), listener.parse().unwrap())
+}
+
+/// The number of the server, and what it has answered to one client for each of its two
+/// addresses, the first of which is for HTTP.
+fn on_threads(shared: &Arc<App>, first: usize) -> (u64, Vec<(u64, usize)>, [SocketAddr; 2]) {
+    let listeners = [(); 2].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
+    let addrs = [0, 1].map(|at: usize| listeners[at].local_addr().unwrap());
+    let [plain, secure] = listeners;
+    let acceptor = Acceptor::new(Identity::self_signed(&[]).unwrap()).unwrap();
+    let (tx, events) = mpsc::sync_channel(4);
+    let mut server = web::blocking::Server::new(App::default())
+        .tcp(plain)
+        .tls(secure, acceptor)
+        .with_events(tx);
+    server.app = Arc::clone(shared);
+    server.listener = first;
+    let stop = server.shutdown_handle();
+    let serving = thread::spawn(move || server.serve().unwrap());
+    let ListenerEvent::Listening { listeners } = events.recv_timeout(patience()).unwrap() else {
+        panic!("it says something else first")
+    };
+    let told: Vec<_> = listeners
+        .iter()
+        .map(|on| (on.listener, on.transport, on.security))
+        .collect();
+    let tcp = |at: usize| ListenerTransport::Tcp {
+        address: Some(addrs[at]),
+    };
+    let expected = [
+        (first, tcp(0), Security::Plain),
+        (first + 1, tcp(1), Security::Tls),
+    ];
+    assert_eq!(told, expected);
+    let answers = vec![ask(addrs[0]), ask(addrs[0])];
+    stop.shutdown();
+    assert_eq!(serving.join().unwrap(), 0);
+    (stop.server(), answers, addrs)
+}
+
+fn on_tokio(shared: &Arc<App>, first: usize) -> (u64, Vec<(u64, usize)>, [SocketAddr; 2]) {
+    let mut server = runtime::Server::new(App::default());
+    server.app = Arc::clone(shared);
+    server.listener = first;
+    let stats = server.admission_stats();
+    let mut found = None;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let plain = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let secure = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addrs = [plain.local_addr().unwrap(), secure.local_addr().unwrap()];
+        let acceptor = Acceptor::new(Identity::self_signed(&[]).unwrap()).unwrap();
+        let listeners = [
+            runtime::Listener::Tcp(plain),
+            runtime::Listener::Tls(secure, acceptor),
+        ];
+        let asked = tokio::task::spawn_blocking(move || vec![ask(addrs[0]), ask(addrs[0])]);
+        let done = async { found = Some((asked.await.unwrap(), addrs)) };
+        server.serve(listeners, done).await.unwrap();
+    });
+    let (answers, addrs) = found.unwrap();
+    (stats.server(), answers, addrs)
+}
+
+/// They have one application, and listeners of the same number unless somebody sees to that.
+#[test]
+fn servers_that_share_an_app_can_be_told_apart() {
+    listen();
+    let shared = Arc::new(app());
+    let own = next_connection_id();
+    let servers = [
+        (0, on_threads(&shared, 0)),
+        (0, on_tokio(&shared, 0)),
+        (7, on_threads(&shared, 7)),
+        (7, on_tokio(&shared, 7)),
+    ];
+    let mut ids = vec![0, own];
+    let mut numbers = vec![0];
+    for (first, (server, answers, addrs)) in servers {
+        numbers.push(server);
+        for &(id, listener) in &answers {
+            assert_eq!(listener, first);
+            ids.push(id);
+        }
+        let accepted = seen(|event| match event {
+            Event::ServerAccepted { connection } if connection.server == server => Some(connection),
+            _ => None,
+        });
+        let expected = answers.iter().map(|&(id, listener)| ServerConnection {
+            server,
+            id,
+            listener,
+        });
+        assert_eq!(accepted, expected.collect::<Vec<_>>());
+
+        let listening = seen(|event| match event {
+            Event::ServerListening {
+                server: of,
+                listener,
+                transport,
+                security,
+            } if of == server => Some((listener, transport, security)),
+            _ => None,
+        });
+        let tcp = |at: usize| ServerTransport::Tcp {
+            port: Some(addrs[at].port()),
+        };
+        let expected = [
+            (first, tcp(0), ServerSecurity::Plain),
+            (first + 1, tcp(1), ServerSecurity::Tls),
+        ];
+        assert_eq!(listening, expected);
+        let ends = seen(|event| match event {
+            Event::ServerStopping { server: of, forced } if of == server => Some(forced),
+            _ => None,
+        });
+        assert_eq!(ends, [false]);
+    }
+    for all in [&mut ids, &mut numbers] {
+        let len = all.len();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), len, "two have the same number");
+    }
+}
+
+/// Its reader is told nothing it can miss, so somebody else has to say that there are gaps.
+#[test]
+fn a_channel_that_is_full_is_told_to_the_diagnostics() {
+    type Answer = Decision<fn(Result<Vec<u8>, BodyError>) -> Response>;
+    listen();
+    let config = blocking::Config::default();
+    let server = blocking::Server::bind("127.0.0.1:0", config).unwrap();
+    let addr = server.local_addr().unwrap();
+    let stop = server.shutdown_handle();
+    // That it listens takes the one place.
+    let (tx, events) = mpsc::sync_channel(1);
+    let serving = thread::spawn(move || {
+        let server = server.with_events(tx).with_listener(3);
+        server.serve(|_| -> Answer { panic!("test panic of a handler") })
+    });
+    for _ in 0..5 {
+        let mut peer = Peer::connect(addr, patience());
+        peer.write_all(GET).unwrap();
+        // Closed or reset, and in any case over.
+        let _end = peer.read_to_end(&mut Vec::new());
+        assert_eq!(stop.wait(patience()), 0);
+    }
+    assert_eq!(stop.dropped_events(), 5);
+    let server = stop.server();
+    let told = seen(|event| match event {
+        Event::ServerEventsDropped { server: of, total } if of == server => Some(total),
+        _ => None,
+    });
+    assert_eq!(told, [1, 2, 4]);
+    let panicked = seen(|event| match event {
+        Event::ServerPanicked { connection, .. } if connection.server == server => {
+            Some(connection.listener)
+        }
+        _ => None,
+    });
+    assert_eq!(panicked, [3; 5]);
+    stop.shutdown();
+    serving.join().unwrap().unwrap();
+    drop(events);
+}
+
+const DAY: u64 = 86400;
+/// Certificates of one test alone, by the end of their validity.
+fn told(not_after: u64) -> Vec<Stage> {
+    seen(|event| match event {
+        Event::ServerIdentityAges {
+            stage,
+            not_after: at,
+            ..
+        } if at == not_after => Some(stage),
+        _ => None,
+    })
+}
+
+#[test]
+fn an_acceptor_says_that_its_certificate_ages() {
+    listen();
+    // For a hundred days.
+    let identity = |from: u64| {
+        let end = from + 100 * DAY;
+        let validity = Validity::new(Time::from_unix(from), Time::from_unix(end));
+        let (cert, key) = Certificate::loopback_server(&validity, &[]).unwrap();
+        let identity = Identity::from_pem(&cert.to_pem(), &key.to_pkcs8_pem()).unwrap();
+        (identity, end)
+    };
+    let clock = HandClock::new();
+    let at = |unix: u64| clock.date(Some(Duration::from_secs(unix)));
+    let begun = 1_800_000_000;
+    let ((first, end), (second, later)) = (identity(begun), identity(begun + DAY));
+    let config = |identity: &Identity, alpn: &[&[u8]]| {
+        let config = ServerConfig::builder(ServerPolicy::public(), identity.clone());
+        let config = config.alpn(alpn.iter().map(|name| name.to_vec()).collect());
+        let wall: Arc<HandClock> = Arc::clone(&clock);
+        config.clock(wall).build().unwrap()
+    };
+    let both: &[&[u8]] = &[b"h2", b"http/1.1"];
+    // A client that says nothing is one that the server would show it to.
+    let handshake = |acceptor: &Acceptor| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _peer = Peer::connect(listener.local_addr().unwrap(), patience());
+        let socket = listener.accept().unwrap().0;
+        assert!(acceptor.accept(socket, Duration::ZERO).is_err());
+    };
+
+    at(begun + 50 * DAY);
+    let acceptor = Acceptor::with_config(&config(&first, both)).unwrap();
+    handshake(&acceptor);
+    assert_eq!(told(end), []);
+    at(end - 9 * DAY);
+    handshake(&acceptor);
+    handshake(&acceptor.clone());
+    assert_eq!(told(end), [Stage::Ending]);
+    // Something else is new, and the certificate is not.
+    let now = acceptor.snapshot();
+    acceptor.replace(&now, &config(&first, &[])).unwrap();
+    acceptor.set_identity(first.clone()).unwrap();
+    assert_eq!(told(end), [Stage::Ending]);
+
+    // Nobody serves this one: the snapshot is old.
+    at(later + 1);
+    acceptor.replace(&now, &config(&second, both)).unwrap_err();
+    assert_eq!(told(later), []);
+    handshake(&acceptor);
+    assert_eq!(told(end), [Stage::Ending, Stage::Expired]);
+
+    // One that is over already is told as it comes, before any client does, and nothing else.
+    acceptor.set_identity(second).unwrap();
+    assert_eq!(told(later), [Stage::Expired]);
+    // The old one is back, which is news again.
+    acceptor.set_identity(first).unwrap();
+    assert_eq!(told(end), [Stage::Ending, Stage::Expired, Stage::Expired]);
+}
+
+#[test]
+fn a_clock_that_fails_is_no_failure_of_the_acceptor() {
+    struct Broken;
+    impl straumr_server::WallClock for Broken {
+        fn unix(&self) -> Option<Duration> {
+            panic!("test panic of a clock")
+        }
+    }
+    listen();
+    let identity = Identity::self_signed(&[]).unwrap();
+    let config = ServerConfig::builder(ServerPolicy::public(), identity.clone());
+    let config = config.clock(Arc::new(Broken)).build().unwrap();
+    let acceptor = Acceptor::with_config(&config).unwrap();
+    acceptor.set_identity(identity).unwrap();
+}

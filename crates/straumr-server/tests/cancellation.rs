@@ -115,7 +115,7 @@ fn exercise(end: End, claim: bool) {
     let permit = std::sync::Arc::<_>::clone(&held);
     let join = thread::spawn(move || {
         s.serve_with_context(move |_, head| {
-            assert_eq!(head.id(), 1);
+            assert_ne!(head.id(), 0);
             let jobs = std::sync::Arc::<_>::clone(&jobs);
             let held = std::sync::Arc::<_>::clone(&permit);
             let enqueue = enqueue.clone();

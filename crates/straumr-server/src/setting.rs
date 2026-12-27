@@ -48,7 +48,7 @@ impl InvalidSetting {
             }
             Self::RequestTimeoutWithoutTokio => "web::App::request_timeout",
             Self::NoListener => "listeners",
-            Self::ListenerNumbers => "web::runtime::Server::listener",
+            Self::ListenerNumbers => "listener",
             Self::UnknownProtocol | Self::Http11Missing => "tls::ServerConfig::alpn_protocols",
             Self::Http2Off => "web::Config::http2",
             Self::Http2Unsupported => "web::ContextInfo::tls",

@@ -326,6 +326,7 @@ impl Stub {
         let tracker = std::sync::Arc::<_>::clone(&counts);
         let worker = straumr_diagnostics::NamedThread::new("stub").spawn(move || {
             listener
+                .ready()?
                 .serve(move |slot, origin| {
                     let driver =
                         Driver::new(config.clone(), origin.start, Some(slot), Whose::default());

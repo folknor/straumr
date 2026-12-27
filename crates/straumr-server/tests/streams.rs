@@ -1,6 +1,7 @@
 //! Replies from a stream of pieces, and the heartbeats of quiet event streams, on
 //! every driver.
 #![cfg(feature = "web")]
+mod lifecycle;
 use futures_lite::stream::{self, Stream, StreamExt as _};
 use std::{
     io::{self, ErrorKind, Read, Write},
@@ -420,7 +421,7 @@ fn a_heartbeat_notices_that_the_client_is_gone() {
     dropped.try_recv().unwrap_err();
     drop(peer);
     dropped.recv_timeout(LONG).unwrap();
-    let failed = events.recv_timeout(LONG).unwrap();
+    let failed = lifecycle::next(&events, LONG);
     assert!(
         matches!(
             failed,

@@ -113,6 +113,9 @@ pub struct Server {
     pub app: Arc<App>,
     pub config: Config,
     pub admission: crate::Admission,
+    /// First [`ContextInfo::listener`] number. Listeners are numbered in the order they were
+    /// added.
+    pub listener: usize,
     /// How long an idle thread of this server remains available for reuse.
     /// One setting for every thread the server runs work on: connections the
     /// poller hands over and offloaded synchronous work alike.
@@ -141,6 +144,7 @@ impl Server {
             app: Arc::new(app),
             config: Config::default(),
             admission: crate::Admission::default(),
+            listener: 0,
             worker_idle_timeout: crate::DEFAULT_WORKER_IDLE_TIMEOUT,
             poll_retry: crate::NonZeroDuration::new(crate::DEFAULT_POLL_RETRY).unwrap(),
             session_output: 32 << 20,
@@ -196,7 +200,8 @@ impl Server {
     }
 
     /// Attach a bounded channel for diagnostics. A slow consumer loses events
-    /// and blocks nothing.
+    /// and blocks nothing. Give each server a channel of its own: an event that is not about a
+    /// connection does not say whose it is.
     #[must_use]
     pub fn with_events(mut self, tx: SyncSender<ListenerEvent>) -> Self {
         self.events = self.events.with_channel(tx);
@@ -213,7 +218,8 @@ impl Server {
     /// expire immediately, even when only one kind of reply needs the budget.
     pub fn validate(&self) -> Result<(), InvalidSetting> {
         self.app.check_blocking()?;
-        self.admission.validate_listeners(0, self.places.len())
+        self.admission
+            .validate_listeners(self.listener, self.places.len())
     }
 
     /// Bytes a parked session can leave to the server, including the minimum
@@ -233,6 +239,22 @@ impl Server {
             Arc::clone(self.config.transport.clocks.clock()),
             self.admission,
         );
+        // On error the listeners must close before their paths are tested for cleanup, so
+        // whoever has the ones has the others.
+        #[cfg(unix)]
+        let behind = Box::new(self.files);
+        #[cfg(not(unix))]
+        let behind = Box::new(());
+        // Before the poller, which can have something to report.
+        let listen = Listen {
+            behind,
+            sources: self.places,
+            first: self.listener,
+            events: self.events.clone(),
+            transport: self.config.transport.clone(),
+            admission: self.admission,
+        }
+        .ready()?;
         let events = self.events.sink.weak();
         let threads = super::Threads::of_server(self.worker_idle_timeout, events);
         // Dropped however this ends, once the listener has cut off whoever is left.
@@ -255,7 +277,6 @@ impl Server {
                 poller.notify(id);
             }
         });
-        let transport = self.config.transport.clone();
         let worker = Arc::new(Worker {
             poller: std::sync::Arc::<_>::clone(&poller),
             threads,
@@ -265,20 +286,9 @@ impl Server {
             session_output: self.session_output,
             stop: StopToken::new(self.events.stop.clone()),
         });
-        // Keep the guards in self until setup succeeds. On error the
-        // listeners must close before their paths are tested for cleanup.
-        #[cfg(unix)]
-        let behind = Box::new(self.files);
-        #[cfg(not(unix))]
-        let behind = Box::new(());
-        Listen {
-            behind,
-            sources: self.places,
-            events: self.events,
-            transport,
-            admission: self.admission,
-        }
-        .serve(move |slot, origin| {
+        // Its sender would hold the channel open.
+        drop(self.events);
+        listen.serve(move |slot, origin| {
             let connection = worker.start(slot, origin);
             move || connection.run()
         })
@@ -342,7 +352,7 @@ impl Worker {
         let mut info = ContextInfo {
             peer: origin.peer,
             id: slot.whose.id,
-            listener: origin.source,
+            listener: origin.listener,
             #[cfg(feature = "tokio")]
             shutdown: None,
             stop: Some(self.stop.clone()),

@@ -5,6 +5,7 @@ use super::{
     AcceptBackoff, Duration, Failed, Handshake, Instant, Peer, Ready, Stream, TcpListener,
     TcpStream, io,
 };
+use crate::{ListenerTransport, ListensOn, Security};
 use std::task::{Context, Poll};
 
 /// One listener or a group with the same transport and hooks. Pass a single
@@ -30,9 +31,20 @@ impl<L, const N: usize> From<[L; N]> for Listeners<L> {
 pub(super) trait Listen {
     type Stream: Setup + Send + 'static;
     fn poll(&self, cx: &mut Context<'_>) -> Poll<io::Result<(Self::Stream, Peer)>>;
+    /// What there is to tell of it, as this listener. It is opened with `security`, unless it
+    /// knows better.
+    fn listens_on(&self, listener: usize, security: Security) -> ListensOn;
 }
 impl Listen for TcpListener {
     type Stream = TcpStream;
+    fn listens_on(&self, listener: usize, security: Security) -> ListensOn {
+        let address = self.local_addr().ok();
+        ListensOn {
+            listener,
+            transport: ListenerTransport::Tcp { address },
+            security,
+        }
+    }
     fn poll(&self, cx: &mut Context<'_>) -> Poll<io::Result<(TcpStream, Peer)>> {
         self.poll_accept(cx).map_ok(|(s, p)| {
             // As the blocking listeners do.
@@ -44,6 +56,13 @@ impl Listen for TcpListener {
 #[cfg(unix)]
 impl Listen for tokio::net::UnixListener {
     type Stream = tokio::net::UnixStream;
+    fn listens_on(&self, listener: usize, security: Security) -> ListensOn {
+        ListensOn {
+            listener,
+            transport: ListenerTransport::Unix,
+            security,
+        }
+    }
     fn poll(&self, cx: &mut Context<'_>) -> Poll<io::Result<(Self::Stream, Peer)>> {
         self.poll_accept(cx).map_ok(|(s, _)| (s, Peer::Unix))
     }
@@ -70,6 +89,17 @@ pub(super) enum Accepted {
 
 impl Listen for Listener {
     type Stream = Accepted;
+    fn listens_on(&self, listener: usize, security: Security) -> ListensOn {
+        match self {
+            Self::Tcp(l) => l.listens_on(listener, security),
+            #[cfg(feature = "tls")]
+            Self::Tls(l, _) => l.listens_on(listener, Security::Tls),
+            #[cfg(unix)]
+            Self::Unix(l) | Self::Local(Local { listener: l, .. }) => {
+                l.listens_on(listener, security)
+            }
+        }
+    }
     fn poll(&self, cx: &mut Context<'_>) -> Poll<io::Result<(Accepted, Peer)>> {
         match self {
             Self::Tcp(l) => l.poll(cx).map_ok(|(s, p)| (Accepted::Tcp(s), p)),

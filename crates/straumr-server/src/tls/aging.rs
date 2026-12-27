@@ -1,0 +1,129 @@
+//! A certificate that is served out of its time. Clients see that and the server does not, so
+//! an operator hears of it here.
+use std::sync::atomic::{AtomicU8, Ordering};
+use straumr_base::panics::contain;
+use straumr_diagnostics::{Event, Level, ServerIdentityStage as Stage, enabled_for, report};
+use straumr_time::WallClock;
+use straumr_tls::x509::{Certificate, Validity};
+
+/// The time of the leaf that an acceptor serves, and what has been told of it. It lasts for as
+/// long as that leaf is served, whatever else is replaced.
+///
+/// Only the leaf counts. A certificate above it that is over can be one that clients do
+/// without, sent for the sake of old ones.
+pub(super) struct Aging {
+    /// `None` if it cannot be read, which nobody serves.
+    validity: Option<Validity>,
+    /// A bit for each [`Stage`]. The clock can be set, and go back.
+    told: AtomicU8,
+}
+
+impl Aging {
+    pub fn of(leaf: Vec<u8>) -> Self {
+        let certificate = Certificate::from_der(leaf).ok();
+        Self {
+            validity: certificate.and_then(|certificate| certificate.validity().ok()),
+            told: AtomicU8::new(0),
+        }
+    }
+
+    /// Tell what is new. The clock is the application's, and is asked only for this here. So
+    /// it is not asked if nobody would hear, and its panic is no failure of whoever serves.
+    pub fn look(&self, clock: &dyn WallClock) {
+        if !enabled_for(Level::Warn) {
+            return;
+        }
+        let mut now = None;
+        contain(|| now = clock.unix());
+        if let Some(event) = now.and_then(|now| self.news(now.as_secs())) {
+            // diagnostics only: an acceptor can be that of several servers, or of none.
+            report!(event);
+        }
+    }
+
+    fn news(&self, now: u64) -> Option<Event> {
+        let validity = self.validity.as_ref()?;
+        let (stage, not_before, not_after) = stage(validity, now)?;
+        let bit = match stage {
+            Stage::NotYetValid => 1,
+            Stage::Ending => 2,
+            _ => 4,
+        };
+        let told = self.told.fetch_or(bit, Ordering::Relaxed);
+        (told & bit == 0).then_some(Event::ServerIdentityAges {
+            stage,
+            not_before,
+            not_after,
+        })
+    }
+}
+
+/// Both ends belong to it, as for whoever verifies it.
+fn stage(validity: &Validity, now: u64) -> Option<(Stage, u64, u64)> {
+    let not_before = validity.not_before.to_unix_checked().unwrap_or(0);
+    let not_after = validity.not_after.to_unix_checked().unwrap_or(0);
+    let left = not_after.saturating_sub(now);
+    let stage = if now > not_after {
+        Stage::Expired
+    } else if now < not_before {
+        Stage::NotYetValid
+    } else if u128::from(left) * 10 < u128::from(not_after - not_before) {
+        Stage::Ending
+    } else {
+        return None;
+    };
+    Some((stage, not_before, not_after))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use straumr_tls::x509::Time;
+
+    fn aging(from: u64, to: u64) -> Aging {
+        Aging {
+            validity: Some(Validity::new(Time::from_unix(from), Time::from_unix(to))),
+            told: AtomicU8::new(0),
+        }
+    }
+
+    fn stages(aging: &Aging, times: &[u64]) -> Vec<Option<Stage>> {
+        let news = times.iter().map(|&now| match aging.news(now)? {
+            Event::ServerIdentityAges { stage, .. } => Some(stage),
+            other => panic!("{other:?}"),
+        });
+        news.collect()
+    }
+
+    #[test]
+    fn each_stage_is_told_once_and_at_its_boundary() {
+        let year = aging(1000, 2000);
+        let (early, ending, over) = (
+            Some(Stage::NotYetValid),
+            Some(Stage::Ending),
+            Some(Stage::Expired),
+        );
+        assert_eq!(
+            stages(&year, &[999, 0, 1000, 1900, 1901, 2000, 2001, 9999]),
+            [early, None, None, None, ending, None, over, None]
+        );
+        // The clock was set back, and nothing is new.
+        assert_eq!(stages(&year, &[1950, 999, 2001]), [None, None, None]);
+        // Whoever finds it over does not hear that it will be.
+        let late = aging(1000, 2000);
+        assert_eq!(stages(&late, &[2001, 2001]), [over, None]);
+    }
+
+    #[test]
+    fn a_short_time_is_not_rounded_away() {
+        assert_eq!(
+            stages(&aging(100, 109), &[108, 109]),
+            [None, Some(Stage::Ending)]
+        );
+        // It is valid for a single second, and has nothing left of it.
+        assert_eq!(
+            stages(&aging(100, 100), &[100, 101]),
+            [None, Some(Stage::Expired)]
+        );
+    }
+}

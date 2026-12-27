@@ -1,4 +1,5 @@
 #![cfg(feature = "web")]
+mod lifecycle;
 #[cfg(any(feature = "compression", all(feature = "files", any(unix, windows))))]
 use futures_lite::AsyncReadExt;
 use futures_lite::{future::block_on, io::Cursor};
@@ -1246,13 +1247,13 @@ fn blocking_web_handler_panic_reports_connection_identity() {
     let peer_addr = conn.local_addr().unwrap();
     conn.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
         .unwrap();
-    let result = rx.recv_timeout(Duration::from_secs(2));
+    let result = lifecycle::next(&rx, Duration::from_secs(2));
     stop.shutdown();
     assert_eq!(task.join().unwrap(), 0);
     assert!(matches!(
-        result.unwrap(),
+        result,
         ListenerEvent::Panicked {
-            id: 1,
+            id: 1..,
             peer: Peer::Tcp(peer),
             phase: Phase::Handler,
             ..
@@ -1290,26 +1291,22 @@ fn blocking_shutdown_counts_the_accepted_peer_waiting_for_admission() {
     ready.recv_timeout(Duration::from_secs(3)).unwrap();
     let _queued = TcpStream::connect(address).unwrap();
     let _extra = TcpStream::connect(address).unwrap();
-    let rejected = received.recv_timeout(Duration::from_secs(3));
+    let rejected = lifecycle::next(&received, Duration::from_secs(3));
     stop.shutdown();
     release.send(()).unwrap();
     assert_eq!(task.join().unwrap(), 0);
-    assert!(matches!(
-        rejected.unwrap(),
-        ListenerEvent::Rejected {
-            id: 3,
-            total: 1,
-            ..
-        }
-    ));
+    let ListenerEvent::Rejected {
+        id: extra,
+        total: 1,
+        ..
+    } = rejected
+    else {
+        panic!("{rejected:?}")
+    };
     assert_eq!(stop.rejected(), 2);
     assert!(matches!(
         received.try_recv().unwrap(),
-        ListenerEvent::Rejected {
-            id: 2,
-            total: 2,
-            ..
-        }
+        ListenerEvent::Rejected { id: queued, total: 2, .. } if queued < extra
     ));
 }
 

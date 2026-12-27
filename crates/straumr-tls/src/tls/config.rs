@@ -493,6 +493,11 @@ impl ServerConfig {
         &self.settings.common.alpn_protocols
     }
 
+    /// The clock that the certificates of clients are checked by.
+    pub fn clock(&self) -> &Arc<dyn WallClock> {
+        &self.settings.common.clock
+    }
+
     /// Where its randomness comes from.
     pub fn entropy_source(&self) -> &Arc<dyn EntropySource> {
         &self.engines.rng

@@ -63,7 +63,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     }
 
     straumr_diagnostics::set_observer(|event| match event {
-        Event::ServerEvicted { count } => {
+        Event::ServerEvicted { count, .. } => {
             EVICTED.fetch_add(count as u64, Relaxed);
         }
         Event::ServerFailed { .. } => {

@@ -434,6 +434,9 @@ fn a_client_that_leaves_with_its_goodbye_has_not_failed() {
                 }
                 // Before the stop, which would excuse it.
                 while let Ok(event) = events.recv_timeout(Duration::from_millis(100)) {
+                    if matches!(event, ListenerEvent::Listening { .. }) {
+                        continue;
+                    }
                     let alpn = String::from_utf8_lossy(alpn);
                     told.push(format!("{kind:?} {version:?} {alpn} {reset}: {event:?}"));
                 }
@@ -1013,9 +1016,9 @@ fn handshakes_hold_an_admission_slot() {
         thread::sleep(Duration::from_millis(5));
     }
     assert!(connect(addr, trust(&id)).is_err());
-    let rejected = events.recv_timeout(TIME).unwrap();
+    let rejected = lifecycle::next(&events, TIME);
     assert!(matches!(rejected, ListenerEvent::Rejected { .. }));
-    match events.recv_timeout(TIME).unwrap() {
+    match lifecycle::next(&events, TIME) {
         ListenerEvent::Failure { phase, error, .. } => {
             assert_eq!(phase, Phase::Handshake);
             assert_eq!(error.kind(), ErrorKind::TimedOut);
@@ -1083,7 +1086,7 @@ fn a_connection_budget_that_ends_a_handshake_is_named() {
             )
         };
         let _silent = tcp(addr);
-        match events.recv_timeout(TIME).unwrap() {
+        match lifecycle::next(&events, TIME) {
             ListenerEvent::Failure { phase, cause, .. } => {
                 assert_eq!(phase, Phase::Connection);
                 let expired = straumr_server::Cancelled::ConnectionDeadline;
@@ -1280,6 +1283,8 @@ fn a_record_that_is_not_sent_in_time_ends_a_parked_session() {
     // It is parked by then, most likely.
     thread::sleep(Duration::from_millis(50));
     let limit = Instant::now() + TIME * 2;
+    let first = events.recv_timeout(TIME);
+    assert!(matches!(first, Ok(ListenerEvent::Listening { .. })));
     let event = loop {
         let start = Instant::now();
         assert!(start < limit, "nothing is reported");
@@ -1343,7 +1348,7 @@ fn a_parked_session_over_tls_passes_on_why_its_output_failed() {
     let mut peer = connect(addr, trust(&id)).unwrap();
     peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n")
         .unwrap();
-    match events.recv_timeout(TIME).unwrap() {
+    match lifecycle::next(&events, TIME) {
         ListenerEvent::Failure { phase, cause, .. } => {
             assert_eq!(phase, Phase::Upgrade);
             assert_eq!(cause, straumr_server::FailureCause::Timeout);

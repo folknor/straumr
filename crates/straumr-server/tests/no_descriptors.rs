@@ -1,0 +1,125 @@
+//! The process may open nothing more, so no server can accept, and none can start.
+//!
+//! The limit holds for the whole process, so this file has only the one test.
+#![cfg(all(target_os = "linux", feature = "web", feature = "tokio"))]
+use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+use std::{
+    net::{SocketAddr, TcpListener},
+    sync::mpsc::{self, Receiver},
+    thread,
+    time::Duration,
+};
+use straumr_server::{
+    ListenerEvent, Streak, blocking,
+    web::{self, App, runtime},
+};
+use straumr_test_support::patience;
+
+/// What is open stays open. A few are left to the count, which is all taken: a `poll` for more
+/// sockets than the limit is refused as such.
+fn without_descriptors<T>(work: impl FnOnce() -> T) -> T {
+    let before = getrlimit(Resource::Nofile);
+    let none = Rlimit {
+        current: Some(3),
+        maximum: before.maximum,
+    };
+    setrlimit(Resource::Nofile, none).unwrap();
+    let done = work();
+    setrlimit(Resource::Nofile, before).unwrap();
+    done
+}
+
+fn recovers(events: &Receiver<ListenerEvent>, addr: SocketAddr, number: usize) {
+    let next = || events.recv_timeout(patience()).unwrap();
+    assert!(matches!(next(), ListenerEvent::Listening { .. }));
+    let socket = || {
+        use socket2::{Domain, Socket, Type};
+        Socket::new(Domain::IPV4, Type::STREAM, None).unwrap()
+    };
+    // Twice, since the end of a streak lets the next one begin.
+    for _ in 0..2 {
+        let peer = socket();
+        without_descriptors(|| {
+            peer.connect(&addr.into()).unwrap();
+            let failed = next();
+            assert!(
+                matches!(failed, ListenerEvent::AcceptRetry { listener, .. } if listener == number),
+                "{failed:?}"
+            );
+            // It tries again and says no more of it.
+            let more = events.recv_timeout(Duration::from_millis(100));
+            assert!(more.is_err(), "{more:?}");
+        });
+        match next() {
+            ListenerEvent::Recovered {
+                from: Streak::Accept { listener },
+                since_first_failure,
+            } => {
+                assert_eq!(listener, number);
+                assert!(since_first_failure >= Duration::from_millis(100));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    // There is nothing to recover from.
+    socket().connect(&addr.into()).unwrap();
+    let more = events.recv_timeout(Duration::from_millis(100));
+    assert!(more.is_err(), "{more:?}");
+}
+
+#[test]
+fn a_server_says_that_it_accepts_again_and_nothing_if_it_never_did() {
+    let bound = || {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        (listener, addr)
+    };
+
+    let (listener, addr) = bound();
+    let (tx, events) = mpsc::sync_channel(8);
+    let mut server = web::blocking::Server::new(App::default())
+        .tcp(listener)
+        .with_events(tx);
+    server.listener = 4;
+    let stop = server.shutdown_handle();
+    let serving = thread::spawn(move || server.serve().unwrap());
+    recovers(&events, addr, 4);
+    stop.shutdown();
+    serving.join().unwrap();
+
+    let (listener, addr) = bound();
+    listener.set_nonblocking(true).unwrap();
+    let (tx, events) = mpsc::sync_channel(8);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut server = runtime::Server::new(App::default()).with_events(tx);
+        server.listener = 5;
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let done = tokio::task::spawn_blocking(move || recovers(&events, addr, 5));
+        let done = async { done.await.unwrap() };
+        server.tcp(listener, done).await.unwrap();
+    });
+
+    // What wakes its accept loop is a socket too.
+    let (web, _) = bound();
+    let (small, _) = bound();
+    let ((tx, of_web), (other, of_small)) = (mpsc::sync_channel(8), mpsc::sync_channel(8));
+    let web = web::blocking::Server::new(App::default())
+        .tcp(web)
+        .with_events(tx);
+    let small = blocking::Server::from_listener(small, blocking::Config::default()).unwrap();
+    let small = small.with_events(other);
+    without_descriptors(|| {
+        use straumr_server::{BodyError, Response, blocking::Decision};
+        type Answer = Decision<fn(Result<Vec<u8>, BodyError>) -> Response>;
+        web.serve().unwrap_err();
+        let served = small.serve(|_| -> Answer { unreachable!("nobody is served") });
+        served.unwrap_err();
+    });
+    for events in [of_web, of_small] {
+        assert_eq!(events.iter().count(), 0);
+    }
+}

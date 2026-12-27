@@ -61,7 +61,10 @@ pub mod blocking;
 mod events;
 mod exchange;
 mod failure;
-pub use events::{EventSink, ListenerEvent, WaitsFor};
+pub use events::{
+    EventSink, ListenerEvent, ListenerTransport, ListensOn, Security, Streak, WaitsFor,
+    next_connection_id,
+};
 pub use exchange::{BLOCK, HandoffRefused, HeadErrors};
 #[cfg(feature = "web")]
 pub use failure::Http2Error;
@@ -274,9 +277,6 @@ pub struct Admission {
     /// and before any of these. One that has to go gets no answer, and none
     /// goes whose request the application has.
     ///
-    /// Without a queue ([`max_pending`](Self::max_pending) or
-    /// [`admission_timeout`](Self::admission_timeout) of zero) nobody waits,
-    /// and so nobody makes room. `Duration::MAX` lets only idle connections go.
     /// Free places count first. A connection that was told to go counts for at
     /// most one peer, and only for one that waited by then, since it may take
     /// its time to leave. If connections leave in another order, close by
@@ -284,6 +284,9 @@ pub struct Admission {
     /// were needed in the end, late ones among them. Their places are for
     /// those that come next, for whom nobody has to go.
     ///
+    /// Without a queue ([`max_pending`](Self::max_pending) or
+    /// [`admission_timeout`](Self::admission_timeout) of zero) nobody waits,
+    /// and so nobody makes room. `Duration::MAX` lets only idle connections go.
     pub head_grace: Duration,
     /// Backoff after a recoverable accept failure, by the time of the system.
     pub accept_retry: Duration,

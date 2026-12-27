@@ -1,5 +1,6 @@
 //! A client that leaves while the application still works on its request.
 #![cfg(all(feature = "web", feature = "tokio"))]
+mod lifecycle;
 use futures_lite::AsyncReadExt as _;
 use std::{
     io::{self, ErrorKind, Read, Write},
@@ -200,7 +201,7 @@ impl Running {
     }
     /// The one failure so far is that the client has left.
     fn left(&self, phase: Phase, end: End) {
-        has_left(&self.events.recv_timeout(LONG).unwrap(), phase, end);
+        has_left(&lifecycle::next(&self.events, LONG), phase, end);
     }
 }
 fn has_left(event: &ListenerEvent, phase: Phase, end: End) {
@@ -449,7 +450,7 @@ fn a_pending_handler_is_dropped_when_the_client_leaves() {
             if does == Does::SpinsAfterRead {
                 continue;
             }
-            let mut event = server.events.recv_timeout(LONG).unwrap();
+            let mut event = lifecycle::next(&server.events, LONG);
             // That it was too long is another matter than the client's leaving, if
             // somebody has found out before that.
             if does == Does::FailsElsewhere
@@ -459,7 +460,7 @@ fn a_pending_handler_is_dropped_when_the_client_leaves() {
                     ..
                 } = event
             {
-                event = server.events.recv_timeout(LONG).unwrap();
+                event = lifecycle::next(&server.events, LONG);
             }
             has_left(&event, Phase::Handler, end);
         }
@@ -686,7 +687,7 @@ fn a_handler_on_a_blocking_stream_ends_with_the_connection() {
             let mut peer = server.connect();
             peer.write_all(request).unwrap();
             wait(&mut dropped, &format!("{mode:?}"));
-            let event = server.events.recv_timeout(LONG).unwrap();
+            let event = lifecycle::next(&server.events, LONG);
             let ListenerEvent::Failure { phase, cause, .. } = event else {
                 panic!("no failure");
             };
@@ -1072,8 +1073,7 @@ fn a_client_that_leaves_tls_ends_its_request() {
             std::thread::sleep(Duration::from_millis(50));
             peer.close().unwrap();
             wait(&mut dropped, &format!("{version:?} {body:?}"));
-            let ListenerEvent::Failure { phase, cause, .. } = events.recv_timeout(LONG).unwrap()
-            else {
+            let ListenerEvent::Failure { phase, cause, .. } = lifecycle::next(&events, LONG) else {
                 panic!("no failure");
             };
             let left = Cancelled::PeerDisconnected(ErrorKind::ConnectionAborted);
@@ -1154,7 +1154,7 @@ fn a_client_that_leaves_tls_has_left() {
             below.shutdown(Shutdown::Write).unwrap();
         }
         wait(&mut dropped, &format!("{blocking} {clean}"));
-        let ListenerEvent::Failure { phase, cause, .. } = events.recv_timeout(LONG).unwrap() else {
+        let ListenerEvent::Failure { phase, cause, .. } = lifecycle::next(&events, LONG) else {
             panic!("no failure");
         };
         let left = Cancelled::PeerDisconnected(ErrorKind::ConnectionAborted);

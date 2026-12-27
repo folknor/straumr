@@ -4,9 +4,9 @@
 use super::endpoint::{Bell, Endpoint, Security, Source};
 use super::*;
 use crate::{
-    ListenerError, ListenerEvent, Peer, WaitsFor,
-    admission::{AdmissionQueue, Demand, Places, Stage},
-    events::Counts,
+    ListenerError, ListenerEvent, Peer, Streak, WaitsFor,
+    admission::{AcceptBackoff, AdmissionQueue, Demand, Places, Stage},
+    events::{Counts, Failing, next_connection_id},
 };
 use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::sync::{
@@ -364,6 +364,10 @@ impl ShutdownHandle {
         state.stopped() || state.places.evicted(id)
     }
 
+    /// The number of this server in the process-wide diagnostics.
+    pub fn server(&self) -> u64 {
+        self.0.counts.server()
+    }
     pub fn active(&self) -> usize {
         self.lock().places.len()
     }
@@ -551,7 +555,10 @@ pub(crate) struct Events {
 }
 impl Default for Events {
     fn default() -> Self {
-        let stop = ShutdownHandle(Arc::default());
+        let stop = ShutdownHandle(Arc::new(Shared {
+            counts: Arc::new(Counts::of_server()),
+            ..Shared::default()
+        }));
         let sink = EventSink::counting(Arc::clone(&stop.0.counts));
         Self { stop, sink }
     }
@@ -854,6 +861,7 @@ pub struct Server {
     config: Config,
     events: Events,
     security: Security,
+    number: usize,
 }
 
 impl Server {
@@ -879,7 +887,16 @@ impl Server {
             config,
             events,
             security: Security::Plain,
+            number: 0,
         })
+    }
+
+    /// The number of the listener in events and errors, which is zero otherwise. It tells
+    /// this server from others whose events go to the same place.
+    #[must_use]
+    pub fn with_listener(mut self, number: usize) -> Self {
+        self.number = number;
+        self
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -892,6 +909,8 @@ impl Server {
     /// Attach a bounded channel. A slow or departed consumer loses events
     /// without blocking acceptance or shutdown. Surviving connections keep
     /// senders alive. Without a channel only the process-wide diagnostics hear.
+    /// Give each server a channel of its own: an event that is not about a connection does not
+    /// say whose it is.
     #[must_use]
     pub fn with_events(mut self, tx: mpsc::SyncSender<ListenerEvent>) -> Self {
         self.events = self.events.with_channel(tx);
@@ -931,7 +950,7 @@ impl Server {
     {
         // Both constructors validated the immutable listener configuration.
         let (listen, config) = self.into_listener();
-        listen.serve(move |slot, origin| {
+        listen.ready()?.serve(move |slot, origin| {
             let mut driver =
                 Driver::new(config.clone(), origin.start, Some(slot), Whose::default());
             match Transport::open(&driver.io, slot, config.admission.handshake_timeout, false) {
@@ -952,6 +971,7 @@ impl Server {
         let config = self.config;
         let listen = Listen {
             sources: vec![Source::Tcp(self.listener, self.security)],
+            first: self.number,
             events: self.events,
             transport: config.transport.clone(),
             admission: config.admission,
@@ -963,8 +983,8 @@ impl Server {
 
 /// Where a connection came from.
 pub(crate) struct Origin {
-    /// Index of the listener.
-    pub source: usize,
+    /// Its number, which need not be its place among those of the server.
+    pub listener: usize,
     pub peer: Peer,
     pub start: Instant,
 }
@@ -979,6 +999,8 @@ struct Waiting {
 /// so they share the admission limit, the IDs and the drain.
 pub(crate) struct Listen {
     pub sources: Vec<Source>,
+    /// The number of the first of them.
+    pub first: usize,
     pub events: Events,
     pub transport: crate::TransportConfig,
     pub admission: crate::Admission,
@@ -987,23 +1009,62 @@ pub(crate) struct Listen {
     pub behind: Box<dyn std::any::Any + Send>,
 }
 
+/// A [`Listen`] that nothing can keep from listening any more. It owns the bell until it
+/// serves: a stop from before that has left word in the registry.
+pub(crate) struct Ready {
+    listen: Listen,
+    wake: Arc<Bell>,
+}
+
 impl Listen {
+    /// Everything that can fail. A server that does not come this far has nothing to report,
+    /// neither what goes wrong for it nor its end.
+    pub fn ready(self) -> io::Result<Ready> {
+        let prepared = || {
+            for (source, bound) in self.sources.iter().enumerate() {
+                bound
+                    .prepare()
+                    .map_err(|e| ListenerError::wrap(self.first + source, "get ready", e))?;
+            }
+            Bell::new()
+        };
+        match prepared() {
+            Ok(wake) => Ok(Ready {
+                listen: self,
+                wake: Arc::new(wake),
+            }),
+            Err(error) => {
+                self.events.stop.shutdown();
+                Err(error)
+            }
+        }
+    }
+}
+
+impl Ready {
     /// Run until stopped, then drain. Returns the connections left over.
     /// Each connection gets a thread for `run` and then for what that returns,
     /// which may take the slot along to other threads: this one has let go of
     /// it by then. The last to hold it reports a panic, so nobody else may.
     pub fn serve<N: FnOnce()>(
-        mut self,
+        self,
         run: impl Fn(&Arc<Slot>, Origin) -> N + Send + Sync + 'static,
     ) -> io::Result<usize> {
-        let stop = self.events.stop.clone();
-        let guard = Guard(self.events.clone());
-        let result = self.accept(run);
+        let Self { mut listen, wake } = self;
+        let stop = listen.events.stop.clone();
+        let guard = Guard(listen.events.clone());
+        let on = listen.sources.iter().enumerate();
+        let listeners = on
+            .map(|(source, bound)| bound.listens_on(listen.first + source))
+            .collect();
+        guard.0.sink.emit(ListenerEvent::Listening { listeners });
+        *stop.0.accept_wake.lock() = Some(Arc::clone(&wake));
+        let result = listen.accept(run, &wake);
         drop(stop.0.accept_wake.lock().take());
         stop.shutdown();
-        let Self {
+        let Listen {
             sources, behind, ..
-        } = self;
+        } = listen;
         drop(sources);
         stop.publish(&guard.0.sink);
         // A path is removed only if nobody listens there.
@@ -1014,13 +1075,16 @@ impl Listen {
         guard.0.sink.emit(ListenerEvent::Drained { survivors });
         result.map(|()| survivors)
     }
+}
 
+impl Listen {
     fn accept<N: FnOnce()>(
         &mut self,
         run: impl Fn(&Arc<Slot>, Origin) -> N + Send + Sync + 'static,
+        wake: &Arc<Bell>,
     ) -> io::Result<()> {
         let mut waiting = AdmissionQueue::new(self.admission, self.transport.connection_timeout);
-        let result = self.accept_loop(&Arc::new(run), &mut waiting);
+        let result = self.accept_loop(&Arc::new(run), &mut waiting, wake);
         for peer in waiting.drain() {
             self.reject(peer.id, &peer.origin);
         }
@@ -1031,32 +1095,21 @@ impl Listen {
         &mut self,
         run: &Arc<impl Fn(&Arc<Slot>, Origin) -> N + Send + Sync + 'static>,
         waiting: &mut AdmissionQueue<Waiting>,
+        wake: &Arc<Bell>,
     ) -> io::Result<()> {
-        for (source, bound) in self.sources.iter().enumerate() {
-            bound
-                .prepare()
-                .map_err(|e| ListenerError::wrap(source, "get ready", e))?;
-        }
         let stop = &self.events.stop;
-        let mut id = 0u64;
         // Keep indices stable for queued peers and workers. Unix path
         // guards stay in behind until the whole set has closed.
         let mut sources: Vec<_> = std::mem::take(&mut self.sources)
             .into_iter()
-            .map(|bound| Some((bound, crate::admission::AcceptBackoff::default())))
+            .map(|bound| Some((bound, AcceptBackoff::default(), Failing::default())))
             .collect();
         let mut live = sources.len();
-        let wake = {
-            let wake = Arc::new(Bell::new()?);
-            *stop.0.accept_wake.lock() = Some(Arc::clone(&wake));
-            wake
-        };
         let mut timer = Timer::new(
             Arc::clone(stop.clock()),
-            Arc::new(Rings(Arc::clone(&wake))).into(),
+            Arc::new(Rings(Arc::clone(wake))).into(),
         );
-        // A wait has failed, and none has succeeded since.
-        let mut failing = false;
+        let mut waits = Failing::default();
         while !stop.lock().stopped() {
             loop {
                 // Counted first: that may wait for a lock, and nobody whose
@@ -1081,7 +1134,8 @@ impl Listen {
             let mut quiet = true;
             // One peer from each listener in turn, so none starves another.
             for (source, state) in sources.iter_mut().enumerate() {
-                let Some((bound, retry)) = state else {
+                let listener = self.first + source;
+                let Some((bound, retry, accepts)) = state else {
                     continue;
                 };
                 // real-time: what the system had run out of comes back by its own.
@@ -1093,8 +1147,8 @@ impl Listen {
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                     Err(error) if retryable_accept(&error) => {
                         // real-time: as above.
-                        if retry.fail(Instant::now(), self.admission.accept_retry) {
-                            let listener = source;
+                        retry.fail(Instant::now(), self.admission.accept_retry);
+                        if accepts.failed() {
                             let event = ListenerEvent::AcceptRetry { listener, error };
                             self.events.sink.emit(event);
                         }
@@ -1106,26 +1160,30 @@ impl Listen {
                         // refused connect alone cannot test this drop.
                         *state = None;
                         self.events.sink.emit(ListenerEvent::AcceptFailed {
-                            listener: source,
+                            listener,
                             kind: error.kind(),
                         });
                         // One broken socket does not take down the others.
                         // The event says that it is gone.
                         live -= 1;
                         if live == 0 {
-                            return Err(ListenerError::wrap(source, "accept", error));
+                            return Err(ListenerError::wrap(listener, "accept", error));
                         }
                         continue;
                     }
                 };
                 quiet = false;
-                *retry = crate::admission::AcceptBackoff::default();
-                id = id.wrapping_add(1);
+                *retry = AcceptBackoff::default();
+                let id = next_connection_id();
+                // Before the report, which is none of the peer's time.
                 let origin = Origin {
-                    source,
+                    listener,
                     peer,
                     start: stop.now(),
                 };
+                if let Some(event) = accepts.succeeded(Streak::Accept { listener }) {
+                    self.events.sink.emit(event);
+                }
                 let origin_start = origin.start;
                 let mut next = Some(Waiting { id, socket, origin });
                 if waiting.is_empty() {
@@ -1144,14 +1202,14 @@ impl Listen {
                 let backoff = sources
                     .iter()
                     .flatten()
-                    .filter_map(|(_, retry)| retry.until(now))
+                    .filter_map(|(_, retry, _)| retry.until(now))
                     .min();
                 let wait = timer.wait(end);
                 let ready_sources = sources
                     .iter()
                     .flatten()
-                    .filter(|(_, retry)| retry.until(now).is_none())
-                    .map(|(bound, _)| bound);
+                    .filter(|(_, retry, _)| retry.until(now).is_none())
+                    .map(|(bound, ..)| bound);
                 use rustix::event::{PollFd, PollFlags, poll};
                 let mut fds = Vec::with_capacity(live + 1);
                 fds.push(PollFd::new(&wake.0, PollFlags::IN));
@@ -1162,7 +1220,12 @@ impl Listen {
                 };
                 let limit = super::endpoint::timespec(timeout);
                 match poll(&mut fds, Some(&limit)) {
-                    Ok(_) => failing = false,
+                    Ok(_) => {
+                        let waited = Streak::Wait(WaitsFor::Listeners);
+                        if let Some(event) = waits.succeeded(waited) {
+                            self.events.sink.emit(event);
+                        }
+                    }
                     // That says nothing of the next one.
                     Err(rustix::io::Errno::INTR) => {}
                     Err(error) => {
@@ -1173,7 +1236,7 @@ impl Listen {
                             sink.emit(ListenerEvent::PollWaitFatal { kind });
                             return Err(error);
                         }
-                        if !std::mem::replace(&mut failing, true) {
+                        if waits.failed() {
                             let waits_for = WaitsFor::Listeners;
                             sink.emit(ListenerEvent::PollWaitFailed { waits_for, error });
                         }
@@ -1195,7 +1258,7 @@ impl Listen {
 
     fn reject(&self, id: u64, origin: &Origin) {
         let sink = &self.events.sink;
-        sink.reject(id, origin.peer, origin.source);
+        sink.reject(id, origin.peer, origin.listener);
     }
 
     /// Start a connection. Hands the peer back while there is no slot.
@@ -1226,11 +1289,11 @@ impl Listen {
             state.places.admit(peer.id, now, entry);
         }
         let Waiting { id, socket, origin } = peer;
-        self.events.sink.accepted(id, origin.source);
+        self.events.sink.accepted(id, origin.listener);
         let whose = Whose {
             id,
             peer: origin.peer,
-            listener: origin.source,
+            listener: origin.listener,
             events: self.events.sink.weak(),
             #[cfg(feature = "web")]
             busy: None,

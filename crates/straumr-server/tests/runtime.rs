@@ -1,4 +1,5 @@
 #![cfg(all(feature = "web", feature = "tokio"))]
+mod lifecycle;
 use std::{io, time::Duration};
 use straumr_server::{
     BodyLimit, EventSink, InvalidSetting, Response,
@@ -643,10 +644,12 @@ async fn admission_waiters_expire_together_and_idle_slots_are_reused() {
     let mut app = App::default();
     let release = std::sync::Arc::new(tokio::sync::Notify::new());
     let ready = std::sync::Arc::<_>::clone(&release);
-    app.route(straumr_server::Method::GET, "/", BodyLimit(0), move |req| {
+    let asked = std::sync::atomic::AtomicBool::new(false);
+    app.route(straumr_server::Method::GET, "/", BodyLimit(0), move |_| {
         let ready = std::sync::Arc::<_>::clone(&ready);
+        let first = !asked.swap(true, std::sync::atomic::Ordering::Relaxed);
         async move {
-            if req.info.id == 1 {
+            if first {
                 let (mut tx, reply) = runtime::sse();
                 tokio::spawn(async move {
                     ready.notified().await;
@@ -819,15 +822,11 @@ fn panics(listener: usize) -> Vec<(u64, straumr_diagnostics::ServerPhase)> {
     static INSTALLED: Once = Once::new();
     INSTALLED.call_once(|| {
         straumr_diagnostics::set_observer(|event| {
-            if let Event::ServerPanicked {
-                id,
-                listener,
-                phase,
-            } = event
-            {
-                SEEN.lock().unwrap().push((listener, id, phase));
+            if let Event::ServerPanicked { connection, phase } = event {
+                let seen = (connection.listener, connection.id, phase);
+                SEEN.lock().unwrap().push(seen);
             }
-            if event == Event::ServerTaskPanicked {
+            if matches!(event, Event::ServerTaskPanicked { server: 1.. }) {
                 TASKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
         })
@@ -1556,7 +1555,7 @@ fn a_connection_does_not_outlive_a_panic_in_a_read() {
         assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
     }
     assert_eq!(String::from_utf8_lossy(&out), "");
-    let failure = failures.recv_timeout(LONG).unwrap();
+    let failure = lifecycle::next(&failures, LONG);
     assert!(
         matches!(
             &failure,
@@ -1597,7 +1596,11 @@ async fn handler_panic_reports_connection_identity() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
     let handler = straumr_diagnostics::ServerPhase::Handler;
-    assert_eq!(panics(LISTENER), [(1, handler)]);
+    let told = panics(LISTENER);
+    assert!(
+        matches!(told[..], [(1.., phase)] if phase == handler),
+        "{told:?}"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1652,7 +1655,7 @@ async fn listeners_share_admission_ids_and_idle_eviction() {
         |r| async move {
             Response::text(
                 straumr_server::FinalStatus::OK,
-                &format!("{}-{}", r.info.listener, r.info.id),
+                &format!("{}-{};", r.info.listener, r.info.id),
             )
         },
     );
@@ -1665,7 +1668,7 @@ async fn listeners_share_admission_ids_and_idle_eviction() {
     let mut idle = TcpStream::connect(a).await.unwrap();
     idle.write_all(GET).await.unwrap();
     let mut response = Vec::new();
-    while !response.ends_with(b"\r\n\r\n8-1") {
+    while !response.ends_with(b";") {
         assert_ne!(
             timeout(SHORT, idle.read_buf(&mut response))
                 .await
@@ -1684,7 +1687,13 @@ async fn listeners_share_admission_ids_and_idle_eviction() {
         .await
         .unwrap()
         .unwrap();
-    assert!(out.ends_with("\r\n\r\n9-2"), "{out}");
+    let id = |out: &str, listener: &str| {
+        let body = out.rsplit("\r\n").next().unwrap();
+        let id = body.strip_prefix(listener).expect(out);
+        id.trim_end_matches(';').parse::<u64>().unwrap()
+    };
+    let before = id(&String::from_utf8(response).unwrap(), "8-");
+    assert!(before != 0 && before < id(&out, "9-"), "{out}");
     assert_eq!(
         timeout(SHORT, idle.read(&mut [0])).await.unwrap().unwrap(),
         0
@@ -2050,11 +2059,18 @@ async fn cancelling_the_listener_reports_queued_rejections() {
     serving.abort();
     assert!(serving.await.unwrap_err().is_cancelled());
     assert_eq!(stats.rejected(), 2);
-    for (id, total) in [(3, 1), (2, 2)] {
-        assert!(matches!(
-            events.try_recv().unwrap(),
-            ListenerEvent::Rejected { id: seen, total: count, .. } if (seen, count) == (id, total)
-        ));
+    // Whoever found no room, and then whoever had waited.
+    let mut before = u64::MAX;
+    for total in [1, 2] {
+        let event = lifecycle::next(&events, Duration::ZERO);
+        let ListenerEvent::Rejected {
+            id, total: count, ..
+        } = event
+        else {
+            panic!("{event:?}")
+        };
+        assert!(count == total && id < before);
+        before = id;
     }
 }
 
@@ -2137,7 +2153,9 @@ async fn a_unix_client_that_reads_no_more_is_found_without_any_timeout() {
                     .unwrap();
                 timeout(LONG, async {
                     loop {
-                        if let Ok(event) = events.try_recv() {
+                        if let Ok(event) = events.try_recv()
+                            && !matches!(event, ListenerEvent::Listening { .. })
+                        {
                             return event;
                         }
                         sleep(Duration::from_millis(5)).await;

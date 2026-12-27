@@ -17,15 +17,34 @@ use crate::{
 use std::sync::atomic::AtomicUsize;
 use std::{
     fmt, io,
+    net::SocketAddr,
     sync::{
         Arc, Weak,
         atomic::{AtomicU64, Ordering},
-        mpsc::SyncSender,
+        mpsc::{SyncSender, TrySendError},
     },
+    time::{Duration, Instant},
 };
+/// Between a listener and HTTP, in [`ListensOn`].
+pub use straumr_diagnostics::ServerSecurity as Security;
+/// What a server has recovered from, in [`ListenerEvent::Recovered`].
+pub use straumr_diagnostics::ServerStreak as Streak;
+/// What the server could not wait for, in [`ListenerEvent::PollWaitFailed`].
+pub use straumr_diagnostics::ServerWaitsFor as WaitsFor;
 
-/// Best-effort reports. On a listener the IDs start at one and include
-/// rejected accepts.
+/// The number for one more connection. The servers of this crate number theirs in this way, a
+/// peer that is rejected as well, so no two connections of a process have the same one. Take
+/// one for the `id` of a connection that you have accepted yourself, and it is told from
+/// theirs in the diagnostics and in the log of an application that several of them share.
+///
+/// The first is one. Zero is for what has no connection.
+pub fn next_connection_id() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    count(&LAST)
+}
+
+/// Best-effort reports. The `id` of a connection is from [`next_connection_id`], or
+/// whatever the caller of a `serve_connection` gave it.
 ///
 /// Debug output includes peer addresses, which may be personal data. The
 /// process-wide diagnostics omit these addresses.
@@ -43,11 +62,9 @@ pub enum ListenerEvent {
         listener: usize,
         kind: io::ErrorKind,
     },
-    /// Once per listener and streak until a successful accept.
-    AcceptRetry {
-        listener: usize,
-        error: io::Error,
-    },
+    /// Once per listener and streak until a successful accept, which is told as
+    /// [`Recovered`](Self::Recovered).
+    AcceptRetry { listener: usize, error: io::Error },
     /// Something failed that the server has answered, or that ended the
     /// connection.
     Failure {
@@ -66,6 +83,21 @@ pub enum ListenerEvent {
     },
     LingerLimit {
         id: u64,
+        peer: Peer,
+        listener: usize,
+    },
+    /// The server is ready to accept on all of its listeners, which are these. A stop can
+    /// follow at once. Do not wait for this without a limit: it gets lost if the channel has no
+    /// room, as any event does, and there is none if the server cannot start.
+    Listening { listeners: Vec<ListensOn> },
+    /// What was told as [`AcceptRetry`](Self::AcceptRetry) or
+    /// [`PollWaitFailed`](Self::PollWaitFailed) has succeeded again.
+    Recovered {
+        from: Streak,
+        /// From the first failure to this success, by the time of the system. That need not
+        /// be how long nothing worked: a listener has a success to show only once somebody
+        /// connects.
+        since_first_failure: Duration,
     },
     /// A request was turned away since there was no room for it: a handler or a layer has
     /// come back with a [`Refusal`](crate::web::Refusal), its body has found no worker, or
@@ -87,63 +119,77 @@ pub enum ListenerEvent {
     },
     /// The system gives this server no thread for its connections and its synchronous
     /// work. Whoever needed it is refused, or waits and tries again. Once per streak,
-    /// until a thread has started again.
+    /// until a thread has started again, which is not told.
     #[cfg(feature = "web")]
-    NoThread {
-        kind: io::ErrorKind,
-    },
+    NoThread { kind: io::ErrorKind },
     /// The system could not wait for these, and the server tries again after a pause.
-    /// Once per streak, until a wait has succeeded.
+    /// Once per streak, until a wait has succeeded, which is told as
+    /// [`Recovered`](Self::Recovered).
     PollWaitFailed {
         waits_for: WaitsFor,
         error: io::Error,
     },
     /// The system cannot wait for the listeners, and never will. The server ends with
     /// this error.
-    PollWaitFatal {
-        kind: io::ErrorKind,
-    },
+    PollWaitFatal { kind: io::ErrorKind },
     /// The system does not watch the sockets of parked connections. Such a connection is
     /// looked at now and then instead. Once per streak, until a socket was taken
-    /// again: `id` is the connection that began it, and others can be affected.
+    /// again, which is not told: `id` is the connection that began it, and others can be
+    /// affected.
     #[cfg(feature = "web")]
-    PollRegistrationFailed {
-        id: u64,
-        error: io::Error,
-    },
+    PollRegistrationFailed { id: u64, error: io::Error },
     /// These connections, which had nothing to do or were slow with a request, have to
     /// close, since other peers wait for a place. That is no failure of theirs.
-    Evicted {
-        ids: Vec<u64>,
-    },
+    Evicted { ids: Vec<u64> },
     /// The server takes nobody any more. With `forced` it cuts off whoever is left as
     /// well: it was aborted, the time for the drain is over, or whatever ran it was dropped
     /// or has panicked. A stop that is forced later is told twice, in this order.
     ///
     /// A server that was stopped before it began to listen says so once it does.
-    Stopping {
-        forced: bool,
-    },
+    Stopping { forced: bool },
     /// The server waits no longer for its connections, of which this many were left. That is
     /// how it was at that moment: some may be about to end, and what still runs can have
     /// more to report. There is none from a server whose run was dropped or has panicked.
-    Drained {
-        survivors: usize,
-    },
+    Drained { survivors: usize },
     /// The task of a connection has panicked outside of anything that is told as
     /// [`Panicked`](Self::Panicked), such as in the `Drop` of what it held.
     #[cfg(feature = "tokio")]
     TaskPanicked,
 }
-/// What the server could not wait for, in [`ListenerEvent::PollWaitFailed`].
+/// One listener, in [`ListenerEvent::Listening`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum WaitsFor {
-    /// New connections. Nobody is accepted meanwhile.
-    Listeners,
-    /// The connections that are parked without a thread. Their input is not noticed
-    /// meanwhile, but their times are.
-    Connections,
+pub struct ListensOn {
+    /// Its number, as in the other events and in `web::ContextInfo::listener`.
+    pub listener: usize,
+    pub transport: ListenerTransport,
+    pub security: Security,
+}
+/// What a listener listens on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ListenerTransport {
+    Tcp {
+        /// `None` if the system does not say.
+        address: Option<SocketAddr>,
+    },
+    Unix,
+}
+impl ListensOn {
+    fn diagnostic(&self, server: u64) -> straumr_diagnostics::Event {
+        use straumr_diagnostics::ServerTransport;
+        straumr_diagnostics::Event::ServerListening {
+            server,
+            listener: self.listener,
+            transport: match self.transport {
+                ListenerTransport::Tcp { address } => ServerTransport::Tcp {
+                    port: address.map(|address| address.port()),
+                },
+                ListenerTransport::Unix => ServerTransport::Unix,
+            },
+            security: self.security,
+        }
+    }
 }
 impl fmt::Debug for ListenerEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -198,7 +244,24 @@ impl fmt::Debug for ListenerEvent {
                 .field("listener", listener)
                 .field("phase", phase)
                 .finish(),
-            Self::LingerLimit { id } => f.debug_struct("LingerLimit").field("id", id).finish(),
+            Self::LingerLimit { id, peer, listener } => f
+                .debug_struct("LingerLimit")
+                .field("id", id)
+                .field("peer", peer)
+                .field("listener", listener)
+                .finish(),
+            Self::Listening { listeners } => f
+                .debug_struct("Listening")
+                .field("listeners", listeners)
+                .finish(),
+            Self::Recovered {
+                from,
+                since_first_failure,
+            } => f
+                .debug_struct("Recovered")
+                .field("from", from)
+                .field("since_first_failure", since_first_failure)
+                .finish(),
             #[cfg(feature = "web")]
             Self::Refused {
                 id,
@@ -244,15 +307,45 @@ impl fmt::Debug for ListenerEvent {
     }
 }
 impl ListenerEvent {
-    fn diagnostic(&self) -> straumr_diagnostics::Event {
-        use straumr_diagnostics::Event;
-        match self {
-            Self::Rejected { id, .. } => Event::ServerRejected { id: *id },
+    /// Tell the process-wide diagnostics, for this server.
+    fn report(&self, server: u64) {
+        if let Self::Listening { listeners } = self {
+            for on in listeners {
+                straumr_diagnostics::report!(on.diagnostic(server));
+            }
+        } else if straumr_diagnostics::REPORTING
+            && let Some(event) = self.diagnostic(server)
+        {
+            straumr_diagnostics::report!(event);
+        }
+    }
+    /// The one event that says the same, if there is one.
+    fn diagnostic(&self, server: u64) -> Option<straumr_diagnostics::Event> {
+        use straumr_diagnostics::{Event, ServerConnection};
+        let connection = |id: &u64, listener: &usize| ServerConnection {
+            server,
+            id: *id,
+            listener: *listener,
+        };
+        Some(match self {
+            // One for each listener, see `report`.
+            Self::Listening { .. } => return None,
+            // Whatever has tried to start it has reported that, every time.
+            #[cfg(feature = "web")]
+            Self::NoThread { .. } => return None,
+            Self::Rejected { id, listener, .. } => Event::ServerRejected {
+                connection: connection(id, listener),
+            },
             Self::AcceptFailed { listener, kind } => Event::ServerAcceptFailed {
+                server,
                 listener: *listener,
                 kind: *kind,
             },
-            Self::AcceptRetry { error, .. } => Event::ServerAcceptRetry { kind: error.kind() },
+            Self::AcceptRetry { listener, error } => Event::ServerAcceptRetry {
+                server,
+                listener: *listener,
+                kind: error.kind(),
+            },
             Self::Failure {
                 id,
                 listener,
@@ -261,9 +354,8 @@ impl ListenerEvent {
                 error,
                 ..
             } => Event::ServerFailed {
+                connection: connection(id, listener),
                 cause: cause.diagnostic(),
-                id: *id,
-                listener: *listener,
                 phase: *phase,
                 kind: error.kind(),
             },
@@ -273,11 +365,20 @@ impl ListenerEvent {
                 phase,
                 ..
             } => Event::ServerPanicked {
-                id: *id,
-                listener: *listener,
+                connection: connection(id, listener),
                 phase: *phase,
             },
-            Self::LingerLimit { id } => Event::ServerLingerLimit { id: *id },
+            Self::LingerLimit { id, listener, .. } => Event::ServerLingerLimit {
+                connection: connection(id, listener),
+            },
+            Self::Recovered {
+                from,
+                since_first_failure,
+            } => Event::ServerRecovered {
+                server,
+                from: *from,
+                since_first_failure: *since_first_failure,
+            },
             #[cfg(feature = "web")]
             Self::Refused {
                 id,
@@ -285,43 +386,92 @@ impl ListenerEvent {
                 refusal,
                 ..
             } => Event::ServerRefused {
-                id: *id,
-                listener: *listener,
+                connection: connection(id, listener),
                 cause: refusal.diagnostic(),
             },
-            // Reported by whatever has tried to start it, see `WeakSink::no_thread`.
-            #[cfg(feature = "web")]
-            Self::NoThread { kind } => Event::ThreadStartFailed {
-                name: "worker",
+            Self::PollWaitFailed { waits_for, error } => Event::ServerPollWaitFailed {
+                server,
+                waits_for: *waits_for,
+                kind: error.kind(),
+            },
+            Self::PollWaitFatal { kind } => Event::ServerPollWaitFatal {
+                server,
                 kind: *kind,
             },
-            Self::PollWaitFailed { error, .. } => {
-                Event::ServerPollWaitFailed { kind: error.kind() }
-            }
-            Self::PollWaitFatal { kind } => Event::ServerPollWaitFatal { kind: *kind },
             #[cfg(feature = "web")]
             Self::PollRegistrationFailed { id, error } => Event::ServerPollRegistrationFailed {
+                server,
                 id: *id,
                 kind: error.kind(),
             },
-            Self::Evicted { ids } => Event::ServerEvicted { count: ids.len() },
-            Self::Stopping { forced } => Event::ServerStopping { forced: *forced },
+            Self::Evicted { ids } => Event::ServerEvicted {
+                server,
+                count: ids.len(),
+            },
+            Self::Stopping { forced } => Event::ServerStopping {
+                server,
+                forced: *forced,
+            },
             Self::Drained { survivors } => Event::ServerDrained {
+                server,
                 survivors: *survivors,
             },
             #[cfg(feature = "tokio")]
-            Self::TaskPanicked => Event::ServerTaskPanicked,
-        }
+            Self::TaskPanicked => Event::ServerTaskPanicked { server },
+        })
     }
 }
 
-/// What a server counts whether anybody hears its events or not.
+/// Tries that fail one after the other. Only whoever makes them has this, so that the end is
+/// never told before the beginning.
+#[derive(Default)]
+pub(crate) struct Failing(Option<Instant>);
+impl Failing {
+    /// Whether this is the first one.
+    pub fn failed(&mut self) -> bool {
+        let first = self.0.is_none();
+        // real-time: what the system refuses comes back by its own.
+        self.0.get_or_insert_with(Instant::now);
+        first
+    }
+    /// One has succeeded. What there is to tell of that, if any had failed.
+    pub fn succeeded(&mut self, from: Streak) -> Option<ListenerEvent> {
+        let first = self.0.take()?;
+        Some(ListenerEvent::Recovered {
+            from,
+            // real-time: as above.
+            since_first_failure: Instant::now().saturating_duration_since(first),
+        })
+    }
+}
+
+/// What a server counts whether anybody hears its events or not, and which one it is. The
+/// default is that of no server.
 #[derive(Default)]
 pub(crate) struct Counts {
+    server: u64,
     pub rejected: AtomicU64,
     #[cfg(feature = "web")]
     pub refused: AtomicU64,
+    /// Events that got nowhere, for whatever reason.
     pub dropped: AtomicU64,
+    /// Those of them that found the channel full. This has to be a count of its own: a
+    /// receiver can leave between a send that finds no room and its counting, and others that
+    /// find nobody there would take the first number from it.
+    full: AtomicU64,
+}
+impl Counts {
+    /// Those of a server, which this gives its number.
+    pub fn of_server() -> Self {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        Self {
+            server: count(&LAST),
+            ..Self::default()
+        }
+    }
+    pub fn server(&self) -> u64 {
+        self.server
+    }
 }
 /// One more of them, and how many that makes.
 fn count(counter: &AtomicU64) -> u64 {
@@ -329,13 +479,38 @@ fn count(counter: &AtomicU64) -> u64 {
 }
 
 type Channel = SyncSender<ListenerEvent>;
-/// A receiver that is slow or gone loses it.
-fn send(channel: &Channel, counts: Option<&Counts>, event: ListenerEvent) {
-    if channel.try_send(event).is_err()
-        && let Some(counts) = counts
-    {
-        count(&counts.dropped);
+/// The channel was full, and it is time to say so.
+#[must_use]
+pub(crate) struct Loss {
+    server: u64,
+    total: u64,
+}
+impl Loss {
+    /// This can run a logger of the application's, so not under a lock.
+    pub fn report(self) {
+        let Self { server, total } = self;
+        straumr_diagnostics::report!(straumr_diagnostics::Event::ServerEventsDropped {
+            server,
+            total
+        });
     }
+}
+/// A receiver that is slow or gone loses it. That it is slow is told for the first loss, and
+/// then each time that their number has doubled: whoever falls behind for good is told of it
+/// a few times and not with every event. That it is gone is the application's own doing, and
+/// told would be a warning at the end of nearly every server.
+fn send(channel: &Channel, counts: Option<&Counts>, event: ListenerEvent) -> Option<Loss> {
+    let refused = channel.try_send(event).err()?;
+    let counts = counts?;
+    count(&counts.dropped);
+    let TrySendError::Full(_) = refused else {
+        return None;
+    };
+    let total = count(&counts.full);
+    total.is_power_of_two().then_some(Loss {
+        server: counts.server,
+        total,
+    })
 }
 /// Where a driver of a single connection, such as
 /// [`blocking::serve_connection`](crate::blocking::serve_connection), reports
@@ -382,9 +557,11 @@ impl EventSink {
         self.counts.refused.load(Ordering::Relaxed)
     }
     pub(crate) fn emit(&self, event: ListenerEvent) {
-        straumr_diagnostics::report!(event.diagnostic());
-        if let Some(channel) = &self.channel {
-            send(channel, Some(&self.counts), event);
+        event.report(self.counts.server);
+        if let Some(channel) = &self.channel
+            && let Some(loss) = send(channel, Some(&self.counts), event)
+        {
+            loss.report();
         }
     }
     /// A peer that got no place on the server.
@@ -401,7 +578,13 @@ impl EventSink {
     /// connection that nothing is wrong with, and in a channel with little room they would
     /// take that of the failures.
     pub(crate) fn accepted(&self, id: u64, listener: usize) {
-        straumr_diagnostics::report!(straumr_diagnostics::Event::ServerAccepted { id, listener });
+        straumr_diagnostics::report!(straumr_diagnostics::Event::ServerAccepted {
+            connection: straumr_diagnostics::ServerConnection {
+                server: self.counts.server,
+                id,
+                listener,
+            },
+        });
     }
     /// Connections that have to make room, if there are any.
     pub(crate) fn evicted(&self, ids: Vec<u64>) {
@@ -441,20 +624,20 @@ impl WeakSink {
         Hold(self.channel())
     }
     pub fn emit(&self, event: ListenerEvent) {
-        straumr_diagnostics::report!(event.diagnostic());
-        self.send(event);
-    }
-    fn send(&self, event: ListenerEvent) {
-        if let Some(channel) = self.channel() {
-            send(&channel, self.counts.as_deref(), event);
+        event.report(self.counts.as_ref().map_or(0, |counts| counts.server));
+        if let Some(loss) = self.send(event) {
+            loss.report();
         }
+    }
+    fn send(&self, event: ListenerEvent) -> Option<Loss> {
+        send(&*self.channel()?, self.counts.as_deref(), event)
     }
     /// For the channel alone: the diagnostics hear of each thread that is refused, from
     /// whatever has tried to start it. This runs nobody else's code, so it can be called
-    /// under a lock.
+    /// under a lock. What it gives has to be reported outside of that.
     #[cfg(feature = "web")]
-    pub fn no_thread(&self, kind: io::ErrorKind) {
-        self.send(ListenerEvent::NoThread { kind });
+    pub fn no_thread(&self, kind: io::ErrorKind) -> Option<Loss> {
+        self.send(ListenerEvent::NoThread { kind })
     }
 }
 
@@ -538,7 +721,11 @@ impl Whose {
         });
     }
     pub fn linger_limit(&self) {
-        self.events.emit(ListenerEvent::LingerLimit { id: self.id });
+        self.events.emit(ListenerEvent::LingerLimit {
+            id: self.id,
+            peer: self.peer,
+            listener: self.listener,
+        });
     }
     /// For work that may outlast the connection. Ask while that is there: a
     /// worker could find the channel closed.
@@ -581,7 +768,10 @@ fn dropped_events_counts_each_send_after_receiver_drop() {
     drop(rx);
     assert_eq!(sink.dropped_events(), 0);
     for id in 1..=2 {
-        sink.emit(ListenerEvent::LingerLimit { id });
+        sink.emit(ListenerEvent::AcceptFailed {
+            listener: 0,
+            kind: io::ErrorKind::Other,
+        });
         assert_eq!(sink.dropped_events(), id);
     }
 }
@@ -593,12 +783,47 @@ fn fatal_accept_keeps_listener_and_kind() {
         listener: 3,
         kind: io::ErrorKind::InvalidInput,
     };
+    let told = event.diagnostic(7).unwrap();
     assert!(matches!(
-        event.diagnostic(),
+        told,
         Event::ServerAcceptFailed {
+            server: 7,
             listener: 3,
             kind: io::ErrorKind::InvalidInput,
         }
     ));
-    assert_eq!(event.diagnostic().level(), Level::Error);
+    assert_eq!(told.level(), Level::Error);
+}
+
+/// However many find nobody there first, a loss by a full channel is the first of its kind.
+#[test]
+fn a_full_channel_is_told_at_each_doubling_and_one_without_a_reader_never() {
+    let counts = Counts::of_server();
+    let (tx, rx) = std::sync::mpsc::sync_channel(0);
+    let (gone, _) = std::sync::mpsc::sync_channel(1);
+    let event = || ListenerEvent::Stopping { forced: false };
+    let mut told = Vec::new();
+    for _ in 0..9 {
+        assert!(send(&gone, Some(&counts), event()).is_none());
+        if let Some(loss) = send(&tx, Some(&counts), event()) {
+            assert_eq!(loss.server, counts.server());
+            told.push(loss.total);
+        }
+    }
+    drop(rx);
+    assert_eq!(told, [1, 2, 4, 8]);
+    assert_eq!(counts.dropped.load(Ordering::Relaxed), 18);
+}
+
+#[test]
+fn only_a_streak_has_an_end() {
+    let from = Streak::Wait(WaitsFor::Listeners);
+    let mut failing = Failing::default();
+    for _ in 0..2 {
+        assert!(failing.succeeded(from).is_none());
+        assert!(failing.failed());
+        assert!(!failing.failed());
+        let ended = failing.succeeded(from);
+        assert!(matches!(ended, Some(ListenerEvent::Recovered { from: told, .. }) if told == from));
+    }
 }

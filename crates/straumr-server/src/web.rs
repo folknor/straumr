@@ -113,11 +113,14 @@ pub struct ContextInfo {
     // one's own begins with.
     pub clocks: crate::Clocks,
     pub peer: Peer,
+    /// The servers of this crate give each connection a number that no other has in this
+    /// process, so it is clear also in the log of an [`App`] that several of them serve. For a
+    /// stream of your own take one from [`next_connection_id`](crate::next_connection_id).
     pub id: u64,
     /// Which listener the connection came in on, so that each can have its
-    /// own trust, such as which forwarding header to believe. On
-    /// [`blocking::Server`] it counts the listeners in the order they were
-    /// added, from zero. Tokio numbers them from `Server::listener`.
+    /// own trust, such as which forwarding header to believe. Both servers count
+    /// theirs from their field `listener`, which is zero unless you set it. Do so
+    /// where servers share an [`App`] that has to tell their listeners apart.
     pub listener: usize,
     /// True once the server stops. Set by the Tokio listeners, and by the
     /// caller of `runtime::serve_connection` that wants to stop it. A channel
