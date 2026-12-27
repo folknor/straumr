@@ -35,7 +35,7 @@ use straumr_crypto::ec::CurveId;
 use straumr_crypto::hash::{
     Digest, ExtendableOutput as _, Sha1, Sha3_256, Sha256, Sha384, Sha512, Shake128, XofReader as _,
 };
-use straumr_crypto::keys::{AnyPrivateKey, Pkcs8ReadOptions};
+use straumr_crypto::keys::{AnyPrivateKey, PrivateKeyReadOptions};
 use straumr_crypto::mlkem::{MlKem768DecapsKey, MlKem1024DecapsKey};
 use straumr_tls::tls::{
     self, ClientConfig, ClientPolicy, Connection, IssuerPolicy, NamedGroup, ProtocolVersion,
@@ -115,7 +115,7 @@ impl Identity {
         let root = read_fixture(root)?;
         let leaf = read_fixture(leaf)?;
         let key_der = read_fixture(key)?;
-        let parsed = AnyPrivateKey::from_pkcs8_der(&key_der, Pkcs8ReadOptions::new())
+        let parsed = AnyPrivateKey::from_pkcs8_der(&key_der, PrivateKeyReadOptions::new())
             .map_err(|e| format!("{}: {e:?}", key.display()))?;
         let (key, kind) = match parsed {
             AnyPrivateKey::Rsa(k) => (SigningKey::Rsa(k), "rsa"),

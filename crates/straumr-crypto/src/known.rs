@@ -9,6 +9,7 @@ pub fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
         crate::cipher::AeadError,
         crate::der::Error,
         crate::der::InvalidOidArcs,
+        crate::der::PemError,
         crate::der::pkcs8::pbes2::Error,
         crate::ec::Error,
         crate::ec::x25519::X25519Error,

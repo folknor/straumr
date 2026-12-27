@@ -68,7 +68,7 @@ make a `tls::ServerIdentity` of it first. For tests,
   none yields a usable root, and also if installed roots are asked for and cannot
   be read, even with the Mozilla roots enabled.
 - `RootCertStore::new()` starts empty; use `add_pem` / `add_der` for private
-  CAs or exact certificate pins.
+  CAs or exact certificate pins, and `add_all_pem` for a PEM text with several.
 
 `RootCertStore` does not consult the Windows certificate store or the macOS
 keychain. Enable `system-trust` and use `SystemTrust` to delegate to the

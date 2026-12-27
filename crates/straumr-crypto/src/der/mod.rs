@@ -13,9 +13,10 @@ pub use writer::encode_unsigned;
 
 pub use algorithm::{AlgorithmIdentifier, algorithm_identifier, algorithm_identifier_with};
 pub use oid::{InvalidOidArcs, Oid, OidBuf};
+pub(crate) use pem::only_private_key;
 pub use pem::{
-    base64_decode, base64_decode_secret, base64_encode, pem_decode, pem_decode_secret, pem_encode,
-    pem_encode_secret,
+    PemBlock, PemBlocks, PemError, PemLabel, base64_decode, base64_decode_secret, base64_encode,
+    pem_blocks, pem_decode, pem_decode_secret, pem_encode, pem_encode_secret,
 };
 pub use writer::{
     encode_bit_string, encode_boolean, encode_context, encode_enumerated, encode_integer,
@@ -93,9 +94,8 @@ pub enum Error {
     Malformed,
     /// Unconsumed bytes remained after parsing.
     TrailingData,
-    /// A PEM document or its Base64 body was malformed (e.g. missing
-    /// `-----BEGIN/END-----` markers, label mismatch, or invalid Base64).
-    Pem,
+    /// There is no DER to decode, for want of the PEM block or the Base64 around it.
+    Pem(PemError),
 }
 
 impl core::fmt::Display for Error {
@@ -111,12 +111,19 @@ impl core::fmt::Display for Error {
             Error::InvalidLength => f.write_str("invalid DER length encoding"),
             Error::Malformed => f.write_str("malformed DER value"),
             Error::TrailingData => f.write_str("trailing data after DER value"),
-            Error::Pem => f.write_str("malformed PEM document"),
+            Error::Pem(error) => error.fmt(f),
         }
     }
 }
 
+/// [`Error::Pem`] passes on what the [`PemError`] says and is no layer of its own.
 impl core::error::Error for Error {}
+
+impl From<PemError> for Error {
+    fn from(error: PemError) -> Self {
+        Self::Pem(error)
+    }
+}
 
 /// A cursor that reads DER values from a borrowed byte slice.
 #[derive(Clone, Debug)]

@@ -43,7 +43,7 @@ impl core::fmt::Display for X25519Error {
             Self::SmallOrderPeer => {
                 "X25519 peer public key is a small-order / contributory-failure point"
             }
-            Self::Der(_) => "the encoding of the X25519 key is invalid",
+            Self::Der(_) => "the X25519 key cannot be read",
             Self::UnexpectedAlgorithm => "the algorithm of the private key is not id-X25519",
             Self::InvalidKey => "invalid X25519 private key",
         })
@@ -352,7 +352,10 @@ impl X25519PrivateKey {
 
     /// Parses a PKCS#8 PEM private key, as [`from_pkcs8_der`](Self::from_pkcs8_der).
     pub fn from_pkcs8_pem(pem: &str) -> Result<Self, X25519Error> {
-        Self::from_pkcs8_der(&crate::der::pem_decode_secret(pem, "PRIVATE KEY")?)
+        Self::from_pkcs8_der(&crate::der::pem_decode_secret(
+            pem,
+            crate::der::PemLabel::PrivateKey,
+        )?)
     }
 }
 

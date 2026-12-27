@@ -69,9 +69,10 @@ fn fingerprint_hex() {
     );
 }
 
-use crate::tls::RootCertStore;
+use crate::tls::{RootCertStore, StoreError};
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
 use straumr_base::Shown;
+use straumr_crypto::der::{self, PemError, PemLabel, pem_blocks};
 
 /// The names that Mozilla trusts a root for, where that is not all of them. NSS has this in
 /// its code, and neither the certificate nor a file of roots says it. So it goes by the
@@ -100,6 +101,54 @@ fn imposed_names(fingerprint: &[u8; 32]) -> Option<crate::x509::NameConstraints>
 }
 
 impl RootCertStore {
+    /// Adds every certificate in a PEM text, as [`add_pem`](Self::add_pem) adds one: the CAs of
+    /// an organisation, say. Blocks of other kinds, such as keys and CRLs, are passed over.
+    ///
+    /// A certificate that cannot be read or cannot be an anchor costs none of the others and is listed
+    /// in the report. If none was added, the error has the list, and the store
+    /// is unchanged.
+    ///
+    /// Each root is trusted as its certificate says, like any that you add yourself. Mozilla trusts
+    /// a few only for some names, and a store that has such a root with that limit has it
+    /// without afterwards, though [`loaded`](PemRoots::loaded) does not count it.
+    /// `add_native_roots_from`, with `native-roots` or `system-trust`, reads a file of public roots
+    /// and keeps the limits.
+    pub fn add_all_pem(&mut self, pem: &str) -> Result<PemRoots, PemRootsError> {
+        let before = self.len();
+        let (mut accepted, mut skipped) = (0, alloc::vec::Vec::new());
+        // What there is instead, if there is no certificate.
+        let mut other = None;
+        let mut index = 0;
+        for block in pem_blocks(pem) {
+            if !block.is_certificate() {
+                other = other.or_else(|| block.decode_as(PemLabel::Certificate).err());
+                continue;
+            }
+            let added = block
+                .decode_as(PemLabel::Certificate)
+                .map_err(|cause| StoreError::Certificate(der::Error::from(cause).into()))
+                .and_then(|der| self.add_der(der));
+            match added {
+                Ok(()) => accepted += 1,
+                Err(reason) => skipped.push(SkippedPem { index, reason }),
+            }
+            index += 1;
+        }
+        if index == 0 {
+            return Err(PemRootsError::NoCertificate(
+                other.unwrap_or(PemError::NoBlock),
+            ));
+        }
+        if accepted == 0 {
+            return Err(PemRootsError::Refused(skipped));
+        }
+        Ok(PemRoots {
+            accepted,
+            loaded: self.len() - before,
+            skipped,
+        })
+    }
+
     /// The bundled Mozilla server roots alone.
     ///
     /// The bundle comes from `webpki-root-certs`, whose version is up to your lock
@@ -220,7 +269,8 @@ impl RootCertStore {
     /// A certificate found twice is added once. A file that cannot be read
     /// and each occurrence of a certificate that does not parse or is refused
     /// as an anchor are skipped and listed in the report. A missing PEM footer
-    /// does not hide the next block. An unreadable bundle named by
+    /// does not hide the next block, as
+    /// [`pem_blocks`](straumr_crypto::der::pem_blocks) has it. An unreadable bundle named by
     /// `SSL_CERT_FILE` or directory named by `SSL_CERT_DIR` aborts the load. An
     /// empty entry of `SSL_CERT_DIR` names no directory. How many were skipped is
     /// also an event of `straumr-diagnostics`, once for each load.
@@ -262,6 +312,64 @@ impl RootCertStore {
         dirs: Option<&[std::path::PathBuf]>,
     ) -> NativeRoots {
         native::load(self, &native::Sources::with_overrides(file, dirs))
+    }
+}
+
+/// What [`RootCertStore::add_all_pem`] did.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct PemRoots {
+    /// How many certificates were taken, those included that are in the text twice or were in
+    /// the store before. Never zero. That one is taken does not mean that it may issue
+    /// others, or that it is not distrusted.
+    pub accepted: usize,
+    /// How many roots the store has gained.
+    pub loaded: usize,
+    /// The certificates that were left out, in their order.
+    pub skipped: alloc::vec::Vec<SkippedPem>,
+}
+
+/// A certificate in a PEM text that [`RootCertStore::add_all_pem`] left out.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct SkippedPem {
+    /// Its position among the certificates of the text, counting from 0.
+    pub index: usize,
+    /// What [`RootCertStore::add_pem`] would say of it.
+    pub reason: StoreError,
+}
+
+impl core::fmt::Display for SkippedPem {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "#{}: {}", self.index, self.reason)
+    }
+}
+
+/// Why [`RootCertStore::add_all_pem`] added nothing.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum PemRootsError {
+    /// There is no certificate in the text. The cause says what there is instead.
+    NoCertificate(PemError),
+    /// None of them can be a trust anchor. The source is the first reason.
+    Refused(alloc::vec::Vec<SkippedPem>),
+}
+
+impl core::fmt::Display for PemRootsError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::NoCertificate(_) => "the text has no certificate",
+            Self::Refused(_) => "no certificate in the text can be a trust anchor",
+        })
+    }
+}
+
+impl core::error::Error for PemRootsError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::NoCertificate(cause) => Some(cause),
+            Self::Refused(skipped) => Some(&skipped.first()?.reason),
+        }
     }
 }
 
@@ -347,13 +455,11 @@ pub enum SkipReason {
     UnknownFormat,
     /// It holds no certificate.
     NoCertificate,
-    /// A PEM block does not end.
-    UnterminatedPem,
-    /// A PEM block of another kind of certificate, such as OpenSSL's `TRUSTED
-    /// CERTIFICATE`, whose trust settings this crate cannot honour.
-    UnsupportedLabel,
-    /// The contents of a PEM block are malformed.
-    MalformedPem(straumr_crypto::der::Error),
+    /// The PEM block is damaged, or
+    /// [`OtherLabel`](straumr_crypto::der::PemError::OtherLabel): it is another kind of
+    /// certificate, such as OpenSSL's `TRUSTED CERTIFICATE`, whose trust settings this crate
+    /// cannot honour.
+    Pem(PemError),
     /// The certificate cannot be a trust anchor.
     Refused(crate::tls::StoreError),
 }
@@ -363,7 +469,7 @@ impl core::fmt::Debug for SkipReason {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let cause: &dyn core::fmt::Debug = match self {
             Self::Io(cause) => &Shown::new(&**cause, crate::known),
-            Self::MalformedPem(cause) => cause,
+            Self::Pem(cause) => cause,
             Self::Refused(cause) => cause,
             _ => return f.write_str(self.name()),
         };
@@ -381,9 +487,7 @@ impl SkipReason {
             Self::TooLarge => "TooLarge",
             Self::UnknownFormat => "UnknownFormat",
             Self::NoCertificate => "NoCertificate",
-            Self::UnterminatedPem => "UnterminatedPem",
-            Self::UnsupportedLabel => "UnsupportedLabel",
-            Self::MalformedPem(_) => "MalformedPem",
+            Self::Pem(_) => "Pem",
             Self::Refused(_) => "Refused",
         }
     }
@@ -399,9 +503,7 @@ impl core::fmt::Display for SkipReason {
             Self::TooLarge => "root file is too large",
             Self::UnknownFormat => "neither PEM nor DER",
             Self::NoCertificate => "no certificate in file",
-            Self::UnterminatedPem => "unterminated PEM block",
-            Self::UnsupportedLabel => "unsupported PEM label",
-            Self::MalformedPem(_) => "malformed PEM",
+            Self::Pem(_) => "the PEM block cannot be used",
             Self::Refused(_) => "it cannot be a trust anchor",
         })
     }
@@ -412,7 +514,7 @@ impl core::error::Error for SkipReason {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Io(cause) => Some(&**cause),
-            Self::MalformedPem(cause) => Some(cause),
+            Self::Pem(cause) => Some(cause),
             Self::Refused(cause) => Some(cause),
             _ => None,
         }
@@ -600,6 +702,7 @@ mod native {
         io::ErrorKind,
         path::{Path, PathBuf},
     };
+    use straumr_crypto::der::{PemBlock, PemLabel, pem_blocks};
 
     pub(super) const HAS_KNOWN_LOCATIONS: bool = cfg!(unix);
     pub(super) const ENV_FILE: &str = "SSL_CERT_FILE";
@@ -830,9 +933,6 @@ mod native {
             && n.bytes().all(|b| b.is_ascii_digit())
     }
 
-    const BEGIN: &str = "-----BEGIN ";
-    const END: &str = "-----END ";
-
     /// Every PEM certificate in a file, or the file as one DER certificate.
     fn add_file(
         store: &mut RootCertStore,
@@ -870,48 +970,19 @@ mod native {
         // The text between the certificates can be in any encoding. A character that
         // is replaced here inside a block makes that block malformed.
         let decoded = alloc::string::String::from_utf8_lossy(bytes);
-        let text = &*decoded;
-        // A missing footer belongs to this entry alone. Bound each search
-        // for it by the start of the next block, including non-certificates.
-        // Resume only at a header on its own line. A marker embedded in
-        // a broken header or a comment cannot start a new trust anchor.
-        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        let mut starts = text
-            .match_indices(BEGIN)
-            .map(|(i, _)| i)
-            .filter(|&i| {
-                let before = text[..i].trim_end_matches([' ', '\t']);
-                before.is_empty() || before.ends_with(['\r', '\n'])
-            })
-            .peekable();
         let mut index = 0;
-        while let Some(start) = starts.next() {
-            let block = &text[start..starts.peek().copied().unwrap_or(text.len())];
-            let label = block[BEGIN.len()..].split("-----").next().unwrap_or("");
-            // A CRL or a key in a bundle is no business of ours.
-            if !label.contains("CERTIFICATE") {
-                continue;
-            }
-            let current = index;
-            index += 1;
-            let Some(end) = block.find(END) else {
-                skip(Some(current), SkipReason::UnterminatedPem);
-                continue;
-            };
+        // A CRL or a key in a bundle is no business of ours.
+        for block in pem_blocks(&decoded).filter(PemBlock::is_certificate) {
             // OpenSSL's TRUSTED CERTIFICATE carries trust settings this
-            // store cannot honour. Keep the label out of the report too.
-            if label != "CERTIFICATE" {
-                skip(Some(current), SkipReason::UnsupportedLabel);
-                continue;
-            }
-            let close = block[end..].find('\n').map_or(block.len(), |i| end + i);
-            let pem = &block[..close];
-            let result = straumr_crypto::der::pem_decode(pem, "CERTIFICATE")
-                .map_err(SkipReason::MalformedPem)
+            // store cannot honour, so it is refused.
+            let result = block
+                .decode_as(PemLabel::Certificate)
+                .map_err(SkipReason::Pem)
                 .and_then(|der| add(der).map_err(SkipReason::Refused));
             if let Err(reason) = result {
-                skip(Some(current), reason);
+                skip(Some(index), reason);
             }
+            index += 1;
         }
         if index == 0 {
             // Nothing is replaced in what is text to begin with.
@@ -927,6 +998,7 @@ mod native {
     mod tests {
         use super::*;
         use alloc::string::ToString;
+        use straumr_crypto::der::PemError;
 
         /// A fresh self-signed certificate, a new key every call.
         fn pem() -> alloc::string::String {
@@ -1115,13 +1187,24 @@ mod native {
                     panic!("{report:?}");
                 };
                 assert_eq!(skipped.index, Some(index));
-                assert!(matches!(skipped.reason, SkipReason::UnterminatedPem));
+                let unterminated =
+                    matches!(skipped.reason, SkipReason::Pem(PemError::Unterminated));
+                assert!(unterminated);
             }
             for prefix in ["", broken] {
                 let report = read_bundle(&alloc::format!("{prefix}# {good}"));
                 assert_eq!(report.loaded, 0);
                 assert_eq!(report.skipped.len(), 1);
             }
+        }
+
+        /// Files that were joined without a line end between them.
+        #[test]
+        fn a_block_can_follow_another_in_its_line() {
+            let (first, second) = (pem(), pem());
+            let report = read_bundle(&[first.trim_end(), &second].concat());
+            assert_eq!(report.loaded, 2, "{report:?}");
+            assert!(report.skipped.is_empty());
         }
 
         /// The comments of a bundle are of no concern, and neither is their encoding.
@@ -1152,7 +1235,7 @@ mod native {
             assert_eq!(report.loaded, 0);
             assert!(matches!(
                 report.skipped[0].reason,
-                SkipReason::MalformedPem(_)
+                SkipReason::Pem(PemError::Base64)
             ));
             for (bytes, text) in [(latin1, false), (&b"# nothing"[..], true)] {
                 let report = read(bytes);
@@ -1473,10 +1556,11 @@ mod native {
             let sources = Sources::with_overrides(Some(&file), Some(&[]));
             let report = load(&mut RootCertStore::new(), &sources);
             let skipped = &report.skipped[0];
-            assert!(matches!(skipped.reason, SkipReason::UnsupportedLabel));
+            let other = PemError::OtherLabel { found: None };
+            assert!(matches!(skipped.reason, SkipReason::Pem(cause) if cause == other));
             assert_eq!(skipped.index, Some(0));
             let mut said = alloc::format!("{skipped} {skipped:?}");
-            assert!(said.contains("unsupported PEM label"), "{said}");
+            assert!(said.contains("the PEM block cannot be used"), "{said}");
             let error = report.into_result().unwrap_err();
             assert_eq!(error.kind(), ErrorKind::InvalidData);
             said += &alloc::format!("{error} {error:?}");
@@ -1518,6 +1602,90 @@ mod native {
 
 #[cfg(test)]
 mod tests {
+    use super::{PemError, PemLabel, PemRootsError, StoreError};
+
+    fn pem() -> alloc::string::String {
+        use crate::x509::{Certificate, Time, Validity};
+        let valid = Validity::new(
+            Time::utc(2024, 1, 1, 0, 0, 0),
+            Time::utc(2044, 1, 1, 0, 0, 0),
+        );
+        Certificate::loopback_server(&valid, &[])
+            .unwrap()
+            .0
+            .to_pem()
+    }
+
+    /// The certificates that can be used are added, and the others named with what
+    /// `add_pem` says of each.
+    #[test]
+    fn a_text_of_roots_is_added_with_a_report() {
+        use straumr_crypto::der::pem_encode;
+        let (one, two) = (pem(), pem());
+        let request = pem_encode(PemLabel::CertificateRequest, &[0x30, 0]);
+        let bad = pem_encode(PemLabel::Certificate, &[0x30, 0]);
+        let trusted = one.replace(" CERT", " TRUSTED CERT");
+        let cut = one.replace("-----END CERTIFICATE-----", "");
+        let text = [&request, &one, &bad, &trusted, &cut, &two, &one]
+            .map(|s| &**s)
+            .concat();
+        let mut store = super::RootCertStore::new();
+        let report = store.add_all_pem(&text).unwrap();
+        assert_eq!((report.accepted, report.loaded, store.len()), (3, 2, 2));
+        let indices: alloc::vec::Vec<_> = report.skipped.iter().map(|s| s.index).collect();
+        assert_eq!(indices, [1, 2, 3]);
+        for (skipped, alone) in report.skipped.iter().zip([&bad, &trusted, &cut]) {
+            assert_eq!(Err(skipped.reason.clone()), store.add_pem(alone));
+        }
+        let again = store.add_all_pem(&two).unwrap();
+        assert_eq!((again.accepted, again.loaded), (1, 0));
+
+        let refused = store.add_all_pem(&[&*bad, &*cut].concat()).unwrap_err();
+        assert!(
+            core::error::Error::source(&refused)
+                .unwrap()
+                .is::<StoreError>()
+        );
+        let PemRootsError::Refused(skipped) = refused else {
+            panic!("{refused:?}");
+        };
+        assert_eq!(skipped.len(), 2);
+        let found = Some(PemLabel::CertificateRequest);
+        for (text, expected) in [
+            ("", PemError::NoBlock),
+            (&request, PemError::OtherLabel { found }),
+        ] {
+            let error = store.add_all_pem(text).unwrap_err();
+            assert!(matches!(error, PemRootsError::NoCertificate(cause) if cause == expected));
+        }
+        assert_eq!(store.len(), 2);
+    }
+
+    /// Whoever adds a root grants it all that it says, as with `add_pem`.
+    #[cfg(feature = "webpki-roots")]
+    #[test]
+    fn a_root_that_is_added_by_hand_loses_the_limit_of_mozilla() {
+        let mut store = super::RootCertStore::mozilla();
+        let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter();
+        let limited = roots
+            .map(AsRef::<[u8]>::as_ref)
+            .find(|der| super::imposed_names(&straumr_crypto::hash::sha256(der)).is_some())
+            .unwrap();
+        let text = straumr_crypto::der::pem_encode(PemLabel::Certificate, limited);
+        let subject = crate::x509::Certificate::decode_checked(limited)
+            .unwrap()
+            .fields
+            .subject;
+        let names = |store: &super::RootCertStore| {
+            let anchors = store.anchors_with_subject(subject);
+            anchors.map(|a| a.names().count()).sum::<usize>()
+        };
+        let before = names(&store);
+        let report = store.add_all_pem(&text).unwrap();
+        assert_eq!((report.accepted, report.loaded), (1, 0));
+        assert_eq!(names(&store), before - 1);
+    }
+
     /// Every root of the bundle is accounted for by name. A new version of
     /// `webpki-root-certs` with a root that this crate cannot use fails here. Mend the
     /// parser, or add the fingerprint and the reason to `REFUSED` if it is refused

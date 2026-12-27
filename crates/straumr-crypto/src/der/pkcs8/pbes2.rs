@@ -38,8 +38,8 @@ use alloc::vec::Vec;
 
 use crate::cipher::{AeadTag, Aes256, Cbc, Gcm, Nonce96};
 use crate::der::{
-    AlgorithmIdentifier, Reader, algorithm_identifier, algorithm_identifier_with, encode_integer,
-    encode_octet_string, encode_sequence, pem_decode_secret, pem_encode,
+    AlgorithmIdentifier, PemLabel, Reader, algorithm_identifier, algorithm_identifier_with,
+    encode_integer, encode_octet_string, encode_sequence, pem_decode_secret, pem_encode,
 };
 use crate::hash::{Sha256, Sha512};
 use crate::kdf::pbkdf2;
@@ -225,7 +225,7 @@ impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Error::Entropy(_) => f.write_str("PBES2 could not obtain randomness"),
-            Error::Der(_) => f.write_str("invalid EncryptedPrivateKeyInfo encoding"),
+            Error::Der(_) => f.write_str("the encrypted private key cannot be read"),
             Error::Encryption(_) => f.write_str("PBES2 encryption failed"),
             Error::Kdf(_) => f.write_str("PBES2 key derivation failed"),
             Error::BadEncoding => f.write_str("malformed EncryptedPrivateKeyInfo"),
@@ -260,7 +260,7 @@ impl core::error::Error for Error {
 }
 
 /// PEM label for `EncryptedPrivateKeyInfo` (RFC 7468 §11).
-const PEM_LABEL: &str = "ENCRYPTED PRIVATE KEY";
+const PEM_LABEL: PemLabel = PemLabel::EncryptedPrivateKey;
 
 // ---- Public API ---------------------------------------------------------
 
@@ -1195,16 +1195,19 @@ mod tests {
 
     #[test]
     fn rejects_bad_pem() {
+        use crate::der::PemError;
         // Not a PEM at all.
         assert_eq!(
             decrypt_pem("not pem", b"x").map(|_| ()),
-            Err(Error::Der(crate::der::Error::Pem))
+            Err(Error::Der(PemError::NoBlock.into()))
         );
         // Wrong label.
         let pem = "-----BEGIN PRIVATE KEY-----\nZm9v\n-----END PRIVATE KEY-----\n";
+        let found = Some(PemLabel::PrivateKey);
+        let other = PemError::OtherLabel { found };
         assert_eq!(
             decrypt_pem(pem, b"x").map(|_| ()),
-            Err(Error::Der(crate::der::Error::Pem))
+            Err(Error::Der(other.into()))
         );
     }
 

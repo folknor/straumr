@@ -40,11 +40,9 @@ use straumr_base::Lock;
 /// takes, and for keys.
 pub use straumr_crypto;
 use straumr_crypto::{
-    der::{pem_decode, pem_encode},
-    ec::BoxedEcdsaPrivateKey,
-    keys::{AnyPrivateKey, Pkcs8ReadOptions},
+    der::{PemBlock, PemLabel, pem_blocks, pem_encode},
+    keys::{AnyPrivateKey, PrivateKeyReadOptions},
     rng::{CryptoRng, OsRng, RngCore},
-    rsa::BoxedRsaPrivateKey,
 };
 /// The TLS crate, for [`ServerConfig`] and its types.
 pub use straumr_tls;
@@ -168,56 +166,27 @@ impl Identity {
     /// Read every certificate in `chain` and one unencrypted private key in
     /// PKCS#8, SEC1 or PKCS#1 form. Fails if the key is not the leaf's.
     /// Multiple private key blocks are ambiguous, even in different formats.
+    /// Other blocks are passed over, so both can come from one text. A certificate that is damaged or of another
+    /// kind, such as OpenSSL's `TRUSTED CERTIFICATE`, is an error: the chain would lack it.
     /// The [`IdentityError`] in the error names the part at fault.
     pub fn from_pem(chain: &str, key: &str) -> io::Result<Self> {
-        const END: &str = "-----END CERTIFICATE-----";
-        let mut certs = Vec::new();
-        let mut rest = chain;
-        while let Some(n) = rest.find(END) {
-            let (block, tail) = rest.split_at(n + END.len());
-            let cert = pem_decode(block, "CERTIFICATE")
-                .map_err(|error| identity_input(IdentityField::Certificate(certs.len()), error))?;
-            certs.push(cert);
-            rest = tail;
-        }
-        if rest.contains("-----BEGIN CERTIFICATE-----") {
-            return Err(identity_input(
-                IdentityField::Certificate(certs.len()),
-                Wrong("unterminated PEM block"),
-            ));
-        }
-        // Each decoder checks only its own label. Select the format once,
-        // without letting a second key in a different format go unnoticed.
-        let mut labels = key
-            .split("-----BEGIN ")
-            .skip(1)
-            .filter_map(|part| part.split_once("-----").map(|(label, _)| label))
-            .filter(|label| *label == "PRIVATE KEY" || label.ends_with(" PRIVATE KEY"));
-        let label = labels.next();
-        if labels.next().is_some() {
-            return Err(identity_input(
-                IdentityField::PrivateKey,
-                Wrong("more than one private key in the PEM input"),
-            ));
-        }
-        let key = match label {
-            Some("EC PRIVATE KEY") => AnyPrivateKey::Ecdsa(
-                BoxedEcdsaPrivateKey::from_sec1_pem(key)
-                    .map_err(|error| identity_input(IdentityField::PrivateKey, error))?,
-            ),
-            Some("RSA PRIVATE KEY") => AnyPrivateKey::Rsa(
-                BoxedRsaPrivateKey::from_pkcs1_pem(key)
-                    .map_err(|error| identity_input(IdentityField::PrivateKey, error))?,
-            ),
-            _ => AnyPrivateKey::from_pkcs8_pem(key, Pkcs8ReadOptions::new())
-                .map_err(|error| identity_input(IdentityField::PrivateKey, error))?,
-        };
+        let certs = pem_blocks(chain)
+            .filter(PemBlock::is_certificate)
+            .enumerate()
+            .map(|(index, block)| {
+                block
+                    .decode_as(PemLabel::Certificate)
+                    .map_err(|error| identity_input(IdentityField::Certificate(index), error))
+            })
+            .collect::<io::Result<_>>()?;
+        let key = AnyPrivateKey::from_pem(key, PrivateKeyReadOptions::new())
+            .map_err(|error| identity_input(IdentityField::PrivateKey, error))?;
         Self::checked(certs, key)
     }
 
     /// DER certificates, leaf first, and an unencrypted PKCS#8 key.
     pub fn from_der(chain: Vec<Vec<u8>>, pkcs8: &[u8]) -> io::Result<Self> {
-        let key = AnyPrivateKey::from_pkcs8_der(pkcs8, Pkcs8ReadOptions::new())
+        let key = AnyPrivateKey::from_pkcs8_der(pkcs8, PrivateKeyReadOptions::new())
             .map_err(|error| identity_input(IdentityField::PrivateKey, error))?;
         Self::checked(chain, key)
     }
@@ -295,7 +264,9 @@ impl Identity {
     /// The chain as PEM, for a client to trust. Never contains the key.
     pub fn certificate_pem(&self) -> String {
         let blocks = self.0.chain().as_slice().iter();
-        blocks.map(|der| pem_encode("CERTIFICATE", der)).collect()
+        blocks
+            .map(|der| pem_encode(PemLabel::Certificate, der))
+            .collect()
     }
 }
 
@@ -692,6 +663,49 @@ mod tests {
         }
     }
 
+    /// The certificate that is at fault is named, and none is left out in silence.
+    #[test]
+    fn a_chain_has_every_certificate_of_its_text() {
+        use straumr_crypto::der::PemError;
+        let validity = Validity::new(
+            Time::utc(2024, 1, 1, 0, 0, 0),
+            Time::utc(2044, 1, 1, 0, 0, 0),
+        );
+        let new = || Certificate::loopback_server(&validity, &["localhost"]).unwrap();
+        let ((leaf, key), (other, _)) = (new(), new());
+        let (leaf, other, key) = (leaf.to_pem(), other.to_pem(), key.to_pkcs8_pem());
+        // Joined without a line end, and with the key in the same text.
+        let text = format!("{}{other}{}", leaf.trim_end(), &*key);
+        let identity = Identity::from_pem(&text, &text).unwrap();
+        assert_eq!(identity.certificate_pem(), format!("{leaf}{other}"));
+
+        let begin = "-----BEGIN CERTIFICATE-----";
+        let found = Some(PemLabel::TrustedCertificate);
+        for (bad, expected) in [
+            (
+                other.replace(" CERT", " TRUSTED CERT"),
+                PemError::OtherLabel { found },
+            ),
+            (
+                other.replace(begin, &format!("# {begin}")),
+                PemError::Boundary,
+            ),
+            (other.replace(begin, &begin[1..]), PemError::Boundary),
+            (
+                other.replace("-----END", "-----EMD"),
+                PemError::Unterminated,
+            ),
+            (other.replace("MI", "!!"), PemError::Base64),
+        ] {
+            for (chain, index) in [(format!("{leaf}{bad}"), 1), (format!("{bad}\n{leaf}"), 0)] {
+                let error = Identity::from_pem(&chain, &key).err().unwrap();
+                let error = IdentityError::of(&error).unwrap();
+                assert_eq!(error.field(), IdentityField::Certificate(index));
+                assert_eq!(error.source().unwrap().downcast_ref(), Some(&expected));
+            }
+        }
+    }
+
     fn config_error(error: &io::Error) -> Option<&tls::ConfigError> {
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         error.get_ref()?.downcast_ref()
@@ -699,7 +713,7 @@ mod tests {
 
     /// One with a P-256 key, which the public profile takes and the private one does not.
     fn p256() -> Identity {
-        use straumr_crypto::ec::CurveId;
+        use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
         use straumr_tls::x509::{CertSigner, DistinguishedName};
         let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
         let validity = Validity::new(

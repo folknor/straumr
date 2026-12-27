@@ -232,7 +232,7 @@ mod tests {
             encode_octet_string, encode_oid, encode_sequence,
         };
         use crate::keys::{
-            AnyPrivateKey, AnyPublicKey, Pkcs8ReadOptions, PrivateKeyError, PublicKeyError,
+            AnyPrivateKey, AnyPublicKey, PrivateKeyError, PrivateKeyReadOptions, PublicKeyError,
         };
         let sec1 = |parameters: Option<&[u8]>| {
             let parameters = parameters.map_or_else(Vec::new, |der| encode_context(0, der));
@@ -276,7 +276,7 @@ mod tests {
             let der = pkcs8(ec(parameters), sec1(None));
             let read = BoxedEcdsaPrivateKey::from_pkcs8_der(&der);
             assert_eq!(read.err(), unsupported, "{parameters:02x?}");
-            let read = AnyPrivateKey::from_pkcs8_der(&der, Pkcs8ReadOptions::new());
+            let read = AnyPrivateKey::from_pkcs8_der(&der, PrivateKeyReadOptions::new());
             assert_eq!(
                 read.err(),
                 Some(PrivateKeyError::UnsupportedAlgorithm),

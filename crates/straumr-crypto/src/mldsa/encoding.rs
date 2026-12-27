@@ -113,7 +113,7 @@ impl PrivateKey {
     /// Imports a PKCS#8 PEM document (`-----BEGIN PRIVATE KEY-----`), as
     /// [`from_pkcs8_der`](Self::from_pkcs8_der).
     pub fn from_pkcs8_pem(pem: &str) -> Result<Self, Error> {
-        Self::from_pkcs8_der(&der::pem_decode_secret(pem, "PRIVATE KEY")?)
+        Self::from_pkcs8_der(&der::pem_decode_secret(pem, der::PemLabel::PrivateKey)?)
     }
 
     pub(crate) fn from_pkcs8_info(info: &PrivateKeyInfo<'_>) -> Result<Self, Error> {

@@ -163,7 +163,7 @@ pub enum Error {
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
-            Self::Der(_) => "the encoding of the ML-DSA key is invalid",
+            Self::Der(_) => "the ML-DSA key cannot be read",
             Self::UnexpectedAlgorithm => "the algorithm of the key is not ML-DSA",
             Self::InvalidKey => "invalid ML-DSA key",
             Self::MalformedSignature => "malformed ML-DSA signature",

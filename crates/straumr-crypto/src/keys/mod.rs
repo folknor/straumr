@@ -11,7 +11,7 @@ mod private;
 mod pss;
 mod public;
 
-pub use private::{AnyPrivateKey, Pkcs8ReadOptions, PrivateKeyError};
+pub use private::{AnyPrivateKey, PrivateKeyError, PrivateKeyReadOptions};
 pub use pss::{PssParams, PssRestriction};
 pub use public::{AnyPublicKey, PublicKeyError};
 

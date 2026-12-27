@@ -204,6 +204,7 @@ pub fn certificate(data: &[u8], marks: &mut Marks) {
     let mut roots = RootCertStore::new();
     let added = roots.add_der(data.to_vec());
     assert_eq!(added, roots.add_pem(&cert.to_pem()));
+    assert_eq!(added.is_ok(), roots.add_all_pem(&cert.to_pem()).is_ok());
     assert_eq!(roots.len(), usize::from(added.is_ok()));
     if added.is_ok() {
         assert!(all.is_ok());

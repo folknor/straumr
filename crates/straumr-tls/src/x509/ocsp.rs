@@ -81,7 +81,7 @@ use super::{
 };
 use crate::signature_registry::SignaturePolicy;
 use straumr_crypto::der::{
-    AlgorithmIdentifier, Oid, OidBuf, Reader, algorithm_identifier, encode_bit_string,
+    AlgorithmIdentifier, Oid, OidBuf, PemLabel, Reader, algorithm_identifier, encode_bit_string,
     encode_context, encode_integer, encode_octet_string, encode_oid, encode_sequence, encode_tlv,
     pem_decode, pem_encode, tag,
 };
@@ -89,7 +89,7 @@ use straumr_crypto::hash::{sha1, sha256, sha384, sha512};
 use straumr_crypto::keys::{AnyPublicKey, SubjectPublicKeyInfo};
 use straumr_crypto::rng::{CryptoRng, RngCore};
 
-const PEM_LABEL: &str = "OCSP RESPONSE";
+const PEM_LABEL: PemLabel = PemLabel::OcspResponse;
 
 byte_enum! {
     /// What a responder says that refused or could not produce a status: an

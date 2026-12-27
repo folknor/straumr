@@ -208,7 +208,7 @@ impl<'a> Written<'a> {
             let mut field = Reader::new(body);
             let integer = field.read_integer_bytes()?;
             field.finish()?;
-            Ok(integer)
+            Ok::<_, crate::der::Error>(integer)
         };
         Ok(Self {
             hash,

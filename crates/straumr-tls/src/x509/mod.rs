@@ -170,7 +170,7 @@ impl From<straumr_crypto::keys::PublicKeyError> for Error {
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Error::Der(_) => f.write_str("the X.509 structure is not valid DER"),
+            Error::Der(_) => f.write_str("the X.509 structure cannot be read"),
             Error::Entropy(_) => {
                 f.write_str("randomness or retries exhausted for the X.509 operation")
             }

@@ -7,7 +7,7 @@ use straumr_crypto::der::{
     encode_bit_string, encode_context, encode_integer, encode_octet_string, encode_sequence,
     pem_encode, pkcs8::pbes2,
 };
-use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey, Pkcs8ReadOptions};
+use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey, PrivateKeyReadOptions};
 use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
 use straumr_crypto::rng::{CryptoRng, HmacDrbg, RngCore, RngError};
 
@@ -41,7 +41,7 @@ fn containers_preserve_the_set_and_the_strict_public_field() {
         );
         let encoded = key.to_pkcs8_der();
         let load = |pem: &str| {
-            AnyPrivateKey::from_pkcs8_pem(pem, Pkcs8ReadOptions::new().password(b"password"))
+            AnyPrivateKey::from_pem(pem, PrivateKeyReadOptions::new().password(b"password"))
         };
         let pem = pem_encode("PRIVATE KEY", &encoded);
         let private = load(&pem).unwrap();

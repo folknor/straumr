@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 use straumr_crypto::{
     der::{OidBuf, pem_decode},
     ec::{BoxedEcdsaPrivateKey, CurveId},
-    keys::{AnyPrivateKey, AnyPublicKey, Pkcs8ReadOptions},
+    keys::{AnyPrivateKey, AnyPublicKey, PrivateKeyReadOptions},
     rsa::{BoxedRsaPrivateKey, RsaPolicy},
 };
 use straumr_tls::x509::{
@@ -75,9 +75,9 @@ pub struct Keys {
 pub static KEYS: LazyLock<Keys> = LazyLock::new(|| {
     let [ca, leaf, log, responder] =
         [2, 3, 5, 7].map(|d| BoxedEcdsaPrivateKey::from_bytes(CurveId::P256, &[d]).unwrap());
-    let AnyPrivateKey::Rsa(rsa512) = AnyPrivateKey::from_pkcs8_pem(
+    let AnyPrivateKey::Rsa(rsa512) = AnyPrivateKey::from_pem(
         include_str!(crypto_data!("rsa512_selfsigned_key.pem")),
-        Pkcs8ReadOptions::new().rsa_policy(RsaPolicy::LEGACY),
+        PrivateKeyReadOptions::new().rsa_policy(RsaPolicy::LEGACY),
     )
     .unwrap() else {
         panic!("an RSA key");

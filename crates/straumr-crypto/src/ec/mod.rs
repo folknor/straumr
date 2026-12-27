@@ -66,7 +66,7 @@ impl core::fmt::Display for Error {
             Error::InvalidPoint => f.write_str("the point is not on the elliptic curve"),
             Error::InvalidKey => f.write_str("invalid elliptic-curve private key"),
             Error::CurveMismatch => f.write_str("the keys are on different elliptic curves"),
-            Error::Der(_) => f.write_str("invalid elliptic-curve key or signature encoding"),
+            Error::Der(_) => f.write_str("the elliptic-curve key or signature cannot be read"),
             Error::Verification => f.write_str("ECDSA signature verification failed"),
             Error::Malformed => f.write_str("malformed elliptic-curve encoding"),
             Error::UnsupportedCurve => f.write_str("elliptic curve not supported"),

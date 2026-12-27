@@ -97,6 +97,8 @@ fn every_public_error_can_be_sent_and_shared() {
     error::<straumr_crypto::der::Error>();
     error::<straumr_crypto::der::InvalidOidArcs>();
     error::<straumr_crypto::der::pkcs8::pbes2::Error>();
+    error::<straumr_crypto::der::PemError>();
+    error::<straumr_tls::PemRootsError>();
     error::<straumr_crypto::ec::Error>();
     error::<straumr_crypto::ec::x25519::X25519Error>();
     error::<straumr_crypto::kdf::HkdfError>();

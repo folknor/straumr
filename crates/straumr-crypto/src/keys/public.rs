@@ -7,13 +7,13 @@ use alloc::vec::Vec;
 use super::{PssParams, PssRestriction, SubjectPublicKeyInfo};
 use crate::algorithm_oid;
 use crate::der::{
-    algorithm_identifier, algorithm_identifier_with, encode_bit_string, encode_sequence,
+    PemLabel, algorithm_identifier, algorithm_identifier_with, encode_bit_string, encode_sequence,
     pem_decode, pem_encode, tag,
 };
 use crate::ec::{BoxedEcPublicKey, CurveId, X25519PublicKey};
 use crate::rsa::{BoxedRsaPublicKey, RsaPolicy};
 
-const SPKI_LABEL: &str = "PUBLIC KEY";
+const SPKI_LABEL: PemLabel = PemLabel::PublicKey;
 
 /// Why a public key, or the parameters of an RSASSA-PSS one, cannot be read or used.
 ///
@@ -21,7 +21,7 @@ const SPKI_LABEL: &str = "PUBLIC KEY";
 /// for has to have an answer for each of these.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublicKeyError {
-    /// The encoding is not valid DER or PEM.
+    /// It is not valid DER, or there is no PEM block of a public key.
     Der(crate::der::Error),
     /// The RSA key is not well formed, or outside the limits that were asked for.
     Rsa(crate::rsa::Error),
@@ -51,7 +51,7 @@ impl From<crate::rsa::Error> for PublicKeyError {
 impl core::fmt::Display for PublicKeyError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
-            Self::Der(_) => "the encoding of the public key is invalid",
+            Self::Der(_) => "the public key cannot be read",
             Self::Rsa(_) => "the RSA public key cannot be used",
             Self::Ec(_) => "the elliptic curve public key cannot be used",
             Self::MlDsa(_) => "the ML-DSA public key cannot be used",

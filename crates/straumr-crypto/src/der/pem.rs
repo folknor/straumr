@@ -5,6 +5,110 @@ use crate::zeroize::{SecretBytes, SecretPem, Zeroizing};
 use alloc::string::String;
 use alloc::vec::Vec;
 
+mod blocks;
+pub(crate) use blocks::only_private_key;
+use blocks::{BEGIN, DASHES, END, is_label, only_labelled};
+pub use blocks::{PemBlock, PemBlocks, pem_blocks};
+
+macro_rules! labels {
+    ($($name:ident $text:literal,)*) => {
+        /// The labels of PEM that are known here. [`pem_encode`], [`pem_decode`] and their forms for
+        /// secrets take any other text as well.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[non_exhaustive]
+        pub enum PemLabel {
+            $(#[doc = concat!("`", $text, "`")] $name,)*
+        }
+
+        impl PemLabel {
+            /// The label with exactly this text.
+            pub fn of(label: &str) -> Option<Self> {
+                match label {
+                    $($text => Some(Self::$name),)*
+                    _ => None,
+                }
+            }
+
+            /// The text in the boundaries.
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$name => $text,)*
+                }
+            }
+        }
+    };
+}
+
+labels! {
+    Certificate "CERTIFICATE",
+    TrustedCertificate "TRUSTED CERTIFICATE",
+    CertificateRequest "CERTIFICATE REQUEST",
+    X509Crl "X509 CRL",
+    OcspResponse "OCSP RESPONSE",
+    PublicKey "PUBLIC KEY",
+    RsaPublicKey "RSA PUBLIC KEY",
+    PrivateKey "PRIVATE KEY",
+    EncryptedPrivateKey "ENCRYPTED PRIVATE KEY",
+    EcPrivateKey "EC PRIVATE KEY",
+    RsaPrivateKey "RSA PRIVATE KEY",
+    OpensshPrivateKey "OPENSSH PRIVATE KEY",
+    EcParameters "EC PARAMETERS",
+}
+
+impl AsRef<str> for PemLabel {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+/// Why there is nothing to be had from a PEM text. It quotes nothing of the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PemError {
+    /// No line of the text begins with a PEM boundary.
+    NoBlock,
+    /// There is a sound block, and it is of another kind than the one that was asked for.
+    OtherLabel {
+        /// Its label, or `None` if that is not known here.
+        found: Option<PemLabel>,
+    },
+    /// There is more than one block of a kind of which there can be only one.
+    Several,
+    /// The block has no end.
+    Unterminated,
+    /// A boundary is damaged, stands where none can be, or lacks the other one, or the labels of
+    /// the two differ.
+    Boundary,
+    /// The block has headers, which are not read. A private key that OpenSSL has encrypted in its
+    /// traditional format has them.
+    Headers,
+    /// The Base64 is invalid.
+    Base64,
+}
+
+impl core::fmt::Display for PemError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::NoBlock => "no line begins with a PEM boundary",
+            Self::OtherLabel { found: Some(found) } => {
+                return write!(
+                    f,
+                    "a PEM block of another kind is needed, not {}",
+                    found.as_str()
+                );
+            }
+            Self::OtherLabel { found: None } => "a PEM block of another kind is needed",
+            Self::Several => "more than one PEM block of a kind of which there can be one",
+            Self::Unterminated => "unterminated PEM block",
+            Self::Boundary => "damaged or misplaced PEM boundary",
+            Self::Headers => "PEM headers, as of a traditionally encrypted key, are not supported",
+            Self::Base64 => "invalid Base64",
+        })
+    }
+}
+
+impl core::error::Error for PemError {}
+
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Base64-encodes `data` (standard alphabet, with `=` padding).
@@ -77,57 +181,84 @@ pub fn base64_decode_secret(s: &str) -> Result<SecretBytes, Error> {
     decode(s).map(SecretBytes::new)
 }
 
+fn decode(s: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
+    Ok(base64_decode_into(s)?)
+}
+
 /// The buffer is as large as the bytes can become, so it never grows. It is
 /// guarded for everybody: what fails here can be a private key all the same.
-fn decode(s: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
+fn base64_decode_into(s: &str) -> Result<Zeroizing<Vec<u8>>, PemError> {
     let mut out = Zeroizing::new(Vec::with_capacity(s.len().div_ceil(4) * 3));
+    run_base64(s, |byte| out.push(byte))?;
+    Ok(out)
+}
+
+/// Whether the contents of a block can be decoded. Nothing is copied.
+fn check_base64(s: &str) -> Result<(), PemError> {
+    run_base64(s, |_| ()).map_err(|error| {
+        if has_headers(s) {
+            PemError::Headers
+        } else {
+            error
+        }
+    })
+}
+
+/// Whether the contents of a block begin with the name of a header.
+fn has_headers(body: &str) -> bool {
+    let name = body.trim_ascii_start().split_once(':');
+    name.is_some_and(|(name, _)| {
+        !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+    })
+}
+
+/// The one reader of Base64, for [`base64_decode`] and for whoever only checks.
+fn run_base64(s: &str, mut push: impl FnMut(u8)) -> Result<(), PemError> {
     let mut acc = 0u32;
     let mut bits = 0u32;
-    let mut total_data: usize = 0;
+    let mut characters: usize = 0;
     let mut padding: u32 = 0;
     for &c in s.as_bytes() {
         if c.is_ascii_whitespace() {
             continue;
         }
+        characters += 1;
         if c == b'=' {
             padding += 1;
-            // No data after padding.
-            total_data += 1;
+            if padding > 2 {
+                return Err(PemError::Base64);
+            }
             continue;
         }
         if padding > 0 {
-            return Err(Error::Pem); // data byte after padding
+            return Err(PemError::Base64); // data byte after padding
         }
-        let v = decode_char(c).ok_or(Error::Pem)?;
-        total_data += 1;
-        acc = (acc << 6) | v as u32;
+        let v = decode_char(c).ok_or(PemError::Base64)?;
+        acc = (acc << 6) | u32::from(v);
         bits += 6;
         if bits >= 8 {
             bits -= 8;
-            out.push((acc >> bits).to_le_bytes()[0]);
+            push((acc >> bits).to_le_bytes()[0]);
         }
-    }
-    if !total_data.is_multiple_of(4) {
-        return Err(Error::Pem); // not aligned to a Base64 quartet
-    }
-    if padding > 2 {
-        return Err(Error::Pem);
     }
     // One '=' leaves two low bits in `acc`, two leave four, and no padding
     // leaves none. All remaining bits must be zero.
-    if bits > 0 {
-        let mask = (1u32 << bits) - 1;
-        if acc & mask != 0 {
-            return Err(Error::Pem);
-        }
+    let spurious = acc & ((1u32 << bits) - 1) != 0;
+    if !characters.is_multiple_of(4) || spurious {
+        return Err(PemError::Base64);
     }
-    Ok(out)
+    Ok(())
 }
 
-/// Wraps DER `der` bytes in a PEM document with the given `label`, e.g.
-/// `pem_encode("CERTIFICATE", &der)`. For a secret there is
-/// [`pem_encode_secret`], and the keys have writers of their own.
-pub fn pem_encode(label: &str, der: &[u8]) -> String {
+/// Wraps DER `der` bytes in a PEM document with the given `label`, a [`PemLabel`] or a text of
+/// your own. For a secret there is [`pem_encode_secret`], and the keys have writers of their own.
+///
+/// # Panics
+/// If `label` could not be read again: it is empty, has a control character or five dashes in a
+/// row, or begins or ends with a dash, a space or a byte order mark. Every
+/// [`PemBlock::label`] will do.
+pub fn pem_encode(label: impl AsRef<str>, der: &[u8]) -> String {
+    let label = label.as_ref();
     let mut out = String::with_capacity(document_len(label, der));
     push_document(&mut out, label, der);
     out
@@ -135,7 +266,11 @@ pub fn pem_encode(label: &str, der: &[u8]) -> String {
 
 /// [`pem_encode`] for a secret, such as a private key in a format of your own.
 /// The document that is returned is the only copy it makes.
-pub fn pem_encode_secret(label: &str, der: &[u8]) -> SecretPem {
+///
+/// # Panics
+/// As [`pem_encode`] does.
+pub fn pem_encode_secret(label: impl AsRef<str>, der: &[u8]) -> SecretPem {
+    let label = label.as_ref();
     let mut out = Zeroizing::new(String::with_capacity(document_len(label, der)));
     push_document(&mut out, label, der);
     SecretPem::new(out)
@@ -146,66 +281,45 @@ const LINE: usize = 48;
 
 fn document_len(label: &str, der: &[u8]) -> usize {
     /// The two boundaries with their line ends and without the label.
-    const BOUNDARIES: usize = "-----BEGIN -----\n-----END -----\n".len();
+    const BOUNDARIES: usize = BEGIN.len() + END.len() + 2 * (DASHES.len() + 1);
     BOUNDARIES + 2 * label.len() + encoded_len(der.len()) + der.len().div_ceil(LINE)
 }
 
 /// Writes exactly [`document_len`] bytes into `out` and nothing anywhere else.
 fn push_document(out: &mut String, label: &str, der: &[u8]) {
-    out.push_str("-----BEGIN ");
-    out.push_str(label);
-    out.push_str("-----\n");
+    // The label is not shown: it can come from a document.
+    assert!(is_label(label), "this cannot be the label of a PEM block");
+    let boundary = |out: &mut String, marker| {
+        out.push_str(marker);
+        out.push_str(label);
+        out.push_str(DASHES);
+        out.push('\n');
+    };
+    boundary(out, BEGIN);
     for line in der.chunks(LINE) {
         push_base64(out, line);
         out.push('\n');
     }
-    out.push_str("-----END ");
-    out.push_str(label);
-    out.push_str("-----\n");
+    boundary(out, END);
 }
 
-/// Decodes a PEM document, verifying the `expected_label`, and returns the
-/// inner DER bytes. Rejects documents containing more than one `BEGIN
-/// <expected_label>` marker (so CA bundles with multiple entries of the same
-/// label can't silently be truncated to the first) and validates the trailer
-/// matches the leader.
+/// Returns what is in the only block of `pem` with this label, as found by [`pem_blocks`].
+///
+/// Blocks with other labels are passed over. Two with this one are an error, so that a bundle
+/// is not taken for its first entry, and so is a damaged boundary that has to do with it.
+/// If there is none, the error says what there is instead.
 ///
 /// What is returned is an ordinary buffer. For a secret there is
 /// [`pem_decode_secret`].
-pub fn pem_decode(pem: &str, expected_label: &str) -> Result<Vec<u8>, Error> {
-    base64_decode(pem_body(pem, expected_label)?)
+pub fn pem_decode(pem: &str, expected_label: impl AsRef<str>) -> Result<Vec<u8>, Error> {
+    Ok(only_labelled(pem, expected_label.as_ref())?.decode()?)
 }
 
 /// [`pem_decode`] for a secret, by the same rules. It leaves no copy behind, also
 /// if it fails. A label says what somebody called the document, so take this also
 /// for `ENCRYPTED PRIVATE KEY`: there can be a key in the open under it.
-pub fn pem_decode_secret(pem: &str, expected_label: &str) -> Result<SecretBytes, Error> {
-    base64_decode_secret(pem_body(pem, expected_label)?)
-}
-
-/// What is between the boundaries.
-fn pem_body<'a>(pem: &'a str, expected_label: &str) -> Result<&'a str, Error> {
-    let begin = {
-        let mut s = String::from("-----BEGIN ");
-        s.push_str(expected_label);
-        s.push_str("-----");
-        s
-    };
-    let end = {
-        let mut s = String::from("-----END ");
-        s.push_str(expected_label);
-        s.push_str("-----");
-        s
-    };
-
-    let start = pem.find(&begin).ok_or(Error::Pem)? + begin.len();
-    // Reject a second BEGIN of the same label - otherwise multi-block bundles
-    // are silently truncated to the first entry.
-    if pem[start..].contains(&begin) {
-        return Err(Error::Pem);
-    }
-    let stop = pem[start..].find(&end).ok_or(Error::Pem)? + start;
-    Ok(&pem[start..stop])
+pub fn pem_decode_secret(pem: &str, expected_label: impl AsRef<str>) -> Result<SecretBytes, Error> {
+    Ok(only_labelled(pem, expected_label.as_ref())?.decode_secret()?)
 }
 
 #[cfg(test)]
@@ -231,8 +345,11 @@ mod tests {
 
     #[test]
     fn base64_rejects_invalid() {
-        assert_eq!(base64_decode("****"), Err(Error::Pem));
-        assert_eq!(base64_decode_secret("****").err(), Some(Error::Pem));
+        let invalid = Error::Pem(PemError::Base64);
+        for text in ["****", "=", "====", "AA=A", "AAA", "AB==", "AAB="] {
+            assert_eq!(base64_decode(text), Err(invalid), "{text}");
+            assert_eq!(base64_decode_secret(text).err(), Some(invalid));
+        }
     }
 
     #[test]
@@ -243,15 +360,17 @@ mod tests {
         assert!(pem.trim_end().ends_with("-----END TEST KEY-----"));
         assert_eq!(pem_decode(&pem, "TEST KEY").unwrap(), der);
         // Wrong label is rejected.
-        assert_eq!(pem_decode(&pem, "OTHER").unwrap_err(), Error::Pem);
+        let other = Error::Pem(PemError::OtherLabel { found: None });
+        assert_eq!(pem_decode(&pem, "OTHER"), Err(other));
 
         // The same for a secret.
         assert_eq!(pem_encode_secret("TEST KEY", &der).as_str(), pem);
         assert_eq!(pem_decode_secret(&pem, "TEST KEY").unwrap()[..], der);
         let twice = [&pem[..], &pem].concat();
-        for (pem, label) in [(&pem, "OTHER"), (&twice, "TEST KEY")] {
-            assert_eq!(pem_decode_secret(pem, label).err(), Some(Error::Pem));
-            assert_eq!(pem_decode(pem, label), Err(Error::Pem));
+        let several = Error::Pem(PemError::Several);
+        for (pem, label, error) in [(&pem, "OTHER", other), (&twice, "TEST KEY", several)] {
+            assert_eq!(pem_decode_secret(pem, label).err(), Some(error));
+            assert_eq!(pem_decode(pem, label), Err(error));
         }
     }
 
@@ -267,7 +386,7 @@ mod tests {
         }
         // Not a whole number of groups: more bytes come out than of the last
         // whole one, and all of it is an error.
-        assert_eq!(base64_decode("AAAAAAA"), Err(Error::Pem));
+        assert_eq!(base64_decode("AAAAAAA"), Err(Error::Pem(PemError::Base64)));
     }
 
     #[test]
@@ -279,5 +398,34 @@ mod tests {
             assert!(line.len() <= 64, "line too long: {}", line.len());
         }
         assert_eq!(pem_decode(&pem, "DATA").unwrap(), der);
+    }
+
+    /// Nobody writes a document that is not read again.
+    #[test]
+    fn a_label_that_cannot_be_read_is_not_written() {
+        for label in ["", " A", "A ", "A-", "A\nB", "A-----B", "\u{feff}A"] {
+            for write in [
+                |label| drop(pem_encode(label, &[])),
+                |label| drop(pem_encode_secret(label, &[])),
+            ] {
+                assert!(
+                    std::panic::catch_unwind(|| write(label)).is_err(),
+                    "{label:?}"
+                );
+            }
+        }
+        for label in ["A", "A B", "A--B", "é"] {
+            for der in [&b""[..], b"x"] {
+                assert_eq!(pem_decode(&pem_encode(label, der), label), Ok(der.to_vec()));
+            }
+        }
+    }
+
+    #[test]
+    fn known_labels_are_found_by_their_text() {
+        for label in [PemLabel::Certificate, PemLabel::EcPrivateKey] {
+            assert_eq!(PemLabel::of(label.as_str()), Some(label));
+        }
+        assert_eq!(PemLabel::of("certificate"), None);
     }
 }

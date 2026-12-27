@@ -16,13 +16,13 @@ use super::fault::{ExtensionsField, NameField};
 use super::signed::{Envelope, KeptSignature, Signed, place};
 use super::{CertSigner, Error, Fault, Name, ToName, oid};
 use straumr_crypto::der::{
-    Oid, Reader, encode_bit_string, encode_context, encode_integer, encode_oid, encode_sequence,
-    encode_tlv, pem_decode, pem_encode, tag,
+    Oid, PemLabel, Reader, encode_bit_string, encode_context, encode_integer, encode_oid,
+    encode_sequence, encode_tlv, pem_decode, pem_encode, tag,
 };
 use straumr_crypto::keys::{AnyPublicKey, SubjectPublicKeyInfo};
 use straumr_crypto::rng::{CryptoRng, OsRng, RngCore};
 
-const PEM_LABEL: &str = "CERTIFICATE REQUEST";
+const PEM_LABEL: PemLabel = PemLabel::CertificateRequest;
 
 /// A signed, DER-encoded PKCS#10 certification request. Its structure is read once, all of
 /// it, when the value is made: one with a fault in that never exists.

@@ -7,7 +7,7 @@ use crate::fixtures::web::{PASSWORD, bundled_roots};
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use straumr_crypto::ec::CurveId;
-use straumr_crypto::keys::{AnyPrivateKey, Pkcs8ReadOptions};
+use straumr_crypto::keys::{AnyPrivateKey, PrivateKeyReadOptions};
 use straumr_tls::tls::RootCertStore;
 use straumr_tls::x509::{CertSigner, Certificate, SignatureAlgId};
 
@@ -121,8 +121,8 @@ pub fn key(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let form = args.choice("form", &["plain", "encrypted"])?;
     let count = args.u64("count")?;
     let options = || match form.as_str() {
-        "plain" => Pkcs8ReadOptions::new(),
-        _ => Pkcs8ReadOptions::new().password(PASSWORD.as_bytes()),
+        "plain" => PrivateKeyReadOptions::new(),
+        _ => PrivateKeyReadOptions::new().password(PASSWORD.as_bytes()),
     };
     let input = read_fixture(if form == "plain" { &plain } else { &encrypted })?;
     let load = |der: &[u8]| {

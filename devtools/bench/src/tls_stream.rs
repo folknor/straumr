@@ -18,7 +18,7 @@ mod transport;
 use crate::common::{Args, Failure, Markers, Outcome, Report, read_fixture};
 use std::path::Path;
 use std::sync::Arc;
-use straumr_crypto::keys::{AnyPrivateKey, Pkcs8ReadOptions};
+use straumr_crypto::keys::{AnyPrivateKey, PrivateKeyReadOptions};
 use straumr_tls::tls::{
     self, ClientAuth, ClientConfig, ClientConfigBuilder, ClientPolicy, Connection, HandshakeSigner,
     IssuerPolicy, NamedGroup, ProtocolVersion, RootCertStore, ServerConfig, ServerConfigBuilder,
@@ -63,7 +63,7 @@ struct Party {
 impl Party {
     fn load(root: &Path, leaf: &Path, key: &Path) -> Result<Self, Failure> {
         let key_der = read_fixture(key)?;
-        let parsed = AnyPrivateKey::from_pkcs8_der(&key_der, Pkcs8ReadOptions::new())
+        let parsed = AnyPrivateKey::from_pkcs8_der(&key_der, PrivateKeyReadOptions::new())
             .map_err(|e| format!("{}: {e:?}", key.display()))?;
         let key = match parsed {
             AnyPrivateKey::Rsa(k) => SigningKey::Rsa(k),

@@ -64,7 +64,7 @@ const READERS: &[(&str, Evidence)] = &[
     ("CtLog::from_spki_der", Mark("keys", "log")),
     // Private keys.
     ("AnyPrivateKey::from_pkcs8_der", Mark("private_keys", "ec")),
-    ("AnyPrivateKey::from_pkcs8_pem", Mark("private_keys", "ec")),
+    ("AnyPrivateKey::from_pem", Mark("private_keys", "ec")),
     (
         "BoxedEcdsaPrivateKey::from_pkcs8_der",
         Mark("private_keys", "ec"),
@@ -149,6 +149,7 @@ const READERS: &[(&str, Evidence)] = &[
     ("reconstruct_precert_tbs", Mark("x509", "rebuilt")),
     ("RootCertStore::add_der", Mark("x509", "anchor")),
     ("RootCertStore::add_pem", Mark("x509", "anchor")),
+    ("RootCertStore::add_all_pem", Mark("x509", "anchor")),
     ("CertificationRequest::from_der", Mark("csr", "read")),
     ("CertificationRequest::from_pem", Mark("csr", "read")),
     ("Certificate::issue_from_csr", Mark("csr", "issued")),

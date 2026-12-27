@@ -13,6 +13,7 @@ use super::ecdsa::{self, CurveArith};
 use crate::algorithm_oid;
 use crate::bignum::BoxedUint;
 use crate::ct::ConstantTimeLess;
+use crate::der::PemLabel;
 use crate::hash::Digest;
 use crate::rng::{CryptoRng, RngCore, RngError};
 use crate::zeroize::{SecretBytes, SecretPem, Zeroizing};
@@ -396,7 +397,7 @@ impl BoxedEcdsaPrivateKey {
 
     /// Encodes the key as a SEC1 PEM document (`-----BEGIN EC PRIVATE KEY-----`).
     pub fn to_sec1_pem(&self) -> SecretPem {
-        crate::der::pem_encode_secret("EC PRIVATE KEY", &self.to_sec1_der())
+        crate::der::pem_encode_secret(PemLabel::EcPrivateKey, &self.to_sec1_der())
     }
 
     /// Parses a SEC1 `ECPrivateKey` DER structure. The parameters are a
@@ -447,7 +448,7 @@ impl BoxedEcdsaPrivateKey {
 
     /// Parses a SEC1 PEM EC private key.
     pub fn from_sec1_pem(pem: &str) -> Result<Self, Error> {
-        let der = crate::der::pem_decode_secret(pem, "EC PRIVATE KEY")?;
+        let der = crate::der::pem_decode_secret(pem, PemLabel::EcPrivateKey)?;
         Self::from_sec1_der(&der)
     }
 
@@ -495,7 +496,7 @@ impl BoxedEcdsaPrivateKey {
     /// Parses an unencrypted PKCS#8 PEM private key
     /// (`-----BEGIN PRIVATE KEY-----`).
     pub fn from_pkcs8_pem(pem: &str) -> Result<Self, Error> {
-        let der = crate::der::pem_decode_secret(pem, "PRIVATE KEY")?;
+        let der = crate::der::pem_decode_secret(pem, PemLabel::PrivateKey)?;
         Self::from_pkcs8_der(&der)
     }
 
@@ -514,7 +515,7 @@ impl BoxedEcdsaPrivateKey {
     #[cfg(test)]
     /// PEM-wrapped variant of [`Self::from_pkcs8_der_encrypted`].
     pub fn from_pkcs8_pem_encrypted(pem: &str, password: &[u8]) -> Result<Self, Error> {
-        let der = crate::der::pem_decode_secret(pem, "ENCRYPTED PRIVATE KEY")?;
+        let der = crate::der::pem_decode_secret(pem, PemLabel::EncryptedPrivateKey)?;
         Self::from_pkcs8_der_encrypted(&der, password)
     }
 }
@@ -972,14 +973,25 @@ mod tests {
     /// Each fault in a key file is told as what it is.
     #[test]
     fn a_refused_key_says_why() {
-        use crate::der::{Error as DerError, encode_bit_string, encode_context, tag};
+        use crate::der::{Error as DerError, PemError, encode_bit_string, encode_context, tag};
         use crate::der::{encode_integer, encode_octet_string, encode_sequence};
         let sk = BoxedEcdsaPrivateKey::from_bytes(CurveId::P256, &[7]).unwrap();
         let sec1 = BoxedEcdsaPrivateKey::from_sec1_pem;
         let pkcs8 = BoxedEcdsaPrivateKey::from_pkcs8_pem;
-        let label = Some(Error::Der(DerError::Pem));
-        assert_eq!(sec1(&sk.to_pkcs8_pem()).err(), label);
-        assert_eq!(pkcs8(&sk.to_sec1_pem()).err(), label);
+        let other = |found| {
+            let found = Some(found);
+            Some(Error::Der(PemError::OtherLabel { found }.into()))
+        };
+        assert_eq!(sec1(&sk.to_pkcs8_pem()).err(), other(PemLabel::PrivateKey));
+        assert_eq!(
+            pkcs8(&sk.to_sec1_pem()).err(),
+            other(PemLabel::EcPrivateKey)
+        );
+        // What is broken is no sound key of another format.
+        let broken = sk.to_sec1_pem().replace("MI", "!!").replace("MH", "!!");
+        let base64 = Some(Error::Der(PemError::Base64.into()));
+        assert_eq!(pkcs8(&broken).err(), base64);
+        assert_eq!(sec1(&broken).err(), base64);
 
         let key = |scalar: Vec<u8>, rest: &[Vec<u8>]| {
             let head = [encode_integer(&[1]), scalar].concat();

@@ -47,12 +47,12 @@ use super::{
 };
 use crate::signature_registry::SignaturePolicy;
 use straumr_crypto::der::{
-    AlgorithmIdentifier, Oid, OidBuf, Reader, encode_bit_string, encode_context, encode_integer,
-    encode_sequence, pem_decode, pem_encode, tag,
+    AlgorithmIdentifier, Oid, OidBuf, PemLabel, Reader, encode_bit_string, encode_context,
+    encode_integer, encode_sequence, pem_decode, pem_encode, tag,
 };
 use straumr_crypto::keys::AnyPublicKey;
 
-const PEM_LABEL: &str = "X509 CRL";
+const PEM_LABEL: PemLabel = PemLabel::X509Crl;
 
 byte_enum! {
     /// Reasons a certificate may be revoked (RFC 5280 §5.3.1).

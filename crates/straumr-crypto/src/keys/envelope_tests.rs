@@ -157,7 +157,7 @@ impl Sample {
 }
 
 fn read_any(der: &[u8]) -> Result<Vec<u8>, PrivateKeyError> {
-    let options = Pkcs8ReadOptions::new().password(b"p");
+    let options = PrivateKeyReadOptions::new().password(b"p");
     let key = AnyPrivateKey::from_pkcs8_der(der, options)?;
     Ok(key.to_pkcs8_der().to_vec())
 }
@@ -506,12 +506,12 @@ fn every_type_of_key_is_written_in_every_form() {
 
             assert_eq!(*pbes2::decrypt(&sealed, b"p").unwrap(), *der);
             assert_eq!(*pbes2::decrypt_pem(&sealed_pem, b"p").unwrap(), *der);
-            let options = || Pkcs8ReadOptions::new().password(b"p");
+            let options = || PrivateKeyReadOptions::new().password(b"p");
             for read in [
                 AnyPrivateKey::from_pkcs8_der(&der, options()),
-                AnyPrivateKey::from_pkcs8_pem(&pem, options()),
+                AnyPrivateKey::from_pem(&pem, options()),
                 AnyPrivateKey::from_pkcs8_der(&sealed, options()),
-                AnyPrivateKey::from_pkcs8_pem(&sealed_pem, options()),
+                AnyPrivateKey::from_pem(&sealed_pem, options()),
             ] {
                 assert_eq!(*read.unwrap().to_pkcs8_der(), *der);
             }

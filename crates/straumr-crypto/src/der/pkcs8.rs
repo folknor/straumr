@@ -95,7 +95,10 @@ macro_rules! pkcs8_writers {
             /// (`-----BEGIN PRIVATE KEY-----`, RFC 7468), with
             /// [`to_pkcs8_der`](Self::to_pkcs8_der) in it.
             pub fn to_pkcs8_pem(&self) -> $crate::SecretPem {
-                $crate::der::pem_encode_secret("PRIVATE KEY", &self.to_pkcs8_der())
+                $crate::der::pem_encode_secret(
+                    $crate::der::PemLabel::PrivateKey,
+                    &self.to_pkcs8_der(),
+                )
             }
 
             /// Encrypts [`to_pkcs8_der`](Self::to_pkcs8_der) under PBES2 (RFC 5958 §3 and

@@ -5,10 +5,10 @@ use crate::bignum::BoxedUint;
 use alloc::vec::Vec;
 
 use crate::algorithm_oid::RSA_ENCRYPTION;
-use crate::der::{pem_decode, pem_decode_secret, pem_encode, pem_encode_secret};
+use crate::der::{PemLabel, pem_decode, pem_decode_secret, pem_encode, pem_encode_secret};
 use crate::{SecretBytes, SecretPem, Zeroizing};
 use alloc::string::String;
-const PUBLIC_LABEL: &str = "RSA PUBLIC KEY";
+const PUBLIC_LABEL: PemLabel = PemLabel::RsaPublicKey;
 
 /// PKCS#1 DER for runtime-sized keys.
 impl BoxedRsaPublicKey {
@@ -166,12 +166,12 @@ impl BoxedRsaPrivateKey {
 
     /// Decodes a PKCS#1 PEM private key (`-----BEGIN RSA PRIVATE KEY-----`).
     pub fn from_pkcs1_pem(pem: &str) -> Result<Self, super::Error> {
-        Self::from_pkcs1_der(&pem_decode_secret(pem, "RSA PRIVATE KEY")?)
+        Self::from_pkcs1_der(&pem_decode_secret(pem, PemLabel::RsaPrivateKey)?)
     }
 
     /// [`from_pkcs1_pem`](Self::from_pkcs1_pem) under `policy`.
     pub fn from_pkcs1_pem_with_policy(pem: &str, policy: &RsaPolicy) -> Result<Self, super::Error> {
-        Self::from_pkcs1_der_with_policy(&pem_decode_secret(pem, "RSA PRIVATE KEY")?, policy)
+        Self::from_pkcs1_der_with_policy(&pem_decode_secret(pem, PemLabel::RsaPrivateKey)?, policy)
     }
 
     /// Encodes the key as a PKCS#1 `RSAPrivateKey` DER structure with the CRT
@@ -224,7 +224,7 @@ impl BoxedRsaPrivateKey {
 
     /// Encodes the key as a PKCS#1 PEM document.
     pub fn to_pkcs1_pem(&self) -> SecretPem {
-        pem_encode_secret("RSA PRIVATE KEY", &self.to_pkcs1_der())
+        pem_encode_secret(PemLabel::RsaPrivateKey, &self.to_pkcs1_der())
     }
 
     /// Encodes the key as an unencrypted PKCS#8 `PrivateKeyInfo` DER
@@ -294,12 +294,12 @@ impl BoxedRsaPrivateKey {
     /// accepted here - use [`from_pkcs1_pem`](Self::from_pkcs1_pem) for
     /// that form.
     pub fn from_pkcs8_pem(pem: &str) -> Result<Self, super::Error> {
-        Self::from_pkcs8_der(&pem_decode_secret(pem, "PRIVATE KEY")?)
+        Self::from_pkcs8_der(&pem_decode_secret(pem, PemLabel::PrivateKey)?)
     }
 
     /// [`from_pkcs8_pem`](Self::from_pkcs8_pem) under `policy`.
     pub fn from_pkcs8_pem_with_policy(pem: &str, policy: &RsaPolicy) -> Result<Self, super::Error> {
-        Self::from_pkcs8_der_with_policy(&pem_decode_secret(pem, "PRIVATE KEY")?, policy)
+        Self::from_pkcs8_der_with_policy(&pem_decode_secret(pem, PemLabel::PrivateKey)?, policy)
     }
 
     /// Parses an `EncryptedPrivateKeyInfo` DER and decrypts it back to a

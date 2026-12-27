@@ -1,4 +1,5 @@
 //! JSON Web Signature support.
+use crate::der::{self, PemLabel};
 use crate::hash::{HashId, Sha256};
 use crate::keys::{AnyPublicKey, PublicKeyError};
 use crate::rng::{CryptoRng, OsRng, RngCore};
@@ -38,18 +39,21 @@ impl Ps256Signer {
         Ok(Self(key))
     }
 
-    /// Load an unencrypted PKCS#8 or PKCS#1 PEM key. PKCS#8 has to call it
-    /// `rsaEncryption`, also for a certificate that names it `id-RSASSA-PSS`.
+    /// Load an unencrypted PKCS#8 or PKCS#1 PEM key, the only private key in the text.
+    /// PKCS#8 has to call it `rsaEncryption`, also for a certificate that names it
+    /// `id-RSASSA-PSS`.
     pub fn from_pem(pem: &str) -> Result<Self, Error> {
-        let key = if pem
-            .trim_start()
-            .starts_with("-----BEGIN RSA PRIVATE KEY-----")
-        {
-            BoxedRsaPrivateKey::from_pkcs1_pem_with_policy(pem, &POLICY)?
-        } else {
-            BoxedRsaPrivateKey::from_pkcs8_pem_with_policy(pem, &POLICY)?
+        let read = |pem| -> Result<_, der::Error> {
+            let block = der::only_private_key(pem)?;
+            let read = match block.known() {
+                Some(PemLabel::PrivateKey) => BoxedRsaPrivateKey::from_pkcs8_der_with_policy,
+                Some(PemLabel::RsaPrivateKey) => BoxedRsaPrivateKey::from_pkcs1_der_with_policy,
+                _ => return Err(block.unwanted().into()),
+            };
+            Ok((read, block.decode_secret()?))
         };
-        Ok(Self(key))
+        let (read, der) = read(pem)?;
+        read(&der, &POLICY).map(Self)
     }
 
     /// Load unencrypted PKCS#8 DER, as [`from_pem`](Self::from_pem).
@@ -149,6 +153,31 @@ mod tests {
                 .modulus(),
             good.modulus()
         );
+    }
+
+    /// Either format is found wherever it is, and nobody chooses between two keys.
+    #[test]
+    fn the_only_key_of_a_text_signs() {
+        use crate::der::PemError;
+        let key = rsa_test_key_a();
+        let (pkcs1, pkcs8) = (key.to_pkcs1_pem(), key.to_pkcs8_pem());
+        for pem in [&*pkcs1, &*pkcs8] {
+            let commented = ["# the key of the tokens\n", pem].concat();
+            let signer = Ps256Signer::from_pem(&commented).unwrap();
+            assert_eq!(
+                signer.public_key().to_pkcs1_der(),
+                key.public_key().to_pkcs1_der()
+            );
+        }
+        let refused = |pem: &str| Ps256Signer::from_pem(pem).err();
+        let because = |cause: PemError| Some(Error::Der(cause.into()));
+        for both in [[&*pkcs1, &*pkcs8].concat(), [&*pkcs8, &*pkcs1].concat()] {
+            assert_eq!(refused(&both), because(PemError::Several));
+        }
+        let found = Some(PemLabel::EcPrivateKey);
+        let ec = p384_key(b"ps256").to_sec1_pem();
+        assert_eq!(refused(&ec), because(PemError::OtherLabel { found }));
+        assert!(refused(&small().to_pkcs1_pem()).is_some());
     }
 
     #[test]

@@ -15,7 +15,7 @@ use straumr_crypto::{
     hash::{HashId, Sha256, Sha512, sha256},
     jose::Ps256Signer,
     kdf::pbkdf2,
-    keys::{AnyPrivateKey, AnyPublicKey, Pkcs8ReadOptions, PssParams, PssRestriction},
+    keys::{AnyPrivateKey, AnyPublicKey, PrivateKeyReadOptions, PssParams, PssRestriction},
     mldsa::{self, ParameterSet},
     rsa::{BoxedRsaPrivateKey, BoxedRsaPublicKey, RsaPolicy},
 };
@@ -253,7 +253,7 @@ fn pkcs8(key: &AnyPrivateKey) -> Vec<u8> {
 
 /// Without a password.
 fn any_key(der: &[u8]) -> Option<Vec<u8>> {
-    let options = Pkcs8ReadOptions::new().rsa_policy(*ANY_SIZE);
+    let options = PrivateKeyReadOptions::new().rsa_policy(*ANY_SIZE);
     let key = AnyPrivateKey::from_pkcs8_der(der, options).ok()?;
     Some(pkcs8(&key))
 }
@@ -261,7 +261,7 @@ fn any_key(der: &[u8]) -> Option<Vec<u8>> {
 /// Keys as they are in a file. The reader that finds out the kind takes what the reader of
 /// that kind takes, and nothing else.
 fn private_keys(data: &[u8], marks: &mut Marks) {
-    let options = Pkcs8ReadOptions::new().rsa_policy(*ANY_SIZE);
+    let options = PrivateKeyReadOptions::new().rsa_policy(*ANY_SIZE);
     let any = AnyPrivateKey::from_pkcs8_der(data, options.clone()).ok();
     let is = |kind: fn(&AnyPrivateKey) -> bool| any.as_ref().is_some_and(kind);
     let rsa = BoxedRsaPrivateKey::from_pkcs8_der_with_policy(data, ANY_SIZE);
@@ -283,10 +283,10 @@ fn private_keys(data: &[u8], marks: &mut Marks) {
         let der = any.to_pkcs8_der();
         assert_eq!(any_key(&der).as_deref(), Some(&der[..]));
         let pem = any.to_pkcs8_pem();
-        let again = AnyPrivateKey::from_pkcs8_pem(&pem, options.clone()).unwrap();
+        let again = AnyPrivateKey::from_pem(&pem, options.clone()).unwrap();
         assert!(*again.to_pkcs8_der() == *der);
         let pem = pem_encode("PRIVATE KEY", data);
-        let again = AnyPrivateKey::from_pkcs8_pem(&pem, options).unwrap();
+        let again = AnyPrivateKey::from_pem(&pem, options.clone()).unwrap();
         assert!(*again.to_pkcs8_der() == *der);
         let (typed, again, mark) = match any {
             AnyPrivateKey::Rsa(_) => (
@@ -333,8 +333,11 @@ fn private_keys(data: &[u8], marks: &mut Marks) {
 
     if let Ok(key) = BoxedEcdsaPrivateKey::from_sec1_der(data) {
         let der = key.to_sec1_der();
-        let again = BoxedEcdsaPrivateKey::from_sec1_pem(&key.to_sec1_pem());
+        let pem = key.to_sec1_pem();
+        let again = BoxedEcdsaPrivateKey::from_sec1_pem(&pem);
         assert_eq!(*again.unwrap().to_sec1_der(), *der);
+        let any = AnyPrivateKey::from_pem(&pem, options.clone()).unwrap();
+        assert!(matches!(any, AnyPrivateKey::Ecdsa(_)));
         marks.reached("sec1");
     }
 
@@ -344,6 +347,8 @@ fn private_keys(data: &[u8], marks: &mut Marks) {
         let pem = key.to_pkcs1_pem();
         let again = BoxedRsaPrivateKey::from_pkcs1_pem_with_policy(&pem, ANY_SIZE);
         assert_eq!(*again.unwrap().to_pkcs1_der(), *der);
+        let any = AnyPrivateKey::from_pem(&pem, options).unwrap();
+        assert!(matches!(any, AnyPrivateKey::Rsa(_)));
         marks.reached("pkcs1");
         let again = BoxedRsaPrivateKey::from_pkcs1_pem(&pem);
         assert_eq!(default.is_ok(), again.is_ok());
@@ -445,7 +450,7 @@ fn envelopes() -> Vec<Seed> {
 /// An encrypted key, with the password. What comes out of the envelope is a key if and only if
 /// it is one without the envelope, and then the same one.
 fn encrypted_keys(data: &[u8], marks: &mut Marks) {
-    let options = Pkcs8ReadOptions::new()
+    let options = PrivateKeyReadOptions::new()
         .password(PASSWORD)
         .limits(LIMITS)
         .rsa_policy(*ANY_SIZE);
@@ -477,7 +482,7 @@ fn encrypted_keys(data: &[u8], marks: &mut Marks) {
     let pem = pem_encode("ENCRYPTED PRIVATE KEY", data);
     let by_pem = pbes2::decrypt_pem(&pem, PASSWORD).unwrap();
     assert_eq!(*by_pem, plain);
-    let again = AnyPrivateKey::from_pkcs8_pem(&pem, options).ok();
+    let again = AnyPrivateKey::from_pem(&pem, options).ok();
     assert_eq!(again.as_ref().map(pkcs8), expected);
     marks.reached("default");
 

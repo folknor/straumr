@@ -24,7 +24,7 @@ what is tested and what is not.
 | `ec` | ECDSA and ECDH over P-256, P-384 and P-521, and X25519 |
 | `rsa` | PKCS#1 v1.5 and PSS signatures, key generation, and the sizes a caller accepts |
 | `mlkem`, `mldsa` | ML-KEM-768 and ML-KEM-1024, and the three sets of ML-DSA |
-| `keys` | `AnyPrivateKey` for PKCS#8, encrypted or not, and `AnyPublicKey` for `SubjectPublicKeyInfo` |
+| `keys` | `AnyPrivateKey` for PKCS#8, encrypted or not, and for the SEC 1 and PKCS#1 keys of a PEM file, and `AnyPublicKey` for `SubjectPublicKeyInfo` |
 | `jose` | `Ps256Signer` and `Ps256Verifier`: PS256 for JOSE |
 | `der` | A strict DER reader and writer, PEM, PKCS#8 and PBES2 |
 | `algorithm_oid` | The object identifiers of algorithms, kinds of key, curves and digests |
@@ -64,7 +64,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```rust
 use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
 use straumr_crypto::hash::Sha384;
-use straumr_crypto::keys::{AnyPrivateKey, Pkcs8ReadOptions};
+use straumr_crypto::keys::{AnyPrivateKey, PrivateKeyReadOptions};
 use straumr_crypto::rng::OsRng;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -73,7 +73,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     key.public_key().verify::<Sha384>(b"message", &signature)?;
 
     let stored = key.to_pkcs8_pem();
-    let read = AnyPrivateKey::from_pkcs8_pem(&stored, Pkcs8ReadOptions::new())?;
+    let read = AnyPrivateKey::from_pem(&stored, PrivateKeyReadOptions::new())?;
     assert!(matches!(read, AnyPrivateKey::Ecdsa(_)));
     Ok(())
 }

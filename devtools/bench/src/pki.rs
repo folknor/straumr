@@ -37,7 +37,7 @@ use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::path::Path;
 use straumr_crypto::ec::CurveId;
-use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey, Pkcs8ReadOptions};
+use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey, PrivateKeyReadOptions};
 use straumr_crypto::mldsa::ParameterSet;
 use straumr_crypto::rsa::BoxedRsaPrivateKey;
 use straumr_tls::tls::{
@@ -80,7 +80,7 @@ fn accept_p256(policy: CertificatePolicy) -> CertificatePolicy {
 }
 
 fn load_key(path: &Path) -> Result<AnyPrivateKey, Failure> {
-    AnyPrivateKey::from_pkcs8_der(&read_fixture(path)?, Pkcs8ReadOptions::new())
+    AnyPrivateKey::from_pkcs8_der(&read_fixture(path)?, PrivateKeyReadOptions::new())
         .map_err(|e| format!("{}: {e:?}", path.display()))
 }
 

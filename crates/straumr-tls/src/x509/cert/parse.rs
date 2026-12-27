@@ -19,7 +19,8 @@ use crate::x509::{
 };
 use crate::x509::{GeneralNameForm as Form, GeneralNameForms};
 use straumr_crypto::der::{
-    AlgorithmIdentifier, Oid, OidBuf, Reader, is_canonical_bit_string, pem_decode, pem_encode, tag,
+    AlgorithmIdentifier, Oid, OidBuf, PemLabel, Reader, is_canonical_bit_string, pem_decode,
+    pem_encode, tag,
 };
 use straumr_crypto::keys::SubjectPublicKeyInfo;
 
@@ -35,7 +36,7 @@ pub(crate) use checked::{
 use inspection::IndexedExtensions;
 pub(super) use inspection::Inspection;
 
-const PEM_LABEL: &str = "CERTIFICATE";
+const PEM_LABEL: PemLabel = PemLabel::Certificate;
 
 /// The fields of a `TBSCertificate` (RFC 5280 §4.1), found in one pass. Apart from the version
 /// and the algorithm they are what the encoding has there, and nobody has looked into them:

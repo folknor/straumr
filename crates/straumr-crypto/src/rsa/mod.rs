@@ -132,7 +132,7 @@ pub enum Error {
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let msg = match self {
-            Error::Der(_) => "the encoding of the RSA key is invalid",
+            Error::Der(_) => "the RSA key cannot be read",
             Error::UnexpectedAlgorithm => "the algorithm of the private key is not rsaEncryption",
             Error::Entropy(_) => "no usable randomness for the RSA operation",
             Error::MessageTooLong => "message too long for RSA modulus",
