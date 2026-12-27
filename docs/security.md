@@ -67,7 +67,8 @@ limits.
   only (connection IDs, stages, counts, error kinds) and omit peer-provided
   text, credentials, URLs, paths, bodies, and raw errors.
 - **`straumr-base`:** the rule for what `Debug` shows of an error that somebody else
-  made, and other code that every crate shares. It depends on nothing.
+  made, the wiping of memory, and other code that every crate shares. It depends on
+  nothing.
 
 ## Secure defaults and policies
 
@@ -146,7 +147,7 @@ limits.
   in `ISOLATED_ENVIRONMENT`, `SSH_AUTH_SOCK` with
   `Auth::Default`, and those that `SshConfig::inherit_env` names. Name only
   variables you trust: some make `ssh` load code or run programs. `Secret`
-  wipes its allocation with volatile writes on drop. `RemoteName::as_local`
+  wipes its allocation on drop (see [What is wiped](#what-is-wiped)). `RemoteName::as_local`
   filters server-supplied filenames before local use. `Error::InvalidConfig`
   omits setting values.
 
@@ -193,9 +194,11 @@ defaults for the others.
   its name and value, may take 64 KiB on the client
   (`ClientLimits::h2_response_header_list_size`), and informational responses to
   one request no more than that together. On the server the limit
-  (`max_header_list_size`) is as large as the limits above need, about 36 KiB
-  by default, unless you set a lower one. Only cookies that come as more fields
-  than a request may have can be over it and not over those. A request over it is
+  (`max_header_list_size`) is as large as the limits above need, about 39 KiB
+  by default, unless you set a lower one. Three things can take a request over it and
+  not over those: more separate cookies than a request may have fields, a long
+  `:protocol`, and a `host` beside `:authority` that is longer than a header line may
+  be. The last two are left out of the HTTP/1.1 form. A request over it is
   answered with `431`, or `414` for its target, and one whose response headers
   are over it fails on the client. The connection goes on.
 - **Header blocks:** one encoded block may take 64 KiB, or as much as the header list
@@ -367,11 +370,12 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
 `#[allow(unsafe_code)]` exceptions.
 
 - **No `unsafe` (`#![forbid(unsafe_code)]`):** `straumr-http-core`,
-  `straumr-http`, `straumr-ws`, `straumr-time`, `straumr-diagnostics`, `straumr-base`.
+  `straumr-http`, `straumr-ws`, `straumr-time`, `straumr-diagnostics`.
+- **`straumr-base` (`#![deny(unsafe_code)]`):** volatile memory wiping (`src/wipe.rs`),
+  which the other crates use from safe code.
 - **`straumr-crypto` (`#![deny(unsafe_code)]`):** runtime CPU feature dispatch and
   wide x86 AES/GCM/GHASH vector loads/stores (`src/cpu.rs` and
-  `src/cipher/`), volatile memory wiping (`src/zeroize.rs`,
-  `src/bignum/uint.rs`), inline-assembly constant-time barrier
+  `src/cipher/`), wiping of vector registers (`src/cpu.rs`), inline-assembly constant-time barrier
   (`src/ct/barrier.rs`), and test-only Valgrind Memcheck requests
   (`src/memcheck.rs`). See [CPU.md](../crates/straumr-crypto/CPU.md).
 - **`straumr-tls` (`#![deny(unsafe_code)]`):** Windows CryptoAPI and
@@ -385,13 +389,48 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
   connection parking (`src/web/park.rs`) and Windows `NtOpenFile` to open
   static files without traversing symlinks or junctions
   (`src/web/files/disk/windows.rs`).
-- **`straumr-sftp` (`#![deny(unsafe_code)]`):** volatile wiping of `Secret` on
-  drop (`src/ssh.rs`) and Windows `PeekNamedPipe` on `ssh` stderr
-  (`src/windows_pipe.rs`).
+- **`straumr-sftp` (`#![deny(unsafe_code)]`):** Windows `PeekNamedPipe` on `ssh`
+  stderr (`src/windows_pipe.rs`).
 
 Third-party Rust dependencies (such as `getrandom`, which every random byte of
 the system comes through, `rustix`, `socket2`, `tokio`,
 `windows-sys`, and `boa_engine`) contain `unsafe` of their own.
+
+## What is wiped
+
+Wiping overwrites memory with zeros by volatile stores, which the compiler cannot leave
+out. It shortens the time in which a core dump, swap or a bug that reads freed memory can
+show a secret. It is no protection from code that runs in the same process.
+
+- **Keys (`straumr-crypto`, `straumr-tls`):** private keys and what is derived from them, in types
+  that wipe themselves on drop.
+- **Proxy logins (`straumr-proxy`):** every allocation that this crate makes for the user and the
+  password of a proxy, for the keys that Digest and NTLM derive from them, and for the login
+  messages, tokens and fields that it sends. Each is wiped when it is replaced or
+  dropped. A tunnel request goes as soon as the stream has taken its last byte, or
+  when the attempt is given up. A field value that is shared goes with its last owner. This holds
+  for logins from the environment, the settings of the system, `ProxyConfig`,
+  `Proxy::parse` and `ResolverBuilder::login`, from the moment the crate has them.
+  Configured logins, and those that are remembered as refused or as good, live on after a
+  connection.
+- **WebSocket messages (`straumr-ws`):** the buffers of a connection for input, reassembly and output, a
+  Pong that waits, unused masking keys, and the opening request with its fields.
+- **HTTP messages (`straumr-http-core`):** only on request, with `set_wipe` of `ServerConn` and
+  `ClientConn`, and with `wipe` of `OwnedRequestHead` and `HeaderList`. `straumr-server` and `straumr-http`
+  do not turn it on.
+- **SFTP (`straumr-sftp`):** the text in a `Secret`.
+
+These stay as they are:
+
+- what the application has: the text given to `Proxy::parse`, the credentials it copied, and what a
+  `LoginProvider` of its own allocated before it made a `LoginToken`;
+- the environment of the process, and the variables of `helper_environment`;
+- bypass lists such as `no_proxy`, and the locations and texts of PAC scripts;
+- a request that `straumr-http` sends to an HTTP proxy without a tunnel: its own buffers have
+  the `Proxy-Authorization` field;
+- what TLS, the transport, the operating system and its libraries (WinHTTP, SSPI, CFNetwork) copy;
+- the environment that `ssh` gets with the password or the passphrase (see below);
+- registers, the stack, and pages that were swapped out.
 
 ## Known trade-offs
 

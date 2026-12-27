@@ -168,6 +168,11 @@ skipped, `Resolver::skipped_bypass_source()` identifies `NO_PROXY` or
 Its `field` names the first failing field in order (`http`, `https`, `all`).
 Its `source` preserves the parse error.
 
+`ProxyConfig::http`, `https` and `all` are of the type `SecretText`, made with `into()` from a
+`String` or `&str`, since they can hold a login. `no_proxy` is a plain `String`, and entries of it
+can be shown, so put no secret there. Which copies of a login are wiped is in
+[Security](security.md#what-is-wiped).
+
 ## Proxy URLs, schemes, and percent-encoding
 
 Proxy URLs follow `[scheme://][user[:password]@]host[:port]`. The scheme
@@ -673,7 +678,9 @@ of `straumr-http`, or `with_resolver`, `with_dns_pool`, `with_attempt_delay` and
 - No resolver is asked about an address, `localhost` or a name below it.
 - A resolver's error decides about failover as that of the system does.
   `DialError::Local` ends the search for the routes after this one and marks no proxy as down. Return it
-  also for a name that nobody may connect to.
+  also for a name that nobody may connect to. A lookup by the system that fails is one of these if this
+  host was seen to be out of descriptors or memory during it. On Unix the resolver itself often says of such a
+  lookup only that there is no such name.
 - PAC scripts, and the fetch of one, use the system's resolver.
 - A `Network` of your own gets these settings with each request
   (`Lookup::options`, `Dial::options`) and has to go by them itself, unless it

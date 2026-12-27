@@ -82,6 +82,13 @@ ae51d953 gave Base64 and PEM decoding in `straumr-crypto/src/der/pem.rs` a plain
 one search for the boundaries, and added `mldsa::PrivateKey::from_pkcs8_pem`. `pem`, `private_keys` and `pbes2` reach
 them, and `private_keys` now calls the new reader and reads back the PEM that `AnyPrivateKey` writes.
 
+5f1f3b20 replaced the scanners for PEM blocks with one, `der::pem_blocks` (`straumr-crypto/src/der/pem/blocks.rs`).
+`pem` compares it with `pem_decode` on a text that the latter accepts, and `private_keys` and `x509` call
+`AnyPrivateKey::from_pem` and `RootCertStore::add_all_pem`. That the scanner takes time in proportion to the text, and
+never slices inside a character, rests on reading and on one test. What a run could find: such a panic, a sound block
+that lacks one of its boundaries, or a text that takes far longer than its length accounts for. The same commit changed
+what reads PEM for `jose` and for `CrlStore::add_pem`, which `private_keys` and `crl` reach.
+
 From `devtools/fuzz`: `python3 run_all.py 10 - der pem keys private_keys pbes2 x509 csr crl ocsp sct mldsa_der`
 
 Bench: N/A
@@ -118,7 +125,7 @@ From `devtools/fuzz-ws`: `python3 run_all.py 60 1 blocking_driver async_driver`
 
 Bench: N/A
 
-## TOOL-052 - Fuzz the reading of a ClientHello since ef450a93 and de7bce45
+## TOOL-052 - Fuzz the reading of TLS handshake messages since ef450a93
 
 A run for the user to start; agents do not. ef450a93 changed `parse_server_name` in
 `crates/straumr-tls/src/tls/codec/extension.rs`, and only the seeds and saved inputs have been replayed against it. It
@@ -140,7 +147,14 @@ reaches the limits that only a connection has: the reassembly of handshake messa
 the version is undecided (`ClientSelector` in `tls/connection/select.rs`) and the cookie of a HelloRetryRequest
 (`tls/conn/client.rs`).
 
-From `devtools/fuzz`: `python3 run_all.py 10 - client_hello`
+99b8f40b then replaced the cursor under every TLS message (`tls/codec/mod.rs`): each read is told what it reads, and
+an error names the rule. It rewrote the refusals of the message codecs and of both engines with it; what is refused,
+what is refused first and the alerts are meant to be as before. `client_hello` reaches the hello. The two
+`p384_mlkem1024` targets run whole handshakes but mutate only the key share, and `sct` reaches the separate
+`ReadCursor` of the list of SCTs. No target gives a client or a server bytes of its own choosing for the other
+messages, the server's among them; that target has to be written before there is anything to run for those.
+
+From `devtools/fuzz`: `python3 run_all.py 10 - client_hello p384_mlkem1024_client_share p384_mlkem1024_server_share sct`
 
 Bench: N/A
 
@@ -162,5 +176,24 @@ varies the names, the start line or the limits of `OwnedRequestHead::build`. Onl
 From `devtools/fuzz`: `python3 run_all.py 10 - h2_client h2_server`
 
 From `devtools/fuzz-ws`: `python3 run_all.py 60 1 handshake_key`
+
+Bench: N/A
+
+## TOOL-055 - Fuzz the limits of HTTP heads and field lists since d48b5f2f
+
+A run for the user to start; agents do not. d48b5f2f changed how the limits of `straumr-http-core` are made, checked and
+told, and only the seeds and saved inputs have been replayed against it. `UpgradeHeadScan` starts over with a shorter
+buffer and takes any budget as it is; one budget over a whole head now holds for responses too; the number of fields is
+judged in another order against the slots of the caller of `parse_request_head`; and trailers of HTTP/2 are held to the
+limits of HTTP/1.1 by another path. The proxy's reading of an answer to `CONNECT` (`handshake/connect.rs`) and the
+judging of a head's errors in `straumr-ws/src/head.rs` changed with it.
+
+No target gives `UpgradeHeadScan` a shorter buffer on its next call: `server_head` only lets it grow. A target that
+grows and shrinks the buffer and compares with a fresh scanner would have to be written.
+
+From `devtools/fuzz`:
+`python3 run_all.py 10 - field_section obs_fold reference_diff chunk_line http1_server http1_client h2_client h2_server hpack proxy_reply`
+
+From `devtools/fuzz-ws`: `python3 run_all.py 60 1 server_head client_head handshake_key`
 
 Bench: N/A

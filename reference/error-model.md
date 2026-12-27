@@ -178,15 +178,29 @@ Polled code makes an interrupted call again too, but only so often in one poll. 
 task and gives `Pending`, or a stream that is always interrupted would keep the timers of
 that thread from running. The TLS and HTTP drivers and the openings of WebSockets count that
 themselves. `straumr_time::poll_again` does it with the first interruption, and `poll_stream` in
-addition what the next paragraph asks for. Such a `Pending` is a yield, and whoever concludes something from
-a stream that has nothing keeps the two apart. `TlsStream` does not report lost output after a yield,
-as it does once there is nothing more to read, and an HTTP/1.1 connection sends its next request only after a read
-that found nothing, or what lay there already would pass for the answer. A search for the reason of a failed write
-counts its interruptions, since it has to end by itself, and so does the last look of the stream of `dial`
-when its time is up. After so many they pass for silence. Whoever hands an interruption
-on as `Pending` takes that distinction from those above it, as `TlsStream` does from the HTTP client: only
-what the stream directly below says is known there. This holds for the transport. A
-body that the application reads from, or a local file, is no stream in this sense.
+addition what is said below of timeouts. Such a `Pending` is a yield, and whoever concludes something from
+a stream that has nothing keeps the two apart. `TlsStream` does not report lost output after a yield
+alone, as it does once there is nothing more to read, and an HTTP/1.1 connection sends its next request only after a read
+that found nothing, or what lay there already would pass for the answer. It waits for such a read without a limit
+of its own. Everything else has one. A search for the reason of a failed write counts the reads that said
+nothing, since it has to end by itself, and so does the last look of the stream of `dial`
+when its time is up. After so many a yield passes for silence. While the HTTP client can write, it judges its
+peer after so many steps too, counted across polls, whatever the reads said.
+
+`Poll` has no word for a yield, so it is said beside the result: `straumr_time::come_again` marks the call that
+runs in this thread, wakes the task and gives `Pending`, and whoever polls through `straumr_time::ask` hears
+`PutOff` in place of `Nothing`. `poll_again`, and so every socket of ours, and `TlsStream` say it, the latter also
+when it has read much that gave no data yet. A mark in the thread, not a method of the stream, passes through any
+number of layers, those of an application included that only hand calls on and know nothing of it. What is asked
+is a single operation. So a stream that asks the one below says it again if it puts off its own caller, and what it
+polls on the side has an `ask` of its own: output that `TlsStream` sends during a read says nothing of the
+input. `ask` also knows when Tokio holds back a task that has used its share of a turn, but
+only while the budget still shows it: not if `tokio::task::coop::cooperative` in between has given
+the last of it back. A stream of somebody else's that yields without a word, or is read in another task, is taken at its
+`Pending`, as `Transport::io` says. And `Nothing` is what the layers know at that moment. What
+arrives between that read and the next request cannot be told from an answer by anybody.
+
+This holds for the transport. A body that the application reads from, or a local file, is no stream in this sense.
 
 A stream that is polled waits with `Pending`, so a timeout that it returns itself, as the
 system does of a connection that is dead, has ended it, for a read too. The sockets of
@@ -260,6 +274,9 @@ more than that the type says so: one may name itself only for the peer of the st
 
 A refused certificate is one variant, `Error::Certificate`, whatever refused it. Its
 reason, its position in the chain and its alert are settled where the fault is found.
+A signature that does not verify is one reason. The `x509::Error` behind it has what the verification
+found, also that the signature could not be decoded, where the algorithm tells that apart. That holds for certificates, for OCSP responses and for the
+certificates of their responders. A system or another verifier may give no cause.
 Positions are evidence from one attempted path. A verifier that could not check gives
 `VerifierUnavailable`, which is no certificate error and is sent as `internal_error`. The
 alert alone does not tell the two apart: a refusal that chose a closure alert is sent as
@@ -278,7 +295,10 @@ What is wrong with an X.509 structure is `x509::Error::Malformed`, and its `Faul
 and the rule. Whoever reads the field names it, and nobody renames it on the way, so a question about one field of a
 certificate can fail over another that is read before it. `x509::Error::Der` has a failure of the DER reader. Rules
 of DER that the reader of a structure checks itself, such as a default that is spelled out, are a `Fault`. What this
-crate only does not read has variants of its own.
+crate only does not read has variants of its own. That a critical extension cannot be processed is no
+fault of the structure at all: the certificate is read, and whoever relies on it refuses it for the role that it has,
+as an `UnsupportedExtension`. A critical `subjectAltName` with a form of name that is not read is still an error of the reader,
+`UnsupportedName`.
 
 Text that should be PEM fails with a `PemError` of straumr-crypto, whoever reads it. A sound block of
 another kind is nobody's damage, and `OtherLabel` has its label only if it is one that the crate knows, since any other

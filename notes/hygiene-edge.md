@@ -90,30 +90,6 @@ failures and their messages.
 
 Bench: N/A
 
-## EDGE-022 - Proxy secrets are wiped on one platform and by one reader
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-In `system/posix.rs`, `strings` decodes GVariant strings in place and stores them in
-`Zeroizing` to avoid leaving copies of passwords behind. Other paths use ordinary buffers.
-
-- `ResolverBuilder::environment` and `build` hold `HTTP_PROXY` with its login in plain
-  `OsString`s, which `parse_endpoint` borrows after conversion to text.
-- macOS: `Value::Text(String)`, `Settings::written`. Windows: `InternetOptions`,
-  `String::from_utf16_lossy` in `copy`. Their own comments say "can hold a login".
-- `ProxyConfig` has four public `String`s.
-- What goes out: `Phase::Send` with the SOCKS 5 password or the Basic
-  header, the `concat` in `Socks5::receive`, the `format!` in `basic_authorization`
-  (whose input `pair` is wiped), `ha1` as a hex `String` in `digest.rs`.
-- `Credentials::user` is not wiped, though `docs/proxy-discovery.md` treats a SOCKS 4
-  user as a secret and `holds_secret` says so for it.
-
-Decide whether the wiping policy covers transient copies as well as stored credentials.
-If it covers both, require the platform readers to return `SecretText` and make that the
-only input type for the endpoint text in `Proxy::parse_endpoint`.
-
-Bench: N/A
-
 ## EDGE-032 - Whether an entry is in use is read from reference counts
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*

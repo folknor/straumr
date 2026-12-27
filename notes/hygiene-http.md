@@ -108,10 +108,6 @@ compaction and drop.
   `synth`, `list`, the HPACK tables and the decoder's scratch. `HeaderList::wipe` is
   called by nothing but its own test, and the engine's own list cannot be reached
   from outside.
-- Two methods do it: `buffer::zero` fills and passes the slice to `black_box`;
-  `HeaderList::wipe` passes each byte. `straumr-ws` has a third (`wipe_vec` in
-  `conn/memory.rs`), `straumr-crypto` a fourth with volatile writes. The TLS
-  crate calls `black_box` best effort (`ct/barrier.rs`).
 - `OwnedRequestHead::wipe` zeroes the bytes on request only, so a head dropped on an
   error path, or cloned, is not wiped. The docs say it. A type that wipes on drop
   would not need them to.
@@ -121,8 +117,6 @@ that the drivers pass on, and the same for HTTP/2. If not, remove it: it costs a
 branch in the buffer, test hooks inside production functions
 (`wipe_growth::inspect` in `spare` and `drop`), and gives a promise that no user of
 the family can call in.
-Enforce: one owner for "zero this" and a textlint on `black_box` in this crate.
-
 Bench: PARTLY - `brokkr bench http-send --protocol h1` and `brokkr bench server-reply --protocol h1`: wall and server_cpu_us_per_request with the branch and without it, probably below the noise. Missed: no bench turns wiping on, so what wiping costs needs a parameter once a driver has the setting.
 
 ## HTTP-040 - The server finds out again which method a response answers
@@ -416,31 +410,37 @@ Enforcement: `brokkr.toml` has the precedent, `tls-engine-no-expect-set`, which 
 
 Bench: N/A
 
-## HTTP-167 - A layer of the web server cannot take a field out of a request head
+## HTTP-169 - A CONNECT over HTTP/2 with a target that is too long is answered with 431, not 414
 
-*Paths relative to `crates/`. From reading, not run.*
+*Paths relative to `crates/straumr-http-core/src/h2/`. From reading, not run.*
 
-`OwnedRequestHead` (`straumr-http-core/src/raw.rs`) has `set_path` and nothing else that changes it. A layer that decodes
-a compressed upload has to pass on a head without `content-encoding`, or the route refuses the decoded body with 415.
-All it can do is to make a new head with `OwnedRequestHead::build` from the fields it keeps. That always makes an
-HTTP/1.1 head, needs a `host` and works the framing out again, so a valid HTTP/1.0 request without `host` cannot be
-passed on, and the old `content-length` stays unless the layer drops it too.
+`over_budget` in `conn/fields.rs` picks the status for a field list over its budget. For every other request it takes the
+length of `:path`, which `HeaderList` keeps even when the value is not stored. For `CONNECT` it looks `:authority` up,
+and `:protocol` to tell an extended one, and neither is there if the field that broke the budget was discarded. An
+authority that is too long by itself is then told as a header list that is too large. An extended `CONNECT` whose
+`:protocol` was discarded is judged by its authority in place of its path, which can be wrong either way: 431 for a
+path that is too long, or 414 for one that is not.
 
-Move: a method that removes the fields of one name in place, and keeps version and framing.
+Move: in `hpack/mod.rs`, one private struct for what `HeaderList` remembers of fields that were not stored: the method
+as now, with its wiping, and the length of the first `:path`, `:authority` and `:protocol`. `clear` resets it as a
+whole. One accessor in place of `path_len` takes an enum of those three and gives the length of the first, stored or
+not; a stored one always came first. `method()` stays apart, since it gives bytes too. `NAME_ROOM` becomes the length of
+`:authority`, or a Huffman-coded name of either is not recognised. `over_budget` does not ask whether
+`connect_protocol` is on: without it a `:protocol` is malformed, and HTTP/1.1 has nothing to compare with. Two cases
+for the table in `a_request_over_a_limit_of_http1_has_the_error_that_it_has_there`, with a start line of 64 and a list
+of 100: a `CONNECT` to an authority of 54 bytes, and an extended one to `x` with a path of 61. The test of the decoder,
+`the_first_method_and_path_are_known_without_room_for_them`, takes the two new names as well.
 
 Bench: N/A
 
-## HTTP-168 - A lookup that found no memory counts as a name that does not resolve
+## HTTP-172 - After a write fails, the client does not wait for an answer that is still on its way
 
 *Paths relative to `crates/straumr-http/src/`. From reading, not run.*
 
-On Unix the standard library turns every error of `getaddrinfo` but `EAI_SYSTEM` into an `io::Error` without a code,
-`EAI_MEMORY` too, and `DialError::lookup` in `socket/connect.rs` makes `Unreachable` of it. A failure of this host should
-be `Local`, which ends the search for a route and marks no proxy as down. As it is, the next route is tried, which can be
-a direct one, and the proxy is marked down. The rustdoc of `DialError::Unreachable` says so, also for `EAI_AGAIN`.
+When writing a request body fails, an answer that has already arrived is read, and one that the server sends later is
+not waited for: the request ends with `ErrorKind::Transport`, and a `413` that says why is lost.
+`docs/timeouts-and-errors.md` says so.
 
-straumr-proxy has a lookup for its PAC engine that keeps the code (`pac/script/names/system.rs`). `DnsPool::lookup` could
-use such a lookup, but straumr-http forbids unsafe code, and telling `EAI_AGAIN` apart there would change when a route is
-given up and what WPAD passes over.
+Move: decide first. Waiting would hold for every failed write, not for one kind of it, and needs a bound of its own.
 
 Bench: N/A

@@ -181,24 +181,6 @@ type.
 
 Bench: COVERED - `brokkr bench signature --key ecdsa-p256,ecdsa-p384 --op sign,verify,keygen`, kv.us_per_op, and kv.allocations_per_op with `--build allocations`; `brokkr bench key-load --key ecdsa-p256,ecdsa-p384`, wall and the same allocations, for the import.
 
-## CRY-084 - The SET reader rejects high tag numbers even in ignored attributes
-
-*Paths relative to `crates/`. From reading, not run.*
-
-`Reader::read_tagged_set_of` in `straumr-crypto/src/der/mod.rs`, under
-`read_set_of`, goes over the elements with `read_element`, which refuses a tag
-number of 31 or more. The values of an attribute can be of any type, and
-`read_unknown` is there for such places. So a PKCS#8 private key with a sound
-attribute whose value is, say, `9f 1f 00` is refused as malformed, although
-attributes are neither enforced nor kept. The same reader is under the
-attributes of a certificate request (`straumr-tls/src/x509/csr.rs`), the names
-(`straumr-tls/src/x509/name.rs`) and a check in
-`straumr-tls/src/x509/cert/parse.rs`, so each has to be looked at before it
-changes. It takes a file with such an attribute, and nobody is known to write
-one.
-
-Bench: N/A
-
 ## CRY-085 - Public PBES2 decryption can accept a wrong CBC password
 
 *Paths relative to `crates/straumr-crypto/src/`. From reading, not run.*

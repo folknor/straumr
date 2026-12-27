@@ -27,9 +27,36 @@ breaking: raise the requirements on all straumr crates together.
   one of the `Limits`, which was `Malformed`. The process-wide diagnostics count it as `ServerCause::Limit`.
 - **straumr-http**: **Breaking changes**: `ClientLimits::h2_streams` is a `u32`, and a
   `h2_response_header_list_size` over 16 MiB is refused where it was lowered in silence.
+- **straumr-http**: A request over HTTP/2 whose future is kept and not polled, in a `select!` for one, no
+  longer keeps others to the same host from a connection. They waited until their timeout, for a dial
+  that nobody drove or for a turn that nobody took. On Tokio a dial that others wait for goes on without
+  its caller, whose connector can be polled by another task then, and a turn that is not
+  taken goes to the next. A dial that fails is told to all who wait for it at once, and after a fallback
+  to HTTP/1.1 all of them go on at once.
 - **straumr-proxy**: A head budget below 16 KiB also lowers the limits on the trailers and chunk
   framing of a `407`.
+- **straumr-proxy**: When a response to CONNECT exceeds an HTTP limit, the error names the
+  setting and its value. It used to say the reply was not HTTP.
 - **straumr-ws**: A head with too many fields is told with the setting and its number.
+- **straumr-proxy**: The user of a proxy as well as the password is wiped from memory, and so are the settings
+  and variables they came in, the Digest and NTLM keys, and the messages, tokens and fields made of
+  them. `docs/security.md` says what is covered and what is not. **Breaking changes**:
+  `ProxyConfig::http`, `https` and `all` are a `SecretText`, made with `into()`, and `Exchange::step`
+  returns a `LoginToken`, made with `into()` from a `Vec<u8>`. `Handshake::holds_secret` also says so of
+  a request with fields of your own.
+- **straumr-http-core**: `ClientConn::send_connect` writes a CONNECT straight to an `Output`, without a `Request`
+  that has a copy of the login.
+- **straumr-ws**: Freed buffers and masking keys are wiped by volatile stores. The compiler could have left out
+  those it had before.
+- **straumr-http-core** and **straumr-server**: Added `OwnedRequestHead::set_headers`, which takes fields of a
+  request head away and puts others in their place, all at once. The version stays, and what the
+  head says of the body and the connection follows from the new fields. A layer that decodes an upload passes on
+  a head that fits with it, also for an HTTP/1.0 request without a `host`. `set_path` refuses a request line
+  over the ceiling of 16 MiB with `UsageError::InvalidRequest`.
+- **straumr-http**, **straumr-proxy** and **straumr-ws**: On Unix a name lookup that fails while this
+  host is out of descriptors or memory is `DialError::Local`, with that as the error. It counted as a name that does not
+  resolve, so the proxy was marked down and the next route tried, which can be a direct one. glibc says of a
+  process that may open nothing more that the name does not exist.
 
 - **straumr-tls**: A server, `peek_client_hello` and `ClientHelloPeeker` refuse a `server_name` with an
   empty host name, an entry that is cut off or two names of one type. They took the first name and
@@ -67,6 +94,17 @@ breaking: raise the requirements on all straumr crates together.
   the same faults. What is refused, and which alert is sent, is unchanged. `CrlReason::from_u8` returns an
   `Option`, since a number that is no reason breaks no rule by itself.
 
+- **straumr-tls**: A certificate, an OCSP response or a responder's certificate whose signature does
+  not verify says what the verification found, with the `x509::Error` as the source, such as an ECDSA
+  signature that is no DER. **Breaking changes** for error matching: `CertificateReason::InvalidSignature` holds an
+  `Option<x509::Error>`, `None` where only the system knows, and `OcspCheckError::InvalidSignature` and
+  `ResponderSignature` hold an `x509::Error`.
+- **straumr-tls**: A certificate whose critical `certificatePolicies` have a qualifier that RFC 5280 does not
+  define is no longer called malformed. Path validation refuses it as before, now with
+  `CertificateReason::UnsupportedCritical`, or `StoreError::UnsupportedCritical` for a root.
+  An intermediate has that inside `RejectedIssuerCandidate`. `Certificate::parse_der` and `Identity::new` take such a
+  certificate, as they take one with an unknown critical extension. **Breaking change**:
+  `x509::Fault::CriticalQualifier` is gone.
 - **straumr-tls**: `Identity::new` also refuses a certificate signed under the identifiers of
   the OIW for DSA with the first SHA or SHA-1 and for RSA with MD2 or MD5 (1.3.14.3.2.21, 28, 24
   and 25), which it took for unknown ones. An OCSP response is refused if the name of its responder is
@@ -293,6 +331,15 @@ breaking: raise the requirements on all straumr crates together.
   there a `Duration::MAX` is no limit. Added to an `Instant` it panics.
 - **straumr-ws**: With the feature `dial`, a URL whose host name the HTTP connector cannot take, such as `xn--a`,
   is refused with `UrlError::Connector` when the `WsUrl` is parsed, and no longer when it is dialled.
+- **straumr-http**: A response that nobody asked for could pass for the answer to the next request on a
+  reused HTTP/1.1 connection, if the read that would have found it was interrupted or put off below TLS or in a
+  socket. The next request now goes out only after a read that has found nothing. A read that was put off
+  also holds back the verdict on a silent peer, and a body that waits for a `100 Continue`, but only for so
+  many of them.
+- **straumr-time**: New: `ask` polls a stream and tells whether its `Pending` means that there is nothing or
+  that the call was only put off, which a stream says with `come_again`. `poll_again` and `poll_stream` say
+  it, and so does `TlsStream` of **straumr-tls**. A transport of your own for straumr-http that ends a read to
+  give other tasks a turn should do it with `come_again`.
 - **straumr-time**: **Breaking change**: `Bound::end` is a `Deadline`. One that never ends can still
   leave the timeouts of the transport out.
 - **straumr-time** and **straumr-ws**: A blocking WebSocket ends its waits exactly when a timer is due if the
@@ -614,8 +661,8 @@ breaking: raise the requirements on all straumr crates together.
   the limits in `ExchangeConfig::limits`, as over HTTP/1.1, and answer with the same 414 or
   431. The number of fields had no limit there, and the others differed. For the engine alone
   there is `h2::conn::Config::request_limits`, and `Rejection::OverLimit` says which one it
-  was. Unless set, `max_header_list_size` follows from these limits, about 36 KiB in place of
-  16. The informational responses to one HTTP/2 request may together take no more than one
+  was. Unless set, `max_header_list_size` follows from these limits, about 39 KiB in place of
+  16, with room for as many separate cookies as there may be fields, beside those fields. The informational responses to one HTTP/2 request may together take no more than one
   header list.
 - **straumr-server**: The `431` or `414` to a request over HTTP/2 whose head is too large is an
   answer like any other: it has the headers of `App::permissive_cors` and a `date`, and goes by

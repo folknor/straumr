@@ -132,7 +132,7 @@ Bench: N/A
 `straumr-tls` emits events for path-building steps, skipped CRLs, entropy, key logging and the choice of
 TLS 1.2. It reports peer refusal and verifier limits, but has no general event for a failed handshake or stream. An application that uses
 `TlsStream` directly, or the ureq connector, gets path rejections at `Debug` and no general failure report for an
-alert from the peer, `NothingInCommon`, `OfferRefused`, `QuietLimit`, `PeerFlood`, `SignerFailed`,
+alert from the peer, `NothingInCommon`, `OfferRefused`, `Limit`, `SignerFailed`,
 `OwnSignatureInvalid`.
 
 The crates above fill the gap separately, and lose what matters:
@@ -244,72 +244,6 @@ Neither is a wrong answer today: both have tests. If they stay, the family tests
   Nothing keeps the two in step; each has its own tests.
 
 Bench: PARTLY - `brokkr bench ws-handshake --side client --transport memory` (us_per_handshake) has the encoder of straumr-ws, and `brokkr bench roots-load --source pem` (wall) the PEM decoder of straumr-crypto. Misses the users of the `base64` crate and both calendars by themselves.
-
-## SHR-024 - Secrets are wiped with several strengths
-
-*From `foundations`; paths relative to `crates/`.*
-*Wiping secrets: three strengths.*
-
-`straumr_crypto::Zeroizing` (volatile writes, a fence), `Secret` in
-`straumr-sftp/src/ssh.rs` (the same by hand, with an `unsafe` block), and best
-effort through `black_box` in `straumr-http-core/src/buffer.rs` (`zero`),
-`h2/hpack/mod.rs`, `straumr-ws/src/conn/memory.rs` (`wipe_vec`), `conn/send.rs`,
-`keys.rs`. The last group explains itself: these crates forbid `unsafe`. But ws has
-straumr-crypto in every build and could use its volatile version from safe code for
-the mask keys. The `pool.fill(0)` after a failed refill in `MaskGen::next_key` shows
-what a second copy costs: it has no `black_box`, which `wipe` uses for the same buffer,
-so nothing keeps the compiler from removing those stores.
-
-Move: ws uses `straumr_crypto::Zeroizing`, and so can straumr-sftp, which depends on
-straumr-crypto. Nothing keeps the copies in step.
-Enforceable: textlint on `write_volatile` and `black_box` outside the owners.
-
-*From `tls-symmetric`; paths relative to `crates/straumr-tls/src/`.*
-*Other crates wipe in their own ways.*
-
-`straumr-ws` has `black_box` wipes in `keys.rs`, `conn/memory.rs` and `conn/send.rs`,
-although it depends on `straumr-crypto`, whose `Zeroizing` is public. After a failed
-refill `MaskGen::next_key` fills the pool with zeros with no barrier at all, while
-`wipe` and `from_source` have one.
-`straumr-http-core` has two forms (`buffer.rs`, `h2/hpack/mod.rs`), and
-`straumr-sftp` its own volatile loop with its own `unsafe` (`ssh.rs`). straumr-http-core
-does not depend on the cryptography, which is the reason for its copies.
-
-Move: a small crate, or a module of an existing leaf crate, that holds the volatile
-wipe, used by all. That also takes `unsafe` out of `straumr-sftp`'s `Secret`.
-
-Enforceable: a textlint on `write_volatile|black_box` in `crates/*/src` with one
-owner.
-
-*From `ws`; paths relative to `crates/straumr-ws/`.*
-*Base64 and wiping are the crate's own again.*
-
-- Six wipes of its own: `MaskGen::from_source`, `wipe`, `release` and `next_key` in `keys.rs`, `wipe_vec` in
-  `conn/memory.rs`, `Drop for DeferredPong` in `conn/send.rs`. They differ: the failed refill in `next_key` fills
-  with zeros and has no `black_box`.
-
-The rustdoc of `Connection::wipe` gives the reason: "a guaranteed wipe needs volatile writes, which need
-`unsafe`, which this crate forbids". straumr-crypto exports `Zeroize` and `Zeroizing` with volatile writes, for a `Vec` with
-its spare capacity too, and straumr-proxy uses them. The crate can have the guarantee without a line of
-`unsafe`. The comment in `wipe_vec` is about speed, and a message buffer is wiped on every free, so measure:
-theirs writes a word at a time.
-
-Enforced by: a text rule on `black_box` in `src/` and one on the alphabet.
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-*Volatile wiping, a second time, and only of the original.*
-
-`Drop for Secret` is a copy of what straumr-crypto has in `zeroize.rs`, with `unsafe` of
-its own, although the crate depends on straumr-crypto. `notes/todo.md` has it in its list of
-unsafe code.
-
-The template in `ValidatedSshConfig` holds a `Secret` and the prompts.
-`ValidatedSshConfig::command` clones the template for each connect.
-`SshCommand::render` copies the secret into the environment of the `Command`
-for each spelling of the prompt. The wipe does not reach those copies or
-the child's environment. Say so in `docs/security.md`.
-
-Bench: PARTLY - `brokkr bench ws-messages --transport memory --size 1048576 --flow recv,send` (wall) for the message buffers, and `brokkr bench ws-messages --transport memory --flow send --side client --size 16 --send queued --depth 64` for the mask keys. The wipes of straumr-http-core are off by default and no bench turns them on, no bench uses the `Secret` of straumr-sftp, and whether a wipe really happens is for a test. See straumr#152.
 
 ## SHR-032 - Names in `straumr-time` that collide, and hidden API that nothing compares
 
@@ -466,18 +400,6 @@ the `no-audit-labels` comment rule in `brokkr.toml`, keeping unrelated terms suc
 
 Bench: N/A
 
-## SHR-043 - Basic credentials survive in intermediate strings
-
-`basic_authorization` in `straumr-proxy/src/auth/basic.rs` wipes the raw `user:password` pair. The
-Base64 text of it, which `STANDARD.encode` returns, and the whole header value that `format!`
-makes are strings of their own and are freed as they are. `set_sensitive` on the `HeaderValue` only
-keeps it out of `Debug`.
-
-Move: decide it together with SHR-024. Either encode into one buffer that is wiped, or say in
-`docs/security.md` that the header value itself is not wiped.
-
-Bench: N/A
-
 ## SHR-046 - What an observer may call is said in two ways
 
 `set_observer` in `crates/straumr-diagnostics/src/lib.rs`, the README of that crate, the root README and
@@ -502,25 +424,6 @@ and async-io do not do.
 
 Move: only `Body::reader` could be made to repeat. A stream of chunks must not be asked again: many have ended after
 their first error, and the body would then be cut short and pass for whole.
-
-Bench: N/A
-
-## SHR-050 - Over our own TLS the HTTP/1.1 client can take a yield for a clear wire
-
-*Paths relative to `crates/`. From reading, not reproduced.*
-
-`look` in `straumr-tls/src/stream/asynchronous.rs` gives `Pending` with a wake after many interrupted reads in one poll,
-and `pump` in `straumr-http/src/session.rs` admits the next request of a reused connection on any `Pending`. A response
-that nobody asked for and that lay behind those interruptions then passes for the answer to that request. Directly over a
-transport this is settled, since the pump sees the `Interrupted` itself. `reference/error-model.md` says that only what
-the stream directly below says is known there.
-
-It takes a transport of the caller's under the TLS that is interrupted that often in a row, and a peer that sends a
-response too many. The sockets of this family never say `Interrupted` there but turn it into such a yield themselves with
-the first one, so one signal at the wrong moment may do for them.
-
-Move: `Poll` cannot tell a yield from an empty socket, so the two drivers need a way of their own, such as a question to
-`TlsStream` whether its last read really found nothing.
 
 Bench: N/A
 
@@ -569,5 +472,22 @@ nothing of them.
 
 Move: decide first. Either these three name the item as code, or the rule allows a conditional link where the guidance is
 for users of that feature alone.
+
+Bench: N/A
+
+## SHR-054 - A caller's waker that panics twice ends the process where it is woken directly
+
+*Paths relative to `crates/`. From reading, not run.*
+
+`Waker::wake` consumes the waker. If its code panics, the waker is dropped while the thread unwinds, and if it was the
+last one and its drop panics too, the process ends, inside `contain` or not. `straumr_base::panics::wake` keeps the waker
+over the call and contains both. These call `Waker::wake` themselves on the waker of a caller:
+
+- `straumr-ws/src/tokio/wakers.rs`, `wake`.
+- `straumr-ws/src/dial.rs`, `wake_by_ref` of `Slot`.
+- `straumr-tls/src/stream/asynchronous.rs` and `stream/reactorless.rs`.
+- `straumr-sftp/src/process.rs`, `record` and `wake`.
+
+Move: use `straumr_base::panics::wake` at each.
 
 Bench: N/A

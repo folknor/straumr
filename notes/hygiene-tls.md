@@ -133,7 +133,8 @@ Bench: N/A
 that are an `Error::Certificate` come before there is a judgement, and no event has them:
 
 - When a TLS 1.2 server sends an empty certificate list, `on_certificate` in `conn/client12.rs` returns
-  `CertificateReason::Missing`. The TLS 1.3 client returns `Decode` for the same input.
+  `CertificateReason::Missing`. The TLS 1.3 client refuses the same input as a protocol fault, with a
+  `decode_error` alert.
 - In `codec/certificate.rs`, `CertificateList::decode` rejects a list of more than 64 certificates
   with `CertificateReason::Limit(PathLimit::CertificateCount)` before the engine judges the chain.
 
@@ -334,24 +335,6 @@ real rewrite of the most delicate file here, and `stream/tests.rs` is a good net
 
 Bench: COVERED - `brokkr bench tls-stream --driver blocking,tokio,futures-io --transport memory,choppy`, wall, and kv.writes_per_record, flushes_per_record and reads_per_record; per call `--read-bytes 1` or `--write-bytes 1` with kv.ns_per_read and kv.ns_per_write. Constructors: `brokkr bench tls-connect --driver blocking,tokio,futures-io`. The alerts and the order of failures are for the tests.
 
-## TLS-108 - Path validation and OCSP drop why a signature was refused
-
-*Paths relative to `crates/straumr-tls/src/`. From reading, not reproduced.*
-
-`verify_cert_against_issuer` in `tls/pki/verify.rs` turns whatever `signature_registry::verify` returned into the unit
-`SignatureFault::Invalid`, which `tls/pki/search.rs` reports as `CertificateReason::InvalidSignature` and
-`tls/pki/revocation.rs` as `OcspCheckError::ResponderSignature`. `OcspResponse::verify_signature_with_policy` in
-`x509/ocsp.rs` turns it into the unit `OcspCheckError::InvalidSignature`. So a signature that is malformed (a wrong length,
-broken DER) looks like one of another key, although the RSA, EC and ML-DSA errors tell the two apart. A handshake
-signature keeps that cause as the source of `tls::Error::PeerSignatureInvalid`. Rule 7 of `reference/error-model.md` says
-that a cause survives until the caller has it. The verdict is right in every case; only whoever looks for the fault, say a
-CA whose signer writes a bad encoding, learns less than we knew.
-
-Move: the reasons carry the `x509::Error` as their source, as `CertificateReason::Malformed` carries its own. Enforced by:
-a test with a malformed signature in a chain and in a response.
-
-Bench: N/A
-
 ## TLS-118 - The example for renewing a staple drops the stapled CRL
 
 The rustdoc of `ServerIdentity` in `crates/straumr-tls/src/tls/identity.rs` renews an OCSP response with
@@ -415,5 +398,50 @@ the wrong length. So `x509::Fault` of straumr-tls can only say `PublicKey` or `P
 malformed X.509 structure is told by its exact rule. Any peer or file with such a key meets it.
 
 Move: a closed enum of rules in the variant, as `x509::Fault` is, which straumr-tls hands on.
+
+Bench: N/A
+
+## TLS-123 - The reader of SCT lists has a second cursor in the TLS codec
+
+*Paths relative to `crates/straumr-tls/src/`.*
+
+`tls/codec/mod.rs` has `Cursor`, under every TLS message, and `ReadCursor`, which only `x509/sct.rs` uses. An SCT list
+is read outside any TLS message and has errors of its own, so the reader of X.509 reaches into the TLS codec for a
+cursor whose error it replaces.
+
+Move: give `x509/sct.rs` a reader of its own, or one that both can use and that names no error of TLS.
+
+Bench: N/A
+
+## TLS-124 - The macro `described!` is written twice
+
+*Paths relative to `crates/straumr-tls/src/`.*
+
+`tls/fault.rs` and `x509/fault.rs` each define a `macro_rules! described` that makes a closed enum with a text per
+variant.
+
+Move: one macro, used by both.
+
+Bench: N/A
+
+## TLS-125 - `CrlStore` cannot add every list of a PEM text
+
+*Paths relative to `crates/straumr-tls/src/tls/pki/`.*
+
+`RootCertStore::add_all_pem` adds every certificate of a text and reports what it left out. `CrlStore` in `crls.rs` has
+`add_pem`, which reads one CRL, so a caller with a bundle of lists has to split it.
+
+Move: `CrlStore::add_all_pem`, with a report like that of the roots.
+
+Bench: N/A
+
+## TLS-126 - A file of roots that starts with the digit 0 is read as DER
+
+*Paths relative to `crates/straumr-tls/src/`. From reading, not run.*
+
+The loader in `roots.rs` takes a file whose first byte is `0x30` for DER, since that is the tag of a SEQUENCE. It is
+also ASCII `0`, so a PEM bundle whose text before the first block starts with that digit is refused as a whole.
+
+Move: take a file for DER only if it reads as one certificate, or has no PEM block.
 
 Bench: N/A

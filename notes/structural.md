@@ -22,24 +22,6 @@ Paths are relative to the crate's `src/` unless they name the crate.
 
 ## TLS
 
-## STR-904 - A sound certificate is called malformed for a policy qualifier that is not known
-
-`parse_certificate_policies` in `straumr-tls/src/x509/cert/parse.rs` gives `Error::Malformed` if the `certificatePolicies`
-extension is critical and has a qualifier other than the two of RFC 5280, a practice statement and a notice.
-Refusing is right: section 4.2.1.4 asks it of whoever cannot interpret a critical extension with its qualifiers. But the
-certificate can be sound, and whoever looks into the refused peer is sent after a fault that is not there. The error is also given at
-once, so it hides a real fault later in the extension. For names of unknown forms in a critical
-`subjectAltName` there is `Error::UnsupportedName`, which comes only once the rest of that extension is found in order
-(`walk_general_names`). It takes an authority that marks the policies critical and uses a qualifier of its own. Move: the
-same order here, with an error that says that this crate reads no further. No variant of `x509::Error` fits:
-`UnsupportedName` is about names and `LimitExceeded` about counts. Another shape to weigh, not argued out: the parser
-only notes such a qualifier, and `CaRole::check_critical_extensions` refuses the certificate with
-`UnsupportedCritical`, as it does for any critical extension that is not known. That needs no new error and hides no
-fault elsewhere in the certificate, but `Certificate::parse_der` would then accept it, so every reader of
-decoded certificates has to be gone through first. From reading, not run.
-
-Bench: N/A
-
 ## STR-914 - An extra root that the system cannot read fails handshakes and not the constructor
 
 `SystemTrust::with_extra_roots` reads a root with this crate's parser only. On Windows, `check` in
@@ -61,8 +43,7 @@ drops a replaced waker there. An executor that polls right inside `wake` locks u
 poll gets its message, since dropping the listener takes that lock. A waker that panics there
 also leaves the count of notified listeners wrong, but not one that is wrapped by `quietly` or `QuietWaker` of
 `straumr_base::panics`. A payload of such a panic that owns a listener of the same event locks up all the same as
-it is dropped. Tasks of a caller wait on such an event in: straumr-http, for the gate of a dial
-(`client/pool.rs`), wrapped; straumr-server, for a synchronous handler under `App::call` and for
+it is dropped. Tasks of a caller wait on such an event in: straumr-server, for a synchronous handler under `App::call` and for
 `Reply::into_reader` (`web/sync.rs`), and for the `Body` of a request that was moved to another
 executor (`web/body.rs`, `web/blocking.rs`); straumr-proxy, for logins and shared lookups (`logins.rs`,
 `work.rs`). Tokio's scheduler and `block_on` never poll inside `wake`, so it takes another
@@ -70,7 +51,7 @@ executor, such as one inside an entered Tokio runtime. Locks and channels of our
 worth it for that. It is reported there (smol-rs/event-listener issue 168), with a fix in pull
 request 172 that was not merged in December 2026. Once a release has it: check that it finishes
 its list before any wake, also where a listener that is dropped passes its notification on, and
-require that version in the manifests of straumr-http, straumr-server and straumr-proxy, for
+require that version in the manifests of straumr-server and straumr-proxy, for
 `Cargo.lock` binds nobody else. From reading.
 
 Bench: PARTLY - `brokkr bench server-reply --driver tokio,tokio-multi --handler sync` (server_cpu_us_per_request) for synchronous handlers: what a new version costs. The lock-up needs an executor that polls inside `wake`, which no bench has.
