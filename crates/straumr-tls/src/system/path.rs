@@ -154,7 +154,7 @@ fn refused_signature(
         if !permitted {
             return None;
         }
-        let operation = operation(Use::Chain, entry.id(), key)?;
+        let operation = operation(Use::Chain, entry, key)?;
         Some(policy.check(Use::Chain, operation, key))
     };
     match judged() {

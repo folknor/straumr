@@ -1778,17 +1778,17 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
             (
                 straumr_crypto::hash::HashId::Sha256,
                 crate::signature_registry::AlgorithmId::PssRsaeSha256,
-                SignatureAlgId::RsaPssSha256,
+                SignatureAlgId::RsaPss(straumr_crypto::hash::HashId::Sha256),
             ),
             (
                 straumr_crypto::hash::HashId::Sha384,
                 crate::signature_registry::AlgorithmId::PssRsaeSha384,
-                SignatureAlgId::RsaPssSha384,
+                SignatureAlgId::RsaPss(straumr_crypto::hash::HashId::Sha384),
             ),
             (
                 straumr_crypto::hash::HashId::Sha512,
                 crate::signature_registry::AlgorithmId::PssRsaeSha512,
-                SignatureAlgId::RsaPssSha512,
+                SignatureAlgId::RsaPss(straumr_crypto::hash::HashId::Sha512),
             ),
         ] {
             let leaf = Certificate::issue_general(
@@ -1814,7 +1814,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
             leaf.consistent().unwrap();
             leaf.verify_signature_with(&ca_rsa).unwrap();
             let algo = crate::signature_registry::resolve(&ca_rsa, &alg).unwrap();
-            assert_eq!(algo.id(), id);
+            assert_eq!(algo, id);
             assert!(policy.permits(crate::signature_registry::Use::Chain, algo, &ca_rsa));
             // The PSS forms of the issuer key: unrestricted and pinned to
             // the signature's parameter set accept, pinned elsewhere refuses.
@@ -2067,10 +2067,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
             assert_eq!(cert.signature_algorithm().unwrap(), want);
             cert.consistent().unwrap();
             cert.verify_signature_with(key).unwrap();
-            assert_eq!(
-                crate::signature_registry::resolve(key, &want).unwrap().id(),
-                id
-            );
+            assert_eq!(crate::signature_registry::resolve(key, &want).unwrap(), id);
             let mut der = cert.to_der().to_vec();
             let i = der.len() / 2;
             der[i] ^= 0x01;
@@ -2317,7 +2314,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         // Two-phase: the CA key is invoked only on the prepared TBS - the
         // builder is handed a SignatureAlgId, not a key.
         let prepared = Certificate::prepare(
-            SignatureAlgId::EcdsaSha256,
+            SignatureAlgId::Ecdsa(straumr_crypto::hash::HashId::Sha256),
             &subject,
             &subject,
             &subject_key,

@@ -1,16 +1,14 @@
 //! From the `AlgorithmIdentifier` of a signature and the key that is said to have made it
-//! to the entry that verifies it.
+//! to the algorithm that verifies it.
 
-use super::{AlgorithmId, SignatureAlgorithm, find_by_id, find_by_oid};
+use super::{AlgorithmId, Kind, Operation, RsaForm, find_by_oid};
 use crate::x509::{Error, SignatureAlgorithmIdentifier};
 use straumr_crypto::algorithm_oid;
-use straumr_crypto::hash::HashId;
 use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
-use straumr_crypto::mldsa::ParameterSet;
 
 /// Verifies `signature` over `message` by `key`, as `algorithm` says that it was made: the
 /// entry that they [resolve](resolve()) to, with the parameters of `algorithm`
-/// ([`SignatureAlgorithm::verify_with_params`]).
+/// ([`AlgorithmId::verify_with_params`]).
 ///
 /// RSA signatures are PKCS#1 v1.5 or RSA-PSS (the OID fixes which; the
 /// `RSASSA-PSS-params` fix the digest, the mask and the salt length); ECDSA signatures
@@ -61,64 +59,51 @@ pub fn verify(
 pub fn resolve(
     key: &AnyPublicKey,
     algorithm: &SignatureAlgorithmIdentifier<'_>,
-) -> Option<&'static dyn SignatureAlgorithm> {
-    match (key, ParameterSet::from_oid(algorithm.oid())) {
-        (AnyPublicKey::MlDsa(key), Some(set)) if key.parameter_set() == set => {
-            return find_by_oid(algorithm.oid());
-        }
-        (AnyPublicKey::MlDsa(_), _) | (_, Some(_)) => return None,
-        (
-            AnyPublicKey::Rsa(_)
-            | AnyPublicKey::RsaPss(..)
-            | AnyPublicKey::Ecdsa(_)
-            | AnyPublicKey::X25519(_),
-            None,
-        ) => {}
-    }
-    if algorithm.oid() == algorithm_oid::ID_RSASSA_PSS {
+) -> Option<AlgorithmId> {
+    let (id, params) = if algorithm.oid() == algorithm_oid::ID_RSASSA_PSS {
         let params = algorithm.pss_params()?;
         if params.trailer_field != 1 {
             return None;
         }
-        use AlgorithmId as Id;
-        let (sha256, sha384, sha512) = match key {
-            AnyPublicKey::Rsa(_) => (Id::PssRsaeSha256, Id::PssRsaeSha384, Id::PssRsaeSha512),
-            AnyPublicKey::RsaPss(_, restriction) if !restriction.permits_params(params) => {
-                return None;
-            }
-            // The last two make no RSA signature. They get an entry all the same, which
+        let form = match key {
+            AnyPublicKey::Rsa(_) => RsaForm::RsaEncryption,
+            // ECDSA and X25519 make no RSA signature. They get an entry all the same, which
             // refuses the key, so the signature is known and the key is what is wrong.
-            AnyPublicKey::RsaPss(..) | AnyPublicKey::Ecdsa(_) | AnyPublicKey::X25519(_) => {
-                (Id::PssPssSha256, Id::PssPssSha384, Id::PssPssSha512)
-            }
-            AnyPublicKey::MlDsa(_) => return None,
+            AnyPublicKey::RsaPss(..)
+            | AnyPublicKey::Ecdsa(_)
+            | AnyPublicKey::X25519(_)
+            | AnyPublicKey::MlDsa(_) => RsaForm::RsassaPss,
         };
-        return Some(find_by_id(match params.hash {
-            HashId::Sha256 => sha256,
-            HashId::Sha384 => sha384,
-            HashId::Sha512 => sha512,
-        }));
-    }
-    match key {
-        AnyPublicKey::RsaPss(_, restriction) => {
-            let shake = algorithm.oid() == algorithm_oid::ID_RSASSA_PSS_SHAKE128
-                || algorithm.oid() == algorithm_oid::ID_RSASSA_PSS_SHAKE256;
-            if !(shake && *restriction == PssRestriction::Unrestricted) {
-                return None;
-            }
-        }
-        AnyPublicKey::Rsa(_)
-        | AnyPublicKey::Ecdsa(_)
-        | AnyPublicKey::X25519(_)
-        | AnyPublicKey::MlDsa(_) => {}
-    }
-    find_by_oid(algorithm.oid())
+        (Operation::Pss(form, params.hash).id(), Some(params))
+    } else {
+        (find_by_oid(algorithm.oid())?, None)
+    };
+    let (mldsa, shake) = match id.kind() {
+        Kind::One(operation) => match operation {
+            Operation::MlDsa(set) => (Some(set), false),
+            Operation::PssShake128 | Operation::PssShake256 => (None, true),
+            Operation::Pkcs1Sha1
+            | Operation::Pkcs1(_)
+            | Operation::Pss(..)
+            | Operation::Ecdsa(..) => (None, false),
+        },
+        Kind::EcdsaAnyCurve(_) => (None, false),
+    };
+    // ML-DSA goes with its own set alone, and a key for PSS alone with what it permits.
+    let known = match key {
+        AnyPublicKey::MlDsa(key) => mldsa == Some(key.parameter_set()),
+        AnyPublicKey::RsaPss(_, restriction) => match params {
+            Some(params) => restriction.permits_params(params),
+            None => shake && *restriction == PssRestriction::Unrestricted,
+        },
+        AnyPublicKey::Rsa(_) | AnyPublicKey::Ecdsa(_) | AnyPublicKey::X25519(_) => mldsa.is_none(),
+    };
+    known.then_some(id)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{ALGORITHMS, AlgorithmId as Id, SignatureRefusal, operation};
-    use super::super::{SignatureAlgorithm, SignaturePolicy, Use, find_by_id};
+    use super::super::{AlgorithmId as Id, SignaturePolicy, SignatureRefusal, Use, operation};
     use super::{resolve, verify};
     use crate::test_util::rsa_test_key_a;
     use crate::x509::SignatureAlgorithmIdentifier as Algorithm;
@@ -340,11 +325,7 @@ mod tests {
         let check =
             |key: &AnyPublicKey, algorithm: &Algorithm, id: Option<Id>, accepts_key: bool| {
                 let entry = resolve(key, algorithm);
-                assert_eq!(
-                    entry.map(SignatureAlgorithm::id),
-                    id,
-                    "{key:?} {algorithm:?}"
-                );
+                assert_eq!(entry, id, "{key:?} {algorithm:?}");
                 if let Some(id) = id {
                     let operation = operation(Use::Chain, id, key);
                     assert_eq!(operation.is_some(), accepts_key, "{key:?} {algorithm:?}");
@@ -390,8 +371,8 @@ mod tests {
             .map(|(algorithm, ..)| algorithm.oid())
             .chain(sets.iter().map(|(set, _)| set.oid()))
             .collect();
-        for oid in ALGORITHMS.iter().flat_map(|entry| entry.x509_oids()) {
-            assert!(known.contains(oid), "{oid:?}");
+        for oid in Id::ALL.iter().filter_map(|id| id.x509_oid()) {
+            assert!(known.contains(&oid), "{oid:?}");
         }
     }
 
@@ -484,7 +465,7 @@ mod tests {
         assert_eq!(entry.check_chain_signature(&p384, &sha256), KEY);
         let both = entry.permit(Id::EcdsaP384Sha384);
         assert_eq!(both.check_chain_signature(&p384, &sha256), OK);
-        assert!(!both.permits(Use::Chain, find_by_id(Id::PssPssSha256), &p384));
+        assert!(!both.permits(Use::Chain, Id::PssPssSha256, &p384));
         assert_eq!(
             verify(&p384, &sha256, b"hi", &[]),
             Err(Error::UnsupportedAlgorithm)
@@ -516,10 +497,10 @@ mod tests {
 
             let der = any.to_spki_der();
             let parsed = AnyPublicKey::from_spki_der(&der).unwrap();
-            match &parsed {
-                AnyPublicKey::Ecdsa(k) => assert_eq!(k.curve(), curve),
-                _ => panic!("expected ECDSA"),
-            }
+            let AnyPublicKey::Ecdsa(key) = &parsed else {
+                panic!("expected ECDSA")
+            };
+            assert_eq!(key.curve(), curve);
 
             let sig = match curve {
                 CurveId::P256 => sk.sign::<Sha256>(b"hello").unwrap(),
@@ -589,11 +570,7 @@ mod tests {
             (&r256, &bare, None),
             (&plain, &bare, None),
         ] {
-            assert_eq!(
-                resolve(k, alg).map(SignatureAlgorithm::id),
-                id,
-                "{k:?} / {alg:?}"
-            );
+            assert_eq!(resolve(k, alg), id, "{k:?} / {alg:?}");
         }
         for k in [&unrestricted, &r256, &r384] {
             for pkcs1_oid in [
@@ -678,7 +655,7 @@ mod tests {
             (&unrestricted, Id::PssPssSha256),
             (&odd, Id::PssPssSha256),
         ] {
-            assert_eq!(resolve(k, &odd_alg).unwrap().id(), id);
+            assert_eq!(resolve(k, &odd_alg).unwrap(), id);
             verify(k, &odd_alg, b"hi", &pss256_mgf384).unwrap();
             assert!(verify(k, &odd_alg, b"hi", &pss256).is_err());
             assert!(verify(k, &odd_alg, b"other", &pss256_mgf384).is_err());
@@ -692,6 +669,6 @@ mod tests {
         verify(&plain, &pkcs1_alg, b"hi", &pkcs1).unwrap();
         verify(&plain, &alg256, b"hi", &pss256).unwrap();
         verify(&plain, &alg384, b"hi", &pss384).unwrap();
-        assert_eq!(resolve(&plain, &pkcs1_alg).unwrap().id(), Id::Pkcs1Sha256);
+        assert_eq!(resolve(&plain, &pkcs1_alg).unwrap(), Id::Pkcs1Sha256);
     }
 }

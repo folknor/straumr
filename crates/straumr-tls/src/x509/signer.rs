@@ -7,7 +7,8 @@ use straumr_crypto::rng::{CryptoRng, OsRng, RngCore};
 use straumr_crypto::rsa::{Mgf1Scheme, PssSpec};
 
 use super::Error;
-use straumr_crypto::der::{Oid, algorithm_identifier, encode_oid, encode_sequence};
+use crate::signature_registry::{ecdsa_oid, pkcs1_oid};
+use straumr_crypto::der::{algorithm_identifier, algorithm_identifier_with};
 use straumr_crypto::ec::BoxedEcdsaPrivateKey;
 use straumr_crypto::hash::{Digest, HashId, Sha256};
 use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey, PssParams, PssRestriction};
@@ -86,90 +87,44 @@ pub enum CertSigner<'a> {
 ///
 /// The variants name the exact `signatureAlgorithm` OID written to the wire,
 /// so the caller's signer must produce a matching signature (e.g.
-/// [`EcdsaSha256`](Self::EcdsaSha256) → an ECDSA-over-SHA-256 signature encoded
-/// as the `Ecdsa-Sig-Value` DER `SEQUENCE { r, s }`; RSA variants → PKCS#1 v1.5
-/// over the named hash). The TBS bytes handed back are unhashed - the signer
+/// [`Ecdsa`](Self::Ecdsa) with SHA-256 → an ECDSA-over-SHA-256 signature encoded
+/// as the `Ecdsa-Sig-Value` DER `SEQUENCE { r, s }`; [`RsaPkcs1`](Self::RsaPkcs1) → PKCS#1 v1.5
+/// and [`RsaPss`](Self::RsaPss) → RSASSA-PSS, over the named hash). The TBS bytes handed back are unhashed - the signer
 /// applies the algorithm's own hash and encoding.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignatureAlgId {
-    /// `sha256WithRSAEncryption` - RSA PKCS#1 v1.5 over SHA-256.
-    RsaPkcs1Sha256,
-    /// `sha384WithRSAEncryption` - RSA PKCS#1 v1.5 over SHA-384.
-    RsaPkcs1Sha384,
-    /// `sha512WithRSAEncryption` - RSA PKCS#1 v1.5 over SHA-512.
-    RsaPkcs1Sha512,
-    /// `id-RSASSA-PSS` (RFC 4055) - RSASSA-PSS over SHA-256 with MGF1-SHA-256
-    /// and a 32-octet salt; the `RSASSA-PSS-params` naming that set are
-    /// written into the `AlgorithmIdentifier`. The signer's key may be
+    /// `shaNNNWithRSAEncryption` - RSA PKCS#1 v1.5 over this digest.
+    RsaPkcs1(HashId),
+    /// `id-RSASSA-PSS` (RFC 4055) - RSASSA-PSS over this digest, with MGF1 over the same one and
+    /// a salt as long as it ([`PssParams::for_hash`]); the `RSASSA-PSS-params` naming that set
+    /// are written into the `AlgorithmIdentifier`. The signer's key may be
     /// certified as `rsaEncryption` or as an `id-RSASSA-PSS` key restricted
     /// to (or compatible with) this set.
-    RsaPssSha256,
-    /// `id-RSASSA-PSS` - RSASSA-PSS over SHA-384 with MGF1-SHA-384 and a
-    /// 48-octet salt, parameters written into the `AlgorithmIdentifier`.
-    RsaPssSha384,
-    /// `id-RSASSA-PSS` - RSASSA-PSS over SHA-512 with MGF1-SHA-512 and a
-    /// 64-octet salt, parameters written into the `AlgorithmIdentifier`.
-    RsaPssSha512,
-    /// `ecdsa-with-SHA256`. Signature is the `Ecdsa-Sig-Value` DER SEQUENCE.
-    EcdsaSha256,
-    /// `ecdsa-with-SHA384`. Signature is the `Ecdsa-Sig-Value` DER SEQUENCE.
-    EcdsaSha384,
-    /// `ecdsa-with-SHA512`. Signature is the `Ecdsa-Sig-Value` DER SEQUENCE.
-    EcdsaSha512,
+    ///
+    /// [`PssParams::for_hash`]: straumr_crypto::keys::PssParams::for_hash
+    RsaPss(HashId),
+    /// `ecdsa-with-SHANNN`. Signature is the `Ecdsa-Sig-Value` DER SEQUENCE.
+    Ecdsa(HashId),
     /// Pure ML-DSA over the TBS bytes with empty context. Supply the raw signature.
     MlDsa(straumr_crypto::mldsa::ParameterSet),
 }
 
 impl SignatureAlgId {
-    /// The `signatureAlgorithm` OID for this algorithm.
-    pub(crate) fn sig_alg_oid(self) -> Oid<'static> {
-        match self {
-            SignatureAlgId::RsaPkcs1Sha256 => algorithm_oid::SHA256_WITH_RSA,
-            SignatureAlgId::RsaPkcs1Sha384 => algorithm_oid::SHA384_WITH_RSA,
-            SignatureAlgId::RsaPkcs1Sha512 => algorithm_oid::SHA512_WITH_RSA,
-            SignatureAlgId::RsaPssSha256
-            | SignatureAlgId::RsaPssSha384
-            | SignatureAlgId::RsaPssSha512 => algorithm_oid::ID_RSASSA_PSS,
-            SignatureAlgId::EcdsaSha256 => algorithm_oid::ECDSA_WITH_SHA256,
-            SignatureAlgId::EcdsaSha384 => algorithm_oid::ECDSA_WITH_SHA384,
-            SignatureAlgId::EcdsaSha512 => algorithm_oid::ECDSA_WITH_SHA512,
-            Self::MlDsa(set) => set.oid(),
-        }
-    }
-
     /// The DER `AlgorithmIdentifier` for this algorithm. RSA-PKCS1 carries a
     /// NULL `parameters`, RSA-PSS its `RSASSA-PSS-params`; everything else
-    /// is the bare OID, matching [`CertSigner::algorithm_identifier`].
+    /// is the bare OID.
     pub(crate) fn algorithm_identifier(self) -> Vec<u8> {
-        if let Some(hash) = self.pss_hash() {
-            return rsassa_pss_algid(hash);
-        }
-        algorithm_identifier(
-            self.sig_alg_oid(),
-            matches!(
-                self,
-                SignatureAlgId::RsaPkcs1Sha256
-                    | SignatureAlgId::RsaPkcs1Sha384
-                    | SignatureAlgId::RsaPkcs1Sha512
-            ),
-        )
-    }
-
-    /// The PSS digest of the three `RsaPss*` variants, `None` otherwise.
-    fn pss_hash(self) -> Option<HashId> {
         match self {
-            SignatureAlgId::RsaPssSha256 => Some(HashId::Sha256),
-            SignatureAlgId::RsaPssSha384 => Some(HashId::Sha384),
-            SignatureAlgId::RsaPssSha512 => Some(HashId::Sha512),
-            _ => None,
+            Self::RsaPkcs1(hash) => algorithm_identifier(pkcs1_oid(hash), true),
+            Self::RsaPss(hash) => algorithm_identifier_with(
+                algorithm_oid::ID_RSASSA_PSS,
+                &PssParams::for_hash(hash).encode(),
+            ),
+            Self::Ecdsa(hash) => algorithm_identifier(ecdsa_oid(hash), false),
+            Self::MlDsa(set) => algorithm_identifier(set.oid(), false),
         }
     }
-}
-
-fn rsassa_pss_algid(hash: HashId) -> Vec<u8> {
-    let params = PssParams::for_hash(hash).encode();
-    encode_sequence(&[encode_oid(algorithm_oid::ID_RSASSA_PSS), params].concat())
 }
 
 /// Signs `tbs` with RSASSA-PSS over `D` and a deterministic salt as long as
@@ -225,16 +180,10 @@ impl CertSigner<'_> {
     /// document for [`sign_with_rng`](Self::sign_with_rng).
     pub fn algorithm(&self) -> SignatureAlgId {
         match self {
-            Self::Rsa(_) => SignatureAlgId::RsaPkcs1Sha256,
-            Self::RsaPss(_, HashId::Sha256) => SignatureAlgId::RsaPssSha256,
-            Self::RsaPss(_, HashId::Sha384) => SignatureAlgId::RsaPssSha384,
-            Self::RsaPss(_, HashId::Sha512) => SignatureAlgId::RsaPssSha512,
+            Self::Rsa(_) => SignatureAlgId::RsaPkcs1(HashId::Sha256),
+            Self::RsaPss(_, hash) => SignatureAlgId::RsaPss(*hash),
             Self::MlDsa(k) => SignatureAlgId::MlDsa(k.parameter_set()),
-            Self::Ecdsa(k) => match k.curve().natural_hash() {
-                HashId::Sha256 => SignatureAlgId::EcdsaSha256,
-                HashId::Sha384 => SignatureAlgId::EcdsaSha384,
-                HashId::Sha512 => SignatureAlgId::EcdsaSha512,
-            },
+            Self::Ecdsa(k) => SignatureAlgId::Ecdsa(k.curve().natural_hash()),
         }
     }
 

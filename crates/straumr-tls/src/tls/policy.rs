@@ -742,9 +742,9 @@ mod tests {
     use super::ProtocolVersion::{TLSv1_2, TLSv1_3};
     use super::SupportedCipherSuite as Suite;
     use super::*;
-    use crate::signature_registry::ALGORITHMS;
+    use crate::signature_registry::AlgorithmId;
     use alloc::collections::BTreeMap;
-    use alloc::{format, vec};
+    use alloc::vec;
 
     const fn beyond(setting: PolicySetting) -> ConfigError {
         ConfigError::NotInProfile(setting)
@@ -1163,17 +1163,21 @@ mod tests {
                         2048
                     };
                     assert_eq!(requested.signatures.min_rsa_bits, bits, "{path:?}");
-                    for algo in ALGORITHMS {
-                        let (id, name) = (algo.id(), format!("{}", algo.id()));
-                        // An entry for any curve can be left with some of them.
-                        if name.starts_with("ecdsa-with") {
+                    for id in AlgorithmId::ALL {
+                        // ECDSA with any curve can be left with some of them.
+                        let Some(operation) = id.kind().one() else {
                             continue;
-                        }
+                        };
+                        let name = id.as_str();
                         for usage in [Use::Handshake, Use::Chain] {
-                            let expected = start.0.signatures.has(usage, id)
+                            let expected = start.0.signatures.has(usage, operation)
                                 && !(banned && name.contains("secp256r1"))
                                 && !(bits > 8192 && name.starts_with("rsa"));
-                            assert_eq!(requested.signatures.has(usage, id), expected, "{path:?}");
+                            assert_eq!(
+                                requested.signatures.has(usage, operation),
+                                expected,
+                                "{path:?}"
+                            );
                         }
                     }
                 }

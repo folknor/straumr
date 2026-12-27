@@ -51,10 +51,6 @@ have been reviewed, and 60abfb9, the one reader of certificates, CRLs and OCSP r
 
 ## The queue
 
-Scouted, so an implementer can start from the report. Those in one line belong together:
-
-1. CRY-033: the registry of signature algorithms.
-
 Not scouted, and picked as the next ones worth it: SHR-005, SHR-006, TOOL-046.
 
 A small one that can go along with anything near it: TOOL-048.

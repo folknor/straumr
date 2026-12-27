@@ -574,7 +574,7 @@ mod tests {
             assert_eq!(issue(number.clone()), Err(Error::Malformed(fault)));
             assert!(matches!(
                 Certificate::prepare(
-                    SignatureAlgId::EcdsaSha384,
+                    SignatureAlgId::Ecdsa(straumr_crypto::hash::HashId::Sha384),
                     &name,
                     &name,
                     &signer.public_key(),
@@ -1010,7 +1010,7 @@ mod tests {
         let issue =
             |issuer: &DistinguishedName, subject: &DistinguishedName, serial, exts: &[_]| {
                 let prepared = Certificate::prepare(
-                    SignatureAlgId::EcdsaSha384,
+                    SignatureAlgId::Ecdsa(straumr_crypto::hash::HashId::Sha384),
                     issuer,
                     subject,
                     &public,
@@ -1062,7 +1062,7 @@ mod tests {
                 issued.err(),
                 Some(Error::Malformed(Fault::Name(field, NameRule::Blank)))
             );
-            let algorithm = SignatureAlgId::EcdsaSha384;
+            let algorithm = SignatureAlgId::Ecdsa(straumr_crypto::hash::HashId::Sha384);
             let prepared =
                 Certificate::prepare(algorithm, issuer, subject, &public, &validity, 1, san);
             assert_eq!(
@@ -1111,7 +1111,7 @@ mod tests {
         let subject = DistinguishedName::common_name("leaf");
         let issue = |order: &Order| {
             let prepared = Certificate::prepare(
-                SignatureAlgId::EcdsaSha384,
+                SignatureAlgId::Ecdsa(straumr_crypto::hash::HashId::Sha384),
                 &order.issuer,
                 &subject,
                 &order.public,
@@ -1271,7 +1271,7 @@ mod tests {
 
             // One that never got a signature is none.
             let prepared = Certificate::prepare(
-                SignatureAlgId::EcdsaSha384,
+                SignatureAlgId::Ecdsa(straumr_crypto::hash::HashId::Sha384),
                 &sound.issuer,
                 &subject,
                 &sound.public,
@@ -1341,7 +1341,7 @@ mod tests {
         let extensions = legacy_extensions(false, &sans);
         let request = CertificationRequest::create(&holder, &host, &sans).unwrap();
         let prepared = Certificate::prepare(
-            SignatureAlgId::EcdsaSha384,
+            SignatureAlgId::Ecdsa(straumr_crypto::hash::HashId::Sha384),
             &name,
             &host,
             &public,

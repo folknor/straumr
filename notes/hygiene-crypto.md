@@ -60,48 +60,6 @@ that `NOTICE` names, and credit or rule out each.
 
 Bench: PARTLY - if other code has to replace them: `brokkr bench digest --algo sha512 --mask haswell` for the AVX2 SHA-512 (check record.child.kernel_sha512), wall, and `brokkr bench tls-bulk --suite tls13-chacha20 --mask sandybridge,haswell --record-bytes 200,16384`, wall, for Poly1305. Missed: Poly1305 without the cipher. Where the code came from is no measurement.
 
-## CRY-033 - What a signature algorithm is, is spread over several matches
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-
-`signature_registry/mod.rs` opens by saying that a single static table replaced
-the hand-rolled switches. The `registry!` table holds the entry and its name.
-Everything else is a separate match that has to be edited with it:
-
-| Fact | Where |
-|---|---|
-| scheme to algorithm | `find_by_tls_scheme` |
-| schemes and offer order | `SCHEMES` (15 entries, literal length) |
-| RSA signing preference | `RSA_SCHEMES`, `tls/crypto/sign.rs` |
-| PSS scheme to digest | `rsa_pss_digest`, `tls/crypto/sign.rs` |
-| digest to the pair of PSS schemes | `tls12_names` |
-| digest and key form to PSS entry | `resolve`, `signature_registry/resolve.rs` |
-| any-curve entry to its pairs | `operations` |
-| pair to curve | `curve` |
-| which key makes it | `operation` |
-| digest and encoding size | `rsa_fits` |
-| ML-DSA set to scheme | `SigningKey::schemes`, `tls/crypto/sign.rs` |
-| ML-DSA set to entry | the `entries!` macro in `signature_registry/mldsa.rs` |
-| issuance identifier | `SignatureAlgId`, `x509/signer.rs` |
-
-Several end in a wildcard, so the compiler does not ask about a new entry:
-`rsa_fits` answers `false`, `curve` answers `None`, and `operation` treats
-anything unknown as ECDSA. A forgotten arm therefore gives an algorithm that is
-registered and permitted but silently never usable.
-
-The copies agree today, and `a_tls_scheme_has_one_meaning_for_a_version_and_use`
-pins the scheme mapping, including that whatever verifies is in `SCHEMES`.
-
-Better shape: one row per algorithm in `registry!`, with family, digest, curve or
-parameter set, key form, TLS 1.3 scheme, TLS 1.2 scheme and OID. The matches
-become lookups in it. `SignatureAlgId` could be `AlgorithmId` plus PSS parameters.
-
-Enforceable: yes, by type. With the fields in the row, a missing fact does not
-compile. As a first step, remove the `_` arms on `AlgorithmId`;
-`clippy::wildcard_enum_match_arm` on this module would hold that.
-
-Bench: N/A
-
 ## CRY-056 - The error types for public-key operations differ by algorithm
 
 *From `tls-pubkey`; paths relative to `crates/straumr-crypto/`, or its `src/`.*

@@ -1443,7 +1443,9 @@ fn a_malformed_revocation_does_not_count_and_junk_beside_the_signer_does_no_harm
     let extension = [48, 6, 6, 2, 42, 3, 4, 0];
     let with_extensions = |count: usize| {
         let prepared = revoked()
-            .prepare(crate::x509::SignatureAlgId::EcdsaSha256)
+            .prepare(crate::x509::SignatureAlgId::Ecdsa(
+                straumr_crypto::hash::HashId::Sha256,
+            ))
             .unwrap();
         let mut fields = straumr_crypto::der::Reader::new(prepared.tbs())
             .read_sequence()

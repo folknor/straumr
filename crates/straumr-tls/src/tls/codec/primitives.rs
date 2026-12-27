@@ -86,18 +86,6 @@ u16_id!(
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct SignatureScheme(pub u16);
 
-impl SignatureScheme {
-    /// ECDSA with one of the hashes that this crate has.
-    pub(crate) fn is_ecdsa(self) -> bool {
-        matches!(
-            self,
-            Self::ECDSA_SECP256R1_SHA256
-                | Self::ECDSA_SECP384R1_SHA384
-                | Self::ECDSA_SECP521R1_SHA512
-        )
-    }
-}
-
 macro_rules! signature_schemes {
     ($( $(#[$doc:meta])* $name:ident = $code:literal, )*) => {
         impl SignatureScheme {
@@ -166,41 +154,6 @@ signature_schemes! {
     MLDSA65 = 0x0905,
     /// ml-dsa-87 (IANA registry).
     MLDSA87 = 0x0906,
-}
-
-impl SignatureScheme {
-    pub(crate) fn is_rsa(self) -> bool {
-        self.is_rsa_pkcs1() || self.is_rsa_pss_rsae() || self.is_rsa_pss_pss()
-    }
-
-    /// Whether this scheme is one of the `rsa_pkcs1_*` family (high byte
-    /// `0x04`/`0x05`/`0x06`, low byte `0x01`). RFC 8446 §4.4.3 forbids
-    /// these schemes in TLS 1.3 `CertificateVerify`; they may appear only
-    /// in `signature_algorithms_cert` for chain signatures.
-    pub(crate) fn is_rsa_pkcs1(self) -> bool {
-        matches!(
-            self,
-            Self::RSA_PKCS1_SHA256 | Self::RSA_PKCS1_SHA384 | Self::RSA_PKCS1_SHA512
-        )
-    }
-
-    /// Whether this scheme is one of the `rsa_pss_rsae_*` family (RFC 8446
-    /// §4.2.3): RSASSA-PSS under a key certified as `rsaEncryption`.
-    pub(crate) fn is_rsa_pss_rsae(self) -> bool {
-        matches!(
-            self,
-            Self::RSA_PSS_RSAE_SHA256 | Self::RSA_PSS_RSAE_SHA384 | Self::RSA_PSS_RSAE_SHA512
-        )
-    }
-
-    /// Whether this scheme is one of the `rsa_pss_pss_*` family (RFC 8446
-    /// §4.2.3): RSASSA-PSS under a key certified as `id-RSASSA-PSS`.
-    pub(crate) fn is_rsa_pss_pss(self) -> bool {
-        matches!(
-            self,
-            Self::RSA_PSS_PSS_SHA256 | Self::RSA_PSS_PSS_SHA384 | Self::RSA_PSS_PSS_SHA512
-        )
-    }
 }
 
 /// The type of a handshake extension, as in the

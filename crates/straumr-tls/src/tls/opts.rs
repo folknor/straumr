@@ -281,7 +281,7 @@ impl EngineIdentity {
         // Only TLS 1.3 waits for one. Whether the policy permits it was settled when the
         // scheme was chosen. The message has 16 bits for the length.
         let algorithm = find_by_tls_scheme(ProtocolVersion::TLSv1_3, Use::Handshake, scheme)
-            .filter(|algorithm| operation(Use::Handshake, algorithm.id(), leaf).is_some())
+            .filter(|&algorithm| operation(Use::Handshake, algorithm, leaf).is_some())
             .filter(|_| u16::try_from(signature.len()).is_ok())
             .ok_or(Error::OwnSignatureInvalid)?;
         algorithm

@@ -3,12 +3,13 @@
 //! A `CertificateVerify` proves possession of the certified key by signing a
 //! context-bound digest of the handshake transcript. The signature scheme is a
 //! 16-bit `SignatureScheme` code (not an X.509 OID); dispatch goes through
-//! [`crate::signature_registry`]: the scheme code picks a registry entry,
-//! whose `verify(key, message, signature)` uses the parsed key and delegates
-//! to the underlying primitive.
+//! [`crate::signature_registry`]: the scheme code stands for an algorithm, which says
+//! what is signed and how, and whose `verify(key, message, signature)` uses the parsed key and
+//! delegates to the underlying primitive.
 
 use crate::signature_registry::{
-    SignaturePolicy, Use, find_by_id, find_by_tls_scheme, operation, rsa_fits,
+    Operation, RsaForm, SCHEMES, SignaturePolicy, Use, ecdsa_scheme, find_by_tls_scheme,
+    mldsa_scheme, operation, rsa_fits,
 };
 use crate::tls::codec::SignatureScheme;
 use crate::tls::{
@@ -20,7 +21,7 @@ use alloc::vec::Vec;
 use straumr_crypto::Zeroizing;
 #[cfg(test)]
 use straumr_crypto::ec::CurveId;
-use straumr_crypto::hash::{HashId, Sha256};
+use straumr_crypto::hash::Sha256;
 use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
 use straumr_crypto::rng::{CryptoRng, RngCore};
 use straumr_crypto::rsa::{BoxedRsaPrivateKey, Mgf1Scheme, PssSalt, PssSpec};
@@ -48,22 +49,12 @@ pub(crate) fn certificate_verify_content(server: bool, transcript_hash: &[u8]) -
     out
 }
 
-/// The digest one of the six RSA-PSS schemes (`rsa_pss_rsae_*` /
-/// `rsa_pss_pss_*`, RFC 8446 §4.2.3) signs with - MGF1 over the same
-/// digest, salt as long as the digest - or `None` for any other scheme.
-fn rsa_pss_digest(scheme: SignatureScheme) -> Option<HashId> {
-    match scheme {
-        SignatureScheme::RSA_PSS_RSAE_SHA256 | SignatureScheme::RSA_PSS_PSS_SHA256 => {
-            Some(HashId::Sha256)
-        }
-        SignatureScheme::RSA_PSS_RSAE_SHA384 | SignatureScheme::RSA_PSS_PSS_SHA384 => {
-            Some(HashId::Sha384)
-        }
-        SignatureScheme::RSA_PSS_RSAE_SHA512 | SignatureScheme::RSA_PSS_PSS_SHA512 => {
-            Some(HashId::Sha512)
-        }
-        _ => None,
-    }
+/// What a signature under `scheme` in a handshake of `version` is, if the scheme settles that. An
+/// ECDSA one of TLS 1.2 leaves the curve to the key.
+fn named(version: ProtocolVersion, scheme: SignatureScheme) -> Option<Operation> {
+    find_by_tls_scheme(version, Use::Handshake, scheme)?
+        .kind()
+        .one()
 }
 
 fn rsa_signing_error(error: straumr_crypto::rsa::Error) -> Error {
@@ -75,57 +66,32 @@ fn rsa_signing_error(error: straumr_crypto::rsa::Error) -> Error {
     }
 }
 
-/// Signs `content` with RSASSA-PSS under `scheme`'s digest (any of the six
-/// RSA-PSS schemes; the RSAE and PSS families differ only in the SPKI form
-/// the peer requires, not in the signature). [`Error::UnsupportedKeyType`]
-/// for a non-RSA-PSS scheme.
-fn sign_rsa_pss<R: RngCore + CryptoRng>(
+/// Signs `content` as `operation` says: with RSASSA-PSS, MGF1 over the same digest and a salt as
+/// long as it (RFC 8446 §4.2.3; the two forms of the key differ in what the peer requires, not
+/// in the signature), or with RSASSA-PKCS1-v1_5 and a DigestInfo over the digest (RFC 5246
+/// §4.7), which is deterministic. `rng` salts PSS and blinds the private operation of
+/// both. [`Error::UnsupportedKeyType`] for what TLS has no RSA signature for.
+#[deny(clippy::wildcard_enum_match_arm)]
+fn sign_rsa<R: RngCore + CryptoRng>(
     key: &BoxedRsaPrivateKey,
-    scheme: SignatureScheme,
+    operation: Operation,
     content: &[u8],
     rng: &mut R,
 ) -> Result<Vec<u8>, Error> {
-    let hash = rsa_pss_digest(scheme).ok_or(Error::UnsupportedKeyType)?;
-    straumr_crypto::with_digest!(hash, D => {
-        PssSpec::<Mgf1Scheme<D>>::new(PssSalt::Digest).sign(key, content, rng)
-    })
+    match operation {
+        Operation::Pss(_, hash) => straumr_crypto::with_digest!(hash, D => {
+            PssSpec::<Mgf1Scheme<D>>::new(PssSalt::Digest).sign(key, content, rng)
+        }),
+        Operation::Pkcs1(hash) => {
+            straumr_crypto::with_digest!(hash, D => key.sign_pkcs1v15_with_rng::<D, _>(content, rng))
+        }
+        Operation::Pkcs1Sha1
+        | Operation::PssShake128
+        | Operation::PssShake256
+        | Operation::Ecdsa(..)
+        | Operation::MlDsa(_) => return Err(Error::UnsupportedKeyType),
+    }
     .map_err(rsa_signing_error)
-}
-
-/// Preference within each SPKI family. Only TLS 1.2 permits the PKCS#1
-/// fallback for rsaEncryption (RFC 5246 §7.4.1.4.1, RFC 8446 §4.4.3).
-const RSA_SCHEMES: [SignatureScheme; 9] = [
-    SignatureScheme::RSA_PSS_RSAE_SHA256,
-    SignatureScheme::RSA_PSS_RSAE_SHA384,
-    SignatureScheme::RSA_PSS_RSAE_SHA512,
-    SignatureScheme::RSA_PSS_PSS_SHA256,
-    SignatureScheme::RSA_PSS_PSS_SHA384,
-    SignatureScheme::RSA_PSS_PSS_SHA512,
-    SignatureScheme::RSA_PKCS1_SHA256,
-    SignatureScheme::RSA_PKCS1_SHA384,
-    SignatureScheme::RSA_PKCS1_SHA512,
-];
-
-/// Signs `content` with an `rsaEncryption` RSA key for a TLS 1.2
-/// handshake signature under `scheme` - one of the RSA-PSS schemes (see
-/// [`sign_rsa_pss`]) or `rsa_pkcs1_sha{256,384,512}` (RSASSA-PKCS1-v1_5
-/// with a DigestInfo over that hash, RFC 5246 §4.7). PKCS#1 v1.5 signatures
-/// are deterministic; `rng` salts PSS and blinds the private operation of
-/// both. [`Error::UnsupportedKeyType`] for a non-RSA scheme.
-fn sign_rsa_tls12<R: RngCore + CryptoRng>(
-    key: &BoxedRsaPrivateKey,
-    scheme: SignatureScheme,
-    content: &[u8],
-    rng: &mut R,
-) -> Result<Vec<u8>, Error> {
-    let hash = match scheme {
-        SignatureScheme::RSA_PKCS1_SHA256 => HashId::Sha256,
-        SignatureScheme::RSA_PKCS1_SHA384 => HashId::Sha384,
-        SignatureScheme::RSA_PKCS1_SHA512 => HashId::Sha512,
-        _ => return sign_rsa_pss(key, scheme, content, rng),
-    };
-    straumr_crypto::with_digest!(hash, D => key.sign_pkcs1v15_with_rng::<D, _>(content, rng))
-        .map_err(rsa_signing_error)
 }
 
 /// The client borrows the configured entropy source only while creating
@@ -183,21 +149,28 @@ fn leaf_rsa_form(chain: &[Vec<u8>]) -> LeafRsaForm {
     }
 }
 
-/// Whether a leaf of `form` permits signing under `scheme` (RFC 8446
+/// Whether a leaf of `form` permits this signature in a handshake (RFC 8446
 /// §4.2.3): an `rsaEncryption` leaf excludes `rsa_pss_pss_*`, an
-/// `id-RSASSA-PSS` leaf excludes `rsa_pss_rsae_*` and, when restricted,
-/// every `rsa_pss_pss_*` profile outside the key parameters. Non-RSA schemes are left to the
+/// `id-RSASSA-PSS` leaf excludes every other RSA signature and, when restricted,
+/// every `rsa_pss_pss_*` profile outside the key parameters. What is not RSA is left to the
 /// key/certificate consistency check.
-fn leaf_permits_scheme(form: LeafRsaForm, scheme: SignatureScheme) -> bool {
-    match form {
-        LeafRsaForm::Other => true,
-        LeafRsaForm::RsaEncryption => !scheme.is_rsa_pss_pss(),
-        LeafRsaForm::RsaPss(restricted) => {
-            !scheme.is_rsa_pss_rsae()
-                && !scheme.is_rsa_pkcs1()
-                && (!scheme.is_rsa_pss_pss()
-                    || rsa_pss_digest(scheme).is_some_and(|hash| restricted.permits(hash)))
+#[deny(clippy::wildcard_enum_match_arm)]
+fn leaf_permits(form: LeafRsaForm, operation: Operation) -> bool {
+    let restriction = match form {
+        LeafRsaForm::Other => return true,
+        LeafRsaForm::RsaEncryption => None,
+        LeafRsaForm::RsaPss(restriction) => Some(restriction),
+    };
+    match operation {
+        Operation::Pss(RsaForm::RsassaPss, hash) => {
+            restriction.is_some_and(|restriction| restriction.permits(hash))
         }
+        Operation::Pss(RsaForm::RsaEncryption, _)
+        | Operation::Pkcs1(_)
+        | Operation::Pkcs1Sha1
+        | Operation::PssShake128
+        | Operation::PssShake256 => restriction.is_none(),
+        Operation::Ecdsa(..) | Operation::MlDsa(_) => true,
     }
 }
 
@@ -235,31 +208,27 @@ impl SigningKey {
                     Some(LeafRsaForm::Other) => LeafRsaForm::RsaEncryption,
                     other => other.unwrap_or(LeafRsaForm::Other),
                 };
-                RSA_SCHEMES
+                // PSS comes before PKCS#1 v1.5, which only TLS 1.2 has in handshakes.
+                SCHEMES
                     .into_iter()
                     .filter(|&scheme| {
-                        leaf_permits_scheme(form, scheme)
-                            && find_by_tls_scheme(version, Use::Handshake, scheme).is_some_and(
-                                |algo| rsa_fits(Use::Handshake, algo.id(), key.public_key(), 0),
-                            )
+                        named(version, scheme).is_some_and(|operation| {
+                            leaf_permits(form, operation)
+                                && rsa_fits(Use::Handshake, operation, key.public_key(), 0)
+                        })
                     })
                     .collect()
             }
-            Self::Ecdsa(key) => alloc::vec![crate::signature_registry::ecdsa_scheme(key.curve())],
-            Self::MlDsa(key) => {
-                use straumr_crypto::mldsa::ParameterSet;
-                alloc::vec![match key.parameter_set() {
-                    ParameterSet::MlDsa44 => SignatureScheme::MLDSA44,
-                    ParameterSet::MlDsa65 => SignatureScheme::MLDSA65,
-                    ParameterSet::MlDsa87 => SignatureScheme::MLDSA87,
-                }]
-            }
+            Self::Ecdsa(key) => alloc::vec![ecdsa_scheme(key.curve().natural_hash())],
+            Self::MlDsa(key) => alloc::vec![mldsa_scheme(key.parameter_set())],
             Self::External { schemes } => schemes
                 .iter()
                 .copied()
                 .filter(|&s| {
-                    find_by_tls_scheme(version, Use::Handshake, s).is_some()
-                        && leaf.is_none_or(|form| leaf_permits_scheme(form, s))
+                    // In TLS 1.3, the only version here, every scheme settles the curve.
+                    named(version, s).is_some_and(|operation| {
+                        leaf.is_none_or(|form| leaf_permits(form, operation))
+                    })
                 })
                 .collect(),
         }
@@ -292,20 +261,18 @@ impl SigningKey {
         match self {
             Self::Rsa(key) => {
                 let rng = rng.ok_or(Error::InappropriateState)?;
-                let signature = if version == ProtocolVersion::TLSv1_2 {
-                    sign_rsa_tls12(key, scheme, content, rng)
-                } else {
-                    sign_rsa_pss(key, scheme, content, rng)
-                }?;
+                let operation =
+                    named(version, scheme).ok_or(Error::UnsupportedSignatureScheme(scheme))?;
+                let signature = sign_rsa(key, operation, content, rng)?;
                 // Check the complete encoded signature and scheme as well
                 // as the representative checked by the private operation.
-                let public = if scheme.is_rsa_pss_pss() {
+                let public = if matches!(operation, Operation::Pss(RsaForm::RsassaPss, _)) {
                     AnyPublicKey::RsaPss(key.public_key().clone(), PssRestriction::Unrestricted)
                 } else {
                     AnyPublicKey::Rsa(key.public_key().clone())
                 };
-                find_by_tls_scheme(version, Use::Handshake, scheme)
-                    .ok_or(Error::UnsupportedSignatureScheme(scheme))?
+                operation
+                    .id()
                     .verify(&public, content, &signature)
                     .map_err(|_| Error::OwnSignatureInvalid)?;
                 Ok(signature)
@@ -376,14 +343,15 @@ pub(crate) fn verify_signature(
     signature: &[u8],
     policy: &SignaturePolicy,
 ) -> Result<(), Error> {
-    let algo = find_by_tls_scheme(version, Use::Handshake, scheme)
+    let algorithm = find_by_tls_scheme(version, Use::Handshake, scheme)
         .ok_or(ProtocolFault::SchemeVersion(signed))?;
-    let algorithm =
-        operation(Use::Handshake, algo.id(), key).ok_or(ProtocolFault::SchemeKey(signed))?;
-    if policy.check(Use::Handshake, algorithm, key).is_err() {
+    let operation =
+        operation(Use::Handshake, algorithm, key).ok_or(ProtocolFault::SchemeKey(signed))?;
+    let algorithm = operation.id();
+    if policy.check(Use::Handshake, operation, key).is_err() {
         return Err(Error::DisallowedSignature { scheme, algorithm });
     }
-    match find_by_id(algorithm).verify(key, message, signature) {
+    match algorithm.verify(key, message, signature) {
         Ok(()) => Ok(()),
         // `operation` has found the key to fit, by the same rule.
         Err(X509Error::UnsupportedAlgorithm) => {
@@ -404,12 +372,21 @@ pub(crate) fn key_fits_ecdhe_ecdsa(key: &AnyPublicKey) -> bool {
 mod tests {
     use super::*;
     use crate::x509::Certificate;
-    use straumr_crypto::hash::{Digest, Sha256, Sha384};
+    use straumr_crypto::hash::{Digest, HashId, Sha256, Sha384};
     use straumr_test_support::from_hex_vec;
 
     const TLS12: ProtocolVersion = ProtocolVersion::TLSv1_2;
     const TLS13: ProtocolVersion = ProtocolVersion::TLSv1_3;
     const SIGNED: HandshakeMessage = HandshakeMessage::CertificateVerify;
+
+    fn sign_in_tls12(
+        key: &BoxedRsaPrivateKey,
+        scheme: SignatureScheme,
+        content: &[u8],
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<Vec<u8>, Error> {
+        sign_rsa(key, named(TLS12, scheme).unwrap(), content, rng)
+    }
 
     #[test]
     fn rsa_signing_keeps_the_local_cause() {
@@ -594,11 +571,10 @@ mod tests {
                 find_by_tls_scheme(version, Use::Handshake, scheme).expect("scheme in registry");
             assert!(
                 policy.permits(Use::Handshake, algo, pk),
-                "the policy must permit {}",
-                algo.id()
+                "the policy must permit {algo}"
             );
             verify_signature(TLS13, SIGNED, scheme, pk, &content, &sig, &policy)
-                .unwrap_or_else(|e| panic!("{}: {e:?}", algo.id()));
+                .unwrap_or_else(|e| panic!("{algo}: {e:?}"));
             // Wrong content: a bad signature, never a decode/misbehaviour error.
             let other = certificate_verify_content(false, &[0x5a; 32]);
             assert!(matches!(
@@ -609,17 +585,20 @@ mod tests {
             // mismatch, not verified. The one legitimate cross-match: the
             // RSA-PSS cases share one modulus, and an *unrestricted*
             // `id-RSASSA-PSS` key verifies any `rsa_pss_pss_*` digest.
+            let is_pss_pss = matches!(
+                named(TLS13, scheme),
+                Some(Operation::Pss(RsaForm::RsassaPss, _))
+            );
             for (_, other_pk, other_scheme) in &cases {
                 let unrestricted_pss = matches!(
                     other_pk,
                     AnyPublicKey::RsaPss(_, straumr_crypto::keys::PssRestriction::Unrestricted)
                 );
-                if other_scheme != want_scheme && !(unrestricted_pss && scheme.is_rsa_pss_pss()) {
+                if other_scheme != want_scheme && !(unrestricted_pss && is_pss_pss) {
                     assert!(
                         verify_signature(TLS13, SIGNED, scheme, other_pk, &content, &sig, &policy)
                             .is_err(),
-                        "{} accepted a signature under a {other_scheme:?} key",
-                        algo.id()
+                        "{algo} accepted a signature under a {other_scheme:?} key"
                     );
                 }
             }
@@ -665,25 +644,23 @@ mod tests {
                 HashId::Sha512,
             ),
         ] {
-            assert_eq!(rsa_pss_digest(rsae), Some(hash));
-            assert_eq!(rsa_pss_digest(pss), Some(hash));
-            assert!(leaf_permits_scheme(
+            let rsae_operation = Operation::Pss(RsaForm::RsaEncryption, hash);
+            let pss_operation = Operation::Pss(RsaForm::RsassaPss, hash);
+            for version in [TLS12, TLS13] {
+                assert_eq!(named(version, rsae), Some(rsae_operation));
+                assert_eq!(named(version, pss), Some(pss_operation));
+            }
+            assert!(leaf_permits(
                 LeafRsaForm::RsaPss(PssRestriction::for_hash(hash)),
-                pss
+                pss_operation
             ));
-            assert!(rsae.is_rsa_pss_rsae() && !rsae.is_rsa_pss_pss());
-            assert!(pss.is_rsa_pss_pss() && !pss.is_rsa_pss_rsae());
             for (s, key, other) in [(rsae, &rsae_key, &pss_any), (pss, &pss_any, &rsae_key)] {
                 let algo = find_by_tls_scheme(TLS13, Use::Handshake, s).unwrap();
-                assert!(policy.permits(Use::Handshake, algo, key), "{}", algo.id());
-                assert!(
-                    !policy.permits(Use::Handshake, algo, other),
-                    "{}",
-                    algo.id()
-                );
+                assert!(policy.permits(Use::Handshake, algo, key), "{algo}");
+                assert!(!policy.permits(Use::Handshake, algo, other), "{algo}");
             }
             // One PSS signature serves both code points; the key form decides.
-            let sig = sign_rsa_pss(&rsa, rsae, &content, &mut rng).unwrap();
+            let sig = sign_rsa(&rsa, rsae_operation, &content, &mut rng).unwrap();
             verify_signature(TLS13, SIGNED, rsae, &rsae_key, &content, &sig, &policy).unwrap();
             verify_signature(TLS13, SIGNED, pss, &pss_any, &content, &sig, &policy).unwrap();
             verify_signature(TLS13, SIGNED, pss, &pss_for(hash), &content, &sig, &policy).unwrap();
@@ -737,16 +714,21 @@ mod tests {
             verify_signature(TLS13, SIGNED, pss, &pss_any, &content, &d1, &policy).unwrap();
             verify_signature(TLS13, SIGNED, rsae, &rsae_key, &content, &d1, &policy).unwrap();
         }
-        assert_eq!(rsa_pss_digest(SignatureScheme::ED25519), None);
-        assert!(matches!(
-            sign_rsa_pss(&rsa, SignatureScheme::ED25519, &content, &mut rng),
+        assert_eq!(named(TLS13, SignatureScheme::ED25519), None);
+        // Only TLS 1.2 leaves the curve open.
+        let ecdsa = Operation::Ecdsa(CurveId::P256, HashId::Sha256);
+        let scheme = SignatureScheme::ECDSA_SECP256R1_SHA256;
+        assert_eq!(named(TLS13, scheme), Some(ecdsa));
+        assert_eq!(named(TLS12, scheme), None);
+        assert_eq!(
+            sign_rsa(&rsa, ecdsa, &content, &mut rng),
             Err(Error::UnsupportedKeyType)
-        ));
+        );
     }
 
     /// The leaf certificate's SPKI form decides which RSA-PSS family an
     /// identity signs under (RFC 8446 §4.2.3): `leaf_rsa_form` reads it,
-    /// `leaf_permits_scheme` filters an external key's schemes by it, and
+    /// `leaf_permits` filters an external key's schemes by it, and
     /// `SigningKey::schemes` turns an in-process RSA key certified as
     /// `id-RSASSA-PSS` into one that signs `rsa_pss_pss_*` over the
     /// restriction's digest.
@@ -848,7 +830,7 @@ mod tests {
         let permitted = |form| -> Vec<SignatureScheme> {
             all.iter()
                 .copied()
-                .filter(|s| leaf_permits_scheme(form, *s))
+                .filter(|s| leaf_permits(form, named(TLS13, *s).unwrap()))
                 .collect()
         };
         assert_eq!(
@@ -881,9 +863,9 @@ mod tests {
 
         let mut params = straumr_crypto::keys::PssParams::for_hash(HashId::Sha256);
         let accepts = |params| {
-            leaf_permits_scheme(
+            leaf_permits(
                 LeafRsaForm::RsaPss(PssRestriction::Restricted(params)),
-                SignatureScheme::RSA_PSS_PSS_SHA256,
+                Operation::Pss(RsaForm::RsassaPss, HashId::Sha256),
             )
         };
         params.salt_len = 20;
@@ -1075,9 +1057,9 @@ mod tests {
             [SignatureScheme::RSA_PKCS1_SHA256]
         );
         let mut rng = crate::test_util::drbg(b"small-rsa", b"n");
-        sign_rsa_tls12(&small, SignatureScheme::RSA_PKCS1_SHA256, b"x", &mut rng).unwrap();
+        sign_in_tls12(&small, SignatureScheme::RSA_PKCS1_SHA256, b"x", &mut rng).unwrap();
         assert!(
-            sign_rsa_tls12(&small, SignatureScheme::RSA_PSS_RSAE_SHA256, b"x", &mut rng).is_err()
+            sign_in_tls12(&small, SignatureScheme::RSA_PSS_RSAE_SHA256, b"x", &mut rng).is_err()
         );
     }
 
@@ -1127,7 +1109,7 @@ mod tests {
             SignatureScheme::RSA_PKCS1_SHA384,
             SignatureScheme::RSA_PSS_RSAE_SHA256,
         ] {
-            let sig = sign_rsa_tls12(&rsa, scheme, msg, &mut rng).unwrap();
+            let sig = sign_in_tls12(&rsa, scheme, msg, &mut rng).unwrap();
             verify_signature(TLS12, SIGNED, scheme, &key, msg, &sig, &policy).unwrap();
             let det = sign_client_certificate_verify(
                 &SigningKey::Rsa(rsa.clone()),
@@ -1144,7 +1126,7 @@ mod tests {
         }
         // `(sha512, rsa)` resolves in the 1.2 verifier, and the default
         // policy refuses it; one that admits it accepts the signature.
-        let sig = sign_rsa_tls12(&rsa, SignatureScheme::RSA_PKCS1_SHA512, msg, &mut rng).unwrap();
+        let sig = sign_in_tls12(&rsa, SignatureScheme::RSA_PKCS1_SHA512, msg, &mut rng).unwrap();
         assert!(matches!(
             verify_signature(
                 TLS12,
@@ -1174,7 +1156,7 @@ mod tests {
         .unwrap();
         // A PKCS#1 v1.5 signature presented under the PSS code point (and
         // the reverse) does not verify.
-        let pkcs1 = sign_rsa_tls12(&rsa, SignatureScheme::RSA_PKCS1_SHA256, msg, &mut rng).unwrap();
+        let pkcs1 = sign_in_tls12(&rsa, SignatureScheme::RSA_PKCS1_SHA256, msg, &mut rng).unwrap();
         assert!(
             verify_signature(
                 TLS12,
@@ -1208,7 +1190,7 @@ mod tests {
         let rsa = AnyPublicKey::Rsa(rsa_key.public_key().clone());
         let mut rng = crate::test_util::drbg(b"verifier-refusals", b"nonce");
         let pss = SignatureScheme::RSA_PSS_RSAE_SHA256;
-        let pss_sig = sign_rsa_pss(&rsa_key, pss, msg, &mut rng).unwrap();
+        let pss_sig = sign_in_tls12(&rsa_key, pss, msg, &mut rng).unwrap();
         let ml = mldsa::PrivateKey::from_seed(mldsa::ParameterSet::MlDsa44, &[7; 32]);
         let ml_sig = ml.try_sign(&mut rng, msg).unwrap();
         let ml = AnyPublicKey::MlDsa(ml.public_key().clone());

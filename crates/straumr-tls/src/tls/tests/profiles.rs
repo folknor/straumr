@@ -1559,7 +1559,9 @@ fn an_ocsp_responder_has_a_key_of_the_profile() {
         let SigningKey::Ecdsa(key) = ca.key() else {
             unreachable!()
         };
-        let prepared = good().prepare(SignatureAlgId::EcdsaSha256).unwrap();
+        let prepared = good()
+            .prepare(SignatureAlgId::Ecdsa(straumr_crypto::hash::HashId::Sha256))
+            .unwrap();
         let signed = key.sign::<Sha256>(prepared.tbs()).unwrap().to_der();
         let response = prepared.finish(&signed).unwrap().to_der().to_vec();
         cases.push((String::from("the issuer, SHA-256"), response, Ok(())));

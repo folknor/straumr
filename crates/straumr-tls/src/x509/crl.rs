@@ -966,15 +966,15 @@ mod tests {
         for (hash, alg_id) in [
             (
                 straumr_crypto::hash::HashId::Sha256,
-                SignatureAlgId::RsaPssSha256,
+                SignatureAlgId::RsaPss(straumr_crypto::hash::HashId::Sha256),
             ),
             (
                 straumr_crypto::hash::HashId::Sha384,
-                SignatureAlgId::RsaPssSha384,
+                SignatureAlgId::RsaPss(straumr_crypto::hash::HashId::Sha384),
             ),
             (
                 straumr_crypto::hash::HashId::Sha512,
-                SignatureAlgId::RsaPssSha512,
+                SignatureAlgId::RsaPss(straumr_crypto::hash::HashId::Sha512),
             ),
         ] {
             let signer = CertSigner::RsaPss(&key, hash);
@@ -1046,7 +1046,11 @@ mod tests {
 
         // Two-phase: the "HSM" is the same in-process key, but invoked only on
         // the prepared TBS bytes - no key was handed to the builder.
-        let prepared = build().prepare(SignatureAlgId::RsaPkcs1Sha256).unwrap();
+        let prepared = build()
+            .prepare(SignatureAlgId::RsaPkcs1(
+                straumr_crypto::hash::HashId::Sha256,
+            ))
+            .unwrap();
         let sig = signer.sign(prepared.tbs()).unwrap();
         let two_phase = prepared.finish(&sig).unwrap();
 
@@ -1209,7 +1213,10 @@ mod tests {
         b.revoke(SerialNumber::from_magnitude(&[0x05]), at, None)
             .revoke(SerialNumber::from_magnitude(&[0x00, 0x05]), at, None);
         assert!(matches!(
-            b.prepare(SignatureAlgId::RsaPkcs1Sha256).map(drop),
+            b.prepare(SignatureAlgId::RsaPkcs1(
+                straumr_crypto::hash::HashId::Sha256
+            ))
+            .map(drop),
             Err(Error::Malformed(Fault::CrlDuplicateSerial))
         ));
     }
@@ -1675,7 +1682,10 @@ mod tests {
         let write = |this_update, next_update, date| {
             let mut list = CrlBuilder::new(&issuer_dn(), this_update, next_update).unwrap();
             list.revoke(SerialNumber::from_magnitude(&[7]), date, None);
-            list.prepare(SignatureAlgId::RsaPkcs1Sha256).err()
+            list.prepare(SignatureAlgId::RsaPkcs1(
+                straumr_crypto::hash::HashId::Sha256,
+            ))
+            .err()
         };
         assert_eq!(write(from, from, from), None);
         for (field, written) in [
@@ -1708,7 +1718,9 @@ mod tests {
             CrlBuilder::new(&issuer_dn(), at, Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
         builder.revoke(SerialNumber::from_magnitude(&[7]), at, Some(removal));
         assert!(matches!(
-            builder.prepare(SignatureAlgId::RsaPkcs1Sha256),
+            builder.prepare(SignatureAlgId::RsaPkcs1(
+                straumr_crypto::hash::HashId::Sha256
+            )),
             Err(Error::Malformed(Fault::RemoveFromCrl))
         ));
     }
@@ -1836,7 +1848,9 @@ mod tests {
             let mut b = make();
             b.crl_number(n);
             assert!(matches!(
-                b.prepare(SignatureAlgId::RsaPkcs1Sha256),
+                b.prepare(SignatureAlgId::RsaPkcs1(
+                    straumr_crypto::hash::HashId::Sha256
+                )),
                 Err(Error::Malformed(Fault::CrlNumberTooWide))
             ));
         }
@@ -1887,7 +1901,11 @@ mod tests {
         )
         .unwrap();
         b.crl_number(1.into()).crl_number(5.into());
-        let prepared = b.prepare(SignatureAlgId::RsaPkcs1Sha256).unwrap();
+        let prepared = b
+            .prepare(SignatureAlgId::RsaPkcs1(
+                straumr_crypto::hash::HashId::Sha256,
+            ))
+            .unwrap();
         let sig = signer.sign(prepared.tbs()).unwrap();
         let crl = prepared.finish(&sig).unwrap();
         let parsed = CertificateRevocationList::from_der(crl.to_der().to_vec()).unwrap();
@@ -1962,7 +1980,9 @@ mod tests {
         let from = Time::utc(2026, 1, 1, 0, 0, 0);
         let prepared = CrlBuilder::new(&issuer_dn(), from, from)
             .unwrap()
-            .prepare(SignatureAlgId::RsaPkcs1Sha256)
+            .prepare(SignatureAlgId::RsaPkcs1(
+                straumr_crypto::hash::HashId::Sha256,
+            ))
             .unwrap();
         let (tbs, algorithm) = (prepared.tbs.clone(), prepared.algid.clone());
         assert!(prepared.finish(&[]).is_err());

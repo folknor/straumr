@@ -1,6 +1,6 @@
 //! RFC 9881 through the algorithm-independent X.509 interfaces.
 use super::*;
-use crate::signature_registry::{self, AlgorithmId, SignaturePolicy, Use, find_by_id, find_by_oid};
+use crate::signature_registry::{self, AlgorithmId, SignaturePolicy, Use, find_by_oid};
 use crate::tls::{CertificatePolicy, CertificateReason, CrlStore, RootCertStore, StoreError};
 use ocsp::OcspCheckError;
 use straumr_crypto::der::{
@@ -87,7 +87,7 @@ fn containers_preserve_the_set_and_the_strict_public_field() {
         assert_eq!(read.expanded_bytes(), key.expanded_bytes());
         assert!(read.seed().is_none());
         assert!(load(&encrypt(&container(explicit))).is_err());
-        assert_eq!(find_by_oid(set.oid()).unwrap().id(), id);
+        assert_eq!(find_by_oid(set.oid()), Some(id));
     }
 }
 
@@ -102,21 +102,20 @@ fn registry_checks_the_set_even_without_policy() {
             .with_min_rsa_bits(u32::MAX);
         for (other, operation) in SETS {
             let alg = SignatureAlgorithmIdentifier::from_oid(other.oid());
-            let entry = find_by_id(operation);
             let only = SignaturePolicy::empty().permit(operation);
             for usage in [Use::Chain, Use::Handshake] {
                 assert_eq!(only.admit_key(usage, &public).is_ok(), set == other);
             }
             assert_eq!(
-                entry.verify(&public, b"message", &sig).is_ok(),
+                operation.verify(&public, b"message", &sig).is_ok(),
                 set == other
             );
             assert_eq!(
                 signature_registry::resolve(&public, &alg).is_some(),
                 set == other
             );
-            assert_eq!(policy.permits(Use::Chain, entry, &public), set == other);
-            assert!(entry.verify(&public, b"changed", &sig).is_err());
+            assert_eq!(policy.permits(Use::Chain, operation, &public), set == other);
+            assert!(operation.verify(&public, b"changed", &sig).is_err());
             assert!(
                 SignatureAlgorithmIdentifier::from_der(&straumr_crypto::der::algorithm_identifier(
                     other.oid(),

@@ -2070,7 +2070,7 @@ mod tests {
             ),
         ] {
             let prepared = Certificate::prepare(
-                SignatureAlgId::RsaPkcs1Sha512,
+                SignatureAlgId::RsaPkcs1(straumr_crypto::hash::HashId::Sha512),
                 &name,
                 &DistinguishedName::common_name("responder"),
                 &AnyPublicKey::Rsa(key.public_key().clone()),
@@ -2086,7 +2086,9 @@ mod tests {
             let cert = prepared.finish(&signature).unwrap();
             let response = good()
                 .delegated_responder_cert(cert.to_der().to_vec())
-                .prepare(SignatureAlgId::RsaPkcs1Sha512)
+                .prepare(SignatureAlgId::RsaPkcs1(
+                    straumr_crypto::hash::HashId::Sha512,
+                ))
                 .unwrap();
             let signature = key.sign_pkcs1v15::<Sha512>(response.tbs()).unwrap();
             let response = response.finish(&signature).unwrap();
@@ -2344,7 +2346,9 @@ mod tests {
         let prepared =
             OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
                 .unwrap()
-                .prepare(SignatureAlgId::RsaPkcs1Sha256)
+                .prepare(SignatureAlgId::RsaPkcs1(
+                    straumr_crypto::hash::HashId::Sha256,
+                ))
                 .unwrap();
         let sig = signer.sign(prepared.tbs()).unwrap();
         let two_phase = prepared.finish(&sig).unwrap();
@@ -2661,7 +2665,11 @@ mod tests {
                 let expected = fault.map(Error::Malformed);
                 assert_eq!(builder.as_ref().err(), expected.as_ref());
                 if let Ok(builder) = builder {
-                    let prepared = builder.prepare(SignatureAlgId::RsaPkcs1Sha256).unwrap();
+                    let prepared = builder
+                        .prepare(SignatureAlgId::RsaPkcs1(
+                            straumr_crypto::hash::HashId::Sha256,
+                        ))
+                        .unwrap();
                     assert_eq!(
                         prepared.finish(&[]).err(),
                         Some(Error::Malformed(Fault::EmptySignature))
@@ -3628,7 +3636,9 @@ mod tests {
             )
             .unwrap()
             .produced_at(now)
-            .prepare(SignatureAlgId::RsaPkcs1Sha256)
+            .prepare(SignatureAlgId::RsaPkcs1(
+                straumr_crypto::hash::HashId::Sha256,
+            ))
             .unwrap();
             // Sign an impossible month so refusal cannot be due to a bad signature.
             let offset = prepared

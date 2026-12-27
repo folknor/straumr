@@ -12,9 +12,7 @@ use super::crypto::{SigKind, SuiteParams, default_suites};
 use super::groups::{self, NamedGroup};
 use super::pki::IssuerPolicy;
 use super::{ProtocolVersion, SupportedCipherSuite};
-use crate::signature_registry::{
-    SCHEMES, SignaturePolicy, Use, curve, find_by_tls_scheme, operations,
-};
+use crate::signature_registry::{SCHEMES, SignaturePolicy, Use, find_by_tls_scheme, operations};
 use alloc::vec::Vec;
 use straumr_crypto::ec::CurveId;
 
@@ -71,7 +69,7 @@ impl Wanted<'_> {
     /// Whether some key could sign this in `version`.
     fn possible(&self, version: ProtocolVersion, usage: Use, scheme: SignatureScheme) -> bool {
         find_by_tls_scheme(version, usage, scheme)
-            .is_some_and(|algo| self.signatures.permits_some(usage, algo.id()))
+            .is_some_and(|id| self.signatures.permits_some(usage, id))
     }
 
     /// The schemes for the handshake signature of a peer whose keys can be on any
@@ -86,16 +84,13 @@ impl Wanted<'_> {
     /// without a curve among them there is no such server.
     fn safe_in_tls12(&self, scheme: SignatureScheme) -> bool {
         let v12 = ProtocolVersion::TLSv1_2;
-        let Some(algo) = find_by_tls_scheme(v12, Use::Handshake, scheme) else {
+        let Some(id) = find_by_tls_scheme(v12, Use::Handshake, scheme) else {
             return false;
         };
-        let id = algo.id();
-        let pairs = operations(&id);
         let mut curves = self.groups.iter().filter_map(|g| g.signing_curve());
         let permitted = |on: CurveId| {
-            pairs
-                .iter()
-                .any(|&op| curve(op) == Some(on) && self.signatures.has(Use::Handshake, op))
+            operations(id)
+                .any(|op| op.curve() == Some(on) && self.signatures.has(Use::Handshake, op))
         };
         let first = curves.next();
         first.is_some_and(permitted) && curves.all(permitted)
@@ -108,9 +103,9 @@ impl Wanted<'_> {
         let p256 = !self.issuers.refuses_p256_always();
         let takes = |scheme: &SignatureScheme| {
             versions.each().iter().any(|&version| {
-                find_by_tls_scheme(version, Use::Chain, *scheme).is_some_and(|algo| {
-                    operations(&algo.id()).iter().any(|&op| {
-                        (p256 || curve(op) != Some(CurveId::P256))
+                find_by_tls_scheme(version, Use::Chain, *scheme).is_some_and(|id| {
+                    operations(id).any(|op| {
+                        (p256 || op.curve() != Some(CurveId::P256))
                             && self.signatures.has(Use::Chain, op)
                     })
                 })

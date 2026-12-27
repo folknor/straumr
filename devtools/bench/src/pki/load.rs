@@ -168,12 +168,12 @@ pub fn issue(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     let extensions = template.extensions().map_err(read)?;
     let signer = CertSigner::try_from(&key).map_err(|e| format!("key: {e:?}"))?;
     let algorithm = match &key {
-        AnyPrivateKey::Rsa(_) => SignatureAlgId::RsaPkcs1Sha256,
+        AnyPrivateKey::Rsa(_) => SignatureAlgId::RsaPkcs1(straumr_crypto::hash::HashId::Sha256),
         AnyPrivateKey::MlDsa(key) => SignatureAlgId::MlDsa(key.parameter_set()),
         AnyPrivateKey::Ecdsa(key) => match key.curve() {
-            CurveId::P256 => SignatureAlgId::EcdsaSha256,
-            CurveId::P384 => SignatureAlgId::EcdsaSha384,
-            CurveId::P521 => SignatureAlgId::EcdsaSha512,
+            CurveId::P256 => SignatureAlgId::Ecdsa(straumr_crypto::hash::HashId::Sha256),
+            CurveId::P384 => SignatureAlgId::Ecdsa(straumr_crypto::hash::HashId::Sha384),
+            CurveId::P521 => SignatureAlgId::Ecdsa(straumr_crypto::hash::HashId::Sha512),
         },
         AnyPrivateKey::X25519(_) => return Err("this key signs no certificates".to_owned()),
     };
