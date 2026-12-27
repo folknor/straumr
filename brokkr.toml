@@ -306,9 +306,10 @@ region = "code"
 multiline = true
 message = "make the kernel a safe fn and keep unsafe to the memory access"
 
-# Outside these files a crate-wide `deny(unsafe_code)` keeps a kernel from
-# calling an intrinsic it is not compiled for. These walk their buffers with raw
-# pointers, so they need `unsafe`, and may name vector types and nothing else.
+# Kernels that are passed a token call every intrinsic on it, so they may name
+# vector types and nothing else. `deny(unsafe_code)` does not see to that: most
+# of these files walk their buffers with raw pointers and allow `unsafe`, and
+# without it an intrinsic of the baseline can still be called.
 [[textlint]]
 name = "crypto-token-kernels-import-no-intrinsics"
 pattern = '\b(?:core|std)\s*::\s*arch\b'
