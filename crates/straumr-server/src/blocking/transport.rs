@@ -477,7 +477,7 @@ pub(crate) enum Transport {
     ),
     #[cfg(feature = "tls")]
     Tls(
-        Box<std::cell::RefCell<crate::tls::Stream>>,
+        Box<std::cell::RefCell<crate::tls::stream::Channel>>,
         Arc<crate::tls::Info>,
     ),
 }
@@ -575,7 +575,7 @@ impl Transport {
             let end = Deadline::after(conn.now(), _handshake);
             conn.left(end).map_err(Failed::wire)?;
             let tcp = slot.tcp().ok_or(io::ErrorKind::Unsupported);
-            let stream = crate::tls::Stream::accept(
+            let stream = crate::tls::stream::Channel::accept(
                 acceptor.connection(_http2),
                 tcp.map_err(|kind| Failed::internal(kind.into()))?,
                 Some(Arc::clone(slot)),
@@ -793,10 +793,7 @@ impl Socket<Transport> {
             },
             Transport::Queued(_, outbox, _) => outbox.finish().map(Some),
             #[cfg(feature = "tls")]
-            Transport::Tls(stream, _) => {
-                let left = self.io.write_timeout();
-                stream.borrow_mut().finish_writing(left).map(Some)
-            }
+            Transport::Tls(stream, _) => stream.borrow_mut().finish_at_once(),
         })
     }
     fn at_once<T>(&self, op: impl FnOnce(&Transport) -> io::Result<T>) -> io::Result<T> {

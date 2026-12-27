@@ -97,9 +97,9 @@
 //! [idle timeout](crate::Keepalive::with_idle_timeout).
 //!
 //! The opening handshake has [`OPENING_TIMEOUT`](crate::OPENING_TIMEOUT), or the time given to
-//! [`accept_until`] and [`connect_until`]. Those two, [`accept`] and [`accept_with`] take only
-//! streams that keep to it, see [`Punctual`]. [`connect`] and [`connect_with`] take any stream, on
-//! the terms above, and so does [`connect_over`] with a time of your own.
+//! [`accept_until`] and [`connect_until`]. All of these functions take only streams that keep to
+//! it, see [`Punctual`]. [`connect_over`] takes any stream, on the terms above, with a time of your
+//! own.
 //!
 //! An upgraded stream of `straumr-server` ends a read early when its server stops. That is an
 //! [`Error::is_timeout`] too, of whatever call was reading, and says nothing about the peer.
@@ -254,7 +254,7 @@ impl<S: Punctual> RefusingIo for By<'_, S> {
 
 /// The streams that can be held to a deadline: a [`TimedSocket`], a blocking `TlsStream`
 /// over one, and the stream that `dial` returns. A server needs one to [`accept`], and to end
-/// a connection that it has refused. A client needs one for [`connect_until`], and both for
+/// a connection that it has refused. A client needs one to [`connect`], and both for
 /// [`WebSocket::shutdown`]. Nobody else can implement this, since a stream
 /// that waits on in spite of the deadline would go unnoticed.
 ///
@@ -263,7 +263,8 @@ impl<S: Punctual> RefusingIo for By<'_, S> {
 #[diagnostic::on_unimplemented(
     message = "nothing holds `{Self}` to a deadline",
     note = "put the socket into a `TimedSocket`, and any TLS over that",
-    note = "for a `straumr_tls::TlsStream` turn on the feature `tls` of straumr-ws"
+    note = "for a `straumr_tls::TlsStream` turn on the feature `tls` of straumr-ws",
+    note = "a client can open a WebSocket over any other stream with `connect_over`"
 )]
 pub trait Punctual: Read + Write + Sealed {}
 pub(crate) use sealed::Sealed;
@@ -506,7 +507,7 @@ fn by<S, T>(
 /// # server.join().unwrap();
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-pub fn connect<S: Read + Write>(stream: S, host: &str, path: &str) -> Result<WebSocket<S>, Error> {
+pub fn connect<S: Punctual>(stream: S, host: &str, path: &str) -> Result<WebSocket<S>, Error> {
     let handshake = ClientHandshake::try_new()?;
     connect_with(stream, host, path, &handshake).map(|(ws, _)| ws)
 }
@@ -540,7 +541,7 @@ pub fn connect<S: Read + Write>(stream: S, host: &str, path: &str) -> Result<Web
 /// # server.join().unwrap();
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-pub fn connect_with<S: Read + Write>(
+pub fn connect_with<S: Punctual>(
     stream: S,
     host: &str,
     path: &str,
@@ -1224,7 +1225,10 @@ impl<S: Read + Write> WebSocket<S> {
     ///
     /// # Errors
     ///
-    /// As [`shutdown`](Self::shutdown).
+    /// As [`shutdown`](Self::shutdown). So a peer that has left is no error behind a complete closing
+    /// handshake, and the kinds [`ConnectionReset`](io::ErrorKind::ConnectionReset),
+    /// [`BrokenPipe`](io::ErrorKind::BrokenPipe) and [`NotConnected`](io::ErrorKind::NotConnected)
+    /// of `end_output` are taken for that then.
     ///
     /// # Examples
     ///
@@ -1276,7 +1280,10 @@ impl<S: Punctual> WebSocket<S> {
     /// All of it has the close timeout
     /// ([`Keepalive::DEFAULT_CLOSE_TIMEOUT`] by default).
     /// A peer that has answered the Close and then does not end the stream takes that long, and is
-    /// no error. Neither is one that ends it without a `close_notify` behind its Close. If the stream has a
+    /// no error. Neither is one that ends it without a `close_notify` behind its Close, nor, once
+    /// both Closes are through, one that has left and whose system answers with a reset. That says
+    /// nothing about whether it had read all: an application that has to know needs an answer in
+    /// its own protocol. If the stream has a
     /// timeout of its own, call this again after each [`Error::is_timeout`]. Any other error is
     /// the end, and is told once, with the output ended if it could be.
     ///

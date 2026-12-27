@@ -94,6 +94,29 @@ impl Taken<'_> {
             .ok_or_else(|| self.waits.no_room_by(&until))
     }
 
+    /// A write to what may take it and not send it all, as TLS does. The rest is offered for as
+    /// long as there is time, and whatever becomes of that, what was taken must not be written
+    /// twice. The next call finds a failure again. `write` takes some or has no room, and `offer`
+    /// says whether there is still something to send.
+    pub fn write_some<S>(
+        &self,
+        timeout: Duration,
+        look: impl FnMut() -> io::Result<Deadline>,
+        stream: &mut S,
+        write: impl Fn(&mut S) -> io::Result<Option<usize>>,
+        offer: impl Fn(&mut S) -> io::Result<bool>,
+    ) -> io::Result<usize> {
+        let mut taken = None;
+        let written = self.write(timeout, look, || {
+            if taken.is_none() {
+                taken = write(stream)?;
+            }
+            let done = taken.filter(|_| !matches!(offer(stream), Ok(true)));
+            Ok(done.map_or(Attempt::Later(PollFlags::OUT), Attempt::Done))
+        });
+        taken.map_or(written, Ok)
+    }
+
     fn until(&self, way: Way, timeout: Duration) -> Until {
         let own = Deadline::after(self.clock.now(), timeout);
         self.waits.until(way, own, || self.clock.now())
@@ -269,6 +292,46 @@ mod tests {
             took
         });
         assert!(quickest.min().unwrap() < SAMPLE / 2);
+    }
+
+    /// Linux tells nobody who waits for room in a Unix socket that there will never be any.
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_socket_that_is_shut_down_ends_a_write_without_a_timeout() {
+        watched(patience(), || {
+            let (near, _far) = std::os::unix::net::UnixStream::pair().unwrap();
+            near.set_nonblocking(true).unwrap();
+            let socket = Endpoint::Unix(Arc::new(near));
+            let writer = socket.clone();
+            let (full, is_full) = std::sync::mpsc::channel();
+            let writing = thread::spawn(move || {
+                let waits = Waits::default();
+                let call = Taken {
+                    waits: &waits,
+                    socket: writer.clone(),
+                    clock: system(),
+                    slice: HOUR,
+                };
+                let write = |timeout| {
+                    call.write(
+                        timeout,
+                        || Ok(Deadline::NEVER),
+                        || {
+                            let sent = writer.try_write(&[0; 1 << 16])?;
+                            Ok(sent.map_or(Attempt::Later(PollFlags::OUT), Attempt::Done))
+                        },
+                    )
+                };
+                while write(Duration::ZERO).is_ok() {}
+                full.send(()).unwrap();
+                write(Duration::MAX).unwrap_err().kind()
+            });
+            is_full.recv().unwrap();
+            thread::sleep(Duration::from_millis(50));
+            assert!(!writing.is_finished(), "there is room");
+            socket.shutdown(std::net::Shutdown::Write).unwrap();
+            assert_eq!(writing.join().unwrap(), ErrorKind::BrokenPipe);
+        });
     }
 
     /// Nothing happens on the socket when the clock moves on.

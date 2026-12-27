@@ -25,6 +25,8 @@ use straumr_tls::{
 };
 use straumr_ws::ServerHandshake;
 
+mod lifecycle;
+
 const TIME: Duration = Duration::from_secs(5);
 const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
 const LAST: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
@@ -439,7 +441,7 @@ fn a_client_that_leaves_with_its_goodbye_has_not_failed() {
         }
         server.finish();
         told.extend(
-            events
+            lifecycle::without_the_end(events)
                 .iter()
                 .map(|event| format!("{kind:?}, late: {event:?}")),
         );
@@ -1052,13 +1054,13 @@ fn a_connection_budget_that_ends_a_handshake_is_named() {
     let acceptor = Acceptor::new(identity()).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let (tx, events) = mpsc::sync_channel(8);
     for web in [false, true] {
+        let (tx, events) = mpsc::sync_channel(8);
         let listener = listener.try_clone().unwrap();
         let (stop, join) = if web {
             let mut server = web::blocking::Server::new(app())
                 .tls(listener, acceptor.clone())
-                .with_events(tx.clone());
+                .with_events(tx);
             server.config.transport.connection_timeout = total;
             (
                 server.shutdown_handle(),
@@ -1070,7 +1072,7 @@ fn a_connection_budget_that_ends_a_handshake_is_named() {
             let server = blocking::Server::from_listener(listener, config)
                 .unwrap()
                 .with_tls(acceptor.clone())
-                .with_events(tx.clone());
+                .with_events(tx);
             (
                 server.shutdown_handle(),
                 thread::spawn(move || {
@@ -1132,6 +1134,15 @@ fn abandoned_response_has_no_close_notify() {
     }
 }
 
+/// The socket is a peer of the tests, which has timeouts of its own.
+fn websocket<S: Read + Write>(stream: S, path: &str) -> straumr_ws::blocking::WebSocket<S> {
+    let handshake = straumr_ws::ClientHandshake::try_new().unwrap();
+    let end = straumr_ws::Deadline::NEVER;
+    straumr_ws::blocking::connect_over(stream, "localhost", path, &handshake, end)
+        .unwrap()
+        .0
+}
+
 #[test]
 fn websocket_over_the_threaded_listener() {
     // Also a message that arrives after the stop is still answered.
@@ -1139,7 +1150,7 @@ fn websocket_over_the_threaded_listener() {
         let id = identity();
         let server = start(Kind::Threads, Acceptor::new(id.clone()).unwrap(), TIME, 8);
         let stream = connect(server.addr, trust(&id)).unwrap();
-        let mut ws = straumr_ws::blocking::connect(stream, "localhost", "/wss").unwrap();
+        let mut ws = websocket(stream, "/wss");
         if stopping {
             (server.stop)();
             thread::sleep(Duration::from_millis(200));
@@ -1341,7 +1352,7 @@ fn a_parked_session_over_tls_passes_on_why_its_output_failed() {
     }
     stop.shutdown();
     assert_eq!(join.join().unwrap().unwrap(), 0);
-    assert!(events.try_recv().is_err());
+    assert!(lifecycle::without_the_end(events).is_empty());
 }
 
 #[test]
@@ -1526,7 +1537,7 @@ fn websocket_over_a_blocking_stream() {
         ws.get_mut().close().unwrap();
     });
     let stream = connect(addr, trust(&id)).unwrap();
-    let mut ws = straumr_ws::blocking::connect(stream, "localhost", "/ws").unwrap();
+    let mut ws = websocket(stream, "/ws");
     ws.send_text("hello").unwrap();
     assert_eq!(ws.read().unwrap().as_text(), Some("echo hello"));
     ws.close(straumr_ws::CloseCode::NORMAL, "").unwrap();

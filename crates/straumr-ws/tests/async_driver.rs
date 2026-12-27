@@ -355,9 +355,11 @@ struct EagerState {
     quiet: bool,
     /// Given again and again once `input` is empty.
     endless: Vec<u8>,
-    fail_shutdown: bool,
+    fail_shutdown: Option<io::ErrorKind>,
     stuck_write: bool,
     stuck_flush: bool,
+    /// The next flush is the last that does not stick.
+    stick_after_flush: bool,
     stuck_shutdown: bool,
     fail_write: bool,
     /// Writes that take nothing.
@@ -482,6 +484,7 @@ impl AsyncWrite for Eager {
             s.waker = Some(cx.waker().clone());
             return Poll::Pending;
         }
+        s.stuck_flush = s.stick_after_flush;
         Poll::Ready(Ok(()))
     }
 
@@ -492,8 +495,8 @@ impl AsyncWrite for Eager {
             return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
         }
         s.shutdowns += 1;
-        if s.fail_shutdown {
-            return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+        if let Some(kind) = s.fail_shutdown {
+            return Poll::Ready(Err(kind.into()));
         }
         if s.stuck_shutdown {
             s.waker = Some(cx.waker().clone());
@@ -817,7 +820,7 @@ fn test_async_a_panic_after_the_end_fails_no_finish() {
                 client_frame(0x8, true, &close_payload(1000, ""))
             };
             s.eof = true;
-            s.fail_shutdown = before == "shutdown";
+            s.fail_shutdown = (before == "shutdown").then_some(io::ErrorKind::ConnectionAborted);
         });
         let clock = Brittle::new(false);
         let (mut recv, mut send) = clock.split(&stream, Connection::server());
@@ -1534,7 +1537,7 @@ async fn test_async_finish_reports_a_failed_shutdown() {
         s.input = server_frame(0x8, true, b"");
         s.write_at_most = 64;
         s.eof = true;
-        s.fail_shutdown = true;
+        s.fail_shutdown = Some(io::ErrorKind::ConnectionAborted);
     });
     let conn = common::masks::client([1; 32]);
     let mut ws = WebSocket::from_upgraded(stream.clone(), &[], conn);
@@ -1552,7 +1555,7 @@ async fn test_async_finish_does_not_wait_behind_a_failed_shutdown() {
     stream.set(|s| {
         s.input = client_frame(0x8, true, b"");
         s.write_at_most = 64;
-        s.fail_shutdown = true;
+        s.fail_shutdown = Some(io::ErrorKind::ConnectionAborted);
     });
     let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server());
     let start = Instant::now();
@@ -2422,12 +2425,48 @@ async fn test_driver_clock_lingering_read_error_reaches_finish() {
     );
     assert_eq!(next(&mut ws).await, Message::Close(None));
     stream.set(|s| s.fail_read = true);
+    // Both Closes are through, so the peer has only left, and nobody is there to say more to.
+    ws.finish().await.unwrap();
+    ws.finish().await.unwrap();
+    assert_eq!(stream.0.lock().unwrap().shutdowns, 0);
+
+    // This one has broken the protocol, and may not have heard so.
+    let stream = Eager::default();
+    stream.set(|s| {
+        s.write_at_most = 64;
+        s.input = server_frame(0x1, true, b"no");
+    });
+    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server());
+    assert!(matches!(ws.recv().await, Some(Err(Error::Protocol(_)))));
+    stream.set(|s| s.fail_read = true);
     assert!(matches!(
         ws.finish().await,
         Err(Error::Io(e)) if e.kind() == io::ErrorKind::ConnectionReset
     ));
     ws.finish().await.unwrap();
-    assert_eq!(stream.0.lock().unwrap().shutdowns, 1);
+}
+
+/// The client has left before the server could end its output. A stream that says so may do
+/// nothing with a flush but wait.
+#[tokio::test(start_paused = true)]
+async fn a_client_that_has_left_behind_the_close_is_no_failure() {
+    use io::ErrorKind::{BrokenPipe, ConnectionReset, NotConnected};
+    for kind in [ConnectionReset, BrokenPipe, NotConnected] {
+        let stream = Eager::default();
+        stream.set(|s| {
+            s.input = client_frame(0x8, true, b"");
+            s.write_at_most = 64;
+            s.stick_after_flush = true;
+            s.fail_shutdown = Some(kind);
+        });
+        let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server());
+        let start = Instant::now();
+        assert!(ws.recv().await.unwrap().unwrap().is_close(), "{kind:?}");
+        assert!(ws.recv().await.is_none(), "{kind:?}");
+        ws.finish().await.unwrap();
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(stream.0.lock().unwrap().shutdowns, 1);
+    }
 }
 
 #[tokio::test]

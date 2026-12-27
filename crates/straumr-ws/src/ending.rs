@@ -212,7 +212,7 @@ pub(crate) struct Driver {
     close_out: bool,
     read_done: bool,
     /// The peer left after the last delivery without the goodbye of TLS. Ours
-    /// reaches nobody then.
+    /// reaches nobody then, see [`departed`](Self::departed).
     gone: bool,
     shut: bool,
     /// The deadline was seen to be over, which ends the wait for an EOF.
@@ -273,6 +273,28 @@ impl Driver {
     #[cfg(feature = "tokio")]
     pub(crate) fn output_abandoned(&self) -> bool {
         self.abandoned.is_some()
+    }
+
+    /// Whether both Closes are through, as far as this end can know: the peer's has come, and
+    /// the transport has taken and flushed ours. The connection was closed cleanly then,
+    /// whatever becomes of the transport (RFC 6455 section 7.1.4).
+    pub(crate) fn handshake_done(&self) -> bool {
+        self.conn.closed_by_peer() && self.abandoned.is_none() && !self.pending()
+    }
+
+    /// Whether `error` says only that the peer has left, when there was nothing more to tell it.
+    /// A peer that drops its socket once it has our Close answers our goodbye with a reset, and
+    /// whether that comes before the goodbye, behind it or not at all is a race. It never said
+    /// that anything had arrived. A `ConnectionAborted` is not taken for that: a timeout that has
+    /// ended a stream is one, and so is a server's own end of a connection.
+    fn departed(&self, error: &io::Error) -> bool {
+        use io::ErrorKind::{BrokenPipe, ConnectionReset, NotConnected, UnexpectedEof};
+        match error.kind() {
+            BrokenPipe | ConnectionReset | NotConnected => self.gone || self.handshake_done(),
+            // A TLS stream repeats the end it found to whoever closes it.
+            UnexpectedEof => self.gone,
+            _ => false,
+        }
     }
 
     fn pending(&self) -> bool {
@@ -532,6 +554,9 @@ impl Driver {
                     // section 7.1.4).
                     self.gone = true;
                     self.conn.feed_eof();
+                } else if lingering && self.departed(&e) {
+                    self.conn.give_up(GiveUp::Transport);
+                    self.give_up_shutdown();
                 } else if lingering {
                     self.conn.give_up(GiveUp::Transport);
                     // The Close has already been delivered. Only finish
@@ -761,15 +786,22 @@ impl Driver {
                     Err(Request::Shutdown)
                 }
             }
-            Some(Poll::Ready(Err(e))) if !self.gone => {
-                self.give_up_shutdown();
-                Ok(Err(over(e).into()))
-            }
-            // A TLS stream repeats the end it found to whoever closes it.
-            Some(Poll::Ready(_)) => {
-                self.shut = true;
-                Ok(Ok(()))
-            }
+            Some(Poll::Ready(said)) => Ok(self.said_goodbye(said)),
+        }
+    }
+
+    /// What has come of the end of the output, for good.
+    fn said_goodbye(&mut self, said: io::Result<()>) -> Result<(), Error> {
+        let Err(error) = said else {
+            self.shut = true;
+            return Ok(());
+        };
+        let departed = self.departed(&error);
+        self.give_up_shutdown();
+        if departed {
+            Ok(())
+        } else {
+            Err(over(error).into())
         }
     }
 
@@ -905,12 +937,7 @@ impl Driver {
                     Ok(Err(e.into()))
                 }
             }
-            Err(e) if !self.gone => Ok(Err(over(e).into())),
-            // A TLS stream repeats the end it found to whoever closes it.
-            _ => {
-                self.shut = true;
-                Ok(Ok(()))
-            }
+            said => Ok(self.said_goodbye(said)),
         }
     }
 }
@@ -1653,7 +1680,9 @@ mod tests {
 
     #[test]
     fn a_client_says_goodbye_behind_the_server_and_not_into_a_reset() {
-        use io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
+        use io::ErrorKind::{
+            BrokenPipe, ConnectionAborted, ConnectionReset, TimedOut, UnexpectedEof,
+        };
         // With and without the goodbye of the server, whose lack excuses that ours fails.
         let (mut d, mut t) = waiting_client();
         d.read(NOW, &mut t, false, ReadFeedback::Eof);
@@ -1679,17 +1708,59 @@ mod tests {
             false,
             ReadFeedback::Failed(ConnectionReset.into()),
         );
-        assert!(matches!(
-            d.end(NOW, &mut t),
-            Ok(Err(Error::Io(e))) if e.kind() == ConnectionReset
-        ));
         d.end(NOW, &mut t).unwrap().unwrap();
+        d.end(NOW, &mut t).unwrap().unwrap();
+
+        // Neither a timeout nor a server that ends the connection is a peer that has left.
+        for kind in [ConnectionAborted, TimedOut] {
+            let (mut d, mut t) = waiting_client();
+            d.read(NOW, &mut t, false, ReadFeedback::Failed(kind.into()));
+            assert!(matches!(
+                d.end(NOW, &mut t),
+                Ok(Err(Error::Io(e))) if e.kind() == ConnectionAborted
+            ));
+            d.end(NOW, &mut t).unwrap().unwrap();
+        }
+        let (mut d, mut t) = waiting_client();
+        let cut = ReadFeedback::Failed(UnexpectedEof.into());
+        d.read(NOW, &mut t, false, cut);
+        assert!(matches!(d.end(NOW, &mut t), Err(Request::Shutdown)));
+        t.shutdown = refused(ConnectionAborted);
+        assert!(matches!(d.end(NOW, &mut t), Ok(Err(Error::Io(_)))));
+    }
+
+    /// The peer has broken the protocol, and the reset can have cost it the Close that says so.
+    #[test]
+    fn a_reset_is_told_unless_both_closes_are_through() {
+        for in_goodbye in [false, true] {
+            let mut d = Driver::new(Connection::server(), &[0x81, 0]);
+            let t = &mut Attempts::blocking();
+            assert!(matches!(receive(&mut d, NOW, t), Err(Request::Write)));
+            d.wrote(NOW, t, Ok(4));
+            assert!(matches!(receive(&mut d, NOW, t), Err(Request::Flush)));
+            d.flushed(NOW, t, Ok(()));
+            assert!(matches!(
+                receive(&mut d, NOW, t),
+                Ok(Err(Error::Protocol(WsError::UnmaskedFrame)))
+            ));
+            assert!(matches!(d.end(NOW, t), Err(Request::Shutdown)));
+            if in_goodbye {
+                t.shutdown = refused(io::ErrorKind::ConnectionReset);
+            } else {
+                t.shutdown = Some(Poll::Ready(Ok(())));
+                assert!(matches!(d.end(NOW, t), Err(Request::Read { .. })));
+                let reset = ReadFeedback::Failed(io::ErrorKind::ConnectionReset.into());
+                d.read(NOW, t, false, reset);
+            }
+            assert!(matches!(d.end(NOW, t), Ok(Err(Error::Io(_)))));
+            d.end(NOW, t).unwrap().unwrap();
+        }
     }
 
     /// The server never ends the stream, which is no error if ours can still be ended.
     #[test]
     fn at_the_deadline_the_goodbye_has_one_attempt() {
-        use io::ErrorKind::{Interrupted, WouldBlock};
+        use io::ErrorKind::{BrokenPipe, Interrupted, PermissionDenied, WouldBlock};
         for refusal in [None, Some(WouldBlock), Some(Interrupted)] {
             let (mut d, mut t) = waiting_client();
             let due = ReadFeedback::Due(WouldBlock.into());
@@ -1705,23 +1776,27 @@ mod tests {
             }
             d.end(LATE, &mut t).unwrap().unwrap();
         }
-        // Before it, a wait that only the bound has cut goes on.
-        let mut d = Driver::new(Connection::server(), CLOSE);
-        let t = &mut Attempts::blocking();
-        assert!(matches!(d.end(NOW, t), Err(Request::Write)));
-        d.wrote(NOW, t, Ok(4));
-        assert!(matches!(d.end(NOW, t), Err(Request::Flush)));
-        d.flushed(NOW, t, Ok(()));
-        for refusal in [WouldBlock, Interrupted] {
+        for (last, failure) in [(PermissionDenied, true), (BrokenPipe, false)] {
+            // Before it, a wait that only the bound has cut goes on.
+            let mut d = Driver::new(Connection::server(), CLOSE);
+            let t = &mut Attempts::blocking();
+            assert!(matches!(d.end(NOW, t), Err(Request::Write)));
+            let n = d.conn.output().len();
+            d.wrote(NOW, t, Ok(n));
+            assert!(matches!(d.end(NOW, t), Err(Request::Flush)));
+            d.flushed(NOW, t, Ok(()));
+            for refusal in [WouldBlock, Interrupted] {
+                assert!(matches!(d.end(NOW, t), Err(Request::Shutdown)));
+                t.cut = refusal == WouldBlock;
+                t.shutdown = refused(refusal);
+            }
             assert!(matches!(d.end(NOW, t), Err(Request::Shutdown)));
-            t.cut = refusal == WouldBlock;
-            t.shutdown = refused(refusal);
+            // One that fails for good is not made again, and nobody is waited for. That the
+            // peer has left by then is no failure.
+            t.shutdown = refused(last);
+            assert_eq!(d.end(NOW, t).unwrap().is_err(), failure);
+            d.end(NOW, t).unwrap().unwrap();
         }
-        assert!(matches!(d.end(NOW, t), Err(Request::Shutdown)));
-        // One that fails for good is not made again, and nobody is waited for.
-        t.shutdown = refused(io::ErrorKind::BrokenPipe);
-        assert!(matches!(d.end(NOW, t), Ok(Err(Error::Io(_)))));
-        d.end(NOW, t).unwrap().unwrap();
     }
 
     const LIMIT: Duration = Duration::from_secs(2);

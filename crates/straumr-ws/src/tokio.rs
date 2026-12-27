@@ -398,7 +398,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                             other => result = Some(other),
                         }
                     }
-                    let result = result.unwrap_or_else(|| stream.poll_flush(turn.cx));
+                    let result = result.unwrap_or_else(|| match stream.poll_flush(turn.cx) {
+                        // Nothing is left to say to the peer, which is not there any more.
+                        Poll::Pending if self.driver.handshake_done() => {
+                            Poll::Ready(Err(io::ErrorKind::NotConnected.into()))
+                        }
+                        flushed => flushed,
+                    });
                     attempts.shutdown = Some(result);
                 }
                 Err(Request::Wait(at)) => {
@@ -1209,8 +1215,10 @@ macro_rules! receiving {
             /// the peer as long as that and no longer: a stream the peer never
             /// closes is no error, and neither is one that ends without the
             /// close_notify of TLS (an `UnexpectedEof`), since nothing was to
-            /// follow. A read that fails otherwise is reported as
-            /// [`Error::Io`].
+            /// follow. Nor is it one, once both Closes are through, that the peer has left
+            /// and its system answers with a reset. That says nothing about whether it had read
+            /// all: an application that has to know needs an answer in its own protocol. A read
+            /// that fails otherwise is reported as [`Error::Io`].
             ///
             /// A failure does not cut this short: a peer that broke the protocol
             /// can still be sending, and is to learn why this end gave up. So the

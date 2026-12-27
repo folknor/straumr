@@ -32,7 +32,9 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use straumr_crypto::rng::entropy_source;
 use straumr_ws::blocking::TimedSocket;
-use straumr_ws::{AcceptPolicy, ClientHandshake, OriginPolicy, accept_key, blocking, tokio as ws};
+use straumr_ws::{
+    AcceptPolicy, ClientHandshake, Deadline, OriginPolicy, accept_key, blocking, tokio as ws,
+};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 const HOST: &str = "chat.example.com";
@@ -358,7 +360,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
                 work.blocking(socket, &mut phases, Work::connect)?
             }
         } else {
-            work.blocking(Memory::new(plan)?, &mut phases, Work::connect)?
+            work.blocking(Memory::new(plan)?, &mut phases, Work::connect_over)?
         }
     } else {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -414,7 +416,7 @@ impl Work {
         Ok(ws)
     }
 
-    fn connect<S: Read + Write>(
+    fn connect<S: blocking::Punctual>(
         &self,
         stream: S,
         offers: &[&str],
@@ -422,6 +424,20 @@ impl Work {
         let handshake = Plan::client(offers, self.nonce)?;
         let (ws, protocol) =
             blocking::connect_with(stream, HOST, PATH, &handshake).map_err(|e| e.to_string())?;
+        self.selected(protocol.as_deref())?;
+        Ok(ws)
+    }
+
+    /// The same for the memory, which nothing can hold to its time, and nothing has to.
+    fn connect_over<S: Read + Write>(
+        &self,
+        stream: S,
+        offers: &[&str],
+    ) -> Result<blocking::WebSocket<S>, Failure> {
+        let handshake = Plan::client(offers, self.nonce)?;
+        let deadline = Deadline::after(Instant::now(), straumr_ws::OPENING_TIMEOUT);
+        let (ws, protocol) = blocking::connect_over(stream, HOST, PATH, &handshake, deadline)
+            .map_err(|e| e.to_string())?;
         self.selected(protocol.as_deref())?;
         Ok(ws)
     }
@@ -575,7 +591,8 @@ mod tests {
             let mut phases = Phases::start(&markers);
             let memory = Memory::new(plan).unwrap();
             if side == Side::Client {
-                work.blocking(memory, &mut phases, Work::connect).unwrap();
+                work.blocking(memory, &mut phases, Work::connect_over)
+                    .unwrap();
             } else {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_time()

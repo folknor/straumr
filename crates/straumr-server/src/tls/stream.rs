@@ -1,9 +1,14 @@
 //! Blocking TLS over a socket shared with the listener's registry.
 use super::Info;
 use crate::{
-    blocking::{self, endpoint, listener::Slot},
+    blocking::{
+        self,
+        endpoint::{self, Endpoint, Security},
+        listener::Slot,
+        taken::{Attempt, Taken, input},
+    },
     failure::CutShort,
-    time::{Deadline, MAX_WAIT, expired, for_application, left, retry},
+    time::{Deadline, MAX_WAIT, expired, left, retry},
 };
 use rustix::event::{PollFd, PollFlags, poll};
 use std::{
@@ -12,7 +17,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use straumr_time::Clock;
+use straumr_time::{Clock, Waits};
 use straumr_tls::{Awaited, SignerWait, TlsStream, tls::Connection};
 
 /// One TLS operation can take many socket operations, and a read can write.
@@ -88,11 +93,13 @@ impl Wire {
         if let Some(outbox) = &self.outbox {
             return outbox.finish();
         }
-        match self.socket.shutdown(std::net::Shutdown::Write) {
-            // The system has the close_notify by now, which is the end of TLS. If the
-            // socket is connected no more, nothing is left to shut.
-            Err(error) if error.kind() == ErrorKind::NotConnected => Ok(()),
-            result => result,
+        loop {
+            return match self.socket.shutdown(std::net::Shutdown::Write) {
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                // If the socket is connected no more, nothing is left to shut.
+                Err(error) if error.kind() == ErrorKind::NotConnected => Ok(()),
+                result => result,
+            };
         }
     }
 
@@ -301,28 +308,115 @@ impl Write for Wire {
     }
 }
 
+/// A TLS connection and the two ways to use it. The operations of a driver of HTTP wait below
+/// TLS, see [`Wire`]. Those that do nothing but what can be done at once are for whoever waits
+/// above it, see [`Taken`].
+pub(crate) struct Channel {
+    tls: TlsStream<Wire>,
+    socket: Arc<TcpStream>,
+    info: Arc<Info>,
+    /// That of the next operation of a driver, whose durations it bounds.
+    end: Deadline,
+    /// The goodbye is said, and this has come of the end of the socket behind it: the code of
+    /// the system if that failed, which every later call says again.
+    ended: Option<Result<(), i32>>,
+}
+
 /// A blocking TLS connection. Each read, write and close is bounded as a whole
 /// by the timeout last set for its direction. A peer that disappears without
 /// close_notify gives [`ErrorKind::UnexpectedEof`].
 ///
-/// A read that gives [`ErrorKind::TimedOut`] can be tried again. If a record
-/// could not be sent in time, in a write or in a read that had to answer the
-/// peer, the connection is over: [`ErrorKind::ConnectionAborted`].
+/// A read that gives [`ErrorKind::TimedOut`] can be made again, and so can a write, a flush or
+/// a close that gives [`ErrorKind::WouldBlock`]. A write returns what TLS has taken, and the next
+/// call sends what is left of that first. One that gives an error has taken nothing, but
+/// `write_all` does not say how much it had written before it. A timeout of zero makes one
+/// attempt.
+///
+/// A driver with timers of its own, such as the blocking WebSocket of `straumr-ws`, can have a call
+/// return for them (`straumr_time::Operation`), and needs no timeout here. If this stream was given
+/// [a clock](super::Acceptor::accept_with_clock), that has to go on together with the driver's.
 ///
 /// Dropping it sends nothing. Call [`close`](Self::close) to end a connection
-/// that you took over after an upgrade.
+/// that you took over after an upgrade, also one that the peer has ended: before TLS 1.3 it is
+/// owed an answer to that, which a read sends only as far as there is room.
 pub struct Stream {
-    tls: TlsStream<Wire>,
-    socket: Arc<TcpStream>,
-    info: Arc<Info>,
+    channel: Channel,
+    waits: Waits,
     read: Duration,
     write: Duration,
-    /// That of the next operation of a driver, whose durations it bounds.
-    end: Deadline,
-    finished: bool,
 }
 
 impl Stream {
+    pub(crate) fn accept(
+        conn: Connection,
+        socket: Arc<TcpStream>,
+        end: Deadline,
+        clock: Arc<dyn Clock>,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            channel: Channel::accept(conn, socket, None, end, clock)?,
+            waits: Waits::default(),
+            read: crate::time::TAKEN_OVER_TIMEOUT,
+            write: crate::time::TAKEN_OVER_TIMEOUT,
+        })
+    }
+
+    pub fn info(&self) -> &Arc<Info> {
+        &self.channel.info
+    }
+
+    /// The socket, for its addresses or to shut it down from another thread.
+    /// Reading from it, writing to it or changing its blocking mode breaks
+    /// the connection.
+    pub fn socket(&self) -> &TcpStream {
+        &self.channel.socket
+    }
+
+    /// Bound every later read. The default after accepting is a day.
+    /// [`Duration::MAX`] is no limit.
+    pub fn set_read_timeout(&mut self, timeout: Duration) {
+        self.read = timeout;
+    }
+
+    /// Bound every later write and the close.
+    pub fn set_write_timeout(&mut self, timeout: Duration) {
+        self.write = timeout;
+    }
+
+    /// Send close_notify and shut the write side. Reading remains possible. After a
+    /// [`WouldBlock`](ErrorKind::WouldBlock) nothing more can be written, and another call goes on.
+    /// Any other error is final and is returned again, and the write side is shut all the same if
+    /// it could be.
+    pub fn close(&mut self) -> io::Result<()> {
+        let timeout = self.write;
+        let (call, channel) = self.call();
+        call.write(timeout, no_end, || room(channel.finish_at_once()))
+    }
+
+    /// Nobody but the caller ends such a connection, so there is no server to look at.
+    fn call(&mut self) -> (Taken<'_>, &mut Channel) {
+        let clock = Arc::clone(&self.channel.tls.get_ref().clock);
+        let call = Taken {
+            waits: &self.waits,
+            // It is only waited for.
+            socket: Endpoint::Tcp(Arc::clone(&self.channel.socket), Security::Plain),
+            slice: crate::clock::look(&*clock),
+            clock,
+        };
+        (call, &mut self.channel)
+    }
+}
+
+fn no_end() -> io::Result<Deadline> {
+    Ok(Deadline::NEVER)
+}
+
+/// What cannot go on is for want of room.
+fn room<T>(done: io::Result<Option<T>>) -> io::Result<Attempt<T>> {
+    Ok(done?.map_or(Attempt::Later(PollFlags::OUT), Attempt::Done))
+}
+
+impl Channel {
     pub(crate) fn accept(
         conn: Connection,
         socket: Arc<TcpStream>,
@@ -354,53 +448,56 @@ impl Stream {
             tls,
             socket,
             info,
-            read: crate::time::TAKEN_OVER_TIMEOUT,
-            write: crate::time::TAKEN_OVER_TIMEOUT,
             end: Deadline::NEVER,
-            finished: false,
+            ended: None,
         })
     }
 
-    pub fn info(&self) -> &Arc<Info> {
+    pub(crate) fn info(&self) -> &Arc<Info> {
         &self.info
     }
 
-    /// The socket, for its addresses or to shut it down from another thread.
-    /// Reading from it, writing to it or changing its blocking mode breaks
-    /// the connection.
-    pub fn socket(&self) -> &TcpStream {
-        &self.socket
-    }
-
-    /// Bound every later read. The default after accepting is a day.
-    /// [`Duration::MAX`] is no limit.
-    pub fn set_read_timeout(&mut self, timeout: Duration) {
-        self.read = timeout;
-    }
-
-    /// Bound every later write and the close.
-    pub fn set_write_timeout(&mut self, timeout: Duration) {
-        self.write = timeout;
-    }
-
-    /// Send close_notify and shut the write side. Reading remains possible.
-    pub fn close(&mut self) -> io::Result<()> {
-        if self.finished {
-            return Ok(());
-        }
-        self.finish(self.write).map_err(for_application)
-    }
-
     fn finish(&mut self, left: Duration) -> io::Result<()> {
-        if self.finished {
-            return Ok(());
+        if let Some(ended) = self.outcome() {
+            return ended;
         }
         self.start(Duration::ZERO, left);
         self.tls.get_mut().closing = true;
-        self.tls.close()?;
-        self.tls.get_mut().shut()?;
-        self.finished = true;
-        Ok(())
+        match self.tls.close() {
+            Err(error) if error.kind() == ErrorKind::WouldBlock => Err(error),
+            said => self.end_socket(said),
+        }
+    }
+
+    /// End the output as far as there is room. `None` if that takes more, and then another call
+    /// goes on where this one was.
+    pub(crate) fn finish_at_once(&mut self) -> io::Result<Option<()>> {
+        if let Some(ended) = self.outcome() {
+            return ended.map(Some);
+        }
+        let said = match self.at_once(TlsStream::close) {
+            Ok((None, _)) => return Ok(None),
+            said => said.map(drop),
+        };
+        self.end_socket(said).map(Some)
+    }
+
+    fn outcome(&self) -> Option<io::Result<()>> {
+        let ended = self.ended?;
+        Some(ended.map_err(io::Error::from_raw_os_error))
+    }
+
+    /// The end of the socket behind the goodbye, also if that has failed for good: the peer is to
+    /// hear of the end at least. TLS says such a failure again whenever it is asked.
+    fn end_socket(&mut self, said: io::Result<()>) -> io::Result<()> {
+        let shut = self.tls.get_mut().shut();
+        said?;
+        self.ended = match &shut {
+            Ok(()) => Some(Ok(())),
+            // Without a code it is a failure of the outbox, which keeps it itself.
+            Err(error) => error.raw_os_error().map(Err),
+        };
+        shut
     }
 
     #[cfg(feature = "web")]
@@ -440,17 +537,14 @@ impl Stream {
             read
         })
     }
-    #[cfg(feature = "web")]
     pub(crate) fn write_at_once(&mut self, data: &[u8]) -> io::Result<Option<usize>> {
         Ok(self.at_once(|tls| tls.write(data))?.0)
     }
-    #[cfg(feature = "web")]
     pub(crate) fn flush_at_once(&mut self) -> io::Result<Option<()>> {
         Ok(self.at_once(Write::flush)?.0)
     }
     /// Send what the peer is owed, as far as there is room. Whether there is
     /// more of it, which takes room.
-    #[cfg(feature = "web")]
     pub(crate) fn offer(&mut self) -> io::Result<bool> {
         Ok(self.tls.output_owed() && self.flush_at_once()?.is_none())
     }
@@ -501,26 +595,57 @@ impl Stream {
 
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.start(self.read, self.read);
-        self.tls.read(buf).map_err(|error| match error.kind() {
-            ErrorKind::WouldBlock => expired(),
-            _ => for_application(error),
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let timeout = self.read;
+        let (call, channel) = self.call();
+        call.read(timeout, no_end, || {
+            let (read, owes) = channel.read_at_once(buf)?;
+            Ok(read.map_or(Attempt::Later(input(owes)), Attempt::Done))
         })
     }
 }
 
 impl Write for Stream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.start(Duration::ZERO, self.write);
-        self.tls.write(buf).map_err(for_application)
+        let timeout = self.write;
+        let (call, channel) = self.call();
+        call.write_some(
+            timeout,
+            no_end,
+            channel,
+            |channel| channel.write_at_once(buf),
+            Channel::offer,
+        )
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.start(Duration::ZERO, self.write);
-        self.tls.flush().map_err(for_application)
+        let timeout = self.write;
+        let (call, channel) = self.call();
+        call.write(timeout, no_end, || room(channel.flush_at_once()))
     }
 }
 
+/// For a driver that serves the connection.
 impl blocking::Stream for Stream {
+    fn read_within(&mut self, buf: &mut [u8], wait: Duration, left: Duration) -> io::Result<usize> {
+        self.channel.read_within(buf, wait, left)
+    }
+    fn write_within(&mut self, data: &[u8], left: Duration) -> io::Result<usize> {
+        self.channel.write_within(data, left)
+    }
+    fn flush_within(&mut self, left: Duration) -> io::Result<()> {
+        self.channel.flush_within(left)
+    }
+    fn finish_writing(&mut self, left: Duration) -> io::Result<()> {
+        self.channel.finish_writing(left)
+    }
+    fn end_at(&mut self, clock: &Arc<dyn Clock>, end: Deadline) {
+        self.channel.end_at(clock, end);
+    }
+}
+
+impl blocking::Stream for Channel {
     fn read_within(&mut self, buf: &mut [u8], wait: Duration, left: Duration) -> io::Result<usize> {
         self.start(left, left);
         if wait < MAX_WAIT {
@@ -552,16 +677,151 @@ impl blocking::Stream for Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        blocking::{
-            endpoint::{Endpoint, Security},
-            listener::Fate,
-        },
-        clock::system,
-    };
+    use crate::{blocking::listener::Fate, clock::system};
     use std::net::TcpListener;
 
     const DRAIN: Duration = Duration::from_secs(60);
+
+    /// The socket of a client that keeps what comes over the wire.
+    struct Tap(TcpStream, Vec<u8>);
+    impl Read for Tap {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.0.read(buf)?;
+            self.1.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+    }
+    impl Write for Tap {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0.write(data)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// As an application gets it, and its client.
+    fn accepted(version: straumr_tls::tls::ProtocolVersion) -> (Stream, TlsStream<Tap>) {
+        use straumr_tls::tls::{ClientConfig, ClientPolicy, RootCertStore, Trust};
+        let identity = crate::tls::Identity::self_signed(&["localhost"]).unwrap();
+        let mut roots = RootCertStore::new();
+        roots.add_pem(&identity.certificate_pem()).unwrap();
+        let policy = ClientPolicy::public().versions(&[version]);
+        let client = ClientConfig::builder(policy, Trust::roots(roots).unwrap())
+            .server_name("localhost")
+            .build()
+            .unwrap();
+        let acceptor = crate::tls::Acceptor::new(identity).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connecting = std::thread::spawn(move || {
+            let tap = Tap(TcpStream::connect(addr).unwrap(), Vec::new());
+            TlsStream::new(tap, Connection::client(&client).unwrap()).unwrap()
+        });
+        let socket = listener.accept().unwrap().0;
+        let stream = acceptor.accept(socket, DRAIN).unwrap();
+        (stream, connecting.join().unwrap())
+    }
+
+    /// The client takes nothing until the server has tried to close more than once.
+    #[test]
+    fn a_goodbye_without_room_is_said_once_behind_all_that_was_taken() {
+        use straumr_test_support::{patience, watched};
+        watched(patience() * 2, || {
+            let (mut stream, mut client) = accepted(straumr_tls::tls::ProtocolVersion::TLSv1_3);
+            // The system of the client may take more for a moment.
+            stream.set_write_timeout(endpoint::SAMPLE * 3);
+            let mut sent = 0;
+            let full = loop {
+                match stream.write(&[7; 1 << 14]) {
+                    Ok(n) => sent += n,
+                    Err(error) => break error,
+                }
+            };
+            assert_eq!(full.kind(), ErrorKind::WouldBlock);
+            for timeout in [Duration::ZERO, Duration::from_millis(20), Duration::ZERO] {
+                stream.set_write_timeout(timeout);
+                assert_eq!(stream.close().unwrap_err().kind(), ErrorKind::WouldBlock);
+            }
+            assert!(stream.write(b"late").is_err());
+            stream.set_write_timeout(Duration::MAX);
+            let reading = std::thread::spawn(move || {
+                let mut got = Vec::new();
+                client.read_to_end(&mut got).unwrap();
+                let tap = client.get_mut();
+                assert_eq!(tap.read(&mut [0]).unwrap(), 0, "the socket has no end");
+                (got, std::mem::take(&mut tap.1))
+            });
+            stream.close().unwrap();
+            stream.close().unwrap();
+            let (got, wire) = reading.join().unwrap();
+            assert!(got.len() == sent && got.iter().all(|b| *b == 7));
+            // An alert of TLS 1.3 is the only record of that length: two bytes, the type and a tag.
+            let (mut rest, mut goodbyes) = (&wire[..], 0);
+            while let [_, _, _, high, low, tail @ ..] = rest {
+                let len = usize::from(u16::from_be_bytes([*high, *low]));
+                goodbyes += usize::from(len == 2 + 1 + 16);
+                rest = &tail[len..];
+            }
+            assert_eq!(goodbyes, 1);
+        });
+    }
+
+    /// Something that is no socket stands in for one that fails.
+    #[cfg(unix)]
+    fn no_socket() -> Arc<TcpStream> {
+        let null = std::fs::File::open("/dev/null").unwrap();
+        Arc::new(std::os::fd::OwnedFd::from(null).into())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_that_cannot_be_shut_is_told_again() {
+        let (mut stream, mut client) = accepted(straumr_tls::tls::ProtocolVersion::TLSv1_3);
+        let (said, _) = stream.channel.at_once(TlsStream::close).unwrap();
+        said.expect("there is room");
+        let wire = stream.channel.tls.get_mut();
+        let socket = std::mem::replace(&mut wire.socket, no_socket());
+        let failed = stream.close().unwrap_err().raw_os_error();
+        assert_eq!(failed, Some(rustix::io::Errno::NOTSOCK.raw_os_error()));
+        // Also to a driver, and although it would work now.
+        stream.channel.tls.get_mut().socket = socket;
+        assert_eq!(stream.close().unwrap_err().raw_os_error(), failed);
+        let again = blocking::Stream::finish_writing(&mut stream, DRAIN).unwrap_err();
+        assert_eq!(again.raw_os_error(), failed);
+        assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_goodbye_that_fails_for_good_still_ends_the_socket() {
+        let (mut stream, mut client) = accepted(straumr_tls::tls::ProtocolVersion::TLSv1_3);
+        let wire = stream.channel.tls.get_mut();
+        let socket = std::mem::replace(&mut wire.socket, no_socket());
+        // TLS has taken it, and says at the next call what has become of it.
+        assert_eq!(stream.write(b"lost").unwrap(), 4);
+        stream.channel.tls.get_mut().socket = socket;
+        for _ in 0..2 {
+            let failed = stream.close().unwrap_err().raw_os_error();
+            assert_eq!(failed, Some(rustix::io::Errno::NOTSOCK.raw_os_error()));
+        }
+        let cut = client.read(&mut [0]).unwrap_err();
+        assert_eq!(cut.kind(), ErrorKind::UnexpectedEof);
+    }
+
+    /// Before TLS 1.3 it is owed an answer.
+    #[test]
+    fn a_read_that_finds_the_end_answers_it() {
+        let (mut stream, mut client) = accepted(straumr_tls::tls::ProtocolVersion::TLSv1_2);
+        client.write_all(b"all").unwrap();
+        client.close().unwrap();
+        let mut got = Vec::new();
+        stream.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"all");
+        assert_eq!(client.read(&mut [0]).unwrap(), 0);
+        stream.close().unwrap();
+        assert_eq!(client.get_mut().read(&mut [0]).unwrap(), 0);
+    }
 
     fn wire(reading_head: bool) -> (TcpStream, Wire) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -746,7 +1006,7 @@ mod tests {
                 TlsStream::new(tcp, Connection::client(&client).unwrap()).unwrap()
             });
             let socket = blocking::Socket::new(listener.accept().unwrap().0).unwrap();
-            let mut stream = Stream::accept(
+            let mut stream = Channel::accept(
                 acceptor.connection(false),
                 Arc::new(socket.release()),
                 None,
@@ -824,7 +1084,7 @@ mod tests {
                     TlsStream::new(tcp, Connection::client(&client).unwrap()).unwrap()
                 });
                 let socket = blocking::Socket::new(listener.accept().unwrap().0).unwrap();
-                let mut stream = Stream::accept(
+                let mut stream = Channel::accept(
                     acceptor.connection(false),
                     Arc::new(socket.release()),
                     None,

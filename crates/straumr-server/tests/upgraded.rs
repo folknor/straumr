@@ -52,6 +52,14 @@ impl Running {
         tls: bool,
         session: impl Fn(WebSocket<Stream>, Connection) + Send + Sync + 'static,
     ) -> Self {
+        Self::start_with(tls, |_| {}, session)
+    }
+
+    fn start_with(
+        tls: bool,
+        set: impl FnOnce(&mut Server),
+        session: impl Fn(WebSocket<Stream>, Connection) + Send + Sync + 'static,
+    ) -> Self {
         let session = Arc::new(session);
         let (tell, done) = mpsc::channel();
         let mut app = App::default();
@@ -74,7 +82,9 @@ impl Running {
         });
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let (server, tls) = with_security(Server::new(app), listener, tls);
+        let mut server = Server::new(app);
+        set(&mut server);
+        let (server, tls) = with_security(server, listener, tls);
         let stop = server.shutdown_handle();
         let join = thread::spawn(move || server.serve());
         Self {
@@ -275,6 +285,172 @@ fn a_stop_is_told_wherever_a_session_reads() {
             assert!(next(&told));
             server.finish();
         }
+    }
+}
+
+/// The end of the connection is no timer of the WebSocket and no timeout of the stream, also
+/// where the session waits for input and for room at once.
+#[test]
+fn the_time_of_the_connection_ends_a_read_whose_output_is_stuck() {
+    use straumr_server::Cancelled;
+    for tls in kinds() {
+        let (ended, end) = mpsc::channel();
+        let limit = |server: &mut Server| {
+            server.config.transport.connection_timeout = Some(SHORT * 20);
+        };
+        let server = Running::start_with(tls, limit, move |mut ws, _| {
+            ws.get_mut().set_write_timeout(SHORT);
+            assert!(ws.send_binary(&vec![7; FLOOD]).unwrap_err().is_timeout());
+            ended.send(ws.read().unwrap_err()).unwrap();
+        });
+        let client = server.connect();
+        let Error::Io(error) = next(&end) else {
+            panic!("another end")
+        };
+        let reason = error.get_ref().and_then(|e| e.downcast_ref());
+        assert_eq!(
+            reason,
+            Some(&Cancelled::ConnectionDeadline),
+            "tls={tls}: {error:?}"
+        );
+        drop(client);
+        server.finish();
+    }
+}
+
+/// It drops its socket as soon as it has the Close of the server, which may be before the server
+/// has ended the stream or after that, and its system answers what still comes with a reset.
+#[test]
+fn a_client_that_leaves_behind_the_close_is_no_failure() {
+    for tls in kinds() {
+        for client_first in [false, true] {
+            for _ in 0..8 {
+                let (ended, end) = mpsc::channel();
+                let server = Running::start(tls, move |mut ws, _| {
+                    if client_first {
+                        assert!(ws.read().unwrap().is_close());
+                    }
+                    ended.send(ws.shutdown_with(Stream::close)).unwrap();
+                });
+                let mut client = server.connect();
+                if client_first {
+                    client.close(straumr_ws::CloseCode::NORMAL, "").unwrap();
+                }
+                assert!(client.read().unwrap().is_close());
+                drop(client);
+                next(&end).unwrap();
+                server.finish();
+            }
+        }
+    }
+}
+
+/// The Closes are through, and then the client takes nothing: not even the `close_notify` gets
+/// out. No timeout of the stream ends the wait for that.
+#[cfg(feature = "tls")]
+fn ends_without_room<S: Read + Write>(
+    ws: &mut WebSocket<S>,
+    set_write_timeout: fn(&mut S, Duration),
+    close: fn(&mut S) -> io::Result<()>,
+) -> Result<(), Error> {
+    ws.set_keepalive(Keepalive::new().with_close_timeout(SHORT * 40));
+    let mut filled = false;
+    ws.shutdown_with(|stream| {
+        if !filled {
+            // The system of the client may take more for a moment.
+            set_write_timeout(stream, SHORT * 6);
+            while stream.write(&[7; 1 << 14]).is_ok() {}
+            set_write_timeout(stream, Duration::MAX);
+            filled = true;
+        }
+        close(stream)
+    })
+}
+
+#[cfg(feature = "tls")]
+#[test]
+fn the_close_timeout_ends_a_goodbye_without_room() {
+    let (ended, end) = mpsc::channel();
+    let server = Running::start(true, move |mut ws, _| {
+        let told = ends_without_room(&mut ws, Stream::set_write_timeout, Stream::close);
+        ended.send(told).unwrap();
+    });
+    let mut client = server.connect();
+    client.close(straumr_ws::CloseCode::NORMAL, "").unwrap();
+    assert!(matches!(
+        next(&end),
+        Err(Error::Protocol(WsError::CloseTimeout))
+    ));
+    drop(client);
+    server.finish();
+}
+
+/// The stream of `tls::Acceptor::accept`, without any server around it.
+#[cfg(feature = "tls")]
+#[test]
+fn a_websocket_over_an_accepted_tls_stream_keeps_its_timers() {
+    use straumr_server::tls::{Acceptor, Identity, Stream};
+    use straumr_tls::{
+        TlsStream,
+        tls::{ClientConfig, ClientPolicy, Connection as Tls, RootCertStore, Trust},
+    };
+    let identity = Identity::self_signed(&["localhost"]).unwrap();
+    let mut roots = RootCertStore::new();
+    roots.add_pem(&identity.certificate_pem()).unwrap();
+    let config = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
+        .server_name("localhost")
+        .build()
+        .unwrap();
+    let acceptor = Acceptor::new(identity).unwrap();
+    for case in ["silence", "write", "goodbye"] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (ended, end) = mpsc::channel();
+        let acceptor = acceptor.clone();
+        let session = thread::spawn(move || {
+            let mut stream = acceptor
+                .accept(listener.accept().unwrap().0, patience())
+                .unwrap();
+            stream.set_read_timeout(Duration::MAX);
+            stream.set_write_timeout(Duration::MAX);
+            let conn = Connection::server();
+            let told = match case {
+                "silence" => {
+                    let mut ws = WebSocket::from_upgraded(stream, &[], conn);
+                    ws.set_keepalive(Keepalive::new().with_idle_timeout(SHORT));
+                    ws.read().map(drop)
+                }
+                "write" => {
+                    let conn = conn.with_write_timeout(SHORT);
+                    let mut ws = WebSocket::from_upgraded(stream, &[], conn);
+                    ws.send_binary(&vec![7; FLOOD])
+                }
+                _ => {
+                    // The client's Close.
+                    let close = [0x88, 0x80, 0, 0, 0, 0];
+                    let mut ws = WebSocket::from_upgraded(stream, &close, conn);
+                    ends_without_room(&mut ws, Stream::set_write_timeout, Stream::close)
+                }
+            };
+            ended.send(told).unwrap();
+        });
+        let socket = Peer::connect(addr, patience()).into_timed();
+        let client = TlsStream::new(socket, Tls::client(&config).unwrap()).unwrap();
+        let told = next(&end);
+        let Err(Error::Protocol(error)) = &told else {
+            panic!("{case}: {told:?}")
+        };
+        assert!(
+            matches!(
+                (case, error),
+                ("silence", WsError::IdleTimeout)
+                    | ("write", WsError::WriteTimeout)
+                    | ("goodbye", WsError::CloseTimeout)
+            ),
+            "{case}: {error:?}"
+        );
+        drop(client);
+        session.join().unwrap();
     }
 }
 

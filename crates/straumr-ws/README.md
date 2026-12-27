@@ -9,13 +9,13 @@ WebSocket (RFC 6455) for clients and servers in pure Rust: a sans-IO engine
 | --- | --- |
 | `tokio` | `straumr_ws::tokio`, over any `AsyncRead + AsyncWrite`, with split halves for two tasks |
 | `dial` | `blocking::dial` and, with `tokio`, `tokio::dial` for `ws://` and `wss://` URLs, with TLS, proxies, and a deadline |
-| `tls` | A blocking `straumr_tls::TlsStream` over a `TimedSocket` for `blocking::accept`, `accept_with`, `accept_until`, `connect_until` and `WebSocket::shutdown`. Part of `dial` |
+| `tls` | A blocking `straumr_tls::TlsStream` over a `TimedSocket` for `WebSocket::shutdown` and the functions of `blocking` that open a WebSocket, but for `connect_over`, which takes any stream. Part of `dial` |
 | `webpki-roots`, `native-roots` | Bundled Mozilla roots and installed OS certificate files, respectively, for `dial` |
 | `system-trust` | `straumr_tls::tls::Trust::system`, for `TlsPolicy::with_trust` and `Dialer::with_tls` |
 | `public-suffix` (default) | Rejects wildcard certificates matching a name directly under a public suffix such as `co.uk` |
 
 Without `dial` and `tls` this crate does not depend on `straumr-tls`. You can still bring a
-stream over any TLS to everything that takes any stream: `blocking::connect`, `connect_with` and `connect_over`,
+stream over any TLS to everything that takes any stream: `blocking::connect_over`,
 `WebSocket::from_upgraded`, `WebSocket::shutdown_with` and the Tokio driver.
 
 `dial` enables no trust roots on its own. By default it uses whichever root

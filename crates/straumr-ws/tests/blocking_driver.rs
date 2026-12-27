@@ -1182,7 +1182,7 @@ fn test_blocking_shutdown_with_goes_on_where_the_stream_was() {
             calls += 1;
             Err(match calls {
                 1 => io::ErrorKind::Interrupted.into(),
-                _ if fails => io::ErrorKind::BrokenPipe.into(),
+                _ if fails => io::ErrorKind::PermissionDenied.into(),
                 _ => return Ok(()),
             })
         });

@@ -579,7 +579,7 @@ impl Acceptor {
     ) -> io::Result<Stream> {
         let end = crate::time::Deadline::after(clock.now(), budget);
         let socket = crate::blocking::Socket::new(socket)?.release();
-        Stream::accept(self.connection(false), Arc::new(socket), None, end, clock)
+        Stream::accept(self.connection(false), Arc::new(socket), end, clock)
     }
 
     /// Perform the handshake on any Tokio stream. Put a timeout around it. Only

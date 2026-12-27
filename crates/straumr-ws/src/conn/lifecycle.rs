@@ -156,6 +156,17 @@ impl Connection {
         self.output_moved();
     }
 
+    /// Whether the peer's Close is what ended the connection, and no failure.
+    pub(crate) fn closed_by_peer(&self) -> bool {
+        matches!(
+            self.writer.phase,
+            Phase::Closed {
+                by: ClosedBy::PeerClose,
+                ..
+            }
+        )
+    }
+
     /// Whether the transport itself has failed, in either direction.
     pub(crate) fn transport_broken(&self) -> bool {
         matches!(

@@ -1781,17 +1781,13 @@ impl Write for Stream {
                 self.link.io.write_once(stream, data, left)
             });
         }
-        // TLS may have taken it and not sent it all. That is offered for the rest of the time,
-        // and whatever becomes of it, what was taken must not be written twice. The next call
-        // finds a failure again.
-        let mut taken = None;
-        let written = self.put_out(|| {
-            if taken.is_none() {
-                taken = self.link.write_at_once(data)?;
-            }
-            Ok(taken.filter(|_| !matches!(self.link.offer(), Ok(true))))
-        });
-        taken.map_or(written, Ok)
+        self.call().write_some(
+            self.write,
+            || Ok(self.link.io.end()?),
+            &mut &self.link,
+            |link| link.write_at_once(data),
+            |link| link.offer(),
+        )
     }
     fn flush(&mut self) -> io::Result<()> {
         match &self.outbox {
