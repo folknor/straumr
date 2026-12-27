@@ -58,8 +58,12 @@ fn adaptive_window_keeps_growing_across_samples() {
     // Growth does not stop after the first sample, and it reaches the cap.
     let grown = windows.windows(2).filter(|w| w[1] > w[0]).count();
     assert!(grown >= 5, "{windows:?}");
-    assert_eq!(windows.last(), Some(&bdp::LIMIT), "{windows:?}");
-    assert!(c.config.connection_window >= bdp::LIMIT);
+    assert_eq!(
+        windows.last(),
+        Some(&crate::tuning::WIDEST_WINDOW),
+        "{windows:?}"
+    );
+    assert!(c.config.connection_window >= crate::tuning::WIDEST_WINDOW);
     // And the server could use it: a round trip carries the window.
     assert!(
         per_trip.last().is_some_and(|n| *n > 8 << 20),

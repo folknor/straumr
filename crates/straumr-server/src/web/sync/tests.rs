@@ -421,12 +421,14 @@ fn witness() -> (Job, mpsc::Receiver<&'static str>) {
 /// However long it may be idle, given its reservation back or not.
 #[test]
 fn an_idle_thread_ends_with_its_pool() {
-    const SOON: Duration = Duration::from_secs(5);
     for idle in [Duration::MAX, Duration::MAX - Duration::from_nanos(1)] {
         let threads = Threads::new(idle);
         let (job, seen) = witness();
         assert!(threads.submit(job).is_ok());
-        assert_eq!(seen.recv_timeout(SOON), Ok("ran"));
+        assert_eq!(
+            seen.recv_timeout(straumr_test_support::patience()),
+            Ok("ran")
+        );
         while threads.spare().is_empty() {
             std::thread::yield_now();
         }
@@ -434,7 +436,10 @@ fn an_idle_thread_ends_with_its_pool() {
         assert_eq!(threads.0.ids.load(Ordering::Relaxed), 1);
         assert!(seen.recv_timeout(Duration::from_millis(20)).is_err());
         drop(threads);
-        assert_eq!(seen.recv_timeout(SOON), Ok("ended"));
+        assert_eq!(
+            seen.recv_timeout(straumr_test_support::patience()),
+            Ok("ended")
+        );
     }
 }
 
@@ -461,7 +466,10 @@ fn a_reserved_thread_outlives_its_idle_time_and_then_ends() {
     let (job, seen) = witness();
     reserved.run(job);
     for expected in ["ran", "ended"] {
-        assert_eq!(seen.recv_timeout(Duration::from_secs(5)), Ok(expected));
+        assert_eq!(
+            seen.recv_timeout(straumr_test_support::patience()),
+            Ok(expected)
+        );
     }
     assert!(threads.spare().is_empty());
 }
@@ -494,7 +502,7 @@ fn a_thread_reserved_in_vain_is_free_again_at_once() {
     let (tx, rx) = mpsc::channel();
     let again = threads.reserve().expect("the same thread");
     again.run(Box::new(move || tx.send(()).unwrap()));
-    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    rx.recv_timeout(straumr_test_support::patience()).unwrap();
 }
 
 /// Whether a layer passes on the request it got or another like it, the

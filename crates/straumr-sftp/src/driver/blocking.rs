@@ -20,11 +20,11 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::pin::pin;
 use std::process::{Child, Command};
+use std::sync::Arc;
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, MutexGuard};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
-use straumr_base::{Lock, Signal};
+use straumr_base::{RankedGuard, Signal};
 
 use straumr_diagnostics::process::Reaper;
 use straumr_time::{Clock, Deadline, SystemClock, Timer};
@@ -34,6 +34,7 @@ use crate::client::Client;
 use crate::error::{Error, Failure, PipeFailure, PipeOp, Res, Result, StopFailure};
 use crate::limits::{RECEIVE_BUFFER, SEND_BUFFER};
 use crate::local::{BlockingFile, open_blocking_upload};
+use crate::locks::{KnownLock, PipesLock};
 use crate::login::Login;
 use crate::process::ProcessFailure;
 use crate::session::{Session, next_id};
@@ -78,7 +79,7 @@ struct State {
 struct Shared {
     /// The number of the session.
     session: u64,
-    state: Lock<State>,
+    state: PipesLock<State>,
     changed: Signal,
 }
 
@@ -94,16 +95,20 @@ impl Wake for Shared {
 }
 
 impl Shared {
-    fn lock(&self) -> MutexGuard<'_, State> {
+    fn lock(&self) -> RankedGuard<'_, State> {
         self.state.lock()
     }
 
-    fn wait<'a>(&self, guard: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+    fn wait<'a>(&self, guard: RankedGuard<'a, State>) -> RankedGuard<'a, State> {
         self.changed.wait(guard)
     }
 
     /// Wait for a change, or for `limit`.
-    fn wait_for<'a>(&self, guard: MutexGuard<'a, State>, limit: Duration) -> MutexGuard<'a, State> {
+    fn wait_for<'a>(
+        &self,
+        guard: RankedGuard<'a, State>,
+        limit: Duration,
+    ) -> RankedGuard<'a, State> {
         self.changed.wait_timeout(guard, limit).0
     }
 
@@ -277,7 +282,7 @@ impl Shared {
     /// A quiet session costs no wake-ups, however long a `ProxyCommand` descendant
     /// keeps stderr open, and one that goes on writing does not hold up the stop.
     #[cfg(unix)]
-    fn collect(&self, mut stderr: Stderr, tail: &Lock<ProcessFailure>) {
+    fn collect(&self, mut stderr: Stderr, tail: &KnownLock<ProcessFailure>) {
         let mut buf = [0; crate::limits::STDERR_BUFFER];
         while let Some(read) = self.attempt(|state| state.stop, || stderr.read(&mut buf)) {
             if crate::process::record(tail, &buf, read) {
@@ -292,7 +297,7 @@ impl Shared {
     /// and a blocking read cannot be cancelled without a race, so this peeks and
     /// waits a while between tries.
     #[cfg(windows)]
-    fn collect(&self, mut stderr: Stderr, tail: &Lock<ProcessFailure>) {
+    fn collect(&self, mut stderr: Stderr, tail: &KnownLock<ProcessFailure>) {
         let mut buf = [0; crate::limits::STDERR_BUFFER];
         let mut backoff = crate::process::Backoff::default();
         while let Some(read) = self.attempt(|state| state.stop, || stderr.read(&mut buf)) {
@@ -410,13 +415,13 @@ type Stderr = crate::windows_pipe::ProcessStderr;
 
 struct Process {
     child: Child,
-    stderr: Arc<Lock<ProcessFailure>>,
+    stderr: Arc<KnownLock<ProcessFailure>>,
     reaper: Reaper,
 }
 
 impl Process {
     /// Look at the process and at what is known of it.
-    fn observe(&mut self) -> MutexGuard<'_, ProcessFailure> {
+    fn observe(&mut self) -> RankedGuard<'_, ProcessFailure> {
         crate::process::observe(&self.stderr, || self.child.try_wait())
     }
 }
@@ -467,7 +472,7 @@ impl Pipes {
     }
 
     /// Start the thread that collects standard error, and return where it expects that.
-    fn start_collector(&self, tail: &Arc<Lock<ProcessFailure>>) -> Result<SyncSender<Stderr>> {
+    fn start_collector(&self, tail: &Arc<KnownLock<ProcessFailure>>) -> Result<SyncSender<Stderr>> {
         let (shared, tail) = (Arc::clone(&self.shared), Arc::clone(tail));
         worker(STDERR_THREAD, move |stderr| shared.collect(stderr, &tail))
     }
@@ -892,7 +897,9 @@ impl Sftp {
     ) -> Result<Self> {
         let collects = stderr.is_none();
         let session = next_id();
-        let tail = Arc::new(Lock::new(ProcessFailure::new(session, collects, login)));
+        let tail = Arc::new(KnownLock::new(ProcessFailure::new(
+            session, collects, login,
+        )));
         let mut pipes = Pipes::new(clock, session);
         let reaper = crate::process::reaper()?;
         let collector = collects.then(|| pipes.start_collector(&tail)).transpose()?;
@@ -995,7 +1002,7 @@ impl Sftp {
         pipes: Pipes,
         options: SessionOptions,
         deadline: Deadline,
-        ssh: Option<Arc<Lock<ProcessFailure>>>,
+        ssh: Option<Arc<KnownLock<ProcessFailure>>>,
     ) -> Result<Self> {
         run(Client::start(pipes, options, deadline, ssh))?.map(|client| Self { client })
     }

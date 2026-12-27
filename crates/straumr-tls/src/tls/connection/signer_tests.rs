@@ -1,12 +1,13 @@
 //! Signatures from outside: who asks for them, who fails, and what the peer hears.
 
 use super::*;
+use crate::test_dates::validity;
 use crate::tls::pair::drive_pair;
 use crate::tls::{
     ClientAuth, ClientPolicy, HandshakeSigner, Identity, RootCertStore, ServerPolicy, SignOp,
     SignProgress, SignerFailure, SigningKey, Trust,
 };
-use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
+use crate::x509::{CertSigner, Certificate, DistinguishedName};
 use alloc::{string::ToString, vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use straumr_crypto::ec::EcdsaPrivateKey;
@@ -19,10 +20,7 @@ fn key() -> EcdsaPrivateKey {
 }
 
 fn leaf() -> Vec<u8> {
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let name = DistinguishedName::common_name("signer.example");
     let key = key();
     let signer = CertSigner::Ecdsa(&key);

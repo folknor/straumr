@@ -5,13 +5,14 @@ use super::{
     SystemSettings, wide,
     wininet::{self, InternetOptions},
 };
+use crate::locks::WinHttpLock;
 use crate::{
     Error, Proxy, Result, Route, Scheme, Target,
     pac::{Pac, Source},
     secret::SecretText,
 };
-use std::{collections::HashMap, ffi::c_void, ptr, sync::MutexGuard, time::Duration};
-use straumr_base::Lock;
+use std::{collections::HashMap, ffi::c_void, ptr, time::Duration};
+use straumr_base::RankedGuard;
 use straumr_crypto::Zeroize;
 use windows_sys::Win32::{
     Foundation::{GetLastError, GlobalFree},
@@ -114,11 +115,11 @@ struct Waiting {
     last: usize,
     senders: Option<HashMap<usize, async_channel::Sender<u32>>>,
 }
-static WAITING: Lock<Waiting> = Lock::new(Waiting {
+static WAITING: WinHttpLock<Waiting> = WinHttpLock::new(Waiting {
     last: 0,
     senders: None,
 });
-fn waiting() -> MutexGuard<'static, Waiting> {
+fn waiting() -> RankedGuard<'static, Waiting> {
     WAITING.lock()
 }
 /// WinHTTP calls this on a thread of its own with 0 or an error code.
@@ -264,9 +265,9 @@ impl Session {
             0 | ERROR_IO_PENDING => crate::answer::answer(budget, &rx),
             code => Ok(code),
         };
-        if let Some(senders) = waiting().senders.as_mut() {
-            senders.remove(&id);
-        }
+        // Its drop can wake.
+        let late = waiting().senders.as_mut().and_then(|s| s.remove(&id));
+        drop(late);
         match answer {
             Err(crate::answer::NoAnswer::Expired) => {
                 return Err(source.native_failure(crate::NativePacFailure::WinHttpWait));

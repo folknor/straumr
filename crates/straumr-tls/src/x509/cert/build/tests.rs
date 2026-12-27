@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_dates::validity;
 use crate::x509::fault::{NameRule, PartyNameField, PartyNameRule, TextName};
 use crate::x509::{CertificationRequest, DistinguishedName, GeneralNameForm, Time};
 use straumr_crypto::der::Oid;
@@ -47,10 +48,7 @@ fn an_authority_has_a_subject() {
     let key = crate::test_util::p384_key(b"authority");
     let signer = CertSigner::Ecdsa(&key);
     let public = signer.public_key();
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let cn = DistinguishedName::common_name;
     let (ca, empty) = (cn("ca"), DistinguishedName::new());
     let mut san = extension::subject_alt_name(&[GeneralName::Dns("host.example".into())]).unwrap();
@@ -149,10 +147,7 @@ fn a_san_names_somebody() {
     let key = crate::test_util::p384_key(b"san");
     let signer = CertSigner::Ecdsa(&key);
     let public = signer.public_key();
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let cn = DistinguishedName::common_name;
     let issue = |extensions: &[Extension]| {
         Certificate::issue_with_extensions(
@@ -451,10 +446,7 @@ fn an_identity_that_no_reader_takes_is_not_signed() {
     let key = crate::test_util::p384_key(b"identity");
     let signer = CertSigner::Ecdsa(&key);
     let public = signer.public_key();
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let issue = |issuer: &DistinguishedName, subject: &DistinguishedName, serial, exts: &[_]| {
         let prepared = Certificate::prepare(
             SignatureAlgId::Ecdsa(straumr_crypto::hash::HashId::Sha384),
@@ -868,10 +860,7 @@ fn what_is_prepared_is_what_is_issued() {
     let signer = CertSigner::Ecdsa(&key);
     let public = signer.public_key();
     let mut rng = crate::test_util::drbg(b"both ways", b"n");
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let ca = DistinguishedName::common_name("ca");
     let hosts = ["BÜCHER.example.", "*.EXAMPLE.org", "::1"];
     for subject in [
@@ -913,10 +902,7 @@ fn what_is_prepared_is_what_is_issued() {
 fn a_san_in_place_of_the_subject_is_critical() {
     let key = crate::test_util::p384_key(b"no subject");
     let signer = CertSigner::Ecdsa(&key);
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let ca = DistinguishedName::common_name("ca");
     for (subject, critical) in [
         (DistinguishedName::new(), true),

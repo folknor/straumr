@@ -103,7 +103,7 @@ fn open(script: Script, ssh: Option<&'static [u8]>) -> Option<Result<Client<Scri
     let ssh = ssh.map(|said| {
         let mut login = Login::new(true, true, false);
         login.started(Some(7));
-        let state = Lock::new(ProcessFailure::new(5, true, Some(login)));
+        let state = crate::locks::KnownLock::new(ProcessFailure::new(5, true, Some(login)));
         crate::process::record(&state, said, Ok(said.len()));
         Arc::new(state)
     });

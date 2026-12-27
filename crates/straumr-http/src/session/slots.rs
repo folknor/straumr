@@ -18,6 +18,8 @@ use straumr_base::{
 /// longest, and a newcomer cannot take it.
 pub(crate) struct Slots {
     max: usize,
+    /// Of all connections here.
+    purpose: ClientPurpose,
     table: SlotsLock<Table>,
 }
 
@@ -32,13 +34,14 @@ struct Table {
 /// A slot, or a place in the queue for one. Dropping it gives up either.
 pub(crate) struct Slot {
     slots: Arc<Slots>,
-    id: u64,
+    connection: ClientConnection,
 }
 
 impl Slots {
-    pub(crate) fn new(max: usize) -> Arc<Self> {
+    pub(crate) fn new(max: usize, purpose: ClientPurpose) -> Arc<Self> {
         Arc::new(Self {
             max,
+            purpose,
             table: SlotsLock::default(),
         })
     }
@@ -60,7 +63,8 @@ impl Slots {
             leaving.nth(table.queue.len())?;
         }
         // What is dialled for this slot has the number from its first step on.
-        let id = straumr_diagnostics::next_connection_id();
+        let connection = ClientConnection::next(self.purpose);
+        let id = connection.id.get();
         if free {
             table.held.insert(id, None);
         } else {
@@ -69,19 +73,22 @@ impl Slots {
         drop(table);
         Some(Slot {
             slots: Arc::clone(self),
-            id,
+            connection,
         })
     }
 }
 
 impl Slot {
-    /// The number of the connection that it is for.
-    pub(crate) fn id(&self) -> u64 {
-        self.id
+    /// The connection that it is for.
+    pub(crate) fn connection(&self) -> ClientConnection {
+        self.connection
+    }
+    fn id(&self) -> u64 {
+        self.connection.id.get()
     }
 
     pub(crate) fn granted(&self) -> bool {
-        self.slots.lock().held.contains_key(&self.id)
+        self.slots.lock().held.contains_key(&self.id())
     }
 
     /// Whether a caller waits for a slot, this one or any other.
@@ -92,7 +99,7 @@ impl Slot {
     /// Connections that are leaving are told once that somebody waits, since one may
     /// take its time over that. They see for themselves whether that is still so.
     pub(crate) fn wait(&self) -> impl Future<Output = ()> + Send + use<> {
-        let (slots, own) = (Arc::clone(&self.slots), self.id);
+        let (slots, own) = (Arc::clone(&self.slots), self.id());
         poll_fn(move |cx| {
             // A caller's waker can run any code when it is cloned or dropped,
             // so that happens outside the lock.
@@ -120,7 +127,7 @@ impl Slot {
 
     /// The connection this slot is for from now on.
     pub(super) fn serve(&self, cap: Arc<dyn Room>) {
-        if let Some(held) = self.slots.lock().held.get_mut(&self.id) {
+        if let Some(held) = self.slots.lock().held.get_mut(&self.id()) {
             *held = Some(cap);
         }
     }
@@ -129,8 +136,8 @@ impl Slot {
 impl Drop for Slot {
     fn drop(&mut self) {
         let mut table = self.slots.lock();
-        let Some(served) = table.held.remove(&self.id) else {
-            let at = table.queue.iter().position(|(id, _)| *id == self.id);
+        let Some(served) = table.held.remove(&self.id()) else {
+            let at = table.queue.iter().position(|(id, _)| *id == self.id());
             let given_up = at.and_then(|at| table.queue.remove(at));
             drop(table);
             discard(given_up);
@@ -172,10 +179,10 @@ mod tests {
                 panic!("a waker that panics");
             }
         }
-        let slots = Slots::new(1);
+        let slots = Slots::new(1, ClientPurpose::Application);
         let held = slots.claim().unwrap();
         // Its connection takes no more requests.
-        let (entry, _, _line) = Entry::open(1, Protocol::Http1, 1, None, None);
+        let (entry, _, _line) = Entry::open(connection(), Protocol::Http1, 1, None, None);
         held.serve(entry.capacity());
         drop(entry);
         let next = slots.claim().unwrap();
@@ -191,11 +198,11 @@ mod tests {
 
     #[test]
     fn a_wait_is_backed_by_a_leaving_connection_and_served_in_order() {
-        let slots = Slots::new(2);
+        let slots = Slots::new(2, ClientPurpose::Application);
         let dialing = slots.claim().unwrap();
         let slot = slots.claim().unwrap();
         assert!(slots.claim().is_none(), "nothing is on its way back");
-        let (entry, reservation, _line) = Entry::open(1, Protocol::Http1, 1, None, None);
+        let (entry, reservation, _line) = Entry::open(connection(), Protocol::Http1, 1, None, None);
         slot.serve(entry.capacity());
         assert!(slots.claim().is_none(), "the connection is in use");
         drop(reservation);
@@ -226,10 +233,10 @@ mod tests {
     /// it looked again.
     #[test]
     fn a_granted_slot_nobody_took_goes_on_to_the_next() {
-        let slots = Slots::new(2);
+        let slots = Slots::new(2, ClientPurpose::Application);
         let leaving = [(); 2].map(|()| {
             let slot = slots.claim().unwrap();
-            let (entry, _, _line) = Entry::open(1, Protocol::Http1, 1, None, None);
+            let (entry, _, _line) = Entry::open(connection(), Protocol::Http1, 1, None, None);
             slot.serve(entry.capacity());
             slot
         });

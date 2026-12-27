@@ -27,7 +27,10 @@ There are two exceptions to keep in mind:
   `Admission::accept_retry` is a pause, not a timeout: it always ends, after one
   day at most.
 
-## Timeouts by crate
+## Timeouts and limits by crate
+
+The tables have what a caller can set, with its default. What a crate goes by besides, such as
+the sizes of its buffers, is in a file `tuning.rs` or `limits.rs` of its source.
 
 ### `straumr-http`
 
@@ -65,6 +68,56 @@ To bound a call by an outer deadline, pass a `Cutoff` to
 evidence on timeout. On Tokio, obtain one clock with `Driver::Tokio.clock()`
 and clone that same Arc for `Config::clock` and the cutoff.
 
+### `straumr-http-core`
+
+The engines have limits and no timeouts: whoever drives them keeps the time. The client and the
+servers make these settings from their own. So the first table holds for a connection that you
+drive yourself with `straumr_http_core::Limits`, and for the servers, where it is
+`ExchangeConfig::limits`. A server has no use for the settings about interim responses and pipelining. A
+setter whose name begins with `try_` returns an `InvalidLimit` for a value outside of the range
+that `Setting::bounds` gives.
+
+| Limit | Default | What determines it |
+| --- | --- | --- |
+| `Limits::try_with_max_start_line` | 8 KiB | The setting. |
+| `Limits::try_with_max_header_bytes` | 16 KiB | The setting, for all field lines of a head together. |
+| `Limits::try_with_max_headers` | 100 | The setting. |
+| `Limits::try_with_max_field_line` | 8 KiB | The setting, for each line in a head or in trailers. |
+| `Limits::try_with_max_head_bytes` | 24 KiB | The start line and the header bytes together, or what is set if that is less. |
+| `Limits::try_with_max_trailer_bytes` | 16 KiB | Until it is set, no more than the header bytes. |
+| `Limits::try_with_max_trailer_fields` | 100 | Until it is set, no more than the headers. |
+| `Limits::try_with_max_chunk_line` | 8 KiB | Until it is set, no more than the start line. |
+| `Limits::try_with_max_chunk_extension_bytes` | 16 KiB | For one message. Until it is set, no more than the header bytes. |
+| `Limits::try_with_max_interim_bytes` | 16 KiB | For one request, on HTTP/1.1. Until it is set, no more than the header bytes. |
+| `Limits::with_max_interim` | 16 | The setting, for one request. |
+| `Limits::with_max_body` | 1 MiB | The setting, on HTTP/1.1. The HTTP/2 engine leaves the length of a body to its driver. |
+| `Limits::try_with_pipeline_depth` | 1 | The setting. |
+
+A lower limit for heads lowers the others as the table says, and a higher one does not raise
+them.
+
+These are the settings of `h2::conn::Config`. `web::Http2` in `straumr-server` has setters of the
+same names for most of them. [Security](security.md#http2-negotiation-and-limits) says what each
+is for, and what the client and the servers use in place of these defaults.
+
+| HTTP/2 setting | Default | What determines it |
+| --- | --- | --- |
+| `Config::request_limits` | `Limits::new()` | The setting. Only the limits on heads and trailers count. |
+| `Config::try_max_concurrent_streams` | 100 | The setting. |
+| `Config::try_stream_window` | 256 KiB | The setting. With `Connection::poll_at` it is where the adaptive window starts. |
+| `Config::try_connection_window` | 1 MiB | As the stream window. |
+| `Config::try_max_frame_size` | 16 KiB | The setting. |
+| `Config::try_header_table_size` | 4 KiB | The setting. |
+| `Config::try_encoder_table_size` | 4 KiB | The setting. |
+| `Config::try_max_header_list_size` | 39424 B | Until it is set, as much as the request limits need. |
+| `Config::try_max_header_block` | 64 KiB | Until it is set, 64 KiB, or the header list size if that is more. |
+| `Config::max_continuations` | 36 | Until it is set, 32 and one more for each full 16 KiB of the header block. |
+| `Config::max_interim` | 16 | The setting. It does not follow the request limits. |
+| `Config::reset_budget` | 200, 4 for each response | Until it is set, two for each concurrent stream, as if there were at least 100. |
+| `Config::control_budget` | 1000, 10 for each piece of work | Until it is set, ten for each concurrent stream, as if there were at least 100. |
+| `Config::try_max_unread_answers` | 1000 | As the control budget. |
+| `Config::try_max_output` | 256 KiB | The setting. |
+
 ### `straumr-server`
 
 Every timeout in the first table accepts `Duration::MAX` to disable it.
@@ -96,6 +149,9 @@ ALPN list, and a driver of a single connection give an `io::Error` of the kind
 | `blocking::Config::body_timeout` | 30 s | Total time to collect an admitted request body, including interim responses. |
 | `web::Config::upload_timeout` | 30 s | Wait for each `straumr_server::BLOCK` bytes (16 KiB) of decoded request body progress. It runs from a read that finds nothing until the next bytes or the end of the body come, also if that read was given up, for example by a `select`. It is checked when something comes or the body is read again. On HTTP/2 it no longer counts once the handler has answered. |
 | `web::Config::upload_total` | off | Total time to read a request body. |
+| `web::App::request_timeout` | not installed | The rest of the layers, the upload and the handler of one request, from where it is registered. Then the answer is 503. A reply that streams and an upgraded connection have their own time. Only the Tokio server and requests made in the process can keep it: `web::blocking::Server` and `web::serve_connection` refuse an app that has it, also one with `Duration::MAX`. |
+| `web::blocking::Stream::set_read_timeout` | 1 day | Each read of a connection that was taken over with `Reply::takeover`. Zero only looks for input. The reads of a parked session (`Reply::session`) do not wait. Its writes have `TransportConfig::write_timeout` until `set_write_timeout` says otherwise. |
+| `tls::Stream` (`set_read_timeout`, `set_write_timeout`) | 1 day | Each read, and each write or the close, of a stream from `tls::Acceptor::accept`. |
 | `web::Concurrency::with_queue` (`timeout`) | set by the caller | Wait for a place under the limit, until one is given to this caller. If none is in time, the answer is 503, and the server reports [`Refused`](#requests-without-room). `connection_timeout` and `drain_timeout` count this wait as well. |
 | `web::Config::silence` | 60 s | Per-read silence limit for async response body sources (including filters). |
 | `web::Config::heartbeat` | 15 s | Interval for automatic SSE heartbeats on quiet async event streams (shortened to half of `silence` if smaller; `Duration::MAX` disables heartbeats). |
@@ -113,6 +169,75 @@ These intervals control how often the server checks or retries something.
 | `Admission::accept_retry` | 25 ms | Positive pause before retrying a failed accept. Zero is rejected. |
 | `blocking::Config::disconnect_poll_interval` | 5 ms | How often a waiting handler checks for a disconnect when monitoring is enabled. |
 | `web::blocking::Server::poll_retry` | 25 ms | Delay before retrying a failed poll or deferred dispatch, or checking a connection the poller cannot watch. |
+
+A read that waits can hear of a stop only at the next `read_slice`. That is no bound on how long a
+stop takes: work of the application cannot be interrupted, and other waits have their own steps.
+
+These are the sizes and counts.
+
+| Limit | Default | What it bounds |
+| --- | --- | --- |
+| `TransportConfig::linger_bytes` | 1 MiB | Input that is thrown away during closing, within `linger_timeout`. It is no allowance for a request body. |
+| `Admission::max_connections` | 256 | Connections at once, with handshakes and upgrades. Zero rejects all. |
+| `Admission::max_pending` | 16 | Accepted connections that wait for a slot. Zero disables the queue. |
+| `ExchangeConfig::limits` | `Limits::new()`; without a limit on the body in `ExchangeConfig::streaming`, used by `web::Config` | One message, see [`straumr-http-core`](#straumr-http-core). |
+| `blocking::Config::collection_limit` | 1 MiB | The body that is collected for a callback. It does not follow `ExchangeConfig::limits`. |
+| `web::Config::idle_buffer_bytes` | 0 B | Buffers above this capacity are released after `idle_buffer_timeout`. |
+| `web::Config::upload_yield_every` | 128 | Parser events of an upload before other tasks get a turn. |
+| `web::Config::http2` | on | HTTP/2, with the limits of `web::Http2`. |
+| `web::blocking::Server::session_output` | 32 MiB | Output that a parked session can leave to the server. |
+| `web::App::max_workers` | 256 | Synchronous handlers, layers and body sources that run on other threads at once, for one app on all its servers. |
+| `web::Workers::new` | 256 (what a reply gets that no app has yet) | The same for the bodies of replies that share it. |
+| `web::multipart::Limits::parts` | 64 | Parts of one form. |
+| `web::multipart::Limits::header` | 8 KiB | The headers of one part. |
+| `web::multipart::Limits::part` | 50 MiB | One part. |
+| `web::multipart::Limits::total` | 52 MiB | The whole form as it is sent. The `BodyLimit` of the route holds as well. |
+| `web::Compression::min_length` | 256 B | Shorter bodies of a known length are not compressed. |
+| `stub::DEFAULT_RETAINED_CALLS` | 64 | Calls that a stub keeps to be looked at. |
+
+### `straumr-tls`
+
+A TLS stream has no timeout, for its handshake or after it. The caller limits both:
+
+- On a blocking transport the timeouts of the transport hold for single reads and writes, so a peer
+  that sends a little at a time can draw out a handshake. `TlsStream::new` also waits for a
+  signer that works elsewhere for as long as it takes. `TlsStream::new_awaiting` leaves that wait to
+  you, and `Readiness::wait_timeout` bounds one.
+- On an async driver put your timeout around the future of the whole handshake. If that ends it, a
+  check by a verifier that blocks [goes on by itself](tls-trust.md#checks-that-hang).
+
+`straumr-http`, `straumr-server`, `straumr-ws` and `straumr-proxy` do this for the connections
+that they make or accept, under the timeouts above and below.
+
+These can be set, in `ClientConfigBuilder` and `ServerConfigBuilder` and in `OcspCheckOptions`:
+
+| Setting | Default | What it bounds |
+| --- | --- | --- |
+| `record_size_limit` | not sent | The records that the peer may send, by `RecordSizeLimit`. |
+| `OcspCheckOptions::with_max_age` | 24 hours (`OcspCheckOptions::DEFAULT_MAX_AGE`) | Age of an OCSP response that names no `nextUpdate`, when you check it yourself. A handshake always goes by the default. |
+
+No setting changes the bounds of the engines and drivers. A connection that reaches one has failed
+with `Error::Limit`, whose `TlsLimit` names it, unless the table says otherwise.
+[HANDSHAKE.md](../crates/straumr-tls/HANDSHAKE.md#limits) has more on them, and
+[TLS trust](tls-trust.md#path-limits-and-search-budgets) has those on certificates.
+
+| Bound | Value | What it bounds |
+| --- | --- | --- |
+| Handshake reassembly | 128 KiB | Bytes of handshake messages that wait for the rest of one. A certificate chain of the peer has to fit. |
+| ClientHello | 64 KiB | The message, with its header. |
+| Version selection | 64 KiB | What a client that offers both versions keeps until the ServerHello is complete. |
+| Retry cookie | 8 KiB | The cookie of a HelloRetryRequest. |
+| Extensions | 64 | Extensions in one list. |
+| Quiet bytes | 1 MiB | Bytes in a row from the peer that bring the driver no application data. |
+| Quiet messages | 1024 | Messages in a row without application data. |
+| Empty records | 32 | Application records without data. |
+| Key updates | 64 | Key updates of the peer in a row. |
+| Unread plaintext | 4 MiB | Received data that nobody has taken from the `Connection`. |
+| Pending output | 4 MiB | Output that nobody has taken. `Connection::send` returns `Error::OutputBufferFull`, and can be called again. |
+| Input during a signature | 512 KiB | After so much a driver that waits for a signer reads no more until it is done. No error. |
+| Skipped early data | 32 KiB | Early data that a server has declined. |
+| Verifier threads | 1024 | Checks by verifiers that block, on async drivers, in the whole process. More are refused with `Error::VerifierUnavailable`. |
+| Abandoned checks | 64 | With so many of these for handshakes that were given up no other begins. |
 
 ### `straumr-ws`
 
@@ -738,11 +863,37 @@ name the `LimitKind`, such as `H2ControlFrames`.
 A `connection` in an event is a number that no other connection in the process has, of a client or
 of a server. A client's connection has it from its dial on, so the events of a lookup, of the routes of
 a proxy, of HTTP and of a WebSocket on it can be put together. `straumr_http::Error::connection()`
-gives the number of the connection that a request was given, or of the dial that failed,
+gives the connection that a request was given, or that of the dial that failed,
 so an error in a log leads to the events about it. A connector or `Network` of your own finds it in the
 `DialContext` that it gets. `Event::subject()` says what any event is about: a
 connection, an SFTP session, the judgement of a certificate or a server. No event names a host.
 Keep the name beside the number if you need it.
+
+straumr-proxy fetches a PAC script with an HTTP client of its own, whose events come to the same observer. So
+the events of a client, and the error of a request, have a `ClientConnection`: the number as its `id`, and a
+`purpose`, which says whose client it is. It is `PacScript` for that one, for each connection of a fetch or of a search for a script,
+also after a redirect, and `Application` for everything else. `Event::client_connection()` gives it. Go by it if you count
+connections, or the versions of TLS that your origins speak:
+
+```rust
+use straumr_diagnostics::{ClientPurpose, Event};
+
+/// The version of TLS with an origin of this application.
+fn version(event: Event) -> Option<u16> {
+    let connection = event.client_connection()?;
+    match event {
+        Event::HttpTlsEstablished { handshake, .. }
+            if connection.purpose == ClientPurpose::Application =>
+        {
+            Some(handshake.version)
+        }
+        _ => None,
+    }
+}
+```
+
+The purpose is that of the client and not of a single request. A reader of settings that asks a client of yours is
+the application too. The events of a WebSocket have the number alone.
 
 What a call returns to the code that made it is not told as an event too. What is shared or can outlive its
 caller tells how it ended, once: a dial of the HTTP client's pool, a connection, a judgement. A single
@@ -753,7 +904,9 @@ those where you make the requests. And one connection that could not be made can
 `HttpDialFailed`, and the sum of them counts nothing.
 
 TLS has the same words everywhere. `ServerFailed` has a `ServerCause::Tls`, and an `HttpFailure` an
-`OriginTls`, `ProxyTls` or `PacTls`, with a `TlsFailure`: an alert of the peer, a refused certificate,
+`OriginTls`, `ProxyTls` or `PacTls`, with a `TlsFailure`. If the server of a PAC script is refused, the connection to it has an
+`HttpDialFailed` with `OriginTls` and the purpose `PacScript`, since that server is its origin, and the dial that needed the script one
+with `PacTls`. A `TlsFailure` is an alert of the peer, a refused certificate,
 nothing in common, a broken rule and so on. `straumr-tls` itself reports no failure as such, since only
 who runs the connection knows which one it was. `tls::Error::diagnostic()` gives the same for an
 error of your own connection. `TlsFailure::class()` says of either what it is evidence of: that it did
@@ -848,7 +1001,7 @@ Some events say what no error does:
   origin is set up, also through a proxy. `handshake` has the version, the cipher suite and the group in the
   numbers of TLS, and whether there was a HelloRetryRequest. It
   comes once for each such dial, and not for a connection that is used again. The connection can still come to
-  nothing after that.
+  nothing after that. The server of a PAC script is told like this too, with the purpose `PacScript`.
 - `ProxyTlsEstablished`: the same for TLS with an `https` proxy, with the `route`. It comes for each handshake that was
   completed, so several times for one route if a login needs a new connection. It does not say that the route
   opened: the proxy can still refuse, the time can be over, or another route can be used. It can come after the

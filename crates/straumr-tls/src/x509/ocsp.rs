@@ -610,7 +610,7 @@ impl<'a> OcspCheckOptions<'a> {
     /// section 4.2.2.1), so whoever hands over an old one keeps something back.
     /// Firefox allows the same day. A revocation ages like the rest, since a hold
     /// can be lifted.
-    pub const DEFAULT_MAX_AGE: u64 = 24 * 60 * 60;
+    pub const DEFAULT_MAX_AGE: u64 = super::limits::OCSP_MAX_AGE;
 
     /// New options gating every verified signature - the BasicOCSPResponse
     /// signature and any delegated-responder cert signature - by `policy`.

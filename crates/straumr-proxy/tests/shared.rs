@@ -127,15 +127,15 @@ fn the_trust_of_the_machine_is_for_its_script_too() {
         use std::io::Write;
         let scratch = straumr_test_support::Scratch::new("shared-script");
         let home = scratch.path().to_str().unwrap();
-        let (config, cert) = certified(&[b"http/1.1"]);
+        let (config, own) = certified(&[b"http/1.1"]);
         let roots = scratch.path().join("roots.pem");
-        std::fs::write(&roots, cert.to_pem()).unwrap();
+        std::fs::write(&roots, own.certificate.to_pem()).unwrap();
         let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = Arc::clone(&fetches);
         let server = serve(move |s| {
             let server = straumr_tls::tls::Connection::server(&config);
             if let Ok(mut s) = straumr_proxy::TlsStream::new(s, server) {
-                head(&mut s);
+                head_so_far(&mut s);
                 count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let body = "function FindProxyForURL() { return 'PROXY office:1'; }";
                 let length = body.len();
@@ -192,8 +192,8 @@ fn the_trust_of_the_machine_or_none() {
     if !is_application(TEST) {
         let scratch = straumr_test_support::Scratch::new("shared-trust");
         let path = |name: &str| scratch.path().join(name).to_str().unwrap().to_owned();
-        let (config, cert) = certified(&[b"http/1.1"]);
-        std::fs::write(path("later.pem"), cert.to_pem()).unwrap();
+        let (config, own) = certified(&[b"http/1.1"]);
+        std::fs::write(path("later.pem"), own.certificate.to_pem()).unwrap();
         let (plain, _) = http_origin();
         let (secure, _) = https_origin_as(config.clone());
         let (addr, tunnels) = proxy(Rules {

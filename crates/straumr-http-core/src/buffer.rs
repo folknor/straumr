@@ -24,10 +24,8 @@
 //!   ([`Limits::buffer_capacity`](crate::Limits::buffer_capacity)).
 //! - Growth doubles.
 
+use crate::tuning::MIN_ALLOC;
 use std::ops::Range;
-
-/// Smallest allocation, so tiny connections do not reallocate repeatedly.
-const MIN_ALLOC: usize = 4096;
 
 pub(crate) struct Buffer {
     data: Vec<u8>,

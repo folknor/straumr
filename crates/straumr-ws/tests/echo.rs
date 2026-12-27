@@ -7,13 +7,10 @@ use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpListener},
     thread,
-    time::Duration,
 };
 
-use straumr_test_support::Peer;
+use straumr_test_support::{Peer, patience};
 use straumr_ws::{ClientHandshake, CloseCode, Connection, Event, ServerHandshake, WsError};
-
-const LIMIT: Duration = Duration::from_secs(10);
 
 /// Reads until `parse` reports a complete head (`Ok(Some)`) or refuses it;
 /// returns its result and the bytes that arrived after the head.
@@ -129,14 +126,14 @@ fn echo_server(mut stream: Peer) -> Option<Got> {
 fn spawn_server() -> (SocketAddr, thread::JoinHandle<Option<Got>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = thread::spawn(move || echo_server(Peer::accept(&listener, LIMIT)));
+    let server = thread::spawn(move || echo_server(Peer::accept(&listener, patience())));
     (addr, server)
 }
 
 /// Connects and completes the handshake; returns the stream, the client
 /// connection, and the subprotocol the server chose.
 fn connect(addr: SocketAddr, handshake: &ClientHandshake) -> (Peer, Connection, Option<String>) {
-    let mut stream = Peer::connect(addr, LIMIT);
+    let mut stream = Peer::connect(addr, patience());
     let mut request = Vec::new();
     handshake
         .write_request(&addr.to_string(), "/echo", &mut request)
@@ -218,7 +215,7 @@ fn test_echo_protocol_error_close_reaches_peer() {
 #[test]
 fn test_echo_localhost_refusal_written() {
     let (addr, server) = spawn_server();
-    let mut stream = Peer::connect(addr, LIMIT);
+    let mut stream = Peer::connect(addr, patience());
     stream
         .write_all(
             b"GET /echo HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
@@ -235,7 +232,7 @@ fn test_echo_localhost_refusal_written() {
 #[test]
 fn test_echo_foreign_origin_refused_by_policy() {
     let (addr, server) = spawn_server();
-    let mut stream = Peer::connect(addr, LIMIT);
+    let mut stream = Peer::connect(addr, patience());
     let mut request = Vec::new();
     ClientHandshake::try_new()
         .unwrap()

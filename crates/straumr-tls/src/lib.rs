@@ -14,6 +14,8 @@ extern crate std;
 mod described;
 mod ident;
 mod known;
+#[cfg(any(feature = "tokio", feature = "futures-io"))]
+mod locks;
 #[doc(hidden)]
 pub use known::known;
 pub mod signature_registry;
@@ -90,6 +92,8 @@ mod system;
 #[cfg(feature = "system-trust")]
 pub use system::{ExtraRootError, ExtraRootFault, PlatformError, PlatformOperation, SystemTrust};
 
+#[cfg(test)]
+mod test_dates;
 // The same file as in straumr-crypto, over the public API alone.
 #[cfg(test)]
 #[path = "../../straumr-crypto/src/test_util.rs"]

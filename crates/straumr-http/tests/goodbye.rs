@@ -9,36 +9,27 @@ use std::{
     time::Duration,
 };
 use straumr_http::*;
-use straumr_test_support::{HandClock, Peer, eventually};
-use straumr_tls::{
-    tls::{
-        Connection, Identity, ProtocolVersion, RootCertStore, ServerConfig, ServerPolicy,
-        SigningKey,
-    },
-    x509::{Certificate, Time, Validity},
-};
+use straumr_test_support::{HandClock, Peer, eventually, patience, read_head};
+use straumr_test_tls::ServerCertificate;
+use straumr_tls::tls::{Connection, ProtocolVersion, ServerConfig, ServerPolicy};
 
-const LIMIT: Duration = Duration::from_secs(10);
 /// No other limit is as long.
 const IDLE: Duration = Duration::from_secs(77);
 
 /// Reads the head of a request or, over HTTP/2, all frames up to its HEADERS, and
 /// answers without content.
 fn answer(stream: &mut (impl Read + Write), http2: bool) {
+    if !http2 {
+        read_head(stream);
+        return stream
+            .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .unwrap();
+    }
     let mut read = |n: usize| {
         let mut bytes = vec![0; n];
         stream.read_exact(&mut bytes).unwrap();
         bytes
     };
-    if !http2 {
-        let mut head = Vec::new();
-        while !head.ends_with(b"\r\n\r\n") {
-            head.extend(read(1));
-        }
-        return stream
-            .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
-            .unwrap();
-    }
     read(24);
     loop {
         let head = read(9);
@@ -60,23 +51,16 @@ fn an_expired_connection_says_goodbye_over_tls() {
         (ProtocolVersion::TLSv1_3, false),
         (ProtocolVersion::TLSv1_3, true),
     ] {
-        let validity = Validity::new(
-            Time::utc(2024, 1, 1, 0, 0, 0),
-            Time::utc(2044, 1, 1, 0, 0, 0),
-        );
-        let (cert, key) = Certificate::loopback_server(&validity, &["localhost"]).unwrap();
-        let chain = vec![cert.to_der().to_vec()];
-        let mut roots = RootCertStore::new();
-        roots.add_der(chain[0].clone()).unwrap();
-        let identity = Identity::new(chain, SigningKey::Ecdsa(key)).unwrap();
-        let server = ServerConfig::builder(ServerPolicy::public().versions(&[version]), identity)
-            .alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()])
-            .build()
-            .unwrap();
+        let own = ServerCertificate::loopback(&["localhost"]);
+        let server =
+            ServerConfig::builder(ServerPolicy::public().versions(&[version]), own.identity())
+                .alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()])
+                .build()
+                .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let peer = thread::spawn(move || {
-            let socket = Peer::accept(&listener, LIMIT);
+            let socket = Peer::accept(&listener, patience());
             let mut stream = TlsStream::new(socket, Connection::server(&server)).unwrap();
             answer(&mut stream, http2);
             let mut rest = Vec::new();
@@ -86,9 +70,7 @@ fn an_expired_connection_says_goodbye_over_tls() {
         });
         let clock = HandClock::new();
         let client = BlockingClient::new(Config {
-            connector: Arc::new(Direct(TlsPolicy::with_trust(
-                straumr_tls::tls::Trust::roots(roots).unwrap(),
-            ))),
+            connector: Arc::new(Direct(TlsPolicy::with_trust(own.trust()))),
             addresses: [("localhost".into(), address)].into(),
             protocol: if http2 {
                 ProtocolPolicy::NegotiateHttp2OverTls

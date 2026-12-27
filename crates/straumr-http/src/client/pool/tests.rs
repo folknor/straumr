@@ -33,7 +33,7 @@ async fn checkout_observes_idle_expiry_before_the_pump_runs() {
         ..Config::default()
     };
     let timeout = cfg.idle_pool.unwrap().timeout.get();
-    let pool = Pool::new(&cfg);
+    let pool = Pool::new(&cfg, ClientPurpose::Application);
     let a = key("a.test");
     let home = home();
     let clock = straumr_test_support::HandClock::new();
@@ -63,7 +63,7 @@ async fn an_idle_connection_arms_no_new_timer() {
 
     let cfg = Config::default();
     let timeout = cfg.idle_pool.unwrap().timeout.get();
-    let pool = Pool::new(&cfg);
+    let pool = Pool::new(&cfg, ClientPurpose::Application);
     let a = key("a.test");
     let home = home();
     let clock = straumr_test_support::HandClock::new();
@@ -105,7 +105,7 @@ async fn idle_limit_retires_excess_without_another_checkout() {
         }),
         ..Config::default()
     };
-    let pool = Pool::new(&cfg);
+    let pool = Pool::new(&cfg, ClientPurpose::Application);
     let a = key("a.test");
     let home = home();
     let end = deadline();
@@ -147,7 +147,7 @@ async fn pending_dial_counts_against_host_and_global_limits_until_cancelled() {
         ..Config::default()
     };
     cfg.limits.connections = 1;
-    let pool = Pool::new(&cfg);
+    let pool = Pool::new(&cfg, ClientPurpose::Application);
     let (a, b) = (key("a.test"), key("b.test"));
     let home = home();
     let end = deadline();
@@ -180,7 +180,7 @@ async fn pending_dial_counts_against_host_and_global_limits_until_cancelled() {
 async fn origin_limit_evicts_only_the_oldest_eligible_origin() {
     let mut cfg = Config::default();
     cfg.limits.origins = 2;
-    let pool = Pool::new(&cfg);
+    let pool = Pool::new(&cfg, ClientPurpose::Application);
     let (a, b, c) = (key("a.test"), key("b.test"), key("c.test"));
     let home = home();
     let end = deadline();
@@ -220,7 +220,7 @@ async fn origin_limit_evicts_only_the_oldest_eligible_origin() {
 #[tokio::test(start_paused = true)]
 async fn h2_waiters_share_only_overlapping_failures_in_their_partition() {
     let cfg = Config::default();
-    let pool = Pool::new(&cfg);
+    let pool = Pool::new(&cfg, ClientPurpose::Application);
     let a = key("a.test");
     let home = home();
     let end = deadline();
@@ -259,7 +259,7 @@ async fn h2_waiters_share_only_overlapping_failures_in_their_partition() {
 
 #[tokio::test(start_paused = true)]
 async fn h2_waiters_keep_the_failure_of_their_own_dial() {
-    let pool = Pool::new(&Config::default());
+    let pool = Pool::new(&Config::default(), ClientPurpose::Application);
     let a = key("a.test");
     let home = home();
     let end = deadline();
@@ -286,7 +286,7 @@ async fn h2_waiters_keep_the_failure_of_their_own_dial() {
 #[tokio::test]
 async fn an_http1_fallback_does_not_split_a_dial_on_another_route() {
     let cfg = Config::default();
-    let pool = Pool::new(&cfg);
+    let pool = Pool::new(&cfg, ClientPurpose::Application);
     let a = key("a.test");
     let home = home();
     let end = deadline();
@@ -314,7 +314,7 @@ async fn an_http1_fallback_does_not_split_a_dial_on_another_route() {
 #[tokio::test]
 async fn after_an_http1_fallback_everybody_dials_at_once() {
     let cfg = Config::default();
-    let pool = Pool::new(&cfg);
+    let pool = Pool::new(&cfg, ClientPurpose::Application);
     let a = key("a.test");
     let home = home();
     let end = deadline();
@@ -343,7 +343,7 @@ async fn after_an_http1_fallback_everybody_dials_at_once() {
 #[tokio::test(start_paused = true)]
 async fn after_an_http1_fallback_nobody_waits_for_a_turn() {
     let cfg = Config::default();
-    let pool = Pool::new(&cfg);
+    let pool = Pool::new(&cfg, ClientPurpose::Application);
     let a = key("a.test");
     let home = home();
     let end = deadline();
@@ -376,7 +376,7 @@ async fn after_an_http1_fallback_nobody_waits_for_a_turn() {
 #[tokio::test]
 async fn who_finds_a_place_at_once_never_waits() {
     let cfg = Config::default();
-    let pool = Pool::new(&cfg);
+    let pool = Pool::new(&cfg, ClientPurpose::Application);
     let a = key("a.test");
     let home = home();
     let end = deadline();
@@ -402,7 +402,7 @@ async fn who_finds_a_place_at_once_never_waits() {
 async fn a_place_that_comes_free_is_used_beside_a_dial() {
     let mut cfg = Config::default();
     cfg.limits.h2_streams = 1;
-    let pool = Pool::new(&cfg);
+    let pool = Pool::new(&cfg, ClientPurpose::Application);
     let a = key("a.test");
     let home = home();
     let end = deadline();
@@ -448,7 +448,7 @@ async fn callers_that_come_back_take_turns_with_those_that_wait() {
             ..Config::default()
         };
         cfg.limits.h2_streams = 2;
-        let pool = Pool::new(&cfg);
+        let pool = Pool::new(&cfg, ClientPurpose::Application);
         let a = key("a.test");
         let home = home();
         let end = Cutoff::after(Driver::Tokio.clock(), Duration::MAX);
@@ -540,7 +540,7 @@ async fn callers_that_come_back_take_turns_with_those_that_wait() {
 async fn h2_waiters_wake_as_places_come_free_during_a_dial() {
     let mut cfg = Config::default();
     cfg.limits.h2_streams = 1;
-    let pool = Pool::new(&cfg);
+    let pool = Pool::new(&cfg, ClientPurpose::Application);
     let a = key("a.test");
     let home = home();
     let end = deadline();
@@ -586,7 +586,7 @@ async fn a_second_attempt_waits_only_for_connections_after_the_loss() {
     for protocol in [Protocol::Http1, Protocol::Http2] {
         let mut cfg = Config::default();
         cfg.limits.h2_streams = 1;
-        let pool = Pool::new(&cfg);
+        let pool = Pool::new(&cfg, ClientPurpose::Application);
         let a = key("a.test");
         let home = home();
         let end = deadline();
@@ -652,7 +652,7 @@ async fn a_connection_over_the_idle_limit_stays_for_callers_that_wait() {
             ..Config::default()
         };
         cfg.limits.h2_streams = 1;
-        let pool = Pool::new(&cfg);
+        let pool = Pool::new(&cfg, ClientPurpose::Application);
         let a = key("a.test");
         let home = home();
         let end = deadline();
@@ -737,7 +737,7 @@ async fn a_new_connection_over_the_idle_limit_knows_who_waits() {
         }),
         ..Config::default()
     };
-    let pool = Pool::new(&cfg);
+    let pool = Pool::new(&cfg, ClientPurpose::Application);
     let a = key("a.test");
     let home = home();
     let end = deadline();
@@ -771,7 +771,7 @@ async fn h2_waiter_uses_checked_in_capacity() {
         max_connections_per_host: 1,
         ..Config::default()
     };
-    let pool = Pool::new(&cfg);
+    let pool = Pool::new(&cfg, ClientPurpose::Application);
     let a = key("a.test");
     let home = home();
     let end = deadline();
@@ -799,7 +799,7 @@ async fn h2_waiter_uses_checked_in_capacity() {
 #[tokio::test]
 async fn an_unasked_h2_connection_is_shared_but_its_dial_is_not() {
     let cfg = Config::default();
-    let pool = Pool::new(&cfg);
+    let pool = Pool::new(&cfg, ClientPurpose::Application);
     let a = key("a.test");
     let home = home();
     let end = deadline();
@@ -822,7 +822,7 @@ async fn h2_requests_dial_at_once_when_reuse_is_disabled() {
         idle_pool: None,
         ..Config::default()
     };
-    let pool = Pool::new(&cfg);
+    let pool = Pool::new(&cfg, ClientPurpose::Application);
     let a = key("a.test");
     let home = home();
     let end = deadline();
@@ -846,7 +846,7 @@ async fn h2_requests_dial_at_once_when_reuse_is_disabled() {
 
 #[test]
 fn a_parked_runtime_cannot_hold_up_another_runtimes_dial() {
-    let pool = Pool::new(&Config::default());
+    let pool = Pool::new(&Config::default(), ClientPurpose::Application);
     let a = key("a.test");
     let [one, two] = [(); 2].map(|()| {
         tokio::runtime::Builder::new_current_thread()
@@ -873,7 +873,7 @@ fn a_parked_runtime_cannot_hold_up_another_runtimes_dial() {
 fn a_connection_is_not_shared_between_runtimes() {
     let mut cfg = Config::default();
     cfg.limits.connections = 1;
-    let pool = Pool::new(&cfg);
+    let pool = Pool::new(&cfg, ClientPurpose::Application);
     let a = key("a.test");
     let [one, two] = [(); 2].map(|()| {
         tokio::runtime::Builder::new_current_thread()
@@ -925,7 +925,7 @@ async fn a_slot_goes_to_the_caller_that_made_room_for_it() {
         let mut cfg = Config::default();
         cfg.limits.connections = 1;
         cfg.limits.origins = origins;
-        let pool = Pool::new(&cfg);
+        let pool = Pool::new(&cfg, ClientPurpose::Application);
         let (a, b) = (key("a.test"), key("b.test"));
         let c = if origins == 1 { &b } else { &key("c.test") };
         let home = home();
@@ -980,7 +980,7 @@ async fn a_cancelled_dial_gives_up_its_slot_before_the_gate() {
     }
     let mut cfg = Config::default();
     cfg.limits.connections = 1;
-    let pool = Pool::new(&cfg);
+    let pool = Pool::new(&cfg, ClientPurpose::Application);
     let (a, b) = (key("a.test"), key("b.test"));
     let home = home();
     let end = deadline();
@@ -1026,7 +1026,7 @@ async fn a_waker_that_panics_at_the_gate_keeps_nobody_out() {
             self.0.store(true, SeqCst);
         }
     }
-    let pool = Pool::new(&Config::default());
+    let pool = Pool::new(&Config::default(), ClientPurpose::Application);
     let (a, home, end) = (key("a.test"), home(), deadline());
     let checkout = || Box::pin(pool.checkout(&a, Protocol::Http2, Shared, &home, 0, &end));
     let dial = checkout().await.unwrap();
@@ -1053,7 +1053,7 @@ async fn a_waker_that_panics_at_the_gate_keeps_nobody_out() {
 async fn a_panic_with_the_pool_costs_nobody_else_a_connection() {
     let mut cfg = Config::default();
     cfg.limits.connections = 1;
-    let pool = Pool::new(&cfg);
+    let pool = Pool::new(&cfg, ClientPurpose::Application);
     let (a, home, end) = (key("a.test"), home(), deadline());
     let checkout = || pool.checkout(&a, Protocol::Http1, Shared, &home, 0, &end);
     let Checkout::Dial(ticket) = checkout().await.unwrap() else {
@@ -1108,7 +1108,7 @@ async fn a_dial_error_drops_with_the_gate_open_as_soon_as_nobody_waits() {
         let mut cfg = Config::default();
         cfg.limits.origins = 1;
         cfg.limits.connections = 1;
-        let pool = Pool::new(&cfg);
+        let pool = Pool::new(&cfg, ClientPurpose::Application);
         let late = |key, open| Late {
             pool: Arc::clone(&pool),
             key,
@@ -1162,7 +1162,7 @@ async fn checkin_reuses_only_matching_partitions_and_releases_idle_capacity() {
         };
         cfg.limits.origins = origins;
         cfg.limits.connections = 1;
-        let pool = Pool::new(&cfg);
+        let pool = Pool::new(&cfg, ClientPurpose::Application);
         let (a, b) = (key("a.test"), key("b.test"));
         let home = home();
         let end = deadline();

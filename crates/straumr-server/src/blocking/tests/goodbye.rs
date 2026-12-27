@@ -87,6 +87,7 @@ fn a_goodbye_to_a_client_that_has_left_is_no_failure() {
 fn only_its_own_time_ends_a_connection_that_discards() {
     /// Moves on between a read and whoever asks for the time next but one.
     struct Later(std::sync::atomic::AtomicUsize);
+    // own clock: it moves the one of the thread, which the stream here waits on.
     impl Clock for Later {
         fn now(&self) -> Instant {
             let asked = &self.0;

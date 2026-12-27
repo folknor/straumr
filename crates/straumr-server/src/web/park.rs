@@ -10,16 +10,17 @@ use crate::{
     ListenerEvent, Streak, WaitsFor,
     blocking::endpoint::{Bell, Endpoint},
     events::{Failing, Hold, WeakSink},
+    locks::{RungLock, TableLock},
     time::Deadline,
 };
 use std::task::{Wake, Waker};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     io,
-    sync::{Arc, MutexGuard, Weak, mpsc},
+    sync::{Arc, Weak, mpsc},
     time::{Duration, Instant},
 };
-use straumr_base::{Lock, Signal, panics::contain};
+use straumr_base::{RankedGuard, Signal, nothing_locked, panics::contain};
 use straumr_time::{Clock, Timer};
 
 /// Why a parked connection runs again.
@@ -241,7 +242,7 @@ pub(crate) struct Poller {
     threads: Threads,
     retry: Duration,
     sys: sys::Sys,
-    table: Lock<Table>,
+    table: TableLock<Table>,
     rung: Rung,
 }
 
@@ -249,9 +250,9 @@ pub(crate) struct Poller {
 /// the bell does from the wait. It stays rung too until somebody has seen it. Its lock
 /// is the innermost, and is held for nothing else.
 #[derive(Default)]
-struct Rung(Lock<bool>, Signal);
+struct Rung(RungLock<bool>, Signal);
 impl Rung {
-    fn lock(&self) -> MutexGuard<'_, bool> {
+    fn lock(&self) -> RankedGuard<'_, bool> {
         self.0.lock()
     }
     fn ring(&self) {
@@ -290,7 +291,7 @@ impl Poller {
             threads,
             retry: straumr_time::wait_step(retry),
             sys: sys::Sys::new()?,
-            table: Lock::default(),
+            table: TableLock::default(),
             rung: Rung::default(),
         }))
     }
@@ -321,7 +322,7 @@ impl Poller {
 
     /// Do not ask the clock under this: it is the application's, and may stop
     /// the server right there, which comes back here to say so.
-    fn table(&self) -> MutexGuard<'_, Table> {
+    fn table(&self) -> RankedGuard<'_, Table> {
         self.table.lock()
     }
 
@@ -332,6 +333,7 @@ impl Poller {
     }
 
     fn now(&self) -> Now {
+        nothing_locked();
         Now {
             clock: self.clock.now(),
             // real-time: for what the system does not tell of.
@@ -619,9 +621,9 @@ impl Poller {
     /// Not to panic again and again. Only the end cuts it short, for a clock may
     /// have rung as well.
     fn pause(&self) {
-        const PAUSE: Duration = Duration::from_millis(100);
+        let pause = self.retry.min(crate::tuning::web::POLLER_PAUSE);
         // real-time: it is the clock that has failed.
-        let end = Deadline::after(Instant::now(), self.retry.min(PAUSE));
+        let end = Deadline::after(Instant::now(), pause);
         loop {
             self.rung.clear();
             // real-time: as above.

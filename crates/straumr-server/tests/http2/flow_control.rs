@@ -33,7 +33,7 @@ fn a_stream_that_is_not_read_holds_up_no_other() {
         );
         let next = client.get("/");
         assert_eq!(client.wait(next).status, 200);
-        (server.stop)();
+        server.stop();
         client.dismissed();
         let events = server.finish();
         assert!(events.is_empty(), "{events:?}");
@@ -47,7 +47,7 @@ fn a_client_that_takes_nothing_is_cut_off() {
         let server = start_with(at, app(), |setup| {
             setup.config.transport.write_timeout = MOMENT;
         });
-        let socket = Peer::connect_with_buffer(server.addr, 1 << 14, TIME);
+        let socket = Peer::connect_with_buffer(server.addr, 1 << 14, patience());
         let stream = server.stream_on(socket, &[b"h2", b"http/1.1"]);
         let mut client = Client::new(
             stream,
@@ -75,7 +75,7 @@ fn a_client_that_takes_nothing_is_cut_off() {
 fn a_slow_client_gets_all_of_it() {
     everywhere(|at| {
         let server = start(at, app());
-        let socket = Peer::connect_with_buffer(server.addr, 1 << 14, TIME);
+        let socket = Peer::connect_with_buffer(server.addr, 1 << 14, patience());
         let stream = server.stream_on(socket, &[b"h2", b"http/1.1"]);
         let config = conn::Config::default()
             .try_stream_window(1 << 30)
@@ -128,7 +128,7 @@ fn a_slow_client_gets_all_of_it_from_a_server_that_stops() {
                 !client.on(large[0]).body.is_empty()
                     && large.iter().all(|&stream| client.on(stream).status != 0)
             });
-            (server.stop)();
+            server.stop();
             read_slowly(&mut client, &large);
             client.dismissed();
             let events = server.finish();
@@ -142,14 +142,14 @@ fn a_slow_client_gets_all_of_it_before_it_makes_room() {
     everywhere(|at| {
         let server = start_with(at, app(), |setup| {
             setup.admission.max_connections = 1;
-            setup.admission.admission_timeout = TIME;
+            setup.admission.admission_timeout = BEYOND;
         });
         let mut old = slow_client(&server, conn::Config::default());
         let large = [old.get("/large")];
         old.until(|client| !client.on(large[0]).body.is_empty());
         let addr = server.addr;
         let next = thread::spawn(move || {
-            let mut socket = Peer::connect(addr, TIME);
+            let mut socket = Peer::connect(addr, patience());
             let _sent = socket.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
             let _end = socket.read_to_end(&mut Vec::new());
         });
@@ -239,7 +239,7 @@ fn uploads_that_wait_for_a_place_leave_room_for_the_one_that_has_it() {
         let server = start(at, app);
         let mut client = server.client();
         let first = client.post("/one");
-        seen.recv_timeout(TIME).unwrap();
+        seen.recv_timeout(patience()).unwrap();
         // The windows of the server are known by then.
         let get = client.get("/");
         client.wait(get);
@@ -273,7 +273,7 @@ fn uploads_that_wait_for_a_place_leave_room_for_the_one_that_has_it() {
         for stream in waiting {
             assert_eq!(client.on(stream).body, want.as_bytes());
         }
-        (server.stop)();
+        server.stop();
         client.dismissed();
         let events = server.finish();
         assert!(events.is_empty(), "{events:?}");
@@ -332,7 +332,7 @@ fn uploads_beyond_the_queue_are_refused_before_they_are_sent() {
                 break;
             }
             turned_away += 1;
-            assert!(start.elapsed() < TIME, "its room is not given back");
+            assert!(start.elapsed() < patience(), "its room is not given back");
         }
         drop(client);
         // One for each stream, whatever else goes on beside it.

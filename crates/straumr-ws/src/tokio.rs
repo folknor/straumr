@@ -122,13 +122,13 @@ use std::{
     mem::MaybeUninit,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     pin::{Pin, pin},
-    sync::{Arc, MutexGuard},
+    sync::Arc,
     task::{Context, Poll, Wake, Waker, ready},
     time::{Duration, Instant},
 };
 use straumr_base::{
-    Lock,
-    panics::{contain, discard, run_both},
+    RankedGuard, nothing_locked,
+    panics::{contain, discard, let_go, run_both, waker_of},
 };
 
 use ::tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -139,6 +139,7 @@ pub use straumr_time::UnixStream;
 use straumr_time::{Asked, Clock, Deadline, Sleep, ask};
 use sync_wrapper::SyncWrapper;
 
+use crate::locks::{ParkedLock, SlotsLock};
 use crate::reports::Reports;
 use crate::{
     AcceptPolicy, ClientHandshake, Limits, Role, State, Stats,
@@ -295,12 +296,15 @@ impl<S> Core<S> {
             // Nothing depends on the time any more.
             return Duration::ZERO;
         }
+        nothing_locked();
         elapsed(self.start, self.clock.now())
     }
 
     // A single Cutoff::wait would hide intermediate wakes. At each step
     // either half can be the one polling and either deadline can be due.
     fn poll_sleep(&mut self, at: Option<Millis>, turn: &mut Turn<'_, '_>) -> Poll<()> {
+        // The clock and its sleep, which is polled or dropped.
+        nothing_locked();
         let (own, other) = (turn.side.index(), turn.side.other().index());
         self.wanted[own] = at.and_then(|ms| {
             Deadline::after(self.start, Duration::from_millis(ms.as_u64())).instant()
@@ -1189,6 +1193,7 @@ fn observer_can_access_the_other_half_after_a_turn() {
     }
     type Other = SendHalf<Join<Nested, DuplexStream>>;
     struct Inspect;
+    // own clock: it looks from inside each reading, sleep and drop.
     impl Clock for Inspect {
         fn now(&self) -> Instant {
             inspect();

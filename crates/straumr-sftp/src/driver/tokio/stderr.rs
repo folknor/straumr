@@ -1,8 +1,8 @@
 //! Collecting the standard error of a process.
 
+use crate::locks::KnownLock;
 use std::io;
 use std::sync::Arc;
-use straumr_base::Lock;
 
 use ::tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -14,7 +14,10 @@ use crate::process::ProcessFailure;
 /// read is followed by a turn for the others, for the limits of the session and for an
 /// abort of this task. Tokio's own budget would let many reads pass before that, and
 /// what is read can hold thousands of lines to look at.
-pub(super) async fn collect(mut stderr: impl AsyncRead + Unpin, tail: Arc<Lock<ProcessFailure>>) {
+pub(super) async fn collect(
+    mut stderr: impl AsyncRead + Unpin,
+    tail: Arc<KnownLock<ProcessFailure>>,
+) {
     let mut buf = [0; crate::limits::STDERR_BUFFER];
     loop {
         let read = stderr.read(&mut buf).await;
@@ -133,9 +136,9 @@ mod tests {
 
     const LINES: &[u8] = b"\n\n\n\nmore\n\n\n\n";
 
-    fn state() -> Arc<Lock<ProcessFailure>> {
+    fn state() -> Arc<KnownLock<ProcessFailure>> {
         let login = Some(Login::new(true, true, false));
-        Arc::new(Lock::new(ProcessFailure::new(1, true, login)))
+        Arc::new(KnownLock::new(ProcessFailure::new(1, true, login)))
     }
 
     #[test]

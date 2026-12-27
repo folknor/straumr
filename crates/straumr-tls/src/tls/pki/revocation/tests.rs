@@ -43,10 +43,7 @@ fn crl_revokes_leaf_serial() {
     store.add_der(root.to_der().to_vec()).unwrap();
 
     // Build a CRL that revokes serial 42.
-    let signer_key = straumr_crypto::rsa::RsaPrivateKey::from_pkcs1_pem(include_str!(
-        "../../../../../straumr-crypto/testdata/rsa2048_test_a.pem"
-    ))
-    .unwrap();
+    let signer_key = rsa_test_key_a();
     let signer = CertSigner::Rsa(&signer_key);
     let mut b = CrlBuilder::new(
         &ca_name,
@@ -376,10 +373,7 @@ fn expired_crl_fails_closed() {
     let mut store = RootCertStore::new();
     store.add_der(root.to_der().to_vec()).unwrap();
 
-    let signer_key = straumr_crypto::rsa::RsaPrivateKey::from_pkcs1_pem(include_str!(
-        "../../../../../straumr-crypto/testdata/rsa2048_test_a.pem"
-    ))
-    .unwrap();
+    let signer_key = rsa_test_key_a();
     let signer = CertSigner::Rsa(&signer_key);
     // CRL window: 2024-01-01 .. 2024-12-31. We verify at `now =
     // 2026-01-01`, which is past nextUpdate ⇒ the CRL is treated as
@@ -456,10 +450,7 @@ fn crl_signed_by_wrong_key_fails_closed() {
 
     // CRL signed by the OTHER key, not the CA. contains_serial would say
     // true, but the signature won't verify under the CA.
-    let bogus_signer_key = straumr_crypto::rsa::RsaPrivateKey::from_pkcs1_pem(include_str!(
-        "../../../../../straumr-crypto/testdata/rsa2048_test_b.pem"
-    ))
-    .unwrap();
+    let bogus_signer_key = rsa_test_key_b();
     let bogus_signer = CertSigner::Rsa(&bogus_signer_key);
     let mut b = CrlBuilder::new(
         &ca_name,

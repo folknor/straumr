@@ -17,6 +17,7 @@ mod handshake;
 mod host;
 #[cfg(feature = "http-connector")]
 mod http;
+mod locks;
 mod logins;
 mod network;
 mod pac;

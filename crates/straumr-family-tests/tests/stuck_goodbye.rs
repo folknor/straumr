@@ -12,10 +12,10 @@ use std::{
     task::{Context, Poll},
 };
 use straumr_http::{Client, Config, ProtocolPolicy, Request, TlsPolicy};
+use straumr_test_tls::ServerCertificate;
 use straumr_tls::{
     TlsStream,
-    tls::{Connection, Identity, ProtocolVersion, ServerConfig, ServerPolicy, SigningKey, Trust},
-    x509::{Certificate, Time, Validity},
+    tls::{Connection, ProtocolVersion, ServerConfig, ServerPolicy, Trust},
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 
@@ -65,12 +65,7 @@ impl futures_lite::AsyncWrite for Near {
 }
 
 fn server() -> Connection {
-    let valid = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2045, 1, 1, 0, 0, 0),
-    );
-    let (cert, key) = Certificate::loopback_server(&valid, &[]).unwrap();
-    let identity = Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap();
+    let identity = ServerCertificate::loopback(&[]).identity();
     let policy = ServerPolicy::public().versions(&[ProtocolVersion::TLSv1_2]);
     Connection::server(&ServerConfig::builder(policy, identity).build().unwrap())
 }

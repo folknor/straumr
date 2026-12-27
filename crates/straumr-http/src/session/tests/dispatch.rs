@@ -346,9 +346,10 @@ fn multiplexed_uploads_track_each_request_past_the_preface() {
     let mut cfg = Config::default();
     cfg.limits.h2_streams = 40;
     let cfg = Settings::new(cfg).unwrap();
-    let wire = http2::H2Engine::new(&cfg, now);
+    let wire = http2::H2Engine::new(&cfg, connection(), now);
     let prefix = wire.output().len();
-    let (entry, first, _line) = Entry::open(1, Protocol::Http1, wire.limit(), None, None);
+    let (entry, first, _line) =
+        Entry::open(connection(), Protocol::Http1, wire.limit(), None, None);
     let mut pump = Session::new(wire, Arc::new(cfg), entry.capacity());
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let mut readers = Vec::new();

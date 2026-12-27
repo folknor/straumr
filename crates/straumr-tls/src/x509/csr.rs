@@ -346,7 +346,7 @@ impl CertificationRequest {
 mod tests {
     use super::*;
     use crate::x509::fault::{ExtensionsRule, NameRule, TextName};
-    use crate::x509::{Certificate, DistinguishedName, Time, Validity};
+    use crate::x509::{Certificate, DistinguishedName};
     use straumr_crypto::der::OidBuf;
     use straumr_crypto::ec::EcdsaPrivateKey;
 
@@ -596,10 +596,7 @@ mod tests {
     }
 
     fn issue(signer: &CertSigner, csr: &CertificationRequest) -> Result<Certificate, Error> {
-        let validity = Validity::new(
-            Time::utc(2024, 1, 1, 0, 0, 0),
-            Time::utc(2034, 1, 1, 0, 0, 0),
-        );
+        let validity = crate::test_dates::validity();
         let issuer = DistinguishedName::common_name("Issuing CA");
         Certificate::issue_from_csr(
             signer,
@@ -951,9 +948,7 @@ mod tests {
     #[test]
     fn pss_signed_csr_verifies_under_its_parameters() {
         use straumr_crypto::keys::{AnyPublicKey, PssParams, PssRestriction};
-        use straumr_crypto::rsa::RsaPrivateKey;
-        let key = RsaPrivateKey::from_pkcs1_der(&crate::test_util::rsa_test_key_a().to_pkcs1_der())
-            .unwrap();
+        let key = crate::test_util::rsa_test_key_a();
         for hash in [
             straumr_crypto::hash::HashId::Sha256,
             straumr_crypto::hash::HashId::Sha384,
@@ -988,10 +983,7 @@ mod tests {
             let ca_key = ec_signer_key();
             let ca_signer = CertSigner::Ecdsa(&ca_key);
             let ca_name = DistinguishedName::common_name("Issuing CA");
-            let validity = Validity::new(
-                Time::utc(2024, 1, 1, 0, 0, 0),
-                Time::utc(2034, 1, 1, 0, 0, 0),
-            );
+            let validity = crate::test_dates::validity();
             let cert = Certificate::issue_from_csr(
                 &ca_signer,
                 &ca_name,
@@ -1050,10 +1042,7 @@ mod tests {
             .concat(),
         ))
         .unwrap();
-        let validity = Validity::new(
-            Time::utc(2024, 1, 1, 0, 0, 0),
-            Time::utc(2034, 1, 1, 0, 0, 0),
-        );
+        let validity = crate::test_dates::validity();
         let issuer = DistinguishedName::common_name("Issuing CA");
         let cert = Certificate::issue_from_csr(
             &signer,
@@ -1089,10 +1078,7 @@ mod tests {
             EcdsaPrivateKey::try_generate(straumr_crypto::ec::CurveId::P384, &mut rng).unwrap();
         let ca_signer = CertSigner::Ecdsa(&ca_key);
         let ca_name = DistinguishedName::common_name("Issuing CA");
-        let validity = Validity::new(
-            Time::utc(2024, 1, 1, 0, 0, 0),
-            Time::utc(2034, 1, 1, 0, 0, 0),
-        );
+        let validity = crate::test_dates::validity();
 
         let cert = Certificate::issue_from_csr(
             &ca_signer,

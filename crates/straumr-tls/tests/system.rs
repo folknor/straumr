@@ -1,12 +1,15 @@
 //! SystemTrust in real handshakes. The same tests run on every platform.
 #![cfg(feature = "system-trust")]
+#[path = "support/trust.rs"]
+mod trust;
+
 use std::{
     io::{self, Read, Write},
     net::TcpListener,
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
-use straumr_test_support::{Peer, on_test_machine};
+use straumr_test_support::{Peer, on_test_machine, patience};
 use straumr_tls::{
     SystemTrust, TlsStream,
     tls::{
@@ -15,10 +18,7 @@ use straumr_tls::{
     },
     x509::{Certificate, Time, Validity},
 };
-
-include!("support/trust.rs");
-
-const LIMIT: Duration = Duration::from_secs(60);
+use trust::test_trust;
 
 /// A server for one connection, with a fresh self-signed certificate.
 fn serve() -> (u16, Vec<u8>, thread::JoinHandle<()>) {
@@ -27,14 +27,8 @@ fn serve() -> (u16, Vec<u8>, thread::JoinHandle<()>) {
 fn serve_on(address: &str) -> (u16, Vec<u8>, thread::JoinHandle<()>) {
     // Short-lived and marked for servers, or macOS finds more wrong with it
     // than the root and the name.
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let valid = Validity::new(
-        Time::from_unix(now - 86_400),
-        Time::from_unix(now + 90 * 86_400),
-    );
+    let (from, until) = straumr_test_support::recent_validity();
+    let valid = Validity::new(Time::from_unix(from), Time::from_unix(until));
     let (cert, key) = Certificate::loopback_server(&valid, &["localhost"]).unwrap();
     let key = SigningKey::Ecdsa(key);
     let der = cert.to_der().to_vec();
@@ -47,18 +41,13 @@ fn serve_on(address: &str) -> (u16, Vec<u8>, thread::JoinHandle<()>) {
     let listener = TcpListener::bind((address, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let peer = thread::spawn(move || {
-        let socket = Peer::accept(&listener, LIMIT);
+        let socket = Peer::accept(&listener, 6 * patience());
         // The client may refuse.
         let Ok(mut tls) = TlsStream::new(socket, Connection::server(&config)) else {
             return;
         };
-        let mut request = Vec::new();
-        while !request.ends_with(b"\r\n\r\n") {
-            let mut byte = [0];
-            if tls.read_exact(&mut byte).is_err() {
-                return;
-            }
-            request.push(byte[0]);
+        if !straumr_test_support::head_so_far(&mut tls).ends_with(b"\r\n\r\n") {
+            return;
         }
         tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
             .unwrap();
@@ -101,7 +90,7 @@ fn system_handshakes() {
                 let policy = ClientPolicy::public().versions(&[version]);
                 let config = ClientConfig::builder(policy, trust);
                 let config = config.server_name(name).build().unwrap();
-                let socket = Peer::connect(("127.0.0.1", port), LIMIT);
+                let socket = Peer::connect(("127.0.0.1", port), 6 * patience());
                 match TlsStream::new(socket, Connection::client(&config).unwrap()) {
                     Ok(mut tls) => {
                         assert_eq!(refusal, None);

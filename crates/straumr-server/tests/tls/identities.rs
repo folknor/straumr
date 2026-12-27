@@ -4,14 +4,8 @@ use super::*;
 /// no way to ask it.
 #[test]
 fn a_local_signer_serves_every_listener() {
-    use straumr_tls::{
-        tls::LocalSigner,
-        x509::{Certificate, Time, Validity},
-    };
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2044, 1, 1, 0, 0, 0),
-    );
+    use straumr_tls::{tls::LocalSigner, x509::Certificate};
+    let validity = straumr_test_tls::validity();
     let (leaf, key) = Certificate::loopback_server(&validity, &["localhost"]).unwrap();
     let id = Identity::from_pem(&leaf.to_pem(), &key.to_pkcs8_pem()).unwrap();
     let signer = LocalSigner::new(SigningKey::Ecdsa(key));
@@ -24,10 +18,10 @@ fn a_local_signer_serves_every_listener() {
         .build()
         .unwrap();
     for kind in ALL {
-        let server = start(kind, Acceptor::with_config(&config).unwrap(), TIME, 8);
+        let server = start(kind, Acceptor::with_config(&config).unwrap(), BEYOND, 8);
         let out = ask(&mut connect(server.addr, trust(&id)).unwrap());
         assert!(out.ends_with(&format!("{TLSv1_3:?}")), "{kind:?}: {out}");
-        assert!(connect(server.addr, trust_under(only(TLSv1_2), &id)).is_err());
+        assert!(connect(server.addr, support::trusting(only(TLSv1_2), &id)).is_err());
         server.finish();
     }
 }
@@ -121,11 +115,8 @@ fn device(
     signs: bool,
     descriptor: bool,
 ) -> (straumr_tls::tls::Identity, Identity, mpsc::Receiver<bool>) {
-    use straumr_tls::x509::{Certificate, Time, Validity};
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2044, 1, 1, 0, 0, 0),
-    );
+    use straumr_tls::x509::Certificate;
+    let validity = straumr_test_tls::validity();
     let (leaf, key) = Certificate::loopback_server(&validity, &["localhost"]).unwrap();
     let id = Identity::from_pem(&leaf.to_pem(), &key.to_pkcs8_pem()).unwrap();
     let (said, heard) = mpsc::channel();
@@ -145,7 +136,7 @@ fn a_device_signs_on_every_listener() {
     for kind in ALL {
         for descriptor in [false, true] {
             let (acceptor, id, _heard) = with_device(true, descriptor);
-            let server = start(kind, acceptor, TIME, 8);
+            let server = start(kind, acceptor, BEYOND, 8);
             ask(&mut connect(server.addr, trust(&id)).unwrap());
             server.finish();
         }
@@ -169,31 +160,31 @@ fn a_device_that_does_not_sign_holds_no_listener() {
                 let (acceptor, id, heard) = with_device(false, descriptor);
                 let budget = match over {
                     Over::Time => Duration::from_millis(300),
-                    _ => Duration::from_secs(60),
+                    _ => BEYOND,
                 };
                 let server = start(kind, acceptor, budget, 1);
                 let mut peer = tcp(server.addr);
                 let mut client = Connection::client(&trust(&id).build().unwrap()).unwrap();
                 peer.write_all(&client.pop()).unwrap();
-                assert!(heard.recv_timeout(TIME).unwrap());
+                assert!(heard.recv_timeout(patience()).unwrap());
                 let since = Instant::now();
                 let mut server = Some(server);
                 match over {
                     Over::Fin => peer.shutdown(std::net::Shutdown::Write).unwrap(),
                     Over::Alert => peer.write_all(&[21, 3, 3, 0, 2, 2, 40]).unwrap(),
                     Over::Time => {}
-                    Over::Stop => (server.as_ref().unwrap().stop)(),
+                    Over::Stop => server.as_ref().unwrap().stop(),
                 }
                 let what = format!("{kind:?} {descriptor} {over:?}");
-                let left = heard.recv_timeout(TIME);
+                let left = heard.recv_timeout(patience());
                 assert_eq!(left, Ok(false), "{what}");
-                assert!(since.elapsed() < Duration::from_secs(2), "{what}");
+                assert!(since.elapsed() < PROMPT, "{what}");
                 if over != Over::Stop {
                     // The only place is another client's now.
                     let mut next = tcp(server.as_ref().unwrap().addr);
                     let mut client = Connection::client(&trust(&id).build().unwrap()).unwrap();
                     next.write_all(&client.pop()).unwrap();
-                    assert!(heard.recv_timeout(TIME).unwrap(), "{what}");
+                    assert!(heard.recv_timeout(patience()).unwrap(), "{what}");
                     drop(next);
                 }
                 server.take().unwrap().finish();
@@ -207,7 +198,7 @@ fn swap_affects_only_later_handshakes() {
     for kind in ALL {
         let (old, new) = (identity(), identity());
         let acceptor = Acceptor::new(old.clone()).unwrap();
-        let server = start(kind, acceptor.clone(), TIME, 8);
+        let server = start(kind, acceptor.clone(), BEYOND, 8);
         let mut open = connect(server.addr, trust(&old)).unwrap();
         ask(&mut open);
         acceptor.set_identity(new.clone()).unwrap();
@@ -220,7 +211,7 @@ fn swap_affects_only_later_handshakes() {
 
 fn signed_once(heard: &mpsc::Receiver<bool>) {
     for asked in [true, false] {
-        assert_eq!(heard.recv_timeout(TIME), Ok(asked));
+        assert_eq!(heard.recv_timeout(patience()), Ok(asked));
     }
 }
 
@@ -230,7 +221,7 @@ fn a_device_takes_over_while_the_server_runs() {
     for kind in ALL {
         let mut old = identity();
         let acceptor = Acceptor::new(old.clone()).unwrap();
-        let server = start(kind, acceptor.clone(), TIME, 8);
+        let server = start(kind, acceptor.clone(), BEYOND, 8);
         for _ in 0..2 {
             let mut open = connect(server.addr, trust(&old)).unwrap();
             ask(&mut open);
@@ -259,7 +250,7 @@ fn a_staple_is_renewed_under_the_same_device() {
     let key = EcdsaPrivateKey::try_generate(CurveId::P384, &mut OsRng).unwrap();
     for kind in ALL {
         let (acceptor, id, heard) = with_device(true, false);
-        let server = start(kind, acceptor.clone(), TIME, 8);
+        let server = start(kind, acceptor.clone(), BEYOND, 8);
         let stapled = || {
             let trust = Trust::dangerously_accept_invalid_certificates();
             let client = ClientConfig::builder(ClientPolicy::public(), trust);
@@ -301,13 +292,10 @@ fn new_crls_count_for_clients_that_come_later() {
     };
     use straumr_tls::{
         tls::CrlStore,
-        x509::{CertSigner, Certificate, CrlBuilder, DistinguishedName, Time, Validity},
+        x509::{CertSigner, Certificate, CrlBuilder, DistinguishedName},
     };
-    let (from, until) = (
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2044, 1, 1, 0, 0, 0),
-    );
-    let validity = Validity::new(from, until);
+    let validity = straumr_test_tls::validity();
+    let (from, until) = (validity.not_before, validity.not_after);
     let key = || EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
     let (ca_key, client_key) = (key(), key());
     let ca_signer = CertSigner::Ecdsa(&ca_key);
@@ -347,9 +335,9 @@ fn new_crls_count_for_clients_that_come_later() {
             .build()
             .unwrap();
         let acceptor = Acceptor::with_config(&config).unwrap();
-        let server = start(kind, acceptor.clone(), TIME, 8);
+        let server = start(kind, acceptor.clone(), BEYOND, 8);
         // A TLS 1.2 client learns of the refusal in the handshake.
-        let client = || trust_under(only(TLSv1_2), &id).identity(own.clone());
+        let client = || support::trusting(only(TLSv1_2), &id).identity(own.clone());
         let mut open = connect(server.addr, client()).unwrap();
         assert!(ask(&mut open).contains("certs=1"));
 

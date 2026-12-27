@@ -26,7 +26,7 @@ fn break_off(socket: &mut straumr_test_support::Peer, end: End) {
     }
 }
 fn say(stream: &mut (impl Read + Write), reply: &[u8]) {
-    head(stream);
+    head_so_far(stream);
     stream.write_all(reply).unwrap();
     stream.flush().unwrap();
 }
@@ -44,7 +44,7 @@ fn breaking(replies: &'static [&'static [u8]], origin: Option<ServerConfig>, end
             for reply in replies {
                 say(&mut outer, reply);
             }
-            head(&mut outer);
+            head_so_far(&mut outer);
             return break_off(outer.get_mut(), end);
         };
         say(&mut outer, OPEN);

@@ -170,7 +170,7 @@ fn chunks_are_sent_while_the_source_waits() {
         })
         .await;
         let upload = sftp.upload(common::remote("/a"), InStep(arrived, 5));
-        let sent = tokio::time::timeout(Duration::from_secs(5), upload).await;
+        let sent = tokio::time::timeout(straumr_test_support::patience(), upload).await;
         assert_eq!(sent.unwrap().unwrap(), 5 * 32 * 1024);
     });
 }
@@ -199,7 +199,7 @@ fn a_later_waker_replaces_an_earlier_one() {
         let polled = std::future::poll_fn(|cx| Poll::Ready(stat.as_mut().poll(cx))).await;
         assert!(polled.is_pending());
         go.notify_one();
-        tokio::time::timeout(Duration::from_secs(2), stat)
+        tokio::time::timeout(straumr_test_support::patience(), stat)
             .await
             .unwrap()
             .unwrap();
@@ -217,7 +217,7 @@ fn a_lost_connection_ends_an_upload_that_waits_for_its_source() {
         // One chunk and a bit, then silence. The server hangs up on the chunk.
         writer.write_all(&pattern(40_000)).await.unwrap();
         let upload = sftp.upload(common::remote("/a"), source);
-        let result = tokio::time::timeout(Duration::from_secs(5), upload).await;
+        let result = tokio::time::timeout(straumr_test_support::patience(), upload).await;
         assert!(matches!(result.unwrap(), Err(Error::Closed(_))));
     });
 }

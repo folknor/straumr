@@ -1,42 +1,12 @@
 use super::*;
+use straumr_test_support::HandClock;
 
-#[derive(Clone)]
-struct ManualClock(Arc<Mutex<Time>>);
-
-struct Time {
-    now: std::time::Instant,
-    alarm: Option<(std::time::Instant, Waker)>,
-}
-
-impl ManualClock {
-    fn advance_to(&self, now: std::time::Instant) {
-        let mut time = self.0.lock().unwrap();
-        assert!(now >= time.now);
-        time.now = now;
-        if let Some((_, wake)) = time.alarm.take_if(|(at, _)| *at <= now) {
-            drop(time);
-            wake.wake();
-        }
-    }
-}
-
-impl Clock for ManualClock {
-    fn now(&self) -> std::time::Instant {
-        self.0.lock().unwrap().now
-    }
-
-    fn sleep_until(&self, at: std::time::Instant) -> Sleep {
-        let clock = self.clone();
-        Box::pin(poll_fn(move |cx| {
-            let mut time = clock.0.lock().unwrap();
-            if time.now >= at {
-                Poll::Ready(())
-            } else {
-                time.alarm = Some((at, cx.waker().clone()));
-                Poll::Pending
-            }
-        }))
-    }
+/// The end of the one sleep there is, as both halves share a timer.
+#[track_caller]
+fn alarm(clock: &HandClock) -> std::time::Instant {
+    let ends = clock.pending();
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    ends[0]
 }
 
 /// No Tokio timer or runtime. The sender outlives the receiver's earlier
@@ -44,10 +14,7 @@ impl Clock for ManualClock {
 #[test]
 fn test_async_split_uses_one_injected_clock() {
     let origin = std::time::Instant::now() + Duration::from_secs(3600);
-    let clock = ManualClock(Arc::new(Mutex::new(Time {
-        now: origin,
-        alarm: None,
-    })));
+    let clock = HandClock::at(origin);
     let stream = Eager::default();
     stream.set(|s| s.stuck_write = true);
     let conn = Connection::server().with_keepalive(
@@ -55,8 +22,7 @@ fn test_async_split_uses_one_injected_clock() {
             .with_ping_interval(straumr_ws::NonZeroDuration::new(Duration::from_secs(2)).unwrap()),
     );
     let (mut recv, mut send) =
-        WebSocket::from_upgraded_with_clock(stream.clone(), &[], conn, Arc::new(clock.clone()))
-            .split();
+        WebSocket::from_upgraded_with_clock(stream.clone(), &[], conn, clock.handle()).split();
     let reads = Arc::new(Count(AtomicUsize::new(0)));
     let writes = Arc::new(Count(AtomicUsize::new(0)));
     let reader = Waker::from(Arc::clone(&reads));
@@ -66,16 +32,16 @@ fn test_async_split_uses_one_injected_clock() {
     let mut receive = pin!(recv.recv());
     let mut close = pin!(send.close(CloseCode::NORMAL, ""));
     assert!(receive.as_mut().poll(&mut rx).is_pending());
-    clock.advance_to(origin + Duration::from_micros(1500));
+    clock.set(origin + Duration::from_micros(1500));
     assert!(close.as_mut().poll(&mut tx).is_pending());
     assert_eq!(reads.0.load(Ordering::SeqCst), 1);
-    clock.advance_to(origin + Duration::from_secs(2));
+    clock.set(origin + Duration::from_secs(2));
     assert_eq!(writes.0.load(Ordering::SeqCst), 1);
     assert!(close.as_mut().poll(&mut tx).is_pending());
     assert!(receive.as_mut().poll(&mut rx).is_pending());
-    clock.advance_to(origin + Duration::from_millis(5001));
+    clock.set(origin + Duration::from_millis(5001));
     assert_eq!(writes.0.load(Ordering::SeqCst), 1);
-    clock.advance_to(origin + Duration::from_millis(5002));
+    clock.set(origin + Duration::from_millis(5002));
     assert_eq!(writes.0.load(Ordering::SeqCst), 2);
     assert_eq!(reads.0.load(Ordering::SeqCst), 2);
     stream.0.lock().unwrap().stuck_write = false;
@@ -97,11 +63,7 @@ fn test_async_split_uses_one_injected_clock() {
 fn test_async_distant_deadline_is_waited_for_in_steps() {
     const DAY: Duration = straumr_time::MAX_WAIT;
     let origin = std::time::Instant::now();
-    let clock = ManualClock(Arc::new(Mutex::new(Time {
-        now: origin,
-        alarm: None,
-    })));
-    let armed = || clock.0.lock().unwrap().alarm.as_ref().map(|(at, _)| *at);
+    let clock = HandClock::at(origin);
     let stream = Eager::default();
     stream.set(|s| s.stuck_write = true);
     let conn = Connection::server().with_keepalive(
@@ -112,24 +74,23 @@ fn test_async_distant_deadline_is_waited_for_in_steps() {
             .with_close_timeout(DAY * 3),
     );
     let (mut recv, mut send) =
-        WebSocket::from_upgraded_with_clock(stream.clone(), &[], conn, Arc::new(clock.clone()))
-            .split();
+        WebSocket::from_upgraded_with_clock(stream.clone(), &[], conn, clock.handle()).split();
     let count = Arc::new(Count(AtomicUsize::new(0)));
     let wake = Waker::from(Arc::clone(&count));
     let mut cx = Context::from_waker(&wake);
     let sender = Waker::from(Arc::new(Count(AtomicUsize::new(0))));
     let mut receive = pin!(recv.recv());
     assert!(receive.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(armed(), Some(origin + DAY));
+    assert_eq!(alarm(&clock), origin + DAY);
 
-    clock.advance_to(origin + DAY);
+    clock.set(origin + DAY);
     assert_eq!(count.0.load(Ordering::SeqCst), 1);
     assert!(receive.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(armed(), Some(origin + DAY * 2));
-    clock.advance_to(origin + DAY * 2);
+    assert_eq!(alarm(&clock), origin + DAY * 2);
+    clock.set(origin + DAY * 2);
     assert!(receive.as_mut().poll(&mut cx).is_pending());
     let ping = origin + DAY * 2 + Duration::from_secs(60);
-    assert_eq!(armed(), Some(ping));
+    assert_eq!(alarm(&clock), ping);
     {
         // The step of a half that then gives up is still the other's timer.
         let mut close = pin!(send.close(CloseCode::NORMAL, ""));
@@ -141,15 +102,15 @@ fn test_async_distant_deadline_is_waited_for_in_steps() {
     assert!(receive.as_mut().poll(&mut cx).is_pending());
     let mut woken = count.0.load(Ordering::SeqCst);
     for at in [ping, ping + DAY, ping + DAY * 2] {
-        assert_eq!(armed(), Some(at));
-        clock.advance_to(at);
+        assert_eq!(alarm(&clock), at);
+        clock.set(at);
         woken += 1;
         assert_eq!(count.0.load(Ordering::SeqCst), woken);
         assert!(receive.as_mut().poll(&mut cx).is_pending());
     }
-    let end = armed().unwrap();
+    let end = alarm(&clock);
     assert!(end >= origin + DAY * 5 && end <= origin + DAY * 5 + Duration::from_millis(1));
-    clock.advance_to(end);
+    clock.set(end);
     assert_eq!(count.0.load(Ordering::SeqCst), woken + 1);
     assert!(matches!(
         receive.as_mut().poll(&mut cx),
@@ -161,23 +122,8 @@ fn test_async_distant_deadline_is_waited_for_in_steps() {
 /// next poll of the other one lets its timer go.
 #[test]
 fn test_async_dropped_half_or_call_takes_its_timer_along() {
-    /// Sleeps are ready at once and move the time.
-    #[derive(Clone)]
-    struct Leaping(Arc<Mutex<(std::time::Instant, usize)>>);
-    impl Clock for Leaping {
-        fn now(&self) -> std::time::Instant {
-            self.0.lock().unwrap().0
-        }
-        fn sleep_until(&self, at: std::time::Instant) -> Sleep {
-            let mut state = self.0.lock().unwrap();
-            state.0 = at;
-            state.1 += 1;
-            Box::pin(std::future::ready(()))
-        }
-    }
     for keep_half in [false, true] {
-        let clock = Leaping(Arc::new(Mutex::new((std::time::Instant::now(), 0))));
-        let armed = || clock.0.lock().unwrap().1;
+        let clock = HandClock::leaping();
         let stream = Eager::default();
         stream.set(|s| s.stuck_write = true);
         let huge = Duration::MAX - Duration::from_nanos(1);
@@ -185,20 +131,19 @@ fn test_async_dropped_half_or_call_takes_its_timer_along() {
             Keepalive::new().with_ping_interval(straumr_ws::NonZeroDuration::new(huge).unwrap()),
         );
         let (mut recv, mut send) =
-            WebSocket::from_upgraded_with_clock(stream.clone(), &[], conn, Arc::new(clock.clone()))
-                .split();
+            WebSocket::from_upgraded_with_clock(stream.clone(), &[], conn, clock.handle()).split();
         let count = Arc::new(Count(AtomicUsize::new(0)));
         let wake = Waker::from(Arc::clone(&count));
         let mut cx = Context::from_waker(&wake);
         // One poll takes only so many steps on such a clock, and asks for more.
         assert!(pin!(recv.recv()).poll(&mut cx).is_pending());
-        let steps = armed();
+        let steps = clock.made();
         assert!((2..1000).contains(&steps), "{steps}");
         assert_eq!(count.0.load(Ordering::SeqCst), 1);
         let kept = keep_half.then_some(recv);
         let mut flush = pin!(send.send("held"));
         assert!(flush.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(armed(), steps);
+        assert_eq!(clock.made(), steps);
         assert_eq!(count.0.load(Ordering::SeqCst), 1);
         drop(kept);
     }
@@ -215,6 +160,7 @@ fn test_async_a_used_up_timer_does_not_strand_the_other_half() {
         idle: std::time::Instant,
         armed: Arc<()>,
     }
+    // own clock: a sleep moves it up to one time and no further.
     impl Clock for Passing {
         fn now(&self) -> std::time::Instant {
             *self.now.lock().unwrap()
@@ -293,6 +239,7 @@ fn test_async_halves_on_two_runtimes_have_one_time() {
 #[test]
 fn a_close_that_expires_while_arming_needs_no_timer_wake() {
     struct Slow(Mutex<std::time::Instant>);
+    // own clock: the time is over before the sleep says so.
     impl Clock for Slow {
         fn now(&self) -> std::time::Instant {
             *self.0.lock().unwrap()
@@ -321,20 +268,17 @@ fn a_finite_close_timeout_stops_at_the_end_of_the_clock() {
     )
     .instant()
     .unwrap();
-    let clock = ManualClock(Arc::new(Mutex::new(Time {
-        now: last - Duration::from_secs(1),
-        alarm: None,
-    })));
+    let clock = HandClock::at(last - Duration::from_secs(1));
     let stream = Eager::default();
     stream.set(|s| s.stuck_write = true);
     let conn = Connection::server()
         .with_keepalive(Keepalive::new().with_close_timeout(Duration::from_secs(2)));
-    let mut ws = WebSocket::from_upgraded_with_clock(stream, &[], conn, Arc::new(clock.clone()));
+    let mut ws = WebSocket::from_upgraded_with_clock(stream, &[], conn, clock.handle());
     let mut close = pin!(ws.close(CloseCode::NORMAL, ""));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(close.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(clock.0.lock().unwrap().alarm.as_ref().unwrap().0, last);
-    clock.advance_to(last);
+    assert_eq!(alarm(&clock), last);
+    clock.set(last);
     assert!(matches!(
         close.as_mut().poll(&mut cx),
         Poll::Ready(Err(Error::Protocol(WsError::CloseTimeout)))
@@ -727,14 +671,10 @@ fn test_async_sender_that_runs_out_of_time_wakes_the_receiver() {
     use straumr_ws::State;
     let second = Duration::from_secs(1);
     let split = |stuck: fn(&mut EagerState), conn: Connection| {
-        let clock = ManualClock(Arc::new(Mutex::new(Time {
-            now: std::time::Instant::now(),
-            alarm: None,
-        })));
+        let clock = HandClock::new();
         let stream = Eager::default();
         stream.set(stuck);
-        let handle = Arc::new(clock.clone());
-        let halves = WebSocket::from_upgraded_with_clock(stream, &[], conn, handle).split();
+        let halves = WebSocket::from_upgraded_with_clock(stream, &[], conn, clock.handle()).split();
         (halves, clock)
     };
     let wakes = Arc::new(Count(AtomicUsize::new(0)));
@@ -749,7 +689,7 @@ fn test_async_sender_that_runs_out_of_time_wakes_the_receiver() {
         let mut sending = pin!(send.send("x"));
         assert!(sending.as_mut().poll(&mut idle).is_pending());
         assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
-        clock.0.lock().unwrap().now += second;
+        clock.slip(second);
         assert!(matches!(
             sending.as_mut().poll(&mut idle),
             Poll::Ready(Err(Error::Protocol(WsError::WriteTimeout)))
@@ -769,7 +709,7 @@ fn test_async_sender_that_runs_out_of_time_wakes_the_receiver() {
     let ((mut recv, mut send), clock) = split(stuck, conn);
     assert!(pin!(recv.recv()).poll(&mut cx).is_pending());
     assert_eq!(recv.state(), State::Closed);
-    clock.0.lock().unwrap().now += second;
+    clock.slip(second);
     assert!(matches!(
         pin!(send.flush()).poll(&mut idle),
         Poll::Ready(Err(Error::Protocol(WsError::CloseTimeout)))
@@ -789,37 +729,30 @@ fn test_async_sender_that_runs_out_of_time_wakes_the_receiver() {
 #[test]
 fn test_async_reserved_close_starts_when_the_engine_accepts_it() {
     let origin = std::time::Instant::now();
-    let clock = ManualClock(Arc::new(Mutex::new(Time {
-        now: origin,
-        alarm: None,
-    })));
+    let clock = HandClock::at(origin);
     let stream = Eager::default();
     let conn = Connection::server()
         .with_keepalive(Keepalive::new().with_close_timeout(Duration::from_secs(1)));
     let (mut recv, mut send) =
-        WebSocket::from_upgraded_with_clock(stream.clone(), &[], conn, Arc::new(clock.clone()))
-            .split();
+        WebSocket::from_upgraded_with_clock(stream.clone(), &[], conn, clock.handle()).split();
     let mut cx = Context::from_waker(Waker::noop());
     assert!(matches!(
         send.poll_ready_unpin(&mut cx),
         Poll::Ready(Ok(()))
     ));
-    let during = clock.clone();
+    let during = Arc::clone(&clock);
     stream.set(|s| {
         s.on_read = Some(Box::new(move || {
             send.start_send_unpin(normal()).unwrap();
-            during.advance_to(origin + Duration::from_secs(10));
+            during.set(origin + Duration::from_secs(10));
             send.set_keepalive(Keepalive::new().with_close_timeout(Duration::from_secs(3)));
         }));
     });
     assert!(pin!(recv.recv()).poll(&mut cx).is_pending());
     assert_eq!(recv.state(), straumr_ws::State::Closing);
     assert!(pin!(recv.recv()).poll(&mut cx).is_pending());
-    assert_eq!(
-        clock.0.lock().unwrap().alarm.as_ref().unwrap().0,
-        origin + Duration::from_secs(13)
-    );
-    clock.advance_to(origin + Duration::from_secs(13));
+    assert_eq!(alarm(&clock), origin + Duration::from_secs(13));
+    clock.set(origin + Duration::from_secs(13));
     assert!(matches!(
         pin!(recv.recv()).poll(&mut cx),
         Poll::Ready(Some(Err(Error::Protocol(WsError::CloseTimeout))))

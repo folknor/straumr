@@ -7,22 +7,26 @@
 use crate::{
     BodyError, Phase, UploadLimit,
     exchange::{BLOCK, UploadState},
+    locks::{BellLock, MailLock},
     pace::{self, Pace},
     time::Deadline,
     web::{Trailers, body::Feed},
 };
 use std::{
-    sync::{Arc, MutexGuard},
+    sync::Arc,
     task::{Context, Poll, Wake, Waker},
     time::{Duration, Instant},
 };
-use straumr_base::{Lock, panics::wake_all};
+use straumr_base::{
+    RankedGuard, nothing_locked,
+    panics::{let_go, wake_all, waker_of},
+};
 use straumr_http_core::h2::conn::ResponseHead;
 use straumr_time::Clock;
 
 /// Rung by the mail of each stream that has something for the connection.
 #[derive(Default)]
-pub(super) struct Bell(Lock<Rung>);
+pub(super) struct Bell(BellLock<Rung>);
 #[derive(Default)]
 struct Rung {
     /// Each at most once, which its mail sees to.
@@ -40,7 +44,7 @@ impl Bell {
     /// The streams that have rung since. If there are none, `cx` is woken by
     /// the next.
     pub fn answer(&self, cx: &Context<'_>) -> Vec<u32> {
-        let waker = cx.waker().clone();
+        let waker = waker_of(cx);
         let mut rung = self.0.lock();
         let old = if rung.streams.is_empty() {
             rung.owner.replace(waker)
@@ -49,7 +53,7 @@ impl Bell {
         };
         let streams = std::mem::take(&mut rung.streams);
         drop(rung);
-        drop(old);
+        let_go(old);
         streams
     }
 }
@@ -91,7 +95,7 @@ pub(super) struct Mail {
     bell: Arc<Bell>,
     pub state: Arc<UploadState>,
     clock: Arc<dyn Clock>,
-    inner: Lock<Inner>,
+    inner: MailLock<Inner>,
 }
 struct Inner {
     listed: bool,
@@ -160,7 +164,7 @@ impl Mail {
             bell,
             state,
             clock,
-            inner: Lock::new(Inner {
+            inner: MailLock::new(Inner {
                 listed: false,
                 due: false,
                 done: false,
@@ -188,7 +192,7 @@ impl Mail {
     }
     /// The last thing under the lock for whoever has something for the
     /// connection.
-    fn ring(&self, mut inner: MutexGuard<'_, Inner>) {
+    fn ring(&self, mut inner: RankedGuard<'_, Inner>) {
         if std::mem::replace(&mut inner.listed, true) {
             return;
         }
@@ -223,6 +227,7 @@ impl Mail {
             self.stir();
             return false;
         }
+        nothing_locked();
         let now = self.clock.now();
         let mut inner = self.inner.lock();
         // A wake at the deadline does not guarantee a poll before the
@@ -329,7 +334,7 @@ impl Mail {
         let writer = inner.writer.take();
         let buffers = (data, std::mem::take(&mut inner.spare), inner.part.take());
         drop(inner);
-        drop(buffers);
+        let_go(buffers);
         wake_all(writer);
     }
     /// What the body takes up.
@@ -352,7 +357,7 @@ impl Mail {
         );
         inner.at = 0;
         drop(inner);
-        drop(buffers);
+        let_go(buffers);
         // This wakes a reader too, whose request looks here for the reason.
         self.state.close();
         wake_all(wakers.into_iter().flatten());
@@ -378,7 +383,7 @@ impl Mail {
     pub async fn publish(&self, part: Part) -> Result<(), Over> {
         let mut part = Some(part);
         std::future::poll_fn(move |cx| {
-            let waker = cx.waker().clone();
+            let waker = waker_of(cx);
             let mut inner = self.inner.lock();
             if inner.over {
                 return Poll::Ready(Err(Over));
@@ -386,7 +391,7 @@ impl Mail {
             if inner.part.is_some() {
                 let old = inner.writer.replace(waker);
                 drop(inner);
-                drop(old);
+                let_go(old);
                 return Poll::Pending;
             }
             inner.part = part.take();
@@ -399,7 +404,7 @@ impl Mail {
     /// before asking a streamed source for more and starting its silence timer.
     pub async fn flushed(&self) -> Result<(), Over> {
         std::future::poll_fn(|cx| {
-            let waker = cx.waker().clone();
+            let waker = waker_of(cx);
             let mut inner = self.inner.lock();
             if inner.over {
                 return Poll::Ready(Err(Over));
@@ -409,14 +414,14 @@ impl Mail {
             }
             let old = inner.writer.replace(waker);
             drop(inner);
-            drop(old);
+            let_go(old);
             Poll::Pending
         })
         .await
     }
     /// Have the task of `cx` woken at `end` at the latest.
     pub fn wake_at(&self, cx: &Context<'_>, end: Deadline) {
-        let waker = cx.waker().clone();
+        let waker = waker_of(cx);
         let mut inner = self.inner.lock();
         let old = inner.writer.replace(waker);
         inner.alarm = end;
@@ -426,7 +431,7 @@ impl Mail {
         } else {
             drop(inner);
         }
-        drop(old);
+        let_go(old);
     }
     /// There is nothing more to come from here.
     pub fn done(&self) {
@@ -453,7 +458,7 @@ impl Mail {
     }
 
     fn poll_data(&self, cx: &Context<'_>, out: &mut [u8]) -> Poll<Result<usize, BodyError>> {
-        let waker = cx.waker().clone();
+        let waker = waker_of(cx);
         let now = self.clock.now();
         let mut inner = self.inner.lock();
         if inner.unwanted {
@@ -504,7 +509,7 @@ impl Mail {
         } else {
             drop(inner);
         }
-        drop(waited);
+        let_go(waited);
         Poll::Pending
     }
     fn park(&self, on: bool) {
@@ -523,7 +528,7 @@ impl Mail {
         } else {
             drop(inner);
         }
-        drop((data, reader));
+        let_go((data, reader));
     }
 }
 /// The stream has ended.

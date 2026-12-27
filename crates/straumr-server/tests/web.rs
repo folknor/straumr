@@ -1,5 +1,5 @@
 #![cfg(feature = "web")]
-mod lifecycle;
+mod support;
 
 #[path = "web/body_limits.rs"]
 mod body_limits;
@@ -508,7 +508,7 @@ fn synchronous_tile_requests_reuse_the_only_worker_slot() {
 
 #[test]
 fn blocking_web_handler_panic_reports_connection_identity() {
-    use std::{sync::mpsc, time::Duration};
+    use std::sync::mpsc;
     use straumr_server::{ListenerEvent, Phase};
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -525,7 +525,7 @@ fn blocking_web_handler_panic_reports_connection_identity() {
     let peer_addr = conn.local_addr().unwrap();
     conn.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
         .unwrap();
-    let result = lifecycle::next(&rx, Duration::from_secs(2));
+    let result = support::next(&rx);
     stop.shutdown();
     assert_eq!(task.join().unwrap(), 0);
     assert!(matches!(
@@ -541,7 +541,7 @@ fn blocking_web_handler_panic_reports_connection_identity() {
 
 #[test]
 fn blocking_shutdown_counts_the_accepted_peer_waiting_for_admission() {
-    use std::{sync::mpsc, time::Duration};
+    use std::sync::mpsc;
     use straumr_server::ListenerEvent;
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -559,17 +559,19 @@ fn blocking_shutdown_counts_the_accepted_peer_waiting_for_admission() {
     let mut server = blocking::Server::new(app).tcp(listener).with_events(events);
     server.admission.max_connections = 1;
     server.admission.max_pending = 1;
-    server.admission.admission_timeout = Duration::from_secs(30);
+    server.admission.admission_timeout = support::BEYOND;
     let stop = server.shutdown_handle();
     let task = std::thread::spawn(move || server.serve().unwrap());
     let mut active = TcpStream::connect(address).unwrap();
     active
         .write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
         .unwrap();
-    ready.recv_timeout(Duration::from_secs(3)).unwrap();
+    ready
+        .recv_timeout(straumr_test_support::patience())
+        .unwrap();
     let _queued = TcpStream::connect(address).unwrap();
     let _extra = TcpStream::connect(address).unwrap();
-    let rejected = lifecycle::next(&received, Duration::from_secs(3));
+    let rejected = support::next(&received);
     stop.shutdown();
     release.send(()).unwrap();
     assert_eq!(task.join().unwrap(), 0);

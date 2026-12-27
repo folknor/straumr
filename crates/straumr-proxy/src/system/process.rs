@@ -227,6 +227,7 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use straumr_http::SystemClock;
+    use straumr_test_support::HandClock;
 
     /// Real time does not end a helper that has begun. That of the caller does,
     /// also where the helper has closed its output.
@@ -240,15 +241,15 @@ mod tests {
             // The name appears with its content.
             let script =
                 format!("{closes}echo $$ > \"$1.new\"; mv \"$1.new\" \"$1\"; exec sleep 20");
-            let clock = Arc::new(crate::testing::Manual::new());
-            let end = Cutoff::after(Arc::<crate::testing::Manual>::clone(&clock), long);
+            let clock = HandClock::new();
+            let end = Cutoff::after(clock.handle(), long);
             let begun = crate::testing::monotonic_now();
             let pid = thread::scope(|scope| {
                 let started = scope.spawn(|| {
                     while !file.exists() && begun.elapsed() < long {
                         thread::sleep(Duration::from_millis(1));
                     }
-                    clock.pass(long);
+                    clock.advance(long);
                     std::fs::read_to_string(&file).unwrap()
                 });
                 assert!(matches!(
@@ -273,34 +274,15 @@ mod tests {
     /// clock the supervisor must back off while watching for this exit.
     #[test]
     fn a_helper_can_exit_after_closing_output_with_the_clock_still() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use straumr_http::{Clock, Sleep};
-
-        struct Frozen {
-            at: std::time::Instant,
-            reads: AtomicUsize,
-        }
-        impl Clock for Frozen {
-            fn now(&self) -> std::time::Instant {
-                self.reads.fetch_add(1, Ordering::SeqCst);
-                self.at
-            }
-            fn sleep_until(&self, _: std::time::Instant) -> Sleep {
-                Box::pin(std::future::pending())
-            }
-        }
-        let clock = Arc::new(Frozen {
-            at: crate::testing::monotonic_now(),
-            reads: AtomicUsize::new(0),
-        });
-        let end = Cutoff::after(Arc::<Frozen>::clone(&clock), Duration::from_secs(10));
+        let clock = HandClock::new();
+        let end = Cutoff::after(clock.handle(), Duration::from_secs(10));
         let output = run_at("sh", &["-c", "printf done; exec >&-; exec sleep 1"], &end)
             .unwrap()
             .unwrap();
         assert_eq!(output.as_str(), "done");
         // Include startup and both callers of the clock. The former fixed
         // one-millisecond loop alone would usually read it a thousand times.
-        let reads = clock.reads.load(Ordering::SeqCst);
+        let reads = clock.readings();
         assert!(reads < 200, "{reads} clock reads");
     }
 

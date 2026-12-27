@@ -71,7 +71,7 @@ fn websocket_sessions_drain() {
     // A frame in the same packet as the handshake.
     let mut peer = server.connect();
     peer.write_all(b"GET /ws HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n\x81\x81\x01\x02\x03\x04Y").unwrap();
-    assert!(head(&mut peer).starts_with("HTTP/1.1 101"));
+    assert!(read_head(&mut peer).starts_with("HTTP/1.1 101"));
     let mut frame = [0; 3];
     peer.read_exact(&mut frame).unwrap();
     assert_eq!(&frame, b"\x81\x01X");
@@ -107,7 +107,7 @@ fn foreign_upgrades_and_abort() {
     assert!(ws.read().is_err());
     let stop = server.stop.clone();
     server.ended();
-    assert_eq!(stop.wait(TIME), 0);
+    assert_eq!(stop.wait(patience()), 0);
 }
 
 fn parked(subscribers: std::sync::Arc<std::sync::Mutex<Vec<Notify>>>) -> App {
@@ -165,7 +165,7 @@ fn parked_sessions_echo_hear_news_and_drain() {
     // A frame in the same packet as the handshake.
     let mut peer = server.connect();
     peer.write_all(b"GET /ws HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n\x81\x81\x01\x02\x03\x04Y").unwrap();
-    assert!(head(&mut peer).starts_with("HTTP/1.1 101"));
+    assert!(read_head(&mut peer).starts_with("HTTP/1.1 101"));
     let mut frame = [0; 3];
     peer.read_exact(&mut frame).unwrap();
     assert_eq!(&frame, b"\x81\x01X");
@@ -222,12 +222,12 @@ fn demo<S: straumr_server::web::blocking::Session>(
     configure(&mut server);
     let connect = |server: &Running| {
         // A small window that stays so, or there may be room for it all.
-        let mut peer = Client::connect_with_buffer(server.addr, 1 << 16, TIME);
+        let mut peer = Client::connect_with_buffer(server.addr, 1 << 16, patience());
         peer.write_all(
             b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n",
         )
         .unwrap();
-        assert!(head(&mut peer).starts_with("HTTP/1.1 101"));
+        assert!(read_head(&mut peer).starts_with("HTTP/1.1 101"));
         peer
     };
     (Running::start(server), connect)
@@ -237,15 +237,15 @@ fn demo<S: straumr_server::web::blocking::Session>(
 fn a_parked_session_holds_no_thread_for_a_peer_that_takes_nothing() {
     let (tx, ended) = mpsc::channel();
     let (server, connect) = demo(
-        |_| {},
+        // The only end of a write that waits for its peer.
+        |server| server.config.transport.write_timeout = BEYOND,
         move |up, _| {
             let (tx, mut stream) = (tx.clone(), up.stream);
             let mut first = true;
             Ok(move |_: Event| {
                 if std::mem::take(&mut first) {
-                    let start = Instant::now();
                     let result = stream.write_all(&vec![7; FLOOD]);
-                    tx.send((result.is_ok(), start.elapsed())).unwrap();
+                    tx.send(result.is_ok()).unwrap();
                 }
                 match stream.read(&mut [0; 8]) {
                     Ok(0) => Ok(Next::Close),
@@ -257,8 +257,7 @@ fn a_parked_session_holds_no_thread_for_a_peer_that_takes_nothing() {
     );
     let peers: Vec<_> = (0..4).map(|_| connect(&server)).collect();
     for _ in &peers {
-        let (sent, took) = ended.recv_timeout(TIME * 4).unwrap();
-        assert!(sent && took < TIME, "sent {sent}, after {took:?}");
+        assert!(ended.recv_timeout(patience()).unwrap());
     }
     // Together: each has only so long until it has to take something.
     thread::scope(|scope| {
@@ -317,15 +316,15 @@ fn a_parked_session_ends_with_a_write_that_has_no_time_left() {
         let mut peer = connect(&server);
         // Whoever holds it keeps its place, but not the peer waiting.
         let held = (how == "elsewhere").then(|| {
-            let mut stream = lent.recv_timeout(TIME).unwrap();
-            calls.recv_timeout(TIME).unwrap();
+            let mut stream = lent.recv_timeout(patience()).unwrap();
+            calls.recv_timeout(patience()).unwrap();
             // It is most likely parked by then, and ends the same if not.
             thread::sleep(SHORT / 4);
             spend(&mut stream, "write");
             stream
         });
         assert_eq!(peer.read(&mut [0]).unwrap(), 0, "{how}");
-        match lifecycle::next(&events, TIME) {
+        match support::next(&events) {
             ListenerEvent::Failure { phase, cause, .. } => {
                 assert_eq!(
                     (phase, cause),
@@ -339,7 +338,7 @@ fn a_parked_session_ends_with_a_write_that_has_no_time_left() {
         server.finish();
         let called = usize::from(!matches!(how, "opening" | "elsewhere"));
         assert_eq!(calls.try_iter().count(), called, "{how}");
-        assert!(lifecycle::without_the_end(events).is_empty(), "{how}");
+        assert!(support::without_the_end(events).is_empty(), "{how}");
     }
 }
 
@@ -370,7 +369,7 @@ fn a_parked_session_keeps_the_reason_it_had_before_its_output_failed() {
             },
         );
         let _peer = connect(&server);
-        match lifecycle::next(&events, TIME) {
+        match support::next(&events) {
             ListenerEvent::Failure {
                 phase,
                 cause,
@@ -389,7 +388,7 @@ fn a_parked_session_keeps_the_reason_it_had_before_its_output_failed() {
             other => panic!("{other:?}"),
         }
         server.finish();
-        assert!(lifecycle::without_the_end(events).is_empty());
+        assert!(support::without_the_end(events).is_empty());
     }
 }
 
@@ -443,20 +442,26 @@ fn a_parked_session_hears_of_a_ring_and_a_stop_once_its_output_is_out() {
     // The bytes are there once the peer's own system has handed them over.
     thread::sleep(SHORT / 4);
     go.send(()).unwrap();
-    let hear = || events.recv_timeout(TIME).unwrap();
+    let hear = || events.recv_timeout(patience()).unwrap();
     let (event, seen, notify) = hear();
     assert_eq!((event, &seen[..]), (Event::Readable, &b"a"[..]));
     for _ in 0..1000 {
         notify.notify();
     }
-    assert!(events.recv_timeout(SHORT / 2).is_err());
+    assert_eq!(
+        events.recv_timeout(SHORT / 2).err(),
+        Some(mpsc::RecvTimeoutError::Timeout)
+    );
     let mut got = vec![0; FLOOD];
     peer.read_exact(&mut got).unwrap();
     // The read comes first, whatever else there is.
     let (event, seen, _) = hear();
     assert_eq!((event, &seen[..]), (Event::Readable, &b"b"[..]));
     server.stop.shutdown();
-    assert!(events.recv_timeout(SHORT / 2).is_err());
+    assert_eq!(
+        events.recv_timeout(SHORT / 2).err(),
+        Some(mpsc::RecvTimeoutError::Timeout)
+    );
     got.clear();
     peer.read_to_end(&mut got).unwrap();
     assert!(got.len() == FLOOD + 3 && got.ends_with(b"\x07bye"));
@@ -491,7 +496,7 @@ fn a_parked_session_goes_on_with_more_when_it_rings_itself() {
     let mut peer = connect(&server);
     let mut part = vec![0; FLOOD];
     for _ in 0..PARTS {
-        calls.recv_timeout(TIME).unwrap();
+        calls.recv_timeout(patience()).unwrap();
         peer.read_exact(&mut part).unwrap();
     }
     assert_eq!(peer.read(&mut part).unwrap(), 0);
@@ -541,7 +546,7 @@ fn a_session_that_is_done_with_has_sent_everything() {
         );
         let mut peer = connect(&server);
         // Before the peer has read any of it.
-        left.recv_timeout(TIME).unwrap();
+        left.recv_timeout(patience()).unwrap();
         let mut got = Vec::new();
         peer.read_to_end(&mut got).unwrap();
         assert!(
@@ -549,7 +554,7 @@ fn a_session_that_is_done_with_has_sent_everything() {
             "{how}"
         );
         if how != "close" {
-            match lifecycle::next(&events, TIME) {
+            match support::next(&events) {
                 ListenerEvent::Failure { error, .. } => {
                     assert_eq!(error.kind(), ErrorKind::InvalidData);
                 }
@@ -557,7 +562,7 @@ fn a_session_that_is_done_with_has_sent_everything() {
             }
         }
         server.finish();
-        assert!(lifecycle::without_the_end(events).is_empty(), "{how}");
+        assert!(support::without_the_end(events).is_empty(), "{how}");
     }
 }
 
@@ -585,7 +590,7 @@ fn a_parked_session_ends_when_its_peer_takes_nothing_for_the_write_timeout() {
             },
         );
         let peer = connect(&server);
-        let ListenerEvent::Failure { phase, cause, .. } = lifecycle::next(&events, TIME) else {
+        let ListenerEvent::Failure { phase, cause, .. } = support::next(&events) else {
             panic!("another event");
         };
         let expected = if total == Duration::MAX {
@@ -650,12 +655,12 @@ fn a_session_that_sends_more_than_it_may_leave_waits_for_its_peer() {
         },
     );
     let mut peer = connect(&server);
-    sent.recv_timeout(TIME).unwrap();
+    sent.recv_timeout(patience()).unwrap();
     thread::sleep(SHORT);
     let mut got = Vec::new();
     peer.read_to_end(&mut got).unwrap();
     assert_eq!(got.len(), FLOOD);
-    assert!(sent.recv_timeout(TIME).unwrap() >= SHORT / 2);
+    assert!(sent.recv_timeout(patience()).unwrap() >= SHORT / 2);
     server.finish();
 }
 
@@ -671,12 +676,11 @@ fn connection_timeout_ends_the_waits_of_a_silent_peer() {
     let server = Running::start(server);
     let mut session =
         straumr_ws::blocking::connect(server.connect().into_timed(), "a", "/ws").unwrap();
-    let start = Instant::now();
     // The session never uses its stream again.
-    assert!(session.read().is_err());
-    assert!(start.elapsed() < TIME / 2, "the session outlived its time");
+    let error = session.read().unwrap_err();
+    assert!(!error.is_timeout(), "the session outlived its time");
     assert!(matches!(
-        lifecycle::next(&events, TIME),
+        support::next(&events),
         ListenerEvent::Failure {
             phase: Phase::Connection,
             cause: FailureCause::Cancelled(Cancelled::ConnectionDeadline),
@@ -740,10 +744,10 @@ fn a_session_that_took_over_hears_that_its_time_is_up() {
     let server = Running::start(server);
     let _session =
         straumr_ws::blocking::connect(server.connect().into_timed(), "a", "/ws").unwrap();
-    let timeouts = end.recv_timeout(TIME).expect("the session goes on");
+    let timeouts = end.recv_timeout(patience()).expect("the session goes on");
     assert!((1..100).contains(&timeouts), "{timeouts}");
     assert!(matches!(
-        lifecycle::next(&events, TIME),
+        support::next(&events),
         ListenerEvent::Failure {
             cause: FailureCause::Cancelled(Cancelled::ConnectionDeadline),
             ..
@@ -773,13 +777,13 @@ fn a_session_that_took_over_hears_that_it_is_cut_off() {
     let mut peer = server.connect();
     peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n")
         .unwrap();
-    assert_eq!(end.recv_timeout(TIME).unwrap(), None);
+    assert_eq!(end.recv_timeout(patience()).unwrap(), None);
     // It is most likely in its read by then, and hears the same if not.
     thread::sleep(Duration::from_millis(50));
     server.stop.abort();
     assert_eq!(
-        end.recv_timeout(TIME).unwrap(),
+        end.recv_timeout(patience()).unwrap(),
         Some((ErrorKind::ConnectionAborted, Some(Cancelled::Forced)))
     );
-    drop(server.join.join().unwrap());
+    server.ended();
 }

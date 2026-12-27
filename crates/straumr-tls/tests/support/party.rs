@@ -1,5 +1,9 @@
 //! Somebody with a name and a key that are the same in every run, the
 //! certificates they give each other, and an in-memory handshake.
+#[path = "dates.rs"]
+mod dates;
+pub use dates::validity;
+
 use straumr_crypto::{
     ec::{CurveId, EcdsaPrivateKey},
     hash::{Sha256, sha256},
@@ -9,7 +13,7 @@ use straumr_crypto::{
 use straumr_tls::{
     tls::{ClientAuth, ClientConfig, ClientConfigBuilder, ClientPolicy, Connection, Error, Trust},
     tls::{Identity, RootCertStore, ServerConfig, ServerConfigBuilder, ServerPolicy, SigningKey},
-    x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
+    x509::{CertSigner, Certificate, DistinguishedName, Time},
 };
 
 pub const HOST: &str = "tls.example";
@@ -17,13 +21,6 @@ pub const HOST: &str = "tls.example";
 /// Within the validity of every certificate here.
 pub fn now() -> Time {
     Time::utc(2030, 6, 1, 0, 0, 0)
-}
-
-pub fn validity() -> Validity {
-    Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    )
 }
 
 pub struct Party {

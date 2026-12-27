@@ -134,7 +134,7 @@ fn a_form_can_be_read_in_both_ways_by_turns() {
     )
     .unwrap();
     for piece in pieces {
-        asks.recv_timeout(Duration::from_secs(10)).unwrap();
+        asks.recv_timeout(straumr_test_support::patience()).unwrap();
         std::thread::sleep(Duration::from_millis(30));
         peer.write_all(piece.as_bytes()).unwrap();
     }

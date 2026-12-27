@@ -26,7 +26,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 #[cfg(feature = "web")]
-use straumr_base::{Lock, panics::wake_all};
+use straumr_base::panics::{let_go, wake_all, waker_of};
 use straumr_http_core::{CloseReason, Persistence};
 use straumr_time::Clock;
 
@@ -405,7 +405,7 @@ impl HeadFailure {
 #[derive(Default)]
 pub(crate) struct UploadState {
     failure: std::sync::OnceLock<UploadFailure>,
-    flow: Lock<UploadFlow>,
+    flow: crate::locks::UploadLock<UploadFlow>,
     /// The upload's total deadline, for bytes and an end the driver had
     /// already read when it passed.
     total: Option<(Deadline, Arc<dyn Clock>)>,
@@ -414,7 +414,7 @@ pub(crate) struct UploadState {
     /// The first loss of the connection or stream, whatever the upload was at.
     loss: OnceLock<Kept>,
     /// The workers that write for a reader of the reply. One that is done is gone.
-    workers: Lock<Vec<Weak<Fate>>>,
+    workers: crate::locks::WritersLock<Vec<Weak<Fate>>>,
     /// It has been told that there was no room for the request.
     refused: AtomicBool,
 }
@@ -525,7 +525,7 @@ impl UploadState {
     }
     pub fn wire(framing: BodyFraming, total: Deadline, clock: &Arc<dyn Clock>) -> Self {
         Self {
-            flow: Lock::new(UploadFlow {
+            flow: crate::locks::UploadLock::new(UploadFlow {
                 left: declared_length(framing),
                 read: framing == BodyFraming::None,
                 ..UploadFlow::default()
@@ -538,7 +538,7 @@ impl UploadState {
     /// with its last byte, as one that comes over the wire with its length does.
     pub fn held(length: u64) -> Self {
         Self {
-            flow: Lock::new(UploadFlow {
+            flow: crate::locks::UploadLock::new(UploadFlow {
                 left: Some(length),
                 read: length == 0,
                 ..UploadFlow::default()
@@ -567,7 +567,7 @@ impl UploadState {
         let total = self.total.as_ref();
         total.is_some_and(|(end, clock)| *end != Deadline::NEVER && end.passed(clock.now()))
     }
-    fn flow(&self) -> std::sync::MutexGuard<'_, UploadFlow> {
+    fn flow(&self) -> straumr_base::RankedGuard<'_, UploadFlow> {
         self.flow.lock()
     }
     pub fn failure(&self) -> Option<&BodyError> {
@@ -596,7 +596,7 @@ impl UploadState {
         }
         (!std::mem::replace(&mut flow.told, true)).then_some(error)
     }
-    fn workers(&self) -> std::sync::MutexGuard<'_, Vec<Weak<Fate>>> {
+    fn workers(&self) -> straumr_base::RankedGuard<'_, Vec<Weak<Fate>>> {
         self.workers.lock()
     }
     /// The exchange has lost its client, also if no upload fails with that. Tell
@@ -635,14 +635,17 @@ impl UploadState {
         if flow.closed || whole {
             return self.gone();
         }
-        let failure = self.failure.get_or_init(|| failure).error().clone();
+        let late = self.failure.set(failure);
+        let first = self.gone();
         Self::unwanted(flow);
-        failure
+        // With its cause, which can be code of others.
+        let_go(late);
+        first
     }
     /// The last thing under the lock when the application has got all it can
     /// from the upload: the driver hears of it, which may hold back other
     /// input for as long as that is not so.
-    fn unwanted(mut flow: std::sync::MutexGuard<'_, UploadFlow>) {
+    fn unwanted(mut flow: straumr_base::RankedGuard<'_, UploadFlow>) {
         let waker = flow.wakers[Waiting::Driver as usize].take();
         drop(flow);
         wake_all(waker);
@@ -780,20 +783,20 @@ impl UploadState {
         cx: &Context<'_>,
         done: impl FnOnce(&UploadFlow) -> bool,
     ) -> Poll<()> {
-        let waker = cx.waker().clone();
+        let waker = waker_of(cx);
         let mut flow = self.flow();
         if done(&flow) {
             return Poll::Ready(());
         }
         let old = flow.wakers[who as usize].replace(waker);
         drop(flow);
-        drop(old);
+        let_go(old);
         Poll::Pending
     }
     /// The wait is over for another reason, and nobody is to be woken.
     pub fn stop_waiting(&self, who: Waiting) {
         let old = self.flow().wakers[who as usize].take();
-        drop(old);
+        let_go(old);
     }
     /// Decide under the same lock as close so a cancelled read cannot
     /// request more input after the upload closes. Once granted, send the
@@ -815,8 +818,7 @@ impl UploadState {
     }
 }
 
-/// Bytes per block for web upload progress and response write deadlines.
-pub const BLOCK: usize = 16 * 1024;
+pub use crate::tuning::BLOCK;
 
 /// The parser and the upload timer advance together. Continue is asked for
 /// only once input is needed: content that came with the head answers the
@@ -1013,6 +1015,42 @@ mod tests {
             state.lose(BodyError::Invariant);
             assert!(state.lost());
             assert_eq!(state.failure().is_none(), whole);
+        }
+    }
+
+    /// The cause of a failure can be the application's, and so what its drop does.
+    #[test]
+    fn a_failure_that_does_not_count_is_dropped_without_the_lock() {
+        #[derive(Debug)]
+        struct Own(Arc<AtomicUsize>);
+        impl std::fmt::Display for Own {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("own")
+            }
+        }
+        impl std::error::Error for Own {}
+        impl Drop for Own {
+            fn drop(&mut self) {
+                straumr_base::nothing_locked();
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let own = || BodyError::Io(Arc::new(io::Error::other(Own(Arc::clone(&dropped)))));
+        for closed in [false, true] {
+            let state = UploadState::wire(
+                BodyFraming::Chunked,
+                Deadline::NEVER,
+                &crate::clock::system(),
+            );
+            if closed {
+                state.close();
+            } else {
+                drop(state.fail(BodyError::TooLarge));
+            }
+            let before = dropped.load(Ordering::Relaxed);
+            drop(state.fail(own()));
+            assert_eq!(dropped.load(Ordering::Relaxed), before + 1);
         }
     }
 

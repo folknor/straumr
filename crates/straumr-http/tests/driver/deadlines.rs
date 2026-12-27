@@ -28,6 +28,7 @@ impl Recorder {
         );
     }
 }
+// own clock: the time of the driver, moved on, whose sleeps are the driver's.
 impl Clock for Recorder {
     fn now(&self) -> std::time::Instant {
         self.clock.now() + T * self.offset.load(Ordering::SeqCst)
@@ -75,7 +76,7 @@ fn late_h1_peer(clock: Arc<Recorder>) -> (String, thread::JoinHandle<()>) {
         s.set_read_timeout(Some(Duration::ZERO));
         let early = s.read(&mut [0]).map_err(|e| e.kind());
         assert_eq!(early, Err(io::ErrorKind::WouldBlock));
-        s.set_read_timeout(Some(LIMIT));
+        s.set_read_timeout(Some(patience()));
         s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
         let mut body = [0; 4];
         s.read_exact(&mut body).unwrap();
@@ -161,7 +162,7 @@ fn tokio_timeouts_can_be_off_or_huge() {
                 let response = client.send(again).await.unwrap();
                 assert_eq!(response.bytes().await.unwrap(), b"again");
                 drop(client);
-                tokio::time::timeout(LIMIT, async {
+                tokio::time::timeout(patience(), async {
                     while !peer.is_finished() {
                         tokio::task::yield_now().await;
                     }
@@ -189,12 +190,12 @@ fn driver_callers_share_a_dial_and_its_timeout() {
 }
 fn callers_share_a_dial(protocol: ProtocolPolicy, url: &str) {
     let never = Arc::new(Never(AtomicUsize::new(0)));
-    let clock = Manual::new();
+    let clock = HandClock::new();
     let c = BlockingClient::new(Config {
         protocol,
         connector: Arc::<Never>::clone(&never),
         connect_timeout: NonZeroDuration::new(T).unwrap(),
-        clock: Some(Arc::<Manual>::clone(&clock)),
+        clock: Some(clock.handle()),
         ..setup()
     });
     let end = clock.now() + T;
@@ -210,8 +211,8 @@ fn callers_share_a_dial(protocol: ProtocolPolicy, url: &str) {
         // The dial begins only after its own wait is armed.
         until(
             "four timers and the shared dial",
-            || clock.waiting_for(end) >= 4 && never.0.load(Ordering::SeqCst) > 0,
-            || clock.advance(LIMIT),
+            || waiting_for(&clock, end) >= 4 && never.0.load(Ordering::SeqCst) > 0,
+            || clock.advance(PAST_ALL),
         );
         clock.advance(T);
         // One had the dial, and the others waited for it.
@@ -254,12 +255,12 @@ fn driver_a_timeout_is_shared_only_if_it_is_the_connectors_own() {
             fail,
             own,
         });
-        let clock = Manual::new();
+        let clock = HandClock::new();
         let c = BlockingClient::new(Config {
             protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
             connector: Arc::<Slow>::clone(&slow),
             connect_timeout: NonZeroDuration::new(T).unwrap(),
-            clock: Some(Arc::<Manual>::clone(&clock)),
+            clock: Some(clock.handle()),
             ..setup()
         });
         let send = || {
@@ -284,7 +285,7 @@ fn driver_a_timeout_is_shared_only_if_it_is_the_connectors_own() {
             s.spawn(send);
             until(
                 "the shared deadline to arm",
-                || clock.waiting_for(end) > 0,
+                || waiting_for(&clock, end) > 0,
                 || {
                     let _closed = go.close();
                 },
@@ -300,7 +301,7 @@ fn driver_a_timeout_is_shared_only_if_it_is_the_connectors_own() {
 #[test]
 fn driver_a_failure_behind_the_total_is_shared_as_it_was() {
     struct Refused {
-        clock: Arc<Manual>,
+        clock: Arc<HandClock>,
         dials: AtomicUsize,
         fail: async_channel::Receiver<()>,
     }
@@ -318,7 +319,7 @@ fn driver_a_failure_behind_the_total_is_shared_as_it_was() {
         }
     }
     let (go, fail) = async_channel::unbounded::<()>();
-    let clock = Manual::new();
+    let clock = HandClock::new();
     let route = Arc::new(Refused {
         clock: Arc::clone(&clock),
         dials: AtomicUsize::new(0),
@@ -328,7 +329,7 @@ fn driver_a_failure_behind_the_total_is_shared_as_it_was() {
         protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
         connector: Arc::<Refused>::clone(&route),
         connect_timeout: NonZeroDuration::MAX,
-        clock: Some(Arc::<Manual>::clone(&clock)),
+        clock: Some(clock.handle()),
         ..setup()
     });
     let send = |total| {
@@ -352,7 +353,7 @@ fn driver_a_failure_behind_the_total_is_shared_as_it_was() {
         // The request itself, and behind the gate of the dial.
         until(
             "both timers at the connector deadline",
-            || clock.waiting_for(start + T * 9) == 2,
+            || waiting_for(&clock, start + T * 9) == 2,
             || {
                 let _closed = go.close();
             },
@@ -373,12 +374,12 @@ fn driver_a_failure_behind_the_total_is_shared_as_it_was() {
 #[test]
 fn driver_a_total_timeout_says_what_it_ended() {
     let never = Arc::new(Never(AtomicUsize::new(0)));
-    let clock = Manual::new();
+    let clock = HandClock::new();
     let c = BlockingClient::new(Config {
         protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
         connector: Arc::<Never>::clone(&never),
         connect_timeout: NonZeroDuration::MAX,
-        clock: Some(Arc::<Manual>::clone(&clock)),
+        clock: Some(clock.handle()),
         ..setup()
     });
     let send = |total, stage| {
@@ -394,21 +395,21 @@ fn driver_a_total_timeout_says_what_it_ended() {
         until(
             "the stalled dial to start",
             || never.0.load(Ordering::SeqCst) == 1,
-            || clock.advance(LIMIT),
+            || clock.advance(PAST_ALL),
         );
         let second = s.spawn(|| send(T, ConnectStage::Pool));
         // The second is armed behind the gate of the dial.
         until(
             "both timers at the request deadline",
-            || clock.waiting_for(start + T) == 2,
-            || clock.advance(LIMIT),
+            || waiting_for(&clock, start + T) == 2,
+            || clock.advance(PAST_ALL),
         );
         // Expire the queued request while the connector still has time.
         clock.advance(T);
         until(
             "the queued timeout",
             || second.is_finished(),
-            || clock.advance(LIMIT),
+            || clock.advance(PAST_ALL),
         );
         clock.advance(T);
         first.join().unwrap();
@@ -418,7 +419,7 @@ fn driver_a_total_timeout_says_what_it_ended() {
 }
 /// Asking the connector about the path takes as long as `hold` says.
 struct Asked {
-    clock: Arc<Manual>,
+    clock: Arc<HandClock>,
     hold: std::sync::Mutex<Duration>,
     dials: AtomicUsize,
 }
@@ -447,14 +448,14 @@ fn driver_admission_to_the_pool_counts_against_the_deadlines() {
         }
         assert_eq!(s.read(&mut [0]).unwrap(), 0);
     });
-    let clock = Manual::new();
+    let clock = HandClock::new();
     let route = Arc::new(Asked {
         clock: Arc::clone(&clock),
         hold: std::sync::Mutex::default(),
         dials: AtomicUsize::new(0),
     });
     let client = BlockingClient::new(Config {
-        clock: Some(Arc::<Manual>::clone(&clock)),
+        clock: Some(clock.handle()),
         connector: Arc::<Asked>::clone(&route),
         addresses: [("a.test".into(), address)].into(),
         connect_timeout: NonZeroDuration::new(T).unwrap(),
@@ -486,7 +487,7 @@ fn driver_admission_to_the_pool_counts_against_the_deadlines() {
 /// not within the total. Nothing here depends on how long anything takes.
 #[test]
 fn driver_total_deadline_holds_while_the_peer_goes_on() {
-    let clock = Manual::new();
+    let clock = HandClock::new();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let peer = thread::spawn(move || {
@@ -497,7 +498,7 @@ fn driver_total_deadline_holds_while_the_peer_goes_on() {
         s
     });
     let mut response = BlockingClient::new(Config {
-        clock: Some(Arc::<Manual>::clone(&clock)),
+        clock: Some(clock.handle()),
         total_timeout: T * 2,
         idle_timeout: T,
         ..setup()
@@ -522,7 +523,7 @@ fn driver_total_deadline_holds_while_the_peer_goes_on() {
 
 #[test]
 fn driver_deadlines() {
-    let clock = Manual::new();
+    let clock = HandClock::new();
     let (url, peer) = server(|mut s| {
         head(&mut s);
         s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na")
@@ -530,7 +531,7 @@ fn driver_deadlines() {
         hold(&mut s);
     });
     let client = BlockingClient::new(Config {
-        clock: Some(Arc::<Manual>::clone(&clock)),
+        clock: Some(clock.handle()),
         idle_timeout: T,
         ..setup()
     });
@@ -541,7 +542,7 @@ fn driver_deadlines() {
     let expiry = clock.now() + T;
     until(
         "the body idle timer",
-        || clock.waiting_for(expiry) > 0,
+        || waiting_for(&clock, expiry) > 0,
         || {},
     );
     clock.advance(T);
@@ -549,7 +550,7 @@ fn driver_deadlines() {
     drop(client);
     peer.join().unwrap();
 
-    let clock = Manual::new();
+    let clock = HandClock::new();
     let timer = Arc::clone(&clock);
     assert_eq!(
         exchange(
@@ -560,7 +561,7 @@ fn driver_deadlines() {
             },
             move |s| {
                 let at = timer.now() + T;
-                until("the head timer", || timer.waiting_for(at) > 0, || {});
+                until("the head timer", || waiting_for(&timer, at) > 0, || {});
                 timer.advance(T);
                 hold(s);
             }
@@ -573,7 +574,7 @@ fn driver_deadlines() {
 
 #[test]
 fn driver_head_and_idle_are_separate() {
-    let clock = Manual::new();
+    let clock = HandClock::new();
     let timer = Arc::clone(&clock);
     let result = exchange(
         Config {
@@ -589,12 +590,12 @@ fn driver_head_and_idle_are_separate() {
         },
     );
     assert_eq!(result.unwrap(), b"ok");
-    let clock = Manual::new();
+    let clock = HandClock::new();
     let timer = Arc::clone(&clock);
     let (url, t) = server(move |mut s| {
         head(&mut s);
         let at = timer.now() + T;
-        until("the head timer", || timer.waiting_for(at) > 0, || {});
+        until("the head timer", || waiting_for(&timer, at) > 0, || {});
         timer.advance(T);
         hold(&mut s);
     });
@@ -613,7 +614,7 @@ fn driver_head_and_idle_are_separate() {
 
 #[test]
 fn driver_deadline_reaches_connector_and_late_success_is_dropped() {
-    struct Slow(Arc<Manual>);
+    struct Slow(Arc<HandClock>);
     impl Connector for Slow {
         fn connect(&self, target: Target) -> Connect<'_> {
             assert!(target.deadline.left() <= T);
@@ -627,7 +628,7 @@ fn driver_deadline_reaches_connector_and_late_success_is_dropped() {
             })
         }
     }
-    let clock = Manual::new();
+    let clock = HandClock::new();
     let c = BlockingClient::new(Config {
         connector: Arc::new(Slow(Arc::clone(&clock))),
         clock: Some(clock),

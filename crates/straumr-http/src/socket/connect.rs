@@ -534,18 +534,9 @@ mod tests {
     #[test]
     fn a_taken_port_is_tried_again_with_another_socket() {
         use io::ErrorKind::{AddrInUse, AddrNotAvailable, ConnectionRefused};
-        struct Still(std::time::Instant);
-        impl crate::Clock for Still {
-            fn now(&self) -> std::time::Instant {
-                self.0
-            }
-            fn sleep_until(&self, _: std::time::Instant) -> crate::Sleep {
-                Box::pin(std::future::pending())
-            }
-        }
-        let clock: Arc<dyn crate::Clock> = Arc::new(Still(std::time::Instant::now()));
-        let long = Cutoff::after(Arc::clone(&clock), Duration::from_secs(60));
-        let over = Cutoff::after(clock, Duration::ZERO);
+        let clock = straumr_test_support::HandClock::new();
+        let long = Cutoff::after(clock.handle(), Duration::from_secs(60));
+        let over = Cutoff::after(clock.handle(), Duration::ZERO);
         let taken = Some(AddrInUse);
         for (cutoff, steps, sockets, expected) in [
             (&long, &[taken, None][..], 2, "ok"),

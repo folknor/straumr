@@ -1,10 +1,12 @@
 use super::*;
 use std::sync::Mutex;
+use straumr_test_support::HandClock;
 
 struct TestClock {
     time: Arc<Mutex<Instant>>,
     armed: Arc<Mutex<Vec<Instant>>>,
 }
+// own clock: a sleep moves the time at its first poll, and not when it is made.
 impl Clock for TestClock {
     fn now(&self) -> Instant {
         *self.time.lock().unwrap()
@@ -45,7 +47,7 @@ fn request_deadline_uses_supplied_clock_and_wakeup() {
     );
 }
 
-struct LateFailure(Arc<straumr_test_support::HandClock>);
+struct LateFailure(Arc<HandClock>);
 
 impl AsyncRead for LateFailure {
     fn poll_read(
@@ -66,7 +68,7 @@ fn assert_late(error: &Error, cause: ErrorKind) {
 
 #[test]
 fn total_keeps_the_failure_of_a_late_upload_probe() {
-    let clock = straumr_test_support::HandClock::new();
+    let clock = HandClock::new();
     let client = BlockingClient::new(Config {
         clock: Some(clock.handle()),
         total_timeout: Duration::from_secs(1),
@@ -82,7 +84,7 @@ fn total_keeps_the_failure_of_a_late_upload_probe() {
 
 #[test]
 fn total_keeps_the_failure_of_a_late_response_read() {
-    let clock = straumr_test_support::HandClock::new();
+    let clock = HandClock::new();
     let mut reading = Reading {
         total: Cutoff::after(clock.handle(), Duration::from_secs(1)).alarm(),
         reader: Box::new(LateFailure(clock)),
@@ -96,17 +98,6 @@ fn total_keeps_the_failure_of_a_late_response_read() {
 /// together it is the total that is over.
 #[test]
 fn a_result_is_judged_at_one_moment() {
-    struct Ticking(Mutex<Instant>);
-    impl Clock for Ticking {
-        fn now(&self) -> Instant {
-            let mut now = self.0.lock().unwrap();
-            *now += Duration::from_secs(1);
-            *now
-        }
-        fn sleep_until(&self, _: Instant) -> straumr_time::Sleep {
-            Box::pin(std::future::pending())
-        }
-    }
     let secs = Duration::from_secs;
     let failed = || Err(Error::new(ErrorKind::Connect));
     for (total, connect, value, failure) in [
@@ -117,8 +108,8 @@ fn a_result_is_judged_at_one_moment() {
         (2, 9, Some(ErrorKind::TotalTimeout), ErrorKind::TotalTimeout),
         (9, 1, Some(ErrorKind::ConnectTimeout), ErrorKind::Connect),
     ] {
-        let clock = Arc::new(Ticking(Mutex::new(Instant::now())));
-        let total = Cutoff::after(clock, secs(total));
+        let clock = HandClock::ticking(secs(1));
+        let total = Cutoff::after(clock.handle(), secs(total));
         let connect = total.within(secs(connect));
         let got = in_time(&total, &connect, Ok(())).err().map(|e| e.kind());
         assert_eq!(got, value);
@@ -133,16 +124,6 @@ fn a_result_is_judged_at_one_moment() {
 /// when the request began, and a shorter timeout still holds.
 #[test]
 fn a_request_within_a_cutoff_ends_with_it() {
-    /// Moved by hand. Its sleeps never end.
-    struct Manual(Mutex<Instant>);
-    impl Clock for Manual {
-        fn now(&self) -> Instant {
-            *self.0.lock().unwrap()
-        }
-        fn sleep_until(&self, _: Instant) -> straumr_time::Sleep {
-            Box::pin(std::future::pending())
-        }
-    }
     struct Unread;
     impl AsyncRead for Unread {
         fn poll_read(
@@ -162,11 +143,10 @@ fn a_request_within_a_cutoff_ends_with_it() {
     }
     let secs = Duration::from_secs;
     let start = Instant::now();
-    let time = Arc::new(Manual(Mutex::new(start)));
-    let clock: Arc<dyn Clock> = Arc::<Manual>::clone(&time);
+    let clock = HandClock::at(start);
     let asked = Arc::new(Asked(Mutex::default()));
     let client = BlockingClient::new(Config {
-        clock: Some(Arc::clone(&clock)),
+        clock: Some(clock.handle()),
         connector: Arc::<Asked>::clone(&asked),
         connect_timeout: NonZeroDuration::MAX,
         ..Config::default()
@@ -176,11 +156,11 @@ fn a_request_within_a_cutoff_ends_with_it() {
         request.timeout = Some(timeout);
         client.send_within(request, cutoff).err().unwrap().kind()
     };
-    let cutoff = Cutoff::after(clock, secs(5));
-    *time.0.lock().unwrap() += secs(2);
+    let cutoff = Cutoff::after(clock.handle(), secs(5));
+    clock.advance(secs(2));
     assert_eq!(send(Duration::MAX, &cutoff), ErrorKind::Connect);
     assert_eq!(send(secs(1), &cutoff), ErrorKind::Connect);
-    *time.0.lock().unwrap() += secs(3);
+    clock.advance(secs(3));
     assert_eq!(send(Duration::MAX, &cutoff), ErrorKind::TotalTimeout);
     let other = Cutoff::after(Driver::Blocking.clock(), secs(5));
     assert_eq!(send(Duration::MAX, &other), ErrorKind::Invalid);

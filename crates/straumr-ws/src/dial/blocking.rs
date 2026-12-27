@@ -4,7 +4,10 @@ use std::{
     task::{Wake, ready},
     time::Instant,
 };
-use straumr_base::Lock;
+use straumr_base::{
+    nothing_locked,
+    panics::{let_go, waker_of},
+};
 use straumr_time::{Asked, Deadline, TransportWaits, Until, Watch, Way, ask};
 
 /// Opens a connection to a `ws://` or `wss://` URL and returns it ready
@@ -103,7 +106,7 @@ pub struct Stream {
 /// Counts what wakes the polls that are made while nothing may wait. Nobody
 /// polls or wakes anything with this locked.
 #[derive(Default)]
-struct Wakes(Lock<Count>);
+struct Wakes(crate::locks::WokenLock<Count>);
 #[derive(Default)]
 struct Count {
     wakes: u64,
@@ -123,12 +126,13 @@ impl Wakes {
 
     /// Ready if there was a wake since this was last ready, however long ago.
     fn poll_new(&self, cx: &Context<'_>) -> Poll<()> {
-        let waiter = Some(cx.waker().clone());
-        let (new, _before) = self.with(|count| {
+        let waiter = Some(waker_of(cx));
+        let (new, before) = self.with(|count| {
             let new = count.wakes != count.told;
             count.told = count.wakes;
             (new, std::mem::replace(&mut count.waiter, waiter))
         });
+        let_go(before);
         if new { Poll::Ready(()) } else { Poll::Pending }
     }
 }
@@ -144,6 +148,7 @@ impl Wake for Wakes {
             count.waiter.take()
         });
         if let Some(waiter) = waiter {
+            nothing_locked();
             waiter.wake();
         }
     }

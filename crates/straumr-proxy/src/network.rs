@@ -1,15 +1,17 @@
 //! What the connector asks of the network, and who answers.
-use crate::{DialError, DialTarget};
+use crate::{DialError, DialTarget, locks::TermLock};
 use futures_lite::{AsyncRead, AsyncWrite};
 use std::{
     fmt, io,
     net::{SocketAddr, TcpStream},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     task::{Context, Poll},
     time::Duration,
 };
-use straumr_base::Lock;
 use straumr_http::{
     Cutoff, DialContext, Driver,
     socket::{DialWait, DialWaitObserver, Socket},
@@ -281,14 +283,17 @@ pub(crate) enum News {
 /// thread can outlive the future that it works for.
 #[derive(Clone)]
 pub(crate) struct Report {
-    live: Arc<Lock<bool>>,
+    /// One for the whole term, whatever has a part in it.
+    turn: Arc<TermLock<()>>,
+    /// Whether that lasts, and each part within the one before. They change with the turn.
+    live: Vec<Arc<AtomicBool>>,
     hear: Arc<dyn Fn(News) + Send + Sync>,
 }
 impl Report {
     fn say(&self, news: News) {
         // Held while it is heard, so that nothing is after the end of the term.
-        let live = self.live.lock();
-        if *live {
+        let _turn = self.turn.lock();
+        if self.live.iter().all(|live| live.load(Relaxed)) {
             (self.hear)(news);
         }
     }
@@ -306,8 +311,9 @@ impl Report {
     }
     /// For a part of the same work, which can end before the rest.
     fn part(&self) -> Term {
-        let whole = self.clone();
-        Term::new(move |news| whole.say(news))
+        let mut part = self.clone();
+        part.live.push(Arc::new(true.into()));
+        Term(part)
     }
 }
 /// How long a [`Report`] and its clones are listened to.
@@ -315,7 +321,8 @@ pub(crate) struct Term(Report);
 impl Term {
     pub fn new(hear: impl Fn(News) + Send + Sync + 'static) -> Self {
         Self(Report {
-            live: Arc::new(Lock::new(true)),
+            turn: Arc::default(),
+            live: vec![Arc::new(true.into())],
             hear: Arc::new(hear),
         })
     }
@@ -329,7 +336,10 @@ impl Term {
 }
 impl Drop for Term {
     fn drop(&mut self) {
-        *self.0.live.lock() = false;
+        let _turn = self.0.turn.lock();
+        if let Some(own) = self.0.live.last() {
+            own.store(false, Relaxed);
+        }
     }
 }
 
@@ -470,25 +480,18 @@ mod tests {
     /// A clock can wait for whoever is about to drop the lookup.
     #[test]
     fn no_clock_is_asked_under_the_lock_of_a_term() {
-        use std::time::Instant;
-        struct Ending(Mutex<Option<Term>>);
-        impl straumr_http::Clock for Ending {
-            fn now(&self) -> Instant {
-                drop(self.0.lock().unwrap().take());
-                crate::testing::monotonic_now()
-            }
-            fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
-                Box::pin(std::future::pending())
-            }
-        }
         for wait in [DialWait::Resolver, DialWait::Local] {
-            let clock = Arc::new(Ending(Mutex::default()));
-            let end = Cutoff::after(Arc::<Ending>::clone(&clock), Duration::from_secs(60));
+            let ending = Arc::new(Mutex::new(None::<Term>));
+            let ends = Arc::clone(&ending);
+            let clock = straumr_test_support::HandClock::asked(move |_| {
+                drop(ends.lock().unwrap().take());
+            });
+            let end = Cutoff::after(clock.handle(), Duration::from_secs(60));
             let term = Term::new(|news| panic!("{news:?} after the end"));
             let report = term.report();
-            *clock.0.lock().unwrap() = Some(term);
+            *ending.lock().unwrap() = Some(term);
             report.pass_on(wait, &end);
-            assert!(clock.0.lock().unwrap().is_none());
+            assert!(ending.lock().unwrap().is_none());
         }
     }
 

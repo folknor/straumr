@@ -13,53 +13,29 @@ use std::{
 };
 use straumr_proxy::{
     TlsPolicy,
-    straumr_crypto::{
-        ec::{CurveId, EcdsaPrivateKey},
-        rng::{EntropySource, OsRng, RngError},
-    },
+    straumr_crypto::rng::{EntropySource, OsRng, RngError},
     straumr_tls::{
         TlsStream,
-        tls::{Connection, Identity, RootCertStore, ServerConfig, ServerPolicy, SigningKey},
-        x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
+        tls::{Connection, ServerConfig, ServerPolicy},
     },
 };
 use straumr_test_support::Peer;
-
-pub const LIMIT: Duration = Duration::from_secs(20);
+pub use straumr_test_support::head_so_far;
+use straumr_test_tls::ServerCertificate;
 
 /// A server certificate for localhost and the policy that trusts only it.
 pub fn identity(alpn: &[&[u8]]) -> (ServerConfig, TlsPolicy) {
-    let (config, cert) = certified(alpn);
-    let mut roots = RootCertStore::new();
-    roots.add_der(cert.to_der().to_vec()).unwrap();
-    (
-        config,
-        TlsPolicy::with_trust(straumr_tls::tls::Trust::roots(roots).unwrap()),
-    )
+    let (config, own) = certified(alpn);
+    (config, TlsPolicy::with_trust(own.trust()))
 }
 /// The same with the certificate itself.
-pub fn certified(alpn: &[&[u8]]) -> (ServerConfig, Certificate) {
-    let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
-    let cert = Certificate::self_signed_general(
-        &CertSigner::Ecdsa(&key),
-        &DistinguishedName::common_name("localhost"),
-        &Validity::new(
-            Time::utc(2024, 1, 1, 0, 0, 0),
-            Time::utc(2045, 1, 1, 0, 0, 0),
-        ),
-        1,
-        false,
-        &["localhost"],
-    )
-    .unwrap();
-    let config = ServerConfig::builder(
-        ServerPolicy::public(),
-        Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap(),
-    )
-    .alpn(alpn.iter().map(|p| p.to_vec()).collect())
-    .build()
-    .unwrap();
-    (config, cert)
+pub fn certified(alpn: &[&[u8]]) -> (ServerConfig, ServerCertificate) {
+    let own = ServerCertificate::localhost();
+    let config = ServerConfig::builder(ServerPolicy::public(), own.identity())
+        .alpn(alpn.iter().map(|p| p.to_vec()).collect())
+        .build()
+        .unwrap();
+    (config, own)
 }
 
 pub type Log = Arc<Mutex<Vec<Vec<u8>>>>;
@@ -72,23 +48,11 @@ pub fn serve(f: impl Fn(Peer) + Send + Sync + 'static) -> SocketAddr {
     thread::spawn(move || {
         for socket in listener.incoming().flatten() {
             let f = Arc::clone(&f);
-            thread::spawn(move || f(Peer::new(socket, LIMIT)));
+            thread::spawn(move || f(Peer::new(socket, straumr_test_support::patience())));
         }
     });
     addr
 }
-pub fn head(io: &mut impl Read) -> Vec<u8> {
-    let mut head = Vec::new();
-    while !head.ends_with(b"\r\n\r\n") {
-        let mut byte = [0];
-        if io.read(&mut byte).unwrap_or(0) == 0 {
-            return head;
-        }
-        head.push(byte[0]);
-    }
-    head
-}
-
 /// Stops halfway through the buffer until it is repaired.
 #[derive(Default)]
 pub struct Halting(pub AtomicBool);
@@ -146,7 +110,7 @@ pub fn greeter() -> SocketAddr {
 }
 fn http(io: &mut (impl Read + Write), log: &Log) {
     loop {
-        let request = head(io);
+        let request = head_so_far(io);
         if request.is_empty() {
             return;
         }
@@ -358,7 +322,7 @@ fn negotiate(io: &mut (impl Read + Write), rules: &Rules, sent: &mut Sent<'_>) -
             Ok(up)
         }
         _ => {
-            log.extend(head(io));
+            log.extend(head_so_far(io));
             let text = String::from_utf8(log.clone()).unwrap();
             if let Some(login) = &rules.login
                 && !text.contains(&format!("\r\nProxy-Authorization: {login}\r\n"))

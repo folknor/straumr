@@ -14,6 +14,7 @@
 //!
 //! None of this outlasts the program, nor does it work in the child of a `fork` without an
 //! `exec`, which has none of the threads.
+use crate::locks::{ArrivalsLock, MailLock};
 use crate::{Event, NamedThread, ProcessOwner, ProcessStopOp};
 use std::{
     collections::VecDeque,
@@ -22,7 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_base::{
-    Lock, Signal,
+    Signal,
     panics::{Contained, contain},
 };
 
@@ -193,9 +194,9 @@ fn look_at_all<P: Process>(
 }
 
 struct Desk<P> {
-    arrivals: Lock<Arrivals<P>>,
+    arrivals: ArrivalsLock<Arrivals<P>>,
     arrival: Signal,
-    mail: Lock<Mail>,
+    mail: MailLock<Mail>,
 }
 
 struct Arrivals<P> {
@@ -216,12 +217,12 @@ struct Mail {
 impl<P> Desk<P> {
     const fn new() -> Self {
         Self {
-            arrivals: Lock::new(Arrivals {
+            arrivals: ArrivalsLock::new(Arrivals {
                 new: Vec::new(),
                 attended: false,
             }),
             arrival: Signal::new(),
-            mail: Lock::new(Mail {
+            mail: MailLock::new(Mail {
                 untold: VecDeque::new(),
                 telling: false,
                 again: None,
@@ -685,6 +686,7 @@ mod tests {
     fn nobody_waits_for_the_observer_to_be_reaped() {
         static DESK: Desk<Stuck> = Desk::new();
         static CALLS: AtomicUsize = AtomicUsize::new(0);
+        use straumr_base::Lock;
         static GATE: Lock<()> = Lock::new(());
         struct Place(Arc<AtomicBool>);
         impl Drop for Place {

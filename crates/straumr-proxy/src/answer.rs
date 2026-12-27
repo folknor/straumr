@@ -34,43 +34,22 @@ pub(crate) fn answer<T>(
 mod tests {
     use super::*;
     use crate::testing::monotonic_now;
-    use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
-    use straumr_http::{Clock, Cutoff, Sleep, SystemClock};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use straumr_http::{Cutoff, SystemClock};
+    use straumr_test_support::{HandClock, patience};
 
     /// Real time neither ends a wait nor holds one up: the clock is moved
     /// after a while, and its timers with it.
     #[test]
     fn only_the_given_clock_ends_the_wait_for_an_answer() {
-        struct Manual {
-            now: Mutex<Instant>,
-            wake: async_channel::Receiver<()>,
-        }
-        impl Clock for Manual {
-            fn now(&self) -> Instant {
-                *self.now.lock().unwrap()
-            }
-            fn sleep_until(&self, _: Instant) -> Sleep {
-                let wake = self.wake.clone();
-                Box::pin(async move {
-                    wake.recv().await.unwrap();
-                })
-            }
-        }
-        for (budget, passes) in [
-            (Duration::from_millis(1), Duration::from_millis(1)),
-            (Duration::from_secs(3600), Duration::from_secs(3600)),
-        ] {
-            let (moved, wake) = async_channel::bounded(1);
-            let clock = Arc::new(Manual {
-                now: Mutex::new(monotonic_now()),
-                wake,
-            });
-            let end = Cutoff::after(Arc::<Manual>::clone(&clock), budget);
+        for budget in [Duration::from_millis(1), Duration::from_secs(3600)] {
+            let clock = HandClock::new();
+            let end = Cutoff::after(clock.handle(), budget);
             let (asked, reply) = async_channel::bounded::<()>(1);
             // Ends a wait that the clock did not, as a failure. Not joined.
             std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_secs(10));
+                std::thread::sleep(patience());
                 let _missed = asked.try_send(());
             });
             let begun = monotonic_now();
@@ -78,8 +57,7 @@ mod tests {
             std::thread::scope(|scope| {
                 scope.spawn(|| {
                     std::thread::sleep(real);
-                    *clock.now.lock().unwrap() += passes;
-                    moved.try_send(()).unwrap();
+                    clock.advance(budget);
                 });
                 assert_eq!(answer(&end, &reply), Err(NoAnswer::Expired));
                 // Before the scope waits for the thread.

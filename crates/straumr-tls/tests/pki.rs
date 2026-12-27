@@ -1,3 +1,6 @@
+#[path = "support/dates.rs"]
+mod dates;
+
 use std::fs;
 use straumr_crypto::rsa::{Mgf1Scheme, PssSalt, PssSpec};
 use straumr_crypto::{
@@ -13,16 +16,12 @@ use straumr_tls::{
     tls::{CertificatePolicy, Identity, ReferenceName, RootCertStore, ServerConfig, ServerPolicy},
     x509::{
         CertSigner, Certificate, DistinguishedName as Name, Extension, GeneralName as San,
-        KeyUsageBits as Ku, Time, Validity, extension::*, oid,
+        KeyUsageBits as Ku, Time, extension::*, oid,
     },
 };
 
-fn validity() -> Validity {
-    Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    )
-}
+use dates::validity;
+
 fn now() -> Time {
     Time::utc(2027, 1, 1, 0, 0, 0)
 }
@@ -250,7 +249,7 @@ fn pki_openssl_differential() {
     *broken.last_mut().unwrap() ^= 1;
     let bad = Certificate::from_der(broken).unwrap();
     let host = "api.svc.example";
-    let other = Time::utc(2040, 1, 1, 0, 0, 0);
+    let other = Time::utc(2050, 1, 1, 0, 0, 0);
     for (inter, leaf, name, time, expected) in [
         (good.clone(), &g.leaf, host, now(), true),
         (good.clone(), &bad, host, now(), false),

@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_dates::validity;
 
 /// SSLKEYLOGFILE plumbing for TLS 1.3: a client + server pair share a
 /// `Vec<u8>`-backed [`crate::tls::WriterKeyLog`] and the buffer ends up
@@ -101,10 +102,7 @@ fn keylog_tls12_loopback_agrees() {
         &mut keyrng,
     )
     .unwrap();
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&key),
         &DistinguishedName::common_name("kl12.example"),

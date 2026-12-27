@@ -507,10 +507,7 @@ mod tests {
     use straumr_crypto::rng::EntropySource;
 
     fn leaf_of(signer: &CertSigner<'_>) -> Vec<u8> {
-        let validity = Validity::new(
-            Time::utc(2024, 1, 1, 0, 0, 0),
-            Time::utc(2034, 1, 1, 0, 0, 0),
-        );
+        let validity = crate::test_dates::validity();
         let name = DistinguishedName::common_name("id.example");
         Certificate::self_signed_general(signer, &name, &validity, 1, false, &["id.example"])
             .unwrap()

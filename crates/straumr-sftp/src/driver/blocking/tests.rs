@@ -23,7 +23,7 @@ fn reaped_without_another_thread() {
 
     // Collected, left to a file, and stopped before the pipe was handed over.
     for (piped, given) in [(true, true), (false, false), (true, false)] {
-        let tail = Arc::new(Lock::new(ProcessFailure::new(1, piped, None)));
+        let tail = Arc::new(KnownLock::new(ProcessFailure::new(1, piped, None)));
         let mut pipes = Pipes::new(Arc::new(SystemClock), 1);
         let collector = piped.then(|| pipes.start_collector(&tail).unwrap());
         let file = (!piped).then(|| File::create(scratch.path().join("log")).unwrap());

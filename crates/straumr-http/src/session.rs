@@ -1090,8 +1090,7 @@ pub(super) fn spawn(
     };
     let forward = match transport.route {
         TransportRoute::Origin(Protocol::Http2) => {
-            let mut wire = http2::H2Engine::new(&cfg, clock.now());
-            wire.connection = slot.id();
+            let wire = http2::H2Engine::new(&cfg, slot.connection(), clock.now());
             return launch(slot, wire, laid, cfg, home, clock, single);
         }
         TransportRoute::Origin(Protocol::Http1) => None,
@@ -1099,6 +1098,12 @@ pub(super) fn spawn(
     };
     let wire = http1::H1Engine::new(&cfg, forward);
     launch(slot, wire, laid, cfg, home, clock, single)
+}
+
+/// One more, for the tests here.
+#[cfg(test)]
+fn connection() -> ClientConnection {
+    ClientConnection::next(ClientPurpose::Application)
 }
 
 /// The stream of a new connection and what its connector said of it.
@@ -1119,18 +1124,23 @@ fn launch<E: Engine>(
     clock: Arc<dyn Clock>,
     single: Option<Retirement>,
 ) -> Result<(Entry, Reservation)> {
-    let (entry, reservation, line) =
-        Entry::open(slot.id(), E::PROTOCOL, wire.limit(), single, E::RESET);
+    let (entry, reservation, line) = Entry::open(
+        slot.connection(),
+        E::PROTOCOL,
+        wire.limit(),
+        single,
+        E::RESET,
+    );
     slot.serve(entry.capacity());
     let mut session = Session::new(wire, cfg, entry.capacity());
     session.tls_peer = laid.tls_peer;
     session.handshake = laid.handshake;
     #[cfg(feature = "blocking")]
-    let id = slot.id();
+    let id = slot.connection().id.get();
     // The line tells the end from here on, whatever becomes of the task, and that can be
     // before this thread goes on.
     straumr_diagnostics::report!(straumr_diagnostics::Event::HttpConnectionOpened {
-        connection: slot.id(),
+        connection: slot.connection(),
         preferred: laid.preferred.diagnostic(),
         protocol: E::PROTOCOL.diagnostic(),
     });

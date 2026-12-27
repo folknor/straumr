@@ -1,13 +1,7 @@
 //! Common certificate fixtures for path, constraint and identity tests.
 use crate::signature_registry::SignaturePolicy;
-use crate::x509::{Time, Validity};
-
-pub(super) fn validity() -> Validity {
-    Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    )
-}
+pub(super) use crate::test_dates::validity;
+use crate::x509::Time;
 
 /// Within [`validity`].
 pub(super) fn now() -> Time {

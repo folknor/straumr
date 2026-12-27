@@ -5,37 +5,10 @@
 //! come back for the same lock. Two tasks of the crate's own are excepted: that of a connection is
 //! woken with locks held, and the waker of a dial's attendant is kept and let go under the gate's.
 //!
-//! With debug assertions, [`Ranked`] ends the process where a lock is taken with one held that is
-//! not named here, and [`nothing_locked`](straumr_base::nothing_locked) where code of others
-//! is about to run with any held.
-use straumr_base::{Rank, Ranked};
-
-/// Each class with all that may be held when one of its locks is taken, and those come first. That
-/// is what this crate does, and not all that would be free of a deadlock: a new way to take two
-/// locks at a time is to be thought about, and written down here.
-macro_rules! classes {
-    ($($(#[$about:meta])* $class:ident: $lock:ident under [$($held:ident),*];)*) => {
-        /// For a bit that no other class has.
-        #[derive(Clone, Copy)]
-        enum Number {
-            $($(#[$about])* $class,)*
-        }
-        $(
-            $(#[$about])*
-            pub(crate) enum $class {}
-            $(#[$about])*
-            impl Rank for $class {
-                const NAME: &'static str = stringify!($class);
-                const BIT: u32 = 1 << Number::$class as u32;
-                const UNDER: u32 = 0 $(| $held::BIT)*;
-            }
-            $(#[$about])*
-            pub(crate) type $lock<T> = Ranked<T, $class>;
-        )*
-    };
-}
-
-classes! {
+//! With debug assertions, [`Ranked`](straumr_base::Ranked) ends the process where a lock is taken
+//! with one held that is not named here, and [`nothing_locked`](straumr_base::nothing_locked) where
+//! code of others is about to run with any held.
+straumr_base::lock_classes! {
     /// The load of roots that is current for a policy.
     Roots: RootsLock under [];
     /// A value that is waited for.

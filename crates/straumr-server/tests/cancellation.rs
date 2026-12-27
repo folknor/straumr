@@ -10,12 +10,11 @@ use std::time::{Duration, Instant};
 use straumr_server::{
     BodyError, Cancelled, FailureCause, ListenerEvent, PeerError, Phase, Response, blocking::*,
 };
-use straumr_test_support::Peer;
+use straumr_test_support::{Peer, patience};
 
-mod lifecycle;
+mod support;
 
 const POST: &[u8] = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\nx";
-const TIME: Duration = Duration::from_secs(3);
 type Answer = Decision<fn(Result<Vec<u8>, BodyError>, &Context<'_>) -> Result<Response, Cancelled>>;
 
 fn server() -> Server {
@@ -30,7 +29,7 @@ fn server() -> Server {
 }
 
 fn client(s: &Server) -> Peer {
-    Peer::connect(s.local_addr().unwrap(), TIME)
+    Peer::connect(s.local_addr().unwrap(), patience())
 }
 
 struct Permit(Arc<AtomicBool>);
@@ -105,7 +104,7 @@ fn exercise(end: End, claim: bool) {
     .unwrap();
     let stop = s.shutdown_handle();
     let mut c = if end == End::Reset {
-        Peer::connect_to_reset(s.local_addr().unwrap(), TIME)
+        Peer::connect_to_reset(s.local_addr().unwrap(), patience())
     } else {
         client(&s)
     };
@@ -132,14 +131,17 @@ fn exercise(end: End, claim: bool) {
                 *jobs.lock().unwrap() = Some((Permit(held), send));
                 let _waiting = Waiting(jobs, drop_tx);
                 enqueue.send(()).unwrap();
-                assert_eq!(ctx.wait(&rx, Instant::now() + TIME * 2)?, Wait::Ready(()));
+                assert_eq!(
+                    ctx.wait(&rx, Instant::now() + support::BEYOND)?,
+                    Wait::Ready(())
+                );
                 Ok(Response::new(straumr_server::FinalStatus::OK))
             })
         })
         .unwrap()
     });
     c.write_all(POST).unwrap();
-    queued.recv_timeout(TIME).unwrap();
+    queued.recv_timeout(patience()).unwrap();
     let claimed = claim.then(|| queue.lock().unwrap().take().unwrap());
     match end {
         End::Abort => stop.abort(),
@@ -158,14 +160,14 @@ fn exercise(end: End, claim: bool) {
             c.shutdown(Shutdown::Write).unwrap();
         }
     }
-    assert!(!dropped.recv_timeout(TIME).unwrap());
+    assert!(!dropped.recv_timeout(patience()).unwrap());
     assert!(queue.lock().unwrap().is_none());
     assert_eq!(held.load(Ordering::SeqCst), claim);
     drop(claimed);
     assert!(!held.load(Ordering::SeqCst));
     stop.shutdown();
     join.join().unwrap();
-    assert_eq!(stop.wait(TIME), 0);
+    assert_eq!(stop.wait(patience()), 0);
     use std::io::ErrorKind;
     let expected = match end {
         End::Fin | End::BufferedFin => Some((Phase::Completion, ErrorKind::ConnectionAborted)),
@@ -174,7 +176,7 @@ fn exercise(end: End, claim: bool) {
         End::Abort => Some((Phase::Completion, ErrorKind::ConnectionAborted)),
         End::Reply => None,
     };
-    let mut events = lifecycle::without_the_end(events);
+    let mut events = support::without_the_end(events);
     if let Some(expected) = expected {
         match events.remove(0) {
             ListenerEvent::Failure {
@@ -235,14 +237,14 @@ fn swallowed_cancellation_cannot_send_a_response() {
             Decision::ReadBody(move |_, ctx: &Context<'_>| {
                 let (_send, rx) = mpsc::channel::<()>();
                 tx.send(()).unwrap();
-                assert!(ctx.wait(&rx, Instant::now() + TIME).is_err());
+                assert!(ctx.wait(&rx, Instant::now() + support::BEYOND).is_err());
                 Ok(Response::new(straumr_server::FinalStatus::OK))
             })
         })
         .unwrap()
     });
     c.write_all(POST).unwrap();
-    ready.recv_timeout(TIME).unwrap();
+    ready.recv_timeout(patience()).unwrap();
     c.shutdown(Shutdown::Write).unwrap();
     let mut out = Vec::new();
     c.read_to_end(&mut out).unwrap();

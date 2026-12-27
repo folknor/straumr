@@ -5,9 +5,8 @@ use super::{
 use crate::clock::system;
 use crate::{blocking::endpoint::Security, time::is_expired};
 use std::{io::Read, net::TcpListener, sync::mpsc};
-use straumr_test_support::{AskedClock, Peer};
+use straumr_test_support::{AskedClock, Peer, patience};
 
-const SOON: Duration = Duration::from_secs(5);
 const SHORT: Duration = Duration::from_millis(100);
 const KEY: u64 = 7;
 /// More than the system keeps for a peer.
@@ -26,13 +25,13 @@ impl Rig {
         Deadline::after(self.outbox.now(), time)
     }
     fn new(limit: usize, timeout: Duration) -> Self {
-        Self::retrying(limit, timeout, crate::DEFAULT_POLL_RETRY)
+        Self::retrying(limit, timeout, crate::tuning::web::DEFAULT_POLL_RETRY)
     }
     fn retrying(limit: usize, timeout: Duration, retry: Duration) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         // A small window that stays so, or there may be room for it all.
         let address = listener.local_addr().unwrap();
-        let peer = Peer::connect_with_buffer(address, 1 << 16, SOON);
+        let peer = Peer::connect_with_buffer(address, 1 << 16, patience());
         let socket = listener.accept().unwrap().0;
         socket.set_nonblocking(true).unwrap();
         let socket = Endpoint::Tcp(Arc::new(socket), Security::Plain);
@@ -66,7 +65,9 @@ impl Rig {
         let job: Job = Box::new(move || tx.send(()).unwrap());
         match self.outbox.wait(job) {
             Some(job) => job(),
-            None => rx.recv_timeout(SOON).expect("the connection sleeps on"),
+            None => rx
+                .recv_timeout(patience())
+                .expect("the connection sleeps on"),
         }
         self.outbox.rest()
     }
@@ -76,7 +77,7 @@ impl Rig {
     fn wait_for(&self, what: &str, done: impl Fn(&Self) -> bool) {
         let start = Instant::now();
         while !done(self) {
-            assert!(start.elapsed() < SOON, "{what}");
+            assert!(start.elapsed() < patience(), "{what}");
             thread::sleep(Duration::from_millis(1));
         }
     }
@@ -94,7 +95,7 @@ fn late(error: &io::Error) -> bool {
 /// else entirely.
 #[test]
 fn a_queue_goes_out_by_itself_and_in_order() {
-    let mut rig = Rig::new(usize::MAX, SOON);
+    let mut rig = Rig::new(usize::MAX, patience());
     rig.push(LOTS);
     assert!(matches!(rig.outbox.rest(), Rest::Queued));
     // For as long as the peer takes nothing it waits on the poller.
@@ -188,7 +189,7 @@ fn a_unix_peer_that_reads_no_more_is_found_without_any_timeout() {
 /// A new time is for the next queue, so nobody has to be woken for it.
 #[test]
 fn the_time_of_a_queue_stays_as_it_was() {
-    let mut rig = Rig::new(usize::MAX, SOON);
+    let mut rig = Rig::new(usize::MAX, patience());
     rig.push(LOTS);
     let end = rig.outbox.lock().end;
     rig.outbox.set_timeout(SHORT);
@@ -205,7 +206,7 @@ fn the_time_of_a_queue_stays_as_it_was() {
 /// The first read of a call looks at the socket, and the next does not.
 #[test]
 fn a_read_is_refused_while_output_waits_and_is_owed_then() {
-    let mut rig = Rig::new(usize::MAX, SOON);
+    let mut rig = Rig::new(usize::MAX, patience());
     rig.push(LOTS);
     assert!(rig.outbox.hear().unwrap());
     assert!(!rig.outbox.deferred());
@@ -222,7 +223,7 @@ fn a_read_is_refused_while_output_waits_and_is_owed_then() {
 /// The writer has the only thread there is.
 #[test]
 fn a_writer_makes_room_itself_when_there_is_no_thread() {
-    let mut rig = Rig::new(LOTS, SOON);
+    let mut rig = Rig::new(LOTS, patience());
     rig.threads.set_barren(true);
     rig.push(LOTS);
     rig.push(LOTS);
@@ -290,11 +291,11 @@ fn a_write_after_the_close_fails_at_once() {
 /// Outside of a call there is nobody to go on with the rest.
 #[test]
 fn a_write_outside_of_a_call_waits_for_the_queue() {
-    let rig = Rig::new(usize::MAX, SOON);
+    let rig = Rig::new(usize::MAX, patience());
     rig.push(LOTS);
     // Nor on another thread than that of the call.
     thread::scope(|scope| {
-        let (outbox, end) = (&rig.outbox, rig.after(SOON));
+        let (outbox, end) = (&rig.outbox, rig.after(patience()));
         let other = scope.spawn(move || outbox.push(b"x", end));
         thread::sleep(SHORT);
         assert!(!other.is_finished());
@@ -303,14 +304,14 @@ fn a_write_outside_of_a_call_waits_for_the_queue() {
         assert_eq!(other.join().unwrap().unwrap(), None);
     });
     assert!(matches!(rig.settled(), Rest::Sent));
-    assert_eq!(rig.outbox.push(b"x", rig.after(SOON)).unwrap(), None);
+    assert_eq!(rig.outbox.push(b"x", rig.after(patience())).unwrap(), None);
     // The queue is no reason any more, but the time is.
     let spent = rig
         .outbox
         .push(b"x", rig.after(Duration::ZERO))
         .unwrap_err();
     assert!(late(&spent));
-    assert!(rig.outbox.push(b"x", rig.after(SOON)).is_err());
+    assert!(rig.outbox.push(b"x", rig.after(patience())).is_err());
     rig.finish();
 }
 
@@ -360,7 +361,7 @@ fn a_write_outside_of_a_call_that_runs_out_ends_the_connection() {
             assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
         }
         rig.threads.set_barren(false);
-        assert_ne!(rx.recv_timeout(SOON).unwrap(), thread::current().id());
+        assert_ne!(rx.recv_timeout(patience()).unwrap(), thread::current().id());
         assert!(matches!(rig.outbox.rest(), Rest::Failed(error) if late(&error)));
         assert!(rig.outbox.begin().is_err());
         // The peer hears of it although the socket is still held.
@@ -373,7 +374,7 @@ fn a_write_outside_of_a_call_that_runs_out_ends_the_connection() {
 #[test]
 fn a_pump_that_comes_late_finds_the_failure() {
     // Nobody looks at a paused one by himself for a while.
-    let rig = Rig::retrying(usize::MAX, Duration::MAX, SOON * 12);
+    let rig = Rig::retrying(usize::MAX, Duration::MAX, patience() * 12);
     let mut state = rig.outbox.lock();
     state.pumping = true;
     state.queue.extend([1; 8]);
@@ -389,7 +390,8 @@ fn a_pump_that_comes_late_finds_the_failure() {
         done: false,
     };
     pump.arm(&rig.outbox);
-    rx.recv_timeout(SOON).expect("the connection sleeps on");
+    rx.recv_timeout(patience())
+        .expect("the connection sleeps on");
     assert!(!rig.outbox.lock().pumping);
     rig.finish();
 }
@@ -421,7 +423,7 @@ fn a_wait_for_room_has_the_time_that_is_set_now() {
     let error = thread::scope(|scope| {
         scope.spawn(move || {
             // Another error, should it not come back by itself.
-            if waiting.recv_timeout(SOON) == Err(mpsc::RecvTimeoutError::Timeout) {
+            if waiting.recv_timeout(patience()) == Err(mpsc::RecvTimeoutError::Timeout) {
                 socket.end();
             }
         });
@@ -439,14 +441,14 @@ fn a_wait_for_room_has_the_time_that_is_set_now() {
 /// Of several failures the first one counts.
 #[test]
 fn a_failure_is_named_once_and_for_what_ended_the_connection() {
-    let rig = Rig::new(usize::MAX, SOON);
+    let rig = Rig::new(usize::MAX, patience());
     let outbox = Outbox::new(
         (rig.socket.clone(), KEY.into()),
         &rig.poller,
         ShutdownHandle::detached(),
         Deadline::at(Instant::now()),
         system(),
-        (usize::MAX, SOON),
+        (usize::MAX, patience()),
     );
     for error in [
         outbox.fail(ErrorKind::TimedOut.into()),
@@ -461,6 +463,42 @@ fn a_failure_is_named_once_and_for_what_ended_the_connection() {
         rig.outbox.check().unwrap_err(),
     ] {
         assert!(late(&error));
+    }
+    rig.finish();
+}
+
+/// It can be the application's, and so what its drop does.
+#[test]
+fn a_failure_that_does_not_count_is_dropped_without_the_lock() {
+    #[derive(Debug)]
+    struct Own(mpsc::Sender<()>);
+    impl fmt::Display for Own {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("own")
+        }
+    }
+    impl Error for Own {}
+    impl Drop for Own {
+        fn drop(&mut self) {
+            nothing_locked();
+            self.0.send(()).unwrap();
+        }
+    }
+    let rig = Rig::new(usize::MAX, patience());
+    let over = Outbox::new(
+        (rig.socket.clone(), KEY.into()),
+        &rig.poller,
+        ShutdownHandle::detached(),
+        Deadline::at(Instant::now()),
+        system(),
+        (usize::MAX, patience()),
+    );
+    drop(rig.outbox.fail(ErrorKind::BrokenPipe.into()));
+    let (dropped, drops) = mpsc::channel();
+    // After another failure, and instead of the end of the connection's time.
+    for outbox in [&rig.outbox, &over] {
+        drop(outbox.fail(io::Error::other(Own(dropped.clone()))));
+        drops.try_recv().unwrap();
     }
     rig.finish();
 }
@@ -488,7 +526,7 @@ fn a_failure_is_known_again_as_a_cause_and_by_nothing_else() {
         let websocket = straumr_ws::Error::from(straumr_time::over(error));
         io::Error::other(Context(Some(io::Error::other(websocket))))
     };
-    let rig = Rig::new(usize::MAX, SOON);
+    let rig = Rig::new(usize::MAX, patience());
     assert!(!rig.outbox.is_behind(&expired()), "nothing has failed");
     let error = rig.outbox.fail(expired());
     assert!(rig.outbox.is_behind(&error));
@@ -508,7 +546,7 @@ fn a_failure_is_known_again_as_a_cause_and_by_nothing_else() {
         assert!(!rig.outbox.is_behind(&own), "{own:?}");
     }
 
-    let cut = Rig::new(usize::MAX, SOON);
+    let cut = Rig::new(usize::MAX, patience());
     drop(cut.outbox.fail(Cancelled::DrainExpired.into()));
     let error = cut.outbox.check().unwrap_err();
     assert!(cut.outbox.is_behind(&wrapped(error)));
@@ -597,7 +635,7 @@ fn an_abandoned_queue_leaves_nothing_behind() {
 #[test]
 fn a_pump_that_finds_the_poller_finished_leaves_the_reason() {
     for reason in [Cancelled::Forced, Cancelled::DrainExpired] {
-        let rig = Rig::new(usize::MAX, SOON);
+        let rig = Rig::new(usize::MAX, patience());
         let mut state = rig.outbox.lock();
         state.pumping = true;
         state.queue.extend([1; 8]);
@@ -629,7 +667,7 @@ fn a_pump_that_finds_the_poller_finished_leaves_the_reason() {
 #[test]
 fn the_end_of_the_poller_frees_whoever_waits() {
     for barren in [false, true] {
-        let rig = Rig::new(usize::MAX, SOON);
+        let rig = Rig::new(usize::MAX, patience());
         rig.threads.set_barren(barren);
         rig.push(LOTS);
         let held = Arc::clone(&rig.outbox);
@@ -644,7 +682,7 @@ fn the_end_of_the_poller_frees_whoever_waits() {
         // A pump may have been running, and nobody waits for that.
         let start = Instant::now();
         while outbox.strong_count() > 0 {
-            assert!(start.elapsed() < SOON, "barren={barren}");
+            assert!(start.elapsed() < patience(), "barren={barren}");
             thread::sleep(Duration::from_millis(1));
         }
     }
@@ -654,6 +692,7 @@ fn the_end_of_the_poller_frees_whoever_waits() {
 /// with the session.
 #[test]
 fn the_outbox_never_calls_the_clock_under_its_lock() {
+    use straumr_base::Lock;
     static OUTBOX: Lock<Option<Weak<Outbox>>> = Lock::new(None);
     let clock = AskedClock::new(|| {
         let outbox = OUTBOX.lock().clone();
@@ -663,7 +702,7 @@ fn the_outbox_never_calls_the_clock_under_its_lock() {
     });
     let (done, waits) = mpsc::channel();
     thread::spawn(move || {
-        let rig = Rig::new(BLOCK, SOON);
+        let rig = Rig::new(BLOCK, patience());
         let outbox = Outbox::new(
             (rig.socket.clone(), KEY.into()),
             &rig.poller,
@@ -690,7 +729,9 @@ fn the_outbox_never_calls_the_clock_under_its_lock() {
         rig.finish();
         done.send(()).unwrap();
     });
-    waits.recv_timeout(SOON * 2).expect("it waits for itself");
+    waits
+        .recv_timeout(patience() * 2)
+        .expect("it waits for itself");
 }
 
 /// Whoever saw the peer take something may never get to say when.
@@ -718,7 +759,7 @@ fn a_queue_without_a_time_gets_one_from_whoever_comes_next() {
 
 #[test]
 fn web_driver_the_sixty_fourth_cause_still_names_the_stream() {
-    let rig = Rig::new(usize::MAX, SOON);
+    let rig = Rig::new(usize::MAX, patience());
     let mut error = rig.outbox.fail(ErrorKind::BrokenPipe.into());
     for _ in 0..64 {
         error = io::Error::other(error);

@@ -74,6 +74,7 @@ use super::{
     park::{Interest, Key, Poller, Reason, Times},
     reply::{Opening, Takeover},
 };
+use crate::tuning::web::VAIN_WAITS;
 use crate::{
     BodyError, Cancelled, InvalidSetting, ListenerEvent, Phase, ServerConn,
     blocking::{
@@ -149,9 +150,11 @@ impl Server {
             config: Config::default(),
             admission: crate::Admission::default(),
             listener: 0,
-            worker_idle_timeout: crate::DEFAULT_WORKER_IDLE_TIMEOUT,
-            poll_retry: const { crate::NonZeroDuration::new(crate::DEFAULT_POLL_RETRY).unwrap() },
-            session_output: 32 << 20,
+            worker_idle_timeout: crate::tuning::web::DEFAULT_WORKER_IDLE_TIMEOUT,
+            poll_retry: const {
+                crate::NonZeroDuration::new(crate::tuning::web::DEFAULT_POLL_RETRY).unwrap()
+            },
+            session_output: crate::tuning::web::DEFAULT_SESSION_OUTPUT,
             places: Vec::new(),
             #[cfg(unix)]
             files: Vec::new(),
@@ -382,7 +385,7 @@ impl Worker {
         let _unwinding = Unwinding(slot);
         let mut stream = Stream {
             link,
-            read: crate::time::TAKEN_OVER_TIMEOUT,
+            read: crate::tuning::DEFAULT_TAKEN_OVER_TIMEOUT,
             write: self.config.transport.write_timeout,
             told: false,
             read_slice,
@@ -673,9 +676,6 @@ struct Crowd {
     since: Option<Instant>,
 }
 impl Crowd {
-    /// Part of a TLS record can go out each time, and nobody is told of that.
-    /// So a few of them prove nothing.
-    const MOST: u32 = 32;
     /// Whether to wait for room, or else for [`PACE`](endpoint::PACE) at most.
     /// After a pause the socket gets another chance.
     fn waits(&mut self, now: Instant) -> bool {
@@ -686,8 +686,8 @@ impl Crowd {
             Some(_) => self.vain = 0,
             None => {}
         }
-        if self.vain > Self::MOST {
-            self.vain = Self::MOST;
+        if self.vain > VAIN_WAITS {
+            self.vain = VAIN_WAITS;
             return false;
         }
         self.since = Some(now);
@@ -1429,6 +1429,7 @@ impl Upload {
     }
 }
 
+// unranked: it is held for a read, which asks the application's clock.
 // poison: is what tells `Lent::recover` of a read that has panicked.
 use std::sync::Mutex as TellingMutex;
 struct Lent {

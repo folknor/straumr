@@ -88,8 +88,9 @@ policy for the origin that gives no session is only in the error, since nothing 
 `ProxyForward407` reports whether the transport took the whole request and
 whether the exchange rejected a login, even with `refusals_as_responses()`.
 
-No event names a host. A `ProxyRoute` in one has the number of the `connection` that is opened, by which
-the events of whatever goes over it can be found too, and says which place a route has in the list that the
+No event names a host. A `ProxyRoute` in one has the `connection` that is opened, by whose number
+the events of whatever goes over it can be found too. Its `purpose` tells the
+[fetch of a PAC script](timeouts-and-errors.md#process-wide-diagnostics-straumr-diagnostics) from what the application opens. The route also says which place a route has in the list that the
 resolver gave for that connection, how long the list is, and the scheme of the proxy, or none for
 a direct route. Lists can differ from target to target, so the same place can be another proxy.
 What else is told of the settings:
@@ -109,7 +110,7 @@ What else is told of the settings:
 
 What happens while the settings are read, or a script is searched for, fetched, loaded or asked, is
 reported once the part of it that others share is done, or can end without whoever reports. That goes
-for every event that comes of it: also the redirect of a script, a
+for every event that comes of it: also the redirect of a script or TLS with its server, a
 refused certificate of its server and a thread that the system did not give. The thread that reports them need not be the one that did the work or that
 asked, and reporting can delay the caller but does
 not use the lookup allowance. If the work panics, they are lost.

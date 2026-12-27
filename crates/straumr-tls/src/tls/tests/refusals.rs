@@ -404,14 +404,6 @@ fn a_verifier_that_cannot_check_is_told_from_one_that_refuses() {
     }
 }
 
-/// A clock that does not know the time.
-struct Stopped;
-impl crate::tls::WallClock for Stopped {
-    fn unix(&self) -> Option<core::time::Duration> {
-        None
-    }
-}
-
 /// Without a time nothing can be judged, whoever would do it, and nobody's
 /// certificate is to blame.
 #[test]
@@ -423,7 +415,7 @@ fn without_a_clock_no_certificate_is_blamed() {
             ClientConfig::builder(ClientPolicy::public(), Trust::in_a_stranger())
                 .policy(|p| p.between(v, v))
                 .server_name(HOST)
-                .clock(Arc::new(Stopped))
+                .clock(straumr_test_support::HandClock::undated())
         };
         let (result, server) = connect(
             client().trust(Trust::roots(ends.ca.roots()).unwrap()),
@@ -451,7 +443,7 @@ fn without_a_clock_no_certificate_is_blamed() {
         let server = ends
             .server(v)
             .client_auth(ClientAuth::new(ends.ca.roots(), true).unwrap())
-            .clock(Arc::new(Stopped));
+            .clock(straumr_test_support::HandClock::undated());
         let expected = (hears(80), Err(Error::NoVerificationTime));
         assert_eq!(connect(ends.identified(v), server), expected);
     }

@@ -9,7 +9,7 @@ use straumr_test_support::HandClock;
 use straumr_ws::Keepalive;
 
 /// The time there is to dial, on a clock that is moved once the dial waits.
-const TIME: Duration = Duration::from_secs(1);
+const DIAL_TIME: Duration = Duration::from_secs(1);
 
 /// Never finishes, like a lookup that hangs. Its time passes meanwhile.
 struct Stuck(Arc<HandClock>);
@@ -17,7 +17,7 @@ impl Connector for Stuck {
     fn connect(&self, _: Target) -> Connect<'_> {
         let clock = Arc::clone(&self.0);
         Box::pin(std::future::poll_fn(move |_| {
-            clock.advance(TIME);
+            clock.advance(DIAL_TIME);
             Poll::Pending
         }))
     }
@@ -36,10 +36,10 @@ fn silent_while(clock: &Arc<HandClock>) -> Server {
             let length = u16::from_be_bytes([start[3], start[4]]);
             s.read_exact(&mut vec![0; length.into()]).unwrap();
         } else {
-            assert!(read_head(&mut s).ends_with(b"\r\n\r\n"));
+            read_head(&mut s);
         }
         // It stays until the client goes.
-        clock.advance(TIME);
+        clock.advance(DIAL_TIME);
         until_disconnect(io::copy(&mut s, &mut io::sink()));
     })
 }
@@ -50,7 +50,7 @@ fn test_deadline_at_each_stage() {
     let silent = silent_while(&clock);
     let (proxy, _) = proxy();
     let (_, policy) = identity(&[]);
-    let short = |d: Dialer| d.with_timeout(TIME).with_clock(clock.handle());
+    let short = |d: Dialer| d.with_timeout(DIAL_TIME).with_clock(clock.handle());
     let local = format!("ws://{silent}/");
     let secure = format!("wss://{silent}/");
     for (url, dialer, stage) in [
@@ -66,12 +66,16 @@ fn test_deadline_at_each_stage() {
         // The proxy never answers the CONNECT.
         (
             &local,
-            through(silent.addr, policy.clone()),
+            through(silent.address(), policy.clone()),
             Stage::Connector,
         ),
         // The tunnel is there and the server behind it says nothing.
-        (&secure, through(proxy.addr, policy.clone()), Stage::Tls),
-        (&local, through(proxy.addr, policy), Stage::Upgrade),
+        (
+            &secure,
+            through(proxy.address(), policy.clone()),
+            Stage::Tls,
+        ),
+        (&local, through(proxy.address(), policy), Stage::Upgrade),
     ] {
         fails(url, &request(), &short(dialer), |e| {
             let DialError::Timeout { stage: s, source } = e else {
@@ -126,6 +130,7 @@ struct Leap {
     leaping: AtomicBool,
 }
 
+// own clock: it stands still for the dial and leaps after it.
 impl Clock for Leap {
     fn now(&self) -> Instant {
         *self.now.lock().unwrap()
@@ -192,14 +197,14 @@ fn test_the_clock_of_the_dialer_runs_the_open_connection() {
         let first = ws.recv().await.transpose().unwrap();
         assert_eq!(first, Some(Message::text("/ws?v=1")));
         clock.leaping.store(true, Ordering::SeqCst);
-        let end = tokio::time::timeout(LIMIT / 2, ws.recv()).await;
+        let end = tokio::time::timeout(patience(), ws.recv()).await;
         let end = end.expect("the clock was dropped");
         assert!(
             matches!(end, Some(Err(Error::Protocol(WsError::IdleTimeout)))),
             "tokio {end:?}"
         );
     });
-    assert!(begun.elapsed() < LIMIT);
+    assert!(begun.elapsed() < HOUR);
 }
 
 /// The `101` is read in a poll that begins in time and ends too late.
@@ -227,7 +232,7 @@ fn test_an_upgrade_that_ends_too_late_is_a_timeout() {
         ) -> Poll<io::Result<usize>> {
             let read = Pin::new(&mut self.0).poll_read(cx, buf);
             if read.is_ready() {
-                *self.1.now.lock().unwrap() += LIMIT;
+                *self.1.now.lock().unwrap() += DIAL_TIME;
             }
             read
         }
@@ -253,7 +258,7 @@ fn test_an_upgrade_that_ends_too_late_is_a_timeout() {
     });
     let dialer = Dialer::new()
         .with_connector(Arc::new(Jump(Arc::clone(&clock))))
-        .with_timeout(LIMIT)
+        .with_timeout(DIAL_TIME)
         .with_clock(clock);
     // The client abandons the connection as soon as it reads the upgrade.
     let server = serve(|s| {
@@ -289,7 +294,7 @@ impl Connector for Unanswered {
         Box::pin(std::future::poll_fn(move |cx| {
             let dialled = dial.as_mut().poll(cx);
             if dialled.is_pending() {
-                self.0.advance(TIME);
+                self.0.advance(DIAL_TIME);
             }
             dialled
         }))
@@ -314,7 +319,7 @@ fn test_deadline_while_connecting() {
     let clock = HandClock::new();
     let dialer = Dialer::new()
         .with_connector(Arc::new(Unanswered(Arc::clone(&clock))))
-        .with_timeout(TIME)
+        .with_timeout(DIAL_TIME)
         .with_clock(clock.handle());
     fails(&format!("ws://{addr}/"), &request(), &dialer, |e| {
         assert!(

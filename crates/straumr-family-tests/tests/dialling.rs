@@ -18,7 +18,8 @@ use straumr_ws as ws;
 
 #[expect(dead_code, reason = "the tunnel is for the other tests")]
 mod common;
-use common::{LIMIT, Served, serve};
+use common::{Served, serve};
+use straumr_test_support::patience;
 
 /// Longer than any other time there is here.
 const DELAY: Duration = Duration::from_secs(3 * 3600);
@@ -38,6 +39,7 @@ impl straumr_http::Resolver for Known {
 /// Keeps how far ahead the timers are.
 #[derive(Default)]
 struct Timers(Mutex<Vec<Duration>>);
+// own clock: the time is the system's, and only what is slept for is kept.
 impl Clock for Timers {
     fn now(&self) -> Instant {
         SystemClock.now()
@@ -124,11 +126,7 @@ fn socks(stream: &mut (impl Read + Write)) -> std::io::Result<()> {
 }
 
 fn head(stream: &mut impl Read) -> String {
-    let (mut head, mut byte) = (Vec::new(), [0]);
-    while !head.ends_with(b"\r\n\r\n") && matches!(stream.read(&mut byte), Ok(1)) {
-        head.push(byte[0]);
-    }
-    String::from_utf8(head).unwrap()
+    String::from_utf8(straumr_test_support::head_so_far(stream)).unwrap()
 }
 
 /// An origin and a proxy in one, that keeps the first line of each connection.
@@ -170,7 +168,7 @@ fn every_connector_asks_the_clients_resolver_and_keeps_its_delay() {
                     .with_resolver(Arc::<Known>::clone(&known))
                     .with_attempt_delay(DELAY)
                     .with_clock(Arc::<Timers>::clone(&timers))
-                    .with_timeout(LIMIT);
+                    .with_timeout(patience());
                 let url = format!("ws://origin.test:{}/", address.port());
                 let request = ws::ClientHandshake::template();
                 let refused = ws::blocking::dial(&url, &request, &dialer).unwrap_err();
@@ -185,7 +183,7 @@ fn every_connector_asks_the_clients_resolver_and_keeps_its_delay() {
                     connector,
                     resolver: Some(Arc::<Known>::clone(&known)),
                     clock: Some(Arc::<Timers>::clone(&timers)),
-                    total_timeout: LIMIT,
+                    total_timeout: patience(),
                     idle_pool: None,
                     ..Config::default()
                 };
@@ -285,7 +283,7 @@ fn every_connector_waits_for_the_clients_pool() {
             .unwrap();
         drop(runtime.block_on(own.resolve("a.invalid", 1, &observer)));
     });
-    is_taken.recv_timeout(LIMIT).unwrap();
+    is_taken.recv_timeout(patience()).unwrap();
     let short = Duration::from_millis(300);
     for way in ways(([127, 0, 0, 1], 9).into()) {
         let dialer = ws::Dialer::new()
@@ -303,7 +301,7 @@ fn every_connector_waits_for_the_clients_pool() {
         let mut config = Config {
             connector: way.connector,
             connect_timeout: straumr_http::NonZeroDuration::new(short).unwrap(),
-            total_timeout: LIMIT,
+            total_timeout: patience(),
             ..Config::default()
         };
         config.limits.dns = pool.clone();

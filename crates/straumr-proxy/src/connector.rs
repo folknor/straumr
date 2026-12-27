@@ -789,16 +789,7 @@ mod tests {
     #[cfg(feature = "http-connector")]
     #[test]
     fn a_shorter_deadline_from_outside_is_shared() {
-        struct Still(Instant);
-        impl Clock for Still {
-            fn now(&self) -> Instant {
-                self.0
-            }
-            fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
-                Box::pin(std::future::pending())
-            }
-        }
-        let clock = Arc::new(Still(crate::testing::monotonic_now()));
+        let clock = straumr_test_support::HandClock::new();
         let second = Duration::from_secs(1);
         for (own, outer, limit) in [
             (second, second * 2, TimeLimit::Connector),
@@ -809,7 +800,7 @@ mod tests {
             (Duration::MAX, Duration::MAX, TimeLimit::Connector),
         ] {
             let c = ProxyConnector::new(Resolver::direct()).with_timeout(own);
-            let (end, first) = c.within(&Cutoff::after(Arc::<Still>::clone(&clock), outer));
+            let (end, first) = c.within(&Cutoff::after(clock.handle(), outer));
             assert!(first == limit, "{own:?} {outer:?}");
             assert_eq!(end.left(), own.min(outer));
         }
@@ -826,6 +817,7 @@ mod tests {
             reads: Mutex<usize>,
             at: usize,
         }
+        // own clock: a sleep is over at once if its time has come, and never otherwise.
         impl Clock for Jump {
             fn now(&self) -> Instant {
                 let mut reads = self.reads.lock().unwrap();
@@ -853,7 +845,7 @@ mod tests {
         };
         let (tx, seen) = std::sync::mpsc::channel();
         // Closed without a reply, so that no attempt waits for one.
-        let second = crate::testing::Server::on(second, move |peer| {
+        let second = straumr_test_support::Server::serial(second, move |peer| {
             if let Ok(from) = peer.peer_addr() {
                 let _sent = tx.send(from);
             }

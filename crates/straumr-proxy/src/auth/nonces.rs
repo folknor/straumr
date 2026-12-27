@@ -6,13 +6,13 @@
 //! made, and its reply can neither use up nor undo what a later success or another
 //! challenge has changed.
 use super::digest::Session;
-use crate::{Credentials, Result};
-use std::sync::{Arc, MutexGuard};
-use straumr_base::Lock;
+use crate::{Credentials, Result, locks::NoncesLock};
+use std::sync::Arc;
+use straumr_base::RankedGuard;
 use straumr_crypto::rng::EntropySource;
 
 #[derive(Default)]
-pub(crate) struct Nonces(Lock<Known>);
+pub(crate) struct Nonces(NoncesLock<Known>);
 
 #[derive(Default)]
 struct Known {
@@ -89,7 +89,7 @@ pub(crate) enum Stale {
 }
 
 impl Nonces {
-    fn lock(&self) -> MutexGuard<'_, Known> {
+    fn lock(&self) -> RankedGuard<'_, Known> {
         self.0.lock()
     }
     /// Whether the proxy has asked for Digest. Basic is not sent to it any more.

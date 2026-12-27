@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_dates::validity;
 
 #[test]
 fn x25519_aes128_sha256() {
@@ -239,10 +240,7 @@ fn tls12_client_presents_no_certificate_the_request_does_not_admit() {
     let client_cert_der = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&client_key),
         &DistinguishedName::common_name("unsuitable-client"),
-        &Validity::new(
-            Time::utc(2024, 1, 1, 0, 0, 0),
-            Time::utc(2034, 1, 1, 0, 0, 0),
-        ),
+        &validity(),
         1,
         false,
         &["unsuitable-client"],
@@ -369,13 +367,10 @@ fn tls12_client_refuses_a_second_certificate_request() {
 
     let key = rsa_test_key_a();
     let name = DistinguishedName::common_name("loopback.example");
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let cert = Certificate::rsa_server_cert(&key, &name, &validity, "loopback.example");
     let der = cert.to_der().to_vec();
-    let boxed = RsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
+    let boxed = key.clone();
     let server_config = ServerConfig12::with_rsa(alloc::vec![der.clone()], boxed);
     let mut roots = RootCertStore::new();
     roots.add_der(der).unwrap();

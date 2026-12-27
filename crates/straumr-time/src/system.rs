@@ -1,5 +1,5 @@
 //! The clock of the operating system, and the one thread that keeps its timers.
-use crate::{Clock, Sleep, WallClock, wait_step};
+use crate::{Clock, Sleep, WallClock, locks::TimersLock, wait_step};
 use std::{
     cell::Cell,
     collections::BTreeMap,
@@ -12,8 +12,8 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use straumr_base::{
-    Lock, Signal,
-    panics::{discard, wake_all},
+    Signal,
+    panics::{discard, let_go, wake_all, waker_of},
 };
 
 /// The time of the operating system, monotonic and by the calendar.
@@ -79,7 +79,7 @@ thread_local! {
 /// The sleeps that are waited for. No waker is cloned, woken or dropped under the lock: it is
 /// the code of an executor.
 struct Timers {
-    state: Lock<State>,
+    state: TimersLock<State>,
     changed: Signal,
     spawn: Spawn,
 }
@@ -107,7 +107,7 @@ enum Keeper {
 impl Timers {
     const fn new(spawn: Spawn) -> Self {
         Self {
-            state: Lock::new(State {
+            state: TimersLock::new(State {
                 due: BTreeMap::new(),
                 ids: 0,
                 keeper: Keeper::None,
@@ -132,7 +132,7 @@ impl Timers {
         if first && old.is_none() {
             self.changed.notify_one();
         }
-        drop(old);
+        let_go(old);
         running
     }
 
@@ -231,7 +231,7 @@ impl Future for SystemSleep {
         if left.is_zero() {
             return Poll::Ready(());
         }
-        let kept = timers.enter(key, *at, cx.waker().clone());
+        let kept = timers.enter(key, *at, waker_of(cx));
         if !KEEPER.get() && (kept || timers.start(now)) {
             return Poll::Pending;
         }
@@ -266,7 +266,8 @@ mod tests {
 
     const SHORT: Duration = Duration::from_millis(5);
     /// A test that hangs fails.
-    const LONG: Duration = Duration::from_secs(20);
+    // own patience: straumr-test-support is built on this crate.
+    const LONG: Duration = Duration::from_secs(10);
 
     fn threads(run: Box<dyn FnOnce() + Send>) -> io::Result<()> {
         thread::Builder::new().spawn(run).map(drop)

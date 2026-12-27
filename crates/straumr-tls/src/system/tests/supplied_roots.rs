@@ -78,7 +78,7 @@ fn a_supplied_root_vouches_for_the_whole_path() {
         Certificate::self_signed_with_extensions(
             &CertSigner::Ecdsa(&pki.issuer),
             &issuer,
-            &years(2024, 2044),
+            &validity(),
             serial,
             &[
                 basic_constraints(true, None).unwrap(),

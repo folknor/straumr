@@ -33,9 +33,9 @@
 //! reported as [`std::io::ErrorKind::UnexpectedEof`], and a response this side
 //! had to abandon is never followed by the alert, so the client can tell. One of TLS 1.2
 //! that has said goodbye itself may get it all the same, as the answer to that.
+use crate::locks::OffersLock;
 use aging::Aging;
 use std::{error::Error, io, net::TcpStream, sync::Arc, time::Duration};
-use straumr_base::Lock;
 /// The cryptography, for the source of randomness that [`Identity::self_signed_with_sources`]
 /// takes, and for keys.
 pub use straumr_crypto;
@@ -320,7 +320,7 @@ impl Info {
 
 /// Starts TLS on accepted connections. Clones share one configuration.
 #[derive(Clone)]
-pub struct Acceptor(Arc<Lock<Arc<Offers>>>);
+pub struct Acceptor(Arc<OffersLock<Arc<Offers>>>);
 
 /// What an [`Acceptor`] was serving at one moment, from [`Acceptor::snapshot`]. It keeps that
 /// configuration alive, with its keys.
@@ -435,7 +435,7 @@ impl Acceptor {
     pub fn with_config(config: &ServerConfig) -> io::Result<Self> {
         let offers = prepare(config, None)?;
         offers.look();
-        Ok(Self(Arc::new(Lock::new(offers))))
+        Ok(Self(Arc::new(OffersLock::new(offers))))
     }
 
     /// Replace the certificate, what signs for it and all that is stapled to it. Handshakes
@@ -649,10 +649,7 @@ mod tests {
 
     #[test]
     fn a_key_file_never_selects_between_private_keys() {
-        let validity = Validity::new(
-            Time::utc(2024, 1, 1, 0, 0, 0),
-            Time::utc(2044, 1, 1, 0, 0, 0),
-        );
+        let validity = straumr_test_tls::validity();
         let (leaf, key) = Certificate::loopback_server(&validity, &["localhost"]).unwrap();
         let cert = leaf.to_pem();
         let sec1 = key.to_sec1_pem();
@@ -673,10 +670,7 @@ mod tests {
     #[test]
     fn a_chain_has_every_certificate_of_its_text() {
         use straumr_crypto::der::PemError;
-        let validity = Validity::new(
-            Time::utc(2024, 1, 1, 0, 0, 0),
-            Time::utc(2044, 1, 1, 0, 0, 0),
-        );
+        let validity = straumr_test_tls::validity();
         let new = || Certificate::loopback_server(&validity, &["localhost"]).unwrap();
         let ((leaf, key), (other, _)) = (new(), new());
         let (leaf, other, key) = (leaf.to_pem(), other.to_pem(), key.to_pkcs8_pem());
@@ -722,10 +716,7 @@ mod tests {
         use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
         use straumr_tls::x509::{CertSigner, DistinguishedName};
         let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
-        let validity = Validity::new(
-            Time::utc(2024, 1, 1, 0, 0, 0),
-            Time::utc(2044, 1, 1, 0, 0, 0),
-        );
+        let validity = straumr_test_tls::validity();
         let name = DistinguishedName::common_name("localhost");
         let signer = CertSigner::Ecdsa(&key);
         let cert =
@@ -738,10 +729,7 @@ mod tests {
     fn mldsa_identities_load_and_rotate_under_the_chosen_policy() {
         use straumr_crypto::mldsa::ParameterSet;
         use tls::{PrivateAuthentication, PrivateExchange};
-        let validity = Validity::new(
-            Time::utc(2024, 1, 1, 0, 0, 0),
-            Time::utc(2044, 1, 1, 0, 0, 0),
-        );
+        let validity = straumr_test_tls::validity();
         let (leaf, key) =
             Certificate::loopback_mldsa(ParameterSet::MlDsa44, &validity, &[]).unwrap();
         let identity =

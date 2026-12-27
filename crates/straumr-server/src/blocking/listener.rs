@@ -4,6 +4,9 @@
 use super::endpoint::{Bell, Endpoint, Security, Source};
 use super::*;
 use crate::goodbye::Place;
+use crate::locks::{AcceptWakeLock, PhaseLock, RegistryLock};
+#[cfg(feature = "web")]
+use crate::locks::{OnEvictLock, OnStopLock};
 use crate::{
     ListenerError, ListenerEvent, Peer, Streak, WaitsFor,
     admission::{AcceptBackoff, AdmissionQueue, Demand, Places, Stage, Victim},
@@ -11,11 +14,11 @@ use crate::{
 };
 use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::sync::{
-    Arc, MutexGuard, OnceLock,
+    Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 use std::task::Wake;
-use straumr_base::{Lock, Signal};
+use straumr_base::{RankedGuard, Signal, nothing_locked};
 use straumr_time::{Clock, Timer};
 
 struct Registry {
@@ -128,7 +131,7 @@ impl Entry {
 
 #[derive(Default)]
 struct Shared {
-    state: Lock<Registry>,
+    state: RegistryLock<Registry>,
     clock: OnceLock<Arc<dyn Clock>>,
     changed: Signal,
     /// The same stop for the application, which it hears of without this registry. It has its
@@ -136,15 +139,15 @@ struct Shared {
     /// here next.
     stop: crate::StopSource,
     counts: Arc<Counts>,
-    accept_wake: Lock<Option<Arc<Bell>>>,
+    accept_wake: AcceptWakeLock<Option<Arc<Bell>>>,
     /// Told of every stop, outside the registry lock.
     #[cfg(feature = "web")]
-    on_stop: Lock<Option<Arc<dyn Fn() + Send + Sync>>>,
+    on_stop: OnStopLock<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Told of every eviction by connection id, outside the registry lock.
     /// A shut socket wakes no readiness wait on Windows, so a connection
     /// parked there has to be handed back by the one who parked it.
     #[cfg(feature = "web")]
-    on_evict: Lock<Option<EvictHook>>,
+    on_evict: OnEvictLock<Option<EvictHook>>,
 }
 
 #[cfg(feature = "web")]
@@ -180,18 +183,20 @@ impl ShutdownHandle {
     }
 
     pub(crate) fn now(&self) -> Instant {
+        nothing_locked();
         self.clock().now()
     }
 
     /// An untimed stop holds the lock continuously from the clock lookup
     /// through the stop, so configuration and admission cannot pass it.
     /// A configured clock can itself call back into the registry.
-    fn stopping_at(&self) -> (MutexGuard<'_, Registry>, Option<Instant>) {
+    fn stopping_at(&self) -> (RankedGuard<'_, Registry>, Option<Instant>) {
         let state = self.lock();
         let Some(clock) = self.0.clock.get() else {
             return (state, None);
         };
         drop(state);
+        nothing_locked();
         let now = clock.now();
         (self.lock(), Some(now))
     }
@@ -202,7 +207,7 @@ impl ShutdownHandle {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, Registry> {
+    fn lock(&self) -> RankedGuard<'_, Registry> {
         self.0.state.lock()
     }
 
@@ -239,7 +244,7 @@ impl ShutdownHandle {
 
     /// Shut all sockets, for `reason` if there is none yet. That is done before
     /// any code of the application runs, which the server may be unwinding over.
-    fn cut(&self, mut state: MutexGuard<'_, Registry>, reason: Reason) {
+    fn cut(&self, mut state: RankedGuard<'_, Registry>, reason: Reason) {
         let late = state.stopped();
         let reason = match state.stop {
             Stop::Over { cut: true, .. } => return,
@@ -259,7 +264,7 @@ impl ShutdownHandle {
         self.tell(state);
     }
 
-    fn tell(&self, state: MutexGuard<'_, Registry>) {
+    fn tell(&self, state: RankedGuard<'_, Registry>) {
         self.0.changed.notify_all();
         drop(state);
         self.wake_accept();
@@ -556,7 +561,7 @@ pub(crate) struct Slot {
     // Fields drop in declaration order. Release admission after dropping the
     // worker's socket reference.
     _registration: Registration,
-    phase: Lock<Phase>,
+    phase: PhaseLock<Phase>,
     /// A panic of this connection has been reported, or none can come.
     panicked: AtomicBool,
 }
@@ -626,7 +631,7 @@ impl Slot {
     /// False if the place is another's: the connection has to close.
     fn enter(
         &self,
-        mut state: MutexGuard<'_, Registry>,
+        mut state: RankedGuard<'_, Registry>,
         stage: Stage,
         reading_head: Option<bool>,
     ) -> bool {
@@ -777,7 +782,7 @@ impl Slot {
                 stop: events.stop.clone(),
             },
             events,
-            phase: Lock::new(Phase::Setup),
+            phase: PhaseLock::new(Phase::Setup),
         }
     }
     pub fn set_drain(&self, drain: Duration) {
@@ -1292,7 +1297,7 @@ impl Listen {
                 stop: self.events.stop.clone(),
             },
             events: self.events.clone(),
-            phase: Lock::new(Phase::Setup),
+            phase: PhaseLock::new(Phase::Setup),
         };
         let transport = &self.transport;
         if let Err(error) = slot.socket().setup(transport.tcp, transport.write_timeout) {

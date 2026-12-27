@@ -1,5 +1,5 @@
 #![cfg(all(feature = "web", feature = "tokio"))]
-mod lifecycle;
+mod support;
 
 #[path = "runtime/moved_bodies.rs"]
 mod moved_bodies;
@@ -16,7 +16,7 @@ use straumr_server::{
         *,
     },
 };
-use straumr_test_support::Peer as Client;
+use straumr_test_support::{Peer as Client, patience, read_head};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -28,7 +28,6 @@ fn fails() -> Response {
 }
 const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
 const SHORT: Duration = Duration::from_millis(75);
-const LONG: Duration = Duration::from_secs(5);
 
 const UPGRADE: &str = "GET /up HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n";
 fn demo() -> Response {
@@ -83,7 +82,7 @@ async fn slow_reader_silence_and_truncation() {
             ..Config::default()
         };
         let result = timeout(
-            Duration::from_secs(2),
+            support::PROMPT,
             runtime::serve_connection(s, &app, cfg, ContextInfo::default(), Default::default()),
         )
         .await
@@ -149,10 +148,10 @@ async fn shutdown_during_upload_and_upgrade() {
         peer.read_exact(&mut prefix).await.unwrap();
         assert_eq!(&prefix, if ws { b"HTTP/1.1 101" } else { b"HTTP/1.1 100" });
         if ws {
-            timeout(LONG, running.recv()).await.unwrap().unwrap();
+            timeout(patience(), running.recv()).await.unwrap().unwrap();
         }
         stop.send(()).unwrap();
-        timeout(Duration::from_secs(1), task)
+        timeout(support::PROMPT, task)
             .await
             .unwrap()
             .unwrap()
@@ -200,7 +199,7 @@ async fn idle_and_handshake_do_not_block_drain() {
     peer.read_exact(&mut prefix).await.unwrap();
     assert_eq!(&prefix, b"HTTP/1.1 200");
     stop.send(()).unwrap();
-    timeout(Duration::from_secs(1), task)
+    timeout(support::PROMPT, task)
         .await
         .unwrap()
         .unwrap()
@@ -233,9 +232,9 @@ async fn a_stopped_server_closes_its_listeners_before_it_drains() {
     let task = tokio::spawn(Server::new(app).tcp(listener, async { rx.await.unwrap() }));
     let mut busy = TcpStream::connect(addr).await.unwrap();
     busy.write_all(GET).await.unwrap();
-    timeout(LONG, entered.notified()).await.unwrap();
+    timeout(patience(), entered.notified()).await.unwrap();
     stop.send(()).unwrap();
-    timeout(LONG, async {
+    timeout(patience(), async {
         while TcpStream::connect(addr).await.is_ok() {
             sleep(Duration::from_millis(5)).await;
         }
@@ -245,7 +244,7 @@ async fn a_stopped_server_closes_its_listeners_before_it_drains() {
     assert!(!task.is_finished());
     release.notify_one();
     let mut out = String::new();
-    timeout(LONG, busy.read_to_string(&mut out))
+    timeout(patience(), busy.read_to_string(&mut out))
         .await
         .unwrap()
         .unwrap();
@@ -260,7 +259,7 @@ async fn the_accept_hook_spends_the_handshake_budget() {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
-    for (budget, calls) in [(Duration::ZERO, 0), (Duration::from_secs(5), 1)] {
+    for (budget, calls) in [(Duration::ZERO, 0), (support::BEYOND, 1)] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let mut server = Server::new(App::default());
@@ -279,10 +278,7 @@ async fn the_accept_hook_spends_the_handshake_budget() {
                 std::future::ready(Err::<TcpStream, _>(std::io::ErrorKind::Other.into()))
             },
         );
-        timeout(Duration::from_secs(5), serving)
-            .await
-            .unwrap()
-            .unwrap();
+        timeout(patience(), serving).await.unwrap().unwrap();
         assert_eq!(called.load(Ordering::SeqCst), calls);
     }
 }
@@ -388,7 +384,7 @@ async fn cancelled_demand_and_error_latch() {
             ..Config::default()
         };
         timeout(
-            Duration::from_secs(2),
+            support::PROMPT,
             runtime::serve_connection(s, &app, cfg, ContextInfo::default(), Default::default()),
         )
         .await
@@ -538,7 +534,7 @@ async fn request_budget_covers_upload_and_handler_but_not_subscription() {
             ..Config::default()
         };
         timeout(
-            Duration::from_secs(2),
+            support::PROMPT,
             runtime::serve_connection(s, &app, cfg, ContextInfo::default(), Default::default()),
         )
         .await
@@ -615,7 +611,7 @@ async fn admission_waiters_expire_together_and_idle_slots_are_reused() {
     let mut next = TcpStream::connect(addr).await.unwrap();
     next.write_all(GET).await.unwrap();
     release.notify_one();
-    timeout(Duration::from_secs(1), next.read_exact(&mut prefix))
+    timeout(patience(), next.read_exact(&mut prefix))
         .await
         .unwrap()
         .unwrap();
@@ -708,7 +704,7 @@ async fn zero_linger_still_finishes_the_response() {
         ..Config::default()
     };
     timeout(
-        Duration::from_secs(1),
+        support::PROMPT,
         runtime::serve_connection(
             stream,
             &app,
@@ -805,7 +801,7 @@ async fn listeners_share_admission_ids_and_idle_eviction() {
         .await
         .unwrap();
     let mut out = String::new();
-    timeout(Duration::from_secs(1), next.read_to_string(&mut out))
+    timeout(patience(), next.read_to_string(&mut out))
         .await
         .unwrap()
         .unwrap();
@@ -831,14 +827,9 @@ fn an_empty_line_does_not_save_an_idle_peer_from_eviction() {
     use std::io::{Read, Write};
     fn talk(addr: std::net::SocketAddr) {
         let ask = || {
-            let mut peer = Client::connect(addr, LONG);
+            let mut peer = Client::connect(addr, patience());
             peer.write_all(GET).unwrap();
-            let mut out = Vec::new();
-            while !out.ends_with(b"\r\n\r\n") {
-                let mut byte = [0];
-                peer.read_exact(&mut byte).unwrap();
-                out.push(byte[0]);
-            }
+            read_head(&mut peer);
             std::thread::sleep(SHORT);
             peer
         };
@@ -991,7 +982,7 @@ fn both_entries_go_by_the_clock_of_their_runtime() {
         config
     };
     for listens in [false, true] {
-        straumr_test_support::watched(straumr_test_support::patience(), move || {
+        straumr_test_support::watched(patience(), move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .start_paused(true)
@@ -1087,7 +1078,7 @@ async fn an_evicted_peer_makes_room_whether_or_not_it_takes_the_goodbye() {
                 .await
                 .unwrap();
             let mut status = [0; 12];
-            tokio::time::timeout(Duration::from_secs(3), peer.read_exact(&mut status))
+            tokio::time::timeout(support::PROMPT, peer.read_exact(&mut status))
                 .await
                 .expect("the place is taken")
                 .unwrap();
@@ -1120,7 +1111,7 @@ async fn cancelling_the_listener_reports_queued_rejections() {
     let _queued = TcpStream::connect(addr).await.unwrap();
     let _overflow = TcpStream::connect(addr).await.unwrap();
     // The overflow rejection proves that the queue is full.
-    timeout(LONG, async {
+    timeout(patience(), async {
         while stats.rejected() == 0 {
             tokio::task::yield_now().await;
         }
@@ -1133,7 +1124,7 @@ async fn cancelling_the_listener_reports_queued_rejections() {
     // Whoever found no room, and then whoever had waited.
     let mut before = u64::MAX;
     for total in [1, 2] {
-        let event = lifecycle::next(&events, Duration::ZERO);
+        let event = support::next(&events);
         let ListenerEvent::Rejected {
             id, total: count, ..
         } = event
@@ -1161,9 +1152,9 @@ async fn local_listener_removes_its_path_before_drain() {
     let task = tokio::spawn(local.serve(Server::new(app), async { shutdown.await.unwrap() }));
     let mut peer = tokio::net::UnixStream::connect(&path).await.unwrap();
     peer.write_all(GET).await.unwrap();
-    let signal = timeout(LONG, rx.recv()).await.unwrap().unwrap();
+    let signal = timeout(patience(), rx.recv()).await.unwrap().unwrap();
     stop.send(()).unwrap();
-    timeout(LONG, signal.stopped()).await.unwrap();
+    timeout(patience(), signal.stopped()).await.unwrap();
     assert!(!task.is_finished());
     assert!(!path.try_exists().unwrap());
     task.abort();
@@ -1219,7 +1210,7 @@ async fn a_unix_client_that_reads_no_more_is_found_without_any_timeout() {
                 socket2::SockRef::from(&peer)
                     .shutdown(std::net::Shutdown::Read)
                     .unwrap();
-                timeout(LONG, async {
+                timeout(patience(), async {
                     loop {
                         if let Ok(event) = events.try_recv()
                             && !matches!(event, ListenerEvent::Listening { .. })

@@ -129,7 +129,8 @@ mod tests {
         );
     }
 
-    const PATIENCE: Duration = Duration::from_secs(30);
+    // own patience: straumr-test-support is built on this crate.
+    const PATIENCE: Duration = Duration::from_secs(10);
 
     /// Says when it is dropped, and panics then with one that panics again.
     struct Bomb(mpsc::Sender<()>, usize);

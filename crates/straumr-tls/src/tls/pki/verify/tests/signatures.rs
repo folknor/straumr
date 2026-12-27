@@ -298,10 +298,9 @@ fn rejects_a_key_without_a_permitted_algorithm() {
 fn rsa_encryption_ca_issuing_pss_sha384_chain_validates() {
     use crate::x509::CertSigner;
     use straumr_crypto::keys::AnyPublicKey;
-    use straumr_crypto::rsa::RsaPrivateKey;
 
-    let ca_key = RsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
-    let int_key = RsaPrivateKey::from_pkcs1_der(&rsa_test_key_b().to_pkcs1_der()).unwrap();
+    let ca_key = rsa_test_key_a();
+    let int_key = rsa_test_key_b();
     let mut rng = crate::test_util::drbg(b"pss-rsae-chain", b"n");
     let leaf_key = straumr_crypto::ec::EcdsaPrivateKey::try_generate(
         straumr_crypto::ec::CurveId::P256,
@@ -407,10 +406,9 @@ fn rsa_encryption_ca_issuing_pss_sha384_chain_validates() {
 fn pss_restricted_ca_chain_validates_under_modern_policy() {
     use crate::x509::CertSigner;
     use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
-    use straumr_crypto::rsa::RsaPrivateKey;
 
-    let ca_key = RsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
-    let int_key = RsaPrivateKey::from_pkcs1_der(&rsa_test_key_b().to_pkcs1_der()).unwrap();
+    let ca_key = rsa_test_key_a();
+    let int_key = rsa_test_key_b();
     let mut rng = crate::test_util::drbg(b"pss-ca-chain", b"n");
     let leaf_key = straumr_crypto::ec::EcdsaPrivateKey::try_generate(
         straumr_crypto::ec::CurveId::P256,

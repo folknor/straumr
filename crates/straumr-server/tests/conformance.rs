@@ -40,7 +40,8 @@ use straumr_server::{
 };
 use straumr_test_support::{HandClock, Peer, SkewedClock};
 
-const WATCHDOG: Duration = Duration::from_secs(10);
+/// Of every phase that a row does not limit itself. None of them is to run out.
+const UNUSED_BUDGET: Duration = Duration::from_secs(10);
 /// The budget that runs out in a row about running out.
 const SHORT: Duration = Duration::from_millis(200);
 /// The upload budget that `/late` jumps past, on a clock it moves itself.
@@ -197,7 +198,7 @@ const fn row(
         over: false,
         ends: None,
         panics: None,
-        write_timeout: WATCHDOG,
+        write_timeout: UNUSED_BUDGET,
         leftover: None,
         queued: false,
         budgets: None,
@@ -562,7 +563,7 @@ impl Row {
             if self.end == End::Stall(phase) {
                 SHORT
             } else {
-                WATCHDOG
+                UNUSED_BUDGET
             }
         };
         let mut cfg = ExchangeConfig {
@@ -612,7 +613,7 @@ impl Row {
             transport: transport(self),
             exchange: self.exchange(),
             collection_limit: BodyLimit(LIMIT),
-            body_timeout: self.budgets.or(self.upload).unwrap_or(WATCHDOG),
+            body_timeout: self.budgets.or(self.upload).unwrap_or(UNUSED_BUDGET),
             ..usual
         }
     }
@@ -620,11 +621,11 @@ impl Row {
         web::Config {
             transport: transport(self),
             exchange: self.exchange(),
-            upload_timeout: self.budgets.or(self.upload).unwrap_or(WATCHDOG),
+            upload_timeout: self.budgets.or(self.upload).unwrap_or(UNUSED_BUDGET),
             upload_total: self.budgets.or(self.upload).unwrap_or(Duration::MAX),
             // Buffers go at once, so rows that wait also cover starting over.
             idle_buffer_timeout: self.budgets.unwrap_or_default(),
-            silence: self.budgets.unwrap_or(WATCHDOG),
+            silence: self.budgets.unwrap_or(UNUSED_BUDGET),
             ..web::Config::default()
         }
     }
@@ -1208,7 +1209,7 @@ impl tokio::io::AsyncWrite for ByByte {
 /// The same peer on a socket. A driver that gave up may reset it.
 fn talk(addr: SocketAddr, segments: &[Vec<u8>], end: End, queued: bool) -> Vec<u8> {
     let ahead = queued.then(|| {
-        let mut ahead = Peer::connect(addr, WATCHDOG);
+        let mut ahead = Peer::connect(addr, UNUSED_BUDGET);
         ahead.write_all(b"POST /echo HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\n")
             .unwrap();
         // Its own head is done with once this arrives.
@@ -1216,9 +1217,9 @@ fn talk(addr: SocketAddr, segments: &[Vec<u8>], end: End, queued: bool) -> Vec<u
         ahead
     });
     let mut peer = if matches!(end, End::Reset) {
-        Peer::connect_to_reset(addr, WATCHDOG)
+        Peer::connect_to_reset(addr, UNUSED_BUDGET)
     } else {
-        Peer::connect(addr, WATCHDOG)
+        Peer::connect(addr, UNUSED_BUDGET)
     };
     let mut out = Vec::new();
     for (i, segment) in segments.iter().enumerate() {
@@ -1235,10 +1236,10 @@ fn talk(addr: SocketAddr, segments: &[Vec<u8>], end: End, queued: bool) -> Vec<u
         let _third = TcpStream::connect(addr).unwrap();
         let start = Instant::now();
         while REJECTED.swap(0, Ordering::SeqCst) == 0 {
-            assert!(start.elapsed() < WATCHDOG, "nobody was turned away");
+            assert!(start.elapsed() < UNUSED_BUDGET, "nobody was turned away");
             thread::sleep(Duration::from_millis(1));
         }
-        SKEW.fetch_add(WATCHDOG.as_secs() + 1, Ordering::SeqCst);
+        SKEW.fetch_add(UNUSED_BUDGET.as_secs() + 1, Ordering::SeqCst);
         ahead.write_all(b"x").unwrap();
         let mut reply = Vec::new();
         ahead.read_to_end(&mut reply).unwrap();
@@ -1492,7 +1493,7 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
                     }
                 };
                 let (out, result) =
-                    tokio::time::timeout(WATCHDOG, async { tokio::join!(client, server) })
+                    tokio::time::timeout(UNUSED_BUDGET, async { tokio::join!(client, server) })
                         .await
                         .unwrap();
                 let (result, leftover) = split(result);

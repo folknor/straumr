@@ -1,6 +1,6 @@
 use super::*;
 use crate::Origin;
-use std::{sync::Mutex, time::Instant};
+use std::sync::Mutex;
 
 fn show(result: Result<Vec<Route>>) -> String {
     match result {
@@ -252,23 +252,13 @@ fn a_busy_reader_does_not_poison_the_settings_cache() {
 
 #[test]
 fn system_read_failure_is_shared_and_expires() {
-    struct Clock(Mutex<Instant>);
-    impl straumr_http::Clock for Clock {
-        fn now(&self) -> Instant {
-            *self.0.lock().unwrap()
-        }
-
-        fn sleep_until(&self, _: Instant) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
-            Box::pin(std::future::pending())
-        }
-    }
-    let clock = Arc::new(Clock(Mutex::new(crate::testing::monotonic_now())));
+    let clock = straumr_test_support::HandClock::new();
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let count = Arc::clone(&calls);
     let (ready, wait) = std::sync::mpsc::sync_channel(0);
     let (release, proceed) = std::sync::mpsc::sync_channel(0);
     let proceed = Mutex::new(proceed);
-    let own: Arc<dyn straumr_http::Clock> = Arc::<Clock>::clone(&clock);
+    let own = clock.handle();
     let resolver = Resolver::builder()
         .environment([("", ""); 0])
         .clock(Arc::clone(&own))
@@ -298,7 +288,7 @@ fn system_read_failure_is_shared_and_expires() {
         };
         assert!(Arc::ptr_eq(&first, &second));
     });
-    *clock.0.lock().unwrap() += crate::tuning::SETTINGS_FAILURE_TTL;
+    clock.advance(crate::tuning::SETTINGS_FAILURE_TTL);
     assert!(resolver.settings().unwrap().is_none());
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 }

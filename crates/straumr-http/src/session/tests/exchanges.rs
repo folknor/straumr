@@ -3,7 +3,8 @@ use super::*;
 #[test]
 fn retirement_blocks_reservations_and_preserves_the_first_reason() {
     for reason in [Retirement::ForwardProxy, Retirement::ReuseDisabled] {
-        let (entry, reservation, _line) = Entry::open(1, Protocol::Http1, 3, Some(reason), None);
+        let (entry, reservation, _line) =
+            Entry::open(connection(), Protocol::Http1, 3, Some(reason), None);
         let cap = entry.capacity();
         assert!(entry.reserve().is_none());
         // Looking at an empty queue does not use up the one request.
@@ -17,7 +18,7 @@ fn retirement_blocks_reservations_and_preserves_the_first_reason() {
         assert_eq!(closed.end, Some(HttpConnectionEnd::Retired(reason)));
         assert!(cap.close(None).is_none());
     }
-    let (entry, reservation, _line) = Entry::open(1, Protocol::Http1, 2, None, None);
+    let (entry, reservation, _line) = Entry::open(connection(), Protocol::Http1, 2, None, None);
     let cap = entry.capacity();
     assert!(entry.reserve().is_some());
     cap.drain(Retirement::GoAway);
@@ -52,7 +53,7 @@ fn idle_room_follows_reuse_retirement_and_the_last_reader() {
     let mut call = w.sent(next, Body::empty());
     w.received(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
     let (_, reader) = call.answer().unwrap();
-    let (other, held, _line) = Entry::open(1, Protocol::Http1, 1, None, None);
+    let (other, held, _line) = Entry::open(connection(), Protocol::Http1, 1, None, None);
     other.join(Arc::clone(&room), Arc::default(), &Arc::default());
     drop(held);
     assert!(other.idle());

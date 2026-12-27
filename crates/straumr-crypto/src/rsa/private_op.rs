@@ -36,10 +36,10 @@
 use super::RsaPrivateKey;
 use crate::bignum::{PublicExponent, SecretExponent};
 use crate::hash::HmacSha256;
+use crate::locks::BlindingLock;
 use crate::zeroize::Zeroizing;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
-use straumr_base::Lock;
 
 use crate::bignum::{BoxedMontModulus, BoxedUint, PowerTable};
 use crate::ct::{ConstantTimeEq, ConstantTimeLess};
@@ -84,7 +84,7 @@ pub(super) const REFRESH_INTERVAL: u32 = 64;
 pub(super) struct BlindingCache {
     /// A walk is taken out while it is worked on and only a whole one is put back, so
     /// after a panic there is none, and the next operation begins another.
-    walk: Lock<Option<Walk>>,
+    walk: BlindingLock<Option<Walk>>,
     /// The walk must not be continued. Beside the lock, so that whoever finds a
     /// fault neither waits for the lock nor has its word overwritten by the one who
     /// has it.
@@ -137,7 +137,7 @@ impl Walk {
 impl BlindingCache {
     pub(super) const fn new() -> Self {
         BlindingCache {
-            walk: Lock::new(None),
+            walk: BlindingLock::new(None),
             discarded: AtomicBool::new(false),
         }
     }
@@ -193,9 +193,23 @@ pub(super) fn blinding_pair(
 
 #[cfg(test)]
 impl BlindingCache {
-    /// Keeps the cache busy.
-    pub(super) fn hold(&self) -> impl Sized + '_ {
-        self.walk.try_lock().expect("nobody has the cache")
+    /// Keeps the cache busy for as long as `work` lasts, from another thread as it is at any
+    /// other time.
+    pub(super) fn held_during<T>(&self, work: impl FnOnce() -> T) -> T {
+        let (holds, held) = std::sync::mpsc::channel();
+        let (done, over) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let _walk = self.walk.try_lock().expect("nobody has the cache");
+                holds.send(()).unwrap();
+                // Or `work` has panicked.
+                let _over = over.recv();
+            });
+            held.recv().unwrap();
+            let result = work();
+            drop(done);
+            result
+        })
     }
 
     /// Whether there is no walk, not even a discarded one.

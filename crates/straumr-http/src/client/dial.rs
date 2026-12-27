@@ -45,8 +45,7 @@ pub(super) trait Driven: Send + Sync {
 struct Dial {
     /// Weak, and what the [`Bell`] has is too: a connector can keep the waker.
     gate: Weak<Gate>,
-    /// The number of the connection.
-    connection: u64,
+    connection: ClientConnection,
     state: DialLock<State>,
     waker: Waker,
 }
@@ -168,7 +167,7 @@ impl Dial {
     /// Nobody looks after it any more.
     fn lost(&self, error: Error) {
         let error = error.of_dial(self.connection);
-        let event = error.dial_failed();
+        let event = error.dial_failed(self.connection);
         if self.settle(Outcome::Failed(error)) {
             straumr_diagnostics::report!(event);
         }

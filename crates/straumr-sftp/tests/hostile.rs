@@ -291,7 +291,9 @@ fn the_interrupt_is_called_when_the_session_ends() {
     let interrupt = Box::new(move || sender.send(()).unwrap());
     let result = straumr_sftp::Sftp::from_io(client_read, client_write, Some(interrupt), options);
     assert!(matches!(result, Err(Error::TimedOut { .. })));
-    called.recv_timeout(Duration::from_secs(5)).unwrap();
+    called
+        .recv_timeout(straumr_test_support::patience())
+        .unwrap();
     drop(server_read);
 }
 
@@ -318,7 +320,7 @@ fn a_blocking_session_respects_the_last_byte_offered_to_the_writer() {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             self.counts.send(buf.len()).map_err(io::Error::other)?;
             if self.entered.send(()).is_ok() {
-                let _released = self.release.recv_timeout(Duration::from_secs(10));
+                let _released = self.release.recv_timeout(straumr_test_support::patience());
             }
             Ok(buf.len())
         }

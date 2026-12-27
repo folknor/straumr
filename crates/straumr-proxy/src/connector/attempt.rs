@@ -1,5 +1,6 @@
 //! The time of one attempt, what it waits on, and what is known of its proxy.
 use super::verdict::{Phase, Reach};
+use crate::locks::{LastLock, ReachedLock, RefusalLock, WaitLock, WaitingLock};
 use crate::{
     ConnectStep, DialStep, DialTarget, Error, Found, Network, NetworkStream, Proxy, Result, Target,
     TimeLimit,
@@ -18,7 +19,6 @@ use std::{
     task::Poll,
     time::{Duration, Instant},
 };
-use straumr_base::Lock;
 use straumr_diagnostics::{Event, ProxyRoute, report};
 use straumr_http::{Cutoff, socket::known_host};
 
@@ -61,7 +61,7 @@ impl Plan {
 pub(super) type Judged = (Error, Phase, Duration);
 
 #[derive(Default)]
-pub(super) struct ProgressMark(Lock<Reach>);
+pub(super) struct ProgressMark(ReachedLock<Reach>);
 
 impl ProgressMark {
     pub fn advance(&self, next: Reach) {
@@ -83,9 +83,9 @@ impl ProgressMark {
 /// decides nothing.
 pub(super) struct Attempt {
     plan: Plan,
-    waiting: Lock<Waiting>,
+    waiting: WaitingLock<Waiting>,
     /// See [`Attempt::end_early`].
-    last: Lock<Option<Instant>>,
+    last: LastLock<Option<Instant>>,
 }
 
 /// A late start is terminal. Keep the previous step for its timeout.
@@ -104,13 +104,13 @@ impl Attempt {
     pub fn new(plan: Plan) -> Self {
         Self {
             plan,
-            waiting: Lock::new(Waiting {
+            waiting: WaitingLock::new(Waiting {
                 phase: Some(Phase::Local),
                 step: ConnectStep::Routes,
                 given: Duration::ZERO,
                 beyond: Duration::ZERO,
             }),
-            last: Lock::default(),
+            last: LastLock::default(),
         }
     }
     pub fn step(&self) -> ConnectStep {
@@ -394,7 +394,7 @@ pub(super) struct AttemptProgress {
     pub attempt: Arc<Attempt>,
     pub reach: Arc<ProgressMark>,
     /// The latest refusal, while other addresses of the origin are tried.
-    pub refusal: Lock<Option<Error>>,
+    pub refusal: RefusalLock<Option<Error>>,
     pub down: DownList,
     pub proxy: Proxy,
     /// The proxy for an event.
@@ -404,7 +404,7 @@ pub(super) struct AttemptProgress {
     pub tunnel: AtomicBool,
     pub reader: Reader,
     /// Since the proxy was dialled.
-    pub wait: Lock<Option<Wait>>,
+    pub wait: WaitLock<Option<Wait>>,
     /// Whether it has answered since then. That is news for others on every connection,
     /// where `reach` is about all of the attempt.
     pub heard: AtomicBool,
@@ -422,14 +422,14 @@ impl AttemptProgress {
         Self {
             attempt,
             reach: Arc::default(),
-            refusal: Lock::default(),
+            refusal: RefusalLock::default(),
             down,
             proxy,
             place,
             target,
             tunnel: AtomicBool::new(false),
             reader,
-            wait: Lock::default(),
+            wait: WaitLock::default(),
             heard: AtomicBool::new(false),
         }
     }
@@ -526,16 +526,6 @@ mod tests {
     /// even with a failure of its own.
     #[test]
     fn what_begins_too_late_is_no_evidence() {
-        use std::time::Instant;
-        struct Manual(std::sync::Mutex<Instant>);
-        impl Clock for Manual {
-            fn now(&self) -> Instant {
-                *self.0.lock().unwrap()
-            }
-            fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
-                Box::pin(std::future::pending())
-            }
-        }
         let refused = || {
             proxy_dial(DialError::Unreachable(
                 io::ErrorKind::ConnectionRefused.into(),
@@ -569,12 +559,11 @@ mod tests {
             (&[&begin], &[&next, &peer], false, false),
         ] as [(&[Do<'_>], &[Do<'_>], bool, bool); 14]
         {
-            let start = crate::testing::monotonic_now();
-            let clock = Arc::new(Manual(std::sync::Mutex::new(start)));
+            let clock = straumr_test_support::HandClock::new();
             let second = Duration::from_secs(1);
-            let attempt = attempt_until(Cutoff::after(Arc::<Manual>::clone(&clock), second));
+            let attempt = attempt_until(Cutoff::after(clock.handle(), second));
             early.iter().for_each(|step| step(&attempt));
-            *clock.0.lock().unwrap() += second;
+            clock.advance(second);
             late.iter().for_each(|step| step(&attempt));
             let (error, phase, _) = attempt.judge(Some(refused()));
             assert_eq!(matches!(error, Error::Dial { .. }), refusal);

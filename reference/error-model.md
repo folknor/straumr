@@ -257,7 +257,9 @@ An HTTP error keeps the `tls::Error` and its `TlsPeer` beside its source, and `t
 both, also on the errors of straumr-proxy and on the dial errors of straumr-ws. `None` means
 that it is not known. The client that fetches a PAC script runs that TLS and calls the server its
 origin. straumr-proxy passes the error on as that of `TlsPeer::PacServer`, since to the request
-that needed the script it is neither the origin nor a proxy. A login provider, a body's reader or a TLS factory can fail with the
+that needed the script it is neither the origin nor a proxy. The diagnostics have both views, each with the connection
+that it is about. The `purpose` of a `ClientConnection` says whose client dialled it. It is settled with the client, so
+no request and no connector can change it, and it is given out together with the number. A login provider, a body's reader or a TLS factory can fail with the
 TLS error of another connection, which is why nothing searches for one.
 
 A connection cannot fail over its configuration. What is wrong with one is a `ConfigError`, of

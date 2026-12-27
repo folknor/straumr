@@ -616,10 +616,10 @@ impl Transport {
 impl Conn {
     // Peeking would hide FIN behind unconsumed data indefinitely.
     pub(super) fn probe(&self, stream: &Transport) -> io::Result<()> {
-        let mut buf = [0; crate::DISCARD_BLOCK];
+        let mut buf = [0; crate::tuning::DISCARD_BLOCK];
         let end = self.write_deadline();
-        let mut reads = crate::PROBE_READS;
-        for _ in 0..crate::PROBE_READS {
+        let mut reads = crate::tuning::PROBE_READS;
+        for _ in 0..crate::tuning::PROBE_READS {
             // This waits for nothing, not even for room for what TLS has
             // to answer.
             let (now, outer) = self.budget()?;
@@ -707,7 +707,9 @@ impl Socket<Transport> {
         match self.held(buf, end)? {
             None => {
                 let (left, end) = self.io.until(end)?;
-                self.arrived(buf, (left.min(write), end), &mut { crate::PROBE_READS })
+                self.arrived(buf, (left.min(write), end), &mut {
+                    crate::tuning::PROBE_READS
+                })
             }
             held => Ok(held),
         }

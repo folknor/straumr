@@ -7,7 +7,7 @@ fn forward_absolute_form_and_redirect_isolation() {
     let log = Log::default();
     let requests = std::sync::Arc::<_>::clone(&log);
     let proxy = serve(move |mut s| {
-        requests.lock().unwrap().push(head(&mut s));
+        requests.lock().unwrap().push(head_so_far(&mut s));
         write!(
             s,
             "HTTP/1.1 302 Found\r\nLocation: http://{origin}/target\r\nContent-Length: 0\r\n\r\n"
@@ -57,13 +57,13 @@ fn only_prior_knowledge_keeps_plain_http_in_a_tunnel() {
         let log = Log::default();
         let heads = Arc::clone(&log);
         let addr = serve(move |mut s| {
-            let first = head(&mut s);
+            let first = head_so_far(&mut s);
             let tunnel = first.starts_with(b"CONNECT ");
             heads.lock().unwrap().push(first);
             if tunnel {
                 s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
                 // And no more, so the request fails.
-                heads.lock().unwrap().push(head(&mut s));
+                heads.lock().unwrap().push(head_so_far(&mut s));
             } else {
                 s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
                     .unwrap();
@@ -103,7 +103,7 @@ fn forward_health_tracks_establishing_the_proxy_connection() {
     door.shut.store(true, SeqCst);
     let (first, _) = proxy(rules);
     let second = serve(|mut socket| {
-        head(&mut socket);
+        head_so_far(&mut socket);
         socket
             .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok")
             .unwrap();
@@ -131,7 +131,7 @@ fn redirect_distinguishes_connect_and_forward_challenges() {
 
     for scheme in ["http", "https"] {
         let proxy = serve(move |mut s| {
-            let request = head(&mut s);
+            let request = head_so_far(&mut s);
             if request.starts_with(b"GET http://first.invalid/ ") {
                 write!(s, "HTTP/1.1 303 See Other\r\nLocation: {scheme}://second.invalid/private?token\r\nContent-Length: 0\r\n\r\n").unwrap();
             } else {
@@ -168,7 +168,7 @@ fn scripted_login(user: &str, replies: &'static [(u16, bool)]) -> (ProxyConnecto
     let requests = Arc::clone(&log);
     let address = serve(move |mut socket| {
         loop {
-            let request = head(&mut socket);
+            let request = head_so_far(&mut socket);
             if request.is_empty() {
                 return;
             }
@@ -277,7 +277,13 @@ fn a_forwarded_request_without_random_numbers_is_not_sent() {
     // That the proxy wants Digest is learned first.
     let error = send().err().unwrap();
     assert_eq!(error.kind(), ErrorKind::ProxyAuthenticationRequired);
-    assert_eq!(heads.recv_timeout(LIMIT).unwrap().len(), 1);
+    assert_eq!(
+        heads
+            .recv_timeout(straumr_test_support::patience())
+            .unwrap()
+            .len(),
+        1
+    );
 
     let error = send().err().unwrap();
     assert_eq!(error.kind(), ErrorKind::Local(LocalKind::Random));
@@ -289,12 +295,16 @@ fn a_forwarded_request_without_random_numbers_is_not_sent() {
     assert!(error.unprocessed());
     assert_eq!(error.connect_stage(), None);
     assert_eq!(error.connection_reused(), None);
-    let silent = heads.recv_timeout(LIMIT).unwrap();
+    let silent = heads
+        .recv_timeout(straumr_test_support::patience())
+        .unwrap();
     assert!(silent.is_empty(), "{silent:?}");
 
     source.0.store(true, SeqCst);
     assert_eq!(send().unwrap().status, 200);
-    let answer = heads.recv_timeout(LIMIT).unwrap();
+    let answer = heads
+        .recv_timeout(straumr_test_support::patience())
+        .unwrap();
     assert_eq!(answer.len(), 1, "{answer:?}");
     assert!(answer[0].contains("nonce=\"n\", nc=00000001"));
 }
@@ -338,7 +348,7 @@ fn forward_407_is_terminal_and_remembered() {
         let log = Log::default();
         let requests = std::sync::Arc::<_>::clone(&log);
         let proxy = serve(move |mut s| {
-            requests.lock().unwrap().push(head(&mut s));
+            requests.lock().unwrap().push(head_so_far(&mut s));
             s.write_all(b"HTTP/1.1 407 Login\r\nContent-Length: 0\r\n\r\n")
                 .unwrap();
         });
@@ -382,7 +392,7 @@ fn direct_tls_and_tunnel_refusals_keep_their_meaning() {
     use std::io::Write;
     use straumr_http::ErrorKind;
     let proxy = serve(|mut s| {
-        head(&mut s);
+        head_so_far(&mut s);
         s.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").unwrap();
     });
     let c = forward(ProxyConnector::new(explicit(&format!("http://{proxy}"))));
@@ -416,7 +426,7 @@ fn a_forwarded_407_can_be_the_response() {
         let heads = Log::default();
         let log = Arc::clone(&heads);
         let proxy = serve(move |mut s| {
-            log.lock().unwrap().push(head(&mut s));
+            log.lock().unwrap().push(head_so_far(&mut s));
             s.write_all(b"HTTP/1.1 407 Login\r\nProxy-Authenticate: Basic realm=p\r\nX-Why: this\r\nContent-Length: 4\r\n\r\npage")
                 .unwrap();
         });

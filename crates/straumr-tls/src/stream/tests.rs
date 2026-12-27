@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_dates::validity;
 use crate::{
     signature_registry::SignatureScheme,
     tls::{
@@ -7,7 +8,7 @@ use crate::{
         RootCertStore, ServerConfig, ServerPolicy, SignOp, SignProgress, SignerFailure, SigningKey,
         Trust, VerifierError,
     },
-    x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
+    x509::{CertSigner, Certificate, DistinguishedName},
 };
 use alloc::{boxed::Box, collections::VecDeque, rc::Rc, sync::Arc};
 use core::{
@@ -221,10 +222,7 @@ fn open(version: ProtocolVersion) -> TlsStream<Pipe> {
 }
 /// The session is the only one that keeps `log`.
 fn open_logged(version: ProtocolVersion, log: Arc<dyn KeyLog>) -> TlsStream<Pipe> {
-    let valid = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2045, 1, 1, 0, 0, 0),
-    );
+    let valid = validity();
     let (cert, key) = Certificate::loopback_server(&valid, &[]).unwrap();
     let server = ServerConfig::builder(
         ServerPolicy::public(),
@@ -411,10 +409,7 @@ fn unsigned(fault: Fault, at_server: bool, blocks: bool) -> (Connection, Pipe) {
     watched(fault, at_server, blocks, &Arc::default())
 }
 fn watched(fault: Fault, at_server: bool, blocks: bool, watch: &Arc<Watch>) -> (Connection, Pipe) {
-    let valid = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2045, 1, 1, 0, 0, 0),
-    );
+    let valid = validity();
     // For either role.
     let key = crate::test_util::p384_key(b"device");
     let cert = Certificate::self_signed_general(

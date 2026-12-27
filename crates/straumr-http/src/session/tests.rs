@@ -40,10 +40,10 @@ fn wired<E: Engine>(engine: impl FnOnce(&Settings, Instant) -> E) -> (Wired<E>, 
     cfg.limits.h2_streams = 1;
     let cfg = Settings::new(cfg).unwrap();
     let wire = engine(&cfg, now);
-    let (entry, first, line) = Entry::open(1, E::PROTOCOL, wire.limit(), None, E::RESET);
+    let (entry, first, line) = Entry::open(connection(), E::PROTOCOL, wire.limit(), None, E::RESET);
     let mut session = Session::new(wire, Arc::new(cfg), entry.capacity());
     session.tls_peer = Some(TlsPeer::Origin);
-    let slots = Slots::new(1);
+    let slots = Slots::new(1, ClientPurpose::Application);
     let slot = slots.claim().unwrap();
     slot.serve(entry.capacity());
     let io = Box::new(futures_lite::io::Cursor::new(Vec::new()));
@@ -60,7 +60,7 @@ fn h1(cfg: &Settings, _: Instant) -> http1::H1Engine {
     http1::H1Engine::new(cfg, None)
 }
 fn h2(cfg: &Settings, now: Instant) -> http2::H2Engine {
-    http2::H2Engine::new(cfg, now)
+    http2::H2Engine::new(cfg, connection(), now)
 }
 fn poll(sending: &mut Sending) -> Poll<Result<(Head, Reader)>> {
     sending
@@ -280,6 +280,7 @@ impl Scripted {
         })
     }
 }
+// own clock: its time is a part of the script, under one lock with the stream.
 impl Clock for Script {
     fn now(&self) -> Instant {
         self.0.lock().unwrap().now

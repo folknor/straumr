@@ -80,7 +80,7 @@ impl Sys {
     }
     /// An interruption is an error as well, of that kind.
     pub fn wait(&self, keys: &mut Vec<u64>, timeout: Duration) -> io::Result<()> {
-        let mut events = Vec::with_capacity(1024);
+        let mut events = Vec::with_capacity(crate::tuning::web::READY_EVENTS);
         // SAFETY: as in `change`.
         #[allow(unsafe_code)]
         let result = unsafe {

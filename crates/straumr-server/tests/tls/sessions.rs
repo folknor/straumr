@@ -1,4 +1,5 @@
 use super::*;
+use straumr_test_support::read_head;
 
 /// The socket is a peer of the tests, which has timeouts of its own.
 fn websocket<S: Read + Write>(stream: S, path: &str) -> straumr_ws::blocking::WebSocket<S> {
@@ -14,11 +15,11 @@ fn websocket_over_the_threaded_listener() {
     // Also a message that arrives after the stop is still answered.
     for stopping in [false, true] {
         let id = identity();
-        let server = start(Kind::Threads, Acceptor::new(id.clone()).unwrap(), TIME, 8);
+        let server = start(Kind::Threads, Acceptor::new(id.clone()).unwrap(), BEYOND, 8);
         let stream = connect(server.addr, trust(&id)).unwrap();
         let mut ws = websocket(stream, "/wss");
         if stopping {
-            (server.stop)();
+            server.stop();
             thread::sleep(Duration::from_millis(200));
         }
         ws.send_text("hello").unwrap();
@@ -80,17 +81,12 @@ fn a_parked_session_over_tls_leaves_its_output_to_the_server() {
     let stop = server.shutdown_handle();
     let join = thread::spawn(move || server.serve());
     for version in [TLSv1_2, TLSv1_3] {
-        let mut peer = connect(addr, trust_under(only(version), &id)).unwrap();
+        let mut peer = connect(addr, support::trusting(only(version), &id)).unwrap();
         peer.write_all(
             b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n",
         )
         .unwrap();
-        let mut head = Vec::new();
-        while !head.ends_with(b"\r\n\r\n") {
-            let mut byte = [0];
-            peer.read_exact(&mut byte).unwrap();
-            head.push(byte[0]);
-        }
+        assert!(read_head(&mut peer).starts_with("HTTP/1.1 101"));
         if version == TLSv1_3 {
             peer.request_key_update().unwrap();
         }
@@ -100,7 +96,7 @@ fn a_parked_session_over_tls_leaves_its_output_to_the_server() {
         thread::sleep(Duration::from_millis(50));
         go.send(()).unwrap();
         // Before the peer has taken any.
-        calls.recv_timeout(TIME).unwrap();
+        calls.recv_timeout(patience()).unwrap();
         let mut got = vec![0; FLOOD + 3];
         peer.read_exact(&mut got).unwrap();
         assert!(got.ends_with(b"\x07abc"), "{version:?}");
@@ -141,12 +137,12 @@ fn a_record_that_is_not_sent_in_time_ends_a_parked_session() {
     let mut peer = connect(addr, trust(&id)).unwrap();
     peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n")
         .unwrap();
-    let mut stream = lent.recv_timeout(TIME).unwrap();
+    let mut stream = lent.recv_timeout(patience()).unwrap();
     stream.set_write_timeout(budget);
     // It is parked by then, most likely.
     thread::sleep(Duration::from_millis(50));
-    let limit = Instant::now() + TIME * 2;
-    let first = events.recv_timeout(TIME);
+    let limit = Instant::now() + patience() * 2;
+    let first = events.recv_timeout(patience());
     assert!(matches!(first, Ok(ListenerEvent::Listening { .. })));
     let event = loop {
         let start = Instant::now();
@@ -155,7 +151,7 @@ fn a_record_that_is_not_sent_in_time_ends_a_parked_session() {
         assert!(taken.expect("the plaintext was taken") > 0);
         // One that took so long has failed, unless this thread was held up.
         if start.elapsed() >= budget
-            && let Ok(event) = events.recv_timeout(TIME)
+            && let Ok(event) = events.recv_timeout(patience())
         {
             break event;
         }
@@ -186,7 +182,7 @@ fn a_parked_session_over_tls_passes_on_why_its_output_failed() {
             Ok(move |_: Event| -> io::Result<Next> {
                 // It can fail in here already, before TLS is asked.
                 drop(stream.write_all(&vec![7; 16 << 20]));
-                let limit = Instant::now() + TIME;
+                let limit = Instant::now() + patience();
                 loop {
                     assert!(Instant::now() < limit, "the peer has all the time it wants");
                     if let Err(error) = stream.flush() {
@@ -211,7 +207,7 @@ fn a_parked_session_over_tls_passes_on_why_its_output_failed() {
     let mut peer = connect(addr, trust(&id)).unwrap();
     peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n")
         .unwrap();
-    match lifecycle::next(&events, TIME) {
+    match support::next(&events) {
         ListenerEvent::Failure { phase, cause, .. } => {
             assert_eq!(phase, Phase::Upgrade);
             assert_eq!(cause, straumr_server::FailureCause::Timeout);
@@ -220,13 +216,13 @@ fn a_parked_session_over_tls_passes_on_why_its_output_failed() {
     }
     stop.shutdown();
     assert_eq!(join.join().unwrap().unwrap(), 0);
-    assert!(lifecycle::without_the_end(events).is_empty());
+    assert!(support::without_the_end(events).is_empty());
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn websocket_over_the_tokio_listener() {
     let id = identity();
-    let server = start(Kind::Tokio, Acceptor::new(id.clone()).unwrap(), TIME, 8);
+    let server = start(Kind::Tokio, Acceptor::new(id.clone()).unwrap(), BEYOND, 8);
     let socket = tokio::net::TcpStream::connect(server.addr).await.unwrap();
     let client = Connection::client(&trust(&id).build().unwrap()).unwrap();
     let stream = TlsStream::new_async(socket, client).await.unwrap();
@@ -248,7 +244,9 @@ fn websocket_over_a_blocking_stream() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let peer = thread::spawn(move || {
-        let stream = acceptor.accept(listener.accept().unwrap().0, TIME).unwrap();
+        let stream = acceptor
+            .accept(listener.accept().unwrap().0, patience())
+            .unwrap();
         let info = ContextInfo {
             tls: Some(std::sync::Arc::<_>::clone(stream.info())),
             ..ContextInfo::default()
@@ -265,7 +263,7 @@ fn websocket_over_a_blocking_stream() {
         let info = up.info.tls.as_ref().unwrap();
         assert_eq!(info.server_name.as_deref(), Some("localhost"));
         let mut stream = up.stream;
-        stream.set_read_timeout(TIME);
+        stream.set_read_timeout(patience());
         let mut ws = straumr_ws::blocking::WebSocket::from_upgraded(
             stream,
             &up.leftover,

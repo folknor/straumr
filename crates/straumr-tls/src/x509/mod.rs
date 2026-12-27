@@ -119,19 +119,42 @@ pub enum Error {
 }
 
 /// A bound on what this crate reads of one certificate, request, CRL, OCSP response or list
-/// of SCTs.
+/// of SCTs. [`max`](Self::max) has the number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ParseLimit {
-    /// Extensions in one list, 64: of a certificate or a request, of a CRL or one of its
+    /// Extensions in one list: of a certificate or a request, of a CRL or one of its
     /// entries, of an OCSP response or one of its rows.
     Extensions,
-    /// Entries of `certificatePolicies`, 256.
+    /// Entries of `certificatePolicies`.
     CertificatePolicies,
-    /// Pairs of `policyMappings`, 256.
+    /// Pairs of `policyMappings`.
     PolicyMappings,
     /// Entries of a list of signed certificate timestamps, [`MAX_SCTS`].
     Scts,
+}
+
+impl ParseLimit {
+    /// The most entries that are read.
+    ///
+    /// ```
+    /// use straumr_tls::x509::{MAX_SCTS, ParseLimit};
+    ///
+    /// assert_eq!(ParseLimit::Scts.max(), MAX_SCTS);
+    /// assert_eq!(ParseLimit::Extensions.max(), 64);
+    /// assert_eq!(ParseLimit::CertificatePolicies.max(), 256);
+    /// assert_eq!(ParseLimit::PolicyMappings.max(), 256);
+    /// ```
+    #[must_use]
+    pub const fn max(self) -> usize {
+        match self {
+            Self::Extensions => limits::VERIFY_LIMITS.extensions,
+            Self::CertificatePolicies | Self::PolicyMappings => {
+                limits::VERIFY_LIMITS.policy_entries
+            }
+            Self::Scts => MAX_SCTS,
+        }
+    }
 }
 
 impl From<straumr_crypto::der::Error> for Error {
@@ -185,12 +208,15 @@ impl core::fmt::Display for Error {
             }
             Error::DisallowedKey => f.write_str("the signature policy does not permit the key"),
             Error::Malformed(fault) => core::fmt::Display::fmt(fault, f),
-            Error::LimitExceeded(limit) => f.write_str(match limit {
-                ParseLimit::Extensions => "more X.509 extensions than are read",
-                ParseLimit::CertificatePolicies => "more certificate policies than are read",
-                ParseLimit::PolicyMappings => "more policy mappings than are read",
-                ParseLimit::Scts => "more signed certificate timestamps than are read",
-            }),
+            Error::LimitExceeded(limit) => {
+                let entries = match limit {
+                    ParseLimit::Extensions => "X.509 extensions",
+                    ParseLimit::CertificatePolicies => "certificate policies",
+                    ParseLimit::PolicyMappings => "policy mappings",
+                    ParseLimit::Scts => "signed certificate timestamps",
+                };
+                write!(f, "more {entries} than the {} that are read", limit.max())
+            }
             Error::UnsupportedName => {
                 f.write_str("a name is of a form, or has a type of value, that is not supported")
             }

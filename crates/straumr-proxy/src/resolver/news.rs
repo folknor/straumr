@@ -5,7 +5,6 @@ use crate::{
 use crate::{Origin, SystemSettings};
 use async_lock::Mutex as Gate;
 use std::{collections::VecDeque, io};
-use straumr_base::Lock;
 use straumr_diagnostics::{
     Event, ProxyBypassList, ProxySettingsFailure as Failure, ProxySettingsNews,
     ProxySettingsOrigin, report,
@@ -13,9 +12,10 @@ use straumr_diagnostics::{
 
 #[derive(Default)]
 pub(super) struct News {
-    known: Lock<Known>,
+    known: crate::locks::NewsLock<Known>,
     /// Held by whoever reports. The others leave theirs in the queue for them, so that all
-    /// goes out in the order of the reads.
+    /// goes out in the order of the reads. It is held while an observer runs, which can come
+    /// back here. So it is only ever tried, and nobody waits for it in any way.
     reporting: Gate<()>,
 }
 

@@ -6,6 +6,8 @@ breaking: raise the requirements on all straumr crates together.
 
 ## Unreleased
 
+- **straumr-tls**: `ParseLimit::max` gives how many are read at most, and the text of a `ParseLimit` has the
+  number too.
 - **straumr-http-core**: A limit that a peer went over says which and how much it allows.
   **Breaking changes** for error matching: `PeerError::OverLimit` with an `OverLimit` (`limit`, `max`,
   `status`, `message`) replaces `StartLineTooLong`, `HeadersTooLarge`, `TooManyHeaders`, `FieldLineTooLong`,
@@ -45,9 +47,14 @@ breaking: raise the requirements on all straumr crates together.
   its caller, whose connector can be polled by another task then, and a turn that is not
   taken goes to the next. A dial that fails is told to all who wait for it at once, and after a fallback
   to HTTP/1.1 all of them go on at once.
-- **straumr-http**: In builds with debug assertions, the client ends the process with a message on standard
-  error where it would take its own locks in a wrong order, or run code of the application with one held.
-  Either is a bug of the client that can end in a deadlock. Builds without them check nothing.
+- **All crates**: In builds with debug assertions, a crate ends the process with a message on standard
+  error where it would take its own locks in a wrong order, or run code of the application with one held, such as
+  a waker, a clock or a diagnostics observer. Either is a bug of the crate that can end in a deadlock. Builds
+  without them check nothing.
+- **straumr-tls**: `WriterKeyLog` drops the errors of its writer after it has unlocked it. One whose drop logged a
+  secret again waited for itself for good.
+- **straumr-server**: An error of the application that comes after another failure of an upload or a connection is
+  dropped with no lock held.
 - **straumr-http**: `Error::connection_ended_without_input` says that the connection of a request is known
   to have ended before HTTP got anything from it.
 - **straumr-proxy**: Where Boa runs PAC scripts, a server of scripts counts as unreachable for hanging up only if
@@ -156,6 +163,11 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-diagnostics**, **straumr-server** and **straumr-proxy**: `ServerTlsEstablished` says the same of a client of
   a listener, and `ProxyTlsEstablished` of an `https` proxy, once for each connection to it. `Event::handshake()` gives
   it for all three.
+- **straumr-diagnostics**, **straumr-http** and **straumr-proxy**: The events of an HTTP client and of a route say whose
+  client it is, so the fetch of a PAC script is no longer told like a request of the application. **Breaking change**:
+  their `connection`, that of a `ProxyRoute`, `Error::connection()` and `DialContext::connection()` are a
+  `ClientConnection`, with the number as its `id` and a `purpose`, `Application` or `PacScript`.
+  `Event::client_connection()` gives it. `EventSubject` and the events of a WebSocket keep the number alone.
 - **straumr-tls**: The `io::Error` of a failure of this side is of the kind `Other`: a signer that failed, no
   randomness, no time, a verifier that could not check, or a write that the session refuses. It was `InvalidData`, as if
   the peer had sent something wrong, and still is for what did not work out with the peer. `tls::Error::into_io` makes

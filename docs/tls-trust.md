@@ -308,6 +308,18 @@ any budget fails validation):
 - **32** complete path closures.
 - **100,000** name-constraint comparisons.
 
+Limits on what is read:
+
+- At most **64** extensions in one list, of a certificate, a CRL or an OCSP response.
+- At most **256** entries in one `certificatePolicies` or `policyMappings` extension.
+- At most **32** SCTs in one list.
+- A relative distinguished name with more than **8** attributes satisfies no permitted
+  `directoryName` subtree, and counts as a match for an excluded one.
+
+A path that Windows or macOS has chosen is held to the limits on the peer pool as well, with the
+certificates in it that the peer did not send. Encrypted private keys have limits of their own,
+`Pbes2Limits` in `straumr-crypto`.
+
 Certificate policies are worked out as in RFC 5280 section 6.1: where an anchor, an issuer or the
 peer's own certificate demands one with `policyConstraints`, the path has to be valid for some policy.
 Which one does not matter, and a caller cannot ask for a certain one.

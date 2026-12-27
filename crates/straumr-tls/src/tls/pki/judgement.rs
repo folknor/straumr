@@ -5,6 +5,7 @@
 //! told by its result alone, so a [`CertificatePolicy`](super::CertificatePolicy) asked by
 //! itself gives details and no verdict.
 use crate::tls::Error;
+use crate::x509::limits::DETAILS;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use straumr_diagnostics::{Event, Level, TlsRole, enabled_for, report};
@@ -60,9 +61,6 @@ impl Judgement {
         }
     }
 }
-
-/// So many details one search may tell. The peer chooses what there is to tell.
-const DETAILS: usize = 32;
 
 /// The details of one search for a path.
 pub(super) struct Trail {

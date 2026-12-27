@@ -1,4 +1,5 @@
 use super::{NativeRoots, RootCertStore, RootSetting, RootsError, SkipReason, Skipped};
+use crate::x509::limits::{HASHED_ROOT_BYTES, ROOT_BUNDLE_BYTES};
 use alloc::{borrow::Cow, sync::Arc, vec::Vec};
 use std::{
     collections::HashMap,
@@ -139,7 +140,7 @@ pub(super) fn load(store: &mut RootCertStore, sources: &Sources) -> NativeRoots 
         (RootSetting::File, RootSetting::Dirs)
     };
     for path in &sources.files {
-        match read_root_file(path, MAX_BUNDLE_BYTES) {
+        match read_root_file(path, ROOT_BUNDLE_BYTES) {
             Ok(bytes) => {
                 out.sources.push(path.clone());
                 add_file(&mut staged, &mut seen, &mut out, path, &bytes);
@@ -178,7 +179,7 @@ pub(super) fn load(store: &mut RootCertStore, sources: &Sources) -> NativeRoots 
         }
         names.sort();
         for path in names {
-            match read_root_file(&path, MAX_HASHED_FILE_BYTES) {
+            match read_root_file(&path, HASHED_ROOT_BYTES) {
                 Ok(bytes) => add_file(&mut staged, &mut seen, &mut out, &path, &bytes),
                 Err(reason) => skip(&mut out, &path, reason),
             }
@@ -194,9 +195,6 @@ pub(super) fn load(store: &mut RootCertStore, sources: &Sources) -> NativeRoots 
     }
     out
 }
-
-const MAX_BUNDLE_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_HASHED_FILE_BYTES: u64 = 1024 * 1024;
 
 /// Bound reads even if a file grows after the metadata check.
 fn read_root_file(path: &Path, limit: u64) -> Result<Vec<u8>, SkipReason> {

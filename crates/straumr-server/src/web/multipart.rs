@@ -47,6 +47,9 @@
 //! limit [`BodyError::TooLarge`]. A reader that has failed says so again, whether that
 //! was in a part or between two, and has let go of the body.
 use super::{Body, Request, media};
+use crate::tuning::web::{
+    DEFAULT_FORM, DEFAULT_PART, DEFAULT_PART_HEADER, DEFAULT_PARTS, FORM_READ,
+};
 use crate::{BodyError, BodyLimit, ContentError, Format};
 use futures_lite::future::block_on;
 use straumr_http_core::grammar::is_token;
@@ -65,10 +68,10 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            parts: 64,
-            header: 8192,
-            part: 50 << 20,
-            total: 52 << 20,
+            parts: DEFAULT_PARTS,
+            header: DEFAULT_PART_HEADER,
+            part: DEFAULT_PART,
+            total: DEFAULT_FORM,
         }
     }
 }
@@ -430,8 +433,8 @@ impl Multipart {
         }
         // One past the limit tells more from the end. Reading on would
         // make it a matter of luck how much of the body is left.
-        let most = self.limits.total.saturating_add(1).min(8192);
-        let mut buf = vec![0; usize::try_from(most).unwrap_or(8192)];
+        let most = self.limits.total.saturating_add(1).min(FORM_READ as u64);
+        let mut buf = vec![0; usize::try_from(most).unwrap_or(FORM_READ)];
         let n = self.body.read(&mut buf).await?;
         let total = self.limits.total.checked_sub(n as u64);
         self.limits.total = total.ok_or(BodyError::TooLarge)?;

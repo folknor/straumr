@@ -471,7 +471,8 @@ fn idle_expiry_never_retires_a_reserved_connection() {
     let start = Instant::now();
     let step = Duration::from_secs(1);
     let wire = http1::H1Engine::new(&cfg, None);
-    let (entry, first, _line) = Entry::open(1, Protocol::Http1, wire.limit(), None, None);
+    let (entry, first, _line) =
+        Entry::open(connection(), Protocol::Http1, wire.limit(), None, None);
     let mut s = Session::new(wire, cfg, entry.capacity());
     // Nothing to expire while the first caller holds the connection. Its
     // reservation is dropped unused, and only then does the time run.

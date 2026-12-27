@@ -849,7 +849,7 @@ fn at_the_deadline_the_goodbye_has_one_attempt() {
     }
 }
 
-const LIMIT: Duration = Duration::from_secs(2);
+const WRITE_TIME: Duration = Duration::from_secs(2);
 
 /// An attempt begun at `now` finds no room, by the time of a timer if `cut`.
 fn blocked(d: &mut Driver, now: Duration, t: &mut Attempts, flush: bool, cut: bool) {
@@ -867,18 +867,18 @@ fn blocked(d: &mut Driver, now: Duration, t: &mut Attempts, flush: bool, cut: bo
 #[test]
 fn a_stalled_echo_follows_the_peer_close_once() {
     for (input, close) in [(CLOSE, true), (&[0x81, 0], false)] {
-        let conn = Connection::server().with_write_timeout(LIMIT);
+        let conn = Connection::server().with_write_timeout(WRITE_TIME);
         let mut d = Driver::new(conn, input);
         let t = &mut Attempts::blocking();
-        for now in [NOW, LIMIT] {
+        for now in [NOW, WRITE_TIME] {
             assert!(matches!(receive(&mut d, now, t), Err(Request::Write)));
             blocked(&mut d, now, t, false, true);
         }
-        let first = receive(&mut d, LIMIT, t).unwrap();
+        let first = receive(&mut d, WRITE_TIME, t).unwrap();
         if close {
             assert_eq!(first.unwrap(), Message::Close(None));
             assert!(matches!(
-                receive(&mut d, LIMIT, t),
+                receive(&mut d, WRITE_TIME, t),
                 Ok(Err(Error::Protocol(WsError::WriteTimeout)))
             ));
         } else {
@@ -887,9 +887,12 @@ fn a_stalled_echo_follows_the_peer_close_once() {
                 Err(Error::Protocol(WsError::UnmaskedFrame))
             ));
         }
-        assert!(matches!(receive(&mut d, LIMIT, t), Ok(Err(Error::Closed))));
         assert!(matches!(
-            d.drain(LIMIT, t),
+            receive(&mut d, WRITE_TIME, t),
+            Ok(Err(Error::Closed))
+        ));
+        assert!(matches!(
+            d.drain(WRITE_TIME, t),
             Ok(Err(Error::Protocol(WsError::WriteTimeout)))
         ));
     }
@@ -898,7 +901,7 @@ fn a_stalled_echo_follows_the_peer_close_once() {
 /// A Pong that is taken back behind a Close that still waits to be flushed is no progress.
 #[test]
 fn a_withdrawn_pong_does_not_start_the_write_timeout_over() {
-    let mut d = Driver::new(Connection::server().with_write_timeout(LIMIT), &[]);
+    let mut d = Driver::new(Connection::server().with_write_timeout(WRITE_TIME), &[]);
     let t = &mut Attempts::blocking();
     assert!(matches!(
         d.close(NOW, t, CloseCode::NORMAL, ""),
@@ -912,10 +915,10 @@ fn a_withdrawn_pong_does_not_start_the_write_timeout_over() {
     assert!(matches!(d.conn.poll(), Ok(crate::Event::Ping(_))));
     d.conn.withdraw_pong();
     let t = &mut Attempts::blocking();
-    assert!(matches!(d.drain(LIMIT, t), Err(Request::Flush)));
-    blocked(&mut d, LIMIT, t, true, false);
+    assert!(matches!(d.drain(WRITE_TIME, t), Err(Request::Flush)));
+    blocked(&mut d, WRITE_TIME, t, true, false);
     assert!(matches!(
-        d.drain(LIMIT, t),
+        d.drain(WRITE_TIME, t),
         Ok(Err(Error::Protocol(WsError::WriteTimeout)))
     ));
 }
@@ -925,7 +928,7 @@ fn a_withdrawn_pong_does_not_start_the_write_timeout_over() {
 #[test]
 fn a_read_timeout_does_not_hide_a_stalled_write() {
     for room in [false, true] {
-        let mut d = Driver::new(Connection::server().with_write_timeout(LIMIT), &[]);
+        let mut d = Driver::new(Connection::server().with_write_timeout(WRITE_TIME), &[]);
         d.conn.send_text("data").unwrap();
         let t = &mut Attempts::blocking();
         assert!(matches!(receive(&mut d, NOW, t), Err(Request::Write)));
@@ -950,7 +953,7 @@ fn a_read_timeout_does_not_hide_a_stalled_write() {
 /// The time of a timer is no timeout to return, unless it is the last of them.
 #[test]
 fn a_due_timer_goes_on_reading() {
-    let interval = crate::NonZeroDuration::new(LIMIT).unwrap();
+    let interval = crate::NonZeroDuration::new(WRITE_TIME).unwrap();
     let conn =
         Connection::server().with_keepalive(crate::Keepalive::new().with_ping_interval(interval));
     let mut d = Driver::new(conn, &[]);
@@ -958,17 +961,23 @@ fn a_due_timer_goes_on_reading() {
     let due = || ReadFeedback::Due(io::ErrorKind::WouldBlock.into());
     assert!(matches!(receive(&mut d, NOW, t), Err(Request::Read { .. })));
     assert_eq!(d.limit(NOW, t, false), Some((Millis(2000), false)));
-    d.read(LIMIT, t, false, due());
-    assert!(matches!(receive(&mut d, LIMIT, t), Err(Request::Write)));
-    let n = d.conn.output().len();
-    d.wrote(LIMIT, t, Ok(n));
-    assert!(matches!(receive(&mut d, LIMIT, t), Err(Request::Flush)));
-    d.flushed(LIMIT, t, Ok(()));
+    d.read(WRITE_TIME, t, false, due());
     assert!(matches!(
-        receive(&mut d, LIMIT, t),
+        receive(&mut d, WRITE_TIME, t),
+        Err(Request::Write)
+    ));
+    let n = d.conn.output().len();
+    d.wrote(WRITE_TIME, t, Ok(n));
+    assert!(matches!(
+        receive(&mut d, WRITE_TIME, t),
+        Err(Request::Flush)
+    ));
+    d.flushed(WRITE_TIME, t, Ok(()));
+    assert!(matches!(
+        receive(&mut d, WRITE_TIME, t),
         Err(Request::Read { .. })
     ));
-    assert_eq!(d.limit(LIMIT, t, false), None);
+    assert_eq!(d.limit(WRITE_TIME, t, false), None);
 
     let mut d = closing(4096, &[]);
     let t = &mut Attempts::blocking();

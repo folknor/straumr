@@ -117,6 +117,8 @@ mod head;
 mod keepalive;
 mod keys;
 mod limits;
+#[cfg(any(feature = "dial", feature = "tokio"))]
+mod locks;
 mod message;
 mod opening;
 mod prepared;

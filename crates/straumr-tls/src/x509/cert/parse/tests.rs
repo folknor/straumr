@@ -4,6 +4,7 @@ mod subject_alt_name;
 mod tbs;
 
 use super::*;
+use crate::test_dates::validity;
 use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
 use crate::x509::Time;
 use crate::x509::cert::build_tbs_raw;
@@ -20,13 +21,6 @@ use straumr_crypto::hash::Sha256;
 use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey};
 use straumr_crypto::rsa::RsaPrivateKey;
 
-fn validity() -> Validity {
-    Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    )
-}
-
 /// An RSA private key's public half (`rsaEncryption`) belongs to a
 /// certificate that certifies the same modulus as an `id-RSASSA-PSS`
 /// key, and vice versa; a different RSA key never matches either form.
@@ -37,10 +31,7 @@ fn subject_public_key_matches_across_rsa_forms() {
     let key_a = rsa_test_key_a();
     let key_b = rsa_test_key_b();
     let name = DistinguishedName::common_name("forms.example");
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let pss_cert = Certificate::self_signed_general(
         &CertSigner::RsaPss(&key_a, straumr_crypto::hash::HashId::Sha256),
         &name,
@@ -1254,12 +1245,9 @@ fn distinct_extensions_are_accepted() {
 #[test]
 fn an_identifier_of_any_size_is_like_any_other() {
     use crate::x509::cert::CaRole;
-    use crate::x509::{CertSigner, DistinguishedName, KeyPurpose, Time, UnsupportedExtension};
+    use crate::x509::{CertSigner, DistinguishedName, KeyPurpose, UnsupportedExtension};
     let key = crate::test_util::rsa_test_key_a();
-    let validity = super::Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let ids = oid::of_any_size();
     for id in &ids {
         let certificate = |critical| {

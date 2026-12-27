@@ -377,7 +377,7 @@ mod tests {
         use crate::tls::{CertificatePolicy, Error, NameForm, ReferenceName};
         use crate::x509::KeyUsageBits as Ku;
         use crate::x509::{
-            CertSigner, DistinguishedName, DnsSubtree, GeneralName, NameSubtrees, Time, Validity,
+            CertSigner, DistinguishedName, DnsSubtree, GeneralName, NameSubtrees, Time,
             extension::{basic_constraints, key_usage, name_constraints, subject_alt_name},
         };
         let key = |seed| crate::test_util::p384_key(seed);
@@ -385,10 +385,7 @@ mod tests {
         let (ca, middle) = (CertSigner::Ecdsa(&ca), CertSigner::Ecdsa(&middle));
         let leaf_key = CertSigner::Ecdsa(&leaf).public_key();
         let named = DistinguishedName::common_name;
-        let valid = Validity::new(
-            Time::utc(2024, 1, 1, 0, 0, 0),
-            Time::utc(2034, 1, 1, 0, 0, 0),
-        );
+        let valid = crate::test_dates::validity();
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
         let issuing = || {
             alloc::vec![

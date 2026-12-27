@@ -184,6 +184,7 @@ mod blocking {
 /// that still has no thread: whoever waits may be on the thread it needs.
 #[cfg(feature = "tokio")]
 mod gate {
+    use crate::locks::GatesLock;
     use std::collections::HashMap;
     use std::future::Future;
     use std::io;
@@ -193,7 +194,6 @@ mod gate {
     use std::sync::{Arc, LazyLock, Weak};
     use std::task::{Context, Wake, Waker};
     use std::thread::Thread;
-    use straumr_base::Lock;
 
     use ::tokio::sync::Notify;
 
@@ -273,7 +273,8 @@ mod gate {
 
     /// Gates that somebody has. Two of them for one path cannot be: they are only
     /// looked up and made under this lock.
-    static GATES: LazyLock<Lock<HashMap<PathBuf, Weak<Gate>>>> = LazyLock::new(Lock::default);
+    static GATES: LazyLock<GatesLock<HashMap<PathBuf, Weak<Gate>>>> =
+        LazyLock::new(GatesLock::default);
 }
 
 #[cfg(feature = "tokio")]
@@ -463,7 +464,10 @@ mod tests {
             // It has found the gate.
             let begun = std::time::Instant::now();
             while Arc::strong_count(&gate) == known {
-                assert!(begun.elapsed() < Duration::from_secs(20), "no gate");
+                assert!(
+                    begun.elapsed() < straumr_test_support::patience(),
+                    "no gate"
+                );
                 std::thread::yield_now();
             }
             #[expect(

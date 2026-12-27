@@ -15,84 +15,23 @@ use std::{
     time::{Duration, Instant},
 };
 
-use straumr_crypto::{
-    ec::{CurveId, EcdsaPrivateKey},
-    rng::OsRng,
-};
 use straumr_http::{Connect, Protocol, Target, TlsPeer, Transport};
 use straumr_proxy::{HttpConnector, ProxyConfig, ProxyConnector, Resolver};
-use straumr_test_support::{ClosedPort, Peer};
+use straumr_test_support::{ClosedPort, Peer, Server, patience, read_head};
+use straumr_test_tls::ServerCertificate;
 use straumr_tls::{
     TlsStream,
-    tls::{
-        ClientConfig, ClientPolicy, Connection, Identity, RootCertStore, ServerConfig,
-        ServerPolicy, SigningKey, Trust,
-    },
-    x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
+    tls::{ClientConfig, ClientPolicy, Connection, ServerConfig, ServerPolicy, Trust},
 };
 use straumr_ws::{
     AcceptPolicy, ClientHandshake, Connector, DialError, Dialer, Error, Message, ResponseRejected,
     Stage, TlsPolicy, WsError, blocking, tokio as ws,
 };
 
-const LIMIT: Duration = Duration::from_secs(20);
 const SHORT: Duration = Duration::from_millis(200);
 
-struct Server {
-    addr: SocketAddr,
-    stop: mpsc::Sender<()>,
-    listener: Option<thread::JoinHandle<()>>,
-}
-
-impl std::fmt::Display for Server {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.addr.fmt(f)
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _stopped = self.stop.send(());
-        if let Err(panic) = self.listener.take().unwrap().join()
-            && !thread::panicking()
-        {
-            std::panic::resume_unwind(panic);
-        }
-    }
-}
-
-/// Stop once the accept queue is empty. The scope joins every handler before
-/// the listener returns, including those still running after the client left.
 fn serve(f: impl Fn(Peer) + Send + Sync + 'static) -> Server {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let (stop, done) = mpsc::channel();
-    let listener = thread::spawn(move || {
-        let mut stopping = false;
-        thread::scope(|scope| {
-            loop {
-                match listener.accept() {
-                    Ok((socket, _)) => {
-                        scope.spawn(|| f(Peer::new(socket, LIMIT)));
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        if stopping {
-                            break;
-                        }
-                        stopping = done.recv_timeout(Duration::from_millis(1)).is_ok();
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => panic!("accept failed: {e}"),
-                }
-            }
-        });
-    });
-    Server {
-        addr,
-        stop,
-        listener: Some(listener),
-    }
+    Server::concurrent(TcpListener::bind("127.0.0.1:0").unwrap(), f)
 }
 
 fn disconnected(e: &io::Error) -> bool {
@@ -126,16 +65,6 @@ fn answers(reply: &'static [u8]) -> Server {
     })
 }
 
-fn read_head(s: &mut impl Read) -> Vec<u8> {
-    let mut head = Vec::new();
-    let mut byte = [0];
-    while !head.ends_with(b"\r\n\r\n") {
-        s.read_exact(&mut byte).unwrap();
-        head.push(byte[0]);
-    }
-    head
-}
-
 fn greet<S: blocking::Punctual>(stream: S) -> blocking::WebSocket<S> {
     let policy = AcceptPolicy::new().with_protocols(&["jmap"]).unwrap();
     let (mut ws, request) = blocking::accept_with(stream, &policy).unwrap();
@@ -162,29 +91,12 @@ fn echo(peer: Peer) {
 
 /// A server certificate for localhost and the policy that trusts only it.
 fn identity(alpn: &[&[u8]]) -> (ServerConfig, TlsPolicy) {
-    let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
-    let cert = Certificate::self_signed_general(
-        &CertSigner::Ecdsa(&key),
-        &DistinguishedName::common_name("localhost"),
-        &Validity::new(
-            Time::utc(2024, 1, 1, 0, 0, 0),
-            Time::utc(2045, 1, 1, 0, 0, 0),
-        ),
-        1,
-        false,
-        &["localhost"],
-    )
-    .unwrap();
-    let mut roots = RootCertStore::new();
-    roots.add_der(cert.to_der().to_vec()).unwrap();
-    let config = ServerConfig::builder(
-        ServerPolicy::public(),
-        Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap(),
-    )
-    .alpn(alpn.iter().map(|p| p.to_vec()).collect())
-    .build()
-    .unwrap();
-    (config, TlsPolicy::with_trust(Trust::roots(roots).unwrap()))
+    let own = ServerCertificate::localhost();
+    let config = ServerConfig::builder(ServerPolicy::public(), own.identity())
+        .alpn(alpn.iter().map(|p| p.to_vec()).collect())
+        .build()
+        .unwrap();
+    (config, TlsPolicy::with_trust(own.trust()))
 }
 
 fn secure_echo() -> (Server, TlsPolicy) {
@@ -218,7 +130,7 @@ fn proxy() -> (Server, Arc<Mutex<Vec<String>>>) {
     let seen = std::sync::Arc::<_>::clone(&log);
     let addr = serve(move |mut client| {
         client.set_read_timeout(None);
-        let head = String::from_utf8(read_head(&mut client)).unwrap();
+        let head = read_head(&mut client);
         let place = head.split(' ').nth(1).unwrap_or_default().to_owned();
         let connect = head.starts_with("CONNECT ");
         seen.lock().unwrap().push(head);
@@ -292,7 +204,7 @@ fn works_blocking(url: &str, dialer: &Dialer) {
         ws.get_mut()
             .set_read_timeout(Some(Duration::from_millis(20)));
         assert!(ws.read().unwrap_err().is_timeout());
-        ws.get_mut().set_read_timeout(Some(LIMIT));
+        ws.get_mut().set_read_timeout(Some(patience()));
         ws.send_text(&large).unwrap();
         assert_eq!(ws.read().unwrap(), Message::text(large.as_str()));
         ws.shutdown().unwrap();
@@ -327,12 +239,14 @@ fn test_ws_and_wss_direct() {
     let plain = serve(echo);
     works(&format!("ws://{plain}/ws?v=1"), &Dialer::new());
     let (secure, policy) = secure_echo();
-    let url = format!("wss://localhost:{}/ws?v=1", secure.addr.port());
+    let url = format!("wss://localhost:{}/ws?v=1", secure.address().port());
     works(&url, &Dialer::new().with_tls(policy.clone()));
     // The address is pinned and the certificate is still checked by name.
     works(
         &format!("wss://localhost:{}/ws?v=1", 1),
-        &Dialer::new().with_tls(policy).with_address(secure.addr),
+        &Dialer::new()
+            .with_tls(policy)
+            .with_address(secure.address()),
     );
 }
 
@@ -341,8 +255,11 @@ fn test_ws_and_wss_through_a_connect_proxy() {
     let (proxy, log) = proxy();
     let plain = serve(echo);
     let (secure, policy) = secure_echo();
-    let dialer = through(proxy.addr, policy);
-    for (scheme, port) in [("ws", plain.addr.port()), ("wss", secure.addr.port())] {
+    let dialer = through(proxy.address(), policy);
+    for (scheme, port) in [
+        ("ws", plain.address().port()),
+        ("wss", secure.address().port()),
+    ] {
         log.lock().unwrap().clear();
         let url = format!("{scheme}://localhost:{port}/ws?v=1");
         works_blocking(&url, &dialer);
@@ -393,7 +310,7 @@ fn test_interim_responses_precede_the_answer() {
         let head = read_head(&mut s);
         s.write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 100 Continue\r\n\r\n")
             .unwrap();
-        let (request, _) = straumr_ws::ServerHandshake::from_head(&head)
+        let (request, _) = straumr_ws::ServerHandshake::from_head(head.as_bytes())
             .unwrap()
             .unwrap();
         let mut reply = Vec::new();
@@ -482,7 +399,7 @@ fn test_bad_switch_and_broken_streams() {
 fn test_untrusted_certificates_are_refused() {
     let (server, trusted) = secure_echo();
     let (_, other) = identity(&[]);
-    let named = format!("wss://localhost:{}/", server.addr.port());
+    let named = format!("wss://localhost:{}/", server.address().port());
     for (url, policy) in [
         (&named, other.clone()),
         // The right root, for another name.
@@ -495,7 +412,7 @@ fn test_untrusted_certificates_are_refused() {
         });
     }
     let (proxy, _) = proxy();
-    fails(&named, &request(), &through(proxy.addr, other), |e| {
+    fails(&named, &request(), &through(proxy.address(), other), |e| {
         // The same refusal as without the proxy.
         assert!(
             matches!(e, DialError::Certificate(error) if error.connect_stage() == Some(straumr_http::ConnectStage::Tls)),
@@ -514,13 +431,7 @@ fn test_untrusted_certificates_are_refused() {
 fn test_a_missing_client_certificate_is_a_failure_of_tls() {
     use straumr_tls::tls::{ClientAuth, Error as TlsError};
     let (server, _) = identity(&[b"http/1.1"]);
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2045, 1, 1, 0, 0, 0),
-    );
-    let (other, _) = Certificate::loopback_server(&validity, &[]).unwrap();
-    let mut roots = RootCertStore::new();
-    roots.add_der(other.to_der().to_vec()).unwrap();
+    let roots = ServerCertificate::loopback(&[]).roots();
     // Every client needs a certificate, and these have none.
     let strict = server
         .to_builder()
@@ -534,10 +445,10 @@ fn test_a_missing_client_certificate_is_a_failure_of_tls() {
     });
     let anyone = || TlsPolicy::with_trust(Trust::dangerously_accept_invalid_certificates());
     let (proxy, _) = proxy();
-    let url = format!("wss://localhost:{}/", server.addr.port());
+    let url = format!("wss://localhost:{}/", server.address().port());
     for dialer in [
         Dialer::new().with_tls(anyone()),
-        through(proxy.addr, anyone()),
+        through(proxy.address(), anyone()),
     ] {
         fails(&url, &request(), &dialer, |e| {
             assert!(matches!(e, DialError::Tls(_)), "{e:?}");
@@ -554,7 +465,7 @@ fn test_a_tls_policy_that_cannot_be_used_is_named_the_same_through_a_proxy() {
     let (proxy, log) = proxy();
     for dialer in [
         Dialer::new().with_tls(unusable()),
-        through(proxy.addr, unusable()),
+        through(proxy.address(), unusable()),
     ] {
         // A factory is not run before there is a name to run it for.
         assert!(dialer.check().is_ok());
@@ -567,7 +478,7 @@ fn test_a_tls_policy_that_cannot_be_used_is_named_the_same_through_a_proxy() {
     let at_odds = || unusable().with_client_policy(ClientPolicy::public());
     for dialer in [
         Dialer::new().with_tls(at_odds()),
-        through(proxy.addr, at_odds()),
+        through(proxy.address(), at_odds()),
     ] {
         assert!(matches!(dialer.check(), Err(DialError::TlsSetup(_))));
     }
@@ -583,7 +494,7 @@ fn test_an_upgrade_cut_off_over_tls_keeps_its_owner() {
         let mut s = TlsStream::new(s, Connection::server(&server)).unwrap();
         read_head(&mut s);
     });
-    let url = format!("wss://localhost:{}/", server.addr.port());
+    let url = format!("wss://localhost:{}/", server.address().port());
     fails(&url, &request(), &Dialer::new().with_tls(policy), |e| {
         assert!(matches!(e, DialError::Io(_)), "{e:?}");
         assert_eq!(e.tls(), Some((TlsPeer::Origin, &TlsError::Truncated)));
@@ -615,13 +526,13 @@ fn test_a_dialled_shutdown_ends_the_stream() {
             told.send(ended.map_err(|e| e.kind())).unwrap();
         });
         let scheme = if secure { "wss" } else { "ws" };
-        let url = format!("{scheme}://localhost:{}/", server.addr.port());
+        let url = format!("{scheme}://localhost:{}/", server.address().port());
         let dialer = Dialer::new()
             .with_tls(policy.clone())
-            .with_address(server.addr);
+            .with_address(server.address());
         let (mut ws, _) = blocking::dial(&url, &request(), &dialer).unwrap();
         ws.shutdown().unwrap();
-        assert_eq!(heard.recv_timeout(LIMIT).unwrap(), Ok(0));
+        assert_eq!(heard.recv_timeout(patience()).unwrap(), Ok(0));
         drop(ws);
     }
 }
@@ -635,7 +546,7 @@ fn test_finish_accepts_an_end_without_close_notify() {
         let s = TlsStream::new(s.into_timed(), Connection::server(&config)).unwrap();
         drop(echo_on(s));
     });
-    let url = format!("wss://localhost:{}/", server.addr.port());
+    let url = format!("wss://localhost:{}/", server.address().port());
     let dialer = Dialer::new().with_tls(policy);
     runtime().block_on(async {
         let (mut ws, _) = ws::dial(&url, &request(), &dialer).await.unwrap();
@@ -653,7 +564,7 @@ fn test_a_dialled_stream_says_whose_tls_it_runs() {
     for (url, peer) in [
         (format!("ws://{plain}/"), None),
         (
-            format!("wss://localhost:{}/", secure.addr.port()),
+            format!("wss://localhost:{}/", secure.address().port()),
             Some(TlsPeer::Origin),
         ),
     ] {
@@ -667,11 +578,8 @@ fn test_a_dialled_stream_says_whose_tls_it_runs() {
 }
 
 #[cfg(feature = "system-trust")]
-mod trust {
-    use straumr_tls::SystemTrust;
-
-    include!("../../straumr-tls/tests/support/trust.rs");
-}
+#[path = "../../straumr-tls/tests/support/trust.rs"]
+mod trust;
 
 /// The forwarded `system-trust` feature: the machine does not know the test
 /// server's certificate.
@@ -682,7 +590,7 @@ fn test_system_trust_refuses_a_private_server() {
         let (server, _) = secure_echo();
         let trust = trust::test_trust([]);
         let dialer = Dialer::new().with_tls(TlsPolicy::with_trust(Trust::system(&trust)));
-        let url = format!("wss://localhost:{}/", server.addr.port());
+        let url = format!("wss://localhost:{}/", server.address().port());
         fails(&url, &request(), &dialer, |e| {
             let untrusted = matches!(e, DialError::Certificate(error) if error.connect_stage() == Some(straumr_http::ConnectStage::Tls));
             assert!(untrusted, "{e:?}");
@@ -694,7 +602,7 @@ fn test_system_trust_refuses_a_private_server() {
 fn test_every_dial_sends_a_fresh_nonce() {
     let (keys, sent) = mpsc::channel();
     let addr = serve(move |mut s| {
-        let head = String::from_utf8(read_head(&mut s)).unwrap();
+        let head = read_head(&mut s);
         let key = head.lines().find(|l| l.starts_with("sec-websocket-key"));
         keys.send(key.unwrap().to_owned()).unwrap();
     });

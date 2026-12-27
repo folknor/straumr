@@ -31,13 +31,12 @@ use straumr_server::{
         runtime,
     },
 };
-use straumr_test_support::{AskedClock, HandClock, Peer};
+use straumr_test_support::{AskedClock, HandClock, Peer, patience};
 use straumr_tls::{
     TlsStream,
-    tls::{ClientConfig, ClientPolicy, Connection, RootCertStore, Trust},
+    tls::{ClientPolicy, Connection},
 };
 
-const TIME: Duration = Duration::from_secs(8);
 const MOMENT: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -53,21 +52,11 @@ fn everywhere(test: impl Fn(At) + Sync) {
     let all = all
         .into_iter()
         .flat_map(|kind| [(kind, false), (kind, true)]);
-    let failed: Vec<_> = thread::scope(|scope| {
-        let test = &test;
-        let runs: Vec<_> = all.map(|at| (at, scope.spawn(move || test(at)))).collect();
-        let failed = runs.into_iter().filter_map(|(at, run)| {
-            let panic = run.join().err()?;
-            let text = panic.downcast_ref::<String>().cloned();
-            let text = text.or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()));
-            Some((at, text))
-        });
-        failed.collect()
-    });
-    assert!(failed.is_empty(), "{failed:?}");
+    support::everywhere(all, test);
 }
 
-mod lifecycle;
+mod support;
+use support::{AnyStop, BEYOND, PROMPT, Running, Stream, until_over};
 
 #[path = "http2/cancellation.rs"]
 mod cancellation;
@@ -80,12 +69,11 @@ mod shutdown;
 #[path = "http2/workers.rs"]
 mod workers;
 
-struct Running {
+struct Served {
     addr: SocketAddr,
     identity: Option<Identity>,
     events: Mutex<mpsc::Receiver<ListenerEvent>>,
-    stop: Box<dyn Fn() + Send + Sync>,
-    join: thread::JoinHandle<()>,
+    running: Running<AnyStop>,
 }
 
 struct Setup {
@@ -103,14 +91,13 @@ impl Setup {
     }
 }
 
-fn start(at: At, app: App) -> Running {
+fn start(at: At, app: App) -> Served {
     start_with(at, app, |_| {})
 }
-fn start_with((kind, tls): At, app: App, set: impl Fn(&mut Setup)) -> Running {
+fn start_with((kind, tls): At, app: App, set: impl Fn(&mut Setup)) -> Served {
     let identity = tls.then(|| Identity::self_signed(&["localhost"]).unwrap());
     let acceptor = identity.clone().map(|id| Acceptor::new(id).unwrap());
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = support::loopback();
     let (tx, events) = mpsc::sync_channel(256);
     let mut config = Config::default();
     config.http2.as_mut().unwrap().prior_knowledge = true;
@@ -126,7 +113,7 @@ fn start_with((kind, tls): At, app: App, set: impl Fn(&mut Setup)) -> Running {
         admission,
         expect_expiry,
     } = setup;
-    let (stop, join): (Box<dyn Fn() + Send + Sync>, _) = match kind {
+    let running = match kind {
         Kind::Threads => {
             let server = blocking::Server::new(app);
             let mut server = match acceptor {
@@ -138,7 +125,7 @@ fn start_with((kind, tls): At, app: App, set: impl Fn(&mut Setup)) -> Running {
             let stop = server.shutdown_handle();
             let stopped = Arc::new(OnceLock::<Instant>::new());
             let first = Arc::clone(&stopped);
-            let join = thread::spawn(move || {
+            let serve = move || {
                 let timeout = server.admission.drain_timeout;
                 let left = server.serve().unwrap();
                 if expect_expiry {
@@ -149,74 +136,52 @@ fn start_with((kind, tls): At, app: App, set: impl Fn(&mut Setup)) -> Running {
                         waited >= timeout && left <= 1,
                         "waited {waited:?} of {timeout:?}, {left} left"
                     );
-                } else {
-                    assert_eq!(left, 0);
+                    return 0;
                 }
-            });
-            let stop = move || {
+                left
+            };
+            let stop: AnyStop = Box::new(move || {
                 stopped.get_or_init(Instant::now);
                 stop.shutdown();
-            };
-            (Box::new(stop), join)
+            });
+            Running::on_thread(addr, stop, serve)
         }
         Kind::Tokio => {
-            listener.set_nonblocking(true).unwrap();
             let mut server = runtime::Server::new(app).with_events(tx);
             (server.admission, server.config) = (admission, config);
-            let (stop, mut stopped) = tokio::sync::watch::channel(false);
-            let join = thread::spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                let served = runtime.block_on(async {
-                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                    let stop = async {
-                        stopped.wait_for(|v| *v).await.unwrap();
-                    };
-                    match acceptor {
-                        Some(acceptor) => server.tls(listener, acceptor, stop).await,
-                        None => server.tcp(listener, stop).await,
-                    }
-                });
-                served.unwrap();
-            });
-            let stop = move || {
-                stop.send_replace(true);
-            };
-            (Box::new(stop), join)
+            Running::on_runtime(addr, |stopped| async move {
+                let listener = support::on_tokio(listener);
+                match acceptor {
+                    Some(acceptor) => server.tls(listener, acceptor, stopped).await,
+                    None => server.tcp(listener, stopped).await,
+                }
+            })
+            .any()
         }
     };
-    Running {
+    Served {
         addr,
         identity,
         events: Mutex::new(events),
-        stop,
-        join,
+        running,
     }
 }
 
-trait Stream: Read + Write + Send {}
-impl<S: Read + Write + Send> Stream for S {}
-
-impl Running {
+impl Served {
+    fn stop(&self) {
+        self.running.stop();
+    }
     fn stream(&self, alpn: &[&[u8]]) -> Box<dyn Stream> {
-        self.stream_on(Peer::connect(self.addr, TIME), alpn)
+        self.stream_on(Peer::connect(self.addr, patience()), alpn)
     }
     fn stream_on(&self, socket: Peer, alpn: &[&[u8]]) -> Box<dyn Stream> {
         let Some(identity) = &self.identity else {
             return Box::new(socket);
         };
-        let mut roots = RootCertStore::new();
-        roots.add_pem(&identity.certificate_pem()).unwrap();
-        let config = ClientConfig::builder(
-            ClientPolicy::public().tls13_only(),
-            Trust::roots(roots).unwrap(),
-        )
-        .server_name("localhost")
-        .alpn(alpn.iter().map(|name| name.to_vec()).collect())
-        .build()
-        .unwrap();
+        let config = support::trusting(ClientPolicy::public().tls13_only(), identity)
+            .alpn(alpn.iter().map(|name| name.to_vec()).collect())
+            .build()
+            .unwrap();
         let client = Connection::client(&config).unwrap();
         let stream = TlsStream::new(socket, client).unwrap();
         assert_eq!(stream.connection().alpn_selected(), alpn.first().copied());
@@ -230,15 +195,12 @@ impl Running {
     }
     fn event(&self) -> ListenerEvent {
         let events = self.events.lock().unwrap();
-        lifecycle::next(&events, TIME)
+        support::next(&events)
     }
     /// Stop, and return what the server has reported.
     fn finish(self) -> Vec<ListenerEvent> {
-        (self.stop)();
-        if let Err(panic) = self.join.join() {
-            std::panic::resume_unwind(panic);
-        }
-        lifecycle::without_the_end(self.events.into_inner().unwrap())
+        self.running.finish();
+        support::without_the_end(self.events.into_inner().unwrap())
     }
 }
 
@@ -409,15 +371,23 @@ impl Client {
         self.until(|client| client.on(stream).over());
         self.on(stream)
     }
-    /// The end of the connection, which the server says before it leaves.
+    /// The end of the connection, however it comes.
+    fn over(&mut self) {
+        while !self.eof {
+            if let Err(error) = self.receive() {
+                return support::is_over(&error);
+            }
+        }
+    }
+    /// The same, which the server says before it leaves.
     fn dismissed(&mut self) {
         self.until(|client| client.eof);
         assert_eq!(self.goaway, Some(ErrorCode::NO_ERROR));
     }
 }
 
-fn slow_client(server: &Running, config: conn::Config) -> Client {
-    let socket = Peer::connect_with_buffer(server.addr, 1 << 14, TIME);
+fn slow_client(server: &Served, config: conn::Config) -> Client {
+    let socket = Peer::connect_with_buffer(server.addr, 1 << 14, patience());
     let stream = server.stream_on(socket, &[b"h2", b"http/1.1"]);
     Client::new(stream, config.auto_release(true))
 }
@@ -529,7 +499,7 @@ fn many_requests_share_a_connection() {
         assert_eq!(field(&got.fields, "content-length"), Some("9"));
         assert_eq!(client.wait(lost).status, 404);
         assert_eq!(client.wait(large).body, vec![7; LARGE]);
-        (server.stop)();
+        server.stop();
         client.dismissed();
         let events = server.finish();
         assert!(events.is_empty(), "{events:?}");
@@ -588,7 +558,7 @@ impl Drop for Guard {
 fn reaches(count: &AtomicUsize, n: usize) {
     let start = Instant::now();
     while count.load(Ordering::SeqCst) < n {
-        assert!(start.elapsed() < TIME, "it goes on");
+        assert!(start.elapsed() < patience(), "it goes on");
         thread::sleep(Duration::from_millis(2));
     }
 }
@@ -696,7 +666,7 @@ fn a_body_that_nobody_reads_is_not_waited_for() {
         let post = client.post("/collect");
         client.send(post, &vec![0; 1 << 20], true);
         assert_eq!(client.wait(post).body, (1 << 20).to_string().as_bytes());
-        (server.stop)();
+        server.stop();
         client.dismissed();
         let events = server.finish();
         assert!(events.is_empty(), "{events:?}");
@@ -1038,18 +1008,12 @@ fn a_hook_that_shakes_hands_itself_speaks_http1() {
             accept,
         ));
         let answer = tokio::task::spawn_blocking(move || {
-            let mut roots = RootCertStore::new();
-            roots.add_pem(&identity.certificate_pem()).unwrap();
-            let config = ClientConfig::builder(
-                ClientPolicy::public().tls13_only(),
-                Trust::roots(roots).unwrap(),
-            )
-            .server_name("localhost")
-            .alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()])
-            .build()
-            .unwrap();
+            let config = support::trusting(ClientPolicy::public().tls13_only(), &identity)
+                .alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()])
+                .build()
+                .unwrap();
             let client = Connection::client(&config).unwrap();
-            let mut stream = TlsStream::new(Peer::connect(addr, TIME), client).unwrap();
+            let mut stream = TlsStream::new(Peer::connect(addr, patience()), client).unwrap();
             let chosen = stream.connection().alpn_selected().map(<[u8]>::to_vec);
             assert_eq!(chosen.as_deref(), Some(&b"http/1.1"[..]));
             stream
@@ -1196,18 +1160,24 @@ fn a_watcher_sees_an_upload_that_goes_on_beside_its_reply() {
         );
         client.send(call, b"two", true);
         assert_eq!(client.wait(call).body, b"onetwo");
-        assert_eq!(seen.recv_timeout(TIME).unwrap(), (b"onetwo".to_vec(), true));
+        assert_eq!(
+            seen.recv_timeout(patience()).unwrap(),
+            (b"onetwo".to_vec(), true)
+        );
         // One that breaks off has not finished.
         let call = client.post("/echo");
         client.send(call, b"one", false);
         client.until(|client| client.on(call).body == b"one");
         client.conn.reset(call, ErrorCode::CANCEL);
         client.flush().unwrap();
-        assert_eq!(seen.recv_timeout(TIME).unwrap(), (b"one".to_vec(), false));
+        assert_eq!(
+            seen.recv_timeout(patience()).unwrap(),
+            (b"one".to_vec(), false)
+        );
         // A request without content has all of it.
         let call = client.get("/");
         assert_eq!(client.wait(call).status, 200);
-        assert_eq!(seen.recv_timeout(TIME).unwrap(), (Vec::new(), true));
+        assert_eq!(seen.recv_timeout(patience()).unwrap(), (Vec::new(), true));
         drop(client);
         drop(server.finish());
     });

@@ -20,7 +20,7 @@ fn openssl_s_client() {
         let id = identity();
         let scratch = straumr_test_support::Scratch::new("server-ca");
         let ca = pem_file(&scratch, &format!("s-client-{kind:?}"), &id);
-        let server = start(kind, Acceptor::new(id).unwrap(), TIME, 8);
+        let server = start(kind, Acceptor::new(id).unwrap(), BEYOND, 8);
         let run = |version: &str, alpn: &str, input: &[u8]| {
             let mut child = openssl
                 .command()
@@ -72,7 +72,7 @@ fn node_https() {
         let id = identity();
         let scratch = straumr_test_support::Scratch::new("server-ca");
         let ca = pem_file(&scratch, &format!("node-{kind:?}"), &id);
-        let server = start(kind, Acceptor::new(id).unwrap(), TIME, 8);
+        let server = start(kind, Acceptor::new(id).unwrap(), BEYOND, 8);
         let script = r#"
 const https = require('https');
 const [port, ca] = process.argv.slice(1);
@@ -131,7 +131,12 @@ fn identities_from_openssl() {
         assert!(forms[1].contains(&format!("{} PRIVATE", tool.to_uppercase())));
         for key in forms {
             let id = Identity::from_pem(&cert, &key).unwrap();
-            let server = start(Kind::Blocking, Acceptor::new(id.clone()).unwrap(), TIME, 8);
+            let server = start(
+                Kind::Blocking,
+                Acceptor::new(id.clone()).unwrap(),
+                BEYOND,
+                8,
+            );
             ask(&mut connect(server.addr, trust(&id)).unwrap());
             server.finish();
             let chain = format!("{cert}{}", identity().certificate_pem());

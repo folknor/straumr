@@ -2,6 +2,8 @@ mod delegation;
 mod nonce;
 
 use super::*;
+use crate::test_dates::validity;
+use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
 use crate::x509::fault::NameRule;
 use crate::x509::{
     CertSigner, Certificate, DistinguishedName, Extension, Time, Validity, extension,
@@ -10,31 +12,11 @@ use alloc::vec;
 use straumr_crypto::der::encode_null;
 use straumr_crypto::rsa::RsaPrivateKey;
 
-fn rsa_a() -> RsaPrivateKey {
-    RsaPrivateKey::from_pkcs1_pem(include_str!(
-        "../../../../straumr-crypto/testdata/rsa2048_test_a.pem"
-    ))
-    .expect("rsa key A")
-}
-fn rsa_b() -> RsaPrivateKey {
-    RsaPrivateKey::from_pkcs1_pem(include_str!(
-        "../../../../straumr-crypto/testdata/rsa2048_test_b.pem"
-    ))
-    .expect("rsa key B")
-}
-
-fn validity() -> Validity {
-    Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    )
-}
-
 /// Build a self-signed issuer + a leaf certificate it signed. The pair
 /// is the minimum substrate the OCSP code needs to compute CertID
 /// fields and route the verification.
 fn issuer_and_leaf() -> (Certificate, Certificate, RsaPrivateKey) {
-    let issuer_key = rsa_a();
+    let issuer_key = rsa_test_key_a();
     let issuer_dn = DistinguishedName::common_name("OCSP test root");
     let issuer = Certificate::self_signed_general(
         &CertSigner::Rsa(&issuer_key),
@@ -46,7 +28,7 @@ fn issuer_and_leaf() -> (Certificate, Certificate, RsaPrivateKey) {
     )
     .expect("self-sign issuer");
 
-    let leaf_key = rsa_b();
+    let leaf_key = rsa_test_key_b();
     let leaf_dn = DistinguishedName::common_name("OCSP test leaf");
     let signer = CertSigner::Rsa(&issuer_key);
     let leaf_extensions = vec![extension::basic_constraints(false, None).unwrap()];
@@ -292,8 +274,8 @@ fn verify_rejects_wrong_key_or_tamper() {
         .sign(&signer)
         .unwrap();
 
-    // Wrong key (rsa_b vs issuer's rsa_a).
-    let wrong = AnyPublicKey::Rsa(rsa_b().public_key().clone());
+    // Wrong key (rsa_test_key_b vs issuer's rsa_test_key_a).
+    let wrong = AnyPublicKey::Rsa(rsa_test_key_b().public_key().clone());
     assert!(resp.verify_signature_with(&wrong).is_err());
 
     // Tamper a TBS byte, in a hash so that all of it can still be read → signature no
@@ -751,7 +733,7 @@ fn handmade_der(hash: Oid<'_>, single_exts: &[Extension], response_exts: &[Exten
     let tbs = encode_sequence(&td);
 
     let mut bocsp = tbs;
-    bocsp.extend_from_slice(&CertSigner::Rsa(&rsa_a()).algorithm_identifier());
+    bocsp.extend_from_slice(&CertSigner::Rsa(&rsa_test_key_a()).algorithm_identifier());
     bocsp.extend_from_slice(&encode_bit_string(&[0u8; 64]));
     let basic = encode_sequence(&bocsp);
 

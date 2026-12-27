@@ -102,7 +102,7 @@ use std::{
 
 use crate::{
     FieldSpan, InvalidLimit, Limits, Method, OverLimit, OwnedRequestHead, PeerError, Setting,
-    limits::validate, method::Kind, redact::Hidden,
+    limits::validate, method::Kind, redact::Hidden, tuning,
 };
 use budget::{Bound, Ledger, Paid};
 pub use error::{
@@ -170,9 +170,9 @@ impl Config {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            max_concurrent_streams: 100,
-            stream_window: 256 * 1024,
-            connection_window: 1024 * 1024,
+            max_concurrent_streams: tuning::STREAMS,
+            stream_window: tuning::STREAM_WINDOW,
+            connection_window: tuning::CONNECTION_WINDOW,
             max_frame_size: frame::DEFAULT_MAX_FRAME_SIZE,
             header_table_size: frame::INITIAL_HEADER_TABLE_SIZE,
             request_limits: Limits::new(),
@@ -182,11 +182,11 @@ impl Config {
             max_continuations: None,
             encoder_table_size: frame::INITIAL_HEADER_TABLE_SIZE,
             reset_burst: None,
-            reset_rate: 4,
+            reset_rate: tuning::RESETS_PER_RESPONSE,
             control_burst: None,
-            control_rate: 10,
+            control_rate: tuning::CONTROLS_PER_WORK,
             max_unread_answers: None,
-            max_output: 256 * 1024,
+            max_output: tuning::OUTPUT,
             auto_release: false,
             connect_protocol: false,
         }
@@ -492,24 +492,25 @@ impl Config {
     }
 
     /// What was set, or `per_stream` for each concurrent stream, as if there
-    /// were at least 100 of them.
+    /// were at least [`LEAST_STREAMS`](tuning::LEAST_STREAMS) of them.
     const fn per_stream(&self, set: Option<u32>, per_stream: u32) -> u32 {
         match set {
             Some(n) => n,
-            None => at_least(self.max_concurrent_streams, 100).saturating_mul(per_stream),
+            None => at_least(self.max_concurrent_streams, tuning::LEAST_STREAMS)
+                .saturating_mul(per_stream),
         }
     }
 
     const fn reset_burst(&self) -> u32 {
-        self.per_stream(self.reset_burst, 2)
+        self.per_stream(self.reset_burst, tuning::RESETS_PER_STREAM)
     }
 
     const fn control_burst(&self) -> u32 {
-        self.per_stream(self.control_burst, 10)
+        self.per_stream(self.control_burst, tuning::CONTROLS_PER_STREAM)
     }
 
     const fn unread_limit(&self) -> u32 {
-        self.per_stream(self.max_unread_answers, 10)
+        self.per_stream(self.max_unread_answers, tuning::UNREAD_PER_STREAM)
     }
 
     /// Effective value of [`stream_window`](Self::try_stream_window).
@@ -562,7 +563,7 @@ impl Config {
     pub const fn get_max_header_block(&self) -> u32 {
         match self.max_header_block {
             Some(bytes) => bytes,
-            None => at_least(self.get_max_header_list_size(), 64 * 1024),
+            None => at_least(self.get_max_header_list_size(), tuning::LEAST_HEADER_BLOCK),
         }
     }
 
@@ -571,7 +572,10 @@ impl Config {
     pub const fn get_max_continuations(&self) -> u32 {
         match self.max_continuations {
             Some(count) => count,
-            None => 32 + self.get_max_header_block() / frame::DEFAULT_MAX_FRAME_SIZE,
+            None => {
+                tuning::SPARE_CONTINUATIONS
+                    + self.get_max_header_block() / frame::DEFAULT_MAX_FRAME_SIZE
+            }
         }
     }
 
@@ -1254,9 +1258,6 @@ impl Queued {
 
 type Fail = ConnErrorKind;
 
-/// The most debug data in a `GOAWAY`, which fits into a frame for any peer.
-const MAX_DEBUG: usize = 1024;
-
 /// What a frame led to, and that it was paid for.
 type Handled = Result<(Step, Paid), Fail>;
 
@@ -1297,8 +1298,8 @@ impl<R: Role> Connection<R> {
             recent_resets: Ordered::new(),
             reset_order: 0,
             late_cap: (config.max_concurrent_streams as usize)
-                .saturating_mul(2)
-                .max(256),
+                .saturating_mul(tuning::LATE_PER_STREAM)
+                .max(tuning::LEAST_LATE),
             forgotten: 0,
             excluded_window: 0,
             field_blocks: 0,
@@ -1777,7 +1778,7 @@ impl<R: Role> Connection<R> {
                 code: error.code(),
                 debug: debug
                     .as_bytes()
-                    .get(..MAX_DEBUG)
+                    .get(..tuning::MAX_DEBUG)
                     .unwrap_or(debug.as_bytes()),
             });
         }
@@ -1945,7 +1946,9 @@ impl<R: Role> Connection<R> {
         // says nothing about frames in flight. Earlier eviction would charge
         // their control budget or make a server reject them. The limit itself
         // reserves no space and peer resets free records in both indexes.
-        self.late_cap = self.late_cap.max(open.saturating_mul(2));
+        self.late_cap = self
+            .late_cap
+            .max(open.saturating_mul(tuning::LATE_PER_STREAM));
         if self.recent_resets.len() >= self.late_cap
             && let Some(id) = self.recent_resets.pop_through(u64::MAX)
         {

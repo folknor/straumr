@@ -107,7 +107,7 @@ fn each_kind_of_refusal_of_a_server_is_told_once() {
             ),
             (
                 "time",
-                good().verification_time(crate::x509::Time::utc(2040, 1, 1, 0, 0, 0)),
+                good().verification_time(crate::test_dates::expired()),
                 &plain,
                 Cause::Expired,
             ),

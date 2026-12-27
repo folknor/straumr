@@ -13,11 +13,11 @@ fn ureq_tells_what_failed_below_the_tunnel() {
         for forgery in [false, true] {
             let (url, roots, _, task) = peer(move |listener, cfg| {
                 let mut proxy = secure(accept(listener), cfg).unwrap();
-                assert!(head(&mut proxy).starts_with("CONNECT localhost:443 "));
+                assert!(read_head(&mut proxy).starts_with("CONNECT localhost:443 "));
                 proxy.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
                 if origin {
                     let mut tls = TlsStream::new(proxy, Connection::server(cfg)).unwrap();
-                    head(&mut tls);
+                    read_head(&mut tls);
                     if forgery {
                         forge(tls.get_mut().get_mut());
                     }
@@ -53,7 +53,7 @@ fn ureq_projects_proxy_connect() {
             let mut socket = accept(listener);
             // The tunnel terminates at this same process. No direct TLS listener
             // exists at the requested authority.
-            assert!(head(&mut socket).starts_with("CONNECT localhost:443 HTTP/1.1\r\n"));
+            assert!(read_head(&mut socket).starts_with("CONNECT localhost:443 HTTP/1.1\r\n"));
             socket
                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 .unwrap();
@@ -99,7 +99,7 @@ fn proxy(scheme: &str, url: &str) -> ureq::Proxy {
 }
 
 fn serve_tunnel(mut tls: TlsStream<impl Read + Write>) {
-    assert!(head(&mut tls).starts_with("GET /tunnel HTTP/1.1\r\n"));
+    assert!(read_head(&mut tls).starts_with("GET /tunnel HTTP/1.1\r\n"));
     tls.write_all(OK).unwrap();
     tls.close().unwrap();
 }
@@ -107,14 +107,8 @@ fn serve_tunnel(mut tls: TlsStream<impl Read + Write>) {
 /// Two handshakes over one socket, and each is told of by its name and port.
 #[test]
 fn ureq_goes_through_a_proxy_over_tls() {
-    use straumr_tls::{
-        tls::SigningKey,
-        x509::{Certificate, Time, Validity},
-    };
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2044, 1, 1, 0, 0, 0),
-    );
+    use straumr_tls::{tls::SigningKey, x509::Certificate};
+    let validity = crate::support::dates::validity();
     // The proxy is 127.0.0.1, which every loopback certificate names.
     let (cert, key) = Certificate::loopback_server(&validity, &[]).unwrap();
     let der = cert.to_der().to_vec();
@@ -123,7 +117,7 @@ fn ureq_goes_through_a_proxy_over_tls() {
     let own = own.build().unwrap();
     let (url, mut roots, _, task) = peer(move |listener, cfg| {
         let mut proxy = secure(accept(listener), &own).unwrap();
-        assert!(head(&mut proxy).starts_with("CONNECT localhost:443 "));
+        assert!(read_head(&mut proxy).starts_with("CONNECT localhost:443 "));
         proxy.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
         serve_tunnel(TlsStream::new(proxy, Connection::server(cfg)).unwrap());
     });
@@ -276,7 +270,7 @@ fn ureq_tells_what_a_proxy_answers_from_a_failure_of_the_connection() {
     ] {
         let (url, roots, _, task) = peer(move |listener, _| {
             let mut socket = accept(listener);
-            head(&mut socket);
+            read_head(&mut socket);
             socket.write_all(answer).unwrap();
         });
         let client = trusting(roots).agent(config().proxy(Some(proxy("http", &url))).build());
@@ -311,11 +305,11 @@ fn ureq_tells_what_a_proxy_answers_from_a_failure_of_the_connection() {
 /// The handshake with the server has what the proxy left of the time to connect.
 #[test]
 fn ureq_has_one_limit_for_the_proxy_and_the_server_behind_it() {
-    const LIMIT: Duration = Duration::from_millis(1600);
+    const CONNECT_TIME: Duration = Duration::from_millis(1600);
     const TAKEN: Duration = Duration::from_millis(800);
     let (url, roots, _, task) = peer(|listener, _| {
         let mut socket = accept(listener);
-        head(&mut socket);
+        read_head(&mut socket);
         thread::sleep(TAKEN);
         socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
         // Takes the hello and says nothing, until the client goes away.
@@ -324,7 +318,7 @@ fn ureq_has_one_limit_for_the_proxy_and_the_server_behind_it() {
         assert_eq!(hello[..2], [22, 3]);
         while matches!(socket.read(&mut [0; 4096]), Ok(1..)) {}
     });
-    let limited = config().timeout_connect(Some(LIMIT));
+    let limited = config().timeout_connect(Some(CONNECT_TIME));
     let client = trusting(roots).agent(limited.proxy(Some(proxy("http", &url))).build());
     let start = Instant::now();
     let error = client.get("https://localhost/").call().unwrap_err();
@@ -335,7 +329,7 @@ fn ureq_has_one_limit_for_the_proxy_and_the_server_behind_it() {
         "{error:?}"
     );
     // A limit that began anew would end this after both.
-    assert!(took < LIMIT + TAKEN, "{took:?}");
+    assert!(took < CONNECT_TIME + TAKEN, "{took:?}");
 }
 
 #[test]
@@ -343,7 +337,7 @@ fn ureq_shutdown_ends_the_wait_for_a_proxy() {
     let (asked, waits) = mpsc::channel();
     let (url, roots, _, task) = peer(move |listener, _| {
         let mut socket = accept(listener);
-        head(&mut socket);
+        read_head(&mut socket);
         asked.send(()).unwrap();
         // However the system ends it, but not by the limit of this read.
         match socket.read(&mut [0; 1]) {

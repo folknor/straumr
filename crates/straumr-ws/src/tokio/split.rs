@@ -5,7 +5,7 @@
 use super::*;
 
 pub(super) struct Shared<S> {
-    parked: Lock<Parked<S>>,
+    parked: ParkedLock<Parked<S>>,
     pub(super) wakers: Arc<Wakers>,
     clock: Arc<dyn Clock>,
     start: Instant,
@@ -74,7 +74,7 @@ impl<S> Shared<S> {
             start: core.start,
             role: conn.role(),
             limits: *conn.limits(),
-            parked: Lock::new(Parked {
+            parked: ParkedLock::new(Parked {
                 stats: conn.stats(),
                 state: conn.state(),
                 panicked: core.panicked,
@@ -238,7 +238,7 @@ impl<S> Access<'_, S> {
         start: Option<Message>,
         run: impl FnOnce(&mut Core<S>, &mut Turn<'_, '_>, Option<Message>) -> Poll<R>,
     ) -> Result<Poll<R>, Error> {
-        let mine = cx.waker().clone();
+        let mine = waker_of(cx);
         let mut owned = None;
         let (core, shared, wakers, registration) = match self {
             Self::Whole(ws) => {
@@ -265,7 +265,7 @@ impl<S> Access<'_, S> {
                     } else {
                         let old = wakers.contend(side, mine);
                         drop(parked);
-                        drop(old);
+                        let_go(old);
                     }
                     return Ok(Poll::Pending);
                 };
@@ -452,6 +452,7 @@ mod tests {
     #[tokio::test]
     async fn a_panic_during_deferred_admission_releases_the_slot_and_retires_the_clock() {
         struct Brittle(AtomicBool);
+        // own clock: the time is Tokio's, and nobody may sleep on it.
         impl Clock for Brittle {
             fn now(&self) -> Instant {
                 assert!(!self.0.load(Ordering::Relaxed), "clock retired");

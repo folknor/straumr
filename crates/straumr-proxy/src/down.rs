@@ -15,6 +15,7 @@
 //! `ProxyConnector::open` for why a route that fails rules out none that it was put before.
 use crate::{
     Proxy, Route, Target,
+    locks::DownLock,
     proxy::ProxyAddress,
     tuning::{BUDGETS, DOWN_CAPACITY, DOWN_TTL, FAIR_WAIT},
 };
@@ -23,7 +24,6 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use straumr_base::Lock;
 use straumr_http::Clock;
 use url::Host;
 
@@ -33,7 +33,7 @@ use url::Host;
 #[derive(Clone)]
 pub(crate) struct DownList {
     clock: Arc<dyn Clock>,
-    known: Arc<Lock<Known>>,
+    known: Arc<DownLock<Known>>,
 }
 
 /// For whom the memory is read. Clones share it and can differ in both.

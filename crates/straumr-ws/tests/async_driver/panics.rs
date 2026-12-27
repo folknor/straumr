@@ -24,6 +24,7 @@ impl Brittle {
     }
 }
 
+// own clock: a sleep of it can panic when it is dropped.
 impl Clock for Brittle {
     fn now(&self) -> std::time::Instant {
         if self.broken.load(Ordering::SeqCst) {

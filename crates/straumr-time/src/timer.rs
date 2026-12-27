@@ -6,6 +6,7 @@ use std::{
     task::{Context, Waker},
     time::{Duration, Instant},
 };
+use straumr_base::nothing_locked;
 
 /// Bounds the wait of a thread on a condition variable, a poll of the system's or the like by
 /// a [`Clock`].
@@ -76,12 +77,14 @@ impl Timer {
 
     #[must_use]
     pub fn now(&self) -> Instant {
+        nothing_locked();
         self.alarm.cutoff().clock().now()
     }
 
     /// Get ready for a wait until `end`, on the clock of this timer. Once it is over, ask
     /// again.
     pub fn wait(&mut self, end: Deadline) -> TimerWait {
+        nothing_locked();
         let clock = self.alarm.cutoff().clock();
         if clock.keeps_system_time() {
             if end == Deadline::NEVER {

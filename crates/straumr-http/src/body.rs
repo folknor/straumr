@@ -388,9 +388,7 @@ mod tests {
     use super::*;
     use crate::testing::{Bomb, Dropped, Worst};
     use futures_lite::future::{block_on, poll_once};
-    use std::{sync::mpsc, time::Duration};
-
-    const PATIENCE: Duration = Duration::from_secs(20);
+    use std::sync::mpsc;
 
     #[derive(Clone, Copy, Debug)]
     enum Ends {
@@ -464,7 +462,9 @@ mod tests {
             let mut reader = Body::reader(held, None).open();
             let first = block_on(poll_once(reader.read(&mut [0])));
             assert!(first.is_none());
-            reading.recv_timeout(PATIENCE).unwrap();
+            reading
+                .recv_timeout(straumr_test_support::patience())
+                .unwrap();
             drop(reader);
             release.send(()).unwrap();
             block_on(blocking::unblock(|| ()));
@@ -506,7 +506,9 @@ mod tests {
         let (waker, worst) = Worst::new();
         let polled = Pin::new(&mut reader).poll_read(&mut Context::from_waker(&waker), &mut [0]);
         assert!(polled.is_pending());
-        reading.recv_timeout(PATIENCE).unwrap();
+        reading
+            .recv_timeout(straumr_test_support::patience())
+            .unwrap();
         release.send(()).unwrap();
         straumr_test_support::eventually("the wake", || worst.counts().0 > 0);
         assert_eq!(block_on(reader.read(&mut [0])).unwrap(), 0);

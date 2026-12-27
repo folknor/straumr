@@ -11,6 +11,7 @@ use super::{
     App, Body, Config, ContextInfo, OnDisconnect, Refusal, Request, Threads, Whose,
     drive::{Cut, Wire},
 };
+use crate::tuning::web::{ENGINE_OUTPUT, KEPT_UPLOADS, OUTPUT, ROUNDS};
 use crate::{
     BodyError, BodyFraming, Cancelled, FailureCause, Http2Error, InvalidLimit, Method, PeerError,
     Phase,
@@ -93,7 +94,7 @@ const ENGINE: crate::h2::conn::Config = {
     let config = crate::h2::conn::Config::new()
         .auto_release(false)
         .connect_protocol(false);
-    match config.try_max_output(2 * OUTPUT) {
+    match config.try_max_output(ENGINE_OUTPUT) {
         Ok(config) => config,
         Err(_) => panic!("a usable output limit"),
     }
@@ -256,16 +257,6 @@ impl Http2 {
         }
     }
 }
-
-/// Bytes to have ready for the socket at once.
-const OUTPUT: u32 = 64 * 1024;
-/// How much is kept of the uploads that came in whole before their clients have
-/// cancelled them, for the handlers that go on. The engine has given their share
-/// of the connection's window back by then, so nothing else bounds them together.
-/// One alone is always kept: the window of its stream has bounded it.
-const KEPT: usize = 1024 * 1024;
-/// How often one poll of the connection goes round before others get a turn.
-const ROUNDS: usize = 32;
 
 /// The place of a connection, which the work on its requests keeps for as long as it goes on,
 /// with a socket or without. Each call leaves word for `cx`, if it is not ready.
@@ -1139,7 +1130,7 @@ impl<'a> Conn<'a> {
     fn reset_by_peer(&mut self, number: u32, cause: ResetCause) {
         let left = self.streams.values().filter(|stream| !stream.open);
         let kept: usize = left.map(|stream| stream.mail.held()).sum();
-        let room = (kept > 0).then(|| KEPT.saturating_sub(kept));
+        let room = (kept > 0).then(|| KEPT_UPLOADS.saturating_sub(kept));
         let Some(stream) = self.streams.get_mut(&number) else {
             return;
         };

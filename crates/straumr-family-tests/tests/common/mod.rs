@@ -4,11 +4,9 @@ use std::{
     io::{self, BufRead, BufReader, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     thread,
-    time::{Duration, Instant},
+    time::Instant,
 };
-use straumr_test_support::Peer;
-
-pub const LIMIT: Duration = Duration::from_secs(5);
+use straumr_test_support::{Peer, patience};
 
 pub use straumr_test_support::accept_until;
 
@@ -40,7 +38,7 @@ pub fn serve(
     let address = listener.local_addr().unwrap();
     let task = thread::spawn(move || {
         for _ in 0..count {
-            let socket = accept_until(&listener, Instant::now() + LIMIT)?;
+            let socket = accept_until(&listener, Instant::now() + patience())?;
             handle(socket)?;
         }
         Ok(())
@@ -50,7 +48,7 @@ pub fn serve(
 
 pub fn tunnel(origin: SocketAddr, count: usize) -> (SocketAddr, Served) {
     serve(count, move |socket| {
-        let mut peer = BufReader::new(Peer::new(socket, LIMIT));
+        let mut peer = BufReader::new(Peer::new(socket, patience()));
         let mut line = String::new();
         peer.read_line(&mut line)?;
         if line != format!("CONNECT localhost:{} HTTP/1.1\r\n", origin.port()) {
@@ -71,7 +69,7 @@ pub fn tunnel(origin: SocketAddr, count: usize) -> (SocketAddr, Served) {
                 break;
             }
         }
-        let mut upstream = Peer::new(TcpStream::connect_timeout(&origin, LIMIT)?, LIMIT);
+        let mut upstream = Peer::new(TcpStream::connect_timeout(&origin, patience())?, patience());
         peer.get_mut()
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
         let mut output = peer.get_ref().try_clone()?;

@@ -580,7 +580,7 @@ pub struct UpgradeHeadScan {
 // the entire byte budget, even when split one byte at a time.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct UpgradeFields {
-    inline: [Field; 16],
+    inline: [Field; crate::tuning::INLINE_FIELDS],
     len: usize,
     spill: Vec<Field>,
 }

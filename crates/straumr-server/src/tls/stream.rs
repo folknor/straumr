@@ -361,8 +361,8 @@ impl Stream {
         Ok(Self {
             channel: Channel::accept(conn, socket, None, end, clock)?,
             waits: TransportWaits::default(),
-            read: crate::time::TAKEN_OVER_TIMEOUT,
-            write: crate::time::TAKEN_OVER_TIMEOUT,
+            read: crate::tuning::DEFAULT_TAKEN_OVER_TIMEOUT,
+            write: crate::tuning::DEFAULT_TAKEN_OVER_TIMEOUT,
         })
     }
 

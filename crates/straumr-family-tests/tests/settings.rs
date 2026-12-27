@@ -76,7 +76,9 @@ fn bytes(n: impl TryInto<u64>) -> String {
     let Ok(n) = n.try_into() else {
         panic!("byte count must fit in u64")
     };
-    if n.is_multiple_of(1 << 20) {
+    if n == 0 {
+        "0 B".into()
+    } else if n.is_multiple_of(1 << 20) {
         format!("{} MiB", n >> 20)
     } else if n.is_multiple_of(1024) {
         format!("{} KiB", n >> 10)
@@ -210,16 +212,206 @@ fn guide_sftp() {
 }
 
 #[test]
+fn guide_http_core() {
+    use straumr_http_core::{Limits, h2::conn::Config};
+    let l = Limits::new();
+    let c = Config::new();
+    let (resets, controls) = (c.get_reset_budget(), c.get_control_budget());
+    assert_eq!(c.get_request_limits(), l);
+    assert!(!c.get_auto_release() && !c.get_connect_protocol());
+    tables(
+        "http-core",
+        &[
+            (
+                "| Limit | Default | What determines it |",
+                &[
+                    (
+                        method!(Limits::try_with_max_start_line),
+                        bytes(l.max_start_line()),
+                    ),
+                    (
+                        method!(Limits::try_with_max_header_bytes),
+                        bytes(l.max_header_bytes()),
+                    ),
+                    (
+                        method!(Limits::try_with_max_headers),
+                        l.max_headers().to_string(),
+                    ),
+                    (
+                        method!(Limits::try_with_max_field_line),
+                        bytes(l.max_field_line()),
+                    ),
+                    (
+                        method!(Limits::try_with_max_head_bytes),
+                        bytes(l.max_head_bytes()),
+                    ),
+                    (
+                        method!(Limits::try_with_max_trailer_bytes),
+                        bytes(l.max_trailer_bytes()),
+                    ),
+                    (
+                        method!(Limits::try_with_max_trailer_fields),
+                        l.max_trailer_fields().to_string(),
+                    ),
+                    (
+                        method!(Limits::try_with_max_chunk_line),
+                        bytes(l.max_chunk_line()),
+                    ),
+                    (
+                        method!(Limits::try_with_max_chunk_extension_bytes),
+                        bytes(l.max_chunk_extension_bytes()),
+                    ),
+                    (
+                        method!(Limits::try_with_max_interim_bytes),
+                        bytes(l.max_interim_bytes()),
+                    ),
+                    (
+                        method!(Limits::with_max_interim),
+                        l.max_interim().to_string(),
+                    ),
+                    (method!(Limits::with_max_body), bytes(l.max_body().0)),
+                    (
+                        method!(Limits::try_with_pipeline_depth),
+                        l.pipeline_depth().to_string(),
+                    ),
+                ],
+            ),
+            (
+                "| HTTP/2 setting | Default | What determines it |",
+                &[
+                    (method!(Config::request_limits), "`Limits::new()`".into()),
+                    (
+                        method!(Config::try_max_concurrent_streams),
+                        c.get_max_concurrent_streams().to_string(),
+                    ),
+                    (
+                        method!(Config::try_stream_window),
+                        bytes(c.get_stream_window()),
+                    ),
+                    (
+                        method!(Config::try_connection_window),
+                        bytes(c.get_connection_window()),
+                    ),
+                    (
+                        method!(Config::try_max_frame_size),
+                        bytes(c.get_max_frame_size()),
+                    ),
+                    (
+                        method!(Config::try_header_table_size),
+                        bytes(c.get_header_table_size()),
+                    ),
+                    (
+                        method!(Config::try_encoder_table_size),
+                        bytes(c.get_encoder_table_size()),
+                    ),
+                    (
+                        method!(Config::try_max_header_list_size),
+                        bytes(c.get_max_header_list_size()),
+                    ),
+                    (
+                        method!(Config::try_max_header_block),
+                        bytes(c.get_max_header_block()),
+                    ),
+                    (
+                        method!(Config::max_continuations),
+                        c.get_max_continuations().to_string(),
+                    ),
+                    (
+                        method!(Config::max_interim),
+                        c.get_max_interim().to_string(),
+                    ),
+                    (
+                        method!(Config::reset_budget),
+                        format!("{}, {} for each response", resets.0, resets.1),
+                    ),
+                    (
+                        method!(Config::control_budget),
+                        format!("{}, {} for each piece of work", controls.0, controls.1),
+                    ),
+                    (
+                        method!(Config::try_max_unread_answers),
+                        c.get_max_unread_answers().to_string(),
+                    ),
+                    (method!(Config::try_max_output), bytes(c.get_max_output())),
+                ],
+            ),
+        ],
+    );
+}
+
+/// What the last column of those two tables says of the defaults that go by another setting.
+#[test]
+fn guide_http_core_dependent_defaults() {
+    use straumr_http_core::{Limits, h2::conn::Config};
+    let l = Limits::new();
+    let bytes = |l: Limits| {
+        [
+            l.max_trailer_bytes(),
+            l.max_chunk_extension_bytes(),
+            l.max_interim_bytes(),
+        ]
+    };
+    for (header, dependent) in [(200, 200), (1 << 20, 16 << 10)] {
+        let changed = l.try_with_max_header_bytes(header).unwrap();
+        assert_eq!(bytes(changed), [dependent; 3]);
+        assert_eq!(changed.max_head_bytes(), (8 << 10) + header);
+        let set = changed.try_with_max_trailer_bytes(300).unwrap();
+        assert_eq!(set.max_trailer_bytes(), 300);
+    }
+    for (fields, dependent) in [(7, 7), (1000, 100)] {
+        let changed = l.try_with_max_headers(fields).unwrap();
+        assert_eq!(changed.max_trailer_fields(), dependent);
+    }
+    for (line, dependent) in [(100, 100), (1 << 20, 8 << 10)] {
+        let changed = l.try_with_max_start_line(line).unwrap();
+        assert_eq!(changed.max_chunk_line(), dependent);
+    }
+    for (head, effective) in [(1000, 1000), (1 << 20, 24 << 10)] {
+        let changed = l.try_with_max_head_bytes(head).unwrap();
+        assert_eq!(changed.max_head_bytes(), effective);
+    }
+
+    let c = Config::new();
+    let small = c.request_limits(l.try_with_max_header_bytes(200).unwrap());
+    let large = c.request_limits(l.try_with_max_header_bytes(1 << 20).unwrap());
+    let list = |c: Config| c.get_max_header_list_size();
+    assert!(list(small) < list(c) && list(c) < list(large));
+    assert_eq!(
+        c.request_limits(l.with_max_interim(1)).get_max_interim(),
+        16
+    );
+    for (size, block, continuations) in [(100, 64 << 10, 36), (1 << 20, 1 << 20, 96)] {
+        let changed = c.try_max_header_list_size(size).unwrap();
+        assert_eq!(changed.get_max_header_block(), block);
+        assert_eq!(changed.get_max_continuations(), continuations);
+    }
+    for (streams, counted) in [(1, 100), (150, 150)] {
+        let changed = c.try_max_concurrent_streams(streams).unwrap();
+        assert_eq!(changed.get_reset_budget(), (2 * counted, 4));
+        assert_eq!(changed.get_control_budget(), (10 * counted, 10));
+        assert_eq!(changed.get_max_unread_answers(), 10 * counted);
+    }
+}
+
+#[test]
 fn guide_server() {
-    use straumr_server::{Admission, ExchangeConfig, TransportConfig, blocking, web};
+    use straumr_server::{
+        Admission, BodyLimit, ExchangeConfig, HeadTimeouts, Limits, TcpOptions, TransportConfig,
+        blocking, stub, tls, web,
+    };
     let t = TransportConfig::default();
     let a = Admission::default();
     let b = blocking::Config::default();
     let w = web::Config::default();
     let sync = web::blocking::Server::new(web::App::default());
     let runtime = web::runtime::Server::new(web::App::default());
-    let normal: straumr_server::HeadTimeouts = ExchangeConfig::default().head_timeouts;
+    let normal: HeadTimeouts = ExchangeConfig::default().head_timeouts;
     let streaming = ExchangeConfig::streaming().head_timeouts;
+    assert_eq!(ExchangeConfig::default().limits, Limits::new());
+    assert_eq!(
+        ExchangeConfig::streaming().limits,
+        Limits::new().with_max_body(BodyLimit(u64::MAX))
+    );
     assert_eq!(t.tcp.keepalive, Duration::MAX);
     assert_eq!(t.tcp.user_timeout_floor, Duration::MAX);
     let tcp = w.transport.tcp;
@@ -231,17 +423,154 @@ fn guide_server() {
         );
         assert_eq!(config.exchange.head_timeouts.head, streaming.head);
         assert_eq!(config.exchange.head_timeouts.idle, streaming.idle);
+        assert_eq!(config.exchange.limits, ExchangeConfig::streaming().limits);
     }
-    macro_rules! field {
-        ($owner:path, $config:ident, $field:ident $(.$get:ident())?) => {{
-            let config: &$owner = &$config;
-            (concat!("`", stringify!($owner),"::",stringify!($field),"`"), time(config.$field$(.$get())?))
+
+    // Every field is named, and the rows are made of what is bound here: a new one does not
+    // compile until somebody has decided about it. Those with a `_` are no time, size or count.
+    // `straumr-server` does the same for its two web servers, which have private fields.
+    let TransportConfig {
+        clocks: _,
+        connection_timeout,
+        read_slice,
+        write_timeout,
+        linger_timeout,
+        linger_bytes,
+        // In one row, together with what the web servers have.
+        tcp: TcpOptions {
+            keepalive: _,
+            user_timeout_floor: _,
+        },
+    } = t;
+    let ExchangeConfig {
+        limits: _,
+        head_errors: _,
+        // In rows with both kinds of defaults.
+        head_timeouts: HeadTimeouts { head: _, idle: _ },
+        keep_alive: _,
+        route_unknown_expectations: _,
+    } = ExchangeConfig::default();
+    let Admission {
+        max_connections,
+        max_pending,
+        admission_timeout,
+        handshake_timeout,
+        head_grace,
+        accept_retry,
+        drain_timeout,
+    } = a;
+    let blocking::Config {
+        transport: _,
+        exchange: _,
+        admission: _,
+        collection_limit,
+        body_timeout,
+        cancel_on_disconnect: _,
+        disconnect_poll_interval,
+    } = b;
+    let web::Config {
+        transport: _,
+        exchange: _,
+        idle_buffer_timeout,
+        idle_buffer_bytes,
+        upload_timeout,
+        upload_total,
+        upload_yield_every,
+        silence,
+        heartbeat,
+        on_disconnect: _,
+        http2,
+    } = w;
+    let web::multipart::Limits {
+        parts,
+        header,
+        part,
+        total,
+    } = web::multipart::Limits::default();
+    let web::Compression {
+        // It can be set and not asked for.
+        zstd_level: _,
+        // These two go into the header of gzip.
+        gzip_mtime: _,
+        gzip_os: _,
+        min_length,
+        worth_compressing: _,
+    } = web::Compression::default();
+    let (worker_idle_timeout, poll_retry) = (sync.worker_idle_timeout, sync.poll_retry);
+    let session_output = sync.session_output;
+    assert_eq!(runtime.worker_idle_timeout, worker_idle_timeout);
+
+    macro_rules! name {
+        ($owner:path, $field:ident) => {{
+            fn _it_has_this_field(it: &$owner) {
+                let _ = &it.$field;
+            }
+            concat!("`", stringify!($owner), "::", stringify!($field), "`")
         }};
     }
+    macro_rules! field {
+        ($owner:path, $field:ident $(.$get:ident())?) => {
+            (name!($owner, $field), time($field$(.$get())?))
+        };
+    }
+    macro_rules! size {
+        ($owner:path, $field:ident $(.$of:tt)?) => {
+            (name!($owner, $field), bytes($field$(.$of)?))
+        };
+    }
+    macro_rules! count {
+        ($owner:path, $field:ident) => {
+            (name!($owner, $field), $field.to_string())
+        };
+    }
+    // What no getter gives, by the source.
+    let tuning = include_str!("../../straumr-server/src/tuning.rs");
+    contains_once(
+        tuning,
+        "const DEFAULT_TAKEN_OVER_TIMEOUT: Duration = MAX_WAIT;",
+    );
+    assert_eq!(straumr_time::MAX_WAIT, Duration::from_secs(24 * 60 * 60));
+    let day = || "1 day".to_owned();
+    let _ = (
+        tls::Stream::set_read_timeout,
+        tls::Stream::set_write_timeout,
+    );
+    for (source, binding, times) in [
+        (
+            include_str!("../../straumr-server/src/tls/stream.rs"),
+            "read: crate::tuning::DEFAULT_TAKEN_OVER_TIMEOUT, write: crate::tuning::DEFAULT_TAKEN_OVER_TIMEOUT,",
+            1,
+        ),
+        (
+            include_str!("../../straumr-server/src/web/blocking.rs"),
+            "read: crate::tuning::DEFAULT_TAKEN_OVER_TIMEOUT, write: self.config.transport.write_timeout,",
+            1,
+        ),
+    ] {
+        let flat = source.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(flat.matches(binding).count(), times, "{binding}");
+    }
+    let workers = 256;
+    contains_once(
+        tuning,
+        &format!("const DEFAULT_MAX_WORKERS: usize = {workers};"),
+    );
+    contains_once(tuning, &format!("const SHARED_WORKERS: usize = {workers};"));
     let _: fn(usize, usize, Duration) -> web::Concurrency = web::Concurrency::with_queue;
     // Threads of one's own have the default of those of a server.
     let threads = include_str!("../../straumr-server/src/web/sync.rs");
-    contains_once(threads, "Self::new(crate::DEFAULT_WORKER_IDLE_TIMEOUT)");
+    contains_once(
+        threads,
+        "Self::new(crate::tuning::web::DEFAULT_WORKER_IDLE_TIMEOUT)",
+    );
+    contains_once(
+        threads,
+        "Self::new(crate::tuning::web::DEFAULT_MAX_WORKERS)",
+    );
+    contains_once(
+        threads,
+        "Workers::new(crate::tuning::web::SHARED_WORKERS, Threads::shared())",
+    );
     contains_once(threads, "LazyLock::new(Threads::default)");
     tables(
         "server",
@@ -249,9 +578,9 @@ fn guide_server() {
             (
                 TIMEOUTS,
                 &[
-                    field!(TransportConfig, t, connection_timeout),
-                    field!(TransportConfig, t, write_timeout),
-                    field!(TransportConfig, t, linger_timeout),
+                    field!(TransportConfig, connection_timeout),
+                    field!(TransportConfig, write_timeout),
+                    field!(TransportConfig, linger_timeout),
                     (
                         "`TransportConfig::tcp` (`keepalive`, `user_timeout_floor`)",
                         format!(
@@ -276,27 +605,36 @@ fn guide_server() {
                             optional(streaming.idle)
                         ),
                     ),
-                    field!(Admission, a, admission_timeout),
-                    field!(Admission, a, handshake_timeout),
-                    field!(Admission, a, head_grace),
-                    field!(Admission, a, drain_timeout),
-                    field!(blocking::Config, b, body_timeout),
-                    field!(web::Config, w, upload_timeout),
-                    field!(web::Config, w, upload_total),
+                    field!(Admission, admission_timeout),
+                    field!(Admission, handshake_timeout),
+                    field!(Admission, head_grace),
+                    field!(Admission, drain_timeout),
+                    field!(blocking::Config, body_timeout),
+                    field!(web::Config, upload_timeout),
+                    field!(web::Config, upload_total),
+                    (
+                        method!(web::App::request_timeout),
+                        "not installed".into(),
+                    ),
+                    (method!(web::blocking::Stream::set_read_timeout), day()),
+                    (
+                        "`tls::Stream` (`set_read_timeout`, `set_write_timeout`)",
+                        day(),
+                    ),
                     (
                         "`web::Concurrency::with_queue` (`timeout`)",
                         "set by the caller".into(),
                     ),
-                    field!(web::Config, w, silence),
-                    field!(web::Config, w, heartbeat.get()),
-                    field!(web::Config, w, idle_buffer_timeout),
-                    field!(web::blocking::Server, sync, worker_idle_timeout),
-                    field!(web::runtime::Server, runtime, worker_idle_timeout),
+                    field!(web::Config, silence),
+                    field!(web::Config, heartbeat.get()),
+                    field!(web::Config, idle_buffer_timeout),
+                    field!(web::blocking::Server, worker_idle_timeout),
+                    field!(web::runtime::Server, worker_idle_timeout),
                     (
                         method!(web::Threads::new),
                         format!(
                             "{} (`Threads::default`, and `Threads::shared` of the process)",
-                            time(sync.worker_idle_timeout)
+                            time(worker_idle_timeout)
                         ),
                     ),
                 ],
@@ -304,11 +642,46 @@ fn guide_server() {
             (
                 "| Interval | Default | What it controls |",
                 &[
-                    field!(TransportConfig, t, read_slice.get()),
+                    field!(TransportConfig, read_slice.get()),
                     // Admission has a retry delay. Disconnect polling belongs to blocking::Config.
-                    field!(Admission, a, accept_retry),
-                    field!(blocking::Config, b, disconnect_poll_interval.get()),
-                    field!(web::blocking::Server, sync, poll_retry.get()),
+                    field!(Admission, accept_retry),
+                    field!(blocking::Config, disconnect_poll_interval.get()),
+                    field!(web::blocking::Server, poll_retry.get()),
+                ],
+            ),
+            (
+                "| Limit | Default | What it bounds |",
+                &[
+                    size!(TransportConfig, linger_bytes),
+                    count!(Admission, max_connections),
+                    count!(Admission, max_pending),
+                    (
+                        name!(ExchangeConfig, limits),
+                        "`Limits::new()`; without a limit on the body in `ExchangeConfig::streaming`, used by `web::Config`"
+                            .into(),
+                    ),
+                    size!(blocking::Config, collection_limit.0),
+                    size!(web::Config, idle_buffer_bytes),
+                    count!(web::Config, upload_yield_every),
+                    (
+                        name!(web::Config, http2),
+                        if http2.is_some() { "on" } else { "off" }.into(),
+                    ),
+                    size!(web::blocking::Server, session_output),
+                    (method!(web::App::max_workers), workers.to_string()),
+                    (
+                        method!(web::Workers::new),
+                        format!("{workers} (what a reply gets that no app has yet)"),
+                    ),
+                    count!(web::multipart::Limits, parts),
+                    size!(web::multipart::Limits, header),
+                    size!(web::multipart::Limits, part),
+                    size!(web::multipart::Limits, total),
+                    size!(web::Compression, min_length),
+                    (
+                        method!(stub::DEFAULT_RETAINED_CALLS),
+                        stub::DEFAULT_RETAINED_CALLS.to_string(),
+                    ),
                 ],
             ),
         ],
@@ -317,19 +690,18 @@ fn guide_server() {
         SECURITY,
         &format!(
             "`Admission` limits ({} concurrent connections, {} queued, {} handshake timeout, {} admission timeout, {} head grace, {} drain timeout by default)",
-            a.max_connections,
-            a.max_pending,
-            time(a.handshake_timeout),
-            time(a.admission_timeout),
-            time(a.head_grace),
-            time(a.drain_timeout)
+            max_connections,
+            max_pending,
+            time(handshake_timeout),
+            time(admission_timeout),
+            time(head_grace),
+            time(drain_timeout)
         ),
     );
     contains_once(
         include_str!("../../straumr-server/README.md"),
         &format!(
-            "`Admission` ({} active connections and {} queued by default)",
-            a.max_connections, a.max_pending
+            "`Admission` ({max_connections} active connections and {max_pending} queued by default)"
         ),
     );
 }

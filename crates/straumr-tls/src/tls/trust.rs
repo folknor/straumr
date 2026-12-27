@@ -240,11 +240,8 @@ impl ClientAuth {
 /// A root that no peer in any test leads to.
 #[cfg(test)]
 pub(crate) fn a_strangers_root() -> RootCertStore {
-    use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2044, 1, 1, 0, 0, 0),
-    );
+    use crate::x509::{CertSigner, Certificate, DistinguishedName};
+    let validity = crate::test_dates::validity();
     let key = crate::test_util::p384_key(b"a stranger's root");
     let (signer, name) = (
         CertSigner::Ecdsa(&key),

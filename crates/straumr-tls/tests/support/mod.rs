@@ -1,3 +1,5 @@
+pub mod dates;
+
 use straumr_crypto::{
     ec::{CurveId, EcdsaPrivateKey},
     rng::OsRng,
@@ -5,7 +7,7 @@ use straumr_crypto::{
 };
 use straumr_tls::{
     tls::{RootCertStore, SigningKey},
-    x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
+    x509::{CertSigner, Certificate, DistinguishedName},
 };
 pub fn identity(kind: &str) -> (SigningKey, Certificate, String, RootCertStore) {
     use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
@@ -71,10 +73,7 @@ pub fn identity(kind: &str) -> (SigningKey, Certificate, String, RootCertStore) 
     let cert = Certificate::self_signed_general(
         &signer,
         &DistinguishedName::common_name("localhost"),
-        &Validity::new(
-            Time::utc(2024, 1, 1, 0, 0, 0),
-            Time::utc(2045, 1, 1, 0, 0, 0),
-        ),
+        &dates::validity(),
         1,
         false,
         &["localhost"],

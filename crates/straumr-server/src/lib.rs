@@ -63,6 +63,7 @@ mod events;
 mod exchange;
 mod failure;
 mod goodbye;
+mod locks;
 mod pace;
 pub use events::{
     EventSink, ListenerEvent, ListenerTransport, ListensOn, Security, Streak, WaitsFor,
@@ -133,19 +134,6 @@ fn server_timeouts_and_retries() {
     assert_eq!(BLOCK, 16 * 1024);
 }
 
-const ACCEPT_RETRY: Duration = Duration::from_millis(25);
-
-#[cfg(feature = "web")]
-const DEFAULT_POLL_RETRY: Duration = Duration::from_millis(25);
-#[cfg(feature = "web")]
-const DEFAULT_WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
-const DEFAULT_BODY_TIMEOUT: Duration = Duration::from_secs(30);
-#[cfg(feature = "web")]
-const DEFAULT_UPLOAD_TIMEOUT: Duration = Duration::from_secs(30);
-const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-const DEFAULT_LINGER_TIMEOUT: Duration = Duration::from_secs(1);
-const DEFAULT_LINGER_BYTES: usize = 1024 * 1024;
-
 /// Connection budgets shared by all transports. A zero linger time
 /// disables discarding, while finishing writes retains its write budget.
 ///
@@ -190,9 +178,9 @@ impl Default for TransportConfig {
             clocks: Clocks::default(),
             connection_timeout: Duration::MAX,
             read_slice: NonZeroDuration::new(straumr_time::SAMPLE).unwrap(),
-            write_timeout: DEFAULT_WRITE_TIMEOUT,
-            linger_timeout: DEFAULT_LINGER_TIMEOUT,
-            linger_bytes: DEFAULT_LINGER_BYTES,
+            write_timeout: tuning::DEFAULT_WRITE_TIMEOUT,
+            linger_timeout: tuning::DEFAULT_LINGER_TIMEOUT,
+            linger_bytes: tuning::DEFAULT_LINGER_BYTES,
             tcp: TcpOptions::default(),
         }
     }
@@ -227,8 +215,8 @@ impl ExchangeConfig {
         Self {
             limits: Limits::new().with_max_body(BodyLimit(u64::MAX)),
             head_timeouts: HeadTimeouts {
-                head: Duration::from_secs(30),
-                idle: Some(Duration::from_secs(60)),
+                head: tuning::STREAMING_HEAD_TIMEOUT,
+                idle: Some(tuning::STREAMING_IDLE_TIMEOUT),
             },
             keep_alive: true,
             ..Self::default()
@@ -280,13 +268,13 @@ pub struct Admission {
 impl Default for Admission {
     fn default() -> Self {
         Self {
-            max_connections: 256,
-            max_pending: 16,
-            admission_timeout: Duration::from_secs(5),
-            handshake_timeout: Duration::from_secs(10),
-            head_grace: Duration::from_secs(2),
-            accept_retry: ACCEPT_RETRY,
-            drain_timeout: Duration::from_secs(30),
+            max_connections: tuning::DEFAULT_MAX_CONNECTIONS,
+            max_pending: tuning::DEFAULT_MAX_PENDING,
+            admission_timeout: tuning::DEFAULT_ADMISSION_TIMEOUT,
+            handshake_timeout: tuning::DEFAULT_HANDSHAKE_TIMEOUT,
+            head_grace: tuning::DEFAULT_HEAD_GRACE,
+            accept_retry: tuning::DEFAULT_ACCEPT_RETRY,
+            drain_timeout: tuning::DEFAULT_DRAIN_TIMEOUT,
         }
     }
 }
@@ -308,7 +296,7 @@ pub struct HeadTimeouts {
 impl Default for HeadTimeouts {
     fn default() -> Self {
         Self {
-            head: Duration::from_secs(10),
+            head: tuning::DEFAULT_HEAD_TIMEOUT,
             idle: None,
         }
     }
@@ -348,7 +336,7 @@ impl TcpOptions {
     #[cfg(feature = "web")]
     pub(crate) const WEB: Self = Self {
         keepalive: straumr_time::tcp::DEFAULT_TCP_KEEPALIVE,
-        user_timeout_floor: Duration::from_secs(90),
+        user_timeout_floor: tuning::web::DEFAULT_USER_TIMEOUT_FLOOR,
     };
 
     /// What is capped or ignored here is no diagnostic. The floor is on by default
@@ -397,6 +385,7 @@ fn socket_timer(time: Duration, tick: Duration) -> Duration {
 mod admission;
 mod clock;
 mod time;
+mod tuning;
 
 /// The kernel counts milliseconds in a signed integer, and zero is its own
 /// default.
@@ -452,7 +441,7 @@ fn tcp_keepalive_rounds_up_to_what_the_kernel_takes() {
             keepalive: Duration::from_millis(millis),
             ..TcpOptions::default()
         }
-        .apply(&socket, DEFAULT_WRITE_TIMEOUT)
+        .apply(&socket, tuning::DEFAULT_WRITE_TIMEOUT)
         .unwrap();
         assert!(socket.keepalive().unwrap());
         assert_eq!(
@@ -469,10 +458,6 @@ fn invalid_response() -> Response {
     )
     .close()
 }
-
-/// Socket reads one disconnect probe may spend on a peer that keeps sending.
-const PROBE_READS: usize = 16;
-const DISCARD_BLOCK: usize = 4096;
 
 /// The transport peer of a server request.
 #[derive(Clone, Copy, Debug, Default)]

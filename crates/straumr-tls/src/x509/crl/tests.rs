@@ -1,30 +1,11 @@
 use super::*;
+use crate::test_dates::validity;
+use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
 use crate::x509::fault::{ExtensionsRule, TimeRule};
-use crate::x509::{CertSigner, DistinguishedName, Validity};
+use crate::x509::{CertSigner, DistinguishedName};
 use straumr_crypto::algorithm_oid;
 use straumr_crypto::der::algorithm_identifier;
 use straumr_crypto::der::{encode_octet_string, encode_oid, encode_tlv};
-use straumr_crypto::rsa::RsaPrivateKey;
-
-fn rsa_a() -> RsaPrivateKey {
-    RsaPrivateKey::from_pkcs1_pem(include_str!(
-        "../../../../straumr-crypto/testdata/rsa2048_test_a.pem"
-    ))
-    .expect("rsa key A")
-}
-fn rsa_b() -> RsaPrivateKey {
-    RsaPrivateKey::from_pkcs1_pem(include_str!(
-        "../../../../straumr-crypto/testdata/rsa2048_test_b.pem"
-    ))
-    .expect("rsa key B")
-}
-
-fn validity() -> Validity {
-    Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    )
-}
 
 fn issuer_dn() -> DistinguishedName {
     DistinguishedName::common_name("straumr CRL test")
@@ -36,7 +17,7 @@ fn issuer_dn() -> DistinguishedName {
 /// object regardless of which constructor produced it.
 #[test]
 fn from_pem_rejects_trailing_bytes() {
-    let key = rsa_a();
+    let key = rsa_test_key_a();
     let crl = CrlBuilder::new(
         &issuer_dn(),
         Time::utc(2026, 1, 1, 0, 0, 0),
@@ -55,7 +36,7 @@ fn from_pem_rejects_trailing_bytes() {
 
 #[test]
 fn roundtrip_two_entries_and_verify() {
-    let key = rsa_a();
+    let key = rsa_test_key_a();
     let signer = CertSigner::Rsa(&key);
     let dn = issuer_dn();
     let mut b = CrlBuilder::new(
@@ -124,7 +105,7 @@ fn roundtrip_two_entries_and_verify() {
 fn pss_signed_crl_verifies_under_its_parameters() {
     use crate::x509::SignatureAlgorithmIdentifier;
     use straumr_crypto::keys::{PssParams, PssRestriction};
-    let key = rsa_a();
+    let key = rsa_test_key_a();
     let dn = issuer_dn();
     let build = || {
         let mut b = CrlBuilder::new(
@@ -201,7 +182,7 @@ fn pss_signed_crl_verifies_under_its_parameters() {
 
 #[test]
 fn two_phase_external_signing_matches_one_shot() {
-    let key = rsa_a();
+    let key = rsa_test_key_a();
     let signer = CertSigner::Rsa(&key);
     let dn = issuer_dn();
     let build = || {
@@ -242,8 +223,8 @@ fn two_phase_external_signing_matches_one_shot() {
 
 #[test]
 fn verify_signature_rejects_wrong_key() {
-    let key_a = rsa_a();
-    let key_b = rsa_b();
+    let key_a = rsa_test_key_a();
+    let key_b = rsa_test_key_b();
     let signer = CertSigner::Rsa(&key_a);
     let dn = issuer_dn();
     let b = CrlBuilder::new(
@@ -268,7 +249,7 @@ fn verify_signature_rejects_wrong_key() {
 #[test]
 fn a_policy_refuses_before_the_signature_is_checked() {
     use crate::signature_registry::AlgorithmId;
-    let (key_a, key_b) = (rsa_a(), rsa_b());
+    let (key_a, key_b) = (rsa_test_key_a(), rsa_test_key_b());
     let keys = [&key_a, &key_b].map(|key| CertSigner::Rsa(key).public_key());
     let from = Time::utc(2026, 1, 1, 0, 0, 0);
     let crl = CrlBuilder::new(&issuer_dn(), from, Time::utc(2099, 1, 1, 0, 0, 0))
@@ -294,7 +275,7 @@ fn a_policy_refuses_before_the_signature_is_checked() {
 
 #[test]
 fn verify_signature_rejects_tampered_byte() {
-    let key = rsa_a();
+    let key = rsa_test_key_a();
     let signer = CertSigner::Rsa(&key);
     let dn = issuer_dn();
     let mut b = CrlBuilder::new(
@@ -332,7 +313,7 @@ fn rejects_inner_outer_algid_mismatch() {
     // inner one (RFC 5280 §5.1.1.2 forbids this). The signature itself
     // is over the TBS bytes (with the inner algid), so the *signature*
     // would technically verify - but there never is such a CRL.
-    let key = rsa_a();
+    let key = rsa_test_key_a();
     let signer = CertSigner::Rsa(&key);
     let dn = issuer_dn();
 
@@ -364,7 +345,7 @@ fn rejects_inner_outer_algid_mismatch() {
 /// twice, also when only its magnitude repeats, fails before signing.
 #[test]
 fn builder_refuses_a_serial_listed_twice() {
-    let key = rsa_a();
+    let key = rsa_test_key_a();
     let at = Time::utc(2026, 1, 2, 0, 0, 0);
     for second in [&[0x05][..], &[0x00, 0x05]] {
         let mut b = CrlBuilder::new(
@@ -517,7 +498,7 @@ fn a_received_serial_listed_twice_is_refused() {
 fn rejects_unknown_version() {
     // Forge a TBSCertList carrying version=99. RFC 5280 §5.1 only
     // defines v1 (absent) and v2 (1); anything else is malformed.
-    let key = rsa_a();
+    let key = rsa_test_key_a();
     let signer = CertSigner::Rsa(&key);
     let dn = issuer_dn();
     let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
@@ -546,7 +527,7 @@ fn rejects_unknown_version() {
 fn rejects_unknown_revocation_reason() {
     // Forge a CRL entry with reason ENUMERATED = 255 - outside the
     // {0..=6, 8..=10} set defined by RFC 5280 §5.3.1.
-    let key = rsa_a();
+    let key = rsa_test_key_a();
     let signer = CertSigner::Rsa(&key);
     let dn = issuer_dn();
     let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
@@ -596,7 +577,7 @@ fn rejects_unknown_revocation_reason() {
 /// must not disagree on the revocation reason carried by the same DER.
 #[test]
 fn rejects_duplicate_crl_entry_extension() {
-    let key = rsa_a();
+    let key = rsa_test_key_a();
     let signer = CertSigner::Rsa(&key);
     let dn = issuer_dn();
     let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
@@ -660,7 +641,7 @@ fn crl_der_with_extensions(exts: &[u8]) -> Vec<u8> {
 /// `thisUpdate` (ahead of `crlExtensions`) and `after` appended at the
 /// end of the `TBSCertList`. An empty `exts` omits `crlExtensions`.
 fn crl_der_with_splices(before: &[u8], exts: &[u8], after: &[u8]) -> Vec<u8> {
-    let key = rsa_a();
+    let key = rsa_test_key_a();
     let signer = CertSigner::Rsa(&key);
     let dn = issuer_dn();
     let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
@@ -998,7 +979,7 @@ fn accepts_known_noncritical_crl_extensions() {
 
 #[test]
 fn wide_numbers_and_external_serials() {
-    let key = rsa_a();
+    let key = rsa_test_key_a();
     let signer = CertSigner::Rsa(&key);
     let make = || CrlBuilder::new(&issuer_dn(), Time::from_unix(1), Time::from_unix(100)).unwrap();
     let number = CrlNumber::from_magnitude(&[0xff; 19]);
@@ -1037,7 +1018,7 @@ fn wide_numbers_and_external_serials() {
 /// revoked entries; a CRL built without a call carries 1.
 #[test]
 fn builder_emits_crl_number() {
-    let key = rsa_a();
+    let key = rsa_test_key_a();
     let signer = CertSigner::Rsa(&key);
     let dn = issuer_dn();
     for (number, magnitude) in [
@@ -1118,7 +1099,7 @@ fn rejects_critical_crl_number() {
 
 #[test]
 fn empty_crl_has_no_entries() {
-    let key = rsa_a();
+    let key = rsa_test_key_a();
     let signer = CertSigner::Rsa(&key);
     let dn = issuer_dn();
     let until = Time::utc(2099, 1, 1, 0, 0, 0);

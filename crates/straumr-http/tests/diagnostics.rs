@@ -2,20 +2,19 @@
 //! The observer is one for the whole process, so this has a test binary of its own.
 
 use std::{
-    io::{self, Read, Write},
+    io::{self, Write},
     net::{Shutdown, TcpListener},
     sync::Mutex,
     thread,
-    time::Duration,
 };
-use straumr_diagnostics::{Event, HttpCoding as Coding, HttpDecodeRejection as Cause};
+use straumr_diagnostics::{
+    ClientConnection, Event, HttpCoding as Coding, HttpDecodeRejection as Cause,
+};
 use straumr_http::{BlockingClient, BlockingResponse, Config, ErrorKind, LimitKind, Request};
-use straumr_test_support::Peer;
-
-const LIMIT: Duration = Duration::from_secs(10);
+use straumr_test_support::{Peer, patience, read_head};
 
 /// Serve one response with this content, and read it.
-fn fetch(coding: &str, content: &[u8]) -> Option<(ErrorKind, u64)> {
+fn fetch(coding: &str, content: &[u8]) -> Option<(ErrorKind, ClientConnection)> {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let length = content.len();
@@ -24,19 +23,15 @@ fn fetch(coding: &str, content: &[u8]) -> Option<(ErrorKind, u64)> {
     );
     let reply = [head.as_bytes(), content].concat();
     let server = thread::spawn(move || {
-        let mut peer = Peer::accept(&listener, LIMIT);
-        let (mut request, mut byte) = (Vec::new(), [0]);
-        while !request.ends_with(b"\r\n\r\n") {
-            peer.read_exact(&mut byte).unwrap();
-            request.push(byte[0]);
-        }
+        let mut peer = Peer::accept(&listener, patience());
+        read_head(&mut peer);
         peer.write_all(&reply).unwrap();
         // Until the client hangs up, so that no reset discards the reply.
         drop(peer.shutdown(Shutdown::Write));
         drop(io::copy(&mut peer, &mut io::sink()));
     });
     let client = BlockingClient::new(Config {
-        total_timeout: LIMIT,
+        total_timeout: patience(),
         ..Config::default()
     });
     let read = client

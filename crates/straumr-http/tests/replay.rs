@@ -13,10 +13,9 @@ use std::{
     time::Duration,
 };
 use straumr_http::*;
-use straumr_test_support::Peer;
+use straumr_test_support::{Peer, patience, read_head};
 
 /// Of one read and one write of a server here, and of a whole call.
-const LIMIT: Duration = Duration::from_secs(10);
 const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
 
 type Script = Box<dyn FnOnce(&mut Peer) + Send>;
@@ -43,7 +42,7 @@ impl Origin {
             let peers: Vec<_> = scripts
                 .into_iter()
                 .map(|script| {
-                    let mut peer = Peer::accept(&listener, LIMIT);
+                    let mut peer = Peer::accept(&listener, patience());
                     thread::spawn(move || script(&mut peer))
                 })
                 .collect();
@@ -61,7 +60,7 @@ impl Origin {
     fn config(&self) -> Config {
         Config {
             connector: Arc::new(Counted(Arc::clone(&self.dials))),
-            total_timeout: LIMIT,
+            total_timeout: patience(),
             replay: Replay::StaleConnection,
             ..Config::default()
         }
@@ -77,28 +76,19 @@ impl Origin {
     }
 }
 
-fn head(s: &mut Peer) -> String {
-    let mut buf = Vec::new();
-    while !buf.ends_with(b"\r\n\r\n") {
-        let mut b = [0];
-        s.read_exact(&mut b).unwrap();
-        buf.push(b[0]);
-    }
-    String::from_utf8(buf).unwrap()
-}
 /// Answers one request, reads the next and is gone, behind `last`.
 fn stale(last: &'static [u8]) -> Script {
     Box::new(move |s| {
-        head(s);
+        read_head(s);
         s.write_all(OK).unwrap();
-        head(s);
+        read_head(s);
         s.write_all(last).unwrap();
     })
 }
 /// Answers one request, whose first line it is, and waits for the client to hang up.
 fn answers(line: &'static str) -> Script {
     Box::new(move |s| {
-        let request = head(s);
+        let request = read_head(s);
         assert!(request.starts_with(line), "{request}");
         s.write_all(OK).unwrap();
         drop(io::copy(s, &mut io::sink()));
@@ -178,7 +168,7 @@ fn what_could_do_harm_or_was_not_asked_for_is_left_to_the_caller() {
         origin.done(client, 1);
     }
     // The connection was made for this very request.
-    let origin = Origin::new(vec![Box::new(|s| drop(head(s)))]);
+    let origin = Origin::new(vec![Box::new(|s| drop(read_head(s)))]);
     let client = origin.client();
     let error = client.get(&origin.url).send().err().unwrap();
     assert_eq!(error.connection_reused(), Some(false));
@@ -197,7 +187,7 @@ fn the_second_attempt_takes_no_connection_that_was_idle_at_the_first() {
     for _ in 0..IDLE {
         let all = Arc::clone(&all);
         scripts.push(Box::new(move |s| {
-            head(s);
+            read_head(s);
             all.wait();
             s.write_all(OK).unwrap();
             // Asked again, or given up with the client.
@@ -229,7 +219,7 @@ fn a_second_attempt_that_fails_is_the_last() {
         let origin = Origin::new(vec![
             stale(b""),
             Box::new(move |s| {
-                head(s);
+                read_head(s);
                 if silent {
                     drop(io::copy(s, &mut io::sink()));
                 }
@@ -266,10 +256,10 @@ fn a_second_attempt_that_fails_is_the_last() {
 fn a_redirect_can_be_made_again_too() {
     let redirect = |line: &'static str| -> Script {
         Box::new(move |s| {
-            assert!(head(s).starts_with(line));
+            assert!(read_head(s).starts_with(line));
             s.write_all(b"HTTP/1.1 302 Found\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n")
                 .unwrap();
-            assert!(head(s).starts_with("GET /b "));
+            assert!(read_head(s).starts_with("GET /b "));
         })
     };
     let origin = Origin::new(vec![stale(b""), redirect("GET /a "), answers("GET /b ")]);
@@ -484,13 +474,13 @@ fn both_attempts_share_one_total() {
     let [first, second] = [(); 2].map(|()| Arc::clone(&clock));
     let origin = Origin::new(vec![
         Box::new(move |s| {
-            head(s);
+            read_head(s);
             s.write_all(OK).unwrap();
-            head(s);
+            read_head(s);
             first.advance(SHARE);
         }),
         Box::new(move |s| {
-            head(s);
+            read_head(s);
             second.advance(SHARE);
             // In time only if the second attempt had a total of its own. The client can
             // have hung up by now.

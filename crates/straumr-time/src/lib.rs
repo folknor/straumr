@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 mod ask;
 mod clock;
+mod locks;
 mod over;
 #[cfg(feature = "socket")]
 mod socket;

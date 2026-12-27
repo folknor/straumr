@@ -4,6 +4,29 @@ use crate::clock::system;
 use crate::stop::Signal;
 use straumr_test_support::HandClock;
 
+/// Every field is named, so that a new one does not compile until somebody has decided whether
+/// `docs/timeouts-and-errors.md` lists it. A test of the family compares the numbers there.
+#[test]
+fn every_setting_of_the_server_is_known() {
+    let Server {
+        app: _,
+        config: _,
+        admission: _,
+        listener,
+        worker_idle_timeout,
+        poll_retry,
+        session_output,
+        places: _,
+        #[cfg(unix)]
+            files: _,
+        events: _,
+    } = Server::new(App::default());
+    assert_eq!(listener, 0);
+    assert_eq!(worker_idle_timeout, Duration::from_secs(10));
+    assert_eq!(poll_retry.get(), Duration::from_millis(25));
+    assert_eq!(session_output, 32 << 20);
+}
+
 #[test]
 fn listener_settings_and_effective_intervals() {
     let mut app = App::default();
@@ -183,7 +206,7 @@ struct Heard {
 fn admitted() -> (Arc<Slot>, Heard, straumr_test_support::Peer) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let peer = straumr_test_support::Peer::connect(addr, Duration::from_secs(5));
+    let peer = straumr_test_support::Peer::connect(addr, straumr_test_support::patience());
     let (socket, _) = listener.accept().unwrap();
     socket.set_nonblocking(true).unwrap();
     let socket = endpoint::Endpoint::Tcp(Arc::new(socket), Security::Plain);
@@ -226,8 +249,12 @@ fn a_connection_that_waits_too_late_tells_what_it_knows() {
         let (slot, events, _peer) = admitted();
         slot.phase(Phase::Upgrade);
         let threads = crate::web::Threads::default();
-        let (poller, watcher) =
-            Poller::start(system(), threads.clone(), crate::DEFAULT_POLL_RETRY).unwrap();
+        let (poller, watcher) = Poller::start(
+            system(),
+            threads.clone(),
+            crate::tuning::web::DEFAULT_POLL_RETRY,
+        )
+        .unwrap();
         let cell = Arc::new(ParkCell::default());
         let life = Life::new(&Config::default().transport, Instant::now(), Some(&slot));
         let outbox = Outbox::new(
@@ -296,7 +323,7 @@ fn a_session_that_has_failed_says_so_whatever_ends_its_output() {
     let (poller, watcher) = Poller::start(
         system(),
         crate::web::Threads::default(),
-        crate::DEFAULT_POLL_RETRY,
+        crate::tuning::web::DEFAULT_POLL_RETRY,
     )
     .unwrap();
     let outbox = Outbox::new(
@@ -336,7 +363,10 @@ fn a_session_that_has_failed_says_so_whatever_ends_its_output() {
         if let Poll::Ready(ended) = session.as_mut().poll(&mut cx) {
             break ended.unwrap_err();
         }
-        assert!(start.elapsed() < Duration::from_secs(5), "it waits on");
+        assert!(
+            start.elapsed() < straumr_test_support::patience(),
+            "it waits on"
+        );
         thread::yield_now();
     };
     assert_eq!(failed.cause, FailureCause::Application);
@@ -377,7 +407,7 @@ fn a_socket_that_only_says_it_has_room_is_given_time() {
     let mut now = Instant::now();
     let mut crowd = Crowd::default();
     // The first wait, and as many as may have sent part of a record.
-    for _ in 0..=Crowd::MOST {
+    for _ in 0..=crate::tuning::web::VAIN_WAITS {
         assert!(crowd.waits(now));
     }
     // Then every other time, for as long as nothing changes.
@@ -388,7 +418,7 @@ fn a_socket_that_only_says_it_has_room_is_given_time() {
     }
     // It was full in earnest.
     now += endpoint::PACE;
-    for _ in 0..=Crowd::MOST {
+    for _ in 0..=crate::tuning::web::VAIN_WAITS {
         assert!(crowd.waits(now));
     }
     assert!(!crowd.waits(now));

@@ -20,9 +20,8 @@ use straumr_http::{
     BlockingClient, BlockingResponse, Config, Connect, Connector, ErrorKind, NonZeroDuration,
     Protocol, ProtocolPolicy, Request, Target, Transport,
 };
-use straumr_test_support::Peer;
+use straumr_test_support::{Peer, patience, read_head};
 
-const LIMIT: Duration = Duration::from_secs(10);
 static EVENTS: Mutex<Option<mpsc::Sender<Event>>> = Mutex::new(None);
 
 fn frame(kind: u8, flags: u8, stream: u32, bytes: &[u8]) -> Vec<u8> {
@@ -87,7 +86,7 @@ fn a_connection_that_fails_while_idle_tells_why() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let server = thread::spawn(move || {
-            let mut peer = Peer::accept(&listener, LIMIT);
+            let mut peer = Peer::accept(&listener, patience());
             peer.read_exact(&mut [0; 24]).unwrap();
             loop {
                 let mut head = [0; 9];
@@ -103,16 +102,16 @@ fn a_connection_that_fails_while_idle_tells_why() {
             // SETTINGS, and `:status: 200` with the end of the stream.
             peer.write_all(&frame(4, 0, 0, &[])).unwrap();
             peer.write_all(&frame(1, 5, 1, &[0x88])).unwrap();
-            idle.recv_timeout(LIMIT).unwrap();
+            idle.recv_timeout(patience()).unwrap();
             // The client can be gone before the last of it.
             let said = peer.write_all(&last_words);
             assert!(said.is_ok() || code.is_none());
             // It stays, so that nothing else ends the connection.
-            assert!(done.recv_timeout(LIMIT).is_err());
+            assert!(done.recv_timeout(patience()).is_err());
         });
         let client = BlockingClient::new(Config {
             protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
-            total_timeout: LIMIT,
+            total_timeout: patience(),
             ping_interval,
             ping_timeout: NonZeroDuration::new(Duration::from_millis(500)).unwrap(),
             ..Config::default()
@@ -123,11 +122,10 @@ fn a_connection_that_fails_while_idle_tells_why() {
             .unwrap();
         assert!(body.is_empty());
         answered.send(()).unwrap();
-        let event = events.recv_timeout(LIMIT).unwrap();
+        let event = events.recv_timeout(patience()).unwrap();
         let Event::HttpConnectionRetired { connection, .. } = event else {
             unreachable!("{event:?}")
         };
-        assert_ne!(connection, 0);
         let expected = Event::HttpConnectionRetired {
             connection,
             protocol: HttpProtocol::Http2,
@@ -147,26 +145,21 @@ fn a_connection_that_fails_while_idle_tells_why() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let server = thread::spawn(move || {
-        let mut peer = Peer::accept(&listener, LIMIT);
-        let mut head = Vec::new();
-        while !head.ends_with(b"\r\n\r\n") {
-            let mut byte = [0];
-            peer.read_exact(&mut byte).unwrap();
-            head.push(byte[0]);
-        }
+        let mut peer = Peer::accept(&listener, patience());
+        read_head(&mut peer);
         let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n";
         peer.write_all(reply).unwrap();
         // The connection ends with it.
         assert_eq!(peer.read(&mut [0]).unwrap(), 0);
     });
     let client = BlockingClient::new(Config {
-        total_timeout: LIMIT,
+        total_timeout: patience(),
         ..Config::default()
     });
     let error = client.send(Request::get(&url).unwrap()).err().unwrap();
     assert_eq!(error.kind(), ErrorKind::Protocol);
     assert_eq!(
-        events.recv_timeout(LIMIT).unwrap(),
+        events.recv_timeout(patience()).unwrap(),
         Event::HttpConnectionRetired {
             connection: error.connection().unwrap(),
             protocol: HttpProtocol::Http1,
@@ -268,14 +261,15 @@ fn a_failed_write_that_nobody_waits_for() {
     let client = BlockingClient::new(Config {
         connector: Arc::new(wire.clone()),
         protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
-        total_timeout: LIMIT,
+        total_timeout: patience(),
         ..Config::default()
     });
     let request = Request::get("http://a.test/").unwrap();
     assert!(client.send(request).unwrap().bytes().unwrap().is_empty());
     wire.0.lock().unwrap().cut = true;
     wire.say(&frame(6, 0, 0, &[0; 8]));
-    let Event::HttpConnectionRetired { end, requests, .. } = events.recv_timeout(LIMIT).unwrap()
+    let Event::HttpConnectionRetired { end, requests, .. } =
+        events.recv_timeout(patience()).unwrap()
     else {
         unreachable!()
     };

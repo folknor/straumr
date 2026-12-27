@@ -8,18 +8,18 @@ use straumr_server::blocking::{Config, Decision, Server, Stream, serve_connectio
 use straumr_server::{
     BodyError, BodyLimit, FailureCause, InvalidSetting, ListenerEvent, Phase, RequestHead, Response,
 };
-use straumr_test_support::Peer;
+use straumr_test_support::{Peer, patience, read_head};
 
 type Answer = Decision<fn(Result<Vec<u8>, BodyError>) -> Response>;
 const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
 
-mod lifecycle;
+mod support;
 
 /// Whoever stops the server need not know of the channel, nor the other way round. The
 /// listener tells all of it once it runs.
 #[test]
 fn a_stop_from_before_the_channel_is_told_in_order() {
-    use lifecycle::End;
+    use support::End;
     let stop_and_abort: [(&[bool], &[End]); 3] = [
         (&[false], &[End::Stopping, End::Drained]),
         (&[true], &[End::Forced, End::Drained]),
@@ -39,7 +39,7 @@ fn a_stop_from_before_the_channel_is_told_in_order() {
         let (tx, events) = mpsc::sync_channel(8);
         assert_eq!(server.with_events(tx).serve(echo).unwrap(), 0);
         // The handle is still there, and holds nothing open.
-        let (rest, end) = lifecycle::split(events);
+        let (rest, end) = support::split(events);
         assert!(rest.is_empty(), "{rest:?}");
         assert_eq!(end, expected);
         stop.abort();
@@ -54,17 +54,7 @@ fn echo(_: &RequestHead<'_>) -> Answer {
 }
 
 fn connect(addr: std::net::SocketAddr) -> Peer {
-    Peer::connect(addr, Duration::from_secs(3))
-}
-
-fn head(stream: &mut Peer) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    while !bytes.ends_with(b"\r\n\r\n") {
-        let mut byte = [0];
-        stream.read_exact(&mut byte).unwrap();
-        bytes.push(byte[0]);
-    }
-    bytes
+    Peer::connect(addr, patience())
 }
 
 #[test]
@@ -92,16 +82,16 @@ fn test_expect_keep_alive_and_curl() {
 
     let mut stream = connect(addr);
     stream.write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\nExpect: 100-continue\r\n\r\n").unwrap();
-    assert!(head(&mut stream).starts_with(b"HTTP/1.1 100 "));
+    assert!(read_head(&mut stream).starts_with("HTTP/1.1 100 "));
     stream.write_all(b"one").unwrap();
     stream.write_all(GET).unwrap();
     stream.write_all(GET).unwrap();
-    assert!(head(&mut stream).starts_with(b"HTTP/1.1 200 "));
+    assert!(read_head(&mut stream).starts_with("HTTP/1.1 200 "));
     let mut body = [0; 3];
     stream.read_exact(&mut body).unwrap();
     assert_eq!(&body, b"one");
-    assert!(head(&mut stream).starts_with(b"HTTP/1.1 200 "));
-    assert!(head(&mut stream).starts_with(b"HTTP/1.1 200 "));
+    assert!(read_head(&mut stream).starts_with("HTTP/1.1 200 "));
+    assert!(read_head(&mut stream).starts_with("HTTP/1.1 200 "));
     stream.shutdown(Shutdown::Both).unwrap();
 
     if let Some(curl) = straumr_test_support::test_peer("curl") {
@@ -168,7 +158,7 @@ fn test_slow_head_and_body_use_total_deadlines() {
             }
         });
         let start = Instant::now();
-        assert!(head(&mut stream).starts_with(b"HTTP/1.1 408 "));
+        assert!(read_head(&mut stream).starts_with("HTTP/1.1 408 "));
         assert!(start.elapsed() < Duration::from_millis(600));
         // Its own side alone, which ends the drip. The server has closed the
         // other, and macOS refuses to shut that once more.
@@ -262,12 +252,12 @@ fn test_connection_cap_and_shutdown_drain_deadline_under_load() {
     active
         .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n")
         .unwrap();
-    waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+    waiting.recv_timeout(patience()).unwrap();
     let mut last = 0;
     for total in 1..=8 {
         let mut excess = connect(addr);
         assert!(
-            matches!(lifecycle::next(&rejection, Duration::from_secs(2)), ListenerEvent::Rejected { id, total:n, .. } if total==n && id>std::mem::replace(&mut last, id))
+            matches!(support::next(&rejection), ListenerEvent::Rejected { id, total:n, .. } if total==n && id>std::mem::replace(&mut last, id))
         );
         assert_eq!(excess.read(&mut [0]).unwrap(), 0);
     }
@@ -275,7 +265,7 @@ fn test_connection_cap_and_shutdown_drain_deadline_under_load() {
     stop.shutdown();
     join.join().unwrap();
     assert!(start.elapsed() >= config.admission.drain_timeout);
-    assert!(start.elapsed() < Duration::from_secs(2));
+    assert!(start.elapsed() < support::PROMPT);
     assert_eq!(active.read(&mut [0]).unwrap(), 0);
 }
 
@@ -329,7 +319,7 @@ fn test_slow_response_progress_does_not_refresh_write_deadline() {
     .unwrap_err();
     assert_eq!(error.phase, Phase::Response);
     assert_eq!(error.error.kind(), io::ErrorKind::TimedOut);
-    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(start.elapsed() < support::PROMPT);
 }
 
 #[test]
@@ -350,11 +340,11 @@ fn test_shutdown_drains_an_admitted_request() {
     stream
         .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\n")
         .unwrap();
-    waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+    waiting.recv_timeout(patience()).unwrap();
     stop.shutdown();
     stream.write_all(b"one").unwrap();
     stream.shutdown(Shutdown::Write).unwrap();
-    assert!(head(&mut stream).starts_with(b"HTTP/1.1 200 "));
+    assert!(read_head(&mut stream).starts_with("HTTP/1.1 200 "));
     let mut body = Vec::new();
     stream.read_to_end(&mut body).unwrap();
     assert_eq!(body, b"one");
@@ -381,7 +371,7 @@ fn test_unaccepted_expectation_and_oversize_never_send_continue() {
     for (length, expect, status) in [(1, "unknown", 417), (9, "100-continue", 413)] {
         let mut stream = connect(addr);
         write!(stream, "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {length}\r\nExpect: {expect}\r\n\r\n").unwrap();
-        assert!(head(&mut stream).starts_with(format!("HTTP/1.1 {status} ").as_bytes()));
+        assert!(read_head(&mut stream).starts_with(&format!("HTTP/1.1 {status} ")));
     }
     stop.shutdown();
     join.join().unwrap();
@@ -449,10 +439,10 @@ fn test_tcp_backpressure_ends_the_response_write() {
     // A small, fixed receive window. Windows tunes its own up to 16 MiB,
     // which with the sender's backlog takes the whole body in, and then the
     // write never waits at all.
-    let mut stream = Peer::connect_with_buffer(addr, 64 * 1024, Duration::from_secs(3));
+    let mut stream = Peer::connect_with_buffer(addr, 64 * 1024, patience());
     stream.write_all(GET).unwrap();
     // Require actual body progress before withholding further window space.
-    assert!(head(&mut stream).starts_with(b"HTTP/1.1 200 "));
+    assert!(read_head(&mut stream).starts_with("HTTP/1.1 200 "));
     stream.read_exact(&mut [0; 4096]).unwrap();
     // Read a little at a time while the response fills the transport buffers.
     for _ in 0..5 {
@@ -460,7 +450,7 @@ fn test_tcp_backpressure_ends_the_response_write() {
         thread::sleep(Duration::from_millis(30));
     }
     assert!(matches!(
-        lifecycle::next(&finished, Duration::from_secs(2)),
+        support::next(&finished),
         ListenerEvent::Failure {phase: straumr_server::Phase::Response,error,..} if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
     ));
     stop.shutdown();
@@ -592,7 +582,7 @@ fn shutdown_during_active_response_never_dispatches_pipeline_or_waits_for_idle()
         let mut c = connect(addr);
         c.write_all(&GET.repeat(if pipeline { 2 } else { 1 }))
             .unwrap();
-        assert!(head(&mut c).starts_with(b"HTTP/1.1 200 "));
+        assert!(read_head(&mut c).starts_with("HTTP/1.1 200 "));
         let mut tail = Vec::new();
         c.read_to_end(&mut tail).unwrap();
         assert!(tail.is_empty());
@@ -607,9 +597,9 @@ fn shutdown_during_active_response_never_dispatches_pipeline_or_waits_for_idle()
 fn idle_partial_and_keep_alive_readers_wake_without_dispatch() {
     // Also when the stop leaves no time to say goodbye.
     for (drain, abort) in [
-        (Duration::from_secs(30), false),
+        (support::BEYOND, false),
         (Duration::ZERO, false),
-        (Duration::from_secs(30), true),
+        (support::BEYOND, true),
     ] {
         let server = Server::bind(
             "127.0.0.1:0",
@@ -642,7 +632,7 @@ fn idle_partial_and_keep_alive_readers_wake_without_dispatch() {
         let mut clients = [connect(addr), connect(addr), connect(addr)];
         clients[1].write_all(b"GET /").unwrap();
         clients[2].write_all(GET).unwrap();
-        assert!(head(&mut clients[2]).starts_with(b"HTTP/1.1 200 "));
+        assert!(read_head(&mut clients[2]).starts_with("HTTP/1.1 200 "));
         assert_eq!(stop.active(), 3);
         if abort || drain.is_zero() {
             // The client has the response before the server is done with it.
@@ -655,14 +645,14 @@ fn idle_partial_and_keep_alive_readers_wake_without_dispatch() {
         }
         for mut c in clients {
             drop(c.write_all(GET));
-            assert!(matches!(c.read(&mut [0]), Ok(0) | Err(_)));
+            assert_eq!(support::until_over(&mut c), b"");
         }
-        assert_eq!(stop.wait(Duration::from_secs(2)), 0);
+        assert_eq!(stop.wait(patience()), 0);
         let left = join.join().unwrap();
         assert!(left == 0 || abort || drain.is_zero());
         assert_eq!(rx.iter().count(), 1);
         // The server closed them itself, which is no failure of theirs.
-        let failures = lifecycle::without_the_end(failures);
+        let failures = support::without_the_end(failures);
         assert!(failures.is_empty(), "{failures:?}");
     }
 }
@@ -682,10 +672,7 @@ fn aborted_body_drops_completion_and_stuck_handler_is_counted() {
                 .serve(move |_| {
                     tx.send(false).unwrap();
                     if stuck {
-                        hold.lock()
-                            .unwrap()
-                            .recv_timeout(Duration::from_secs(5))
-                            .unwrap();
+                        hold.lock().unwrap().recv_timeout(patience()).unwrap();
                     }
                     let tx = tx.clone();
                     Decision::ReadBody(move |_| {
@@ -698,7 +685,7 @@ fn aborted_body_drops_completion_and_stuck_handler_is_counted() {
         let mut c = connect(addr);
         c.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\n")
             .unwrap();
-        assert!(!rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        assert!(!rx.recv_timeout(patience()).unwrap());
         stop.abort();
         let survivors = join.join().unwrap();
         if stuck {
@@ -706,7 +693,7 @@ fn aborted_body_drops_completion_and_stuck_handler_is_counted() {
             assert_eq!(stop.wait(Duration::ZERO), 1);
             release.send(()).unwrap();
         }
-        assert_eq!(stop.wait(Duration::from_secs(2)), 0);
+        assert_eq!(stop.wait(patience()), 0);
         assert!(rx.recv().is_err());
     }
 }
@@ -747,7 +734,7 @@ fn panic_and_invalid_output_are_observable_and_release_capacity() {
     let mut c = connect(addr);
     c.write_all(GET).unwrap();
     assert!(matches!(
-        lifecycle::next(&rx, Duration::from_secs(2)),
+        support::next(&rx),
         ListenerEvent::Panicked {
             id: 1..,
             listener: 5,
@@ -755,13 +742,13 @@ fn panic_and_invalid_output_are_observable_and_release_capacity() {
             ..
         }
     ));
-    assert_eq!(stop.wait(Duration::from_secs(2)), 0);
+    assert_eq!(stop.wait(patience()), 0);
     for _ in 0..3 {
         let mut c = connect(addr);
         c.write_all(b"GET /other HTTP/1.1\r\nHost: a\r\n\r\n")
             .unwrap();
-        assert!(head(&mut c).starts_with(b"HTTP/1.1 500 "));
-        assert_eq!(stop.wait(Duration::from_secs(2)), 0);
+        assert!(read_head(&mut c).starts_with("HTTP/1.1 500 "));
+        assert_eq!(stop.wait(patience()), 0);
     }
     stop.shutdown();
     join.join().unwrap();
@@ -777,7 +764,7 @@ fn early_close_signals_cap_after_half_close_and_bounds_slow_uploads() {
     let config = Config {
         transport: straumr_server::TransportConfig {
             linger_bytes: 8,
-            linger_timeout: Duration::from_secs(2),
+            linger_timeout: support::BEYOND,
             ..Default::default()
         },
         ..Config::default()
@@ -806,14 +793,14 @@ fn early_close_signals_cap_after_half_close_and_bounds_slow_uploads() {
     assert_eq!(stop.active(), 1);
     c.write_all(&[1; 4096]).unwrap();
     assert!(matches!(
-        lifecycle::next(&rx, Duration::from_secs(2)),
+        support::next(&rx),
         ListenerEvent::LingerLimit {
             id: 1..,
             peer: straumr_server::Peer::Tcp(_),
             listener: 0,
         }
     ));
-    assert_eq!(stop.wait(Duration::from_secs(1)), 0);
+    assert_eq!(stop.wait(patience()), 0);
     stop.shutdown();
     join.join().unwrap();
 }
@@ -846,12 +833,12 @@ fn force_ends_an_in_progress_write() {
     });
     let mut c = connect(addr);
     c.write_all(GET).unwrap();
-    assert!(head(&mut c).starts_with(b"HTTP/1.1 200 "));
+    assert!(read_head(&mut c).starts_with("HTTP/1.1 200 "));
     c.read_exact(&mut [0; 4096]).unwrap();
     stop.abort();
-    assert_eq!(stop.wait(Duration::from_secs(2)), 0);
+    assert_eq!(stop.wait(patience()), 0);
     join.join().unwrap();
-    let mut failures = lifecycle::without_the_end(rx);
+    let mut failures = support::without_the_end(rx);
     assert!(
         matches!(failures.remove(0), ListenerEvent::Failure{phase:straumr_server::Phase::Response,cause:straumr_server::FailureCause::Cancelled(straumr_server::Cancelled::Forced),error,..} if error.kind()==io::ErrorKind::ConnectionAborted)
     );
@@ -864,7 +851,7 @@ fn late_reader_after_upload_over_discard_limit() {
     let config = Config {
         transport: straumr_server::TransportConfig {
             linger_bytes: 8,
-            linger_timeout: Duration::from_secs(2),
+            linger_timeout: support::BEYOND,
             ..Default::default()
         },
         ..Config::default()
@@ -881,11 +868,7 @@ fn late_reader_after_upload_over_discard_limit() {
             .with_events(tx)
             .serve(move |_| -> Answer {
                 start.send(()).unwrap();
-                upload
-                    .lock()
-                    .unwrap()
-                    .recv_timeout(Duration::from_secs(3))
-                    .unwrap();
+                upload.lock().unwrap().recv_timeout(patience()).unwrap();
                 Decision::Respond(Response::text(
                     straumr_server::FinalStatus::FORBIDDEN,
                     "denied",
@@ -896,18 +879,18 @@ fn late_reader_after_upload_over_discard_limit() {
     let mut c = connect(addr);
     c.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4096\r\n\r\n")
         .unwrap();
-    admitted.recv_timeout(Duration::from_secs(2)).unwrap();
+    admitted.recv_timeout(patience()).unwrap();
     c.write_all(&[1; 4096]).unwrap();
     sent.send(()).unwrap();
     assert!(matches!(
-        lifecycle::next(&rx, Duration::from_secs(2)),
+        support::next(&rx),
         ListenerEvent::LingerLimit {
             id: 1..,
             peer: straumr_server::Peer::Tcp(_),
             listener: 0,
         }
     ));
-    assert_eq!(stop.wait(Duration::from_secs(2)), 0);
+    assert_eq!(stop.wait(patience()), 0);
     let mut out = Vec::new();
     match c.read_to_end(&mut out) {
         Ok(_) => {
@@ -944,7 +927,7 @@ fn listener_classifies_head_failures_even_with_empty_responses() {
             peer.read_to_end(&mut response).unwrap();
             assert!(response.starts_with(b"HTTP/1.1 400 "));
         }
-        let event = lifecycle::next(&rx, Duration::from_secs(1));
+        let event = support::next(&rx);
         let ListenerEvent::Failure {
             phase: Phase::Head,
             cause,
@@ -967,7 +950,7 @@ fn listener_classifies_head_failures_even_with_empty_responses() {
 #[test]
 fn a_write_ends_by_a_clock_that_is_moved_by_hand() {
     use straumr_server::blocking::{ConnectionInfo, Socket};
-    use straumr_test_support::{HandClock, patience, watched};
+    use straumr_test_support::{HandClock, watched};
     const HOUR: Duration = Duration::from_secs(3600);
     watched(patience(), || {
         let clock = HandClock::new();

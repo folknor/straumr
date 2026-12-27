@@ -171,7 +171,7 @@ async fn mute(options: SessionOptions) -> Sftp {
 /// Run an operation as a task of its own. A time limit around the operation
 /// itself would poll it once more when it ends, and hide a wake that was lost.
 async fn in_a_task<T: Send + 'static>(operation: impl Future<Output = T> + Send + 'static) -> T {
-    tokio::time::timeout(Duration::from_secs(10), tokio::spawn(operation))
+    tokio::time::timeout(straumr_test_support::patience(), tokio::spawn(operation))
         .await
         .expect("woken by the clock")
         .unwrap()
@@ -464,13 +464,17 @@ fn a_dropped_operation_leaves_no_sleep_and_its_time_is_spent() {
         let mut stat = Box::pin(sftp.stat(common::remote("/a")));
         let started = Instant::now();
         while clock.sleeps() == 0 {
-            assert!(started.elapsed() < Duration::from_secs(10), "no sleep");
+            assert!(
+                started.elapsed() < straumr_test_support::patience(),
+                "no sleep"
+            );
             let polled = std::future::poll_fn(|cx| Poll::Ready(stat.as_mut().poll(cx))).await;
             assert!(polled.is_pending());
             tokio::task::yield_now().await;
         }
         // Dropped before it sees that its time is up.
         clock.advance(Duration::from_secs(5));
+        assert_eq!(clock.sleeps(), 1, "it is there until it is dropped");
         drop(stat);
         assert_eq!(clock.sleeps(), 0);
         let mut next = Box::pin(sftp.stat(common::remote("/a")));

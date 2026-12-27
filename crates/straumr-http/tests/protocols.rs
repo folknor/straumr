@@ -9,16 +9,12 @@ use std::{
         atomic::{AtomicUsize, Ordering::SeqCst},
     },
     thread,
-    time::Duration,
 };
 use straumr_http::*;
-use straumr_test_support::Peer;
-use straumr_tls::{
-    tls::{Connection, Identity, RootCertStore, ServerConfig, ServerPolicy, SigningKey, Trust},
-    x509::{Certificate, Time, Validity},
-};
+use straumr_test_support::{Peer, patience};
+use straumr_test_tls::ServerCertificate;
+use straumr_tls::tls::{Connection, RootCertStore, ServerConfig, ServerPolicy, Trust};
 
-const LIMIT: Duration = Duration::from_secs(10);
 const OFFER: [&[u8]; 2] = [b"h2", b"http/1.1"];
 
 fn listen() -> (TcpListener, SocketAddr) {
@@ -28,20 +24,12 @@ fn listen() -> (TcpListener, SocketAddr) {
 }
 /// A server that selects from `alpn`, and the trust in it.
 fn secure(name: &str, alpn: &[&[u8]]) -> (ServerConfig, RootCertStore) {
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2044, 1, 1, 0, 0, 0),
-    );
-    let (cert, key) = Certificate::loopback_server(&validity, &[name]).unwrap();
-    let chain = vec![cert.to_der().to_vec()];
-    let mut roots = RootCertStore::new();
-    roots.add_der(chain[0].clone()).unwrap();
-    let identity = Identity::new(chain, SigningKey::Ecdsa(key)).unwrap();
-    let config = ServerConfig::builder(ServerPolicy::public(), identity)
+    let own = ServerCertificate::loopback(&[name]);
+    let config = ServerConfig::builder(ServerPolicy::public(), own.identity())
         .alpn(alpn.iter().map(|p| p.to_vec()).collect())
         .build()
         .unwrap();
-    (config, roots)
+    (config, own.roots())
 }
 /// The next request head, or `None` once the client has hung up.
 fn head(s: &mut impl Read) -> Option<String> {
@@ -84,7 +72,7 @@ fn answer_h2(s: &mut (impl Read + Write), block: &[u8]) {
 fn config(protocol: ProtocolPolicy) -> Config {
     Config {
         protocol,
-        total_timeout: LIMIT,
+        total_timeout: patience(),
         ..Config::default()
     }
 }
@@ -97,7 +85,7 @@ fn an_http_server_is_spoken_to_in_http1_unless_http2_is_known() {
         for policy in [ProtocolPolicy::Http1, ProtocolPolicy::NegotiateHttp2OverTls] {
             let (listener, address) = listen();
             let peer = thread::spawn(move || {
-                let mut s = Peer::accept(&listener, LIMIT);
+                let mut s = Peer::accept(&listener, patience());
                 let head = head(&mut s).unwrap();
                 assert!(head.starts_with("GET / HTTP/1.1\r\n"), "{head}");
                 s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
@@ -115,7 +103,7 @@ fn an_http_server_is_spoken_to_in_http1_unless_http2_is_known() {
         }
         let (listener, address) = listen();
         let peer = thread::spawn(move || {
-            let mut s = Peer::accept(&listener, LIMIT);
+            let mut s = Peer::accept(&listener, patience());
             answer_h2(&mut s, b"\x88");
             drop(io::copy(&mut s, &mut io::sink()));
         });
@@ -155,7 +143,7 @@ fn an_https_server_selects_from_the_offer() {
             let (server, roots) = secure("localhost", known);
             let (listener, address) = listen();
             let peer = thread::spawn(move || {
-                let socket = Peer::accept(&listener, LIMIT);
+                let socket = Peer::accept(&listener, patience());
                 let mut s = TlsStream::new(socket, Connection::server(&server)).unwrap();
                 if protocol == Protocol::Http2 {
                     answer_h2(&mut s, b"\x88");
@@ -217,7 +205,7 @@ fn one_client_changes_the_version_with_the_scheme() {
     let plain = |answer: &'static str| {
         let (listener, address) = listen();
         let peer = thread::spawn(move || {
-            let mut s = Peer::accept(&listener, LIMIT);
+            let mut s = Peer::accept(&listener, patience());
             let head = head(&mut s).unwrap();
             write!(s, "HTTP/1.1 {answer}\r\nContent-Length: 0\r\n\r\n").unwrap();
             head.lines().next().unwrap().to_owned()
@@ -228,7 +216,7 @@ fn one_client_changes_the_version_with_the_scheme() {
     let (last_address, last) = plain("200 OK");
     let (listener, tls_address) = listen();
     let secure = thread::spawn(move || {
-        let socket = Peer::accept(&listener, LIMIT);
+        let socket = Peer::accept(&listener, patience());
         let mut s = TlsStream::new(socket, Connection::server(&server)).unwrap();
         // `:status` and `location` by their names in the static table.
         let location = b"http://last.test/down";
@@ -296,7 +284,7 @@ fn requests_to_an_http_server_dial_at_once() {
     let (listener, address) = listen();
     let peer = thread::spawn(move || {
         for _ in 0..2 {
-            let mut s = Peer::accept(&listener, LIMIT);
+            let mut s = Peer::accept(&listener, patience());
             head(&mut s).unwrap();
             s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 .unwrap();

@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_dates::validity;
 
 /// `received_close_notify()` distinguishes a graceful TLS shutdown from an
 /// abrupt transport close. The flag turns true only after processing the
@@ -373,13 +374,10 @@ fn tls12_server_closes_on_fatal_alert() {
 
     let key = rsa_test_key_a();
     let name = DistinguishedName::common_name("loopback.example");
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let cert = Certificate::rsa_server_cert(&key, &name, &validity, "loopback.example");
     let der = cert.to_der().to_vec();
-    let boxed = RsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
+    let boxed = key.clone();
     let server_config = ServerConfig12::with_rsa(alloc::vec![der], boxed);
     let srng = crate::test_util::drbg(b"alert12-s", b"nonce");
     let mut server = ServerConnection12::new(server_config, srng);

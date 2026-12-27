@@ -179,7 +179,7 @@ fn an_executor_that_polls_while_it_is_woken_gets_the_last_words() {
         done.send(()).unwrap();
     });
     ended
-        .recv_timeout(Duration::from_secs(30))
+        .recv_timeout(straumr_test_support::patience())
         .expect("a deadlock, or a failure said above");
 }
 
@@ -205,11 +205,14 @@ async fn last_words_inline() {
     Waker::from(task).wake();
     let started = Instant::now();
     while !clock.waits(Duration::from_secs(2)) {
-        assert!(started.elapsed() < Duration::from_secs(10), "no last words");
+        assert!(
+            started.elapsed() < straumr_test_support::patience(),
+            "no last words"
+        );
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
     fs::write(&marker, "").unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(10), result).await;
+    let result = tokio::time::timeout(straumr_test_support::patience(), result).await;
     match result.expect("woken by the end of stderr").unwrap() {
         Err(Error::Closed(failure)) => {
             assert_eq!(

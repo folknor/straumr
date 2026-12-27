@@ -1,7 +1,7 @@
 use crate::{SocksReply, StatusCode, socket::DialError, tls::TlsPeer};
 use std::{error::Error as StdError, fmt, io, sync::Arc};
 use straumr_base::{Shown, panics::Contained};
-use straumr_diagnostics::{HttpDialStage, HttpFailure, HttpLimit, TlsCause};
+use straumr_diagnostics::{ClientConnection, HttpDialStage, HttpFailure, HttpLimit, TlsCause};
 use straumr_http_core::h2::{self, conn::PeerGoAway, frame::StreamId};
 use straumr_time::Deadline;
 use straumr_tls::tls;
@@ -298,8 +298,7 @@ pub enum Dispatch {
 /// never got to a client.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Evidence {
-    /// The number of the connection. Zero for none.
-    pub connection: u64,
+    pub connection: Option<ClientConnection>,
     pub dispatch: Dispatch,
     pub unprocessed: bool,
     pub reused: Option<bool>,
@@ -736,26 +735,21 @@ impl Error {
         }
     }
 
-    /// The dial of the connection with this number failed with this, whatever the connector's
-    /// error says of another one.
-    pub(crate) fn of_dial(mut self, connection: u64) -> Self {
+    /// The dial of this connection failed with this, whatever the connector's error says of
+    /// another one.
+    pub(crate) fn of_dial(mut self, connection: ClientConnection) -> Self {
         let (_, evidence) = crate::session::Progress::evidence(None, &[]);
         self.evidence = Some(Box::new(Evidence {
-            connection,
+            connection: Some(connection),
             ..evidence
         }));
         self
     }
 
-    /// See [`Self::of_dial`]. Zero for none.
-    pub(crate) fn dial(&self) -> u64 {
-        self.evidence.as_ref().map_or(0, |known| known.connection)
-    }
-
-    /// The end of that dial.
-    pub(crate) fn dial_failed(&self) -> straumr_diagnostics::Event {
+    /// The end of the dial of this connection.
+    pub(crate) fn dial_failed(&self, connection: ClientConnection) -> straumr_diagnostics::Event {
         straumr_diagnostics::Event::HttpDialFailed {
-            connection: self.dial(),
+            connection,
             stage: self.connect_stage.map(ConnectStage::diagnostic),
             cause: self.diagnostic(),
         }
@@ -818,7 +812,7 @@ impl Error {
 
     /// What this request is known to have come to replaces whatever the error
     /// says of another one: it can be the error of any request, handed in by a
-    /// connector or a forward proxy. Only the number of the dial that it failed with stays, if it
+    /// connector or a forward proxy. Only the connection whose dial it failed with stays, if it
     /// got no connection.
     pub(crate) fn of(
         mut self,
@@ -829,10 +823,7 @@ impl Error {
     ) -> Self {
         self.origin = Some(Arc::clone(origin));
         self.stream = stream;
-        let connection = match evidence.connection {
-            0 => self.dial(),
-            given => given,
-        };
+        let connection = evidence.connection.or(self.connection());
         self.evidence = Some(Box::new(Evidence {
             connection,
             ..evidence
@@ -935,14 +926,13 @@ impl Error {
         self.evidence.as_ref()?.goaway
     }
 
-    /// The number of the connection that the request was given a place on, whether or not it
-    /// began there, or of the one whose dial it failed with, its own or another request's that it
+    /// The connection that the request was given a place on, whether or not it
+    /// began there, or the one whose dial it failed with, its own or another request's that it
     /// waited for. The diagnostic events about that connection have the same, and no other
-    /// connection of the process does. `None` if there was none, or if that is not known.
-    /// After a redirect it is about the last request.
-    pub fn connection(&self) -> Option<u64> {
-        let connection = self.dial();
-        (connection != 0).then_some(connection)
+    /// connection of the process has its number. `None` if there was none, or if that is not
+    /// known. After a redirect it is that of the last request.
+    pub fn connection(&self) -> Option<ClientConnection> {
+        self.evidence.as_ref()?.connection
     }
 
     /// Whether an earlier hop already returned a redirect that was followed.

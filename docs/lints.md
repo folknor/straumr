@@ -109,6 +109,16 @@ that the system does itself, says why in a comment `// real-time:` on the line a
 `clock-owner` keeps the clocks themselves in `straumr-time`: `SystemClock`, whose one timer thread
 serves the whole process, and `TokioClock`.
 
+A test moves `HandClock` of `straumr-test-support` by hand. `test-clock-owner` finds any other clock in a
+test, and a comment `// own clock:` on the line above says what `HandClock` cannot do there.
+
+A test that only waits so as not to hang waits for `patience()`, which
+[a variable](test-environment.md) sets for all of them. A limit under test, or one that must never be reached
+beside it, is a number of its own, under a name that says what it is: were it to follow the variable, a
+slow machine would test something else. `test-patience-owner` knows such waits by the names they had
+before, and by a `recv_timeout` with a number of seconds. The crates that `straumr-test-support` itself
+needs keep their own and say so with `// own patience:`.
+
 ## Times that can be off
 
 `Duration::MAX` turns a time off, in every setting and in no other way. `one-way-off` finds a public
@@ -116,6 +126,17 @@ field or parameter that is an `Option` of a time, since its `None` would be a se
 says something else, as in a request that goes by the timeout of its client, a comment
 `// None means:` on the line above says what. What a getter returns is free: `None` for a timer
 that is off is fine there. The rule does not see an alias or a method of a trait.
+
+## Numbers that somebody chose
+
+A limit, a default or an interval has one home in each of these crates, with the reason for it beside
+it: `src/tuning.rs` in `straumr-http-core` and `straumr-server`, and in `straumr-tls` `src/tls/limits.rs`
+for the engines and `src/x509/limits.rs` for trust. `http-core-tuning-owner`, `server-tuning-owner`,
+`tls-limits-owner` and `tls-trust-limits-owner` find a constant of a number or a time anywhere else in
+them, and `http-named-times`, `http-named-sizes` and `http-named-defaults` one without a name in the
+first two. What a format or a system gives stays where it is used, and is an exception in the rule.
+The [guide](timeouts-and-errors.md#timeouts-and-limits-by-crate) lists what callers meet of them. The tests in
+`straumr-family-tests/tests/settings.rs` and the script check `tls-evidence` hold it to the code.
 
 ## Base64 and the calendar
 
@@ -129,13 +150,28 @@ for tests, which check ours by it. In a build it only comes with the optional `u
 something, and a comment `// poison:` on the line above says what. Everything else is a `Lock` of
 `straumr-base`.
 
-In `straumr-http` a thread can hold several locks at a time. There every lock is a `Ranked`, of a
-class that `src/locks.rs` declares with the classes that may be held when it is taken, and
-`http-lock-rank` keeps the plain locks, and the declaration of a class, out of the other files. In builds with debug assertions, which the tests are, a lock that
-is taken out of order ends the process with a message on standard error, and so does code of
-others where a check stands before it: a waker that is cloned, woken or dropped, the drop of an
-error's cause, a body's reader, a connector's future. The waker of a caller is kept as a `CallerWaker`, which sees to that by itself.
-A new place that calls code of others asks `straumr_base::nothing_locked()` first.
+In every crate a lock is a `Ranked`, of a class that the crate's `src/locks.rs` declares with
+`lock_classes!`, and with it the classes of the same crate that may be held when it is taken.
+`lock-rank` keeps the plain locks, and the declaration of a class, out of the other files. In
+builds with debug assertions, which the tests are, a lock that is taken out of order ends the
+process with a message on standard error that names the locks. So does a lock that is taken with one
+of another crate held, for which there is no permission, and a wait on a `Signal` with any lock held
+but its own.
+
+The same happens to code of others where a check stands before it. A new place that calls such code
+asks `straumr_base::nothing_locked()` first, unless one of these does so already:
+
+- The waker of a caller is kept as a `CallerWaker`, or cloned with `panics::waker_of` and dropped
+  with `panics::let_go`, and woken with `panics::wake`. `let_go` is also for an error that may have a
+  cause of somebody else's.
+- `report!` and `emit` of `straumr-diagnostics` ask even if no observer is set, or the events are
+  gathered to be told later. So no event is reported with a lock held.
+- The timers of `straumr-time` ask before they call a clock. A clock that is called directly has
+  nobody to ask for it.
+
+A lock that is held for code of others on purpose, or that nobody ever locks, stays a plain one, with a
+comment `// unranked:` above that says why. The initialiser of a `OnceLock` or `LazyLock` is not
+checked either.
 
 ## unsafe
 

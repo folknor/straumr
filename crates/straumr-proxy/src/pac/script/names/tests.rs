@@ -5,7 +5,7 @@ use futures_lite::future::block_on;
 use std::sync::{Mutex, atomic::AtomicBool, atomic::AtomicUsize, atomic::Ordering::SeqCst, mpsc};
 use straumr_test_support::{HandClock, eventually};
 
-const LONG: Duration = Duration::from_secs(60);
+const SCRIPT_TIME: Duration = Duration::from_secs(60);
 const OFFICE: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 7));
 
 /// A resolver that keeps silent past the time a script waits, on a clock moved by hand,
@@ -44,10 +44,10 @@ impl Slow {
         }
     }
     fn deadline(&self) -> Cutoff {
-        Cutoff::after(self.clock.handle(), LONG)
+        Cutoff::after(self.clock.handle(), SCRIPT_TIME)
     }
     fn script(&self, text: &str) -> PacScript {
-        PacScript::load_inline(text, LONG, self.runtime.clone()).unwrap()
+        PacScript::load_inline(text, SCRIPT_TIME, self.runtime.clone()).unwrap()
     }
 }
 /// Its time stands still, so a lookup has its answer however late its thread gets to run.
@@ -61,7 +61,7 @@ fn quick(resolver: impl Fn(&str) -> Found + Send + Sync + 'static) -> Runtime {
 /// Arms a load or a call on the clock of the runtime that is set.
 fn arm_long(loading: bool) {
     let clock = RUNTIME.with_borrow(|runtime| Arc::clone(&runtime.clock));
-    arm(Cutoff::after(clock, LONG), loading);
+    arm(Cutoff::after(clock, SCRIPT_TIME), loading);
 }
 struct Answered {
     answer: Result<String>,
@@ -69,7 +69,7 @@ struct Answered {
 }
 fn ask(script: &PacScript) -> Answered {
     let target = Target::parse("http://a.x/").unwrap();
-    let budget = Cutoff::after(Arc::clone(&script.clock), LONG);
+    let budget = Cutoff::after(Arc::clone(&script.clock), SCRIPT_TIME);
     let (answer, events) = gather(|| block_on(script.worker.enter()).ask(&target, &budget));
     Answered { answer, events }
 }
@@ -181,7 +181,7 @@ fn a_lookup_has_all_of_its_time() {
     });
     assert!(matches!(resolve("office"), Err(Refused { late: true })));
     end.join().unwrap();
-    arm(Cutoff::after(clock.handle(), LONG), false);
+    arm(Cutoff::after(clock.handle(), SCRIPT_TIME), false);
     answers.send(Ok(vec![OFFICE])).unwrap();
     assert_eq!(resolve("office").unwrap(), [OFFICE]);
     assert_eq!(short(), []);
@@ -267,7 +267,7 @@ fn what_failed_here_is_asked_for_again_at_once() {
 #[test]
 fn the_end_of_a_call_goes_before_a_failure_of_this_host() {
     let clock = HandClock::new();
-    let end = || Cutoff::after(clock.handle(), LONG);
+    let end = || Cutoff::after(clock.handle(), SCRIPT_TIME);
     let moved = Arc::clone(&clock);
     let slips = Arc::new(AtomicBool::new(false));
     let late = Arc::clone(&slips);
@@ -275,7 +275,7 @@ fn the_end_of_a_call_goes_before_a_failure_of_this_host() {
         clock: clock.handle(),
         ..quick(move |_| {
             if late.load(SeqCst) {
-                moved.slip(LONG);
+                moved.slip(SCRIPT_TIME);
             }
             Err(Unresolved::Local)
         })
@@ -283,7 +283,7 @@ fn the_end_of_a_call_goes_before_a_failure_of_this_host() {
     let is_late = |found| matches!(found, Err(Refused { late: true }));
     arm(end(), false);
     assert!(!is_late(resolve("office")));
-    clock.advance(LONG);
+    clock.advance(SCRIPT_TIME);
     assert!(is_late(resolve("office")), "it was told before");
     slips.store(true, SeqCst);
     arm(end(), false);
@@ -302,7 +302,7 @@ fn a_script_decides_what_a_failure_of_this_host_means() {
         })
     };
     let lacks = |loading| (loading, Shortage::NameLookup);
-    let uncaught = PacScript::load_inline(LOADED, LONG, failing(1));
+    let uncaught = PacScript::load_inline(LOADED, SCRIPT_TIME, failing(1));
     assert!(matches!(
         uncaught.map(drop),
         Err(Error::Script(ScriptFailure::Limit))
@@ -312,9 +312,9 @@ fn a_script_decides_what_a_failure_of_this_host_means() {
         "var asked = 0, office; try {{ office = isResolvable('office'); }} catch (e) {{}} {}",
         LOADED.split_once(";\n").unwrap().1
     );
-    let script = PacScript::load_inline(&catches, LONG, failing(1)).unwrap();
+    let script = PacScript::load_inline(&catches, SCRIPT_TIME, failing(1)).unwrap();
     assert_eq!(told(&ask(&script)), Ok("PROXY o:1; 1"));
-    let script = PacScript::load_inline(&catches, LONG, failing(2)).unwrap();
+    let script = PacScript::load_inline(&catches, SCRIPT_TIME, failing(2)).unwrap();
     let answered = ask(&script);
     assert_eq!(told(&answered), Ok("DIRECT; 1"));
     assert_eq!(causes(&answered), [lacks(true)]);
@@ -323,7 +323,7 @@ fn a_script_decides_what_a_failure_of_this_host_means() {
     // In a call, caught once and then not.
     let text = "function FindProxyForURL() {
         try { dnsResolve('office'); } catch (e) {} return dnsResolve('office'); }";
-    let script = PacScript::load_inline(text, LONG, failing(1)).unwrap();
+    let script = PacScript::load_inline(text, SCRIPT_TIME, failing(1)).unwrap();
     let answered = ask(&script);
     assert_eq!(told(&answered), Err("Limit"));
     assert_eq!(causes(&answered), [lacks(false)]);
@@ -356,30 +356,18 @@ fn a_late_failure_of_this_host_throws_nothing() {
 /// of the name then, so the script is to be loaded again, and that asks the resolver.
 #[test]
 fn a_lookup_that_never_began_is_asked_for_again() {
-    /// Its time passes just before the first thread of a lookup looks at it.
-    struct Late {
-        clock: Arc<HandClock>,
-        passed: AtomicBool,
-    }
-    impl straumr_http::Clock for Late {
-        fn now(&self) -> Instant {
-            let lookup = std::thread::current().name() == Some("straumr-aside");
-            if lookup && !self.passed.swap(true, SeqCst) {
-                self.clock.advance(PacScriptTuning::default().dns_timeout);
-            }
-            self.clock.time()
+    // Its time passes just before the first thread of a lookup looks at it.
+    let passed = AtomicBool::new(false);
+    let clock = HandClock::asked(move |clock| {
+        let lookup = std::thread::current().name() == Some("straumr-aside");
+        if lookup && !passed.swap(true, SeqCst) {
+            clock.advance(PacScriptTuning::default().dns_timeout);
         }
-        fn sleep_until(&self, at: Instant) -> straumr_http::Sleep {
-            self.clock.sleep_until(at)
-        }
-    }
+    });
     let asked = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&asked);
     RUNTIME.set(Runtime {
-        clock: Arc::new(Late {
-            clock: HandClock::new(),
-            passed: AtomicBool::new(false),
-        }),
+        clock: clock.handle(),
         ..quick(move |_| {
             count.fetch_add(1, SeqCst);
             Ok(vec![OFFICE])
@@ -499,7 +487,7 @@ fn room_is_made_of_answers_only() {
     NAMES.take();
     arm(slow.deadline(), false);
     assert!(resolve("office").unwrap().is_empty());
-    let now = slow.clock.time() + LONG;
+    let now = slow.clock.time() + SCRIPT_TIME;
     NAMES.with_borrow_mut(|names| {
         for i in 1..limits::CACHED_NAMES {
             names.know(&format!("{i}.test"), now, Vec::new());
@@ -509,7 +497,7 @@ fn room_is_made_of_answers_only() {
         for i in 0..2 * limits::CACHED_NAMES {
             assert!(names.make_room());
             assert_eq!(names.len(), limits::CACHED_NAMES - 1);
-            names.know(&format!("new-{i}.test"), now + LONG, Vec::new());
+            names.know(&format!("new-{i}.test"), now + SCRIPT_TIME, Vec::new());
         }
         assert!(matches!(names.entries["office"], Entry::Asked(_)));
     });
@@ -560,7 +548,7 @@ fn a_refusal_is_told_from_an_exception_of_the_script() -> Result<()> {
         ),
     ] {
         let text = format!("var kept; function FindProxyForURL() {{ {body} }}");
-        let script = PacScript::load_inline(&text, LONG, runtime.clone())?;
+        let script = PacScript::load_inline(&text, SCRIPT_TIME, runtime.clone())?;
         let answered = ask(&script);
         assert_eq!(told(&answered), expected, "{body}");
         assert_eq!(causes(&answered), [(false, Shortage::WorkLimit)], "{body}");
@@ -570,7 +558,7 @@ fn a_refusal_is_told_from_an_exception_of_the_script() -> Result<()> {
         "var kept; function FindProxyForURL() {{
             if (kept) throw kept; try {{ {refused} }} catch (e) {{ kept = e; }} return ''; }}"
     );
-    let script = PacScript::load_inline(&text, LONG, runtime)?;
+    let script = PacScript::load_inline(&text, SCRIPT_TIME, runtime)?;
     assert_eq!(told(&ask(&script)), Ok(""));
     let answered = ask(&script);
     assert_eq!(told(&answered), Err("Threw"));
@@ -589,7 +577,7 @@ fn that_a_name_does_not_exist_is_an_answer() {
         Err(Unresolved::Missing)
     });
     let text = "function FindProxyForURL() { return '' + (dnsResolve('name.invalid') === null); }";
-    let script = PacScript::load_inline(text, LONG, runtime).unwrap();
+    let script = PacScript::load_inline(text, SCRIPT_TIME, runtime).unwrap();
     for _ in 0..2 {
         let answered = ask(&script);
         assert_eq!((told(&answered), causes(&answered)), (Ok("true"), vec![]));
@@ -644,7 +632,7 @@ fn a_name_that_nobody_can_say_anything_about_is_asked_for_after_a_pause() {
         FindProxyForURL = function () {{ return find() + isResolvable('office'); }};"
     );
     let resolver = Told::new(&[("office", FOR_NOW)]);
-    let script = PacScript::load_inline(&both, LONG, resolver.runtime.clone()).unwrap();
+    let script = PacScript::load_inline(&both, SCRIPT_TIME, resolver.runtime.clone()).unwrap();
     for expected in ["DIRECT; 1false", "DIRECT; 2false"] {
         let answered = ask(&script);
         assert_eq!(told(&answered), Ok(expected));
@@ -671,7 +659,7 @@ fn a_name_that_nobody_can_say_anything_about_is_asked_for_after_a_pause() {
     let calls = "var asked = 0; function FindProxyForURL() {
         return ++asked + '' + isResolvable('office') + isResolvable('office'); }";
     let resolver = Told::new(&[("office", FOR_NOW)]);
-    let script = PacScript::load_inline(calls, LONG, resolver.runtime.clone()).unwrap();
+    let script = PacScript::load_inline(calls, SCRIPT_TIME, resolver.runtime.clone()).unwrap();
     assert_eq!(told(&ask(&script)), Ok("1falsefalse"));
     resolver.say("office", Ok(vec![OFFICE]));
     assert_eq!(told(&ask(&script)), Ok("2falsefalse"));
@@ -771,7 +759,7 @@ fn a_question_loads_the_script_once() {
     runtime.tuning.dns_ttl = Duration::from_secs(1);
     let text = "isResolvable('office'); isResolvable('other');
         function FindProxyForURL() { return 'DIRECT'; }";
-    let script = PacScript::load_inline(text, LONG, runtime).unwrap();
+    let script = PacScript::load_inline(text, SCRIPT_TIME, runtime).unwrap();
     for loads in 2..5 {
         // The pauses of both names are over, so that this load asks for both.
         clock.advance(Duration::from_secs(1));
@@ -825,7 +813,7 @@ fn a_script_without_a_place_is_refused_until_one_is_free() {
         ..quick(|_| Ok(vec![OFFICE]))
     };
     let text = "function FindProxyForURL() { return dnsResolve('office'); }";
-    let load = || PacScript::load_inline(text, LONG, runtime.clone());
+    let load = || PacScript::load_inline(text, SCRIPT_TIME, runtime.clone());
     let full = |answer| matches!(answer, Err(Error::Script(ScriptFailure::WorkerCapacity)));
     let place = ONE.scripts.try_acquire().unwrap();
     assert!(full(load().map(drop)));

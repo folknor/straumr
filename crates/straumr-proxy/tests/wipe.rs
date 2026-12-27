@@ -211,7 +211,7 @@ fn handshakes() -> Vec<Path> {
             Box::new(move |end, note: &mut dyn FnMut(&[u8])| {
                 let provider = ntlm.then(|| {
                     let ntlm = Ntlm::new(LoginPolicy::new(["127.0.0.1"]).unwrap())
-                        .with_sources(random(), Arc::new(Epoch));
+                        .with_sources(random(), same_time());
                     Arc::new(ntlm) as Arc<dyn LoginProvider>
                 });
                 shake(&proxy(), provider, &replies, end, note)
@@ -284,11 +284,8 @@ fn handshakes() -> Vec<Path> {
 }
 
 /// A time that is always the same, so that both runs send the same.
-struct Epoch;
-impl straumr_proxy::WallClock for Epoch {
-    fn unix(&self) -> Option<std::time::Duration> {
-        Some(std::time::Duration::ZERO)
-    }
+fn same_time() -> Arc<straumr_test_support::HandClock> {
+    straumr_test_support::HandClock::dated(std::time::Duration::ZERO)
 }
 
 type Discovery = (&'static str, Box<dyn Fn()>);

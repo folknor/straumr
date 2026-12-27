@@ -182,10 +182,11 @@ impl Default for Config {
             exchange: crate::ExchangeConfig::default(),
             admission: crate::Admission::default(),
             collection_limit: crate::Limits::new().max_body(),
-            body_timeout: crate::DEFAULT_BODY_TIMEOUT,
+            body_timeout: crate::tuning::DEFAULT_BODY_TIMEOUT,
             cancel_on_disconnect: false,
-            disconnect_poll_interval: crate::NonZeroDuration::new(Duration::from_millis(5))
-                .unwrap(),
+            disconnect_poll_interval: const {
+                crate::NonZeroDuration::new(crate::tuning::DEFAULT_DISCONNECT_POLL).unwrap()
+            },
         }
     }
 }

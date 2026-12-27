@@ -45,7 +45,7 @@ struct ErrorsCrossThreads;
 
 pub use causes::WithCauses;
 #[doc(hidden)]
-pub use lock::{Lock, Rank, Ranked, RankedGuard, Signal, nothing_locked};
+pub use lock::{Lock, Locks, Rank, Ranked, RankedGuard, Signal, nothing_locked};
 pub use peer::SaidByPeer;
 #[doc(hidden)]
 pub use shown::{Known, Recogniser, Shown};

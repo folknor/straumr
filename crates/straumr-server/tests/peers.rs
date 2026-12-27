@@ -161,17 +161,9 @@ fn websocket() {
     peer.read_exact(&mut response).unwrap();
     assert_eq!(&response, b"HTTP/1.1 101");
 }
-use straumr_crypto::{
-    ec::{CurveId, EcdsaPrivateKey},
-    rng::OsRng,
-};
 use straumr_tls::{
     TlsStream,
-    tls::{
-        ClientConfig, ClientPolicy, Connection, Identity, RootCertStore, ServerConfig,
-        ServerPolicy, SigningKey, Trust,
-    },
-    x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
+    tls::{ClientConfig, ClientPolicy, Connection, ServerConfig, ServerPolicy},
 };
 /// The caller's own TLS, over a socket that waits on the driver's behalf.
 struct Tls(TlsStream<Bounded>);
@@ -236,30 +228,13 @@ impl Stream for Tls {
 }
 #[test]
 fn tls_callback() {
-    let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
-    let cert = Certificate::self_signed_general(
-        &CertSigner::Ecdsa(&key),
-        &DistinguishedName::common_name("localhost"),
-        &Validity::new(
-            Time::utc(2024, 1, 1, 0, 0, 0),
-            Time::utc(2045, 1, 1, 0, 0, 0),
-        ),
-        1,
-        false,
-        &["localhost"],
-    )
-    .unwrap();
-    let mut roots = RootCertStore::new();
-    roots.add_der(cert.to_der().to_vec()).unwrap();
-    let cfg = ServerConfig::builder(
-        ServerPolicy::public(),
-        Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap(),
-    )
-    .build()
-    .unwrap();
+    let own = straumr_test_tls::ServerCertificate::localhost();
+    let cfg = ServerConfig::builder(ServerPolicy::public(), own.identity())
+        .build()
+        .unwrap();
     let (l, a) = socket();
     let task = thread::spawn(move || {
-        let handshake = Deadline::after(Instant::now(), Duration::from_secs(5));
+        let handshake = Deadline::after(Instant::now(), straumr_test_support::patience());
         let socket = Bounded {
             socket: Socket::new(l.accept().unwrap().0).unwrap(),
             read_end: handshake,
@@ -275,7 +250,7 @@ fn tls_callback() {
         )
         .unwrap();
     });
-    let cfg = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
+    let cfg = ClientConfig::builder(ClientPolicy::public(), own.trust())
         .server_name("localhost")
         .build()
         .unwrap();

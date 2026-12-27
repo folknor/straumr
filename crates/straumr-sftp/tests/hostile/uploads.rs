@@ -229,7 +229,7 @@ impl Read for InStep {
             return Ok(0);
         }
         if self.1 < 20 {
-            let wait = Duration::from_secs(5);
+            let wait = straumr_test_support::patience();
             self.0.recv_timeout(wait).map_err(io::Error::other)?;
         }
         self.1 -= 1;

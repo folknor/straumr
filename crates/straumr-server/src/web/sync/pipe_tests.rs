@@ -2,8 +2,6 @@ use super::*;
 use crate::{FinalStatus, Response};
 use futures_lite::{AsyncReadExt, future::or};
 
-const SOON: Duration = Duration::from_secs(5);
-
 /// The ends of a pipe that nobody runs a job for.
 fn bare(joins: Option<Owed>) -> (PipeWriter, Piped) {
     let (_, end) = async_channel::bounded(1);
@@ -77,7 +75,9 @@ fn small_pieces_gather_while_nobody_takes_them() {
     let reply = Reply::reader(Response::new(FinalStatus::OK), None, Pieces(tx));
     let mut reader = reply.into_reader().unwrap();
     for _ in 0..=BLOCK / PIECE {
-        asked.recv_timeout(SOON).unwrap();
+        asked
+            .recv_timeout(straumr_test_support::patience())
+            .unwrap();
     }
     // Nobody has taken it, so there is no room for the last one.
     assert_eq!(
@@ -139,7 +139,9 @@ fn a_worker_that_waits_for_room_hears_that_its_reader_is_gone() {
         seen.recv().unwrap();
         std::thread::sleep(Duration::from_millis(pause));
         drop(reader);
-        let ended = ended.recv_timeout(SOON).unwrap();
+        let ended = ended
+            .recv_timeout(straumr_test_support::patience())
+            .unwrap();
         assert_eq!(ended, Err(io::ErrorKind::BrokenPipe));
     }
 }
@@ -186,7 +188,7 @@ fn a_pipe_keeps_every_byte_in_its_place() {
                 // A body that hangs is one that failed.
                 let (tx, rx) = async_channel::bounded::<()>(1);
                 std::thread::spawn(move || {
-                    std::thread::sleep(2 * SOON);
+                    std::thread::sleep(2 * straumr_test_support::patience());
                     drop(tx);
                 });
                 let _over = rx.recv().await;

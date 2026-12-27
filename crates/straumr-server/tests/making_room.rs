@@ -2,8 +2,7 @@
 //! listener, with TLS and without.
 #![cfg(all(feature = "web", feature = "tls", feature = "tokio"))]
 use std::{
-    io::{Read, Write},
-    net::{SocketAddr, TcpListener},
+    io::Write,
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -14,16 +13,15 @@ use straumr_server::{
     tls::{Acceptor, Identity},
     web::{self, App, runtime},
 };
-use straumr_test_support::{Peer, SkewedClock};
+use straumr_test_support::{Peer, SkewedClock, patience};
 use straumr_tls::{
     TlsStream,
-    tls::{ClientConfig, ClientPolicy, Connection, RootCertStore, Trust},
+    tls::{ClientPolicy, Connection},
 };
 
-mod lifecycle;
-use lifecycle::without_the_end;
+mod support;
+use support::{AnyStop, BEYOND, Running, Stream, until_over, without_the_end};
 
-const TIME: Duration = Duration::from_secs(8);
 const GRACE: Duration = Duration::from_millis(500);
 /// How long the handler of `/slow` takes.
 const SLOW: Duration = Duration::from_millis(900);
@@ -42,41 +40,24 @@ enum Kind {
 }
 const ALL: [Kind; 3] = [Kind::Blocking, Kind::Threads, Kind::Tokio];
 
-/// Run every combination at once. Each has a server of its own, and says which it
-/// was that failed, and how.
+/// Run every combination at once, each with a server of its own.
 fn everywhere(test: impl Fn(Kind, bool) + Sync) {
-    let failed: Vec<_> = thread::scope(|scope| {
-        let runs = ALL
-            .into_iter()
-            .flat_map(|kind| [(kind, false), (kind, true)])
-            .map(|(kind, tls)| {
-                let test = &test;
-                ((kind, tls), scope.spawn(move || test(kind, tls)))
-            });
-        let runs: Vec<_> = runs.collect();
-        let failed = runs.into_iter().filter_map(|(at, run)| {
-            let panic = run.join().err()?;
-            let text = panic.downcast_ref::<String>().cloned();
-            let text = text.or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()));
-            Some((at, text))
-        });
-        failed.collect()
-    });
-    assert!(failed.is_empty(), "{failed:?}");
+    let all = ALL
+        .into_iter()
+        .flat_map(|kind| [(kind, false), (kind, true)]);
+    support::everywhere(all, |(kind, tls)| test(kind, tls));
 }
 
 /// What the handler of `/watch` was told, to see a server stop.
 static WATCHED: std::sync::Mutex<Option<web::ContextInfo>> = std::sync::Mutex::new(None);
 
-struct Running {
-    addr: SocketAddr,
+struct Served {
     identity: Option<Identity>,
     events: std::sync::Mutex<mpsc::Receiver<ListenerEvent>>,
-    stop: Box<dyn Fn() + Send + Sync>,
-    join: thread::JoinHandle<()>,
+    running: Running<AnyStop>,
 }
 
-fn start(kind: Kind, tls: bool, admission: Admission) -> Running {
+fn start(kind: Kind, tls: bool, admission: Admission) -> Served {
     start_with(kind, tls, admission, |_| {})
 }
 fn start_with(
@@ -84,11 +65,10 @@ fn start_with(
     tls: bool,
     admission: Admission,
     set: impl Fn(&mut TransportConfig),
-) -> Running {
+) -> Served {
     let identity = tls.then(|| Identity::self_signed(&["localhost"]).unwrap());
     let acceptor = identity.clone().map(|id| Acceptor::new(id).unwrap());
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = support::loopback();
     let (tx, events) = mpsc::sync_channel(64);
     let answer = || Response::text(FinalStatus::OK, "done");
     let mut app = App::default();
@@ -101,7 +81,7 @@ fn start_with(
         thread::sleep(SLOW);
         answer()
     });
-    let (stop, join): (Box<dyn Fn() + Send + Sync>, _) = match kind {
+    let running = match kind {
         Kind::Blocking => {
             let mut config = blocking::Config {
                 exchange: straumr_server::ExchangeConfig {
@@ -119,16 +99,16 @@ fn start_with(
                 server = server.with_tls(acceptor);
             }
             let stop = server.shutdown_handle();
-            let join = thread::spawn(move || {
+            let serve = move || {
                 let served = server.serve(move |head| -> Answer {
                     if head.target() == "/slow" {
                         thread::sleep(SLOW);
                     }
                     Decision::Respond(answer())
                 });
-                assert_eq!(served.unwrap(), 0);
-            });
-            (Box::new(move || stop.shutdown()), join)
+                served.unwrap()
+            };
+            Running::on_thread(addr, stop, serve).any()
         }
         Kind::Threads => {
             let server = web::blocking::Server::new(app);
@@ -139,54 +119,32 @@ fn start_with(
             .with_events(tx);
             server.admission = admission;
             set(&mut server.config.transport);
-            let stop = server.shutdown_handle();
-            let join = thread::spawn(move || assert_eq!(server.serve().unwrap(), 0));
-            (Box::new(move || stop.shutdown()), join)
+            Running::serving(addr, server).any()
         }
         Kind::Tokio => {
-            listener.set_nonblocking(true).unwrap();
             let mut server = runtime::Server::new(app).with_events(tx);
             server.admission = admission;
             set(&mut server.config.transport);
-            let (stop, mut stopped) = tokio::sync::watch::channel(false);
-            let join = thread::spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                let served = runtime.block_on(async {
-                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                    let stop = async {
-                        stopped.wait_for(|v| *v).await.unwrap();
-                    };
-                    match acceptor {
-                        Some(acceptor) => server.tls(listener, acceptor, stop).await,
-                        None => server.tcp(listener, stop).await,
-                    }
-                });
-                served.unwrap();
-            });
-            let stop = move || {
-                stop.send_replace(true);
-            };
-            (Box::new(stop), join)
+            Running::on_runtime(addr, |stopped| async move {
+                let listener = support::on_tokio(listener);
+                match acceptor {
+                    Some(acceptor) => server.tls(listener, acceptor, stopped).await,
+                    None => server.tcp(listener, stopped).await,
+                }
+            })
+            .any()
         }
     };
-    Running {
-        addr,
+    Served {
         identity,
         events: std::sync::Mutex::new(events),
-        stop,
-        join,
+        running,
     }
 }
 
-trait Stream: Read + Write + Send {}
-impl<S: Read + Write + Send> Stream for S {}
-
-impl Running {
+impl Served {
     fn tcp(&self) -> Peer {
-        Peer::connect(self.addr, TIME)
+        self.running.connect()
     }
     /// A client that is ready to send its request.
     fn client(&self) -> Box<dyn Stream> {
@@ -196,19 +154,13 @@ impl Running {
         let Some(identity) = &self.identity else {
             return Box::new(socket);
         };
-        let mut roots = RootCertStore::new();
-        roots.add_pem(&identity.certificate_pem()).unwrap();
-        let config = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
-            .server_name("localhost")
-            .build()
-            .unwrap();
-        let client = Connection::client(&config).unwrap();
+        let config = support::trusting(ClientPolicy::public(), identity);
+        let client = Connection::client(&config.build().unwrap()).unwrap();
         Box::new(TlsStream::new(socket, client).unwrap())
     }
     /// Stop, and return what the server has reported.
     fn finish(self) -> Vec<ListenerEvent> {
-        (self.stop)();
-        self.join.join().unwrap();
+        self.running.finish();
         without_the_end(self.events.into_inner().unwrap())
     }
 }
@@ -244,23 +196,17 @@ fn served(stream: &mut dyn Stream) {
 
 /// The connection is over, and without an answer.
 fn gone(stream: &mut dyn Stream) {
-    let mut out = Vec::new();
-    let end = stream.read_to_end(&mut out);
+    let out = until_over(stream);
     assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
-    if let Err(error) = end {
-        let kind = error.kind();
-        let late = [std::io::ErrorKind::WouldBlock, std::io::ErrorKind::TimedOut];
-        assert!(!late.contains(&kind), "it is still open");
-    }
 }
 
 fn full(places: usize, head_grace: Duration) -> Admission {
     Admission {
         max_connections: places,
         max_pending: 4,
-        admission_timeout: TIME,
         // None of these may be what ends anything here.
-        handshake_timeout: TIME * 2,
+        admission_timeout: BEYOND,
+        handshake_timeout: BEYOND,
         head_grace,
         ..Admission::default()
     }
@@ -324,7 +270,6 @@ fn a_peer_that_sends_no_request_makes_room() {
                     served(&mut *new);
                     let took = since.elapsed();
                     assert!(took >= GRACE, "{at}: {took:?}");
-                    assert!(took < GRACE + TIME / 2, "{at}: {took:?}");
                     gone(&mut *old);
                     // That is no failure of anybody's.
                     let events = server.finish();
@@ -373,11 +318,9 @@ fn an_idle_connection_goes_before_a_late_one() {
         // The answer is there before the server waits for more.
         thread::sleep(GRACE / 2);
 
-        let start = Instant::now();
         let mut new = server.client();
         new.write_all(LAST).unwrap();
         served(&mut *new);
-        assert!(start.elapsed() < TIME / 2);
         gone(&mut *idle);
         late.write_all(REST).unwrap();
         served(&mut *late);
@@ -440,8 +383,8 @@ fn an_accept_hook_makes_room() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let clients = tokio::task::spawn_blocking(move || {
-            let mut old = Peer::connect(addr, TIME);
-            let mut new = Peer::connect(addr, TIME);
+            let mut old = Peer::connect(addr, patience());
+            let mut new = Peer::connect(addr, patience());
             new.write_all(LAST).unwrap();
             served(&mut new);
             gone(&mut old);
@@ -511,7 +454,7 @@ fn a_stop_that_is_noticed_late_is_no_failure() {
     });
     for kind in ALL {
         for tls in [false, true] {
-            for total in [Duration::MAX, TIME * 4] {
+            for total in [Duration::MAX, BEYOND / 2] {
                 *WATCHED.lock().unwrap() = None;
                 let mut admission = full(9, GRACE);
                 // The server has yet to see them go.

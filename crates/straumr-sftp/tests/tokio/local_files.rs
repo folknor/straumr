@@ -104,7 +104,10 @@ async fn stuck<F: Future>(
         if ready && clock.waits(HOUR) {
             return future;
         }
-        assert!(begun.elapsed() < Duration::from_secs(20), "not there");
+        assert!(
+            begun.elapsed() < straumr_test_support::patience(),
+            "not there"
+        );
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
 }
@@ -254,7 +257,7 @@ fn a_step_without_a_thread_is_not_waited_for() {
         let download = sftp.download_file(&remote, &path, &options, &mut checkpoint);
         drop(stuck(&clock, download, || true).await);
         go.send(()).unwrap();
-        let ended = tokio::time::timeout(Duration::from_secs(20), blocking).await;
+        let ended = tokio::time::timeout(straumr_test_support::patience(), blocking).await;
         assert_eq!(ended.expect("a deadlock").unwrap(), 7);
     });
     drain(&runtime);

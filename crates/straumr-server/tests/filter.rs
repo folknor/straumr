@@ -18,12 +18,10 @@ use straumr_server::{
     BodyError, BodyLimit, FinalStatus, Method, Response, UsageError,
     web::{self, App, BodyFilter, Config, ContextInfo, NoWorker, Reply, Request, blocking::Server},
 };
-use straumr_test_support::{AskedClock, Peer};
+use straumr_test_support::{AskedClock, Peer, patience};
 
 #[path = "filter/sent_on.rs"]
 mod sent_on;
-
-const TIME: Duration = Duration::from_secs(10);
 
 fn unanswered() -> Response {
     panic!("the layer answers")
@@ -380,7 +378,7 @@ fn a_panic_below_the_filters_fails_the_body() {
             .unwrap();
         let mut out = Vec::new();
         peer.read_to_end(&mut out).unwrap();
-        assert_eq!(seen.recv_timeout(TIME), Ok((true, true)));
+        assert_eq!(seen.recv_timeout(patience()), Ok((true, true)));
         assert!(out.starts_with(b"HTTP/1.1 200 "));
         assert!(!out.ends_with(b"0\r\n\r\n"));
         finish();
@@ -437,7 +435,7 @@ fn a_writer_in_place_sends_nothing_once_it_says_too_much() {
     let mut out = Vec::new();
     peer.read_to_end(&mut out).unwrap();
     assert!(out.starts_with(b"HTTP/1.1 200 ") && out.ends_with(b"\r\n\r\n"));
-    for error in told.recv_timeout(TIME).unwrap() {
+    for error in told.recv_timeout(patience()).unwrap() {
         assert!(mismatched(&error.unwrap()));
     }
     finish();
@@ -468,7 +466,7 @@ fn a_writer_on_a_worker_hears_that_it_has_said_too_much() {
     let (mut peer, finish) = serve(app, false, Config::default());
     peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
         .unwrap();
-    assert!(told.recv_timeout(TIME).unwrap());
+    assert!(told.recv_timeout(patience()).unwrap());
     let mut out = Vec::new();
     peer.read_to_end(&mut out).unwrap();
     assert!(out.starts_with(b"HTTP/1.1 200 ") && out.ends_with(b"\r\n\r\n"));
@@ -514,7 +512,7 @@ fn a_silent_filter_does_not_keep_a_worker() {
         });
         let call = || block_on(app.call(request())).into_reader();
         let mut reader = call().unwrap();
-        started.recv_timeout(TIME).unwrap();
+        started.recv_timeout(patience()).unwrap();
         let busy = call().err().unwrap();
         assert!(busy.get_ref().unwrap().is::<NoWorker>());
         if kind == 2 {
@@ -525,7 +523,7 @@ fn a_silent_filter_does_not_keep_a_worker() {
         let failed = (kind == 2).then_some(reader);
         let start = Instant::now();
         while call().is_err() {
-            assert!(start.elapsed() < TIME, "the worker is still taken");
+            assert!(start.elapsed() < patience(), "the worker is still taken");
             thread::sleep(Duration::from_millis(1));
         }
         drop(failed);
@@ -557,7 +555,7 @@ fn a_silent_empty_body_does_not_keep_a_worker() {
         .unwrap();
     // It has ended, or was dropped before a slow thread got to start it.
     assert_ne!(
-        ended.recv_timeout(TIME),
+        ended.recv_timeout(patience()),
         Err(mpsc::RecvTimeoutError::Timeout)
     );
     let mut out = Vec::new();
@@ -579,7 +577,7 @@ fn a_head_does_not_wait_for_what_a_filter_takes_away() {
             let reply = Reply::writer(ok(), None, move |out| {
                 out.write_all(b"abc")?;
                 out.flush()?;
-                turn.recv_timeout(TIME)
+                turn.recv_timeout(patience())
                     .map_err(|_| io::Error::other("nobody saw the head"))?;
                 if fails {
                     return Err(io::Error::other("test failure"));
@@ -592,13 +590,8 @@ fn a_head_does_not_wait_for_what_a_filter_takes_away() {
         peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
             .unwrap();
         let mut out = Vec::new();
-        while !out.ends_with(b"\r\n\r\n") {
-            let mut byte = [0];
-            peer.read_exact(&mut byte).unwrap();
-            out.push(byte[0]);
-        }
+        straumr_test_support::read_head(&mut peer);
         seen.send(()).unwrap();
-        out.clear();
         peer.read_to_end(&mut out).unwrap();
         assert_eq!(out, if fails { &b""[..] } else { b"0\r\n\r\n" });
         finish();
@@ -608,7 +601,7 @@ fn a_head_does_not_wait_for_what_a_filter_takes_away() {
 /// A connection to the server, or to a driver that needs a worker.
 fn serve(app: App, server: bool, config: Config) -> (Peer, impl FnOnce()) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let peer = Peer::connect(listener.local_addr().unwrap(), TIME);
+    let peer = Peer::connect(listener.local_addr().unwrap(), patience());
     let mut stop = None;
     let task = if server {
         let mut server = Server::new(app).tcp(listener);
@@ -648,7 +641,7 @@ fn what_a_reader_gives_goes_out_before_it_is_asked_again() {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             if self.1 > 0 {
                 self.0
-                    .recv_timeout(TIME)
+                    .recv_timeout(patience())
                     .map_err(|_| io::Error::other("nobody saw it"))?;
             }
             self.1 += 1;
@@ -703,7 +696,7 @@ fn a_source_that_waits_after_its_last_byte_is_not_waited_for() {
             self.1 += 1;
             if self.1 == 3 {
                 self.0
-                    .recv_timeout(TIME)
+                    .recv_timeout(patience())
                     .map_err(|_| io::Error::other("nobody saw it"))?;
                 if self.3 {
                     return Err(io::Error::other("test failure"));

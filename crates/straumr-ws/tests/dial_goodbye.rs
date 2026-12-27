@@ -18,50 +18,26 @@ use straumr_http::{
     Connect, Duplex, ForwardProxy, PreparedForward, Protocol, Target, Transport, TransportRoute,
 };
 use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver, Route};
-use straumr_test_support::{HandClock, Peer};
+use straumr_test_support::{HandClock, Peer, patience, read_head};
+use straumr_test_tls::ServerCertificate;
 use straumr_tls::{
     TlsStream,
-    tls::{
-        Connection, Identity, ProtocolVersion, RootCertStore, ServerConfig, ServerPolicy,
-        SigningKey, Trust,
-    },
-    x509::{Certificate, Time, Validity},
+    tls::{Connection, ProtocolVersion, ServerConfig, ServerPolicy},
 };
 use straumr_ws::{
     AcceptPolicy, ClientHandshake, Connector, DialError, Dialer, Direct, ServerHandshake,
     TlsPolicy, blocking, tokio as ws,
 };
 
-const LIMIT: Duration = Duration::from_secs(20);
-const TIME: Duration = Duration::from_secs(10);
+const DIAL_TIME: Duration = Duration::from_secs(10);
 const REFUSAL: &[u8] = b"HTTP/1.1 401 No\r\nContent-Length: 0\r\n\r\n";
 const WRONG: &[u8] = b"HTTP/1.1 101 OK\r\nUpgrade: websocket\r\nConnection: upgrade\r\n\
     Sec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\n";
 
 fn identity(version: ProtocolVersion) -> (ServerConfig, TlsPolicy) {
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2044, 1, 1, 0, 0, 0),
-    );
-    let (cert, key) = Certificate::loopback_server(&validity, &["localhost"]).unwrap();
-    let chain = vec![cert.to_der().to_vec()];
-    let mut roots = RootCertStore::new();
-    roots.add_der(chain[0].clone()).unwrap();
-    let identity = Identity::new(chain, SigningKey::Ecdsa(key)).unwrap();
-    let config = ServerConfig::builder(ServerPolicy::public().versions(&[version]), identity);
-    (
-        config.build().unwrap(),
-        TlsPolicy::with_trust(Trust::roots(roots).unwrap()),
-    )
-}
-
-fn head(from: &mut impl Read) {
-    let mut head = Vec::new();
-    while !head.ends_with(b"\r\n\r\n") {
-        let mut byte = [0];
-        from.read_exact(&mut byte).unwrap();
-        head.push(byte[0]);
-    }
+    let own = ServerCertificate::loopback(&["localhost"]);
+    let config = ServerConfig::builder(ServerPolicy::public().versions(&[version]), own.identity());
+    (config.build().unwrap(), TlsPolicy::with_trust(own.trust()))
 }
 
 /// Reads to the end. Whether that was announced.
@@ -105,7 +81,7 @@ impl AsyncRead for Waits {
     ) -> Poll<io::Result<usize>> {
         let read = Pin::new(&mut self.0).poll_read(cx, buf);
         if read.is_pending() {
-            self.1.advance(TIME);
+            self.1.advance(DIAL_TIME);
         }
         read
     }
@@ -163,10 +139,10 @@ fn a_server_over_tls_hears_that_the_end_is_meant() {
             let port = listener.local_addr().unwrap().port();
             let (asked, waits) = tokio::sync::oneshot::channel();
             let peer = thread::spawn(move || {
-                let socket = Peer::accept(&listener, LIMIT);
+                let socket = Peer::accept(&listener, patience());
                 let mut tls = TlsStream::new(socket, Connection::server(&server)).unwrap();
                 if end != End::Misled {
-                    head(&mut tls);
+                    read_head(&mut tls);
                 }
                 match end {
                     End::Refused => tls.write_all(REFUSAL).unwrap(),
@@ -184,7 +160,7 @@ fn a_server_over_tls_hears_that_the_end_is_meant() {
             };
             let dialer = Dialer::new()
                 .with_connector(connector)
-                .with_timeout(TIME)
+                .with_timeout(DIAL_TIME)
                 .with_clock(clock.handle());
             let url = format!("wss://localhost:{port}/");
             let request = ClientHandshake::template();
@@ -231,12 +207,12 @@ fn both_ends_of_a_tunnel_hear_that_the_end_is_meant() {
     );
     let peer = thread::spawn(move || {
         [(); 2].map(|()| {
-            let socket = Peer::accept(&listener, LIMIT);
+            let socket = Peer::accept(&listener, patience());
             let mut outer = TlsStream::new(socket, Connection::server(&server)).unwrap();
-            head(&mut outer);
+            read_head(&mut outer);
             outer.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
             let mut inner = TlsStream::new(&mut outer, Connection::server(&server)).unwrap();
-            head(&mut inner);
+            read_head(&mut inner);
             inner.write_all(REFUSAL).unwrap();
             let told = announced(&mut inner);
             (told, announced(&mut outer))
@@ -343,7 +319,7 @@ impl AsyncRead for Line {
                 let accepted = AcceptPolicy::new().check(&request).unwrap();
                 accepted.write_response(&mut self.reply);
                 if self.then == Then::OpensLate {
-                    self.clock.slip(TIME);
+                    self.clock.slip(DIAL_TIME);
                 }
             }
             _ => {
@@ -484,7 +460,7 @@ fn given(then: Then, closing: Closing, forwards: bool) -> Given {
     };
     let dialer = Dialer::new()
         .with_connector(Arc::new(lines))
-        .with_timeout(TIME)
+        .with_timeout(DIAL_TIME)
         .with_clock(clock.handle());
     Given {
         dialer,
@@ -522,7 +498,7 @@ fn whoever_waits_in_vain_tries_once_to_close_and_wakes_nobody() {
             }
             assert!(given.seen.events.lock().unwrap().is_empty(), "{case}");
             if time_is_up {
-                given.clock.advance(TIME);
+                given.clock.advance(DIAL_TIME);
                 assert!(woken.0.load(SeqCst), "{case}: asleep");
                 let Poll::Ready(done) = dial.as_mut().poll(&mut cx) else {
                     panic!("{case}: it waits");

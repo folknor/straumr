@@ -112,7 +112,7 @@ fn drivers_reject_bad_name_and_dates() {
     for (name, year) in [
         ("other.example", 2030),
         ("localhost", 2023),
-        ("localhost", 2046),
+        ("localhost", 2050),
     ] {
         let (_, cfg, roots) = local();
         let mut server = Connection::server(&cfg);
@@ -179,12 +179,9 @@ fn drivers_tell_certificate_failures_apart() {
             AlertDescription, CertificatePolicy, CertificateReason, Error, ReferenceName,
             SigningKey,
         },
-        x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
+        x509::{CertSigner, Certificate, DistinguishedName, Time},
     };
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2045, 1, 1, 0, 0, 0),
-    );
+    let validity = crate::support::dates::validity();
     let ca_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
     let ca_name = DistinguishedName::common_name("test CA");
     let ca_signer = CertSigner::Ecdsa(&ca_key);
@@ -238,7 +235,7 @@ fn drivers_tell_certificate_failures_apart() {
                 &issued,
                 ca_roots.clone(),
                 "localhost",
-                2046,
+                2050,
                 CertificateReason::Expired,
                 AlertDescription::CertificateExpired,
             ),

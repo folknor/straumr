@@ -29,9 +29,9 @@ use straumr_server::{
     blocking::{self, Decision, Stream},
     web::{self, App, BodyFilter, Config, ContextInfo, Reply, Request, multipart::Limits, runtime},
 };
-use straumr_test_support::{AskedClock, Peer};
+use straumr_test_support::{AskedClock, Peer, patience};
 
-mod lifecycle;
+mod support;
 
 #[path = "failures/body_errors.rs"]
 mod body_errors;
@@ -43,9 +43,8 @@ mod deadlines;
 #[path = "failures/tls_errors.rs"]
 mod tls_errors;
 
-use lifecycle::{End, split, without_the_end};
+use support::{BEYOND, End, Running, split, without_the_end};
 
-const TIME: Duration = Duration::from_secs(10);
 const SHORT: Duration = Duration::from_millis(150);
 
 fn ok() -> Response {
@@ -53,55 +52,36 @@ fn ok() -> Response {
 }
 
 /// Serve on threads or on Tokio until `client` is done, with the events.
-fn serve<T: Send + 'static>(
+fn serve<T>(
     tokio: bool,
     app: App,
     config: impl FnOnce(&mut Config),
-    client: impl FnOnce(SocketAddr) -> T + Send + 'static,
+    client: impl FnOnce(SocketAddr) -> T,
 ) -> (T, Vec<ListenerEvent>) {
     let (tx, events) = mpsc::sync_channel(64);
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let done = if tokio {
+    let (listener, addr) = support::loopback();
+    let running = if tokio {
         let mut server = runtime::Server::new(app).with_events(tx);
         config(&mut server.config);
-        listener.set_nonblocking(true).unwrap();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-            let (stop, stopped) = tokio::sync::oneshot::channel();
-            let client = tokio::task::spawn_blocking(move || {
-                let done = client(addr);
-                stop.send(()).unwrap();
-                done
-            });
-            server
-                .tcp(listener, async { stopped.await.unwrap() })
-                .await
-                .unwrap();
-            client.await.unwrap()
+        Running::on_runtime(addr, |stopped| async move {
+            server.tcp(support::on_tokio(listener), stopped).await
         })
+        .any()
     } else {
         let mut server = web::blocking::Server::new(app)
             .tcp(listener)
             .with_events(tx);
         config(&mut server.config);
-        let stop = server.shutdown_handle();
-        let serving = thread::spawn(move || server.serve());
-        let done = client(addr);
-        stop.shutdown();
-        assert_eq!(serving.join().unwrap().unwrap(), 0);
-        done
+        Running::serving(addr, server).any()
     };
-    // It ends, so the channel is closed.
+    let done = client(addr);
+    running.finish();
+    // It has ended, so the channel is closed.
     (done, without_the_end(events))
 }
 
 fn connect(addr: SocketAddr) -> Peer {
-    Peer::connect(addr, TIME)
+    Peer::connect(addr, patience())
 }
 fn ask(addr: SocketAddr, wire: &[u8], stay: bool) -> String {
     let mut peer = connect(addr);
@@ -575,7 +555,7 @@ fn a_producer_does_not_hide_that_the_client_left() {
             peer.read_exact(&mut [0; 9]).unwrap();
             // Unread data makes this a reset.
             drop(peer);
-            let first = lifecycle::next(&events, TIME);
+            let first = support::next(&events);
             let failed = failures(vec![first]);
             assert_eq!(
                 (failed[0].0, failed[0].1),
@@ -713,13 +693,13 @@ fn a_late_panic_of_a_worker_still_reaches_the_channel() {
     assert!(events.try_recv().is_err());
     release.send(()).unwrap();
     assert!(matches!(
-        events.recv_timeout(TIME).unwrap(),
+        events.recv_timeout(patience()).unwrap(),
         ListenerEvent::Panicked {
             phase: Phase::Handler,
             ..
         }
     ));
-    let end = events.recv_timeout(TIME);
+    let end = events.recv_timeout(patience());
     assert!(matches!(end, Err(mpsc::RecvTimeoutError::Disconnected)));
 }
 
@@ -757,9 +737,9 @@ fn a_panic_of_an_upgrade_is_reported_wherever_its_stream_is() {
             b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n",
         )
         .unwrap();
-        let stream = lent.recv_timeout(TIME).unwrap();
+        let stream = lent.recv_timeout(patience()).unwrap();
         assert!(matches!(
-            lifecycle::next(&events, TIME),
+            support::next(&events),
             ListenerEvent::Panicked {
                 id: 1..,
                 phase: Phase::Upgrade,
@@ -785,7 +765,7 @@ fn a_fatal_accept_error_is_told_before_the_drain_ends() {
         let mut app = App::default();
         app.blocking_route(Method::GET, "/", BodyLimit(0), move |_| {
             started.send(()).unwrap();
-            finished.lock().unwrap().recv_timeout(TIME).unwrap();
+            finished.lock().unwrap().recv_timeout(patience()).unwrap();
             ok()
         });
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -802,26 +782,26 @@ fn a_fatal_accept_error_is_told_before_the_drain_ends() {
                 rt.block_on(async {
                     let listener = tokio::net::TcpListener::from_std(listener).unwrap();
                     let mut server = runtime::Server::new(app).with_events(tx);
-                    server.admission.drain_timeout = TIME;
+                    server.admission.drain_timeout = BEYOND;
                     server.tcp(listener, std::future::pending()).await
                 })
             } else {
                 let mut server = web::blocking::Server::new(app)
                     .tcp(listener)
                     .with_events(tx);
-                server.admission.drain_timeout = TIME;
+                server.admission.drain_timeout = BEYOND;
                 server.serve().map(drop)
             }
         });
         let mut peer = connect(addr);
         peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
             .unwrap();
-        running.recv_timeout(TIME).unwrap();
+        running.recv_timeout(patience()).unwrap();
         // A listener that was shut down is none any more, and accepts nothing.
         socket2::SockRef::from(&handle)
             .shutdown(Shutdown::Both)
             .unwrap();
-        let event = lifecycle::next(&events, TIME);
+        let event = support::next(&events);
         assert!(
             matches!(
                 event,
@@ -885,7 +865,7 @@ fn a_broken_listener_leaves_the_others_serving() {
             socket2::SockRef::from(handle)
                 .shutdown(Shutdown::Both)
                 .unwrap();
-            let event = lifecycle::next(&events, TIME);
+            let event = support::next(&events);
             assert!(
                 matches!(event, ListenerEvent::AcceptFailed { listener, .. } if listener == index),
                 "{event:?}"
@@ -946,7 +926,7 @@ fn what_ends_an_upload_names_its_phase() {
                 .with_events(tx);
             let stop = server.shutdown_handle();
             let serving = thread::spawn(move || server.serve().unwrap());
-            reading.recv_timeout(TIME).unwrap();
+            reading.recv_timeout(patience()).unwrap();
             thread::sleep(SHORT);
             stop.abort();
             serving.join().unwrap();
@@ -957,7 +937,7 @@ fn what_ends_an_upload_names_its_phase() {
             (failed[0].0, failed[0].1)
         };
         assert_eq!(failed, expected);
-        let end = events.recv_timeout(TIME);
+        let end = events.recv_timeout(patience());
         assert!(matches!(end, Err(mpsc::RecvTimeoutError::Disconnected)));
     }
 }
@@ -1012,15 +992,15 @@ fn a_body_of_an_inner_app_is_reported_for_the_connection() {
     )
     .unwrap();
     // Nobody would run it for a reader that has left.
-    running.recv_timeout(TIME).unwrap();
+    running.recv_timeout(patience()).unwrap();
     // The reader is told of the panic if it asks, and the channel if it goes.
     drop(kept.recv().unwrap());
-    let event = reports.recv_timeout(TIME).unwrap();
+    let event = reports.recv_timeout(patience()).unwrap();
     assert!(
         matches!(event, ListenerEvent::Panicked { id: 7, .. }),
         "{event:?}"
     );
-    let end = reports.recv_timeout(TIME);
+    let end = reports.recv_timeout(patience());
     assert!(matches!(end, Err(mpsc::RecvTimeoutError::Disconnected)));
 }
 
@@ -1109,7 +1089,7 @@ fn what_finds_no_room_is_counted_on_tokio_too() {
         let stop = async { client.await.unwrap() };
         server.tcp(listener, stop).await.unwrap();
     });
-    assert!(start.elapsed() < TIME);
+    assert!(start.elapsed() < patience());
     // Three failures, and that the server stops and has drained.
     assert_eq!(stats.dropped_events(), 5);
     let told: Vec<_> = events.iter().collect();
@@ -1170,7 +1150,7 @@ fn a_listener_that_panics_takes_no_parked_session_along() {
         .map(|_| {
             let mut peer = connect(address);
             peer.write_all(upgrade).unwrap();
-            parks.recv_timeout(TIME).unwrap();
+            parks.recv_timeout(patience()).unwrap();
             peer
         })
         .collect();
@@ -1180,7 +1160,7 @@ fn a_listener_that_panics_takes_no_parked_session_along() {
     // It wakes the listener, which asks for the time.
     let _another = connect(address);
     assert!(serving.join().is_err());
-    assert_eq!(stop.wait(TIME), 0);
+    assert_eq!(stop.wait(patience()), 0);
     let (told, end) = split(events.try_iter());
     assert_eq!(end, [End::Forced]);
     let mut told: Vec<_> = told

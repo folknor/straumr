@@ -5,7 +5,7 @@ use std::{
     net::{SocketAddr, TcpListener},
     process::Stdio,
     sync::mpsc,
-    thread::{self, JoinHandle},
+    thread,
     time::{Duration, Instant},
 };
 use straumr_server::{
@@ -14,7 +14,7 @@ use straumr_server::{
     tls::{Acceptor, Identity, Info},
     web::{self, App, ContextInfo, Reply, runtime},
 };
-use straumr_test_support::Peer;
+use straumr_test_support::{Peer, patience};
 use straumr_tls::{
     TlsStream,
     tls::{
@@ -25,7 +25,8 @@ use straumr_tls::{
 };
 use straumr_ws::ServerHandshake;
 
-mod lifecycle;
+mod support;
+use support::{AnyStop, BEYOND, PROMPT, Running};
 
 #[path = "tls/identities.rs"]
 mod identities;
@@ -34,7 +35,6 @@ mod interop;
 #[path = "tls/sessions.rs"]
 mod sessions;
 
-const TIME: Duration = Duration::from_secs(5);
 const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
 const LAST: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
 type Answer = Decision<fn(Result<Vec<u8>, BodyError>) -> Response>;
@@ -74,27 +74,6 @@ enum Kind {
 const ALL: [Kind; 3] = [Kind::Blocking, Kind::Tokio, Kind::Threads];
 /// Those that serve an `App`.
 const APPS: [Kind; 2] = [Kind::Tokio, Kind::Threads];
-
-struct Running {
-    addr: SocketAddr,
-    stop: Box<dyn Fn()>,
-    join: JoinHandle<()>,
-}
-impl Running {
-    /// Stop and require a prompt end.
-    fn finish(self) {
-        (self.stop)();
-        self.ended();
-    }
-    fn ended(self) {
-        let start = Instant::now();
-        while !self.join.is_finished() {
-            assert!(start.elapsed() < Duration::from_secs(2), "slow shutdown");
-            thread::sleep(Duration::from_millis(5));
-        }
-        self.join.join().unwrap();
-    }
-}
 
 fn app() -> App {
     let mut app = App::default();
@@ -170,7 +149,12 @@ fn echo_blocking(up: web::Upgraded<web::blocking::Stream>) -> io::Result<()> {
     ws.get_mut().close()
 }
 
-fn start(kind: Kind, acceptor: Acceptor, handshake: Duration, connections: usize) -> Running {
+fn start(
+    kind: Kind,
+    acceptor: Acceptor,
+    handshake: Duration,
+    connections: usize,
+) -> Running<AnyStop> {
     telling(kind, acceptor, handshake, connections).0
 }
 
@@ -180,7 +164,7 @@ fn telling(
     acceptor: Acceptor,
     handshake: Duration,
     connections: usize,
-) -> (Running, mpsc::Receiver<ListenerEvent>) {
+) -> (Running<AnyStop>, mpsc::Receiver<ListenerEvent>) {
     let (tx, events) = mpsc::sync_channel(32);
     let running = match kind {
         Kind::Blocking => {
@@ -203,24 +187,19 @@ fn telling(
                 .with_tls(acceptor);
             let addr = server.local_addr().unwrap();
             let stop = server.shutdown_handle();
-            let join = thread::spawn(move || {
+            let serve = move || {
                 let left = server.serve_with_context(|_, ctx| -> ContextAnswer {
                     Decision::Respond(Response::text(
                         straumr_server::FinalStatus::OK,
                         &describe(ctx.tls()),
                     ))
                 });
-                assert_eq!(left.unwrap(), 0);
-            });
-            Running {
-                addr,
-                stop: Box::new(move || stop.shutdown()),
-                join,
-            }
+                left.unwrap()
+            };
+            Running::on_thread(addr, stop, serve).any()
         }
         Kind::Threads => {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
+            let (listener, addr) = support::loopback();
             let mut app = app();
             app.blocking_route(straumr_server::Method::GET, "/wss", BodyLimit(0), |req| {
                 Reply::takeover(switch(&req), echo_blocking)
@@ -231,19 +210,10 @@ fn telling(
             server.admission.handshake_timeout = handshake;
             server.admission.max_connections = connections;
             server.admission.max_pending = 1;
-            let stop = server.shutdown_handle();
-            let join = thread::spawn(move || assert_eq!(server.serve().unwrap(), 0));
-            Running {
-                addr,
-                stop: Box::new(move || stop.shutdown()),
-                join,
-            }
+            Running::serving(addr, server).any()
         }
         Kind::Tokio => {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let (stop, mut stopped) = tokio::sync::watch::channel(false);
+            let (listener, addr) = support::loopback();
             let mut app = app();
             app.route(
                 straumr_server::Method::GET,
@@ -255,27 +225,11 @@ fn telling(
             server.admission.handshake_timeout = handshake;
             server.admission.max_connections = connections;
             server.admission.max_pending = 1;
-            let join = thread::spawn(move || {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap()
-                    .block_on(async {
-                        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                        let stop = async {
-                            stopped.wait_for(|v| *v).await.unwrap();
-                        };
-                        server.tls(listener, acceptor, stop).await
-                    })
-                    .unwrap();
-            });
-            Running {
-                addr,
-                stop: Box::new(move || {
-                    stop.send_replace(true);
-                }),
-                join,
-            }
+            Running::on_runtime(addr, |stopped| async move {
+                let listener = support::on_tokio(listener);
+                server.tls(listener, acceptor, stopped).await
+            })
+            .any()
         }
     };
     (running, events)
@@ -298,13 +252,7 @@ async fn echo(up: web::Upgraded<runtime::Stream>) -> io::Result<()> {
 }
 
 fn trust(identity: &Identity) -> ClientConfigBuilder {
-    trust_under(ClientPolicy::public(), identity)
-}
-
-fn trust_under(policy: ClientPolicy, identity: &Identity) -> ClientConfigBuilder {
-    let mut roots = RootCertStore::new();
-    roots.add_pem(&identity.certificate_pem()).unwrap();
-    ClientConfig::builder(policy, Trust::roots(roots).unwrap()).server_name("localhost")
+    support::trusting(ClientPolicy::public(), identity)
 }
 
 /// A client for this version alone.
@@ -313,7 +261,7 @@ fn only(version: straumr_tls::tls::ProtocolVersion) -> ClientPolicy {
 }
 
 fn tcp(addr: SocketAddr) -> Peer {
-    Peer::connect(addr, TIME)
+    Peer::connect(addr, patience())
 }
 
 #[expect(
@@ -358,8 +306,8 @@ fn custom_alpn_respects_membership_and_server_order() {
             .unwrap();
         for kind in APPS {
             let acceptor = Acceptor::with_config(&config).unwrap();
-            let server = start(kind, acceptor.clone(), TIME, 8);
-            let client = trust_under(only(TLSv1_3), &id).alpn(vec![h2.clone(), h1.clone()]);
+            let server = start(kind, acceptor.clone(), BEYOND, 8);
+            let client = support::trusting(only(TLSv1_3), &id).alpn(vec![h2.clone(), h1.clone()]);
             let mut stream = connect(server.addr, client).unwrap();
             assert_eq!(
                 stream.connection().alpn_selected(),
@@ -372,7 +320,7 @@ fn custom_alpn_respects_membership_and_server_order() {
 
             // A new certificate does not change what is offered.
             acceptor.set_identity(id.clone()).unwrap();
-            let only_h2 = trust_under(only(TLSv1_3), &id).alpn(vec![h2.clone()]);
+            let only_h2 = support::trusting(only(TLSv1_3), &id).alpn(vec![h2.clone()]);
             let opened = connect(server.addr, only_h2);
             if allows_h2 {
                 assert_eq!(
@@ -401,7 +349,7 @@ fn a_client_that_leaves_with_its_goodbye_has_not_failed() {
     let mut told = Vec::new();
     for kind in ALL {
         let id = identity();
-        let (server, events) = telling(kind, Acceptor::new(id.clone()).unwrap(), TIME, 32);
+        let (server, events) = telling(kind, Acceptor::new(id.clone()).unwrap(), BEYOND, 32);
         for (version, alpn) in [(TLSv1_2, &h1), (TLSv1_3, &h1), (TLSv1_3, &h2)] {
             if kind == Kind::Blocking && alpn == &h2 {
                 continue;
@@ -414,7 +362,7 @@ fn a_client_that_leaves_with_its_goodbye_has_not_failed() {
             };
             for &reset in resets {
                 for _ in 0..4 {
-                    let client = trust_under(only(version), &id).alpn(vec![alpn.clone()]);
+                    let client = support::trusting(only(version), &id).alpn(vec![alpn.clone()]);
                     let mut peer = connect(server.addr, client).unwrap();
                     if alpn == &h2 {
                         let hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0";
@@ -451,7 +399,7 @@ fn a_client_that_leaves_with_its_goodbye_has_not_failed() {
         }
         server.finish();
         told.extend(
-            lifecycle::without_the_end(events)
+            support::without_the_end(events)
                 .iter()
                 .map(|event| format!("{kind:?}, late: {event:?}")),
         );
@@ -463,7 +411,7 @@ fn a_client_that_leaves_with_its_goodbye_has_not_failed() {
 fn versions_names_alpn_and_clean_close() {
     for kind in ALL {
         let id = identity();
-        let server = start(kind, Acceptor::new(id.clone()).unwrap(), TIME, 8);
+        let server = start(kind, Acceptor::new(id.clone()).unwrap(), BEYOND, 8);
         let (h1, h2) = (b"http/1.1".to_vec(), b"h2".to_vec());
         let both = vec![h2.clone(), h1.clone()];
         for (version, alpn) in [
@@ -474,7 +422,7 @@ fn versions_names_alpn_and_clean_close() {
         ] {
             let mut s = connect(
                 server.addr,
-                trust_under(only(version), &id).alpn(alpn.clone()),
+                support::trusting(only(version), &id).alpn(alpn.clone()),
             )
             .unwrap();
             // The web servers speak HTTP/2, on TLS 1.3 alone.
@@ -503,7 +451,7 @@ fn versions_names_alpn_and_clean_close() {
             assert!(rest.ends_with(&want), "{rest}");
         }
         // Without a common protocol there is no HTTP/1.1 fallback.
-        let client = trust_under(only(TLSv1_2), &id).alpn(vec![h2]);
+        let client = support::trusting(only(TLSv1_2), &id).alpn(vec![h2]);
         let error = connect(server.addr, client).err().unwrap();
         assert_eq!(
             straumr_tls::tls::Error::of(&error).and_then(straumr_tls::tls::Error::peer_alert),
@@ -521,13 +469,13 @@ fn a_retry_is_reported_and_p256_alone_is_refused() {
     use straumr_tls::tls::NamedGroup::{Secp256r1, Secp384r1};
     for kind in ALL {
         let id = identity();
-        let server = start(kind, Acceptor::new(id.clone()).unwrap(), TIME, 8);
+        let server = start(kind, Acceptor::new(id.clone()).unwrap(), BEYOND, 8);
         // It has a key for P-384, which the server would take, and none for what it prefers.
         let policy = ClientPolicy::public().first_shares(&[Secp384r1]);
-        let classic = trust_under(policy, &id);
+        let classic = support::trusting(policy, &id);
         let mut s = connect(server.addr, classic).unwrap();
         assert!(ask(&mut s).contains("group=X25519MLKEM768(retried) "));
-        let old = trust_under(
+        let old = support::trusting(
             ClientPolicy::public().key_exchange_groups(&[Secp256r1]),
             &id,
         );
@@ -548,15 +496,15 @@ fn a_private_acceptor_serves_private_clients() {
     use straumr_tls::tls::{Error, NamedGroup};
     for kind in ALL {
         let id = identity();
-        let server = start(kind, Acceptor::private(id.clone()).unwrap(), TIME, 8);
-        let ours = trust_under(ClientPolicy::private(), &id);
+        let server = start(kind, Acceptor::private(id.clone()).unwrap(), BEYOND, 8);
+        let ours = support::trusting(ClientPolicy::private(), &id);
         let mut s = connect(server.addr, ours).unwrap();
         assert!(ask(&mut s).contains("group=X25519MLKEM768 "));
         // The public profile has what it asks for, too.
         ask(&mut connect(server.addr, trust(&id)).unwrap());
         let classic = [NamedGroup::Secp384r1, NamedGroup::X25519];
         for policy in [only(TLSv1_2), only(TLSv1_3).key_exchange_groups(&classic)] {
-            let error = connect(server.addr, trust_under(policy, &id))
+            let error = connect(server.addr, support::trusting(policy, &id))
                 .err()
                 .unwrap();
             assert!(Error::of(&error).unwrap().peer_alert().is_some());
@@ -614,7 +562,7 @@ fn stalled_dripping_and_garbage_handshakes() {
 fn handshakes_hold_an_admission_slot() {
     let id = identity();
     for kind in APPS {
-        let server = start(kind, Acceptor::new(id.clone()).unwrap(), TIME, 1);
+        let server = start(kind, Acceptor::new(id.clone()).unwrap(), BEYOND, 1);
         let stalled = tcp(server.addr);
         thread::sleep(Duration::from_millis(50));
         let waiting = {
@@ -656,9 +604,9 @@ fn handshakes_hold_an_admission_slot() {
         thread::sleep(Duration::from_millis(5));
     }
     assert!(connect(addr, trust(&id)).is_err());
-    let rejected = lifecycle::next(&events, TIME);
+    let rejected = support::next(&events);
     assert!(matches!(rejected, ListenerEvent::Rejected { .. }));
-    match lifecycle::next(&events, TIME) {
+    match support::next(&events) {
         ListenerEvent::Failure { phase, error, .. } => {
             assert_eq!(phase, Phase::Handshake);
             assert_eq!(error.kind(), ErrorKind::TimedOut);
@@ -726,7 +674,7 @@ fn a_connection_budget_that_ends_a_handshake_is_named() {
             )
         };
         let _silent = tcp(addr);
-        match lifecycle::next(&events, TIME) {
+        match support::next(&events) {
             ListenerEvent::Failure { phase, cause, .. } => {
                 assert_eq!(phase, Phase::Connection);
                 let expired = straumr_server::Cancelled::ConnectionDeadline;
@@ -743,20 +691,23 @@ fn a_connection_budget_that_ends_a_handshake_is_named() {
 fn shutdown_ends_handshakes_and_says_goodbye_to_idle_peers() {
     for kind in ALL {
         let id = identity();
-        let server = start(kind, Acceptor::new(id.clone()).unwrap(), TIME, 8);
+        let server = start(kind, Acceptor::new(id.clone()).unwrap(), BEYOND, 8);
         let mut partial = tcp(server.addr);
         partial.write_all(&[22, 3, 1, 1, 0, 1]).unwrap();
         let mut idle = connect(server.addr, trust(&id)).unwrap();
         ask(&mut idle);
         let mut fresh = connect(server.addr, trust(&id)).unwrap();
         thread::sleep(Duration::from_millis(50));
-        (server.stop)();
+        let stopped = Instant::now();
+        server.stop();
         for peer in [&mut idle, &mut fresh] {
             assert_eq!(peer.read(&mut [0; 8]).unwrap(), 0, "{kind:?}");
             assert!(peer.connection().received_close_notify());
         }
-        server.ended();
-        drop(partial.read(&mut [0; 8]));
+        assert_eq!(server.ended(), 0);
+        // Perhaps with an alert.
+        let _last = support::until_over(&mut partial);
+        assert!(stopped.elapsed() < PROMPT, "{kind:?}");
     }
 }
 
@@ -764,7 +715,7 @@ fn shutdown_ends_handshakes_and_says_goodbye_to_idle_peers() {
 fn abandoned_response_has_no_close_notify() {
     for kind in APPS {
         let id = identity();
-        let server = start(kind, Acceptor::new(id.clone()).unwrap(), TIME, 8);
+        let server = start(kind, Acceptor::new(id.clone()).unwrap(), BEYOND, 8);
         let mut s = connect(server.addr, trust(&id)).unwrap();
         s.write_all(b"GET /broken HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .unwrap();
@@ -819,20 +770,20 @@ fn truncated_upload_and_disconnects() {
     s.write_all(head).unwrap();
     s.write_all(b"ab").unwrap();
     drop(s);
-    assert_eq!(seen.recv_timeout(TIME).unwrap(), "UnexpectedEof");
+    assert_eq!(seen.recv_timeout(patience()).unwrap(), "UnexpectedEof");
 
     // Both a goodbye and a bare FIN cancel the wait.
     for clean in [true, false] {
         let mut s = connect(addr, trust(&id)).unwrap();
         s.write_all(head).unwrap();
         s.write_all(b"abc").unwrap();
-        assert_eq!(seen.recv_timeout(TIME).unwrap(), "started");
+        assert_eq!(seen.recv_timeout(patience()).unwrap(), "started");
         if clean {
             s.close().unwrap();
         } else {
             s.get_mut().shutdown(std::net::Shutdown::Write).unwrap();
         }
-        assert_eq!(seen.recv_timeout(TIME).unwrap(), "waited false");
+        assert_eq!(seen.recv_timeout(patience()).unwrap(), "waited false");
         let mut out = Vec::new();
         drop(s.read_to_end(&mut out));
         assert!(out.is_empty());
@@ -843,13 +794,13 @@ fn truncated_upload_and_disconnects() {
     let mut s = connect(addr, trust(&id)).unwrap();
     s.write_all(head).unwrap();
     s.write_all(b"abc").unwrap();
-    assert_eq!(seen.recv_timeout(TIME).unwrap(), "started");
+    assert_eq!(seen.recv_timeout(patience()).unwrap(), "started");
     s.request_key_update().unwrap();
     s.write_all(&[b'x'; 40000]).unwrap();
     s.request_key_update().unwrap();
     let mut out = Vec::new();
     s.read_to_end(&mut out).unwrap();
-    assert_eq!(seen.recv_timeout(TIME).unwrap(), "waited true");
+    assert_eq!(seen.recv_timeout(patience()).unwrap(), "waited true");
     assert!(out.ends_with(b"\r\n\r\nabc"));
     stop.shutdown();
     assert_eq!(join.join().unwrap().unwrap(), 0);
@@ -861,15 +812,12 @@ fn client_certificates_reach_the_handler() {
         ec::{CurveId, EcdsaPrivateKey},
         rng::OsRng,
     };
-    use straumr_tls::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
+    use straumr_tls::x509::{CertSigner, Certificate, DistinguishedName};
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
     let cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&key),
         &DistinguishedName::common_name("client"),
-        &Validity::new(
-            Time::utc(2024, 1, 1, 0, 0, 0),
-            Time::utc(2045, 1, 1, 0, 0, 0),
-        ),
+        &straumr_test_tls::validity(),
         1,
         false,
         &["client"],
@@ -886,12 +834,12 @@ fn client_certificates_reach_the_handler() {
             .build()
             .unwrap();
         let acceptor = Acceptor::with_config(&config).unwrap();
-        let server = start(kind, acceptor, TIME, 8);
+        let server = start(kind, acceptor, BEYOND, 8);
         for version in [TLSv1_2, TLSv1_3] {
-            let config = trust_under(only(version), &id).identity(own.clone());
+            let config = support::trusting(only(version), &id).identity(own.clone());
             let out = ask(&mut connect(server.addr, config).unwrap());
             assert!(out.contains("certs=1"), "{out}");
-            let anonymous = connect(server.addr, trust_under(only(version), &id));
+            let anonymous = connect(server.addr, support::trusting(only(version), &id));
             // A TLS 1.3 client learns of the refusal with its first read.
             let refused = anonymous.and_then(|mut s| {
                 s.write_all(GET)?;

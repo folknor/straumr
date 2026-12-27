@@ -5,7 +5,10 @@
 //! read. The turn cannot be taken from it, since the answer to the password may lie in the
 //! socket already. So whoever waits for the turn polls the attempt. What comes of the route is
 //! its own caller's all the same.
-use crate::logins::{Helped, Turn};
+use crate::{
+    locks::JobLock,
+    logins::{Helped, Turn},
+};
 use std::{
     any::Any,
     future::Future,
@@ -14,17 +17,14 @@ use std::{
     sync::{Arc, Weak},
     task::{Context, Poll, Wake, Waker},
 };
-use straumr_base::{
-    Lock,
-    panics::{Contained, discard, wake_all},
-};
+use straumr_base::panics::{Contained, discard, wake_all, waker_of};
 
 type Work<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
 /// It is polled by one at a time, with a waker of its own. The lock is held neither for that
 /// nor when any of it is dropped, and no other lock is taken with it.
 struct Job<T> {
-    state: Lock<State<T>>,
+    state: JobLock<State<T>>,
     waker: Waker,
     /// Of the caller that began it, whose sockets and timers need it.
     #[cfg(feature = "tokio")]
@@ -99,7 +99,7 @@ impl<T: Send + 'static> Job<T> {
     }
 
     fn poll(&self, cx: &Context<'_>) -> Poll<T> {
-        let mut waker = Some(cx.waker().clone());
+        let mut waker = Some(waker_of(cx));
         let mut state = self.state.lock();
         std::mem::swap(&mut state.caller, &mut waker);
         let stage = match &state.stage {
@@ -229,7 +229,7 @@ impl<T: Send + 'static> Running<T> {
     ) -> Self {
         Self(Arc::new_cyclic(|job: &Weak<Job<T>>| Job {
             waker: Arc::new(Bell(Weak::clone(job))).into(),
-            state: Lock::new(State {
+            state: JobLock::new(State {
                 stage: Stage::Stored(Box::pin(make(Weak::clone(job) as Weak<dyn Helped>))),
                 ready: false,
                 caller: None,
@@ -274,6 +274,7 @@ mod tests {
         tuning::LOGIN_BACKOFF,
     };
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use straumr_base::Lock;
     use straumr_test_support::HandClock;
 
     #[derive(Default)]

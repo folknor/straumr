@@ -179,7 +179,7 @@ fn an_answer_is_judged_by_who_named_the_address() {
     for (path, _, guessed, leased) in &cases {
         let url = format!("http://{}/{path}", server.address());
         for (candidate, expected) in [(guess(url.clone()), guessed), (lease(url.clone()), leased)] {
-            let (budget, runtime) = within(LONG);
+            let (budget, runtime) = within(SCRIPT_TIME);
             let at = candidate.at;
             let judged = search([Ok(candidate)], &budget, &runtime);
             // What is not there is passed over, however that is known.
@@ -192,7 +192,7 @@ fn an_answer_is_judged_by_who_named_the_address() {
             assert_eq!(judged.candidate, decided, "{path}");
         }
         // A script that somebody named is judged as a leased one.
-        let (budget, runtime) = within(LONG);
+        let (budget, runtime) = within(SCRIPT_TIME);
         let loaded = load_from(&Source::Location(url), &budget, &runtime);
         assert_eq!(verdict(&loaded), *leased, "{path}");
     }
@@ -213,11 +213,11 @@ fn a_failed_answer_names_the_candidate_that_gave_the_script() {
     let at = WpadCandidate::Guess { index: 2 };
     let runtime = cache.runtime.clone();
     let load = move |budget: &Cutoff| search([Ok(Candidate { at, url })], budget, &runtime);
-    let mut time = Allowance::new(Arc::clone(&clock), LONG);
+    let mut time = Allowance::new(Arc::clone(&clock), SCRIPT_TIME);
     let entry = cache.entry(&Source::Detect).unwrap();
     block_on(entry.join(&Runner::Caller, &mut time, load));
     for _ in 0..2 {
-        let mut time = Allowance::new(Arc::clone(&clock), LONG);
+        let mut time = Allowance::new(Arc::clone(&clock), SCRIPT_TIME);
         let ask = cache.evaluate(&Source::Detect, &target, &Runner::Caller, &mut time);
         let Err(error) = block_on(ask) else {
             panic!("the script throws");
@@ -277,7 +277,7 @@ fn the_first_candidate_that_is_not_absent_decides() {
         ),
         (vec![lease(&at("script").replace("http", "HTTP"))], "script"),
     ] {
-        let (budget, runtime) = within(LONG);
+        let (budget, runtime) = within(SCRIPT_TIME);
         let (judged, mut events) = gather(|| search(candidates, &budget, &runtime));
         // The HTTP client has its own to tell of the same.
         events.retain(|event| matches!(event, Event::ProxyWpadCandidateFailed));
@@ -307,9 +307,9 @@ fn silence_is_not_absence() {
         ),
     ];
     // The time is up once the silent one was asked, and no sooner.
-    let server = answering_and(replies, move || clock.advance(LONG));
+    let server = answering_and(replies, move || clock.advance(SCRIPT_TIME));
     let at = |path| format!("http://{}/{path}", server.address());
-    let within = || Cutoff::after(Arc::clone(&runtime.clock), LONG);
+    let within = || Cutoff::after(Arc::clone(&runtime.clock), SCRIPT_TIME);
     let budget = within();
     let candidates = ["silent", "script"].map(|path| Ok(guess(at(path))));
     let judged = search(candidates, &budget, &runtime);
@@ -334,27 +334,18 @@ fn silence_is_not_absence() {
 /// Every candidate was judged in time, and the time ends after that.
 #[test]
 fn time_that_ends_after_the_last_candidate_changes_nothing() {
-    struct Manual(Mutex<Instant>);
-    impl straumr_http::Clock for Manual {
-        fn now(&self) -> Instant {
-            *self.0.lock().unwrap()
-        }
-        fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
-            Box::pin(std::future::pending())
-        }
-    }
     let server = answering(vec![("/404".into(), plain("404 X", "", ""))]);
-    let clock = Arc::new(Manual(Mutex::new(crate::testing::monotonic_now())));
+    let clock = HandClock::new();
     let runtime = Runtime {
-        clock: Arc::<Manual>::clone(&clock),
+        clock: clock.handle(),
         ..Runtime::default()
     };
-    let budget = Cutoff::after(Arc::clone(&runtime.clock), LONG);
+    let budget = Cutoff::after(Arc::clone(&runtime.clock), SCRIPT_TIME);
     let mut left = Some(format!("http://{}/404", server.address()));
     let candidates = std::iter::from_fn(|| {
         let next = left.take().map(|url| Ok(guess(url)));
         if next.is_none() {
-            *clock.0.lock().unwrap() += LONG;
+            clock.advance(SCRIPT_TIME);
         }
         next
     });

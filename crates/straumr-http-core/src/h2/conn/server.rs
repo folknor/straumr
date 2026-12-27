@@ -294,7 +294,7 @@ impl Connection<Server> {
         let Some(second) = fields.next() else {
             return PriorityParams::parse(first.value);
         };
-        let mut joined = Vec::with_capacity(first.value.len() + second.value.len() + 16);
+        let mut joined = Vec::with_capacity(first.value.len() + 1 + second.value.len());
         joined.extend_from_slice(first.value);
         for f in std::iter::once(second).chain(fields) {
             joined.push(b',');

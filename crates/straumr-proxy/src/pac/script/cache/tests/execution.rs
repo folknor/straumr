@@ -19,7 +19,7 @@ fn script_dates_use_the_same_sources_on_load_calls_and_restart() {
                    dateRange('DEC','GMT'), dateRange('JAN'), dateRange('DEC','JAN'),
                    new Date().getTimezoneOffset(), new Date(1640973600000).getTimezoneOffset()].join(' ');
          }",
-        LONG,
+        SCRIPT_TIME,
         Arc::clone(&clock),
         crate::PacScriptTuning::default(),
         move || *wall.lock().unwrap(),
@@ -146,7 +146,7 @@ fn runaway_scripts_are_left_behind() {
 fn a_call_waits_for_its_turn_no_longer_than_its_time() {
     let target = Target::parse("http://a.x/").unwrap();
     let text = "function FindProxyForURL(u, h) { return 'DIRECT'; }";
-    let mut script = PacScript::new(text, LONG).unwrap();
+    let mut script = PacScript::new(text, SCRIPT_TIME).unwrap();
     let held = block_on(script.worker.enter());
     script.timeout = Duration::from_millis(20);
     assert!(matches!(
@@ -154,7 +154,7 @@ fn a_call_waits_for_its_turn_no_longer_than_its_time() {
         Err(Error::Script(ScriptFailure::BudgetSpent))
     ));
     drop(held);
-    script.timeout = LONG;
+    script.timeout = SCRIPT_TIME;
     assert_eq!(script.find_proxy(&target).unwrap(), "DIRECT");
 }
 #[test]
@@ -197,7 +197,7 @@ fn discovery_full_dns_cache_still_resolves_new_names() {
         }),
         ..Runtime::default()
     });
-    arm(Cutoff::after(clock.handle(), LONG), false);
+    arm(Cutoff::after(clock.handle(), SCRIPT_TIME), false);
     NAMES.with_borrow_mut(|names| {
         for i in 0..limits::CACHED_NAMES {
             names.know(&format!("cached-{i}.test"), now, Vec::new());
@@ -292,7 +292,7 @@ fn a_pathological_glob_throws_promptly() {
 #[test]
 fn a_loop_at_load_hits_a_cacheable_execution_limit() {
     arm(
-        Cutoff::after(Arc::new(straumr_http::SystemClock), LONG),
+        Cutoff::after(Arc::new(straumr_http::SystemClock), SCRIPT_TIME),
         false,
     );
     let Err(why) = load("while (true) {}") else {

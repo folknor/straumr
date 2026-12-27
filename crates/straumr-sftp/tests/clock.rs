@@ -117,7 +117,7 @@ fn a_session_can_begin_at_the_end_of_the_clock() {
 /// clock wakes nobody then: only the reply does.
 struct TooLate {
     clock: Arc<HandClock>,
-    written: mpsc::Receiver<u64>,
+    written: mpsc::Receiver<usize>,
     first: bool,
 }
 
@@ -142,7 +142,7 @@ impl Read for TooLate {
 
 /// Takes a message once the caller waits, and passes on in which sleep. Then
 /// says that it was flushed.
-struct WhileWaiting(Arc<HandClock>, mpsc::Sender<u64>);
+struct WhileWaiting(Arc<HandClock>, mpsc::Sender<usize>);
 
 impl Write for WhileWaiting {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -219,6 +219,7 @@ enum Trick {
 
 struct Tricky(Arc<Mutex<Instant>>, Trick);
 
+// own clock: the tricks are of its sleeps.
 impl Clock for Tricky {
     fn now(&self) -> Instant {
         *self.0.lock().unwrap()

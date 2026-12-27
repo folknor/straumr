@@ -2,6 +2,7 @@
 //! have, and how callers share one result.
 use crate::{
     board::Board,
+    locks::{Admission, OwnedLock},
     tuning::{LOOKUP_CAPACITY, LOOKUP_PLACES},
 };
 use async_lock::OnceCell;
@@ -11,11 +12,11 @@ use std::{
         ControlFlow::{Break, Continue},
         Deref, DerefMut,
     },
-    sync::{Arc, MutexGuard},
+    sync::Arc,
     task::Poll,
     time::{Duration, Instant},
 };
-use straumr_base::Lock;
+use straumr_base::RankedGuard;
 use straumr_diagnostics::Event;
 use straumr_http::{Clock, Cutoff};
 
@@ -37,7 +38,7 @@ pub(crate) fn tell(events: Vec<Event>) {
 /// What all blocking work of this process is admitted by. A caller gets all that its work
 /// needs or nothing: whoever had a part of it and is not polled any more would keep that from
 /// the others.
-static ADMISSION: Board<Free> = Board::new(Free(LOOKUP_CAPACITY));
+static ADMISSION: Board<Free, Admission> = Board::new(Free(LOOKUP_CAPACITY));
 
 /// Places on the blocking pool, which is shared with the rest of the application. That also
 /// chooses its size. A place is held until the work returns, also when nobody waits for it any
@@ -45,13 +46,13 @@ static ADMISSION: Board<Free> = Board::new(Free(LOOKUP_CAPACITY));
 struct Free(usize);
 
 /// What belongs to one resolver or one script, and is given out by [`ADMISSION`] alone.
-struct Owned<T>(Lock<T>);
+struct Owned<T>(OwnedLock<T>);
 impl<T> Owned<T> {
     fn new(own: T) -> Arc<Self> {
-        Arc::new(Self(Lock::new(own)))
+        Arc::new(Self(OwnedLock::new(own)))
     }
     /// Whoever has the [`Free`] has locked the board, so this waits for nobody.
-    fn get(&self, _: &Free) -> MutexGuard<'_, T> {
+    fn get(&self, _: &Free) -> RankedGuard<'_, T> {
         self.0.lock()
     }
 }
@@ -394,27 +395,11 @@ mod tests {
     use futures_lite::future::{block_on, poll_once};
     use std::sync::{
         Mutex,
-        atomic::{AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
         mpsc,
     };
+    use straumr_test_support::HandClock;
 
-    struct Manual(Mutex<Instant>);
-    impl Manual {
-        fn new() -> Arc<Self> {
-            Arc::new(Self(Mutex::new(crate::testing::monotonic_now())))
-        }
-        fn pass(&self, seconds: u64) {
-            *self.0.lock().unwrap() += Duration::from_secs(seconds);
-        }
-    }
-    impl Clock for Manual {
-        fn now(&self) -> Instant {
-            *self.0.lock().unwrap()
-        }
-        fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
-            Box::pin(std::future::pending())
-        }
-    }
     fn places(runner: &Runner) -> Places {
         let Runner::Pool(places) = runner else {
             panic!("no pool");
@@ -505,25 +490,18 @@ mod tests {
     /// The clock is the application's.
     #[test]
     fn nothing_is_kept_of_a_result_that_is_lost() {
-        struct Breaks(Mutex<bool>);
-        impl Clock for Breaks {
-            fn now(&self) -> Instant {
-                let broken = *self.0.lock().unwrap();
-                assert!(!broken, "a clock of a test");
-                crate::testing::monotonic_now()
-            }
-            fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
-                Box::pin(std::future::pending())
-            }
-        }
-        let clock = Arc::new(Breaks(Mutex::new(false)));
-        let time = Allowance::new(Arc::<Breaks>::clone(&clock), Duration::MAX);
+        let broken = Arc::new(AtomicBool::new(false));
+        let breaks = Arc::clone(&broken);
+        let clock = HandClock::asked(move |_| {
+            assert!(!breaks.load(SeqCst), "a clock of a test");
+        });
+        let time = Allowance::new(clock.handle(), Duration::MAX);
         let flight = Arc::new(Flight::default());
         let kept = Arc::new(Mutex::new(Vec::new()));
         let read = |value: u8, breaks: bool| {
-            let (clock, kept) = (Arc::clone(&clock), Arc::clone(&kept));
+            let (broken, kept) = (Arc::clone(&broken), Arc::clone(&kept));
             let work = move |_: &Cutoff| {
-                *clock.0.lock().unwrap() = breaks;
+                broken.store(breaks, SeqCst);
                 (value, ())
             };
             let keep = move |value: &u8, ()| kept.lock().unwrap().push(*value);
@@ -532,7 +510,7 @@ mod tests {
         };
         let lost = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(1, true)));
         assert!(lost.is_err());
-        *clock.0.lock().unwrap() = false;
+        broken.store(false, SeqCst);
         assert_eq!(read(2, false), 2);
         assert_eq!(*kept.lock().unwrap(), [2]);
     }
@@ -640,10 +618,11 @@ mod tests {
     /// The work itself is charged, from when the caller joined it.
     #[test]
     fn only_work_is_charged() {
-        let clock = Manual::new();
+        let clock = HandClock::new();
+        let seconds = Duration::from_secs;
         let runner = Runner::pool();
         let free = places(&runner);
-        let time = Allowance::new(Arc::<Manual>::clone(&clock), Duration::from_secs(10));
+        let time = Allowance::new(clock.handle(), seconds(10));
         let mut times = [time.clone(), time.clone()];
         let mut late = time;
         let (started_tx, started) = mpsc::channel();
@@ -662,20 +641,19 @@ mod tests {
             let mut second = Box::pin(flight.join(&runner, second, |_| ()));
             assert!(poll_once(&mut first).await.is_none());
             assert!(poll_once(&mut second).await.is_none());
-            clock.pass(60);
+            clock.advance(seconds(60));
             drop(held);
             assert!(poll_once(&mut first).await.is_none());
             started.recv().unwrap();
-            clock.pass(3);
+            clock.advance(seconds(3));
             let mut third = Box::pin(flight.join(&runner, &mut late, |_| ()));
             assert!(poll_once(&mut third).await.is_none());
-            clock.pass(1);
+            clock.advance(seconds(1));
             release.send(()).unwrap();
             first.await;
             second.await;
             third.await;
         });
-        let seconds = Duration::from_secs;
         assert_eq!(*asked.lock().unwrap(), Some(seconds(10)));
         assert_eq!(times.map(|t| t.left), [seconds(6), seconds(6)]);
         assert_eq!(late.left, seconds(9));

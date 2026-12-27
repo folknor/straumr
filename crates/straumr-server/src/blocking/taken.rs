@@ -6,7 +6,8 @@
 //! same call goes on later. An exchange of HTTP has it the other way round: there a record that is
 //! not sent in time is the end of the connection.
 use super::endpoint::{Endpoint, READABLE, SAMPLE};
-use crate::time::{Deadline, PAUSE, expired, for_application};
+use crate::time::{Deadline, expired, for_application};
+use crate::tuning::PAUSE;
 use rustix::event::PollFlags;
 use std::{
     io::{self, ErrorKind},

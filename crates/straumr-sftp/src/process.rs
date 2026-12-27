@@ -3,13 +3,14 @@
 use std::io;
 use std::process::{Child, ExitStatus};
 use std::time::Duration;
-use straumr_base::Lock;
+use straumr_base::RankedGuard;
 use straumr_diagnostics::ProcessOwner;
 use straumr_diagnostics::process::{Reaper, is_gone};
 
 use crate::ForeignText;
 use crate::error::{Failure, PipeFailure, PipeOp, StopFailure};
 use crate::limits::{REAP_BACKOFF_INITIAL, REAP_BACKOFF_MAX, STDERR_TAIL};
+use crate::locks::KnownLock;
 use crate::login::{Login, Verdict};
 
 /// Process outcome and bounded stderr collected independently by the driver.
@@ -76,7 +77,11 @@ impl Tail {
 ///
 /// The observer and the waker are somebody else's code, which can ask here again.
 /// They are called without the lock.
-pub(crate) fn record(state: &Lock<ProcessFailure>, buf: &[u8], result: io::Result<usize>) -> bool {
+pub(crate) fn record(
+    state: &KnownLock<ProcessFailure>,
+    buf: &[u8],
+    result: io::Result<usize>,
+) -> bool {
     let session = state.lock().session;
     let result = result.map_err(|error| PipeFailure::new(session, PipeOp::ReadStderr, error));
     let mut state = state.lock();
@@ -90,6 +95,7 @@ pub(crate) fn record(state: &Lock<ProcessFailure>, buf: &[u8], result: io::Resul
     }
     #[cfg(feature = "tokio")]
     if let Some(waker) = waker {
+        straumr_base::nothing_locked();
         waker.wake();
     }
     ended
@@ -97,12 +103,13 @@ pub(crate) fn record(state: &Lock<ProcessFailure>, buf: &[u8], result: io::Resul
 
 /// Wake whoever waits for the end of the process.
 #[cfg(feature = "tokio")]
-pub(crate) fn wake(state: &Lock<ProcessFailure>) {
+pub(crate) fn wake(state: &KnownLock<ProcessFailure>) {
     let mut state = state.lock();
     let waker = state.waker.take();
     // As in `record`.
     drop(state);
     if let Some(waker) = waker {
+        straumr_base::nothing_locked();
         waker.wake();
     }
 }
@@ -114,9 +121,9 @@ pub(crate) fn wake(state: &Lock<ProcessFailure>) {
 /// that of two who ask at the same time only one does, and none after [`retire`].
 /// The observer is not, as in [`record`].
 pub(crate) fn observe(
-    state: &Lock<ProcessFailure>,
+    state: &KnownLock<ProcessFailure>,
     look: impl FnOnce() -> io::Result<Option<ExitStatus>>,
-) -> std::sync::MutexGuard<'_, ProcessFailure> {
+) -> RankedGuard<'_, ProcessFailure> {
     let mut known = state.lock();
     if known.has_ended() || known.retired {
         return known;
@@ -139,7 +146,7 @@ pub(crate) fn observe(
 
 /// From now on the process belongs to whoever cleans it up. Whether there is nothing to
 /// do for that, since a look has found that it [is gone](is_gone), which whoever looked tells.
-pub(crate) fn retire(state: &Lock<ProcessFailure>) -> bool {
+pub(crate) fn retire(state: &KnownLock<ProcessFailure>) -> bool {
     let mut state = state.lock();
     state.retired = true;
     state
@@ -393,7 +400,7 @@ mod tests {
 
     #[test]
     fn wait_failure_and_stderr_end_are_both_required_for_completion() {
-        let state = Lock::new(ProcessFailure::default());
+        let state = KnownLock::new(ProcessFailure::default());
         let mut state = observe(&state, || Err(io::ErrorKind::PermissionDenied.into()));
         assert!(!state.is_complete());
         assert!(!state.record_read(b"detail", Ok(6)));
@@ -421,7 +428,7 @@ mod tests {
     #[test]
     fn process_events_run_unlocked() {
         use std::{cell::RefCell, rc::Rc};
-        let state = Rc::new(Lock::new(ProcessFailure::default()));
+        let state = Rc::new(KnownLock::new(ProcessFailure::default()));
         let told = Rc::new(RefCell::new(Vec::new()));
         let (asked, heard) = (Rc::clone(&state), Rc::clone(&told));
         let observer = move |event| {
@@ -442,7 +449,7 @@ mod tests {
 
     #[test]
     fn nobody_looks_at_a_process_that_is_being_cleaned_up() {
-        let state = Lock::new(ProcessFailure::default());
+        let state = KnownLock::new(ProcessFailure::default());
         assert!(!retire(&state));
         assert!(!observe(&state, || unreachable!()).has_ended());
     }
@@ -452,7 +459,7 @@ mod tests {
     #[test]
     fn a_process_that_somebody_else_has_reaped_is_left_alone() {
         let gone = || Err(rustix::io::Errno::CHILD.into());
-        let state = Lock::new(ProcessFailure::default());
+        let state = KnownLock::new(ProcessFailure::default());
         let ((), told) = straumr_test_support::observed(|| {
             assert!(observe(&state, gone).has_ended());
             assert!(retire(&state));

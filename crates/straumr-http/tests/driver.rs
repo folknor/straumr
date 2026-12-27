@@ -11,7 +11,7 @@ use std::{
 };
 use straumr_http::*;
 use straumr_http_core::h2;
-use straumr_test_support::Peer;
+use straumr_test_support::{HandClock, Peer, patience, read_head};
 
 #[path = "driver/bodies.rs"]
 mod bodies;
@@ -35,25 +35,19 @@ mod settings;
 mod unix;
 
 const T: Duration = Duration::from_millis(70);
-/// Of one read and one write of a server here.
-const LIMIT: Duration = Duration::from_secs(3);
+/// Later than every deadline here that is on a clock moved by hand.
+const PAST_ALL: Duration = Duration::from_secs(3600);
 fn setup() -> Config {
     Config {
-        total_timeout: Duration::from_secs(3),
+        total_timeout: patience(),
         ..Config::default()
     }
 }
 fn accept(listener: &TcpListener) -> Peer {
-    Peer::accept(listener, LIMIT)
+    Peer::accept(listener, patience())
 }
 fn head(s: &mut Peer) -> String {
-    let mut buf = Vec::new();
-    while !buf.ends_with(b"\r\n\r\n") {
-        let mut b = [0];
-        s.read_exact(&mut b).unwrap();
-        buf.push(b[0]);
-    }
-    String::from_utf8(buf).unwrap().to_ascii_lowercase()
+    read_head(s).to_ascii_lowercase()
 }
 /// Say no more, and read until the client hangs up. Closing with the client's
 /// frames unread or still on their way makes the system reset the connection,
@@ -127,7 +121,7 @@ fn driver_hostile_framing() {
 #[test]
 fn driver_expect() {
     for mode in 0..3 {
-        let clock = Manual::new();
+        let clock = HandClock::new();
         let timer = Arc::clone(&clock);
         let (url, t) = server(move |mut s| {
             let h = head(&mut s);
@@ -145,7 +139,7 @@ fn driver_expect() {
             }
             if mode == 2 {
                 let at = timer.now() + T;
-                until("the continue timer", || timer.waiting_for(at) > 0, || {});
+                until("the continue timer", || waiting_for(&timer, at) > 0, || {});
                 timer.advance(T);
             }
             let mut body = [0; 4];
@@ -183,55 +177,16 @@ impl Connector for Never {
         Box::pin(std::future::pending())
     }
 }
-/// Moved by hand, which wakes whoever waits for the time that has come.
-struct Manual {
-    now: std::sync::Mutex<std::time::Instant>,
-    waiting: Waiting,
-}
-type Waiting = Arc<std::sync::Mutex<Vec<(std::time::Instant, async_channel::Sender<()>)>>>;
-impl Manual {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            now: std::sync::Mutex::new(std::time::Instant::now()),
-            waiting: Arc::default(),
-        })
-    }
-    fn advance(&self, time: Duration) {
-        let now = {
-            let mut now = self.now.lock().unwrap();
-            *now += time;
-            *now
-        };
-        // Dropping the sender ends the sleep.
-        self.waiting.lock().unwrap().retain(|(at, _)| *at > now);
-    }
-    /// How many sleeps there are for this very time.
-    fn waiting_for(&self, end: std::time::Instant) -> usize {
-        let waiting = self.waiting.lock().unwrap();
-        waiting.iter().filter(|(at, _)| *at == end).count()
-    }
-}
-impl Clock for Manual {
-    fn now(&self) -> std::time::Instant {
-        *self.now.lock().unwrap()
-    }
-    fn sleep_until(&self, at: std::time::Instant) -> Sleep {
-        let (ends, ended) = async_channel::bounded::<()>(1);
-        // Not behind the back of `advance`, which takes the time first.
-        let now = self.now.lock().unwrap();
-        if at > *now {
-            self.waiting.lock().unwrap().push((at, ends));
-        }
-        drop(now);
-        Box::pin(async move { assert!(ended.recv().await.is_err()) })
-    }
+/// How many sleeps there are for this very time.
+fn waiting_for(clock: &HandClock, end: std::time::Instant) -> usize {
+    clock.pending().iter().filter(|at| **at == end).count()
 }
 /// Release blocked peers before failing so scoped joins can finish.
 #[track_caller]
 fn until(what: &str, done: impl Fn() -> bool, release: impl FnOnce()) {
     let begun = std::time::Instant::now();
     while !done() {
-        if begun.elapsed() >= Duration::from_secs(5) {
+        if begun.elapsed() >= patience() {
             release();
             panic!("waiting for {what}");
         }
@@ -402,9 +357,9 @@ fn driver_trust_boundary_and_deadline_after_headers() {
     });
     let mut request = Request::get(&url).unwrap();
     request.timeout = Some(T * 2);
-    let clock = Manual::new();
+    let clock = HandClock::new();
     let response = BlockingClient::new(Config {
-        clock: Some(Arc::<Manual>::clone(&clock)),
+        clock: Some(clock.handle()),
         ..setup()
     })
     .send(request)

@@ -5,6 +5,23 @@ use {
     tokio::time::timeout,
 };
 
+/// Every field is named, so that a new one does not compile until somebody has decided whether
+/// `docs/timeouts-and-errors.md` lists it. A test of the family compares the numbers there.
+#[test]
+fn every_setting_of_the_server_is_known() {
+    let Server {
+        app: _,
+        config: _,
+        admission: _,
+        listener,
+        worker_idle_timeout,
+        admission_stats: _,
+        events: _,
+    } = Server::new(App::default());
+    assert_eq!(listener, 0);
+    assert_eq!(worker_idle_timeout, Duration::from_secs(10));
+}
+
 #[tokio::test]
 async fn an_interruption_retries_inside_the_original_wait() {
     for expire in [false, true] {
@@ -279,7 +296,6 @@ async fn a_source_in_the_middle_of_an_event_is_polled_again_and_keeps_nobody() {
 #[tokio::test]
 async fn a_source_that_is_gone_is_no_stop() {
     use tokio::io::{AsyncReadExt, duplex};
-    const TIME: Duration = Duration::from_secs(5);
     for stop in [false, true] {
         let source = StopSource::new();
         let info = ContextInfo {
@@ -307,7 +323,9 @@ async fn a_source_that_is_gone_is_no_stop() {
             response
         };
         let both = async { tokio::join!(served, client) };
-        let (served, response) = timeout(TIME, both).await.expect("it goes on");
+        let (served, response) = timeout(straumr_test_support::patience(), both)
+            .await
+            .expect("it goes on");
         assert!(served.unwrap().is_none());
         if stop {
             assert!(response.is_empty());
@@ -375,7 +393,7 @@ async fn web_driver_cancelling_the_listener_signals_its_workers() {
     peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
         .await
         .unwrap();
-    let info = timeout(Duration::from_secs(5), rx.recv())
+    let info = timeout(straumr_test_support::patience(), rx.recv())
         .await
         .unwrap()
         .unwrap();
@@ -701,7 +719,9 @@ async fn an_interruption_is_no_error_to_http2() {
         assert_eq!(read.unwrap(), 1);
     };
     // Whoever is interrupted is polled again without anybody else's doing.
-    timeout(Duration::from_secs(5), calls).await.unwrap();
+    timeout(straumr_test_support::patience(), calls)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

@@ -26,6 +26,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
+use straumr_diagnostics::ClientConnection;
 use straumr_time::Alarm;
 
 /// Which reactor sockets belong to. There is no default: that would depend on the features
@@ -102,7 +103,7 @@ impl DnsPool {
     /// Asks the system, and returns what it says, also if that is nothing.
     async fn lookup(
         &self,
-        connection: u64,
+        connection: ClientConnection,
         host: &str,
         port: u16,
         observer: &DialWaitObserver,
@@ -181,7 +182,7 @@ fn interleave(list: Vec<SocketAddr>) -> Vec<SocketAddr> {
 type Attempt<T> = Pin<Box<dyn Future<Output = Result<T, DialError>> + Send>>;
 
 async fn race<T>(
-    connection: u64,
+    connection: ClientConnection,
     list: Vec<SocketAddr>,
     delay: Duration,
     cutoff: &Cutoff,
@@ -278,6 +279,9 @@ mod tests {
     use crate::Clock;
     use std::{net::TcpListener, sync::Arc, time::Instant};
 
+    fn connection() -> ClientConnection {
+        ClientConnection::next(crate::ClientPurpose::Application)
+    }
     fn long() -> Cutoff {
         Cutoff::after(Driver::Blocking.clock(), Duration::from_secs(60))
     }
@@ -361,7 +365,14 @@ mod tests {
                 }
             };
             let delay = Duration::from_secs(60);
-            let result = block_on(poll_once(race(1, list, delay, &long(), &observer, connect)));
+            let result = block_on(poll_once(race(
+                connection(),
+                list,
+                delay,
+                &long(),
+                &observer,
+                connect,
+            )));
             let last = *heard.lock().unwrap().last().unwrap();
             (result, last)
         };
@@ -416,19 +427,9 @@ mod tests {
     /// The clock runs out by itself: each reading takes a second.
     #[test]
     fn no_address_is_tried_without_time_for_it() {
-        use futures_lite::future::{block_on, pending, poll_once};
+        use futures_lite::future::{block_on, poll_once};
         use std::sync::Mutex;
-        struct Ticking(Mutex<Instant>);
-        impl Clock for Ticking {
-            fn now(&self) -> Instant {
-                let mut now = self.0.lock().unwrap();
-                *now += Duration::from_secs(1);
-                *now
-            }
-            fn sleep_until(&self, _: Instant) -> crate::Sleep {
-                Box::pin(pending())
-            }
-        }
+        use straumr_test_support::HandClock;
         type Fail = fn() -> DialError;
         let local: Fail = || DialError::Local(io::Error::other("no socket"));
         let refused: Fail = || DialError::Unreachable(io::ErrorKind::ConnectionRefused.into());
@@ -446,14 +447,14 @@ mod tests {
             let started = Arc::new(Mutex::new(0));
             let heard = Arc::new(Mutex::new(Vec::new()));
             let log = Arc::clone(&heard);
-            let clock = Arc::new(Ticking(Mutex::new(Instant::now())));
+            let clock = HandClock::ticking(Duration::from_secs(1));
             // What the caller does with the news takes time too.
             let slow = Arc::clone(&clock);
             let observer = DialWaitObserver::new(move |w| {
                 let _ = slow.now();
                 log.lock().unwrap().push(w);
             });
-            let cutoff = Cutoff::after(Arc::<Ticking>::clone(&clock), Duration::from_secs(seconds));
+            let cutoff = Cutoff::after(clock.handle(), Duration::from_secs(seconds));
             let end = cutoff.end();
             let list = vec![([127, 0, 0, 1], 1).into(), ([127, 0, 0, 1], 2).into()];
             // Nothing is tried until it is polled.
@@ -461,12 +462,19 @@ mod tests {
                 let (started, clock) = (Arc::clone(&started), Arc::clone(&clock));
                 Box::pin(async move {
                     *started.lock().unwrap() += 1;
-                    assert!(!end.passed(*clock.0.lock().unwrap()));
+                    assert!(!end.passed(clock.time()));
                     Err(fail())
                 })
             };
             let delay = Duration::from_secs(60);
-            let result = block_on(poll_once(race(1, list, delay, &cutoff, &observer, connect)));
+            let result = block_on(poll_once(race(
+                connection(),
+                list,
+                delay,
+                &cutoff,
+                &observer,
+                connect,
+            )));
             let got = match result.expect("nothing to wait for").unwrap_err() {
                 DialError::Expired => "expired",
                 DialError::Local(_) => "local",
@@ -489,20 +497,8 @@ mod tests {
     fn the_stagger_is_armed_only_for_an_address_that_is_left() {
         use futures_lite::future::{block_on, pending};
         use std::sync::Mutex;
+        use straumr_test_support::HandClock;
         use straumr_time::MAX_WAIT;
-        struct Leaping(Mutex<(Instant, Vec<Duration>)>);
-        impl Clock for Leaping {
-            fn now(&self) -> Instant {
-                self.0.lock().unwrap().0
-            }
-            fn sleep_until(&self, at: Instant) -> crate::Sleep {
-                let mut state = self.0.lock().unwrap();
-                let ahead = at - state.0;
-                state.0 = at;
-                state.1.push(ahead);
-                Box::pin(std::future::ready(()))
-            }
-        }
         let hour = Duration::from_secs(3600);
         for (addresses, delay, expected) in [
             (1, hour, vec![]),
@@ -510,8 +506,8 @@ mod tests {
             (3, Duration::MAX, vec![]),
             (2, MAX_WAIT + hour, vec![MAX_WAIT, hour]),
         ] {
-            let clock = Arc::new(Leaping(Mutex::new((Instant::now(), Vec::new()))));
-            let cutoff = Cutoff::after(Arc::<Leaping>::clone(&clock), Duration::MAX);
+            let clock = HandClock::leaping();
+            let cutoff = Cutoff::after(clock.handle(), Duration::MAX);
             let started = Mutex::new(0);
             let list = (0..addresses)
                 .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
@@ -523,14 +519,14 @@ mod tests {
             let heard = Arc::new(Mutex::new(Vec::new()));
             let log = Arc::clone(&heard);
             let observer = DialWaitObserver::new(move |w| log.lock().unwrap().push(w));
-            let mut dial = Box::pin(race(1, list, delay, &cutoff, &observer, connect));
+            let mut dial = Box::pin(race(connection(), list, delay, &cutoff, &observer, connect));
             // More polls than there are steps to take.
             block_on(async {
                 for _ in 0..8 {
                     assert!(futures_lite::future::poll_once(&mut dial).await.is_none());
                 }
             });
-            assert_eq!(clock.0.lock().unwrap().1, expected);
+            assert_eq!(clock.armed(), expected);
             let all = if delay == Duration::MAX { 1 } else { addresses };
             assert_eq!(*started.lock().unwrap(), all);
             let all_tried = all == addresses;
@@ -569,7 +565,7 @@ mod tests {
         let delay = Duration::from_secs(1);
         let cutoff = Cutoff::after(Driver::Tokio.clock(), Duration::from_millis(1500));
         let observer = DialWaitObserver::default();
-        let mut dial = Box::pin(race(1, list, delay, &cutoff, &observer, connect));
+        let mut dial = Box::pin(race(connection(), list, delay, &cutoff, &observer, connect));
         assert!(poll_once(&mut dial).await.is_none());
         tokio::time::advance(delay).await;
         assert!(poll_once(&mut dial).await.is_none());

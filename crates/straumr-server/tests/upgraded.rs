@@ -2,41 +2,39 @@
 //! WebSocket with timers of its own. No timeout is set on the stream unless a test says so.
 #![cfg(feature = "web")]
 use std::{
-    io::{self, ErrorKind, Read, Write},
-    net::{SocketAddr, TcpListener},
+    io::{ErrorKind, Read, Write},
+    net::TcpListener,
     sync::{
         Arc,
         mpsc::{self, Receiver},
     },
-    thread::{self, JoinHandle},
+    thread,
     time::Duration,
 };
 use straumr_server::{
     BodyLimit, Method,
-    blocking::ShutdownHandle,
     web::{
         App, Reply, Upgraded,
         blocking::{Server, Stream},
     },
 };
-use straumr_test_support::{Peer, patience};
+use straumr_test_support::patience;
 use straumr_ws::{
     AcceptPolicy, ClientHandshake, Connection, Deadline, Endpoint, Error, Keepalive, Message,
     NonZeroDuration, Transport, WsError,
     blocking::{self, TimedSocket, WebSocket},
 };
 
+mod support;
+use support::Running;
+
 const SHORT: Duration = Duration::from_millis(50);
 /// More than the system keeps for a peer that takes nothing.
 const FLOOD: usize = 16 << 20;
 
-trait Socket: Read + Write + Send {}
-impl<S: Read + Write + Send> Socket for S {}
-
-struct Running {
-    addr: SocketAddr,
-    stop: ShutdownHandle,
-    join: JoinHandle<io::Result<usize>>,
+/// A server whose sessions tell when they are done.
+struct Sessions {
+    running: Running,
     tls: Option<Client>,
     /// Told by every session that has come to its end, which one that panics has not.
     done: Receiver<()>,
@@ -46,7 +44,7 @@ type Client = straumr_tls::tls::ClientConfig;
 #[cfg(not(feature = "tls"))]
 type Client = std::convert::Infallible;
 
-impl Running {
+impl Sessions {
     /// `session` has each connection from its upgrade on.
     fn start(
         tls: bool,
@@ -80,24 +78,19 @@ impl Running {
                 Ok(())
             })
         });
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (listener, addr) = support::loopback();
         let mut server = Server::new(app);
         set(&mut server);
         let (server, tls) = with_security(server, listener, tls);
-        let stop = server.shutdown_handle();
-        let join = thread::spawn(move || server.serve());
         Self {
-            addr,
-            stop,
-            join,
+            running: Running::serving(addr, server),
             tls,
             done,
         }
     }
 
-    fn connect(&self) -> WebSocket<Box<dyn Socket>> {
-        let socket = Peer::connect(self.addr, patience()).into_timed();
+    fn connect(&self) -> WebSocket<Box<dyn support::Stream>> {
+        let socket = self.running.connect().into_timed();
         let stream = secured(socket, self.tls.as_ref());
         let handshake = ClientHandshake::try_new().unwrap();
         let end = Deadline::NEVER;
@@ -109,25 +102,23 @@ impl Running {
     /// Behind its one session.
     fn finish(self) {
         next(&self.done);
-        self.stop.shutdown();
-        assert_eq!(self.join.join().unwrap().unwrap(), 0);
+        self.running.finish();
     }
 }
 
 #[cfg(feature = "tls")]
+fn trusting(identity: &straumr_server::tls::Identity) -> Client {
+    let config = support::trusting(straumr_tls::tls::ClientPolicy::public(), identity);
+    config.build().unwrap()
+}
+#[cfg(feature = "tls")]
 fn with_security(server: Server, listener: TcpListener, tls: bool) -> (Server, Option<Client>) {
     use straumr_server::tls::{Acceptor, Identity};
-    use straumr_tls::tls::{ClientConfig, ClientPolicy, RootCertStore, Trust};
     if !tls {
         return (server.tcp(listener), None);
     }
     let identity = Identity::self_signed(&["localhost"]).unwrap();
-    let mut roots = RootCertStore::new();
-    roots.add_pem(&identity.certificate_pem()).unwrap();
-    let client = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
-        .server_name("localhost")
-        .build()
-        .unwrap();
+    let client = trusting(&identity);
     let acceptor = Acceptor::new(identity).unwrap();
     (server.tls(listener, acceptor), Some(client))
 }
@@ -137,7 +128,7 @@ fn with_security(server: Server, listener: TcpListener, _: bool) -> (Server, Opt
 }
 
 #[cfg(feature = "tls")]
-fn secured(socket: TimedSocket, tls: Option<&Client>) -> Box<dyn Socket> {
+fn secured(socket: TimedSocket, tls: Option<&Client>) -> Box<dyn support::Stream> {
     use straumr_tls::{TlsStream, tls::Connection};
     match tls {
         Some(config) => {
@@ -147,7 +138,7 @@ fn secured(socket: TimedSocket, tls: Option<&Client>) -> Box<dyn Socket> {
     }
 }
 #[cfg(not(feature = "tls"))]
-fn secured(socket: TimedSocket, _: Option<&Client>) -> Box<dyn Socket> {
+fn secured(socket: TimedSocket, _: Option<&Client>) -> Box<dyn support::Stream> {
     Box::new(socket)
 }
 
@@ -168,7 +159,7 @@ fn next<T>(heard: &Receiver<T>) -> T {
 fn a_keepalive_runs_while_a_session_waits() {
     for tls in kinds() {
         let (ended, end) = mpsc::channel();
-        let server = Running::start(tls, move |mut ws, _| {
+        let server = Sessions::start(tls, move |mut ws, _| {
             ws.set_keepalive(
                 Keepalive::new()
                     .with_ping_interval(NonZeroDuration::new(SHORT).unwrap())
@@ -201,7 +192,7 @@ fn a_keepalive_runs_while_a_session_waits() {
 fn a_session_goes_on_with_output_that_was_cut() {
     for tls in kinds() {
         let (cut, was_cut) = mpsc::channel();
-        let server = Running::start(tls, move |mut ws, _| {
+        let server = Sessions::start(tls, move |mut ws, _| {
             ws.get_mut().set_write_timeout(SHORT);
             let error = ws.send_binary(&vec![7; FLOOD]).unwrap_err();
             assert!(error.is_timeout() && ws.connection().is_open(), "{error:?}");
@@ -231,7 +222,7 @@ fn a_session_goes_on_with_output_that_was_cut() {
 fn a_write_timeout_of_the_connection_ends_a_send() {
     for tls in kinds() {
         let (ended, end) = mpsc::channel();
-        let server = Running::start(tls, move |ws, conn| {
+        let server = Sessions::start(tls, move |ws, conn| {
             let mut ws =
                 WebSocket::from_upgraded(ws.into_inner(), &[], conn.with_write_timeout(SHORT));
             ws.get_mut().set_write_timeout(Duration::MAX);
@@ -254,7 +245,7 @@ fn a_stop_is_told_wherever_a_session_reads() {
     for tls in kinds() {
         for stuck in [false, true] {
             let (tell, told) = mpsc::channel();
-            let server = Running::start(tls, move |mut ws, _| {
+            let server = Sessions::start(tls, move |mut ws, _| {
                 if stuck {
                     ws.get_mut().set_write_timeout(SHORT);
                     assert!(ws.send_binary(&vec![7; FLOOD]).unwrap_err().is_timeout());
@@ -272,7 +263,7 @@ fn a_stop_is_told_wherever_a_session_reads() {
             assert!(next(&told));
             // It is most likely in its read by then, and hears the same if not.
             thread::sleep(SHORT);
-            server.stop.shutdown();
+            server.running.stop();
             assert!(next(&told), "tls={tls} stuck={stuck}");
             client.send_text("one more").unwrap();
             if stuck {
@@ -298,7 +289,7 @@ fn the_time_of_the_connection_ends_a_read_whose_output_is_stuck() {
         let limit = |server: &mut Server| {
             server.config.transport.connection_timeout = SHORT * 20;
         };
-        let server = Running::start_with(tls, limit, move |mut ws, _| {
+        let server = Sessions::start_with(tls, limit, move |mut ws, _| {
             ws.get_mut().set_write_timeout(SHORT);
             assert!(ws.send_binary(&vec![7; FLOOD]).unwrap_err().is_timeout());
             ended.send(ws.read().unwrap_err()).unwrap();
@@ -326,7 +317,7 @@ fn a_client_that_leaves_behind_the_close_is_no_failure() {
         for client_first in [false, true] {
             for _ in 0..8 {
                 let (ended, end) = mpsc::channel();
-                let server = Running::start(tls, move |mut ws, _| {
+                let server = Sessions::start(tls, move |mut ws, _| {
                     if client_first {
                         assert!(ws.read().unwrap().is_close());
                     }
@@ -351,7 +342,7 @@ fn a_client_that_leaves_behind_the_close_is_no_failure() {
 fn ends_without_room<S: Read + Write>(
     ws: &mut WebSocket<S>,
     set_write_timeout: fn(&mut S, Duration),
-    close: fn(&mut S) -> io::Result<()>,
+    close: fn(&mut S) -> std::io::Result<()>,
 ) -> Result<(), Error> {
     ws.set_keepalive(Keepalive::new().with_close_timeout(SHORT * 40));
     let mut filled = false;
@@ -371,7 +362,7 @@ fn ends_without_room<S: Read + Write>(
 #[test]
 fn the_close_timeout_ends_a_goodbye_without_room() {
     let (ended, end) = mpsc::channel();
-    let server = Running::start(true, move |mut ws, _| {
+    let server = Sessions::start(true, move |mut ws, _| {
         let told = ends_without_room(&mut ws, Stream::set_write_timeout, Stream::close);
         ended.send(told).unwrap();
     });
@@ -390,17 +381,9 @@ fn the_close_timeout_ends_a_goodbye_without_room() {
 #[test]
 fn a_websocket_over_an_accepted_tls_stream_keeps_its_timers() {
     use straumr_server::tls::{Acceptor, Identity, Stream};
-    use straumr_tls::{
-        TlsStream,
-        tls::{ClientConfig, ClientPolicy, Connection as Tls, RootCertStore, Trust},
-    };
+    use straumr_tls::{TlsStream, tls::Connection as Tls};
     let identity = Identity::self_signed(&["localhost"]).unwrap();
-    let mut roots = RootCertStore::new();
-    roots.add_pem(&identity.certificate_pem()).unwrap();
-    let config = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
-        .server_name("localhost")
-        .build()
-        .unwrap();
+    let config = trusting(&identity);
     let acceptor = Acceptor::new(identity).unwrap();
     for case in ["silence", "write", "goodbye"] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -434,7 +417,7 @@ fn a_websocket_over_an_accepted_tls_stream_keeps_its_timers() {
             };
             ended.send(told).unwrap();
         });
-        let socket = Peer::connect(addr, patience()).into_timed();
+        let socket = straumr_test_support::Peer::connect(addr, patience()).into_timed();
         let client = TlsStream::new(socket, Tls::client(&config).unwrap()).unwrap();
         let told = next(&end);
         let Err(Error::Protocol(error)) = &told else {
@@ -458,7 +441,7 @@ fn a_websocket_over_an_accepted_tls_stream_keeps_its_timers() {
 #[test]
 fn a_stream_with_no_time_takes_what_is_there() {
     for tls in kinds() {
-        let server = Running::start(tls, |ws, _| {
+        let server = Sessions::start(tls, |ws, _| {
             let mut stream = ws.into_inner();
             stream.set_read_timeout(Duration::ZERO);
             stream.set_write_timeout(Duration::ZERO);
@@ -493,23 +476,15 @@ fn a_stream_with_no_time_takes_what_is_there() {
 fn a_stop_is_told_through_a_tls_of_the_session() {
     use straumr_tls::{
         TlsStream,
-        tls::{
-            ClientConfig, ClientPolicy, Connection, Identity, RootCertStore, ServerConfig,
-            ServerPolicy, Trust,
-        },
+        tls::{Connection, Identity, ServerConfig, ServerPolicy},
     };
     let own = straumr_server::tls::Identity::self_signed(&["localhost"]).unwrap();
-    let mut roots = RootCertStore::new();
-    roots.add_pem(&own.certificate_pem()).unwrap();
-    let client = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
-        .server_name("localhost")
-        .build()
-        .unwrap();
+    let client = trusting(&own);
     let config = ServerConfig::builder(ServerPolicy::public(), Identity::from(own))
         .build()
         .unwrap();
     let (tell, told) = mpsc::channel();
-    let server = Running::start(false, move |ws, _| {
+    let server = Sessions::start(false, move |ws, _| {
         let mut tls = TlsStream::new(ws.into_inner(), Connection::server(&config)).unwrap();
         tell.send(true).unwrap();
         let error = tls.read(&mut [0]).unwrap_err();
@@ -522,7 +497,7 @@ fn a_stop_is_told_through_a_tls_of_the_session() {
     let mut peer = TlsStream::new(ws.into_inner(), Connection::client(&client).unwrap()).unwrap();
     assert!(next(&told));
     thread::sleep(SHORT);
-    server.stop.shutdown();
+    server.running.stop();
     assert!(next(&told));
     peer.write_all(b"x").unwrap();
     server.finish();

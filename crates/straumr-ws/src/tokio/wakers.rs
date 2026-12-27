@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// caller's code, and it may come straight back.
 #[derive(Default)]
 pub(super) struct Wakers {
-    slots: Lock<Slots>,
+    slots: SlotsLock<Slots>,
     changed: AtomicBool,
 }
 
@@ -35,7 +35,7 @@ impl Slots {
 }
 
 impl Wakers {
-    fn lock(&self) -> MutexGuard<'_, Slots> {
+    fn lock(&self) -> RankedGuard<'_, Slots> {
         self.slots.lock()
     }
 
@@ -107,7 +107,7 @@ impl Wakers {
     /// half can be dropped from inside a poll.
     pub(super) fn forget(&self, side: Side) {
         let old = self.lock().slot(side).take();
-        drop(old);
+        let_go(old);
     }
 
     pub(super) fn signal(&self) -> (Option<Waker>, Option<Waker>) {
@@ -139,6 +139,7 @@ impl Wake for Wakers {
 
 pub(super) fn wake(waker: Option<Waker>) {
     if let Some(waker) = waker {
+        nothing_locked();
         waker.wake();
     }
 }

@@ -212,7 +212,7 @@ fn a_kioslaverc_that_cannot_be_read_in_time_is_left_behind() {
     // it would wait for a reader itself.
     let (done, wait) = std::sync::mpsc::channel::<()>();
     let writer = std::thread::spawn(move || {
-        let _released = wait.recv_timeout(Duration::from_secs(10));
+        let _released = wait.recv_timeout(straumr_test_support::patience());
         let both = std::fs::File::options().read(true).write(true).open(file);
         drop(both.unwrap());
     });

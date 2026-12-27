@@ -3,6 +3,7 @@ use super::{
     decide::{self, Allowed, Answer, Report, code, trust},
     machine::{AcceptedPath, CheckedTime, Machine, PathVerifier, Server},
 };
+use crate::test_dates::validity;
 use crate::{
     tls::{
         AlertDescription as Alert, CertificateError, Error, IssuerPolicy, VerifierError,
@@ -30,18 +31,18 @@ mod verdicts;
 fn key() -> EcdsaPrivateKey {
     EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap()
 }
-fn years(from: u64, to: u64) -> Validity {
-    Validity::new(Time::utc(from, 1, 1, 0, 0, 0), Time::utc(to, 1, 1, 0, 0, 0))
+/// Over before any test ran.
+fn long_past() -> Validity {
+    Validity::new(
+        Time::utc(2020, 1, 1, 0, 0, 0),
+        Time::utc(2021, 1, 1, 0, 0, 0),
+    )
 }
 /// Valid now, and for no longer than macOS lets a server certificate be: 825
 /// days below a root the caller supplied.
 fn current() -> Validity {
-    const DAY: u64 = 86_400;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    Validity::new(Time::from_unix(now - DAY), Time::from_unix(now + 90 * DAY))
+    let (from, until) = straumr_test_support::recent_validity();
+    Validity::new(Time::from_unix(from), Time::from_unix(until))
 }
 /// A root that calls itself `name`.
 fn root(name: &str, key: &EcdsaPrivateKey, ca: bool, usage: Ku) -> Certificate {
@@ -56,8 +57,7 @@ fn root(name: &str, key: &EcdsaPrivateKey, ca: bool, usage: Ku) -> Certificate {
 }
 fn root_with(name: &str, key: &EcdsaPrivateKey, extensions: &[Extension]) -> Certificate {
     let (signer, name) = (CertSigner::Ecdsa(key), Name::common_name(name));
-    Certificate::self_signed_with_extensions(&signer, &name, &years(2024, 2044), 1, extensions)
-        .unwrap()
+    Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, extensions).unwrap()
 }
 
 /// The trust of a machine whose verifier is `verifier`, with these extra roots.
@@ -100,7 +100,7 @@ fn system_extra_roots_are_checked() {
         &Name::common_name("ca"),
         &Name::common_name("sub"),
         &CertSigner::Ecdsa(&key()).public_key(),
-        &years(2024, 2044),
+        &validity(),
         2,
         &[basic_constraints(true, None).unwrap()],
     )
@@ -143,7 +143,7 @@ fn system_extra_roots_are_what_a_store_takes() {
             ];
             extensions.extend(more);
             let name = Name::common_name("extra");
-            let valid = years(2024, 2044);
+            let valid = validity();
             Certificate::self_signed_with_extensions(signer, &name, &valid, 1, &extensions)
                 .unwrap()
                 .to_der()
@@ -379,7 +379,7 @@ impl Pki {
             &Name::common_name(&ca_name),
             &Name::common_name(&issuer_name),
             &CertSigner::Ecdsa(&issuer).public_key(),
-            &years(2024, 2044),
+            &validity(),
             2,
             &[
                 basic_constraints(true, None).unwrap(),
@@ -553,7 +553,7 @@ fn system_private_root() {
     assert!(ask(&good, "other.example", &[&pki.root]).is_err());
     // Without the intermediate there is no path.
     assert!(ask(&good[..1], "server.example", &[&pki.root]).is_err());
-    let old = pki.chain(&pki.leaf(&years(2020, 2021), server));
+    let old = pki.chain(&pki.leaf(&long_past(), server));
     let refused = ask(&old, "server.example", &[&pki.root]);
     // Windows picks which of the two faults to name.
     #[cfg(windows)]
@@ -637,7 +637,7 @@ fn system_hostname_exemption() {
         assert_eq!(ask(&good, name, &[]), Err(Some(Alert::UnknownCa)), "{name}");
         for (what, chain) in [
             ("no path", good[..1].to_vec()),
-            ("expired", pki.chain(&pki.leaf(&years(2020, 2021), server))),
+            ("expired", pki.chain(&pki.leaf(&long_past(), server))),
             (
                 "client certificate",
                 pki.chain(&pki.leaf(&now, oid::ID_KP_CLIENT_AUTH)),
@@ -912,7 +912,7 @@ fn system_trust_applies_the_rule_in_a_handshake() {
             Ok(AcceptedPath::Machine(self.0.clone()))
         }
     }
-    let (cert, key) = Certificate::loopback_server(&years(2024, 2044), &["localhost"]).unwrap();
+    let (cert, key) = Certificate::loopback_server(&validity(), &["localhost"]).unwrap();
     let der = cert.to_der().to_vec();
     let above = root("weak", &self::key(), true, Ku::KEY_CERT_SIGN);
     let path = vec![vec![der.clone(), above.to_der().to_vec()]];
@@ -1003,7 +1003,7 @@ mod on_windows {
     #[test]
     fn system_verification_time() {
         let pki = Pki::new();
-        let chain = pki.chain(&pki.leaf(&years(2024, 2044), oid::ID_KP_SERVER_AUTH));
+        let chain = pki.chain(&pki.leaf(&validity(), oid::ID_KP_SERVER_AUTH));
         let chain = crate::tls::CertChain::new(chain).unwrap();
         let name = crate::tls::ReferenceName::parse("server.example").unwrap();
         let at = |time: Option<&Time>| {
@@ -1024,7 +1024,7 @@ mod on_windows {
     #[test]
     fn system_many_checks() {
         let pki = Pki::new();
-        let chain = pki.chain(&pki.leaf(&years(2024, 2044), oid::ID_KP_SERVER_AUTH));
+        let chain = pki.chain(&pki.leaf(&validity(), oid::ID_KP_SERVER_AUTH));
         for _ in 0..500 {
             assert_eq!(ask(&chain, "server.example", &[&pki.root]), Ok(()));
         }

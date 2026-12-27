@@ -1,14 +1,12 @@
 use super::*;
+use crate::test_dates::validity;
 use alloc::string::ToString;
 use straumr_crypto::der::PemError;
 
 /// A fresh self-signed certificate, a new key every call.
 fn pem() -> alloc::string::String {
-    use crate::x509::{Certificate, Time, Validity};
-    let valid = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2044, 1, 1, 0, 0, 0),
-    );
+    use crate::x509::Certificate;
+    let valid = validity();
     let (cert, _) = Certificate::loopback_server(&valid, &[]).unwrap();
     straumr_crypto::der::pem_encode("CERTIFICATE", cert.to_der())
 }
@@ -345,7 +343,7 @@ fn root_file_limits() {
     let path = dir.path().join("roots");
     std::fs::write(&path, b"abc").unwrap();
     assert_eq!(read_root_file(&path, 3).unwrap(), b"abc");
-    for limit in [MAX_HASHED_FILE_BYTES, MAX_BUNDLE_BYTES] {
+    for limit in [HASHED_ROOT_BYTES, ROOT_BUNDLE_BYTES] {
         std::fs::File::create(&path)
             .unwrap()
             .set_len(limit + 1)
@@ -480,11 +478,8 @@ fn known_locations_are_those_of_unix() {
 #[test]
 fn a_named_file_is_all_that_is_trusted_on_every_system() {
     use crate::tls::{ClientConfig, ClientPolicy, ReferenceName, Trust};
-    use crate::x509::{Certificate, Time, Validity};
-    let valid = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2044, 1, 1, 0, 0, 0),
-    );
+    use crate::x509::{Certificate, Time};
+    let valid = validity();
     let server = || {
         Certificate::loopback_server(&valid, &["localhost"])
             .unwrap()

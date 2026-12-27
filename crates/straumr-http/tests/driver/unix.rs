@@ -10,19 +10,13 @@ fn unix_socket_carries_host_and_keeps_deadlines() {
     let path = scratch.path().join("s.sock");
     let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
     // The client's time passes only once its request is here.
-    let clock = Manual::new();
-    let hand = Arc::<Manual>::clone(&clock);
+    let clock = HandClock::new();
+    let hand = Arc::clone(&clock);
     let serve = thread::spawn(move || {
         let mut heads = Vec::new();
         for answer in [true, false] {
-            let mut s = Peer::new(l.accept().unwrap().0, LIMIT);
-            let mut buf = Vec::new();
-            while !buf.ends_with(b"\r\n\r\n") {
-                let mut b = [0];
-                s.read_exact(&mut b).unwrap();
-                buf.push(b[0]);
-            }
-            heads.push(String::from_utf8(buf).unwrap().to_ascii_lowercase());
+            let mut s = Peer::new(l.accept().unwrap().0, patience());
+            heads.push(read_head(&mut s).to_ascii_lowercase());
             if answer {
                 s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
                     .unwrap();
@@ -156,16 +150,11 @@ fn unix_socket_on_tokio() {
     let path = scratch.path().join("s.sock");
     let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
     let serve = thread::spawn(move || {
-        let mut s = Peer::new(l.accept().unwrap().0, LIMIT);
-        let mut buf = Vec::new();
-        while !buf.ends_with(b"\r\n\r\n") {
-            let mut b = [0];
-            s.read_exact(&mut b).unwrap();
-            buf.push(b[0]);
-        }
+        let mut s = Peer::new(l.accept().unwrap().0, patience());
+        let head = read_head(&mut s);
         s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
             .unwrap();
-        String::from_utf8(buf).unwrap().to_ascii_lowercase()
+        head.to_ascii_lowercase()
     });
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -210,7 +199,7 @@ fn an_upload_ends_if_a_unix_server_reads_no_more() {
         let reads = Arc::clone(&asked);
         let (done, end) = std::sync::mpsc::channel::<()>();
         let serve = thread::spawn(move || {
-            let mut s = Peer::new(l.accept().unwrap().0, LIMIT);
+            let mut s = Peer::new(l.accept().unwrap().0, patience());
             s.read_exact(&mut [0; 4]).unwrap();
             // Nothing is asked of the body any more once the output has no room. A client
             // that is held up for as long looks the same, and then fails at once. The tests of

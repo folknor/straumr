@@ -8,8 +8,8 @@ use std::{
     time::Duration,
 };
 use straumr_diagnostics::{
-    Event, EventSubject, HttpConnectionEnd, HttpDialStage as Stage, HttpFailure, HttpProtocol,
-    HttpRetirement as Retirement,
+    ClientConnection, Event, EventSubject, HttpConnectionEnd, HttpDialStage as Stage, HttpFailure,
+    HttpProtocol, HttpRetirement as Retirement,
 };
 use straumr_http::{
     Client, Config, Connect, ConnectStage, Connector, Error, ErrorKind, ProtocolPolicy, Request,
@@ -70,14 +70,17 @@ async fn every_address_refuses() {
         stage: Some(Stage::Dial),
         cause: HttpFailure::Unreachable(std::io::ErrorKind::ConnectionRefused),
     };
-    assert_eq!(failed.subject(), Some(EventSubject::Connection(connection)));
+    assert_eq!(
+        failed.subject(),
+        Some(EventSubject::Connection(connection.id.get()))
+    );
     assert_eq!(told(), [Event::HttpAlternateAddress { connection }, failed]);
 }
 
 /// Fails once it is let go, and keeps the number that it was given.
 struct Fails {
     go: Semaphore,
-    given: Mutex<Vec<u64>>,
+    given: Mutex<Vec<ClientConnection>>,
 }
 impl Connector for Fails {
     fn connect(&self, target: Target) -> Connect<'_> {
@@ -150,8 +153,8 @@ async fn a_dial_that_is_given_up() {
 
 async fn an_origin_that_makes_room() {
     let client = client(|config| config.limits.origins = 1);
-    let mut first = 0;
-    for number in 0..2 {
+    let mut first = None;
+    for _ in 0..2 {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let server = async {
@@ -177,11 +180,8 @@ async fn an_origin_that_makes_room() {
         else {
             panic!("HTTP/1.1 was asked for")
         };
-        assert_ne!(connection, first);
-        if number == 0 {
-            first = connection;
-            assert_eq!(events, []);
-        } else {
+        assert_ne!(Some(connection), first);
+        if let Some(first) = first {
             // The connection of before ends in a task of its own.
             let both = async {
                 while events.len() < 2 {
@@ -199,6 +199,9 @@ async fn an_origin_that_makes_room() {
             };
             let evicted = Event::HttpOriginEvicted { connections: 1 };
             assert_eq!(events, [evicted, retired]);
+        } else {
+            first = Some(connection);
+            assert_eq!(events, []);
         }
         // It stays, so that nothing but the limit ends the connection.
         tokio::spawn(async move {

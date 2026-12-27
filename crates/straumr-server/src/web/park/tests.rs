@@ -6,10 +6,7 @@ use std::{
     net::{TcpListener, TcpStream},
     thread,
 };
-use straumr_test_support::{AskedClock, HandClock, Peer};
-
-/// A poller that goes wrong fails the test, and does not hold it up.
-const LIMIT: Duration = Duration::from_secs(5);
+use straumr_test_support::{AskedClock, HandClock, Peer, patience};
 
 fn tcp(socket: &Endpoint) -> &TcpStream {
     match socket {
@@ -27,7 +24,7 @@ fn until(end: Instant) -> Times {
 }
 fn pair() -> (Peer, Endpoint) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let client = Peer::connect(listener.local_addr().unwrap(), LIMIT);
+    let client = Peer::connect(listener.local_addr().unwrap(), patience());
     let (server, _) = listener.accept().unwrap();
     server.set_nonblocking(true).unwrap();
     (
@@ -52,7 +49,7 @@ macro_rules! backend {
             sys.wait(&mut keys, Duration::from_millis(20)).unwrap();
             assert!(keys.is_empty(), "{keys:?}");
             client.write_all(b"x").unwrap();
-            let end = Instant::now() + Duration::from_secs(5);
+            let end = Instant::now() + patience();
             while keys.is_empty() && Instant::now() < end {
                 sys.wait(&mut keys, Duration::from_secs(1)).unwrap();
             }
@@ -74,7 +71,7 @@ macro_rules! backend {
             // the end of it.
             client.shutdown(std::net::Shutdown::Write).unwrap();
             fill(tcp(&socket));
-            let end = Instant::now() + LIMIT;
+            let end = Instant::now() + patience();
             sys.add(&socket, 10, Interest::Room).unwrap();
             sys.ring();
             for _ in 0..2 {
@@ -119,7 +116,7 @@ fn a_change_takes_no_event_along() {
     client.write_all(b"x").unwrap();
     // Peeking leaves it there.
     let socket = tcp(&ready);
-    let end = Instant::now() + Duration::from_secs(5);
+    let end = Instant::now() + patience();
     while socket.peek(&mut [0]).is_err() {
         assert!(Instant::now() < end, "it never arrives");
         thread::yield_now();
@@ -151,7 +148,7 @@ fn whoever_is_hurried_runs_on_a_thread_of_the_server() {
         let end = until(Instant::now() + Duration::from_secs(60));
         poller.park(1, socket, interest, end, task);
         poller.hurry(1);
-        let ran = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let ran = rx.recv_timeout(patience()).unwrap();
         assert_ne!(ran, thread::current().id());
         assert!(poller.table().timers.is_empty());
     }
@@ -165,7 +162,7 @@ fn whoever_is_hurried_runs_on_a_thread_of_the_server() {
         threads: Threads::default(),
         retry: Duration::from_secs(60),
         sys: sys::Sys::new().unwrap(),
-        table: Lock::default(),
+        table: TableLock::default(),
         rung: Rung::default(),
     });
     let (_peer, socket) = pair();
@@ -190,7 +187,7 @@ fn a_wait_for_room_in_a_unix_socket_is_looked_at_again() {
         threads: Threads::default(),
         retry: Duration::from_secs(60),
         sys: sys::Sys::new().unwrap(),
-        table: Lock::default(),
+        table: TableLock::default(),
         rung: Rung::default(),
     });
     let (near, _far) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -199,7 +196,8 @@ fn a_wait_for_room_in_a_unix_socket_is_looked_at_again() {
     let (_peer, tcp) = pair();
     let both = |room| Interest::Duplex { input: true, room };
     let start = clock.time();
-    let end = Some(start + LIMIT);
+    let later = Duration::from_secs(5);
+    let end = Some(start + later);
     for (socket, interest, steps) in [
         (&unix, Interest::Room, true),
         (&unix, both(true), true),
@@ -209,14 +207,14 @@ fn a_wait_for_room_in_a_unix_socket_is_looked_at_again() {
         (&unix, Interest::Later, false),
         (&tcp, Interest::Room, false),
     ] {
-        for wake in [None, Some(start), Some(start + LIMIT)] {
+        for wake in [None, Some(start), Some(start + later)] {
             let look = None;
             let times = Times { wake, end, look };
             let before = Instant::now();
             poller.park(1, socket.clone(), interest, times, Box::new(drop));
             let parked = poller.take_if(1, |_| true).unwrap();
             assert_eq!((parked.times.wake, parked.times.end), (wake, end));
-            let sample = |at| at - before < LIMIT;
+            let sample = |at| at - before < later;
             assert_eq!(parked.times.look.is_some_and(sample), steps, "{interest:?}");
             let table = poller.table();
             assert!(table.timers.is_empty() && table.looks.is_empty());
@@ -235,7 +233,7 @@ fn stale_readiness_cannot_end_a_retry_pause_or_an_application_wait() {
         threads: Threads::default(),
         retry: Duration::from_secs(60),
         sys: sys::Sys::new().unwrap(),
-        table: Lock::default(),
+        table: TableLock::default(),
         rung: Rung::default(),
     });
     let (mut peer, socket) = pair();
@@ -258,8 +256,8 @@ fn stale_readiness_cannot_end_a_retry_pause_or_an_application_wait() {
         let mut keys = Vec::new();
         let start = Instant::now();
         while keys.is_empty() {
-            assert!(start.elapsed() < LIMIT);
-            poller.sys.wait(&mut keys, LIMIT).unwrap();
+            assert!(start.elapsed() < patience());
+            poller.sys.wait(&mut keys, patience()).unwrap();
         }
         // Another thread claims the task and parks again before the
         // watcher gets to this entry in its batch.
@@ -280,8 +278,12 @@ fn stale_readiness_cannot_end_a_retry_pause_or_an_application_wait() {
 
 #[test]
 fn readiness_and_notification_claim_a_parked_task_once() {
-    let (poller, watcher) =
-        Poller::start(system(), Threads::default(), crate::DEFAULT_POLL_RETRY).unwrap();
+    let (poller, watcher) = Poller::start(
+        system(),
+        Threads::default(),
+        crate::tuning::web::DEFAULT_POLL_RETRY,
+    )
+    .unwrap();
     let (mut client, socket) = pair();
     let (sent, received) = mpsc::channel();
     poller.park(
@@ -300,7 +302,7 @@ fn readiness_and_notification_claim_a_parked_task_once() {
         ready.wait();
         client.write_all(b"x").unwrap();
     });
-    let reason = received.recv_timeout(Duration::from_secs(2)).unwrap();
+    let reason = received.recv_timeout(patience()).unwrap();
     assert!(matches!(reason, Reason::Ready | Reason::Notified));
     assert!(!poller.notify(1));
     let (sent, received) = mpsc::channel();
@@ -311,17 +313,18 @@ fn readiness_and_notification_claim_a_parked_task_once() {
         Times::default(),
         Box::new(move |reason| sent.send(reason).unwrap()),
     );
-    assert_eq!(
-        received.recv_timeout(Duration::from_secs(2)).unwrap(),
-        Reason::Ready
-    );
+    assert_eq!(received.recv_timeout(patience()).unwrap(), Reason::Ready);
     drop(watcher);
 }
 
 #[test]
 fn parks_expires_notifies_and_stops() {
-    let (poller, watcher) =
-        Poller::start(system(), Threads::default(), crate::DEFAULT_POLL_RETRY).unwrap();
+    let (poller, watcher) = Poller::start(
+        system(),
+        Threads::default(),
+        crate::tuning::web::DEFAULT_POLL_RETRY,
+    )
+    .unwrap();
     let (tx, rx) = mpsc::channel();
     let task = |tx: mpsc::Sender<(u64, Reason)>, key| -> Task {
         Box::new(move |why| tx.send((key, why)).unwrap())
@@ -353,14 +356,14 @@ fn parks_expires_notifies_and_stops() {
     );
     client.write_all(b"x").unwrap();
     let mut got = [
-        rx.recv_timeout(LIMIT).unwrap(),
-        rx.recv_timeout(LIMIT).unwrap(),
+        rx.recv_timeout(patience()).unwrap(),
+        rx.recv_timeout(patience()).unwrap(),
     ];
     got.sort_by_key(|g| g.0);
     assert_eq!(got, [(1, Reason::Ready), (2, Reason::Expired)]);
     assert!(Instant::now() >= soon);
     assert!(poller.notify(3));
-    assert_eq!(rx.recv_timeout(LIMIT).unwrap(), (3, Reason::Notified));
+    assert_eq!(rx.recv_timeout(patience()).unwrap(), (3, Reason::Notified));
     assert!(!poller.notify(3));
     poller.park(
         4,
@@ -370,7 +373,7 @@ fn parks_expires_notifies_and_stops() {
         task(tx.clone(), 4),
     );
     poller.stopping();
-    assert_eq!(rx.recv_timeout(LIMIT).unwrap(), (4, Reason::Stopping));
+    assert_eq!(rx.recv_timeout(patience()).unwrap(), (4, Reason::Stopping));
     // The end is the last anybody hears, whoever comes after it at once.
     let (_c5, left) = pair();
     poller.park(
@@ -381,7 +384,7 @@ fn parks_expires_notifies_and_stops() {
         task(tx.clone(), 5),
     );
     drop(watcher);
-    assert_eq!(rx.recv_timeout(LIMIT).unwrap(), (5, Reason::Finished));
+    assert_eq!(rx.recv_timeout(patience()).unwrap(), (5, Reason::Finished));
     let (_c6, late) = pair();
     poller.park(6, late, Interest::Input, Times::default(), task(tx, 6));
     assert_eq!(rx.try_recv(), Ok((6, Reason::Finished)));
@@ -409,7 +412,7 @@ fn whoever_is_roused_runs_on_a_thread_of_the_server() {
         for _ in 0..100 {
             poller.rouse(1);
         }
-        let (why, ran) = rx.recv_timeout(LIMIT).unwrap();
+        let (why, ran) = rx.recv_timeout(patience()).unwrap();
         assert_eq!(why, Reason::Notified);
         assert_ne!(ran, thread::current().id());
     }
@@ -422,7 +425,7 @@ fn whoever_is_roused_runs_on_a_thread_of_the_server() {
             } else {
                 poller.rouse(1);
             }
-            assert!(rx.recv_timeout(LIMIT).is_ok());
+            assert!(rx.recv_timeout(patience()).is_ok());
         }
     }
     park(Interest::Later);
@@ -436,7 +439,7 @@ fn whoever_is_roused_runs_on_a_thread_of_the_server() {
         threads: Threads::default(),
         retry: Duration::from_secs(60),
         sys: sys::Sys::new().unwrap(),
-        table: Lock::default(),
+        table: TableLock::default(),
         rung: Rung::default(),
     });
     let (_peer, socket) = pair();
@@ -476,7 +479,7 @@ fn a_registration_is_claimed_only_by_whoever_means_it() {
     poller.recall(1, old + 1);
     assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
     poller.recall(1, old);
-    assert_eq!(rx.recv_timeout(LIMIT).unwrap(), Reason::Notified);
+    assert_eq!(rx.recv_timeout(patience()).unwrap(), Reason::Notified);
     let new = park(Interest::Later);
     poller.recall(1, old);
     assert!(poller.table().parked[&1].serial == new);
@@ -513,7 +516,7 @@ fn the_poller_never_calls_the_clock_under_its_table_lock() {
         threads: Threads::default(),
         retry: Duration::from_millis(1),
         sys: sys::Sys::new().unwrap(),
-        table: Lock::default(),
+        table: TableLock::default(),
         rung: Rung::default(),
     });
     assert!(POLLER.set(Arc::clone(&poller)).is_ok());
@@ -534,7 +537,7 @@ fn the_poller_never_calls_the_clock_under_its_table_lock() {
             let task = Box::new(move |_| tx.send(()).unwrap());
             poller.park(1, socket, interest, until(Instant::now()), task);
             poller.hurry(1);
-            rx.recv_timeout(LIMIT).unwrap();
+            rx.recv_timeout(patience()).unwrap();
         }
         // Whether or not the watcher has come to any of it.
         for failed in [false, true] {
@@ -545,7 +548,9 @@ fn the_poller_never_calls_the_clock_under_its_table_lock() {
         assert!(poller.plan(true).is_none());
         done.send(()).unwrap();
     });
-    waits.recv_timeout(LIMIT * 2).expect("it waits for itself");
+    waits
+        .recv_timeout(patience() * 2)
+        .expect("it waits for itself");
 }
 
 /// The system names a socket once, and that is not lost with the panic.
@@ -558,8 +563,12 @@ fn a_clock_that_panics_costs_a_pause_and_nobody_the_poller() {
         let panics = || PANICS.try_update(SeqCst, SeqCst, |n| n.checked_sub(1));
         assert!(!watches || panics().is_err(), "test clock panic");
     });
-    let (poller, watcher) =
-        Poller::start(clock, Threads::default(), crate::DEFAULT_POLL_RETRY).unwrap();
+    let (poller, watcher) = Poller::start(
+        clock,
+        Threads::default(),
+        crate::tuning::web::DEFAULT_POLL_RETRY,
+    )
+    .unwrap();
     let (tx, rx) = mpsc::channel();
     let (mut client, socket) = pair();
     for panics in 1..=3 {
@@ -570,7 +579,7 @@ fn a_clock_that_panics_costs_a_pause_and_nobody_the_poller() {
         thread::sleep(Duration::from_millis(20));
         PANICS.store(panics, SeqCst);
         client.write_all(b"x").unwrap();
-        assert_eq!(rx.recv_timeout(LIMIT), Ok(Reason::Ready));
+        assert_eq!(rx.recv_timeout(patience()), Ok(Reason::Ready));
         std::io::Read::read_exact(&mut tcp(&socket), &mut [0]).unwrap();
         PANICS.store(0, SeqCst);
     }
@@ -591,7 +600,7 @@ fn the_end_leaves_nobody_behind_and_waits_for_nobody() {
         let (_peer, socket) = pair();
         let sent = tx.clone();
         let task = Box::new(move |why| {
-            held.recv_timeout(LIMIT).unwrap();
+            held.recv_timeout(patience()).unwrap();
             sent.send(why).unwrap();
             panic!("test panic of a connection");
         });
@@ -613,12 +622,12 @@ fn the_end_leaves_nobody_behind_and_waits_for_nobody() {
         drop(poller);
         go.send(()).unwrap();
         // The first may have been claimed before the end, or not.
-        let told = [rx.recv_timeout(LIMIT), rx.recv_timeout(LIMIT)];
+        let told = [rx.recv_timeout(patience()), rx.recv_timeout(patience())];
         assert!(told.iter().all(Result::is_ok), "{told:?}");
         assert!(told.contains(&Ok(Reason::Finished)), "{told:?}");
         let start = Instant::now();
         while left.strong_count() > 0 {
-            assert!(start.elapsed() < LIMIT, "the poller goes on");
+            assert!(start.elapsed() < patience(), "the poller goes on");
             thread::sleep(Duration::from_millis(1));
         }
     }
@@ -630,8 +639,8 @@ fn a_pause_misses_no_ring() {
     let rung = Rung::default();
     rung.ring();
     let start = Instant::now();
-    rung.wait(LIMIT);
-    assert!(start.elapsed() < LIMIT);
+    rung.wait(patience());
+    assert!(start.elapsed() < patience());
     rung.clear();
     let short = Duration::from_millis(20);
     let start = Instant::now();
@@ -641,8 +650,12 @@ fn a_pause_misses_no_ring() {
 
 #[test]
 fn a_wait_always_ends_when_the_table_says() {
-    let (poller, watcher) =
-        Poller::start(system(), Threads::default(), crate::DEFAULT_POLL_RETRY).unwrap();
+    let (poller, watcher) = Poller::start(
+        system(),
+        Threads::default(),
+        crate::tuning::web::DEFAULT_POLL_RETRY,
+    )
+    .unwrap();
     // Nobody has parked yet. A time further away than what is noted
     // here wakes nobody up, so there is none.
     let start = Instant::now();
@@ -650,7 +663,7 @@ fn a_wait_always_ends_when_the_table_says() {
         if let Some(next) = poller.table().next {
             break next;
         }
-        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(start.elapsed() < patience());
         thread::yield_now();
     };
     assert_eq!((next.clock, next.system), (Deadline::NEVER, None));
@@ -682,7 +695,7 @@ fn a_socket_nobody_watches_is_looked_at_in_turn() {
         until(start + Duration::from_secs(60)),
         task,
     );
-    let (why, after) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (why, after) = rx.recv_timeout(patience()).unwrap();
     assert!(why == Reason::Ready && after >= RETRY, "{why:?} {after:?}");
     drop(watcher);
 
@@ -703,7 +716,7 @@ fn a_socket_nobody_watches_is_looked_at_in_turn() {
             2 => poller.stopping(),
             _ => {}
         }
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap().0, reason);
+        assert_eq!(rx.recv_timeout(patience()).unwrap().0, reason);
         assert!(poller.table().timers.is_empty());
     }
     drop(watcher);
@@ -765,7 +778,7 @@ fn a_connection_taken_from_the_fallback_can_be_closed() {
     let (mut peer, socket) = pair();
     sys.add(&socket, 7, Interest::Input).unwrap();
     // The bell has rung for that, so this wait does not last.
-    sys.wait(&mut Vec::new(), Duration::from_secs(5)).unwrap();
+    sys.wait(&mut Vec::new(), patience()).unwrap();
     thread::scope(|scope| {
         let waiting = scope.spawn(|| sys.wait(&mut Vec::new(), Duration::from_secs(60)));
         while !sys.is_waiting() {
@@ -789,7 +802,7 @@ fn a_poller_on_a_clock_that_stands_still_looks_and_expires() {
     let (poller, watcher) = Poller::start(
         clock.handle(),
         Threads::default(),
-        crate::DEFAULT_POLL_RETRY,
+        crate::tuning::web::DEFAULT_POLL_RETRY,
     )
     .unwrap();
     let (tx, rx) = mpsc::channel();
@@ -808,11 +821,11 @@ fn a_poller_on_a_clock_that_stands_still_looks_and_expires() {
         };
         poller.park(key, socket, Interest::Input, times, Box::new(task));
     }
-    assert_eq!(rx.recv_timeout(LIMIT).unwrap(), (1, Reason::Ready));
+    assert_eq!(rx.recv_timeout(patience()).unwrap(), (1, Reason::Ready));
     straumr_test_support::eventually("a sleep of the watcher", || clock.waits(HOUR));
     assert_eq!(poller.parked(), 1);
     clock.advance(HOUR);
-    assert_eq!(rx.recv_timeout(LIMIT).unwrap(), (2, Reason::Expired));
+    assert_eq!(rx.recv_timeout(patience()).unwrap(), (2, Reason::Expired));
     drop(watcher);
 }
 
@@ -824,7 +837,7 @@ fn unrelated_events_do_not_retry_a_failed_dispatch_early() {
         threads: Threads::default(),
         retry: Duration::from_secs(10),
         sys: sys::Sys::new().unwrap(),
-        table: Lock::default(),
+        table: TableLock::default(),
         rung: Rung::default(),
     });
     let start = poller.now();
@@ -849,8 +862,8 @@ fn unrelated_events_do_not_retry_a_failed_dispatch_early() {
             system: start.system + system,
         });
         match second {
-            4 => assert_eq!(rx.recv_timeout(LIMIT).unwrap(), 2),
-            10 => assert_eq!(rx.recv_timeout(LIMIT).unwrap(), 1),
+            4 => assert_eq!(rx.recv_timeout(patience()).unwrap(), 2),
+            10 => assert_eq!(rx.recv_timeout(patience()).unwrap(), 1),
             _ => assert_eq!(
                 poller.table().backlog.len(),
                 if second == 1 { 2 } else { 1 }
@@ -871,7 +884,7 @@ fn a_failed_dispatch_keeps_the_times_still_ahead() {
         threads,
         retry: HOUR * 2,
         sys: sys::Sys::new().unwrap(),
-        table: Lock::default(),
+        table: TableLock::default(),
         rung: Rung::default(),
     });
     let now = poller.now();
@@ -911,8 +924,12 @@ fn a_failed_dispatch_keeps_the_times_still_ahead() {
 
 #[test]
 fn parking_again_and_again_leaves_one_timer() {
-    let (poller, watcher) =
-        Poller::start(system(), Threads::default(), crate::DEFAULT_POLL_RETRY).unwrap();
+    let (poller, watcher) = Poller::start(
+        system(),
+        Threads::default(),
+        crate::tuning::web::DEFAULT_POLL_RETRY,
+    )
+    .unwrap();
     let (_client, socket) = pair();
     let late = until(Instant::now() + Duration::from_secs(3600));
     for _ in 0..100 {

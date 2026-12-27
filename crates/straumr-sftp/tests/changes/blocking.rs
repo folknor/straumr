@@ -141,33 +141,19 @@ impl<R> Drop for TellsEnd<R> {
 /// driver has seen both when it takes them.
 #[test]
 fn a_blocking_session_is_not_usable_behind_a_known_end() {
-    /// Stands still. Its first reading is made before the reader begins, and the
-    /// next one lasts until the reader is gone.
-    struct Late {
-        time: std::time::Instant,
-        begun: AtomicBool,
-        gone: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
-    }
-    impl straumr_sftp::Clock for Late {
-        fn now(&self) -> std::time::Instant {
-            if self.begun.swap(true, Ordering::SeqCst)
-                && let Some(gone) = self.gone.lock().unwrap().take()
-            {
-                gone.recv_timeout(Duration::from_secs(10)).unwrap();
-            }
-            self.time
-        }
-        fn sleep_until(&self, _: std::time::Instant) -> straumr_sftp::Sleep {
-            Box::pin(std::future::pending())
-        }
-    }
     let (reader, gone) = std::sync::mpsc::channel();
+    // Its first reading is made before the reader begins, and the next one lasts until the
+    // reader is gone.
+    let (begun, gone) = (AtomicBool::new(false), Mutex::new(Some(gone)));
+    let late = straumr_test_support::HandClock::asked(move |_| {
+        if begun.swap(true, Ordering::SeqCst)
+            && let Some(gone) = gone.lock().unwrap().take()
+        {
+            gone.recv_timeout(straumr_test_support::patience()).unwrap();
+        }
+    });
     let options = SessionOptions {
-        clock: Some(Arc::new(Late {
-            time: std::time::Instant::now(),
-            begun: AtomicBool::new(false),
-            gone: Mutex::new(Some(gone)),
-        })),
+        clock: Some(late.handle()),
         ..quick()
     };
     let read = TellsEnd(io::Cursor::new(common::version(&[])), reader);
@@ -180,7 +166,6 @@ fn a_blocking_session_is_not_usable_behind_a_known_end() {
 #[test]
 fn a_blocking_session_sends_nothing_behind_a_known_end() {
     use std::sync::mpsc::{Receiver, Sender, channel};
-    const PATIENCE: Duration = Duration::from_secs(10);
 
     /// Gives the answers once what they answer has been written, and the last one
     /// once the caller waits for it. With that comes the end.
@@ -230,6 +215,7 @@ fn a_blocking_session_sends_nothing_behind_a_known_end() {
         time: std::time::Instant,
         gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     }
+    // own clock: making a sleep on it lets others go on and waits for them.
     impl straumr_sftp::Clock for Gated {
         fn now(&self) -> std::time::Instant {
             self.time
@@ -237,7 +223,9 @@ fn a_blocking_session_sends_nothing_behind_a_known_end() {
         fn sleep_until(&self, _: std::time::Instant) -> straumr_sftp::Sleep {
             if let Some((waits, ended)) = self.gate.lock().unwrap().take() {
                 waits.send(()).unwrap();
-                ended.recv_timeout(PATIENCE).unwrap();
+                ended
+                    .recv_timeout(straumr_test_support::patience())
+                    .unwrap();
             }
             Box::pin(std::future::pending())
         }
@@ -283,7 +271,9 @@ fn a_blocking_session_sends_nothing_behind_a_known_end() {
     };
     assert!(matches!(*source, Error::Closed(_)), "{source}");
     assert!(!sftp.is_usable());
-    finished.recv_timeout(PATIENCE).unwrap();
+    finished
+        .recv_timeout(straumr_test_support::patience())
+        .unwrap();
     // The opening message, the open and the first part.
     assert_eq!(writes.load(Ordering::SeqCst), 3);
 }
@@ -300,7 +290,10 @@ fn an_end_between_two_calls_is_told_before_a_local_mistake() {
     sftp.stat(remote("/a")).unwrap();
     let begun = std::time::Instant::now();
     while sftp.is_usable() {
-        assert!(begun.elapsed() < Duration::from_secs(10), "never noticed");
+        assert!(
+            begun.elapsed() < straumr_test_support::patience(),
+            "never noticed"
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
     let mut upload = || {

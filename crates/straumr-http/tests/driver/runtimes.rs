@@ -49,7 +49,7 @@ fn tokio_client_does_not_wait_for_a_runtime_that_stands_still() {
         let (done, wait) = async_channel::bounded::<()>(1);
         scope.spawn(move || {
             second.block_on(async {
-                tokio::time::timeout(LIMIT, wait.recv())
+                tokio::time::timeout(patience(), wait.recv())
                     .await
                     .expect("waiting for the other runtime to read the response")
                     .expect_err("the reader closes the channel");

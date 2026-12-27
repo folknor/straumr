@@ -19,7 +19,7 @@ struct Relay {
 impl Relay {
     fn next(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if !self.wire.input.is_empty() {
-            return self.wire.read_within(buf, TIME, TIME);
+            return self.wire.read_within(buf, patience(), patience());
         }
         Err(if self.fails {
             spent()
@@ -68,7 +68,7 @@ impl tokio::io::AsyncWrite for Relay {
         _: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Poll::Ready(self.wire.write_within(data, TIME))
+        Poll::Ready(self.wire.write_within(data, patience()))
     }
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))

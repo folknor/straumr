@@ -49,7 +49,7 @@ fn logins() {
 fn connect_password_verdict_matches_the_blocking_handshake() {
     let reply = b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=proxy\r\nContent-Length: 0\r\n\r\n";
     let addr = serve(move |mut stream| {
-        head(&mut stream);
+        head_so_far(&mut stream);
         stream.write_all(reply).unwrap();
     });
     let target = Target::parse("https://example.invalid/").unwrap();
@@ -88,7 +88,7 @@ fn half_a_reply_to_a_password_slows_the_next_attempt() {
     let seen = Arc::new(AtomicUsize::new(0));
     let count = std::sync::Arc::<_>::clone(&seen);
     let addr = serve(move |mut s| {
-        head(&mut s);
+        head_so_far(&mut s);
         count.fetch_add(1, SeqCst);
         drop(s.write_all(b"H"));
     });
@@ -130,7 +130,7 @@ fn a_refusal_counts_whatever_limit_it_meets() {
         let seen = Arc::clone(&count);
         let reply = refusal(length);
         let addr = serve(move |mut s| {
-            head(&mut s);
+            head_so_far(&mut s);
             seen.fetch_add(1, SeqCst);
             drop(s.write_all(reply.as_bytes()));
         });
@@ -157,7 +157,7 @@ fn a_login_is_judged_only_by_answers_to_a_proof() {
     let seen = Arc::clone(&count);
     let addr = serve(move |mut s| {
         seen.fetch_add(1, SeqCst);
-        while !head(&mut s).is_empty() {
+        while !head_so_far(&mut s).is_empty() {
             drop(s.write_all(
                 b"HTTP/1.1 407 No\r\nProxy-Authenticate: NTLM\r\nContent-Length: 0\r\n\r\n",
             ));
@@ -201,7 +201,7 @@ fn an_exchange_without_an_answer_refuses_only_what_was_sent() {
     }
     let addr = serve(|mut s| {
         for challenge in ["NTLM", "NTLM dG9rZW4="] {
-            head(&mut s);
+            head_so_far(&mut s);
             let reply = format!(
                 "HTTP/1.1 407 No\r\nProxy-Authenticate: {challenge}\r\nContent-Length: 0\r\n\r\n"
             );
@@ -253,7 +253,7 @@ fn a_login_as_somebody_else_leaves_the_password_alone() {
     let log = Arc::clone(&heads);
     let addr = serve(move |mut s| {
         loop {
-            let request = head(&mut s);
+            let request = head_so_far(&mut s);
             if request.is_empty() {
                 return;
             }
@@ -310,7 +310,7 @@ fn a_challenge_is_kept_when_the_login_ends_behind_it() {
     let heads = Log::default();
     let log = Arc::clone(&heads);
     let addr = serve(move |mut s| {
-        log.lock().unwrap().push(head(&mut s));
+        log.lock().unwrap().push(head_so_far(&mut s));
         drop(s.write_all(CHALLENGE));
     });
     // The last byte of the head is the last that is read.
@@ -355,7 +355,7 @@ fn a_provider_does_not_make_the_nonces_forgotten() {
         let only_basic = Arc::clone(&basic);
         let addr = serve(move |mut s| {
             loop {
-                let request = head(&mut s);
+                let request = head_so_far(&mut s);
                 if request.is_empty() {
                     return;
                 }
@@ -415,7 +415,7 @@ fn a_provider_does_not_make_the_nonces_forgotten() {
     let heads = Log::default();
     let log = Arc::clone(&heads);
     let addr = serve(move |mut s| {
-        log.lock().unwrap().push(head(&mut s));
+        log.lock().unwrap().push(head_so_far(&mut s));
         drop(s.write_all(b"HTTP/1.1 407 No\r\nProxy-Authenticate: Digest realm=r, nonce=n, qop=auth\r\nContent-Length: 0\r\n\r\n"));
     });
     let limits = straumr_proxy::Limits::new(1024, 1 << 17, 1).unwrap();
@@ -492,7 +492,7 @@ fn a_provider_that_fails_here_is_not_a_proxy_that_refuses() {
     }
     let addr = serve(|mut s| {
         for challenge in ["NTLM", "NTLM dG9rZW4="] {
-            if head(&mut s).is_empty() {
+            if head_so_far(&mut s).is_empty() {
                 return;
             }
             let reply = format!(
@@ -556,7 +556,7 @@ fn the_step_goes_back_to_the_proxy_after_a_login() {
     let target = Target::new("x", "o.x", 1).unwrap();
     let mut attempt = Attempt::new(c.connect(&target));
     attempt.waits_after(|| prepared.load(SeqCst) > 0);
-    clock.advance(TEN);
+    clock.advance(CONNECT_TIME);
     let e = why(attempt.end());
     let handshake = ConnectStep::Handshake;
     assert!(
@@ -583,7 +583,7 @@ fn provider_selection_and_password_admission_use_one_decision() {
         }
     }
     let addr = serve(|mut s| {
-        drop(head(&mut s));
+        drop(head_so_far(&mut s));
         drop(s.write_all(
             b"HTTP/1.1 407 No\r\nProxy-Authenticate: Basic\r\nContent-Length: 0\r\n\r\n",
         ));

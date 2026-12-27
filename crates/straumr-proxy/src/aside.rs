@@ -189,13 +189,12 @@ mod tests {
     use super::*;
     use std::{
         io,
-        sync::{Arc, Mutex, mpsc},
-        thread,
-        time::{Duration, Instant},
+        sync::{Arc, mpsc},
+        time::Duration,
     };
-    use straumr_http::{Clock, SystemClock};
+    use straumr_http::SystemClock;
 
-    const LONG: Duration = Duration::from_secs(10);
+    const BUDGET: Duration = Duration::from_secs(10);
 
     /// A permit is held by the work and not by who waits for it.
     #[test]
@@ -203,34 +202,30 @@ mod tests {
         static PLACES: async_lock::Semaphore = async_lock::Semaphore::new(1);
         let slot = || PLACES.try_acquire();
         for _ in 0..200 {
-            let end = Cutoff::after(Arc::new(SystemClock), LONG);
+            let end = Cutoff::after(Arc::new(SystemClock), BUDGET);
             let done = aside(&end, &PLACES, |_| 7);
             assert!(matches!(done, Ok(7)));
             assert!(slot().is_some());
         }
         let (release, hold) = mpsc::channel::<()>();
         // The time is up once the work has begun, however late that is.
-        let clock = Arc::new(crate::testing::Manual::new());
-        let short = Cutoff::after(Arc::<crate::testing::Manual>::clone(&clock), LONG);
+        let clock = straumr_test_support::HandClock::new();
+        let short = Cutoff::after(clock.handle(), BUDGET);
         let left = aside(&short, &PLACES, move |_slot| {
-            clock.pass(LONG);
+            clock.advance(BUDGET);
             let _released = hold.recv();
         });
         assert!(matches!(left, Err(Unanswered::Expired)));
         assert!(slot().is_none());
-        let live = Cutoff::after(Arc::new(SystemClock), LONG);
+        let live = Cutoff::after(Arc::new(SystemClock), BUDGET);
         let full = aside::<()>(&live, &PLACES, |_| panic!("no free place"));
         assert!(matches!(
             full,
             Err(Unanswered::Worker(WorkerFailure::Capacity))
         ));
         drop(release);
-        let begun = crate::testing::monotonic_now();
-        while slot().is_none() {
-            assert!(begun.elapsed() < LONG);
-            thread::sleep(Duration::from_millis(1));
-        }
-        let end = Cutoff::after(Arc::new(SystemClock), LONG);
+        straumr_test_support::eventually("a free place", || slot().is_some());
+        let end = Cutoff::after(Arc::new(SystemClock), BUDGET);
         let broken = aside(&end, &PLACES, |_slot| panic!("the work"));
         assert!(matches!(
             broken,
@@ -242,29 +237,9 @@ mod tests {
     /// Neither here nor on the thread, when that gets to run too late.
     #[test]
     fn nothing_begins_past_the_end() {
-        struct Late {
-            start: Instant,
-            readings: Mutex<usize>,
-            in_time: usize,
-        }
-        impl Clock for Late {
-            fn now(&self) -> Instant {
-                let mut readings = self.readings.lock().unwrap();
-                *readings += 1;
-                let late = *readings > self.in_time;
-                self.start + if late { LONG } else { Duration::ZERO }
-            }
-            fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
-                Box::pin(std::future::pending())
-            }
-        }
         // The first reading makes the cutoff, the second one is before the thread.
         for in_time in [1, 2] {
-            let clock = Arc::new(Late {
-                start: crate::testing::monotonic_now(),
-                readings: Mutex::default(),
-                in_time,
-            });
+            let clock = crate::testing::Late::after(in_time);
             let end = Cutoff::after(clock, Duration::from_secs(1));
             let (began, begins) = mpsc::channel();
             static PLACE: async_lock::Semaphore = async_lock::Semaphore::new(1);
@@ -283,7 +258,7 @@ mod tests {
     fn a_source_is_read_up_to_its_limit() {
         use super::bounded::{Unread, read_within};
 
-        let end = Cutoff::after(Arc::new(SystemClock), LONG);
+        let end = Cutoff::after(Arc::new(SystemClock), BUDGET);
         for (bytes, fits) in [(0, true), (9, true), (10, true), (11, false), (99, false)] {
             let source = vec![b'x'; bytes];
             match read_within(source.as_slice(), 10, &end) {

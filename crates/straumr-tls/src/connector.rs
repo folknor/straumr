@@ -10,6 +10,7 @@ use std::{
     fmt,
     io::{self, Read, Write},
 };
+// unranked: nobody locks it, see `Secure`.
 use straumr_base::Lock;
 use ureq::{
     Agent, Error, Timeout,
@@ -278,6 +279,7 @@ impl<T: Transport> Connector<T> for TlsConnector {
             });
         }
         Ok(Some(Box::new(Secure {
+            // unranked: as above.
             stream: Lock::new(stream),
             buffers: LazyBuffers::new(d.config.input_buffer_size(), d.config.output_buffer_size()),
         })))
@@ -341,6 +343,7 @@ fn reported(error: io::Error) -> Error {
 // An outstanding external signing operation is Send but need not be Sync.
 // Transport requires Sync, and all access here is exclusive.
 struct Secure {
+    // unranked: as above.
     stream: Lock<TlsStream<Wire>>,
     buffers: LazyBuffers,
 }
@@ -440,14 +443,8 @@ mod tests {
         ] {
             assert_eq!(refusal(trusting_a_stranger().alpn(protocols)), expected);
         }
-        let (cert, key) = crate::x509::Certificate::loopback_server(
-            &crate::x509::Validity::new(
-                crate::x509::Time::utc(2024, 1, 1, 0, 0, 0),
-                crate::x509::Time::utc(2034, 1, 1, 0, 0, 0),
-            ),
-            &[],
-        )
-        .unwrap();
+        let (cert, key) =
+            crate::x509::Certificate::loopback_server(&crate::test_dates::validity(), &[]).unwrap();
         let own = Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap();
         let expected = Some(ConfigError::ConnectorIdentity);
         assert_eq!(refusal(trusting_a_stranger().identity(own)), expected);

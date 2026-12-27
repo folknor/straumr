@@ -798,20 +798,15 @@ mod tests {
     /// documented one for each built-in signer.
     #[test]
     fn every_cert_signer_verifies_through_registry_and_policy() {
-        use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
+        use crate::x509::{CertSigner, Certificate, DistinguishedName};
         use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
-        use straumr_crypto::rsa::RsaPrivateKey;
 
         let mut rng = crate::test_util::drbg(b"registry-all-signers", b"nonce");
         let name = DistinguishedName::common_name("registry.example");
-        let validity = Validity::new(
-            Time::utc(2024, 1, 1, 0, 0, 0),
-            Time::utc(2034, 1, 1, 0, 0, 0),
-        );
+        let validity = crate::test_dates::validity();
         let policy = SignaturePolicy::modern();
 
         let rsa = crate::test_util::rsa_test_key_a();
-        let rsa = RsaPrivateKey::from_pkcs1_der(&rsa.to_pkcs1_der()).unwrap();
         let ec: alloc::vec::Vec<EcdsaPrivateKey> = [CurveId::P256, CurveId::P384, CurveId::P521]
             .into_iter()
             .map(|c| EcdsaPrivateKey::try_generate(c, &mut rng).unwrap())

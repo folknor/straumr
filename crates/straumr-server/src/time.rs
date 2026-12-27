@@ -7,17 +7,12 @@
 //! | `WireTimeout` | The blocking TLS wire ran out of time inside a stream call. Only `handshake_error` converts this to `Expired` at the handshake boundary. |
 //! | `Over` in `straumr_time` | A timeout ended the stream. Preserve the cause and prevent a retry of the same operation. |
 
-use crate::Cancelled;
+use crate::{Cancelled, tuning::PAUSE};
 use std::{
     fmt, io, thread,
     time::{Duration, Instant},
 };
 pub(crate) use straumr_time::{Deadline, MAX_WAIT};
-
-/// Default budget for a taken-over read and for either direction of a
-/// standalone TLS stream. A web transport supplies its own write budget.
-#[cfg(any(feature = "web", feature = "tls"))]
-pub(crate) const TAKEN_OVER_TIMEOUT: Duration = MAX_WAIT;
 
 /// Marks an error as a budget of the driver's that ran out on its own clock.
 /// The system says [`TimedOut`](io::ErrorKind::TimedOut) too, of a connection
@@ -84,12 +79,6 @@ pub(crate) fn left(end: Deadline, now: Instant) -> io::Result<Duration> {
         Ok(end.left(now))
     }
 }
-
-/// The least that a wait takes which comes to nothing, or a thread would spin. It is less than
-/// the [`PACE`](straumr_time::sockets::PACE) of a bare socket, because here a wait can be over
-/// early and for nothing with no fault of the stream: part of a TLS record has come, which nobody
-/// is told, or a stream of the application waits in shorter steps than it may.
-pub(crate) const PAUSE: Duration = Duration::from_millis(1);
 
 /// How long to pause after a wait that came to nothing. One that took all it was allowed was a
 /// wait, however short.

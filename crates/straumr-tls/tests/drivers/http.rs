@@ -1,5 +1,6 @@
 use super::*;
 use std::time::Duration;
+use straumr_test_support::read_head;
 use straumr_tls::TlsConnector;
 use ureq::{
     Agent,
@@ -81,12 +82,7 @@ fn drivers_ureq() {
                 return;
             }
             let mut s = TlsStream::new(socket, Connection::server(&cfg)).unwrap();
-            let mut req = Vec::new();
-            while !req.ends_with(b"\r\n\r\n") {
-                let mut x = [0];
-                s.read_exact(&mut x).unwrap();
-                req.push(x[0]);
-            }
+            read_head(&mut s);
             s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhe")
                 .unwrap();
             if mode == "body" {

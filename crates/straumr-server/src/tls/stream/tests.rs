@@ -209,7 +209,10 @@ fn a_peer_that_is_gone_leaves_nothing_to_shut() {
     let start = Instant::now();
     // By then the system says so, to whoever asks the socket itself.
     while wire.socket.shutdown(std::net::Shutdown::Write).is_ok() {
-        assert!(start.elapsed() < Duration::from_secs(5), "no reset");
+        assert!(
+            start.elapsed() < straumr_test_support::patience(),
+            "no reset"
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
     wire.shut().unwrap();
@@ -271,8 +274,8 @@ fn a_read_on_a_clock_that_stands_still_comes_back() {
 #[test]
 fn a_stop_ends_the_wait_for_output_unless_that_is_the_goodbye() {
     use ErrorKind::{ConnectionAborted, TimedOut};
-    // None of it is waited for for ever, should it go wrong.
-    const LIMIT: Duration = Duration::from_secs(2);
+    // Where a stop ends nothing this does.
+    const WRITE_TIME: Duration = Duration::from_secs(2);
     for (fate, head, closing, expected) in [
         (Fate::Stopped, true, false, ConnectionAborted),
         (Fate::Stopped, true, true, TimedOut),
@@ -285,7 +288,7 @@ fn a_stop_ends_the_wait_for_output_unless_that_is_the_goodbye() {
         let at = format!("{fate:?} head={head} closing={closing}");
         let (_peer, mut wire) = wire(head);
         wire.closing = closing;
-        wire.write_end = Deadline::after(Instant::now(), LIMIT);
+        wire.write_end = Deadline::after(Instant::now(), WRITE_TIME);
         let slot = Arc::clone(wire.slot.as_ref().unwrap());
         let end = std::thread::scope(|scope| {
             let writing = scope.spawn(|| fill(&mut wire));
@@ -308,7 +311,8 @@ fn a_stop_ends_the_wait_for_output_unless_that_is_the_goodbye() {
 #[test]
 fn a_look_does_not_wait_for_a_client_that_takes_nothing() {
     use straumr_tls::tls::{ClientConfig, ClientPolicy, ProtocolVersion, RootCertStore, Trust};
-    const LONG: Duration = Duration::from_secs(10);
+    /// What each look is given, and is not to wait for.
+    const LOOK_TIME: Duration = Duration::from_secs(10);
     for version in [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3] {
         let identity = crate::tls::Identity::self_signed(&["localhost"]).unwrap();
         let mut roots = RootCertStore::new();
@@ -332,7 +336,7 @@ fn a_look_does_not_wait_for_a_client_that_takes_nothing() {
             acceptor.connection(false),
             Arc::new(socket.release()),
             None,
-            Deadline::after(Instant::now(), LONG),
+            Deadline::after(Instant::now(), LOOK_TIME),
             system(),
         )
         .unwrap();
@@ -349,8 +353,8 @@ fn a_look_does_not_wait_for_a_client_that_takes_nothing() {
         let start = Instant::now();
         let mut buf = [0; 9];
         while !stream.tls.output_owed() {
-            assert!(start.elapsed() < LONG / 2, "{version:?}: not heard");
-            let read = stream.try_read(&mut buf, LONG, &mut { crate::PROBE_READS });
+            assert!(start.elapsed() < LOOK_TIME / 2, "{version:?}: not heard");
+            let read = stream.try_read(&mut buf, LOOK_TIME, &mut { crate::tuning::PROBE_READS });
             if ends && read.as_ref().is_ok_and(Option::is_some) {
                 assert_eq!(read.unwrap(), Some(0));
                 break;
@@ -358,14 +362,14 @@ fn a_look_does_not_wait_for_a_client_that_takes_nothing() {
             assert_eq!(read.unwrap(), None);
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert!(start.elapsed() < LONG / 2, "it waits");
+        assert!(start.elapsed() < LOOK_TIME / 2, "it waits");
         if ends {
             continue;
         }
         assert!(stream.offer().unwrap(), "there is no room");
         // It has not failed either then.
         while stream.offer().unwrap() {
-            assert!(start.elapsed() < LONG, "it never goes out");
+            assert!(start.elapsed() < LOOK_TIME, "it never goes out");
             let mut tcp: &TcpStream = peer.get_ref();
             let _read = tcp.read(&mut [0; 1 << 16]);
         }
@@ -478,8 +482,12 @@ fn a_connection_cut_off_did_not_lose_its_peer() {
 fn a_record_not_sent_in_time_fails_the_outbox() {
     use crate::web::{Threads, outbox::Outbox, park::Poller};
     let (_peer, mut wire) = wire(false);
-    let (poller, watcher) =
-        Poller::start(system(), Threads::default(), crate::DEFAULT_POLL_RETRY).unwrap();
+    let (poller, watcher) = Poller::start(
+        system(),
+        Threads::default(),
+        crate::tuning::web::DEFAULT_POLL_RETRY,
+    )
+    .unwrap();
     let outbox = Outbox::new(
         (
             Endpoint::Tcp(Arc::clone(&wire.socket), Security::Plain),
@@ -510,8 +518,12 @@ fn a_record_not_sent_in_time_fails_the_outbox() {
 fn a_failed_queue_is_not_taken_for_the_end_of_the_peer() {
     use crate::web::{Threads, outbox::Outbox, park::Poller};
     let (_peer, mut wire) = wire(false);
-    let (poller, watcher) =
-        Poller::start(system(), Threads::default(), crate::DEFAULT_POLL_RETRY).unwrap();
+    let (poller, watcher) = Poller::start(
+        system(),
+        Threads::default(),
+        crate::tuning::web::DEFAULT_POLL_RETRY,
+    )
+    .unwrap();
     let security = Security::Plain;
     let outbox = Outbox::new(
         (Endpoint::Tcp(Arc::clone(&wire.socket), security), 1.into()),

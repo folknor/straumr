@@ -67,7 +67,7 @@ fn a_writer_hears_why_a_body_has_failed_that_was_sent_on() {
             let (mut peer, finish) = serve(app(len, layer, &tx), server, Config::default());
             peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
                 .unwrap();
-            let error = told.recv_timeout(TIME).unwrap();
+            let error = told.recv_timeout(patience()).unwrap();
             assert!(mismatched(&error), "{what} {server}: {error:?}");
             let mut out = Vec::new();
             peer.read_to_end(&mut out).unwrap();
@@ -79,7 +79,7 @@ fn a_writer_hears_why_a_body_has_failed_that_was_sent_on() {
             ..Config::default()
         };
         block_on(app(len, layer, &tx).exchange(HTTP2, config)).unwrap();
-        let error = told.recv_timeout(TIME).unwrap();
+        let error = told.recv_timeout(patience()).unwrap();
         assert!(mismatched(&error), "{what} over HTTP/2: {error:?}");
     }
 }
@@ -100,7 +100,7 @@ fn a_reader_that_fails_for_the_application_lets_go_of_the_writer() {
         let mut reader = taken(reply);
         let error = block_on(reader.read_to_end(&mut Vec::new())).unwrap_err();
         assert!(mismatched(&error));
-        let error = told.recv_timeout(TIME).unwrap();
+        let error = told.recv_timeout(patience()).unwrap();
         assert_eq!(error.kind(), ErrorKind::BrokenPipe);
         assert!(error.get_ref().is_none());
         assert!(block_on(reader.read(&mut [0])).is_err());

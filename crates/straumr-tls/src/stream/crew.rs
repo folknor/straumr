@@ -10,6 +10,7 @@
 //! check that hangs keeps its thread and its session until it returns. So [`Checks`] counts
 //! the checks, and refuses one more before it could be the next to hang.
 use super::reactorless::promise;
+use crate::locks::{ChecksLock, CrewLock};
 use crate::tls::limits::{
     ABANDONED_VERIFIER_THREADS, IDLE_THREAD, VERIFIER_REFUSALS_QUIET, VERIFIER_THREADS,
 };
@@ -20,10 +21,10 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::time::Duration;
 use std::io;
-use std::sync::{MutexGuard, mpsc};
+use std::sync::mpsc;
 use std::thread::ThreadId;
 use std::time::Instant;
-use straumr_base::{Lock, panics::contain};
+use straumr_base::{RankedGuard, panics::contain};
 use straumr_diagnostics::{Event, TlsVerifierLimit, report};
 
 type Job = Box<dyn FnOnce() + Send>;
@@ -34,7 +35,7 @@ static CREW: Crew = Crew::new(IDLE_THREAD);
 /// soon after its handshake.
 struct Crew {
     /// Threads without work, newest last.
-    idle: Lock<Vec<Hand>>,
+    idle: CrewLock<Vec<Hand>>,
     patience: Duration,
 }
 
@@ -48,12 +49,12 @@ struct Hand {
 impl Crew {
     const fn new(patience: Duration) -> Self {
         Self {
-            idle: Lock::new(Vec::new()),
+            idle: CrewLock::new(Vec::new()),
             patience,
         }
     }
 
-    fn idle(&self) -> MutexGuard<'_, Vec<Hand>> {
+    fn idle(&self) -> RankedGuard<'_, Vec<Hand>> {
         self.idle.lock()
     }
 
@@ -113,7 +114,7 @@ impl Hand {
 /// can tell which part leads to the verifier. It is held until the engine has returned, and
 /// what it left behind is gone or somebody's.
 struct Checks {
-    load: Lock<Load>,
+    load: ChecksLock<Load>,
     /// Waited for or not.
     at_once: usize,
     /// With this many that nobody waits for, no other gets a place. More can come of those
@@ -173,13 +174,13 @@ impl Checks {
             refused_abandoned: Refusals::new(),
         };
         Self {
-            load: Lock::new(load),
+            load: ChecksLock::new(load),
             at_once,
             abandoned,
         }
     }
 
-    fn load(&self) -> MutexGuard<'_, Load> {
+    fn load(&self) -> RankedGuard<'_, Load> {
         self.load.lock()
     }
 

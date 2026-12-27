@@ -28,7 +28,6 @@ use straumr_tls::{
 };
 use straumr_ws::{ClientHandshake, Keepalive, NonZeroDuration, WsError, blocking};
 
-const LIMIT: Duration = Duration::from_secs(20);
 const TIMEOUT: Duration = Duration::from_millis(100);
 const BETWEEN: Duration = Duration::from_millis(2);
 const SIGUSR1: c_int = 10;
@@ -63,7 +62,10 @@ fn under_signals<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -
     let id = start.recv().unwrap();
     let begun = Instant::now();
     while !done.load(Ordering::SeqCst) && !worker.is_finished() {
-        assert!(begun.elapsed() < LIMIT, "the timeout never came");
+        assert!(
+            begun.elapsed() < straumr_test_support::patience(),
+            "the timeout never came"
+        );
         // SAFETY: the thread is not joined, and so its ID is valid, before this ends.
         assert_eq!(unsafe { pthread_kill(id, SIGUSR1) }, 0);
         thread::sleep(BETWEEN);
@@ -167,11 +169,14 @@ fn the_keepalive_of_a_websocket_ticks_over_tls() {
     let (socket, listener) = silent();
     let server = thread::spawn(move || {
         let mut stream = acceptor
-            .accept(listener.accept().unwrap().0, LIMIT)
+            .accept(
+                listener.accept().unwrap().0,
+                straumr_test_support::patience(),
+            )
             .unwrap();
         // All it ever hears is a Ping and the Close.
         let mut heard = Vec::new();
-        stream.set_read_timeout(LIMIT);
+        stream.set_read_timeout(straumr_test_support::patience());
         let end = stream.read_to_end(&mut heard);
         (heard, end.map_err(|error| error.kind()))
     });
@@ -180,7 +185,7 @@ fn the_keepalive_of_a_websocket_ticks_over_tls() {
         .build()
         .unwrap();
     let mut socket = TimedSocket::new(socket).unwrap();
-    socket.set_read_timeout(Some(LIMIT));
+    socket.set_read_timeout(Some(straumr_test_support::patience()));
     let mut tls = TlsStream::new(socket, Connection::client(&config).unwrap()).unwrap();
     let error = under_signals(move || {
         // Nothing else makes a read return.
@@ -218,9 +223,12 @@ fn a_write_goes_on_after_its_timeout_without_loss_or_repetition() {
     let (go_on, wait) = mpsc::channel::<()>();
     let server = thread::spawn(move || {
         let mut stream = acceptor
-            .accept(listener.accept().unwrap().0, LIMIT)
+            .accept(
+                listener.accept().unwrap().0,
+                straumr_test_support::patience(),
+            )
             .unwrap();
-        stream.set_read_timeout(LIMIT);
+        stream.set_read_timeout(straumr_test_support::patience());
         wait.recv().unwrap();
         let mut heard = Vec::new();
         stream.read_to_end(&mut heard).unwrap();
@@ -231,7 +239,7 @@ fn a_write_goes_on_after_its_timeout_without_loss_or_repetition() {
         .build()
         .unwrap();
     let mut socket = TimedSocket::new(socket).unwrap();
-    socket.set_read_timeout(Some(LIMIT));
+    socket.set_read_timeout(Some(straumr_test_support::patience()));
     let mut tls = TlsStream::new(socket, Connection::client(&config).unwrap()).unwrap();
     let sent = under_signals(move || {
         let pattern = |from: usize| -> Vec<u8> {
@@ -251,7 +259,8 @@ fn a_write_goes_on_after_its_timeout_without_loss_or_repetition() {
         assert!(took >= TIMEOUT, "{took:?}");
         assert!(tls.output_owed());
         go_on.send(()).unwrap();
-        tls.get_mut().set_write_timeout(Some(LIMIT));
+        tls.get_mut()
+            .set_write_timeout(Some(straumr_test_support::patience()));
         let data = pattern(sent);
         tls.write_all(&data).unwrap();
         tls.close().unwrap();
@@ -306,7 +315,10 @@ impl Reader {
             })
         };
         while !stopped() {
-            assert!(begun.elapsed() < LIMIT, "it goes on");
+            assert!(
+                begun.elapsed() < straumr_test_support::patience(),
+                "it goes on"
+            );
             thread::sleep(BETWEEN);
         }
     }
@@ -350,7 +362,10 @@ fn a_process_that_is_stopped_all_the_time_gets_its_timeout() {
     let mut reader = Reader::new(TIMEOUT);
     let begun = Instant::now();
     while reader.child.try_wait().unwrap().is_none() {
-        assert!(begun.elapsed() < LIMIT, "the timeout never came");
+        assert!(
+            begun.elapsed() < straumr_test_support::patience(),
+            "the timeout never came"
+        );
         reader.signal(Signal::STOP);
         thread::sleep(BETWEEN);
         reader.signal(Signal::CONT);
@@ -385,7 +400,10 @@ fn an_opening_over_tls_gets_its_deadline() {
         let (done, end) = mpsc::channel::<()>();
         let server = thread::spawn(move || {
             let stream = acceptor
-                .accept(listener.accept().unwrap().0, LIMIT)
+                .accept(
+                    listener.accept().unwrap().0,
+                    straumr_test_support::patience(),
+                )
                 .unwrap();
             end.recv().ok();
             drop(stream);
@@ -395,7 +413,7 @@ fn an_opening_over_tls_gets_its_deadline() {
             .build()
             .unwrap();
         let mut socket = TimedSocket::new(socket).unwrap();
-        socket.set_read_timeout(Some(LIMIT));
+        socket.set_read_timeout(Some(straumr_test_support::patience()));
         let mut tls = TlsStream::new(socket, Connection::client(&config).unwrap()).unwrap();
         tls.get_mut().set_read_timeout(own);
         let (error, took) = under_signals(move || {

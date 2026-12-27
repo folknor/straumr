@@ -205,11 +205,8 @@ fn origin_certificates_and_address_overrides() {
     assert!(contains(&proxy_log, &format!("CONNECT {https} ")));
 }
 #[cfg(feature = "system-trust")]
-mod trust {
-    use straumr_tls::SystemTrust;
-
-    include!("../../straumr-tls/tests/support/trust.rs");
-}
+#[path = "../../straumr-tls/tests/support/trust.rs"]
+mod trust;
 
 /// The forwarded `system-trust` feature: the machine does not know the test
 /// origin's certificate, so a tunnelled request to it is refused.
@@ -373,7 +370,7 @@ fn one_connection_serves_every_path_without_a_script() {
                 heads.len() - 1
             };
             loop {
-                let head = String::from_utf8(head(&mut s)).unwrap();
+                let head = String::from_utf8(head_so_far(&mut s)).unwrap();
                 let Some(path) = head.split(' ').nth(1).map(str::to_owned) else {
                     return;
                 };

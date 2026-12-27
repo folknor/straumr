@@ -1,5 +1,6 @@
 //! Unix socket path handling. The identity check is adapted from net-io
 //! local.rs and the stale-socket probe from rama-unix, both under MIT. See NOTICE.
+use crate::tuning::web::{PATH_LOCK_PATIENCE, PATH_LOCK_PAUSE};
 use std::{
     ffi::OsString,
     fs::{File, TryLockError},
@@ -9,10 +10,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-
-/// How long to wait for whoever has the lock of a path. Nobody needs it for
-/// more than a few system calls, so one that has it for longer is stuck.
-const PATIENCE: Duration = Duration::from_secs(1);
 
 /// Serializes the check of a socket path and its removal with other binders
 /// and retiring listeners, also in other processes.
@@ -33,7 +30,7 @@ impl PathLock {
     /// two servers that start or stop at the same moment, which is no reason not
     /// to serve.
     fn take_or_report(socket: &Path) -> Option<Self> {
-        Self::take(socket, PATIENCE)
+        Self::take(socket, PATH_LOCK_PATIENCE)
             .inspect_err(|error| {
                 // diagnostics only: this is for a path, before and after any server.
                 straumr_diagnostics::report!(
@@ -46,7 +43,6 @@ impl PathLock {
     /// Fails if the file cannot be made or the file system has no locks, and
     /// with `WouldBlock` if somebody keeps it for longer than `patience`.
     fn take(socket: &Path, patience: Duration) -> io::Result<Self> {
-        const PAUSE: Duration = Duration::from_millis(2);
         let mut name = OsString::from(".");
         name.push(socket.file_name().ok_or(io::ErrorKind::InvalidInput)?);
         name.push(".straumr-lock");
@@ -65,7 +61,7 @@ impl PathLock {
                 // else may have a new file under it by now.
                 Ok(()) if is_named(&file, &name) => return Ok(Self { name, _file: file }),
                 Ok(()) => {}
-                Err(TryLockError::WouldBlock) => thread::sleep(PAUSE),
+                Err(TryLockError::WouldBlock) => thread::sleep(PATH_LOCK_PAUSE),
                 Err(TryLockError::Error(error)) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(TryLockError::Error(error)) => {
                     // Nobody can lock it here.
@@ -215,7 +211,7 @@ fn prepare(path: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PATIENCE, PathLock, bind, identity, prepare};
+    use super::{PATH_LOCK_PATIENCE, PathLock, bind, identity, prepare};
     use std::{
         fs, io,
         os::unix::{
@@ -342,7 +338,7 @@ mod tests {
         drop(listener);
         // Suspend a restart between finding the stale socket and unlinking it.
         // The old owner's cleanup must wait for the restart to finish.
-        let restart = PathLock::take(&path, PATIENCE).unwrap();
+        let restart = PathLock::take(&path, PATH_LOCK_PATIENCE).unwrap();
         let (tx, rx) = mpsc::channel();
         let cleanup = thread::spawn(move || {
             tx.send(()).unwrap();
@@ -402,7 +398,9 @@ mod tests {
         let path = scratch.path().join("s.sock");
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || tx.send(bind(path).map(drop)).unwrap());
-        rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        rx.recv_timeout(straumr_test_support::patience())
+            .unwrap()
+            .unwrap();
         assert!(is_empty(scratch.path()));
     }
 
@@ -429,14 +427,14 @@ mod tests {
         let name = scratch.path().join(".s.sock.straumr-lock");
         // It cannot be opened as a file.
         fs::create_dir(&name).unwrap();
-        assert!(PathLock::take(&path, PATIENCE).is_err());
+        assert!(PathLock::take(&path, PATH_LOCK_PATIENCE).is_err());
         drop(UnixListener::bind(&path).unwrap());
         drop(bind(path.clone()).unwrap());
         assert!(!path.exists());
         fs::remove_dir(&name).unwrap();
 
         // Nor is it waited for without end.
-        let held = PathLock::take(&path, PATIENCE).unwrap();
+        let held = PathLock::take(&path, PATH_LOCK_PATIENCE).unwrap();
         let late = PathLock::take(&path, Duration::from_millis(20)).err();
         assert_eq!(late.unwrap().kind(), io::ErrorKind::WouldBlock);
         assert!(name.exists());
@@ -445,7 +443,7 @@ mod tests {
 
         // One that a crash has left behind is anybody's.
         fs::write(&name, "").unwrap();
-        drop(PathLock::take(&path, PATIENCE).unwrap());
+        drop(PathLock::take(&path, PATH_LOCK_PATIENCE).unwrap());
         assert!(is_empty(scratch.path()));
     }
 }

@@ -11,13 +11,14 @@ impl OneReading {
     }
 }
 
+// own clock: it counts the readings of the calendar, and jumps behind one.
 impl crate::tls::WallClock for OneReading {
     fn unix(&self) -> Option<core::time::Duration> {
         let mut readings = self.0.lock().unwrap();
         if let Some(count) = readings.as_mut() {
             *count += 1;
             if *count > 1 {
-                let late = Time::utc(2040, 1, 1, 0, 0, 0).to_unix_checked()?;
+                let late = crate::test_dates::expired().to_unix_checked()?;
                 return Some(core::time::Duration::from_secs(late));
             }
         }

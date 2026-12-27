@@ -77,27 +77,47 @@ impl<F: Fn() -> Duration + Send + Sync + 'static> Clock for SkewedClock<F> {
 }
 
 /// A clock that is moved by hand, and its calendar with it. It wakes under its own lock, as a
-/// clock may.
-pub struct HandClock(Arc<Mutex<Hand>>);
+/// clock may. One that nobody moves stands still.
+pub struct HandClock {
+    hand: Arc<Mutex<Hand>>,
+    asked: Option<Asked>,
+}
+
+type Asked = Box<dyn Fn(&HandClock) + Send + Sync>;
 
 struct Hand {
     now: Instant,
     /// The time since 1970, if it knows.
     unix: Option<Duration>,
-    sleeps: HashMap<u64, (Instant, Waker)>,
-    next: u64,
+    sleeps: HashMap<usize, (Instant, Waker)>,
+    readings: usize,
+    /// What passes before each reading.
+    step: Duration,
+    leaps: bool,
+    /// How far ahead the end of each sleep was as it was made.
+    armed: Vec<Duration>,
 }
 
 impl HandClock {
+    fn made_of(now: Instant, asked: Option<Asked>) -> Self {
+        Self {
+            hand: Arc::new(Mutex::new(Hand {
+                now,
+                unix: SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .ok(),
+                sleeps: HashMap::new(),
+                readings: 0,
+                step: Duration::ZERO,
+                leaps: false,
+                armed: Vec::new(),
+            })),
+            asked,
+        }
+    }
+
     pub fn at(now: Instant) -> Arc<Self> {
-        Arc::new(Self(Arc::new(Mutex::new(Hand {
-            now,
-            unix: SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .ok(),
-            sleeps: HashMap::new(),
-            next: 0,
-        }))))
+        Arc::new(Self::made_of(now, None))
     }
 
     pub fn new() -> Arc<Self> {
@@ -111,6 +131,34 @@ impl HandClock {
         clock
     }
 
+    /// Its calendar does not know the time.
+    pub fn undated() -> Arc<Self> {
+        let clock = Self::new();
+        clock.date(None);
+        clock
+    }
+
+    /// Each reading is a step later than the one before it, whoever makes them.
+    pub fn ticking(step: Duration) -> Arc<Self> {
+        let clock = Self::new();
+        clock.hand.lock().unwrap().step = step;
+        clock
+    }
+
+    /// Whoever makes a sleep takes the time to its end, so that it is over at the first poll.
+    pub fn leaping() -> Arc<Self> {
+        let clock = Self::new();
+        clock.hand.lock().unwrap().leaps = true;
+        clock
+    }
+
+    /// `asked` runs before each reading, without the lock, so it may move the clock, panic, or
+    /// hold up whoever asks. Another thread can read the time meanwhile. [`time`](Self::time)
+    /// does not count as asking.
+    pub fn asked(asked: impl Fn(&Self) + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self::made_of(Instant::now(), Some(Box::new(asked))))
+    }
+
     /// For whoever takes a clock.
     pub fn handle(self: &Arc<Self>) -> Arc<dyn Clock> {
         Arc::<Self>::clone(self)
@@ -118,53 +166,72 @@ impl HandClock {
 
     /// Set the calendar, or take it away.
     pub fn date(&self, unix: Option<Duration>) {
-        self.0.lock().unwrap().unix = unix;
+        self.hand.lock().unwrap().unix = unix;
     }
 
     /// Set the time, back as well, and wake whoever waits for one that has come.
     pub fn set(&self, now: Instant) {
-        let mut hand = self.0.lock().unwrap();
+        let mut hand = self.hand.lock().unwrap();
         hand.now = now;
         hand.advance(Duration::ZERO);
     }
 
     /// Move the time, and wake whoever waits for one that has come.
     pub fn advance(&self, by: Duration) {
-        self.0.lock().unwrap().advance(by);
+        self.hand.lock().unwrap().advance(by);
     }
 
     /// Advance without waking anybody.
     pub fn slip(&self, by: Duration) {
-        self.0.lock().unwrap().pass(by);
+        self.hand.lock().unwrap().pass(by);
     }
 
     pub fn time(&self) -> Instant {
-        self.0.lock().unwrap().now
+        self.hand.lock().unwrap().now
     }
 
-    /// How many sleeps are waited for.
+    /// How often it was asked for the time.
+    pub fn readings(&self) -> usize {
+        self.hand.lock().unwrap().readings
+    }
+
+    /// How many sleeps are waited for. One whose time has come is, until it has said so or is
+    /// dropped.
     pub fn sleeps(&self) -> usize {
-        self.0.lock().unwrap().sleeps.len()
+        self.hand.lock().unwrap().sleeps.len()
+    }
+
+    /// The ends of the sleeps that are waited for, in their order.
+    pub fn pending(&self) -> Vec<Instant> {
+        let hand = self.hand.lock().unwrap();
+        let mut ends: Vec<_> = hand.sleeps.values().map(|(end, _)| *end).collect();
+        ends.sort_unstable();
+        ends
+    }
+
+    /// How far ahead the end of every sleep was as it was made, waited for or not.
+    pub fn armed(&self) -> Vec<Duration> {
+        self.hand.lock().unwrap().armed.clone()
     }
 
     /// How many sleeps were ever made, waited for or not.
-    pub fn made(&self) -> u64 {
-        self.0.lock().unwrap().next
+    pub fn made(&self) -> usize {
+        self.hand.lock().unwrap().armed.len()
     }
 
     /// Whether somebody waits for a time that is `left` away. That tells which
     /// wait it is, if every limit has another length.
     pub fn waits(&self, left: Duration) -> bool {
-        self.0.lock().unwrap().waits(left)
+        self.hand.lock().unwrap().waits(left)
     }
 
     /// Return once somebody waits in a sleep made after `than`. Returns its
     /// number.
     #[track_caller]
-    pub fn sleep_after(&self, than: u64) -> u64 {
+    pub fn sleep_after(&self, than: usize) -> usize {
         let mut newest = None;
         crate::eventually(&format!("a pending sleep after #{than}"), || {
-            newest = self.0.lock().unwrap().sleeps.keys().copied().max();
+            newest = self.hand.lock().unwrap().sleeps.keys().copied().max();
             newest.is_some_and(|id| id > than)
         });
         newest.unwrap()
@@ -182,7 +249,7 @@ impl HandClock {
                 std::thread::sleep(Duration::from_millis(1));
                 let Some(clock) = clock.upgrade() else { return };
                 if ready() {
-                    let mut hand = clock.0.lock().unwrap();
+                    let mut hand = clock.hand.lock().unwrap();
                     if hand.waits(left) {
                         hand.advance(left);
                         start = Instant::now();
@@ -227,15 +294,26 @@ impl Hand {
 
 impl Clock for HandClock {
     fn now(&self) -> Instant {
-        self.time()
+        if let Some(asked) = &self.asked {
+            asked(self);
+        }
+        let mut hand = self.hand.lock().unwrap();
+        hand.readings += 1;
+        let step = hand.step;
+        hand.pass(step);
+        hand.now
     }
 
     fn sleep_until(&self, at: Instant) -> Sleep {
-        let mut hand = self.0.lock().unwrap();
-        hand.next += 1;
+        let mut hand = self.hand.lock().unwrap();
+        let ahead = at.saturating_duration_since(hand.now);
+        hand.armed.push(ahead);
+        if hand.leaps {
+            hand.pass(ahead);
+        }
         Box::pin(HandSleep {
-            clock: Arc::clone(&self.0),
-            id: hand.next,
+            clock: Arc::clone(&self.hand),
+            id: hand.armed.len(),
             at,
         })
     }
@@ -243,13 +321,13 @@ impl Clock for HandClock {
 
 impl WallClock for HandClock {
     fn unix(&self) -> Option<Duration> {
-        self.0.lock().unwrap().unix
+        self.hand.lock().unwrap().unix
     }
 }
 
 struct HandSleep {
     clock: Arc<Mutex<Hand>>,
-    id: u64,
+    id: usize,
     at: Instant,
 }
 
@@ -259,6 +337,7 @@ impl Future for HandSleep {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let mut hand = self.clock.lock().unwrap();
         if hand.now >= self.at {
+            hand.sleeps.remove(&self.id);
             return Poll::Ready(());
         }
         hand.sleeps.insert(self.id, (self.at, cx.waker().clone()));
@@ -269,5 +348,63 @@ impl Future for HandSleep {
 impl Drop for HandSleep {
     fn drop(&mut self) {
         self.clock.lock().unwrap().sleeps.remove(&self.id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    fn poll(sleep: &mut Sleep) -> Poll<()> {
+        sleep.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    /// A due sleep stays until it has said so, or a dropped operation could leave one behind
+    /// and nobody would see it.
+    #[test]
+    fn a_sleep_is_there_until_it_is_over_or_dropped() {
+        let clock = HandClock::new();
+        let start = clock.time();
+        let mut sleeps = [2, 1, 1].map(|n| clock.sleep_until(start + SECOND * n));
+        assert_eq!((clock.made(), clock.sleeps()), (3, 0));
+        for sleep in &mut sleeps {
+            assert!(poll(sleep).is_pending());
+        }
+        assert_eq!(
+            clock.pending(),
+            [1, 1, 2].map(|n| start + SECOND * n),
+            "two of one time are two"
+        );
+        assert_eq!(clock.armed(), [2, 1, 1].map(|n| SECOND * n));
+        clock.advance(SECOND);
+        assert_eq!(clock.sleeps(), 3);
+        assert!(poll(&mut sleeps[1]).is_ready());
+        assert_eq!(clock.sleeps(), 2);
+        drop(sleeps);
+        assert_eq!(clock.sleeps(), 0);
+    }
+
+    #[test]
+    fn a_clock_can_move_by_itself() {
+        let clock = HandClock::ticking(SECOND);
+        let start = clock.time();
+        assert_eq!(
+            [clock.now(), clock.now()],
+            [1, 2].map(|n| start + SECOND * n)
+        );
+        assert_eq!((clock.time(), clock.readings()), (start + SECOND * 2, 2));
+
+        let clock = HandClock::leaping();
+        let end = clock.time() + SECOND;
+        let mut sleep = clock.sleep_until(end);
+        assert_eq!(clock.now(), end);
+        assert!(poll(&mut sleep).is_ready());
+
+        let clock = HandClock::asked(|clock| clock.slip(SECOND));
+        let start = clock.time();
+        assert_eq!(clock.now(), start + SECOND);
+        assert_eq!(clock.time(), start + SECOND);
     }
 }

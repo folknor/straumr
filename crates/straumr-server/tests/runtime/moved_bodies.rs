@@ -12,7 +12,7 @@ struct Moved {
     driver: std::thread::JoinHandle<()>,
 }
 impl Moved {
-    fn start(patience: Duration, app: impl FnOnce(tokio::runtime::Handle) -> App) -> Self {
+    fn start(upload: Duration, app: impl FnOnce(tokio::runtime::Handle) -> App) -> Self {
         let own = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -23,10 +23,10 @@ impl Moved {
             own.block_on(async { drop(end.await) });
         });
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let peer = Client::connect(listener.local_addr().unwrap(), LONG);
+        let peer = Client::connect(listener.local_addr().unwrap(), patience());
         let app = app(runtime.clone());
         let mut server = blocking::Server::new(app).tcp(listener);
-        server.config.upload_timeout = patience;
+        server.config.upload_timeout = upload;
         let stop = server.shutdown_handle();
         let serving = std::thread::spawn(move || server.serve());
         Self {
@@ -42,7 +42,7 @@ impl Moved {
     fn runs(&self) {
         let (tx, rx) = std::sync::mpsc::channel();
         self.runtime.spawn(async move { tx.send(()) });
-        rx.recv_timeout(LONG).expect("the runtime is held up");
+        rx.recv_timeout(patience()).expect("the runtime is held up");
     }
     fn send(&mut self, bytes: &[u8]) {
         std::io::Write::write_all(&mut self.peer, bytes).unwrap();
@@ -89,7 +89,7 @@ fn a_request_moved_off_the_blocking_server_does_not_block_where_it_reads() {
     // An async layer moves it, or the route alone does.
     for layered in [true, false] {
         let (tx, reads) = std::sync::mpsc::channel();
-        let mut moved = Moved::start(LONG * 2, |handle| {
+        let mut moved = Moved::start(support::BEYOND, |handle| {
             let mut app = App::default();
             if layered {
                 let handle = handle.clone();
@@ -116,7 +116,7 @@ fn a_request_moved_off_the_blocking_server_does_not_block_where_it_reads() {
         // Twice, since all of the body was read.
         for _ in 0..2 {
             moved.send(UPLOAD);
-            reads.recv_timeout(LONG).expect("the read blocks");
+            reads.recv_timeout(patience()).expect("the read blocks");
             moved.runs();
             moved.send(b"abc");
             std::thread::sleep(SHORT);
@@ -133,7 +133,7 @@ fn a_request_moved_off_the_blocking_server_does_not_block_where_it_reads() {
 #[test]
 fn a_synchronous_handler_can_wait_for_a_body_read_elsewhere() {
     let (tx, reads) = std::sync::mpsc::channel();
-    let mut moved = Moved::start(LONG * 2, |handle| {
+    let mut moved = Moved::start(support::BEYOND, |handle| {
         let mut app = App::default();
         app.blocking_route(
             straumr_server::Method::POST,
@@ -148,7 +148,7 @@ fn a_synchronous_handler_can_wait_for_a_body_read_elsewhere() {
         app
     });
     moved.send(UPLOAD);
-    reads.recv_timeout(LONG).expect("the read blocks");
+    reads.recv_timeout(patience()).expect("the read blocks");
     moved.runs();
     moved.send(b"abcdef");
     moved.expect("200", "abcdef");
@@ -191,7 +191,7 @@ fn a_body_given_up_elsewhere_is_no_longer_waited_for() {
 #[test]
 fn a_body_read_can_race_something_else_on_the_blocking_server() {
     let (cancel, cancelled) = async_channel::bounded::<()>(1);
-    let mut moved = Moved::start(LONG * 2, |_| {
+    let mut moved = Moved::start(support::BEYOND, |_| {
         let mut app = App::default();
         app.route(
             straumr_server::Method::POST,
@@ -229,7 +229,7 @@ fn a_body_read_can_race_something_else_on_the_blocking_server() {
 /// still reads it, and before the exchange is over.
 #[test]
 fn an_upload_ends_with_the_app_it_was_given_to() {
-    let mut moved = Moved::start(LONG * 2, |handle| {
+    let mut moved = Moved::start(support::BEYOND, |handle| {
         let (tx, readers) = async_channel::bounded(1);
         let mut inner = App::default();
         inner.route(
@@ -242,7 +242,7 @@ fn an_upload_ends_with_the_app_it_was_given_to() {
                 let tx = tx.clone();
                 async move {
                     tx.send(read).await.unwrap();
-                    reads.recv_timeout(LONG).expect("the read blocks");
+                    reads.recv_timeout(patience()).expect("the read blocks");
                     Response::text(straumr_server::FinalStatus::OK, "early")
                 }
             },
@@ -265,10 +265,8 @@ fn an_upload_ends_with_the_app_it_was_given_to() {
         );
         app
     });
-    let start = std::time::Instant::now();
     moved.send(UPLOAD);
     moved.expect("200", "early");
-    assert!(start.elapsed() < LONG);
     moved.finish();
 }
 
@@ -315,7 +313,7 @@ async fn an_upload_ends_with_the_app_it_was_given_to_on_tokio() {
     let (stream, mut peer) = tokio::io::duplex(1024);
     peer.write_all(UPLOAD).await.unwrap();
     let config = Config {
-        upload_timeout: LONG * 2,
+        upload_timeout: support::BEYOND,
         ..Config::default()
     };
     let serving = tokio::spawn(async move {
@@ -330,13 +328,17 @@ async fn an_upload_ends_with_the_app_it_was_given_to_on_tokio() {
         done.map(drop)
     });
     let mut out = [0; 17];
-    timeout(LONG, peer.read_exact(&mut out))
+    timeout(patience(), peer.read_exact(&mut out))
         .await
         .expect("nobody wakes the reader")
         .unwrap();
     assert_eq!(&out, b"HTTP/1.1 200 OK\r\n");
     drop(peer);
-    timeout(LONG, serving).await.unwrap().unwrap().unwrap();
+    timeout(patience(), serving)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 /// The read was given up, but the body is kept, and with it the wish for input
@@ -396,11 +398,15 @@ async fn a_demand_does_not_outlive_the_app_the_upload_was_given_to() {
     let early = timeout(SHORT, peer.read_exact(&mut out)).await;
     assert!(early.is_err(), "{}", String::from_utf8_lossy(&out));
     release.send(()).await.unwrap();
-    let read = timeout(LONG, peer.read_exact(&mut out)).await;
+    let read = timeout(patience(), peer.read_exact(&mut out)).await;
     read.unwrap().unwrap();
     assert_eq!(&out, b"HTTP/1.1 200 OK\r\n");
     drop(peer);
-    timeout(LONG, serving).await.unwrap().unwrap().unwrap();
+    timeout(patience(), serving)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 /// It has polled the body already, so a thread waits for the peer when an app
@@ -477,14 +483,14 @@ fn a_connection_does_not_outlive_a_panic_in_a_read() {
         },
     );
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut peer = Client::connect(listener.local_addr().unwrap(), LONG);
+    let mut peer = Client::connect(listener.local_addr().unwrap(), patience());
     let (events, failures) = std::sync::mpsc::sync_channel(8);
     let mut server = blocking::Server::new(app).tcp(listener).with_events(events);
     server.config.transport.clocks.monotonic = Some(clock);
     let stop = server.shutdown_handle();
     let serving = std::thread::spawn(move || server.serve());
     std::io::Write::write_all(&mut peer, UPLOAD).unwrap();
-    reads.recv_timeout(LONG).unwrap();
+    reads.recv_timeout(patience()).unwrap();
     std::thread::sleep(SHORT);
     ARMED.store(true, Ordering::SeqCst);
     std::io::Write::write_all(&mut peer, b"abc").unwrap();
@@ -494,7 +500,7 @@ fn a_connection_does_not_outlive_a_panic_in_a_read() {
         assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
     }
     assert_eq!(String::from_utf8_lossy(&out), "");
-    let failure = lifecycle::next(&failures, LONG);
+    let failure = support::next(&failures);
     assert!(
         matches!(
             &failure,

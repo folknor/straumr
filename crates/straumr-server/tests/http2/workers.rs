@@ -21,7 +21,7 @@ fn only_http2_needs_a_worker_on_the_blocking_connection_thread() {
     let wait = Mutex::new(wait);
     app.blocking_route(Method::GET, "/hold", BodyLimit(0), move |_| {
         entered.send(()).unwrap();
-        let result = wait.lock().unwrap().recv_timeout(TIME);
+        let result = wait.lock().unwrap().recv_timeout(patience());
         assert_ne!(result, Err(mpsc::RecvTimeoutError::Timeout));
         ok().body(&b"ok"[..])
     });
@@ -47,7 +47,7 @@ fn only_http2_needs_a_worker_on_the_blocking_connection_thread() {
     let server = start_with((Kind::Threads, true), app, |s| s.config = Config::default());
     let mut client = server.client();
     let held = client.get("/hold");
-    busy.recv_timeout(TIME).unwrap();
+    busy.recv_timeout(patience()).unwrap();
     for path in ["/handler", "/writer"] {
         let mut one = server.stream(&[b"http/1.1"]);
         write!(
@@ -76,7 +76,7 @@ fn only_http2_needs_a_worker_on_the_blocking_connection_thread() {
         let stream = client.get(path);
         check(client.wait(stream), 200);
     }
-    (server.stop)();
+    server.stop();
     client.dismissed();
     other.dismissed();
     let events = server.finish();
@@ -208,7 +208,7 @@ fn a_synchronous_handler_keeps_its_place_until_it_returns() {
                 break;
             }
             refused += 1;
-            assert!(start.elapsed() < TIME, "it never gets the place back");
+            assert!(start.elapsed() < patience(), "it never gets the place back");
             thread::sleep(Duration::from_millis(2));
         }
         drop(client);
@@ -273,7 +273,7 @@ fn a_synchronous_handler_that_was_given_up_keeps_its_place() {
             if client.wait(next).status == 200 {
                 break;
             }
-            assert!(start.elapsed() < TIME, "it never gets the place back");
+            assert!(start.elapsed() < patience(), "it never gets the place back");
             thread::sleep(Duration::from_millis(2));
         }
         drop(client);

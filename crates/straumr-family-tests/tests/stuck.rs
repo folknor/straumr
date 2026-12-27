@@ -9,14 +9,11 @@ use std::{
     time::Duration,
 };
 use straumr_test_support::{HandClock, Peer};
+use straumr_test_tls::ServerCertificate;
 use straumr_time::TimedSocket;
 use straumr_tls::{
     TlsStream,
-    tls::{
-        ClientConfig, ClientPolicy, Connection, Identity, ServerConfig, ServerPolicy, SigningKey,
-        Trust,
-    },
-    x509::{Certificate, Time, Validity},
+    tls::{ClientConfig, ClientPolicy, Connection, ServerConfig, ServerPolicy, Trust},
 };
 use straumr_ws::{ClientHandshake, Keepalive, Message, blocking::WebSocket};
 
@@ -25,11 +22,6 @@ const WRITE: Duration = Duration::from_millis(50);
 const BLOCK: usize = 60_000;
 
 fn configs() -> (ClientConfig, ServerConfig) {
-    let valid = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2045, 1, 1, 0, 0, 0),
-    );
-    let (cert, key) = Certificate::loopback_server(&valid, &[]).unwrap();
     let client = ClientConfig::builder(
         ClientPolicy::public(),
         Trust::dangerously_accept_invalid_certificates(),
@@ -37,7 +29,7 @@ fn configs() -> (ClientConfig, ServerConfig) {
     .server_name("localhost")
     .build()
     .unwrap();
-    let identity = Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap();
+    let identity = ServerCertificate::loopback(&[]).identity();
     let server = ServerConfig::builder(ServerPolicy::public(), identity)
         .build()
         .unwrap();

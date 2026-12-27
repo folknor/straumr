@@ -20,6 +20,7 @@ zlib-rs.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 straumr-diagnostics = { workspace = true, features = ["observer"] }
 straumr-test-support.workspace = true
+straumr-test-tls.workspace = true
 straumr-ws = { workspace = true, features = ["tokio"] }
 straumr-crypto.workspace = true
 straumr-tls = { workspace = true }

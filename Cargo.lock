@@ -1536,6 +1536,7 @@ dependencies = [
  "straumr-server",
  "straumr-sftp",
  "straumr-test-support",
+ "straumr-test-tls",
  "straumr-time",
  "straumr-tls",
  "straumr-ws",
@@ -1586,6 +1587,7 @@ dependencies = [
  "straumr-diagnostics",
  "straumr-http-core",
  "straumr-test-support",
+ "straumr-test-tls",
  "straumr-time",
  "straumr-tls",
  "tokio",
@@ -1629,6 +1631,7 @@ dependencies = [
  "straumr-http",
  "straumr-http-core",
  "straumr-test-support",
+ "straumr-test-tls",
  "straumr-time",
  "straumr-tls",
  "tokio",
@@ -1655,6 +1658,7 @@ dependencies = [
  "straumr-diagnostics",
  "straumr-http-core",
  "straumr-test-support",
+ "straumr-test-tls",
  "straumr-time",
  "straumr-tls",
  "straumr-ws",
@@ -1686,6 +1690,15 @@ dependencies = [
  "socket2",
  "straumr-diagnostics",
  "straumr-time",
+]
+
+[[package]]
+name = "straumr-test-tls"
+version = "0.0.1"
+dependencies = [
+ "straumr-crypto",
+ "straumr-test-support",
+ "straumr-tls",
 ]
 
 [[package]]
@@ -1739,6 +1752,7 @@ dependencies = [
  "straumr-http-core",
  "straumr-proxy",
  "straumr-test-support",
+ "straumr-test-tls",
  "straumr-time",
  "straumr-tls",
  "sync_wrapper",

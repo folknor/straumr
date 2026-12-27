@@ -5,6 +5,7 @@ use super::{
     stage::{Stage, Started, furnish},
     *,
 };
+use crate::tuning::web as tuning;
 use crate::{
     BodyError, BodyPlan, BodyToken, Cancelled, ConnectionError, EventSink, FailureCause,
     InvalidSetting, Phase, Progress, ServerConn,
@@ -140,13 +141,13 @@ impl Default for Config {
                 ..crate::TransportConfig::default()
             },
             exchange: crate::ExchangeConfig::streaming(),
-            idle_buffer_timeout: Duration::from_secs(1),
+            idle_buffer_timeout: tuning::DEFAULT_IDLE_BUFFER_TIMEOUT,
             idle_buffer_bytes: 0,
-            upload_timeout: crate::DEFAULT_UPLOAD_TIMEOUT,
+            upload_timeout: tuning::DEFAULT_UPLOAD_TIMEOUT,
             upload_total: Duration::MAX,
-            upload_yield_every: const { NonZeroUsize::new(128).unwrap() },
-            silence: Duration::from_secs(60),
-            heartbeat: const { crate::NonZeroDuration::new(Duration::from_secs(15)).unwrap() },
+            upload_yield_every: const { NonZeroUsize::new(tuning::DEFAULT_UPLOAD_YIELD_EVERY).unwrap() },
+            silence: tuning::DEFAULT_SILENCE,
+            heartbeat: const { crate::NonZeroDuration::new(tuning::DEFAULT_HEARTBEAT).unwrap() },
             on_disconnect: OnDisconnect::Ignore,
             http2: Some(Http2::default()),
         }
@@ -509,9 +510,9 @@ impl<S> Socket<S> {
         if self.io.ended() {
             return Err(gone());
         }
-        let mut block = [0; crate::DISCARD_BLOCK];
-        let mut reads = crate::PROBE_READS;
-        for _ in 0..crate::PROBE_READS {
+        let mut block = [0; crate::tuning::DISCARD_BLOCK];
+        let mut reads = crate::tuning::PROBE_READS;
+        for _ in 0..crate::tuning::PROBE_READS {
             let n = self.ahead.wants(owes).min(block.len());
             if n == 0 {
                 return Ok(Found::Full);
@@ -564,11 +565,12 @@ fn glance<S: Stream>(
     (left, end): (Duration, Deadline),
     _: &mut usize,
 ) -> io::Result<Option<usize>> {
-    // Not every stream looks at its input if it may not wait at all.
-    const GLANCE: Duration = Duration::from_millis(1);
     let write = left.min(socket.io.write_timeout());
     socket.stream.end_at(socket.io.clock(), end);
-    match socket.stream.read_within(buf, left.min(GLANCE), write) {
+    match socket
+        .stream
+        .read_within(buf, left.min(tuning::GLANCE), write)
+    {
         Ok(n) => Ok(Some(n)),
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
         Err(e) => Err(socket.io.blame(e)),
@@ -1584,7 +1586,8 @@ pub(crate) async fn drive<W: Wire>(
                             w.close(Goodbye::default()).await?;
                             return Ok(None);
                         }
-                        let mut first = [0; 512];
+                        let mut first = [0; tuning::FIRST_READ];
+                        let first_len = cap.min(first.len());
                         let mut shrink = || {
                             c.shrink_idle_above(cfg.idle_buffer_bytes);
                             for buffer in [&mut bufs.wire, &mut bufs.block] {
@@ -1594,7 +1597,7 @@ pub(crate) async fn drive<W: Wire>(
                             }
                         };
                         let n = w
-                            .idle_read(&mut first[..cap.min(512)], d, shrink_at, &mut shrink)
+                            .idle_read(&mut first[..first_len], d, shrink_at, &mut shrink)
                             .await;
                         let fed = n.map_err(Failed::wire).and_then(|n| {
                             if n == 0 {

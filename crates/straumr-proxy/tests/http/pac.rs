@@ -4,7 +4,7 @@ use straumr_proxy::{Error, Origin, PacFailure, Route, SystemSettings, Target};
 
 fn script_server(reply: String) -> String {
     let addr = serve(move |mut s| {
-        head(&mut s);
+        head_so_far(&mut s);
         drop(s.write_all(reply.as_bytes()));
     });
     format!("http://{addr}/proxy.pac")
@@ -116,7 +116,7 @@ fn a_script_from_a_server_that_the_application_trusts() {
     let server = serve(move |s| {
         let server = straumr_tls::tls::Connection::server(&config);
         if let Ok(mut s) = straumr_proxy::TlsStream::new(s, server) {
-            head(&mut s);
+            head_so_far(&mut s);
             count.fetch_add(1, SeqCst);
             let reply = ok("function FindProxyForURL() { return 'PROXY secure:1'; }");
             drop(s.write_all(reply.as_bytes()));

@@ -16,9 +16,9 @@ fn driver_pool_expiry_and_unread_drop() {
             s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nb")
                 .unwrap();
         });
-        let clock = Manual::new();
+        let clock = HandClock::new();
         let c = BlockingClient::new(Config {
-            clock: Some(Arc::<Manual>::clone(&clock)),
+            clock: Some(clock.handle()),
             idle_pool: Some(straumr_http::IdlePool {
                 timeout: straumr_http::NonZeroDuration::new(T).unwrap(),
                 ..Config::default().idle_pool.unwrap()
@@ -33,7 +33,7 @@ fn driver_pool_expiry_and_unread_drop() {
             let expiry = clock.now() + T;
             until(
                 "the pool idle timer",
-                || clock.waiting_for(expiry) > 0,
+                || waiting_for(&clock, expiry) > 0,
                 || {},
             );
             clock.advance(T * 3);
@@ -216,9 +216,9 @@ fn driver_waits_for_the_slot_of_a_connection_that_is_closing() {
     }
     let (dropping, closing) = mpsc::channel();
     let (go, wait) = mpsc::channel();
-    let clock = Manual::new();
+    let clock = HandClock::new();
     let mut cfg = Config {
-        clock: Some(Arc::<Manual>::clone(&clock)),
+        clock: Some(clock.handle()),
         connector: Arc::new(Dial(dropping, Arc::new(Mutex::new(wait)), Arc::default())),
         ..setup()
     };
@@ -238,7 +238,7 @@ fn driver_waits_for_the_slot_of_a_connection_that_is_closing() {
         });
         until(
             "the next request to wait for a slot",
-            || clock.waiting_for(expiry) >= 2,
+            || waiting_for(&clock, expiry) >= 2,
             || go.send(()).unwrap_or_default(),
         );
         go.send(()).unwrap();

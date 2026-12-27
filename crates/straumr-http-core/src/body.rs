@@ -30,11 +30,6 @@ impl BodyToken {
     }
 }
 
-/// The most hex digits a chunk size may have, leading zeros included: as many
-/// as a `u64` holds, so no size within it overflows. Refusing longer runs of
-/// zeros costs nothing legitimate.
-const MAX_CHUNK_DIGITS: usize = 16;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     Length {
@@ -322,7 +317,7 @@ fn chunk_size(input: &[u8]) -> Option<(u64, usize)> {
     let mut size = 0u64;
     let mut digits = 0;
     while let Some(d) = input.get(digits).and_then(|&b| hex_value(b)) {
-        if digits == MAX_CHUNK_DIGITS {
+        if digits == crate::tuning::MAX_CHUNK_DIGITS {
             return None;
         }
         size = (size << 4) | u64::from(d);

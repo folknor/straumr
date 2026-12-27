@@ -212,7 +212,7 @@ fn fetch(location: &str, budget: &Cutoff, tls: &TlsPolicy) -> Result<Document, F
     //
     // Every field is named, so that a new one, such as another time limit, does not
     // compile until somebody has decided about it here.
-    let client = BlockingClient::new(Config {
+    let client = BlockingClient::for_pac_script(Config {
         connector: Arc::new(Unchecked(crate::http::HttpConnector::new(connector))),
         clock: Some(Arc::clone(budget.clock())),
         // The budget is the only limit, also when it is long or off.

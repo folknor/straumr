@@ -49,9 +49,9 @@ fn a_deadline_is_judged_by_what_it_interrupted() {
     attempt.waits_after(|| asked.load(SeqCst) == 1);
     // The proxy's part of the time. The direct route could begin now if it was the proxy
     // that is waited for.
-    clock.advance(TEN / 2);
+    clock.advance(CONNECT_TIME / 2);
     attempt.waits();
-    clock.advance(TEN / 2);
+    clock.advance(CONNECT_TIME / 2);
     let e = why(attempt.end());
     drop(let_go);
     let whole = matches!(
@@ -68,7 +68,7 @@ fn a_deadline_is_judged_by_what_it_interrupted() {
     let c = through_on(&clock, &[&format!("https://{silent}"), "direct"]).with_proxy_tls(policy);
     let mut attempt = Attempt::new(c.connect(&target));
     attempt.waits_after(|| asked.load(SeqCst) == 1);
-    clock.advance(TEN / 2);
+    clock.advance(CONNECT_TIME / 2);
     block_on(talk_async(&mut attempt.end().unwrap()));
 }
 
@@ -104,7 +104,7 @@ fn timeouts() {
             through_on(&clock, &[&format!("{scheme}://{silent}")]).with_proxy_tls(policy.clone());
         let mut attempt = Attempt::new(c.connect(&target));
         attempt.waits_after(|| asked.load(SeqCst) == 1);
-        clock.advance(TEN);
+        clock.advance(CONNECT_TIME);
         expect(why(attempt.end()), expected);
     }
 
@@ -128,7 +128,7 @@ fn timeouts() {
         more.send(()).unwrap();
         attempt.wake();
         attempt.waits();
-        clock.advance(TEN / 10);
+        clock.advance(CONNECT_TIME / 10);
     }
     expect(why(attempt.end()), ConnectStep::Handshake);
     drop(more);
@@ -138,7 +138,7 @@ fn timeouts() {
     let c = through_on(&clock, &[&format!("http://{silent}"), "direct"]);
     let mut attempt = Attempt::new(c.connect(&target));
     attempt.waits_after(|| asked.load(SeqCst) == 1);
-    clock.advance(TEN / 2);
+    clock.advance(CONNECT_TIME / 2);
     let mut tunnel = attempt.end().unwrap();
     block_on(talk_async(&mut tunnel));
     // Which was only given up for its part of the time.
@@ -164,7 +164,7 @@ fn a_route_without_time_is_neither_dialled_nor_blamed() {
     let clock = HandClock::new();
     let jump = Arc::clone(&clock);
     let first = serve(move |mut s| {
-        head(&mut s);
+        head_so_far(&mut s);
         jump.slip(Duration::from_secs(60));
         drop(s);
     });
@@ -260,7 +260,7 @@ fn a_share_spent_before_the_dial_leaves_the_rest() {
         }
         asked.is_some()
     });
-    clock.advance(TEN);
+    clock.advance(CONNECT_TIME);
     let e = why(attempt.end());
     assert!(matches!(e, Error::Timeout { .. }), "{e:?}");
     let dialled = origin.accept().map(|(_, from)| from);
@@ -308,7 +308,7 @@ fn a_lookup_that_hangs_leaves_places_for_other_connectors() {
     let clock = HandClock::new();
     let with = |b: straumr_proxy::ResolverBuilder| {
         let b = b.environment([("", ""); 0]).lookup_timeout(Duration::MAX);
-        ProxyConnector::new_with_clock(b.build(), clock.handle()).with_timeout(TEN)
+        ProxyConnector::new_with_clock(b.build(), clock.handle()).with_timeout(CONNECT_TIME)
     };
     let hung = with(
         Resolver::builder().settings(straumr_proxy::SettingsSource::reader(move |_| {
@@ -320,8 +320,8 @@ fn a_lookup_that_hangs_leaves_places_for_other_connectors() {
     let target = Target::new("smtp", "origin.example", 25).unwrap();
     for _ in 0..40 {
         let mut attempt = Attempt::new(hung.connect(&target));
-        attempt.waits_after(|| entered.load(SeqCst) > 0 && clock.waits(TEN));
-        clock.advance(TEN);
+        attempt.waits_after(|| entered.load(SeqCst) > 0 && clock.waits(CONNECT_TIME));
+        clock.advance(CONNECT_TIME);
         let e = why(attempt.end());
         assert!(matches!(e, Error::Timeout { .. }), "{e:?}");
     }
@@ -329,7 +329,7 @@ fn a_lookup_that_hangs_leaves_places_for_other_connectors() {
         with(Resolver::builder().settings(straumr_proxy::SettingsSource::reader(|_| Ok(None))));
     let (tx, found) = mpsc::channel();
     thread::spawn(move || tx.send(block_on(other.check(&target))));
-    let found = found.recv_timeout(LIMIT);
+    let found = found.recv_timeout(straumr_test_support::patience());
     release.send(()).unwrap();
     found.expect("no place for the lookup").unwrap();
 }
@@ -339,7 +339,7 @@ fn a_lookup_that_hangs_leaves_places_for_other_connectors() {
 fn a_timeout_can_be_off_or_huge() {
     let origin = greeter();
     let slow = serve(|mut s| {
-        head(&mut s);
+        head_so_far(&mut s);
         thread::sleep(Duration::from_millis(100));
         drop(s.write_all(b"HTTP/1.1 200 OK\r\n\r\nhello\n"));
         drop(s.read(&mut [0]));
@@ -371,10 +371,10 @@ fn a_timeout_can_be_off_or_huge() {
         {
             use straumr_http::{BlockingClient, Config, Request};
             let proxy = serve(|mut s| {
-                head(&mut s);
+                head_so_far(&mut s);
                 thread::sleep(Duration::from_millis(100));
                 s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
-                head(&mut s);
+                head_so_far(&mut s);
                 s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
                     .unwrap();
             });
@@ -409,7 +409,7 @@ fn a_late_read_does_not_start_more_reads_to_finish_a_head() {
     let target = Target::new("x", "o.x", 1).unwrap();
     let mut attempt = Attempt::new(c.connect(&target));
     attempt.waits_after(|| asked.load(SeqCst) == 1);
-    clock.slip(TEN);
+    clock.slip(CONNECT_TIME);
     go.send(()).unwrap();
     let failure = why(attempt.end());
     assert!(

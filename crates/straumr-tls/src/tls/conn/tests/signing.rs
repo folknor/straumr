@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_dates::validity;
 
 /// One TLS 1.3 handshake per ECDSA curve that may sign one:
 /// the chain signature (`ecdsa-with-SHA*`, any-curve entry) and the
@@ -88,10 +89,7 @@ fn tls12_server_polices_the_certificate_verify_scheme() {
         let client_cert_der = Certificate::self_signed_general(
             &CertSigner::Ecdsa(&client_key),
             &DistinguishedName::common_name("cv-scheme-client"),
-            &Validity::new(
-                Time::utc(2024, 1, 1, 0, 0, 0),
-                Time::utc(2034, 1, 1, 0, 0, 0),
-            ),
+            &validity(),
             1,
             false,
             &["cv-scheme-client"],
@@ -189,10 +187,7 @@ fn ecdsa_server(curve: straumr_crypto::ec::CurveId) -> (ServerConfig, Vec<u8>) {
     let mut rng = crate::test_util::drbg(b"loopback-ecdsa-key", b"nonce");
     let key = straumr_crypto::ec::EcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
     let name = DistinguishedName::common_name("loopback.example");
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&key),
         &name,

@@ -5,17 +5,20 @@
 //! code and what a job leaves behind is the caller's, so neither is touched with
 //! a lock held, nor where its panic would take one of the threads along.
 use super::crew::Place;
+use crate::locks::PromisedLock;
 use alloc::sync::Arc;
 use core::future::poll_fn;
 use core::task::{Poll, Waker};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::MutexGuard;
-use straumr_base::{Lock, panics::discard};
+use straumr_base::{
+    RankedGuard, nothing_locked,
+    panics::{discard, waker_of},
+};
 
 /// What a thread has for a task, or a panic on its way there.
 type Outcome<T> = std::thread::Result<T>;
 
-struct Slot<T>(Lock<Held<T>>);
+struct Slot<T>(PromisedLock<Held<T>>);
 struct Held<T> {
     outcome: Option<Outcome<T>>,
     /// Of the last poll.
@@ -27,7 +30,7 @@ struct Held<T> {
 }
 
 impl<T> Slot<T> {
-    fn lock(&self) -> MutexGuard<'_, Held<T>> {
+    fn lock(&self) -> RankedGuard<'_, Held<T>> {
         self.0.lock()
     }
 }
@@ -41,7 +44,7 @@ pub(super) struct Promise<T>(Arc<Slot<T>>);
 pub(super) struct Awaited<T>(Arc<Slot<T>>);
 
 pub(super) fn promise<T>(place: Option<Place>) -> (Promise<T>, Awaited<T>) {
-    let slot = Arc::new(Slot(Lock::new(Held {
+    let slot = Arc::new(Slot(PromisedLock::new(Held {
         outcome: None,
         waker: None,
         gone: false,
@@ -75,6 +78,7 @@ impl<T> Promise<T> {
         };
         drop(self);
         if let Some(waker) = waker {
+            nothing_locked();
             waker.wake();
         }
     }
@@ -92,7 +96,7 @@ impl<T> Awaited<T> {
     /// A panic goes on here.
     pub(super) async fn wait(self) -> T {
         let outcome = poll_fn(|cx| {
-            let mut waker = Some(cx.waker().clone());
+            let mut waker = Some(waker_of(cx));
             let mut held = self.0.lock();
             let outcome = held.outcome.take();
             if outcome.is_none() {

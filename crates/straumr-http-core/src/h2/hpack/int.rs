@@ -1,11 +1,9 @@
 //! Prefix integers (RFC 7541 section 5.1).
 
 use super::HpackError;
+use crate::tuning::MAX_CONTINUATION;
 
-/// Bound the size of integers and the length of overlong encodings.
-const MAX_CONTINUATION: u32 = 4;
-
-/// A size update has a five-bit prefix and at most 28 more bits.
+/// A size update has a five-bit prefix, and seven bits in each byte after it.
 pub(crate) const MAX_TABLE_SIZE: u32 = 31 + ((1 << (7 * MAX_CONTINUATION)) - 1);
 
 /// Reads an integer with an `n`-bit prefix from `input[*pos..]`, advancing

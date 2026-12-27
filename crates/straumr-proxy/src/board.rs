@@ -7,11 +7,12 @@
 //! beside what is free.
 use std::{ops::ControlFlow, task::Context, task::Waker};
 use straumr_base::{
-    Lock,
-    panics::{discard, wake_all},
+    Rank, Ranked,
+    panics::{discard, wake_all, waker_of},
 };
 
-pub(crate) struct Board<T>(Lock<Posted<T>>);
+/// Its lock is of the class `R`, and `look` and `change` are called with it held.
+pub(crate) struct Board<T, R: Rank>(Ranked<Posted<T>, R>);
 
 struct Posted<T> {
     state: T,
@@ -21,9 +22,9 @@ struct Posted<T> {
     last: u64,
 }
 
-impl<T> Board<T> {
+impl<T, R: Rank> Board<T, R> {
     pub const fn new(state: T) -> Self {
-        Self(Lock::new(Posted {
+        Self(Ranked::new(Posted {
             state,
             watchers: Vec::new(),
             last: 0,
@@ -31,12 +32,12 @@ impl<T> Board<T> {
     }
 
     /// Looks at the state, or changes it in a way that nobody waits for.
-    pub fn with<R>(&self, look: impl FnOnce(&mut T) -> R) -> R {
+    pub fn with<O>(&self, look: impl FnOnce(&mut T) -> O) -> O {
         look(&mut self.0.lock().state)
     }
 
     /// Changes the state and wakes everybody.
-    pub fn change<R>(&self, change: impl FnOnce(&mut T) -> R) -> R {
+    pub fn change<O>(&self, change: impl FnOnce(&mut T) -> O) -> O {
         let mut posted = self.0.lock();
         let result = change(&mut posted.state);
         let watchers = std::mem::take(&mut posted.watchers);
@@ -50,7 +51,7 @@ impl<T> Board<T> {
         self.change(|_| ());
     }
 
-    pub fn watch(&self) -> Watch<'_, T> {
+    pub fn watch(&self) -> Watch<'_, T, R> {
         Watch {
             board: self,
             number: None,
@@ -59,12 +60,12 @@ impl<T> Board<T> {
 }
 
 /// The place of one caller among those who wait.
-pub(crate) struct Watch<'a, T> {
-    board: &'a Board<T>,
+pub(crate) struct Watch<'a, T, R: Rank> {
+    board: &'a Board<T, R>,
     number: Option<u64>,
 }
 
-impl<T> Watch<'_, T> {
+impl<T, R: Rank> Watch<'_, T, R> {
     /// Looks at the state, and may take what it finds there. With `Continue` the caller is woken
     /// by the next change after this very look.
     ///
@@ -75,7 +76,7 @@ impl<T> Watch<'_, T> {
         look: impl FnOnce(&mut T) -> ControlFlow<B, C>,
     ) -> ControlFlow<B, C> {
         // Wakers are code of others, which does not run under the lock.
-        let waker = cx.waker().clone();
+        let waker = waker_of(cx);
         let mut posted = self.board.0.lock();
         let found = look(&mut posted.state);
         let before = if found.is_break() {
@@ -108,7 +109,7 @@ impl<T> Watch<'_, T> {
     }
 }
 
-impl<T> Drop for Watch<'_, T> {
+impl<T, R: Rank> Drop for Watch<'_, T, R> {
     fn drop(&mut self) {
         if self.number.is_some() {
             let mut posted = self.board.0.lock();
@@ -122,6 +123,7 @@ impl<T> Drop for Watch<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::locks::Admission;
     use std::{
         ops::ControlFlow::{Break, Continue},
         sync::{
@@ -143,7 +145,7 @@ mod tests {
             self.0.swap(0, SeqCst)
         }
     }
-    fn wait(watch: &mut Watch<'_, bool>, waker: &Waker) -> bool {
+    fn wait(watch: &mut Watch<'_, bool, Admission>, waker: &Waker) -> bool {
         let cx = Context::from_waker(waker);
         let look = |free: &mut bool| match std::mem::take(free) {
             true => Break(()),
@@ -154,7 +156,7 @@ mod tests {
 
     #[test]
     fn whoever_does_not_come_leaves_it_to_the_others() {
-        let board = Board::new(false);
+        let board = Board::<_, Admission>::new(false);
         let counts = [(); 2].map(|()| Arc::<Count>::default());
         let wakers = counts
             .each_ref()
@@ -174,7 +176,7 @@ mod tests {
 
     #[test]
     fn two_of_one_task_are_two() {
-        let board = Board::new(false);
+        let board = Board::<_, Admission>::new(false);
         let count = Arc::<Count>::default();
         let waker = Waker::from(Arc::clone(&count));
         let (mut one, mut other) = (board.watch(), board.watch());
@@ -194,7 +196,7 @@ mod tests {
     /// Its waker comes back when it is woken and when it is dropped.
     #[test]
     fn no_waker_runs_under_the_lock() {
-        struct Returns(Weak<Board<bool>>, Arc<AtomicUsize>);
+        struct Returns(Weak<Board<bool, Admission>>, Arc<AtomicUsize>);
         impl Returns {
             fn look(&self) {
                 if let Some(board) = self.0.upgrade() {
@@ -213,7 +215,7 @@ mod tests {
                 self.look();
             }
         }
-        let board = Arc::new(Board::new(false));
+        let board = Arc::new(Board::<_, Admission>::new(false));
         let returned = Arc::new(AtomicUsize::new(0));
         let waker = || Arc::new(Returns(Arc::downgrade(&board), Arc::clone(&returned))).into();
         let mut watch = board.watch();

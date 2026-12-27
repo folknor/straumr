@@ -155,7 +155,7 @@ impl Scene {
                 },
                 stage: None,
                 connects: Arc::default(),
-                dial: 0,
+                dial: None,
             };
             let route = Route::Configured(None);
             client
@@ -234,7 +234,7 @@ fn a_wake_during_the_last_poll_is_heard() {
         .build()
         .unwrap();
     let home = Home::Runtime(runtime.handle().clone());
-    let pool = Pool::new(&Config::default());
+    let pool = Pool::new(&Config::default(), ClientPurpose::Application);
     let key = Arc::new(Url::parse("http://a.test/").unwrap().origin());
     let end = Cutoff::after(home.clock(), Duration::from_secs(5));
     let checkout = || {
@@ -564,7 +564,7 @@ fn a_runtime_that_is_gone_strands_nobody() {
         .unwrap();
     let home = Home::Runtime(runtime.handle().clone());
     let clock = straumr_test_support::HandClock::new();
-    let pool = Pool::new(&Config::default());
+    let pool = Pool::new(&Config::default(), ClientPurpose::Application);
     let key = Arc::new(Url::parse("http://a.test/").unwrap().origin());
     let end = Cutoff::after(clock.handle(), Duration::MAX);
     let checkout = || {

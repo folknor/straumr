@@ -33,8 +33,10 @@
 //! What the crates here share about errors is in `straumr-base`.
 #![forbid(unsafe_code)]
 
+mod client;
 mod gather;
 mod http;
+mod locks;
 #[doc(hidden)]
 pub mod process;
 mod proxy;
@@ -45,6 +47,9 @@ mod thread;
 mod tls;
 mod tls_events;
 mod ws;
+#[doc(hidden)]
+pub use client::next_connection_id;
+pub use client::{ClientConnection, ClientPurpose};
 #[doc(hidden)]
 pub use gather::{carry, gather, pass_on};
 pub use http::{
@@ -61,6 +66,8 @@ pub use server::{
     ServerStreak, ServerTransport, ServerWaitsFor,
 };
 pub use sftp::{SftpEnd, SftpPipeOp, SftpTimeout};
+#[doc(hidden)]
+pub use straumr_base::nothing_locked;
 pub use subject::EventSubject;
 #[doc(hidden)]
 pub use thread::{NamedThread, ThreadHandle};
@@ -116,7 +123,7 @@ pub enum Event {
     EntropyUnavailable,
     /// A dial has begun to try another address of its host, beside the first or after it.
     HttpAlternateAddress {
-        connection: u64,
+        connection: ClientConnection,
     },
     /// An HTTP client has a connection to run HTTP on. No request need have begun on it. There
     /// is one [`HttpConnectionRetired`](Self::HttpConnectionRetired) with the same number when it
@@ -125,7 +132,7 @@ pub enum Event {
     /// The two can arrive in the other order if the connection was opened in the lookup of a
     /// proxy, whose events come later. If that lookup panics, this one is lost.
     HttpConnectionOpened {
-        connection: u64,
+        connection: ClientConnection,
         /// What the client asked the connector for. With HTTP/2 here and HTTP/1.1 as the
         /// `protocol`, a server that was asked over TLS did not choose HTTP/2. A connector
         /// of the application's can have reasons of its own.
@@ -135,11 +142,10 @@ pub enum Event {
     },
     /// A connection of an HTTP client takes no more requests, and those that it had are over.
     ///
-    /// Events of a client have the number of the connection that they are about, from its dial
-    /// on. No other connection of the process has it, those of a server included. The `Error` of a
-    /// request has it too.
+    /// Events of a client name the connection that they are about, from its dial on, with a number
+    /// and with whose client it is. The `Error` of a request has the same.
     HttpConnectionRetired {
-        connection: u64,
+        connection: ClientConnection,
         protocol: HttpProtocol,
         /// So many requests began on it, those that were made again or came of a redirect
         /// included. Not every one need have been sent. All but the first used it again.
@@ -151,7 +157,7 @@ pub enum Event {
     /// The content of a response could not be decoded. Its framing was fine.
     HttpDecodeRejected {
         /// The one that the response came over.
-        connection: u64,
+        connection: ClientConnection,
         coding: HttpCoding,
         cause: HttpDecodeRejection,
     },
@@ -159,8 +165,8 @@ pub enum Event {
     /// waited for it, and not for one that was given up. A connector can have told of the parts,
     /// as with [`ProxyRouteFailed`](Self::ProxyRouteFailed), so do not add those up with this.
     HttpDialFailed {
-        /// The number that the connection would have had.
-        connection: u64,
+        /// The one that there would have been.
+        connection: ClientConnection,
         /// `None` if the connector did not say.
         stage: Option<HttpDialStage>,
         cause: HttpFailure,
@@ -168,10 +174,10 @@ pub enum Event {
     /// A request had waited for the dial of another one, and failed with it.
     HttpDialFailureReused {
         /// That of the dial.
-        connection: u64,
+        connection: ClientConnection,
     },
     HttpGoAway {
-        connection: u64,
+        connection: ClientConnection,
         /// The HTTP/2 error code that the peer gave.
         code: u32,
     },
@@ -184,7 +190,7 @@ pub enum Event {
     },
     /// A host lookup has to wait, since as many as the client permits are under way.
     HttpLookupQueued {
-        connection: u64,
+        connection: ClientConnection,
     },
     /// The pool gave up an origin, since it may have no more of them. This is about the pool, and
     /// each connection that was still open tells of its own end.
@@ -196,14 +202,14 @@ pub enum Event {
     /// which has the reason, and is not told here.
     HttpRedirect {
         /// The one that the redirect came over, and not that of the next request.
-        connection: u64,
+        connection: ClientConnection,
         cross_origin: bool,
     },
     /// The client is about to make a request again, since the pooled connection that it
     /// was given was gone. Only one that is set to do so does.
     HttpReplay {
         /// The one that was gone.
-        connection: u64,
+        connection: ClientConnection,
         /// How the first attempt failed.
         failure: HttpFailure,
     },
@@ -213,10 +219,12 @@ pub enum Event {
     /// after that can still fail, or nobody may want it any more. With TLS 1.3 the origin can still
     /// refuse the client's certificate.
     ///
-    /// TLS with a proxy on the way is told as [`ProxyTlsEstablished`](Self::ProxyTlsEstablished),
-    /// and TLS that failed not here.
+    /// The server of a PAC script is the origin of the client that fetches it. The
+    /// [purpose](ClientConnection::purpose) of the connection tells it from the origins of the
+    /// application. TLS with a proxy on the way is told as
+    /// [`ProxyTlsEstablished`](Self::ProxyTlsEstablished), and TLS that failed not here.
     HttpTlsEstablished {
-        connection: u64,
+        connection: ClientConnection,
         handshake: TlsHandshake,
     },
     /// A process was told to end five seconds ago and is still there, as when it hangs in a file
@@ -735,17 +743,6 @@ pub enum Event {
     },
 }
 
-/// The number for one more connection, whoever makes it. The clients, the servers and the proxy
-/// connector take theirs from here, so no two connections of a process have the same one. The
-/// first is one, and zero is none.
-#[doc(hidden)]
-pub fn next_connection_id() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    // Not even one for each nanosecond would come to the end of them in centuries.
-    LAST.fetch_add(1, Relaxed) + 1
-}
-
 /// The one log target of the whole family, so that a single filter turns the
 /// diagnostics on and [`enabled`] asks the logger about all of them at once.
 /// There is no target for each crate: the name of an [`Event`] begins with its
@@ -932,11 +929,13 @@ macro_rules! report {
 #[cfg(not(feature = "observer"))]
 #[macro_export]
 macro_rules! report {
-    ($event:expr $(,)?) => {
+    // One block, so that it is an expression as the other one is.
+    ($event:expr $(,)?) => {{
+        $crate::nothing_locked();
         if false {
             let _: $crate::Event = $event;
         }
-    };
+    }};
 }
 
 /// Compiles the examples of the README.
@@ -994,6 +993,7 @@ pub fn enabled() -> bool {
 /// During the lookup of a proxy the logger is not asked, since it could wait for that very
 /// lookup. Then this goes by the maximum level of the `log` crate.
 pub fn enabled_for(level: Level) -> bool {
+    nothing_locked();
     #[cfg(feature = "observer")]
     let observer = OBSERVER.get().is_some();
     #[cfg(not(feature = "observer"))]
@@ -1026,9 +1026,14 @@ impl Level {
 }
 
 /// Implementation entry point for the reporting macro.
+///
+/// It ends a debug build with a lock held, also if somebody gathers: elsewhere nobody may, and then
+/// this runs an observer or a logger.
 #[doc(hidden)]
 #[inline]
+#[track_caller]
 pub fn emit(event: Event) {
+    nothing_locked();
     #[cfg(feature = "observer")]
     if gather::hold(event) {
         return;

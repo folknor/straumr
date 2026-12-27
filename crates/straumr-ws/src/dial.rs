@@ -327,8 +327,9 @@ impl Dialer {
         // One number for the connection and for the WebSocket on it.
         let context = DialContext::new(self.options.clone());
         let (host, path) = (url.authority(), url.target());
-        let client = ClientOpening::numbered(handshake, host, path, source, context.connection())
-            .map_err(opening_error)?;
+        let client =
+            ClientOpening::numbered(handshake, host, path, source, context.connection().id.get())
+                .map_err(opening_error)?;
         let target = Target {
             origin: url.origin,
             address: self.address,
@@ -501,15 +502,15 @@ struct Relay(Arc<Slot>);
 /// The task to wake. No waker is called, cloned or dropped with this locked.
 #[cfg(feature = "tokio")]
 #[derive(Default)]
-struct Slot(straumr_base::Lock<Option<Waker>>);
+struct Slot(crate::locks::DialingLock<Option<Waker>>);
 
 #[cfg(feature = "tokio")]
 impl Relay {
     fn poll<F: Future>(&self, cx: &Context<'_>, work: Pin<&mut F>) -> Poll<F::Output> {
         // Before the poll, since that can wake at once.
-        let task = cx.waker().clone();
+        let task = straumr_base::panics::waker_of(cx);
         let before = self.0.0.lock().replace(task);
-        drop(before);
+        straumr_base::panics::let_go(before);
         let waker = Waker::from(Arc::clone(&self.0));
         work.poll(&mut Context::from_waker(&waker))
     }
@@ -533,6 +534,7 @@ impl std::task::Wake for Slot {
     fn wake_by_ref(self: &Arc<Self>) {
         let task = self.0.lock().take();
         if let Some(task) = task {
+            straumr_base::nothing_locked();
             task.wake();
         }
     }

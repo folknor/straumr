@@ -464,9 +464,8 @@ struct Connecting {
     stage: Option<ConnectStage>,
     /// Of the last dial, which can go on while the request is not polled.
     connects: Arc<AtomicBool>,
-    /// The number of the connection that is dialled for this request. Zero if none is, and
-    /// once it has one.
-    dial: u64,
+    /// The connection that is dialled for this request. `None` if none is, and once it has one.
+    dial: Option<ClientConnection>,
 }
 
 impl Connecting {
@@ -574,9 +573,12 @@ impl Client {
         Self::new(cfg, Driver::Tokio)
     }
     fn new(cfg: Config, driver: Driver) -> Result<Self> {
+        Self::for_purpose(cfg, driver, ClientPurpose::Application)
+    }
+    fn for_purpose(cfg: Config, driver: Driver, purpose: ClientPurpose) -> Result<Self> {
         let cfg = Settings::new(cfg)?;
         Ok(Self {
-            pool: Pool::new(&cfg),
+            pool: Pool::new(&cfg, purpose),
             cfg: Arc::new(cfg),
             driver,
         })
@@ -607,7 +609,7 @@ impl Client {
         // Once more if the dial was ended for this caller while nobody polled it.
         let (stream, ticket) = loop {
             call.stage = Some(ConnectStage::Pool);
-            call.dial = 0;
+            call.dial = None;
             let checkout = self.pool.checkout(
                 &origin,
                 preferred,
@@ -624,7 +626,8 @@ impl Client {
                 Checkout::Dialed(stream, ticket) => break (stream, ticket),
                 Checkout::Dial(ticket) => ticket,
             };
-            call.dial = ticket.connection();
+            let connection = ticket.connection();
+            call.dial = Some(connection);
             let (address, loopback) = match route {
                 Route::Configured(addr) => (addr, false),
                 Route::Loopback(addr) => (addr, true),
@@ -634,8 +637,8 @@ impl Client {
                 deadline: deadline.clone(),
                 address,
                 preferred_protocol: preferred,
-                context: DialContext::numbered(
-                    call.dial,
+                context: DialContext::of(
+                    connection,
                     DialOptions {
                         resolver: cfg.resolver.clone(),
                         dns: cfg.limits.dns.clone(),
@@ -664,12 +667,12 @@ impl Client {
             }
         };
         call.connects = Arc::default();
-        call.dial = ticket.connection();
+        call.dial = Some(ticket.connection());
         // If this took too long, the connection is there for another request.
         let connected = ticket.connected(stream, cfg, total.clock());
         let reservation = in_time(total, &deadline, connected)?;
         call.stage = None;
-        call.dial = 0;
+        call.dial = None;
         Ok((reservation, false))
     }
 
@@ -710,7 +713,7 @@ impl Client {
             },
             stage: None,
             connects: Arc::default(),
-            dial: 0,
+            dial: None,
         };
         let timeout = req.timeout.unwrap_or(self.cfg.total_timeout);
         let total = match outer {
@@ -729,8 +732,8 @@ impl Client {
         // A request that fails is no event, whatever its reason and its time limit: this goes to
         // the one who made it. What it says of a connection or a dial is told as the end of that.
         within_total(&total, result).map_err(|error| {
-            let error = match error.dial() {
-                0 => error.of_dial(call.dial),
+            let error = match (error.connection(), call.dial) {
+                (None, Some(dial)) => error.of_dial(dial),
                 _ => error,
             };
             call.hop.failure(error.timed_out_in(call.stage()))
@@ -1025,6 +1028,14 @@ impl BlockingClient {
     /// Construct a blocking client after validating the configuration.
     pub fn try_new(config: Config) -> Result<Self> {
         Client::new(config, Driver::Blocking).map(Self)
+    }
+    /// As [`Self::new`], for the fetch of a PAC script by straumr-proxy, which the diagnostics are
+    /// to tell from the application's own requests.
+    #[doc(hidden)]
+    pub fn for_pac_script(config: Config) -> Self {
+        Client::for_purpose(config, Driver::Blocking, ClientPurpose::PacScript)
+            .map(Self)
+            .expect("invalid HTTP client configuration")
     }
     pub fn send(&self, r: Request) -> Result<BlockingResponse> {
         block_on(self.0.send(r)).map(BlockingResponse)

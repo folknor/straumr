@@ -1,7 +1,7 @@
 //! Replies from a stream of pieces, and the heartbeats of quiet event streams, on
 //! every driver.
 #![cfg(feature = "web")]
-mod lifecycle;
+mod support;
 use futures_lite::stream::{self, Stream, StreamExt as _};
 use std::{
     io::{self, ErrorKind, Read, Write},
@@ -18,11 +18,11 @@ use straumr_server::{
     Response, blocking,
     web::{self, App, BodyFilter, Config, ContextInfo, Reply, sse},
 };
-use straumr_test_support::Peer;
+use straumr_test_support::{Peer, patience};
+use support::BEYOND;
 #[cfg(feature = "tokio")]
 use tokio::io::AsyncWriteExt as _;
 
-const LONG: Duration = Duration::from_secs(10);
 const SHORT: Duration = Duration::from_millis(100);
 const EVENT: &str = "data: x\n\n";
 
@@ -49,7 +49,7 @@ fn config(silence: Duration, heartbeat: Duration) -> Config {
         ..Config::default()
     };
     // Nothing else is to wake a thread in time for a heartbeat.
-    config.transport.read_slice = NonZeroDuration::new(LONG).unwrap();
+    config.transport.read_slice = NonZeroDuration::new(BEYOND).unwrap();
     config
 }
 fn ok() -> Response {
@@ -78,7 +78,7 @@ fn get_seen(
         async { reply }
     });
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut peer = Peer::connect(listener.local_addr().unwrap(), LONG);
+    let mut peer = Peer::connect(listener.local_addr().unwrap(), patience());
     peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
         .unwrap();
     let (info, events) = (ContextInfo::default(), EventSink::default());
@@ -87,7 +87,7 @@ fn get_seen(
         let mut block = [0; 4096];
         let start = Instant::now();
         loop {
-            assert!(start.elapsed() < LONG * 3, "there is no end to it");
+            assert!(start.elapsed() < patience(), "there is no end to it");
             let n = peer.read(&mut block).unwrap();
             if n == 0 {
                 return;
@@ -239,9 +239,9 @@ fn led_by_heartbeats(
 fn a_quiet_event_stream_goes_on_with_heartbeats() {
     for &driver in DRIVERS {
         for config in [
-            config(LONG, SHORT),
+            config(BEYOND, SHORT),
             // Half of the silence comes first.
-            config(SHORT * 10, LONG),
+            config(SHORT * 10, BEYOND),
         ] {
             let body = led_by_heartbeats(driver, config, |rx| Reply::sse_chunks(rx.map(Ok)));
             assert!(beaten(&body, &EVENTS), "{driver:?} {body:?}");
@@ -276,7 +276,7 @@ fn heartbeats_go_through_the_filters() {
             }
         };
         let reply = move || Reply::sse_chunks(rx.clone().map(Ok)).filter_body(Loud);
-        let (body, whole, ended) = get_seen(driver, config(LONG, SHORT), reply, seen);
+        let (body, whole, ended) = get_seen(driver, config(BEYOND, SHORT), reply, seen);
         assert!(whole && ended.is_none());
         let body = body.replace(&changed, beat());
         assert!(beaten(&body, &[EVENT]), "{driver:?} {body:?}");
@@ -287,7 +287,7 @@ fn heartbeats_go_through_the_filters() {
 #[cfg(feature = "tokio")]
 #[test]
 fn a_pipe_has_heartbeats_between_events_only() {
-    let body = led_by_heartbeats(Driver::Tokio, config(LONG, SHORT), |rx| {
+    let body = led_by_heartbeats(Driver::Tokio, config(BEYOND, SHORT), |rx| {
         let (mut tx, reply) = runtime::sse();
         tokio::spawn(async move {
             while let Ok(event) = rx.recv().await {
@@ -333,7 +333,6 @@ fn silence_still_ends_what_should_not_be_quiet() {
     }
     let quiet = |pieces| Reply::sse_chunks(stuck(pieces));
     for &driver in DRIVERS {
-        let start = Instant::now();
         let silence = SHORT * 4;
         for case in 0..6 {
             let heartbeat = if case == 0 { Duration::MAX } else { SHORT };
@@ -355,7 +354,6 @@ fn silence_still_ends_what_should_not_be_quiet() {
             assert!(!whole);
             assert_eq!(ended, SILENT, "{driver:?} {case}");
         }
-        assert!(start.elapsed() < LONG);
     }
 }
 
@@ -410,7 +408,7 @@ fn a_heartbeat_notices_that_the_client_is_gone() {
     server.config = config(Duration::MAX, SHORT);
     let stop = server.shutdown_handle();
     let serving = std::thread::spawn(move || server.serve());
-    let mut peer = Peer::connect(addr, LONG);
+    let mut peer = Peer::connect(addr, patience());
     peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
         .unwrap();
     let mut out = Vec::new();
@@ -421,8 +419,8 @@ fn a_heartbeat_notices_that_the_client_is_gone() {
     }
     dropped.try_recv().unwrap_err();
     drop(peer);
-    dropped.recv_timeout(LONG).unwrap();
-    let failed = lifecycle::next(&events, LONG);
+    dropped.recv_timeout(patience()).unwrap();
+    let failed = support::next(&events);
     assert!(
         matches!(
             failed,

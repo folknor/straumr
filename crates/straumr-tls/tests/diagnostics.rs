@@ -4,6 +4,8 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+#[path = "support/dates.rs"]
+mod dates;
 use straumr_crypto::{
     rng::{EntropySource, OsRng, RngError},
     rsa::RsaPrivateKey,
@@ -16,7 +18,7 @@ use straumr_tls::{
         ClientConfig, ClientPolicy, Connection, Error, HandshakeSigner, Identity, KeyLog,
         LocalSigner, ServerConfig, ServerPolicy, SignOp, SigningKey, Trust,
     },
-    x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
+    x509::{CertSigner, Certificate, DistinguishedName},
 };
 
 /// Gives random bytes until it is dry.
@@ -72,10 +74,7 @@ fn key() -> RsaPrivateKey {
 
 /// A certificate of [`key`] for localhost.
 fn chain() -> Vec<Vec<u8>> {
-    let valid = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2045, 1, 1, 0, 0, 0),
-    );
+    let valid = dates::validity();
     let name = DistinguishedName::common_name("localhost");
     let key = key();
     let signer = CertSigner::Rsa(&key);

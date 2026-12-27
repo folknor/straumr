@@ -3,6 +3,7 @@
 use super::{Reply, Threads};
 use crate::{
     failure::shown,
+    locks::TurnsLock,
     time::{Deadline, MAX_WAIT},
 };
 use futures_lite::future::block_on;
@@ -12,11 +13,14 @@ use std::{
     future::Future,
     io,
     pin::Pin,
-    sync::{Arc, MutexGuard},
+    sync::Arc,
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
-use straumr_base::{Lock, Signal, panics::wake_all};
+use straumr_base::{
+    RankedGuard, Signal,
+    panics::{let_go, wake_all, waker_of},
+};
 
 /// So many at once, and the others wait or are turned away. A clone is the same
 /// limit, so it can be shared: by several routes, see
@@ -53,7 +57,7 @@ struct Shared {
     /// it runs nothing of the application's, and the limit can be that of several servers, none
     /// of whose threads would be the right ones.
     threads: Threads,
-    line: Lock<Line>,
+    line: TurnsLock<Line>,
     /// For the keeper: nobody waits any more.
     empty: Signal,
 }
@@ -123,11 +127,11 @@ impl Shared {
     fn has_room(&self, line: &Line) -> bool {
         line.taken + line.waiting.len() + line.arriving < self.capacity()
     }
-    fn line(&self) -> MutexGuard<'_, Line> {
+    fn line(&self) -> RankedGuard<'_, Line> {
         self.line.lock()
     }
     /// Unlock the line and wake whom that concerns.
-    fn tell(&self, line: MutexGuard<'_, Line>, wakes: Vec<Waker>) {
+    fn tell(&self, line: RankedGuard<'_, Line>, wakes: Vec<Waker>) {
         if line.kept && line.waiting.is_empty() {
             self.empty.notify_one();
         }
@@ -177,7 +181,7 @@ impl Concurrency {
             queue: if none { 0 } else { waiting },
             timeout,
             threads,
-            line: Lock::default(),
+            line: TurnsLock::default(),
             empty: Signal::new(),
         }))
     }
@@ -341,7 +345,7 @@ impl Future for Turn<'_> {
     type Output = Result<Held, NoPlace>;
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // The line is not locked while a waker is cloned or dropped.
-        let mut waker = cx.waker().clone();
+        let mut waker = waker_of(cx);
         let limit = self.limit;
         let shared = &limit.0;
         // Reserving may start a system thread. Recheck admission and the
@@ -438,7 +442,7 @@ impl Drop for Turn<'_> {
             line.release(&mut wakes);
         }
         shared.tell(line, wakes);
-        drop(waiter);
+        let_go(waiter);
     }
 }
 
@@ -513,7 +517,6 @@ mod tests {
         thread,
     };
 
-    const SOON: Duration = Duration::from_secs(5);
     const SHORT: Duration = Duration::from_millis(30);
 
     /// Counts its wakes, and may panic then.
@@ -636,7 +639,10 @@ mod tests {
         drop(turn);
         let start = Instant::now();
         while limit.0.line().kept {
-            assert!(start.elapsed() < SOON, "the keeper stays");
+            assert!(
+                start.elapsed() < straumr_test_support::patience(),
+                "the keeper stays"
+            );
             thread::yield_now();
         }
         drop(place);
@@ -755,9 +761,9 @@ mod tests {
     #[test]
     fn a_queue_with_no_room_or_no_time_is_none() {
         for (parallel, waiting, timeout) in [
-            (0, 5, SOON),
+            (0, 5, straumr_test_support::patience()),
             (0, 5, Duration::MAX),
-            (1, 0, SOON),
+            (1, 0, straumr_test_support::patience()),
             (1, 5, Duration::ZERO),
         ] {
             let limit = Concurrency::with_queue(parallel, waiting, timeout);
@@ -771,7 +777,7 @@ mod tests {
     fn without_a_thread_to_keep_the_time_nobody_waits() {
         let threads = Threads::default();
         threads.set_barren(true);
-        let limit = Concurrency::on(threads.clone(), 1, 5, SOON);
+        let limit = Concurrency::on(threads.clone(), 1, 5, straumr_test_support::patience());
         let place = limit.acquire_blocking().unwrap();
         let error = now(&limit).unwrap().unwrap_err();
         let cause = std::error::Error::source(&error).unwrap();
@@ -801,7 +807,10 @@ mod tests {
         let _b = join(&limit, &good);
         let start = Instant::now();
         while good.rung() == 0 || limit.0.line().kept {
-            assert!(start.elapsed() < SOON, "nobody keeps the time");
+            assert!(
+                start.elapsed() < straumr_test_support::patience(),
+                "nobody keeps the time"
+            );
             thread::yield_now();
         }
         assert_eq!((bad.rung(), good.rung()), (1, 1));
@@ -812,7 +821,7 @@ mod tests {
     /// the end every place is back.
     #[test]
     fn a_crowd_never_has_more_places_than_there_are() {
-        let limit = Concurrency::with_queue(3, 64, SOON);
+        let limit = Concurrency::with_queue(3, 64, straumr_test_support::patience());
         let (inside, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let (tx, served) = mpsc::channel();
         thread::scope(|scope| {

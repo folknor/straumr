@@ -11,7 +11,7 @@ use std::{
     thread::{self, JoinHandle},
     time::Duration,
 };
-use straumr_test_support::{ClosedPort, Peer, patience};
+use straumr_test_support::{ClosedPort, Peer, patience, read_head};
 use straumr_tls::{
     TlsConnector, TlsStream, UreqFailure,
     tls::{
@@ -103,17 +103,6 @@ fn peer(
     (url, roots, der, task)
 }
 
-fn head(io: &mut impl Read) -> String {
-    let mut bytes = Vec::new();
-    while !bytes.ends_with(b"\r\n\r\n") {
-        let mut byte = [0];
-        io.read_exact(&mut byte).unwrap();
-        bytes.push(byte[0]);
-        assert!(bytes.len() <= 8192, "request head too large");
-    }
-    String::from_utf8(bytes).unwrap()
-}
-
 fn header<'a>(head: &'a str, name: &str) -> &'a str {
     head.lines()
         .filter_map(|line| line.split_once(':'))
@@ -125,17 +114,14 @@ fn header<'a>(head: &'a str, name: &str) -> &'a str {
 
 fn ok_peer(listener: &TcpListener, config: &ServerConfig) {
     let mut tls = secure(accept(listener), config).unwrap();
-    assert!(head(&mut tls).starts_with("GET / HTTP/1.1\r\n"));
+    assert!(read_head(&mut tls).starts_with("GET / HTTP/1.1\r\n"));
     tls.write_all(OK).unwrap();
     tls.close().unwrap();
 }
 
 #[test]
 fn ureq_bracketed_ipv6_verifies_ip_without_sni() {
-    use straumr_tls::{
-        tls::SigningKey,
-        x509::{Certificate, Time, Validity},
-    };
+    use straumr_tls::{tls::SigningKey, x509::Certificate};
     use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
 
     // Exercise URI parsing and TLS independently of host IPv6 support.
@@ -155,10 +141,7 @@ fn ureq_bracketed_ipv6_verifies_ip_without_sni() {
     }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let local = Local(listener.local_addr().unwrap());
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2044, 1, 1, 0, 0, 0),
-    );
+    let validity = crate::support::dates::validity();
     let (cert, key) = Certificate::loopback_server(&validity, &["::1"]).unwrap();
     let mut roots = RootCertStore::new();
     roots.add_der(cert.to_der().to_vec()).unwrap();
@@ -171,7 +154,7 @@ fn ureq_bracketed_ipv6_verifies_ip_without_sni() {
     let task = thread::spawn(move || {
         let mut tls = secure(accept(&listener), &server).unwrap();
         assert_eq!(tls.connection().peer_server_name(), None);
-        assert!(head(&mut tls).starts_with("GET / HTTP/1.1\r\n"));
+        assert!(read_head(&mut tls).starts_with("GET / HTTP/1.1\r\n"));
         tls.write_all(OK).unwrap();
         tls.close().unwrap();
     });
@@ -196,7 +179,7 @@ fn ureq_projects_json_and_status() {
     let sent = payload.to_string();
     let (url, roots, _, task) = peer(move |listener, cfg| {
         let mut tls = secure(accept(listener), cfg).unwrap();
-        let request = head(&mut tls);
+        let request = read_head(&mut tls);
         assert!(request.starts_with("POST /v1/heartbeat HTTP/1.1\r\n"));
         assert_eq!(header(&request, "content-type"), "application/json");
         assert_eq!(header(&request, "x-request-id"), "heartbeat-1");
@@ -231,7 +214,7 @@ fn ureq_projects_form_and_header_limit() {
     const FORM: &str = "grant_type=client_credentials";
     let (url, roots, _, task) = peer(|listener, cfg| {
         let mut tls = secure(accept(listener), cfg).unwrap();
-        let request = head(&mut tls);
+        let request = read_head(&mut tls);
         assert!(request.starts_with("POST /token HTTP/1.1\r\n"));
         assert_eq!(
             header(&request, "content-type"),
@@ -244,7 +227,7 @@ fn ureq_projects_form_and_header_limit() {
         assert_eq!(form.as_slice(), FORM.as_bytes());
         tls.write_all(OK).unwrap();
 
-        let request = head(&mut tls);
+        let request = read_head(&mut tls);
         assert!(request.starts_with("GET /events?limit=2 HTTP/1.1\r\n"));
         assert_eq!(header(&request, "authorization"), "Bearer loopback-token");
         assert_eq!(header(&request, "user-agent"), "ureq-project-test");
@@ -288,7 +271,7 @@ fn ureq_projects_streams() {
     const LENGTH: usize = 4 * CHUNK.len();
     let (url, roots, _, task) = peer(|listener, cfg| {
         let mut tls = secure(accept(listener), cfg).unwrap();
-        let request = head(&mut tls);
+        let request = read_head(&mut tls);
         assert!(request.starts_with("POST /blob HTTP/1.1\r\n"));
         assert_eq!(header(&request, "content-length"), LENGTH.to_string());
         assert_eq!(header(&request, "expect"), "100-continue");
@@ -309,7 +292,7 @@ fn ureq_projects_streams() {
         }
         tls.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n")
             .unwrap();
-        let request = head(&mut tls);
+        let request = read_head(&mut tls);
         assert!(request.starts_with("GET /blob HTTP/1.1\r\n"));
         assert_eq!(header(&request, "range"), format!("bytes=0-{}", LENGTH - 1));
         write!(
@@ -372,7 +355,7 @@ fn ureq_projects_streams() {
 fn ureq_projects_upload_without_a_100() {
     let (url, roots, _, task) = peer(|listener, cfg| {
         let mut tls = secure(accept(listener), cfg).unwrap();
-        assert_eq!(header(&head(&mut tls), "expect"), "100-continue");
+        assert_eq!(header(&read_head(&mut tls), "expect"), "100-continue");
         let mut body = [0; 4];
         tls.read_exact(&mut body).unwrap();
         assert_eq!(&body, b"body");
@@ -461,7 +444,7 @@ fn ureq_projects_hear_of_a_record_that_was_not_sent() {
     ] {
         let (url, roots, _, task) = peer(|listener, cfg| {
             let mut tls = secure(accept(listener), cfg).unwrap();
-            head(&mut tls);
+            read_head(&mut tls);
             tls.write_all(OK).unwrap();
             assert!(tls.read(&mut [0; 1]).is_err());
         });
@@ -514,7 +497,7 @@ fn ureq_sends_no_body_over_a_stream_that_ended_in_the_wait_for_a_100() {
     let tell = Arc::clone(&told);
     let (url, roots, _, task) = peer(move |listener, cfg| {
         let mut tls = secure(accept(listener), cfg).unwrap();
-        head(&mut tls);
+        read_head(&mut tls);
         *tell.lock().unwrap() = Some(Stuck::Impatient);
         // The client has to answer this with an update of its own.
         tls.request_key_update().unwrap();
@@ -556,7 +539,7 @@ fn ureq_projects_gzip() {
     let (encoding, advertised) = mpsc::channel();
     let (url, roots, _, task) = peer(move |listener, cfg| {
         let mut tls = secure(accept(listener), cfg).unwrap();
-        let request = head(&mut tls);
+        let request = read_head(&mut tls);
         let accepts_gzip = request
             .lines()
             .filter_map(|line| line.split_once(':'))
@@ -596,14 +579,14 @@ fn ureq_projects_redirects_and_pooling() {
         for reuse in [false, true] {
             let (url, roots, _, task) = peer(move |listener, cfg| {
                 let mut tls = secure(accept(listener), cfg).unwrap();
-                assert!(head(&mut tls).starts_with("GET /start HTTP/1.1\r\n"));
+                assert!(read_head(&mut tls).starts_with("GET /start HTTP/1.1\r\n"));
                 tls.write_all(b"HTTP/1.1 302 Found\r\nLocation: /end\r\nContent-Length: 0\r\n\r\n")
                     .unwrap();
                 if !reuse {
                     // Keep the first socket alive while waiting for a second.
                     tls = secure(accept(listener), cfg).unwrap();
                 }
-                assert!(head(&mut tls).starts_with("GET /end HTTP/1.1\r\n"));
+                assert!(read_head(&mut tls).starts_with("GET /end HTTP/1.1\r\n"));
                 tls.write_all(OK).unwrap();
                 tls.close().unwrap();
             });
@@ -637,7 +620,7 @@ fn ureq_projects_redirects_and_pooling() {
 fn ureq_does_not_pool_a_stream_with_unread_plaintext() {
     let (url, roots, _, task) = peer(|listener, cfg| {
         let mut first = secure(accept(listener), cfg).unwrap();
-        assert!(head(&mut first).starts_with("GET / HTTP/1.1\r\n"));
+        assert!(read_head(&mut first).starts_with("GET / HTTP/1.1\r\n"));
         let record = [OK, b"extra"].concat();
         assert_eq!(first.write(&record).unwrap(), record.len());
         first.flush().unwrap();
@@ -715,7 +698,7 @@ fn ureq_does_not_take_a_cut_for_the_end_of_a_body() {
         ] {
             let (url, roots, _, task) = peer(move |listener, cfg| {
                 let mut tls = secure(accept(listener), cfg).unwrap();
-                head(&mut tls);
+                read_head(&mut tls);
                 tls.write_all(answer).unwrap();
                 if closed {
                     tls.close().unwrap();
@@ -753,7 +736,7 @@ fn ureq_does_not_take_a_cut_for_the_end_of_a_body() {
 fn ureq_does_not_take_a_cut_behind_a_100_for_the_end_of_a_body() {
     let (url, roots, _, task) = peer(|listener, cfg| {
         let mut tls = secure(accept(listener), cfg).unwrap();
-        head(&mut tls);
+        read_head(&mut tls);
         let early = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\npart";
         assert_eq!(tls.write(early).unwrap(), early.len());
         tls.flush().unwrap();
@@ -803,7 +786,7 @@ fn ureq_tells_a_cut_from_a_forgery_at_every_point() {
         for forgery in [false, true] {
             let (url, roots, _, task) = peer(move |listener, cfg| {
                 let mut tls = secure(accept(listener), cfg).unwrap();
-                head(&mut tls);
+                read_head(&mut tls);
                 tls.write_all(answer).unwrap();
                 if forgery {
                     forge(tls.get_mut());
@@ -847,7 +830,7 @@ fn ureq_failures_of_others_are_not_the_connections() {
     }
     let (url, roots, _, task) = peer(|listener, cfg| {
         let mut tls = secure(accept(listener), cfg).unwrap();
-        head(&mut tls);
+        read_head(&mut tls);
         assert!(tls.read(&mut [0; 1]).is_err());
     });
     let client = agent(config().build(), trusting(roots));
@@ -880,7 +863,7 @@ fn ureq_failures_of_others_are_not_the_connections() {
     ] {
         let (url, roots, _, task) = peer(move |listener, cfg| {
             let mut tls = secure(accept(listener), cfg).unwrap();
-            head(&mut tls);
+            read_head(&mut tls);
             tls.write_all(answer).unwrap();
             tls.close().unwrap();
         });
@@ -922,10 +905,7 @@ fn ureq_reports_a_retry_on_another_port() {
 
 /// For a client that is to meet no server, or none that it trusts.
 fn trusting_a_stranger() -> TlsConnector {
-    let validity = straumr_tls::x509::Validity::new(
-        straumr_tls::x509::Time::utc(2024, 1, 1, 0, 0, 0),
-        straumr_tls::x509::Time::utc(2044, 1, 1, 0, 0, 0),
-    );
+    let validity = crate::support::dates::validity();
     let (root, _) = straumr_tls::x509::Certificate::loopback_server(&validity, &[]).unwrap();
     let mut roots = RootCertStore::new();
     roots.add_der(root.to_der().to_vec()).unwrap();
@@ -1029,11 +1009,8 @@ fn ureq_projects_errors_and_trust() {
 }
 
 #[cfg(all(feature = "system-trust", target_os = "linux"))]
-mod trust {
-    use straumr_tls::SystemTrust;
-
-    include!("support/trust.rs");
-}
+#[path = "support/trust.rs"]
+mod trust;
 
 #[cfg(all(feature = "system-trust", target_os = "linux"))]
 #[test]
@@ -1118,7 +1095,7 @@ fn ureq_projects_transport_timeouts() {
                     let _recv_timeout_result = stalled.recv_timeout(patience());
                 } else {
                     let mut tls = secure(socket, cfg).unwrap();
-                    head(&mut tls);
+                    read_head(&mut tls);
                     tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\no")
                         .unwrap();
                     if reason == Timeout::Connect {

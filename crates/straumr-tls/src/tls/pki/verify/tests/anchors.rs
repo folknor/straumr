@@ -559,7 +559,7 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
         &pinned_name,
         &Validity::new(
             Time::utc(2025, 6, 1, 0, 0, 0),
-            Time::utc(2040, 1, 1, 0, 0, 0),
+            Time::utc(2060, 1, 1, 0, 0, 0),
         ),
         15,
         &leaf_exts("pinned.example"),

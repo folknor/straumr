@@ -3,13 +3,11 @@
 #![cfg(all(feature = "web", feature = "tokio", feature = "tls"))]
 use std::{
     io::{self, Read, Write},
-    net::{SocketAddr, TcpListener},
+    net::SocketAddr,
     sync::{
         Arc, Mutex, Once,
         atomic::{AtomicU64, Ordering::SeqCst},
     },
-    thread::{self, JoinHandle},
-    time::Duration,
 };
 use straumr_diagnostics::{
     Event, EventSubject, Level, ServerConnection, ServerPhase, TlsHandshake,
@@ -24,10 +22,11 @@ use straumr_test_support::{Peer, SkewedClock, patience};
 use straumr_time::Clock;
 use straumr_tls::{
     TlsStream,
-    tls::{
-        ClientConfig, ClientPolicy, Connection, NamedGroup, ProtocolVersion, RootCertStore, Trust,
-    },
+    tls::{ClientConfig, ClientPolicy, Connection, NamedGroup, ProtocolVersion},
 };
+
+mod support;
+use support::{AnyStop, BEYOND, Running};
 
 static SEEN: Mutex<Vec<Event>> = Mutex::new(Vec::new());
 
@@ -76,57 +75,53 @@ enum Kind {
     Hook,
 }
 
-struct Running {
+struct Served {
     server: u64,
     /// The second is that for HTTPS.
     plain: Option<SocketAddr>,
     secure: SocketAddr,
-    stop: Box<dyn Fn()>,
-    serving: JoinHandle<()>,
+    running: Running<AnyStop>,
 }
-impl Running {
+impl Served {
     fn finish(self) -> u64 {
-        (self.stop)();
-        self.serving.join().unwrap();
+        self.running.finish();
         self.server
     }
 }
 
 const FIRST: usize = 4;
-const LIMIT: Duration = Duration::from_secs(3600);
 
-fn start(kind: Kind, acceptor: Acceptor, clock: Option<Arc<dyn Clock>>) -> Running {
+fn start(kind: Kind, acceptor: Acceptor, clock: Option<Arc<dyn Clock>>) -> Served {
     type Answer = Decision<fn(Result<Vec<u8>, BodyError>) -> Response>;
-    let secure = TcpListener::bind("127.0.0.1:0").unwrap();
-    let plain = TcpListener::bind("127.0.0.1:0").unwrap();
-    let [on_secure, on_plain] = [&secure, &plain].map(|l| l.local_addr().unwrap());
+    let (secure, on_secure) = support::loopback();
+    let (plain, on_plain) = support::loopback();
     let mut app = App::default();
     app.route(Method::GET, "/", BodyLimit(0), |_| async {
         Response::new(FinalStatus::NO_CONTENT)
     });
-    let running = |server, plain, stop: Box<dyn Fn()>, serving| Running {
+    let served = |server, plain, running| Served {
         server,
         plain,
         secure: on_secure,
-        stop,
-        serving,
+        running,
     };
     match kind {
         Kind::Simple => {
             let mut config = blocking::Config::default();
             config.transport.clocks.monotonic = clock;
-            config.admission.handshake_timeout = LIMIT;
+            config.admission.handshake_timeout = BEYOND;
             let server = blocking::Server::from_listener(secure, config).unwrap();
             let server = server.with_tls(acceptor).with_listener(FIRST);
             let stop = server.shutdown_handle();
             let number = stop.server();
-            let serving = thread::spawn(move || {
+            let serve = move || {
                 let left = server.serve(|_| -> Answer {
                     Decision::Respond(Response::new(FinalStatus::NO_CONTENT))
                 });
-                assert_eq!(left.unwrap(), 0);
-            });
-            running(number, None, Box::new(move || stop.shutdown()), serving)
+                left.unwrap()
+            };
+            let running = Running::on_thread(on_secure, stop, serve);
+            served(number, None, running.any())
         }
         Kind::Threads => {
             let mut server = web::blocking::Server::new(app)
@@ -134,29 +129,19 @@ fn start(kind: Kind, acceptor: Acceptor, clock: Option<Arc<dyn Clock>>) -> Runni
                 .tls(secure, acceptor);
             server.listener = FIRST;
             server.config.transport.clocks.monotonic = clock;
-            server.admission.handshake_timeout = LIMIT;
-            let stop = server.shutdown_handle();
-            let number = stop.server();
-            let serving = thread::spawn(move || assert_eq!(server.serve().unwrap(), 0));
-            let stop = Box::new(move || stop.shutdown());
-            running(number, Some(on_plain), stop, serving)
+            server.admission.handshake_timeout = BEYOND;
+            let running = Running::serving(on_secure, server);
+            let number = running.stop.server();
+            served(number, Some(on_plain), running.any())
         }
         Kind::Tokio | Kind::Mixed | Kind::Hook => {
             let mut server = runtime::Server::new(app);
             server.listener = FIRST;
             server.config.transport.clocks.monotonic = clock;
-            server.admission.handshake_timeout = LIMIT;
+            server.admission.handshake_timeout = BEYOND;
             let number = server.admission_stats().server();
-            let (stop, mut stopped) = tokio::sync::watch::channel(false);
-            for listener in [&plain, &secure] {
-                listener.set_nonblocking(true).unwrap();
-            }
-            let serve = async move {
-                let [plain, secure] =
-                    [plain, secure].map(|l| tokio::net::TcpListener::from_std(l).unwrap());
-                let stop = async {
-                    stopped.wait_for(|stop| *stop).await.unwrap();
-                };
+            let running = Running::on_runtime(on_secure, move |stop| async move {
+                let [plain, secure] = [plain, secure].map(support::on_tokio);
                 match kind {
                     Kind::Mixed => {
                         let listeners = [
@@ -174,29 +159,15 @@ fn start(kind: Kind, acceptor: Acceptor, clock: Option<Arc<dyn Clock>>) -> Runni
                     }
                     _ => server.tls(secure, acceptor, stop).await,
                 }
-                .unwrap();
-            };
-            let serving = thread::spawn(move || {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap()
-                    .block_on(serve);
-            });
-            let stop = Box::new(move || {
-                stop.send_replace(true);
             });
             let plain = (kind == Kind::Mixed).then_some(on_plain);
-            running(number, plain, stop, serving)
+            served(number, plain, running.any())
         }
     }
 }
 
 fn trusting(policy: ClientPolicy, identity: &Identity) -> ClientConfig {
-    let mut roots = RootCertStore::new();
-    roots.add_pem(&identity.certificate_pem()).unwrap();
-    let config = ClientConfig::builder(policy, Trust::roots(roots).unwrap());
-    config.server_name("localhost").build().unwrap()
+    support::trusting(policy, identity).build().unwrap()
 }
 
 /// Makes a request. What the client says that the handshake settled.
@@ -299,7 +270,7 @@ fn a_handshake_that_is_done_too_late_is_not_told() {
             if asked.left.try_update(SeqCst, SeqCst, one_less) == Ok(1) {
                 asked.made.fetch_add(1, SeqCst);
             }
-            LIMIT * u32::try_from(asked.made.load(SeqCst)).unwrap()
+            BEYOND * u32::try_from(asked.made.load(SeqCst)).unwrap()
         });
         let acceptor = Acceptor::new(identity.clone()).unwrap();
         let running = start(kind, acceptor, Some(clock.handle()));

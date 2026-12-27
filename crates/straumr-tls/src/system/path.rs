@@ -294,7 +294,6 @@ mod tests {
         let policy = SignaturePolicy::modern();
         let p384 = crate::test_util::p384_key(b"path");
         let rsa = crate::test_util::rsa_test_key_a();
-        let rsa = straumr_crypto::rsa::RsaPrivateKey::from_pkcs1_der(&rsa.to_pkcs1_der()).unwrap();
         let certs = [
             CertSigner::Ecdsa(&p384),
             CertSigner::Rsa(&rsa),

@@ -261,11 +261,11 @@ fn a_cause_is_dropped_when_the_place_is_free() {
         }
     }
     for idle in [true, false] {
-        let slots = Slots::new(1);
+        let slots = Slots::new(1, ClientPurpose::Application);
         let slot = slots.claim().unwrap();
         let free = Arc::new(AtomicBool::new(false));
         let cfg = Arc::new(Settings::new(Config::default()).unwrap());
-        let (entry, first, line) = Entry::open(1, Protocol::Http1, 1, None, None);
+        let (entry, first, line) = Entry::open(connection(), Protocol::Http1, 1, None, None);
         slot.serve(entry.capacity());
         let call = (!idle).then(|| queued(first, Deadline::NEVER, Body::empty()));
         let session = Session::new(h1(&cfg, Instant::now()), cfg, entry.capacity());

@@ -68,6 +68,7 @@ pub(crate) use int::MAX_TABLE_SIZE;
 
 use crate::h2::error::ErrorCode;
 use crate::redact::{Hidden, Name};
+use crate::tuning::METHOD_ROOM;
 
 /// The size RFC 7541 and RFC 9113 count for each field on top of its name
 /// and value.
@@ -192,9 +193,6 @@ impl fmt::Debug for HeaderField<'_> {
 
 /// The longest name that is recognised of a field there was no room for.
 const NAME_ROOM: usize = b":authority".len();
-/// The longest `:method` that is kept although there was no room for it. Those in
-/// the registry are shorter.
-const METHOD_ROOM: usize = 32;
 
 #[derive(Clone, Copy)]
 struct LostMethod {

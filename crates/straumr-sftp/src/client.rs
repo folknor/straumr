@@ -21,7 +21,6 @@ use std::future::poll_fn;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use straumr_base::Lock;
 use straumr_diagnostics::{Event, SftpEnd, report};
 
 use straumr_time::Deadline;
@@ -95,7 +94,7 @@ pub(crate) struct Client<T: Transport> {
     /// Whether the observer has heard of the end.
     reported: bool,
     /// What `ssh` says of the login, until the session has opened.
-    ssh: Option<Arc<Lock<ProcessFailure>>>,
+    ssh: Option<Arc<crate::locks::KnownLock<ProcessFailure>>>,
     /// On the driver's clock, as every time here.
     deadline: Deadline,
     /// What is left of the idle timeout since the last progress. Only
@@ -143,7 +142,7 @@ impl<T: Transport> Client<T> {
         transport: T,
         options: SessionOptions,
         deadline: Deadline,
-        ssh: Option<Arc<Lock<ProcessFailure>>>,
+        ssh: Option<Arc<crate::locks::KnownLock<ProcessFailure>>>,
     ) -> Result<Self> {
         let mut client = Self {
             session: Session::numbered(transport.session()),

@@ -14,14 +14,11 @@ use std::{
     time::Duration,
 };
 use straumr_test_support::HandClock;
+use straumr_test_tls::ServerCertificate;
 use straumr_time::Cutoff;
 use straumr_tls::{
     TlsStream,
-    tls::{
-        ClientConfig, ClientPolicy, Connection, Identity, ServerConfig, ServerPolicy, SigningKey,
-        Trust,
-    },
-    x509::{Certificate, Time, Validity},
+    tls::{ClientConfig, ClientPolicy, Connection, ServerConfig, ServerPolicy, Trust},
 };
 use straumr_ws::{AcceptPolicy, ClientHandshake, Message, tokio as ws};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
@@ -166,11 +163,6 @@ fn goes_on_until_its_time_is_up<T>(what: &str, calls: &Calls, work: impl Future<
 }
 
 fn tls() -> (Connection, Connection) {
-    let valid = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2045, 1, 1, 0, 0, 0),
-    );
-    let (cert, key) = Certificate::loopback_server(&valid, &[]).unwrap();
     let client = ClientConfig::builder(
         ClientPolicy::public(),
         Trust::dangerously_accept_invalid_certificates(),
@@ -178,7 +170,7 @@ fn tls() -> (Connection, Connection) {
     .server_name("localhost")
     .build()
     .unwrap();
-    let identity = Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap();
+    let identity = ServerCertificate::loopback(&[]).identity();
     let server = ServerConfig::builder(ServerPolicy::public(), identity)
         .build()
         .unwrap();

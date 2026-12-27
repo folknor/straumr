@@ -11,7 +11,6 @@ use crate::{
 };
 use futures_lite::future::block_on;
 use std::{ffi::OsString, fmt, sync::Arc, time::Duration};
-use straumr_base::Lock;
 use straumr_crypto::Zeroizing;
 use straumr_diagnostics::ProxyBypassList;
 use straumr_http::Cutoff;
@@ -176,7 +175,7 @@ enum Settings {
     Fixed(Box<SystemSettings>),
     Live {
         reader: Arc<SettingsReader>,
-        read: Lock<Arc<SettingsRead>>,
+        read: crate::locks::SettingsLock<Arc<SettingsRead>>,
         news: Arc<News>,
     },
 }
@@ -883,7 +882,7 @@ impl ResolverBuilder {
         } else {
             let live = |reader| Settings::Live {
                 reader,
-                read: Lock::default(),
+                read: crate::locks::SettingsLock::default(),
                 news: Arc::default(),
             };
             let source = match self.source {

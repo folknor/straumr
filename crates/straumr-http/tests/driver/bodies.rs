@@ -39,13 +39,13 @@ fn driver_a_failed_body_never_reads_as_complete() {
             ErrorKind::Resume,
         ),
     ] {
-        let clock = Manual::new();
+        let clock = HandClock::new();
         let (url, t) = server(move |mut s| {
             head(&mut s);
             s.write_all(reply.as_bytes()).unwrap();
         });
         let mut response = BlockingClient::new(Config {
-            clock: Some(Arc::<Manual>::clone(&clock)),
+            clock: Some(clock.handle()),
             wire_limit: WireBytes(wire),
             ..setup()
         })
@@ -87,14 +87,14 @@ fn driver_a_failed_body_never_reads_as_complete() {
 /// A body that was read to its end stays at its end, however late it is.
 #[test]
 fn driver_a_complete_body_stays_complete() {
-    let clock = Manual::new();
+    let clock = HandClock::new();
     let (url, t) = server(|mut s| {
         head(&mut s);
         s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
             .unwrap();
     });
     let mut response = BlockingClient::new(Config {
-        clock: Some(Arc::<Manual>::clone(&clock)),
+        clock: Some(clock.handle()),
         ..setup()
     })
     .send(Request::get(&url).unwrap())

@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_dates::validity;
 use crate::tls::refusal::expect::*;
 
 /// A `LocalSigner` around an RSA key advertises both RSA-PSS families,
@@ -11,10 +12,9 @@ use crate::tls::refusal::expect::*;
 #[test]
 fn local_signer_rsa_follows_the_leaf_spki_form() {
     use crate::tls::signer::{HandshakeSigner, LocalSigner};
-    use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
+    use crate::x509::{CertSigner, Certificate, DistinguishedName};
     use alloc::sync::Arc;
     use core::sync::atomic::{AtomicUsize, Ordering};
-    use straumr_crypto::rsa::RsaPrivateKey;
 
     struct CountingEntropy(AtomicUsize);
     impl EntropySource for CountingEntropy {
@@ -25,12 +25,9 @@ fn local_signer_rsa_follows_the_leaf_spki_form() {
     }
 
     let key = crate::test_util::rsa_test_key_a();
-    let boxed = RsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
+    let boxed = key.clone();
     let name = DistinguishedName::common_name("ext.example");
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let pss_leaf = Certificate::self_signed_general(
         &CertSigner::RsaPss(&boxed, straumr_crypto::hash::HashId::Sha384),
         &name,

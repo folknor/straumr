@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_dates::validity;
 use crate::x509::KeyPurpose;
 use straumr_crypto::ec::EcdsaPrivateKey;
 
@@ -130,7 +131,7 @@ fn pki_delegation_requires_issuer_and_signing_usage() {
     use straumr_crypto::hash::Sha512;
     let (issuer, leaf, ca) = issuer_and_leaf();
     let now = Time::utc(2026, 1, 1, 0, 0, 0);
-    let key = rsa_b();
+    let key = rsa_test_key_b();
     let good = || OcspResponseBuilder::good(&leaf, &issuer, now, None).unwrap();
     let direct = good()
         .embed(vec![0x30, 0])
@@ -221,10 +222,7 @@ fn check_for_cert_rejects_ca_true_delegated_responder() {
         &issuer.subject().unwrap(),
         &responder_dn,
         &responder_pub,
-        &Validity::new(
-            Time::utc(2024, 1, 1, 0, 0, 0),
-            Time::utc(2034, 1, 1, 0, 0, 0),
-        ),
+        &validity(),
         100,
         &responder_extensions,
     )
@@ -244,15 +242,7 @@ fn check_for_cert_rejects_ca_true_delegated_responder() {
 
     // Sanity: an otherwise-identical CA:FALSE responder IS accepted, so the
     // rejection above is attributable to basicConstraints alone.
-    let ok = delegated_good_response(
-        &issuer,
-        &leaf,
-        &issuer_key,
-        &Validity::new(
-            Time::utc(2024, 1, 1, 0, 0, 0),
-            Time::utc(2034, 1, 1, 0, 0, 0),
-        ),
-    );
+    let ok = delegated_good_response(&issuer, &leaf, &issuer_key, &validity());
     assert_eq!(
         ok.check_for_cert(&leaf, &issuer, &now).unwrap(),
         OcspCertStatus::Good
@@ -290,10 +280,7 @@ fn check_for_cert_rejects_unknown_critical_extension_on_responder() {
         &issuer.subject().unwrap(),
         &responder_dn,
         &responder_pub,
-        &Validity::new(
-            Time::utc(2024, 1, 1, 0, 0, 0),
-            Time::utc(2034, 1, 1, 0, 0, 0),
-        ),
+        &validity(),
         101,
         &responder_extensions,
     )
@@ -332,10 +319,7 @@ fn check_for_cert_rejects_unknown_critical_extension_on_responder() {
         &issuer.subject().unwrap(),
         &responder_dn,
         &responder_pub,
-        &Validity::new(
-            Time::utc(2024, 1, 1, 0, 0, 0),
-            Time::utc(2034, 1, 1, 0, 0, 0),
-        ),
+        &validity(),
         102,
         &responder_extensions,
     )
@@ -371,10 +355,7 @@ fn check_for_cert_rejects_expired_delegated_responder() {
     ));
 
     // A responder cert valid at `now` is accepted through the same path.
-    let valid = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let valid = validity();
     let resp = delegated_good_response(&issuer, &leaf, &issuer_key, &valid);
     assert_eq!(
         resp.check_for_cert(&leaf, &issuer, &now).unwrap(),
@@ -382,7 +363,7 @@ fn check_for_cert_rejects_expired_delegated_responder() {
     );
 
     let policy = SignaturePolicy::modern();
-    let later = Time::utc(2035, 1, 1, 0, 0, 0);
+    let later = crate::test_dates::expired();
     assert_eq!(
         resp.check_for_cert_with_options(&leaf, &issuer, &OcspCheckOptions::new(&policy, &later)),
         Err(OcspCheckError::ResponderValidity)

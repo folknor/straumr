@@ -1,11 +1,9 @@
 use super::{PemError, PemLabel, PemRootsError, StoreError};
+use crate::test_dates::validity;
 
 fn pem() -> alloc::string::String {
-    use crate::x509::{Certificate, Time, Validity};
-    let valid = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2044, 1, 1, 0, 0, 0),
-    );
+    use crate::x509::Certificate;
+    let valid = validity();
     Certificate::loopback_server(&valid, &[])
         .unwrap()
         .0

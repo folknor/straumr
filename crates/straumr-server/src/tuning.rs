@@ -1,0 +1,179 @@
+//! The numbers and times of this crate that somebody has chosen: the defaults of all settings,
+//! and what no setting changes. In the rest of the crate a constant that is a number or a time
+//! comes from a format or a system, or is part of the gzip encoder, whose own numbers are in
+//! `web/compress/`. `brokkr.toml` checks that by its form.
+//!
+//! What the HTTP engines go by is in `straumr-http-core`: its `Limits` and `h2::conn::Config`
+//! have defaults and ranges. How often a wait looks for a reason to end, and how long a socket
+//! is left alone that says it is ready and is not, are `SAMPLE` and `PACE` of
+//! `straumr_time::sockets`, and [`MAX_WAIT`] is how far ahead a timer is armed.
+//!
+//! Two values that are equal here have nothing to do with each other unless one is made from
+//! the other.
+
+use std::time::Duration;
+#[cfg(any(feature = "web", feature = "tls"))]
+use straumr_time::MAX_WAIT;
+
+// The defaults of `TransportConfig`. Its `read_slice` is `SAMPLE`.
+
+pub(crate) const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const DEFAULT_LINGER_TIMEOUT: Duration = Duration::from_secs(1);
+pub(crate) const DEFAULT_LINGER_BYTES: usize = 1024 * 1024;
+
+// Those of `HeadTimeouts`, and in `ExchangeConfig::streaming`.
+
+pub(crate) const DEFAULT_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const STREAMING_HEAD_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const STREAMING_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+// Those of `Admission`.
+
+pub(crate) const DEFAULT_MAX_CONNECTIONS: usize = 256;
+pub(crate) const DEFAULT_MAX_PENDING: usize = 16;
+pub(crate) const DEFAULT_ADMISSION_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const DEFAULT_HEAD_GRACE: Duration = Duration::from_secs(2);
+pub(crate) const DEFAULT_ACCEPT_RETRY: Duration = Duration::from_millis(25);
+pub(crate) const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+// Those of `blocking::Config`.
+
+pub(crate) const DEFAULT_BODY_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const DEFAULT_DISCONNECT_POLL: Duration = Duration::from_millis(5);
+
+/// For a read on a connection that was taken over, and for either direction of a
+/// standalone TLS stream. A web transport supplies its own write budget. It is as long as a
+/// timer can be, but is a limit all the same.
+#[cfg(any(feature = "web", feature = "tls"))]
+pub(crate) const DEFAULT_TAKEN_OVER_TIMEOUT: Duration = MAX_WAIT;
+
+/// The number of complete calls retained by the stub by default.
+#[cfg(feature = "stub")]
+pub const DEFAULT_RETAINED_CALLS: usize = 64;
+
+// Without a setting.
+
+/// Bytes per block for web upload progress and response write deadlines.
+pub const BLOCK: usize = 16 * 1024;
+/// Socket reads one disconnect probe may spend on a peer that keeps sending.
+pub(crate) const PROBE_READS: usize = 16;
+/// Bytes that one read takes of input that nobody wants.
+pub(crate) const DISCARD_BLOCK: usize = 4096;
+/// The least that a wait takes which comes to nothing, or a thread would spin. It is less than
+/// the [`PACE`](straumr_time::sockets::PACE) of a bare socket, because here a wait can be over
+/// early and for nothing with no fault of the stream: part of a TLS record has come, which nobody
+/// is told, or a stream of the application waits in shorter steps than it may.
+pub(crate) const PAUSE: Duration = Duration::from_millis(1);
+/// How often the bytes that wake an accept loop are read in a row. Churn cannot delay accepting
+/// or servicing connections for longer.
+pub(crate) const WAKE_READS: usize = 64;
+/// Bytes that one of these reads takes.
+pub(crate) const WAKE_READ: usize = 64;
+/// How long a stub that is dropped waits, after its drain, before it says that it still does.
+#[cfg(feature = "stub")]
+pub(crate) const STUB_SILENCE: Duration = Duration::from_secs(10);
+
+#[cfg(feature = "web")]
+pub(crate) mod web {
+    use super::Duration;
+
+    // The defaults of `web::Config`.
+
+    /// For `TcpOptions`, beside the keepalive that every crate has.
+    pub(crate) const DEFAULT_USER_TIMEOUT_FLOOR: Duration = Duration::from_secs(90);
+    pub(crate) const DEFAULT_IDLE_BUFFER_TIMEOUT: Duration = Duration::from_secs(1);
+    pub(crate) const DEFAULT_UPLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+    pub(crate) const DEFAULT_UPLOAD_YIELD_EVERY: usize = 128;
+    pub(crate) const DEFAULT_SILENCE: Duration = Duration::from_secs(60);
+    pub(crate) const DEFAULT_HEARTBEAT: Duration = Duration::from_secs(15);
+
+    // Those of the two servers, and of `Threads`.
+
+    pub(crate) const DEFAULT_WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+    pub(crate) const DEFAULT_POLL_RETRY: Duration = Duration::from_millis(25);
+    /// For the synchronous work of an app.
+    pub(crate) const DEFAULT_MAX_WORKERS: usize = 256;
+    /// For the bodies of replies that belong to no app and were given no workers.
+    pub(crate) const SHARED_WORKERS: usize = 256;
+    /// As much as a WebSocket queues for its peer by default.
+    pub(crate) const DEFAULT_SESSION_OUTPUT: usize = 32 << 20;
+
+    // Those of `Compression`.
+
+    #[cfg(feature = "compression")]
+    pub(crate) const DEFAULT_MIN_LENGTH: u64 = 256;
+    /// For replies made on the fly.
+    #[cfg(feature = "compression")]
+    pub(crate) const DEFAULT_ZSTD_LEVEL: i32 = 1;
+
+    // Those of `multipart::Limits`. The whole form has a little more than its largest part, for
+    // headers, boundaries and small fields.
+
+    #[cfg(feature = "multipart")]
+    pub(crate) const DEFAULT_PARTS: usize = 64;
+    #[cfg(feature = "multipart")]
+    pub(crate) const DEFAULT_PART_HEADER: usize = 8 * 1024;
+    #[cfg(feature = "multipart")]
+    pub(crate) const DEFAULT_PART: u64 = 50 << 20;
+    #[cfg(feature = "multipart")]
+    pub(crate) const DEFAULT_FORM: u64 = 52 << 20;
+    #[cfg(feature = "multipart")]
+    const _: () = assert!(DEFAULT_PART + DEFAULT_PART_HEADER as u64 <= DEFAULT_FORM);
+
+    // HTTP/2, without a setting.
+
+    /// Bytes to have ready for the socket at once.
+    pub(crate) const OUTPUT: u32 = 64 * 1024;
+    /// What the engine may hold of a reply's bytes. Output is taken from it until there is
+    /// [`OUTPUT`], so this leaves room for a frame whenever it takes more.
+    pub(crate) const ENGINE_OUTPUT: u32 = 2 * OUTPUT;
+    /// How much is kept of the uploads that came in whole before their clients have
+    /// cancelled them, for the handlers that go on. The engine has given their share
+    /// of the connection's window back by then, so nothing else bounds them together.
+    /// One alone is always kept: the window of its stream has bounded it.
+    pub(crate) const KEPT_UPLOADS: usize = 1024 * 1024;
+    /// How often one poll of the connection goes round before others get a turn.
+    pub(crate) const ROUNDS: usize = 32;
+
+    // The rest, without a setting.
+
+    /// The first read of a head, which is all that a connection holds while it waits for one.
+    pub(crate) const FIRST_READ: usize = 512;
+    /// For a look at the input of a stream. Not every stream looks if it may not wait at all.
+    pub(crate) const GLANCE: Duration = Duration::from_millis(1);
+    /// How many empty pieces are passed over before others get a turn. A stream may
+    /// have nothing else, for ever.
+    pub(crate) const EMPTY_PIECES: usize = 32;
+    /// So many waits for room in a row may come to nothing before the socket gets a pause. Part of
+    /// a TLS record can go out each time, and nobody is told of that. So a few of them prove
+    /// nothing.
+    pub(crate) const VAIN_WAITS: u32 = 32;
+    /// How many causes of an error are looked at. One of the application's may have no end of
+    /// them.
+    pub(crate) const DEEPEST_CAUSE: usize = 64;
+    /// Connections that one wait for all of those without a thread can find ready.
+    #[cfg(unix)]
+    pub(crate) const READY_EVENTS: usize = 1024;
+    /// The longest pause of the thread that waits for them after a panic, so that it does not
+    /// panic again and again.
+    pub(crate) const POLLER_PAUSE: Duration = Duration::from_millis(100);
+    /// How long to wait for whoever has the lock of a path. Nobody needs it for
+    /// more than a few system calls, so one that has it for longer is stuck.
+    #[cfg(unix)]
+    pub(crate) const PATH_LOCK_PATIENCE: Duration = Duration::from_secs(1);
+    /// Between two tries for that lock.
+    #[cfg(unix)]
+    pub(crate) const PATH_LOCK_PAUSE: Duration = Duration::from_millis(2);
+    /// Encoders kept per codec on each thread. A gzip encoder holds a few
+    /// hundred KiB of zeroed tables and a zstd one its context, so building one
+    /// per response is the costliest allocation in the web layer, and its large
+    /// blocks go through `mmap` under glibc. Threads are pooled by every driver,
+    /// so the bound is this many per codec per thread, whatever the global
+    /// allocator.
+    #[cfg(feature = "compression")]
+    pub(crate) const SPARE_ENCODERS: usize = 2;
+    /// Bytes that one read takes of a form.
+    #[cfg(feature = "multipart")]
+    pub(crate) const FORM_READ: usize = 8 * 1024;
+}

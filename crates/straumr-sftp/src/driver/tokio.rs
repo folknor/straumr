@@ -16,6 +16,7 @@
 mod child;
 mod stderr;
 
+use crate::locks::KnownLock;
 use std::future::Future;
 use std::io;
 use std::path::Path;
@@ -24,7 +25,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
-use straumr_base::Lock;
+use straumr_base::panics::{let_go, waker_of};
 
 use ::tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use ::tokio::process::{ChildStdin, ChildStdout};
@@ -71,7 +72,7 @@ impl Timer {
 struct Process {
     /// Killed when this is dropped, unless it is gone.
     child: child::Child,
-    stderr: Arc<Lock<ProcessFailure>>,
+    stderr: Arc<KnownLock<ProcessFailure>>,
     /// Reads standard error, unless that goes to a file of the caller.
     stderr_task: Option<::tokio::task::JoinHandle<()>>,
 }
@@ -97,7 +98,7 @@ impl Process {
     ) -> Poll<()> {
         // A waker is somebody else's code. It is cloned and dropped outside
         // the lock.
-        let waker = cx.waker().clone();
+        let waker = waker_of(cx);
         let mut state = crate::process::observe(&self.stderr, || self.child.try_wait());
         if enough(&state) {
             return Poll::Ready(());
@@ -105,7 +106,7 @@ impl Process {
         let runs = !state.has_ended();
         let old = state.waker.replace(waker);
         drop(state);
-        drop(old);
+        let_go(old);
         if runs {
             self.child.watch(&self.stderr);
         }
@@ -583,7 +584,7 @@ impl Sftp {
         }
         let mut state = ProcessFailure::new(session, collects, login);
         state.started(Some(stdio.pid));
-        let tail = Arc::new(Lock::new(state));
+        let tail = Arc::new(KnownLock::new(state));
         let stderr_task =
             stderr.map(|stderr| ::tokio::spawn(stderr::collect(stderr, Arc::clone(&tail))));
         Self::start(

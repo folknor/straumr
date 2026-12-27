@@ -22,7 +22,9 @@ fn the_limits_of_a_response_head_hold_for_all_that_goes_by_them() {
 /// already reported does not change with it.
 #[test]
 fn a_reported_failure_keeps_its_progress() {
-    let progress = Arc::new(session::Progress::default());
+    let progress = Arc::new(session::Progress::new(ClientConnection::next(
+        ClientPurpose::Application,
+    )));
     let url = Url::parse("http://a.test/").unwrap();
     let cutoff = Cutoff::after(Driver::Blocking.clock(), Duration::MAX);
     let limit = crate::BufferedBytes(1);

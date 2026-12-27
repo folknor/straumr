@@ -136,7 +136,7 @@ fn driver_h2_redirect_distinguishes_refusal_from_response_limit() {
 #[test]
 fn driver_h2_total_deadline_keeps_the_assigned_stream() {
     for answered in [false, true] {
-        let clock = Manual::new();
+        let clock = HandClock::new();
         let timer = Arc::clone(&clock);
         let (url, peer) = h2_peer(move |s| {
             if answered {
@@ -147,7 +147,7 @@ fn driver_h2_total_deadline_keeps_the_assigned_stream() {
             hold(s);
         });
         let client = BlockingClient::new(Config {
-            clock: Some(Arc::<Manual>::clone(&clock)),
+            clock: Some(clock.handle()),
             protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
             total_timeout: T * 2,
             ..setup()
@@ -171,14 +171,14 @@ fn driver_h2_total_deadline_keeps_the_assigned_stream() {
 
 #[test]
 fn driver_h2_ping_timeout() {
-    let clock = Manual::new();
+    let clock = HandClock::new();
     let timer = Arc::clone(&clock);
     let (url, t) = h2_peer(move |s| {
         // The peer's SETTINGS can restart the idle interval. Wait for
         // the acknowledgement before moving past it.
         while read_frame(s).0 != 4 {}
         let ping = timer.now() + T;
-        until("the ping interval", || timer.waiting_for(ping) > 0, || {});
+        until("the ping interval", || waiting_for(&timer, ping) > 0, || {});
         timer.advance(T);
         loop {
             let (ty, mut bytes) = read_frame(s);

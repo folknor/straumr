@@ -59,14 +59,14 @@ use std::{
     io,
     pin::Pin,
     sync::{
-        Arc, MutexGuard, OnceLock,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc::SyncSender,
     },
     task::{Context, Poll},
     time::{Duration, Instant},
 };
-use straumr_base::{Lock, panics::discard};
+use straumr_base::{RankedGuard, nothing_locked, panics::discard};
 use straumr_time::{Alarm, Clock, Cutoff, SystemClock, TokioClock};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
@@ -78,12 +78,12 @@ use tokio::{
 /// The places of a server, and what tells its accept loop of changes.
 #[derive(Default)]
 struct Pressure {
-    places: Lock<Places<Arc<Notify>>>,
+    places: crate::locks::PlacesLock<Places<Arc<Notify>>>,
     changed: Notify,
 }
 
 impl Pressure {
-    fn lock(&self) -> MutexGuard<'_, Places<Arc<Notify>>> {
+    fn lock(&self) -> RankedGuard<'_, Places<Arc<Notify>>> {
         self.places.lock()
     }
 
@@ -92,13 +92,16 @@ impl Pressure {
     fn evict(&self, demand: Option<Demand>, limit: usize, now: Instant) -> (Vec<Victim>, Deadline) {
         let mut places = self.lock();
         let (victims, next) = places.evict(demand, limit, now);
-        for victim in &victims {
+        let chosen = victims.iter().filter_map(|victim| {
             let wake = places.holder(victim.id);
             debug_assert!(wake.is_some(), "chosen under this lock");
-            if let Some(wake) = wake {
-                wake.notify_one();
-            }
-        }
+            wake.map(Arc::clone)
+        });
+        let wakes: Vec<_> = chosen.collect();
+        drop(places);
+        // Of tasks. One that has ended meanwhile is not there to notice.
+        nothing_locked();
+        wakes.iter().for_each(|wake| wake.notify_one());
         (victims, next)
     }
 }
@@ -335,6 +338,8 @@ async fn within<T>(
     let mut task = std::pin::pin!(task);
     let mut sleep = None;
     poll_fn(|cx| {
+        // The clock and its sleep, which is polled or dropped.
+        nothing_locked();
         // The one reading of a poll, since this is around every read and write.
         let now = clock.now();
         if end.passed(now) {
@@ -543,9 +548,9 @@ impl Inlet {
         stream: &mut (impl AsyncRead + Unpin),
         owes: Option<u64>,
     ) -> Poll<Failed> {
-        let mut block = [0; crate::DISCARD_BLOCK];
+        let mut block = [0; crate::tuning::DISCARD_BLOCK];
         let look = poll_fn(|cx| {
-            for _ in 0..crate::PROBE_READS {
+            for _ in 0..crate::tuning::PROBE_READS {
                 if self.eof {
                     return Poll::Ready(drive::gone());
                 }
@@ -1143,7 +1148,7 @@ impl Server {
             config: Config::default(),
             admission: crate::Admission::default(),
             listener: 0,
-            worker_idle_timeout: crate::DEFAULT_WORKER_IDLE_TIMEOUT,
+            worker_idle_timeout: crate::tuning::web::DEFAULT_WORKER_IDLE_TIMEOUT,
             events: EventSink::counting(Arc::clone(&admission_stats.0)),
             admission_stats,
         }

@@ -45,7 +45,7 @@ fn a_foreign_error_says_nothing_about_a_request() {
     }
     let known = |dispatch, unprocessed| {
         let known = Evidence {
-            connection: 1,
+            connection: None,
             dispatch,
             unprocessed,
             reused: Some(true),
@@ -90,7 +90,7 @@ fn a_goaway_is_told_beside_the_cause() {
     let origin = Arc::new(url::Origin::new_opaque());
     for (kind, said) in [(ErrorKind::Transport, true), (ErrorKind::Decode, false)] {
         let known = Evidence {
-            connection: 1,
+            connection: None,
             dispatch: Dispatch::Sent,
             unprocessed: false,
             reused: None,

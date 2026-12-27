@@ -355,15 +355,14 @@ fn unusable(e: straumr_tls::tls::ConfigError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, e)
 }
 
+#[cfg(all(test, feature = "blocking", feature = "system-trust"))]
+#[path = "../../straumr-tls/tests/support/trust.rs"]
+mod trust;
+
 #[cfg(all(test, feature = "blocking"))]
 mod tests {
     use super::*;
-    use std::{
-        net::TcpListener,
-        sync::mpsc,
-        thread,
-        time::{Duration, SystemTime, UNIX_EPOCH},
-    };
+    use std::{net::TcpListener, sync::mpsc, thread, time::Duration};
     use straumr_tls::{
         tls::{
             AlertDescription, CertificateVerifier, Error, Identity, PeerCertificates, ServerConfig,
@@ -371,13 +370,6 @@ mod tests {
         },
         x509::{Certificate, Time, Validity},
     };
-
-    #[cfg(feature = "system-trust")]
-    mod trust {
-        use straumr_tls::SystemTrust;
-
-        include!("../../straumr-tls/tests/support/trust.rs");
-    }
 
     fn unchecked() -> Trust {
         Trust::dangerously_accept_invalid_certificates()
@@ -453,7 +445,7 @@ mod tests {
                 .try_send(reply)
                 .map_err(|_| VerifierError::unavailable("nobody asks"))?;
             noticed
-                .recv_timeout(Duration::from_secs(20))
+                .recv_timeout(straumr_test_support::patience())
                 .map_err(VerifierError::unavailable)?;
             Ok(self.verdict?)
         }
@@ -479,10 +471,7 @@ mod tests {
     ) -> (io::Result<TlsStream<crate::socket::Socket>>, io::Result<()>) {
         // Short-lived, or macOS has more against it than a root it does not
         // know: a server certificate may last 825 days there.
-        let day = Duration::from_secs(24 * 60 * 60);
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        let [from, to] = [now - day, now + day * 90].map(|at| Time::from_unix(at.as_secs()));
-        let valid = Validity::new(from, to);
+        let valid = straumr_test_tls::recent_validity();
         let (cert, key) = Certificate::loopback_server(&valid, &[]).unwrap();
         let server = ServerConfig::builder(
             ServerPolicy::public(),
@@ -494,7 +483,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let peer = thread::spawn(move || {
-            let socket = straumr_test_support::Peer::accept(&listener, Duration::from_secs(30));
+            let socket =
+                straumr_test_support::Peer::accept(&listener, straumr_test_support::patience());
             straumr_tls::TlsStream::new(socket, Connection::server(&server)).map(|_| ())
         });
         let client = futures_lite::future::block_on(futures_lite::future::or(
@@ -686,10 +676,7 @@ mod tests {
             x509::{CertSigner, DistinguishedName},
         };
         let key = |curve| EcdsaPrivateKey::try_generate(curve, &mut OsRng).unwrap();
-        let day = Duration::from_secs(24 * 60 * 60);
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        let [from, to] = [now - day, now + day * 90].map(|at| Time::from_unix(at.as_secs()));
-        let valid = Validity::new(from, to);
+        let valid = straumr_test_tls::recent_validity();
         let name = DistinguishedName::common_name;
         // An authority with a P-256 key, and a server below it.
         let (authority, leaf) = (key(CurveId::P256), key(CurveId::P256));

@@ -4,6 +4,7 @@
 //!
 //! The harness draws entropy from `rng::OsRng`, so the module needs `std`.
 
+pub(super) use crate::test_dates::validity;
 use crate::tls::refusal::expect::*;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -22,13 +23,6 @@ pub(super) const HOST: &str = "tls.example";
 /// Fixed verification clock inside every fixture's validity window.
 pub(super) fn now() -> Time {
     Time::utc(2030, 6, 1, 0, 0, 0)
-}
-
-pub(super) fn validity() -> Validity {
-    Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    )
 }
 
 /// A deterministic P-256 key.

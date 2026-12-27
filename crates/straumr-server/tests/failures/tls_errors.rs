@@ -25,7 +25,7 @@ fn a_refused_handshake_is_a_failure_of_tls() {
                 peer.write_all(greeting).unwrap();
                 peer.shutdown(Shutdown::Write).unwrap();
                 let _alert = peer.read_to_end(&mut Vec::new());
-                let event = lifecycle::next(&events, TIME);
+                let event = support::next(&events);
                 failures(vec![event]).pop().unwrap()
             };
             let failed = if let Some(hooked) = hooked {

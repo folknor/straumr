@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_dates::validity;
 
 /// The suites of a policy used to be inert on the server, which then
 /// took the first suite of ITS built-in order the client offered - so a
@@ -403,10 +404,7 @@ fn cipher_suite_name_table() {
 fn negotiated_cipher_suite_is_none_before_handshake() {
     let mut rng = crate::test_util::drbg(b"suite-none", b"nonce");
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&key),
         &DistinguishedName::common_name("suite.example"),

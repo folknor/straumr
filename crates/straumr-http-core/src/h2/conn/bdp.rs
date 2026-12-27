@@ -7,14 +7,13 @@
 //! 2. Count the bytes received while it is out.
 //! 3. On its acknowledgment, fold the round trip into a running average and
 //!    take bytes / round trip as the bandwidth. A peak sample reaching 2/3 of
-//!    the current window sets it to twice the sample size, up to [`LIMIT`].
+//!    the current window sets it to twice the sample size, up to
+//!    [`WIDEST_WINDOW`].
 //!
 //! Every acknowledgment schedules the next sample, whether or not it grew
 //! the window, so growth never stops after the first one (rama #1362).
+use crate::tuning::{FIRST_SAMPLE_DELAY, LONGEST_SAMPLE_DELAY, WIDEST_WINDOW};
 use std::time::{Duration, Instant};
-
-/// Past this, TCP's own flow control is likely the limit.
-pub(super) const LIMIT: u32 = 16 << 20;
 
 #[derive(Debug)]
 pub(super) struct Bdp {
@@ -24,7 +23,7 @@ pub(super) struct Bdp {
     /// Seconds, a moving average.
     rtt: f64,
     /// Between samples: halves while the estimate grows, and quadruples
-    /// (to 10 s) once it holds still.
+    /// (to [`LONGEST_SAMPLE_DELAY`]) once it holds still.
     delay: Duration,
     stable: u32,
     /// Bytes counted in the sample that is out.
@@ -39,7 +38,7 @@ impl Bdp {
             window,
             max_bandwidth: 0.0,
             rtt: 0.0,
-            delay: Duration::from_millis(100),
+            delay: FIRST_SAMPLE_DELAY,
             stable: 0,
             bytes: 0,
             sent_at: None,
@@ -87,7 +86,7 @@ impl Bdp {
     fn calculate(&mut self, bytes: usize, rtt: Duration) -> Option<u32> {
         // A coarse driver clock can put both ends of a sample on the
         // same tick. An infinite peak would bar all later timed samples.
-        if self.window >= LIMIT || rtt.is_zero() {
+        if self.window >= WIDEST_WINDOW || rtt.is_zero() {
             self.stabilize();
             return None;
         }
@@ -106,8 +105,8 @@ impl Bdp {
         self.max_bandwidth = bandwidth;
         if bytes >= (self.window as usize * 2).div_ceil(3) {
             self.window = u32::try_from(bytes.saturating_mul(2))
-                .unwrap_or(LIMIT)
-                .min(LIMIT);
+                .unwrap_or(WIDEST_WINDOW)
+                .min(WIDEST_WINDOW);
             self.stable = 0;
             self.delay /= 2;
             Some(self.window)
@@ -118,10 +117,10 @@ impl Bdp {
     }
 
     fn stabilize(&mut self) {
-        if self.delay < Duration::from_secs(10) {
+        if self.delay < LONGEST_SAMPLE_DELAY {
             self.stable += 1;
             if self.stable >= 2 {
-                self.delay = (self.delay * 4).min(Duration::from_secs(10));
+                self.delay = (self.delay * 4).min(LONGEST_SAMPLE_DELAY);
                 self.stable = 0;
             }
         }
@@ -165,7 +164,7 @@ mod tests {
         }
         assert!(windows.len() > 5, "{windows:?}");
         assert!(windows.windows(2).all(|w| w[0] < w[1]), "{windows:?}");
-        assert_eq!(windows.last(), Some(&LIMIT));
+        assert_eq!(windows.last(), Some(&WIDEST_WINDOW));
     }
 
     #[test]

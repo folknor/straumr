@@ -46,7 +46,7 @@ fn linux_retries_pending_errors_and_resource_pressure() {
 }
 
 #[cfg(test)]
-use straumr_test_support::{AskedClock, HandClock};
+use straumr_test_support::{AskedClock, HandClock, patience};
 
 #[cfg(test)]
 #[test]
@@ -78,7 +78,7 @@ fn the_listener_never_calls_the_clock_under_the_registry_lock() {
 fn draining() -> (ShutdownHandle, straumr_test_support::Peer) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    let peer = straumr_test_support::Peer::connect(address, Duration::from_secs(5));
+    let peer = straumr_test_support::Peer::connect(address, patience());
     let socket = listener.accept().unwrap().0;
     let entry = Entry {
         socket: Endpoint::Tcp(Arc::new(socket), Security::Plain),
@@ -142,7 +142,7 @@ fn a_listener_that_sleeps_hears_that_the_drain_time_has_ended() {
         });
         tx.send(Some(listener.drained())).unwrap();
     });
-    let within = Duration::from_secs(5);
+    let within = patience();
     assert_eq!(told.recv_timeout(within), Ok(None));
     let late = Instant::now() + Duration::from_secs(3600);
     assert!(stop.check(|| late).is_err());

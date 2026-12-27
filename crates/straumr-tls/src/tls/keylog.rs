@@ -85,9 +85,11 @@ impl dyn KeyLog {
 
 /// A [`KeyLog`] that writes one `SSLKEYLOGFILE` line per call to any
 /// `std::io::Write`. The writer is held behind a `Mutex` so the sink is
-/// `Send + Sync`. Writes and flushes are best effort. Failures produce
+/// `Send + Sync`, and locked as it writes, so the writer must not log through this again. Writes
+/// and flushes are best effort. Failures produce
 /// one `TlsKeyLogFailed` diagnostic per writer until a full line succeeds.
 pub struct WriterKeyLog<W: std::io::Write + Send> {
+    // unranked: it is held for the writer, which is code of others.
     writer: straumr_base::Lock<W>,
     failing: core::sync::atomic::AtomicBool,
 }
@@ -97,6 +99,7 @@ impl<W: std::io::Write + Send> WriterKeyLog<W> {
     /// per call.
     pub fn new(w: W) -> Self {
         Self {
+            // unranked: as above.
             writer: straumr_base::Lock::new(w),
             failing: core::sync::atomic::AtomicBool::new(false),
         }
@@ -116,18 +119,21 @@ impl<W: std::io::Write + Send> KeyLog for WriterKeyLog<W> {
         use straumr_diagnostics::{Event, report};
         // Key logging stays best effort. Report only local I/O kinds after
         // releasing the writer lock, without the line, label or destination.
-        let failure = {
+        let (results, failure) = {
             let mut writer = self.writer.lock();
-            let write = writer.write_all(line.as_bytes());
-            let result = write.and(writer.flush());
+            let results = (writer.write_all(line.as_bytes()), writer.flush());
+            let result = results.0.as_ref().and(results.1.as_ref());
+            let failure = result.err().map(std::io::Error::kind);
             // The mutex orders updates. Report outside it so observers can reenter.
             let was_failing = self
                 .failing
-                .swap(result.is_err(), core::sync::atomic::Ordering::Relaxed);
-            result.err().filter(|_| !was_failing)
+                .swap(failure.is_some(), core::sync::atomic::Ordering::Relaxed);
+            (results, failure.filter(|_| !was_failing))
         };
-        if let Some(error) = failure {
-            report!(Event::TlsKeyLogFailed { kind: error.kind() });
+        // Errors of the writer's own, which can do anything as they go, such as to log here.
+        drop(results);
+        if let Some(kind) = failure {
+            report!(Event::TlsKeyLogFailed { kind });
         }
     }
 }
@@ -336,6 +342,59 @@ mod tests {
                 failed
             );
         }
+    }
+
+    /// An error is a value of the writer's own, and what its drop does is not
+    /// known. One that logs again found the writer locked by its own thread.
+    #[test]
+    fn errors_of_the_writer_are_dropped_with_the_writer_free() {
+        use alloc::sync::Weak;
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Sink(Weak<WriterKeyLog<Sink>>, Arc<AtomicUsize>);
+
+        #[derive(Debug)]
+        struct Again(Weak<WriterKeyLog<Sink>>, Arc<AtomicUsize>);
+
+        impl core::fmt::Display for Again {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("refused")
+            }
+        }
+
+        impl core::error::Error for Again {}
+
+        impl Drop for Again {
+            fn drop(&mut self) {
+                let sink = self.0.upgrade().unwrap();
+                assert!(sink.writer.try_lock().is_some(), "the writer is locked");
+                self.1.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        impl Sink {
+            fn refuse(&self) -> std::io::Error {
+                std::io::Error::other(Again(Weak::clone(&self.0), Arc::clone(&self.1)))
+            }
+        }
+
+        impl std::io::Write for Sink {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(self.refuse())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(self.refuse())
+            }
+        }
+
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let sink =
+            Arc::new_cyclic(|own| WriterKeyLog::new(Sink(Weak::clone(own), Arc::clone(&dropped))));
+        for _ in 0..2 {
+            sink.log("CLIENT_RANDOM", &[0; 32], &[0; 48]);
+        }
+        assert_eq!(dropped.load(Ordering::Relaxed), 4);
     }
 
     /// `WriterKeyLog` produces an NSS-compliant line: `<label> <hex cr> <hex

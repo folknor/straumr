@@ -2,9 +2,10 @@
 
 use std::sync::Mutex;
 use straumr_diagnostics::{
-    Event, LOG_TARGET, Level, ProcessOwner, ProcessStopOp, ProxyHelperQuery as Query,
-    ProxyPacShortage as Shortage, ServerCause, ServerConnection, ServerPhase, ServerStreak,
-    SftpPipeOp, TlsFailure, TlsVerifierLimit, emit, enabled, enabled_for, gather,
+    ClientConnection, ClientPurpose, Event, LOG_TARGET, Level, ProcessOwner, ProcessStopOp,
+    ProxyHelperQuery as Query, ProxyPacShortage as Shortage, ServerCause, ServerConnection,
+    ServerPhase, ServerStreak, SftpPipeOp, TlsFailure, TlsVerifierLimit, emit, enabled,
+    enabled_for, gather,
 };
 
 // Keep the process-wide logger separate from tests that install an observer.
@@ -129,7 +130,7 @@ fn each_event_level_can_enable_diagnostics() {
         (
             log::Level::Debug,
             Event::HttpGoAway {
-                connection: 1,
+                connection: ClientConnection::next(ClientPurpose::Application),
                 code: 0,
             },
         ),

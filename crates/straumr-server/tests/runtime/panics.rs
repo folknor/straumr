@@ -107,11 +107,11 @@ fn a_panic_is_reported_once_whenever_its_waiter_leaves() {
     for id in 0..3 {
         let (call, rung) = polled(app.call(request(id, LISTENER)));
         // Before that, nobody would run it for a waiter that has left.
-        running.recv_timeout(LONG).unwrap();
+        running.recv_timeout(patience()).unwrap();
         if id == 0 {
             // It is told of the panic, and leaves before it looks.
             release.send(()).unwrap();
-            rung.recv_timeout(LONG).unwrap();
+            rung.recv_timeout(patience()).unwrap();
             drop(call);
         } else {
             drop(call);
@@ -120,7 +120,7 @@ fn a_panic_is_reported_once_whenever_its_waiter_leaves() {
         expected.push((id, ServerPhase::Handler));
         let start = std::time::Instant::now();
         while panics(LISTENER).len() < expected.len() {
-            assert!(start.elapsed() < LONG, "nobody reports {id}");
+            assert!(start.elapsed() < patience(), "nobody reports {id}");
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(panics(LISTENER), expected);
@@ -179,9 +179,11 @@ async fn a_panic_whose_payload_panics_ends_only_its_connection() {
         peer.write_all(request).await.unwrap();
         let mut out = Vec::new();
         // Closed with nothing said, or reset.
-        let read = timeout(LONG, peer.read_to_end(&mut out)).await.unwrap();
+        let read = timeout(patience(), peer.read_to_end(&mut out))
+            .await
+            .unwrap();
         assert!(read.is_err() || out.is_empty() || request == SWITCH);
-        timeout(LONG, async {
+        timeout(patience(), async {
             while TASKS.load(SeqCst) < tasks {
                 tokio::task::yield_now().await;
             }
@@ -192,7 +194,7 @@ async fn a_panic_whose_payload_panics_ends_only_its_connection() {
     }
     assert!(panics(LISTENER).len() >= before + 2);
     stop.send(()).unwrap();
-    timeout(LONG, task).await.unwrap().unwrap().unwrap();
+    timeout(patience(), task).await.unwrap().unwrap().unwrap();
 }
 
 /// The connection ends while a worker runs a body, one that should be empty or
@@ -237,12 +239,12 @@ async fn late_panic(listener: usize, len: Option<u64>) {
                 .await;
         done.map(drop)
     });
-    timeout(LONG, running.recv()).await.unwrap().unwrap();
+    timeout(patience(), running.recv()).await.unwrap().unwrap();
     serving.abort();
     assert!(serving.await.unwrap_err().is_cancelled());
     assert_eq!(panics(listener), []);
     release.send(()).unwrap();
-    timeout(LONG, async {
+    timeout(patience(), async {
         while panics(listener).is_empty() {
             sleep(Duration::from_millis(1)).await;
         }
@@ -270,7 +272,7 @@ async fn handler_panic_reports_connection_identity() {
     let mut conn = TcpStream::connect(addr).await.unwrap();
     conn.write_all(GET).await.unwrap();
     let mut response = Vec::new();
-    timeout(Duration::from_secs(2), conn.read_to_end(&mut response))
+    timeout(support::PROMPT, conn.read_to_end(&mut response))
         .await
         .unwrap()
         .unwrap();

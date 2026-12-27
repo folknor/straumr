@@ -22,8 +22,17 @@ use core::{
 use straumr_diagnostics::TlsSystemVerdict;
 use windows_sys::Win32::{Foundation as error, Security::Cryptography::*};
 
-/// For revocation data, all certificates together.
-const REVOCATION_MILLIS: u32 = 5_000;
+/// As Windows takes it.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the assertion checks it at compile time"
+)]
+const REVOCATION_MILLIS: u32 = {
+    let millis = crate::x509::limits::REVOCATION_FETCH.as_millis();
+    // Zero is the default of Windows.
+    assert!(0 < millis && millis <= u32::MAX as u128);
+    millis as u32
+};
 
 const _: () = {
     assert!(code::EXPIRED == error::CERT_E_EXPIRED.cast_unsigned());

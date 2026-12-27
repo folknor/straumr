@@ -39,7 +39,7 @@ fn choked(addr: SocketAddr, full: io::ErrorKind) -> blocking::WebSocket<TlsStrea
     .build()
     .unwrap();
     let choked = Choked {
-        stream: Peer::connect(addr, LIMIT),
+        stream: Peer::connect(addr, patience()),
         room: usize::MAX,
         full,
     };
@@ -54,7 +54,7 @@ fn choked(addr: SocketAddr, full: io::ErrorKind) -> blocking::WebSocket<TlsStrea
 #[test]
 fn test_blocking_tls_goes_on_after_a_write_without_room() {
     let (server, _) = secure_echo();
-    let mut ws = choked(server.addr, io::ErrorKind::WouldBlock);
+    let mut ws = choked(server.address(), io::ErrorKind::WouldBlock);
     let large = "x".repeat(40_000);
     ws.get_mut().get_mut().room = 20_000;
     assert!(ws.send_text(&large).unwrap_err().is_timeout());
@@ -87,7 +87,7 @@ fn test_every_report_of_a_failure_has_its_cause() {
         let error = greet(tls).read().unwrap_err();
         assert_eq!(error.tls(), Some(&TlsError::Truncated), "{error:?}");
     });
-    let mut ws = choked(server.addr, io::ErrorKind::TimedOut);
+    let mut ws = choked(server.address(), io::ErrorKind::TimedOut);
     ws.get_mut().get_mut().room = 3;
     // TLS takes this one, so its failure is found by the flush.
     for error in [
@@ -111,16 +111,16 @@ fn test_every_report_of_a_failure_has_its_cause() {
         // Read below the WebSocket: the next to ask hears it repeated.
         let (client, server) = (session.get_mut(), TcpListener::bind("127.0.0.1:0").unwrap());
         let mut peer = TcpStream::connect(server.local_addr().unwrap()).unwrap();
-        client.stream = Peer::accept(&server, LIMIT);
+        client.stream = Peer::accept(&server, patience());
         peer.write_all(&garbage).unwrap();
         peer
     };
     let mac = Some(&TlsError::BadRecordMac);
-    let mut ws = choked(server.addr, io::ErrorKind::WouldBlock);
+    let mut ws = choked(server.address(), io::ErrorKind::WouldBlock);
     let _peer = broken(&mut ws);
     assert_eq!(TlsError::of(&io(ws.read().unwrap_err())), mac);
 
-    let mut ws = choked(server.addr, io::ErrorKind::WouldBlock);
+    let mut ws = choked(server.address(), io::ErrorKind::WouldBlock);
     let _peer = broken(&mut ws);
     let first = ws.get_mut().read(&mut [0; 8]).unwrap_err();
     assert_eq!(TlsError::of(&first), mac);
@@ -138,7 +138,7 @@ fn test_every_report_of_a_failure_has_its_cause() {
 fn answers_late<S: blocking::Punctual>(stream: S, go: &mpsc::Receiver<usize>) {
     let policy = AcceptPolicy::new().with_protocols(&["jmap"]).unwrap();
     let mut ws = blocking::accept_with(stream, &policy).unwrap().0;
-    for _ in 0..go.recv_timeout(LIMIT).unwrap() {
+    for _ in 0..go.recv_timeout(patience()).unwrap() {
         assert_eq!(ws.read().unwrap(), Message::Binary(vec![7; BLOCK]));
     }
     ws.send_text("all of it").unwrap();
@@ -165,10 +165,10 @@ fn test_a_dialled_read_sends_what_is_stuck() {
             }
         });
         let scheme = if secure { "wss" } else { "ws" };
-        let url = format!("{scheme}://localhost:{}/", server.addr.port());
+        let url = format!("{scheme}://localhost:{}/", server.address().port());
         let dialer = Dialer::new()
             .with_tls(policy.clone())
-            .with_address(server.addr);
+            .with_address(server.address());
         let (mut ws, _) = blocking::dial(&url, &request(), &dialer).unwrap();
         ws.get_mut().set_write_timeout(Some(SHORT));
         let mut sent = 1;
@@ -185,7 +185,7 @@ fn test_a_dialled_read_sends_what_is_stuck() {
             ws.finish().unwrap();
             done.send(()).unwrap();
         });
-        end.recv_timeout(LIMIT / 2).expect("the read hangs");
+        end.recv_timeout(patience()).expect("the read hangs");
         reader.join().unwrap();
         peer.join().unwrap();
     }

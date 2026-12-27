@@ -100,8 +100,8 @@ fn the_other_private_operations() {
             assert!(is_secret(
                 &raw_private_full_width(&key, 1, &salt, &c).unwrap()
             ));
-            let _busy = key.blind_cache.hold();
-            let m = raw_private_checked(&key, &c, &salt).unwrap();
+            let work = || raw_private_checked(&key, &c, &salt).unwrap();
+            let m = key.blind_cache.held_during(work);
             assert!(is_secret(&m));
         });
     });

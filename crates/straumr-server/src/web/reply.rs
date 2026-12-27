@@ -18,7 +18,6 @@ use std::{
     sync::{Arc, Weak},
     task::{Context, Poll},
 };
-use straumr_base::Lock;
 use straumr_http_core::fields::{is_trailer_forbidden, validate_field};
 
 /// An asynchronous body, or a synchronous one that runs on a worker.
@@ -324,10 +323,10 @@ impl std::fmt::Debug for Trailers {
 /// does so over them.
 pub(super) struct Closing {
     trailers: Pending,
-    done: Arc<Lock<Option<Trailers>>>,
+    done: Arc<crate::locks::TrailersLock<Option<Trailers>>>,
 }
 impl Closing {
-    pub fn watch(trailers: Pending) -> (Reader, Arc<Lock<Option<Trailers>>>) {
+    pub fn watch(trailers: Pending) -> (Reader, Arc<crate::locks::TrailersLock<Option<Trailers>>>) {
         let done = Arc::default();
         let closing = Self {
             trailers,

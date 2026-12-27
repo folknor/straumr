@@ -1,7 +1,15 @@
-//! Fixed bounds for X.509 parsing and path verification. The peer pool
-//! limits also apply before platform verification. TLS framing can impose
-//! tighter bounds before a chain ever reaches a verifier.
+//! What is chosen about trust: the bounds of parsing X.509 and of verifying a path, and the
+//! sizes and times of what goes with that, such as revocation and the roots of the system. In
+//! `x509/`, `tls/pki/`, `system/`, `roots.rs` and `roots/` any other constant that is a number
+//! comes from a format or a system (`brokkr.toml` checks). What a connection may take is in
+//! `tls/limits.rs`, with the relations between the two, and the sizes of keys are up to the
+//! signature policy.
 
+#[cfg(all(windows, feature = "system-trust"))]
+use core::time::Duration;
+
+/// The limits of the peer pool also apply before platform verification, and once more to the
+/// path that a platform has chosen, which can have certificates that the peer did not send.
 pub(crate) struct VerifyLimits {
     pub certificates: usize,
     pub certificate_bytes: usize,
@@ -33,3 +41,30 @@ pub(crate) const VERIFY_LIMITS: VerifyLimits = VerifyLimits {
     policy_entries: 256,
     extensions: 64,
 };
+
+// One certificate of the largest size is no reason to refuse a chain for its bytes.
+const _: () = assert!(VERIFY_LIMITS.certificate_bytes <= VERIFY_LIMITS.chain_bytes);
+
+/// SCTs in one list. The public name is [`MAX_SCTS`](super::MAX_SCTS).
+pub(crate) const SCTS: usize = 32;
+
+/// Seconds that an OCSP response without `nextUpdate` counts for, unless its caller says
+/// otherwise. The public name is
+/// [`DEFAULT_MAX_AGE`](super::OcspCheckOptions::DEFAULT_MAX_AGE).
+pub(crate) const OCSP_MAX_AGE: u64 = 24 * 60 * 60;
+
+/// The time that Windows has for fetching revocation data, for all certificates together. It
+/// is not one for the whole verification.
+#[cfg(all(windows, feature = "system-trust"))]
+pub(crate) const REVOCATION_FETCH: Duration = Duration::from_secs(5);
+
+/// A bundle of the system's roots.
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+pub(crate) const ROOT_BUNDLE_BYTES: u64 = 16 * 1024 * 1024;
+/// One file in a directory of roots that are named by their hash.
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+pub(crate) const HASHED_ROOT_BYTES: u64 = 1024 * 1024;
+
+/// So many details one search may tell. The peer chooses what there is to tell. The search
+/// itself goes on.
+pub(crate) const DETAILS: usize = 32;

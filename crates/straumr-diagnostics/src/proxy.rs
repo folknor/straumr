@@ -5,9 +5,9 @@ use crate::TlsCause;
 /// this does not say which proxy it is beyond that.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProxyRoute {
-    /// The number of the connection that is opened, whichever route it takes in the end. An HTTP
-    /// client and the diagnostics of whatever goes over it use the same.
-    pub connection: u64,
+    /// The connection that is opened, whichever route it takes in the end. An HTTP client and the
+    /// diagnostics of whatever goes over it use the same number.
+    pub connection: crate::ClientConnection,
     /// From 0.
     pub index: usize,
     /// The length of the list, direct routes included.

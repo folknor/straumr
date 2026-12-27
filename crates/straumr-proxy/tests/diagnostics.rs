@@ -7,13 +7,14 @@ use std::{
     time::Duration,
 };
 use straumr_diagnostics::{
-    Event, EventSubject, HttpDialStage, HttpFailure, ProxyBypassList, ProxyLookupFailure as Cause,
-    ProxyOriginTlsFailure, ProxyRoute, ProxyRouteFailure, ProxyScheme, ProxySettingsFailure,
-    ProxySettingsNews, ProxySettingsOrigin, TlsCause, TlsFailure, set_observer,
+    ClientConnection, ClientPurpose, Event, HttpDialStage, HttpFailure, ProxyBypassList,
+    ProxyLookupFailure as Cause, ProxyOriginTlsFailure, ProxyRoute, ProxyRouteFailure, ProxyScheme,
+    ProxySettingsFailure, ProxySettingsNews, ProxySettingsOrigin, TlsCause, TlsFailure,
+    set_observer,
 };
 use straumr_http::{BlockingClient, Config, Request};
 use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver, Route, Target};
-use support::{head, serve};
+use support::{head_so_far, serve};
 
 // The observer stands for an application logger, which may make a synchronous lookup from an
 // event. That is the one thing it may have straumr do.
@@ -142,10 +143,7 @@ fn failures_before_and_after_route_attempts() {
     .unwrap();
     let one = |expected| assert_eq!(std::mem::take(&mut *EVENTS.lock().unwrap()), [expected]);
     // Of the only one that is told of.
-    let connection = || match EVENTS.lock().unwrap()[0].subject() {
-        Some(EventSubject::Connection(connection)) => connection,
-        subject => panic!("{subject:?}"),
-    };
+    let connection = || EVENTS.lock().unwrap()[0].client_connection().unwrap();
     let target = Target::parse("https://example.test").unwrap();
     let r = Resolver::builder()
         .environment([("HTTPS_PROXY", "secret:bad")])
@@ -272,7 +270,7 @@ fn failures_before_and_after_route_attempts() {
             if route.connection == number && *kind == refused
     )));
     let proxy = serve(|mut peer| {
-        head(&mut peer);
+        head_so_far(&mut peer);
         peer.write_all(b"HTTP/1.1 407 Login\r\nContent-Length: 0\r\n\r\n")
             .unwrap();
     });
@@ -413,11 +411,19 @@ fn entries_that_cannot_be_read(events: impl Fn() -> Vec<Event>) {
     assert_eq!(events(), [skipped(ProxyBypassList::Config, false)]);
 }
 
-/// All are about the same connection, whose number goes for the comparison.
+/// In place of any other, for a comparison.
+const ONE: ClientConnection = ClientConnection {
+    id: std::num::NonZeroU64::MIN,
+    purpose: ClientPurpose::Application,
+};
+
+/// All are about the same connection, for which [`ONE`] stands afterwards.
 fn of_one_connection(mut events: Vec<Event>) -> Vec<Event> {
-    let of = events.first().map(|event| event.subject().unwrap());
+    let of = events
+        .first()
+        .map(|event| event.client_connection().unwrap());
     for event in &mut events {
-        assert_eq!(event.subject(), of);
+        assert_eq!(event.client_connection(), of);
         let (Event::ProxyAnsweredAgain { route }
         | Event::ProxyFailedOver { route, .. }
         | Event::ProxyMarkedDown { route, .. }
@@ -426,9 +432,12 @@ fn of_one_connection(mut events: Vec<Event>) -> Vec<Event> {
         else {
             panic!("{event:?}");
         };
-        let connection = std::mem::take(&mut route.connection);
+        let connection = std::mem::replace(&mut route.connection, ONE);
         if let Event::ProxySilentForTarget { opened_by, .. } = event {
-            assert_eq!(std::mem::take(&mut opened_by.connection), connection);
+            assert_eq!(
+                std::mem::replace(&mut opened_by.connection, ONE),
+                connection
+            );
         }
     }
     events
@@ -540,7 +549,7 @@ fn proxies_that_come_and_go(events: impl Fn() -> Vec<Event>) {
         of_one_connection(events())
     };
     let route = |index| ProxyRoute {
-        connection: 0,
+        connection: ONE,
         index,
         count: 2,
         proxy: Some(ProxyScheme::Http),
@@ -648,7 +657,7 @@ fn shortages_of_a_script(target: &Target, events: impl Fn() -> Vec<Event>) {
     reentry::check_a_silent_script(target);
     // The client that fetches a script tells of a redirect before the script is there.
     let server = serve(|mut peer| {
-        let reply = match head(&mut peer).starts_with(b"GET /moved ") {
+        let reply = match head_so_far(&mut peer).starts_with(b"GET /moved ") {
             true => "HTTP/1.1 302 Found\r\nLocation: /script\r\nContent-Length: 0\r\n\r\n",
             false => {
                 "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n\

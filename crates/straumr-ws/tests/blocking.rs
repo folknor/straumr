@@ -188,7 +188,8 @@ fn test_blocking_from_upgraded_large_leftover_taken_in_pieces() {
 fn quiet_read_releases_idle_buffers() {
     let (listener, address) = listener();
     let _peer = TcpStream::connect(address).unwrap();
-    let mut socket = straumr_test_support::Peer::accept_within(&listener, Duration::from_secs(5));
+    let mut socket =
+        straumr_test_support::Peer::accept_within(&listener, straumr_test_support::patience());
     socket.set_read_timeout(Some(Duration::from_millis(10)));
     let mut ws = blocking::WebSocket::from_upgraded(socket, &[], Connection::server());
     assert!(ws.read().unwrap_err().is_timeout());

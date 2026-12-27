@@ -3,24 +3,19 @@
 //! test binary of its own.
 
 use std::{
-    io::{Read, Write},
+    io::Write,
     net::TcpListener,
     sync::{Arc, Mutex},
     thread,
-    time::Duration,
 };
 use straumr_diagnostics::{Event, EventSubject, HttpProtocol, Level};
 use straumr_http::{BlockingClient, Config, Direct, ProtocolPolicy, Request, TlsPolicy, TlsStream};
-use straumr_test_support::{Peer, patience};
-use straumr_tls::{
-    tls::{
-        Connection, Identity, NamedGroup, ProtocolVersion, RootCertStore, ServerConfig,
-        ServerPolicy, SigningKey, Trust,
-    },
-    x509::{Certificate, Time, Validity},
+use straumr_test_support::{Peer, patience, read_head};
+use straumr_test_tls::ServerCertificate;
+use straumr_tls::tls::{
+    Connection, NamedGroup, ProtocolVersion, RootCertStore, ServerConfig, ServerPolicy, Trust,
 };
 
-const LIMIT: Duration = Duration::from_secs(10);
 static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
 
 fn told() -> Vec<Event> {
@@ -28,17 +23,9 @@ fn told() -> Vec<Event> {
 }
 
 fn secure(policy: ServerPolicy) -> (ServerConfig, RootCertStore) {
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2044, 1, 1, 0, 0, 0),
-    );
-    let (cert, key) = Certificate::loopback_server(&validity, &["localhost"]).unwrap();
-    let chain = vec![cert.to_der().to_vec()];
-    let mut roots = RootCertStore::new();
-    roots.add_der(chain[0].clone()).unwrap();
-    let identity = Identity::new(chain, SigningKey::Ecdsa(key)).unwrap();
-    let config = ServerConfig::builder(policy, identity).build().unwrap();
-    (config, roots)
+    let own = ServerCertificate::loopback(&["localhost"]);
+    let config = ServerConfig::builder(policy, own.identity());
+    (config.build().unwrap(), own.roots())
 }
 
 /// Makes two requests over one connection, or fails to if the client does not trust the server,
@@ -53,16 +40,12 @@ fn two_requests(policy: ServerPolicy, trusted: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let peer = thread::spawn(move || {
-        let socket = Peer::accept(&listener, LIMIT);
+        let socket = Peer::accept(&listener, patience());
         let stream = TlsStream::new(socket, Connection::server(&server));
         assert!(trusted || stream.is_err());
         let Ok(mut stream) = stream else { return };
         for _ in 0..2 {
-            let (mut head, mut byte) = (Vec::new(), [0]);
-            while !head.ends_with(b"\r\n\r\n") {
-                stream.read_exact(&mut byte).unwrap();
-                head.push(byte[0]);
-            }
+            read_head(&mut stream);
             let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
             stream.write_all(reply).unwrap();
         }
@@ -72,7 +55,7 @@ fn two_requests(policy: ServerPolicy, trusted: bool) {
         connector: Arc::new(Direct(tls)),
         protocol: ProtocolPolicy::NegotiateHttp2OverTls,
         addresses: [("localhost".into(), address)].into(),
-        total_timeout: LIMIT,
+        total_timeout: patience(),
         ..Config::default()
     });
     for _ in 0..2 {
@@ -132,7 +115,10 @@ fn a_connection_tells_once_what_its_tls_has_settled() {
         if retried {
             assert_eq!(handshake.group, NamedGroup::X25519.codepoint());
         }
-        assert_eq!(event.subject(), Some(EventSubject::Connection(connection)));
+        assert_eq!(
+            event.subject(),
+            Some(EventSubject::Connection(connection.id.get()))
+        );
         assert_eq!(event.level(), Level::Debug);
         // Who falls back to HTTP/1.1, and how often a connection was used again.
         let opened = Event::HttpConnectionOpened {

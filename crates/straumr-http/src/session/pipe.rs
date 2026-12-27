@@ -291,10 +291,8 @@ impl Room for Capacity {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Capacity {
-    /// The number of the connection.
-    connection: u64,
+    connection: ClientConnection,
     shared: CapacityLock<Shared>,
     /// Of the pump, a task of our own. So it can be woken with a lock held.
     pub(super) wake: AtomicWaker,
@@ -711,7 +709,7 @@ pub(crate) struct Entry {
 }
 impl Entry {
     pub(super) fn open(
-        connection: u64,
+        connection: ClientConnection,
         protocol: Protocol,
         limit: usize,
         single: Option<Retirement>,
@@ -722,8 +720,9 @@ impl Entry {
         bin.keep(Arc::clone(&last_word));
         let cap = Arc::new(Capacity {
             connection,
+            shared: CapacityLock::default(),
+            wake: AtomicWaker::default(),
             last_word: Arc::downgrade(&last_word),
-            ..Capacity::default()
         });
         cap.update(limit, None, None);
         cap.lock().abandoned = abandoned;
@@ -819,8 +818,7 @@ impl Entry {
         shared.used += 1;
         shared.leases += 1;
         shared.idle_end = None;
-        let pipe = Arc::<Pipe>::default();
-        pipe.progress.on(self.cap.connection);
+        let pipe = Arc::new(Pipe::new(self.cap.connection));
         Reservation {
             hold: Hold(Arc::new(Place {
                 cap: self.capacity(),
@@ -1022,16 +1020,15 @@ struct Buffer {
 /// the caller of a failure, or lets code of others run that can fail. So the
 /// caller finds it here also if it gave up first, and no error has to be
 /// believed about what it says of a request.
-#[derive(Default)]
 pub(crate) struct Progress {
+    /// The one that it was given a place on.
+    connection: ClientConnection,
     /// One lock: facts from two moments could together say something that
     /// never was so.
     record: ProgressLock<Record>,
 }
 #[derive(Clone, Copy, Default)]
 struct Record {
-    /// The number of the connection that it was given a place on. Zero for none.
-    connection: u64,
     /// A bodyless request has no upload even before its head is dispatched.
     upload_complete: bool,
     /// Set as soon as it is certain. That nothing was sent is recorded
@@ -1083,11 +1080,14 @@ impl Progress {
         // Nothing under the lock can panic halfway.
         self.record.lock()
     }
-    fn on(&self, connection: u64) {
-        self.lock().connection = connection;
+    pub(crate) fn new(connection: ClientConnection) -> Self {
+        Self {
+            connection,
+            record: ProgressLock::default(),
+        }
     }
-    pub(crate) fn connection(&self) -> u64 {
-        self.lock().connection
+    pub(crate) fn connection(&self) -> ClientConnection {
+        self.connection
     }
     /// The first answer stays.
     pub(crate) fn finish(&self, dispatch: Dispatch) {
@@ -1164,7 +1164,7 @@ impl Progress {
             .map(|progress| progress.dispatch().max(Dispatch::MaybeSent))
             .fold(own, Dispatch::max);
         let evidence = Evidence {
-            connection: record.connection,
+            connection: last.map(Self::connection),
             dispatch: furthest,
             unprocessed: !redirected && record.unprocessed(),
             reused: record.begun.map(|begun| begun.reused),
@@ -1176,7 +1176,6 @@ impl Progress {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Pipe {
     pub(crate) progress: Arc<Progress>,
     // Updated under data's lock. The pump only reads this as a snapshot.
@@ -1189,6 +1188,15 @@ pub(super) struct Pipe {
     pub(super) cancel: AtomicBool,
 }
 impl Pipe {
+    fn new(connection: ClientConnection) -> Self {
+        Self {
+            progress: Arc::new(Progress::new(connection)),
+            buffered: AtomicUsize::default(),
+            released: AtomicUsize::default(),
+            data: PipeLock::default(),
+            cancel: AtomicBool::default(),
+        }
+    }
     /// The pump has something for the caller.
     fn publish(&self, change: impl FnOnce(&mut Buffer)) {
         let mut data = self.data.lock();
@@ -1226,12 +1234,14 @@ impl Pipe {
         found.map_or(Poll::Pending, Poll::Ready)
     }
     fn poll_head(&self, cx: &Context<'_>) -> Poll<Result<Head>> {
-        self.poll_for(cx, |data| match (data.head.take(), &data.done) {
-            (Some(head), _) => Some(Ok(head)),
-            (None, Some(Err(error))) => Some(Err(error.clone())),
-            (None, Some(Ok(()))) => Some(Err(Error::invariant())),
+        let found = self.poll_for(cx, |data| match (data.head.take(), &data.done) {
+            (Some(head), _) => Some(Some(Ok(head))),
+            (None, Some(Err(error))) => Some(Some(Err(error.clone()))),
+            (None, Some(Ok(()))) => Some(None),
             (None, None) => None,
-        })
+        });
+        // That is reported, so not in there.
+        found.map(|found| found.unwrap_or_else(|| Err(Error::invariant())))
     }
 }
 #[cfg(test)]

@@ -2,86 +2,34 @@
 #![cfg(feature = "web")]
 use std::{
     io::{self, ErrorKind, Read, Write},
-    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+    net::{Shutdown, TcpListener, TcpStream},
     sync::mpsc::{self, Receiver},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 use straumr_server::{
     BodyError, BodyLimit, ListenerEvent, Phase, Response,
-    blocking::ShutdownHandle,
     web::{
         App, Concurrency, Peer, Reply, Request, Upgraded,
         blocking::{Event, Next, Notify, Server, Stream},
         sse,
     },
 };
-use straumr_test_support::Peer as Client;
+use straumr_test_support::{Peer as Client, patience, read_head};
 use straumr_ws::{
     AcceptPolicy, CloseCode, Connection, Endpoint, Message, Transport, blocking::WebSocket,
 };
 
-mod lifecycle;
+mod support;
+use support::{BEYOND, PROMPT, Running};
 
 #[path = "threads/sessions.rs"]
 mod sessions;
 
-const TIME: Duration = Duration::from_secs(5);
 const SHORT: Duration = Duration::from_millis(200);
 
 fn get(path: &str) -> Vec<u8> {
     format!("GET {path} HTTP/1.1\r\nHost: a\r\n\r\n").into_bytes()
-}
-
-struct Running {
-    addr: SocketAddr,
-    stop: ShutdownHandle,
-    join: JoinHandle<io::Result<usize>>,
-}
-impl Running {
-    fn start(server: Server) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = server.tcp(listener);
-        let stop = server.shutdown_handle();
-        let join = thread::spawn(move || server.serve());
-        Self { addr, stop, join }
-    }
-    fn connect(&self) -> Client {
-        Client::connect(self.addr, TIME)
-    }
-    /// Everything the server sends for one request before it closes.
-    fn ask(&self, request: &[u8]) -> String {
-        let mut peer = self.connect();
-        peer.write_all(request).unwrap();
-        peer.shutdown(Shutdown::Write).unwrap();
-        let mut out = String::new();
-        peer.read_to_string(&mut out).unwrap();
-        out
-    }
-    fn ended(self) -> usize {
-        let start = Instant::now();
-        while !self.join.is_finished() {
-            assert!(start.elapsed() < Duration::from_secs(2), "slow shutdown");
-            thread::sleep(Duration::from_millis(5));
-        }
-        self.join.join().unwrap().unwrap()
-    }
-    fn finish(self) {
-        self.stop.shutdown();
-        assert_eq!(self.ended(), 0);
-    }
-}
-
-/// One response head, and whatever body came with it.
-fn head(peer: &mut impl Read) -> String {
-    let mut out = Vec::new();
-    while !out.ends_with(b"\r\n\r\n") {
-        let mut byte = [0];
-        peer.read_exact(&mut byte).unwrap();
-        out.push(byte[0]);
-    }
-    String::from_utf8(out).unwrap()
 }
 
 #[test]
@@ -137,16 +85,16 @@ fn plain_handlers_layers_and_errors() {
     for _ in 0..2 {
         peer.write_all(b"POST /echo HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 90000\r\n\r\n")
             .unwrap();
-        assert!(head(&mut peer).starts_with("HTTP/1.1 100"));
+        assert!(read_head(&mut peer).starts_with("HTTP/1.1 100"));
         peer.write_all(&data).unwrap();
-        let reply = head(&mut peer);
+        let reply = read_head(&mut peer);
         assert!(reply.starts_with("HTTP/1.1 200") && reply.contains("seen: yes"));
         let mut back = vec![0; data.len()];
         peer.read_exact(&mut back).unwrap();
         assert!(back == data);
     }
     peer.write_all(&get("/async")).unwrap();
-    assert!(head(&mut peer).starts_with("HTTP/1.1 200"));
+    assert!(read_head(&mut peer).starts_with("HTTP/1.1 200"));
     drop(peer);
 
     let chunked = "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n";
@@ -161,11 +109,11 @@ fn plain_handlers_layers_and_errors() {
     assert!(server.ask(large.as_bytes()).starts_with("HTTP/1.1 413"));
     let bad = server.ask(format!("{chunked}nothex\r\n").as_bytes());
     assert!(bad.starts_with("HTTP/1.1 400"), "{bad}");
-    assert!(server.ask(&get("/fail")).starts_with("HTTP/1.1 500"));
+    assert!(server.ask(get("/fail")).starts_with("HTTP/1.1 500"));
     let kinds: Vec<_> = errors.try_iter().collect();
     let invalid = ErrorKind::InvalidData;
     assert_eq!(kinds, [invalid, invalid, ErrorKind::NotFound]);
-    assert!(server.ask(&get("/none")).starts_with("HTTP/1.1 503"));
+    assert!(server.ask(get("/none")).starts_with("HTTP/1.1 503"));
     server.finish();
 }
 
@@ -210,9 +158,9 @@ fn several_listeners_share_one_server() {
         );
         ids.push(parts[1].parse::<u64>().unwrap());
     };
-    answered(&server.ask(&get("/")), "127.0.0.1", last);
+    answered(&server.ask(get("/")), "127.0.0.1", last);
     let first = std::mem::replace(&mut server.addr, other);
-    answered(&server.ask(&get("/")), "127.0.0.1", 10);
+    answered(&server.ask(get("/")), "127.0.0.1", 10);
     #[cfg(unix)]
     {
         let mut peer = std::os::unix::net::UnixStream::connect(&path).unwrap();
@@ -241,21 +189,24 @@ fn a_socket_path_goes_with_its_listener_and_not_after_the_drain() {
     let finished = std::sync::Mutex::new(finished);
     app.blocking_route(straumr_server::Method::GET, "/", BodyLimit(0), move |_| {
         entered.send(()).unwrap();
-        finished.lock().unwrap().recv_timeout(TIME).unwrap();
+        finished.lock().unwrap().recv_timeout(patience()).unwrap();
         Response::text(straumr_server::FinalStatus::OK, "finished")
     });
     let scratch = straumr_test_support::Scratch::new("drain-path");
     let path = scratch.path().join("s.sock");
     let mut server = Server::new(app).bind_unix(&path).unwrap();
-    server.admission.drain_timeout = TIME * 2;
+    server.admission.drain_timeout = BEYOND;
     let server = Running::start(server);
     let mut peer = server.connect();
     peer.write_all(&get("/")).unwrap();
-    seen.recv_timeout(TIME).unwrap();
+    seen.recv_timeout(patience()).unwrap();
     server.stop.shutdown();
     let start = Instant::now();
     while path.exists() {
-        assert!(start.elapsed() < TIME / 2, "the path outlives its listener");
+        assert!(
+            start.elapsed() < patience(),
+            "the path outlives its listener"
+        );
         thread::sleep(Duration::from_millis(5));
     }
     assert!(!server.join.is_finished(), "nothing was in progress");
@@ -280,7 +231,7 @@ fn shutdown_with_requests_in_flight() {
         BodyLimit(0),
         move |req| {
             entered.send(()).unwrap();
-            assert!(req.info.wait_stop(TIME));
+            assert!(req.info.wait_stop(BEYOND));
             thread::sleep(Duration::from_millis(50));
             Response::text(straumr_server::FinalStatus::OK, "finished")
         },
@@ -300,21 +251,22 @@ fn shutdown_with_requests_in_flight() {
     let server = Running::start(Server::new(app));
     let mut idle = server.connect();
     idle.write_all(&get("/")).unwrap();
-    head(&mut idle);
+    read_head(&mut idle);
     let mut partial = server.connect();
     partial.write_all(b"GET / HT").unwrap();
     let mut slow = server.connect();
     slow.write_all(&get("/slow")).unwrap();
-    seen.recv_timeout(TIME).unwrap();
+    seen.recv_timeout(patience()).unwrap();
     let mut upload = server.connect();
     upload
         .write_all(b"POST /upload HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\n")
         .unwrap();
-    assert!(head(&mut upload).starts_with("HTTP/1.1 100"));
+    assert!(read_head(&mut upload).starts_with("HTTP/1.1 100"));
     let addr = server.addr;
+    let stopped = Instant::now();
     server.stop.shutdown();
     for peer in [&mut idle, &mut partial] {
-        assert_eq!(peer.read(&mut [0; 8]).unwrap_or(0), 0);
+        assert_eq!(support::until_over(peer), b"");
     }
     upload.write_all(b"abc").unwrap();
     for (peer, body) in [(&mut slow, "finished"), (&mut upload, "abc")] {
@@ -326,6 +278,8 @@ fn shutdown_with_requests_in_flight() {
         );
     }
     assert_eq!(server.ended(), 0);
+    // And not with the drain time.
+    assert!(stopped.elapsed() < PROMPT);
     assert!(TcpStream::connect(addr).is_err());
 }
 
@@ -347,7 +301,7 @@ fn async_code_awaits_the_stop_without_a_runtime() {
     let mut peers = [server.connect(), server.connect()];
     for peer in &mut peers {
         peer.write_all(&get("/")).unwrap();
-        seen.recv_timeout(TIME).unwrap();
+        seen.recv_timeout(patience()).unwrap();
     }
     assert!(!token.stopping());
     server.stop.shutdown();
@@ -387,25 +341,26 @@ fn drain_ends_on_time() {
     let server = Running::start(server);
     let mut stuck = server.connect();
     stuck.write_all(&get("/stuck")).unwrap();
-    seen.recv_timeout(TIME).unwrap();
+    seen.recv_timeout(patience()).unwrap();
     let mut upload = server.connect();
     upload
         .write_all(
             b"POST / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\n",
         )
         .unwrap();
-    head(&mut upload);
+    read_head(&mut upload);
     let stop = server.stop.clone();
     let start = Instant::now();
     stop.shutdown();
     let left = server.ended();
+    let took = start.elapsed();
     assert!((1..=2).contains(&left), "{left}");
-    assert!(start.elapsed() >= SHORT);
+    assert!(took >= SHORT && took < PROMPT, "{took:?}");
     for peer in [&mut stuck, &mut upload] {
-        assert_eq!(peer.read(&mut [0; 8]).unwrap_or(0), 0);
+        assert_eq!(support::until_over(peer), b"");
     }
     release.send(()).unwrap();
-    assert_eq!(stop.wait(TIME), 0);
+    assert_eq!(stop.wait(patience()), 0);
 }
 
 #[test]
@@ -451,11 +406,11 @@ fn slow_clients() {
         peer.write_all(first).unwrap();
         let mut drip = peer.try_clone().unwrap();
         let drip = thread::spawn(move || {
-            while drip.write_all(&[rest]).is_ok() && start.elapsed() < TIME {
+            while drip.write_all(&[rest]).is_ok() && start.elapsed() < patience() {
                 thread::sleep(Duration::from_millis(20));
             }
         });
-        assert!(head(&mut peer).starts_with("HTTP/1.1 408"));
+        assert!(read_head(&mut peer).starts_with("HTTP/1.1 408"));
         assert!(start.elapsed() >= SHORT && start.elapsed() < SHORT * 5);
         drop(peer);
         drop(drip.join());
@@ -464,7 +419,7 @@ fn slow_clients() {
 
     let mut peer = server.connect();
     peer.write_all(&get("/large")).unwrap();
-    let deadline = Instant::now() + TIME;
+    let deadline = Instant::now() + patience();
     loop {
         let event = failures
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -493,7 +448,7 @@ fn idle_peers_make_room_and_busy_ones_do_not() {
         BodyLimit(0),
         move |req| {
             entered.send(()).unwrap();
-            req.info.wait_stop(TIME);
+            req.info.wait_stop(BEYOND);
             Response::new(straumr_server::FinalStatus::NO_CONTENT)
         },
     );
@@ -505,11 +460,11 @@ fn idle_peers_make_room_and_busy_ones_do_not() {
     let server = Running::start(server);
     let mut idle = server.connect();
     idle.write_all(&get("/")).unwrap();
-    head(&mut idle);
+    read_head(&mut idle);
     thread::sleep(Duration::from_millis(30));
     let mut busy = server.connect();
     busy.write_all(&get("/hold")).unwrap();
-    seen.recv_timeout(TIME).unwrap();
+    seen.recv_timeout(patience()).unwrap();
     assert_eq!(idle.read(&mut [0; 8]).unwrap_or(0), 0);
 
     // One may wait in vain, the next is turned away at once.
@@ -522,7 +477,7 @@ fn idle_peers_make_room_and_busy_ones_do_not() {
     assert_eq!(waiting.read(&mut [0; 8]).unwrap_or(0), 0);
     assert!(start.elapsed() >= SHORT - Duration::from_millis(50));
     // The one with nothing to do has gone for the second.
-    let evicted = lifecycle::next(&events, TIME);
+    let evicted = support::next(&events);
     let ListenerEvent::Evicted { ids } = evicted else {
         panic!("{evicted:?}")
     };
@@ -530,7 +485,7 @@ fn idle_peers_make_room_and_busy_ones_do_not() {
     // The last that came is the first to be turned away.
     let mut before = u64::MAX;
     for expected in [1, 2] {
-        match lifecycle::next(&events, TIME) {
+        match support::next(&events) {
             ListenerEvent::Rejected { id, total, .. } => {
                 assert_eq!(total, expected);
                 assert!(first < id && id < before);
@@ -540,7 +495,7 @@ fn idle_peers_make_room_and_busy_ones_do_not() {
         }
     }
     server.finish();
-    assert!(head(&mut busy).starts_with("HTTP/1.1 204"));
+    assert!(read_head(&mut busy).starts_with("HTTP/1.1 204"));
 }
 
 fn producers() -> App {
@@ -654,7 +609,7 @@ fn event_stream_ends_with_the_server() {
                 loop {
                     out.write_all(sse::HEARTBEAT)?;
                     out.flush()?;
-                    if info.wait_stop(TIME) {
+                    if info.wait_stop(BEYOND) {
                         break;
                     }
                 }
@@ -665,11 +620,13 @@ fn event_stream_ends_with_the_server() {
     let server = Running::start(Server::new(app));
     let mut peer = server.connect();
     peer.write_all(&get("/events")).unwrap();
-    assert!(head(&mut peer).contains("content-type: text/event-stream"));
+    assert!(read_head(&mut peer).contains("content-type: text/event-stream"));
     let mut beat = [0; 19];
     peer.read_exact(&mut beat).unwrap();
     assert_eq!(&beat, b"e\r\n: keep-alive\n\n\r\n");
+    let stopped = Instant::now();
     server.finish();
+    assert!(stopped.elapsed() < PROMPT);
     let mut rest = String::new();
     peer.read_to_string(&mut rest).unwrap();
     assert!(rest.ends_with("data: bye\n\n\r\n0\r\n\r\n"), "{rest}");
@@ -698,9 +655,9 @@ fn a_body_does_not_outlive_its_handler() {
     let start = Instant::now();
     peer.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\n")
         .unwrap();
-    let reply = head(&mut peer);
+    let reply = read_head(&mut peer);
     assert!(reply.starts_with("HTTP/1.1 403") && reply.contains("connection: close"));
-    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(start.elapsed() < PROMPT);
     assert!(reads.recv().unwrap().join().unwrap().is_err());
     drop(peer);
     server.finish();
@@ -809,7 +766,7 @@ fn a_layer_that_wraps_a_body_stays_under_the_worker_limit() {
     }
     app.max_workers(0);
     let server = Running::start(Server::new(app));
-    assert!(server.ask(&get("/body")).starts_with("HTTP/1.1 503"));
+    assert!(server.ask(get("/body")).starts_with("HTTP/1.1 503"));
     server.finish();
 }
 
@@ -889,7 +846,7 @@ fn compressed_writer_silence_ends_a_connection_that_needs_a_worker() {
             None,
             move |_| {
                 // Not for ever, should the budget not end it.
-                let _released = gate.recv_timeout(Duration::from_secs(10));
+                let _released = gate.recv_timeout(patience());
                 Ok(())
             },
         )
@@ -950,9 +907,9 @@ fn fixed_writer_cannot_flush_the_last_block_on_an_empty_write() {
         },
     );
     let server = Running::start(Server::new(app));
-    let wire = server.ask(&get("/full"));
+    let wire = server.ask(get("/full"));
     assert!(wire.starts_with("HTTP/1.1 200") && wire.ends_with("\r\n\r\n"));
-    assert!(server.ask(&get("/ignored")).starts_with("HTTP/1.1 500"));
+    assert!(server.ask(get("/ignored")).starts_with("HTTP/1.1 500"));
     server.finish();
 }
 
@@ -973,7 +930,7 @@ fn connection_deadline_ends_upload_without_retrying_the_read_slice() {
     peer.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\n")
         .unwrap();
     assert!(matches!(
-        lifecycle::next(&events, Duration::from_secs(1)),
+        support::next(&events),
         ListenerEvent::Failure {
             phase: Phase::Connection,
             cause: FailureCause::Cancelled(Cancelled::ConnectionDeadline),
@@ -995,7 +952,7 @@ fn connection_timeout_ends_the_wait_for_a_slot() {
         move |req| {
             entered.send(()).unwrap();
             // Nobody can interrupt this, so the slot stays taken.
-            assert!(req.info.wait_stop(TIME * 2));
+            assert!(req.info.wait_stop(BEYOND));
             Response::new(straumr_server::FinalStatus::NO_CONTENT)
         },
     );
@@ -1008,11 +965,11 @@ fn connection_timeout_ends_the_wait_for_a_slot() {
     let server = Running::start(server);
     let mut busy = server.connect();
     busy.write_all(&get("/hold")).unwrap();
-    seen.recv_timeout(TIME).unwrap();
+    seen.recv_timeout(patience()).unwrap();
     let mut waiting = server.connect();
     assert_eq!(waiting.read(&mut [0; 8]).unwrap(), 0);
     assert!(matches!(
-        lifecycle::next(&events, TIME),
+        support::next(&events),
         ListenerEvent::Rejected { total: 1, .. }
     ));
     server.finish();
@@ -1055,7 +1012,7 @@ fn the_blocking_server_needs_no_worker_whatever_thread_it_is_on() {
     ] {
         thread::sleep(Duration::from_millis(30));
         peer.write_all(request).unwrap();
-        let reply = head(&mut peer);
+        let reply = read_head(&mut peer);
         assert!(reply.starts_with(&format!("HTTP/1.1 {status}")), "{reply}");
     }
     peer.read_exact(&mut [0; 3]).unwrap();
@@ -1070,7 +1027,7 @@ fn a_silent_source_ends_with_its_budget_or_the_connection() {
         blocking::Socket,
         web::{Config, ContextInfo, serve_connection},
     };
-    for (silence, total) in [(SHORT, Duration::MAX), (TIME * 4, SHORT)] {
+    for (silence, total) in [(SHORT, Duration::MAX), (BEYOND, SHORT)] {
         let mut app = App::default();
         app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
             Reply::stream(Response::new(straumr_server::FinalStatus::OK), None, Silent)
@@ -1102,7 +1059,7 @@ fn a_silent_source_ends_with_its_budget_or_the_connection() {
         };
         assert_eq!(error.cause, cause);
         assert_eq!(error.error.kind(), ErrorKind::TimedOut);
-        assert!(start.elapsed() >= SHORT && start.elapsed() < TIME);
+        assert!(start.elapsed() >= SHORT && start.elapsed() < patience());
     }
 }
 struct Silent;

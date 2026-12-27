@@ -102,6 +102,14 @@ a8c5f54a gave the rules of RSASSA-PSS parameters and of X25519 keys errors of th
 (`resolve` in `straumr-tls/src/signature_registry/resolve.rs`), with what is accepted meant to be as before. `x509`
 reaches it where it verifies the signatures of certificates, requests, CRLs and OCSP responses.
 
+The work that put the checks of EC numbers into their types decodes the scalar of a private key and the two numbers of an
+ECDSA signature with new code: `read` in `crates/straumr-crypto/src/ec/values.rs`, over `Uint::read_be_bytes`
+(`bignum/uint.rs`). It takes octets of any number, folds what does not fit into the verdict and decodes the rest in
+place. SEC 1 points are read there too (`Affine::from_sec1`), with the checks they had. What is accepted and how it is
+refused are meant to be unchanged. `keys`, `private_keys`, `pbes2` and `x509` reach it, and the peer's point in a
+handshake is reached by the two `p384_mlkem1024` share targets (TOOL-052 has their command). What a run could add is a
+panic on an odd length, or a verdict that differs.
+
 2048f24c made the strict reader of certificates accept a critical `subjectAltName` with an `otherName`, `x400Address`,
 `ediPartyName` or `registeredID`, which it refused, and gave the reader of SCT lists (`x509/sct.rs`) a cursor of its
 own. What is refused of an SCT list, and in which order, is meant to be as before. `x509` and `sct` reach them. The

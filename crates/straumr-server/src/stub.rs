@@ -26,6 +26,7 @@
 //! Pass `None` to [Reply::stream] for chunked HTTP/1.1, return
 //! [Reply::disconnect] to close the socket before the final response, and add
 //! [Reply::reset] to end the connection with a TCP reset instead of a FIN.
+use crate::locks::{CallsLock, CountsLock};
 use crate::{
     BodyError, BodyPlan, OwnedRequestHead, Response, ServerConn,
     blocking::{
@@ -35,7 +36,7 @@ use crate::{
     failure::Failed,
 };
 use std::{io, net::SocketAddr, ops::ControlFlow, sync::Arc, thread, time::Duration};
-use straumr_base::{Lock, panics::discard};
+use straumr_base::panics::discard;
 /// A complete request, including its decoded body.
 #[derive(Clone)]
 pub struct Call {
@@ -268,12 +269,11 @@ impl Counts {
     }
 }
 
-/// The number of complete calls retained by the stub by default.
-pub const DEFAULT_RETAINED_CALLS: usize = 64;
+pub use crate::tuning::DEFAULT_RETAINED_CALLS;
 
 struct CallLog {
     limit: usize,
-    calls: Lock<Vec<Arc<Call>>>,
+    calls: CallsLock<Vec<Arc<Call>>>,
 }
 
 pub struct Stub {
@@ -282,7 +282,7 @@ pub struct Stub {
     drain: Duration,
     worker: Option<straumr_diagnostics::ThreadHandle<io::Result<()>>>,
     calls: Arc<CallLog>,
-    counts: Arc<Lock<Counts>>,
+    counts: Arc<CountsLock<Counts>>,
 }
 impl Stub {
     pub fn start(rules: Vec<Rule>) -> io::Result<Self> {
@@ -313,10 +313,10 @@ impl Stub {
         let drain = config.admission.drain_timeout;
         let calls = Arc::new(CallLog {
             limit,
-            calls: Lock::new(Vec::new()),
+            calls: CallsLock::new(Vec::new()),
         });
         let log = std::sync::Arc::<_>::clone(&calls);
-        let counts = Arc::new(Lock::new(Counts {
+        let counts = Arc::new(CountsLock::new(Counts {
             remaining: rules.iter().map(|r| r.times).collect(),
             incomplete: 0,
             incomplete_cause: None,
@@ -380,7 +380,7 @@ impl Drop for Stub {
         }
         let worker = self.worker.take().unwrap().join().map_err(discard);
         // Even a fixture that outlasted drain must finish before verification.
-        let active = self.stop.wait_really(Duration::from_secs(10));
+        let active = self.stop.wait_really(crate::tuning::STUB_SILENCE);
         if active != 0 {
             eprintln!(
                 "HTTP stub still waiting for {active} connections. Check for blocked fixture callbacks."
@@ -394,8 +394,7 @@ impl Drop for Stub {
                 Err(()) => panic!("HTTP stub listener panicked"),
             }
             let counts = self.counts.lock();
-            assert!(
-                counts.verified(),
+            let failed = (!counts.verified()).then(|| format!(
                 "HTTP stub has {} incomplete calls (first cause {:?}), {} unmatched calls (first method {:?}, targets omitted for privacy, inspect Stub::calls() before drop), and remaining calls (one-based rule, count) {:?}",
                 counts.incomplete,
                 counts.incomplete_cause,
@@ -409,13 +408,18 @@ impl Drop for Stub {
                     .filter(|&(_, left)| left != 0)
                     .map(|(index, left)| (index + 1, left))
                     .collect::<Vec<_>>(),
-            );
+            ));
+            drop(counts);
+            // A panic runs a hook of the application's.
+            if let Some(failed) = failed {
+                panic!("{failed}");
+            }
         }
     }
 }
 
 struct Incomplete<'a> {
-    counts: &'a Lock<Counts>,
+    counts: &'a CountsLock<Counts>,
     active: bool,
     cause: io::ErrorKind,
 }
@@ -436,7 +440,7 @@ impl Drop for Incomplete<'_> {
 }
 
 impl<'a> Incomplete<'a> {
-    fn start(counts: &'a Lock<Counts>) -> Self {
+    fn start(counts: &'a CountsLock<Counts>) -> Self {
         counts.lock().incomplete += 1;
         Self {
             counts,

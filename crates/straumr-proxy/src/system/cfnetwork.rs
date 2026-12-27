@@ -475,12 +475,13 @@ fn execute(source: &Source, target: &Target, budget: &straumr_http::Cutoff) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{PacFailureCause, testing::Server};
+    use crate::{PacFailureCause, testing::serve};
     use std::{
         io::{BufRead, BufReader, Write},
         time::Duration,
     };
     use straumr_http::{Cutoff, SystemClock};
+    use straumr_test_support::Server;
 
     /// What CFNetwork said, and what is made of it.
     fn ask(script: &str, target: &str, time: Duration) -> (String, Result<Pac>) {
@@ -491,10 +492,10 @@ mod tests {
         let outcome = execute(source, &Target::parse(target).unwrap(), &budget).unwrap();
         (format!("{outcome:?}"), native_pac::judge(outcome, source))
     }
-    const LONG: Duration = Duration::from_secs(20);
+    const BUDGET: Duration = Duration::from_secs(20);
 
     fn serving(status: &'static str, body: &'static str) -> Server {
-        Server::new(move |peer| {
+        serve(move |peer| {
             let mut peer = BufReader::new(peer);
             let head = (&mut peer).lines().map_while(std::result::Result::ok);
             if head.take_while(|line| !line.is_empty()).count() == 0 {
@@ -518,7 +519,7 @@ mod tests {
             return url.substring(0, 5) == 'http:' ? 'PROXY pac.example:3128' : 'DIRECT'; }";
         let server = serving("200 OK", body);
         for target in ["http://a.example/", "ws://a.example/"] {
-            match ask(&location(&server), target, LONG) {
+            match ask(&location(&server), target, BUDGET) {
                 (_, Ok(Pac::Routes(routes))) => assert_eq!(
                     routes,
                     [Route::Proxy(
@@ -550,7 +551,7 @@ mod tests {
                 return url == 'https://a.example:143/' && host == 'a.example'
                     ? 'PROXY pac.example:3128' : 'PROXY other.example:1'; }",
         );
-        names_the_proxy(ask(&location(&server), "imap://a.example:143/", LONG));
+        names_the_proxy(ask(&location(&server), "imap://a.example:143/", BUDGET));
     }
 
     /// CFNetwork goes on after a script has thrown, and the function is there:
@@ -563,7 +564,7 @@ mod tests {
             "throw 1; function FindProxyForURL(url, host) {
                 return host == 'a.example' ? 'PROXY pac.example:3128' : 'DIRECT'; }",
         );
-        names_the_proxy(ask(&location(&server), "http://a.example/", LONG));
+        names_the_proxy(ask(&location(&server), "http://a.example/", BUDGET));
     }
 
     #[test]
@@ -573,7 +574,7 @@ mod tests {
             format!("http://{}/proxy.pac", closed.address()),
             "http://name.invalid/proxy.pac".into(),
         ] {
-            let (said, answer) = ask(&script, "http://a.example/", LONG);
+            let (said, answer) = ask(&script, "http://a.example/", BUDGET);
             assert!(
                 matches!(answer, Ok(Pac::Unreachable(_))),
                 "{script}: {said}"
@@ -586,7 +587,7 @@ mod tests {
     #[track_caller]
     fn is_an_error(status: &'static str, body: &'static str) {
         let server = serving(status, body);
-        let (said, answer) = ask(&location(&server), "http://a.example/", LONG);
+        let (said, answer) = ask(&location(&server), "http://a.example/", BUDGET);
         let told = matches!(
             answer,
             Err(Error::PacLookup { ref cause, .. })
@@ -635,7 +636,7 @@ mod tests {
                     ? 'PROXY pac.example:3128' : 'PROXY other.example:1'; }",
         );
         for target in ["ws://a.example/p", "imap://a.example:143/"] {
-            names_the_proxy(ask_source(&script, target, LONG));
+            names_the_proxy(ask_source(&script, target, BUDGET));
         }
     }
 
@@ -646,7 +647,7 @@ mod tests {
             "<html>no script</html>",
             "var other = 1;",
         ] {
-            let (said, answer) = ask_source(&text_script(script), "http://a.example/", LONG);
+            let (said, answer) = ask_source(&text_script(script), "http://a.example/", BUDGET);
             assert!(answer.is_err(), "{script}: {said}");
         }
     }
@@ -689,7 +690,7 @@ mod tests {
     #[test]
     fn a_server_that_says_nothing_runs_out_of_time() {
         let mut held = Vec::new();
-        let server = Server::new(move |peer| held.push(peer));
+        let server = serve(move |peer| held.push(peer));
         let time = Duration::from_millis(500);
         let (said, answer) = ask(&location(&server), "http://a.example/", time);
         assert!(

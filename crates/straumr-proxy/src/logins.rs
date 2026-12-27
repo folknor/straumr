@@ -3,6 +3,7 @@ use crate::{
     Credentials, Error, Proxy, Result, Scheme,
     auth::{LoginVerdict, Nonces},
     board::Board,
+    locks::LoginsLock,
     proxy::ProxyAddress,
 };
 use std::{
@@ -14,7 +15,7 @@ use std::{
     task::Poll,
     time::{Duration, Instant},
 };
-use straumr_base::{Lock, panics::contain};
+use straumr_base::panics::contain;
 use straumr_http::{Clock, Cutoff, Deadline};
 
 #[derive(PartialEq, Eq)]
@@ -75,7 +76,7 @@ pub(crate) trait Helped: Send + Sync {
 }
 
 struct Entry {
-    login: Board<Login>,
+    login: Board<Login, crate::locks::Login>,
     /// Has its own lock, under which one reply is judged as a whole. Whether the
     /// renewals are exhausted is there and nowhere else.
     nonces: Arc<Nonces>,
@@ -130,13 +131,13 @@ pub(crate) struct Logins {
     /// Times every backoff. Each is made by one attempt and waited for by
     /// another, whose own clocks may differ.
     clock: Arc<dyn Clock>,
-    list: Lock<Vec<(Key, Arc<Entry>)>>,
+    list: LoginsLock<Vec<(Key, Arc<Entry>)>>,
 }
 impl Logins {
     pub fn new(clock: Arc<dyn Clock>) -> Self {
         Self {
             clock,
-            list: Lock::default(),
+            list: LoginsLock::default(),
         }
     }
     fn entry(&self, proxy: &Proxy) -> Result<Option<Arc<Entry>>> {
@@ -496,7 +497,6 @@ mod tests {
     use super::*;
     use crate::tuning::{LOGIN_BACKOFF, LOGIN_CAPACITY, LOGIN_SWEEP};
     use futures_lite::future::{block_on, poll_once};
-    use std::sync::Mutex;
 
     fn system() -> Logins {
         Logins::new(Arc::new(straumr_http::SystemClock))
@@ -784,28 +784,15 @@ mod tests {
     /// permit is dropped on another thread, as that of a forwarded request.
     #[test]
     fn a_backoff_is_made_and_waited_for_on_the_clock_of_the_list() {
-        use std::time::Instant;
-        struct Manual(Mutex<Instant>);
-        impl Clock for Manual {
-            fn now(&self) -> Instant {
-                *self.0.lock().unwrap()
-            }
-            fn sleep_until(&self, at: Instant) -> straumr_http::Sleep {
-                if self.now() >= at {
-                    return Box::pin(std::future::ready(()));
-                }
-                Box::pin(std::future::pending())
-            }
-        }
-        let clock = Arc::new(Manual(Mutex::new(crate::testing::monotonic_now())));
-        let logins = Logins::new(Arc::<Manual>::clone(&clock));
+        let clock = straumr_test_support::HandClock::new();
+        let logins = Logins::new(clock.handle());
         let proxy = Proxy::parse("http://u:p@p:1").unwrap();
         block_on(async {
             let mut permit = logins.ask(&proxy).await.unwrap().unwrap();
             send_byte(&mut permit);
             std::thread::spawn(move || drop(permit)).join().unwrap();
             assert!(poll_once(logins.ask(&proxy)).await.is_none());
-            *clock.0.lock().unwrap() += Duration::from_secs(2);
+            clock.advance(Duration::from_secs(2));
             assert!(poll_once(logins.ask(&proxy)).await.is_some());
         });
     }

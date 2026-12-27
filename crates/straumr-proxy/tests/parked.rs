@@ -24,7 +24,7 @@ use straumr_test_support::HandClock;
 const OPEN: &[u8] = b"HTTP/1.1 200 OK\r\n\r\n";
 const REFUSED: &[u8] = b"HTTP/1.1 407 Login\r\nProxy-Authenticate: Basic realm=p\r\n\
     Content-Length: 0\r\n\r\n";
-const TEN: Duration = Duration::from_secs(10);
+const CONNECT_TIME: Duration = Duration::from_secs(10);
 const SECOND: Duration = Duration::from_secs(1);
 
 /// Closed until the test opens it, for good.
@@ -137,7 +137,7 @@ impl Proxied {
     fn connector(self: &Arc<Self>) -> ProxyConnector {
         let route = Route::Proxy(Proxy::parse("http://u:p@p.test").unwrap());
         ProxyConnector::new_with_clock(Resolver::routes(vec![route]), self.clock.handle())
-            .with_timeout(TEN)
+            .with_timeout(CONNECT_TIME)
             .with_network(Arc::new(Way(Arc::clone(self))))
     }
     fn asked(&self) -> (usize, usize) {
@@ -241,7 +241,7 @@ fn a_parked_attempt_ends_with_its_own_time() {
     let connector = proxied.connector();
     let mut parked = connecting(&connector);
     assert!(parked.run().is_none());
-    proxied.clock.advance(TEN - SECOND);
+    proxied.clock.advance(CONNECT_TIME - SECOND);
     let mut waiting = connecting(&connector);
     assert!(waiting.run().is_none());
     proxied.clock.advance(SECOND);
@@ -267,7 +267,7 @@ fn a_connection_is_not_kept_past_the_time_of_its_caller() {
     assert!(parked.run().is_none() && waiting.run().is_none());
     proxied.answers.open();
     assert!(waiting.run().expect("it waits").is_ok());
-    proxied.clock.advance(TEN);
+    proxied.clock.advance(CONNECT_TIME);
     assert!(matches!(why(parked.run()), Error::Timeout { .. }));
 }
 
@@ -403,7 +403,7 @@ fn a_forwarding_connection_has_no_turn_before_its_request() {
     assert!(waiting.run().is_none());
 
     // The wait is a part of the time for the connection.
-    proxied.clock.advance(TEN);
+    proxied.clock.advance(CONNECT_TIME);
     let late = get(waiting.run().expect("it waits")).err().unwrap();
     assert_eq!(late.kind(), ErrorKind::ConnectTimeout);
     let timeout = "Timeout { step: Login, limit: Connector, shared_out: false }";

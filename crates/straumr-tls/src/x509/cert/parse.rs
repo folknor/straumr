@@ -569,7 +569,7 @@ impl Certificate {
     /// refuses a certificate with one that RFC 5280 does not define if the extension is
     /// critical, and that is no fault here.
     ///
-    /// At most 256 `PolicyInformation` entries are accepted; a longer list is
+    /// A list of more entries than [`ParseLimit::CertificatePolicies`] allows is
     /// [`Error::LimitExceeded`] (it bounds RFC 5280 §6.1 policy-tree fan-out).
     pub fn certificate_policies(&self) -> Result<Option<Vec<PolicyOid>>, Error> {
         self.read_extension(oid::CERTIFICATE_POLICIES, |value| {
@@ -584,7 +584,7 @@ impl Certificate {
     /// RFC 5280 §4.2.1.5: a CA MUST NOT map to or from `anyPolicy`; such a
     /// mapping is rejected as malformed.
     ///
-    /// At most 256 pairs are accepted; a longer list is
+    /// A list of more pairs than [`ParseLimit::PolicyMappings`] allows is
     /// [`Error::LimitExceeded`] (it bounds RFC 5280 §6.1 policy-tree fan-out).
     #[allow(clippy::type_complexity)]
     pub fn policy_mappings(&self) -> Result<Option<Vec<(PolicyOid, PolicyOid)>>, Error> {

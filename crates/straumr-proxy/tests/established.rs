@@ -25,13 +25,13 @@ use straumr_proxy::{
     NetworkStream, Proxy, ProxyConnector, Resolver, Route, Target, TlsPolicy,
     straumr_tls::{
         TlsStream,
-        tls::{ClientAuth, ClientPolicy, Connection, ProtocolVersion, RootCertStore, ServerConfig},
+        tls::{ClientAuth, ClientPolicy, Connection, ProtocolVersion, ServerConfig},
     },
 };
-use straumr_test_support::{HandClock, Peer, observe, observed};
+use straumr_test_support::{HandClock, Peer, observe, observed, patience};
 use support::*;
 
-const TEN: Duration = Duration::from_secs(10);
+const CONNECT_TIME: Duration = Duration::from_secs(10);
 
 fn through(route: &str, trust: &TlsPolicy) -> ProxyConnector {
     let routes = vec![Route::Proxy(Proxy::parse(route).unwrap())];
@@ -52,7 +52,7 @@ fn with_proxy(events: &[Event]) -> Vec<(ProxyRoute, TlsHandshake)> {
         let &Event::ProxyTlsEstablished { route, handshake } = event else {
             panic!("{event:?}")
         };
-        let subject = EventSubject::Connection(route.connection);
+        let subject = EventSubject::Connection(route.connection.id.get());
         assert_eq!(event.subject(), Some(subject));
         assert_eq!(event.level(), Level::Debug);
         (route, handshake)
@@ -95,7 +95,7 @@ fn asks_once(server: ServerConfig, hangs_up: bool) -> SocketAddr {
     let asked = AtomicUsize::new(0);
     serve(move |socket| {
         let mut tls = TlsStream::new(socket, Connection::server(&server)).unwrap();
-        while !head(&mut tls).is_empty() {
+        while !head_so_far(&mut tls).is_empty() {
             if asked.fetch_add(1, SeqCst) > 0 {
                 tls.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
                 return;
@@ -142,19 +142,14 @@ fn a_route_that_fails_has_told_of_a_handshake_that_did_not() {
         let server = server.clone();
         serve(move |socket| {
             if let Ok(mut tls) = TlsStream::new(socket, Connection::server(&server)) {
-                head(&mut tls);
+                head_so_far(&mut tls);
                 drop(tls.write_all(b"HTTP/1.1 403 No\r\n\r\n"));
             }
         })
     };
     // It wants a certificate, which this client has not. With TLS 1.3 the client has done its
     // part before it can hear of that.
-    let roots = {
-        let (_, own) = certified(&[]);
-        let mut roots = RootCertStore::new();
-        roots.add_der(own.to_der().to_vec()).unwrap();
-        roots
-    };
+    let roots = straumr_test_tls::ServerCertificate::localhost().roots();
     let wants = ClientAuth::new(roots, true).unwrap();
     let wants = server.to_builder().client_auth(wants).build().unwrap();
     let wanting = serve(move |socket| {
@@ -243,7 +238,7 @@ impl AsyncRead for Waiting {
             1 => this.flight = 2,
             3 => {
                 if let Some(clock) = this.ends.take() {
-                    clock.advance(TEN);
+                    clock.advance(CONNECT_TIME);
                 }
             }
             _ => {}
@@ -281,7 +276,7 @@ impl Network for Net {
     }
     fn connect(&self, ask: Dial) -> Dialling {
         let stream = Waiting {
-            peer: Peer::connect(self.proxy, LIMIT),
+            peer: Peer::connect(self.proxy, patience()),
             ends: self.ends.clone(),
             flight: 0,
         };
@@ -299,7 +294,7 @@ fn a_handshake_is_told_if_the_time_ends_with_it() {
     let (server, trust) = identity(&[]);
     let proxy = serve(move |socket| {
         if let Ok(mut tls) = TlsStream::new(socket, Connection::server(&server)) {
-            head(&mut tls);
+            head_so_far(&mut tls);
         }
     });
     for observer_is_slow in [false, true] {
@@ -314,13 +309,13 @@ fn a_handshake_is_told_if_the_time_ends_with_it() {
         let connector = ProxyConnector::new_with_clock(Resolver::routes(routes), clock.handle())
             .with_network(Arc::new(net))
             .with_proxy_tls(trust)
-            .with_timeout(TEN);
+            .with_timeout(CONNECT_TIME);
         let told = Rc::new(RefCell::new(Vec::new()));
         let heard = Rc::clone(&told);
         let observer = move |event| {
             heard.borrow_mut().push(event);
             if observer_is_slow && matches!(event, Event::ProxyTlsEstablished { .. }) {
-                clock.advance(TEN);
+                clock.advance(CONNECT_TIME);
             }
         };
         let target = Target::new("x", "o.test", 1).unwrap();

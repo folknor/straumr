@@ -17,7 +17,7 @@ use straumr_proxy::{
         rng::{EntropySource, RngError},
     },
 };
-use straumr_test_support::Peer;
+use straumr_test_support::{Peer, patience};
 use support::*;
 
 fn through(url: &str) -> ProxyConnector {
@@ -84,7 +84,7 @@ impl DigestProxy {
     }
     fn connection(&self, s: &mut Peer) {
         loop {
-            let head = String::from_utf8(head(s)).unwrap();
+            let head = String::from_utf8(head_so_far(s)).unwrap();
             if head.is_empty() {
                 return;
             }
@@ -258,7 +258,7 @@ fn forwarding_reports_a_login_basic_cannot_encode() {
     use straumr_proxy::{HttpConnector, InvalidInput};
 
     let addr = serve(|mut s| {
-        let request = String::from_utf8(head(&mut s)).unwrap();
+        let request = String::from_utf8(head_so_far(&mut s)).unwrap();
         assert!(request.starts_with("GET http://example.invalid/ "));
         assert!(field(&request, "Proxy-Authorization").is_none());
         s.write_all(b"HTTP/1.1 407 Login\r\nProxy-Authenticate: Basic realm=proxy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -308,20 +308,20 @@ fn ntlm_on_one_connection() {
             );
             s.write_all(text.as_bytes()).unwrap();
         };
-        let first = String::from_utf8(head(&mut s)).unwrap();
+        let first = String::from_utf8(head_so_far(&mut s)).unwrap();
         assert!(
             field(&first, "proxy-authorization").is_none(),
             "no Basic for NTLM"
         );
         reply(&mut s, "Negotiate, NTLM");
-        let second = String::from_utf8(head(&mut s)).unwrap();
+        let second = String::from_utf8(head_so_far(&mut s)).unwrap();
         let token = field(&second, "proxy-authorization").unwrap();
         let negotiate = STANDARD
             .decode(token.strip_prefix("NTLM ").unwrap())
             .unwrap();
         assert_eq!(&negotiate[..12], b"NTLMSSP\0\x01\0\0\0");
         reply(&mut s, &format!("NTLM {}", challenge()));
-        let third = String::from_utf8(head(&mut s)).unwrap();
+        let third = String::from_utf8(head_so_far(&mut s)).unwrap();
         let token = field(&third, "proxy-authorization").unwrap();
         let m = STANDARD
             .decode(token.strip_prefix("NTLM ").unwrap())
@@ -374,13 +374,13 @@ fn digest_without_random_numbers_sends_no_answer() {
     let c = through(&format!("http://u:p@{addr}"))
         .with_entropy(Arc::clone(&source) as Arc<dyn EntropySource>);
     halts(&c);
-    let first = heads.recv_timeout(LIMIT).unwrap();
+    let first = heads.recv_timeout(patience()).unwrap();
     assert_eq!(first.len(), 1, "{first:?}");
     assert!(first[0].contains("Proxy-Authorization: Basic "));
 
     source.0.store(true, SeqCst);
     drop(c.connect_blocking(&at(25)).unwrap());
-    let second = heads.recv_timeout(LIMIT).unwrap();
+    let second = heads.recv_timeout(patience()).unwrap();
     assert_eq!(second.len(), 1, "{second:?}");
     assert!(second[0].contains("nonce=\"n\", nc=00000001"));
 }
@@ -407,13 +407,13 @@ fn ntlm_without_random_numbers_sends_no_answer() {
     );
     let c = through(&format!("http://Domain%5CUser:Password@{addr}")).with_login(Arc::new(ntlm));
     halts(&c);
-    let first = heads.recv_timeout(LIMIT).unwrap();
+    let first = heads.recv_timeout(patience()).unwrap();
     assert_eq!(first.len(), 2, "{first:?}");
     assert!(first[1].contains(NEGOTIATE));
 
     source.0.store(true, SeqCst);
     drop(c.connect_blocking(&at(25)).unwrap());
-    let second = heads.recv_timeout(LIMIT).unwrap();
+    let second = heads.recv_timeout(patience()).unwrap();
     assert_eq!(second.len(), 3, "{second:?}");
     assert!(second[2].contains(AUTHENTICATE));
 }

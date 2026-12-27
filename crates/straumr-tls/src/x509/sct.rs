@@ -48,7 +48,7 @@ use straumr_crypto::rsa::RsaPolicy;
 /// costs a signature verification, so the count is a work factor the
 /// certificate controls; real certificates carry two to five SCTs.
 /// A longer list is [`Error::LimitExceeded`].
-pub const MAX_SCTS: usize = 32;
+pub const MAX_SCTS: usize = super::limits::SCTS;
 
 /// The keys of a log: RFC 6962 §2.1.4 asks for at least 2048 bits. The ceiling is
 /// that of the parsers. What a peer of a connection may have for a key is decided

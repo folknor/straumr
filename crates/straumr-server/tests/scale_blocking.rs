@@ -24,14 +24,8 @@ fn status(key: &str) -> usize {
 }
 fn exchange(s: &mut (impl Read + Write)) {
     s.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
-    let mut head = vec![];
-    let mut byte = [0];
-    while !head.ends_with(b"\r\n\r\n") {
-        s.read_exact(&mut byte).unwrap();
-        head.push(byte[0]);
-        assert!(head.len() < 4096);
-    }
-    assert!(head.starts_with(b"HTTP/1.1 204"), "{head:?}");
+    let head = straumr_test_support::read_head(s);
+    assert!(head.starts_with("HTTP/1.1 204"), "{head:?}");
 }
 
 #[test]
@@ -80,7 +74,7 @@ fn scale_idle_blocking() {
         exchange(s);
     }
     println!("a second request on each in {:?}", start.elapsed());
-    let mut extra = straumr_test_support::Peer::connect(addr, Duration::from_secs(2));
+    let mut extra = straumr_test_support::Peer::connect(addr, straumr_test_support::patience());
     exchange(&mut extra);
     stop.shutdown();
     assert_eq!(running.join().unwrap().unwrap(), 0);

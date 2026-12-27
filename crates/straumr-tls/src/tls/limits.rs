@@ -29,6 +29,7 @@
 
 use super::crypto::AeadAlg;
 use super::{Error, TlsLimit};
+use crate::x509::limits::VERIFY_LIMITS;
 use core::ops::Sub;
 use core::time::Duration;
 
@@ -352,6 +353,11 @@ const _: () = assert!((MAX_EMPTY_RECORDS.max() as u16) < MAX_QUIET_MESSAGES.max(
 // ServerHello a deferred client retains for version selection.
 const _: () = assert!(MAX_CLIENT_HELLO.max() <= MAX_HANDSHAKE_REASSEMBLY.max());
 const _: () = assert!(MAX_HS_PEEK.max() <= MAX_HANDSHAKE_REASSEMBLY.max());
+// Neither limit in bytes on the certificates of a peer can refuse what came in a Certificate
+// message that fitted into the handshake buffer: they are parts of it. A chain that was not
+// received in a handshake, or that a platform has put together, can still go over either.
+const _: () = assert!(MAX_HANDSHAKE_REASSEMBLY.max() <= VERIFY_LIMITS.certificate_bytes);
+const _: () = assert!(MAX_HANDSHAKE_REASSEMBLY.max() <= VERIFY_LIMITS.chain_bytes);
 // An echoed cookie fits in one ClientHello.
 const _: () = assert!(MAX_HRR_COOKIE_LEN.max() < u16::MAX as usize);
 // 16384 bytes of early data in records of 63: 261 of them, each with a header,
@@ -388,6 +394,38 @@ fn published_limits_match_the_engines() {
     let events = MAX_QUIET_MESSAGES.max();
     assert!(handbook.contains(&format!("{},{:03}-event", events / 1000, events % 1000)));
     assert!(handbook.contains(&format!("{} key", MAX_CONSECUTIVE_KEY_UPDATES.max())));
+
+    // The two limits on verifiers that block, each in its sentence.
+    #[cfg(any(feature = "tokio", feature = "futures-io"))]
+    {
+        let (abandoned, all) = (ABANDONED_VERIFIER_THREADS, VERIFIER_THREADS);
+        for (text, claims) in [
+            (
+                handbook,
+                [
+                    format!("While {abandoned} of them work for handshakes that were given up"),
+                    format!("At most {all} are at work at all"),
+                ],
+            ),
+            (
+                include_str!("../stream/asynchronous.rs"),
+                [
+                    format!(
+                        "While {abandoned} of these threads work for handshakes that /// were given up"
+                    ),
+                    format!("or {all} of them work at all"),
+                ],
+            ),
+        ] {
+            let flat = text
+                .split_whitespace()
+                .collect::<alloc::vec::Vec<_>>()
+                .join(" ");
+            for claim in claims {
+                assert_eq!(flat.matches(&claim).count(), 1, "{claim}");
+            }
+        }
+    }
 
     let connection = include_str!("connection/mod.rs");
     let errors = include_str!("error.rs");

@@ -37,7 +37,7 @@ impl Ask {
         }
         lines
     }
-    fn over_http1(&self, server: &Running) -> u16 {
+    fn over_http1(&self, server: &Served) -> u16 {
         let mut io = server.stream(&[b"http/1.1"]);
         let mut wire = self.lines().concat() + "\r\n";
         if let Some(trailers) = &self.trailers {
@@ -323,7 +323,7 @@ fn both_versions_refuse_a_head_with_the_same_answer() {
                 }
                 // Dropped while the server still reads, it would be one more failure:
                 // a client that went without close_notify.
-                (server.stop)();
+                server.stop();
                 client.dismissed();
                 let events = server.finish();
                 let told = failures(&events);

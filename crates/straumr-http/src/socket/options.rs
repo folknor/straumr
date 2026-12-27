@@ -2,7 +2,7 @@
 //! lost on the way to the socket.
 use super::{DEFAULT_ATTEMPT_DELAY, DEFAULT_TCP_KEEPALIVE, DialError, DnsPool, Driver, Socket};
 use super::{DialWait, DialWaitObserver};
-use crate::Cutoff;
+use crate::{ClientConnection, ClientPurpose, Cutoff};
 use std::{
     fmt, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -89,33 +89,31 @@ impl fmt::Debug for DialOptions {
     }
 }
 
-/// What one connection is dialled with: the options, and the number that the connection has in
-/// the diagnostics from its first step on. No other connection of the process has it. Clones are
-/// for the same connection.
+/// What one connection is dialled with: the options, and what the connection is called in the
+/// diagnostics from its first step on. Clones are for the same connection.
 ///
 /// Its lookups and dials belong together, so make one for each connection. A connector is given
 /// one with its `Target`.
 #[derive(Clone, Debug)]
 pub struct DialContext {
-    connection: u64,
+    connection: ClientConnection,
     options: DialOptions,
 }
 
 impl DialContext {
-    /// For a new connection.
+    /// For a new connection of the application's.
     pub fn new(options: DialOptions) -> Self {
-        Self::numbered(straumr_diagnostics::next_connection_id(), options)
+        Self::of(ClientConnection::next(ClientPurpose::Application), options)
     }
 
-    /// For the one that has this number already.
-    pub(crate) fn numbered(connection: u64, options: DialOptions) -> Self {
+    pub(crate) fn of(connection: ClientConnection, options: DialOptions) -> Self {
         Self {
             connection,
             options,
         }
     }
 
-    pub fn connection(&self) -> u64 {
+    pub fn connection(&self) -> ClientConnection {
         self.connection
     }
 

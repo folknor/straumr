@@ -126,7 +126,7 @@ pub(crate) async fn close(
     }
     let end = Deadline::after(start, cfg.linger_timeout);
     let mut left = cfg.linger_bytes;
-    let mut buf = [0; crate::DISCARD_BLOCK];
+    let mut buf = [0; crate::tuning::DISCARD_BLOCK];
     while left > 0 {
         let n = left.min(buf.len());
         match wire.skip(&mut buf[..n], end).await {

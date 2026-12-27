@@ -12,7 +12,6 @@ use std::{
     task::Poll,
     time::Instant,
 };
-use straumr_base::Lock;
 
 /// What a connection that waits asks of its executor.
 pub(super) enum Ask {
@@ -53,7 +52,7 @@ impl Ask {
 }
 
 #[derive(Default)]
-pub(super) struct ParkCell(Lock<Option<Ask>>);
+pub(super) struct ParkCell(crate::locks::AskedLock<Option<Ask>>);
 impl ParkCell {
     /// Nothing else on a connection may be pending, but for one that has called its own
     /// waker already.

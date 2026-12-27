@@ -9,6 +9,7 @@ use super::{
     filter::{self, BodySink, Chain},
     routes::Layer,
 };
+use crate::locks::{BlockLock, RefusingLock, SpareLock};
 use crate::{
     BodyLimit, Phase,
     events::{Owing, WeakSink},
@@ -30,14 +31,14 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     pin::Pin,
     sync::{
-        Arc, MutexGuard, Weak,
+        Arc, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     task::{Context, Poll, ready},
     time::{Duration, Instant},
 };
-use straumr_base::{Lock, panics::discard};
+use straumr_base::{RankedGuard, panics::discard};
 
 /// Counts running synchronous calls against a limit, without a queue. The
 /// limit is the app's, not a server's: every server sharing the app shares
@@ -54,7 +55,7 @@ pub(crate) struct Permits {
 }
 impl Default for Permits {
     fn default() -> Self {
-        Self::new(256)
+        Self::new(crate::tuning::web::DEFAULT_MAX_WORKERS)
     }
 }
 pub(crate) struct Permit(Arc<Permits>);
@@ -121,8 +122,9 @@ impl Workers {
     /// [`Threads::shared`]. Whoever needs a limit that nobody else uses up makes one.
     #[must_use]
     pub fn shared() -> Self {
-        static SHARED: std::sync::LazyLock<Workers> =
-            std::sync::LazyLock::new(|| Workers::new(256, Threads::shared()));
+        static SHARED: std::sync::LazyLock<Workers> = std::sync::LazyLock::new(|| {
+            Workers::new(crate::tuning::web::SHARED_WORKERS, Threads::shared())
+        });
         SHARED.clone()
     }
 }
@@ -202,12 +204,12 @@ struct Pool {
     idle_timeout: Duration,
     /// Threads waiting for work, newest last. One that waits and is not
     /// listed belongs to a [`Reserved`].
-    spare: Lock<Vec<Spare>>,
+    spare: SpareLock<Vec<Spare>>,
     ids: AtomicU64,
     /// Those of the server whose threads these are. The process-wide default has none.
     events: WeakSink,
     /// The last thread that was asked for did not start.
-    refusing: Lock<bool>,
+    refusing: RefusingLock<bool>,
     /// No thread can be started, as on a system that has run out of them.
     #[cfg(test)]
     barren: std::sync::atomic::AtomicBool,
@@ -237,7 +239,7 @@ struct Work {
 impl Default for Threads {
     /// New ones, which end after ten idle seconds.
     fn default() -> Self {
-        Self::new(crate::DEFAULT_WORKER_IDLE_TIMEOUT)
+        Self::new(crate::tuning::web::DEFAULT_WORKER_IDLE_TIMEOUT)
     }
 }
 impl Threads {
@@ -251,10 +253,10 @@ impl Threads {
     pub(crate) fn of_server(idle_timeout: Duration, events: WeakSink) -> Self {
         Self(Arc::new(Pool {
             idle_timeout,
-            spare: Lock::default(),
+            spare: SpareLock::default(),
             ids: AtomicU64::new(0),
             events,
-            refusing: Lock::default(),
+            refusing: RefusingLock::default(),
             #[cfg(test)]
             barren: false.into(),
         }))
@@ -273,7 +275,7 @@ impl Threads {
         static SHARED: std::sync::LazyLock<Threads> = std::sync::LazyLock::new(Threads::default);
         SHARED.clone()
     }
-    fn spare(&self) -> MutexGuard<'_, Vec<Spare>> {
+    fn spare(&self) -> RankedGuard<'_, Vec<Spare>> {
         self.0.spare.lock()
     }
     /// List a thread that is idle from now on.
@@ -1050,7 +1052,7 @@ impl App {
 /// from `free` giving its message until the reader gives that back. `ready`
 /// lets the reader take the block, and the lock decides what is in it by then.
 struct PipeWriter {
-    block: Arc<Lock<Vec<u8>>>,
+    block: Arc<BlockLock<Vec<u8>>>,
     ready: async_channel::Sender<()>,
     free: async_channel::Receiver<()>,
     buf: Vec<u8>,
@@ -1136,7 +1138,7 @@ impl BodySink for PipeWriter {
 struct Piped {
     /// First, see there.
     _reading: Reading,
-    block: Arc<Lock<Vec<u8>>>,
+    block: Arc<BlockLock<Vec<u8>>>,
     ready: Pin<Box<async_channel::Receiver<()>>>,
     free: async_channel::Sender<()>,
     current: Cursor<Vec<u8>>,
@@ -1176,7 +1178,7 @@ fn ends(
     (reading, writing): (Reading, Writing),
     end: async_channel::Receiver<Checking>,
 ) -> (PipeWriter, Piped) {
-    let block = Arc::<Lock<_>>::default();
+    let block = Arc::<BlockLock<_>>::default();
     let (ready_tx, ready_rx) = async_channel::bounded(1);
     let (free_tx, free_rx) = async_channel::bounded(1);
     let told = free_tx.try_send(());

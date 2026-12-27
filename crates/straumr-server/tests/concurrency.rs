@@ -3,55 +3,21 @@
 #![cfg(feature = "web")]
 use std::{
     io::{ErrorKind, Read, Write},
-    net::{SocketAddr, TcpListener},
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 use straumr_server::{
     BodyLimit, Cancelled, FailureCause, FinalStatus, ListenerEvent, Method, Phase, Response,
-    blocking::ShutdownHandle,
     web::{App, Concurrency, NoPlace, Refusal, Request, blocking::Server},
 };
-use straumr_test_support::Peer;
+use straumr_test_support::{Peer, patience};
 
-mod lifecycle;
+mod support;
+use support::{BEYOND, Running};
 
-const TIME: Duration = Duration::from_secs(5);
 const SHORT: Duration = Duration::from_millis(150);
 
-struct Running {
-    addr: SocketAddr,
-    stop: ShutdownHandle,
-    join: JoinHandle<std::io::Result<usize>>,
-}
-impl Running {
-    fn start(server: Server) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = server.tcp(listener);
-        let stop = server.shutdown_handle();
-        let join = thread::spawn(move || server.serve());
-        Self { addr, stop, join }
-    }
-    fn send(&self, request: &str) -> Peer {
-        let mut peer = Peer::connect(self.addr, TIME);
-        peer.write_all(request.as_bytes()).unwrap();
-        peer
-    }
-    fn ended(self) -> usize {
-        let start = Instant::now();
-        while !self.join.is_finished() {
-            assert!(start.elapsed() < TIME, "slow shutdown");
-            thread::sleep(Duration::from_millis(5));
-        }
-        self.join.join().unwrap().unwrap()
-    }
-    fn finish(self) {
-        self.stop.shutdown();
-        assert_eq!(self.ended(), 0);
-    }
-}
 fn get(path: &str) -> String {
     format!("GET {path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
 }
@@ -84,7 +50,7 @@ fn held() -> (
     let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
     let hold = move || {
         entered.send(()).unwrap();
-        gate.lock().unwrap().recv_timeout(TIME).unwrap();
+        gate.lock().unwrap().recv_timeout(patience()).unwrap();
     };
     (hold, seen, release)
 }
@@ -133,8 +99,8 @@ fn routes_share_a_limit_and_wait_without_a_thread() {
     let mut server = Server::new(app);
     server.worker_idle_timeout = Duration::from_millis(20);
     let server = Running::start(server);
-    let mut running = server.send(&get("/one"));
-    seen.recv_timeout(TIME).unwrap();
+    let mut running = server.send(get("/one"));
+    seen.recv_timeout(patience()).unwrap();
     let mut waiting: Vec<_> = (0..WAITING)
         .map(|n| {
             server.send(&if n % 2 == 0 {
@@ -152,7 +118,7 @@ fn routes_share_a_limit_and_wait_without_a_thread() {
         if matches!(refused, Some(Err(NoPlace::Full))) {
             break;
         }
-        assert!(start.elapsed() < TIME, "they do not wait");
+        assert!(start.elapsed() < patience(), "they do not wait");
         thread::sleep(Duration::from_millis(5));
     }
     #[cfg(target_os = "linux")]
@@ -160,11 +126,11 @@ fn routes_share_a_limit_and_wait_without_a_thread() {
         let start = Instant::now();
         // One runs. Other tests of this process have a few of their own.
         while workers() > WAITING / 2 {
-            assert!(start.elapsed() < TIME, "{} threads", workers());
+            assert!(start.elapsed() < patience(), "{} threads", workers());
             thread::sleep(Duration::from_millis(5));
         }
     }
-    status(&mut server.send(&get("/one")), 503);
+    status(&mut server.send(get("/one")), 503);
     // And does not ask for an upload that it has no room for.
     let head = "Expect: 100-continue\r\n";
     let mut refused = server.send(post("/two", head, "two").strip_suffix("two").unwrap());
@@ -172,7 +138,7 @@ fn routes_share_a_limit_and_wait_without_a_thread() {
     for _ in 0..WAITING {
         assert!(seen.try_recv().is_err(), "two at once");
         release.send(()).unwrap();
-        seen.recv_timeout(TIME).unwrap();
+        seen.recv_timeout(patience()).unwrap();
     }
     release.send(()).unwrap();
     assert!(status(&mut running, 200).ends_with("one"));
@@ -202,13 +168,13 @@ fn a_wait_that_takes_too_long_is_a_503() {
     });
     let server = Running::start(Server::new(app));
     let start = Instant::now();
-    let mut peers = [server.send(&get("/")), server.send(&get("/"))];
+    let mut peers = [server.send(get("/")), server.send(get("/"))];
     for peer in &mut peers {
         status(peer, 503);
     }
     assert!(start.elapsed() >= SHORT);
     drop(place);
-    status(&mut server.send(&get("/")), 204);
+    status(&mut server.send(get("/")), 204);
     server.finish();
 }
 
@@ -217,7 +183,7 @@ fn a_wait_that_takes_too_long_is_a_503() {
 #[test]
 fn an_upload_is_received_before_the_wait() {
     // The slow one takes up room to wait.
-    let limit = Concurrency::with_queue(1, 1, TIME);
+    let limit = Concurrency::with_queue(1, 1, BEYOND);
     let (ran, seen) = mpsc::channel();
     let mut app = App::default();
     app.collected_route(Method::POST, "/", BodyLimit(5), &limit, move |_, body| {
@@ -229,19 +195,19 @@ fn an_upload_is_received_before_the_wait() {
     let (begun, rest) = whole.split_at(whole.len() - 2);
     let mut slow = server.send(begun);
     quiet(&seen);
-    assert!(status(&mut server.send(&post("/", "", "abc")), 200).ends_with("abc"));
-    assert_eq!(seen.recv_timeout(TIME).unwrap(), 3);
+    assert!(status(&mut server.send(post("/", "", "abc")), 200).ends_with("abc"));
+    assert_eq!(seen.recv_timeout(patience()).unwrap(), 3);
     slow.write_all(rest.as_bytes()).unwrap();
     assert!(status(&mut slow, 200).ends_with("abcde"));
-    assert_eq!(seen.recv_timeout(TIME).unwrap(), 5);
+    assert_eq!(seen.recv_timeout(patience()).unwrap(), 5);
 
     let chunked = "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n";
     status(
-        &mut server.send(&format!("{chunked}6\r\nabcdef\r\n0\r\n\r\n")),
+        &mut server.send(format!("{chunked}6\r\nabcdef\r\n0\r\n\r\n")),
         413,
     );
-    status(&mut server.send(&format!("{chunked}nothex\r\n")), 400);
-    status(&mut server.send(&post("/", "", "abcdef")), 413);
+    status(&mut server.send(format!("{chunked}nothex\r\n")), 400);
+    status(&mut server.send(post("/", "", "abcdef")), 413);
     quiet(&seen);
     drop(limit.acquire_blocking().unwrap());
     server.finish();
@@ -251,7 +217,7 @@ fn an_upload_is_received_before_the_wait() {
 #[cfg(feature = "tokio")]
 #[test]
 fn whoever_waits_on_tokio_takes_no_worker_and_may_leave() {
-    let limit = Concurrency::with_queue(1, 2, TIME);
+    let limit = Concurrency::with_queue(1, 2, BEYOND);
     let mut app = App::default();
     app.max_workers(1);
     app.collected_route(Method::POST, "/", BodyLimit(9), &limit, |_, body| {
@@ -316,7 +282,7 @@ fn a_client_that_leaves_gives_up_its_place_in_the_queue() {
             if matches!(turn, Some(Err(NoPlace::Full))) == full {
                 break;
             }
-            assert!(start.elapsed() < TIME, "full: not {full}");
+            assert!(start.elapsed() < patience(), "full: not {full}");
             thread::sleep(Duration::from_millis(2));
         }
     };
@@ -326,11 +292,11 @@ fn a_client_that_leaves_gives_up_its_place_in_the_queue() {
         drop(peer);
         waits_for(false);
     }
-    let mut last = server.send(&post("/", "", "abc"));
+    let mut last = server.send(post("/", "", "abc"));
     waits_for(true);
     drop(place);
     status(&mut last, 204);
-    assert_eq!(seen.recv_timeout(TIME).unwrap(), "collected");
+    assert_eq!(seen.recv_timeout(patience()).unwrap(), "collected");
     quiet(&seen);
     server.finish();
 }
@@ -385,13 +351,13 @@ fn an_async_handler_that_never_ends_goes_with_its_connection() {
         let server = Running::start(server);
         let start = Instant::now();
         let mut peer = server.send(&if body { post("/", "", "abc") } else { get("/") });
-        seen.recv_timeout(TIME).unwrap();
+        seen.recv_timeout(patience()).unwrap();
         match end {
             End::Time => {}
             End::Drain | End::Panic => server.stop.shutdown(),
             End::Abort => server.stop.abort(),
         }
-        dropped.recv_timeout(TIME).expect("it is still there");
+        dropped.recv_timeout(patience()).expect("it is still there");
         if end != End::Abort {
             assert!(start.elapsed() >= SHORT);
         }
@@ -404,7 +370,7 @@ fn an_async_handler_that_never_ends_goes_with_its_connection() {
         } else {
             server.ended();
         }
-        let mut events = lifecycle::without_the_end(events);
+        let mut events = support::without_the_end(events);
         // It is told once.
         assert_eq!(events.len(), 1, "{end:?} {body}: {events:?}");
         let event = events.remove(0);
@@ -444,9 +410,7 @@ fn an_async_wait_goes_on_when_it_is_woken() {
         Response::new(FinalStatus::OK).body(body)
     });
     let server = Running::start(Server::new(app));
-    let mut peers: Vec<_> = (0..16)
-        .map(|_| server.send(&post("/", "", "abc")))
-        .collect();
+    let mut peers: Vec<_> = (0..16).map(|_| server.send(post("/", "", "abc"))).collect();
     for peer in &mut peers {
         assert!(status(peer, 200).ends_with("abc"));
     }

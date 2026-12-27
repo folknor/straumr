@@ -12,10 +12,11 @@ fn rsa_contract_blinding_retries_non_units() {
             .unwrap();
         let c = uint(2);
         let expected = key.public.mont.pow(&c, SecretExponent(&key.d));
-        let _guard = key.blind_cache.hold();
-        for i in 0..32 {
-            assert_eq!(raw_private_checked(&key, &c, &[i; 16]).unwrap(), expected);
-        }
+        key.blind_cache.held_during(|| {
+            for i in 0..32 {
+                assert_eq!(raw_private_checked(&key, &c, &[i; 16]).unwrap(), expected);
+            }
+        });
         assert!(key.blind_counter.load(Ordering::Relaxed) > 32);
     }
 }
@@ -129,9 +130,8 @@ fn cached_blinding_through_refreshes() {
     }
     let left = key.blind_cache.uses_left();
 
-    let guard = key.blind_cache.hold();
-    assert_eq!(key.sign_pkcs1v15::<Sha256>(b"cache").unwrap(), sig0);
-    drop(guard);
+    let sign = || key.sign_pkcs1v15::<Sha256>(b"cache").unwrap();
+    assert_eq!(key.blind_cache.held_during(sign), sig0);
     assert_eq!(key.blind_cache.uses_left(), left, "busy cache untouched");
 
     // A panic leaves no walk behind, not even the discarded one that was there, and

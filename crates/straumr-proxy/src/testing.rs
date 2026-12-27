@@ -1,105 +1,47 @@
-//! A server for tests that ends with the test.
+//! What the tests of several modules need.
 use std::{
-    net::{SocketAddr, TcpListener, TcpStream},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering::SeqCst},
-    },
-    thread::{self, JoinHandle},
-    time::Duration,
+    sync::Arc,
+    time::{Duration, Instant},
 };
-use straumr_test_support::Peer;
+#[cfg(any(feature = "pac", target_os = "macos"))]
+use straumr_test_support::{Peer, Server};
 
-pub(crate) fn monotonic_now() -> std::time::Instant {
+pub(crate) fn monotonic_now() -> Instant {
     straumr_http::Clock::now(&straumr_http::SystemClock)
 }
 
-const LIMIT: Duration = Duration::from_secs(10);
-
-/// Serves one connection after another until it is dropped, which also waits
-/// for its thread. A panic of the thread is one of the test.
-pub(crate) struct Server {
-    address: SocketAddr,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+/// A server on a port of its own, for one connection after another.
+#[cfg(any(feature = "pac", target_os = "macos"))]
+pub(crate) fn serve(serve: impl FnMut(Peer) + Send + 'static) -> Server {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    Server::serial(listener, serve)
 }
 
-impl Server {
-    #[cfg(any(feature = "pac", target_os = "macos"))]
-    pub(crate) fn new(serve: impl FnMut(Peer) + Send + 'static) -> Self {
-        Self::on(TcpListener::bind("127.0.0.1:0").unwrap(), serve)
-    }
-
-    pub(crate) fn on(listener: TcpListener, mut serve: impl FnMut(Peer) + Send + 'static) -> Self {
-        let address = listener.local_addr().unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopped = Arc::clone(&stop);
-        let thread = thread::spawn(move || {
-            for peer in listener.incoming() {
-                if stopped.load(SeqCst) {
-                    return;
-                }
-                let Ok(peer) = peer else { continue };
-                // So that no peer holds the thread for good.
-                serve(Peer::new(peer, LIMIT));
-            }
-        });
-        Self {
-            address,
-            stop,
-            thread: Some(thread),
-        }
-    }
-
-    pub(crate) fn address(&self) -> SocketAddr {
-        self.address
-    }
+/// An hour passes behind this many readings, as when the thread is held up there. Nothing
+/// sleeps to its end on it, so whoever would only wait hangs.
+pub(crate) struct Late {
+    start: Instant,
+    readings: std::sync::Mutex<usize>,
+    in_time: usize,
 }
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.stop.store(true, SeqCst);
-        // Wakes `accept`. Refused if the thread is gone already.
-        drop(TcpStream::connect_timeout(&self.address, LIMIT));
-        let ended = self.thread.take().map(JoinHandle::join);
-        if let Some(Err(panic)) = ended
-            && !thread::panicking()
-        {
-            std::panic::resume_unwind(panic);
-        }
-    }
-}
-
-/// Time that passes only when the test says so, and that wakes whoever waits
-/// for it. It passes once.
-#[cfg(any(unix, feature = "pac"))]
-pub(crate) struct Manual {
-    now: std::sync::Mutex<std::time::Instant>,
-    /// Closed when the time has passed.
-    passed: (async_channel::Sender<()>, async_channel::Receiver<()>),
-}
-#[cfg(any(unix, feature = "pac"))]
-impl Manual {
-    pub(crate) fn new() -> Self {
-        Self {
-            now: std::sync::Mutex::new(crate::testing::monotonic_now()),
-            passed: async_channel::bounded(1),
-        }
-    }
-    pub(crate) fn pass(&self, time: std::time::Duration) {
-        *self.now.lock().unwrap() += time;
-        self.passed.0.close();
-    }
-}
-#[cfg(any(unix, feature = "pac"))]
-impl straumr_http::Clock for Manual {
-    fn now(&self) -> std::time::Instant {
-        *self.now.lock().unwrap()
-    }
-    fn sleep_until(&self, _: std::time::Instant) -> straumr_http::Sleep {
-        let passed = self.passed.1.clone();
-        Box::pin(async move {
-            let _closed = passed.recv().await;
+impl Late {
+    pub(crate) fn after(in_time: usize) -> Arc<Self> {
+        Arc::new(Self {
+            start: monotonic_now(),
+            readings: std::sync::Mutex::default(),
+            in_time,
         })
+    }
+}
+// own clock: it counts a reading and gives the time in one step, whatever thread asks.
+impl straumr_http::Clock for Late {
+    fn now(&self) -> Instant {
+        let mut readings = self.readings.lock().unwrap();
+        *readings += 1;
+        let late = *readings > self.in_time;
+        self.start + Duration::from_secs(if late { 3600 } else { 0 })
+    }
+    fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
+        Box::pin(std::future::pending())
     }
 }

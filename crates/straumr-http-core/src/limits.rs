@@ -2,38 +2,15 @@
 use crate::{
     PeerError,
     h2::{frame, hpack},
+    tuning::{
+        self, BODY_WINDOW, CHUNK_EXTENSION_BYTES, CHUNK_LINE, HARD_CAP, INTERIM_BYTES, MAX_FIELDS,
+        MAX_PIPELINE_DEPTH, PROTOCOL_ROOM, TRAILER_BYTES, TRAILER_FIELDS,
+    },
 };
-
-/// Upper bound for each separate budget (start line, header section, trailer
-/// section, chunk line, ...). The buffer is sized from those separate budgets
-/// (see [`Limits::buffer_capacity`]), so this cap is what keeps every buffer
-/// offset inside `u32` and every buffer allocation sane. The combined
-/// [`max_head_bytes`](Limits::max_head_bytes) budget may go to twice this,
-/// the most the start line and header section can add up to, but it only
-/// ever lowers that sum.
-pub(crate) const HARD_CAP: usize = 16 * 1024 * 1024;
-
-pub(crate) const MAX_FIELDS: usize = 65_536;
-
-// The defaults. What has a budget of its own is held to its default here until it is
-// set, or to the budget of the head if that is lower: whoever lowers that wants less
-// of all of it, but whoever raises it has not asked for more of the rest.
-const START_LINE: usize = 8 * 1024;
-const HEADER_BYTES: usize = 16 * 1024;
-const HEADERS: usize = 100;
-const FIELD_LINE: usize = 8 * 1024;
-const TRAILER_BYTES: usize = 16 * 1024;
-const TRAILER_FIELDS: usize = 100;
-const CHUNK_LINE: usize = 8 * 1024;
-const CHUNK_EXTENSION_BYTES: usize = 16 * 1024;
-const INTERIM_BYTES: usize = 16 * 1024;
 
 const fn lower(a: usize, b: usize) -> usize {
     if a < b { a } else { b }
 }
-
-/// Bytes of buffer space, beyond the head budget, used to stream body data.
-const BODY_WINDOW: usize = 16 * 1024;
 
 /// The budgets a connection enforces on incoming messages.
 ///
@@ -393,9 +370,6 @@ impl std::fmt::Display for InvalidLimit {
 
 impl std::error::Error for InvalidLimit where Self: Send + Sync + 'static {}
 
-/// The most requests a client may have outstanding at once.
-pub(crate) const MAX_PIPELINE_DEPTH: u8 = 32;
-
 impl Default for Limits {
     fn default() -> Self {
         Self::new()
@@ -420,9 +394,9 @@ impl Limits {
         const PER_COOKIE: usize = 36;
         /// The five pseudo-fields cost 198 bytes beside their values. The scheme
         /// takes up to five, `CONNECT` is four longer than the `GET` it is written as,
-        /// and a `host` beside the authority costs 28 more than its line. That
-        /// leaves 21 for the name of a protocol.
-        const PSEUDO: usize = 256;
+        /// and a `host` beside the authority costs 28 more than its line. The rest is
+        /// for the name of a protocol.
+        const PSEUDO: usize = 198 + 5 + 4 + 28 + PROTOCOL_ROOM;
         /// An empty value behind a name of one byte.
         const SHORTEST_LINE: usize = 5;
 
@@ -484,18 +458,18 @@ impl Limits {
     pub const fn new() -> Self {
         Self {
             head_bytes: None,
-            start_line: START_LINE,
-            header_bytes: HEADER_BYTES,
-            headers: HEADERS,
-            field_line: FIELD_LINE,
+            start_line: tuning::START_LINE,
+            header_bytes: tuning::HEADER_BYTES,
+            headers: tuning::HEADERS,
+            field_line: tuning::FIELD_LINE,
             trailer_bytes: None,
             trailer_fields: None,
             chunk_line: None,
             chunk_extension_bytes: None,
             interim_bytes: None,
-            interim: 16,
-            pipeline_depth: 1,
-            body: BodyLimit(1024 * 1024),
+            interim: tuning::INTERIM,
+            pipeline_depth: tuning::PIPELINE_DEPTH,
+            body: BodyLimit(tuning::BODY),
         }
     }
 

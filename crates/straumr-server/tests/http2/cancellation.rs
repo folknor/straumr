@@ -30,7 +30,10 @@ fn payload<E: std::error::Error + Copy + 'static>(error: &io::Error) -> Option<E
 }
 /// What the reader of a body was told of the end of its connection.
 fn lost(told: &mpsc::Receiver<BodyError>) -> Arc<io::Error> {
-    match told.recv_timeout(TIME).expect("the reader still waits") {
+    match told
+        .recv_timeout(patience())
+        .expect("the reader still waits")
+    {
         BodyError::Io(error) => error,
         other => panic!("{other:?}"),
     }
@@ -133,7 +136,7 @@ fn a_client_that_cancels_too_much_loses_no_other_request() {
             let mut next = server.client();
             let get = next.get("/");
             assert_eq!(next.wait(get).status, 200);
-            (server.stop)();
+            server.stop();
             next.dismissed();
             let told = failures(&server.finish());
             let spent = FailureCause::Http2(Http2Error::ResetsSpent);
@@ -205,7 +208,7 @@ fn whoever_reads_a_body_hears_what_has_ended_the_connection() {
                         client.get("/large");
                     }
                 }
-                Ends::Drain => (server.stop)(),
+                Ends::Drain => server.stop(),
                 Ends::Left | Ends::Time => {}
             }
             let kept = (end != Ends::Left).then_some(client);
@@ -313,7 +316,7 @@ fn a_whole_upload_outlives_its_stream() {
             } else {
                 let mut whole = 0;
                 for _ in &posts {
-                    match read.recv_timeout(TIME).unwrap() {
+                    match read.recv_timeout(patience()).unwrap() {
                         Ok(same) => {
                             assert!(same);
                             whole += 1;
@@ -328,7 +331,7 @@ fn a_whole_upload_outlives_its_stream() {
                 assert_eq!(whole, KEPT, "{at:?} {breaks}");
             }
             if !breaks {
-                (server.stop)();
+                server.stop();
                 client.dismissed();
             }
             // What the handlers make of that is not told again.
@@ -382,7 +385,7 @@ fn a_read_that_was_given_up_leaves_the_time_running() {
             reaches(&begun, 1);
             thread::sleep(MOMENT * 2);
             go.send_replace(true);
-            let error = read.recv_timeout(TIME).unwrap();
+            let error = read.recv_timeout(patience()).unwrap();
             assert!(
                 matches!(error, BodyError::Timeout(UploadLimit::Progress)),
                 "{at:?} {http2} {error:?}"
@@ -418,7 +421,7 @@ fn whoever_reads_a_body_over_http1_hears_that_the_time_is_up() {
             stream.flush().unwrap();
             reaches(&begun, 1);
             if end == Ends::Drain {
-                (server.stop)();
+                server.stop();
             }
             let error = lost(&told);
             assert_eq!(error.kind(), kind, "{at:?} {end:?} {error:?}");
@@ -441,7 +444,7 @@ fn whoever_reads_a_body_over_http1_hears_that_the_time_is_up() {
 fn whoever_reads_a_body_hears_of_an_abort() {
     let forced = Some(Cancelled::Forced);
     let hold = |addr, begun: &AtomicUsize| {
-        let socket = Box::new(Peer::connect(addr, TIME));
+        let socket = Box::new(Peer::connect(addr, patience()));
         let mut client = Client::new(socket, conn::Config::default());
         let hold = client.post("/hold");
         client.send(hold, b"part", false);
@@ -566,13 +569,13 @@ fn whoever_writes_a_reply_hears_what_has_ended_it() {
             // On its own thread and ahead of the head it cannot find out.
             let blind = at.0 == Kind::Threads && !http2 && way == Way::Empty && end == Ends::Left;
             if end == Ends::Drain || blind {
-                (server.stop)();
+                server.stop();
             }
             let at = format!("{at:?} {end:?} http2={http2} {way:?}");
             if blind {
                 continue;
             }
-            let error = told.recv_timeout(TIME).expect(&at);
+            let error = told.recv_timeout(patience()).expect(&at);
             let reason = payload::<Cancelled>(&error);
             let same = match end {
                 Ends::Time => reason == Some(Cancelled::ConnectionDeadline),
@@ -645,7 +648,7 @@ fn a_producer_that_was_silent_for_too_long_hears_that() {
                 stream.flush().unwrap();
                 let _cut_off = stream.read_to_end(&mut Vec::new());
             }
-            let error = told.recv_timeout(TIME).unwrap();
+            let error = told.recv_timeout(patience()).unwrap();
             assert_eq!(error.kind(), io::ErrorKind::TimedOut);
             assert!(error.get_ref().is_some(), "{at:?} {error:?}");
             let mut causes = failures(&server.finish());
@@ -806,7 +809,7 @@ fn whoever_reads_a_body_hears_that_its_reply_was_given_up() {
         assert_eq!(lost(&told).kind(), io::ErrorKind::TimedOut);
         let get = client.get("/");
         assert_eq!(client.wait(get).status, 200);
-        (server.stop)();
+        server.stop();
         client.dismissed();
         let causes = failures(&server.finish());
         let given_up = (Phase::Response, FailureCause::Timeout);
@@ -846,7 +849,7 @@ fn an_upload_that_is_cancelled_is_told_once() {
         reaches(&failed, 1);
         let get = client.get("/");
         client.wait(get);
-        (server.stop)();
+        server.stop();
         client.dismissed();
         let events = server.finish();
         let [(_, FailureCause::Cancelled(Cancelled::PeerDisconnected(_)))] = failures(&events)[..]

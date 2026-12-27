@@ -7,7 +7,7 @@
 //! What is somebody else's can do anything as it runs or is dropped, also come back for a lock.
 //! So nothing is to be cloned, woken or dropped here with a lock held. [`CallerWaker::new`],
 //! [`wake`], [`wake_all`], [`discard`], [`QuietWaker`] and the drop of a [`Contained`] ask
-//! [`nothing_locked`]. To put something into one of these types, or to clone an `Arc` in one, runs
+//! [`nothing_locked`], and [`waker_of`] and [`let_go`] for what keeps its panics. To put something into one of these types, or to clone an `Arc` in one, runs
 //! no code of others.
 //!
 //! If a panic hook tells of a panic, it has by the time it is stopped here.
@@ -35,6 +35,20 @@ pub fn contain(work: impl FnOnce()) {
 pub fn discard<T>(value: T) {
     nothing_locked();
     contain(|| drop(value));
+}
+
+/// The waker of whoever polls, to keep. A panic of the clone goes on.
+#[track_caller]
+pub fn waker_of(cx: &Context<'_>) -> Waker {
+    nothing_locked();
+    cx.waker().clone()
+}
+
+/// Drop what is somebody else's where its panic can go on.
+#[track_caller]
+pub fn let_go<T>(value: T) {
+    nothing_locked();
+    drop(value);
 }
 
 /// The waker of a task of somebody else's, to be kept until there is something to wake it for.

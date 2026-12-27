@@ -1,6 +1,7 @@
 //! What ends a connection before a version is chosen, and who answers it.
 
 use super::*;
+use crate::test_dates::validity;
 use crate::tls::codec::ExtensionType as Ty;
 use crate::tls::codec::write_record;
 use crate::tls::limits::{MAX_HS_PEEK, MAX_QUIET_MESSAGES};
@@ -10,7 +11,7 @@ use crate::tls::{
     HandshakeField as Field, HandshakeMessage as Message, Identity, ProtocolFault, RecordRule,
     ServerPolicy, SigningKey, TlsLimit, Trust, VersionFault,
 };
-use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
+use crate::x509::{CertSigner, Certificate, DistinguishedName};
 use AlertDescription as A;
 use ProtocolVersion::{TLSv1_2, TLSv1_3};
 use alloc::vec;
@@ -25,10 +26,7 @@ const CANCELED: [u8; 2] = [1, 90];
 
 fn server(versions: &[ProtocolVersion]) -> Connection {
     let key = crate::test_util::p384_key(b"opening");
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let name = DistinguishedName::common_name("opening.example");
     let signer = CertSigner::Ecdsa(&key);
     let cert = Certificate::self_signed_general(&signer, &name, &validity, 1, false, &[]).unwrap();

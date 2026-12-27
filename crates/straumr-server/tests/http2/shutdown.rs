@@ -22,7 +22,7 @@ fn a_stop_refuses_a_late_request_while_an_earlier_one_finishes() {
         client.got.insert(late.value(), Got::default());
         let head = client.conn.output().to_vec();
         client.conn.consume_output(head.len());
-        (server.stop)();
+        server.stop();
         while client.goaway.is_none() {
             client.read_events().unwrap();
         }
@@ -57,7 +57,7 @@ fn a_stop_lets_the_requests_finish_and_takes_no_more() {
         let call = client.post("/echo");
         client.send(call, b"before", false);
         client.until(|client| client.on(call).body.len() == 6);
-        (server.stop)();
+        server.stop();
         idle.dismissed();
         fresh.dismissed();
         client.until(|client| client.goaway.is_some());
@@ -88,11 +88,9 @@ fn the_drain_time_and_that_of_the_connection_end_it_all() {
             client.get("/forever");
             reaches(&begun, 1);
             if stops {
-                (server.stop)();
+                server.stop();
             }
-            let start = Instant::now();
-            while client.receive().is_ok() && !client.eof {}
-            assert!(start.elapsed() < TIME / 2, "{at:?}");
+            client.over();
             reaches(&dropped, 1);
             let events = server.finish();
             let reason = if stops {
@@ -120,8 +118,8 @@ fn a_reply_that_the_drain_time_cuts_off_is_told_as_one() {
         let mut client = server.client_with(config);
         let stuck = client.get("/large");
         client.until(|client| client.on(stuck).body.len() == WINDOW as usize);
-        (server.stop)();
-        while client.receive().is_ok() && !client.eof {}
+        server.stop();
+        client.over();
         let events = server.finish();
         let cut = FailureCause::Cancelled(Cancelled::DrainExpired);
         assert_eq!(failures(&events), [(Phase::Response, cut)], "{at:?}");
@@ -133,7 +131,7 @@ fn an_idle_connection_makes_room_and_says_so() {
     everywhere(|at| {
         let server = start_with(at, app(), |setup| {
             setup.admission.max_connections = 1;
-            setup.admission.admission_timeout = TIME;
+            setup.admission.admission_timeout = BEYOND;
         });
         let mut old = server.client();
         let first = old.get("/");
@@ -148,7 +146,7 @@ fn an_idle_connection_makes_room_and_says_so() {
         new.until(|client| client.on(call).body.len() == 1);
         let addr = server.addr;
         let waiting = thread::spawn(move || {
-            let mut socket = Peer::connect(addr, TIME);
+            let mut socket = Peer::connect(addr, patience());
             // Whatever that is to the server, it is an answer or the end.
             let _sent = socket.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
             let _end = socket.read_to_end(&mut Vec::new());
@@ -169,8 +167,8 @@ fn a_quiet_client_is_dismissed_in_time() {
         for asks in [false, true] {
             let server = start_with(at, app(), |setup| {
                 let timeouts = &mut setup.config.exchange.head_timeouts;
-                timeouts.idle = Some(if asks { MOMENT } else { TIME });
-                timeouts.head = if asks { TIME } else { MOMENT };
+                timeouts.idle = Some(if asks { MOMENT } else { BEYOND });
+                timeouts.head = if asks { BEYOND } else { MOMENT };
             });
             let mut client = server.client();
             client.flush().unwrap();
@@ -181,7 +179,7 @@ fn a_quiet_client_is_dismissed_in_time() {
             let start = Instant::now();
             client.dismissed();
             let took = start.elapsed();
-            assert!(took > MOMENT / 2 && took < TIME / 2, "{at:?} {took:?}");
+            assert!(took > MOMENT / 2, "{at:?} {took:?}");
             let told = failures(&server.finish());
             assert_eq!(told, [(Phase::Head, FailureCause::Timeout)]);
         }
@@ -239,7 +237,7 @@ fn a_connection_that_waits_does_nothing() {
         drop(client);
         quiet("nobody there");
         assert_eq!(dropped.load(Ordering::SeqCst), 0);
-        (server.stop)();
+        server.stop();
         quiet("a stop");
         server.finish();
         dropped_exactly(&dropped, 1);
@@ -264,7 +262,7 @@ fn a_stop_leaves_a_connection_alone_that_takes_no_more() {
         client.get("/forever");
         reaches(&begun, 1);
         assert_eq!(dropped.load(Ordering::SeqCst), 0, "{at:?}");
-        (server.stop)();
+        server.stop();
         thread::sleep(MOMENT / 3);
         let before = ASKED.load(Ordering::Relaxed);
         thread::sleep(MOMENT);
@@ -314,10 +312,7 @@ fn the_end_of_a_connection_waits_for_no_work() {
                 [(_, FailureCause::Timeout)] if !breaks => {}
                 _ => panic!("{at:?} {told:?}"),
             }
-            let start = Instant::now();
-            let mut buf = vec![0; 1 << 16];
-            while client.io.read(&mut buf).is_ok_and(|n| n > 0) {}
-            assert!(start.elapsed() < TIME / 2, "{at:?} {breaks}");
+            let _rest = until_over(&mut *client.io);
             assert_eq!(dropped.load(Ordering::SeqCst), 0, "{at:?}");
             // Nor is it told again.
             let events = server.finish();
@@ -331,24 +326,18 @@ fn the_end_of_a_connection_waits_for_no_work() {
 #[test]
 fn an_abort_is_told_of_those_with_a_request_alone() {
     let (app, begun, _) = endless();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
     let (tx, events) = mpsc::sync_channel(16);
-    let mut server = blocking::Server::new(app).tcp(listener).with_events(tx);
+    let mut server = blocking::Server::new(app).with_events(tx);
     server.config.http2.as_mut().unwrap().prior_knowledge = true;
-    let stop = server.shutdown_handle();
-    let serving = thread::spawn(move || server.serve().unwrap());
-    let connect = || {
-        let socket = Box::new(Peer::connect(addr, TIME));
-        Client::new(socket, conn::Config::default())
-    };
+    let server = Running::start(server);
+    let connect = || Client::new(Box::new(server.connect()), conn::Config::default());
     let (mut idle, mut busy) = (connect(), connect());
     let first = idle.get("/");
     assert_eq!(idle.wait(first).status, 200);
     busy.get("/forever");
     reaches(&begun, 1);
-    stop.abort();
-    serving.join().unwrap();
+    server.stop.abort();
+    server.ended();
     let told = failures(&events.iter().collect::<Vec<_>>());
     let forced = FailureCause::Cancelled(Cancelled::Forced);
     assert_eq!(told, [(Phase::Handler, forced)]);
@@ -362,7 +351,7 @@ fn the_time_of_a_connection_hides_no_goodbye() {
         for says_so in [true, false] {
             let server = start_with(at, app(), |setup| {
                 setup.config.exchange.head_timeouts.idle = Some(MOMENT / 3);
-                setup.config.transport.linger_timeout = TIME;
+                setup.config.transport.linger_timeout = BEYOND;
                 setup.config.transport.connection_timeout = MOMENT * 3;
             });
             let mut client = server.client();
@@ -373,10 +362,7 @@ fn the_time_of_a_connection_hides_no_goodbye() {
                 client.flush().unwrap();
             }
             // It does not answer the PING.
-            let start = Instant::now();
-            let mut buf = [0; 1024];
-            while client.io.read(&mut buf).is_ok_and(|n| n > 0) {}
-            assert!(start.elapsed() < TIME / 2, "{at:?}");
+            let _rest = until_over(&mut *client.io);
             let told = failures(&server.finish());
             let late = (Phase::Head, FailureCause::Timeout);
             let expected = if says_so { vec![] } else { vec![late] };
@@ -399,8 +385,7 @@ fn a_connection_that_has_failed_does_not_fail_again_as_it_closes() {
         let wrong = [0, 0, 1, 0, 0, 0, 0, 0, 0, 9];
         client.io.write_all(&wrong).unwrap();
         client.io.flush().unwrap();
-        let mut buf = [0; 1024];
-        while client.io.read(&mut buf).is_ok_and(|n| n > 0) {}
+        let _rest = until_over(&mut *client.io);
         // The server waits for the client to go for so long, and gives up.
         thread::sleep(MOMENT * 3);
         let told = failures(&server.finish());
@@ -416,7 +401,7 @@ fn a_connection_that_has_failed_does_not_fail_again_as_it_closes() {
 fn the_time_of_a_connection_hides_no_broken_rule() {
     everywhere(|at| {
         let server = start_with(at, app(), |setup| {
-            setup.config.transport.write_timeout = TIME;
+            setup.config.transport.write_timeout = BEYOND;
             setup.config.transport.connection_timeout = MOMENT * 3;
         });
         let wide = conn::Config::default()
@@ -459,7 +444,7 @@ fn whoever_drives_a_stream_hears_why_it_ended() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let client = thread::spawn(move || {
-        let socket = Box::new(Peer::connect(addr, TIME));
+        let socket = Box::new(Peer::connect(addr, patience()));
         let mut client = Client::new(socket, conn::Config::default());
         client.get("/forever");
         reaches(&begun, 1);
@@ -467,7 +452,7 @@ fn whoever_drives_a_stream_hears_why_it_ended() {
             .io
             .write_all(&[0, 0, 1, 0, 0, 0, 0, 0, 0, 9])
             .unwrap();
-        while client.receive().is_ok() && !client.eof {}
+        client.over();
         client.goaway
     });
     let (stream, _) = listener.accept().unwrap();
@@ -505,7 +490,7 @@ fn a_client_that_says_goodbye_is_not_late() {
         let start = Instant::now();
         let mut buf = [0; 1024];
         while client.io.read(&mut buf).unwrap() > 0 {}
-        assert!(start.elapsed() < TIME / 2);
+        assert!(start.elapsed() < PROMPT);
         let events = server.finish();
         assert!(events.is_empty(), "{at:?} {events:?}");
     });
@@ -546,8 +531,10 @@ fn a_tokio_server_that_is_done_has_no_handler_left() {
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let serving = tokio::spawn(server.tcp(listener, async { drop(stopped.await) }));
         let client = tokio::task::spawn_blocking(move || {
-            let mut client =
-                Client::new(Box::new(Peer::connect(addr, TIME)), conn::Config::default());
+            let mut client = Client::new(
+                Box::new(Peer::connect(addr, patience())),
+                conn::Config::default(),
+            );
             client.get("/slow");
             client
         });

@@ -1,5 +1,6 @@
 use super::{App, Reply, ReplyBody, coding::Preferences, filter::BodyFilter};
 use crate::RequestHead;
+use crate::tuning::web::{DEFAULT_MIN_LENGTH, DEFAULT_ZSTD_LEVEL, SPARE_ENCODERS};
 use std::io;
 use straumr_http_core::ContentCoding;
 mod deflate;
@@ -9,14 +10,6 @@ enum Codec {
     Gzip(Box<deflate::Deflater>, crc32fast::Hasher),
     Zstd(mzstd::Level, Box<mzstd::EncoderSessionOwned>),
 }
-
-/// Encoders kept per codec on each thread. A gzip encoder holds a few
-/// hundred KiB of zeroed tables and a zstd one its context, so building one
-/// per response is the costliest allocation in the web layer, and its large
-/// blocks go through `mmap` under glibc. Threads are pooled by every driver,
-/// so the bound is this many per codec per thread, whatever the global
-/// allocator.
-const KEEP: usize = 2;
 
 #[derive(Default)]
 struct Spare {
@@ -77,8 +70,10 @@ impl Drop for Pooled {
                 return;
             };
             match codec {
-                Codec::Gzip(enc, _) if s.gzip.len() < KEEP => s.gzip.push(enc),
-                Codec::Zstd(level, enc) if s.zstd.len() < KEEP => s.zstd.push((level, enc)),
+                Codec::Gzip(enc, _) if s.gzip.len() < SPARE_ENCODERS => s.gzip.push(enc),
+                Codec::Zstd(level, enc) if s.zstd.len() < SPARE_ENCODERS => {
+                    s.zstd.push((level, enc));
+                }
                 _ => {}
             }
         });
@@ -180,7 +175,7 @@ impl Default for ZstdLevel {
     /// Level 1, for replies made on the fly.
     #[expect(clippy::expect_used, reason = "a constant")]
     fn default() -> Self {
-        Self::new(1).expect("there is a level 1")
+        Self::new(DEFAULT_ZSTD_LEVEL).expect("there is such a level")
     }
 }
 
@@ -220,7 +215,7 @@ impl Default for Compression {
             zstd_level: ZstdLevel::default(),
             gzip_mtime: 0,
             gzip_os: 255,
-            min_length: 256,
+            min_length: DEFAULT_MIN_LENGTH,
             worth_compressing,
         }
     }

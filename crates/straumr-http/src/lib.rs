@@ -106,6 +106,7 @@ mod testing;
 mod transport;
 
 driver_items! {
+    pub use straumr_diagnostics::{ClientConnection, ClientPurpose};
     pub use socket::{DialContext, DialOptions, Driver, Resolve, Resolver};
     pub use shown::SafeDebug;
     #[doc(hidden)]

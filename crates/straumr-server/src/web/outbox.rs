@@ -41,6 +41,7 @@ use super::{
     park::{Interest, Key, Poller, Reason, Times},
     sync::Job,
 };
+use crate::tuning::web::DEEPEST_CAUSE;
 use crate::{
     Cancelled,
     blocking::{
@@ -49,6 +50,7 @@ use crate::{
     },
     exchange::BLOCK,
     failure::shown,
+    locks::OutboxLock,
     time::{Deadline, cancelled, expired},
 };
 use std::{
@@ -57,11 +59,11 @@ use std::{
     fmt,
     io::{self, ErrorKind},
     net::Shutdown,
-    sync::{Arc, MutexGuard, Weak},
+    sync::{Arc, Weak},
     thread::{self, ThreadId},
     time::{Duration, Instant},
 };
-use straumr_base::{Lock, Signal};
+use straumr_base::{RankedGuard, Signal, nothing_locked, panics::let_go};
 use straumr_time::{Clock, sockets::Vain};
 
 pub(crate) struct Outbox {
@@ -74,7 +76,7 @@ pub(crate) struct Outbox {
     total: Deadline,
     clock: Arc<dyn Clock>,
     limit: usize,
-    state: Lock<State>,
+    state: OutboxLock<State>,
     /// The queue is empty, or never will be.
     settled: Signal,
 }
@@ -148,7 +150,7 @@ impl Outbox {
             total,
             clock,
             limit: Self::capacity(limit),
-            state: Lock::new(State {
+            state: OutboxLock::new(State {
                 queue: VecDeque::new(),
                 pumping: false,
                 caller: None,
@@ -169,7 +171,7 @@ impl Outbox {
         })
     }
 
-    fn lock(&self) -> MutexGuard<'_, State> {
+    fn lock(&self) -> RankedGuard<'_, State> {
         self.state.lock()
     }
 
@@ -196,35 +198,42 @@ impl Outbox {
     }
     fn fail_locked(
         &self,
-        mut state: MutexGuard<'_, State>,
+        mut state: RankedGuard<'_, State>,
         error: io::Error,
         now: Instant,
     ) -> io::Error {
-        let (first, counts) = self.record(&mut state, error, now);
+        let (first, counts, lost) = self.record(&mut state, error, now);
         drop(state);
+        let_go(lost);
         if first {
             self.end();
         }
         counts
     }
-    /// Whether this is the first failure, as of `now`, and the failure that counts.
-    /// Call [`end`](Self::end) after the first, without the lock.
-    fn record(&self, state: &mut State, error: io::Error, now: Instant) -> (bool, io::Error) {
+    /// Whether this is the first failure, as of `now`, the failure that counts, and `error`
+    /// if that is another. Call [`end`](Self::end) after the first, and drop the other two,
+    /// without the lock: an error can be the application's.
+    fn record(
+        &self,
+        state: &mut State,
+        error: io::Error,
+        now: Instant,
+    ) -> (bool, io::Error, Option<io::Error>) {
         if let Err(earlier) = state.usable() {
-            return (false, earlier);
+            return (false, earlier, Some(error));
         }
         // A budget cut short by the time of the connection looks like one that
         // ran out by itself.
-        let error = match self.cutoff(now) {
-            Err(reason) => reason.into(),
-            Ok(_) => error,
+        let (error, lost) = match self.cutoff(now) {
+            Err(reason) => (reason.into(), Some(error)),
+            Ok(_) => (error, None),
         };
         let failure = Failure(Arc::new(error));
         let counts = failure.error();
         state.failed = Some(failure);
         state.queue = VecDeque::new();
         self.settled.notify_all();
-        (true, counts)
+        (true, counts, lost)
     }
     /// After a failure. The stream may live on somewhere, so its socket is not
     /// closed by that, and the peer is not to wait for the rest. Whoever is on
@@ -266,6 +275,7 @@ impl Outbox {
     }
 
     pub fn now(&self) -> Instant {
+        nothing_locked();
         self.clock.now()
     }
 
@@ -595,8 +605,6 @@ impl Failure {
     /// Whether this is what `error` is or gives as its cause. An equal
     /// cancellation counts as well.
     fn is_behind(&self, error: &io::Error) -> bool {
-        // An error of the application's may have no end of causes.
-        const DEEPEST: usize = 64;
         let reason = cancelled(&self.0);
         let matches = |error: &(dyn Error + 'static)| {
             error
@@ -607,13 +615,13 @@ impl Failure {
         let mut next: Option<&(dyn Error + 'static)> = Some(error);
         // The session's error is at depth zero. Its stream error is
         // identified by its payload, even at the last allowed depth.
-        for depth in 0..=DEEPEST {
+        for depth in 0..=DEEPEST_CAUSE {
             let Some(error) = next else { break };
             let payload = error.downcast_ref().and_then(io::Error::get_ref);
             if matches(error) || payload.is_some_and(|inner| matches(inner)) {
                 return true;
             }
-            if depth == DEEPEST {
+            if depth == DEEPEST_CAUSE {
                 break;
             }
             // Neither of these names what it holds as its source.
@@ -700,6 +708,7 @@ impl Pump {
         };
         let mut progress = false;
         let mut failed = false;
+        let mut errors = None;
         let state = loop {
             let now = outbox.now();
             let mut state = outbox.lock();
@@ -744,12 +753,15 @@ impl Pump {
                 }
                 Err(error) => error,
             };
-            (failed, _) = outbox.record(&mut state, error, now);
+            let (first, counts, lost) = outbox.record(&mut state, error, now);
+            failed = first;
+            errors = Some((counts, lost));
             break state;
         };
         // Before anybody can start the next one.
         self.done = true;
         let after = settle(&outbox, state);
+        let_go(errors);
         if failed {
             outbox.end();
         }
@@ -762,7 +774,7 @@ impl Pump {
 }
 
 /// There is no pump any more. Returns the connection that waits for that.
-fn settle(outbox: &Outbox, mut state: MutexGuard<'_, State>) -> Option<Job> {
+fn settle(outbox: &Outbox, mut state: RankedGuard<'_, State>) -> Option<Job> {
     state.pumping = false;
     // An idle connection keeps no memory for it.
     state.queue = VecDeque::new();

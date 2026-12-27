@@ -8,6 +8,7 @@
 
 use super::Config;
 use super::error::ConnErrorKind;
+use crate::tuning::{MAX_UPDATES, UPDATES_PER_KIB};
 
 /// Proof that what a frame costs was decided. Pay before the frame changes
 /// anything: a frame that is not paid for ends the connection, or for a reset
@@ -65,12 +66,6 @@ impl Budget {
         left.is_some()
     }
 }
-
-/// Window updates earned by each KiB of `DATA` sent: one for the stream and one
-/// for the connection.
-const UPDATES_PER_KIB: u32 = 2;
-/// Both windows given back for 16 MiB, a KiB at a time.
-const MAX_UPDATES: u32 = UPDATES_PER_KIB * 16 * 1024;
 
 /// The accounts of one connection.
 #[derive(Debug)]

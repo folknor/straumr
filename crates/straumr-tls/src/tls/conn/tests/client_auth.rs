@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_dates::validity;
 use crate::tls::refusal::expect::*;
 
 /// mTLS with RSA client certificates: the client signs its
@@ -13,12 +14,9 @@ fn rsa_client_certificates_under_mtls() {
     use crate::tls::opts::EngineIdentity;
 
     let client_key = rsa_test_key_b();
-    let boxed = RsaPrivateKey::from_pkcs1_der(&client_key.to_pkcs1_der()).unwrap();
+    let boxed = client_key.clone();
     let name = DistinguishedName::common_name("mtls-rsa-client");
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let rsae_cert = Certificate::self_signed(&client_key, &name, &validity, 1, false).unwrap();
     let pss384_cert = Certificate::self_signed_general(
         &CertSigner::RsaPss(&boxed, straumr_crypto::hash::HashId::Sha384),
@@ -77,10 +75,7 @@ fn mtls_required_round_trip() {
     // leaf is self-signed, so the leaf IS the trust anchor).
     let client_key = crate::test_util::p384_key(b"mtls-client-key");
     let client_name = DistinguishedName::common_name("mtls-client");
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let client_cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&client_key),
         &client_name,
@@ -152,10 +147,7 @@ fn mtls_rejects_untrusted_client() {
     let trusted_cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&trusted_key),
         &DistinguishedName::common_name("trusted-root"),
-        &Validity::new(
-            Time::utc(2024, 1, 1, 0, 0, 0),
-            Time::utc(2034, 1, 1, 0, 0, 0),
-        ),
+        &validity(),
         1,
         false,
         &["trusted-root"],
@@ -167,10 +159,7 @@ fn mtls_rejects_untrusted_client() {
     let untrusted_cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&untrusted_key),
         &DistinguishedName::common_name("untrusted"),
-        &Validity::new(
-            Time::utc(2024, 1, 1, 0, 0, 0),
-            Time::utc(2034, 1, 1, 0, 0, 0),
-        ),
+        &validity(),
         1,
         false,
         &["untrusted"],
@@ -276,10 +265,7 @@ fn tls12_mtls_required_roundtrip() {
     // Build a self-signed P-384 client cert.
     let client_key = crate::test_util::p384_key(b"mtls12-client-key");
     let client_name = DistinguishedName::common_name("mtls12-client");
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let client_cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&client_key),
         &client_name,
@@ -348,10 +334,7 @@ fn tls12_rsa_client_certificate_verify_falls_back_to_pkcs1() {
     let mut roots = RootCertStore::new();
     roots.add_der(server_cert_der).unwrap();
     let client_key = rsa_test_key_b();
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let client_cert_der = Certificate::self_signed(
         &client_key,
         &DistinguishedName::common_name("pkcs1-client"),
@@ -362,7 +345,7 @@ fn tls12_rsa_client_certificate_verify_falls_back_to_pkcs1() {
     .unwrap()
     .to_der()
     .to_vec();
-    let boxed = RsaPrivateKey::from_pkcs1_der(&client_key.to_pkcs1_der()).unwrap();
+    let boxed = client_key.clone();
     let mut server_roots = RootCertStore::new();
     server_roots.add_der(client_cert_der.clone()).unwrap();
     let no_pss = SignaturePolicy::empty()
@@ -404,10 +387,7 @@ fn tls12_mtls_optional_with_cert() {
     roots.add_der(server_cert_der).unwrap();
 
     let client_key = crate::test_util::p384_key(b"mtls12-opt-c-key");
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let client_cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&client_key),
         &DistinguishedName::common_name("mtls12-opt"),
@@ -603,12 +583,9 @@ fn server_rejects_client_cert_verify_under_the_wrong_rsa_pss_family() {
     use crate::x509::CertSigner;
 
     let client_key = crate::test_util::rsa_test_key_b();
-    let boxed = RsaPrivateKey::from_pkcs1_der(&client_key.to_pkcs1_der()).unwrap();
+    let boxed = client_key.clone();
     let name = DistinguishedName::common_name("pss-family-client");
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let rsae_cert = Certificate::self_signed(&client_key, &name, &validity, 1, false)
         .unwrap()
         .to_der()

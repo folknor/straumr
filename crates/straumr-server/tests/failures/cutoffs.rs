@@ -102,7 +102,7 @@ fn a_tokio_server_that_is_dropped_says_that_it_ends() {
         });
         let (tx, events) = mpsc::sync_channel(8);
         let mut server = runtime::Server::new(app).with_events(tx);
-        server.admission.drain_timeout = TIME;
+        server.admission.drain_timeout = BEYOND;
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -355,7 +355,7 @@ fn an_upload_that_is_cut_off_names_what_was_waited_for() {
                 let serving = tokio::spawn(server.tcp_with(listener, stopped, accept));
                 let mut until = async |mark| {
                     let come = async { while seen.recv().await.unwrap() != mark {} };
-                    let come = tokio::time::timeout(TIME, come).await;
+                    let come = tokio::time::timeout(patience(), come).await;
                     come.unwrap_or_else(|_| panic!("{at}: no {mark:?}"));
                 };
                 peer.write_all(head(path, field).as_bytes()).unwrap();
@@ -452,10 +452,10 @@ fn a_blocking_server_says_why_it_has_cut_off_what_is_left() {
         let (tx, events) = mpsc::sync_channel(8);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut peer = connect(listener.local_addr().unwrap());
-        let drain = if cut == Cut::Expired { SHORT } else { 6 * TIME };
+        let drain = if cut == Cut::Expired { SHORT } else { BEYOND };
         let hold = move || {
             entered.send(()).unwrap();
-            held.lock().unwrap().recv_timeout(TIME).unwrap();
+            held.lock().unwrap().recv_timeout(patience()).unwrap();
         };
         let (stop, serving) = if web {
             let mut app = App::default();
@@ -501,7 +501,7 @@ fn a_blocking_server_says_why_it_has_cut_off_what_is_left() {
             b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n",
         )
         .unwrap();
-        running.recv_timeout(TIME).expect(&at);
+        running.recv_timeout(patience()).expect(&at);
         PANIC.store(cut == Cut::Unwound, Ordering::SeqCst);
         stop.shutdown();
         if cut == Cut::Aborted {
@@ -536,6 +536,6 @@ fn a_blocking_server_says_why_it_has_cut_off_what_is_left() {
             Cancelled::Forced
         };
         assert_eq!(failed[0].1, FailureCause::Cancelled(reason), "{at}");
-        assert_eq!(stop.wait(TIME), 0, "{at}");
+        assert_eq!(stop.wait(patience()), 0, "{at}");
     }
 }

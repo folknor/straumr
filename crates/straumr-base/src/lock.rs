@@ -1,3 +1,5 @@
+#[cfg(debug_assertions)]
+use std::any::TypeId;
 use std::{
     fmt,
     marker::PhantomData,
@@ -56,18 +58,68 @@ impl<T: ?Sized + fmt::Debug> fmt::Debug for Lock<T> {
     }
 }
 
+/// The locks of one crate, by the type that [`lock_classes!`](crate::lock_classes) makes for it.
+pub trait Locks: 'static {
+    /// The name of the crate.
+    const OF: &'static str;
+}
+
 /// A class of locks, and which others a thread may hold when it takes one of this class. A crate
-/// declares all of its classes in one place.
+/// declares all of its classes in one place, with [`lock_classes!`](crate::lock_classes).
 pub trait Rank {
+    /// The crate, whose classes alone can be held.
+    type Of: Locks;
     const NAME: &'static str;
-    /// One bit, that of no other class in the process. Its number is in the message about a
-    /// violation. Only straumr-http has classes, and nothing compares them with those of a second
-    /// crate: that would need one list for both.
+    /// One bit, that of no other class of the crate.
     const BIT: u32;
     /// The bits of all classes of which one may be held, not only of the last that was taken. They
     /// are all lower than [`Self::BIT`], so no order that is declared has a cycle, and nobody
     /// takes two locks of one class.
     const UNDER: u32;
+}
+
+/// Declares all locks of a crate, in its `locks.rs`: a class for each, the type of the lock, and
+/// all classes of which one may be held when it is taken. Those come first.
+///
+/// That list is what the crate does, and not all that would be free of a deadlock: a new way to
+/// take two locks at a time is to be thought about, and written down there. A lock of another
+/// crate cannot be on it, so nobody calls what takes one with a lock held.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! lock_classes {
+    ($($(#[$about:meta])* $class:ident: $lock:ident
+        under [$($(#[$held_if:meta])* $held:ident),*];)*) => {
+        /// For a bit that no other class has.
+        #[derive(Clone, Copy)]
+        enum Number {
+            $($(#[$about])* $class,)*
+        }
+        /// All of these together.
+        pub(crate) enum Own {}
+        impl $crate::Locks for Own {
+            const OF: &'static str = env!("CARGO_PKG_NAME");
+        }
+        $(
+            $(#[$about])*
+            pub(crate) enum $class {}
+            $(#[$about])*
+            impl $crate::Rank for $class {
+                type Of = Own;
+                const NAME: &'static str = stringify!($class);
+                const BIT: u32 = 1 << Number::$class as u32;
+                const UNDER: u32 = {
+                    let bits = 0;
+                    $(
+                        $(#[$held_if])*
+                        let bits = bits | <$held as $crate::Rank>::BIT;
+                    )*
+                    bits
+                };
+            }
+            $(#[$about])*
+            pub(crate) type $lock<T> = $crate::Ranked<T, $class>;
+        )*
+    };
 }
 
 /// A [`Lock`] with a place in the order in which locks are taken.
@@ -100,20 +152,21 @@ impl<T, R: Rank> Ranked<T, R> {
 
     #[track_caller]
     pub fn lock(&self) -> RankedGuard<'_, T> {
-        order::check(R::NAME, !R::UNDER);
+        order::check::<R>();
         RankedGuard {
             guard: self.lock.lock(),
-            _entered: Entered::new(R::BIT),
+            entered: Entered::new::<R>(),
         }
     }
 
-    /// `None` if somebody has it. The order is the same as for [`Self::lock`].
+    /// `None` if somebody has it. The order is the same as for [`Self::lock`], so this thread must
+    /// not be the one.
     #[track_caller]
     pub fn try_lock(&self) -> Option<RankedGuard<'_, T>> {
-        order::check(R::NAME, !R::UNDER);
+        order::check::<R>();
         Some(RankedGuard {
             guard: self.lock.try_lock()?,
-            _entered: Entered::new(R::BIT),
+            entered: Entered::new::<R>(),
         })
     }
 }
@@ -128,7 +181,7 @@ impl<T: Default, R: Rank> Default for Ranked<T, R> {
 pub struct RankedGuard<'a, T> {
     // Before the entry: the lock is free by the time that it counts as free.
     guard: MutexGuard<'a, T>,
-    _entered: Entered,
+    entered: Entered,
 }
 
 impl<T> Deref for RankedGuard<'_, T> {
@@ -144,12 +197,13 @@ impl<T> DerefMut for RankedGuard<'_, T> {
     }
 }
 
-/// Code of others is about to run: a waker, a reader, a connector, or the drop of any of them or
-/// of an error's cause. It can do anything, also come back for a lock that this thread holds. So
-/// this ends the process if that is a [`Ranked`] one, with debug assertions.
+/// Code of others is about to run: a waker, a clock, a logger, a reader, a connector, or the drop
+/// of any of them or of an error's cause. It can do anything, also come back for a lock that this
+/// thread holds. So this ends the process if that is a [`Ranked`] one of any crate, with debug
+/// assertions.
 #[track_caller]
 pub fn nothing_locked() {
-    order::check("code of others", u32::MAX);
+    order::nothing();
 }
 
 /// That a lock is held, until this is dropped, in whatever order.
@@ -160,54 +214,105 @@ struct Entered {
 
 #[cfg(debug_assertions)]
 impl Entered {
-    fn new(bit: u32) -> Self {
-        order::HELD.set(order::HELD.get() | bit);
-        Self { bit }
+    fn new<R: Rank>() -> Self {
+        order::HELD.with(|held| {
+            held.bits.set(held.bits.get() | R::BIT);
+            held.of.set((TypeId::of::<R::Of>, R::Of::OF));
+            held.names[R::BIT.trailing_zeros() as usize].set(R::NAME);
+        });
+        Self { bit: R::BIT }
+    }
+
+    /// The thread is about to sleep, and nobody gets what else it holds meanwhile.
+    #[track_caller]
+    fn alone(&self) {
+        order::HELD.with(|held| {
+            if held.bits.get() != self.bit {
+                order::violated("a wait", held);
+            }
+        });
     }
 }
 
 #[cfg(debug_assertions)]
 impl Drop for Entered {
     fn drop(&mut self) {
-        order::HELD.set(order::HELD.get() & !self.bit);
+        order::HELD.with(|held| held.bits.set(held.bits.get() & !self.bit));
     }
 }
 
 #[cfg(not(debug_assertions))]
 impl Entered {
-    fn new(_: u32) -> Self {
+    fn new<R: Rank>() -> Self {
         Self {}
     }
+    fn alone(&self) {}
 }
 
 #[cfg(debug_assertions)]
 mod order {
-    use std::{backtrace::Backtrace, cell::Cell, io::Write, panic::Location, process::abort};
+    use super::{Locks, Rank};
+    use std::{
+        any::TypeId, backtrace::Backtrace, cell::Cell, io::Write, panic::Location, process::abort,
+    };
+
+    /// What tells a crate from others, and its name.
+    type Of = (fn() -> TypeId, &'static str);
+
+    /// What a thread holds. All of it is of one crate, as nothing else can be taken with it.
+    pub(super) struct Held {
+        /// Of the classes.
+        pub bits: Cell<u32>,
+        /// The crate of these, if there are any.
+        pub of: Cell<Of>,
+        /// Where a bit is set, the name of the class.
+        pub names: [Cell<&'static str>; u32::BITS as usize],
+    }
 
     thread_local! {
-        /// The bits of the classes of which this thread holds a lock.
-        pub(super) static HELD: Cell<u32> = const { Cell::new(0) };
+        /// Without a drop, so that it is there for the drops of other such values.
+        pub(super) static HELD: Held = const {
+            Held {
+                bits: Cell::new(0),
+                of: Cell::new((TypeId::of::<()>, "")),
+                names: [const { Cell::new("") }; u32::BITS as usize],
+            }
+        };
     }
 
     #[track_caller]
-    pub(super) fn check(next: &str, forbidden: u32) {
-        let held = HELD.get();
-        if held & forbidden != 0 {
-            violated(next, held);
-        }
+    pub(super) fn check<R: Rank>() {
+        HELD.with(|held| {
+            let bits = held.bits.get();
+            if bits & !R::UNDER != 0 || bits != 0 && held.of.get().0() != TypeId::of::<R::Of>() {
+                violated(&format!("{} of {}", R::NAME, R::Of::OF), held);
+            }
+        });
+    }
+
+    #[track_caller]
+    pub(super) fn nothing() {
+        HELD.with(|held| {
+            if held.bits.get() != 0 {
+                violated("code of others", held);
+            }
+        });
     }
 
     /// The message is only an attempt. No panic hook, logger or observer is asked, which are code
     /// of others too, but somebody can have standard error locked.
     #[cold]
     #[track_caller]
-    fn violated(next: &str, held: u32) -> ! {
-        let held: Vec<u32> = (0..u32::BITS).filter(|n| held >> n & 1 == 1).collect();
+    pub(super) fn violated(next: &str, held: &Held) -> ! {
+        let bits = held.bits.get();
+        let names = held.names.iter().enumerate();
+        let names: Vec<_> = names
+            .filter(|(n, _)| bits >> n & 1 == 1)
+            .map(|(_, name)| name.get())
+            .collect();
+        let (names, of) = (names.join(", "), held.of.get().1);
         let mut out = std::io::stderr();
-        let _told = writeln!(
-            out,
-            "straumr: {next} with locks of the classes {held:?} held"
-        );
+        let _told = writeln!(out, "straumr: {next} with a lock held: {names} of {of}");
         let _told = writeln!(out, "at {}", Location::caller());
         let _told = writeln!(out, "{}", Backtrace::force_capture());
         abort()
@@ -216,10 +321,11 @@ mod order {
 
 #[cfg(not(debug_assertions))]
 mod order {
-    pub(super) fn check(_: &str, _: u32) {}
+    pub(super) fn check<R: super::Rank>() {}
+    pub(super) fn nothing() {}
 }
 
-/// The condition variable for a [`Lock`].
+/// The condition variable for a [`Ranked`]. That one is all that the thread may hold as it waits.
 #[derive(Debug, Default)]
 pub struct Signal(Condvar);
 
@@ -236,30 +342,42 @@ impl Signal {
         self.0.notify_all();
     }
 
-    pub fn wait<'a, T>(&self, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
-        self.0.wait(guard).unwrap_or_else(PoisonError::into_inner)
+    #[track_caller]
+    pub fn wait<'a, T>(&self, held: RankedGuard<'a, T>) -> RankedGuard<'a, T> {
+        let RankedGuard { guard, entered } = held;
+        entered.alone();
+        let guard = self.0.wait(guard).unwrap_or_else(PoisonError::into_inner);
+        RankedGuard { guard, entered }
     }
 
+    #[track_caller]
     pub fn wait_timeout<'a, T>(
         &self,
-        guard: MutexGuard<'a, T>,
+        held: RankedGuard<'a, T>,
         timeout: Duration,
-    ) -> (MutexGuard<'a, T>, WaitTimeoutResult) {
-        self.0
-            .wait_timeout(guard, timeout)
-            .unwrap_or_else(PoisonError::into_inner)
+    ) -> (RankedGuard<'a, T>, WaitTimeoutResult) {
+        let RankedGuard { guard, entered } = held;
+        entered.alone();
+        let waited = self.0.wait_timeout(guard, timeout);
+        let (guard, over) = waited.unwrap_or_else(PoisonError::into_inner);
+        (RankedGuard { guard, entered }, over)
     }
 
-    /// Wait while `condition` holds, for `timeout` at most.
+    /// Wait while `condition` holds, for `timeout` at most. It is asked with the lock held.
+    #[track_caller]
     pub fn wait_timeout_while<'a, T>(
         &self,
-        guard: MutexGuard<'a, T>,
+        held: RankedGuard<'a, T>,
         timeout: Duration,
         condition: impl FnMut(&mut T) -> bool,
-    ) -> (MutexGuard<'a, T>, WaitTimeoutResult) {
-        self.0
+    ) -> (RankedGuard<'a, T>, WaitTimeoutResult) {
+        let RankedGuard { guard, entered } = held;
+        entered.alone();
+        let (guard, over) = self
+            .0
             .wait_timeout_while(guard, timeout, condition)
-            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner);
+        (RankedGuard { guard, entered }, over)
     }
 }
 
@@ -280,6 +398,11 @@ mod tests {
         .unwrap_err();
         assert!(lock.0.is_poisoned());
         lock
+    }
+
+    fn ranked(lock: Lock<u8>) -> OuterLock<u8> {
+        let rank = PhantomData;
+        Ranked { lock, rank }
     }
 
     #[test]
@@ -303,28 +426,26 @@ mod tests {
         }
     }
 
-    struct Outer;
-    impl Rank for Outer {
-        const NAME: &'static str = "outer";
-        const BIT: u32 = 1;
-        const UNDER: u32 = 0;
+    /// Their bits are those of the ones that the tests have.
+    mod other {
+        crate::lock_classes! {
+            /// Of another crate.
+            Stranger: StrangerLock under [];
+        }
     }
-    struct Inner;
-    impl Rank for Inner {
-        const NAME: &'static str = "inner";
-        const BIT: u32 = 2;
-        const UNDER: u32 = Outer::BIT;
+    use other::StrangerLock;
+    crate::lock_classes! {
+        /// The first.
+        Outer: OuterLock under [];
+        /// The second.
+        Inner: InnerLock under [Outer];
+        /// Under nothing, though it comes after the others.
+        Alone: AloneLock under [];
     }
-    /// Under nothing, though it comes after the others.
-    struct Alone;
-    impl Rank for Alone {
-        const NAME: &'static str = "alone";
-        const BIT: u32 = 4;
-        const UNDER: u32 = 0;
-    }
-    static OUTER: Ranked<u8, Outer> = Ranked::new(1);
-    static INNER: Ranked<u8, Inner> = Ranked::new(2);
-    static ALONE: Ranked<u8, Alone> = Ranked::new(3);
+    static OUTER: OuterLock<u8> = Ranked::new(1);
+    static INNER: InnerLock<u8> = Ranked::new(2);
+    static ALONE: AloneLock<u8> = Ranked::new(3);
+    static STRANGER: StrangerLock<u8> = Ranked::new(4);
 
     #[test]
     fn locks_that_are_taken_in_order_can_be_let_go_in_any() {
@@ -360,42 +481,59 @@ mod tests {
                 drop(OUTER.lock());
             });
         });
-        assert_eq!(Ranked::<u8, Outer>::default().into_inner(), 0);
+        assert_eq!(OuterLock::<u8>::default().into_inner(), 0);
     }
 
     /// What must not be done, each with what the message says of it.
     #[cfg(debug_assertions)]
-    const VIOLATIONS: [(&str, fn()); 8] = [
-        ("outer with locks of the classes [1]", || {
+    const VIOLATIONS: [(&str, &str, fn()); 12] = [
+        ("Outer of straumr-base", "Inner", || {
             let _inner = INNER.lock();
             drop(OUTER.lock());
         }),
-        ("outer with locks of the classes [0]", || {
+        ("Outer of straumr-base", "Outer", || {
             let _outer = OUTER.lock();
             drop(OUTER.try_lock());
         }),
-        ("alone with locks of the classes [0, 1]", || {
+        ("Alone of straumr-base", "Outer, Inner", || {
             let _both = (OUTER.lock(), INNER.lock());
             drop(ALONE.lock());
         }),
-        ("inner with locks of the classes [2]", || {
+        ("Inner of straumr-base", "Alone", || {
             let _alone = ALONE.lock();
             drop(INNER.lock());
         }),
-        ("code of others with locks of the classes [0]", || {
+        // Nobody could say that it may be, though its number would do.
+        ("Inner of straumr-base", "Stranger", || {
+            let _stranger = STRANGER.lock();
+            drop(INNER.lock());
+        }),
+        ("Stranger of straumr-base", "Inner", || {
+            let _inner = INNER.lock();
+            drop(STRANGER.lock());
+        }),
+        ("a wait", "Outer, Inner", || {
+            let _outer = OUTER.lock();
+            drop(Signal::new().wait_timeout(INNER.lock(), Duration::ZERO));
+        }),
+        ("code of others", "Stranger", || {
+            let _stranger = STRANGER.lock();
+            nothing_locked();
+        }),
+        ("code of others", "Outer", || {
             let _outer = OUTER.lock();
             crate::panics::discard(());
         }),
-        ("code of others with locks of the classes [1]", || {
+        ("code of others", "Inner", || {
             let value = crate::panics::Contained::new(());
             let _inner = INNER.lock();
             drop(value);
         }),
-        ("code of others with locks of the classes [0]", || {
+        ("code of others", "Outer", || {
             let _outer = OUTER.lock();
             crate::panics::wake(std::task::Waker::noop().clone());
         }),
-        ("code of others with locks of the classes [2]", || {
+        ("code of others", "Alone", || {
             let _alone = ALONE.lock();
             // Its drop is another case.
             std::mem::forget(crate::panics::CallerWaker::new(std::task::Waker::noop()));
@@ -406,7 +544,7 @@ mod tests {
     #[cfg(debug_assertions)]
     #[test]
     fn a_violation_ends_the_process() {
-        for (at, (says, _)) in VIOLATIONS.iter().enumerate() {
+        for (at, (next, held, _)) in VIOLATIONS.iter().enumerate() {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "lock::tests::the_child_violates_the_order"])
                 .args(["--ignored", "--nocapture"])
@@ -419,7 +557,9 @@ mod tests {
             let run = child.wait_with_output().unwrap();
             let err = String::from_utf8_lossy(&run.stderr);
             assert!(
-                err.contains(&format!("straumr: {says} held")),
+                err.contains(&format!(
+                    "straumr: {next} with a lock held: {held} of straumr-base\n"
+                )),
                 "{at}: {err}"
             );
             let out = String::from_utf8_lossy(&run.stdout);
@@ -437,14 +577,14 @@ mod tests {
         let at = std::io::read_to_string(std::io::stdin()).unwrap();
         // It has none if somebody runs all that is ignored.
         let Ok(at) = at.parse::<usize>() else { return };
-        let (_, violate) = VIOLATIONS[at];
+        let (.., violate) = VIOLATIONS[at];
         crate::panics::contain(violate);
     }
 
     #[test]
     fn a_wait_ends_as_well_after_a_panic() {
         let signal = Signal::new();
-        for lock in [Lock::new(2), poisoned()] {
+        for lock in [Lock::new(2), poisoned()].map(ranked) {
             let (value, over) = signal.wait_timeout(lock.lock(), Duration::ZERO);
             assert_eq!(*value, 2);
             assert!(over.timed_out());
@@ -453,7 +593,7 @@ mod tests {
             assert_eq!(*value, 2);
             assert!(!over.timed_out());
         }
-        let lock = poisoned();
+        let lock = ranked(poisoned());
         std::thread::scope(|scope| {
             let mut value = lock.lock();
             scope.spawn(|| {

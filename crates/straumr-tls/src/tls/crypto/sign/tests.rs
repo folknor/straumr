@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_dates::validity;
 use crate::x509::Certificate;
 use straumr_crypto::hash::{Digest, HashId, Sha256, Sha384};
 use straumr_test_support::from_hex_vec;
@@ -77,13 +78,11 @@ fn a_wrong_rsa_signature_is_not_handed_out() {
 fn every_server_key_type_round_trips_certificate_verify() {
     use straumr_crypto::ec::EcdsaPrivateKey;
     use straumr_crypto::keys::AnyPublicKey;
-    use straumr_crypto::rsa::RsaPrivateKey;
 
     let mut rng = crate::test_util::drbg(b"cv-all-keys", b"nonce");
     let content = certificate_verify_content(true, &[0x5a; 32]);
 
     let rsa = crate::test_util::rsa_test_key_a();
-    let rsa = RsaPrivateKey::from_pkcs1_der(&rsa.to_pkcs1_der()).unwrap();
     let p256 = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let p384 = EcdsaPrivateKey::try_generate(CurveId::P384, &mut rng).unwrap();
     let p521 = EcdsaPrivateKey::try_generate(CurveId::P521, &mut rng).unwrap();
@@ -247,12 +246,10 @@ fn every_server_key_type_round_trips_certificate_verify() {
 #[test]
 fn rsa_pss_scheme_families_are_tied_to_the_spki_form() {
     use straumr_crypto::keys::PssRestriction;
-    use straumr_crypto::rsa::RsaPrivateKey;
 
     let mut rng = crate::test_util::drbg(b"cv-pss-forms", b"nonce");
     let content = certificate_verify_content(true, &[0x5a; 32]);
     let rsa = crate::test_util::rsa_test_key_a();
-    let rsa = RsaPrivateKey::from_pkcs1_der(&rsa.to_pkcs1_der()).unwrap();
     let policy = SignaturePolicy::modern();
     let rsae_key = AnyPublicKey::Rsa(rsa.public_key().clone());
     let pss_any = AnyPublicKey::RsaPss(rsa.public_key().clone(), PssRestriction::Unrestricted);
@@ -366,17 +363,12 @@ fn rsa_pss_scheme_families_are_tied_to_the_spki_form() {
 /// restriction's digest.
 #[test]
 fn leaf_spki_form_binds_the_rsa_pss_family() {
-    use crate::x509::{CertSigner, DistinguishedName, Time, Validity};
+    use crate::x509::{CertSigner, DistinguishedName};
     use straumr_crypto::keys::PssRestriction;
-    use straumr_crypto::rsa::RsaPrivateKey;
 
     let rsa = crate::test_util::rsa_test_key_a();
-    let rsa = RsaPrivateKey::from_pkcs1_der(&rsa.to_pkcs1_der()).unwrap();
     let name = DistinguishedName::common_name("leaf.example");
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let rsae_leaf =
         Certificate::self_signed_general(&CertSigner::Rsa(&rsa), &name, &validity, 1, false, &[])
             .unwrap()
@@ -650,7 +642,6 @@ fn tls12_skips_schemes_a_small_key_cannot_sign() {
     };
     let offered = s(&[0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601]);
     let big = crate::test_util::rsa_test_key_a();
-    let big = RsaPrivateKey::from_pkcs1_der(&big.to_pkcs1_der()).unwrap();
     assert_eq!(
         choose(&big, &offered),
         Some(SignatureScheme::RSA_PSS_RSAE_SHA256)
@@ -696,7 +687,6 @@ fn tls12_rsa_scheme_prefers_pss_then_pkcs1() {
             .collect::<Vec<_>>()
     };
     let rsa = crate::test_util::rsa_test_key_a();
-    let rsa = RsaPrivateKey::from_pkcs1_der(&rsa.to_pkcs1_der()).unwrap();
     let signing_key = SigningKey::Rsa(rsa.clone());
     let choose = |offered: &[SignatureScheme]| {
         signing_key.negotiate(

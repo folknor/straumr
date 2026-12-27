@@ -300,6 +300,7 @@ fn an_acceptor_says_that_its_certificate_ages() {
 #[test]
 fn a_clock_that_fails_is_no_failure_of_the_acceptor() {
     struct Broken;
+    // own clock: its calendar panics.
     impl straumr_server::WallClock for Broken {
         fn unix(&self) -> Option<Duration> {
             panic!("test panic of a clock")

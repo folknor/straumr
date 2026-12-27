@@ -131,11 +131,13 @@ pub enum HttpFailure {
     Limit(HttpLimit),
     /// This host failed, and what the system said, if it was that.
     Local(Option<std::io::ErrorKind>),
-    /// TLS with the origin.
+    /// TLS with the origin of this connection, which is the server of the script if the connection
+    /// is for [fetching one](crate::ClientPurpose::PacScript).
     OriginTls(TlsCause),
     /// TLS with the proxy.
     ProxyTls(TlsCause),
-    /// TLS with the server of a PAC script.
+    /// TLS with the server of a PAC script, which this connection needed to find its proxy. The one
+    /// to that server has a number and a failure of its own.
     PacTls(TlsCause),
     /// The policy for TLS gave no session, and nothing was dialled.
     TlsSetup,

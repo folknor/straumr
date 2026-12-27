@@ -38,9 +38,10 @@ release:
   things none is left out because another one panicked. It also wraps the waker of a task for code
   that would not outlive its panic.
 - `Lock` and `Signal` are a mutex and a condition variable that a panic elsewhere does not turn
-  into a panic here. `Ranked` is a mutex with a place in the order in which locks are taken. In a
-  build with debug assertions, a lock that is taken out of order ends the process with a message
-  on standard error, and so does code of others that would run with one held.
+  into a panic here. `Ranked` is a mutex with a place in the order in which locks are taken, which each
+  crate declares for its own locks with `lock_classes!`. In a build with debug assertions, a lock
+  that is taken out of order, or with one of another crate held, ends the process with a message on
+  standard error, and so does code of others that would run with one held.
 - `wipe` overwrites memory with zeros by stores that the compiler cannot leave out.
   `straumr-crypto` has the types for secrets on top of it.
 - `base64` writes Base64 into whatever the caller has for it, and reads the canonical form alone.

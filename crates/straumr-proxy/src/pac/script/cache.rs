@@ -12,7 +12,6 @@ use crate::{
     work::{Allowance, Flight, Runner},
 };
 use std::{collections::HashMap, sync::Arc, time::Duration};
-use straumr_base::Lock;
 use straumr_http::Cutoff;
 
 /// What became of a source, and at which candidate if it was searched for.
@@ -120,7 +119,7 @@ impl Loaded {
 }
 type CachedScript = Arc<Flight<Judged>>;
 pub(in crate::pac) struct Cache {
-    entries: Lock<HashMap<Source, CachedScript>>,
+    entries: crate::locks::ScriptsLock<HashMap<Source, CachedScript>>,
     /// Of each script.
     runtime: Runtime,
     script_ttl: Duration,
@@ -143,7 +142,7 @@ impl Cache {
             failure_ttl,
         } = tuning;
         Self {
-            entries: Lock::default(),
+            entries: crate::locks::ScriptsLock::default(),
             runtime: Runtime {
                 clock,
                 tuning: script,

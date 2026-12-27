@@ -708,7 +708,7 @@ fn openssl_staples_for_the_whole_chain() {
     use straumr_tls::tls::{Error, RootCertStore};
     use straumr_tls::x509::{
         CertSigner, Certificate, DistinguishedName, Extension, GeneralName, OcspResponseBuilder,
-        Time, Validity, extension,
+        Time, extension,
     };
     let key = || EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
     let (root_key, middle_key, leaf_key) = (key(), key(), key());
@@ -717,8 +717,8 @@ fn openssl_staples_for_the_whole_chain() {
     let root_name = DistinguishedName::common_name("stapling root");
     let middle_name = DistinguishedName::common_name("stapling middle");
     let leaf_name = DistinguishedName::common_name("localhost");
-    let until = Time::utc(2045, 1, 1, 0, 0, 0);
-    let validity = Validity::new(Time::utc(2024, 1, 1, 0, 0, 0), until);
+    let validity = support::dates::validity();
+    let until = validity.not_after;
     let root = Certificate::self_signed_general(&root_signer, &root_name, &validity, 1, true, &[])
         .unwrap();
     let issue = |signer: &CertSigner<'_>,

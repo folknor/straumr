@@ -32,13 +32,12 @@ pub fn pass_on(events: Vec<Event>) -> Vec<Event> {
 
 #[cfg(feature = "observer")]
 mod held {
-    use crate::Event;
+    use crate::{Event, locks::GatheredLock};
     use std::{cell::RefCell, sync::Arc};
-    use straumr_base::Lock;
 
     struct Scope {
         /// `None` once the work is over.
-        events: Lock<Option<Vec<Event>>>,
+        events: GatheredLock<Option<Vec<Event>>>,
         /// The one that this began in. It gets what comes after the end of this.
         outer: Option<Arc<Self>>,
     }
@@ -87,7 +86,7 @@ mod held {
     /// others that can panic as well, which ends the process.
     pub fn gather<T>(work: impl FnOnce() -> T) -> (T, Vec<Event>) {
         let open = Open(Arc::new(Scope {
-            events: Lock::new(Some(Vec::new())),
+            events: GatheredLock::new(Some(Vec::new())),
             outer: current(),
         }));
         let result = {

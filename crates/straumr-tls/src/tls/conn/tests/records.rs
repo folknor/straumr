@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_dates::validity;
 
 /// RFC 8449 §4: the peer's `record_size_limit` bounds every protected
 /// record we send, handshake records included - not only application
@@ -800,13 +801,10 @@ fn tls12_client_rejects_handshake_fragment_spanning_ccs() {
 
     let key = rsa_test_key_a();
     let name = DistinguishedName::common_name("loopback.example");
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let cert = Certificate::rsa_server_cert(&key, &name, &validity, "loopback.example");
     let der = cert.to_der().to_vec();
-    let boxed = RsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
+    let boxed = key.clone();
     let server_config = ServerConfig12::with_rsa(alloc::vec![der.clone()], boxed);
     let mut roots = RootCertStore::new();
     roots.add_der(der).unwrap();
@@ -876,13 +874,10 @@ fn tls12_client_drops_application_data_received_before_finished() {
 
     let key = rsa_test_key_a();
     let name = DistinguishedName::common_name("loopback.example");
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let cert = Certificate::rsa_server_cert(&key, &name, &validity, "loopback.example");
     let der = cert.to_der().to_vec();
-    let boxed = RsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
+    let boxed = key.clone();
     let mut server_config = ServerConfig12::with_rsa(alloc::vec![der.clone()], boxed);
     server_config.options().key_log = Some(std::sync::Arc::<Capture>::clone(&capture));
     let mut roots = RootCertStore::new();
@@ -998,12 +993,9 @@ fn rsl_loopback(
 fn oversized_rsa_server12() -> (ServerConfig12, Vec<u8>) {
     use crate::x509::{Extension, GeneralName, extension};
     let key = rsa_test_key_a();
-    let boxed = RsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
+    let boxed = key.clone();
     let name = DistinguishedName::common_name("loopback.example");
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     // 20 000 bytes of padding as a DER OCTET STRING under a private
     // enterprise arc.
     let padding = alloc::vec![0x5au8; 20_000];

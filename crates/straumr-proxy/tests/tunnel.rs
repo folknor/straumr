@@ -38,12 +38,12 @@ fn resolver(routes: &[&str]) -> Resolver {
         .collect();
     Resolver::routes(routes)
 }
-const TEN: Duration = Duration::from_secs(10);
+const CONNECT_TIME: Duration = Duration::from_secs(10);
 fn through(routes: &[&str]) -> ProxyConnector {
-    ProxyConnector::new(resolver(routes)).with_timeout(TEN)
+    ProxyConnector::new(resolver(routes)).with_timeout(CONNECT_TIME)
 }
 fn through_on(clock: &Arc<HandClock>, routes: &[&str]) -> ProxyConnector {
-    ProxyConnector::new_with_clock(resolver(routes), clock.handle()).with_timeout(TEN)
+    ProxyConnector::new_with_clock(resolver(routes), clock.handle()).with_timeout(CONNECT_TIME)
 }
 /// Wakes the thread that polls, and says that it did.
 struct Woken(Thread, AtomicBool);
@@ -123,7 +123,7 @@ fn silent_after(hear: impl Fn(&mut Peer) + Send + Sync + 'static) -> (SocketAddr
 }
 type Asked = Arc<AtomicUsize>;
 fn whole_head(s: &mut Peer) {
-    assert!(head(s).ends_with(b"\r\n\r\n"));
+    assert!(head_so_far(s).ends_with(b"\r\n\r\n"));
 }
 /// The record with the ClientHello.
 fn client_hello(s: &mut Peer) {
@@ -308,7 +308,7 @@ fn failover() {
         let seen = std::sync::Arc::<_>::clone(&count);
         let addr = serve(move |mut s| {
             seen.fetch_add(1, SeqCst);
-            head(&mut s);
+            head_so_far(&mut s);
             drop(s.write_all(reply));
         });
         (format!("http://{addr}"), count)
@@ -374,7 +374,7 @@ fn a_proxy_that_is_down_goes_last_but_not_behind_direct() {
 fn bytes_after_the_reply_belong_to_the_tunnel() {
     const REPLY: &[u8] = b"HTTP/1.1 200 OK\r\n\r\nhello\nHTTP/1.1 407 No\r\n\r\n";
     let plain = serve(|mut s| {
-        head(&mut s);
+        head_so_far(&mut s);
         drop(s.write_all(REPLY));
         thread::sleep(Duration::from_millis(200));
     });
@@ -382,7 +382,7 @@ fn bytes_after_the_reply_belong_to_the_tunnel() {
     let secure = serve(move |s| {
         use straumr_proxy::straumr_tls::{TlsStream, tls::Connection};
         let mut s = TlsStream::new(s, Connection::server(&server)).unwrap();
-        head(&mut s);
+        head_so_far(&mut s);
         // One record, so the session decrypts all of it at once.
         s.write_all(REPLY).unwrap();
         s.close().unwrap();
@@ -496,7 +496,7 @@ fn a_failure_names_its_route_and_those_before_it() {
     let closed = ClosedPort::new();
     let gone = ClosedPort::new();
     let refusing = serve(|mut s| {
-        head(&mut s);
+        head_so_far(&mut s);
         drop(s.write_all(b"HTTP/1.1 403 No\r\n\r\n"));
     });
     let first = format!("http://u:hunter2@{}", closed.address());

@@ -5,35 +5,25 @@ use std::{
     net::{SocketAddr, TcpListener},
     sync::Arc,
     thread,
-    time::Duration,
 };
 use straumr_http::*;
-use straumr_test_support::Peer;
-use straumr_tls::{
-    tls::{
-        ClientAuth, ClientConfig, ClientPolicy, Connection, Error as TlsError, Identity,
-        ProtocolVersion, RootCertStore, ServerConfig, ServerPolicy, SigningKey, Trust,
-    },
-    x509::{Certificate, Time, Validity},
+use straumr_test_support::{Peer, patience, read_head};
+use straumr_test_tls::ServerCertificate;
+use straumr_tls::tls::{
+    ClientAuth, ClientConfig, ClientPolicy, Connection, Error as TlsError, Identity,
+    ProtocolVersion, RootCertStore, ServerConfig, ServerPolicy, Trust,
 };
 
 /// An identity, and the trust in it.
 fn identity() -> (Identity, RootCertStore) {
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2044, 1, 1, 0, 0, 0),
-    );
-    let (cert, key) = Certificate::loopback_server(&validity, &["localhost"]).unwrap();
-    let chain = vec![cert.to_der().to_vec()];
-    let mut roots = RootCertStore::new();
-    roots.add_der(chain[0].clone()).unwrap();
-    (Identity::new(chain, SigningKey::Ecdsa(key)).unwrap(), roots)
+    let own = ServerCertificate::loopback(&["localhost"]);
+    (own.identity(), own.roots())
 }
 fn serve(f: impl FnOnce(Peer) + Send + 'static) -> (SocketAddr, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let peer = thread::spawn(move || {
-        f(Peer::accept(&listener, Duration::from_secs(10)));
+        f(Peer::accept(&listener, patience()));
     });
     (address, peer)
 }
@@ -41,17 +31,12 @@ fn config(connector: impl Connector + 'static, address: SocketAddr) -> Config {
     Config {
         connector: Arc::new(connector),
         addresses: [("localhost".into(), address)].into(),
-        total_timeout: Duration::from_secs(10),
+        total_timeout: patience(),
         ..Config::default()
     }
 }
 fn answer(stream: &mut (impl Read + Write), reply: &str) {
-    let mut head = Vec::new();
-    while !head.ends_with(b"\r\n\r\n") {
-        let mut byte = [0];
-        stream.read_exact(&mut byte).unwrap();
-        head.push(byte[0]);
-    }
+    read_head(stream);
     stream.write_all(reply.as_bytes()).unwrap();
     stream.flush().unwrap();
 }

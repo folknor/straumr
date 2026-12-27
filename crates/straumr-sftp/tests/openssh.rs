@@ -391,7 +391,10 @@ fn unknown_and_changed_host_keys_are_refused() {
     // Standard error is read beside the session.
     let started = Instant::now();
     while ACCEPTED.load(Ordering::Relaxed) == 0 {
-        assert!(started.elapsed() < Duration::from_secs(10), "not reported");
+        assert!(
+            started.elapsed() < straumr_test_support::patience(),
+            "not reported"
+        );
         #[expect(
             clippy::disallowed_methods,
             reason = "wait for the stderr collector thread"

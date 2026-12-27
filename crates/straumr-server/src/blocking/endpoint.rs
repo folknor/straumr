@@ -433,10 +433,9 @@ impl Bell {
         }
     }
 
-    // Bound the batch so churn cannot delay accepting or servicing connections.
     pub(crate) fn drain(&self) {
-        let mut buf = [0; 64];
-        for _ in 0..64 {
+        let mut buf = [0; crate::tuning::WAKE_READ];
+        for _ in 0..crate::tuning::WAKE_READS {
             #[cfg(not(windows))]
             let event = self.0.recv(&mut buf);
             #[cfg(windows)]
@@ -545,7 +544,10 @@ pub(crate) fn fill(mut socket: &TcpStream) {
     let start = Instant::now();
     let mut quiet = start;
     loop {
-        assert!(start.elapsed() < Duration::from_secs(5), "it never fills");
+        assert!(
+            start.elapsed() < straumr_test_support::patience(),
+            "it never fills"
+        );
         let written = match socket.write(&[0; 1 << 16]) {
             Err(error) if full(&error) => socket.write(&[0]),
             result => result,
@@ -675,7 +677,7 @@ mod tests {
         assert_eq!((&socket).read(&mut [0]).unwrap(), 0);
         socket.shutdown(Shutdown::Write).unwrap();
         let mut socket = Socket::new(socket).unwrap();
-        let limit = Duration::from_secs(5);
+        let limit = straumr_test_support::patience();
         // Or macOS has refused nothing, and this shows nothing there.
         let lingers = socket2::SockRef::from(socket.get_ref()).linger().unwrap();
         assert_eq!(lingers.is_some(), cfg!(target_vendor = "apple"));
@@ -696,7 +698,7 @@ mod tests {
         let (peer, socket) = pair();
         let socket = Endpoint::Tcp(Arc::new(socket.0), Security::Plain);
         peer.shutdown(Shutdown::Write).unwrap();
-        let limit = Duration::from_secs(5);
+        let limit = straumr_test_support::patience();
         let within = move || {
             let end = crate::time::Deadline::after(Instant::now(), limit);
             move || crate::time::left(end, Instant::now())

@@ -3,11 +3,12 @@
 //! whole needs `std`. The engine itself does not.
 use super::*;
 use crate::signature_registry::SignatureScheme;
+use crate::test_dates::validity;
 use crate::tls::AlertDescription;
 use crate::tls::SupportedCipherSuite;
 use crate::tls::pair::{drive_pair, drive_until_error, try_drive_pair};
 use crate::tls::{ClientPolicy, ConfigError, Identity, Negotiated, ServerPolicy, Trust};
-use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
+use crate::x509::{CertSigner, Certificate, DistinguishedName, Time};
 use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 use straumr_crypto::hash::Sha256;
 use straumr_crypto::rng::HmacDrbg;
@@ -52,10 +53,7 @@ fn tls13_server_builder() -> super::super::ServerConfigBuilder {
     let mut rng = crate::test_util::drbg(b"tls13-conn-test", b"nonce");
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let name = DistinguishedName::common_name("tls.example");
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&key),
         &name,
@@ -93,10 +91,7 @@ fn auto_server_cfg() -> ServerConfig {
     let mut rng = crate::test_util::drbg(b"tls-auto-test", b"nonce");
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let name = DistinguishedName::common_name("tls.example");
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&key),
         &name,
@@ -153,10 +148,7 @@ fn refragment_handshake_record(rec: &[u8], chunk: usize) -> Vec<u8> {
 /// self-signed leaf for `tls.example` issued by `signer` over `key`.
 fn auto_server_cfg_with_key(signer: &CertSigner<'_>, key: crate::tls::SigningKey) -> ServerConfig {
     let name = DistinguishedName::common_name("tls.example");
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let cert =
         Certificate::self_signed_general(signer, &name, &validity, 1, false, &["tls.example"])
             .unwrap();
@@ -187,10 +179,7 @@ fn tls12_server_cfg() -> ServerConfig {
     let mut rng = crate::test_util::drbg(b"tls12-server-test", b"nonce");
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let name = DistinguishedName::common_name("tls.example");
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&key),
         &name,
@@ -220,10 +209,7 @@ fn ecdsa_identity(seed: &[u8], cn: &str) -> (EcdsaPrivateKey, Vec<u8>) {
     let mut kg = crate::test_util::drbg(seed, b"nonce");
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut kg).unwrap();
     let name = DistinguishedName::common_name(cn);
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&key),
         &name,

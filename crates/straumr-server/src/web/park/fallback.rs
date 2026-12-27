@@ -1,6 +1,7 @@
 //! Poll rebuilds the set for each wait, so its cost grows with parked connections.
 
-use super::{Bell, Duration, Endpoint, HashMap, Interest, Lock, io};
+use super::{Bell, Duration, Endpoint, HashMap, Interest, io};
+use crate::locks::WatchedLock;
 use rustix::event::{PollFd, PollFlags, poll};
 use std::collections::HashSet;
 use straumr_time::sockets::{PACE, READABLE, no_room_yet, timespec};
@@ -15,17 +16,17 @@ struct Set {
     waiting: bool,
 }
 pub(super) struct Sys {
-    set: Lock<Set>,
+    set: WatchedLock<Set>,
     bell: Bell,
 }
 impl Sys {
     pub fn new() -> io::Result<Self> {
         Ok(Self {
-            set: Lock::default(),
+            set: WatchedLock::default(),
             bell: Bell::new()?,
         })
     }
-    fn set(&self) -> std::sync::MutexGuard<'_, Set> {
+    fn set(&self) -> straumr_base::RankedGuard<'_, Set> {
         self.set.lock()
     }
     #[cfg(test)]

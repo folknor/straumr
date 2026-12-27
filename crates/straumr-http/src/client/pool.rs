@@ -298,7 +298,11 @@ impl DialTicket {
             Arc::clone(clock),
         )?;
         let mut origins = pool.lock();
-        let origin = origins.get_mut(&key).ok_or_else(|| Error::invariant())?;
+        let Some(origin) = origins.get_mut(&key) else {
+            // It is reported.
+            drop(origins);
+            return Err(Error::invariant());
+        };
         let waiting = origin.waiting(&route);
         let opened = entry.join(Arc::clone(&origin.idle_room), waiting, &pool.count);
         origin.connections.push(Connection {
@@ -321,18 +325,18 @@ impl DialTicket {
         Ok(reservation)
     }
 
-    /// The number that the connection has.
-    pub fn connection(&self) -> u64 {
-        self.slot.id()
+    pub fn connection(&self) -> ClientConnection {
+        self.slot.connection()
     }
 
     /// Whoever waits for this dial is given its failure too, unless that is only
     /// the end of the time that this request had, or may be: they have their own,
-    /// and go on to dial one after the other. The same error, with the number of the
-    /// connection, is returned for whoever's dial it was.
+    /// and go on to dial one after the other. The same error, with the
+    /// connection that it is about, is returned for whoever's dial it was.
     pub fn failed(self, error: Error) -> Error {
-        let error = error.of_dial(self.connection());
-        report!(error.dial_failed());
+        let connection = self.connection();
+        let error = error.of_dial(connection);
+        report!(error.dial_failed(connection));
         // Detach the failed gate first. All who have a spot there get this answer, even if
         // another dial begins or ends before they run. A later checkout gets a fresh gate.
         let mut waiting = Vec::new();
@@ -352,11 +356,12 @@ impl DialTicket {
 }
 
 impl Pool {
-    pub fn new(cfg: &Config) -> Arc<Self> {
+    /// All that it opens is for this `purpose`.
+    pub fn new(cfg: &Config, purpose: ClientPurpose) -> Arc<Self> {
         Arc::new(Self {
             origins: PoolLock::default(),
             count: Arc::default(),
-            slots: Slots::new(cfg.limits.connections),
+            slots: Slots::new(cfg.limits.connections, purpose),
             max_origins: cfg.limits.origins,
             max_connections_per_host: cfg.max_connections_per_host,
             max_idle: cfg.idle_pool.map_or(0, |p| p.max_per_host.get()),
@@ -406,7 +411,11 @@ impl Pool {
                 .map(|(k, _)| Arc::clone(k))
                 .ok_or_else(|| full(PoolLimit::Origins))?;
             // Dropping the connections makes room at once.
-            let removed = origins.remove(&victim).ok_or_else(Error::invariant)?;
+            let Some(removed) = origins.remove(&victim) else {
+                // It is reported.
+                drop(origins);
+                return Err(Error::invariant());
+            };
             *evicted = Some(removed.connections.len());
             for connection in removed.connections {
                 connection.entry.retire(Retirement::EvictedForOriginLimit);
@@ -493,10 +502,9 @@ impl Pool {
                         return Poll::Ready(match reused {
                             Some(reservation) => Ok(Checkout::Reused(reservation)),
                             None => {
-                                // Without a number no dial has failed: nobody is left to
+                                // Without a connection no dial has failed: nobody is left to
                                 // look after them.
-                                let connection = error.dial();
-                                if connection != 0 {
+                                if let Some(connection) = error.connection() {
                                     report!(Event::HttpDialFailureReused { connection });
                                 }
                                 Err(error)
@@ -518,7 +526,11 @@ impl Pool {
                     drop(origins);
                     continue;
                 }
-                let origin = origins.get(key).ok_or_else(|| Error::invariant())?;
+                let Some(origin) = origins.get(key) else {
+                    // It is reported.
+                    drop(origins);
+                    return Poll::Ready(Err(Error::invariant()));
+                };
                 if let Some(place) = origin.reserve(route, now, Claim::Waiter(&waiter)) {
                     return Poll::Ready(Ok(Checkout::Reused(place)));
                 }
@@ -614,7 +626,11 @@ impl Pool {
         now: Instant,
         mut origins: RankedGuard<'_, Origins>,
     ) -> Result<Checkout> {
-        let origin = origins.get_mut(key).ok_or_else(|| Error::invariant())?;
+        let Some(origin) = origins.get_mut(key) else {
+            // It is reported.
+            drop(origins);
+            return Err(Error::invariant());
+        };
         origin.prune();
         if let Some(reservation) = origin.reserve(route, now, Claim::Any) {
             return Ok(Checkout::Reused(reservation));

@@ -22,35 +22,24 @@ use straumr_proxy::{
     straumr_tls::{
         TlsStream,
         tls::{
-            CertificateVerifier, Connection, Identity, PeerCertificates, ProtocolVersion,
-            RootCertStore, ServerConfig, ServerPolicy, SigningKey, Step, Trust, VerifierError,
+            CertificateVerifier, Connection, PeerCertificates, ProtocolVersion, ServerConfig,
+            ServerPolicy, Step, Trust, VerifierError,
         },
-        x509::{Certificate, Time, Validity},
     },
 };
-use straumr_test_support::{HandClock, Peer};
-use support::{LIMIT, head};
+use straumr_test_support::{HandClock, Peer, patience};
+use straumr_test_tls::ServerCertificate;
+use support::head_so_far;
 
-const TEN: Duration = Duration::from_secs(10);
+const CONNECT_TIME: Duration = Duration::from_secs(10);
 const OPEN: &[u8] = b"HTTP/1.1 200 OK\r\n\r\n";
 const REFUSED: &[u8] = b"HTTP/1.1 403 No\r\nContent-Length: 0\r\n\r\n";
 const VERSIONS: [ProtocolVersion; 2] = [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3];
 
 fn identity(version: ProtocolVersion) -> (ServerConfig, TlsPolicy) {
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2044, 1, 1, 0, 0, 0),
-    );
-    let (cert, key) = Certificate::loopback_server(&validity, &["localhost"]).unwrap();
-    let chain = vec![cert.to_der().to_vec()];
-    let mut roots = RootCertStore::new();
-    roots.add_der(chain[0].clone()).unwrap();
-    let identity = Identity::new(chain, SigningKey::Ecdsa(key)).unwrap();
-    let config = ServerConfig::builder(ServerPolicy::public().versions(&[version]), identity);
-    (
-        config.build().unwrap(),
-        TlsPolicy::with_trust(Trust::roots(roots).unwrap()),
-    )
+    let own = ServerCertificate::loopback(&["localhost"]);
+    let config = ServerConfig::builder(ServerPolicy::public().versions(&[version]), own.identity());
+    (config.build().unwrap(), TlsPolicy::with_trust(own.trust()))
 }
 
 type Session = TlsStream<Peer>;
@@ -70,7 +59,7 @@ impl Watching {
         let (tx, ends) = mpsc::channel();
         thread::spawn(move || {
             for talk in talks {
-                let socket = Peer::accept_within(&listener, LIMIT);
+                let socket = Peer::accept_within(&listener, patience());
                 let mut session = TlsStream::new(socket, Connection::server(&server)).unwrap();
                 talk(&mut session);
                 let rest = session.read_to_end(&mut Vec::new());
@@ -90,15 +79,15 @@ impl Watching {
     fn through(&self, clock: &Arc<HandClock>) -> ProxyConnector {
         let route = Route::Proxy(Proxy::parse(&self.route).unwrap());
         ProxyConnector::new_with_clock(Resolver::routes(vec![route]), clock.handle())
-            .with_timeout(TEN)
+            .with_timeout(CONNECT_TIME)
             .with_proxy_tls(self.policy.clone())
     }
     fn announced(&self) -> bool {
-        self.ends.recv_timeout(LIMIT).unwrap()
+        self.ends.recv_timeout(patience()).unwrap()
     }
 }
 fn asked(session: &mut Session) {
-    assert!(head(session).ends_with(b"\r\n\r\n"));
+    assert!(head_so_far(session).ends_with(b"\r\n\r\n"));
 }
 fn origin() -> Target {
     Target::new("x", "o.test", 25).unwrap()
@@ -159,7 +148,7 @@ fn a_proxy_that_is_silent_until_the_time_is_up_is_told() {
             version,
             [Box::new(move |s| {
                 asked(s);
-                late.advance(TEN);
+                late.advance(CONNECT_TIME);
             })],
         );
         let error = why(block_on(silent.through(&clock).connect(&origin())));
@@ -222,7 +211,7 @@ fn a_blocking_close_without_room_goes_on_later() {
             [Box::new(move |s| {
                 asked(s);
                 s.write_all(OPEN).unwrap();
-                reads.recv_timeout(LIMIT).unwrap();
+                reads.recv_timeout(patience()).unwrap();
             })],
         );
         let c = watching.through(&clock);
@@ -241,7 +230,7 @@ fn a_blocking_close_without_room_goes_on_later() {
             assert_ne!(late.kind(), io::ErrorKind::WouldBlock);
         }
         go.send(()).unwrap();
-        tunnel.set_write_timeout(Some(LIMIT));
+        tunnel.set_write_timeout(Some(patience()));
         tunnel.close().unwrap();
         assert!(watching.announced());
     }
@@ -253,8 +242,8 @@ fn a_tunnel_without_tls_is_closed_for_writing() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let route = format!("http://{}", listener.local_addr().unwrap());
     let proxy = thread::spawn(move || {
-        let mut peer = Peer::accept_within(&listener, LIMIT);
-        assert!(head(&mut peer).ends_with(b"\r\n\r\n"));
+        let mut peer = Peer::accept_within(&listener, patience());
+        assert!(head_so_far(&mut peer).ends_with(b"\r\n\r\n"));
         peer.write_all(OPEN).unwrap();
         assert_eq!(peer.read_to_end(&mut Vec::new()).unwrap(), 0);
         peer.write_all(b"late").unwrap();
@@ -288,7 +277,7 @@ fn a_tunnel_without_tls_to_the_origin_is_given_up() {
     impl CertificateVerifier for Slips {
         fn verify(&self, _: &PeerCertificates<'_>) -> Result<(), VerifierError> {
             if let Some(clock) = &self.0 {
-                clock.slip(TEN);
+                clock.slip(CONNECT_TIME);
             }
             Ok(())
         }
@@ -309,7 +298,7 @@ fn a_tunnel_without_tls_to_the_origin_is_given_up() {
                     s.write_all(OPEN).unwrap();
                     if case == Case::Silent {
                         s.read_exact(&mut [0]).unwrap();
-                        late.advance(TEN);
+                        late.advance(CONNECT_TIME);
                         return;
                     }
                     let inner = TlsStream::new(&mut *s, Connection::server(&server));
@@ -532,7 +521,7 @@ fn whoever_gives_up_waits_for_nothing_and_wakes_nobody() {
                 let route = Route::Proxy(Proxy::parse("https://u:p@localhost").unwrap());
                 let routes = Resolver::routes(vec![route]);
                 let c = ProxyConnector::new_with_clock(routes, clock.handle())
-                    .with_timeout(TEN)
+                    .with_timeout(CONNECT_TIME)
                     .with_proxy_tls(policy)
                     .with_network(Arc::new(Lines(server, then, Arc::clone(&seen))));
                 let target = origin();
@@ -546,7 +535,7 @@ fn whoever_gives_up_waits_for_nothing_and_wakes_nobody() {
                 assert!(!seen.calls.lock().unwrap().is_empty(), "{case}: not asked");
                 seen.calls.lock().unwrap().clear();
                 if time_is_up {
-                    clock.advance(TEN);
+                    clock.advance(CONNECT_TIME);
                     let Poll::Ready(done) = connect.as_mut().poll(&mut cx) else {
                         panic!("{case}: it waits");
                     };

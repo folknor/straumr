@@ -1,7 +1,7 @@
 //! What the diagnostics are told of a search and of its routes.
 use crate::{ConnectError, DialTarget, Error, FailedRoute, Route, TimeLimit, socket::DialError};
 use std::{io, sync::Arc};
-use straumr_diagnostics::{Event, ProxyRoute, report};
+use straumr_diagnostics::{ClientConnection, Event, ProxyRoute, report};
 
 pub(super) fn selection_failure(error: Error, earlier: Option<Vec<FailedRoute>>) -> ConnectError {
     use crate::PacFailureCause as Pac;
@@ -39,7 +39,7 @@ pub(super) fn selection_failure(error: Error, earlier: Option<Vec<FailedRoute>>)
 }
 
 /// How an event names the route at `index`, for this connection.
-pub(super) fn place(connection: u64, routes: &[Route], index: usize) -> ProxyRoute {
+pub(super) fn place(connection: ClientConnection, routes: &[Route], index: usize) -> ProxyRoute {
     ProxyRoute {
         connection,
         index,

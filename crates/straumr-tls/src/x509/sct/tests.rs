@@ -1,17 +1,11 @@
 use super::*;
+use crate::test_dates::validity;
 use crate::test_util::rsa_test_key_a;
 use crate::x509::extension;
 use crate::x509::fault::{ExtensionsField, ExtensionsRule};
-use crate::x509::{CertSigner, Certificate, DistinguishedName, Extension, GeneralName, Validity};
+use crate::x509::{CertSigner, Certificate, DistinguishedName, Extension, GeneralName};
 use alloc::vec;
 use straumr_crypto::ec::EcdsaPrivateKey;
-
-fn validity() -> Validity {
-    Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    )
-}
 
 /// A test CT log: an ECDSA P-256 key we control plus the matching [`CtLog`]
 /// (SPKI + LogID).
@@ -77,7 +71,7 @@ fn standalone(sct: &Sct, leaf: &[u8], logs: &[CtLog], now: &Time) -> SctVerifica
 /// `(issuer, leaf)`.
 fn issue_issuer_and_leaf() -> (Certificate, Certificate) {
     let ca_key = rsa_test_key_a();
-    let ca_b = RsaPrivateKey::from_pkcs1_der(&ca_key.to_pkcs1_der()).unwrap();
+    let ca_b = ca_key.clone();
     let ca_name = DistinguishedName::common_name("CT Issuer");
     let leaf_name = DistinguishedName::common_name("ct.example");
     let issuer = Certificate::self_signed(&ca_key, &ca_name, &validity(), 1, true).unwrap();
@@ -96,8 +90,6 @@ fn issue_issuer_and_leaf() -> (Certificate, Certificate) {
     .unwrap();
     (issuer, leaf)
 }
-
-use straumr_crypto::rsa::RsaPrivateKey;
 
 #[test]
 fn sct_list_round_trip() {
@@ -511,7 +503,7 @@ fn duplicate_log_id_counts_once() {
     let (issuer, _leaf) = issue_issuer_and_leaf();
     let issuer_spki = issuer.spki_der().unwrap().to_vec();
     let ca_key = rsa_test_key_a();
-    let ca_b = RsaPrivateKey::from_pkcs1_der(&ca_key.to_pkcs1_der()).unwrap();
+    let ca_b = ca_key.clone();
     let ts = SIGNED_MS;
     let now = &Time::from_unix(SIGNED + 1);
 
@@ -641,7 +633,7 @@ fn embedded_precert_sct_accepts_and_rejects() {
     // THIS cert removes the SCT extension, recovering the same `tbs`.
     let list = serialize_sct_list(core::slice::from_ref(&sct)).unwrap();
     let ca_key = rsa_test_key_a();
-    let ca_b = RsaPrivateKey::from_pkcs1_der(&ca_key.to_pkcs1_der()).unwrap();
+    let ca_b = ca_key.clone();
     let leaf_with_sct = Certificate::issue_with_extensions(
         &CertSigner::Rsa(&ca_b),
         &DistinguishedName::common_name("CT Issuer"),
@@ -706,7 +698,7 @@ fn precert_reconstruction_strips_poison_and_sct() {
     // drop exactly poison + SCT and keep BC + SAN, and the result must
     // re-parse as a valid TBS prefix.
     let ca_key = rsa_test_key_a();
-    let ca_b = RsaPrivateKey::from_pkcs1_der(&ca_key.to_pkcs1_der()).unwrap();
+    let ca_b = ca_key.clone();
     let with_both = Certificate::issue_with_extensions(
         &CertSigner::Rsa(&ca_b),
         &DistinguishedName::common_name("CA"),

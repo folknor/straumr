@@ -7,9 +7,7 @@ use std::{
     task::{Context, Poll},
 };
 
-/// How many empty pieces are passed over before others get a turn. A stream may
-/// have nothing else, for ever.
-const EMPTY: usize = 32;
+use crate::tuning::web::EMPTY_PIECES;
 
 /// Reads the pieces one after the other, and asks for the next only once it has
 /// given out the one before.
@@ -48,7 +46,7 @@ where
             return Poll::Ready(Ok(0));
         }
         let mut passed = 0;
-        while passed < EMPTY {
+        while passed < EMPTY_PIECES {
             if let Some(chunk) = &this.chunk {
                 let rest = chunk.as_ref().get(this.at..).unwrap_or_default();
                 let n = rest.len().min(out.len());
@@ -138,7 +136,11 @@ mod tests {
                 self.0.fetch_add(1, Ordering::Relaxed);
             }
         }
-        for (empty, turns) in [(EMPTY - 1, 0), (EMPTY, 1), (2 * EMPTY, 2)] {
+        for (empty, turns) in [
+            (EMPTY_PIECES - 1, 0),
+            (EMPTY_PIECES, 1),
+            (2 * EMPTY_PIECES, 2),
+        ] {
             let pieces = std::iter::repeat_n("", empty).chain(["ready"]);
             let mut chunks = Chunks::new(stream::iter(pieces.map(Ok)));
             let count = Arc::new(Count(AtomicUsize::new(0)));

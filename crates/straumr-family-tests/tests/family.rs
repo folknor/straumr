@@ -12,7 +12,7 @@ use straumr_server::{
     tls::{Acceptor, Identity},
     web::{self, App, Reply},
 };
-use straumr_test_support::Peer;
+use straumr_test_support::{Peer, patience};
 use straumr_tls::{
     TlsConnector, TlsStream,
     tls::{self, Connection, RootCertStore},
@@ -20,7 +20,7 @@ use straumr_tls::{
 use straumr_ws as ws;
 
 mod common;
-use common::{LIMIT, accept_until, tunnel};
+use common::{accept_until, tunnel};
 static PAYLOAD: &[u8] = &[b'x'; 96 * 1024];
 
 fn ureq_agent(roots: RootCertStore) -> ureq::Agent {
@@ -128,8 +128,8 @@ fn blocking_origin() -> (SocketAddr, RootCertStore, thread::JoinHandle<()>) {
     let address = listener.local_addr().unwrap();
     let (acceptor, roots) = identity();
     let task = thread::spawn(move || {
-        let socket = accept_until(&listener, Instant::now() + LIMIT).unwrap();
-        let stream = acceptor.accept(socket, LIMIT).unwrap();
+        let socket = accept_until(&listener, Instant::now() + patience()).unwrap();
+        let stream = acceptor.accept(socket, patience()).unwrap();
         if let Some((mut up, state)) = web::serve_connection(
             stream,
             &app(),
@@ -139,8 +139,8 @@ fn blocking_origin() -> (SocketAddr, RootCertStore, thread::JoinHandle<()>) {
         )
         .unwrap()
         {
-            up.stream.set_read_timeout(LIMIT);
-            up.stream.set_write_timeout(LIMIT);
+            up.stream.set_read_timeout(patience());
+            up.stream.set_write_timeout(patience());
             let mut socket = ws::blocking::WebSocket::from_upgraded(
                 up.stream,
                 &up.leftover,
@@ -169,7 +169,7 @@ fn client_config(roots: RootCertStore, proxy: Option<SocketAddr>) -> http::Confi
     };
     http::Config {
         connector,
-        total_timeout: LIMIT,
+        total_timeout: patience(),
         ..http::Config::default()
     }
 }
@@ -226,7 +226,7 @@ fn family_blocking_streaming() {
 #[test]
 fn family_blocking_websocket_tls() {
     let (address, roots, server) = blocking_origin();
-    let socket = Peer::connect(address, LIMIT).into_timed();
+    let socket = Peer::connect(address, patience()).into_timed();
     let stream = TlsStream::new(socket, Connection::client(&client_tls(roots)).unwrap()).unwrap();
     let mut ws =
         ws::blocking::connect(stream, &format!("localhost:{}", address.port()), "/ws").unwrap();
@@ -262,7 +262,7 @@ mod asynchronous {
             http1
         };
         let task = tokio::spawn(async move {
-            timeout(LIMIT, async {
+            timeout(patience(), async {
                 let socket = listener.accept().await.unwrap().0;
                 let (stream, tls) = acceptor.accept_http2(socket).await.unwrap();
                 let info = web::ContextInfo {
@@ -350,7 +350,7 @@ mod asynchronous {
     #[tokio::test]
     async fn family_websocket_tls() {
         let (address, roots, server) = origin(Protocol::Http1).await;
-        timeout(LIMIT, async {
+        timeout(patience(), async {
             let socket = TcpStream::connect(address).await.unwrap();
             let stream =
                 TlsStream::new_async(socket, Connection::client(&client_tls(roots)).unwrap())
@@ -370,7 +370,7 @@ mod asynchronous {
 
     #[tokio::test]
     async fn family_https_listener_with_websocket_route() {
-        timeout(LIMIT, async {
+        timeout(patience(), async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let (acceptor, roots) = identity();
@@ -680,8 +680,8 @@ fn reply_once(
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let peer = thread::spawn(move || {
-        let socket = accept_until(&listener, Instant::now() + LIMIT).unwrap();
-        let mut socket = Peer::new(socket, LIMIT);
+        let socket = accept_until(&listener, Instant::now() + patience()).unwrap();
+        let mut socket = Peer::new(socket, patience());
         let mut input = BufReader::new(&mut socket);
         let mut request = String::new();
         while !request.ends_with("\r\n\r\n") {
@@ -736,7 +736,7 @@ fn client_consumes_server_framing() {
             bytes
         });
         let client = http::BlockingClient::new(http::Config {
-            total_timeout: LIMIT,
+            total_timeout: patience(),
             ..http::Config::default()
         });
         let response = client

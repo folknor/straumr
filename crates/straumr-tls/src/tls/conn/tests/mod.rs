@@ -1,5 +1,6 @@
 //! Engine loopbacks share deterministic identities and a bounded flight pump.
 use super::*;
+use crate::test_dates::validity;
 use crate::test_util::rsa_test_key_a;
 use crate::tls::codec::{
     CipherSuite, ClientHello, NamedGroup, ServerHello, extension as ext, handshake12::HelloRequest,
@@ -11,26 +12,22 @@ use crate::tls::{
     HandshakeMessage as Message, KeyShareRule, ProtocolFault, ProtocolVersion, RecordRule,
     RootCertStore, VersionFault,
 };
-use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
+use crate::x509::{CertSigner, Certificate, DistinguishedName, Time};
 use alloc::vec::Vec;
 use fixtures::{client_config, client_config12, fixture_time};
 use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 use straumr_crypto::hash::Sha256;
 use straumr_crypto::rng::{HmacDrbg, RngCore};
-use straumr_crypto::rsa::RsaPrivateKey;
 
 /// An RSA self-signed server config plus its certificate DER (for the
 /// client's trust store).
 fn rsa_server() -> (ServerConfig, Vec<u8>) {
     let key = rsa_test_key_a();
     let name = DistinguishedName::common_name("loopback.example");
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let cert = Certificate::rsa_server_cert(&key, &name, &validity, "loopback.example");
     let der = cert.to_der().to_vec();
-    let boxed = RsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
+    let boxed = key.clone();
     (ServerConfig::with_rsa(alloc::vec![der.clone()], boxed), der)
 }
 
@@ -59,10 +56,7 @@ fn p384_cert(seed: &[u8], name: &str) -> (Vec<u8>, EcdsaPrivateKey) {
     let cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&key),
         &DistinguishedName::common_name(name),
-        &Validity::new(
-            Time::utc(2024, 1, 1, 0, 0, 0),
-            Time::utc(2034, 1, 1, 0, 0, 0),
-        ),
+        &validity(),
         1,
         false,
         &[name],
@@ -126,13 +120,10 @@ fn run_with(server: (ServerConfig, Vec<u8>), suites: &[CipherSuite], groups: &[N
 fn rsa_server12() -> (ServerConfig12, Vec<u8>) {
     let key = rsa_test_key_a();
     let name = DistinguishedName::common_name("loopback.example");
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let cert = Certificate::rsa_server_cert(&key, &name, &validity, "loopback.example");
     let der = cert.to_der().to_vec();
-    let boxed = RsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
+    let boxed = key.clone();
     (
         ServerConfig12::with_rsa(alloc::vec![der.clone()], boxed),
         der,
@@ -144,10 +135,7 @@ fn ecdsa_server12() -> (ServerConfig12, Vec<u8>) {
     let mut rng = crate::test_util::drbg(b"loopback-ec12-key", b"nonce");
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let name = DistinguishedName::common_name("loopback.example");
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&key),
         &name,

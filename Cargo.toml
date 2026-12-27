@@ -56,6 +56,7 @@ straumr-server = { version = "=0.0.1", path = "crates/straumr-server", default-f
 straumr-sftp = { version = "=0.0.1", path = "crates/straumr-sftp", default-features = false }
 # Not published, so without a version: cargo then leaves it out of the packages.
 straumr-test-support = { path = "crates/straumr-test-support" }
+straumr-test-tls = { path = "crates/straumr-test-tls" }
 straumr-time = { version = "=0.0.1", path = "crates/straumr-time" }
 straumr-tls = { version = "=0.0.1", path = "crates/straumr-tls", default-features = false }
 straumr-ws = { version = "=0.0.1", path = "crates/straumr-ws", default-features = false }

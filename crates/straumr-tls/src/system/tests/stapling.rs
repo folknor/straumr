@@ -200,7 +200,7 @@ fn the_staples_of_a_path_share_one_allowance() {
 
     // One signature is left when the response has two certificates for its signer. The second
     // is no use, and that takes nothing from the limit.
-    let old = responder(&pki, &theirs, &years(2020, 2021));
+    let old = responder(&pki, &theirs, &long_past());
     let two = signed(good().delegated_responder_cert(old).embed(named));
     let sent = vec![der(&leaf); 33];
     let mut ocsp = vec![Some(delegated.clone()); 31];
@@ -278,7 +278,7 @@ fn a_revocation_counts_below_an_issuer_that_only_the_platform_reads() {
     let signer = CertSigner::MlDsa(&key);
     let name = Name::common_name("ml-dsa");
     let vet_below = |usage: Ku, change: &dyn Fn(&Certificate) -> Vec<u8>| {
-        let valid = years(2024, 2044);
+        let valid = validity();
         let extensions = [
             basic_constraints(true, None).unwrap(),
             key_usage(usage).unwrap(),
@@ -346,7 +346,7 @@ fn a_staple_that_is_passed_over_is_told() {
         signed.to_der().to_vec()
     };
     let current = || revoked(&leaf, now, None);
-    let expired = responder(&pki, &pki.ca, &years(2020, 2021));
+    let expired = responder(&pki, &pki.ca, &long_past());
     let month = |month| Time::utc(2026, month, 1, 0, 0, 0);
     let unknown = OcspCertStatus::Unknown;
     let unknown = OcspResponseBuilder::with_status(&leaf, &pki.middle, now, None, unknown).unwrap();

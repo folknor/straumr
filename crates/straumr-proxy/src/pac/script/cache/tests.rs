@@ -5,24 +5,18 @@ use futures_lite::future::{block_on, poll_once};
 use std::sync::Mutex;
 use std::thread;
 use std::time::Instant;
+use straumr_test_support::{HandClock, Server};
 
 mod discovery;
 mod execution;
 
 #[test]
 fn dns_releases_the_cache_before_calling_the_clock() {
-    /// It stands still, so the lookup has its answer however late its thread gets to run.
-    struct Checking(Instant);
-    impl straumr_http::Clock for Checking {
-        fn now(&self) -> Instant {
-            NAMES.with(|names| assert!(names.try_borrow_mut().is_ok()));
-            self.0
-        }
-        fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
-            Box::pin(std::future::pending())
-        }
-    }
-    let clock: Arc<dyn straumr_http::Clock> = Arc::new(Checking(crate::testing::monotonic_now()));
+    // It stands still, so the lookup has its answer however late its thread gets to run.
+    let clock = HandClock::asked(|_| {
+        NAMES.with(|names| assert!(names.try_borrow_mut().is_ok()));
+    })
+    .handle();
     let found = IpAddr::from([192, 0, 2, 1]);
     RUNTIME.set(Runtime {
         clock: Arc::clone(&clock),
@@ -32,33 +26,26 @@ fn dns_releases_the_cache_before_calling_the_clock() {
         }),
         ..Runtime::default()
     });
-    arm(Cutoff::after(clock, LONG), false);
+    arm(Cutoff::after(clock, SCRIPT_TIME), false);
     assert_eq!(resolve("office").unwrap(), [found]);
 }
 
 #[test]
 fn discovery_clock_is_called_outside_the_script_cache_lock() {
-    #[derive(Default)]
-    struct Checking(std::sync::OnceLock<std::sync::Weak<Cache>>);
-    impl straumr_http::Clock for Checking {
-        fn now(&self) -> Instant {
-            if let Some(cache) = self.0.get().and_then(std::sync::Weak::upgrade) {
-                assert!(cache.entries.try_lock().is_some());
-            }
-            crate::testing::monotonic_now()
+    let place = Arc::new(std::sync::OnceLock::<std::sync::Weak<Cache>>::new());
+    let looks = Arc::clone(&place);
+    let clock = HandClock::asked(move |_| {
+        if let Some(cache) = looks.get().and_then(std::sync::Weak::upgrade) {
+            assert!(cache.entries.try_lock().is_some());
         }
-        fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
-            Box::pin(std::future::pending())
-        }
-    }
-    let clock = Arc::new(Checking::default());
+    });
     let cache = Arc::new(Cache::new(
-        Arc::<Checking>::clone(&clock),
+        clock.handle(),
         crate::PacTuning::default(),
         HelperEnvironment::default(),
         TlsPolicy::default(),
     ));
-    clock.0.set(Arc::downgrade(&cache)).unwrap();
+    place.set(Arc::downgrade(&cache)).unwrap();
     let _entry = cache.entry(&Source::Detect).unwrap();
 }
 
@@ -85,7 +72,7 @@ fn a_foreign_error_is_dropped_without_the_lock() {
             self.1.send(free).unwrap();
         }
     }
-    let clock = straumr_test_support::HandClock::new();
+    let clock = HandClock::new();
     let cache = Arc::new(cache(clock.handle()));
     let place = Arc::new(OnceLock::new());
     place.set(Arc::downgrade(&cache)).unwrap();
@@ -97,7 +84,7 @@ fn a_foreign_error_is_dropped_without_the_lock() {
     };
     let fill = |source: &Source, loaded| {
         let entry = cache.entry(source).unwrap();
-        let mut time = Allowance::new(clock.handle(), LONG);
+        let mut time = Allowance::new(clock.handle(), SCRIPT_TIME);
         let load = move |_: &Cutoff| Judged {
             candidate: None,
             loaded,
@@ -124,7 +111,7 @@ fn a_foreign_error_is_dropped_without_the_lock() {
 fn script_cache_distinguishes_sources_and_bounds_entries() {
     let cache = cache(Arc::new(straumr_http::SystemClock));
     let target = Target::parse("https://example.test/").unwrap();
-    let timeout = LONG;
+    let timeout = SCRIPT_TIME;
     let ask = |source: &Source| {
         let mut time = Allowance::new(Arc::clone(&cache.runtime.clock), timeout);
         block_on(cache.evaluate(source, &target, &Runner::Caller, &mut time))
@@ -203,19 +190,6 @@ fn an_abandoned_caller_leaves_the_queue() {
 /// there by its clock.
 #[test]
 fn an_abandoned_caller_leaves_the_queue_behind_a_synchronous_one() {
-    struct Held(Mutex<Option<(Sender<()>, Receiver<()>)>>);
-    impl straumr_http::Clock for Held {
-        fn now(&self) -> Instant {
-            if let Some((entered, release)) = self.0.lock().unwrap().take() {
-                entered.send(()).unwrap();
-                release.recv().unwrap();
-            }
-            crate::testing::monotonic_now()
-        }
-        fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
-            Box::pin(std::future::pending())
-        }
-    }
     let text = "var n = 0; function FindProxyForURL(u, h) { return '' + ++n; }";
     let limit = Duration::from_secs(5);
     let script = PacScript::new(text, limit).unwrap();
@@ -225,10 +199,17 @@ fn an_abandoned_caller_leaves_the_queue_behind_a_synchronous_one() {
     let pool = Runner::pool();
     let (entered_tx, entered) = mpsc::channel();
     let (release, hold) = mpsc::channel();
-    let held = Arc::new(Held(Mutex::new(Some((entered_tx, hold)))));
+    let once = Mutex::new(Some((entered_tx, hold)));
+    let held = HandClock::asked(move |_| {
+        let first = once.lock().unwrap().take();
+        if let Some((entered, release)) = first {
+            entered.send(()).unwrap();
+            release.recv().unwrap();
+        }
+    });
     thread::scope(|scope| {
         let first = scope.spawn(|| {
-            let mut time = Allowance::new(held, limit);
+            let mut time = Allowance::new(held.handle(), limit);
             block_on(script.find_on(&target, &Runner::Caller, &mut time))
         });
         entered.recv().unwrap();
@@ -249,7 +230,7 @@ fn file_size_is_checked_before_latin1_decoding() {
     let scratch = straumr_test_support::Scratch::new("pac-latin1");
     let path = scratch.path().join("proxy.pac");
     let source = Source::Location(url::Url::from_file_path(&path).unwrap().into());
-    let timeout = LONG;
+    let timeout = SCRIPT_TIME;
     let runtime = Runtime::default();
     let target = Target::parse("http://a.x/").unwrap();
     let mut bytes = b"function FindProxyForURL(u, h) { return 'DIRECT'; } //".to_vec();
@@ -308,7 +289,7 @@ fn a_file_that_cannot_be_read_in_time_is_left_behind() {
     // it would wait for a reader itself.
     let (done, wait) = mpsc::channel::<()>();
     let writer = thread::spawn(move || {
-        let _released = wait.recv_timeout(Duration::from_secs(10));
+        let _released = wait.recv_timeout(straumr_test_support::patience());
         let both = std::fs::File::options().read(true).write(true).open(path);
         drop(both.unwrap());
     });
@@ -326,23 +307,7 @@ fn a_file_that_cannot_be_read_in_time_is_left_behind() {
 #[test]
 fn a_fetch_held_up_past_its_end_is_out_of_time() {
     use std::io::{BufRead, BufReader, Write};
-    struct Held {
-        start: Instant,
-        reads: Mutex<usize>,
-        at: usize,
-    }
-    impl straumr_http::Clock for Held {
-        fn now(&self) -> Instant {
-            let mut reads = self.reads.lock().unwrap();
-            *reads += 1;
-            let held = if *reads > self.at { 10 } else { 0 };
-            self.start + Duration::from_secs(held)
-        }
-        fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
-            Box::pin(std::future::pending())
-        }
-    }
-    let server = crate::testing::Server::new(|peer| {
+    let server = crate::testing::serve(|peer| {
         let mut peer = BufReader::new(peer);
         let body = "function FindProxyForURL(u, h) { return 'DIRECT'; }";
         // Empty if the client gave up before it asked.
@@ -365,13 +330,8 @@ fn a_fetch_held_up_past_its_end_is_out_of_time() {
     });
     let address = server.address();
     let load = |path: &str, at| {
-        let clock = Arc::new(Held {
-            start: crate::testing::monotonic_now(),
-            reads: Mutex::default(),
-            at,
-        });
         let runtime = Runtime {
-            clock,
+            clock: crate::testing::Late::after(at),
             ..Runtime::default()
         };
         let budget = Cutoff::after(Arc::clone(&runtime.clock), Duration::from_secs(5));
@@ -401,17 +361,14 @@ fn plain(status: &str, fields: &str, body: &str) -> Vec<u8> {
     format!("HTTP/1.1 {status}\r\n{fields}Content-Length: {length}\r\n\r\n{body}").into()
 }
 /// Gives each path its reply and closes, or keeps quiet at `/silent`.
-fn answering(replies: Vec<(String, Vec<u8>)>) -> crate::testing::Server {
+fn answering(replies: Vec<(String, Vec<u8>)>) -> Server {
     answering_and(replies, || {})
 }
 /// `silent` runs once `/silent` was asked for.
-fn answering_and(
-    replies: Vec<(String, Vec<u8>)>,
-    silent: impl Fn() + Send + 'static,
-) -> crate::testing::Server {
+fn answering_and(replies: Vec<(String, Vec<u8>)>, silent: impl Fn() + Send + 'static) -> Server {
     use std::io::{BufRead, BufReader, Write};
     let mut quiet = Vec::new();
-    crate::testing::Server::new(move |peer| {
+    crate::testing::serve(move |peer| {
         let mut peer = BufReader::new(peer);
         let head: Vec<_> = (&mut peer)
             .lines()
@@ -475,37 +432,28 @@ fn within(time: Duration) -> (Cutoff, Runtime) {
     let runtime = Runtime::default();
     (Cutoff::after(Arc::clone(&runtime.clock), time), runtime)
 }
-const LONG: Duration = Duration::from_secs(20);
+const SCRIPT_TIME: Duration = Duration::from_secs(20);
 
 /// A lookup that had spent part of its time elsewhere says little about how
 /// long a server takes, so only those who shared it get its failure.
 #[test]
 fn a_failure_in_a_hurry_is_not_kept() {
     use crate::WorkerFailure as Worker;
-    struct Manual(Mutex<Instant>);
-    impl straumr_http::Clock for Manual {
-        fn now(&self) -> Instant {
-            *self.0.lock().unwrap()
-        }
-        fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
-            Box::pin(std::future::pending())
-        }
-    }
     let server = answering(vec![("/script".into(), plain("200 OK", "", PAC))]);
-    let clock = Arc::new(Manual(Mutex::new(crate::testing::monotonic_now())));
-    let cache = cache(Arc::<Manual>::clone(&clock));
+    let clock = HandClock::new();
+    let cache = cache(clock.handle());
     let target = Target::parse("https://example.test/").unwrap();
     let source = Source::Location(format!("http://{}/script", server.address()));
     for (whole, kept) in [(false, false), (true, true)] {
         let entry = cache.entry(&source).unwrap();
-        let mut time = Allowance::new(Arc::<Manual>::clone(&clock), LONG);
+        let mut time = Allowance::new(clock.handle(), SCRIPT_TIME);
         let load = move |_: &Cutoff| Judged {
             candidate: None,
             loaded: Loaded::failed(Cause::Fetch(Fetch::Deadline)).on(whole),
         };
         block_on(entry.join(&Runner::Caller, &mut time, load));
         drop(entry);
-        let mut time = Allowance::new(Arc::<Manual>::clone(&clock), LONG);
+        let mut time = Allowance::new(clock.handle(), SCRIPT_TIME);
         assert!(time.is_whole());
         let ask = cache.evaluate(&source, &target, &Runner::Caller, &mut time);
         assert_eq!(block_on(ask).is_err(), kept);
@@ -583,7 +531,7 @@ fn a_failure_in_a_hurry_is_not_kept() {
 /// round it is kept.
 #[test]
 fn a_shared_load_is_judged_by_the_time_of_who_began_it() {
-    let clock = straumr_test_support::HandClock::new();
+    let clock = HandClock::new();
     let target = Target::parse("https://example.test/").unwrap();
     for (first_whole, kept) in [(false, false), (true, true)] {
         let cache = Arc::new(cache(clock.handle()));
@@ -594,7 +542,7 @@ fn a_shared_load_is_judged_by_the_time_of_who_began_it() {
         let server = answering_and(Vec::new(), move || {
             asked_tx.send(()).unwrap();
             wait.recv().unwrap();
-            advance.advance(LONG);
+            advance.advance(SCRIPT_TIME);
         });
         let source = Source::Location(format!("http://{}/silent", server.address()));
         let spent = |time: &mut Allowance| {
@@ -606,7 +554,7 @@ fn a_shared_load_is_judged_by_the_time_of_who_began_it() {
         };
         let ask = |whole: bool| {
             let (cache, source, target) = (Arc::clone(&cache), source.clone(), target.clone());
-            let mut time = Allowance::new(clock.handle(), LONG);
+            let mut time = Allowance::new(clock.handle(), SCRIPT_TIME);
             if !whole {
                 spent(&mut time);
             }
@@ -644,9 +592,9 @@ fn a_shared_load_is_judged_by_the_time_of_who_began_it() {
 fn whoever_is_told_of_a_quarantine_can_ask_again() {
     let text = "function FindProxyForURL(u, h) { return 'DIRECT'; }";
     // The script has the same clock, so its quarantine lasts for the whole test.
-    let clock = straumr_test_support::HandClock::new();
+    let clock = HandClock::new();
     let tuning = crate::PacScriptTuning::default();
-    let script = PacScript::with_runtime(text, LONG, clock.handle(), tuning).unwrap();
+    let script = PacScript::with_runtime(text, SCRIPT_TIME, clock.handle(), tuning).unwrap();
     let script = Arc::new(script);
     // A worker that hangs.
     let (hung, questions) = mpsc::channel();
@@ -656,7 +604,7 @@ fn whoever_is_told_of_a_quarantine_can_ask_again() {
     let Runner::Pool(places) = &pool else {
         panic!("no pool");
     };
-    let mut time = Allowance::new(clock.handle(), LONG);
+    let mut time = Allowance::new(clock.handle(), SCRIPT_TIME);
     let (told_tx, told) = mpsc::channel();
     let _question = block_on(async {
         let claim = pool.claim_turn(&script.worker).await;
@@ -677,8 +625,8 @@ fn whoever_is_told_of_a_quarantine_can_ask_again() {
         drop(lookup);
         question
     });
-    clock.advance(LONG);
-    let (place, answer) = told.recv_timeout(Duration::from_secs(10)).unwrap();
+    clock.advance(SCRIPT_TIME);
+    let (place, answer) = told.recv_timeout(straumr_test_support::patience()).unwrap();
     assert!(place);
     assert!(matches!(
         answer,
@@ -695,7 +643,7 @@ fn a_panic_ends_one_question() {
     let script = PacScript::with_date_sources(
         "var asked = 0;
          function FindProxyForURL(u, h) { if (h == 'bad.x') Date.now(); return 'n' + ++asked; }",
-        LONG,
+        SCRIPT_TIME,
         Arc::new(straumr_http::SystemClock),
         crate::PacScriptTuning::default(),
         move || {
@@ -732,11 +680,12 @@ fn a_panic_ends_one_question() {
 #[test]
 fn a_thread_that_was_left_with_a_question_gets_no_other() {
     let text = "function FindProxyForURL(u, h) { return 'DIRECT'; }";
-    let script = PacScript::new(text, LONG).unwrap();
+    let script = PacScript::new(text, SCRIPT_TIME).unwrap();
     let (busy, questions) = mpsc::channel();
     block_on(script.worker.enter()).state = State::Running(busy);
     let target = Target::parse("http://a.x/").unwrap();
     struct Broken;
+    // own clock: whoever would sleep on it panics.
     impl straumr_http::Clock for Broken {
         fn now(&self) -> Instant {
             crate::testing::monotonic_now()
@@ -745,7 +694,7 @@ fn a_thread_that_was_left_with_a_question_gets_no_other() {
             panic!("a clock of a test")
         }
     }
-    let budget = Cutoff::after(Arc::new(Broken), LONG);
+    let budget = Cutoff::after(Arc::new(Broken), SCRIPT_TIME);
     let asked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         block_on(script.worker.enter()).ask(&target, &budget)
     }));

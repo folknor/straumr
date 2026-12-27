@@ -168,6 +168,7 @@ mod tests {
     };
 
     /// A test that hangs fails.
+    // own patience: straumr-test-support is built on this crate.
     const LONG: Duration = Duration::from_secs(10);
 
     #[test]

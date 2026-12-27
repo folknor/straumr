@@ -139,11 +139,12 @@ impl ShownChain {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dates::validity;
     use crate::tls::{ClientConfig, ClientPolicy, ConfigError, Identity, ServerConfig, Trust};
     use crate::tls::{ServerPolicy, SigningKey};
     use crate::x509::cert::{build_tbs_raw, legacy_extensions};
     use crate::x509::extension::{basic_constraints, key_usage};
-    use crate::x509::{CertSigner, DistinguishedName, Extension, KeyUsageBits, Time, Validity};
+    use crate::x509::{CertSigner, DistinguishedName, Extension, KeyUsageBits};
     use alloc::vec;
     use straumr_crypto::algorithm_oid;
     use straumr_crypto::der::{
@@ -153,20 +154,13 @@ mod tests {
     use straumr_crypto::hash::Sha1;
     use straumr_crypto::rsa::RsaPrivateKey;
 
-    fn validity() -> Validity {
-        Validity::new(
-            Time::utc(2024, 1, 1, 0, 0, 0),
-            Time::utc(2034, 1, 1, 0, 0, 0),
-        )
-    }
-
     fn ecdsa(curve: CurveId, seed: &[u8]) -> SigningKey {
         let mut rng = crate::test_util::drbg(seed, b"shown");
         SigningKey::Ecdsa(EcdsaPrivateKey::try_generate(curve, &mut rng).unwrap())
     }
 
     fn rsa() -> RsaPrivateKey {
-        RsaPrivateKey::from_pkcs1_der(&crate::test_util::rsa_test_key_a().to_pkcs1_der()).unwrap()
+        crate::test_util::rsa_test_key_a()
     }
 
     fn signer(key: &SigningKey) -> CertSigner<'_> {

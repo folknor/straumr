@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_dates::validity;
 use crate::tls::conn::{host, loopback};
 use crate::tls::refusal::expect::*;
 use crate::tls::{ProtocolFault, RecordRule};
@@ -650,17 +651,8 @@ fn client12_refuses_a_session_ticket() {
 /// reading admits it.
 #[test]
 fn client12_chain_verification_without_a_clock_fails_closed() {
-    struct Stopped;
-    impl crate::tls::WallClock for Stopped {
-        fn unix(&self) -> Option<core::time::Duration> {
-            None
-        }
-    }
     let key = crate::test_util::rsa_test_key_a();
-    let validity = crate::x509::Validity::new(
-        crate::x509::Time::utc(2024, 1, 1, 0, 0, 0),
-        crate::x509::Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let der = crate::x509::Certificate::rsa_server_cert(
         &key,
         &crate::x509::DistinguishedName::common_name("loopback.example"),
@@ -678,13 +670,12 @@ fn client12_chain_verification_without_a_clock_fails_closed() {
         let mut config = ClientConfig12::trusting(roots());
         config.options().verification_time = time;
         if !clock {
-            config.options().clock = alloc::sync::Arc::new(Stopped);
+            config.options().clock = straumr_test_support::HandClock::undated();
         }
         let mut rng = crate::test_util::drbg(b"no-clock-12", b"nonce");
         let mut c = ClientConnection12::new(config, loopback(), &mut rng).unwrap();
-        let key = straumr_crypto::rsa::RsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
         let mut server = crate::tls::conn::ServerConnection12::new(
-            crate::tls::conn::ServerConfig12::with_rsa(alloc::vec![der.clone()], key),
+            crate::tls::conn::ServerConfig12::with_rsa(alloc::vec![der.clone()], key.clone()),
             crate::test_util::drbg(b"no-clock-12-s", b"nonce"),
         );
         server.read_tls(&c.write_tls());
@@ -705,7 +696,7 @@ fn client12_chain_verification_without_a_clock_fails_closed() {
 #[test]
 fn client12_promised_staple_left_out_reaches_the_verifier() {
     use crate::tls::conn::{ServerConfig12, ServerConnection12};
-    use crate::x509::{CertSigner, Certificate, DistinguishedName, Validity};
+    use crate::x509::{CertSigner, Certificate, DistinguishedName};
     use straumr_crypto::ec::EcdsaPrivateKey;
     struct Refuses;
     impl crate::tls::CertificateVerifier for Refuses {
@@ -721,10 +712,7 @@ fn client12_promised_staple_left_out_reaches_the_verifier() {
     let cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&key),
         &DistinguishedName::common_name("loopback.example"),
-        &Validity::new(
-            Time::utc(2024, 1, 1, 0, 0, 0),
-            Time::utc(2034, 1, 1, 0, 0, 0),
-        ),
+        &validity(),
         1,
         false,
         &["loopback.example"],

@@ -146,6 +146,8 @@ impl Encoder {
             return;
         }
         let name_index = found.map_or(0, |(i, _)| i);
+        // A field that takes more than half the table would push out most of what is in it,
+        // so it is not put there.
         let index_it = !never
             && self.table.max() > 0
             && field.size() <= self.table.max() / 2

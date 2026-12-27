@@ -2,7 +2,7 @@ use super::*;
 use std::time::Duration;
 use straumr_http::{Clock, SystemClock};
 use straumr_proxy::{Proxy, Route};
-use straumr_test_support::HandClock;
+use straumr_test_support::{HandClock, patience};
 
 /// An hour ahead, so on the system's clock its deadlines are far off.
 fn ahead() -> Arc<HandClock> {
@@ -13,7 +13,7 @@ fn silent(clock: &Arc<HandClock>, time: Duration) -> std::net::SocketAddr {
     let clock = Arc::clone(clock);
     serve(move |mut s| {
         s.set_read_timeout(None);
-        assert!(head(&mut s).ends_with(b"\r\n\r\n"));
+        assert!(head_so_far(&mut s).ends_with(b"\r\n\r\n"));
         clock.advance(time);
         drop(std::io::copy(&mut s, &mut std::io::sink()));
     })
@@ -108,7 +108,7 @@ fn only_the_connectors_own_limit_ends_the_wait_of_others() {
         let keep = Arc::clone(&held);
         let silent = serve(move |s| keep.lock().unwrap().push(s));
         let until = |done: &dyn Fn() -> bool| {
-            let give_up = SystemClock.now() + LIMIT;
+            let give_up = SystemClock.now() + patience();
             while !done() {
                 // Without a panic, which would wait for both threads.
                 if SystemClock.now() > give_up {

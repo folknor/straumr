@@ -641,7 +641,7 @@ fn a_built_head_has_the_budgets_of_the_parser() {
     }
     // It takes no more fields than it has room for.
     let many = Limits::new()
-        .try_with_max_headers(crate::limits::MAX_FIELDS)
+        .try_with_max_headers(crate::tuning::MAX_FIELDS)
         .unwrap();
     for limits in [limits, many] {
         let mut left = limits.max_head_bytes() - b"GET / HTTP/1.1\r\n".len();

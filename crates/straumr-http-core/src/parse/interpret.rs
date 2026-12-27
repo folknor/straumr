@@ -432,7 +432,7 @@ pub(crate) fn interpret_response(
         head,
         fields,
         FieldScanPolicy {
-            max_empty_transfer_codings: 16,
+            max_empty_transfer_codings: crate::tuning::EMPTY_CODINGS,
             ignore_framing: kind == ResponseKind::HandOff(HandOff::Tunnel),
             proxy_connection,
         },

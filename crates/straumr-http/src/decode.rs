@@ -109,8 +109,12 @@ fn coding(headers: &HeaderMap) -> Option<ContentCoding> {
     found
 }
 
-/// `connection` is the number of the one that the body comes over.
-pub(super) fn reader(headers: &mut HeaderMap, source: Reader, connection: u64) -> Reader {
+/// `connection` is the one that the body comes over.
+pub(super) fn reader(
+    headers: &mut HeaderMap,
+    source: Reader,
+    connection: ClientConnection,
+) -> Reader {
     let Some(coding) = coding(headers) else {
         return source;
     };
@@ -160,7 +164,7 @@ fn fault(reason: DecodeError) -> io::Error {
     };
     Error::with_source(kind, reason).into()
 }
-fn report(connection: u64, reason: DecodeError) {
+fn report(connection: ClientConnection, reason: DecodeError) {
     use straumr_diagnostics::{Event, HttpCoding, HttpDecodeRejection as Cause};
     let (coding, cause) = match reason {
         DecodeError::Corrupt(coding) => (coding, Cause::Corrupt),
@@ -186,7 +190,7 @@ fn report(connection: u64, reason: DecodeError) {
 }
 /// What a decoder says is replaced: its text is not ours to pass on.
 struct Decoded {
-    connection: u64,
+    connection: ClientConnection,
     coding: ContentCoding,
     state: State,
 }
@@ -383,6 +387,9 @@ mod tests {
         }
         h
     }
+    fn connection() -> ClientConnection {
+        ClientConnection::next(ClientPurpose::Application)
+    }
     #[test]
     fn allocation_failure_is_local() {
         let io = zstd_error(&mzstd::DecodeError::AllocationFailed);
@@ -397,7 +404,11 @@ mod tests {
     fn oversized_zstd_window_is_a_limit() {
         // Non-single-segment frame with window log 25 and a final empty block.
         let frame = vec![0x28u8, 0xb5, 0x2f, 0xfd, 0, 0x78, 1, 0, 0];
-        let mut body = reader(&mut map(&["zstd"]), Box::new(Cursor::new(frame)), 1);
+        let mut body = reader(
+            &mut map(&["zstd"]),
+            Box::new(Cursor::new(frame)),
+            connection(),
+        );
         let io = block_on(body.read_to_end(&mut Vec::new())).unwrap_err();
         let error = io.get_ref().unwrap().downcast_ref::<Error>().unwrap();
         assert_eq!(error.kind(), ErrorKind::Limit(LimitKind::DecoderWindow));
@@ -408,7 +419,11 @@ mod tests {
         for advertised in ACCEPTED_CODINGS.split(',').map(str::trim) {
             let mut headers = HeaderMap::new();
             headers.insert(CONTENT_ENCODING, HeaderValue::from_str(advertised).unwrap());
-            let mut decoded = reader(&mut headers, Box::new(Cursor::new(Vec::<u8>::new())), 1);
+            let mut decoded = reader(
+                &mut headers,
+                Box::new(Cursor::new(Vec::<u8>::new())),
+                connection(),
+            );
             assert_eq!(block_on(decoded.read(&mut [0])).unwrap(), 0, "{advertised}");
             assert!(!headers.contains_key(CONTENT_ENCODING), "{advertised}");
         }
@@ -437,14 +452,14 @@ mod tests {
             let before = h.clone();
             let source: Reader = Box::new(Cursor::new(b"\x00raw\xff".to_vec()));
             let mut out = Vec::new();
-            block_on(reader(&mut h, source, 1).read_to_end(&mut out)).unwrap();
+            block_on(reader(&mut h, source, connection()).read_to_end(&mut out)).unwrap();
             assert_eq!(out, b"\x00raw\xff", "{fields:?}");
             assert_eq!(h, before, "{fields:?}");
         }
         // A known coding is undone and its headers go.
         let mut h = map(&["x-gzip"]);
         let source: Reader = Box::new(Cursor::new(Vec::new()));
-        let _ = reader(&mut h, source, 1);
+        let _ = reader(&mut h, source, connection());
         assert!(!h.contains_key(CONTENT_ENCODING) && !h.contains_key(CONTENT_LENGTH));
     }
     /// One byte at a time, each only when asked again.
@@ -487,7 +502,7 @@ mod tests {
                 cut,
             };
             let mut out = Vec::new();
-            let mut body = reader(&mut map(&[coding]), Box::new(source), 1);
+            let mut body = reader(&mut map(&[coding]), Box::new(source), connection());
             let end = block_on(body.read_to_end(&mut out));
             assert!(out.is_empty());
             end.map_err(|e| Error::from_body(e).kind())
@@ -516,7 +531,7 @@ mod tests {
                 let mut h = HeaderMap::new();
                 h.insert(CONTENT_ENCODING,HeaderValue::from_static(coding));
                 let source = bounded(Box::new(Cursor::new(bytes.clone())),WireBytes(split as u64));
-                let mut stream = reader(&mut h,source,1).take(4096);
+                let mut stream = reader(&mut h,source,connection()).take(4096);
                 let mut output = Vec::new();
                 drop(block_on(stream.read_to_end(&mut output)));
                 prop_assert!(output.len()<=4096);

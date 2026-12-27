@@ -17,18 +17,18 @@ use std::process::{ChildStdin, ChildStdout, Command, ExitStatus};
 use std::sync::Arc;
 #[cfg(unix)]
 use std::task::Poll;
-use straumr_base::Lock;
 
 use ::tokio::runtime::Handle;
 use ::tokio::task::JoinHandle;
 use straumr_diagnostics::process::Reaper;
 
 use crate::error::StopFailure;
+use crate::locks::{ChildLock, KnownLock};
 use crate::process::{Backoff, ProcessFailure};
 
 /// Shared with the task that waits for its end. Empty once it is being cleaned up, or left
 /// alone.
-type Process = Arc<Lock<Option<std::process::Child>>>;
+type Process = Arc<ChildLock<Option<std::process::Child>>>;
 
 /// Kills the process when it is dropped, unless [`Child::forget`] was called.
 pub(super) struct Child {
@@ -70,7 +70,7 @@ impl Child {
             stderr: process.stderr.take(),
         };
         let child = Self {
-            process: Arc::new(Lock::new(Some(process))),
+            process: Arc::new(ChildLock::new(Some(process))),
             session,
             reaper,
             runtime,
@@ -89,7 +89,7 @@ impl Child {
     /// From now on the end of the process is recorded in `state`, and wakes who waits
     /// there. Only a session that is ending asks for this: an idle one is to cost no
     /// wake-ups.
-    pub(super) fn watch(&mut self, state: &Arc<Lock<ProcessFailure>>) {
+    pub(super) fn watch(&mut self, state: &Arc<KnownLock<ProcessFailure>>) {
         if self.watch.is_none() {
             let (process, state) = (Arc::clone(&self.process), Arc::clone(state));
             self.watch = Some(self.runtime.spawn(async move {
@@ -130,7 +130,7 @@ impl Drop for Child {
 }
 
 /// One that is not here any more has nothing to say.
-fn look(process: &Lock<Option<std::process::Child>>) -> io::Result<Option<ExitStatus>> {
+fn look(process: &ChildLock<Option<std::process::Child>>) -> io::Result<Option<ExitStatus>> {
     let mut process = process.lock();
     process
         .as_mut()
@@ -287,7 +287,7 @@ mod tests {
                 rustix::process::WaitOptions::empty(),
             )
             .unwrap();
-            Arc::new(Lock::new(Some(child)))
+            Arc::new(ChildLock::new(Some(child)))
         };
         let _entered = runtime.enter();
         let child = |process| Child {
@@ -301,7 +301,7 @@ mod tests {
         assert_eq!(failed_ops(&told), (vec![], vec![crate::StopOp::Reap]));
 
         // The session looks, and so does the task that waits for the end.
-        let state = Arc::new(Lock::new(ProcessFailure::default()));
+        let state = Arc::new(KnownLock::new(ProcessFailure::default()));
         let mut child = child(steal());
         let ((), told) = observed(|| {
             child.watch(&state);
@@ -337,7 +337,7 @@ mod tests {
                     .spawn()
                     .unwrap();
                 let input = process.stdin.take();
-                let process = Lock::new(Some(process));
+                let process = ChildLock::new(Some(process));
                 let mut end = pin!(settled(|| look(&process).transpose()));
                 let early = poll_fn(|cx| Poll::Ready(end.as_mut().poll(cx))).await;
                 assert!(early.is_pending());

@@ -354,32 +354,11 @@ fn interop_curl_and_node() {
 #[test]
 fn interop_node_https() {
     use std::{io::Write, sync::Arc};
-    use straumr_crypto::{
-        ec::{CurveId, EcdsaPrivateKey},
-        rng::OsRng,
-    };
-    use straumr_tls::{
-        tls::{AlertDescription, RootCertStore},
-        x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
-    };
+    use straumr_tls::tls::{AlertDescription, RootCertStore};
     let Some(node) = straumr_test_support::test_peer("node") else {
         return;
     };
-    let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
-    let cert = Certificate::self_signed_general(
-        &CertSigner::Ecdsa(&key),
-        &DistinguishedName::common_name("localhost"),
-        &Validity::new(
-            Time::utc(2024, 1, 1, 0, 0, 0),
-            Time::utc(2045, 1, 1, 0, 0, 0),
-        ),
-        1,
-        false,
-        &["localhost"],
-    )
-    .unwrap();
-    let mut roots = RootCertStore::new();
-    roots.add_der(cert.to_der().to_vec()).unwrap();
+    let own = straumr_test_tls::ServerCertificate::localhost();
     for protocol in [Protocol::Http1, Protocol::Http2] {
         let mut child = node
             .command()
@@ -401,7 +380,7 @@ lines.on("close",()=>process.exit(0))
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        writeln!(child.stdin.as_mut().unwrap(),"{}",serde_json::json!({"h2":protocol == Protocol::Http2, "key":key.to_pkcs8_pem().as_str(),"cert":cert.to_pem()})).unwrap();
+        writeln!(child.stdin.as_mut().unwrap(),"{}",serde_json::json!({"h2":protocol == Protocol::Http2, "key":own.key.to_pkcs8_pem().as_str(),"cert":own.certificate.to_pem()})).unwrap();
         let mut port = String::new();
         BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut port)
@@ -433,9 +412,7 @@ lines.on("close",()=>process.exit(0))
             error.tls().unwrap().1.certificate().unwrap().alert()
         };
         assert_eq!(refused.err().map(alert), Some(AlertDescription::UnknownCa));
-        cfg.connector = Arc::new(Direct(TlsPolicy::with_trust(
-            straumr_tls::tls::Trust::roots(roots.clone()).unwrap(),
-        )));
+        cfg.connector = Arc::new(Direct(TlsPolicy::with_trust(own.trust())));
         let c = BlockingClient::new(cfg.clone());
         let wrong = c.send(Request::get("https://wrong.invalid/").unwrap());
         assert_eq!(

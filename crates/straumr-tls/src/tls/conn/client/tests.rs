@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_dates::validity;
 use crate::tls::codec::{with_len_u16, with_len_u24};
 
 use crate::tls::ContentType;
@@ -425,10 +426,7 @@ fn client_rejects_trailing_bytes_after_ee_extensions() {
 #[test]
 fn chain_verification_without_a_clock_fails_closed() {
     let key = crate::test_util::rsa_test_key_a();
-    let validity = crate::x509::Validity::new(
-        crate::x509::Time::utc(2024, 1, 1, 0, 0, 0),
-        crate::x509::Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let der = crate::x509::Certificate::rsa_server_cert(
         &key,
         &crate::x509::DistinguishedName::common_name("loopback.example"),
@@ -442,17 +440,11 @@ fn chain_verification_without_a_clock_fails_closed() {
         r.add_der(der.clone()).unwrap();
         r
     };
-    struct Stopped;
-    impl crate::tls::WallClock for Stopped {
-        fn unix(&self) -> Option<core::time::Duration> {
-            None
-        }
-    }
     let verify_body = |time: Option<crate::x509::Time>, clock: bool, body: &[u8]| {
         let mut config = ClientConfig::trusting(roots());
         config.options().verification_time = time;
         if !clock {
-            config.options().clock = alloc::sync::Arc::new(Stopped);
+            config.options().clock = straumr_test_support::HandClock::undated();
         }
         let mut rng = crate::test_util::drbg(b"no-clock-13", b"nonce");
         let mut client = ClientConnection::new(config, loopback(), &mut rng).unwrap();

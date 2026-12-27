@@ -8,6 +8,7 @@ use std::{
     task::{Context, Poll, ready},
     time::{Duration, Instant},
 };
+use straumr_base::nothing_locked;
 
 /// A timer of a [`Clock`].
 pub type Sleep = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -42,7 +43,10 @@ pub trait Clock: Send + Sync {
 /// also if they only look alike.
 #[must_use]
 pub fn same_time(one: &Arc<dyn Clock>, other: &Arc<dyn Clock>) -> bool {
-    Arc::ptr_eq(one, other) || (one.keeps_system_time() && other.keeps_system_time())
+    Arc::ptr_eq(one, other) || {
+        nothing_locked();
+        one.keeps_system_time() && other.keeps_system_time()
+    }
 }
 
 /// The time by the calendar, for certificates, dates in messages and the like. It can
@@ -115,6 +119,13 @@ impl fmt::Debug for Cutoff {
     }
 }
 
+/// A clock is code of others.
+#[track_caller]
+fn now(clock: &dyn Clock) -> Instant {
+    nothing_locked();
+    clock.now()
+}
+
 impl Cutoff {
     /// `timeout` from now, as [`Deadline::after`].
     #[must_use]
@@ -122,7 +133,7 @@ impl Cutoff {
         // A timeout that is off needs no reading.
         let end = match limit(timeout) {
             None => Deadline::NEVER,
-            Some(timeout) => Deadline::after(clock.now(), timeout),
+            Some(timeout) => Deadline::after(now(&*clock), timeout),
         };
         Self { end, clock }
     }
@@ -140,7 +151,7 @@ impl Cutoff {
 
     #[must_use]
     pub fn expired(&self) -> bool {
-        self.end != Deadline::NEVER && self.end.passed(self.clock.now())
+        self.end != Deadline::NEVER && self.end.passed(now(&*self.clock))
     }
 
     /// As [`Deadline::left`]: [`Duration::MAX`] if it never ends.
@@ -154,7 +165,7 @@ impl Cutoff {
         if self.end == Deadline::NEVER {
             return Duration::MAX;
         }
-        self.end.left(self.clock.now())
+        self.end.left(now(&*self.clock))
     }
 
     /// This, or `timeout` from now unless this ends before it, and which of them it is.
@@ -181,7 +192,7 @@ impl Cutoff {
             return self.clone();
         }
         Self {
-            end: self.end.share(self.clock.now(), count),
+            end: self.end.share(now(&*self.clock), count),
             clock: Arc::clone(&self.clock),
         }
     }
@@ -234,7 +245,19 @@ impl Cutoff {
 /// [`MAX_WAIT`](crate::MAX_WAIT) ahead, so it can wake before the end.
 pub struct Alarm {
     cutoff: Cutoff,
-    armed: Option<(Instant, Sleep)>,
+    armed: Option<Armed>,
+}
+
+/// The sleep of a clock, which is code of others also as it is dropped.
+struct Armed {
+    at: Instant,
+    sleep: Sleep,
+}
+
+impl Drop for Armed {
+    fn drop(&mut self) {
+        nothing_locked();
+    }
 }
 
 impl Alarm {
@@ -258,18 +281,19 @@ impl Alarm {
         if *end == Deadline::NEVER {
             return Poll::Pending;
         }
-        let now = clock.now();
+        let now = now(&**clock);
         if end.passed(now) {
             self.armed = None;
             return Poll::Ready(());
         }
-        let (at, sleep) = match &mut self.armed {
+        let Armed { at, sleep } = match &mut self.armed {
             Some(armed) => armed,
             None => {
                 let Some(at) = end.wake(now) else {
                     return Poll::Pending;
                 };
-                self.armed.insert((at, clock.sleep_until(at)))
+                let sleep = clock.sleep_until(at);
+                self.armed.insert(Armed { at, sleep })
             }
         };
         // A timer can lag the clock, and even making or polling it can
@@ -297,7 +321,7 @@ impl fmt::Debug for Alarm {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Alarm")
             .field("end", &self.cutoff.end)
-            .field("armed", &self.armed.as_ref().map(|(at, _)| at))
+            .field("armed", &self.armed.as_ref().map(|armed| armed.at))
             .finish_non_exhaustive()
     }
 }

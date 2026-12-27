@@ -716,34 +716,22 @@ mod tests {
     #[test]
     fn bracketed_ipv6_origin_checks_ip_san_without_sni() {
         use std::net::TcpListener;
-        use straumr_tls::{
-            tls::{
-                AlertDescription, Connection, Error as TlsError, Identity, RootCertStore,
-                ServerConfig, ServerPolicy, SigningKey, Trust,
-            },
-            x509::{Certificate, Time, Validity},
+        use straumr_tls::tls::{
+            AlertDescription, Connection, Error as TlsError, ServerConfig, ServerPolicy,
         };
 
         // Route both URLs to one local socket so the test needs no IPv6
         // interface and cannot authenticate the dial address by accident.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let validity = Validity::new(
-            Time::utc(2024, 1, 1, 0, 0, 0),
-            Time::utc(2044, 1, 1, 0, 0, 0),
-        );
-        let (cert, key) = Certificate::loopback_server(&validity, &["2001:db8::1"]).unwrap();
-        let mut roots = RootCertStore::new();
-        roots.add_der(cert.to_der().to_vec()).unwrap();
-        let server = ServerConfig::builder(
-            ServerPolicy::public(),
-            Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap(),
-        )
-        .build()
-        .unwrap();
+        let own = straumr_test_tls::ServerCertificate::loopback(&["2001:db8::1"]);
+        let server = ServerConfig::builder(ServerPolicy::public(), own.identity())
+            .build()
+            .unwrap();
         let peer = std::thread::spawn(move || {
             let accept = || {
-                let socket = straumr_test_support::Peer::accept(&listener, Duration::from_secs(2));
+                let socket =
+                    straumr_test_support::Peer::accept(&listener, straumr_test_support::patience());
                 TlsStream::new(socket, Connection::server(&server))
             };
             assert_eq!(accept().unwrap().connection().peer_server_name(), None);
@@ -753,7 +741,7 @@ mod tests {
                 Some(&TlsError::AlertReceived(AlertDescription::BadCertificate))
             );
         });
-        let direct = Direct(TlsPolicy::with_trust(Trust::roots(roots).unwrap()));
+        let direct = Direct(TlsPolicy::with_trust(own.trust()));
         let open = |url| {
             let mut request = target(url);
             request.address = Some(address);
@@ -807,24 +795,15 @@ mod tests {
     /// Without a client around it, too: the target says whose time it is.
     #[test]
     fn the_built_in_connectors_judge_the_deadline_on_its_own_clock() {
-        struct Behind(Instant);
-        impl Clock for Behind {
-            fn now(&self) -> Instant {
-                self.0
-            }
-            fn sleep_until(&self, _: Instant) -> Sleep {
-                Box::pin(future::pending())
-            }
-        }
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let short = Duration::from_millis(20);
-        let clock = Arc::new(Behind(Instant::now() - short * 2));
+        let clock = straumr_test_support::HandClock::at(Instant::now() - short * 2);
         let direct = Direct::default();
         for connector in [&Tcp as &dyn Connector, &direct] {
             for (left, open) in [(short, true), (Duration::ZERO, false)] {
                 let mut target = target("http://example.test");
                 target.address = Some(listener.local_addr().unwrap());
-                target.deadline = Cutoff::after(Arc::<Behind>::clone(&clock), left);
+                target.deadline = Cutoff::after(clock.handle(), left);
                 let result = future::block_on(connector.connect(target));
                 assert_eq!(result.is_ok(), open);
             }
@@ -836,7 +815,7 @@ mod tests {
     #[test]
     fn whoever_drives_a_connector_holds_it_to_the_deadline() {
         use straumr_test_support::HandClock;
-        const TIME: Duration = Duration::from_secs(1);
+        const DIAL_TIME: Duration = Duration::from_secs(1);
         #[derive(Clone, Copy)]
         enum Do {
             Hang,
@@ -850,7 +829,7 @@ mod tests {
                 Box::pin(std::future::poll_fn(move |_| {
                     self.2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let expired = target.deadline.expired();
-                    self.1.advance(TIME);
+                    self.1.advance(DIAL_TIME);
                     match self.0 {
                         Do::Succeed => {
                             let io = futures_lite::io::Cursor::new(Vec::new());
@@ -874,7 +853,7 @@ mod tests {
             let polled = Arc::default();
             let late = Late(what, Arc::clone(&clock), Arc::clone(&polled));
             let mut target = target("http://example.test");
-            target.deadline = Cutoff::after(clock.handle(), TIME);
+            target.deadline = Cutoff::after(clock.handle(), DIAL_TIME);
             let error = run(&late, target).err().unwrap();
             assert_eq!(error.kind(), ErrorKind::ConnectTimeout);
             assert_eq!(error.connect_stage(), Some(stage));

@@ -3,12 +3,10 @@
 use std::{
     net::{TcpListener, TcpStream},
     process::Child,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
-use straumr_test_support::{Peer, accept_until, test_peer};
-
-const LIMIT: Duration = Duration::from_secs(20);
+use straumr_test_support::{Peer, accept_until, patience, test_peer};
 
 fn client() -> Option<(Child, TcpStream)> {
     let node = test_peer("node")?;
@@ -19,7 +17,7 @@ fn client() -> Option<(Child, TcpStream)> {
         .arg(listener.local_addr().unwrap().port().to_string())
         .spawn()
         .unwrap();
-    let stream = accept_until(&listener, Instant::now() + LIMIT).unwrap_or_else(|error| {
+    let stream = accept_until(&listener, Instant::now() + patience()).unwrap_or_else(|error| {
         let ended = (child.kill(), child.wait());
         panic!("Node WebSocket client failed to connect: {error}, {ended:?}");
     });
@@ -31,7 +29,7 @@ fn blocking_echo() {
     let Some((mut child, stream)) = client() else {
         return;
     };
-    let mut ws = straumr_ws::blocking::accept(Peer::new(stream, LIMIT).into_timed()).unwrap();
+    let mut ws = straumr_ws::blocking::accept(Peer::new(stream, patience()).into_timed()).unwrap();
     loop {
         match ws.read() {
             Ok(message) if message.is_data() => ws.send(&message).unwrap(),
@@ -53,7 +51,7 @@ async fn tokio_echo() {
     };
     stream.set_nonblocking(true).unwrap();
     let stream = tokio::net::TcpStream::from_std(stream).unwrap();
-    tokio::time::timeout(LIMIT, async {
+    tokio::time::timeout(patience(), async {
         let mut ws = straumr_ws::tokio::accept(stream).await.unwrap();
         while let Some(message) = ws.recv().await {
             let message = message.unwrap();

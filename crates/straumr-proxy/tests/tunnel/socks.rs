@@ -34,10 +34,10 @@ fn refusal_before_silence(code: u8) {
     let target = at(origin);
     let mut attempt = Attempt::new(c.connect(&target));
     attempt.waits_after(|| asked.load(SeqCst) == 2);
-    clock.advance(TEN / 2);
+    clock.advance(CONNECT_TIME / 2);
     // It has answered, so it has the time of the direct route too.
     attempt.waits();
-    clock.advance(TEN / 2);
+    clock.advance(CONNECT_TIME / 2);
     let e = why(attempt.end());
     let tried = tried.lock().unwrap();
     assert!(tried.len() == 2 && tried[0] != tried[1], "{tried:?}");

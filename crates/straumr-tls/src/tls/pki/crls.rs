@@ -251,18 +251,10 @@ impl CrlStore {
 mod tests {
     use super::*;
     use crate::x509::{CertSigner, CrlBuilder, DistinguishedName, Time};
-    use straumr_crypto::rsa::RsaPrivateKey;
-
-    fn rsa_a() -> RsaPrivateKey {
-        RsaPrivateKey::from_pkcs1_pem(include_str!(
-            "../../../../straumr-crypto/testdata/rsa2048_test_a.pem"
-        ))
-        .expect("rsa key A")
-    }
 
     #[test]
     fn add_der_and_lookup_by_issuer() {
-        let key = rsa_a();
+        let key = crate::test_util::rsa_test_key_a();
         let dn = DistinguishedName::common_name("crl-store-test");
         let mut b = CrlBuilder::new(
             &dn,
@@ -319,7 +311,7 @@ mod tests {
     #[test]
     fn lookup_does_not_depend_on_the_spelling_of_a_name() {
         use straumr_crypto::der::{encode_oid, encode_sequence, encode_string, encode_tlv, tag};
-        let key = rsa_a();
+        let key = crate::test_util::rsa_test_key_a();
         let dn = DistinguishedName::common_name("crl-store-test");
         let crl = CrlBuilder::new(
             &dn,

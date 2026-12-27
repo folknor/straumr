@@ -1,6 +1,6 @@
 //! A client that leaves while the application still works on its request.
 #![cfg(all(feature = "web", feature = "tokio"))]
-mod lifecycle;
+mod support;
 use futures_lite::AsyncReadExt as _;
 use std::{
     io::{self, ErrorKind, Read, Write},
@@ -15,10 +15,10 @@ use straumr_server::{
     Response,
     web::{self, App, Config, ContextInfo, OnDisconnect, Reply, Request, runtime},
 };
-use straumr_test_support::Peer;
+use straumr_test_support::{Peer, patience, read_head};
+use support::{AnyStop, BEYOND, Running};
 use tokio::sync::{mpsc, oneshot};
 
-const LONG: Duration = Duration::from_secs(10);
 const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
 const NEXT: &[u8] = b"GET /next HTTP/1.1\r\nHost: a\r\n\r\n";
 /// More than is kept.
@@ -55,8 +55,8 @@ impl End {
     /// A client that will [meet](Self::meet) this end.
     fn connect(self, addr: SocketAddr) -> Peer {
         match self {
-            Self::Reset => Peer::connect_to_reset(addr, LONG),
-            Self::Fin | Self::BufferedFin => Peer::connect(addr, LONG),
+            Self::Reset => Peer::connect_to_reset(addr, patience()),
+            Self::Fin | Self::BufferedFin => Peer::connect(addr, patience()),
         }
     }
     /// The same, whether or not somebody else can still connect.
@@ -72,7 +72,7 @@ impl End {
         match self {
             Self::Fin => peer.shutdown(Shutdown::Write).unwrap(),
             Self::Reset => {
-                let other = Peer::connect(peer.peer_addr().unwrap(), LONG);
+                let other = Peer::connect(peer.peer_addr().unwrap(), patience());
                 drop(peer);
                 return other;
             }
@@ -105,46 +105,44 @@ enum Driver {
 }
 const DRIVERS: [Driver; 3] = [Driver::Tokio, Driver::Threads, Driver::Stream];
 impl Driver {
-    fn start(self, app: App, config: Config) -> Running {
+    fn start(self, app: App, config: Config) -> Served {
         match self {
-            Self::Tokio => Running::start(app, config),
-            Self::Threads => Running::threads(app, config),
-            Self::Stream => Running::stream(app, config),
+            Self::Tokio => Served::start(app, config),
+            Self::Threads => Served::threads(app, config),
+            Self::Stream => Served::stream(app, config),
         }
     }
 }
 
-struct Running {
+/// Stopped and waited for when it is dropped. Then connections may be left, where the end of
+/// one is what a test is about.
+struct Served {
     addr: SocketAddr,
-    stop: Option<Box<dyn FnOnce()>>,
     events: std_mpsc::Receiver<ListenerEvent>,
-    thread: Option<std::thread::JoinHandle<io::Result<()>>>,
+    running: Option<Running<AnyStop>>,
 }
-impl Running {
+impl Served {
+    fn new(running: Running<AnyStop>, events: std_mpsc::Receiver<ListenerEvent>) -> Self {
+        Self {
+            addr: running.addr,
+            events,
+            running: Some(running),
+        }
+    }
     fn threads(app: App, config: Config) -> Self {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
         let (tx, events) = std_mpsc::sync_channel(8);
-        let mut server = web::blocking::Server::new(app)
-            .tcp(listener)
-            .with_events(tx);
+        let mut server = web::blocking::Server::new(app).with_events(tx);
         server.config = config;
         server.admission.drain_timeout = Duration::from_millis(100);
-        let stop = server.shutdown_handle();
-        Self {
-            addr,
-            stop: Some(Box::new(move || stop.shutdown())),
-            events,
-            thread: Some(std::thread::spawn(move || server.serve().map(drop))),
-        }
+        Self::new(Running::start(server).any(), events)
     }
     /// What ended the connection is told as a listener would.
     fn stream(app: App, config: Config) -> Self {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (listener, addr) = support::loopback();
         let (tx, events) = std_mpsc::sync_channel(8);
-        let thread = std::thread::spawn(move || {
-            let stream = straumr_server::blocking::Socket::new(listener.accept()?.0)?;
+        let serve = move || {
+            let stream = listener.accept().unwrap().0;
+            let stream = straumr_server::blocking::Socket::new(stream).unwrap();
             // Whoever connects next is to be refused, not left waiting.
             drop(listener);
             let (info, sink) = (ContextInfo::default(), EventSink::default());
@@ -159,49 +157,29 @@ impl Running {
                     error: ended.error,
                 });
             }
-            Ok(())
-        });
-        Self {
-            addr,
-            stop: Some(Box::new(|| {})),
-            events,
-            thread: Some(thread),
-        }
+            0
+        };
+        let stop: AnyStop = Box::new(|| {});
+        Self::new(Running::on_thread(addr, stop, serve), events)
     }
     /// On a runtime of its own, so that the peer can be a plain socket.
     fn start(app: App, config: Config) -> Self {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (listener, addr) = support::loopback();
         let (tx, events) = std_mpsc::sync_channel(8);
         let mut server = runtime::Server::new(app).with_events(tx);
         server.config = config;
         server.admission.drain_timeout = Duration::from_millis(100);
-        let (stop, stopped) = oneshot::channel();
-        let thread = std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            runtime.block_on(async {
-                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                let stop = async { stopped.await.unwrap() };
-                server.tcp(listener, stop).await
-            })
+        let running = Running::on_runtime(addr, |stopped| async move {
+            server.tcp(support::on_tokio(listener), stopped).await
         });
-        Self {
-            addr,
-            stop: Some(Box::new(move || stop.send(()).unwrap_or_default())),
-            events,
-            thread: Some(thread),
-        }
+        Self::new(running.any(), events)
     }
     fn connect(&self) -> Peer {
-        Peer::connect(self.addr, LONG)
+        Peer::connect(self.addr, patience())
     }
     /// The one failure so far is that the client has left.
     fn left(&self, phase: Phase, end: End) {
-        has_left(&lifecycle::next(&self.events, LONG), phase, end);
+        has_left(&support::next(&self.events), phase, end);
     }
 }
 fn has_left(event: &ListenerEvent, phase: Phase, end: End) {
@@ -218,25 +196,17 @@ fn has_left(event: &ListenerEvent, phase: Phase, end: End) {
     let left = FailureCause::Cancelled(Cancelled::PeerDisconnected(kind));
     assert_eq!((*seen, *cause), (phase, left), "{end:?}");
 }
-impl Drop for Running {
+impl Drop for Served {
     fn drop(&mut self) {
-        self.stop.take().unwrap()();
-        let done = self.thread.take().unwrap().join();
+        let running = self.running.take().unwrap();
+        running.stop();
+        let done = running.join.join();
         if !std::thread::panicking() {
-            done.unwrap().unwrap();
+            done.unwrap();
         }
     }
 }
 
-fn head(peer: &mut Peer) -> String {
-    let mut head = Vec::new();
-    while !head.ends_with(b"\r\n\r\n") {
-        let mut byte = [0];
-        peer.read_exact(&mut byte).unwrap();
-        head.extend(byte);
-    }
-    String::from_utf8(head).unwrap()
-}
 fn rest(peer: &mut Peer) -> String {
     let mut out = Vec::new();
     peer.read_to_end(&mut out).unwrap();
@@ -248,7 +218,7 @@ fn wait(dropped: &mut mpsc::UnboundedReceiver<()>, what: &str) {
         .build()
         .unwrap();
     runtime
-        .block_on(async { tokio::time::timeout(LONG, dropped.recv()).await })
+        .block_on(async { tokio::time::timeout(patience(), dropped.recv()).await })
         .unwrap_or_else(|_| panic!("{what}: it is still there"));
 }
 
@@ -276,10 +246,10 @@ fn a_quiet_source_is_dropped_when_the_client_leaves() {
             let (app, _finish, mut dropped) = quiet(None);
             let mut config = config(mode);
             config.silence = Duration::MAX;
-            let server = Running::start(app, config);
+            let server = Served::start(app, config);
             let mut peer = end.connect(server.addr);
             peer.write_all(GET).unwrap();
-            assert!(head(&mut peer).starts_with("HTTP/1.1 200"));
+            assert!(read_head(&mut peer).starts_with("HTTP/1.1 200"));
             let _peer = end.meet(peer);
             wait(&mut dropped, &format!("{mode:?} {end:?}"));
             server.left(Phase::Response, end);
@@ -291,10 +261,10 @@ fn a_quiet_source_is_dropped_when_the_client_leaves() {
 #[test]
 fn a_client_that_only_stops_sending_still_gets_its_reply() {
     let (app, finish, mut dropped) = quiet(None);
-    let server = Running::start(app, config(OnDisconnect::Ignore));
+    let server = Served::start(app, config(OnDisconnect::Ignore));
     let mut peer = server.connect();
     peer.write_all(GET).unwrap();
-    head(&mut peer);
+    read_head(&mut peer);
     peer.shutdown(Shutdown::Write).unwrap();
     std::thread::sleep(Duration::from_millis(100));
     assert!(dropped.try_recv().is_err());
@@ -308,7 +278,7 @@ fn what_is_ready_goes_out_even_so() {
     app.route(Method::GET, "/", BodyLimit(0), |_| async {
         Reply::stream(Response::new(FinalStatus::OK), None, &b"at once"[..])
     });
-    let server = Running::start(app, config(OnDisconnect::EndRequest));
+    let server = Served::start(app, config(OnDisconnect::EndRequest));
     let mut peer = server.connect();
     peer.write_all(GET).unwrap();
     peer.shutdown(Shutdown::Write).unwrap();
@@ -444,13 +414,13 @@ fn a_pending_handler_is_dropped_when_the_client_leaves() {
             let server = driver.start(app, config(OnDisconnect::EndRequest));
             let mut peer = end.connect(server.addr);
             peer.write_all(request).unwrap();
-            entered.recv_timeout(LONG).unwrap();
+            entered.recv_timeout(patience()).unwrap();
             let _peer = end.leave(peer, driver);
             wait(&mut dropped, &format!("{driver:?} {does:?} {end:?}"));
             if does == Does::SpinsAfterRead {
                 continue;
             }
-            let mut event = lifecycle::next(&server.events, LONG);
+            let mut event = support::next(&server.events);
             // That it was too long is another matter than the client's leaving, if
             // somebody has found out before that.
             if does == Does::FailsElsewhere
@@ -460,7 +430,7 @@ fn a_pending_handler_is_dropped_when_the_client_leaves() {
                     ..
                 } = event
             {
-                event = lifecycle::next(&server.events, LONG);
+                event = support::next(&server.events);
             }
             has_left(&event, Phase::Handler, end);
         }
@@ -523,12 +493,12 @@ fn a_handler_that_keeps_a_failed_body_goes_on_without_its_client() {
         let server = driver.start(app, config(OnDisconnect::Ignore));
         let mut peer = End::Reset.connect(server.addr);
         peer.write_all(LONGER).unwrap();
-        seen.recv_timeout(LONG).unwrap();
+        seen.recv_timeout(patience()).unwrap();
         let _other = End::Reset.leave(peer, driver);
         std::thread::sleep(Duration::from_millis(100));
         assert!(dropped.try_recv().is_err(), "{driver:?}: it was dropped");
         finish.send(()).unwrap();
-        finished.recv_timeout(LONG).unwrap();
+        finished.recv_timeout(patience()).unwrap();
     }
 }
 
@@ -581,12 +551,18 @@ fn a_handler_that_waits_finds_its_body_and_the_next_request_after_it() {
         });
         std::thread::sleep(Duration::from_millis(100));
         release.send(()).unwrap();
-        assert!(head(&mut peer).starts_with("HTTP/1.1 200"), "{driver:?}");
+        assert!(
+            read_head(&mut peer).starts_with("HTTP/1.1 200"),
+            "{driver:?}"
+        );
         let mut back = vec![0; LEN];
         peer.read_exact(&mut back).unwrap();
         assert!(back == body, "{driver:?}: another body");
         sending.join().unwrap();
-        assert!(head(&mut peer).starts_with("HTTP/1.1 200"), "{driver:?}");
+        assert!(
+            read_head(&mut peer).starts_with("HTTP/1.1 200"),
+            "{driver:?}"
+        );
         let mut next = [0; 4];
         peer.read_exact(&mut next).unwrap();
         assert_eq!(&next, b"next");
@@ -604,7 +580,7 @@ fn a_handler_that_gets_its_body_answers_before_the_client_has_left() {
             Err(_) => Response::new(FinalStatus::BAD_REQUEST),
         }
     });
-    let server = Running::threads(app, config(OnDisconnect::EndRequest));
+    let server = Served::threads(app, config(OnDisconnect::EndRequest));
     for turn in 0..300 {
         // Cut short, it is an answer as well.
         let short = turn % 3 == 0;
@@ -647,7 +623,7 @@ fn a_takeover_has_what_was_read_ahead() {
             })
         }
     });
-    let server = Running::threads(app, config(OnDisconnect::EndRequest));
+    let server = Served::threads(app, config(OnDisconnect::EndRequest));
     let mut peer = server.connect();
     peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n")
         .unwrap();
@@ -657,7 +633,7 @@ fn a_takeover_has_what_was_read_ahead() {
     }
     std::thread::sleep(Duration::from_millis(30));
     release.send(()).unwrap();
-    assert_eq!(seen.recv_timeout(LONG).unwrap(), b"abcd");
+    assert_eq!(seen.recv_timeout(patience()).unwrap(), b"abcd");
 }
 
 /// A handler on a stream of the caller's ends with the time of the connection,
@@ -683,11 +659,11 @@ fn a_handler_on_a_blocking_stream_ends_with_the_connection() {
             }
             let mut config = config(mode);
             config.transport.connection_timeout = Duration::from_millis(100);
-            let server = Running::stream(app, config);
+            let server = Served::stream(app, config);
             let mut peer = server.connect();
             peer.write_all(request).unwrap();
             wait(&mut dropped, &format!("{mode:?}"));
-            let event = lifecycle::next(&server.events, LONG);
+            let event = support::next(&server.events);
             let ListenerEvent::Failure { phase, cause, .. } = event else {
                 panic!("no failure");
             };
@@ -704,10 +680,10 @@ fn a_pipelined_request_is_kept() {
     let (app, finish, _dropped) = quiet(None);
     let mut config = config(OnDisconnect::EndRequest);
     config.exchange.head_timeouts.idle = Some(Duration::ZERO);
-    let server = Running::start(app, config);
+    let server = Served::start(app, config);
     let mut peer = server.connect();
     peer.write_all(GET).unwrap();
-    head(&mut peer);
+    read_head(&mut peer);
     peer.write_all(b"\r\n").unwrap();
     for part in NEXT.chunks(10) {
         peer.write_all(part).unwrap();
@@ -730,16 +706,16 @@ fn input_that_was_dropped_ends_the_connection_after_the_reply() {
         (Some(0), "1.1", ""),
     ] {
         let (app, finish, _dropped) = quiet(length);
-        let server = Running::start(app, config(OnDisconnect::EndReply));
+        let server = Served::start(app, config(OnDisconnect::EndReply));
         let mut peer = server.connect();
         let get = format!("GET / HTTP/{version}\r\nHost: a\r\nConnection: keep-alive\r\n\r\n");
         peer.write_all(get.as_bytes()).unwrap();
-        let early = length.is_none().then(|| head(&mut peer));
+        let early = length.is_none().then(|| read_head(&mut peer));
         peer.write_all(&NEXT.repeat(FLOOD / NEXT.len())).unwrap();
         std::thread::sleep(Duration::from_millis(300));
         finish.send(()).unwrap();
         let head = early.unwrap_or_else(|| {
-            let head = head(&mut peer);
+            let head = read_head(&mut peer);
             assert!(head.contains("connection: close\r\n"), "{head}");
             head
         });
@@ -790,8 +766,7 @@ fn the_blocking_drivers_drop_a_quiet_source_as_well() {
             let (app, _finish, mut dropped) = quiet(None);
             let mut config = config(OnDisconnect::EndReply);
             config.silence = Duration::MAX;
-            let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = socket.local_addr().unwrap();
+            let (socket, addr) = support::loopback();
             let mut peer = end.connect(addr);
             let (stop, serving) = if listener {
                 let mut server = web::blocking::Server::new(app).tcp(socket);
@@ -813,7 +788,7 @@ fn the_blocking_drivers_drop_a_quiet_source_as_well() {
                 (None, serving)
             };
             peer.write_all(GET).unwrap();
-            assert!(head(&mut peer).starts_with("HTTP/1.1 200"));
+            assert!(read_head(&mut peer).starts_with("HTTP/1.1 200"));
             let _peer = end.meet(peer);
             wait(&mut dropped, &format!("{listener} {end:?}"));
             if let Some(stop) = stop {
@@ -831,14 +806,12 @@ fn the_blocking_server_keeps_a_pipelined_upload() {
         let body = req.body.blocking().collect(BodyLimit(9))?;
         Ok::<_, straumr_server::BodyError>(Response::new(FinalStatus::OK).body(body))
     });
-    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut peer = Peer::connect(socket.local_addr().unwrap(), LONG);
-    let mut server = web::blocking::Server::new(app).tcp(socket);
+    let mut server = web::blocking::Server::new(app);
     server.config = config(OnDisconnect::EndReply);
-    let stop = server.shutdown_handle();
-    let serving = std::thread::spawn(move || server.serve().unwrap());
+    let server = Running::start(server);
+    let mut peer = server.connect();
     peer.write_all(GET).unwrap();
-    head(&mut peer);
+    read_head(&mut peer);
     peer.write_all(
         b"POST / HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 4\r\n\r\nab",
     )
@@ -847,8 +820,7 @@ fn the_blocking_server_keeps_a_pipelined_upload() {
     finish.send(()).unwrap();
     peer.write_all(b"cd").unwrap();
     assert!(rest(&mut peer).ends_with("\r\n\r\nabcd"));
-    stop.shutdown();
-    serving.join().unwrap();
+    server.finish();
 }
 
 /// What the server has seen once it does not ask for again: the stream may not
@@ -905,7 +877,7 @@ fn an_end_that_was_read_is_not_read_again() {
     let request = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\n".to_vec();
     let stream = Once(io::Cursor::new(request), false, body);
     let mut config = config(OnDisconnect::EndReply);
-    config.silence = LONG;
+    config.silence = BEYOND;
     let (info, events) = (ContextInfo::default(), EventSink::default());
     let ended = web::serve_connection(stream, &app, config, info, events.into());
     let left = Cancelled::PeerDisconnected(ErrorKind::ConnectionAborted);
@@ -922,7 +894,7 @@ async fn a_client_that_leaves_tls_and_reads_no_answer_has_left() {
     use straumr_server::tls::{Acceptor, Identity};
     use straumr_tls::{
         TlsStream,
-        tls::{ClientConfig, ClientPolicy, Connection, ProtocolVersion, RootCertStore, Trust},
+        tls::{ClientPolicy, Connection, ProtocolVersion},
     };
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, ReadBuf};
     struct Gate(DuplexStream, Arc<AtomicBool>);
@@ -954,13 +926,8 @@ async fn a_client_that_leaves_tls_and_reads_no_answer_has_left() {
         }
     }
     let identity = Identity::self_signed(&["localhost"]).unwrap();
-    let mut roots = RootCertStore::new();
-    roots.add_pem(&identity.certificate_pem()).unwrap();
     let policy = ClientPolicy::public().versions(&[ProtocolVersion::TLSv1_2]);
-    let client = ClientConfig::builder(policy, Trust::roots(roots).unwrap())
-        .server_name("localhost")
-        .build()
-        .unwrap();
+    let client = support::trusting(policy, &identity).build().unwrap();
     let acceptor = Acceptor::new(identity).unwrap();
     let (app, _finish, mut dropped) = quiet(None);
     let mut config = config(OnDisconnect::EndReply);
@@ -987,7 +954,7 @@ async fn a_client_that_leaves_tls_and_reads_no_answer_has_left() {
         peer
     };
     let both = async { tokio::join!(serving, leaving) };
-    let (served, _peer) = tokio::time::timeout(LONG, both)
+    let (served, _peer) = tokio::time::timeout(patience(), both)
         .await
         .expect("it is not heard");
     let left = Cancelled::PeerDisconnected(ErrorKind::ConnectionAborted);
@@ -1004,7 +971,7 @@ fn a_client_that_leaves_tls_ends_its_request() {
     use straumr_server::tls::{Acceptor, Identity};
     use straumr_tls::{
         TlsStream,
-        tls::{ClientConfig, ClientPolicy, Connection, ProtocolVersion, RootCertStore, Trust},
+        tls::{ClientPolicy, Connection, ProtocolVersion},
     };
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Body {
@@ -1017,15 +984,8 @@ fn a_client_that_leaves_tls_ends_its_request() {
     for version in [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3] {
         for body in [Body::No, Body::Held, Body::Read] {
             let identity = Identity::self_signed(&["localhost"]).unwrap();
-            let mut roots = RootCertStore::new();
-            roots.add_pem(&identity.certificate_pem()).unwrap();
-            let client = ClientConfig::builder(
-                ClientPolicy::public().versions(&[version]),
-                Trust::roots(roots).unwrap(),
-            )
-            .server_name("localhost")
-            .build()
-            .unwrap();
+            let policy = ClientPolicy::public().versions(&[version]);
+            let client = support::trusting(policy, &identity).build().unwrap();
             let (tx, mut dropped) = mpsc::unbounded_channel();
             let (enter, entered) = std_mpsc::channel();
             let mut app = App::default();
@@ -1051,16 +1011,14 @@ fn a_client_that_leaves_tls_ends_its_request() {
                     }
                 });
             }
-            let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = socket.local_addr().unwrap();
+            let (socket, addr) = support::loopback();
             let (tx, events) = std_mpsc::sync_channel(8);
             let mut server = web::blocking::Server::new(app)
                 .tls(socket, Acceptor::new(identity).unwrap())
                 .with_events(tx);
             server.config = config(OnDisconnect::EndRequest);
-            let stop = server.shutdown_handle();
-            let serving = std::thread::spawn(move || server.serve().unwrap());
-            let tcp = Peer::connect(addr, LONG);
+            let server = Running::serving(addr, server);
+            let tcp = server.connect();
             let mut peer = TlsStream::new(tcp, Connection::client(&client).unwrap()).unwrap();
             if body == Body::No {
                 peer.write_all(GET).unwrap();
@@ -1069,11 +1027,11 @@ fn a_client_that_leaves_tls_ends_its_request() {
                 peer.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\nab")
                     .unwrap();
             }
-            entered.recv_timeout(LONG).unwrap();
+            entered.recv_timeout(patience()).unwrap();
             std::thread::sleep(Duration::from_millis(50));
             peer.close().unwrap();
             wait(&mut dropped, &format!("{version:?} {body:?}"));
-            let ListenerEvent::Failure { phase, cause, .. } = lifecycle::next(&events, LONG) else {
+            let ListenerEvent::Failure { phase, cause, .. } = support::next(&events) else {
                 panic!("no failure");
             };
             let left = Cancelled::PeerDisconnected(ErrorKind::ConnectionAborted);
@@ -1082,8 +1040,8 @@ fn a_client_that_leaves_tls_ends_its_request() {
                 (Phase::Handler, FailureCause::Cancelled(left)),
                 "{version:?} {body:?}"
             );
-            stop.shutdown();
-            serving.join().unwrap();
+            server.stop();
+            server.ended();
         }
     }
 }
@@ -1096,50 +1054,32 @@ fn a_client_that_leaves_tls_has_left() {
     use straumr_server::tls::{Acceptor, Identity};
     use straumr_tls::{
         TlsStream,
-        tls::{ClientConfig, ClientPolicy, Connection, RootCertStore, Trust},
+        tls::{ClientPolicy, Connection},
     };
     for (blocking, clean) in [(false, false), (false, true), (true, false), (true, true)] {
         let identity = Identity::self_signed(&["localhost"]).unwrap();
-        let mut roots = RootCertStore::new();
-        roots.add_pem(&identity.certificate_pem()).unwrap();
-        let client = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
-            .server_name("localhost")
-            .build()
-            .unwrap();
+        let client = support::trusting(ClientPolicy::public(), &identity);
+        let client = client.build().unwrap();
         let acceptor = Acceptor::new(identity).unwrap();
         let (app, _finish, mut dropped) = quiet(None);
-        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = socket.local_addr().unwrap();
+        let (socket, addr) = support::loopback();
         let (tx, events) = std_mpsc::sync_channel(8);
-        let (stop, stopped) = oneshot::channel();
-        let serving = if blocking {
+        let server = if blocking {
             let mut server = web::blocking::Server::new(app)
                 .tls(socket, acceptor)
                 .with_events(tx);
             server.config = config(OnDisconnect::EndReply);
-            let handle = server.shutdown_handle();
-            std::thread::spawn(move || {
-                stopped.blocking_recv().unwrap();
-                handle.shutdown();
-            });
-            std::thread::spawn(move || assert_eq!(server.serve().unwrap(), 0))
+            Running::serving(addr, server).any()
         } else {
-            socket.set_nonblocking(true).unwrap();
             let mut server = runtime::Server::new(app).with_events(tx);
             server.config = config(OnDisconnect::EndReply);
-            std::thread::spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                runtime.block_on(async {
-                    let socket = tokio::net::TcpListener::from_std(socket).unwrap();
-                    let stop = async { stopped.await.unwrap() };
-                    server.tls(socket, acceptor, stop).await.unwrap();
-                });
+            Running::on_runtime(addr, |stopped| async move {
+                let socket = support::on_tokio(socket);
+                server.tls(socket, acceptor, stopped).await
             })
+            .any()
         };
-        let tcp = Peer::connect(addr, LONG);
+        let tcp = server.connect();
         let below = tcp.try_clone().unwrap();
         let mut peer = TlsStream::new(tcp, Connection::client(&client).unwrap()).unwrap();
         peer.write_all(GET).unwrap();
@@ -1154,7 +1094,7 @@ fn a_client_that_leaves_tls_has_left() {
             below.shutdown(Shutdown::Write).unwrap();
         }
         wait(&mut dropped, &format!("{blocking} {clean}"));
-        let ListenerEvent::Failure { phase, cause, .. } = lifecycle::next(&events, LONG) else {
+        let ListenerEvent::Failure { phase, cause, .. } = support::next(&events) else {
             panic!("no failure");
         };
         let left = Cancelled::PeerDisconnected(ErrorKind::ConnectionAborted);
@@ -1162,7 +1102,6 @@ fn a_client_that_leaves_tls_has_left() {
             (phase, cause),
             (Phase::Response, FailureCause::Cancelled(left))
         );
-        stop.send(()).unwrap();
-        serving.join().unwrap();
+        server.finish();
     }
 }

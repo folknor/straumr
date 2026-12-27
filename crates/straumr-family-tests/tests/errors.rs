@@ -2,7 +2,7 @@
 //! whichever connector it comes through.
 use std::{
     error::Error as StdError,
-    io::{self, Read},
+    io,
     net::SocketAddr,
     sync::{Arc, Mutex},
 };
@@ -13,29 +13,21 @@ use straumr_http::{
 use straumr_http_core::PeerError;
 use straumr_proxy::{HttpConnector, ProxyConfig, ProxyConnector, Resolver};
 use straumr_server::tls::{Acceptor, Identity};
-use straumr_test_support::ClosedPort;
+use straumr_test_support::{ClosedPort, head_so_far, patience};
 use straumr_tls::tls::{CertificateReason, Error as TlsError, RootCertStore, Trust};
 use straumr_ws as ws;
 
 mod common;
-use common::{LIMIT, serve, tunnel};
+use common::{serve, tunnel};
 /// In the path of every URL, and so in no message and no `Debug`.
 const SECRET: &str = "hunter2";
 
-/// Up to the empty line, or to the end of the stream.
-fn head(stream: &mut impl Read) -> Vec<u8> {
-    let (mut head, mut byte) = (Vec::new(), [0]);
-    while !head.ends_with(b"\r\n\r\n") && matches!(stream.read(&mut byte), Ok(1)) {
-        head.push(byte[0]);
-    }
-    head
-}
 #[test]
 fn the_test_tunnel_checks_its_destination_and_returns_the_failure() {
     use std::io::Write;
     let closed = ClosedPort::new();
     let (address, task) = tunnel(closed.address(), 1);
-    let mut client = straumr_test_support::Peer::connect(address, LIMIT);
+    let mut client = straumr_test_support::Peer::connect(address, patience());
     client
         .write_all(b"CONNECT localhost:0 HTTP/1.1\r\n\r\n")
         .unwrap();
@@ -73,13 +65,13 @@ fn through(
 fn failures(connector: &Arc<dyn straumr_http::Connector>, http: &str) -> (Error, ws::DialError) {
     let client = BlockingClient::new(Config {
         connector: Arc::clone(connector),
-        total_timeout: LIMIT,
+        total_timeout: patience(),
         ..Config::default()
     });
     let request = Request::get(&format!("{http}/{SECRET}")).unwrap();
     let failure = client.send(request).err().unwrap();
     let dialer = ws::Dialer::new()
-        .with_timeout(LIMIT)
+        .with_timeout(patience())
         .with_connector(Arc::clone(connector));
     let url = format!("{}/{SECRET}", http.replacen("http", "ws", 1));
     let handshake = ws::ClientHandshake::template();
@@ -453,7 +445,7 @@ fn a_refused_connection() {
 fn a_certificate_that_is_not_trusted() {
     let acceptor = Acceptor::new(Identity::self_signed(&["localhost"]).unwrap()).unwrap();
     let (origin, server) = serve(6, move |socket| {
-        drop(acceptor.accept(socket, LIMIT));
+        drop(acceptor.accept(socket, patience()));
         Ok(())
     });
     let mut roots = RootCertStore::new();
@@ -505,7 +497,7 @@ fn an_answer_that_does_not_come() {
     let lines = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&lines);
     let (origin, server) = serve(8, move |mut socket| {
-        let head = String::from_utf8(head(&mut socket)).unwrap();
+        let head = String::from_utf8(head_so_far(&mut socket)).unwrap();
         let line = head.lines().next().unwrap_or_default().to_owned();
         log.lock().unwrap().push(line);
         Ok(())
@@ -564,7 +556,7 @@ fn a_proxy_that_wants_a_login() {
     use std::io::Write;
     for forward in [false, true] {
         let (proxy, peer) = serve(1, |mut socket| {
-            head(&mut socket);
+            head_so_far(&mut socket);
             socket.write_all(
                 b"HTTP/1.1 407 Login\r\nProxy-Authenticate: Basic realm=\"r\"\r\n\
                   Content-Length: 0\r\nConnection: close\r\n\r\n",
@@ -573,7 +565,7 @@ fn a_proxy_that_wants_a_login() {
         let (way, connector) = through(proxy, TlsPolicy::default(), forward);
         let client = BlockingClient::new(Config {
             connector,
-            total_timeout: LIMIT,
+            total_timeout: patience(),
             ..Config::default()
         });
         let url = format!("http://origin.test/{SECRET}");

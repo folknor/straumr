@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_dates::validity;
 use crate::test_util::rsa_test_key_a;
 use crate::tls::ContentType;
 use crate::tls::codec::read_record;
@@ -6,7 +7,6 @@ use crate::tls::refusal::expect::{Fault, *};
 use crate::tls::{FormRule, KeyShareRule, ProtocolFault, RecordRule};
 use crate::x509::{Certificate, DistinguishedName, Time, Validity};
 use straumr_crypto::hash::Sha256;
-use straumr_crypto::rsa::RsaPrivateKey;
 use straumr_test_support::from_hex_vec;
 
 /// That the hello has no such extension.
@@ -34,12 +34,9 @@ impl RngCore for ScriptedRng {
 fn test_server_config() -> ServerConfig {
     let key = rsa_test_key_a();
     let name = DistinguishedName::common_name("straumr test server");
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let cert = Certificate::self_signed(&key, &name, &validity, 1, false).unwrap();
-    let boxed = RsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
+    let boxed = key.clone();
     ServerConfig::with_rsa(alloc::vec![cert.to_der().to_vec()], boxed)
 }
 
@@ -822,10 +819,7 @@ fn tls13_mtls_accepts_valid_client_cert() {
 
     let key = crate::test_util::p384_key(b"f1-13-valid");
     let name = DistinguishedName::common_name("valid-client");
-    let validity = Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2034, 1, 1, 0, 0, 0),
-    );
+    let validity = validity();
     let cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&key),
         &name,

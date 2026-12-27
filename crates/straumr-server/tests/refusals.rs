@@ -3,21 +3,17 @@
 #![cfg(all(feature = "web", feature = "tokio"))]
 use std::{
     io::{Read, Write},
-    net::{SocketAddr, TcpListener},
+    net::SocketAddr,
     sync::{Arc, mpsc},
-    thread,
-    time::Duration,
 };
 use straumr_server::{
     BodyLimit, FinalStatus, ListenerEvent, Method, Response,
     web::{self, App, Concurrency, NoPlace, Refusal, Reply, Request, runtime},
 };
-use straumr_test_support::Peer;
+use straumr_test_support::{Peer, patience};
 
-mod lifecycle;
-use lifecycle::{End, split};
-
-const TIME: Duration = Duration::from_secs(5);
+mod support;
+use support::{End, Running, split};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -39,20 +35,18 @@ fn serve(
     room: Option<usize>,
     client: impl FnOnce(SocketAddr),
 ) -> (Vec<ListenerEvent>, (u64, u64)) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = support::loopback();
     let (tx, events) = mpsc::sync_channel(room.unwrap_or(1));
     let tx = room.map(|_| tx);
-    let (stop, join, counts): (Box<dyn FnOnce()>, _, Counts) = match kind {
+    let (running, counts): (_, Counts) = match kind {
         Kind::Threads => {
             let mut server = web::blocking::Server::new(app).tcp(listener);
             if let Some(tx) = tx {
                 server = server.with_events(tx);
             }
-            let (stop, stats) = (server.shutdown_handle(), server.shutdown_handle());
-            let join = thread::spawn(move || assert_eq!(server.serve().unwrap(), 0));
+            let stats = server.shutdown_handle();
             let counts = move || (stats.refused(), stats.dropped_events());
-            (Box::new(move || stop.shutdown()), join, Box::new(counts))
+            (Running::serving(addr, server).any(), Box::new(counts))
         }
         Kind::Tokio => {
             let mut server = runtime::Server::new(app);
@@ -60,31 +54,15 @@ fn serve(
                 server = server.with_events(tx);
             }
             let stats = server.admission_stats();
-            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-            listener.set_nonblocking(true).unwrap();
-            let join = thread::spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                let served = runtime.block_on(async {
-                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                    let stop = async { stopped.await.unwrap() };
-                    server.tcp(listener, stop).await
-                });
-                served.unwrap();
+            let running = Running::on_runtime(addr, |stopped| async move {
+                server.tcp(support::on_tokio(listener), stopped).await
             });
             let counts = move || (stats.refused(), stats.dropped_events());
-            (
-                Box::new(move || stop.send(()).unwrap()),
-                join,
-                Box::new(counts),
-            )
+            (running.any(), Box::new(counts))
         }
     };
     client(addr);
-    stop();
-    join.join().unwrap();
+    running.finish();
     let events: Vec<_> = events.iter().collect();
     // With little room the end of the server can be lost as well.
     let (rest, end) = split(events);
@@ -96,7 +74,7 @@ fn serve(
 
 /// The status of each answer, all of one connection.
 fn ask(addr: SocketAddr, paths: &[&str]) -> Vec<u16> {
-    let mut peer = Peer::connect(addr, TIME);
+    let mut peer = Peer::connect(addr, patience());
     for (n, path) in paths.iter().enumerate() {
         let last = if n + 1 == paths.len() {
             "Connection: close\r\n"

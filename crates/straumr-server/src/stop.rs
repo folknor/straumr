@@ -2,7 +2,11 @@
 //!
 //! Wakers and what they wake are somebody else's code, which can do anything, also stop the
 //! same source. So none is cloned, woken or dropped here with anything locked.
-use crate::{Clocks, time::Deadline};
+use crate::{
+    Clocks,
+    locks::{StopLineLock, StopPlaceLock},
+    time::Deadline,
+};
 use std::{
     collections::BTreeMap,
     fmt,
@@ -17,7 +21,7 @@ use std::{
     time::Duration,
 };
 use straumr_base::{
-    Lock,
+    nothing_locked,
     panics::{discard, wake_all},
 };
 use straumr_time::Timer;
@@ -31,7 +35,7 @@ const ABANDONED: u8 = 2;
 struct Shared {
     /// It leaves `LIVE` once.
     state: AtomicU8,
-    line: Lock<Line>,
+    line: StopLineLock<Line>,
 }
 /// Everybody who waits. Nobody comes in once the state is no longer `LIVE`.
 #[derive(Default)]
@@ -42,7 +46,7 @@ struct Line {
 }
 /// The waker of one who waits. It has a lock of its own, so that a poll holds up nobody else.
 #[derive(Default)]
-struct Place(Lock<Option<Waker>>);
+struct Place(StopPlaceLock<Option<Waker>>);
 impl Place {
     fn take(&self) -> Option<Waker> {
         self.0.lock().take()
@@ -50,6 +54,7 @@ impl Place {
     fn install(&self, waker: &Waker) {
         let known = self.0.lock().as_ref().is_some_and(|w| w.will_wake(waker));
         if !known {
+            nothing_locked();
             let waker = waker.clone();
             let before = self.0.lock().replace(waker);
             discard(before);
@@ -316,7 +321,7 @@ mod tests {
     use std::sync::{Mutex, atomic::AtomicUsize, mpsc};
     use straumr_test_support::{AskedClock, HandClock, patience, watched};
 
-    const LONG: Duration = Duration::from_secs(3600);
+    const BEYOND: Duration = Duration::from_secs(3600);
 
     /// Counts its wakes, and does something with each and as it is dropped.
     struct Task {
@@ -449,7 +454,7 @@ mod tests {
                 let (tx, begins) = mpsc::channel();
                 let waits = thread::spawn(move || {
                     tx.send(()).unwrap();
-                    token.wait(LONG, &Clocks::default())
+                    token.wait(BEYOND, &Clocks::default())
                 });
                 begins.recv().unwrap();
                 for _ in 0..round {
@@ -470,9 +475,9 @@ mod tests {
                 ..Clocks::default()
             };
             assert!(!StopToken::default().wait(Duration::ZERO, &clocks));
-            clock.run_out(LONG, || true);
+            clock.run_out(BEYOND, || true);
             for token in [StopToken::default(), StopSource::new().token()] {
-                assert!(!token.wait(LONG, &clocks));
+                assert!(!token.wait(BEYOND, &clocks));
             }
         });
     }
@@ -503,7 +508,7 @@ mod tests {
                 LEFT.set(asked);
                 // The unpark that it takes is there in any case.
                 thread::current().unpark();
-                assert!(source.token().wait(LONG, &clocks), "{asked}");
+                assert!(source.token().wait(BEYOND, &clocks), "{asked}");
             }
         });
     }

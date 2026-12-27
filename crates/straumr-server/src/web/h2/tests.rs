@@ -401,5 +401,5 @@ fn listener_settings_preserve_dependent_engine_defaults() {
     assert_eq!(limits.get_max_unread_answers(), 3210);
     assert!(!limits.get_auto_release());
     assert!(!limits.get_connect_protocol());
-    assert_eq!(limits.get_max_output(), 2 * OUTPUT);
+    assert_eq!(limits.get_max_output(), 2 * crate::tuning::web::OUTPUT);
 }

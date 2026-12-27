@@ -235,24 +235,14 @@ mod tests {
     #[test]
     fn the_first_byte_counts_before_the_clock_is_asked() {
         use crate::{ConnectStep, TimeLimit, connector::attempt::Plan, forward::Mode};
-        use std::{
-            sync::Mutex,
-            time::{Duration, Instant},
-        };
-        struct Looks(Instant, Arc<ProgressMark>, Mutex<Vec<Reach>>);
-        impl straumr_http::Clock for Looks {
-            fn now(&self) -> Instant {
-                self.2.lock().unwrap().push(self.1.get());
-                self.0
-            }
-            fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
-                Box::pin(std::future::pending())
-            }
-        }
+        use std::{sync::Mutex, time::Duration};
         let mark = Arc::<ProgressMark>::default();
-        let now = crate::testing::monotonic_now();
-        let clock = Arc::new(Looks(now, Arc::clone(&mark), Mutex::default()));
-        let end = straumr_http::Cutoff::after(Arc::<Looks>::clone(&clock), Duration::from_secs(1));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (looks, reached) = (Arc::clone(&mark), Arc::clone(&seen));
+        let clock = straumr_test_support::HandClock::asked(move |_| {
+            reached.lock().unwrap().push(looks.get());
+        });
+        let end = straumr_http::Cutoff::after(clock.handle(), Duration::from_secs(1));
         let attempt = Arc::new(Attempt::new(Plan {
             end,
             limit: TimeLimit::Connector,
@@ -261,7 +251,7 @@ mod tests {
         }));
         attempt.start(ConnectStep::ProxyTls).unwrap();
         attempt.network();
-        clock.2.lock().unwrap().clear();
+        seen.lock().unwrap().clear();
         let mut heard = Heard {
             socket: NetworkStream::new(futures_lite::io::Cursor::new(vec![1])),
             first_byte: Some(mark),
@@ -270,6 +260,6 @@ mod tests {
         let mut cx = Context::from_waker(std::task::Waker::noop());
         let read = Pin::new(&mut heard).poll_read(&mut cx, &mut [0; 4]);
         assert!(matches!(read, Poll::Ready(Ok(1))));
-        assert_eq!(*clock.2.lock().unwrap(), [Reach::TlsAnswered]);
+        assert_eq!(*seen.lock().unwrap(), [Reach::TlsAnswered]);
     }
 }
