@@ -390,7 +390,9 @@ pub enum Error {
     /// A verifying client was configured without a reference identity.
     /// Neither a missing name nor an empty string identifies a peer.
     MissingServerName,
-    /// The configured entropy source could not fulfill a request.
+    /// There was no usable randomness for a key, a random or a signature. The entropy source
+    /// failed, or what it gave, or what the nonce of an ECDSA signature was derived from, led
+    /// to no usable value. The cause tells which.
     Entropy(straumr_crypto::rng::RngError),
     /// The [`HandshakeSigner`](super::HandshakeSigner) of this side did not sign. The cause
     /// is the `source()`, and what it says is about the signer: a TLS error in there is not
@@ -481,7 +483,7 @@ impl core::fmt::Display for Error {
             Error::MissingServerName => {
                 f.write_str("the client configuration has no server name to verify")
             }
-            Error::Entropy(_) => f.write_str("no entropy for the TLS connection"),
+            Error::Entropy(_) => f.write_str("no usable randomness for the TLS connection"),
             Error::SignerFailed(failure) => failure.fmt(f),
             Error::OwnSignatureInvalid => {
                 f.write_str("the signature for our own certificate is not by its key")

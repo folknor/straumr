@@ -85,9 +85,9 @@ pub enum Error {
     Der(straumr_crypto::der::Error),
     /// An RSA error (e.g. signature verification failure).
     Rsa(straumr_crypto::rsa::Error),
-    /// Elliptic curve encoding or key validation failed.
+    /// An elliptic curve key or signature is malformed or invalid.
     Ec(straumr_crypto::ec::Error),
-    /// An ML-DSA signature is malformed or failed verification.
+    /// An ML-DSA key or signature is malformed or invalid.
     MlDsa(straumr_crypto::mldsa::Error),
     /// Key generation, nonce generation or signing failed to obtain randomness
     /// or exhausted its retries.
@@ -136,9 +136,13 @@ impl From<straumr_crypto::der::Error> for Error {
     }
 }
 
+/// A lack of randomness is [`Error::Entropy`] for every kind of key.
 impl From<straumr_crypto::rsa::Error> for Error {
     fn from(e: straumr_crypto::rsa::Error) -> Self {
-        Error::Rsa(e)
+        match e {
+            straumr_crypto::rsa::Error::Entropy(cause) => Error::Entropy(cause),
+            cause => Error::Rsa(cause),
+        }
     }
 }
 
@@ -167,7 +171,7 @@ impl core::fmt::Display for Error {
             }
             Error::Ec(_) => f.write_str("an elliptic curve key or signature cannot be used"),
             Error::Rsa(_) => f.write_str("an RSA key or signature cannot be used"),
-            Error::MlDsa(_) => f.write_str("an ML-DSA signature cannot be used"),
+            Error::MlDsa(_) => f.write_str("an ML-DSA key or signature cannot be used"),
             Error::UnsupportedAlgorithm => f.write_str("unsupported X.509 algorithm"),
             Error::DisallowedAlgorithm => {
                 f.write_str("the signature policy does not permit the signature algorithm")
@@ -263,6 +267,47 @@ impl cert::CaRole {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::Error;
+    use straumr_crypto::rng::{CryptoRng, RngCore, RngError};
+
+    #[test]
+    fn an_rsa_key_without_randomness_is_an_entropy_failure() {
+        struct Unavailable;
+        impl CryptoRng for Unavailable {}
+        impl RngCore for Unavailable {
+            fn try_fill_bytes(&mut self, _: &mut [u8]) -> Result<(), RngError> {
+                Err(RngError::Unavailable)
+            }
+        }
+        let make = || -> Result<_, Error> {
+            Ok(straumr_crypto::rsa::BoxedRsaPrivateKey::try_generate(
+                2048,
+                &mut Unavailable,
+            )?)
+        };
+        assert_eq!(make().err(), Some(Error::Entropy(RngError::Unavailable)));
+        let short = straumr_crypto::rsa::Error::MessageTooLong;
+        assert_eq!(Error::from(short), Error::Rsa(short));
+    }
+
+    #[test]
+    fn a_refused_mldsa_key_is_not_called_a_signature() {
+        use alloc::string::ToString;
+        use straumr_crypto::der::{algorithm_identifier, encode_bit_string, encode_sequence};
+        use straumr_crypto::{keys::AnyPublicKey, mldsa};
+        let algorithm = algorithm_identifier(mldsa::ParameterSet::MlDsa65.oid(), false);
+        let spki = encode_sequence(&[algorithm, encode_bit_string(&[7; 5])].concat());
+        let error = Error::from(AnyPublicKey::from_spki_der(&spki).unwrap_err());
+        assert_eq!(error, Error::MlDsa(mldsa::Error::InvalidKey));
+        assert_eq!(
+            error.to_string(),
+            "an ML-DSA key or signature cannot be used"
+        );
     }
 }
 

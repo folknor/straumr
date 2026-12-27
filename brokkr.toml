@@ -429,10 +429,10 @@ message = "read the list as crate::x509::extension::Extensions and go through it
 # straumr-crypto and straumr-tls, with a marker for the deliberate ones. Most of what it finds is right. A
 # length or a text that does not convert says no more than the error in its place, and an
 # encrypted key must not tell a wrong password from damaged data. The rest mostly turns a
-# DER error into the `Malformed` or `BadEncoding` of an error type that has no place for
+# DER error into the `Malformed` of an error type that has no place for
 # it, so those sites would get the marker too, and it would say nothing. Give the
 # types a cause first. A module that is done can then turn on `clippy::map_err_ignore`,
-# which knows a dropped error from text, as `ec` of straumr-crypto does.
+# which knows a dropped error from text, as `ec` and `pbes2` of straumr-crypto do.
 
 # A plain store and `black_box` promise nothing, so secrets are wiped with
 # volatile stores. The one exception is measured: `wipe_block` in

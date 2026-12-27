@@ -173,7 +173,9 @@ impl Default for Pbes2Limits {
 }
 
 /// Errors returned by [`encrypt`] and [`decrypt`] and their variants. A reader
-/// of private keys passes them on as its cause.
+/// of private keys passes them on as its cause. One exception:
+/// [`AnyPrivateKey`](crate::keys::AnyPrivateKey) has an `UnsupportedAlgorithm` of its own,
+/// for the envelope as for the key in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
@@ -187,8 +189,9 @@ pub enum Error {
     Kdf(crate::kdf::Pbkdf2Error),
     /// A field has the wrong size or a value outside its supported range.
     BadEncoding,
-    /// Algorithm OID we don't recognize (e.g. PBES1, scrypt, AES-128-CBC,
-    /// HMAC-SHA-1).
+    /// An algorithm that is not supported (e.g. PBES1, scrypt, AES-128-CBC,
+    /// HMAC-SHA-1), one with a key or tag length that is not, or CBC where
+    /// [`Pbes2Limits::allow_cbc`] excludes it.
     UnsupportedAlgorithm,
     /// AEAD authentication failed OR CBC padding was invalid OR the
     /// derived key was somehow wrong. Returned as one variant to avoid a

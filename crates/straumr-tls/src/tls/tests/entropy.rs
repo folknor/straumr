@@ -33,6 +33,30 @@ fn client_reports_entropy_failure_during_key_generation() {
     }
 }
 
+/// The source answers every request, so nobody may say that there was no entropy.
+#[test]
+fn a_source_that_gives_nothing_usable_is_not_called_unavailable() {
+    use alloc::string::ToString;
+    use straumr_crypto::rng::RngError;
+
+    struct Zeros;
+    impl EntropySource for Zeros {
+        fn try_fill(&self, dest: &mut [u8]) -> Result<(), RngError> {
+            dest.fill(0);
+            Ok(())
+        }
+    }
+    for config in [tls13_client_cfg(), tls12_client_cfg()] {
+        let config = config.to_builder().rng(Arc::new(Zeros)).build().unwrap();
+        let error = Connection::client(&config).err().unwrap();
+        assert_eq!(error, Error::Entropy(RngError::RetryLimitExceeded));
+        assert_eq!(
+            error.to_string(),
+            "no usable randomness for the TLS connection"
+        );
+    }
+}
+
 /// The hybrid scalar and both ML-KEM seeds have to be reserved even if
 /// the client will first send an empty key_share.
 #[test]

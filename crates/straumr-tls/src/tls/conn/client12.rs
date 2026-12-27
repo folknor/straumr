@@ -580,10 +580,12 @@ impl ClientConnection12 {
     ///
     /// `context = None` matches openssl's `SSL_export_keying_material` with
     /// `use_context = 0`; `context = Some(_)` matches `use_context = 1`. An
-    /// empty `Some(&[])` is *not* equivalent to `None`. Returns
-    /// `Err(InappropriateState)` before the handshake completes (i.e. before
-    /// the master secret has been derived), and `Err(Error::Exporter(_))` for what
-    /// [`check_exporter`] refuses.
+    /// empty `Some(&[])` is *not* equivalent to `None`.
+    ///
+    /// The arguments come first: what [`check_exporter`] refuses is
+    /// `Err(Error::Exporter(_))` at any time. Then it is `Err(InappropriateState)` until
+    /// the server's Finished is verified, although the master secret is there before, and
+    /// without Extended Master Secret.
     pub fn tls_exporter(
         &self,
         label: &[u8],

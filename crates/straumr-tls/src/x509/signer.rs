@@ -25,8 +25,8 @@ use straumr_crypto::rsa::BoxedRsaPrivateKey;
 /// RSA and ECDSA issuance is deterministic. ECDSA derives its nonce per
 /// RFC 6979 and PSS derives its public salt from the modulus and message.
 /// ML-DSA uses fresh randomness from [`straumr_crypto::rng::OsRng`] for each signature.
-/// A failed draw or exhausted retries return [`Error::Entropy`]. For an
-/// external RNG, use [`SignatureAlgId`] with the two-phase issuance APIs.
+/// If that draw fails, or a key of any kind exhausts its retries, it is
+/// [`Error::Entropy`]. For an external RNG, use [`SignatureAlgId`] with the two-phase issuance APIs.
 #[non_exhaustive]
 pub enum CertSigner<'a> {
     /// An RSA signing key, signing PKCS#1 v1.5 over SHA-256; the subject
@@ -165,8 +165,7 @@ fn sign_pss_deterministic<D: Digest>(
     )
     .map_err(Error::Entropy)?;
     let mut salt = D::zeroed_output();
-    drbg.try_fill_bytes(salt.as_mut())
-        .map_err(straumr_crypto::rsa::Error::Entropy)?;
+    drbg.try_fill_bytes(salt.as_mut()).map_err(Error::Entropy)?;
     Ok(PssSpec::<Mgf1Scheme<D>>::sign_with_salt(
         key,
         tbs,
