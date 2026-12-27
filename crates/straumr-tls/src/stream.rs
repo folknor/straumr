@@ -73,7 +73,8 @@ use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 ///
 /// A transport that says [`Interrupted`](ErrorKind::Interrupted) is asked again, and nobody
 /// hears of it. An asynchronous stream does that a limited number of times in a poll and goes on
-/// in the next, so a timeout around it still holds. A blocking one asks at once each time. It
+/// in the next, so a timeout around it still holds. Its `Pending` means then that nobody knows whether
+/// there is input, and `straumr_time::ask` tells whoever polls it. A blocking one asks at once each time. It
 /// does not know what timeout the transport has, so the transport has to keep the time across interruptions. A
 /// `TcpStream` does not: each call has the whole timeout again, and on Linux every
 /// signal with a handler ends the wait of a socket that has a timeout, even with

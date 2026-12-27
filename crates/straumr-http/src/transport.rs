@@ -255,6 +255,11 @@ impl TransportRoute {
 }
 pub struct Transport {
     pub route: TransportRoute,
+    /// The next HTTP/1.1 request goes out once a read of this has found nothing, or what lies
+    /// there already would pass for its answer. So a `Pending` means that there is nothing. A
+    /// stream of your own that ends a read for another reason, to give other tasks a turn, does
+    /// it with `straumr_time::come_again`. The sockets and the TLS of this family do, and a
+    /// stream that hands each call on to one of them has nothing to add.
     pub io: Box<dyn Duplex>,
     /// Whose TLS it is that `io` runs itself, so that an error with a
     /// [`tls::Error`](straumr_tls::tls::Error) as its payload is about that peer:

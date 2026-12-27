@@ -479,6 +479,185 @@ async fn http_goes_on() {
     }
 }
 
+/// Reads of `io` are put off while `hold` is set, as our sockets do with an interruption.
+struct Held<S> {
+    io: S,
+    hold: Arc<AtomicBool>,
+    /// How many were.
+    held: Arc<AtomicUsize>,
+    /// The interruption itself is handed on, for whoever is above to deal with.
+    bare: bool,
+}
+impl<S: futures_lite::AsyncRead + Unpin> futures_lite::AsyncRead for Held<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.hold.load(SeqCst) {
+            self.held.fetch_add(1, SeqCst);
+            let cut = Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
+            return if self.bare {
+                cut
+            } else {
+                straumr_time::poll_again(cut, cx)
+            };
+        }
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+impl<S: futures_lite::AsyncWrite + Unpin> futures_lite::AsyncWrite for Held<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, bytes)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_close(cx)
+    }
+}
+
+/// `layers` of TLS over a stream that can be held, and between any two of them one of an
+/// application, which knows nothing of all this and only hands every call on.
+struct Layered {
+    layers: usize,
+    bare: bool,
+    hold: Arc<AtomicBool>,
+    held: Arc<AtomicUsize>,
+    stray: Stray,
+}
+impl straumr_http::Connector for Layered {
+    fn connect(&self, _: straumr_http::Target) -> straumr_http::Connect<'_> {
+        Box::pin(async {
+            let (near, far) = tokio::io::duplex(1 << 16);
+            let mut near: Box<dyn straumr_http::Duplex> = Box::new(Held {
+                io: Lite(Cut {
+                    io: near,
+                    calls: Arc::default(),
+                    next: [true; 2],
+                }),
+                hold: Arc::clone(&self.hold),
+                held: Arc::clone(&self.held),
+                bare: self.bare,
+            });
+            let mut far: Box<dyn Both> = Box::new(far);
+            for _ in 0..self.layers {
+                let (client, server) = tls();
+                let (inner, outer) = tokio::join!(
+                    TlsStream::new_futures(near, client),
+                    TlsStream::new_async(far, server)
+                );
+                near = Box::new(Held {
+                    io: inner.unwrap(),
+                    hold: Arc::default(),
+                    held: Arc::default(),
+                    bare: false,
+                });
+                far = Box::new(outer.unwrap());
+            }
+            tokio::spawn(answers_twice(far, self.stray.clone()));
+            Ok(straumr_http::Transport::origin(
+                near,
+                straumr_http::Protocol::Http1,
+            ))
+        })
+    }
+}
+trait Both: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> Both for S {}
+
+/// When a server is to send the response that nobody asked for, and that it has.
+#[derive(Clone, Default)]
+struct Stray {
+    send: Arc<tokio::sync::Notify>,
+    sent: Arc<tokio::sync::Notify>,
+}
+
+/// A server that sends one more response than it was asked for.
+async fn answers_twice(mut io: Box<dyn Both>, stray: Stray) {
+    let mut heard = Vec::new();
+    let mut asked = 0;
+    while io.read_buf(&mut heard).await.is_ok_and(|n| n > 0) {
+        while let Some(n) = http_head(&heard) {
+            heard.drain(..n);
+            asked += 1;
+            // The client can have what it wants and be gone.
+            drop(
+                io.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await,
+            );
+            drop(io.flush().await);
+        }
+        if asked == 1 {
+            stray.send.notified().await;
+            drop(
+                io.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nstray")
+                    .await,
+            );
+            drop(io.flush().await);
+            stray.sent.notify_one();
+        }
+    }
+}
+
+/// A response that nobody asked for lies there, and the read that would find it is put off. How
+/// far below the client that happens makes no difference.
+#[tokio::test]
+async fn a_stray_response_behind_a_read_that_was_put_off_answers_nothing() {
+    use straumr_http::{Client, Config, ProtocolPolicy, Request};
+    for layers in 0..=2 {
+        for bare in [false, true] {
+            let hold = Arc::<AtomicBool>::default();
+            let held = Arc::<AtomicUsize>::default();
+            let stray = Stray::default();
+            let client = Client::tokio(Config {
+                protocol: ProtocolPolicy::Http1,
+                connector: Arc::new(Layered {
+                    layers,
+                    bare,
+                    hold: Arc::clone(&hold),
+                    held: Arc::clone(&held),
+                    stray: stray.clone(),
+                }),
+                ..Config::default()
+            });
+            let request = || Request::get("http://o.test/").unwrap();
+            let first = client.send(request()).await.unwrap();
+            assert_eq!(first.text().await.unwrap(), "ok");
+            hold.store(true, SeqCst);
+            stray.send.notify_one();
+            // Runs after the request is on its way, and has the connection look for more than
+            // one poll with the response there.
+            let release = async {
+                stray.sent.notified().await;
+                let before = held.load(SeqCst);
+                for around in 0.. {
+                    if held.load(SeqCst) > before + 100 {
+                        break;
+                    }
+                    assert!(around < FAR_TOO_MANY, "the connection sleeps");
+                    yield_now().await;
+                }
+                hold.store(false, SeqCst);
+            };
+            let (second, ()) = tokio::join!(client.send(request()), release);
+            // It fails with the connection that it waited for.
+            let refused = match second {
+                Ok(response) => panic!("{layers} {bare}: {:?}", response.text().await),
+                Err(error) => error,
+            };
+            assert_eq!(refused.dispatch(), Some(straumr_http::Dispatch::NotSent));
+            let third = client.send(request()).await.unwrap();
+            assert_eq!(third.text().await.unwrap(), "ok");
+        }
+    }
+}
+
 /// Once around all other tasks.
 async fn yield_now() {
     let mut yielded = false;

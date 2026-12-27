@@ -55,6 +55,10 @@ A polled stream waits with `Poll::Pending` alone, so any timeout it returns is
 terminal: `poll_stream` applies `over` and retries `Interrupted` on the next
 poll. `poll_again` does only the latter, for whoever deals with the timeouts itself.
 
+`Poll::Pending` can also mean that nobody has looked to the end, such as after an interruption.
+A stream says that with `come_again`, as those two do, and `ask` tells whoever polls it whether
+there was nothing or the call was only put off.
+
 `without_waiting` lets a layered blocking stream (such as TLS) look for input
 without blocking when its output has no room, and `Waits` lets custom blocking
 transports participate in that mechanism. When a write finds no room,

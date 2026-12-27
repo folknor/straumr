@@ -34,7 +34,7 @@ native-roots = []
 # SystemTrust: CryptoAPI on Windows, Security.framework on macOS, the installed
 # root bundle elsewhere.
 system-trust = ["dep:windows-sys"]
-tokio = ["dep:tokio"]
+tokio = ["dep:tokio", "straumr-time/tokio"]
 # The same async stream over futures-io (async-io, smol), for other runtimes.
 futures-io = ["dep:futures-io"]
 

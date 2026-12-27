@@ -3,6 +3,7 @@
 
 use std::time::{Duration, Instant};
 
+mod ask;
 mod clock;
 mod over;
 #[cfg(feature = "socket")]
@@ -18,6 +19,9 @@ mod timer;
 #[cfg(all(unix, feature = "socket", feature = "tokio"))]
 mod unix;
 mod waits;
+#[doc(hidden)]
+pub use ask::put_off;
+pub use ask::{Asked, ask, come_again};
 #[cfg(feature = "tokio")]
 pub use clock::TokioClock;
 pub use clock::{Alarm, Clock, Cutoff, Limit, Sleep, WallClock, same_time};

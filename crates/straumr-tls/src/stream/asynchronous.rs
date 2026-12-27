@@ -16,7 +16,7 @@ use std::{
     task::Wake,
 };
 use straumr_base::panics::{contain, discard, run_both};
-use straumr_time::{Clock, SystemClock};
+use straumr_time::{Asked, Clock, SystemClock, ask, come_again, put_off};
 
 /// How the driver reaches a transport of type `S`.
 pub(super) trait Wire<S> {
@@ -89,8 +89,7 @@ impl Again {
         if self.now() {
             return Poll::Ready(());
         }
-        cx.waker().wake_by_ref();
-        Poll::Pending
+        come_again(cx)
     }
 }
 
@@ -99,7 +98,8 @@ enum Look {
     Got(io::Result<usize>),
     /// The transport has nothing now, and wakes the task.
     Nothing,
-    /// It has not said, and the task looks again in its next poll.
+    /// It has not said, and the task looks again in its next poll. Whoever returns `Pending`
+    /// for this has said so, for a caller that [asks](ask).
     Later,
 }
 
@@ -110,14 +110,18 @@ fn look<S, W: Wire<S>>(
     again: &mut Again,
 ) -> Look {
     loop {
-        match W::read(io, cx, buf) {
-            Poll::Ready(Err(e)) if e.kind() == ErrorKind::Interrupted => {
+        match ask(cx, |cx| W::read(io, cx, buf)) {
+            Asked::Ready(Err(e)) if e.kind() == ErrorKind::Interrupted => {
                 if again.poll(cx).is_pending() {
                     return Look::Later;
                 }
             }
-            Poll::Ready(result) => return Look::Got(result),
-            Poll::Pending => return Look::Nothing,
+            Asked::Ready(result) => return Look::Got(result),
+            Asked::Nothing => return Look::Nothing,
+            Asked::PutOff => {
+                put_off();
+                return Look::Later;
+            }
         }
     }
 }
@@ -153,7 +157,7 @@ pub(super) struct Waiting {
     /// A pending read after lost output has given the reactor a turn, and no
     /// input has come since.
     retried: bool,
-    /// Reads after lost output that ended in nothing but interruptions, since input came.
+    /// Reads after lost output that were put off, since input came.
     unheard: usize,
 }
 
@@ -590,6 +594,7 @@ impl<S> TlsStream<S> {
                 // Even futures-io can have a Tokio socket underneath it.
                 if self.lost_output().is_some() && !self.waiting.retried {
                     self.waiting.retried = true;
+                    put_off();
                     #[cfg(feature = "tokio")]
                     if core::pin::pin!(tokio::task::yield_now())
                         .poll(cx)
@@ -662,9 +667,14 @@ impl<S> TlsStream<S> {
             // filled the underlying transport's write buffers. A failure is
             // kept, and comes after what is already decrypted.
             // After the end only the answer to it is a reader's business.
+            // Output that is put off says nothing of the input, which is all that the
+            // caller of a read can ask about.
             let blocked = (!self.eof || self.answering)
                 && self.output_owed()
-                && self.drain::<W>(cx, Side::Reader, &mut writing).is_pending();
+                && !matches!(
+                    ask(cx, |cx| self.drain::<W>(cx, Side::Reader, &mut writing)),
+                    Asked::Ready(_)
+                );
             if self.eof {
                 // Our answering close_notify, if one is owed, is waited for: nobody
                 // may poll the stream again after its end, and the peer waits
@@ -686,8 +696,7 @@ impl<S> TlsStream<S> {
             // A peer that is always ready must not keep timers from running. Only
             // here, where there is no answer yet.
             if reads == crate::tls::limits::ASYNC_POLL_BUDGET {
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
+                return come_again(cx);
             }
             reads += 1;
             let received = ready!(self.receive_async::<W>(cx, &mut reading));

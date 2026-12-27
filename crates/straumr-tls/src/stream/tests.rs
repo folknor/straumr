@@ -67,6 +67,9 @@ struct Pipe {
     /// were.
     interrupts: [usize; 3],
     interrupted: [usize; 3],
+    /// How many of the next polled reads are put off.
+    #[cfg(any(feature = "tokio", feature = "futures-io"))]
+    puts_off: usize,
     /// How often a read and a write found nothing to do and could have waited.
     waited: [usize; 2],
 }
@@ -102,6 +105,8 @@ impl Pipe {
             waits: None,
             interrupts: [0; 3],
             interrupted: [0; 3],
+            #[cfg(any(feature = "tokio", feature = "futures-io"))]
+            puts_off: 0,
             waited: [0; 2],
         }
     }
@@ -1632,6 +1637,10 @@ mod sides {
     }
     impl Wire<Pipe> for Lone {
         fn read(io: &mut Pipe, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+            if io.puts_off > 0 {
+                io.puts_off -= 1;
+                return straumr_time::come_again(cx);
+            }
             Self::poll(io, cx, 0, |io| Read::read(io, buf))
         }
         fn write(io: &mut Pipe, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
@@ -2224,6 +2233,92 @@ mod sides {
         s.get_mut().interrupts = [0; 3];
         assert!(tasks.close(&mut s).is_ready());
         assert!(s.get_ref().peer.received_close_notify());
+    }
+
+    /// Whoever asks hears that a read was put off, for whatever reason that was, and of nothing
+    /// else that is pending meanwhile.
+    #[test]
+    fn a_read_says_whether_it_found_nothing_or_was_put_off() {
+        use straumr_time::{Asked, ask};
+        let (tasks, mut s) = (Tasks::new(), open(TLS13));
+        let put_off = |s: &mut TlsStream<Pipe>| {
+            let mut cx = Context::from_waker(Waker::noop());
+            tasks.woken();
+            match ask(&mut cx, |_| tasks.read(s)) {
+                Asked::Ready(result) => panic!("{result:?}"),
+                Asked::Nothing => false,
+                Asked::PutOff => {
+                    assert!(tasks.woken().0);
+                    true
+                }
+            }
+        };
+        assert!(!put_off(&mut s));
+        s.get_mut().interrupts[0] = ONCE;
+        assert!(put_off(&mut s));
+        assert!(!put_off(&mut s));
+        // The transport itself puts it off, as our sockets do.
+        s.get_mut().puts_off = 1;
+        assert!(put_off(&mut s));
+        assert!(!put_off(&mut s));
+        // One byte for each read.
+        s.get_mut().say(&[7; 100]);
+        s.get_mut().piece = 1;
+        assert!(put_off(&mut s));
+        s.get_mut().piece = usize::MAX;
+        assert!(tasks.read(&mut s).is_ready());
+        // Output that cannot leave is no answer about the input.
+        s.get_mut().interrupts[1] = usize::MAX;
+        assert!(tasks.write(&mut s, b"x").is_ready());
+        assert!(!put_off(&mut s));
+        // It is lost, and the reactor gets a turn to find out why.
+        s.get_mut().interrupts[1] = 0;
+        s.get_mut().full = ErrorKind::BrokenPipe;
+        room(&mut s, 0);
+        assert!(put_off(&mut s));
+        assert_eq!(failed(tasks.read(&mut s)), ErrorKind::BrokenPipe);
+    }
+
+    /// Nor does the end of a peer that said goodbye put anything off, while our answer waits.
+    #[test]
+    fn an_end_that_waits_for_its_answer_is_not_put_off() {
+        use straumr_time::{Asked, ask};
+        let (tasks, mut s) = (Tasks::new(), open(TLS12));
+        s.get_mut().peer.close().unwrap();
+        s.get_mut().collect();
+        room(&mut s, 0);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            ask(&mut cx, |_| tasks.read(&mut s)),
+            Asked::Nothing
+        ));
+        room(&mut s, usize::MAX);
+        assert!(matches!(tasks.read(&mut s), Poll::Ready(Ok(()))));
+    }
+
+    /// A socket that puts reads off has not said that it is empty, and lost output is not told
+    /// before what may lie there.
+    #[test]
+    fn a_transport_that_puts_reads_off_hides_no_answer_and_no_failed_write() {
+        for found in [true, false] {
+            let (tasks, mut s) = (Tasks::new(), open(TLS13));
+            s.get_mut().full = ErrorKind::BrokenPipe;
+            room(&mut s, 0);
+            assert!(matches!(tasks.write(&mut s, b"x"), Poll::Ready(Ok(1))));
+            s.get_mut().puts_off = usize::MAX;
+            for _ in 1..ONCE {
+                tasks.woken();
+                assert!(tasks.read(&mut s).is_pending());
+                assert!(tasks.woken().0);
+            }
+            if found {
+                s.get_mut().puts_off = 0;
+                s.get_mut().say(b"answer");
+                assert!(matches!(tasks.read(&mut s), Poll::Ready(Ok(()))));
+            } else {
+                assert_eq!(failed(tasks.read(&mut s)), ErrorKind::BrokenPipe);
+            }
+        }
     }
 
     /// Every record costs another look for room, and each of these has one attempt left.

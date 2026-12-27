@@ -95,13 +95,10 @@ pub fn ended_by(error: &io::Error) -> Option<&io::Error> {
 /// also if every call is interrupted. Any other result is returned as it is.
 ///
 /// This `Pending` does not say that there was nothing. Whoever concludes something from that,
-/// such as that the peer is silent, has to look for the interruption itself.
+/// such as that the peer is silent, polls through [`ask`](crate::ask), which tells the two apart.
 pub fn poll_again<T>(result: Poll<io::Result<T>>, cx: &Context<'_>) -> Poll<io::Result<T>> {
     match result {
-        Poll::Ready(Err(error)) if error.kind() == ErrorKind::Interrupted => {
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        }
+        Poll::Ready(Err(error)) if error.kind() == ErrorKind::Interrupted => crate::come_again(cx),
         other => other,
     }
 }
