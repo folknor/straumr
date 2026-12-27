@@ -153,7 +153,7 @@ impl RootCertStore {
     /// the compiled-in roots either. `SystemTrust`, with the `system-trust`
     /// feature, asks the system.
     #[cfg_attr(not(feature = "native-roots"), allow(unused_mut))]
-    pub fn configured() -> std::io::Result<Self> {
+    pub fn configured() -> Result<Self, RootsError> {
         #[cfg(feature = "webpki-roots")]
         let mut roots = Self::mozilla();
         #[cfg(not(feature = "webpki-roots"))]
@@ -161,10 +161,7 @@ impl RootCertStore {
         #[cfg(feature = "native-roots")]
         native::add_if_expected(&mut roots, &native::Sources::from_env())?;
         if roots.is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "no source of root certificates is compiled in for this platform",
-            ));
+            return Err(RootsError::NoSource);
         }
         Ok(roots)
     }
@@ -438,17 +435,21 @@ pub enum RootSetting {
     Dirs,
 }
 
-/// Why no roots were loaded. The payload of the `io::Error` that
-/// [`RootCertStore::add_native_roots`] and `SystemTrust` return.
+/// Why no roots were loaded. From [`RootCertStore::configured`], and the payload of the
+/// `io::Error` that `RootCertStore::add_native_roots` and `SystemTrust` return.
 ///
 /// For a source that was named and cannot be read it says which setting named it,
 /// and in no case what a setting is or where anything lies.
-/// [`RootCertStore::add_native_roots_reporting`] gives the paths too.
-#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+/// `RootCertStore::add_native_roots_reporting` gives the paths too.
 #[derive(Clone)]
 #[non_exhaustive]
 pub enum RootsError {
+    /// This build has no source of roots that applies here: none is compiled in, or only
+    /// that of the installed ones, on a system without a known place for them and with
+    /// nothing in the environment that names one.
+    NoSource,
     /// A source that was named explicitly cannot be read.
+    #[cfg(any(feature = "native-roots", feature = "system-trust"))]
     Unreadable {
         /// What named it.
         setting: RootSetting,
@@ -457,43 +458,62 @@ pub enum RootsError {
         source: alloc::sync::Arc<std::io::Error>,
     },
     /// There is neither a bundle nor a directory of roots.
+    #[cfg(any(feature = "native-roots", feature = "system-trust"))]
     NotInstalled,
     /// No usable root. Reports the first read failure, or the first other
     /// reason for skipping an entry if all reads succeeded.
+    #[cfg(any(feature = "native-roots", feature = "system-trust"))]
     Unusable(Option<SkipReason>),
 }
 
-#[cfg(any(feature = "native-roots", feature = "system-trust"))]
 impl RootsError {
-    fn kind(&self) -> std::io::ErrorKind {
+    /// Of the failure to read a source, `NotFound` without a source, and `InvalidData` for
+    /// one that has no usable root.
+    pub fn kind(&self) -> std::io::ErrorKind {
         match self {
+            Self::NoSource => std::io::ErrorKind::NotFound,
+            #[cfg(any(feature = "native-roots", feature = "system-trust"))]
             Self::Unreadable { source, .. } => source.kind(),
+            #[cfg(any(feature = "native-roots", feature = "system-trust"))]
             Self::NotInstalled => std::io::ErrorKind::NotFound,
+            #[cfg(any(feature = "native-roots", feature = "system-trust"))]
             Self::Unusable(Some(SkipReason::Io(cause))) => cause.kind(),
+            #[cfg(any(feature = "native-roots", feature = "system-trust"))]
             Self::Unusable(_) => std::io::ErrorKind::InvalidData,
         }
     }
 }
 
-#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+/// With its [`kind`](RootsError::kind), and the error itself as the payload.
+impl From<RootsError> for std::io::Error {
+    fn from(error: RootsError) -> Self {
+        Self::new(error.kind(), error)
+    }
+}
+
 impl core::fmt::Debug for RootsError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::NoSource => f.write_str("NoSource"),
+            #[cfg(any(feature = "native-roots", feature = "system-trust"))]
             Self::Unreadable { setting, source } => f
                 .debug_struct("Unreadable")
                 .field("setting", setting)
                 .field("source", &Shown::new(&**source, crate::known))
                 .finish(),
+            #[cfg(any(feature = "native-roots", feature = "system-trust"))]
             Self::NotInstalled => f.write_str("NotInstalled"),
+            #[cfg(any(feature = "native-roots", feature = "system-trust"))]
             Self::Unusable(reason) => f.debug_tuple("Unusable").field(reason).finish(),
         }
     }
 }
 
-#[cfg(any(feature = "native-roots", feature = "system-trust"))]
 impl core::fmt::Display for RootsError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
+            Self::NoSource => "this build has no source of root certificates for this platform",
+            #[cfg(any(feature = "native-roots", feature = "system-trust"))]
             Self::Unreadable { setting, .. } => match setting {
                 RootSetting::EnvFile => {
                     return write!(
@@ -508,21 +528,27 @@ impl core::fmt::Display for RootsError {
                 RootSetting::File => "the given file of root certificates cannot be read",
                 RootSetting::Dirs => "a given directory of root certificates cannot be read",
             },
+            #[cfg(any(feature = "native-roots", feature = "system-trust"))]
             Self::NotInstalled if !native::HAS_KNOWN_LOCATIONS => {
                 "no known root file locations on this platform"
             }
+            #[cfg(any(feature = "native-roots", feature = "system-trust"))]
             Self::NotInstalled => "no root certificate bundle or directory installed",
+            #[cfg(any(feature = "native-roots", feature = "system-trust"))]
             Self::Unusable(_) => "no usable root certificate",
         })
     }
 }
 
-#[cfg(any(feature = "native-roots", feature = "system-trust"))]
 impl core::error::Error for RootsError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
+            Self::NoSource => None,
+            #[cfg(any(feature = "native-roots", feature = "system-trust"))]
             Self::Unreadable { source, .. } => Some(&**source),
+            #[cfg(any(feature = "native-roots", feature = "system-trust"))]
             Self::Unusable(Some(reason)) => Some(reason),
+            #[cfg(any(feature = "native-roots", feature = "system-trust"))]
             Self::NotInstalled | Self::Unusable(None) => None,
         }
     }
@@ -542,6 +568,10 @@ impl core::fmt::Display for Skipped {
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
 impl NativeRoots {
     pub(crate) fn into_result(self) -> std::io::Result<usize> {
+        self.outcome().map_err(std::io::Error::from)
+    }
+
+    fn outcome(self) -> Result<usize, RootsError> {
         let error = if let Some(error) = self.source_error {
             error
         } else if self.usable {
@@ -556,7 +586,7 @@ impl NativeRoots {
                 .min_by_key(|reason| !matches!(reason, SkipReason::Io(_)));
             RootsError::Unusable(reason)
         };
-        Err(std::io::Error::new(error.kind(), error))
+        Err(error)
     }
 }
 
@@ -668,11 +698,11 @@ mod native {
     pub(super) fn add_if_expected(
         store: &mut RootCertStore,
         sources: &Sources,
-    ) -> std::io::Result<()> {
+    ) -> Result<(), RootsError> {
         if sources.files.is_empty() && sources.dirs.is_empty() {
             return Ok(());
         }
-        load(store, sources).into_result().map(|_| ())
+        load(store, sources).outcome().map(|_| ())
     }
 
     pub(super) fn load(store: &mut RootCertStore, sources: &Sources) -> NativeRoots {
@@ -1626,6 +1656,16 @@ mod tests {
         if cfg!(not(feature = "native-roots")) {
             assert_eq!(result.is_ok(), cfg!(feature = "webpki-roots"));
         }
+        // Whatever it is, it is still there for whoever has it as an I/O error.
+        if let Err(error) = result {
+            let (kind, text) = (error.kind(), alloc::format!("{error:?}"));
+            let error = std::io::Error::from(error);
+            let inner: &super::RootsError = error.get_ref().unwrap().downcast_ref().unwrap();
+            assert_eq!((error.kind(), alloc::format!("{inner:?}")), (kind, text));
+        }
+        let none = std::io::Error::from(super::RootsError::NoSource);
+        assert_eq!(none.kind(), std::io::ErrorKind::NotFound);
+        assert!(none.get_ref().unwrap().is::<super::RootsError>());
     }
 
     #[cfg(all(feature = "native-roots", target_os = "linux"))]

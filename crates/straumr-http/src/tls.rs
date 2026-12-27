@@ -2,9 +2,11 @@
 //! stream itself is straumr-tls's, which speaks tokio and futures-io alike.
 //!
 //! The HTTP drivers share this policy with the proxy and WebSocket dialers.
-//! It lives here because lazy root loading uses the driver's blocking pool
+//! It lives here because it loads the roots without holding up an executor,
 //! and connect reports HTTP diagnostics and enforces the offered ALPN list.
 //! The TLS crate owns trust configuration and certificate verification.
+mod roots;
+
 use futures_lite::{AsyncRead, AsyncWrite};
 use std::{fmt, io, sync::Arc};
 pub use straumr_tls::TlsStream;
@@ -42,13 +44,14 @@ enum Source {
 /// How a TLS peer is authenticated. The default trusts the root sets that
 /// are compiled in, see the `webpki-roots` and `native-roots` features and
 /// [`RootCertStore::configured`]. This policy and its clones share the first successful
-/// load. After a failure the next lookup tries again.
+/// load. One that fails is the failure of every connection that waited for it, and the next
+/// connection after that loads again, without a pause.
 #[derive(Clone, Default)]
 pub struct TlsPolicy {
     source: Source,
     /// Not set is the public profile, and a factory's own policy.
     client: Option<ClientPolicy>,
-    configured: Arc<async_lock::Mutex<Option<RootCertStore>>>,
+    configured: Arc<roots::Configured>,
     /// Overrides what the configuration says about Extended Master Secret.
     ems: Option<bool>,
     entropy: Option<Arc<dyn straumr_crypto::rng::EntropySource>>,
@@ -70,12 +73,13 @@ impl TlsPolicy {
         Ok(Self::with_trust(trust))
     }
 
-    /// Load lazy roots into the cache shared with clones before serving requests.
+    /// Load lazy roots into the cache shared with clones before serving requests. If a
+    /// connection has a load under way, this is the outcome of that one.
     /// A custom factory still runs only for an actual server name and offer.
     pub async fn preload(&self) -> io::Result<()> {
         self.check()?;
         if matches!(self.source, Source::Configured) {
-            self.configured_roots(RootCertStore::configured).await?;
+            self.configured.get(RootCertStore::configured).await?;
         }
         Ok(())
     }
@@ -260,7 +264,7 @@ impl TlsPolicy {
                 config.to_builder()
             }
             Source::Configured => {
-                let roots = self.configured_roots(RootCertStore::configured).await?;
+                let roots = self.configured.get(RootCertStore::configured).await?;
                 ours(Trust::roots(roots).map_err(unusable)?)
             }
             Source::Trust(trust) => ours(trust.clone()),
@@ -270,20 +274,6 @@ impl TlsPolicy {
         };
         // Built once with everything in it: a rule can be what makes the rest possible.
         self.overridden(builder).build().map_err(unusable)
-    }
-
-    async fn configured_roots(
-        &self,
-        load: impl FnOnce() -> io::Result<RootCertStore> + Send + 'static,
-    ) -> io::Result<RootCertStore> {
-        let mut cache = self.configured.lock_arc().await;
-        if let Some(roots) = cache.as_ref() {
-            return Ok(roots.clone());
-        }
-        // The lock goes with the work, which puts the roots there itself. If only its
-        // caller did, a load that takes longer than any caller has would be lost each
-        // time, and begun again by the next.
-        crate::offload::run(move || Ok(cache.insert(load()?).clone())).await
     }
 
     fn overrides(&self) -> bool {
@@ -415,53 +405,6 @@ mod tests {
         x509::{Certificate, Time, Validity},
     };
 
-    #[test]
-    fn clones_retry_failed_root_loads_and_share_success() {
-        futures_lite::future::block_on(async {
-            let policy = TlsPolicy::default();
-            let other = policy.clone();
-            let failed = policy
-                .configured_roots(|| Err(io::ErrorKind::Interrupted.into()))
-                .await;
-            assert_eq!(failed.err().unwrap().kind(), io::ErrorKind::Interrupted);
-            other
-                .configured_roots(|| Ok(RootCertStore::new()))
-                .await
-                .unwrap();
-            policy
-                .configured_roots(|| panic!("already loaded"))
-                .await
-                .unwrap();
-        });
-    }
-
-    /// A load that takes longer than any caller has. All of them give up, and what it
-    /// comes to is there for the next.
-    #[test]
-    fn a_root_load_outlives_the_callers_that_gave_up_on_it() {
-        use futures_lite::future::{block_on, poll_once};
-        let policy = TlsPolicy::default();
-        let (started, has_started) = mpsc::channel();
-        let (release, released) = mpsc::channel::<()>();
-        let load = move || {
-            started.send(()).unwrap();
-            released.recv().unwrap();
-            Ok(RootCertStore::new())
-        };
-        let again = || panic!("a second load");
-        block_on(async {
-            let mut first = Box::pin(policy.configured_roots(load));
-            assert!(poll_once(&mut first).await.is_none());
-            has_started.recv().unwrap();
-            drop(first);
-            let mut second = Box::pin(policy.configured_roots(again));
-            assert!(poll_once(&mut second).await.is_none());
-            drop(second);
-            release.send(()).unwrap();
-            policy.configured_roots(again).await.unwrap();
-        });
-    }
-
     #[cfg(feature = "system-trust")]
     mod trust {
         use straumr_tls::SystemTrust;
@@ -480,6 +423,22 @@ mod tests {
         let mut roots = RootCertStore::new();
         roots.add_der(root.to_der().to_vec()).unwrap();
         Trust::roots(roots).unwrap()
+    }
+
+    /// Also with one that has got other settings since. A policy of its own loads for itself.
+    #[test]
+    fn clones_share_the_roots() {
+        let policy = TlsPolicy::default();
+        let clone = policy.clone().require_extended_master_secret(true);
+        futures_lite::future::block_on(async {
+            let load = || Ok(RootCertStore::new());
+            policy.configured.get(load).await.unwrap();
+            let again = || panic!("already loaded");
+            clone.configured.get(again).await.unwrap();
+            let failed = || Err(straumr_tls::RootsError::NoSource);
+            let other = TlsPolicy::default().configured.get(failed).await;
+            assert!(other.is_err());
+        });
     }
 
     /// Nothing is looked for or asked, whatever else was set, and a client can still be made.

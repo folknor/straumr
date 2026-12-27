@@ -5721,7 +5721,7 @@ mod tests {
             let work = Pump::new(line, session, io, slot);
             // The caller has given up.
             drop(call);
-            futures_lite::future::block_on(pump(work, Driver::default().clock()));
+            futures_lite::future::block_on(pump(work, Arc::new(straumr_time::SystemClock)));
             assert!(free.load(SeqCst));
         }
     }

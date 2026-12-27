@@ -208,6 +208,59 @@ fn every_connector_asks_the_clients_resolver_and_keeps_its_delay() {
     task.join().unwrap().unwrap();
 }
 
+/// This is a build of straumr-http with both of its drivers, whichever a client uses. Lookups and the roots have threads of their own all the same. Here the only
+/// thread of Tokio's pool waits for the lookup of a task: queued for that pool, it would never begin.
+#[test]
+fn lookups_and_roots_wait_for_no_pool_of_the_runtime() {
+    // The system has to answer for a name that does not exist, which can take it a while.
+    let limit = straumr_test_support::patience() * 6;
+    straumr_test_support::watched(limit, || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let options = DialOptions {
+            dns: DnsPool::new(NonZeroUsize::MIN),
+            ..DialOptions::default()
+        };
+        let policy = TlsPolicy::default();
+        let (threads, names) = mpsc::channel();
+        let (begun, has_begun) = mpsc::channel();
+        let ask = |begun: Option<mpsc::Sender<()>>| {
+            let (options, policy, threads) = (options.clone(), policy.clone(), threads.clone());
+            async move {
+                let waits = Waits::new(move |wait| {
+                    if wait == Wait::Resolver {
+                        let name = thread::current().name().map(str::to_owned);
+                        threads.send(name).unwrap();
+                        if let Some(begun) = &begun {
+                            begun.send(()).unwrap();
+                        }
+                    }
+                });
+                drop(options.resolve("a.invalid", 1, &waits).await);
+                // Whether this host has any is not the question.
+                drop(policy.preload().await);
+            }
+        };
+        let blocking = ask(None);
+        let (taken, is_taken) = mpsc::channel();
+        let work = runtime.spawn_blocking(move || {
+            taken.send(()).unwrap();
+            has_begun.recv().unwrap();
+            tokio::runtime::Handle::current().block_on(blocking);
+        });
+        is_taken.recv().unwrap();
+        runtime.block_on(ask(Some(begun)));
+        runtime.block_on(work).unwrap();
+        for _ in 0..2 {
+            let name = names.try_recv().unwrap();
+            assert_eq!(name.as_deref(), Some("straumr-offload"));
+        }
+    });
+}
+
 /// The one place of the pool is taken, so no lookup can begin.
 #[test]
 fn every_connector_waits_for_the_clients_pool() {

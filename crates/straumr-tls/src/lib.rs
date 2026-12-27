@@ -48,9 +48,9 @@ mod connector;
 mod roots;
 #[cfg(feature = "ureq")]
 pub use connector::{Secured, TlsConnector, UreqFailure};
-pub use roots::{CertSha256, InvalidFingerprint, SpkiSha256};
+pub use roots::{CertSha256, InvalidFingerprint, RootsError, SpkiSha256};
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
-pub use roots::{NativeRoots, RootSetting, RootsError, SkipReason, Skipped};
+pub use roots::{NativeRoots, RootSetting, SkipReason, Skipped};
 #[cfg(feature = "webpki-roots")]
 pub use roots::{SkippedRoot, WebpkiRoots};
 #[cfg(feature = "system-trust")]

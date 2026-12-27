@@ -14,14 +14,14 @@ exclude = ["/tests"]
 all-features = true
 
 [features]
-high-level-client = ["dep:async-channel", "dep:futures-util", "dep:bytes", "dep:async-compression", "dep:mzstd", "dep:http", "dep:url", "dep:serde", "dep:serde_json", "dep:serde_urlencoded", "dep:base64"]
+high-level-client = ["dep:async-channel", "dep:async-lock", "dep:futures-util", "dep:bytes", "dep:async-compression", "dep:mzstd", "dep:http", "dep:url", "dep:serde", "dep:serde_json", "dep:serde_urlencoded", "dep:base64"]
 default = ["blocking", "high-level-client", "webpki-roots", "public-suffix"]
 public-suffix = ["straumr-tls/public-suffix"]
 webpki-roots = ["straumr-tls/webpki-roots"]
 native-roots = ["straumr-tls/native-roots"]
 system-trust = ["straumr-tls/system-trust"]
-blocking = ["dep:straumr-http-core", "dep:straumr-time", "dep:async-lock", "dep:futures-lite", "dep:async-io", "dep:async-net", "dep:blocking", "dep:socket2", "dep:rustix"]
-tokio = ["dep:straumr-http-core", "dep:straumr-time", "straumr-time/tokio","dep:async-lock", "dep:futures-lite", "dep:socket2", "dep:rustix", "dep:tokio", "dep:tokio-util", "straumr-tls/tokio"]
+blocking = ["dep:straumr-http-core", "dep:straumr-time", "dep:futures-lite", "dep:async-io", "dep:async-net", "dep:blocking", "dep:socket2", "dep:rustix"]
+tokio = ["dep:straumr-http-core", "dep:straumr-time", "straumr-time/tokio","dep:futures-lite", "dep:socket2", "dep:rustix", "dep:tokio", "dep:tokio-util", "straumr-tls/tokio"]
 
 [dependencies]
 straumr-base.workspace = true

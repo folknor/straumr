@@ -31,7 +31,6 @@ pub fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
         crate::InvalidFingerprint,
         #[cfg(any(feature = "tokio", feature = "futures-io"))]
         crate::VerifierLimit,
-        #[cfg(any(feature = "native-roots", feature = "system-trust"))]
         crate::RootsError,
         #[cfg(any(feature = "native-roots", feature = "system-trust"))]
         crate::SkipReason,

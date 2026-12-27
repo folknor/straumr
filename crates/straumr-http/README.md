@@ -111,6 +111,18 @@ on invalid settings.
   timeout to `Duration::MAX` disables it without arming a timer. Pass a caller
   deadline with `BlockingClient::send_within` or `Client::send_within` on Tokio.
   For Tokio, set `Config::clock` to a clone of the cutoff's clock.
+- **Threads for blocking calls**: Every name lookup by the system and every load of the
+  roots of a default `TlsPolicy` runs on a thread of its own, `straumr-offload`, with either
+  driver and whatever features other crates enable. So neither needs a thread of Tokio's
+  blocking pool, and a runtime can be dropped while the system still looks a name up. The limits are
+  `ClientLimits::dns` (by default 16 lookups for all clients together) and 16 loads for the
+  process. A call that has begun counts until the system returns, also after a timeout:
+  nothing can interrupt it, and if all 16 loads hang, no other policy can load. Tokio's
+  paused test clock does not stand still for these calls. Set `Config::resolver` in such a test.
+- `Body::reader`, with the `blocking` feature, reads on the thread pool of the `blocking` crate
+  under either driver. A read that blocks keeps its thread, and an asynchronous route lookup of
+  `straumr-proxy` has one of the same pool while it reads settings or a PAC script is at work. The environment variable
+  `BLOCKING_MAX_THREADS` sets its size, from 1 to 10000. It is 500 without that.
 - Each blocking connection runs on a system thread with the default stack,
   including idle pooled connections. With reuse disabled each new connection
   starts a thread. The default connection limit is 256 per client.

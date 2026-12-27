@@ -24,14 +24,13 @@ use std::{
 };
 use straumr_time::Alarm;
 
-/// Which reactor sockets belong to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Which reactor sockets belong to. There is no default: that would depend on the features
+/// that other crates in the build enable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Driver {
     #[cfg(feature = "blocking")]
-    #[default]
     Blocking,
     #[cfg(feature = "tokio")]
-    #[cfg_attr(not(feature = "blocking"), default)]
     Tokio,
 }
 #[derive(Debug)]
@@ -103,31 +102,31 @@ impl DnsPool {
         port: u16,
         waits: &Waits,
     ) -> Result<Vec<SocketAddr>, DialError> {
-        // The OS resolver is synchronous. Keep the permit in the work
-        // item so cancelling its waiter cannot admit another lookup
+        // The OS resolver is synchronous. The place goes with the
+        // work, so cancelling its waiter cannot admit another lookup
         // until the OS call has actually returned.
-        // The network is waited on only once a worker makes that
-        // call: until then the work is queued on this side.
+        // The network is waited on only once a thread makes that
+        // call: until then the wait is on this side.
         waits.on(Wait::Local);
-        let permit = match self.0.try_acquire_arc() {
-            Some(permit) => permit,
+        let place = match self.0.try_take() {
+            Some(place) => place,
             None => {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::HttpLookupQueued);
-                self.0.acquire_arc().await
+                self.0.take().await
             }
         };
         let (host, waits) = (host.to_owned(), waits.clone());
-        crate::offload::run(move || {
+        let ask = move || {
             use std::net::ToSocketAddrs;
-            let _permit = permit;
             waits.on(Wait::Resolver);
-            Ok((host.as_str(), port)
+            (host.as_str(), port)
                 .to_socket_addrs()
-                .map(Iterator::collect))
-        })
-        .await
-        .map_err(DialError::Local)?
-        .map_err(DialError::lookup)
+                .map(Iterator::collect)
+        };
+        crate::offload::run(place, ask, |_| ())
+            .await
+            .map_err(DialError::Local)?
+            .map_err(DialError::lookup)
     }
 }
 /// Alternate the address families, starting with that of the first.
@@ -575,7 +574,7 @@ mod tests {
     fn queued_lookup_timeout_has_a_local_cause() {
         use crate::{BlockingClient, Config, ErrorKind, Request};
         let pool = DnsPool::new(std::num::NonZeroUsize::MIN);
-        let _guard = pool.0.try_acquire().unwrap();
+        let _guard = pool.0.try_take().unwrap();
         let mut config = Config::default();
         config.limits.dns = pool.clone();
         config.connect_timeout = Duration::from_millis(100);
@@ -599,7 +598,7 @@ mod tests {
             dns: clone,
             ..DialOptions::default()
         };
-        let _guard = pool.0.try_acquire().unwrap();
+        let _guard = pool.0.try_take().unwrap();
         // Waiting for a place in the queue is a wait on this side.
         let heard = std::sync::Arc::new(std::sync::Mutex::new(None));
         let log = std::sync::Arc::clone(&heard);

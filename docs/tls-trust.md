@@ -208,8 +208,8 @@ remains `(MIT OR Apache-2.0) AND MPL-2.0`.
 
 ## When no roots are enabled
 
-- **`straumr-tls`:** `RootCertStore::configured()` returns `Err`
-  (`ErrorKind::NotFound`) if no root source is enabled, or on non-Unix targets
+- **`straumr-tls`:** `RootCertStore::configured()` returns
+  `Err(RootsError::NoSource)` if no root source is enabled, or on non-Unix targets
   when only `native-roots` is enabled without `SSL_CERT_FILE` / `SSL_CERT_DIR`.
   Note also that with `native-roots` enabled on Unix (or with either env var
   set), `configured()` fails if the native source cannot be read or yields no
@@ -220,8 +220,11 @@ remains `(MIT OR Apache-2.0) AND MPL-2.0`.
   checked with `ClientConfig::builder_without_trust(...).check()`, which cannot be built.
 - **`straumr-http`:** `TlsPolicy::default()` calls `RootCertStore::configured()`
   lazily on the first TLS connection and fails before dialling with
-  `ErrorKind::TlsSetup`. Clones share the roots once they are loaded. After a
-  failure the next connection tries again. Call `TlsPolicy::configured()`, or
+  `ErrorKind::TlsSetup`. The `RootsError` is the payload of the `io::Error` behind that.
+  Clones share the roots once they are loaded. Connections that wait for the same
+  load share its failure too. The next connection after that loads again, without a pause: a
+  source that has been repaired is used from then on, and one that stays broken is read
+  again each time. Call `TlsPolicy::configured()`, or
   `TlsPolicy::preload()` on a policy, to fail at startup instead. Making a client
   only checks what needs neither a file nor a server name (`Connector::check`):
   settings of the policy that cannot work together are `ErrorKind::TlsSetup` there.
