@@ -233,32 +233,26 @@ pub enum Rejection {
     /// The message was malformed (RFC 9113 section 8.1.1): reset with
     /// `PROTOCOL_ERROR`.
     Malformed(Malformed),
-    /// The section was over this side's `SETTINGS_MAX_HEADER_LIST_SIZE`. For a
-    /// request head see [`OversizedHead`](super::OversizedHead). For request
-    /// trailers and on a client the stream is reset with `PROTOCOL_ERROR`.
-    HeadersTooLarge,
-    /// Server: the section, written as HTTP/1.1, was over one of the
-    /// [`request_limits`](super::Config::request_limits). The error is the one
-    /// that the same request gets there. For a head see
-    /// [`OversizedHead`](super::OversizedHead). For trailers the stream is reset
-    /// with `PROTOCOL_ERROR`.
-    OverLimit(crate::PeerError),
+    /// A section was over a limit of this side. On both sides that can be
+    /// [`max_header_list_size`](super::Config::try_max_header_list_size). On a client it can
+    /// be [`max_interim`](super::Config::max_interim), for which the stream is reset with
+    /// `CANCEL`. On a server it can be one of the
+    /// [`request_limits`](super::Config::request_limits) for the section written as
+    /// HTTP/1.1, and is what the same request gets there. For a request head see
+    /// [`OversizedHead`](super::OversizedHead). Otherwise the stream is reset with
+    /// `PROTOCOL_ERROR`.
+    OverLimit(crate::OverLimit),
     /// Server: over `SETTINGS_MAX_CONCURRENT_STREAMS`, reset with
     /// `REFUSED_STREAM`.
     TooManyStreams,
-    /// Client: over the stream's cap on informational responses, reset with
-    /// `CANCEL`.
-    TooManyInterim,
 }
 
 impl std::fmt::Display for Rejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Malformed(_) => "the peer sent a malformed message",
-            Self::HeadersTooLarge => "a field section is over the size this side allows",
-            Self::OverLimit(_) => "a request is over a limit of this side",
+            Self::OverLimit(_) => "a field section is over a limit of this side",
             Self::TooManyStreams => "the peer opened more streams than this side allows",
-            Self::TooManyInterim => "the peer sent more interim responses than this side allows",
         })
     }
 }
@@ -413,7 +407,11 @@ impl StreamError {
         match self {
             Self::Frame(error) => error.code(),
             Self::Fields(Rejection::TooManyStreams) => ErrorCode::REFUSED_STREAM,
-            Self::Fields(Rejection::TooManyInterim) => ErrorCode::CANCEL,
+            Self::Fields(Rejection::OverLimit(over))
+                if matches!(over.limit(), crate::LimitKind::Interim) =>
+            {
+                ErrorCode::CANCEL
+            }
             Self::Fields(_) | Self::DataBeforeResponse | Self::BodyLength => {
                 ErrorCode::PROTOCOL_ERROR
             }

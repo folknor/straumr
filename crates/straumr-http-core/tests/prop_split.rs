@@ -14,7 +14,7 @@ mod common;
 
 use common::{Ev, Opts, drive_client, drive_client_opts, drive_server, drive_server_opts, split};
 use proptest::prelude::*;
-use straumr_http_core::{ClientConn, ClientEvent, Limits, PeerError, Request};
+use straumr_http_core::{ClientConn, ClientEvent, LimitKind, Limits, PeerError, Request};
 
 const RESP_DICT: &[&[u8]] = &[
     b"HTTP/1.1 200 OK\r\n",
@@ -191,14 +191,14 @@ proptest! {
                 prop_assert_eq!(head.view().target(), target.as_str());
             }
             (Err(e), Some(Ev::Err(f))) => {
-                // The connection may refuse with TooManyHeaders where the 8
-                // slots run out first; otherwise they must agree.
-                if e != PeerError::TooManyHeaders {
+                // The 8 slots may run out before the connection finds what it
+                // refuses; otherwise they must agree.
+                if let straumr_http_core::ParseError::Peer(e) = e {
                     prop_assert_eq!(e, *f);
                 }
             }
             (Ok(straumr_http_core::Parsed::Partial), _) => {}
-            (Err(PeerError::TooManyHeaders), Some(Ev::Head { .. })) => {}
+            (Err(straumr_http_core::ParseError::FewSlots), Some(Ev::Head { .. })) => {}
             (s, c) => prop_assert!(false, "stateless {:?} vs connection {:?}", s.map(|_| ()), c),
         }
     }
@@ -314,8 +314,8 @@ fn test_header_section_budget_edges_every_split() {
         input.insert(input.len() - 4, b'z');
         let ev = all_splits_server(&input, limits, Opts::default());
         assert_eq!(
-            first_err(&ev),
-            Some(PeerError::HeadersTooLarge),
+            first_err(&ev).and_then(PeerError::limit),
+            Some(LimitKind::HeaderBytes),
             "one over {n}"
         );
     }
@@ -334,8 +334,8 @@ fn test_field_line_budget_edges_every_split() {
         input.insert(input.len() - 4, b'v');
         let ev = all_splits_server(&input, limits, Opts::default());
         assert_eq!(
-            first_err(&ev),
-            Some(PeerError::FieldLineTooLong),
+            first_err(&ev).and_then(PeerError::limit),
+            Some(LimitKind::FieldLine),
             "one over {n}"
         );
     }
@@ -357,7 +357,10 @@ fn test_start_line_budget_with_leading_empty_lines_every_split() {
         let mut over = b"\r\n".to_vec();
         over.extend_from_slice(&input);
         let ev = all_splits_server(&over, limits, Opts::default());
-        assert_eq!(first_err(&ev), Some(PeerError::StartLineTooLong));
+        assert_eq!(
+            first_err(&ev).and_then(PeerError::limit),
+            Some(LimitKind::StartLine)
+        );
     }
 }
 
@@ -382,8 +385,8 @@ fn test_trailer_budget_edges_every_split() {
             input.insert(input.len() - 4, b'v');
             let ev = all_splits_server(&input, limits, opts);
             assert_eq!(
-                first_err(&ev),
-                Some(PeerError::HeadersTooLarge),
+                first_err(&ev).and_then(PeerError::limit),
+                Some(LimitKind::TrailerBytes),
                 "one over {n}"
             );
         }
@@ -407,7 +410,10 @@ fn test_chunk_extension_budget_every_split() {
     over.extend(std::iter::repeat_n(b'x', 62));
     over.extend_from_slice(b"\r\nz\r\n0\r\n\r\n");
     let ev = all_splits_server(&over, limits, Opts::default());
-    assert_eq!(first_err(&ev), Some(PeerError::ChunkExtensionsTooLarge));
+    assert_eq!(
+        first_err(&ev).and_then(PeerError::limit),
+        Some(LimitKind::ChunkExtensionBytes)
+    );
 }
 
 #[test]
@@ -420,8 +426,8 @@ fn test_body_budgets_exact_every_split() {
     );
     let over = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n4\r\ncdef\r\n0\r\n\r\n";
     assert_eq!(
-        first_err(&all_splits_server(over, limits, Opts::default())),
-        Some(PeerError::BodyTooLarge)
+        first_err(&all_splits_server(over, limits, Opts::default())).and_then(PeerError::limit),
+        Some(LimitKind::Body)
     );
     let cl_ok = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nabcde";
     assert_eq!(
@@ -430,8 +436,8 @@ fn test_body_budgets_exact_every_split() {
     );
     let cl_over = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 6\r\n\r\nabcdef";
     assert_eq!(
-        first_err(&all_splits_server(cl_over, limits, Opts::default())),
-        Some(PeerError::BodyTooLarge)
+        first_err(&all_splits_server(cl_over, limits, Opts::default())).and_then(PeerError::limit),
+        Some(LimitKind::Body)
     );
 }
 
@@ -443,7 +449,7 @@ fn test_client_until_close_budget_every_split() {
         (&b"HTTP/1.1 200 OK\r\n\r\nabcde"[..], None),
         (
             &b"HTTP/1.1 200 OK\r\n\r\nabcdef"[..],
-            Some(PeerError::BodyTooLarge),
+            Some(straumr_http_core::BodyLimit(5).exceeded()),
         ),
     ] {
         let whole = drive_client(&req, &[input], limits);

@@ -13,8 +13,8 @@ mod common;
 
 use common::{Ev, drive_client, drive_server, server_error};
 use straumr_http_core::{
-    BodyFraming, BodyPlan, ClientConn, ClientEvent, Limits, PeerError, Progress, Request, Response,
-    ServerConn, ServerEvent, UsageError,
+    BodyFraming, BodyPlan, ClientConn, ClientEvent, LimitKind, Limits, PeerError, Progress,
+    Request, Response, ServerConn, ServerEvent, UsageError,
 };
 
 /// Polls once and expects the request head (the whole head is always fed
@@ -393,10 +393,9 @@ fn test_chunk_extensions_are_budgeted_across_the_message() {
     }
     input.extend_from_slice(b"0\r\n\r\n");
     assert_eq!(
-        server_error(&input),
-        Some(PeerError::ChunkExtensionsTooLarge)
+        server_error(&input).and_then(PeerError::limit),
+        Some(LimitKind::ChunkExtensionBytes)
     );
-    assert_eq!(PeerError::ChunkExtensionsTooLarge.status(), 400);
 
     // Just under the budget is fine.
     let mut input = chunked_head();
@@ -411,7 +410,7 @@ fn test_chunk_extensions_are_budgeted_across_the_message() {
 fn test_chunk_size_edges() {
     let cases: &[(&[u8], PeerError)] = &[
         (b"1ffffffffffffffff\r\n", PeerError::InvalidChunkSize),
-        (b"ffffffffffffffff\r\n", PeerError::BodyTooLarge),
+        (b"ffffffffffffffff\r\n", Limits::new().max_body().exceeded()),
         (b"-1\r\n", PeerError::InvalidChunkSize),
         (b"\r\n", PeerError::InvalidChunkSize),
         (b" 1\r\nz\r\n0\r\n\r\n", PeerError::InvalidChunkSize),
@@ -469,8 +468,8 @@ fn test_trailer_count_and_size_are_limited() {
     let mut input = chunked_head();
     input.extend_from_slice(b"0\r\nA: 1\r\nB: 1\r\nC: 1\r\nD: 1\r\n\r\n");
     assert_eq!(
-        drive_server(&[&input], limits).last(),
-        Some(&Ev::Err(PeerError::TooManyHeaders))
+        drive_server(&[&input], limits).last().and_then(Ev::over),
+        Some(LimitKind::TrailerFields)
     );
     let limits = Limits::new().try_with_max_header_bytes(64).unwrap();
     let mut input = chunked_head();
@@ -478,8 +477,8 @@ fn test_trailer_count_and_size_are_limited() {
     input.extend_from_slice(&[b'x'; 80]);
     input.extend_from_slice(b"\r\n\r\n");
     assert_eq!(
-        drive_server(&[&input], limits).last(),
-        Some(&Ev::Err(PeerError::HeadersTooLarge))
+        drive_server(&[&input], limits).last().and_then(Ev::over),
+        Some(LimitKind::TrailerBytes)
     );
 }
 
@@ -499,13 +498,16 @@ fn test_client_interim_flood_is_budgeted() {
         &[&flood],
         Limits::new(),
     );
-    assert_eq!(events.last(), Some(&Ev::Err(PeerError::TooManyInterim)));
+    assert_eq!(events.last().and_then(Ev::over), Some(LimitKind::Interim));
     let events = drive_client(
         &Request::get("/").header("host", "a"),
         &[&flood],
         Limits::new().with_max_interim(u16::MAX),
     );
-    assert_eq!(events.last(), Some(&Ev::Err(PeerError::HeadersTooLarge)));
+    assert_eq!(
+        events.last().and_then(Ev::over),
+        Some(LimitKind::InterimBytes)
+    );
     // Exactly `max_interim` interim responses are fine; one more is not.
     let mut at = one.repeat(16);
     at.extend_from_slice(b"HTTP/1.1 204 No Content\r\n\r\n");
@@ -522,7 +524,7 @@ fn test_client_interim_flood_is_budgeted() {
         &[&over],
         Limits::new(),
     );
-    assert_eq!(events.last(), Some(&Ev::Err(PeerError::TooManyInterim)));
+    assert_eq!(events.last().and_then(Ev::over), Some(LimitKind::Interim));
 
     // A handful of interim responses is normal (100, 103) and still works.
     let mut ok = one.repeat(3);
@@ -617,8 +619,8 @@ fn test_chunk_sizes_cannot_overflow_the_running_total() {
     let mut input = chunked_head();
     input.extend_from_slice(b"1\r\nz\r\nffffffffffffffff\r\n");
     assert_eq!(
-        drive_server(&[&input], limits).last(),
-        Some(&Ev::Err(PeerError::BodyTooLarge))
+        drive_server(&[&input], limits).last().and_then(Ev::over),
+        Some(LimitKind::Body)
     );
 }
 
@@ -1056,20 +1058,19 @@ fn chunk_line_request(ext: usize) -> Vec<u8> {
 
 /// One chunk-size line longer than the line budget
 /// (`Limits::max_start_line`, 8 KiB by default) is refused with
-/// `ChunkLineTooLong`, whole and split at every byte, before any chunk data
+/// `LimitKind::ChunkLine`, whole and split at every byte, before any chunk data
 /// is delivered.
 #[test]
 fn test_chunk_line_over_the_line_budget_is_chunk_line_too_long() {
     let events = whole_and_split(&chunk_line_request(8200));
     assert_eq!(
-        events.last(),
-        Some(&Ev::Err(PeerError::ChunkLineTooLong)),
+        events.last().and_then(Ev::over),
+        Some(LimitKind::ChunkLine),
         "{:?}",
         events.first()
     );
     assert_eq!(targets(&events), ["/"]);
     assert!(!events.iter().any(|e| matches!(e, Ev::Body(_))));
-    assert_eq!(PeerError::ChunkLineTooLong.status(), 400);
 }
 
 /// The chunk-line budget counts the whole line with its CRLF
@@ -1088,8 +1089,8 @@ fn test_chunk_line_of_exactly_the_budget_is_accepted_one_more_is_refused() {
 
     let over = whole_and_split(&chunk_line_request(budget - 5));
     assert_eq!(
-        over.last(),
-        Some(&Ev::Err(PeerError::ChunkLineTooLong)),
+        over.last().and_then(Ev::over),
+        Some(LimitKind::ChunkLine),
         "{over:?}"
     );
     assert!(!over.iter().any(|e| matches!(e, Ev::Body(_))));
@@ -1152,10 +1153,6 @@ const ALL_ERRORS: &[PeerError] = &[
     PeerError::UnsupportedVersion,
     PeerError::Http2Preface,
     PeerError::InvalidStatus,
-    PeerError::StartLineTooLong,
-    PeerError::HeadersTooLarge,
-    PeerError::TooManyHeaders,
-    PeerError::FieldLineTooLong,
     PeerError::BareCr,
     PeerError::BareLf,
     PeerError::ObsFold,
@@ -1173,23 +1170,20 @@ const ALL_ERRORS: &[PeerError] = &[
     PeerError::InvalidChunkSize,
     PeerError::InvalidChunkExtension,
     PeerError::InvalidChunkTerminator,
-    PeerError::ChunkLineTooLong,
-    PeerError::ChunkExtensionsTooLarge,
-    PeerError::BodyTooLarge,
     PeerError::UnexpectedEof,
     PeerError::UnexpectedData,
     PeerError::UnexpectedUpgrade,
-    PeerError::TooManyInterim,
+    straumr_http_core::BodyLimit(1).exceeded(),
 ];
 
 /// Every refusal carries its exact status and static description.
 #[test]
 fn test_from_error_uses_the_status_and_static_text_of_every_variant() {
-    assert_eq!(ALL_ERRORS.len(), 35);
+    assert_eq!(ALL_ERRORS.len(), 28);
     for e in ALL_ERRORS {
         let r = Response::from_error(e);
         assert_eq!(r.status(), e.status(), "{e:?}");
-        let detail = e.to_string();
+        let detail = e.message();
         assert_eq!(r.body_bytes(), Some(detail.as_bytes()), "{e:?}");
         assert!(r.closes(), "{e:?}");
     }

@@ -1,4 +1,8 @@
 //! Budgets that bound what a peer can make a connection buffer or accept.
+use crate::{
+    PeerError,
+    h2::{frame, hpack},
+};
 
 /// Upper bound for each separate budget (start line, header section, trailer
 /// section, chunk line, ...). The buffer is sized from those separate budgets
@@ -6,12 +10,27 @@
 /// offset inside `u32` and every buffer allocation sane. The combined
 /// [`max_head_bytes`](Limits::max_head_bytes) budget may go to twice this,
 /// the most the start line and header section can add up to, but it only
-/// ever lowers that sum and never sizes a buffer.
-pub(crate) const HARD_CAP: usize = HARD_CAP_U32 as usize;
-/// [`HARD_CAP`] in the width of an HTTP/2 setting.
-pub(crate) const HARD_CAP_U32: u32 = 16 * 1024 * 1024;
+/// ever lowers that sum.
+pub(crate) const HARD_CAP: usize = 16 * 1024 * 1024;
 
 pub(crate) const MAX_FIELDS: usize = 65_536;
+
+// The defaults. What has a budget of its own is held to its default here until it is
+// set, or to the budget of the head if that is lower: whoever lowers that wants less
+// of all of it, but whoever raises it has not asked for more of the rest.
+const START_LINE: usize = 8 * 1024;
+const HEADER_BYTES: usize = 16 * 1024;
+const HEADERS: usize = 100;
+const FIELD_LINE: usize = 8 * 1024;
+const TRAILER_BYTES: usize = 16 * 1024;
+const TRAILER_FIELDS: usize = 100;
+const CHUNK_LINE: usize = 8 * 1024;
+const CHUNK_EXTENSION_BYTES: usize = 16 * 1024;
+const INTERIM_BYTES: usize = 16 * 1024;
+
+const fn lower(a: usize, b: usize) -> usize {
+    if a < b { a } else { b }
+}
 
 /// Bytes of buffer space, beyond the head budget, used to stream body data.
 const BODY_WINDOW: usize = 16 * 1024;
@@ -28,7 +47,7 @@ const BODY_WINDOW: usize = 16 * 1024;
 /// Use the `try_with_*` setters for external configuration. They return
 /// [`InvalidLimit`] for a value outside the supported range.
 ///
-/// See [`Limits::new`] for defaults and [`LimitKind::bounds`] for accepted ranges.
+/// See [`Limits::new`] for defaults and [`Setting::bounds`] for accepted ranges.
 ///
 /// # Examples
 ///
@@ -47,9 +66,8 @@ pub struct Limits {
     header_bytes: usize,
     headers: usize,
     field_line: usize,
-    /// `None`: the same as the header budget.
+    // `None`: the default, or less if the budget of the head is less.
     trailer_bytes: Option<usize>,
-    /// `None`: the same as the header count.
     trailer_fields: Option<usize>,
     chunk_line: Option<usize>,
     chunk_extension_bytes: Option<usize>,
@@ -64,10 +82,235 @@ pub struct Limits {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct BodyLimit(pub u64);
 
-/// The budget rejected by a checked limits builder.
+impl BodyLimit {
+    /// What a body over this limit is refused with. An engine that is told
+    /// the limit does so itself. This is for a driver that judges the length on its
+    /// own, as one of HTTP/2 has to.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_http_core::{BodyLimit, LimitKind, PeerError};
+    ///
+    /// let PeerError::OverLimit(over) = BodyLimit(1000).exceeded() else { unreachable!() };
+    /// assert_eq!((over.limit(), over.max()), (LimitKind::Body, 1000));
+    /// assert_eq!(over.status().as_u16(), 413);
+    /// ```
+    #[must_use]
+    pub const fn exceeded(self) -> PeerError {
+        PeerError::OverLimit(OverLimit {
+            limit: LimitKind::Body,
+            max: self.0,
+        })
+    }
+}
+
+/// What a peer can send too much of. Each names one event, and
+/// [`setting`](Self::setting) says what to change for it, which can be the same for
+/// two of them.
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum LimitKind {
+    /// A whole head: its start line, its fields, and the empty lines before a request.
+    HeadBytes,
+    /// A request or status line.
+    StartLine,
+    /// The field lines of a head and the line that ends them.
+    HeaderBytes,
+    /// The fields of a head.
+    Headers,
+    /// One field line, in a head or in trailers.
+    FieldLine,
+    /// The trailer section.
+    TrailerBytes,
+    /// The trailer fields.
+    TrailerFields,
+    /// One chunk-size line.
+    ChunkLine,
+    /// The chunk extensions of one message together. Each line is short, but
+    /// without a total a peer could make a small body cost an unbounded amount of
+    /// input (the CVE-2024-22019 pattern).
+    ChunkExtensionBytes,
+    /// The interim heads before one response together, in HTTP/1.1.
+    InterimBytes,
+    /// The number of interim responses before one response.
+    Interim,
+    /// The body, after chunked decoding.
+    Body,
+    /// HTTP/2: one decoded field section.
+    HeaderListSize,
+    /// HTTP/2: the sections of the informational responses to one request
+    /// together.
+    InterimListSize,
+}
+
+impl LimitKind {
+    /// The setting that the limit comes from.
+    #[must_use]
+    pub const fn setting(self) -> Setting {
+        match self {
+            Self::HeadBytes => Setting::HeadBytes,
+            Self::StartLine => Setting::StartLine,
+            Self::HeaderBytes => Setting::HeaderBytes,
+            Self::Headers => Setting::Headers,
+            Self::FieldLine => Setting::FieldLine,
+            Self::TrailerBytes => Setting::TrailerBytes,
+            Self::TrailerFields => Setting::TrailerFields,
+            Self::ChunkLine => Setting::ChunkLine,
+            Self::ChunkExtensionBytes => Setting::ChunkExtensionBytes,
+            Self::InterimBytes => Setting::InterimBytes,
+            Self::Interim => Setting::Interim,
+            Self::Body => Setting::Body,
+            Self::HeaderListSize | Self::InterimListSize => Setting::HeaderListSize,
+        }
+    }
+}
+
+/// A limit of this side that the peer went over, with the number it was set to. The
+/// two are joined in one module, so neither can be that of another limit.
+/// What the peer sent need not have broken any rule of HTTP.
+///
+/// `Display` has the setting and the number. [`message`](Self::message) has neither,
+/// and can go to the peer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct OverLimit {
+    limit: LimitKind,
+    max: u64,
+}
+
+impl OverLimit {
+    /// What there was too much of.
+    #[must_use]
+    pub const fn limit(self) -> LimitKind {
+        self.limit
+    }
+
+    /// The most there may be, in bytes or in items.
+    #[must_use]
+    pub const fn max(self) -> u64 {
+        self.max
+    }
+
+    /// The status to refuse a request with: `414` for its line, `413` for its body,
+    /// `431` for fields in a head or in trailers, and `400` for the framing of chunks.
+    #[must_use]
+    pub const fn status(self) -> crate::FinalStatus {
+        match self.limit {
+            LimitKind::StartLine => crate::FinalStatus::URI_TOO_LONG,
+            LimitKind::Body => crate::FinalStatus::CONTENT_TOO_LARGE,
+            LimitKind::HeadBytes
+            | LimitKind::HeaderBytes
+            | LimitKind::Headers
+            | LimitKind::FieldLine
+            | LimitKind::TrailerBytes
+            | LimitKind::TrailerFields
+            | LimitKind::HeaderListSize => crate::FinalStatus::REQUEST_HEADER_FIELDS_TOO_LARGE,
+            // The last three are of responses, which nobody answers.
+            LimitKind::ChunkLine
+            | LimitKind::ChunkExtensionBytes
+            | LimitKind::InterimBytes
+            | LimitKind::Interim
+            | LimitKind::InterimListSize => crate::FinalStatus::BAD_REQUEST,
+        }
+    }
+
+    /// Static text safe for a refusal body.
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self.limit {
+            LimitKind::HeadBytes => "message head exceeds the configured byte limit",
+            LimitKind::StartLine => "start line exceeds the configured limit",
+            LimitKind::HeaderBytes => "header section exceeds the configured byte limit",
+            LimitKind::Headers => "more header fields than the configured limit",
+            LimitKind::FieldLine => "a field line exceeds the configured limit",
+            LimitKind::TrailerBytes => "trailer section exceeds the configured byte limit",
+            LimitKind::TrailerFields => "more trailer fields than the configured limit",
+            LimitKind::ChunkLine => "chunk-size line exceeds the configured limit",
+            LimitKind::ChunkExtensionBytes => "chunk extensions exceed the limit for the message",
+            LimitKind::InterimBytes => "interim heads together exceed the configured byte limit",
+            LimitKind::Interim => "more interim responses than the configured limit",
+            LimitKind::Body => "body exceeds the configured limit",
+            LimitKind::HeaderListSize => "field section exceeds the configured limit",
+            LimitKind::InterimListSize => {
+                "field sections of interim responses together exceed the configured limit"
+            }
+        }
+    }
+
+    /// Over the list size of an HTTP/2 connection with one section.
+    pub(crate) const fn header_list(max: u32) -> Self {
+        Self {
+            limit: LimitKind::HeaderListSize,
+            max: max as u64,
+        }
+    }
+
+    /// Over the same size with the sections of several informational responses.
+    pub(crate) const fn interim_lists(max: u32) -> Self {
+        Self {
+            limit: LimitKind::InterimListSize,
+            max: max as u64,
+        }
+    }
+
+    /// Over the number of informational responses.
+    pub(crate) const fn interim(max: u16) -> Self {
+        Self {
+            limit: LimitKind::Interim,
+            max: max as u64,
+        }
+    }
+}
+
+impl std::fmt::Display for OverLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} ({}, {})",
+            self.message(),
+            self.limit.setting(),
+            self.max
+        )
+    }
+}
+
+impl std::error::Error for OverLimit {}
+
+/// The errors for more than each of the budgets, with the number that it is in effect.
+macro_rules! over {
+    ($($name:ident: $limit:ident, $max:ident;)*) => {
+        impl Limits {
+            $(pub(crate) const fn $name(&self) -> PeerError {
+                PeerError::OverLimit(OverLimit {
+                    limit: LimitKind::$limit,
+                    max: self.$max() as u64,
+                })
+            })*
+        }
+    };
+}
+over! {
+    over_head: HeadBytes, max_head_bytes;
+    over_start_line: StartLine, max_start_line;
+    over_header_bytes: HeaderBytes, max_header_bytes;
+    over_headers: Headers, max_headers;
+    over_field_line: FieldLine, max_field_line;
+    over_trailer_bytes: TrailerBytes, max_trailer_bytes;
+    over_trailer_fields: TrailerFields, max_trailer_fields;
+    over_chunk_line: ChunkLine, max_chunk_line;
+    over_chunk_extensions: ChunkExtensionBytes, max_chunk_extension_bytes;
+}
+#[cfg(feature = "client")]
+over! {
+    over_interim_bytes: InterimBytes, max_interim_bytes;
+    over_interim: Interim, max_interim;
+}
+
+/// A setting of [`Limits`] or of [`h2::conn::Config`](crate::h2::conn::Config), after
+/// which `Display` names it.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum Setting {
     HeadBytes,
     StartLine,
     HeaderBytes,
@@ -78,9 +321,21 @@ pub enum LimitKind {
     ChunkLine,
     ChunkExtensionBytes,
     InterimBytes,
+    Interim,
+    Body,
     PipelineDepth,
+    ConcurrentStreams,
+    StreamWindow,
+    ConnectionWindow,
+    FrameSize,
+    HeaderTableSize,
+    EncoderTableSize,
+    HeaderListSize,
+    HeaderBlock,
+    UnreadAnswers,
+    Output,
 }
-impl std::fmt::Display for LimitKind {
+impl std::fmt::Display for Setting {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::HeadBytes => "max_head_bytes",
@@ -93,25 +348,37 @@ impl std::fmt::Display for LimitKind {
             Self::ChunkLine => "max_chunk_line",
             Self::ChunkExtensionBytes => "max_chunk_extension_bytes",
             Self::InterimBytes => "max_interim_bytes",
+            Self::Interim => "max_interim",
+            Self::Body => "max_body",
             Self::PipelineDepth => "pipeline_depth",
+            Self::ConcurrentStreams => "max_concurrent_streams",
+            Self::StreamWindow => "stream_window",
+            Self::ConnectionWindow => "connection_window",
+            Self::FrameSize => "max_frame_size",
+            Self::HeaderTableSize => "header_table_size",
+            Self::EncoderTableSize => "encoder_table_size",
+            Self::HeaderListSize => "max_header_list_size",
+            Self::HeaderBlock => "max_header_block",
+            Self::UnreadAnswers => "max_unread_answers",
+            Self::Output => "max_output",
         })
     }
 }
 
-/// A configured HTTP budget outside the supported range. Only a checked builder of
-/// [`Limits`] makes one.
+/// A setting outside its [range](Setting::bounds). Only a checked builder of
+/// [`Limits`] or [`h2::conn::Config`](crate::h2::conn::Config) makes one.
 ///
 /// ```compile_fail,E0639
-/// use straumr_http_core::{InvalidLimit, LimitKind};
-/// let _ = InvalidLimit { limit: LimitKind::Headers, supplied: 0, min: 1, max: 2 };
+/// use straumr_http_core::{InvalidLimit, Setting};
+/// let _ = InvalidLimit { setting: Setting::Headers, supplied: 0, min: 1, max: 2 };
 /// ```
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InvalidLimit {
-    pub limit: LimitKind,
-    pub supplied: usize,
-    pub min: usize,
-    pub max: usize,
+    pub setting: Setting,
+    pub supplied: u64,
+    pub min: u64,
+    pub max: u64,
 }
 
 impl std::fmt::Display for InvalidLimit {
@@ -119,7 +386,7 @@ impl std::fmt::Display for InvalidLimit {
         write!(
             f,
             "{} must be in {}..={}, got {}",
-            self.limit, self.min, self.max, self.supplied
+            self.setting, self.min, self.max, self.supplied
         )
     }
 }
@@ -153,11 +420,10 @@ impl Limits {
             bytes + PER_FIELD * if fields < most { fields } else { most }
         }
         // A host beside the authority is there twice, and written once.
-        let host = if self.field_line < self.header_bytes {
-            self.field_line
-        } else {
-            self.header_bytes
-        };
+        let host = lower(
+            lower(self.field_line, self.header_bytes),
+            self.max_head_bytes(),
+        );
         let head = section(self.max_head_bytes(), self.headers) + host + PSEUDO;
         let trailers = section(self.max_trailer_bytes(), self.max_trailer_fields());
         let size = if head > trailers { head } else { trailers };
@@ -172,9 +438,11 @@ impl Limits {
         }
     }
 
-    /// The default budgets. Trailer bytes and fields follow the header budgets,
-    /// the chunk line follows the start line, and cumulative chunk extensions
-    /// and interim heads each follow the header byte budget until overridden.
+    /// The default budgets. Until they are set, trailer bytes, chunk extensions
+    /// and interim heads get no more than the header section may have, trailer
+    /// fields no more than there may be header fields, and a chunk line no more
+    /// than the start line. So a lower budget for heads lowers these as well. A
+    /// higher one leaves them at their defaults.
     ///
     /// ```
     /// let limits = straumr_http_core::Limits::new();
@@ -185,6 +453,11 @@ impl Limits {
     /// assert_eq!(limits.max_interim(), 16);
     /// assert_eq!(limits.max_body().0, 1024 * 1024);
     /// assert_eq!(limits.pipeline_depth(), 1);
+    /// assert_eq!(limits.max_trailer_bytes(), 16 * 1024);
+    /// assert_eq!(limits.max_trailer_fields(), 100);
+    /// assert_eq!(limits.max_chunk_line(), 8 * 1024);
+    /// assert_eq!(limits.max_chunk_extension_bytes(), 16 * 1024);
+    /// assert_eq!(limits.max_interim_bytes(), 16 * 1024);
     /// ```
     ///
     /// # Examples
@@ -196,10 +469,10 @@ impl Limits {
     pub const fn new() -> Self {
         Self {
             head_bytes: None,
-            start_line: 8 * 1024,
-            header_bytes: 16 * 1024,
-            headers: 100,
-            field_line: 8 * 1024,
+            start_line: START_LINE,
+            header_bytes: HEADER_BYTES,
+            headers: HEADERS,
+            field_line: FIELD_LINE,
             trailer_bytes: None,
             trailer_fields: None,
             chunk_line: None,
@@ -211,34 +484,95 @@ impl Limits {
         }
     }
 
-    /// Every limit of a head and of trailers at the most that can be set, and none
+    /// Every limit in bytes or fields at the most that can be set, and none
     /// on the body. This is for a head that somebody else has read and held to
     /// limits of their own.
     ///
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{LimitKind, Limits};
+    /// use straumr_http_core::{Limits, Setting};
     ///
     /// let limits = Limits::ceilings();
-    /// assert_eq!(limits.max_header_bytes(), LimitKind::HeaderBytes.bounds().1);
-    /// assert_eq!(limits.max_head_bytes(), LimitKind::HeadBytes.bounds().1);
+    /// assert_eq!(limits.max_header_bytes() as u64, Setting::HeaderBytes.bounds().1);
+    /// assert_eq!(limits.max_trailer_bytes() as u64, Setting::TrailerBytes.bounds().1);
+    /// assert_eq!(limits.max_head_bytes() as u64, Setting::HeadBytes.bounds().1);
     /// ```
     #[must_use]
     pub const fn ceilings() -> Self {
-        let mut limits = Self::new();
-        limits.start_line = LimitKind::StartLine.bounds().1;
-        limits.header_bytes = LimitKind::HeaderBytes.bounds().1;
-        limits.field_line = LimitKind::FieldLine.bounds().1;
-        limits.headers = LimitKind::Headers.bounds().1;
-        limits.with_max_body(BodyLimit(u64::MAX))
+        Self {
+            head_bytes: None,
+            start_line: HARD_CAP,
+            header_bytes: HARD_CAP,
+            headers: MAX_FIELDS,
+            field_line: HARD_CAP,
+            trailer_bytes: Some(HARD_CAP),
+            trailer_fields: Some(MAX_FIELDS),
+            chunk_line: Some(HARD_CAP),
+            chunk_extension_bytes: Some(HARD_CAP),
+            interim_bytes: Some(HARD_CAP),
+            body: BodyLimit(u64::MAX),
+            ..Self::new()
+        }
     }
 
-    /// Also limit the entire request head, including leading empty lines
-    /// and the final CRLF. The separate line and section limits still apply.
-    /// See [`LimitKind::bounds`] for the supported range.
+    /// One budget for a head as a whole, however it is divided among its lines,
+    /// and once more for all interim heads together. The number of fields has only
+    /// its ceiling. The rest is as in [`new`](Self::new): the body has its default
+    /// budgets, or less where `bytes` is less than those.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidLimit`] below 16 bytes, which the shortest status line takes with
+    /// the empty line behind it, and above 16 MiB.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_http_core::Limits;
+    ///
+    /// let limits = Limits::for_head(1 << 20)?;
+    /// assert_eq!(limits.max_head_bytes(), 1 << 20);
+    /// assert_eq!(limits.max_interim_bytes(), 1 << 20);
+    /// assert_eq!(limits.max_trailer_bytes(), 16 * 1024);
+    /// assert!(Limits::for_head(15).is_err());
+    /// # Ok::<(), straumr_http_core::InvalidLimit>(())
+    /// ```
+    pub const fn for_head(bytes: usize) -> Result<Self, InvalidLimit> {
+        macro_rules! set {
+            ($limits:expr, $setter:ident) => {
+                match $limits.$setter(bytes) {
+                    Ok(limits) => limits,
+                    Err(error) => return Err(error),
+                }
+            };
+        }
+        let limits = set!(Self::new(), try_with_max_head_bytes);
+        // A field comes behind a start line, so these two never decide about a
+        // head. They keep trailers and the size of a list in HTTP/2 in proportion.
+        let limits = set!(limits, try_with_max_header_bytes);
+        let limits = set!(limits, try_with_max_field_line);
+        let mut limits = set!(limits, try_with_max_interim_bytes);
+        // With the same budget as the whole head this one would decide.
+        limits.start_line = HARD_CAP;
+        limits.headers = MAX_FIELDS;
+        Ok(limits)
+    }
+
+    /// The ceilings, for a head of which no more than `left` bytes may still come.
+    /// That is no setting, so it can be any number.
+    pub(crate) const fn head_left(left: usize) -> Self {
+        let mut limits = Self::ceilings();
+        limits.head_bytes = Some(left);
+        limits
+    }
+
+    /// Also limit an entire head, of a request or a response, including the empty
+    /// lines before a request and the final CRLF. The separate line and section
+    /// limits still apply.
+    /// See [`Setting::bounds`] for the supported range.
     pub const fn try_with_max_head_bytes(mut self, bytes: usize) -> Result<Self, InvalidLimit> {
-        match validate(LimitKind::HeadBytes, bytes) {
+        match validate(Setting::HeadBytes, bytes as u64) {
             Ok(()) => {
                 self.head_bytes = Some(bytes);
                 Ok(self)
@@ -259,8 +593,6 @@ impl Limits {
 
     /// Sets the longest accepted request or status line in bytes including
     /// the CRLF. Empty lines before a request count as part of its line.
-    /// Also supplies the default
-    /// for [`max_chunk_line`](Self::max_chunk_line).
     ///
     /// # Examples
     ///
@@ -268,9 +600,9 @@ impl Limits {
     /// let l = straumr_http_core::Limits::new().try_with_max_start_line(1);
     /// assert!(l.is_err());
     /// ```
-    /// See [`LimitKind::bounds`] for the supported range.
+    /// See [`Setting::bounds`] for the supported range.
     pub const fn try_with_max_start_line(mut self, bytes: usize) -> Result<Self, InvalidLimit> {
-        match validate(LimitKind::StartLine, bytes) {
+        match validate(Setting::StartLine, bytes as u64) {
             Ok(()) => {
                 self.start_line = bytes;
                 Ok(self)
@@ -288,9 +620,9 @@ impl Limits {
     /// let l = straumr_http_core::Limits::new().try_with_max_header_bytes(4096).unwrap();
     /// assert_eq!(l.max_header_bytes(), 4096);
     /// ```
-    /// See [`LimitKind::bounds`] for the supported range.
+    /// See [`Setting::bounds`] for the supported range.
     pub const fn try_with_max_header_bytes(mut self, bytes: usize) -> Result<Self, InvalidLimit> {
-        match validate(LimitKind::HeaderBytes, bytes) {
+        match validate(Setting::HeaderBytes, bytes as u64) {
             Ok(()) => {
                 self.header_bytes = bytes;
                 Ok(self)
@@ -299,8 +631,7 @@ impl Limits {
         }
     }
 
-    /// Sets the most header fields accepted in one message (trailer fields
-    /// are counted against the same number separately).
+    /// Sets the most header fields accepted in one message.
     ///
     /// # Examples
     ///
@@ -308,9 +639,9 @@ impl Limits {
     /// let l = straumr_http_core::Limits::new().try_with_max_headers(8).unwrap();
     /// assert_eq!(l.max_headers(), 8);
     /// ```
-    /// See [`LimitKind::bounds`] for the supported range.
+    /// See [`Setting::bounds`] for the supported range.
     pub const fn try_with_max_headers(mut self, count: usize) -> Result<Self, InvalidLimit> {
-        match validate(LimitKind::Headers, count) {
+        match validate(Setting::Headers, count as u64) {
             Ok(()) => {
                 self.headers = count;
                 Ok(self)
@@ -321,8 +652,7 @@ impl Limits {
 
     /// Sets the longest accepted single field line (name, colon, value, and
     /// CRLF), in headers and trailers alike. A line
-    /// over it is [`PeerError::FieldLineTooLong`](crate::PeerError::FieldLineTooLong)
-    /// (431), without waiting for the rest of the line. The section also
+    /// over it is [`LimitKind::FieldLine`] (431), without waiting for the rest of the line. The section also
     /// has its own [header](Self::max_header_bytes) or
     /// [trailer](Self::max_trailer_bytes) budget.
     ///
@@ -332,9 +662,9 @@ impl Limits {
     /// let l = straumr_http_core::Limits::new().try_with_max_field_line(1024).unwrap();
     /// assert_eq!(l.max_field_line(), 1024);
     /// ```
-    /// See [`LimitKind::bounds`] for the supported range.
+    /// See [`Setting::bounds`] for the supported range.
     pub const fn try_with_max_field_line(mut self, bytes: usize) -> Result<Self, InvalidLimit> {
-        match validate(LimitKind::FieldLine, bytes) {
+        match validate(Setting::FieldLine, bytes as u64) {
             Ok(()) => {
                 self.field_line = bytes;
                 Ok(self)
@@ -344,8 +674,7 @@ impl Limits {
     }
 
     /// Sets the largest accepted trailer section, in bytes (every trailer
-    /// field line plus the blank line that ends it). Until it is set it follows
-    /// [`max_header_bytes`](Self::max_header_bytes).
+    /// field line plus the blank line that ends it).
     ///
     /// # Examples
     ///
@@ -354,9 +683,9 @@ impl Limits {
     /// assert_eq!(l.max_trailer_bytes(), 512);
     /// assert_eq!(straumr_http_core::Limits::new().max_trailer_bytes(), 16 * 1024);
     /// ```
-    /// See [`LimitKind::bounds`] for the supported range.
+    /// See [`Setting::bounds`] for the supported range.
     pub const fn try_with_max_trailer_bytes(mut self, bytes: usize) -> Result<Self, InvalidLimit> {
-        match validate(LimitKind::TrailerBytes, bytes) {
+        match validate(Setting::TrailerBytes, bytes as u64) {
             Ok(()) => {
                 self.trailer_bytes = Some(bytes);
                 Ok(self)
@@ -365,8 +694,7 @@ impl Limits {
         }
     }
 
-    /// Sets the most trailer fields accepted in one message. Until it is set it follows
-    /// [`max_headers`](Self::max_headers).
+    /// Sets the most trailer fields accepted in one message.
     ///
     /// # Examples
     ///
@@ -374,9 +702,9 @@ impl Limits {
     /// let l = straumr_http_core::Limits::new().try_with_max_trailer_fields(4).unwrap();
     /// assert_eq!(l.max_trailer_fields(), 4);
     /// ```
-    /// See [`LimitKind::bounds`] for the supported range.
+    /// See [`Setting::bounds`] for the supported range.
     pub const fn try_with_max_trailer_fields(mut self, count: usize) -> Result<Self, InvalidLimit> {
-        match validate(LimitKind::TrailerFields, count) {
+        match validate(Setting::TrailerFields, count as u64) {
             Ok(()) => {
                 self.trailer_fields = Some(count);
                 Ok(self)
@@ -386,9 +714,9 @@ impl Limits {
     }
 
     /// Sets the byte budget for one chunk-size line, including the CRLF.
-    /// See [`LimitKind::bounds`] for the supported range.
+    /// See [`Setting::bounds`] for the supported range.
     pub const fn try_with_max_chunk_line(mut self, bytes: usize) -> Result<Self, InvalidLimit> {
-        match validate(LimitKind::ChunkLine, bytes) {
+        match validate(Setting::ChunkLine, bytes as u64) {
             Ok(()) => {
                 self.chunk_line = Some(bytes);
                 Ok(self)
@@ -397,22 +725,23 @@ impl Limits {
         }
     }
 
-    /// Effective byte budget. Defaults to [`max_start_line`](Self::max_start_line).
+    /// Effective byte budget. Until it is set, 8 KiB and no more than
+    /// [`max_start_line`](Self::max_start_line).
     #[must_use]
     pub const fn max_chunk_line(&self) -> usize {
         match self.chunk_line {
             Some(bytes) => bytes,
-            None => self.start_line,
+            None => lower(self.start_line, CHUNK_LINE),
         }
     }
 
     /// Sets the byte budget for all chunk extensions in one message.
-    /// See [`LimitKind::bounds`] for the supported range.
+    /// See [`Setting::bounds`] for the supported range.
     pub const fn try_with_max_chunk_extension_bytes(
         mut self,
         bytes: usize,
     ) -> Result<Self, InvalidLimit> {
-        match validate(LimitKind::ChunkExtensionBytes, bytes) {
+        match validate(Setting::ChunkExtensionBytes, bytes as u64) {
             Ok(()) => {
                 self.chunk_extension_bytes = Some(bytes);
                 Ok(self)
@@ -421,19 +750,20 @@ impl Limits {
         }
     }
 
-    /// Effective byte budget. Defaults to [`max_header_bytes`](Self::max_header_bytes).
+    /// Effective byte budget. Until it is set, 16 KiB and no more than
+    /// [`max_header_bytes`](Self::max_header_bytes).
     #[must_use]
     pub const fn max_chunk_extension_bytes(&self) -> usize {
         match self.chunk_extension_bytes {
             Some(bytes) => bytes,
-            None => self.header_bytes,
+            None => lower(self.header_bytes, CHUNK_EXTENSION_BYTES),
         }
     }
 
     /// Sets the byte budget for all interim response heads for one request, including status lines and CRLFs.
-    /// See [`LimitKind::bounds`] for the supported range.
+    /// See [`Setting::bounds`] for the supported range.
     pub const fn try_with_max_interim_bytes(mut self, bytes: usize) -> Result<Self, InvalidLimit> {
-        match validate(LimitKind::InterimBytes, bytes) {
+        match validate(Setting::InterimBytes, bytes as u64) {
             Ok(()) => {
                 self.interim_bytes = Some(bytes);
                 Ok(self)
@@ -442,18 +772,19 @@ impl Limits {
         }
     }
 
-    /// Effective byte budget. Defaults to [`max_header_bytes`](Self::max_header_bytes).
+    /// Effective byte budget. Until it is set, 16 KiB and no more than
+    /// [`max_header_bytes`](Self::max_header_bytes).
     #[must_use]
     pub const fn max_interim_bytes(&self) -> usize {
         match self.interim_bytes {
             Some(bytes) => bytes,
-            None => self.header_bytes,
+            None => lower(self.header_bytes, INTERIM_BYTES),
         }
     }
 
     /// Sets the most interim (1xx) responses a client accepts before the
     /// final response to one request; one more is
-    /// [`PeerError::TooManyInterim`](crate::PeerError::TooManyInterim). The
+    /// [`LimitKind::Interim`]. The
     /// interim heads together also count against
     /// [`max_interim_bytes`](Self::max_interim_bytes).
     ///
@@ -532,7 +863,8 @@ impl Limits {
         self.field_line
     }
 
-    /// The largest accepted trailer section, in bytes.
+    /// The largest accepted trailer section, in bytes. Until it is set, 16 KiB and no
+    /// more than [`max_header_bytes`](Self::max_header_bytes).
     ///
     /// # Examples
     ///
@@ -544,11 +876,12 @@ impl Limits {
     pub const fn max_trailer_bytes(&self) -> usize {
         match self.trailer_bytes {
             Some(n) => n,
-            None => self.header_bytes,
+            None => lower(self.header_bytes, TRAILER_BYTES),
         }
     }
 
-    /// The most trailer fields accepted in one message.
+    /// The most trailer fields accepted in one message. Until it is set, 100 and no
+    /// more than [`max_headers`](Self::max_headers).
     ///
     /// # Examples
     ///
@@ -559,7 +892,7 @@ impl Limits {
     pub const fn max_trailer_fields(&self) -> usize {
         match self.trailer_fields {
             Some(n) => n,
-            None => self.headers,
+            None => lower(self.headers, TRAILER_FIELDS),
         }
     }
 
@@ -589,9 +922,9 @@ impl Limits {
     /// assert!(straumr_http_core::Limits::new().try_with_pipeline_depth(0).is_err());
     /// assert!(straumr_http_core::Limits::new().try_with_pipeline_depth(200).is_err());
     /// ```
-    /// See [`LimitKind::bounds`] for the supported range.
+    /// See [`Setting::bounds`] for the supported range.
     pub const fn try_with_pipeline_depth(mut self, depth: u8) -> Result<Self, InvalidLimit> {
-        match validate(LimitKind::PipelineDepth, depth as usize) {
+        match validate(Setting::PipelineDepth, depth as u64) {
             Ok(()) => {
                 self.pipeline_depth = depth;
                 Ok(self)
@@ -625,8 +958,8 @@ impl Limits {
     }
 
     /// The input buffer's hard capacity, `head + max(head,
-    /// max_trailer_bytes, max_chunk_line) + 16 KiB` where `head = max_start_line +
-    /// max_header_bytes` (64 KiB with the defaults), so a driver can plan
+    /// max_trailer_bytes, max_chunk_line) + 16 KiB` where `head` is
+    /// [`max_head_bytes`](Self::max_head_bytes) (64 KiB with the defaults), so a driver can plan
     /// memory per connection.
     ///
     /// The current message's head stays pinned while its body streams, and
@@ -649,45 +982,60 @@ impl Limits {
     /// ```
     #[must_use]
     pub const fn buffer_capacity(&self) -> usize {
-        let head = self.start_line + self.header_bytes;
+        let head = self.max_head_bytes();
         let trailers = self.max_trailer_bytes();
         let tail = if trailers > head { trailers } else { head };
         let chunk_line = self.max_chunk_line();
         let tail = if chunk_line > tail { chunk_line } else { tail };
-        // The separate budgets, not `max_head_bytes`: that one bounds
-        // request heads only, and a client retains a response head as long
-        // as the separate budgets allow.
         head + tail + BODY_WINDOW
     }
 }
 
-impl LimitKind {
+impl Setting {
     /// Inclusive minimum and maximum accepted by the corresponding builder,
     /// in bytes for lengths and in items for counts.
     #[must_use]
-    pub const fn bounds(self) -> (usize, usize) {
+    pub const fn bounds(self) -> (u64, u64) {
+        const CAP: u64 = HARD_CAP as u64;
+        const FIELDS: u64 = MAX_FIELDS as u64;
+        const INITIAL_WINDOW: u64 = frame::INITIAL_WINDOW_SIZE as u64;
+        const WINDOW: u64 = frame::MAX_WINDOW as u64;
+        const TABLE: u64 = hpack::MAX_TABLE_SIZE as u64;
+        const ANY: u64 = u32::MAX as u64;
         match self {
-            // The preface of HTTP/2 has 24 bytes, and has to be recognized.
-            Self::HeadBytes => (crate::H2_PREFACE.len(), 2 * HARD_CAP),
-            Self::StartLine => (16, HARD_CAP),
-            Self::HeaderBytes => (2, HARD_CAP),
-            Self::Headers => (0, MAX_FIELDS),
-            Self::FieldLine => (4, HARD_CAP),
-            Self::TrailerBytes => (2, HARD_CAP),
-            Self::TrailerFields => (0, MAX_FIELDS),
-            Self::ChunkLine => (3, HARD_CAP),
-            Self::ChunkExtensionBytes => (0, HARD_CAP),
-            Self::InterimBytes => (0, HARD_CAP),
-            Self::PipelineDepth => (1, MAX_PIPELINE_DEPTH as usize),
+            // `HTTP/1.1 200` and two line ends.
+            Self::HeadBytes => (16, 2 * CAP),
+            Self::StartLine => (16, CAP),
+            Self::HeaderBytes | Self::TrailerBytes => (2, CAP),
+            Self::Headers | Self::TrailerFields => (0, FIELDS),
+            Self::FieldLine => (4, CAP),
+            Self::ChunkLine => (3, CAP),
+            Self::ChunkExtensionBytes | Self::InterimBytes => (0, CAP),
+            Self::Interim => (0, u16::MAX as u64),
+            Self::Body => (0, u64::MAX),
+            Self::PipelineDepth => (1, MAX_PIPELINE_DEPTH as u64),
+            // With none of these, no message could ever come, or the
+            // acknowledgment of the first SETTINGS would end the connection.
+            Self::ConcurrentStreams | Self::HeaderBlock | Self::UnreadAnswers => (1, ANY),
+            Self::StreamWindow | Self::ConnectionWindow => (INITIAL_WINDOW, WINDOW),
+            Self::FrameSize => (
+                frame::DEFAULT_MAX_FRAME_SIZE as u64,
+                frame::MAX_FRAME_SIZE_LIMIT as u64,
+            ),
+            Self::HeaderTableSize | Self::EncoderTableSize => (0, TABLE),
+            // The least a response can have, which is `:status` alone.
+            Self::HeaderListSize => (42, CAP),
+            // A frame with one byte.
+            Self::Output => (10, ANY),
         }
     }
 }
 
-const fn validate(limit: LimitKind, supplied: usize) -> Result<(), InvalidLimit> {
-    let (min, max) = limit.bounds();
+pub(crate) const fn validate(setting: Setting, supplied: u64) -> Result<(), InvalidLimit> {
+    let (min, max) = setting.bounds();
     if supplied < min || supplied > max {
         Err(InvalidLimit {
-            limit,
+            setting,
             supplied,
             min,
             max,
@@ -721,8 +1069,7 @@ mod tests {
             .and_then(|l| l.try_with_max_field_line(HARD_CAP))
             .and_then(|l| l.try_with_max_headers(MAX_FIELDS))
             .unwrap();
-        let unbounded = most.with_max_body(BodyLimit(u64::MAX));
-        assert_eq!(Limits::ceilings(), unbounded);
+        assert_eq!(most.field_list_size(), Limits::ceilings().field_list_size());
         let size = most.field_list_size() as usize;
         assert_eq!(size, 3 * HARD_CAP + MAX_FIELDS * 36 + 256);
     }
@@ -731,56 +1078,56 @@ mod tests {
     fn checked_builders_preserve_values_and_refuse_outside_the_range() {
         type Builder = fn(Limits, usize) -> Result<Limits, InvalidLimit>;
         type Getter = fn(&Limits) -> usize;
-        let cases: [(Builder, Getter, LimitKind); 10] = [
+        let cases: [(Builder, Getter, Setting); 10] = [
             (
                 Limits::try_with_max_start_line,
                 Limits::max_start_line,
-                LimitKind::StartLine,
+                Setting::StartLine,
             ),
             (
                 Limits::try_with_max_header_bytes,
                 Limits::max_header_bytes,
-                LimitKind::HeaderBytes,
+                Setting::HeaderBytes,
             ),
             (
                 Limits::try_with_max_headers,
                 Limits::max_headers,
-                LimitKind::Headers,
+                Setting::Headers,
             ),
             (
                 Limits::try_with_max_field_line,
                 Limits::max_field_line,
-                LimitKind::FieldLine,
+                Setting::FieldLine,
             ),
             (
                 Limits::try_with_max_trailer_bytes,
                 Limits::max_trailer_bytes,
-                LimitKind::TrailerBytes,
+                Setting::TrailerBytes,
             ),
             (
                 Limits::try_with_max_trailer_fields,
                 Limits::max_trailer_fields,
-                LimitKind::TrailerFields,
+                Setting::TrailerFields,
             ),
             (
                 Limits::try_with_max_head_bytes,
                 Limits::max_head_bytes,
-                LimitKind::HeadBytes,
+                Setting::HeadBytes,
             ),
             (
                 Limits::try_with_max_chunk_line,
                 Limits::max_chunk_line,
-                LimitKind::ChunkLine,
+                Setting::ChunkLine,
             ),
             (
                 Limits::try_with_max_chunk_extension_bytes,
                 Limits::max_chunk_extension_bytes,
-                LimitKind::ChunkExtensionBytes,
+                Setting::ChunkExtensionBytes,
             ),
             (
                 Limits::try_with_max_interim_bytes,
                 Limits::max_interim_bytes,
-                LimitKind::InterimBytes,
+                Setting::InterimBytes,
             ),
         ];
         // The effective head budget is also capped by the separate budgets.
@@ -789,18 +1136,19 @@ mod tests {
             .unwrap()
             .try_with_max_header_bytes(HARD_CAP)
             .unwrap();
-        for (build, get, limit) in cases {
-            let (min, max) = limit.bounds();
+        for (build, get, setting) in cases {
+            let bounds = setting.bounds();
+            let [min, max] = [bounds.0, bounds.1].map(|n| usize::try_from(n).unwrap());
             assert_eq!(get(&build(base, min).unwrap()), min);
             assert_eq!(get(&build(base, max).unwrap()), max);
             for supplied in min.checked_sub(1).into_iter().chain([max + 1]) {
                 assert_eq!(
                     build(base, supplied),
                     Err(InvalidLimit {
-                        limit,
-                        supplied,
-                        min,
-                        max
+                        setting,
+                        supplied: supplied as u64,
+                        min: bounds.0,
+                        max: bounds.1
                     })
                 );
             }
@@ -833,6 +1181,87 @@ mod tests {
         assert_eq!(limits.max_chunk_extension_bytes(), 0);
         assert_eq!(limits.max_interim_bytes(), 32);
         assert_eq!(limits.buffer_capacity(), 5120 + 64 * 1024 + 16 * 1024);
+    }
+
+    /// Less for a head is less for the rest. More for it is not more for the rest.
+    #[test]
+    fn the_other_budgets_go_down_with_the_head_and_not_up() {
+        let rest = |l: &Limits| {
+            [
+                l.max_trailer_bytes(),
+                l.max_trailer_fields(),
+                l.max_chunk_line(),
+                l.max_chunk_extension_bytes(),
+                l.max_interim_bytes(),
+            ]
+        };
+        let head = |line, bytes, fields| {
+            Limits::new()
+                .try_with_max_start_line(line)
+                .and_then(|l| l.try_with_max_header_bytes(bytes))
+                .and_then(|l| l.try_with_max_headers(fields))
+                .unwrap()
+        };
+        let usual = rest(&Limits::new());
+        assert_eq!(usual, [16_384, 100, 8192, 16_384, 16_384]);
+        assert_eq!(rest(&head(HARD_CAP, HARD_CAP, MAX_FIELDS)), usual);
+        assert_eq!(rest(&head(64, 400, 4)), [400, 4, 64, 400, 400]);
+    }
+
+    #[test]
+    fn one_budget_for_a_head_leaves_the_body_alone() {
+        for bytes in [16, 1024, 1 << 20, HARD_CAP] {
+            let limits = Limits::for_head(bytes).unwrap();
+            assert_eq!(limits.max_head_bytes(), bytes);
+            assert_eq!(limits.max_interim_bytes(), bytes);
+            assert_eq!(limits.max_chunk_line(), 8192);
+            assert_eq!(limits.max_trailer_bytes(), bytes.min(16_384));
+            assert_eq!(limits.max_trailer_fields(), 100);
+            assert_eq!(limits.max_chunk_extension_bytes(), bytes.min(16_384));
+            assert_eq!(limits.max_body(), Limits::new().max_body());
+            assert!(limits.max_headers() >= bytes / 4 || bytes / 4 > MAX_FIELDS);
+        }
+        // The rest of a small head is not made up for by the ceilings.
+        let list = Limits::for_head(1024).unwrap().field_list_size();
+        assert_eq!(list, 2 * 1024 + 256 * 36 + 256);
+        let refused = |bytes| Limits::for_head(bytes).unwrap_err().setting;
+        assert_eq!(refused(15), Setting::HeadBytes);
+        assert_eq!(refused(HARD_CAP + 1), Setting::HeaderBytes);
+    }
+
+    #[test]
+    fn what_was_too_much_has_its_setting_and_its_number() {
+        let limits = Limits::new()
+            .try_with_max_trailer_bytes(9)
+            .and_then(|l| l.try_with_max_trailer_fields(3))
+            .unwrap();
+        for (error, limit, max, text) in [
+            (
+                limits.over_trailer_bytes(),
+                LimitKind::TrailerBytes,
+                9,
+                "trailer section exceeds the configured byte limit (max_trailer_bytes, 9)",
+            ),
+            (
+                limits.over_trailer_fields(),
+                LimitKind::TrailerFields,
+                3,
+                "more trailer fields than the configured limit (max_trailer_fields, 3)",
+            ),
+            (
+                limits.over_head(),
+                LimitKind::HeadBytes,
+                24 * 1024,
+                "message head exceeds the configured byte limit (max_head_bytes, 24576)",
+            ),
+        ] {
+            let PeerError::OverLimit(over) = error else {
+                panic!("{error:?}")
+            };
+            assert_eq!((over.limit(), over.max()), (limit, max));
+            assert_eq!(error.to_string(), text);
+            assert!(!error.message().contains(char::is_numeric));
+        }
     }
 
     #[test]

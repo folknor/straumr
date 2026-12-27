@@ -518,7 +518,7 @@ fn test_early_no_content_does_not_end_the_request_upload() {
 
 #[test]
 fn test_the_peer_stream_limit_makes_the_client_wait() {
-    let (mut c, mut s) = pair(Config::new().max_concurrent_streams(1));
+    let (mut c, mut s) = pair(Config::new().try_max_concurrent_streams(1).unwrap());
     let first = c.send_request(&get("/a"), true).unwrap();
     assert_eq!(c.send_request(&get("/b"), true), Err(SendError::Busy));
     pump(&mut c, &mut s);
@@ -1398,7 +1398,7 @@ fn informational_cap_is_per_stream() {
         headers(&mut c, &mut enc, first, &[(b":status", b"100")], false),
         [C::Rejected {
             stream: first,
-            reason: Rejection::TooManyInterim
+            reason: Rejection::OverLimit(OverLimit::interim(1))
         }]
     );
     assert_eq!(
@@ -1418,7 +1418,7 @@ fn informational_heads_share_the_size_of_one() {
     let size: usize = early.iter().map(|(n, v)| n.len() + v.len() + 32).sum();
     let size = u32::try_from(size).unwrap();
     for (limit, allowed) in [(2 * size, 2), (2 * size - 1, 1)] {
-        let mut c = client(Config::new().max_header_list_size(limit));
+        let mut c = client(Config::new().try_max_header_list_size(limit).unwrap());
         let mut enc = Encoder::new(4096);
         let stream = c.send_request(&get("/"), true).unwrap().value();
         for n in 0..=allowed {
@@ -1427,7 +1427,7 @@ fn informational_heads_share_the_size_of_one() {
                 let status = 103;
                 assert_eq!(events, [C::Informational { stream, status }]);
             } else {
-                let reason = Rejection::HeadersTooLarge;
+                let reason = Rejection::OverLimit(OverLimit::interim_lists(limit));
                 assert_eq!(events[0], C::Rejected { stream, reason });
             }
         }
@@ -1563,8 +1563,8 @@ fn a_no_error_reset_before_the_end_is_not_a_clean_end() {
 
 #[test]
 fn adaptive_window_keeps_growing_across_samples() {
-    let mut c = ClientConn::new(Config::new().stream_window(65_535));
-    let mut s = ServerConn::new(Config::new().max_output(1 << 26));
+    let mut c = ClientConn::new(Config::new().try_stream_window(65_535).unwrap());
+    let mut s = ServerConn::new(Config::new().try_max_output(1 << 26).unwrap());
     let mut now = Instant::now();
     pump(&mut c, &mut s);
     let stream = c.send_request(&get("/big"), true).unwrap();
@@ -1600,7 +1600,7 @@ fn adaptive_window_keeps_growing_across_samples() {
     );
 
     // Without the time nothing pings and nothing grows.
-    let mut c = ClientConn::new(Config::new().stream_window(65_535));
+    let mut c = ClientConn::new(Config::new().try_stream_window(65_535).unwrap());
     let mut s = ServerConn::new(Config::new());
     pump(&mut c, &mut s);
     let stream = c.send_request(&get("/big"), true).unwrap();
@@ -2156,7 +2156,10 @@ fn settings_must_be_legal_at_each_step() {
 
 #[test]
 fn adaptive_window_grows_when_the_connection_limits_the_stream() {
-    let config = Config::new().connection_window(65_535).auto_release(true);
+    let config = Config::new()
+        .try_connection_window(65_535)
+        .unwrap()
+        .auto_release(true);
     let mut c = ClientConn::new(config);
     let mut s = ServerConn::new(Config::new());
     let now = Instant::now();
@@ -2181,7 +2184,10 @@ fn adaptive_window_grows_when_the_connection_limits_the_stream() {
 /// from beginning.
 #[test]
 fn a_sample_whose_answer_has_no_time_is_dropped() {
-    let config = Config::new().stream_window(65_535).auto_release(true);
+    let config = Config::new()
+        .try_stream_window(65_535)
+        .unwrap()
+        .auto_release(true);
     let mut c = ClientConn::new(config);
     let mut s = ServerConn::new(Config::new());
     let now = Instant::now();
@@ -2422,7 +2428,7 @@ fn too_many_interim_heads_are_charged_as_a_reset() {
         let events = headers(&mut c, &mut enc, id, &early, false);
         let rejected = C::Rejected {
             stream: id,
-            reason: Rejection::TooManyInterim,
+            reason: Rejection::OverLimit(OverLimit::interim(0)),
         };
         if last {
             assert_eq!(events, [C::ResetsSpent, rejected]);

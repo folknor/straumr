@@ -2,7 +2,7 @@
 //! HTTP core owns scanning, field spans and framing.
 
 use crate::{HeadReadError, RequestRefusal, ResponseRejected};
-use straumr_http_core::{PeerError, UpgradeHeadScan as Scan};
+use straumr_http_core::{LimitKind, PeerError, UpgradeHeadScan as Scan};
 
 /// A resumable reader for the raw handshake head, for a server or a client
 /// reading from a socket in pieces.
@@ -109,14 +109,22 @@ impl<E> HeadReader<E> {
     }
 }
 
-pub(crate) const fn exceeds_budget(error: PeerError) -> bool {
+/// More bytes than a head may have. The limits of one line are that of the whole
+/// head here.
+const fn too_large(error: PeerError) -> bool {
     matches!(
-        error,
-        PeerError::HeadersTooLarge
-            | PeerError::StartLineTooLong
-            | PeerError::FieldLineTooLong
-            | PeerError::TooManyHeaders
+        error.limit(),
+        Some(
+            LimitKind::HeadBytes
+                | LimitKind::StartLine
+                | LimitKind::HeaderBytes
+                | LimitKind::FieldLine
+        )
     )
+}
+
+pub(crate) const fn exceeds_budget(error: PeerError) -> bool {
+    too_large(error) || matches!(error.limit(), Some(LimitKind::Headers))
 }
 
 pub(crate) fn request_error(error: PeerError) -> RequestRefusal {
@@ -127,22 +135,18 @@ pub(crate) fn request_error(error: PeerError) -> RequestRefusal {
         | PeerError::ConflictingFraming
         | PeerError::InvalidTransferEncoding
         | PeerError::UnsupportedTransferEncoding
-        | PeerError::TransferEncodingInHttp10
-        | PeerError::BodyTooLarge => RequestRefusal::UnexpectedBody,
-        // The limits of one line are that of the whole head here.
-        PeerError::HeadersTooLarge | PeerError::StartLineTooLong | PeerError::FieldLineTooLong => {
-            RequestRefusal::HeadTooLarge
-        }
+        | PeerError::TransferEncodingInHttp10 => RequestRefusal::UnexpectedBody,
+        _ if matches!(error.limit(), Some(LimitKind::Body)) => RequestRefusal::UnexpectedBody,
+        _ if too_large(error) => RequestRefusal::HeadTooLarge,
         _ => RequestRefusal::HttpHead(error),
     }
 }
 
 pub(crate) fn response_error(error: PeerError) -> ResponseRejected {
-    match error {
-        PeerError::HeadersTooLarge | PeerError::StartLineTooLong | PeerError::FieldLineTooLong => {
-            ResponseRejected::HeadTooLarge
-        }
-        _ => ResponseRejected::HttpHead(error),
+    if too_large(error) {
+        ResponseRejected::HeadTooLarge
+    } else {
+        ResponseRejected::HttpHead(error)
     }
 }
 

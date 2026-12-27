@@ -20,8 +20,8 @@ use std::collections::BTreeMap;
 
 use proptest::prelude::*;
 use straumr_http_core::{
-    ClientConn, ClientEvent, FieldSpan, Limits, Method, Parsed, PeerError, Request, ResponseHead,
-    Version, parse_response_head,
+    ClientConn, ClientEvent, FieldSpan, LimitKind, Limits, Method, ParseError, Parsed, PeerError,
+    Request, ResponseHead, Version, parse_response_head,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -78,7 +78,8 @@ fn ours(input: &[u8]) -> Ours {
     match parse_response_head(input, &Limits::new(), Method::GET, &mut fields) {
         Ok(Parsed::Complete { head, len }) => Ours::Head(head_of(&head.view(), len)),
         Ok(_) => Ours::Incomplete,
-        Err(e) => Ours::Refused(e),
+        Err(ParseError::Peer(e)) => Ours::Refused(e),
+        Err(_) => panic!("a slot for each field"),
     }
 }
 
@@ -182,9 +183,10 @@ fn stricter_reason(e: PeerError, input: &[u8], theirs: &Head) -> Option<&'static
         PeerError::TransferEncodingInHttp10 => {
             "Transfer-Encoding in HTTP/1.0 is faulty framing (RFC 9112 6.1)"
         }
-        PeerError::BodyTooLarge => "declared body above max_body, refused on the header line",
-        // The size budgets (StartLineTooLong, HeadersTooLarge,
-        // TooManyHeaders) would belong here too, but no input in this file
+        PeerError::OverLimit(over) if over.limit() == LimitKind::Body => {
+            "declared body above max_body, refused on the header line"
+        }
+        // The other limits would belong here too, but no input in this file
         // is large enough to reach them.
         _ => return None,
     })

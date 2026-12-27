@@ -274,17 +274,14 @@ impl Config {
         self.derive().map(drop)
     }
 
-    /// The core's limits, if every setting is valid.
-    fn derive(&self) -> Result<h1::Limits> {
+    /// The limits of both cores, if every setting is valid.
+    fn derive(&self) -> Result<(h1::Limits, h2::conn::Config)> {
         let invalid =
             |setting| Error::with_source(ErrorKind::Invalid, InvalidSetting::new(setting));
         let limits = &self.limits;
-        let windows = h2::frame::INITIAL_WINDOW_SIZE..=h2::frame::MAX_WINDOW;
         let pings = self
             .ping_interval
             .is_some_and(|interval| straumr_time::limit(interval.get()).is_some());
-        // The least a response can have.
-        let status = h2::hpack::HeaderField::new(b":status", b"200").size();
         // Review zero semantics whenever a limit is added.
         let crate::ClientLimits {
             origins: _,
@@ -327,11 +324,6 @@ impl Config {
         check!(limits.connections, |n| n > 0);
         check!(limits.url_bytes, |n| n >= "http://a/".len());
         check!(limits.h1_read_ahead, |n| n > 0);
-        check!(limits.h2_response_header_list_size, |n| n as usize
-            >= status);
-        check!(limits.h2_streams, |n| n > 0 && u32::try_from(n).is_ok());
-        check!(limits.h2_stream_window, |n| windows.contains(&n));
-        check!(limits.h2_connection_window, |n| windows.contains(&n));
         check!(max_connections_per_host, |n: &usize| *n > 0);
         // Silently ignoring an invalid pin would let DNS choose the destination.
         check!(addresses, |pins: &HashMap<String, SocketAddr>| {
@@ -347,13 +339,31 @@ impl Config {
                     .map_err(|_| invalid(limit_name!($field)))
             };
         }
-        let head = h1::Limits::new()
+        let h1 = h1::Limits::new()
             .with_max_body(h1::BodyLimit(u64::MAX))
             .with_max_interim(limits.interim);
-        let head = apply!(head, try_with_max_header_bytes, h1_response_head_bytes)?;
-        let head = apply!(head, try_with_max_headers, h1_response_fields)?;
+        let h1 = apply!(h1, try_with_max_header_bytes, h1_response_head_bytes)?;
+        let h1 = apply!(h1, try_with_max_headers, h1_response_fields)?;
+        // One setting is for all of these, so they also go up with it, which the
+        // core would not have them do by itself.
+        let h1 = apply!(h1, try_with_max_trailer_bytes, h1_response_head_bytes)?;
+        let h1 = apply!(
+            h1,
+            try_with_max_chunk_extension_bytes,
+            h1_response_head_bytes
+        )?;
+        let h1 = apply!(h1, try_with_max_interim_bytes, h1_response_head_bytes)?;
+        let h1 = apply!(h1, try_with_max_trailer_fields, h1_response_fields)?;
+        // The engine derives from the list size how much a field block may take
+        // before it is decoded, in bytes and in frames, so that this refuses
+        // nothing that the setting allows.
+        let h2 = h2::conn::Config::new().max_interim(limits.interim);
+        let h2 = apply!(h2, try_max_header_list_size, h2_response_header_list_size)?;
+        let h2 = apply!(h2, try_max_concurrent_streams, h2_streams)?;
+        let h2 = apply!(h2, try_stream_window, h2_stream_window)?;
+        let h2 = apply!(h2, try_connection_window, h2_connection_window)?;
         self.connector.check()?;
-        Ok(head)
+        Ok((h1, h2))
     }
 }
 
@@ -362,20 +372,19 @@ fn is_url_host(host: &str) -> bool {
     Url::parse(&format!("http://{host}/")).is_ok_and(|url| url.host_str() == Some(host))
 }
 
-/// A configuration that has been found valid, with the core's limits worked
-/// out from it. Nothing can change it, so starting HTTP/1.1 on a connection
-/// that has been made finds no limit it cannot use.
+/// A configuration that has been found valid, with the limits of both cores worked
+/// out from it. Nothing can change it, so a connection that has been made finds no
+/// limit it cannot use.
 pub(crate) struct Settings {
     config: Config,
     pub(crate) h1: h1::Limits,
+    pub(crate) h2: h2::conn::Config,
 }
 
 impl Settings {
     pub(crate) fn new(config: Config) -> Result<Self> {
-        Ok(Self {
-            h1: config.derive()?,
-            config,
-        })
+        let (h1, h2) = config.derive()?;
+        Ok(Self { config, h1, h2 })
     }
 }
 
@@ -1041,6 +1050,24 @@ impl tokio::io::AsyncRead for Response {
 #[cfg(all(test, feature = "blocking"))]
 mod body_tests {
     use super::*;
+
+    /// One setting is for whatever is made of field lines and chunk extensions, also
+    /// where it is above what the core has for them by itself.
+    #[test]
+    fn the_limits_of_a_response_head_hold_for_all_that_goes_by_them() {
+        for (bytes, fields) in [(2, 0), (1 << 20, 5_000)] {
+            let mut config = Config::default();
+            config.limits.h1_response_head_bytes = bytes;
+            config.limits.h1_response_fields = fields;
+            let h1 = Settings::new(config).unwrap().h1;
+            assert_eq!(h1.max_header_bytes(), bytes);
+            assert_eq!(h1.max_trailer_bytes(), bytes);
+            assert_eq!(h1.max_chunk_extension_bytes(), bytes);
+            assert_eq!(h1.max_interim_bytes(), bytes);
+            assert_eq!(h1.max_headers(), fields);
+            assert_eq!(h1.max_trailer_fields(), fields);
+        }
+    }
 
     /// The connection can go on to learn that all was sent. A failure that was
     /// already reported does not change with it.

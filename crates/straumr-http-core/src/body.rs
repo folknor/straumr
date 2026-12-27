@@ -207,7 +207,7 @@ impl Decoder {
                     // was split into reads.
                     let room = limits.max_body().0.saturating_sub(self.total);
                     if room == 0 {
-                        return Err(PeerError::BodyTooLarge);
+                        return Err(limits.max_body().exceeded());
                     }
                     let n = usize::try_from(room).unwrap_or(usize::MAX).min(input.len());
                     self.total += n as u64;
@@ -227,13 +227,10 @@ impl Decoder {
                         *consume += len;
                         size
                     } else {
-                        let Some(end) = find_line(
-                            input,
-                            0,
-                            &mut self.scan,
-                            limits.max_chunk_line(),
-                            PeerError::ChunkLineTooLong,
-                        )?
+                        let Some(end) =
+                            find_line(input, 0, &mut self.scan, limits.max_chunk_line(), || {
+                                limits.over_chunk_line()
+                            })?
                         else {
                             return if eof {
                                 Err(PeerError::UnexpectedEof)
@@ -244,7 +241,7 @@ impl Decoder {
                         let (size, ext_len) = parse_chunk_line(&input[..end])?;
                         self.ext_bytes += ext_len;
                         if self.ext_bytes > limits.max_chunk_extension_bytes() {
-                            return Err(PeerError::ChunkExtensionsTooLarge);
+                            return Err(limits.over_chunk_extensions());
                         }
                         *consume += end + 2;
                         size
@@ -261,7 +258,7 @@ impl Decoder {
                         .total
                         .checked_add(size)
                         .filter(|&t| t <= limits.max_body().0)
-                        .ok_or(PeerError::BodyTooLarge)?;
+                        .ok_or_else(|| limits.max_body().exceeded())?;
                     self.state = State::ChunkData { remaining: size };
                 }
                 State::ChunkDataEnd => match input {
@@ -598,9 +595,9 @@ mod tests {
     fn test_chunk_budget_checked_before_data() {
         let limits = Limits::new().with_max_body(crate::BodyLimit(10));
         let r = decode_all(BodyFraming::Chunked, b"b\r\n", &limits);
-        assert_eq!(r, Err(PeerError::BodyTooLarge));
+        assert_eq!(r, Err(crate::BodyLimit(10).exceeded()));
         let r = decode_all(BodyFraming::Chunked, b"5\r\n12345\r\n6\r\n", &limits);
-        assert_eq!(r, Err(PeerError::BodyTooLarge));
+        assert_eq!(r, Err(crate::BodyLimit(10).exceeded()));
         let r = decode_all(
             BodyFraming::Chunked,
             b"5\r\n12345\r\n5\r\n12345\r\n0\r\n\r\n",
@@ -624,7 +621,7 @@ mod tests {
             b"abc",
             &Limits::new().with_max_body(crate::BodyLimit(2)),
         );
-        assert_eq!(r, Err(PeerError::BodyTooLarge));
+        assert_eq!(r, Err(crate::BodyLimit(2).exceeded()));
     }
 
     #[test]

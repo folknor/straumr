@@ -86,12 +86,12 @@ pub use client::{ClientConn, ClientEvent, ClientLeniency};
 pub use date::{DateCache, HttpDate, RetryAfter};
 #[doc(hidden)]
 pub use error::known;
-pub use error::{InvalidHead, InvalidState, PeerError, UsageError};
+pub use error::{InvalidHead, InvalidState, ParseError, PeerError, UsageError};
 pub use grammar::{Authority, OriginForm};
 mod scheme;
 pub use forward::HopByHop;
 pub use headers::{HeaderValues, Headers, ListElements};
-pub use limits::{BodyLimit, InvalidLimit, LimitKind, Limits};
+pub use limits::{BodyLimit, InvalidLimit, LimitKind, Limits, OverLimit, Setting};
 pub use method::{Method, MethodSet};
 #[cfg(feature = "client")]
 pub use out::request::Request;

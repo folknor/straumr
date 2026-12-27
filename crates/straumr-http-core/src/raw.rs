@@ -13,7 +13,8 @@
 use std::fmt;
 
 use crate::{
-    FieldSpan, InvalidHead, Limits, PeerError, RequestHead, Span, TargetForm, UsageError,
+    FieldSpan, InvalidHead, Limits, ParseError, PeerError, RequestHead, Span, TargetForm,
+    UsageError,
     grammar::{check_field_value, is_host_value, is_ows, is_target_chars, is_token},
     memchr::find_byte,
     method::Kind,
@@ -335,7 +336,7 @@ impl OwnedRequestHead {
     ) -> Result<Self, PeerError> {
         check_target(Kind::from(method), target.as_bytes())?;
         let line = crate::wire::request_line(method.as_str().as_bytes(), target.as_bytes());
-        let (block, start_line) = parts::build(&line, fields, limits, HeadKind::Bounded)?;
+        let (block, start_line) = parts::build(&line, fields, limits)?;
         let info = interpret_request(&block.bytes, start_line, &block.fields, limits)?;
         Ok(Self {
             block,
@@ -725,13 +726,12 @@ impl fmt::Debug for ParsedRequest<'_> {
 /// It is stateless: given more input after `Partial`, it parses again from
 /// the start. A caller that receives a head in many small pieces and needs
 /// linear total work should use `ServerConn`, which resumes where it
-/// stopped. A head with more fields than `fields` holds is
-/// [`PeerError::TooManyHeaders`] (as is one over
-/// [`Limits::max_headers`]).
+/// stopped.
 ///
 /// # Errors
 ///
-/// Every request parse error `ServerConn::poll` can return for a head,
+/// [`ParseError::FewSlots`] if `fields` is too short for a head that is within
+/// `limits`. Otherwise every request parse error `ServerConn::poll` can return for a head,
 /// except `UnexpectedEof` (running out of input is `Partial` here) and
 /// `Http2Preface` (the preface is reported as
 /// [`PeerError::UnsupportedVersion`]; call
@@ -757,12 +757,12 @@ pub fn parse_request_head<'a>(
     input: &'a [u8],
     limits: &Limits,
     fields: &'a mut [FieldSpan],
-) -> Result<Parsed<ParsedRequest<'a>>, PeerError> {
+) -> Result<Parsed<ParsedRequest<'a>>, ParseError> {
     let mut lines = LineScan::new();
     let mut sink = SliceSink::new(fields);
     let skipped = lines.skip_empty_lines(input, limits);
     let input = &input[skipped..];
-    let len = match lines.advance(input, limits, HeadKind::Bounded, &mut sink)? {
+    let len = match lines.advance(input, limits, HeadKind::Head, &mut sink)? {
         Scan::Partial => return Ok(Parsed::Partial),
         Scan::Done(len) => len,
     };
@@ -1239,7 +1239,8 @@ mod tests {
                         let parsed = match parse_request_head(&wire, &limits, &mut slots) {
                             Ok(Parsed::Complete { head, .. }) => Ok(head.view().to_owned()),
                             Ok(Parsed::Partial) => panic!("a whole head"),
-                            Err(error) => Err(error),
+                            Err(ParseError::Peer(error)) => Err(error),
+                            Err(ParseError::FewSlots) => panic!("a slot for each field"),
                         };
                         let fields = fields.iter().copied();
                         let built = OwnedRequestHead::build(&method, &target, fields, &limits);
@@ -1263,10 +1264,7 @@ mod tests {
                 Some(("x", &b"1"[..]))
             });
             let head = OwnedRequestHead::build(&method, "/", endless, &limits);
-            assert!(matches!(
-                head,
-                Err(PeerError::TooManyHeaders | PeerError::HeadersTooLarge)
-            ));
+            assert!(matches!(head, Err(PeerError::OverLimit(_))), "{head:?}");
         }
     }
 
@@ -1291,7 +1289,7 @@ mod tests {
         let mut fields = [FieldSpan::default(); 4];
         assert_eq!(
             parse_request_head(b"GET / HTTP/1.1\r\n\r\n", &Limits::new(), &mut fields).err(),
-            Some(PeerError::MissingHost)
+            Some(ParseError::Peer(PeerError::MissingHost))
         );
         assert_eq!(
             parse_request_head(
@@ -1300,9 +1298,10 @@ mod tests {
                 &mut fields
             )
             .err(),
-            Some(PeerError::BareLf)
+            Some(ParseError::Peer(PeerError::BareLf))
         );
-        // More fields than the caller's array holds.
+        // More fields than the caller's array holds is no fault of the peer, and
+        // more than the limit allows is one, however short the array.
         let mut one = [FieldSpan::default(); 1];
         assert_eq!(
             parse_request_head(
@@ -1311,17 +1310,27 @@ mod tests {
                 &mut one
             )
             .err(),
-            Some(PeerError::TooManyHeaders)
+            Some(ParseError::FewSlots)
+        );
+        let limits = Limits::new().try_with_max_headers(1).unwrap();
+        let input = b"GET / HTTP/1.1\r\nHost: a\r\nX: 1\r\n\r\n";
+        assert_eq!(
+            parse_request_head(input, &limits, &mut one).err(),
+            Some(ParseError::Peer(limits.over_headers()))
         );
         // Empty lines are taken with the head, use up its budget, and are
         // not in it. Which budget a head breaks first does not change.
         let input = b"\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n";
+        let over = |whole| {
+            let limits = Limits::new().try_with_max_head_bytes(whole).unwrap();
+            Some(ParseError::Peer(limits.over_head()))
+        };
         for (whole, slots, error) in [
-            (26, 0, Some(PeerError::HeadersTooLarge)),
-            (27, 0, Some(PeerError::TooManyHeaders)),
-            (27, 1, Some(PeerError::HeadersTooLarge)),
-            (28, 0, Some(PeerError::TooManyHeaders)),
-            (28, 1, Some(PeerError::HeadersTooLarge)),
+            (26, 0, over(26)),
+            (27, 0, Some(ParseError::FewSlots)),
+            (27, 1, over(27)),
+            (28, 0, Some(ParseError::FewSlots)),
+            (28, 1, over(28)),
             (29, 1, None),
         ] {
             let limits = Limits::new().try_with_max_head_bytes(whole).unwrap();

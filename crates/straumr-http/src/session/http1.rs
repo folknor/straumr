@@ -101,17 +101,25 @@ fn not_begun(e: h1::UsageError) -> Error {
 }
 
 /// The limits are those that `Config::derive` gives the core. What it does not
-/// set follows them, or is a default that no setting changes.
+/// set is a default that no setting changes.
 fn peer_kind(e: h1::PeerError) -> ErrorKind {
-    use h1::PeerError as Peer;
-    ErrorKind::Limit(match e {
-        Peer::UnexpectedEof => return ErrorKind::Truncated,
-        Peer::TooManyInterim => LimitKind::InterimResponses,
-        Peer::HeadersTooLarge | Peer::ChunkExtensionsTooLarge => LimitKind::ResponseHeadBytes,
-        Peer::TooManyHeaders => LimitKind::ResponseFields,
-        Peer::StartLineTooLong | Peer::FieldLineTooLong | Peer::ChunkLineTooLong => {
-            LimitKind::ResponseLine
-        }
+    use h1::LimitKind as Core;
+    let Some(limit) = e.limit() else {
+        return match e {
+            h1::PeerError::UnexpectedEof => ErrorKind::Truncated,
+            _ => ErrorKind::Protocol,
+        };
+    };
+    ErrorKind::Limit(match limit {
+        Core::Interim => LimitKind::InterimResponses,
+        Core::HeadBytes
+        | Core::HeaderBytes
+        | Core::TrailerBytes
+        | Core::ChunkExtensionBytes
+        | Core::InterimBytes => LimitKind::ResponseHeadBytes,
+        Core::Headers | Core::TrailerFields => LimitKind::ResponseFields,
+        Core::StartLine | Core::FieldLine | Core::ChunkLine => LimitKind::ResponseLine,
+        // No body is too long for this core, and the others are of HTTP/2.
         _ => return ErrorKind::Protocol,
     })
 }

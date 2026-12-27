@@ -663,14 +663,16 @@ proptest! {
 
 #[test]
 fn proxy_limits_validate_at_construction() {
-    for head in [0, 15, (16 << 20) + 1] {
-        assert!(matches!(
-            Limits::new(head, 32, 1),
-            Err(Error::InvalidLimit(straumr_http_core::InvalidLimit {
-                limit: straumr_http_core::LimitKind::StartLine,
-                ..
-            }))
-        ));
+    use straumr_http_core::Setting;
+    for (head, wanted) in [
+        (0, Setting::HeadBytes),
+        (15, Setting::HeadBytes),
+        ((16 << 20) + 1, Setting::HeaderBytes),
+    ] {
+        let Err(Error::InvalidLimit(error)) = Limits::new(head, 32, 1) else {
+            panic!("{head} bytes are no usable budget");
+        };
+        assert_eq!((error.setting, error.supplied), (wanted, head as u64));
     }
     assert!(matches!(
         Limits::new(16, 0, 1),
@@ -828,7 +830,7 @@ fn socks_never_consults_the_http_provider_and_only_the_login_is_secret() {
 #[test]
 fn connect_limits_apply_to_whole_heads_and_interim_sequences() {
     use std::error::Error as _;
-    use straumr_http_core::PeerError;
+    use straumr_http_core::{LimitKind, PeerError};
 
     let proxy = Proxy::parse("p").unwrap();
     let target = Target::parse("https://o.x/").unwrap();
@@ -839,29 +841,30 @@ fn connect_limits_apply_to_whole_heads_and_interim_sequences() {
         (
             ok.len() - 1,
             ok.to_owned(),
-            Some(PeerError::HeadersTooLarge),
+            Some((LimitKind::HeadBytes, ok.len() - 1)),
         ),
         (
             ok.len(),
             interim.repeat(2) + ok,
-            Some(PeerError::HeadersTooLarge),
+            Some((LimitKind::InterimBytes, ok.len())),
         ),
         (
             1024,
             interim.repeat(17) + ok,
-            Some(PeerError::TooManyInterim),
+            Some((LimitKind::Interim, 16)),
         ),
     ] {
         let mut io = Script::new(reply + "tunnel");
         let mut handshake =
             Handshake::with(&proxy, &target, Limits::new(limit, 2048, 1).unwrap(), None).unwrap();
         let result = drive(&mut io, &mut handshake);
-        if let Some(why) = expected {
+        if let Some((kind, max)) = expected {
             let error = result.unwrap_err();
-            assert_eq!(
-                error.source().unwrap().downcast_ref::<PeerError>(),
-                Some(&why)
-            );
+            let peer = error.source().unwrap().downcast_ref::<PeerError>();
+            let Some(PeerError::OverLimit(over)) = peer else {
+                panic!("{error:?}");
+            };
+            assert_eq!((over.limit(), over.max()), (kind, max as u64));
             assert_eq!(handshake.step(), Step::Failed);
         } else {
             assert_eq!(result.unwrap(), Progress::Open);

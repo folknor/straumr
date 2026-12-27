@@ -9,8 +9,8 @@ mod common;
 
 use common::{Ev, drive_client, drive_server};
 use straumr_http_core::{
-    BodyFraming, ClientConn, ClientEvent, Limits, PeerError, Request, Response, ServerConn,
-    ServerEvent, TargetForm, Version,
+    BodyFraming, ClientConn, ClientEvent, LimitKind, Limits, PeerError, Request, Response,
+    ServerConn, ServerEvent, TargetForm, Version,
 };
 
 struct Accept {
@@ -580,12 +580,12 @@ const REJECT: &[(&str, &[u8], PeerError)] = &[
     (
         "Content-Length over the body limit",
         b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1048577\r\n\r\n",
-        PeerError::BodyTooLarge,
+        Limits::new().max_body().exceeded(),
     ),
     (
         "chunk over the body limit",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n100001\r\n",
-        PeerError::BodyTooLarge,
+        Limits::new().max_body().exceeded(),
     ),
     (
         "body cut short",
@@ -640,8 +640,8 @@ fn test_limit_cases_at_the_boundary() {
         Ev::Head { .. }
     ));
     assert_eq!(
-        common::server_error(&too_many),
-        Some(PeerError::TooManyHeaders)
+        common::server_error(&too_many).and_then(PeerError::limit),
+        Some(LimitKind::Headers)
     );
 
     // A request line of exactly 8 KiB passes; one byte more does not.
@@ -657,8 +657,8 @@ fn test_limit_cases_at_the_boundary() {
         Ev::Head { .. }
     ));
     assert_eq!(
-        common::server_error(&line(fit + 1)),
-        Some(PeerError::StartLineTooLong)
+        common::server_error(&line(fit + 1)).and_then(PeerError::limit),
+        Some(LimitKind::StartLine)
     );
 
     // A header section of exactly 16 KiB (fields plus the final CRLF) passes.
@@ -678,12 +678,12 @@ fn test_limit_cases_at_the_boundary() {
         Ev::Head { .. }
     ));
     let over = drive_server(&[&section(16 * 1024 + 1)], long_lines);
-    assert_eq!(over.last(), Some(&Ev::Err(PeerError::HeadersTooLarge)));
+    assert_eq!(over.last().and_then(Ev::over), Some(LimitKind::HeaderBytes));
     // With the default 8 KiB field-line budget the same line is refused as a
     // line, before the section budget is reached.
     assert_eq!(
-        common::server_error(&section(16 * 1024)),
-        Some(PeerError::FieldLineTooLong)
+        common::server_error(&section(16 * 1024)).and_then(PeerError::limit),
+        Some(LimitKind::FieldLine)
     );
 
     // Body: exactly the limit passes.
@@ -692,8 +692,8 @@ fn test_limit_cases_at_the_boundary() {
     assert!(drive_server(&[at], limits).contains(&Ev::Body(b"12345".to_vec())));
     let over = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 6\r\n\r\n123456";
     assert_eq!(
-        drive_server(&[over], limits).last(),
-        Some(&Ev::Err(PeerError::BodyTooLarge))
+        drive_server(&[over], limits).last().and_then(Ev::over),
+        Some(LimitKind::Body)
     );
 }
 
@@ -828,7 +828,7 @@ const RESPONSES: &[ResponseCase] = &[
         name: "response over the body limit",
         request: get,
         input: b"HTTP/1.1 200 OK\r\nContent-Length: 1048577\r\n\r\n",
-        expect: Err(PeerError::BodyTooLarge),
+        expect: Err(Limits::new().max_body().exceeded()),
     },
 ];
 
@@ -911,8 +911,8 @@ fn test_method_of_eight_kib_is_start_line_too_long() {
     let mut input = vec![b'M'; 8 * 1024];
     input.extend_from_slice(b" / HTTP/1.1\r\nHost: a\r\n\r\n");
     assert_eq!(
-        common::server_error(&input),
-        Some(PeerError::StartLineTooLong)
+        common::server_error(&input).and_then(PeerError::limit),
+        Some(LimitKind::StartLine)
     );
 }
 
@@ -993,8 +993,10 @@ fn test_target_of_exactly_the_remaining_budget_is_accepted() {
     let fit = 64 - "GET  HTTP/1.1\r\n".len();
     with_head(&line(fit), limits, |r| assert_eq!(r.target().len(), fit));
     assert_eq!(
-        drive_server(&[&line(fit + 1)], limits).last(),
-        Some(&Ev::Err(PeerError::StartLineTooLong))
+        drive_server(&[&line(fit + 1)], limits)
+            .last()
+            .and_then(Ev::over),
+        Some(LimitKind::StartLine)
     );
 }
 
@@ -1005,8 +1007,10 @@ fn test_zero_header_budget_accepts_fieldless_http10_only() {
         assert_eq!(r.headers().len(), 0);
     });
     assert_eq!(
-        drive_server(&[b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"], limits).last(),
-        Some(&Ev::Err(PeerError::TooManyHeaders))
+        drive_server(&[b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"], limits)
+            .last()
+            .and_then(Ev::over),
+        Some(LimitKind::Headers)
     );
 }
 
@@ -1214,6 +1218,6 @@ fn test_error_answer_to_head_has_no_content() {
     let mut long = b"HEAD /".to_vec();
     long.resize(Limits::new().max_start_line() + 64, b'a');
     let (e, out) = error_answer(&long);
-    assert_eq!(e, PeerError::StartLineTooLong);
+    assert_eq!(e.limit(), Some(LimitKind::StartLine));
     assert!(!out.ends_with(b"\r\n\r\n"), "{out:?}");
 }

@@ -3233,12 +3233,12 @@ fn driver_refuses_a_setting_that_no_request_can_work_with() {
         (
             "limits.h2_response_header_list_size",
             |c, n| c.limits.h2_response_header_list_size = narrow(n),
-            &[0, 41],
-            &[42, u32::MAX as usize],
+            &[0, 41, (16 << 20) + 1],
+            &[42, 16 << 20],
         ),
         (
             "limits.h2_streams",
-            |c, n| c.limits.h2_streams = n,
+            |c, n| c.limits.h2_streams = narrow(n),
             &[0],
             &[1],
         ),
@@ -3264,7 +3264,7 @@ fn driver_refuses_a_setting_that_no_request_can_work_with() {
             "connect_timeout",
             |c, n| c.connect_timeout = Duration::from_nanos(n as u64),
             &[0],
-            &[1],
+            &[1, u32::MAX as usize],
         ),
     ];
     for protocol in [Protocol::Http1, Protocol::Http2] {
@@ -3321,14 +3321,6 @@ fn driver_refuses_a_setting_that_no_request_can_work_with() {
             assert_eq!(name(&cfg), Some("addresses"), "{host}");
         }
     }
-    #[cfg(target_pointer_width = "64")]
-    {
-        let mut cfg = setup();
-        cfg.limits.h2_streams = u32::MAX as usize;
-        cfg.validate().unwrap();
-        cfg.limits.h2_streams += 1;
-        assert_eq!(name(&cfg), Some("limits.h2_streams"));
-    }
 }
 
 /// A zero wait takes effect at the corresponding phase. Only the connect
@@ -3379,7 +3371,7 @@ fn driver_checks_combined_field_limits_before_dialing() {
 /// and for nothing more.
 #[test]
 fn driver_smallest_response_heads_fit() {
-    use straumr_http_core::PeerError;
+    use straumr_http_core::{LimitKind as Core, PeerError};
     let h1 = |bytes: Option<usize>, fields: Option<usize>, response: &'static [u8]| {
         let mut cfg = setup();
         if let Some(n) = bytes {
@@ -3395,12 +3387,15 @@ fn driver_smallest_response_heads_fit() {
     assert_eq!(h1(Some(2), Some(0), bare).unwrap(), b"hi");
     assert_eq!(h1(None, None, field).unwrap(), b"hi");
     for (bytes, fields, cause) in [
-        (Some(2), None, PeerError::HeadersTooLarge),
-        (None, Some(0), PeerError::TooManyHeaders),
+        (Some(2), None, (Core::HeaderBytes, 2)),
+        (None, Some(0), (Core::Headers, 0)),
     ] {
         let error = h1(bytes, fields, field).unwrap_err();
         let source = std::error::Error::source(&error).unwrap();
-        assert_eq!(source.downcast_ref::<PeerError>(), Some(&cause));
+        let Some(PeerError::OverLimit(over)) = source.downcast_ref() else {
+            panic!("{error:?}");
+        };
+        assert_eq!((over.limit(), over.max()), cause);
     }
 
     // `:status: 204`, and then `a: b` beside it.
@@ -3421,10 +3416,10 @@ fn driver_smallest_response_heads_fit() {
         } else {
             let error = result.err().unwrap();
             let source = std::error::Error::source(&error).unwrap();
-            assert_eq!(
-                source.downcast_ref::<h2::conn::Rejection>(),
-                Some(&h2::conn::Rejection::HeadersTooLarge)
-            );
+            let Some(h2::conn::Rejection::OverLimit(over)) = source.downcast_ref() else {
+                panic!("{error:?}");
+            };
+            assert_eq!((over.limit(), over.max()), (Core::HeaderListSize, 42));
         }
         drop(client);
         peer.join().unwrap();

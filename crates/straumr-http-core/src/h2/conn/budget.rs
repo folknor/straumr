@@ -198,13 +198,13 @@ mod tests {
     #[test]
     fn the_bursts_follow_the_stream_cap_unless_they_are_set() {
         for (cap, resets, others) in [
-            (0, 200, 1000),
+            (1, 200, 1000),
             (100, 200, 1000),
             (101, 202, 1010),
             (300, 600, 3000),
             (u32::MAX, u32::MAX, u32::MAX),
         ] {
-            let config = Config::new().max_concurrent_streams(cap);
+            let config = Config::new().try_max_concurrent_streams(cap).unwrap();
             let ledger = Ledger::new(&config);
             assert_eq!(ledger.resets.credit, resets);
             assert_eq!(ledger.control.credit, others);
@@ -212,9 +212,13 @@ mod tests {
         }
         let set = |c: Config| c.reset_budget(1, 2).control_budget(3, 4);
         let first = set(Config::new())
-            .max_unread_answers(5)
-            .max_concurrent_streams(300);
-        let last = set(Config::new().max_concurrent_streams(300)).max_unread_answers(5);
+            .try_max_unread_answers(5)
+            .unwrap()
+            .try_max_concurrent_streams(300)
+            .unwrap();
+        let last = set(Config::new().try_max_concurrent_streams(300).unwrap())
+            .try_max_unread_answers(5)
+            .unwrap();
         assert_eq!(first, last);
         let ledger = Ledger::new(&last);
         assert_eq!((ledger.resets.credit, ledger.resets.rate), (1, 2));

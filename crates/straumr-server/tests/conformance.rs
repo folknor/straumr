@@ -1519,14 +1519,19 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
 
 /// Whether `cause` says whose failure this was. A handler may pass on what was
 /// wrong with its request.
-fn blamed((phase, kind): Failure, cause: FailureCause, over: bool) -> bool {
+fn blamed((phase, kind): Failure, cause: FailureCause, row: &Row) -> bool {
     match (phase, kind) {
         (Phase::Response, _) => cause == FailureCause::Application,
         (Phase::Handler, ErrorKind::InvalidData) => matches!(cause, FailureCause::Malformed(_)),
         (Phase::Handler, _) => cause == FailureCause::Application,
         (_, ErrorKind::TimedOut) => cause == FailureCause::Timeout,
         (Phase::Body, ErrorKind::ConnectionReset) => cause == FailureCause::Transport,
-        (_, ErrorKind::InvalidData) if over => cause == FailureCause::Limit,
+        (_, ErrorKind::InvalidData) if row.over => cause == FailureCause::Limit,
+        (_, ErrorKind::InvalidData) if row.max_body < u64::MAX => matches!(
+            cause,
+            FailureCause::OverLimit(over)
+                if (over.limit(), over.max()) == (straumr_server::LimitKind::Body, row.max_body)
+        ),
         (_, ErrorKind::InvalidData) => matches!(cause, FailureCause::Malformed(_)),
         _ => false,
     }
@@ -1599,7 +1604,7 @@ fn every_driver_serves_the_same_exchange() {
             assert_eq!(refused, row.refused, "{at}");
             if let Some(ended) = &ended {
                 let failure = row.ends.unwrap();
-                assert!(blamed(failure, ended.cause, false), "{at}: {ended:?}");
+                assert!(blamed(failure, ended.cause, row), "{at}: {ended:?}");
             }
             if let Some(events) = got.events {
                 let (events, mut why): (Vec<_>, Vec<_>) = events.into_iter().unzip();
@@ -1611,7 +1616,7 @@ fn every_driver_serves_the_same_exchange() {
                 let all = row.failures.iter().chain(&row.ends);
                 for (failure, cause) in all.zip(&why) {
                     assert!(
-                        blamed(*failure, *cause, row.over),
+                        blamed(*failure, *cause, row),
                         "{at}: {failure:?}, {cause:?}"
                     );
                 }

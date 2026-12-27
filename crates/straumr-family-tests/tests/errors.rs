@@ -30,6 +30,8 @@ fn every_public_error_can_be_sent_and_shared() {
 
     error::<straumr_http_core::HeaderMapError>();
     error::<straumr_http_core::InvalidLimit>();
+    error::<straumr_http_core::OverLimit>();
+    error::<straumr_http_core::ParseError>();
     error::<straumr_http_core::PeerError>();
     error::<straumr_http_core::UsageError>();
     error::<straumr_http_core::h2::FrameError>();
@@ -95,10 +97,10 @@ fn every_public_error_can_be_sent_and_shared() {
     error::<straumr_tls::SkipReason>();
     error::<straumr_tls::VerifierLimit>();
     error::<straumr_crypto::der::Error>();
-    error::<straumr_crypto::der::InvalidOidArcs>();
-    error::<straumr_crypto::der::pkcs8::pbes2::Error>();
     error::<straumr_crypto::der::PemError>();
     error::<straumr_tls::PemRootsError>();
+    error::<straumr_crypto::der::InvalidOidArcs>();
+    error::<straumr_crypto::der::pkcs8::pbes2::Error>();
     error::<straumr_crypto::ec::Error>();
     error::<straumr_crypto::ec::x25519::X25519Error>();
     error::<straumr_crypto::kdf::HkdfError>();

@@ -418,7 +418,7 @@ impl HeadFailure {
         use crate::FailureCause;
         match self {
             Self::Parse(e) => Failed::new(
-                FailureCause::Malformed(*e),
+                FailureCause::from(*e),
                 io::Error::new(io::ErrorKind::InvalidData, *e),
             ),
             Self::Timeout => Failed::new(FailureCause::Timeout, crate::time::expired()),
@@ -887,7 +887,7 @@ impl UploadPump {
         if self.total.passed(now) {
             return Err(BodyError::Timeout(UploadLimit::Total));
         }
-        match conn.poll().map_err(BodyError::Malformed)? {
+        match conn.poll().map_err(BodyError::from)? {
             ServerEvent::Body(bytes) => {
                 self.expect = false;
                 self.progress += bytes.len();

@@ -28,18 +28,12 @@ pub(crate) fn build<'f>(
     start_line: &[&[u8]],
     fields: impl IntoIterator<Item = (&'f str, &'f [u8])>,
     limits: &Limits,
-    kind: HeadKind,
 ) -> Result<(FieldBlock, usize), PeerError> {
-    let most = if kind == HeadKind::Bounded {
-        limits.max_head_bytes()
-    } else {
-        limits.max_start_line() + limits.max_header_bytes()
-    };
     let mut out = Bounded {
         bytes: Vec::new(),
         // One byte over the budget is enough for the scanner to refuse it, by
         // the limit that is broken first.
-        room: most + 1,
+        room: limits.max_head_bytes() + 1,
     };
     for part in start_line {
         out.put(part);
@@ -57,10 +51,11 @@ pub(crate) fn build<'f>(
     let bytes = out.bytes;
     let mut lines = LineScan::new();
     let mut fields = Vec::new();
-    match lines.advance(&bytes, limits, kind, &mut fields)? {
+    // Whole, it ends in the only empty line there is. Cut off, it is longer than a
+    // head may be, and the scanner never waits for more behind that.
+    match lines.advance(&bytes, limits, HeadKind::Head, &mut fields)? {
         Scan::Done(len) if len == bytes.len() => {}
-        // Only a head that was cut off can be anything else.
-        _ => return Err(PeerError::HeadersTooLarge),
+        scan => unreachable!("{scan:?} in a head of {}", bytes.len()),
     }
     Ok((FieldBlock { bytes, fields }, lines.start_line()))
 }

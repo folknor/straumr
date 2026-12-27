@@ -353,12 +353,12 @@ struct InterimBudget {
 impl InterimBudget {
     fn charge(&mut self, len: usize, limits: &Limits) -> Result<(), PeerError> {
         if self.count == limits.max_interim() {
-            return Err(PeerError::TooManyInterim);
+            return Err(limits.over_interim());
         }
         self.count += 1;
         self.bytes = self.bytes.saturating_add(len);
         if self.bytes > limits.max_interim_bytes() {
-            return Err(PeerError::HeadersTooLarge);
+            return Err(limits.over_interim_bytes());
         }
         Ok(())
     }
@@ -1161,7 +1161,7 @@ impl ClientConn {
                 .advance(
                     msg.get(..visible).unwrap_or(msg),
                     &self.limits,
-                    HeadKind::Response,
+                    HeadKind::Head,
                     true,
                 )
                 .map_err(|e| self.fail(e))?;

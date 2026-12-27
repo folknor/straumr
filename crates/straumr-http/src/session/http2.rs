@@ -21,22 +21,10 @@ pub(super) struct H2Engine {
 }
 
 impl H2Engine {
-    pub(super) fn new(cfg: &Config, now: Instant) -> Self {
-        // The engine derives from the list size how much a field block may take
-        // before it is decoded, in bytes and in frames, so that this refuses
-        // nothing that the setting allows.
+    pub(super) fn new(cfg: &Settings, now: Instant) -> Self {
         Self {
-            conn: conn::ClientConn::new(
-                conn::Config::new()
-                    .max_concurrent_streams(
-                        u32::try_from(cfg.limits.h2_streams).expect("validated h2_streams"),
-                    )
-                    .stream_window(cfg.limits.h2_stream_window)
-                    .connection_window(cfg.limits.h2_connection_window)
-                    .max_interim(cfg.limits.interim)
-                    .max_header_list_size(cfg.limits.h2_response_header_list_size),
-            ),
-            limit: cfg.limits.h2_streams,
+            conn: conn::ClientConn::new(cfg.h2),
+            limit: cfg.limits.h2_streams as usize,
             quiet: now,
             ping_timeout: cfg.ping_timeout,
             ping_interval: cfg.ping_interval,
@@ -263,12 +251,12 @@ impl Engine for H2Engine {
             Event::Trailers { stream, .. } => Step::Exchange(stream, ExchangeEvent::End),
             Event::Rejected { stream, reason } => {
                 let kind = match reason {
-                    conn::Rejection::TooManyInterim => {
-                        ErrorKind::Limit(LimitKind::InterimResponses)
-                    }
-                    conn::Rejection::HeadersTooLarge => {
-                        ErrorKind::Limit(LimitKind::ResponseHeaderList)
-                    }
+                    conn::Rejection::OverLimit(over) => ErrorKind::Limit(match over.limit() {
+                        straumr_http_core::LimitKind::Interim => LimitKind::InterimResponses,
+                        // The one other limit of a response here, of one list or
+                        // of those of the informational ones.
+                        _ => LimitKind::ResponseHeaderList,
+                    }),
                     _ => ErrorKind::Protocol,
                 };
                 Step::Exchange(
@@ -366,8 +354,7 @@ mod tests {
         cfg.limits.h2_connection_window = frame::MAX_WINDOW + 1;
         assert!(cfg.validate().is_err());
         cfg.limits.h2_connection_window = 654_321;
-        cfg.validate().unwrap();
-        let engine = H2Engine::new(&cfg, Instant::now());
+        let engine = H2Engine::new(&Settings::new(cfg).unwrap(), Instant::now());
         let output = &engine.output()[straumr_http_core::H2_PREFACE.len()..];
         let Decoded::Frame {
             frame: Frame::Settings(settings),
@@ -389,7 +376,7 @@ mod tests {
     /// A deadline already past would make the pump spin on a ready timer.
     #[test]
     fn a_ping_deadline_is_never_in_the_past() {
-        let cfg = Config::default();
+        let cfg = Settings::new(Config::default()).unwrap();
         let interval = cfg.ping_interval.unwrap().get();
         let start = Instant::now();
         let mut engine = H2Engine::new(&cfg, start);
@@ -412,6 +399,7 @@ mod tests {
             ping_timeout: Duration::MAX,
             ..Config::default()
         };
+        let patient = Settings::new(patient).unwrap();
         let mut engine = H2Engine::new(&patient, start);
         let quiet = engine.output().len();
         assert_eq!(engine.tick_at(due).unwrap(), Deadline::NEVER);
@@ -441,7 +429,7 @@ mod tests {
             ping_timeout: Duration::ZERO,
             ..Config::default()
         };
-        off.validate().unwrap();
+        let off = Settings::new(off).unwrap();
         let mut engine = H2Engine::new(&off, start);
         let quiet = engine.output().len();
         assert_eq!(engine.tick_at(end).unwrap(), Deadline::NEVER);
@@ -468,7 +456,7 @@ mod tests {
     #[test]
     fn sensitivity_follows_each_value_past_generated_fields() {
         let now = Instant::now();
-        let mut engine = H2Engine::new(&Config::default(), now);
+        let mut engine = H2Engine::new(&Settings::new(Config::default()).unwrap(), now);
         engine.consume(engine.output().len(), now);
         let mut request = Request::new(Method::POST, "https://example.com/")
             .unwrap()
@@ -511,7 +499,8 @@ mod tests {
     #[test]
     fn what_send_refuses_is_never_the_readers_fault() {
         let engine = || {
-            let mut engine = H2Engine::new(&Config::default(), Instant::now());
+            let mut engine =
+                H2Engine::new(&Settings::new(Config::default()).unwrap(), Instant::now());
             let request = Request::new(Method::POST, "https://example.com/").unwrap();
             let request = request.body(Body::bytes(b"abc"));
             let host = OriginHost::from_url(request.url.clone()).unwrap();
@@ -555,7 +544,7 @@ mod tests {
             let now = Instant::now();
             let mut cfg = Config::default();
             cfg.limits.h2_response_header_list_size = 1 << 20;
-            let mut engine = H2Engine::new(&cfg, now);
+            let mut engine = H2Engine::new(&Settings::new(cfg).unwrap(), now);
             for _ in 0..2 {
                 let request = Request::get("https://example.com/").unwrap();
                 let host = OriginHost::from_url(request.url.clone()).unwrap();
@@ -626,7 +615,7 @@ mod tests {
     #[test]
     fn too_many_bad_responses_retire_the_connection() {
         let now = Instant::now();
-        let mut engine = H2Engine::new(&Config::default(), now);
+        let mut engine = H2Engine::new(&Settings::new(Config::default()).unwrap(), now);
         let mut wire = Vec::new();
         frame::settings_frame(&[], 16_384, &mut wire).unwrap();
         let mut encoder = Encoder::new(4096);
@@ -691,7 +680,7 @@ mod tests {
         let now = Instant::now();
         let mut cfg = Config::default();
         cfg.limits.h2_response_header_list_size = 1 << 20;
-        let mut engine = H2Engine::new(&cfg, now);
+        let mut engine = H2Engine::new(&Settings::new(cfg).unwrap(), now);
         let request = Request::get("https://example.com/").unwrap();
         let host = OriginHost::from_url(request.url.clone()).unwrap();
         engine.begin(&request, &host).unwrap();
@@ -754,7 +743,7 @@ mod tests {
     fn a_url_is_sent_never_indexed_when_asked() {
         let now = Instant::now();
         for never in [false, true] {
-            let mut engine = H2Engine::new(&Config::default(), now);
+            let mut engine = H2Engine::new(&Settings::new(Config::default()).unwrap(), now);
             engine.consume(engine.output().len(), now);
             let mut request = Request::get("https://example.com/a?signature=b").unwrap();
             request.never_index_target = never;

@@ -176,7 +176,8 @@ The web listeners in `straumr-server` enable HTTP/2 by default. Set
   negotiation over cleartext, to every `http` server that it gets to.
 
 The limits below keep a peer from using up memory or processing time. The web
-server takes them from the setters on `Http2`. To see the effective settings,
+server takes them from the setters on `Http2`. Those with a range begin with `try_`
+and return an `InvalidLimit` for a value outside it. To see the effective settings,
 call `http2.limits(config.exchange.limits)`. The server sets `max_output`,
 `auto_release`, `connect_protocol` and `request_limits` itself. The client has settings for some of them in `ClientLimits`, and uses the same
 defaults for the others.

@@ -12,7 +12,8 @@ use super::{
     drive::{Cut, Runs, Wire},
 };
 use crate::{
-    BodyError, BodyFraming, Cancelled, FailureCause, Http2Error, Method, PeerError, Phase,
+    BodyError, BodyFraming, Cancelled, FailureCause, Http2Error, InvalidLimit, Method, PeerError,
+    Phase,
     exchange::{BLOCK, Goodbye, HeadFailure, UploadState},
     failure::{Failed, departed},
     time::Deadline,
@@ -50,7 +51,7 @@ use straumr_http_core::{
 /// others. The same application serves both versions. What is different:
 ///
 /// - A connection carries many requests at a time, as many as
-///   [`max_concurrent_streams`](Self::max_concurrent_streams). Work that goes on although its client has
+///   [`max_concurrent_streams`](Self::try_max_concurrent_streams). Work that goes on although its client has
 ///   cancelled it counts too: that of a request which
 ///   [`on_disconnect`](Config::on_disconnect) lets go on, and synchronous code,
 ///   which cannot be interrupted. A task of your own counts from when it calls
@@ -69,7 +70,7 @@ use straumr_http_core::{
 ///
 /// The head of a request is presented as one of HTTP/1.1, whose version it has as
 /// well, with the authority as its `host`.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct Http2 {
     engine: crate::h2::conn::Config,
     adaptive_window: bool,
@@ -89,6 +90,28 @@ pub struct Http2 {
     pub prior_knowledge: bool,
 }
 
+/// What the engine starts from: the server releases upload bytes itself, does not
+/// offer extended CONNECT and reserves room for a frame whenever it takes more output.
+const ENGINE: crate::h2::conn::Config = {
+    let config = crate::h2::conn::Config::new()
+        .auto_release(false)
+        .connect_protocol(false);
+    match config.try_max_output(2 * OUTPUT) {
+        Ok(config) => config,
+        Err(_) => panic!("a usable output limit"),
+    }
+};
+
+impl Default for Http2 {
+    fn default() -> Self {
+        Self {
+            engine: ENGINE,
+            adaptive_window: false,
+            prior_knowledge: false,
+        }
+    }
+}
+
 impl Http2 {
     /// Set [prior knowledge](Self::prior_knowledge) on cleartext connections.
     #[must_use]
@@ -102,15 +125,11 @@ impl Http2 {
     /// CONNECT and reserves room for a frame whenever it takes more output.
     /// The engine computes dependent defaults after all settings are applied.
     pub const fn limits(&self, request_limits: crate::Limits) -> crate::h2::conn::Config {
-        self.engine
-            .auto_release(false)
-            .connect_protocol(false)
-            .request_limits(request_limits)
-            .max_output(2 * OUTPUT)
+        self.engine.request_limits(request_limits)
     }
 
-    /// Let the [`stream_window`](Self::stream_window) and
-    /// [`connection_window`](Self::connection_window) of a connection grow with what
+    /// Let the [`stream_window`](Self::try_stream_window) and
+    /// [`connection_window`](Self::try_connection_window) of a connection grow with what
     /// it can carry, up to 16 MiB (default off). They are where it starts then. See
     /// [`Connection::poll_at`](crate::h2::conn::Connection::poll_at) for how, and
     /// for the memory that an upload can take up.
@@ -120,53 +139,81 @@ impl Http2 {
         self
     }
 
-    /// Set [`max_concurrent_streams`](crate::h2::conn::Config::max_concurrent_streams).
-    #[must_use]
-    pub const fn max_concurrent_streams(mut self, n: u32) -> Self {
-        self.engine = self.engine.max_concurrent_streams(n);
-        self
+    /// Set [`max_concurrent_streams`](crate::h2::conn::Config::try_max_concurrent_streams).
+    pub const fn try_max_concurrent_streams(mut self, n: u32) -> Result<Self, InvalidLimit> {
+        match self.engine.try_max_concurrent_streams(n) {
+            Ok(engine) => {
+                self.engine = engine;
+                Ok(self)
+            }
+            Err(error) => Err(error),
+        }
     }
 
-    /// Set [`stream_window`](crate::h2::conn::Config::stream_window).
-    #[must_use]
-    pub const fn stream_window(mut self, n: u32) -> Self {
-        self.engine = self.engine.stream_window(n);
-        self
+    /// Set [`stream_window`](crate::h2::conn::Config::try_stream_window).
+    pub const fn try_stream_window(mut self, n: u32) -> Result<Self, InvalidLimit> {
+        match self.engine.try_stream_window(n) {
+            Ok(engine) => {
+                self.engine = engine;
+                Ok(self)
+            }
+            Err(error) => Err(error),
+        }
     }
 
-    /// Set [`connection_window`](crate::h2::conn::Config::connection_window).
-    #[must_use]
-    pub const fn connection_window(mut self, n: u32) -> Self {
-        self.engine = self.engine.connection_window(n);
-        self
+    /// Set [`connection_window`](crate::h2::conn::Config::try_connection_window).
+    pub const fn try_connection_window(mut self, n: u32) -> Result<Self, InvalidLimit> {
+        match self.engine.try_connection_window(n) {
+            Ok(engine) => {
+                self.engine = engine;
+                Ok(self)
+            }
+            Err(error) => Err(error),
+        }
     }
 
-    /// Set [`max_frame_size`](crate::h2::conn::Config::max_frame_size).
-    #[must_use]
-    pub const fn max_frame_size(mut self, n: u32) -> Self {
-        self.engine = self.engine.max_frame_size(n);
-        self
+    /// Set [`max_frame_size`](crate::h2::conn::Config::try_max_frame_size).
+    pub const fn try_max_frame_size(mut self, n: u32) -> Result<Self, InvalidLimit> {
+        match self.engine.try_max_frame_size(n) {
+            Ok(engine) => {
+                self.engine = engine;
+                Ok(self)
+            }
+            Err(error) => Err(error),
+        }
     }
 
-    /// Set [`header_table_size`](crate::h2::conn::Config::header_table_size).
-    #[must_use]
-    pub const fn header_table_size(mut self, n: u32) -> Self {
-        self.engine = self.engine.header_table_size(n);
-        self
+    /// Set [`header_table_size`](crate::h2::conn::Config::try_header_table_size).
+    pub const fn try_header_table_size(mut self, n: u32) -> Result<Self, InvalidLimit> {
+        match self.engine.try_header_table_size(n) {
+            Ok(engine) => {
+                self.engine = engine;
+                Ok(self)
+            }
+            Err(error) => Err(error),
+        }
     }
 
-    /// Set [`max_header_list_size`](crate::h2::conn::Config::max_header_list_size).
-    #[must_use]
-    pub const fn max_header_list_size(mut self, n: u32) -> Self {
-        self.engine = self.engine.max_header_list_size(n);
-        self
+    /// Set [`max_header_list_size`](crate::h2::conn::Config::try_max_header_list_size).
+    pub const fn try_max_header_list_size(mut self, n: u32) -> Result<Self, InvalidLimit> {
+        match self.engine.try_max_header_list_size(n) {
+            Ok(engine) => {
+                self.engine = engine;
+                Ok(self)
+            }
+            Err(error) => Err(error),
+        }
     }
 
-    /// Set [`max_header_block`](crate::h2::conn::Config::max_header_block).
-    #[must_use]
-    pub const fn max_header_block(mut self, n: u32) -> Self {
-        self.engine = self.engine.max_header_block(n);
-        self
+    /// Set [`max_header_block`](crate::h2::conn::Config::try_max_header_block).
+    pub const fn try_max_header_block(mut self, n: u32) -> Result<Self, InvalidLimit> {
+        match self.engine.try_max_header_block(n) {
+            Ok(engine) => {
+                self.engine = engine;
+                Ok(self)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Set [`max_continuations`](crate::h2::conn::Config::max_continuations).
@@ -176,11 +223,15 @@ impl Http2 {
         self
     }
 
-    /// Set [`encoder_table_size`](crate::h2::conn::Config::encoder_table_size).
-    #[must_use]
-    pub const fn encoder_table_size(mut self, n: u32) -> Self {
-        self.engine = self.engine.encoder_table_size(n);
-        self
+    /// Set [`encoder_table_size`](crate::h2::conn::Config::try_encoder_table_size).
+    pub const fn try_encoder_table_size(mut self, n: u32) -> Result<Self, InvalidLimit> {
+        match self.engine.try_encoder_table_size(n) {
+            Ok(engine) => {
+                self.engine = engine;
+                Ok(self)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Set [`reset_budget`](crate::h2::conn::Config::reset_budget).
@@ -197,11 +248,15 @@ impl Http2 {
         self
     }
 
-    /// Set [`max_unread_answers`](crate::h2::conn::Config::max_unread_answers).
-    #[must_use]
-    pub const fn max_unread_answers(mut self, n: u32) -> Self {
-        self.engine = self.engine.max_unread_answers(n);
-        self
+    /// Set [`max_unread_answers`](crate::h2::conn::Config::try_max_unread_answers).
+    pub const fn try_max_unread_answers(mut self, n: u32) -> Result<Self, InvalidLimit> {
+        match self.engine.try_max_unread_answers(n) {
+            Ok(engine) => {
+                self.engine = engine;
+                Ok(self)
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -912,8 +967,8 @@ impl<'a> Conn<'a> {
         complete: bool,
     ) {
         let framing = head.view().framing();
-        let limit = self.cfg.exchange.limits.max_body().0;
-        let too_large = matches!(framing, BodyFraming::Length(n) if n > limit);
+        let limit = self.cfg.exchange.limits.max_body();
+        let too_large = matches!(framing, BodyFraming::Length(n) if n > limit.0);
         let phase = if too_large {
             Phase::Response
         } else {
@@ -926,7 +981,7 @@ impl<'a> Conn<'a> {
         known.expects = head.view().expects_continue();
         if too_large {
             // The engine of HTTP/1.1 refuses such a head itself.
-            let error = PeerError::BodyTooLarge;
+            let error = limit.exceeded();
             self.whose
                 .failure(Phase::Head, HeadFailure::Parse(error).failed());
             self.refuse(&mut known, error, Some(&head.view().method()));
@@ -1661,11 +1716,9 @@ impl Stream<'_> {
     fn take(&mut self, data: &[u8], last: bool, cfg: &Config) -> bool {
         self.complete |= last;
         self.received += data.len() as u64;
-        if self.received > cfg.exchange.limits.max_body().0 {
-            let _told = self
-                .mail
-                .state
-                .fail(BodyError::Malformed(PeerError::BodyTooLarge));
+        let limit = cfg.exchange.limits.max_body();
+        if self.received > limit.0 {
+            let _told = self.mail.state.fail(limit.exceeded().into());
             self.mail.stir();
             return false;
         }

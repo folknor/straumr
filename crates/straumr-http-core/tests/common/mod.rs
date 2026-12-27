@@ -9,8 +9,8 @@ pub mod sections;
 
 use reference::{Framing, NameValue, Seen, Stop};
 use straumr_http_core::{
-    BodyFraming, ClientConn, ClientEvent, ClientLeniency, HandOff, Limits, PeerError, Request,
-    Response, ResponseHead, ServerConn, ServerEvent, Version,
+    BodyFraming, ClientConn, ClientEvent, ClientLeniency, HandOff, LimitKind, Limits, PeerError,
+    Request, Response, ResponseHead, ServerConn, ServerEvent, Version,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -407,4 +407,24 @@ pub fn server_error(input: &[u8]) -> Option<PeerError> {
             Ev::Err(e) => Some(e),
             _ => None,
         })
+}
+
+impl Ev {
+    /// Which limit this says was reached.
+    pub fn over(&self) -> Option<LimitKind> {
+        match self {
+            Self::Err(error) => error.limit(),
+            _ => None,
+        }
+    }
+}
+
+/// The refusal of a start line that has all of `max` bytes and no end.
+pub fn over_start_line(max: usize) -> PeerError {
+    let limits = Limits::new().try_with_max_start_line(max).unwrap();
+    let mut conn = ServerConn::with_limits(limits);
+    assert_eq!(conn.feed(&vec![b'M'; max]), max);
+    let error = conn.poll().unwrap_err();
+    assert_eq!(error.limit(), Some(LimitKind::StartLine));
+    error
 }

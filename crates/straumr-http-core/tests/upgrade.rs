@@ -1,7 +1,7 @@
 //! Incremental and component-based parsers share HTTP/1 interpretation.
 
 use straumr_http_core::{
-    BodyFraming, Limits, Method, OwnedRequestHead, Parsed, PeerError, UpgradeHeadScan,
+    BodyFraming, LimitKind, Limits, Method, OwnedRequestHead, Parsed, PeerError, UpgradeHeadScan,
 };
 
 #[test]
@@ -122,8 +122,10 @@ fn components_cannot_inject_lines_or_hide_fields() {
         fields
     );
     assert_eq!(
-        OwnedRequestHead::build(&Method::GET, "/", fields, &bounded(wire.len() - 1)),
-        Err(PeerError::HeadersTooLarge)
+        OwnedRequestHead::build(&Method::GET, "/", fields, &bounded(wire.len() - 1))
+            .unwrap_err()
+            .limit(),
+        Some(LimitKind::HeadBytes)
     );
 }
 

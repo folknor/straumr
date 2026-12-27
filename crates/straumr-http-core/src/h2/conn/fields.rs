@@ -14,7 +14,7 @@
 //! decoded section with it.
 
 use crate::{
-    FieldSpan, Limits, OwnedRequestHead, Parsed,
+    FieldSpan, Limits, OverLimit, OwnedRequestHead, ParseError, Parsed, PeerError,
     method::Kind,
     parse_request_head,
     status::{ResponseKind, response_kind},
@@ -143,21 +143,17 @@ pub(super) fn check_trailer(field: &HeaderField<'_>) -> Result<(), Malformed> {
     Ok(())
 }
 
-/// What HTTP/1.1 answers to a request head that is too large for it.
-const fn is_limit(error: crate::PeerError) -> bool {
-    use crate::PeerError as Error;
-    matches!(
-        error,
-        Error::StartLineTooLong
-            | Error::HeadersTooLarge
-            | Error::TooManyHeaders
-            | Error::FieldLineTooLong
-    )
+/// What HTTP/1.1 has against a section: too much of it is not malformed.
+pub(super) const fn refusal(error: PeerError) -> Rejection {
+    match error {
+        PeerError::OverLimit(over) => Rejection::OverLimit(over),
+        error => Rejection::Malformed(Malformed::Http(error)),
+    }
 }
 
-/// Which limit a head breaks whose list is over its budget, as far as the
+/// Which limit a head breaks whose list is over its budget `most`, as far as the
 /// request line tells: HTTP/1.1 judges that first.
-pub(super) fn over_budget(list: &HeaderList, limits: &Limits) -> Rejection {
+pub(super) fn over_budget(list: &HeaderList, limits: &Limits, most: u32) -> Rejection {
     let method = list.method();
     let connect = method.and_then(|m| m.bytes) == Some(b"CONNECT");
     let extended = connect && list.get(":protocol").is_some();
@@ -173,33 +169,32 @@ pub(super) fn over_budget(list: &HeaderList, limits: &Limits) -> Rejection {
         method.map_or(1, |m| m.len)
     };
     let line = target.map_or(0, |n| crate::wire::request_line_len(method, n));
-    let most = limits.max_start_line();
-    if line > most && most <= limits.max_head_bytes() {
-        return Rejection::OverLimit(crate::PeerError::StartLineTooLong);
+    let start_line = limits.max_start_line();
+    if line > start_line && start_line <= limits.max_head_bytes() {
+        return refusal(limits.over_start_line());
     }
-    Rejection::HeadersTooLarge
+    Rejection::OverLimit(OverLimit::header_list(most))
 }
 
 /// Holds request trailers to the limits of HTTP/1.1, as the lines they are
-/// there. Those that are dropped later count as well.
-pub(super) fn check_trailer_limits(
-    list: &HeaderList,
-    limits: &Limits,
-) -> Result<(), crate::PeerError> {
-    // The blank line that ends the section.
-    let mut section = 2;
+/// there and in the order that the scanner has there. Those that are dropped later
+/// count as well.
+pub(super) fn check_trailer_limits(list: &HeaderList, limits: &Limits) -> Result<(), Rejection> {
+    let mut section = 0;
     for (n, field) in list.iter().enumerate() {
         let line = crate::wire::field_line_len(field.name, field.value);
-        section += line;
-        if line > limits.max_field_line() {
-            return Err(crate::PeerError::FieldLineTooLong);
+        let left = limits.max_trailer_bytes() - section;
+        if limits.max_field_line() < left && line > limits.max_field_line() {
+            return Err(refusal(limits.over_field_line()));
         }
-        if section > limits.max_trailer_bytes() {
-            return Err(crate::PeerError::HeadersTooLarge);
+        // With the blank line that ends the section.
+        if line + 2 > left {
+            return Err(refusal(limits.over_trailer_bytes()));
         }
         if n >= limits.max_trailer_fields() {
-            return Err(crate::PeerError::TooManyHeaders);
+            return Err(refusal(limits.over_trailer_fields()));
         }
+        section += line;
     }
     Ok(())
 }
@@ -263,7 +258,7 @@ pub(crate) fn map_request(
     slots: &mut Vec<FieldSpan>,
 ) -> Result<Mapped, Rejection> {
     map(list, end_stream, extended, limits, synth, slots).map_err(|reason| match reason {
-        Malformed::Http(error) if is_limit(error) => Rejection::OverLimit(error),
+        Malformed::Http(error) => refusal(error),
         reason => Rejection::Malformed(reason),
     })
 }
@@ -393,11 +388,13 @@ fn map(
     synth.extend_from_slice(b"\r\n");
 
     slots.clear();
+    // Two more than were sent, for a `host` and a `transfer-encoding`.
     slots.resize(list.len() + 2, FieldSpan::default());
     let parsed = match parse_request_head(synth, limits, slots) {
         Ok(Parsed::Complete { head, .. }) => head,
         Ok(_) => return Err(Malformed::Http(crate::PeerError::UnexpectedEof)),
-        Err(e) => return Err(Malformed::Http(e)),
+        Err(ParseError::Peer(e)) => return Err(Malformed::Http(e)),
+        Err(ParseError::FewSlots) => unreachable!("a slot for each field"),
     };
     let view = parsed.view();
     let content_length = view.content_length();
@@ -912,6 +909,39 @@ mod tests {
             ),
             Err(Malformed::Http(_))
         ));
+    }
+
+    /// Each limit has its own error, and the first that HTTP/1.1 would find counts.
+    #[test]
+    fn trailers_over_a_limit_of_http1_are_refused_for_the_first_of_them() {
+        let limits = Limits::new()
+            .try_with_max_trailer_bytes(40)
+            .and_then(|l| l.try_with_max_trailer_fields(2))
+            .and_then(|l| l.try_with_max_field_line(20))
+            .unwrap();
+        // As lines of 6 bytes, of 21 and of 41.
+        let (short, long, huge) = ([b'v'; 1], [b'v'; 16], [b'v'; 36]);
+        let field = |value: &'static [u8]| (&b"a"[..], value);
+        let short = field(short.to_vec().leak());
+        let long = field(long.to_vec().leak());
+        let huge = field(huge.to_vec().leak());
+        for (sent, over) in [
+            (vec![], None),
+            (vec![short; 2], None),
+            (vec![short; 3], Some(limits.over_trailer_fields())),
+            (vec![long], Some(limits.over_field_line())),
+            (vec![huge], Some(limits.over_field_line())),
+            (vec![short, short, long], Some(limits.over_field_line())),
+        ] {
+            let read = check_trailer_limits(&list(&sent), &limits);
+            assert_eq!(read.err(), over.map(refusal), "{sent:?}");
+        }
+        // Where the section has less room left than a line, that is what is too small.
+        let limits = limits.try_with_max_trailer_bytes(20).unwrap();
+        assert_eq!(
+            check_trailer_limits(&list(&[long]), &limits),
+            Err(refusal(limits.over_trailer_bytes()))
+        );
     }
 
     #[test]

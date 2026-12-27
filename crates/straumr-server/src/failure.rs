@@ -2,7 +2,7 @@
 //! answer travels beside the error to whoever reports it: neither the kind of
 //! an error nor what is behind it tells the client's connection from a database
 //! of the application's.
-use crate::{FinalStatus, PeerError};
+use crate::{FinalStatus, OverLimit, PeerError};
 use std::{error::Error, fmt, io, sync::Arc};
 use straumr_base::{Known, Shown};
 pub use straumr_diagnostics::ServerPhase as Phase;
@@ -25,9 +25,11 @@ pub enum BodyError {
     /// [`Config::collection_limit`](crate::blocking::Config::collection_limit),
     /// or one of a multipart reader's.
     TooLarge,
-    /// The client broke HTTP, left before the end, or sent more than
-    /// [`Limits::max_body`](crate::Limits::max_body).
+    /// The client broke HTTP, or left before the end.
     Malformed(PeerError),
+    /// The client sent more than the [`Limits`](crate::Limits) of the server allow, such as
+    /// [`max_body`](crate::Limits::max_body). It broke no rule of HTTP.
+    OverLimit(OverLimit),
     /// The `content-type` of the request is missing, malformed, no UTF-8, there twice, or
     /// that of something else than the handler asked for. Nothing was read for that, so the
     /// handler can still ask for another format.
@@ -185,6 +187,15 @@ impl From<ContentError> for BodyError {
     }
 }
 
+impl From<PeerError> for BodyError {
+    fn from(error: PeerError) -> Self {
+        match error {
+            PeerError::OverLimit(over) => Self::OverLimit(over),
+            error => Self::Malformed(error),
+        }
+    }
+}
+
 /// What a client is told if this server is out of threads, workers or places. It may try
 /// again. The web layer says so with `web::Reply::refused` alone, which keeps the reason.
 pub(crate) const NO_CAPACITY: FinalStatus = FinalStatus::SERVICE_UNAVAILABLE;
@@ -198,13 +209,14 @@ impl BodyError {
     }
 
     /// The status that says whose fault it was: 400, 408, 413, 415 or what the
-    /// [`PeerError`] has for the client, 503 if there was no thread, and 500
+    /// [`PeerError`] or the [`OverLimit`] has for the client, 503 if there was no thread, and 500
     /// for the rest.
     pub fn status(&self) -> FinalStatus {
         match self {
             Self::Timeout(_) => FinalStatus::REQUEST_TIMEOUT,
             Self::TooLarge => FinalStatus::CONTENT_TOO_LARGE,
             Self::Malformed(error) => error.status(),
+            Self::OverLimit(over) => over.status(),
             Self::UnsupportedType(_) | Self::UnsupportedCoding => {
                 FinalStatus::UNSUPPORTED_MEDIA_TYPE
             }
@@ -221,6 +233,7 @@ impl BodyError {
             Self::Timeout(_) => io::ErrorKind::TimedOut,
             Self::TooLarge
             | Self::Malformed(_)
+            | Self::OverLimit(_)
             | Self::UnsupportedType(_)
             | Self::UnsupportedCoding
             | Self::Content(_) => io::ErrorKind::InvalidData,
@@ -235,6 +248,7 @@ impl BodyError {
             Self::Timeout(_) => FailureCause::Timeout,
             Self::TooLarge => FailureCause::Limit,
             Self::Malformed(error) => FailureCause::Malformed(*error),
+            Self::OverLimit(over) => FailureCause::OverLimit(*over),
             Self::UnsupportedType(_) | Self::UnsupportedCoding | Self::Content(_) => {
                 FailureCause::Content
             }
@@ -259,6 +273,7 @@ impl fmt::Debug for BodyError {
             Self::Timeout(limit) => f.debug_tuple("Timeout").field(limit).finish(),
             Self::TooLarge => f.write_str("TooLarge"),
             Self::Malformed(error) => f.debug_tuple("Malformed").field(error).finish(),
+            Self::OverLimit(over) => f.debug_tuple("OverLimit").field(over).finish(),
             Self::UnsupportedType(format) => {
                 f.debug_tuple("UnsupportedType").field(format).finish()
             }
@@ -278,6 +293,7 @@ impl fmt::Display for BodyError {
             Self::Timeout(UploadLimit::Progress) => "the request body stalled",
             Self::TooLarge => "the request body is larger than the application takes",
             Self::Malformed(_) => "the request body breaks HTTP",
+            Self::OverLimit(_) => "the request body is over a limit of this server",
             Self::UnsupportedType(_) => {
                 "the request does not declare its body as the type that the application takes"
             }
@@ -296,6 +312,7 @@ impl Error for BodyError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Malformed(error) => Some(error),
+            Self::OverLimit(over) => Some(over),
             Self::Content(error) => Some(error),
             Self::Io(error) | Self::NoThread(error) => Some(&**error),
             Self::Timeout(_)
@@ -414,6 +431,12 @@ pub enum FailureCause {
     Timeout,
     /// The client broke HTTP.
     Malformed(PeerError),
+    /// The client sent more than the [`Limits`](crate::Limits) of the server allow.
+    #[cfg_attr(
+        feature = "web",
+        doc = "On HTTP/2 that is an [`Http2Error::Request`] or an [`Http2Error::Stream`], except for a body."
+    )]
+    OverLimit(OverLimit),
     /// The client broke HTTP/2, or a limit of it.
     #[cfg(feature = "web")]
     Http2(Http2Error),
@@ -436,6 +459,14 @@ pub enum FailureCause {
     /// This server or its host, such as a thread that could not be started.
     Internal,
 }
+impl From<PeerError> for FailureCause {
+    fn from(error: PeerError) -> Self {
+        match error {
+            PeerError::OverLimit(over) => Self::OverLimit(over),
+            error => Self::Malformed(error),
+        }
+    }
+}
 impl FailureCause {
     pub(crate) fn diagnostic(&self) -> straumr_diagnostics::ServerCause {
         use straumr_diagnostics::ServerCause;
@@ -445,7 +476,7 @@ impl FailureCause {
             #[cfg(feature = "web")]
             Self::Http2(_) => ServerCause::Http2,
             Self::Content => ServerCause::Content,
-            Self::Limit => ServerCause::Limit,
+            Self::Limit | Self::OverLimit(_) => ServerCause::Limit,
             Self::Cancelled(_) => ServerCause::Cancelled,
             Self::Transport => ServerCause::Transport,
             Self::Tls => ServerCause::Tls,

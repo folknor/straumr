@@ -3,6 +3,8 @@
 //! Client pipelining, connection reuse and buffer pooling,
 //! and wiping of consumed input.
 
+mod common;
+
 use proptest::prelude::*;
 use straumr_http_core::{
     BodyFraming, ClientConn, ClientEvent, CloseReason, Limits, PeerError, Persistence, Progress,
@@ -336,7 +338,7 @@ fn test_shrink_idle_after_empty_lines() {
         (
             "\r\n\r\n\r",
             "\nGET /234567890ab HTTP/1.1",
-            Some(PeerError::StartLineTooLong),
+            Some(common::over_start_line(32)),
         ),
     ] {
         for wipe in [false, true] {

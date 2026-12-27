@@ -626,7 +626,8 @@ fn a_call_streams_both_ways_and_ends_with_trailers() {
         });
         let server = start(at, app);
         let window = conn::Config::default()
-            .stream_window(WINDOW)
+            .try_stream_window(WINDOW)
+            .unwrap()
             .auto_release(true);
         let mut client = server.client_with(window);
         let call = client.ask(Method::POST, "/echo", &[("te", "trailers")], false);
@@ -878,8 +879,10 @@ fn whoever_reads_a_body_hears_what_has_ended_the_connection() {
                 setup.config.on_disconnect = policy;
             });
             let wide = conn::Config::default()
-                .stream_window(1 << 30)
-                .connection_window(1 << 30);
+                .try_stream_window(1 << 30)
+                .unwrap()
+                .try_connection_window(1 << 30)
+                .unwrap();
             let mut client = slow_client(&server, wide);
             let hold = client.post("/hold");
             client.send(hold, b"part", false);
@@ -1526,8 +1529,10 @@ fn whoever_reads_a_body_hears_that_its_reply_was_given_up() {
             setup.config.transport.write_timeout = MOMENT;
         });
         let config = conn::Config::default()
-            .stream_window(100_000)
-            .connection_window(300_000)
+            .try_stream_window(100_000)
+            .unwrap()
+            .try_connection_window(300_000)
+            .unwrap()
             .auto_release(false);
         let mut client = server.client_with(config);
         let both = client.post("/both");
@@ -1554,8 +1559,10 @@ fn a_stream_that_is_not_read_holds_up_no_other() {
         });
         let mut client = server.client_with(
             conn::Config::default()
-                .stream_window(100_000)
-                .connection_window(300_000)
+                .try_stream_window(100_000)
+                .unwrap()
+                .try_connection_window(300_000)
+                .unwrap()
                 .auto_release(false),
         );
         let stuck = client.get("/large");
@@ -1594,8 +1601,10 @@ fn a_client_that_takes_nothing_is_cut_off() {
         let mut client = Client::new(
             stream,
             conn::Config::default()
-                .stream_window(1 << 30)
-                .connection_window(1 << 30),
+                .try_stream_window(1 << 30)
+                .unwrap()
+                .try_connection_window(1 << 30)
+                .unwrap(),
         );
         for _ in 0..32 {
             client.get("/large");
@@ -1723,7 +1732,8 @@ fn a_reply_that_the_drain_time_cuts_off_is_told_as_one() {
             setup.expire_after(MOMENT);
         });
         let config = conn::Config::default()
-            .stream_window(WINDOW)
+            .try_stream_window(WINDOW)
+            .unwrap()
             .auto_release(false);
         let mut client = server.client_with(config);
         let stuck = client.get("/large");
@@ -1947,7 +1957,7 @@ fn work_that_outlives_its_stream_keeps_its_place() {
         let server = start_with(at, app, |setup| {
             setup.config.on_disconnect = OnDisconnect::Ignore;
             let limits = setup.config.http2.as_mut().unwrap();
-            *limits = limits.max_concurrent_streams(3);
+            *limits = limits.try_max_concurrent_streams(3).unwrap();
             setup.expire_after(MOMENT);
         });
         let mut client = server.client();
@@ -2257,7 +2267,8 @@ fn a_connection_that_waits_does_nothing() {
             assert!(asked < 200, "{at:?} {what}: {asked}");
         };
         let config = conn::Config::default()
-            .stream_window(WINDOW)
+            .try_stream_window(WINDOW)
+            .unwrap()
             .auto_release(false);
         let mut client = server.client_with(config);
         let first = client.get("/");
@@ -2294,8 +2305,10 @@ fn a_slow_client_gets_all_of_it() {
         let socket = Peer::connect_with_buffer(server.addr, 1 << 14, TIME);
         let stream = server.stream_on(socket, &[b"h2", b"http/1.1"]);
         let config = conn::Config::default()
-            .stream_window(1 << 30)
-            .connection_window(1 << 30)
+            .try_stream_window(1 << 30)
+            .unwrap()
+            .try_connection_window(1 << 30)
+            .unwrap()
             .auto_release(true);
         let mut client = Client::new(stream, config);
         let large: Vec<_> = (0..8).map(|_| client.get("/large")).collect();
@@ -2481,8 +2494,10 @@ fn the_end_of_a_connection_waits_for_no_work() {
             });
             // Only the socket holds anything up.
             let wide = conn::Config::default()
-                .stream_window(1 << 30)
-                .connection_window(1 << 30);
+                .try_stream_window(1 << 30)
+                .unwrap()
+                .try_connection_window(1 << 30)
+                .unwrap();
             let mut client = slow_client(&server, wide);
             client.get("/forever");
             reaches(&begun, 1);
@@ -2584,8 +2599,10 @@ fn the_time_of_a_connection_hides_no_broken_rule() {
             setup.config.transport.connection_timeout = Some(MOMENT * 3);
         });
         let wide = conn::Config::default()
-            .stream_window(1 << 30)
-            .connection_window(1 << 30);
+            .try_stream_window(1 << 30)
+            .unwrap()
+            .try_connection_window(1 << 30)
+            .unwrap();
         let mut client = slow_client(&server, wide);
         for _ in 0..32 {
             client.get("/large");
@@ -2621,7 +2638,7 @@ fn a_synchronous_handler_keeps_its_place_until_it_returns() {
         });
         let server = start_with(at, app, |setup| {
             let limits = setup.config.http2.as_mut().unwrap();
-            *limits = limits.max_concurrent_streams(1);
+            *limits = limits.try_max_concurrent_streams(1).unwrap();
         });
         let mut client = server.client();
         client.flush().unwrap();
@@ -2685,7 +2702,7 @@ fn a_synchronous_handler_that_was_given_up_keeps_its_place() {
         let server = start_with(at, app, |setup| {
             setup.config.on_disconnect = OnDisconnect::Ignore;
             let limits = setup.config.http2.as_mut().unwrap();
-            *limits = limits.max_concurrent_streams(1);
+            *limits = limits.try_max_concurrent_streams(1).unwrap();
         });
         let mut client = server.client();
         client.flush().unwrap();
@@ -2959,8 +2976,10 @@ fn a_shared_window_stall_belongs_to_the_connection() {
         });
         let mut client = server.client_with(
             conn::Config::default()
-                .stream_window(65_535)
-                .connection_window(65_535)
+                .try_stream_window(65_535)
+                .unwrap()
+                .try_connection_window(65_535)
+                .unwrap()
                 .auto_release(false),
         );
         let stream = client.get("/large");
@@ -3219,20 +3238,24 @@ fn both_versions_hold_a_request_to_the_same_limits() {
 /// puts on every answer, and the connection goes on in HTTP/2.
 #[test]
 fn both_versions_refuse_a_head_with_the_same_answer() {
-    use straumr_http_core::PeerError;
     const WALL: u64 = 784_111_777;
+    const LIST: &str = "field section exceeds the configured limit";
     let big = |n| vec![("x-big", "y".repeat(n))];
     let heads = [
-        (PeerError::FieldLineTooLong, big(9000), "/".to_owned()),
-        // Over the list limit of HTTP/2, which keeps nothing of the line.
-        (PeerError::HeadersTooLarge, big(40_000), "/".to_owned()),
         (
-            PeerError::StartLineTooLong,
+            (431, "a field line exceeds the configured limit"),
+            big(9000),
+            "/".to_owned(),
+        ),
+        // Over the list limit of HTTP/2, which keeps nothing of the line.
+        ((431, LIST), big(40_000), "/".to_owned()),
+        (
+            (414, "start line exceeds the configured limit"),
             vec![],
             format!("/?{}", "q".repeat(9000)),
         ),
         (
-            PeerError::BodyTooLarge,
+            (413, "body exceeds the configured limit"),
             vec![("content-length", "1001".to_owned())],
             "/".to_owned(),
         ),
@@ -3253,8 +3276,8 @@ fn both_versions_refuse_a_head_with_the_same_answer() {
                 });
                 let mut client = server.client();
                 let mut refused = 0;
-                for (error, fields, path) in &heads {
-                    let status = error.status().as_u16();
+                for ((status, message), fields, path) in &heads {
+                    let status = *status;
                     let ask = Ask::get(path.clone(), fields.clone());
                     let mut io = server.stream(&[b"http/1.1"]);
                     // It can be refused before all of it is out.
@@ -3266,10 +3289,10 @@ fn both_versions_refuse_a_head_with_the_same_answer() {
                     let wire = String::from_utf8(wire).unwrap();
                     let (head, body) = wire.split_once("\r\n\r\n").unwrap();
                     let detail = match errors {
-                        HeadErrors::Detailed => error.message(),
+                        HeadErrors::Detailed => *message,
                         HeadErrors::Empty => "",
                     };
-                    if *error != PeerError::HeadersTooLarge {
+                    if *message != LIST {
                         assert_eq!(body, detail);
                     }
                     let mut lines = head.split("\r\n");
@@ -3282,7 +3305,7 @@ fn both_versions_refuse_a_head_with_the_same_answer() {
                         .filter(|(name, _)| name != "connection")
                         .collect();
                     let length = first.iter_mut().find(|(name, _)| name == "content-length");
-                    if *error == PeerError::HeadersTooLarge {
+                    if *message == LIST {
                         length.unwrap().1 = detail.len().to_string();
                     }
                     first.sort();

@@ -9,8 +9,8 @@
 
 use proptest::prelude::*;
 use straumr_http_core::{
-    ClientConn, ClientEvent, FieldSpan, Limits, Method, Parsed, PeerError, Request, RequestHead,
-    ResponseHead, ServerConn, ServerEvent, parse_request_head, parse_response_head,
+    ClientConn, ClientEvent, FieldSpan, Limits, Method, ParseError, Parsed, PeerError, Request,
+    RequestHead, ResponseHead, ServerConn, ServerEvent, parse_request_head, parse_response_head,
 };
 
 /// Pieces that make near-HTTP requests: valid parts, and the bytes and
@@ -179,9 +179,17 @@ fn server_outcome(input: &[u8], limits: Limits) -> Result<Option<String>, PeerEr
     }
 }
 
+/// The fault of the peer, where the slice has a place for every field.
+fn fault(error: ParseError) -> PeerError {
+    match error {
+        ParseError::Peer(error) => error,
+        _ => panic!("a slot for each field"),
+    }
+}
+
 fn stateless_request(input: &[u8], limits: Limits) -> Result<Option<String>, PeerError> {
     let mut fields = [FieldSpan::default(); 64];
-    match parse_request_head(input, &limits, &mut fields)? {
+    match parse_request_head(input, &limits, &mut fields).map_err(fault)? {
         Parsed::Complete { head, len } => {
             let raw = head.view().raw();
             let (empty, head_bytes) = input[..len].split_at(len - raw.bytes().len());
@@ -245,7 +253,7 @@ proptest! {
             Ok(Parsed::Complete { head, .. }) => Ok(Some(response_facts(&head.view()))),
             Ok(Parsed::Partial) => Ok(None),
             Ok(_) => panic!("unknown outcome"),
-            Err(e) => Err(e),
+            Err(e) => Err(fault(e)),
         };
         prop_assert_eq!(stateless, client);
     }

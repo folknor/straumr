@@ -6,7 +6,7 @@ mod common;
 
 use common::{Ev, Opts, drive_client_opts};
 use straumr_http_core::{
-    ClientConn, ClientEvent, Limits, PeerError, Request, Response, ServerConn, ServerEvent,
+    ClientConn, ClientEvent, LimitKind, Limits, Request, Response, ServerConn, ServerEvent,
     UsageError,
 };
 
@@ -212,7 +212,7 @@ fn test_client_interim_over_count_with_report_on_is_too_many_interim() {
     over.extend_from_slice(b"HTTP/1.1 204 No Content\r\n\r\n");
     for opts in [INFORMATIONAL, Opts::default()] {
         let events = drive_client_opts(&request, &[&over], limits, opts);
-        assert_eq!(events.last(), Some(&Ev::Err(PeerError::TooManyInterim)));
+        assert_eq!(events.last().and_then(Ev::over), Some(LimitKind::Interim));
     }
 }
 

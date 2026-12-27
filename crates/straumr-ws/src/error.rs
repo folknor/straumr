@@ -333,7 +333,7 @@ impl fmt::Display for RequestRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotGet => f.write_str("the opening handshake must be a GET request"),
-            Self::HttpHead(error) => f.write_str(error.message()),
+            Self::HttpHead(error) => error.fmt(f),
             Self::MalformedHead => {
                 f.write_str("the HTTP version, target form or extension offer is not acceptable")
             }
@@ -476,7 +476,7 @@ pub enum ResponseRejected {
 impl fmt::Display for ResponseRejected {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::HttpHead(error) => f.write_str(error.message()),
+            Self::HttpHead(error) => error.fmt(f),
             Self::MalformedHead => f.write_str("the response is not HTTP/1.1"),
             Self::HeadTooLarge => f.write_str("the HTTP head exceeds the opening byte budget"),
             Self::MissingUpgrade => f.write_str("missing `Upgrade: websocket`"),
@@ -894,10 +894,11 @@ mod tests {
         use straumr_http_core::PeerError;
         let says = |why| Error::from(why).to_string();
         assert_eq!(says(ResponseRejected::HeadTooLarge), TOO_LARGE);
-        assert_eq!(
-            says(ResponseRejected::HttpHead(PeerError::TooManyHeaders)),
-            TOO_LARGE
-        );
+        let mut scan = straumr_http_core::UpgradeHeadScan::default();
+        let many = [&b"GET / HTTP/1.1\r\n"[..], &b"a:\r\n".repeat(1 << 17)].concat();
+        let many = scan.request(&many, many.len() + 1).unwrap_err();
+        assert_eq!(many.limit(), Some(straumr_http_core::LimitKind::Headers));
+        assert_eq!(says(ResponseRejected::HttpHead(many)), TOO_LARGE);
         let broken = says(ResponseRejected::HttpHead(PeerError::InvalidStatus));
         assert_eq!(broken, says(ResponseRejected::AcceptMismatch));
         assert_ne!(broken, TOO_LARGE);

@@ -9,7 +9,7 @@ use crate::{
 };
 use std::{fmt, num::NonZeroUsize, sync::Arc};
 use straumr_crypto::rng::EntropySource;
-use straumr_http_core::{LimitKind, Limits as HttpLimits};
+use straumr_http_core::Limits as HttpLimits;
 
 /// What the driver has to do next. `Debug` shows no bytes, since they can hold a
 /// password.
@@ -63,25 +63,16 @@ impl Limits {
     /// across the handshake (including reconnections), and the request budget
     /// for a login (including the initial CONNECT).
     ///
-    /// The head budget must be between 16 bytes and 16 MiB, inclusive.
+    /// The head budget must be between 16 bytes and 16 MiB, inclusive. Below the
+    /// defaults of the core for the trailers and the chunk framing of a reply it
+    /// lowers those as well, and above them it leaves them as they are.
     /// The total and request budgets must both be nonzero.
     pub fn new(head_bytes: usize, total_bytes: usize, login_requests: usize) -> Result<Self> {
         let total = NonZeroUsize::new(total_bytes)
             .ok_or(Error::Invalid(crate::InvalidInput::TotalLimit))?;
         let legs = NonZeroUsize::new(login_requests)
             .ok_or(Error::Invalid(crate::InvalidInput::LoginLimit))?;
-        // Keep the field-count ceiling and the independent chunk and
-        // trailer budgets for 407 bodies when raising the head budget.
-        let body = HttpLimits::new();
-        let response = body
-            .try_with_max_start_line(head_bytes)
-            .and_then(|limits| limits.try_with_max_header_bytes(head_bytes))
-            .and_then(|limits| limits.try_with_max_field_line(head_bytes))
-            .and_then(|limits| limits.try_with_max_headers(LimitKind::Headers.bounds().1))
-            .and_then(|l| l.try_with_max_chunk_line(body.max_chunk_line()))
-            .and_then(|l| l.try_with_max_chunk_extension_bytes(body.max_chunk_extension_bytes()))
-            .and_then(|l| l.try_with_max_trailer_bytes(body.max_trailer_bytes()))
-            .and_then(|l| l.try_with_max_trailer_fields(body.max_trailer_fields()))
+        let response = HttpLimits::for_head(head_bytes)
             .map_err(Error::InvalidLimit)?
             // The total bounds what is read. As a limit on the declared length it
             // would hide what the head says.
@@ -95,7 +86,7 @@ impl Limits {
 
     /// Maximum bytes in one response head.
     pub fn head_bytes(&self) -> usize {
-        self.response.max_start_line()
+        self.response.max_head_bytes()
     }
 
     /// Maximum bytes read across the handshake.

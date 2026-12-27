@@ -14,8 +14,8 @@ mod common;
 
 use common::{Ev, Opts, drive_server_opts, reference::TRAILER_FORBIDDEN as FORBIDDEN, split};
 use straumr_http_core::{
-    BodyFraming, BodyPlan, ClientConn, ClientEvent, Limits, PeerError, Request, Response,
-    ServerConn, ServerEvent, UsageError,
+    BodyFraming, BodyPlan, ClientConn, ClientEvent, LimitKind, Limits, PeerError, Request,
+    Response, ServerConn, ServerEvent, UsageError,
 };
 
 const REPORT: Opts = Opts {
@@ -160,7 +160,10 @@ fn test_server_trailers_over_count_budget_are_too_many_headers() {
     assert!(whole_and_bytewise(&ok, limits, REPORT).contains(&Ev::End));
     let over = chunked_request(b"A: 1\r\nB: 2\r\nC: 3\r\n");
     let events = whole_and_bytewise(&over, limits, REPORT);
-    assert_eq!(events.last(), Some(&Ev::Err(PeerError::TooManyHeaders)));
+    assert_eq!(
+        events.last().and_then(Ev::over),
+        Some(LimitKind::TrailerFields)
+    );
     // The header count is unaffected by the trailer budget.
     let many_headers =
         b"POST / HTTP/1.1\r\nHost: a\r\nA: 1\r\nB: 2\r\nC: 3\r\nContent-Length: 0\r\n\r\n";
@@ -177,7 +180,10 @@ fn test_server_trailers_over_byte_budget_are_headers_too_large() {
     assert!(whole_and_bytewise(&at, limits, REPORT).contains(&Ev::End));
     let over = chunked_request(b"X: vvvvv\r\n");
     let events = whole_and_bytewise(&over, limits, REPORT);
-    assert_eq!(events.last(), Some(&Ev::Err(PeerError::HeadersTooLarge)));
+    assert_eq!(
+        events.last().and_then(Ev::over),
+        Some(LimitKind::TrailerBytes)
+    );
 }
 
 /// One trailer line over `max_field_line` is refused.
@@ -191,7 +197,7 @@ fn test_server_trailers_long_field_line_is_field_line_too_long() {
     assert!(whole_and_bytewise(&at, limits, REPORT).contains(&Ev::End));
     let over = chunked_request(b"X: 0123456789abcdefghijklmnopqr\r\n");
     let events = whole_and_bytewise(&over, limits, REPORT);
-    assert_eq!(events.last(), Some(&Ev::Err(PeerError::FieldLineTooLong)));
+    assert_eq!(events.last().and_then(Ev::over), Some(LimitKind::FieldLine));
 }
 
 /// Trailer lines follow the header rules.

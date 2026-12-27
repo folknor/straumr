@@ -10,8 +10,8 @@ mod common;
 
 use common::{Ev, drive_server};
 use straumr_http_core::{
-    BodyFraming, ClientConn, FieldSpan, Limits, Method, Parsed, PeerError, Request, Response,
-    ServerConn, ServerEvent, UsageError, parse_request_head,
+    BodyFraming, ClientConn, FieldSpan, Limits, Method, ParseError, Parsed, PeerError, Request,
+    Response, ServerConn, ServerEvent, UsageError, parse_request_head,
 };
 
 const VECTORS: &[(&str, &[u8], PeerError)] = &[
@@ -519,11 +519,19 @@ fn test_funky_chunks_vectors_split_anywhere_are_refused() {
     }
 }
 
+/// The fault of the peer, where the slice has a place for every field.
+fn fault(error: ParseError) -> PeerError {
+    match error {
+        ParseError::Peer(error) => error,
+        _ => panic!("a slot for each field"),
+    }
+}
+
 /// The verdict on a chunked POST with the field lines `te`.
 fn transfer_encoding_verdict(te: &str) -> Result<BodyFraming, PeerError> {
     let input = format!("POST / HTTP/1.1\r\nHost: a\r\n{te}\r\n");
     let mut fields = [FieldSpan::default(); 8];
-    match parse_request_head(input.as_bytes(), &Limits::new(), &mut fields)? {
+    match parse_request_head(input.as_bytes(), &Limits::new(), &mut fields).map_err(fault)? {
         Parsed::Complete { head, .. } => Ok(head.view().framing()),
         _ => panic!("incomplete: {input}"),
     }

@@ -41,12 +41,27 @@ use std::fmt;
 pub struct Response<S = crate::FinalStatus> {
     status: S,
     fields: FieldBlock,
-    rejected_field: Option<u32>,
     pub(crate) body: OutBody,
     pub(crate) close: bool,
     pub(crate) upgrade: bool,
     pub(crate) has_date: bool,
-    error: Option<UsageError>,
+    /// Boxed, since few have one and responses are moved around.
+    error: Option<Box<Fault>>,
+}
+
+/// The first thing that a response cannot be written with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Fault {
+    error: UsageError,
+    /// Its place, if it is a field that was added.
+    field: Option<u32>,
+}
+
+impl Fault {
+    /// Of the response itself.
+    fn own(error: UsageError) -> Box<Self> {
+        Box::new(Self { error, field: None })
+    }
 }
 
 impl Response {
@@ -93,7 +108,6 @@ impl<S: Copy> Response<S> {
         Self {
             status,
             fields: FieldBlock::default(),
-            rejected_field: None,
             body: OutBody::Unbuffered(Framing::Empty),
             close: false,
             upgrade: false,
@@ -127,10 +141,10 @@ impl Response {
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{PeerError, Response, ServerConn};
+    /// use straumr_http_core::{BodyLimit, Response, ServerConn};
     ///
-    /// let r = Response::from_error(&PeerError::HeadersTooLarge);
-    /// assert_eq!(r.status(), 431);
+    /// let r = Response::from_error(&BodyLimit(1000).exceeded());
+    /// assert_eq!(r.status(), 413);
     /// assert!(r.closes());
     ///
     /// let mut conn = ServerConn::new();
@@ -174,10 +188,10 @@ impl Response {
         let mut r = Self::new(crate::FinalStatus::SWITCHING_PROTOCOLS);
         r.upgrade = true;
         if let Err(e) = check_upgrade_protocol(protocol.as_bytes()) {
-            r.error = Some(e);
+            r.error = Some(Fault::own(e));
             return r;
         }
-        r.error = r.fields.push_upgrade(protocol).err();
+        r.error = r.fields.push_upgrade(protocol).err().map(Fault::own);
         r
     }
 
@@ -216,7 +230,8 @@ impl Response {
         r.upgrade = true;
         r.error = check_advertised_protocols(protocols.as_bytes())
             .and_then(|()| r.fields.push_upgrade(protocols))
-            .err();
+            .err()
+            .map(Fault::own);
         r
     }
 }
@@ -245,15 +260,13 @@ impl<S: Copy> Response<S> {
     pub fn header(mut self, name: &str, value: impl AsRef<[u8]>) -> Self {
         if self.error.is_none() {
             let value = value.as_ref();
-            match check_response_field(name, value) {
-                Err(e) => self.error = Some(e),
-                Ok(date) => {
-                    self.error = self.fields.push(name, value, usize::MAX).err();
-                    self.has_date |= date;
-                }
-            }
-            if self.error.is_some() {
-                self.rejected_field = Some(self.fields.count());
+            let added = check_response_field(name, value).and_then(|date| {
+                self.has_date |= date;
+                self.fields.push(name, value, usize::MAX)
+            });
+            if let Err(error) = added {
+                let field = Some(self.fields.count());
+                self.error = Some(Box::new(Fault { error, field }));
             }
         }
         self
@@ -268,8 +281,11 @@ impl<S: Copy> Response<S> {
     // wrong place.
     #[must_use]
     pub const fn rejected_field_index(&self) -> Option<usize> {
-        match self.rejected_field {
-            Some(index) => Some(index as usize),
+        match &self.error {
+            Some(fault) => match fault.field {
+                Some(index) => Some(index as usize),
+                None => None,
+            },
             None => None,
         }
     }
@@ -406,7 +422,6 @@ impl<S: Copy> Response<S> {
         self.upgrade = false;
         self.has_date = false;
         self.error = None;
-        self.rejected_field = None;
     }
 
     /// The status code.
@@ -569,7 +584,7 @@ impl<S: Copy> Response<S> {
     }
 
     pub(crate) fn error(&self) -> Option<UsageError> {
-        self.error
+        self.error.as_ref().map(|fault| fault.error)
     }
 
     pub(crate) fn fields(&self) -> &[u8] {
@@ -597,7 +612,6 @@ impl<S: fmt::Debug> fmt::Debug for Response<S> {
             .field("body", &self.body)
             .field("close", &self.close)
             .field("error", &self.error)
-            .field("rejected_field", &self.rejected_field)
             .finish()
     }
 }

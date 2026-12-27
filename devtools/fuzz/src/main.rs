@@ -205,7 +205,9 @@ fn drive(c: &mut ClientConn, data: &[u8], marks: &mut Marks) {
 }
 
 fn h2_client(data: &[u8], marks: &mut Marks) {
-    let small = conn::Config::new().stream_window(frame::INITIAL_WINDOW_SIZE);
+    let small = conn::Config::new()
+        .try_stream_window(frame::INITIAL_WINDOW_SIZE)
+        .unwrap();
     let mut c = ClientConn::new(small);
     let get = RequestParts {
         method: straumr_http_core::Method::GET,

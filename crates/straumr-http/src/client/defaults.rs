@@ -172,7 +172,7 @@ fn actual() -> Vec<Row> {
             bytes(h2_response_header_list_size.into()),
         ),
         ("limits.h1_read_ahead", bytes(h1_read_ahead as u64)),
-        ("limits.h2_streams", count(h2_streams as u64)),
+        ("limits.h2_streams", count(h2_streams.into())),
         ("limits.h2_stream_window", bytes(h2_stream_window.into())),
         (
             "limits.h2_connection_window",

@@ -470,7 +470,8 @@ fn test_tcp_backpressure_ends_the_response_write() {
 #[test]
 fn combined_head_budget_is_split_invariant() {
     use straumr_http_core::{
-        FieldSpan, Limits, Parsed, PeerError, ServerConn, ServerEvent, parse_request_head,
+        FieldSpan, LimitKind, Limits, ParseError, Parsed, ServerConn, ServerEvent,
+        parse_request_head,
     };
     let wire = b"\r\nGET / HTTP/1.1\r\nHost: a\r\nX: b\r\n\r\nextra";
     let end = wire.len() - 5;
@@ -481,7 +482,10 @@ fn combined_head_budget_is_split_invariant() {
         if cap == end {
             assert!(matches!(parsed,Ok(Parsed::Complete{len,..}) if len==end));
         } else {
-            assert!(matches!(parsed, Err(PeerError::HeadersTooLarge)));
+            let Err(ParseError::Peer(error)) = parsed else {
+                panic!("{parsed:?}");
+            };
+            assert_eq!(error.limit(), Some(LimitKind::HeadBytes));
         }
         for split in 0..=wire.len() {
             let mut conn = ServerConn::with_limits(limits);
@@ -494,7 +498,8 @@ fn combined_head_budget_is_split_invariant() {
             if cap == end {
                 assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
             } else {
-                assert_eq!(conn.poll().unwrap_err(), PeerError::HeadersTooLarge);
+                let error = conn.poll().unwrap_err();
+                assert_eq!(error.limit(), Some(LimitKind::HeadBytes));
             }
         }
     }

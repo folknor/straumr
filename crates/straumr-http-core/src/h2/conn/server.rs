@@ -62,8 +62,7 @@ pub struct ReceivedRequest<'a> {
 /// no other one, and its answer allows no more of them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OversizedHead {
-    /// The limit that HTTP/1.1 has as well. `None` is that on the field list.
-    limit: Option<PeerError>,
+    over: OverLimit,
     method: Option<Method>,
 }
 
@@ -71,30 +70,34 @@ impl OversizedHead {
     /// What the `reason` says of the section in the `list`, or the reason if it is
     /// to be reset at once.
     fn new(reason: Rejection, list: &HeaderList) -> Result<Self, Rejection> {
-        let limit = match reason {
-            Rejection::HeadersTooLarge => None,
-            Rejection::OverLimit(error) => Some(error),
-            reason => return Err(reason),
+        let Rejection::OverLimit(over) = reason else {
+            return Err(reason);
         };
         let method = list.method().and_then(|method| method.bytes);
         let method = method.map(Method::from_bytes).transpose();
         let malformed = Malformed::Http(PeerError::InvalidMethod);
         let method = method.map_err(|_| Rejection::Malformed(malformed))?;
-        Ok(Self { limit, method })
+        Ok(Self { over, method })
     }
 
-    /// The error that HTTP/1.1 has for it, whose status is the answer.
+    /// The limit. It is the one that HTTP/1.1 refuses the request for as well, unless it
+    /// is that of [`LimitKind::HeaderListSize`](crate::LimitKind::HeaderListSize), which
+    /// that does not have. The [status](OverLimit::status) is the same in any case.
     #[must_use]
-    pub fn error(&self) -> PeerError {
-        self.limit.unwrap_or(PeerError::HeadersTooLarge)
+    pub const fn over(&self) -> OverLimit {
+        self.over
     }
 
-    /// Which limit it was, as [`Rejection::HeadersTooLarge`] or
-    /// [`Rejection::OverLimit`].
+    /// The same as an error of the peer's, whose status is the answer.
     #[must_use]
-    pub fn reason(&self) -> Rejection {
-        self.limit
-            .map_or(Rejection::HeadersTooLarge, Rejection::OverLimit)
+    pub const fn error(&self) -> PeerError {
+        PeerError::OverLimit(self.over)
+    }
+
+    /// The same as the reason of a refused section.
+    #[must_use]
+    pub const fn reason(&self) -> Rejection {
+        Rejection::OverLimit(self.over)
     }
 
     /// The method on the wire, `CONNECT` also if it is an extended one. It is not
@@ -178,7 +181,9 @@ impl Connection<Server> {
     fn request_block(&mut self, stream: StreamId, end_stream: bool) -> Handled {
         let id = stream.value();
         if let Some(s) = self.streams.get(&id) {
-            if let Err(error) = Self::receive_trailers(s, &mut self.list, &self.limits, end_stream)
+            let most = self.config.get_max_header_list_size();
+            if let Err(error) =
+                Self::receive_trailers(s, &mut self.list, &self.limits, most, end_stream)
             {
                 return self.reset_for_peer(stream, error, end_stream);
             }
@@ -232,7 +237,8 @@ impl Connection<Server> {
             ended_at: 0,
         };
         let mapped = if self.list.is_oversized() {
-            Err(fields::over_budget(&self.list, &self.limits))
+            let most = self.config.get_max_header_list_size();
+            Err(fields::over_budget(&self.list, &self.limits, most))
         } else {
             fields::map_request(
                 &self.list,
@@ -303,6 +309,7 @@ impl Connection<Server> {
         s: &Stream<ServerStream>,
         list: &mut HeaderList,
         limits: &Limits,
+        most: u32,
         end_stream: bool,
     ) -> Result<(), StreamError> {
         if s.peer_ended {
@@ -311,9 +318,9 @@ impl Connection<Server> {
         let taken = if !end_stream {
             Err(Rejection::Malformed(Malformed::TrailersWithoutEnd))
         } else if list.is_oversized() {
-            Err(Rejection::HeadersTooLarge)
-        } else if let Err(error) = fields::check_trailer_limits(list, limits) {
-            Err(Rejection::OverLimit(error))
+            Err(Rejection::OverLimit(OverLimit::header_list(most)))
+        } else if let Err(over) = fields::check_trailer_limits(list, limits) {
+            Err(over)
         } else if s.data_length(true).is_some_and(|cl| cl != s.received) {
             Err(Rejection::Malformed(Malformed::ContentLength))
         } else {

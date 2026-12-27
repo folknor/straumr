@@ -1,6 +1,6 @@
 //! HTTP/1 errors, separated by the direction of the operation.
 use crate::{
-    HeaderMapError, InvalidLimit,
+    HeaderMapError, InvalidLimit, LimitKind, OverLimit,
     fields::ReservedHeader,
     h2::{
         FrameError,
@@ -16,7 +16,7 @@ use straumr_base::Known;
 #[doc(hidden)]
 pub fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
     straumr_base::plain!(error;
-        PeerError, UsageError, ReservedHeader, HeaderMapError, InvalidLimit,
+        PeerError, OverLimit, ParseError, UsageError, ReservedHeader, HeaderMapError, InvalidLimit,
         ConnError, Malformed, PeerGoAway, Rejection, ResetCause, SendError, StreamError,
         FrameError, HpackError,
     )
@@ -61,25 +61,11 @@ pub enum PeerError {
     /// outside `100..=599` (a code of another length is
     /// [`InvalidStartLine`](PeerError::InvalidStartLine)).
     InvalidStatus,
-    /// The request line (or status line) exceeds
-    /// [`Limits::max_start_line`](crate::Limits::max_start_line). Answer 414.
-    StartLineTooLong,
-    /// The header section exceeds
-    /// [`Limits::max_header_bytes`](crate::Limits::max_header_bytes), or a
-    /// trailer section exceeds
-    /// [`Limits::max_trailer_bytes`](crate::Limits::max_trailer_bytes); on the
-    /// client also interim heads that together exceed
-    /// [`Limits::max_interim_bytes`](crate::Limits::max_interim_bytes).
-    /// Answer 431.
-    HeadersTooLarge,
-    /// More header fields than
-    /// [`Limits::max_headers`](crate::Limits::max_headers), or more trailer
-    /// fields than [`Limits::max_trailer_fields`](crate::Limits::max_trailer_fields).
-    /// Answer 431.
-    TooManyHeaders,
-    /// One field line is longer than
-    /// [`Limits::max_field_line`](crate::Limits::max_field_line). Answer 431.
-    FieldLineTooLong,
+    /// There is more of something than a limit of this side allows, which says which
+    /// limit that is, how much it allows and what to answer. The peer need not have
+    /// broken any rule. This passes on what that says, and is no link of its own in a
+    /// chain of errors.
+    OverLimit(OverLimit),
     /// A carriage return that is not followed by a line feed in a received
     /// head or trailer section (in a chunk line it is
     /// [`InvalidChunkSize`](Self::InvalidChunkSize) or
@@ -141,19 +127,6 @@ pub enum PeerError {
     InvalidChunkExtension,
     /// Chunk data is not followed by CRLF.
     InvalidChunkTerminator,
-    /// A chunk-size line is longer than
-    /// [`Limits::max_chunk_line`](crate::Limits::max_chunk_line).
-    ChunkLineTooLong,
-    /// The chunk extensions of one message add up to more than
-    /// [`Limits::max_chunk_extension_bytes`](crate::Limits::max_chunk_extension_bytes). Each
-    /// line is short, but without a total a peer could make a small body
-    /// cost an unbounded amount of input (the CVE-2024-22019 pattern).
-    ChunkExtensionsTooLarge,
-    /// The body exceeds [`Limits::max_body`](crate::Limits::max_body): a
-    /// `Content-Length` or chunk size is checked before its data is delivered;
-    /// a read-until-close body is refused at the first byte past the budget.
-    /// Answer 413.
-    BodyTooLarge,
     /// The peer closed the connection in the middle of a message.
     UnexpectedEof,
     /// Bytes arrived when no message was expected: a response with no
@@ -163,10 +136,6 @@ pub enum PeerError {
     /// the Upgrade connection option, or without a valid selection from
     /// the request's offered protocols.
     UnexpectedUpgrade,
-    /// The client received more interim (1xx) responses to one request
-    /// than [`Limits::max_interim`](crate::Limits::max_interim): a server
-    /// that never sends its final response. Close the connection.
-    TooManyInterim,
 }
 
 impl PeerError {
@@ -174,16 +143,20 @@ impl PeerError {
     #[must_use]
     pub const fn status(self) -> crate::FinalStatus {
         match self {
-            Self::StartLineTooLong => crate::FinalStatus::URI_TOO_LONG,
-            Self::HeadersTooLarge | Self::TooManyHeaders | Self::FieldLineTooLong => {
-                crate::FinalStatus::REQUEST_HEADER_FIELDS_TOO_LARGE
-            }
-            Self::BodyTooLarge => crate::FinalStatus::CONTENT_TOO_LARGE,
+            Self::OverLimit(over) => over.status(),
             Self::UnsupportedVersion | Self::Http2Preface => {
                 crate::FinalStatus::HTTP_VERSION_NOT_SUPPORTED
             }
             Self::UnsupportedTransferEncoding => crate::FinalStatus::NOT_IMPLEMENTED,
             _ => crate::FinalStatus::BAD_REQUEST,
+        }
+    }
+    /// Which limit was reached, if that is what this is.
+    #[must_use]
+    pub const fn limit(self) -> Option<LimitKind> {
+        match self {
+            Self::OverLimit(over) => Some(over.limit()),
+            _ => None,
         }
     }
     /// Static text safe for a refusal body.
@@ -197,10 +170,7 @@ impl PeerError {
             Self::UnsupportedVersion => "unsupported HTTP version: only HTTP/1.0 and HTTP/1.1",
             Self::Http2Preface => "this server speaks HTTP/1.1 here",
             Self::InvalidStatus => "invalid status code: expected three digits in 100..=599",
-            Self::StartLineTooLong => "start line exceeds the configured limit",
-            Self::HeadersTooLarge => "header section exceeds the configured byte limit",
-            Self::TooManyHeaders => "more header fields than the configured limit",
-            Self::FieldLineTooLong => "a field line exceeds the configured limit",
+            Self::OverLimit(over) => over.message(),
             Self::BareCr => "carriage return not followed by line feed",
             Self::BareLf => "line feed not preceded by carriage return",
             Self::ObsFold => "field line starts with whitespace (obsolete line folding)",
@@ -221,22 +191,56 @@ impl PeerError {
             Self::InvalidChunkSize => "invalid chunk size",
             Self::InvalidChunkExtension => "invalid chunk extension",
             Self::InvalidChunkTerminator => "chunk data not followed by CRLF",
-            Self::ChunkLineTooLong => "chunk-size line exceeds the configured limit",
-            Self::ChunkExtensionsTooLarge => "chunk extensions exceed the limit for the message",
-            Self::BodyTooLarge => "body exceeds the configured limit",
             Self::UnexpectedEof => "connection closed in the middle of a message",
             Self::UnexpectedData => "data received when no message was expected",
             Self::UnexpectedUpgrade => "unexpected or invalid HTTP protocol switch",
-            Self::TooManyInterim => "more interim responses than the configured limit",
         }
     }
 }
 impl fmt::Display for PeerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.message())
+        match self {
+            Self::OverLimit(over) => fmt::Display::fmt(over, f),
+            _ => f.write_str(self.message()),
+        }
     }
 }
 impl std::error::Error for PeerError {}
+
+/// Why [`parse_request_head`](crate::parse_request_head) or `parse_response_head`
+/// gives no head.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ParseError {
+    /// The peer's head was refused.
+    Peer(PeerError),
+    /// The caller's slice has no room for the next field, though
+    /// [`Limits::max_headers`](crate::Limits::max_headers) allows it. The peer is not
+    /// at fault. Parse again with a longer slice.
+    FewSlots,
+}
+impl From<PeerError> for ParseError {
+    fn from(error: PeerError) -> Self {
+        Self::Peer(error)
+    }
+}
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Peer(error) => fmt::Display::fmt(error, f),
+            Self::FewSlots => f.write_str("the slice for the fields of a head is too short"),
+        }
+    }
+}
+impl std::error::Error for ParseError {}
+impl From<ParseError> for std::io::Error {
+    fn from(error: ParseError) -> Self {
+        match error {
+            ParseError::Peer(error) => error.into(),
+            ParseError::FewSlots => Self::new(std::io::ErrorKind::InvalidInput, error),
+        }
+    }
+}
 
 /// A rejected local operation or invalid outgoing message.
 #[non_exhaustive]
@@ -446,7 +450,7 @@ mod tests {
             "this server speaks HTTP/1.1 here"
         );
         assert_eq!(
-            PeerError::ChunkExtensionsTooLarge.message(),
+            crate::Limits::new().over_chunk_extensions().message(),
             "chunk extensions exceed the limit for the message"
         );
     }
@@ -459,10 +463,6 @@ mod tests {
         PeerError::UnsupportedVersion,
         PeerError::Http2Preface,
         PeerError::InvalidStatus,
-        PeerError::StartLineTooLong,
-        PeerError::HeadersTooLarge,
-        PeerError::TooManyHeaders,
-        PeerError::FieldLineTooLong,
         PeerError::BareCr,
         PeerError::BareLf,
         PeerError::ObsFold,
@@ -481,13 +481,19 @@ mod tests {
         PeerError::InvalidChunkSize,
         PeerError::InvalidChunkExtension,
         PeerError::InvalidChunkTerminator,
-        PeerError::ChunkLineTooLong,
-        PeerError::ChunkExtensionsTooLarge,
-        PeerError::BodyTooLarge,
+        crate::BodyLimit(0).exceeded(),
+        crate::Limits::new().over_head(),
+        crate::Limits::new().over_start_line(),
+        crate::Limits::new().over_header_bytes(),
+        crate::Limits::new().over_headers(),
+        crate::Limits::new().over_field_line(),
+        crate::Limits::new().over_trailer_bytes(),
+        crate::Limits::new().over_trailer_fields(),
+        crate::Limits::new().over_chunk_line(),
+        crate::Limits::new().over_chunk_extensions(),
         PeerError::UnexpectedEof,
         PeerError::UnexpectedData,
         PeerError::UnexpectedUpgrade,
-        PeerError::TooManyInterim,
     ];
     const USAGE: &[UsageError] = &[
         UsageError::InvalidTarget,
@@ -544,11 +550,23 @@ mod tests {
     ];
     #[test]
     fn status_mapping() {
-        assert_eq!(PeerError::StartLineTooLong.status(), 414);
+        let limits = crate::Limits::new();
+        assert_eq!(limits.over_start_line().status(), 414);
         assert_eq!(PeerError::UnsupportedVersion.status(), 505);
         assert_eq!(PeerError::UnsupportedTransferEncoding.status(), 501);
-        assert_eq!(PeerError::BodyTooLarge.status(), 413);
-        assert_eq!(PeerError::TooManyHeaders.status(), 431);
+        assert_eq!(limits.max_body().exceeded().status(), 413);
+        for fields in [
+            limits.over_head(),
+            limits.over_header_bytes(),
+            limits.over_headers(),
+            limits.over_field_line(),
+            limits.over_trailer_bytes(),
+            limits.over_trailer_fields(),
+        ] {
+            assert_eq!(fields.status(), 431, "{fields}");
+        }
+        assert_eq!(limits.over_chunk_line().status(), 400);
+        assert_eq!(limits.over_chunk_extensions().status(), 400);
         assert_eq!(PeerError::BareCr.status(), 400);
         assert_eq!(PeerError::UnexpectedEof.status(), 400);
     }

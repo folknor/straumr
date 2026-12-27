@@ -7,9 +7,9 @@ mod common;
 
 use common::{Ev, drive_server};
 use straumr_http_core::{
-    BodyPlan, ClientConn, ClientEvent, CloseReason, DateCache, HandOff, HttpDate, Limits,
-    OutgoingBody, PeerError, Persistence, Progress, Request, Response, ResponseHeadRef, ServerConn,
-    ServerEvent, UsageError,
+    BodyPlan, ClientConn, ClientEvent, CloseReason, DateCache, HandOff, HttpDate, LimitKind,
+    Limits, OutgoingBody, PeerError, Persistence, Progress, Request, Response, ResponseHeadRef,
+    ServerConn, ServerEvent, UsageError,
 };
 
 fn at_request_end(conn: &mut ServerConn) {
@@ -349,7 +349,7 @@ fn test_server_progress_empty_lines_are_idle_and_counted() {
     }
     assert_eq!(conn.feed(b"\n"), 1);
     conn.feed_eof();
-    assert_eq!(conn.poll().unwrap_err(), PeerError::StartLineTooLong);
+    assert_eq!(conn.poll().unwrap_err().limit(), Some(LimitKind::StartLine));
     // A complete request line is a request, whatever follows it.
     let mut conn = ServerConn::new();
     let _feed_result = conn.feed(b"\r\nGET / HTTP/1.1\r\n\r");
@@ -368,7 +368,7 @@ fn test_error_answers_know_head_behind_empty_lines() {
         (99, "\r\n", PeerError::MissingHost, true),
         (99, "\r", PeerError::UnexpectedEof, true),
         (19, "", PeerError::UnexpectedEof, true),
-        (18, "", PeerError::StartLineTooLong, false),
+        (18, "", common::over_start_line(18), false),
     ] {
         let limits = Limits::new().try_with_max_start_line(start).unwrap();
         let wire = format!("\r\nHEAD / HTTP/1.1\r\n{rest}");
@@ -655,14 +655,13 @@ fn test_field_line_at_budget_passes_one_more_is_field_line_too_long() {
                 assert!(whole.contains(&Ev::End), "{n}");
             } else {
                 assert_eq!(
-                    whole.last(),
-                    Some(&Ev::Err(PeerError::FieldLineTooLong)),
+                    whole.last().and_then(Ev::over),
+                    Some(LimitKind::FieldLine),
                     "{n}"
                 );
             }
         }
     }
-    assert_eq!(PeerError::FieldLineTooLong.status(), 431);
 }
 
 /// The line is refused as soon as it is too long, before its end
@@ -674,7 +673,7 @@ fn test_field_line_refused_before_the_line_completes() {
     let mut partial = b"GET / HTTP/1.1\r\nHost: a\r\nX: ".to_vec();
     partial.extend(std::iter::repeat_n(b'v', 100));
     let _feed_result = conn.feed(&partial);
-    assert_eq!(conn.poll().unwrap_err(), PeerError::FieldLineTooLong);
+    assert_eq!(conn.poll().unwrap_err().limit(), Some(LimitKind::FieldLine));
 }
 
 /// The section budget still decides when it is the smaller one.
@@ -686,7 +685,10 @@ fn test_field_line_section_budget_smaller_is_headers_too_large() {
         .try_with_max_field_line(1024)
         .unwrap();
     let events = drive_server(&[&with_field_line(60)], limits);
-    assert_eq!(events.last(), Some(&Ev::Err(PeerError::HeadersTooLarge)));
+    assert_eq!(
+        events.last().and_then(Ev::over),
+        Some(LimitKind::HeaderBytes)
+    );
 }
 
 /// RFC 9110 section 15.3.6: a server generates no content in a 205. It is

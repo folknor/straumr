@@ -359,9 +359,6 @@ fn test_head_over_budget_refused_431() {
         Err(RequestRefusal::HeadTooLarge)
     );
     assert_eq!(RequestRefusal::HeadTooLarge.status(), 431);
-    let fields = RequestRefusal::HttpHead(PeerError::TooManyHeaders);
-    assert_eq!(fields.status(), 431);
-    assert_eq!(fields.to_string(), PeerError::TooManyHeaders.to_string());
     big.truncate(AcceptPolicy::DEFAULT_MAX_REQUEST_HEAD - 1);
     assert_eq!(ServerHandshake::from_head(&big), Ok(None));
 }
@@ -567,13 +564,17 @@ fn a_head_from_an_http_layer_has_the_limits_of_that_layer() {
 
     // What yields fields without end is stopped all the same.
     let endless = || std::iter::repeat(("a", &b""[..]));
-    assert_eq!(
-        ServerHandshake::from_request(&straumr_ws::Method::GET, "/", endless()),
-        Err(RequestRefusal::HttpHead(PeerError::TooManyHeaders))
-    );
+    let made = ServerHandshake::from_request(&straumr_ws::Method::GET, "/", endless());
+    let Err(refused @ RequestRefusal::HttpHead(many)) = made else {
+        panic!("{made:?}");
+    };
+    assert_eq!(many.limit(), Some(straumr_http_core::LimitKind::Headers));
+    assert_eq!(refused.status(), 431);
+    // With the setting and its number.
+    assert_eq!(refused.to_string(), many.to_string());
     assert_eq!(
         client.verify(straumr_http_core::status::FORBIDDEN, endless()),
-        Err(ResponseRejected::HttpHead(PeerError::TooManyHeaders))
+        Err(ResponseRejected::HttpHead(many))
     );
 }
 

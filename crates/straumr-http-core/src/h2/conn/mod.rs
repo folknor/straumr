@@ -99,7 +99,10 @@ use std::{
     time::Instant,
 };
 
-use crate::{FieldSpan, Limits, Method, OwnedRequestHead, PeerError, method::Kind, redact::Hidden};
+use crate::{
+    FieldSpan, InvalidLimit, Limits, Method, OverLimit, OwnedRequestHead, PeerError, Setting,
+    limits::validate, method::Kind, redact::Hidden,
+};
 use budget::{Bound, Ledger, Paid};
 pub use error::{
     ConnError, ConnErrorKind, Malformed, PeerGoAway, Rejection, StreamError, Violation,
@@ -115,18 +118,21 @@ use crate::h2::frame::{
     self, Decoded, Frame, FrameHeader, FrameType, MAX_WINDOW, SettingId, SettingValues, StreamId,
     flags,
 };
-use crate::h2::hpack::{Decoder, Encoder, HeaderField, HeaderList, MAX_TABLE_SIZE};
+use crate::h2::hpack::{Decoder, Encoder, HeaderField, HeaderList};
 
 /// The connection's limits and budgets. Every value has a secure default;
-/// each setter documents what the value costs.
+/// each setter documents what the value costs. One whose name begins with `try_`
+/// refuses a value outside its [range](Setting::bounds).
 ///
 /// # Examples
 ///
 /// ```
 /// use straumr_http_core::h2::conn::Config;
 ///
-/// let config = Config::new().max_concurrent_streams(50).stream_window(1 << 20);
+/// let config = Config::new().try_max_concurrent_streams(50)?.try_stream_window(1 << 20)?;
 /// assert_eq!(config.get_max_concurrent_streams(), 50);
+/// assert!(config.try_stream_window(1000).is_err());
+/// # Ok::<(), straumr_http_core::InvalidLimit>(())
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -194,14 +200,20 @@ impl Config {
     ///
     /// The defaults of [`reset_budget`](Self::reset_budget),
     /// [`control_budget`](Self::control_budget) and
-    /// [`max_unread_answers`](Self::max_unread_answers) grow with it. A client
+    /// [`max_unread_answers`](Self::try_max_unread_answers) grow with it. A client
     /// sends no such setting and is held to that of the server, so there it
     /// serves for those alone: set it to the requests it will have open, if
     /// they are more than 100.
-    #[must_use]
-    pub const fn max_concurrent_streams(mut self, n: u32) -> Self {
-        self.max_concurrent_streams = n;
-        self
+    ///
+    /// See [`Setting::bounds`] for the supported range.
+    pub const fn try_max_concurrent_streams(mut self, n: u32) -> Result<Self, InvalidLimit> {
+        match validate(Setting::ConcurrentStreams, n as u64) {
+            Ok(()) => {
+                self.max_concurrent_streams = n;
+                Ok(self)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// The configured stream cap.
@@ -210,48 +222,67 @@ impl Config {
         self.max_concurrent_streams
     }
 
-    /// `SETTINGS_INITIAL_WINDOW_SIZE` (default 256 KiB, at least 65,535 and
-    /// at most 2^31 - 1): how much of a request body the peer may send
-    /// before the application [releases](ServerConn::release) it. Memory:
+    /// `SETTINGS_INITIAL_WINDOW_SIZE` (default 256 KiB): how much of a request body
+    /// the peer may send before the application [releases](ServerConn::release) it. Memory:
     /// what the application buffers, up to this per stream. For
     /// a driver that polls with [`poll_at`](Connection::poll_at) this is the
     /// starting size. A qualifying sample can raise it for existing and future
     /// streams.
-    #[must_use]
-    pub const fn stream_window(mut self, n: u32) -> Self {
-        self.stream_window = clamp(n, frame::INITIAL_WINDOW_SIZE, MAX_WINDOW);
-        self
+    ///
+    /// See [`Setting::bounds`] for the supported range.
+    pub const fn try_stream_window(mut self, n: u32) -> Result<Self, InvalidLimit> {
+        match validate(Setting::StreamWindow, n as u64) {
+            Ok(()) => {
+                self.stream_window = n;
+                Ok(self)
+            }
+            Err(error) => Err(error),
+        }
     }
 
-    /// The connection window (default 1 MiB, at least 65,535): the request
+    /// The connection window (default 1 MiB): the request
     /// body bytes, all streams together, the peer may send before they are
     /// released. With [`poll_at`](Connection::poll_at) this is the starting
     /// size.
-    #[must_use]
-    pub const fn connection_window(mut self, n: u32) -> Self {
-        self.connection_window = clamp(n, frame::INITIAL_WINDOW_SIZE, MAX_WINDOW);
-        self
+    ///
+    /// See [`Setting::bounds`] for the supported range.
+    pub const fn try_connection_window(mut self, n: u32) -> Result<Self, InvalidLimit> {
+        match validate(Setting::ConnectionWindow, n as u64) {
+            Ok(()) => {
+                self.connection_window = n;
+                Ok(self)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// `SETTINGS_MAX_FRAME_SIZE` (default 16,384, the smallest allowed).
     /// The input buffer holds two frames of this size.
-    #[must_use]
-    pub const fn max_frame_size(mut self, n: u32) -> Self {
-        self.max_frame_size = clamp(
-            n,
-            frame::DEFAULT_MAX_FRAME_SIZE,
-            frame::MAX_FRAME_SIZE_LIMIT,
-        );
-        self
+    ///
+    /// See [`Setting::bounds`] for the supported range.
+    pub const fn try_max_frame_size(mut self, n: u32) -> Result<Self, InvalidLimit> {
+        match validate(Setting::FrameSize, n as u64) {
+            Ok(()) => {
+                self.max_frame_size = n;
+                Ok(self)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// `SETTINGS_HEADER_TABLE_SIZE` (default 4096): the HPACK table the
-    /// peer may make this side keep. Capped at 268,435,486 bytes so its size
-    /// fits the HPACK integer limit. Memory up to three times this.
-    #[must_use]
-    pub const fn header_table_size(mut self, n: u32) -> Self {
-        self.header_table_size = clamp(n, 0, MAX_TABLE_SIZE);
-        self
+    /// peer may make this side keep, at most what an HPACK integer can say here. Memory up
+    /// to three times this.
+    ///
+    /// See [`Setting::bounds`] for the supported range.
+    pub const fn try_header_table_size(mut self, n: u32) -> Result<Self, InvalidLimit> {
+        match validate(Setting::HeaderTableSize, n as u64) {
+            Ok(()) => {
+                self.header_table_size = n;
+                Ok(self)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Server: the limits that one request is held to over HTTP/1.1 as well
@@ -266,8 +297,8 @@ impl Config {
     /// Used of them are those for the start line, the header and trailer
     /// sections, their fields, one field line and the combined head. The size of
     /// a body is for the caller to judge. The limits that HTTP/2 has of its own
-    /// come first: [`max_header_list_size`](Self::max_header_list_size),
-    /// [`max_header_block`](Self::max_header_block) and
+    /// come first: [`max_header_list_size`](Self::try_max_header_list_size),
+    /// [`max_header_block`](Self::try_max_header_block) and
     /// [`max_continuations`](Self::max_continuations).
     #[must_use]
     pub const fn request_limits(mut self, limits: Limits) -> Self {
@@ -284,17 +315,23 @@ impl Config {
     /// defaults, so that those decide what is too large. Only a request with
     /// more fields than they allow, because its cookies come one by one, can be
     /// over this and not over them. Set it to have a lower limit in HTTP/2, or
-    /// for what a client accepts. The most that can be set is 16 MiB.
+    /// for what a client accepts. No response fits into less than can be set.
     ///
     /// A request over it is an [`OversizedHead`] to answer with `431`, or with
     /// `414` if its target alone is over the limit for that (and counts as a
     /// reset), and the connection goes on.
     /// On a client it holds for each response head, and for the
     /// informational ones of one request together.
-    #[must_use]
-    pub const fn max_header_list_size(mut self, n: u32) -> Self {
-        self.max_header_list_size = Some(clamp(n, 0, crate::limits::HARD_CAP_U32));
-        self
+    ///
+    /// See [`Setting::bounds`] for the supported range.
+    pub const fn try_max_header_list_size(mut self, n: u32) -> Result<Self, InvalidLimit> {
+        match validate(Setting::HeaderListSize, n as u64) {
+            Ok(()) => {
+                self.max_header_list_size = Some(n);
+                Ok(self)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Maximum informational response heads accepted per client stream. One
@@ -307,18 +344,24 @@ impl Config {
 
     /// The bytes one field block may take on the wire, `HEADERS` and every
     /// `CONTINUATION` together (default the larger of 64 KiB and
-    /// [`max_header_list_size`](Self::max_header_list_size)). Over it, the
+    /// [`max_header_list_size`](Self::try_max_header_list_size)). Over it, the
     /// connection ends (`ENHANCE_YOUR_CALM`): the bytes are refused before
     /// they are buffered.
-    #[must_use]
-    pub const fn max_header_block(mut self, n: u32) -> Self {
-        self.max_header_block = Some(n);
-        self
+    ///
+    /// See [`Setting::bounds`] for the supported range.
+    pub const fn try_max_header_block(mut self, n: u32) -> Result<Self, InvalidLimit> {
+        match validate(Setting::HeaderBlock, n as u64) {
+            Ok(()) => {
+                self.max_header_block = Some(n);
+                Ok(self)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// The `CONTINUATION` frames one field block may take (default 32, and one
     /// more for each full 16 KiB of
-    /// [`max_header_block`](Self::max_header_block); browsers send none or
+    /// [`max_header_block`](Self::try_max_header_block); browsers send none or
     /// one). Counts empty ones, which cost the receiver work and no bytes.
     #[must_use]
     pub const fn max_continuations(mut self, n: u32) -> Self {
@@ -326,17 +369,22 @@ impl Config {
         self
     }
 
-    /// The largest HPACK table this side's encoder keeps (default 4096,
-    /// capped at 268,435,486 bytes like [`Self::header_table_size`]).
-    #[must_use]
-    pub const fn encoder_table_size(mut self, n: u32) -> Self {
-        self.encoder_table_size = clamp(n, 0, MAX_TABLE_SIZE);
-        self
+    /// The largest HPACK table this side's encoder keeps (default 4096).
+    ///
+    /// See [`Setting::bounds`] for the supported range.
+    pub const fn try_encoder_table_size(mut self, n: u32) -> Result<Self, InvalidLimit> {
+        match validate(Setting::EncoderTableSize, n as u64) {
+            Ok(()) => {
+                self.encoder_table_size = n;
+                Ok(self)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// The reset budget: how many streams may be reset in a row (`burst`, by
     /// default two for each of the
-    /// [`max_concurrent_streams`](Self::max_concurrent_streams), and at least
+    /// [`max_concurrent_streams`](Self::try_max_concurrent_streams), and at least
     /// 200), and how many more each completed response allows (`per_response`,
     /// default 4), never to more than `burst`. With one reset more the connection
     /// takes no more streams. Those that are open go on to their end, and then it
@@ -376,7 +424,7 @@ impl Config {
 
     /// The control frame budget: how many frames that carry no message may come
     /// in a row (`burst`, by default ten for each of the
-    /// [`max_concurrent_streams`](Self::max_concurrent_streams), and at least
+    /// [`max_concurrent_streams`](Self::try_max_concurrent_streams), and at least
     /// 1000), and how many more each piece of work allows (`per_work`, default
     /// 10), never to more than `burst`. One frame more ends the connection. Work
     /// is a request, which a server accepted or a client sent, and a `DATA`
@@ -411,7 +459,7 @@ impl Config {
     }
 
     /// Answers that may wait in the output unread (by default ten for each of
-    /// the [`max_concurrent_streams`](Self::max_concurrent_streams), and at
+    /// the [`max_concurrent_streams`](Self::try_max_concurrent_streams), and at
     /// least 1000): `PING` and `SETTINGS` acknowledgments, resets for the peer's
     /// faults, window updates for the `DATA` received, and responses to requests
     /// that the peer has reset, each of them as one. A peer that sends such
@@ -425,11 +473,17 @@ impl Config {
     /// Memory: as long as the connection is open, the output of a server holds
     /// field sections of no more responses than this and `max_concurrent_streams` together. How large they are is up
     /// to the application. The `DATA` in it is bounded by
-    /// [`max_output`](Self::max_output).
-    #[must_use]
-    pub const fn max_unread_answers(mut self, n: u32) -> Self {
-        self.max_unread_answers = Some(n);
-        self
+    /// [`max_output`](Self::try_max_output).
+    ///
+    /// See [`Setting::bounds`] for the supported range.
+    pub const fn try_max_unread_answers(mut self, n: u32) -> Result<Self, InvalidLimit> {
+        match validate(Setting::UnreadAnswers, n as u64) {
+            Ok(()) => {
+                self.max_unread_answers = Some(n);
+                Ok(self)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// What was set, or `per_stream` for each concurrent stream, as if there
@@ -437,7 +491,7 @@ impl Config {
     const fn per_stream(&self, set: Option<u32>, per_stream: u32) -> u32 {
         match set {
             Some(n) => n,
-            None => clamp(self.max_concurrent_streams, 100, u32::MAX).saturating_mul(per_stream),
+            None => at_least(self.max_concurrent_streams, 100).saturating_mul(per_stream),
         }
     }
 
@@ -453,25 +507,25 @@ impl Config {
         self.per_stream(self.max_unread_answers, 10)
     }
 
-    /// Effective value of [`stream_window`](Self::stream_window).
+    /// Effective value of [`stream_window`](Self::try_stream_window).
     #[must_use]
     pub const fn get_stream_window(&self) -> u32 {
         self.stream_window
     }
 
-    /// Effective value of [`connection_window`](Self::connection_window).
+    /// Effective value of [`connection_window`](Self::try_connection_window).
     #[must_use]
     pub const fn get_connection_window(&self) -> u32 {
         self.connection_window
     }
 
-    /// Effective value of [`max_frame_size`](Self::max_frame_size).
+    /// Effective value of [`max_frame_size`](Self::try_max_frame_size).
     #[must_use]
     pub const fn get_max_frame_size(&self) -> u32 {
         self.max_frame_size
     }
 
-    /// Effective value of [`header_table_size`](Self::header_table_size).
+    /// Effective value of [`header_table_size`](Self::try_header_table_size).
     #[must_use]
     pub const fn get_header_table_size(&self) -> u32 {
         self.header_table_size
@@ -483,7 +537,7 @@ impl Config {
         self.request_limits
     }
 
-    /// Effective value of [`max_header_list_size`](Self::max_header_list_size).
+    /// Effective value of [`max_header_list_size`](Self::try_max_header_list_size).
     #[must_use]
     pub const fn get_max_header_list_size(&self) -> u32 {
         match self.max_header_list_size {
@@ -498,12 +552,12 @@ impl Config {
         self.max_interim
     }
 
-    /// Effective value of [`max_header_block`](Self::max_header_block).
+    /// Effective value of [`max_header_block`](Self::try_max_header_block).
     #[must_use]
     pub const fn get_max_header_block(&self) -> u32 {
         match self.max_header_block {
             Some(bytes) => bytes,
-            None => clamp(self.get_max_header_list_size(), 64 * 1024, u32::MAX),
+            None => at_least(self.get_max_header_list_size(), 64 * 1024),
         }
     }
 
@@ -516,19 +570,19 @@ impl Config {
         }
     }
 
-    /// Effective value of [`encoder_table_size`](Self::encoder_table_size).
+    /// Effective value of [`encoder_table_size`](Self::try_encoder_table_size).
     #[must_use]
     pub const fn get_encoder_table_size(&self) -> u32 {
         self.encoder_table_size
     }
 
-    /// Effective value of [`max_unread_answers`](Self::max_unread_answers).
+    /// Effective value of [`max_unread_answers`](Self::try_max_unread_answers).
     #[must_use]
     pub const fn get_max_unread_answers(&self) -> u32 {
         self.unread_limit()
     }
 
-    /// Effective value of [`max_output`](Self::max_output).
+    /// Effective value of [`max_output`](Self::try_max_output).
     #[must_use]
     pub const fn get_max_output(&self) -> u32 {
         self.max_output
@@ -559,13 +613,19 @@ impl Config {
     }
 
     /// Output budget for [`send_data`](ServerConn::send_data), including
-    /// DATA frame headers (default 256 KiB, minimum 10 bytes for a frame
-    /// carrying one byte). Field sections, control frames and empty end
+    /// DATA frame headers (default 256 KiB, and no less than a frame
+    /// takes that carries one byte). Field sections, control frames and empty end
     /// markers can still go out when the buffer is full.
-    #[must_use]
-    pub const fn max_output(mut self, n: u32) -> Self {
-        self.max_output = clamp(n, 10, u32::MAX);
-        self
+    ///
+    /// See [`Setting::bounds`] for the supported range.
+    pub const fn try_max_output(mut self, n: u32) -> Result<Self, InvalidLimit> {
+        match validate(Setting::Output, n as u64) {
+            Ok(()) => {
+                self.max_output = n;
+                Ok(self)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Releases a request body's bytes as soon as they are handed out in
@@ -596,14 +656,8 @@ impl Config {
     }
 }
 
-const fn clamp(n: u32, lo: u32, hi: u32) -> u32 {
-    if n < lo {
-        lo
-    } else if n > hi {
-        hi
-    } else {
-        n
-    }
+const fn at_least(n: u32, least: u32) -> u32 {
+    if n < least { least } else { n }
 }
 
 /// `docs/security.md` gives these numbers too, since whoever judges the limits has
@@ -619,23 +673,20 @@ fn documented_config_defaults() {
     assert_eq!(config.header_table_size, 4096);
     assert_eq!(config.get_request_limits(), Limits::new());
     assert_eq!(config.get_max_header_list_size(), 36_624);
-    let capped = config.max_header_list_size(u32::MAX);
-    assert_eq!(
-        capped.get_max_header_list_size() as usize,
-        crate::limits::HARD_CAP
-    );
     assert_eq!(config.max_interim, crate::Limits::new().max_interim());
     assert_eq!(config.get_max_header_block(), 64 * 1024);
     assert_eq!(config.get_max_continuations(), 36);
-    for size in [0, 16384, 65536, 100_000, 262144, u32::MAX] {
-        let limits = config.max_header_list_size(size);
+    for size in [42, 16384, 65536, 100_000, 262144, 1 << 24] {
+        let limits = config.try_max_header_list_size(size).unwrap();
         let block = limits.get_max_header_list_size().max(65536);
         assert_eq!(limits.get_max_header_block(), block);
         assert_eq!(limits.get_max_continuations(), 32 + block / 16384);
         let explicit = config
-            .max_header_block(1)
+            .try_max_header_block(1)
+            .unwrap()
             .max_continuations(0)
-            .max_header_list_size(size);
+            .try_max_header_list_size(size)
+            .unwrap();
         assert_eq!(explicit.get_max_header_block(), 1);
         assert_eq!(explicit.get_max_continuations(), 0);
     }
@@ -646,10 +697,102 @@ fn documented_config_defaults() {
     assert_eq!(config.reset_rate, 4);
     assert_eq!(config.control_rate, 10);
     for streams in [1, 100, 150] {
-        let adjusted = config.max_concurrent_streams(streams);
+        let adjusted = config.try_max_concurrent_streams(streams).unwrap();
         assert_eq!(adjusted.reset_burst(), (2 * streams).max(200));
         assert_eq!(adjusted.control_burst(), (10 * streams).max(1000));
         assert_eq!(adjusted.unread_limit(), (10 * streams).max(1000));
+    }
+}
+
+/// Nothing is made to fit: a value is taken as it is, or refused with the range.
+#[cfg(test)]
+#[test]
+fn a_setting_is_taken_or_refused_and_never_changed() {
+    type Set = fn(Config, u32) -> Result<Config, InvalidLimit>;
+    type Get = fn(&Config) -> u32;
+    let cases: [(Set, Get, Setting, u32, u32); 10] = [
+        (
+            Config::try_max_concurrent_streams,
+            Config::get_max_concurrent_streams,
+            Setting::ConcurrentStreams,
+            1,
+            u32::MAX,
+        ),
+        (
+            Config::try_stream_window,
+            Config::get_stream_window,
+            Setting::StreamWindow,
+            frame::INITIAL_WINDOW_SIZE,
+            MAX_WINDOW,
+        ),
+        (
+            Config::try_connection_window,
+            Config::get_connection_window,
+            Setting::ConnectionWindow,
+            frame::INITIAL_WINDOW_SIZE,
+            MAX_WINDOW,
+        ),
+        (
+            Config::try_max_frame_size,
+            Config::get_max_frame_size,
+            Setting::FrameSize,
+            16_384,
+            (1 << 24) - 1,
+        ),
+        (
+            Config::try_header_table_size,
+            Config::get_header_table_size,
+            Setting::HeaderTableSize,
+            0,
+            268_435_486,
+        ),
+        (
+            Config::try_encoder_table_size,
+            Config::get_encoder_table_size,
+            Setting::EncoderTableSize,
+            0,
+            268_435_486,
+        ),
+        (
+            Config::try_max_header_list_size,
+            Config::get_max_header_list_size,
+            Setting::HeaderListSize,
+            u32::try_from(HeaderField::new(b":status", b"200").size()).unwrap(),
+            1 << 24,
+        ),
+        (
+            Config::try_max_header_block,
+            Config::get_max_header_block,
+            Setting::HeaderBlock,
+            1,
+            u32::MAX,
+        ),
+        (
+            Config::try_max_unread_answers,
+            Config::get_max_unread_answers,
+            Setting::UnreadAnswers,
+            1,
+            u32::MAX,
+        ),
+        (
+            Config::try_max_output,
+            Config::get_max_output,
+            Setting::Output,
+            10,
+            u32::MAX,
+        ),
+    ];
+    for (set, get, setting, min, max) in cases {
+        for n in [min, max] {
+            assert_eq!(get(&set(Config::new(), n).unwrap()), n, "{setting}");
+        }
+        let outside = [min.checked_sub(1), max.checked_add(1)];
+        for supplied in outside.into_iter().flatten() {
+            let error = set(Config::new(), supplied).unwrap_err();
+            let (min, max) = (u64::from(min), u64::from(max));
+            assert_eq!((error.setting, error.min, error.max), (setting, min, max));
+            assert_eq!(error.supplied, u64::from(supplied));
+        }
     }
 }
 
@@ -817,7 +960,8 @@ pub enum Event<'a> {
     /// a request, which the connection has reset before any [`Event::Request`].
     /// Nothing is left to be done for it. On a client it is a response head or
     /// trailers, and the request may well have been processed; its
-    /// [`Event::Reset`] follows, except after [`Rejection::TooManyInterim`].
+    /// [`Event::Reset`] follows, except where there were too many informational
+    /// responses ([`LimitKind::Interim`](crate::LimitKind::Interim)).
     Rejected {
         /// The stream.
         stream: StreamId,
@@ -1607,7 +1751,7 @@ impl<R: Role> Connection<R> {
     /// Lets go of every buffer that holds nothing and has room for more than
     /// `retained_bytes`, for a connection that is quiet. The decoded field
     /// section goes if its limit
-    /// ([`max_header_list_size`](Config::max_header_list_size)) is over that.
+    /// ([`max_header_list_size`](Config::try_max_header_list_size)) is over that.
     /// The HPACK tables stay: the peer mirrors them.
     pub fn shrink_idle_above(&mut self, retained_bytes: usize) {
         self.apply_consume();
@@ -2403,10 +2547,10 @@ impl<R: Role> Connection<R> {
                 let Some(b) = self.collecting.as_mut() else {
                     return Err(ConnErrorKind::Protocol(Violation::UnexpectedContinuation));
                 };
-                b.continuations = b.continuations.saturating_add(1);
-                if b.continuations > self.config.get_max_continuations() {
+                if b.continuations >= self.config.get_max_continuations() {
                     return Err(ConnErrorKind::ContinuationFlood);
                 }
+                b.continuations += 1;
                 let (stream, end_stream) = (b.stream, b.end_stream);
                 self.append_block(fragment)?;
                 if end_headers {
@@ -2905,7 +3049,7 @@ impl<R: Role> Connection<R> {
     }
 
     /// Sends body or tunnel bytes up to the flow-control windows and
-    /// [`Config::max_output`]. Returns how many were taken. After a partial
+    /// [`Config::try_max_output`]. Returns how many were taken. After a partial
     /// write, [`Event::Writable`] signals when both windows and the output
     /// buffer have room. `end_stream` takes effect once every byte is taken.
     ///

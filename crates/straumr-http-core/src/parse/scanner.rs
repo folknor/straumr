@@ -8,7 +8,7 @@
 //! start of the head so it can be read back without copying.
 
 use crate::{
-    Limits, PeerError,
+    Limits, ParseError, PeerError,
     fields::is_trailer_forbidden,
     grammar::{field_text_run, field_value_error, is_ows, is_tchar},
     memchr::find_byte,
@@ -154,10 +154,13 @@ pub(crate) fn drop_forbidden_trailers(head: &[u8], fields: &mut Vec<Field>) {
 /// caller's slice (the stateless parsers, which allocate nothing), or
 /// nowhere (trailers that are validated and discarded).
 pub(crate) trait FieldSink {
-    fn put(&mut self, field: Field) -> Result<(), PeerError>;
+    /// Why a scan fails into this sink: over the message, or over the sink.
+    type Error: From<PeerError>;
+    fn put(&mut self, field: Field) -> Result<(), Self::Error>;
 }
 
 impl FieldSink for Vec<Field> {
+    type Error = PeerError;
     #[inline]
     fn put(&mut self, field: Field) -> Result<(), PeerError> {
         self.push(field);
@@ -169,13 +172,14 @@ impl FieldSink for Vec<Field> {
 pub(crate) struct Discard;
 
 impl FieldSink for Discard {
+    type Error = PeerError;
     #[inline]
     fn put(&mut self, _field: Field) -> Result<(), PeerError> {
         Ok(())
     }
 }
 
-/// Fills a caller's slice; a field that does not fit is `TooManyHeaders`.
+/// Fills a caller's slice. A field that does not fit is the caller's to deal with.
 pub(crate) struct SliceSink<'s> {
     slots: &'s mut [Field],
     len: usize,
@@ -193,12 +197,10 @@ impl<'s> SliceSink<'s> {
 }
 
 impl FieldSink for SliceSink<'_> {
+    type Error = ParseError;
     #[inline]
-    fn put(&mut self, field: Field) -> Result<(), PeerError> {
-        let slot = self
-            .slots
-            .get_mut(self.len)
-            .ok_or(PeerError::TooManyHeaders)?;
+    fn put(&mut self, field: Field) -> Result<(), ParseError> {
+        let slot = self.slots.get_mut(self.len).ok_or(ParseError::FewSlots)?;
         *slot = field;
         self.len += 1;
         Ok(())
@@ -207,13 +209,9 @@ impl FieldSink for SliceSink<'_> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HeadKind {
-    /// A head that has a budget as a whole: a request's, and in the opening of
-    /// another protocol a response's too.
-    Bounded,
-    /// A client's response head. Its start line and its fields have budgets of
-    /// their own only.
-    #[cfg(any(test, feature = "client"))]
-    Response,
+    /// The start line and the fields of a request or a response, which have a budget
+    /// as a whole too.
+    Head,
     Trailer,
 }
 
@@ -239,7 +237,7 @@ pub(crate) fn find_line(
     line_start: usize,
     scan: &mut usize,
     budget: usize,
-    too_long: PeerError,
+    too_long: impl FnOnce() -> PeerError,
 ) -> Result<Option<usize>, PeerError> {
     let limit = line_start.saturating_add(budget);
     let from = (*scan).max(line_start);
@@ -254,7 +252,7 @@ pub(crate) fn find_line(
             }
             Ok(Some(lf - 1))
         }
-        None if msg.len() >= limit => Err(too_long),
+        None if msg.len() >= limit => Err(too_long()),
         None => {
             *scan = msg.len();
             Ok(None)
@@ -321,6 +319,9 @@ impl HeadScanner {
         }
     }
 }
+
+/// What a line over its budget is refused with.
+type Over = fn(&Limits) -> PeerError;
 
 /// The line-by-line state of a head scan: where the search stopped and
 /// what has been counted. Shared by the connections and the stateless
@@ -409,18 +410,29 @@ impl LineScan {
         limits: &Limits,
         kind: HeadKind,
         sink: &mut S,
-    ) -> Result<Scan, PeerError> {
+    ) -> Result<Scan, S::Error> {
         if kind != HeadKind::Trailer
             && self.start_line.is_none()
             && !self.advance_start_line(msg, limits, kind)?
         {
             return Ok(Scan::Partial);
         }
-        let (section_bytes, section_fields) = if kind == HeadKind::Trailer {
-            (limits.max_trailer_bytes(), limits.max_trailer_fields())
-        } else {
-            (limits.max_header_bytes(), limits.max_headers())
-        };
+        let (section_bytes, over_section, section_fields, over_fields): (_, Over, _, Over) =
+            if kind == HeadKind::Trailer {
+                (
+                    limits.max_trailer_bytes(),
+                    Limits::over_trailer_bytes,
+                    limits.max_trailer_fields(),
+                    Limits::over_trailer_fields,
+                )
+            } else {
+                (
+                    limits.max_header_bytes(),
+                    Limits::over_header_bytes,
+                    limits.max_headers(),
+                    Limits::over_headers,
+                )
+            };
         loop {
             // One line may not exceed the field-line budget, nor what is
             // left of the section; whichever is smaller decides the error.
@@ -429,9 +441,9 @@ impl LineScan {
                 limits,
                 kind,
                 if limits.max_field_line() < section {
-                    (limits.max_field_line(), PeerError::FieldLineTooLong)
+                    (limits.max_field_line(), Limits::over_field_line)
                 } else {
-                    (section, PeerError::HeadersTooLarge)
+                    (section, over_section)
                 },
             );
             let start = self.line_start;
@@ -448,6 +460,7 @@ impl LineScan {
             let next = if let FieldScan::Complete(_, next) = seen {
                 next
             } else {
+                let too_long = || too_long(limits);
                 let Some(end) = find_line(msg, start, &mut self.scan, budget, too_long)? else {
                     return Ok(Scan::Partial);
                 };
@@ -461,10 +474,10 @@ impl LineScan {
             // the section, so the section as a whole fits the budget.
             let field_bytes = self.field_bytes + (next - start);
             if field_bytes + 2 > section_bytes {
-                return Err(PeerError::HeadersTooLarge);
+                return Err(over_section(limits).into());
             }
             if self.count >= section_fields {
-                return Err(PeerError::TooManyHeaders);
+                return Err(over_fields(limits).into());
             }
             let field = if let FieldScan::Complete(field, _) = seen {
                 field
@@ -490,9 +503,10 @@ impl LineScan {
             kind,
             (
                 limits.max_start_line().saturating_sub(self.skipped),
-                PeerError::StartLineTooLong,
+                Limits::over_start_line,
             ),
         );
+        let too_long = || too_long(limits);
         let Some(end) = find_line(msg, 0, &mut self.scan, budget, too_long)? else {
             return Ok(false);
         };
@@ -515,21 +529,16 @@ impl LineScan {
         self.line_start = next;
     }
 
-    /// The line budget `own`, or what is left of the budget of a bounded head
+    /// The line budget `own`, or what is left of the budget of a head
     /// as a whole when that is smaller. The empty lines before the head use
     /// that up too. A separate line limit wins a tie.
     #[inline]
-    fn within_head(
-        &self,
-        limits: &Limits,
-        kind: HeadKind,
-        own: (usize, PeerError),
-    ) -> (usize, PeerError) {
-        if kind == HeadKind::Bounded {
+    fn within_head(&self, limits: &Limits, kind: HeadKind, own: (usize, Over)) -> (usize, Over) {
+        if kind == HeadKind::Head {
             let used = self.skipped + self.line_start;
             let left = limits.max_head_bytes().saturating_sub(used);
             if left < own.0 {
-                return (left, PeerError::HeadersTooLarge);
+                return (left, Limits::over_head);
             }
         }
         own
@@ -538,7 +547,8 @@ impl LineScan {
 
 /// Incremental HTTP/1 head parser for protocol upgrades. The caller
 /// appends to the same buffer until completion and starts a new parser for
-/// the next head. Obsolete folding is an error. Empty lines before a request
+/// the next head. A buffer that is shorter than the last one is another, and is
+/// read from its start. Obsolete folding is an error. Empty lines before a request
 /// are skipped, as every server here does (RFC 9112 section 2.2); before a
 /// response they are an error.
 ///
@@ -547,6 +557,11 @@ impl LineScan {
 /// message and for the request method that call names, and never what follows
 /// it.
 ///
+/// `max_bytes` is what is left of a budget for the head, so it can be any
+/// number, and none is refused as such. Less than what has been scanned already
+/// refuses the call, and not the head. One line and the fields together may have at
+/// most 16 MiB each, whatever is left.
+///
 /// A bare CR is refused as soon as the byte after it arrives, so a line that
 /// breaks more than one rule can be refused as [`PeerError::BareCr`] when it
 /// comes in pieces and by the first rule it broke when it comes whole.
@@ -554,6 +569,8 @@ impl LineScan {
 pub struct UpgradeHeadScan {
     lines: LineScan,
     fields: UpgradeFields,
+    /// The length of the buffer the last call had.
+    seen: usize,
     /// How the scan ended: the length of the complete head, without the empty
     /// lines before it, or why it was refused.
     outcome: Option<Result<usize, PeerError>>,
@@ -569,6 +586,7 @@ struct UpgradeFields {
 }
 
 impl FieldSink for UpgradeFields {
+    type Error = PeerError;
     fn put(&mut self, field: Field) -> Result<(), PeerError> {
         if let Some(slot) = self.inline.get_mut(self.len) {
             *slot = field;
@@ -628,10 +646,10 @@ impl UpgradeHeadScan {
         max_bytes: usize,
         method: crate::Method,
     ) -> Result<crate::Parsed<crate::ParsedResponse<'a>>, PeerError> {
+        self.follow(bytes)?;
         // Said of this reading only: the scan is that of either message, and
         // a request may have the line.
-        let refused = matches!(self.outcome, Some(Err(_)));
-        if !refused && bytes[..bytes.len().min(max_bytes)].starts_with(b"\r\n") {
+        if bytes[..bytes.len().min(max_bytes)].starts_with(b"\r\n") {
             return Err(PeerError::InvalidStartLine);
         }
         let Some((len, limits)) = self.scan(bytes, max_bytes)? else {
@@ -647,77 +665,50 @@ impl UpgradeHeadScan {
         Ok(crate::Parsed::Complete { head, len })
     }
 
+    /// Takes note of the buffer, and starts over if it is not the last one grown.
+    fn follow(&mut self, bytes: &[u8]) -> Result<(), PeerError> {
+        if let Some(Err(e)) = self.outcome {
+            return Err(e);
+        }
+        if bytes.len() < self.seen {
+            *self = Self::default();
+        }
+        self.seen = bytes.len();
+        Ok(())
+    }
+
     fn scan(
         &mut self,
         bytes: &[u8],
         max_bytes: usize,
     ) -> Result<Option<(usize, Limits)>, PeerError> {
-        if let Some(Err(e)) = self.outcome {
-            return Err(e);
+        self.follow(bytes)?;
+        let limits = Limits::head_left(max_bytes);
+        if max_bytes < self.lines.skipped + self.lines.scan {
+            return Err(limits.over_head());
         }
-        let result = self.scan_lines(bytes, max_bytes);
-        // A later call with too little input or budget for a complete head
-        // fails without undoing it.
-        if self.outcome.is_none() {
-            self.outcome = result.map(|done| done.map(|(len, _)| len)).transpose();
-        }
-        result
-    }
-
-    fn scan_lines(
-        &mut self,
-        bytes: &[u8],
-        max_bytes: usize,
-    ) -> Result<Option<(usize, Limits)>, PeerError> {
-        if max_bytes == 0 || bytes.len().min(max_bytes) < self.lines.skipped + self.lines.scan {
-            return Err(PeerError::HeadersTooLarge);
-        }
-        // The request parser has room for the HTTP/2 preface. An upgrade
-        // caller can specify a smaller budget, enforced by the input slice.
-        let parser_budget = max_bytes.clamp(crate::H2_PREFACE.len(), crate::limits::HARD_CAP);
-        let limits = Limits::new()
-            .with_max_body(crate::BodyLimit(u64::MAX))
-            .try_with_max_start_line(parser_budget)
-            .and_then(|limits| limits.try_with_max_header_bytes(parser_budget))
-            .and_then(|limits| limits.try_with_max_field_line(parser_budget))
-            .and_then(|limits| {
-                limits.try_with_max_headers(max_bytes.min(crate::limits::MAX_FIELDS))
-            })
-            .and_then(|limits| {
-                limits.try_with_max_head_bytes(
-                    max_bytes.clamp(crate::H2_PREFACE.len(), 2 * crate::limits::HARD_CAP),
-                )
-            })
-            .map_err(|_| PeerError::HeadersTooLarge)?;
         if let Some(Ok(len)) = self.outcome {
             return Ok(Some((len, limits)));
         }
-        let at_budget = bytes.len() >= max_bytes;
-        let bytes = &bytes[..bytes.len().min(max_bytes)];
-        let empty = &bytes[self.lines.skipped..];
-        let msg = &empty[self.lines.skip_empty_lines(empty, &limits)..];
+        let result = self.scan_lines(bytes, &limits);
+        self.outcome = result.transpose();
+        Ok(result?.map(|len| (len, limits)))
+    }
+
+    fn scan_lines(&mut self, bytes: &[u8], limits: &Limits) -> Result<Option<usize>, PeerError> {
+        let rest = &bytes[self.lines.skipped..];
+        let msg = &rest[self.lines.skip_empty_lines(rest, limits)..];
         let from = self.lines.scan.saturating_sub(1);
-        match self
-            .lines
-            .advance(msg, &limits, HeadKind::Bounded, &mut self.fields)?
-        {
-            Scan::Done(len) => Ok(Some((len, limits))),
-            Scan::Partial => {
-                // Refuse a bare CR as soon as its following byte arrives.
-                if msg
-                    .get(from..self.lines.scan)
-                    .unwrap_or_default()
-                    .windows(2)
-                    .any(|w| w[0] == b'\r' && w[1] != b'\n')
-                {
-                    return Err(PeerError::BareCr);
-                }
-                if at_budget {
-                    return Err(PeerError::HeadersTooLarge);
-                }
-                Ok(None)
+        let head = HeadKind::Head;
+        let Scan::Done(len) = self.lines.advance(msg, limits, head, &mut self.fields)? else {
+            // Refuse a bare CR as soon as its following byte arrives.
+            let new = msg.get(from..self.lines.scan).unwrap_or_default();
+            if new.windows(2).any(|w| w[0] == b'\r' && w[1] != b'\n') {
+                return Err(PeerError::BareCr);
             }
-        }
+            return Ok(None);
+        };
+        Ok(Some(len))
     }
 }
 
@@ -751,7 +742,7 @@ fn test_upgrade_scanner_respects_a_budget_below_the_h2_preface_size() {
     let mut scan = UpgradeHeadScan::default();
     assert_eq!(
         scan.scan(wire, boundary - 1),
-        Err(PeerError::HeadersTooLarge)
+        Err(Limits::head_left(boundary - 1).over_head())
     );
 }
 
@@ -902,7 +893,9 @@ mod tests {
     /// `input`.
     fn read_line(input: &[u8]) -> Result<Option<(Field, usize)>, PeerError> {
         let mut scan = 0;
-        let end = find_line(input, 0, &mut scan, usize::MAX, PeerError::HeadersTooLarge)?;
+        let end = find_line(input, 0, &mut scan, usize::MAX, || {
+            Limits::new().over_head()
+        })?;
         let seen = field_line(input, 0);
         let Some(end) = end else {
             assert!(!matches!(seen, FieldScan::Complete(..)), "{input:?}");
@@ -1025,10 +1018,10 @@ mod tests {
         let limits = Limits::new().try_with_max_field_line(6).unwrap();
         for (line, error) in [
             (&b"A: 1\r\n"[..], None),
-            (b"A: 12\r\n", Some(PeerError::FieldLineTooLong)),
-            (b"A: 123\n", Some(PeerError::FieldLineTooLong)),
-            (b"A: 12\r", Some(PeerError::FieldLineTooLong)),
-            (b"A: \x001\r\n", Some(PeerError::FieldLineTooLong)),
+            (b"A: 12\r\n", Some(limits.over_field_line())),
+            (b"A: 123\n", Some(limits.over_field_line())),
+            (b"A: 12\r", Some(limits.over_field_line())),
+            (b"A: \x001\r\n", Some(limits.over_field_line())),
         ] {
             for first in 0..=line.len() {
                 let mut s = HeadScanner::new();
@@ -1050,7 +1043,7 @@ mod tests {
             (
                 &b"\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n"[..],
                 30,
-                PeerError::HeadersTooLarge,
+                Limits::head_left(30).over_head(),
             ),
             (
                 b"GET /\r HTTP/1.1\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n",
@@ -1070,7 +1063,7 @@ mod tests {
             (
                 b"GET / HTTP/1.1\r\nHost: a\r\nX: a",
                 28,
-                PeerError::HeadersTooLarge,
+                Limits::head_left(28).over_head(),
             ),
             (
                 b"GET / HTTP/1.1\r\n\r\nHost: a\r\n\r\n",
@@ -1095,8 +1088,68 @@ mod tests {
             // Too small a budget now refuses this call, not the head.
             assert_eq!(
                 state.request(wire, 26).unwrap_err(),
-                PeerError::HeadersTooLarge
+                Limits::head_left(26).over_head()
             );
+        }
+    }
+
+    /// A shorter buffer is another one: nothing that was read in the last counts.
+    #[test]
+    fn test_upgrade_scanner_starts_over_with_a_shorter_buffer() {
+        const LONG: &[u8] = b"\r\nGET /long HTTP/1.1\r\nHost: a\r\nX: 1\r\n\r\nbehind it";
+        const SHORT: &[u8] = b"GET /b HTTP/1.1\r\nHost: b\r\n\r\n";
+        for first in SHORT.len() + 1..=LONG.len() {
+            for second in 0..=SHORT.len() {
+                let mut state = UpgradeHeadScan::default();
+                let _ = state.request(&LONG[..first], 99).unwrap();
+                let read = state.request(&SHORT[..second], 99).unwrap();
+                assert_eq!(matches!(read, crate::Parsed::Partial), second < SHORT.len());
+                let Ok(crate::Parsed::Complete { head, len }) = state.request(SHORT, 99) else {
+                    panic!("a valid head, {first} {second}");
+                };
+                assert_eq!((head.view().path(), len), ("/b", SHORT.len()));
+                assert_eq!(head.view().headers().len(), 1);
+            }
+        }
+    }
+
+    /// What is left can be less than what was read, and more again.
+    #[test]
+    fn test_upgrade_scanner_forgets_a_budget_below_what_was_read() {
+        let wire = b"\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n";
+        let mut state = UpgradeHeadScan::default();
+        assert!(matches!(
+            state.request(&wire[..20], 99),
+            Ok(crate::Parsed::Partial)
+        ));
+        for max in [0, 1, 19] {
+            assert_eq!(
+                state.request(&wire[..20], max).unwrap_err(),
+                Limits::head_left(max).over_head()
+            );
+        }
+        assert!(matches!(
+            state.request(wire, wire.len()),
+            Ok(crate::Parsed::Complete { len, .. }) if len == wire.len()
+        ));
+    }
+
+    /// The budget of the whole head is that of a response as well.
+    #[cfg(feature = "client")]
+    #[test]
+    fn test_a_response_head_is_held_to_the_budget_of_the_whole() {
+        let wire = b"HTTP/1.1 200 OK\r\nX: 1\r\n\r\n";
+        let mut slots = [crate::FieldSpan::default(); 1];
+        for (max, fits) in [(wire.len(), true), (wire.len() - 1, false)] {
+            let limits = Limits::new().try_with_max_head_bytes(max).unwrap();
+            let over = (!fits).then(|| limits.over_head());
+            let read = crate::parse_response_head(wire, &limits, crate::Method::GET, &mut slots);
+            assert_eq!(read.err(), over.map(crate::ParseError::Peer));
+            let mut conn = crate::ClientConn::with_limits(limits);
+            let get = crate::Request::get("/").header("host", "a");
+            conn.send_request(&get, &mut Vec::new()).unwrap();
+            assert_eq!(conn.feed(wire), wire.len());
+            assert_eq!(conn.poll().err(), over);
         }
     }
 
@@ -1141,11 +1194,11 @@ mod tests {
         };
         for head in heads {
             let mut whole = HeadScanner::new();
-            let whole_result = whole.advance(head, &Limits::new(), HeadKind::Bounded, true);
+            let whole_result = whole.advance(head, &Limits::new(), HeadKind::Head, true);
             let mut split = HeadScanner::new();
             let mut split_result = Ok(Scan::Partial);
             for end in 1..=head.len() {
-                split_result = split.advance(&head[..end], &Limits::new(), HeadKind::Bounded, true);
+                split_result = split.advance(&head[..end], &Limits::new(), HeadKind::Head, true);
                 if !matches!(split_result, Ok(Scan::Partial)) {
                     break;
                 }
@@ -1172,14 +1225,14 @@ mod tests {
         SEARCH_BYTES.with(|count| count.set(0));
         for end in 1..msg.len() {
             assert!(matches!(
-                s.advance(&msg[..end], &Limits::new(), HeadKind::Bounded, true),
+                s.advance(&msg[..end], &Limits::new(), HeadKind::Head, true),
                 Ok(Scan::Partial)
             ));
             // Only the newly arrived byte can enter the LF search.
             SEARCH_BYTES.with(|count| assert_eq!(count.get(), end));
         }
         assert!(matches!(
-            s.advance(&msg, &Limits::new(), HeadKind::Bounded, true),
+            s.advance(&msg, &Limits::new(), HeadKind::Head, true),
             Ok(Scan::Done(n)) if n == msg.len()
         ));
         assert_eq!(s.fields.len(), 1);
@@ -1211,16 +1264,14 @@ mod tests {
             ),
         ];
         for (msg, err) in cases {
-            assert_eq!(scan(msg, HeadKind::Bounded).err(), Some(*err), "{msg:?}");
+            assert_eq!(scan(msg, HeadKind::Head).err(), Some(*err), "{msg:?}");
         }
     }
 
     #[test]
     fn test_a_head_starts_with_its_start_line() {
-        for kind in [HeadKind::Bounded, HeadKind::Response] {
-            let error = scan(b"\r\nGET / HTTP/1.1\r\n\r\n", kind).err();
-            assert_eq!(error, Some(PeerError::InvalidStartLine));
-        }
+        let error = scan(b"\r\nGET / HTTP/1.1\r\n\r\n", HeadKind::Head).err();
+        assert_eq!(error, Some(PeerError::InvalidStartLine));
         // What is taken off before it is whole empty lines, once, and only
         // while there is no start line.
         let mut s = HeadScanner::new();
@@ -1233,7 +1284,7 @@ mod tests {
             (b"G\r\n", 0),
         ] {
             assert_eq!(s.skip_empty_lines(msg, &limits), empty, "{msg:?}");
-            let left = s.advance(&msg[empty..], &limits, HeadKind::Bounded, true);
+            let left = s.advance(&msg[empty..], &limits, HeadKind::Head, true);
             assert_eq!(left, Ok(Scan::Partial), "{msg:?}");
         }
         assert_eq!((s.start_line(), s.lines.skipped), (1, 6));
@@ -1261,7 +1312,7 @@ mod tests {
         for max in [whole - 2, whole - 1] {
             assert_eq!(
                 state.request(wire, max).unwrap_err(),
-                PeerError::HeadersTooLarge
+                Limits::head_left(max).over_head()
             );
         }
         assert!(matches!(
@@ -1271,7 +1322,7 @@ mod tests {
         let mut state = UpgradeHeadScan::default();
         assert_eq!(
             state.request(wire, whole - 1).unwrap_err(),
-            PeerError::HeadersTooLarge
+            Limits::head_left(whole - 1).over_head()
         );
         // A bare CR is refused at the next byte behind an empty line too.
         let mut state = UpgradeHeadScan::default();
@@ -1286,7 +1337,7 @@ mod tests {
         let mut state = UpgradeHeadScan::default();
         assert_eq!(
             state.request(b"\r\n", 1).unwrap_err(),
-            PeerError::HeadersTooLarge
+            Limits::head_left(1).over_head()
         );
     }
 
@@ -1314,7 +1365,7 @@ mod tests {
         for (bytes, max) in [(&b"\r"[..], 1), (b"\r\n", 99)] {
             assert_eq!(
                 state.response(bytes, max, Method::GET).unwrap_err(),
-                PeerError::HeadersTooLarge
+                Limits::head_left(1).over_head()
             );
         }
         // The whole head has a budget, and it decides before a bare CR does.
@@ -1322,7 +1373,7 @@ mod tests {
             UpgradeHeadScan::default()
                 .response(b"HTTP/1.1 101 X\r\nX: abc\rZ", 24, Method::GET)
                 .unwrap_err(),
-            PeerError::HeadersTooLarge
+            Limits::head_left(24).over_head()
         );
     }
 
@@ -1342,9 +1393,21 @@ mod tests {
         let lines = "\r\n".repeat(12);
         for (start, whole, wire, at, answer) in [
             (16, 99, &lines[..14], 15, Ok(0)),
-            (16, 99, &lines[..16], 16, Err(PeerError::StartLineTooLong)),
+            (
+                16,
+                99,
+                &lines[..16],
+                16,
+                Err(limits(16, 99).over_start_line()),
+            ),
             (17, 99, &lines[..16], 17, Ok(0)),
-            (17, 99, &lines[..17], 17, Err(PeerError::StartLineTooLong)),
+            (
+                17,
+                99,
+                &lines[..17],
+                17,
+                Err(limits(17, 99).over_start_line()),
+            ),
             (
                 17,
                 99,
@@ -1352,15 +1415,15 @@ mod tests {
                 17,
                 Err(PeerError::BareLf),
             ),
-            (24, 24, &lines, 24, Err(PeerError::StartLineTooLong)),
-            (32, 24, &lines, 24, Err(PeerError::HeadersTooLarge)),
+            (24, 24, &lines, 24, Err(limits(24, 24).over_start_line())),
+            (32, 24, &lines, 24, Err(limits(32, 24).over_head())),
             (18, 99, &["\r\n", GET].concat(), 29, Ok(29)),
             (
                 17,
                 99,
                 &["\r\n", GET].concat(),
                 17,
-                Err(PeerError::StartLineTooLong),
+                Err(limits(17, 99).over_start_line()),
             ),
             (99, 29, &["\r\n", GET].concat(), 29, Ok(29)),
             (
@@ -1368,7 +1431,7 @@ mod tests {
                 28,
                 &["\r\n", GET].concat(),
                 28,
-                Err(PeerError::HeadersTooLarge),
+                Err(limits(99, 28).over_head()),
             ),
         ] {
             let (limits, wire) = (limits(start, whole), wire.as_bytes());
@@ -1382,7 +1445,7 @@ mod tests {
                 for end in ends {
                     pos += s.skip_empty_lines(&wire[pos..end], &limits);
                     let got = s
-                        .advance(&wire[pos..end], &limits, HeadKind::Bounded, true)
+                        .advance(&wire[pos..end], &limits, HeadKind::Head, true)
                         .map(|scan| match scan {
                             Scan::Done(len) => pos + len,
                             Scan::Partial => 0,
@@ -1403,21 +1466,21 @@ mod tests {
         // "GET / HTTP/1.1\r\n" is exactly 16 bytes.
         let mut s = HeadScanner::new();
         assert!(
-            s.advance(b"GET / HTTP/1.1\r\n\r\n", &limits, HeadKind::Bounded, true)
+            s.advance(b"GET / HTTP/1.1\r\n\r\n", &limits, HeadKind::Head, true)
                 .is_ok()
         );
         let mut s = HeadScanner::new();
         assert_eq!(
-            s.advance(b"GET /a HTTP/1.1\r\n\r\n", &limits, HeadKind::Bounded, true)
+            s.advance(b"GET /a HTTP/1.1\r\n\r\n", &limits, HeadKind::Head, true)
                 .err(),
-            Some(PeerError::StartLineTooLong)
+            Some(limits.over_start_line())
         );
         // Partial input already at the budget fails without waiting for LF.
         let mut s = HeadScanner::new();
         assert_eq!(
-            s.advance(b"GET /aaaaaaaaaaaa", &limits, HeadKind::Bounded, true)
+            s.advance(b"GET /aaaaaaaaaaaa", &limits, HeadKind::Head, true)
                 .err(),
-            Some(PeerError::StartLineTooLong)
+            Some(limits.over_start_line())
         );
 
         let limits = Limits::new().try_with_max_headers(1).unwrap();
@@ -1426,11 +1489,11 @@ mod tests {
             s.advance(
                 b"GET / HTTP/1.1\r\nA: 1\r\nB: 2\r\n\r\n",
                 &limits,
-                HeadKind::Bounded,
+                HeadKind::Head,
                 true
             )
             .err(),
-            Some(PeerError::TooManyHeaders)
+            Some(limits.over_headers())
         );
 
         // "A: 1\r\n" is 6 bytes; with 8 the final CRLF still fits.
@@ -1440,7 +1503,7 @@ mod tests {
             s.advance(
                 b"GET / HTTP/1.1\r\nA: 1\r\n\r\n",
                 &limits,
-                HeadKind::Bounded,
+                HeadKind::Head,
                 true
             )
             .is_ok()
@@ -1450,11 +1513,11 @@ mod tests {
             s.advance(
                 b"GET / HTTP/1.1\r\nA: 12\r\nB: 1\r\n\r\n",
                 &limits,
-                HeadKind::Bounded,
+                HeadKind::Head,
                 true
             )
             .err(),
-            Some(PeerError::HeadersTooLarge)
+            Some(limits.over_header_bytes())
         );
     }
 }

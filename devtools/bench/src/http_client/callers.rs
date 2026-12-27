@@ -76,7 +76,7 @@ impl Caller {
 fn configure(config: &mut Config, callers: usize, streams: usize, idle: usize) {
     config.max_connections_per_host = config.max_connections_per_host.max(callers);
     config.limits.connections = config.limits.connections.max(callers);
-    config.limits.h2_streams = streams;
+    config.limits.h2_streams = u32::try_from(streams).unwrap_or(u32::MAX);
     if let (Some(pool), Some(idle)) = (&mut config.idle_pool, NonZeroUsize::new(idle)) {
         pool.max_per_host = idle;
     }

@@ -8,8 +8,8 @@ mod common;
 
 use common::{Ev, Opts, drive_client_heads, drive_server};
 use straumr_http_core::{
-    BodyFraming, ClientConn, ClientEvent, ClientLeniency, Limits, PeerError, Request, Response,
-    ServerConn, ServerEvent, UsageError,
+    BodyFraming, ClientConn, ClientEvent, ClientLeniency, LimitKind, Limits, PeerError, Request,
+    Response, ServerConn, ServerEvent, UsageError,
 };
 
 /// A response's head fields, or the error, as a client with `lenient`
@@ -130,7 +130,7 @@ fn test_obs_fold_leniency_keeps_the_field_line_budget() {
     conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new())
         .unwrap();
     let _feed_result = conn.feed(b"HTTP/1.1 200 OK\r\nX: aaaaaa\r\n bbbbbbbb\r\n\r\n");
-    assert_eq!(conn.poll().unwrap_err(), PeerError::FieldLineTooLong);
+    assert_eq!(conn.poll().unwrap_err().limit(), Some(LimitKind::FieldLine));
 }
 
 /// Requests are never parsed leniently: the server refuses every fold.

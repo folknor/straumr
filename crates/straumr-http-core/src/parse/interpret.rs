@@ -178,7 +178,7 @@ fn body_framing(
         return Ok(BodyFraming::Chunked);
     }
     match facts.content_length {
-        Some(n) if n > limits.max_body().0 => Err(PeerError::BodyTooLarge),
+        Some(n) if n > limits.max_body().0 => Err(limits.max_body().exceeded()),
         Some(0) => Ok(BodyFraming::None),
         Some(n) => Ok(BodyFraming::Length(n)),
         None if response.is_some() => Ok(BodyFraming::UntilClose),

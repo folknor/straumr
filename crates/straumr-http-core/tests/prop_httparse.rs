@@ -163,10 +163,7 @@ fn stricter_reason(e: PeerError, head: &Head) -> Option<&'static str> {
             "obs-fold and whitespace before the first field refused (RFC 9112 5.2, 2.2)"
         }
         PeerError::WhitespaceBeforeColon => "whitespace before the colon (RFC 9112 5.1 MUST)",
-        PeerError::BodyTooLarge => "declared body above max_body, refused at the head",
-        PeerError::StartLineTooLong | PeerError::HeadersTooLarge | PeerError::TooManyHeaders => {
-            "configured budgets"
-        }
+        PeerError::OverLimit(_) => "configured budgets, and a declared body above max_body",
         _ => return None,
     })
 }

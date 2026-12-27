@@ -152,9 +152,8 @@ impl ChunkedDecoder {
     ///
     /// Every chunk error of the connections: [`PeerError::InvalidChunkSize`],
     /// [`PeerError::InvalidChunkExtension`],
-    /// [`PeerError::InvalidChunkTerminator`], [`PeerError::ChunkLineTooLong`],
-    /// [`PeerError::ChunkExtensionsTooLarge`], [`PeerError::BareLf`],
-    /// [`PeerError::BodyTooLarge`]; the field errors of the trailer section;
+    /// [`PeerError::InvalidChunkTerminator`], [`PeerError::BareLf`],
+    /// [`PeerError::OverLimit`]; the field errors of the trailer section;
     /// [`PeerError::UnexpectedEof`] when `eof` comes before the end. After an
     /// error the body cannot be resynchronised: drop the connection.
     ///
@@ -331,12 +330,12 @@ mod tests {
         let limits = Limits::new().with_max_body(crate::BodyLimit(4));
         assert_eq!(
             run(b"5\r\nhello\r\n0\r\n\r\n", 64, &limits).err(),
-            Some(PeerError::BodyTooLarge)
+            Some(crate::BodyLimit(4).exceeded())
         );
         let limits = Limits::new().try_with_max_trailer_fields(1).unwrap();
         assert_eq!(
             run(b"0\r\nA: 1\r\nB: 2\r\n\r\n", 64, &limits).err(),
-            Some(PeerError::TooManyHeaders)
+            Some(limits.over_trailer_fields())
         );
     }
 

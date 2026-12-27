@@ -5,8 +5,8 @@ use super::{
     scanner::{Field, HeadKind, LineScan, Scan, SliceSink},
 };
 use crate::{
-    BodyFraming, FieldSpan, HeaderValues, Headers, Limits, ListElements, Method, PeerError,
-    Persistence, Span, Version,
+    BodyFraming, FieldSpan, HeaderValues, Headers, Limits, ListElements, Method, ParseError,
+    PeerError, Persistence, Span, Version,
     forward::{HopByHop, end_to_end},
     headers::{FieldBlock, find_header, header_values},
     raw::{Parsed, RawHead, head_len},
@@ -389,8 +389,7 @@ impl OwnedResponseHead {
     /// its line early is refused, and so is whitespace around a value.
     ///
     /// Nothing is added, and the reason phrase is empty. `fields` is asked for no
-    /// more once the start line and the header section are over their limits
-    /// together.
+    /// more once the head is over [`Limits::max_head_bytes`].
     ///
     /// # Errors
     ///
@@ -417,8 +416,7 @@ impl OwnedResponseHead {
         limits: &Limits,
     ) -> Result<Self, PeerError> {
         let line = format!("HTTP/1.1 {status} ");
-        let (block, start_line) =
-            parts::build(&[line.as_bytes()], fields, limits, HeadKind::Response)?;
+        let (block, start_line) = parts::build(&[line.as_bytes()], fields, limits)?;
         let info = ParsedResponse::interpret(
             &block.bytes,
             start_line,
@@ -459,8 +457,8 @@ impl fmt::Debug for OwnedResponseHead {
 /// # Errors
 ///
 /// Every response parse error `ClientConn::poll` can return for a head
-/// (`UnexpectedEof` aside), and [`PeerError::TooManyHeaders`] when the head
-/// has more fields than `fields` holds.
+/// (`UnexpectedEof` aside), and [`ParseError::FewSlots`] if `fields` is too short for
+/// a head that is within `limits`.
 ///
 /// # Examples
 ///
@@ -482,10 +480,10 @@ pub fn parse_response_head<'a>(
     limits: &Limits,
     request_method: Method,
     fields: &'a mut [FieldSpan],
-) -> Result<Parsed<ParsedResponse<'a>>, PeerError> {
+) -> Result<Parsed<ParsedResponse<'a>>, ParseError> {
     let mut lines = LineScan::new();
     let mut sink = SliceSink::new(fields);
-    let len = match lines.advance(input, limits, HeadKind::Response, &mut sink)? {
+    let len = match lines.advance(input, limits, HeadKind::Head, &mut sink)? {
         Scan::Partial => return Ok(Parsed::Partial),
         Scan::Done(len) => len,
     };
@@ -527,7 +525,7 @@ mod tests {
         msg.extend_from_slice(b"\r\nContent-Length: 0\r\n\r\n");
         let mut lines = LineScan::new();
         let mut fields: Vec<Field> = Vec::new();
-        let Scan::Done(_) = lines.advance(&msg, &Limits::new(), HeadKind::Response, &mut fields)?
+        let Scan::Done(_) = lines.advance(&msg, &Limits::new(), HeadKind::Head, &mut fields)?
         else {
             panic!("incomplete");
         };
@@ -585,7 +583,8 @@ mod tests {
                 if codings == "gzip, chunked" {
                     assert!(matches!(result, Ok(Parsed::Complete { .. })));
                 } else {
-                    assert_eq!(result.unwrap_err(), PeerError::InvalidTransferEncoding);
+                    let error = ParseError::Peer(PeerError::InvalidTransferEncoding);
+                    assert_eq!(result.unwrap_err(), error);
                 }
             }
         }
@@ -606,13 +605,13 @@ mod tests {
             );
             assert_eq!(
                 parse_response_head(msg.as_bytes(), &limits, method, &mut fields).err(),
-                Some(PeerError::ConflictingFraming)
+                Some(ParseError::Peer(PeerError::ConflictingFraming))
             );
         }
         let msg = b"HTTP/1.1 204 Empty\r\nTransfer-Encoding: chunked\r\n\r\n";
         assert_eq!(
             parse_response_head(msg, &limits, Method::GET, &mut fields).err(),
-            Some(PeerError::InvalidTransferEncoding)
+            Some(ParseError::Peer(PeerError::InvalidTransferEncoding))
         );
         let msg = b"HTTP/1.1 204 Empty\r\nContent-Length: 9\r\n\r\nnext";
         let Parsed::Complete { head, len } =
@@ -651,7 +650,7 @@ mod tests {
     }
 
     /// What is built is what the parser reads from the same text, or refuses, with
-    /// the limits of a response: the one on a whole head is for requests.
+    /// the same limits.
     #[test]
     fn a_built_head_is_the_one_the_wire_gives() {
         let small = Limits::new()
@@ -699,7 +698,10 @@ mod tests {
                                         assert_eq!(built.reason(), "");
                                     }
                                     (built, parsed) => {
-                                        assert_eq!(built.unwrap_err(), parsed.unwrap_err());
+                                        assert_eq!(
+                                            ParseError::Peer(built.unwrap_err()),
+                                            parsed.unwrap_err()
+                                        );
                                     }
                                 }
                             }
@@ -726,7 +728,7 @@ mod tests {
         let endless = std::iter::repeat(("a", &b"1"[..]));
         let built =
             OwnedResponseHead::build(Method::GET, crate::status::OK, endless, &Limits::ceilings());
-        assert_eq!(built.unwrap_err(), PeerError::TooManyHeaders);
+        assert_eq!(built.unwrap_err(), Limits::ceilings().over_headers());
     }
 
     #[test]
@@ -760,7 +762,7 @@ mod tests {
                 &mut fields
             )
             .err(),
-            Some(PeerError::InvalidStartLine)
+            Some(ParseError::Peer(PeerError::InvalidStartLine))
         );
         let mut fields = [FieldSpan::default(); 4];
         assert!(matches!(

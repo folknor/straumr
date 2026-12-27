@@ -614,8 +614,9 @@ tunnel (`CONNECT` or SOCKS) and never speak TLS to the origin.
 Each tunnel handshake can read 128 KiB by default, including reconnections.
 A new handshake for another SOCKS address gets a fresh budget. For CONNECT,
 each response head gets 16 KiB by default and the initial request counts
-toward the default six requests. Raising the head budget leaves the HTTP
-field count ceiling and the chunk and trailer limits on 407 bodies in place.
+toward the default six requests. Raising the head budget leaves the
+chunk and trailer limits on 407 bodies in place. Lowering it below one of them
+lowers that as well.
 These limits do not apply to forwarded HTTP responses.
 
 `HttpConnector` (for `straumr-http`) defaults to `CONNECT` even for plain

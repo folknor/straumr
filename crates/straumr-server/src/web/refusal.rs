@@ -15,7 +15,7 @@ pub enum Refusal {
     /// A place under a [`Concurrency`](super::Concurrency) limit.
     Place(NoPlace),
     /// Streams of its HTTP/2 connection. The client has not opened more than
-    /// [`max_concurrent_streams`](super::Http2::max_concurrent_streams), but work goes on
+    /// [`max_concurrent_streams`](super::Http2::try_max_concurrent_streams), but work goes on
     /// for some that it has cancelled.
     Streams,
 }

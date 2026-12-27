@@ -125,7 +125,10 @@ fn a_built_request_is_refused_for_what_a_server_refuses() {
         };
         request.body("").err()
     };
-    assert_eq!(with(None), refused(PeerError::FieldLineTooLong));
+    let Some(UsageError::InvalidRequest(PeerError::OverLimit(over))) = with(None) else {
+        panic!("{:?}", with(None));
+    };
+    assert_eq!(over.limit(), straumr_server::LimitKind::FieldLine);
     let wide = Limits::new().try_with_max_field_line(10_000).unwrap();
     assert_eq!(with(Some(wide)), None);
 }

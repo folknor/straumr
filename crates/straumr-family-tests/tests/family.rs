@@ -517,7 +517,7 @@ fn websocket_request_corpus_agrees_at_the_http_handoff() {
             }
             (Err(a), Err(b)) => {
                 assert!(!valid_http, "{text:?}");
-                assert_eq!(a, b);
+                assert_eq!(a, straumr_http_core::ParseError::Peer(b));
                 assert!(standalone.is_err());
             }
             other => panic!("{text:?} {other:?}"),
@@ -664,7 +664,7 @@ fn websocket_response_corpus_matches_http_client_heads() {
             }
             (Err(a), Err(b)) => {
                 assert!(!valid_http, "{text:?}");
-                assert_eq!(a, b);
+                assert_eq!(a, straumr_http_core::ParseError::Peer(b));
                 assert!(standalone.is_err());
             }
             other => panic!("{text:?} {other:?}"),

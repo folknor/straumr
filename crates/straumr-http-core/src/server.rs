@@ -334,11 +334,11 @@ impl ServerConn {
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{PeerError, Limits, ServerConn};
+    /// use straumr_http_core::{BodyLimit, Limits, ServerConn};
     ///
-    /// let mut conn = ServerConn::with_limits(Limits::new().with_max_body(straumr_http_core::BodyLimit(4)));
+    /// let mut conn = ServerConn::with_limits(Limits::new().with_max_body(BodyLimit(4)));
     /// let _ = conn.feed(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\n");
-    /// assert_eq!(conn.poll().unwrap_err(), PeerError::BodyTooLarge);
+    /// assert_eq!(conn.poll().unwrap_err(), BodyLimit(4).exceeded());
     /// ```
     #[must_use]
     pub fn with_limits(limits: Limits) -> Self {
@@ -560,7 +560,7 @@ impl ServerConn {
         let msg = self.buf.from(start);
         let progress = self
             .scanner
-            .advance(msg, &self.limits, HeadKind::Bounded, true)
+            .advance(msg, &self.limits, HeadKind::Head, true)
             .map_err(|e| self.fail(e))?;
         let len = match progress {
             Scan::Partial if self.buf.is_eof() => {

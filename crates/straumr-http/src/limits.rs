@@ -142,7 +142,8 @@ pub struct ClientLimits {
     /// Default: 16.
     pub interim: u16,
     /// Size of one HTTP/2 response head, counting 32 bytes for each field
-    /// beside its name and value. At least 42, which `:status` alone takes.
+    /// beside its name and value. The range is that of
+    /// [`Config::try_max_header_list_size`](straumr_http_core::h2::conn::Config::try_max_header_list_size).
     /// Default: 64 KiB.
     pub h2_response_header_list_size: u32,
     /// Bytes of an HTTP/1.1 response body read before the caller asks for them.
@@ -152,7 +153,7 @@ pub struct ClientLimits {
     /// Requests at once on one HTTP/2 connection, if the peer allows as many,
     /// in 1..=2^32-1.
     /// Default: 32.
-    pub h2_streams: usize,
+    pub h2_streams: u32,
     /// Initial HTTP/2 receive windows, each in 65,535..=2^31-1.
     /// Default: 65,535 bytes.
     pub h2_stream_window: u32,

@@ -16,9 +16,9 @@
 //! property tests and the `obs_fold` fuzz target.
 
 use straumr_http_core::{
-    BodyFraming, BodyLimit, ChunkStep, ChunkedDecoder, FieldSpan, Limits, Method, Parsed,
-    PeerError, RawHead, Request, ServerConn, ServerEvent, UpgradeHeadScan, parse_request_head,
-    parse_response_head,
+    BodyFraming, BodyLimit, ChunkStep, ChunkedDecoder, FieldSpan, Limits, Method, ParseError,
+    Parsed, PeerError, RawHead, Request, ServerConn, ServerEvent, UpgradeHeadScan,
+    parse_request_head, parse_response_head,
 };
 
 use super::reference::{
@@ -114,6 +114,14 @@ fn roomy(len: usize) -> Limits {
         .with_max_body(BodyLimit(u64::MAX))
 }
 
+/// The fault of the peer, where the slice has a place for every field.
+fn fault(error: ParseError) -> PeerError {
+    match error {
+        ParseError::Peer(error) => error,
+        _ => panic!("a slot for each field"),
+    }
+}
+
 /// The longest section the budgets here have room for.
 pub const MAX_SECTION: usize = 32 * 1024;
 
@@ -139,10 +147,12 @@ fn check_heads(data: &[u8], section: &Section, said: &[NameValue], limits: &Limi
     const TUNNEL: &[u8] = b"HTTP/1.1 200 OK\r\n";
     let wire = [TUNNEL, data].concat();
     let right = expected(section, TUNNEL.len(), &[]);
-    let read = parse_response_head(&wire, limits, Method::CONNECT, &mut slots).map(|p| match p {
-        Parsed::Complete { head, len } => Some((ranges(&head.view().raw()), len)),
-        _ => None,
-    });
+    let read = parse_response_head(&wire, limits, Method::CONNECT, &mut slots)
+        .map_err(fault)
+        .map(|p| match p {
+            Parsed::Complete { head, len } => Some((ranges(&head.view().raw()), len)),
+            _ => None,
+        });
     assert_eq!(read, right, "response");
     check_upgrade("response", data, section, &right, |state, end| {
         state
@@ -156,10 +166,12 @@ fn check_heads(data: &[u8], section: &Section, said: &[NameValue], limits: &Limi
     const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\n";
     let wire = [REQUEST, data].concat();
     let mut right = expected(section, REQUEST.len(), &[(16..20, 22..23)]);
-    let read = parse_request_head(&wire, limits, &mut slots).map(|p| match p {
-        Parsed::Complete { head, len } => Some((ranges(&head.view().raw()), len)),
-        _ => None,
-    });
+    let read = parse_request_head(&wire, limits, &mut slots)
+        .map_err(fault)
+        .map(|p| match p {
+            Parsed::Complete { head, len } => Some((ranges(&head.view().raw()), len)),
+            _ => None,
+        });
     if !request_may_say(said) && right.is_ok() {
         let Err(error) = read else {
             panic!("request accepted: {read:?}");

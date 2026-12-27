@@ -200,12 +200,12 @@ fn a_failed_upload_cannot_park_a_new_reader() {
     let mut body = Incoming(Arc::clone(&mail));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(mail.state.open(true).unwrap());
-    let error = BodyError::Malformed(PeerError::BodyTooLarge);
+    let error = BodyError::from(crate::BodyLimit(1).exceeded());
     let _told = mail.state.fail(error);
     mail.stir();
     assert!(matches!(
         body.poll_feed(&mut cx, &mut [0], false),
-        Poll::Ready(Err(BodyError::Malformed(PeerError::BodyTooLarge)))
+        Poll::Ready(Err(BodyError::OverLimit(over))) if over.limit() == crate::LimitKind::Body
     ));
     assert!(!mail.look().wanted);
 }
@@ -363,7 +363,7 @@ fn a_431_also_needs_confirmation() {
     let mut conn = Conn::new(Start {
         app: &app,
         cfg: Config::default(),
-        http2: Http2::default().max_header_list_size(64),
+        http2: Http2::default().try_max_header_list_size(64).unwrap(),
         info: &info,
         whose: Whose::default(),
         threads: &threads,
@@ -428,7 +428,7 @@ fn a_body_that_has_failed_holds_no_shared_credit() {
     let mail = Mail::new(1, Arc::default(), state, Arc::clone(&clock), Duration::MAX);
     let _kept = Incoming(Arc::clone(&mail));
     assert!(mail.deliver(&[0; 10], false));
-    let error = BodyError::Malformed(PeerError::BodyTooLarge);
+    let error = BodyError::from(crate::BodyLimit(1).exceeded());
     let _told = mail.state.fail(error);
     mail.stir();
     assert_eq!(mail.look().dropped, 10);
@@ -526,8 +526,10 @@ fn a_window_opened_for_a_moment_does_not_renew_the_time() {
     let mut link = crate::web::drive::memory_link();
     let mut client = ClientConn::new(
         crate::h2::conn::Config::default()
-            .stream_window(65_535)
-            .connection_window(65_535),
+            .try_stream_window(65_535)
+            .unwrap()
+            .try_connection_window(65_535)
+            .unwrap(),
     );
     for _ in 0..2 {
         client.send_request(&parts(Method::GET), true).unwrap();
@@ -793,8 +795,11 @@ fn h2_reply_remains_busy_until_flushed() {
         cfg.transport.write_timeout = Duration::ZERO;
         let mut conn = conn(&app, cfg.clone(), &info, &threads, Instant::now());
         if oversized {
-            conn.engine =
-                ServerConn::new(crate::h2::conn::Config::default().max_header_list_size(64));
+            conn.engine = ServerConn::new(
+                crate::h2::conn::Config::default()
+                    .try_max_header_list_size(64)
+                    .unwrap(),
+            );
         }
         let mut client = ClientConn::new(crate::h2::conn::Config::default());
         client.send_request(&parts(Method::GET), true).unwrap();
@@ -1206,7 +1211,11 @@ fn h2_a_late_head_lets_an_open_request_finish() {
 }
 
 fn low_list_limit() -> ServerConn {
-    ServerConn::new(crate::h2::conn::Config::default().max_header_list_size(64))
+    ServerConn::new(
+        crate::h2::conn::Config::default()
+            .try_max_header_list_size(64)
+            .unwrap(),
+    )
 }
 /// Everything that has been said, as the client reads it: the statuses and resets.
 fn read(client: &mut ClientConn, mut wire: &[u8]) -> Vec<(u32, Result<u16, ErrorCode>)> {
@@ -1332,8 +1341,12 @@ fn h2_an_oversized_request_that_comes_late_is_refused() {
                 panic!("{event:?}");
             };
             let error = error.get_ref().unwrap().downcast_ref::<Http2Error>();
-            let reason = straumr_http_core::h2::conn::Rejection::HeadersTooLarge;
-            assert!(matches!(error, Some(Http2Error::Request(r)) if *r == reason));
+            let Some(Http2Error::Request(straumr_http_core::h2::conn::Rejection::OverLimit(over))) =
+                error
+            else {
+                panic!("{error:?}");
+            };
+            assert_eq!(over.limit(), crate::LimitKind::HeaderListSize);
         }
     }
 }
@@ -1439,7 +1452,11 @@ fn h2_an_oversized_request_of_an_unknown_method_gets_a_head_alone() {
     app.permissive_cors();
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
-    conn.engine = ServerConn::new(crate::h2::conn::Config::default().max_header_list_size(200));
+    conn.engine = ServerConn::new(
+        crate::h2::conn::Config::default()
+            .try_max_header_list_size(200)
+            .unwrap(),
+    );
     let mut link = Quiet(crate::web::drive::memory_link(), Vec::new());
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
     let method = Method::from_bytes(&[b'M'; 200]).unwrap();
@@ -1492,7 +1509,7 @@ fn h2_a_refused_upload_takes_no_room_while_the_answer_waits() {
             let mut cfg = clocked();
             cfg.exchange.limits = cfg.exchange.limits.with_max_body(BodyLimit(100_000));
             let mut conn = conn(&app, cfg.clone(), &info, &threads, hand::now());
-            let shared = Http2::default().connection_window(ROOM);
+            let shared = Http2::default().try_connection_window(ROOM).unwrap();
             conn.engine = ServerConn::new(shared.limits(cfg.exchange.limits));
             let (tx, events) = std::sync::mpsc::sync_channel(4);
             let sink = crate::EventSink::new(tx);
@@ -1661,7 +1678,10 @@ fn h2_an_adaptive_window_grows_with_an_upload() {
         let mut conn = Conn::new(Start {
             app: &app,
             cfg: clocked(),
-            http2: Http2::default().stream_window(65_535).adaptive_window(on),
+            http2: Http2::default()
+                .try_stream_window(65_535)
+                .unwrap()
+                .adaptive_window(on),
             info: &info,
             whose: Whose::default(),
             threads: &threads,
@@ -1695,8 +1715,10 @@ fn h2_an_adaptive_window_grows_with_an_upload() {
 fn listener_settings_preserve_dependent_engine_defaults() {
     let requests = crate::Limits::new().with_max_body(BodyLimit(123));
     let limits = Http2::default()
-        .max_concurrent_streams(321)
-        .max_header_list_size(100_000)
+        .try_max_concurrent_streams(321)
+        .unwrap()
+        .try_max_header_list_size(100_000)
+        .unwrap()
         .limits(requests);
     assert_eq!(limits.get_request_limits().max_body(), BodyLimit(123));
     assert_eq!(limits.get_max_header_block(), 100_000);

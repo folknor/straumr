@@ -562,8 +562,10 @@ fn test_ping_is_answered() {
 fn test_body_flow_control_and_release() {
     let (mut conn, mut reader) = open(
         Config::new()
-            .stream_window(65_535)
-            .connection_window(65_535),
+            .try_stream_window(65_535)
+            .unwrap()
+            .try_connection_window(65_535)
+            .unwrap(),
     );
     let mut c = Client::bare();
     c.post(1, &[]);
@@ -771,7 +773,7 @@ fn test_malformed_request_is_reset_without_reaching_the_application() {
 
 #[test]
 fn an_oversized_request_is_the_callers_to_answer_and_the_connection_goes_on() {
-    let (mut conn, mut reader) = open(Config::new().max_header_list_size(200));
+    let (mut conn, mut reader) = open(Config::new().try_max_header_list_size(200).unwrap());
     let big = vec![b'a'; 300];
     let mut fields: Vec<(Vec<u8>, Vec<u8>)> = request("GET", "/")
         .into_iter()
@@ -787,7 +789,7 @@ fn an_oversized_request_is_the_callers_to_answer_and_the_connection_goes_on() {
         [
             Ev::Oversized {
                 stream: 1,
-                reason: Rejection::HeadersTooLarge,
+                reason: Rejection::OverLimit(OverLimit::header_list(200)),
                 end: true
             },
             Ev::Request {
@@ -813,7 +815,7 @@ fn an_oversized_request_is_the_callers_to_answer_and_the_connection_goes_on() {
 
 #[test]
 fn test_stream_cap_refuses_and_keeps_hpack_in_step() {
-    let (mut conn, mut reader) = open(Config::new().max_concurrent_streams(1));
+    let (mut conn, mut reader) = open(Config::new().try_max_concurrent_streams(1).unwrap());
     let mut c = Client::bare();
     c.get(1, "/a");
     // Stream 3 is over the cap; its block adds "x-new: 1" to the table, and
@@ -1276,7 +1278,7 @@ fn test_close_with_a_code() {
 
 #[test]
 fn test_large_response_head_is_split_into_continuations() {
-    let (mut conn, mut reader) = open(Config::new().encoder_table_size(0));
+    let (mut conn, mut reader) = open(Config::new().try_encoder_table_size(0).unwrap());
     let _ = run(&mut conn, &Client::bare().get(1, "/").take());
     let big = vec![b'v'; 40_000];
     assert_eq!(
@@ -1301,8 +1303,10 @@ fn test_large_response_head_is_split_into_continuations() {
 fn test_padded_data_and_priority_frames() {
     let (mut conn, mut reader) = open(
         Config::new()
-            .stream_window(65_535)
-            .connection_window(65_535),
+            .try_stream_window(65_535)
+            .unwrap()
+            .try_connection_window(65_535)
+            .unwrap(),
     );
     let mut c = Client::bare();
     c.post(1, &[])
@@ -1478,7 +1482,7 @@ fn test_attack_header_block_too_large() {
         attack(Config::new()),
         [Ev::Error(ConnErrorKind::HeaderBlockTooLarge)]
     );
-    assert!(attack(Config::new().max_header_block(u32::MAX)).is_empty());
+    assert!(attack(Config::new().try_max_header_block(u32::MAX).unwrap()).is_empty());
 }
 
 #[test]
@@ -1502,7 +1506,9 @@ fn test_attack_hpack_bomb_is_oversized() {
         evs,
         [Ev::Oversized {
             stream: 1,
-            reason: Rejection::HeadersTooLarge,
+            reason: Rejection::OverLimit(OverLimit::header_list(
+                conn.config.get_max_header_list_size()
+            )),
             end: true
         }]
     );
@@ -1615,7 +1621,7 @@ fn test_attack_ping_without_reading() {
     let (evs, out) = attack(no_control);
     assert_eq!(evs, [Ev::Error(ConnErrorKind::OutputBacklog)]);
     assert!(out < 1100 * 17 + 100, "{out}");
-    let (evs, out) = attack(no_control.max_unread_answers(u32::MAX));
+    let (evs, out) = attack(no_control.try_max_unread_answers(u32::MAX).unwrap());
     assert!(evs.is_empty());
     assert!(out >= 5000 * 17);
 }
@@ -1686,7 +1692,7 @@ fn pp(urgency: u8, incremental: bool) -> PriorityParams {
 fn an_oversized_request_has_the_priority_that_is_known() {
     let big = [b'a'; 300];
     for updated in [false, true] {
-        let (mut conn, _) = open(Config::new().max_header_list_size(300));
+        let (mut conn, _) = open(Config::new().try_max_header_list_size(300).unwrap());
         let mut c = Client::bare();
         if updated {
             c.frame(&Frame::PriorityUpdate {
@@ -1788,7 +1794,7 @@ fn test_priority_update_for_a_push_stream_is_an_error() {
 
 #[test]
 fn test_pending_priority_updates_are_bounded() {
-    let (mut conn, _) = open(Config::new().max_concurrent_streams(2));
+    let (mut conn, _) = open(Config::new().try_max_concurrent_streams(2).unwrap());
     let mut c = Client::bare();
     for id in [101u32, 103, 105] {
         c.frame(&Frame::PriorityUpdate {
@@ -2135,7 +2141,7 @@ fn test_late_window_updates_after_a_close_are_not_a_flood() {
 #[test]
 fn an_answered_431_keeps_the_tables_in_step() {
     for end in [true, false] {
-        let (mut conn, mut reader) = open(Config::new().max_header_list_size(250));
+        let (mut conn, mut reader) = open(Config::new().try_max_header_list_size(250).unwrap());
         let mut c = Client::bare();
         let mut wire = vec![];
         let size = SettingId::HEADER_TABLE_SIZE;
@@ -2155,7 +2161,7 @@ fn an_answered_431_keeps_the_tables_in_step() {
                 evs,
                 [Ev::Oversized {
                     stream,
-                    reason: Rejection::HeadersTooLarge,
+                    reason: Rejection::OverLimit(OverLimit::header_list(250)),
                     end
                 }]
             );
@@ -2296,7 +2302,7 @@ fn test_each_request_event_lends_its_own_section() {
         .data(3, b"hi", true)
         .get(5, "/last");
     let wire = client.take();
-    let mut conn = ServerConn::new(Config::new().max_header_list_size(500));
+    let mut conn = ServerConn::new(Config::new().try_max_header_list_size(500).unwrap());
     assert_eq!(conn.feed(&wire), wire.len());
     let mut seen = vec![];
     while let Some(event) = conn.poll().unwrap() {
@@ -2333,7 +2339,7 @@ fn shutdown_during_partial_preface_keeps_reading_it() {
 
 #[test]
 fn drain_discards_whole_exchanges_above_the_cutoff() {
-    let (mut conn, mut reader) = open(Config::new().connection_window(65535));
+    let (mut conn, mut reader) = open(Config::new().try_connection_window(65535).unwrap());
     let mut c = Client::bare();
     run(&mut conn, &c.get(1, "/").take());
     conn.shutdown();
@@ -2359,7 +2365,7 @@ fn drain_discards_whole_exchanges_above_the_cutoff() {
 
 #[test]
 fn draining_output_wakes_a_partial_write() {
-    let (mut conn, mut reader) = open(Config::new().max_output(12));
+    let (mut conn, mut reader) = open(Config::new().try_max_output(12).unwrap());
     run(&mut conn, &Client::bare().get(1, "/").take());
     assert_eq!(
         conn.send_headers(sid(1), crate::status::OK, &[], false),
@@ -2381,7 +2387,7 @@ fn draining_output_wakes_a_partial_write() {
 #[test]
 fn an_increased_header_table_limit_takes_effect_on_ack() {
     for ack in [false, true] {
-        let (mut conn, _) = open(Config::new().header_table_size(8192));
+        let (mut conn, _) = open(Config::new().try_header_table_size(8192).unwrap());
         let mut c = Client::bare();
         if ack {
             c.frame(&Frame::Settings(Settings::ack()));
@@ -2408,7 +2414,7 @@ fn an_increased_header_table_limit_takes_effect_on_ack() {
 /// The output takes one byte at a time, and each stream has always more.
 #[test]
 fn a_stream_that_is_always_ready_leaves_the_others_their_turn() {
-    let (mut conn, mut reader) = open(Config::new().max_output(10));
+    let (mut conn, mut reader) = open(Config::new().try_max_output(10).unwrap());
     let mut c = Client::bare();
     run(&mut conn, &c.get(1, "/a").get(3, "/b").get(5, "/c").take());
     for id in [1, 3, 5] {
@@ -2524,7 +2530,7 @@ fn a_bad_priority_on_an_idle_stream_ends_the_connection() {
 
 #[test]
 fn data_on_its_way_when_its_stream_is_reset_is_no_flood() {
-    let (mut conn, _) = open(Config::new().stream_window(65_535));
+    let (mut conn, _) = open(Config::new().try_stream_window(65_535).unwrap());
     let mut c = Client::bare();
     run(&mut conn, &c.post(1, &[]).take());
     conn.reset(sid(1), ErrorCode::CANCEL);
@@ -2549,7 +2555,8 @@ fn data_on_its_way_when_its_stream_is_reset_is_no_flood() {
 fn an_answer_that_was_read_no_longer_counts() {
     let config = Config::new()
         .control_budget(u32::MAX, u32::MAX)
-        .max_unread_answers(2);
+        .try_max_unread_answers(2)
+        .unwrap();
     let (mut conn, _) = open(config);
     let ping = Client::bare()
         .frame(&Frame::Ping {
@@ -2611,7 +2618,7 @@ fn test_attack_requests_without_reading() {
 /// does the server.
 #[test]
 fn a_slot_is_free_once_the_client_can_know_it() {
-    let (mut conn, mut reader) = open(Config::new().max_concurrent_streams(1));
+    let (mut conn, mut reader) = open(Config::new().try_max_concurrent_streams(1).unwrap());
     let mut c = Client::bare();
     let refused = |stream| {
         [Ev::Rejected {
@@ -2655,7 +2662,7 @@ fn a_slot_is_free_once_the_client_can_know_it() {
 /// charged as a reset, and is no response completed.
 #[test]
 fn test_attack_oversized_requests() {
-    let (mut conn, _) = open(Config::new().max_header_list_size(50));
+    let (mut conn, _) = open(Config::new().try_max_header_list_size(50).unwrap());
     let mut c = Client::bare();
     let mut evs = vec![];
     for i in 0..1000u32 {
@@ -2675,8 +2682,10 @@ fn test_attack_oversized_requests() {
 #[test]
 fn bytes_that_are_let_go_of_leave_the_window_of_their_stream_alone() {
     let config = Config::new()
-        .stream_window(65_535)
-        .connection_window(65_535);
+        .try_stream_window(65_535)
+        .unwrap()
+        .try_connection_window(65_535)
+        .unwrap();
     let (mut conn, mut reader) = open(config);
     let mut c = Client::bare();
     c.post(1, &[]);
@@ -2702,8 +2711,10 @@ fn bytes_that_are_let_go_of_leave_the_window_of_their_stream_alone() {
 fn a_parked_body_counts_against_its_own_window_alone() {
     let window = |stream, inc| Out::Window { stream, inc };
     let config = Config::new()
-        .stream_window(65_535)
-        .connection_window(65_535);
+        .try_stream_window(65_535)
+        .unwrap()
+        .try_connection_window(65_535)
+        .unwrap();
     let block = [0; 16_384];
     let (mut conn, mut reader) = open(config);
     let mut c = Client::bare();
@@ -2770,7 +2781,6 @@ fn a_parked_body_counts_against_its_own_window_alone() {
 /// The error is that of HTTP/1.1, also if the list is too large to be kept.
 #[test]
 fn a_request_over_a_limit_of_http1_has_the_error_that_it_has_there() {
-    use crate::PeerError as Error;
     let limits = Limits::new()
         .try_with_max_start_line(64)
         .and_then(|l| l.try_with_max_header_bytes(400))
@@ -2780,51 +2790,51 @@ fn a_request_over_a_limit_of_http1_has_the_error_that_it_has_there() {
     let config = Config::new().request_limits(limits);
     let long = |n| format!("/{}", "p".repeat(n));
     let (large, huge) = ([b'v'; 300], [b'v'; 4000]);
-    let of = Rejection::OverLimit;
+    let of = fields::refusal;
     for (config, path, fields, want, status) in [
-        (config, long(100), vec![], of(Error::StartLineTooLong), 414),
+        (config, long(100), vec![], of(limits.over_start_line()), 414),
         // Both are too much, and there is no room for the path.
         (
             config,
             long(4000),
             vec![(&b"a"[..], &huge[..])],
-            of(Error::StartLineTooLong),
+            of(limits.over_start_line()),
             414,
         ),
         (
             config,
             long(100),
             vec![(b"a", &huge)],
-            of(Error::StartLineTooLong),
+            of(limits.over_start_line()),
             414,
         ),
         (
             config,
             long(1),
             vec![(b"a", &large)],
-            of(Error::FieldLineTooLong),
+            of(limits.over_field_line()),
             431,
         ),
         (
             config,
             long(1),
             vec![(b"a", &b""[..]); 4],
-            of(Error::TooManyHeaders),
+            of(limits.over_headers()),
             431,
         ),
         (
             config,
             long(1),
             vec![(b"a", &huge)],
-            Rejection::HeadersTooLarge,
+            Rejection::OverLimit(OverLimit::header_list(config.get_max_header_list_size())),
             431,
         ),
         // A short path that a lower limit of HTTP/2 has no room for.
         (
-            config.max_header_list_size(140),
+            config.try_max_header_list_size(140).unwrap(),
             long(1),
             vec![],
-            Rejection::HeadersTooLarge,
+            Rejection::OverLimit(OverLimit::header_list(140)),
             431,
         ),
     ] {
@@ -2878,7 +2888,7 @@ fn an_oversized_request_has_its_method() {
         (Some(b""), Err(malformed)),
     ] {
         for first in [true, false] {
-            let (mut conn, mut reader) = open(Config::new().max_header_list_size(100));
+            let (mut conn, mut reader) = open(Config::new().try_max_header_list_size(100).unwrap());
             let mut fields: Vec<(&[u8], &[u8])> = vec![(b":path", &big)];
             if let Some(method) = method {
                 fields.insert(usize::from(!first), (b":method", method));
@@ -2905,7 +2915,7 @@ fn an_oversized_request_has_its_method() {
         }
     }
     // The first counts, also if it is not kept.
-    let (mut conn, _) = open(Config::new().max_header_list_size(100));
+    let (mut conn, _) = open(Config::new().try_max_header_list_size(100).unwrap());
     let fields: [(&[u8], &[u8]); 3] = [(b":path", &big), (b":method", &long), (b":method", b"GET")];
     let wire = Client::bare().headers(1, &fields, true).take();
     assert_eq!(conn.feed(&wire), wire.len());
@@ -2921,7 +2931,7 @@ fn an_oversized_request_is_granted_nothing() {
         if !method.is_empty() {
             fields.insert(0, (b":method", method));
         }
-        let config = Config::new().max_header_list_size(200);
+        let config = Config::new().try_max_header_list_size(200).unwrap();
         let (mut conn, mut reader) = open(config.connect_protocol(true));
         let wire = Client::bare().headers(1, &fields, false).take();
         assert_eq!(run(&mut conn, &wire).len(), 1);
@@ -2947,8 +2957,10 @@ fn an_oversized_request_is_granted_nothing() {
 fn an_oversized_request_holds_its_slot() {
     for end in [true, false] {
         let config = Config::new()
-            .max_header_list_size(250)
-            .max_concurrent_streams(1);
+            .try_max_header_list_size(250)
+            .unwrap()
+            .try_max_concurrent_streams(1)
+            .unwrap();
         let (mut conn, mut reader) = open(config);
         let mut c = Client::bare();
         let big = [b'a'; 300];
@@ -2977,10 +2989,13 @@ fn an_oversized_request_holds_its_slot() {
 #[test]
 fn test_attack_data_without_reading() {
     let config = Config::new()
-        .stream_window(65_535)
-        .connection_window(65_535)
+        .try_stream_window(65_535)
+        .unwrap()
+        .try_connection_window(65_535)
+        .unwrap()
         .auto_release(true)
-        .max_unread_answers(10);
+        .try_max_unread_answers(10)
+        .unwrap();
     let upload = |reads: bool| {
         let (mut conn, _) = open(config);
         let mut c = Client::bare();
@@ -3007,7 +3022,7 @@ fn test_attack_data_without_reading() {
 /// more frames than there is credit for.
 #[test]
 fn data_on_its_way_beyond_the_final_goaway_is_no_flood() {
-    let (mut conn, _) = open(Config::new().connection_window(65_535));
+    let (mut conn, _) = open(Config::new().try_connection_window(65_535).unwrap());
     let mut c = Client::bare();
     run(&mut conn, &c.get(1, "/").take());
     conn.shutdown();
@@ -3063,7 +3078,7 @@ fn freed_credit_is_announced_while_other_streams_hold_the_window() {
 fn freed_credit_is_announced_to_a_stream_that_has_none_left() {
     let update = |inc| [Out::Window { stream: 1, inc }];
     for early in [false, true] {
-        let (mut conn, mut reader) = open(Config::new().stream_window(65_535));
+        let (mut conn, mut reader) = open(Config::new().try_stream_window(65_535).unwrap());
         let mut c = Client::bare();
         run(&mut conn, &c.post(1, &[]).take());
         for size in [16_384, 16_384, 16_384, 16_383] {
@@ -3259,7 +3274,7 @@ fn a_server_that_is_done_can_probe() {
 
 #[test]
 fn writable_accounts_for_other_streams_between_polls() {
-    let (mut conn, mut reader) = open(Config::new().max_output(10));
+    let (mut conn, mut reader) = open(Config::new().try_max_output(10).unwrap());
     run(&mut conn, &Client::bare().get(1, "/a").get(3, "/b").take());
     for id in [1, 3] {
         assert_eq!(
@@ -3283,7 +3298,7 @@ fn writable_accounts_for_other_streams_between_polls() {
 #[test]
 fn reset_responses_count_only_until_their_own_last_byte_is_written() {
     for end in [true, false] {
-        let (mut conn, _) = open(Config::new().max_unread_answers(2));
+        let (mut conn, _) = open(Config::new().try_max_unread_answers(2).unwrap());
         let mut c = Client::bare();
         run(&mut conn, &c.get(1, "/").take());
         assert_eq!(
@@ -3314,7 +3329,7 @@ fn reset_responses_count_only_until_their_own_last_byte_is_written() {
 
 #[test]
 fn a_reset_counts_unread_informational_responses() {
-    let (mut conn, _) = open(Config::new().max_unread_answers(1));
+    let (mut conn, _) = open(Config::new().try_max_unread_answers(1).unwrap());
     let mut c = Client::bare();
     run(&mut conn, &c.get(1, "/").take());
     assert_eq!(
@@ -3377,7 +3392,7 @@ fn an_early_response_closes_only_the_send_window() {
 
 #[test]
 fn oversized_trailers_keep_the_limit_in_the_reset() {
-    let (mut conn, mut reader) = open(Config::new().max_header_list_size(256));
+    let (mut conn, mut reader) = open(Config::new().try_max_header_list_size(256).unwrap());
     let mut c = Client::bare();
     c.post(1, &[])
         .headers(1, &[(b"x-big", &[b'a'; 300])], true)
@@ -3398,7 +3413,7 @@ fn oversized_trailers_keep_the_limit_in_the_reset() {
     let source = std::error::Error::source(cause).unwrap();
     assert_eq!(
         source.source().unwrap().downcast_ref::<Rejection>(),
-        Some(&Rejection::HeadersTooLarge)
+        Some(&Rejection::OverLimit(OverLimit::header_list(256)))
     );
     assert!(reader.read(&mut conn).contains(&Out::Rst {
         stream: 1,
@@ -3409,9 +3424,15 @@ fn oversized_trailers_keep_the_limit_in_the_reset() {
 #[test]
 fn a_refused_section_has_the_code_that_its_rejection_documents() {
     for (reason, code) in [
-        (Rejection::HeadersTooLarge, ErrorCode::PROTOCOL_ERROR),
+        (
+            Rejection::OverLimit(OverLimit::header_list(1)),
+            ErrorCode::PROTOCOL_ERROR,
+        ),
         (Rejection::TooManyStreams, ErrorCode::REFUSED_STREAM),
-        (Rejection::TooManyInterim, ErrorCode::CANCEL),
+        (
+            Rejection::OverLimit(OverLimit::interim(1)),
+            ErrorCode::CANCEL,
+        ),
     ] {
         assert_eq!(StreamError::Fields(reason).code(), code);
     }
@@ -3571,7 +3592,10 @@ fn work_pays_for_control_frames() {
         (c().headers(1, &[(b"x", &big)], false).take(), 0),
     ];
     for (i, (wire, paid)) in cases.iter().enumerate() {
-        let config = Config::new().max_header_list_size(200).control_budget(5, 2);
+        let config = Config::new()
+            .try_max_header_list_size(200)
+            .unwrap()
+            .control_budget(5, 2);
         let (mut conn, _) = open(config);
         assert!(run(&mut conn, &ping().repeat(5)).is_empty());
         assert!(!run(&mut conn, wire).is_empty());
@@ -3586,7 +3610,7 @@ fn work_pays_for_control_frames() {
 fn resets_in_a_row_are_allowed_up_to_the_burst() {
     for (config, burst) in [
         (Config::new(), 200),
-        (Config::new().max_concurrent_streams(300), 600),
+        (Config::new().try_max_concurrent_streams(300).unwrap(), 600),
         (Config::new().reset_budget(7, 4), 7),
     ] {
         assert!(rapid_reset(config, burst).is_empty());
@@ -3657,7 +3681,7 @@ const fn last_is(last: u32) -> Out {
 fn without_reset_credit_the_open_requests_go_on() {
     let big = [b'a'; 400];
     let oversized = |end| {
-        let reason = Rejection::HeadersTooLarge;
+        let reason = Rejection::OverLimit(OverLimit::header_list(300));
         let stream = 7;
         Ev::Oversized {
             stream,
@@ -3689,7 +3713,8 @@ fn without_reset_credit_the_open_requests_go_on() {
         (Err((&big[..], false)), false, oversized(false), None),
     ] {
         let config = Config::new()
-            .max_header_list_size(300)
+            .try_max_header_list_size(300)
+            .unwrap()
             .reset_budget(0, 4)
             .control_budget(3, 0);
         let (mut conn, mut reader) = open(config);
@@ -3846,7 +3871,10 @@ fn an_ack_confirms_the_output_before_its_ping() {
 /// What ends the connection goes before what only keeps it from going on.
 #[test]
 fn an_error_of_the_connection_is_all_that_is_told() {
-    let config = Config::new().reset_budget(0, 4).max_unread_answers(1);
+    let config = Config::new()
+        .reset_budget(0, 4)
+        .try_max_unread_answers(1)
+        .unwrap();
     let mut conn = ServerConn::new(config);
     let mut c = Client::new();
     // The acknowledgment of the settings is the one answer.
@@ -3898,7 +3926,12 @@ fn an_oversized_request_costs_one_reset() {
         }),
     ];
     for (i, (end, held, over)) in ways.into_iter().enumerate() {
-        let (mut conn, _) = open(Config::new().max_header_list_size(50).reset_budget(3, 4));
+        let (mut conn, _) = open(
+            Config::new()
+                .try_max_header_list_size(50)
+                .unwrap()
+                .reset_budget(3, 4),
+        );
         let mut c = Client::bare();
         let mut n = 0;
         loop {
@@ -3942,7 +3975,7 @@ fn updates_for_a_body_can_all_come_after_it() {
     )
     .unwrap();
     wire.wire.extend(update(0, 1 << 30));
-    let mut conn = ServerConn::new(Config::new().max_output(8 << 20));
+    let mut conn = ServerConn::new(Config::new().try_max_output(8 << 20).unwrap());
     let evs = run(&mut conn, &wire.get(1, "/big").take());
     assert_eq!(evs.len(), 1);
     let sent = conn.send_headers(sid(1), crate::status::OK, &[], false);
@@ -4062,10 +4095,11 @@ fn what_is_still_to_come_of_a_stream_is_free_once() {
         ("ended, with resets", false, vec![rst(1), rst(1)]),
     ];
     for refused in [false, true] {
-        let cap = if refused { 0 } else { 100 };
-        let config = Config::new()
-            .control_budget(0, 0)
-            .max_concurrent_streams(cap);
+        let mut config = Config::new().control_budget(0, 0);
+        if refused {
+            // No setter takes this. It refuses the first request.
+            config.max_concurrent_streams = 0;
+        }
         for (name, open_body, frames) in &cases {
             let (mut conn, _) = open(config);
             let mut c = Client::bare();
@@ -4114,9 +4148,9 @@ fn unread_answers_are_allowed_up_to_their_limit() {
     let free = Config::new().control_budget(u32::MAX, 0);
     for (config, limit) in [
         (free, 1000),
-        (free.max_concurrent_streams(200), 2000),
-        (free.max_unread_answers(3), 3),
-        (free.max_unread_answers(1), 1),
+        (free.try_max_concurrent_streams(200).unwrap(), 2000),
+        (free.try_max_unread_answers(3).unwrap(), 3),
+        (free.try_max_unread_answers(1).unwrap(), 1),
     ] {
         let (mut conn, _) = open(config);
         assert!(run(&mut conn, &ping().repeat(limit)).is_empty());
@@ -4130,8 +4164,10 @@ fn unread_answers_are_allowed_up_to_their_limit() {
 #[test]
 fn abandoned_responses_are_bounded_while_unread() {
     let config = Config::new()
-        .max_concurrent_streams(1)
-        .max_unread_answers(1);
+        .try_max_concurrent_streams(1)
+        .unwrap()
+        .try_max_unread_answers(1)
+        .unwrap();
     let begin = |conn: &mut ServerConn, wire: &[u8], id| {
         assert!(matches!(run(conn, wire).as_slice(), [Ev::Request { .. }]));
         let sent = conn.send_headers(sid(id), crate::status::EARLY_HINTS, &[], false);
@@ -4166,9 +4202,12 @@ fn abandoned_responses_are_bounded_while_unread() {
 #[test]
 fn released_credit_counts_at_the_next_data() {
     let config = Config::new()
-        .stream_window(65_535)
-        .connection_window(65_535)
-        .max_unread_answers(1);
+        .try_stream_window(65_535)
+        .unwrap()
+        .try_connection_window(65_535)
+        .unwrap()
+        .try_max_unread_answers(1)
+        .unwrap();
     let (mut conn, _) = open(config);
     let mut c = Client::bare();
     c.post(1, &[]);
@@ -4223,17 +4262,20 @@ fn a_field_block_may_be_as_large_as_its_limits() {
         request(Config::new(), 36),
         error(ConnErrorKind::ContinuationFlood)
     );
-    assert!(fits(Config::new().max_header_block(size), 0));
+    assert!(fits(Config::new().try_max_header_block(size).unwrap(), 0));
     assert_eq!(
-        request(Config::new().max_header_block(size - 1), 0),
+        request(Config::new().try_max_header_block(size - 1).unwrap(), 0),
         error(ConnErrorKind::HeaderBlockTooLarge)
     );
-    assert!(fits(Config::new().max_header_list_size(list), 0));
+    assert!(fits(
+        Config::new().try_max_header_list_size(list).unwrap(),
+        0
+    ));
     assert_eq!(
-        request(Config::new().max_header_list_size(list - 1), 0),
+        request(Config::new().try_max_header_list_size(list - 1).unwrap(), 0),
         Some(Ev::Oversized {
             stream: 1,
-            reason: Rejection::HeadersTooLarge,
+            reason: Rejection::OverLimit(OverLimit::header_list(list - 1)),
             end: true
         })
     );
@@ -4242,8 +4284,8 @@ fn a_field_block_may_be_as_large_as_its_limits() {
 #[test]
 fn a_single_released_byte_keeps_either_window_moving() {
     for (config, stream) in [
-        (Config::new().connection_window(65_535), 0),
-        (Config::new().stream_window(65_535), 1),
+        (Config::new().try_connection_window(65_535).unwrap(), 0),
+        (Config::new().try_stream_window(65_535).unwrap(), 1),
     ] {
         for early in [false, true] {
             let (mut conn, mut reader) = open(config);

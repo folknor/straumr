@@ -132,7 +132,7 @@ impl Connect {
             .iter()
             .find(|s| head.ends_with(s))
             .map_or(0, |s| s.len());
-        (4 - suffix).min(self.conn.limits().max_start_line() - head.len())
+        (4 - suffix).min(self.conn.limits().max_head_bytes() - head.len())
     }
 
     pub fn receive(&mut self, bytes: &[u8]) -> Result<Phase> {
@@ -146,16 +146,7 @@ impl Connect {
         loop {
             let event = self.conn.poll().map_err(response_error)?;
             match event {
-                ClientEvent::NeedInput => {
-                    // The core's combined head limit applies only to requests.
-                    // A partial response still includes its status line here.
-                    if self.retry.is_none()
-                        && self.conn.remaining_input().len() >= self.conn.limits().max_start_line()
-                    {
-                        return Err(response_error(PeerError::HeadersTooLarge));
-                    }
-                    return Ok(Phase::Read);
-                }
+                ClientEvent::NeedInput => return Ok(Phase::Read),
                 ClientEvent::Response(head) => match head.status() {
                     status if status.class() == straumr_http_core::StatusClass::Success => continue, // wait for Upgraded
                     straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED => {
