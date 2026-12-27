@@ -64,11 +64,23 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-proxy**: What went wrong on this side is no longer remembered as a fault of a PAC script or of the
   settings: a TLS policy that cannot be used, a host out of descriptors or memory, or a lost thread that read a
   helper's output. The next lookup tries again.
-- **straumr-proxy**: On Unix a PAC script in Boa that asks for a name while this host is out of descriptors or memory
-  is still told that there is none, but that is not kept for `dns_ttl` any more, and a script that was loaded
-  with it is loaded again.
-- **straumr-proxy**: **Breaking changes**: `ScriptFailure::WorkerStart` and `NativePacFailure::CfNetworkThread`
-  hold the system's error, which is their source. Both types are no longer `Clone`, `Copy` or comparable.
+- **straumr-proxy**: A PAC script in Boa that asks for a name while this host cannot look it up, for want of
+  descriptors or memory for one, gets an exception. It was told that there is no such name, and could send a request
+  past the proxy for that. If the script does not catch it, the lookup fails with `ScriptFailure::Limit`, and the next one
+  tries again. Within one call a script is told the same of such a name each time.
+- **straumr-proxy**: A connection whose future is kept and not polled, in a `select!` for one, no longer keeps
+  others from trying a proxy password that was not seen to work yet, nor from the places for lookups. Those that wait
+  for the password go on with the attempt that has it, so the futures of a `Network` can be polled by the
+  task of another connection. No password is sent twice for that. A forwarded request takes its turn when it is there
+  and no longer when its connection is opened, so an open connection without a request holds up nobody.
+- **straumr-http**: Added `ForwardProxy::poll_ready`, by which a proxy that takes requests in absolute form lets a
+  request wait. The connection and the times of the request go on meanwhile. A driver of your own has to
+  poll it before `authorize`: `straumr-proxy` fails with `Misuse::NotReady` otherwise.
+- **straumr-proxy**: **Breaking changes**: `FileFailure`, `SettingsProgramFailure`, `MacOsSettingsFailure` and
+  `NativePacFailure` have one variant `Worker` with a `WorkerFailure` (`Capacity`, `Stopped`, `Start`) for what can
+  happen to a thread. It replaces `ReaderCapacity`, `WorkerStart` and `Stopped`, and `CfNetworkCapacity`,
+  `CfNetworkThread` and `CfNetworkPanicked`. `ScriptFailure::WorkerStart` and `WorkerFailure::Start` hold the system's
+  error, which is their source. `ScriptFailure` and `NativePacFailure` are no longer `Clone`, `Copy` or comparable.
 - **straumr-http**: A request could begin on a reused TLS 1.2 connection whose server had said goodbye and
   took nothing any more, and failed there, as one that may have been sent. The streams of `TlsPolicy::connect` and
   `TlsSession::open` no longer wait with their end until our answer to that goodbye is out, nor do those of
@@ -97,6 +109,27 @@ breaking: raise the requirements on all straumr crates together.
   another path did without. `tls::Error::diagnostic()` of **straumr-tls** gives the words for a connection of your own.
 - **straumr-tls**: A TLS 1.2 server without a certificate, and a list of too many, are told as
   `TlsPeerRefused` like any other refusal.
+- **straumr-diagnostics** and **straumr-http**: `HttpTlsEstablished` says what TLS with an origin has settled on a
+  connection that was dialled for the HTTP client or a WebSocket: version, cipher suite, group and whether there was
+  a retry, with the number of the connection. `Event::handshake()` gives it. **Breaking change**:
+  `TlsServerSelected12` is gone. It named no connection, and came before the handshake had gone on.
+  `HandshakeInfo::diagnostic()` of **straumr-tls** gives the same for a connection of your own.
+- **straumr-tls**: The `io::Error` of a failure of this side is of the kind `Other`: a signer that failed, no
+  randomness, no time, a verifier that could not check, or a write that the session refuses. It was `InvalidData`, as if
+  the peer had sent something wrong, and still is for what did not work out with the peer. `tls::Error::into_io` makes
+  the same of an error of your own connection, and `TlsFailure::class()` of **straumr-diagnostics** says which it is.
+- **straumr-tls** and **straumr-http**: **Breaking changes**: the rule for the keys of certificate authorities is
+  set in the policy and nowhere else. `ClientConfigBuilder::issuers`, `ServerConfigBuilder::issuers` and
+  `TlsPolicy::with_issuer_policy` are gone. Use `ClientPolicy::issuers` or `ServerPolicy::issuers`, and
+  `TlsPolicy::with_client_policy`. A factory of `TlsPolicy::custom` sets it in the policy it uses, which nothing
+  replaces any more. `CertificatePolicy::with_issuer_policy` stays.
+- **straumr-tls**: A path with many certificate policies that are mapped to each other is judged like any other. It
+  was refused if working them out took a tree of more than 1000 nodes, and now takes none. **Breaking changes**:
+  `CertificateReason::PolicyNodes` is gone, and `CertificateRejection::PolicyNodeLimit` of **straumr-diagnostics**.
+- **straumr-http-core**: `ServerConn::would_hand_off` says whether a status would give the connection to
+  another protocol, as an answer to the request at hand.
+- **straumr-server**: An HTTP/2 connection that has failed, and whose client does not leave after that, is told as
+  one failure. A second one could follow in `Phase::Linger`.
 - **straumr-http**: `HttpDialFailed` comes once for a dial, with its number, stage and cause, where every address refused
   for one. It said nothing but that there was a failure. `HttpFailure` has the kind of an I/O error and tells
   silence, no route and a refusal apart. `HttpRetirement` tells a closed pool, a request that was given up at the
@@ -167,6 +200,15 @@ breaking: raise the requirements on all straumr crates together.
   An intermediate has that inside `RejectedIssuerCandidate`. `Certificate::parse_der` and `Identity::new` take such a
   certificate, as they take one with an unknown critical extension. **Breaking change**:
   `x509::Fault::CriticalQualifier` is gone.
+- **straumr-tls**: A certificate whose critical `subjectAltName` has an `otherName`, `x400Address`,
+  `ediPartyName` or `registeredID` can be read, by `Certificate::parse_der` and `Identity::new` too, such as a client
+  certificate with nothing but a user principal name. Whoever verifies one refuses it as before, now with
+  `CertificateReason::UnsupportedCritical`, or `StoreError::UnsupportedCritical` for a root, where it was
+  `UnsupportedName`. `RootCertStore::is_distrusted` recognises one.
+- **straumr-tls**: The certificate of an OCSP responder is refused if its `id-pkix-ocsp-nocheck` is critical and
+  holds something else than NULL. It only had no exemption from CRLs.
+- **straumr-tls**: An installed file of roots whose text begins with the digit 0 is read as PEM. It was taken for DER and
+  refused as a whole.
 - **straumr-tls**: `Identity::new` also refuses a certificate signed under the identifiers of
   the OIW for DSA with the first SHA or SHA-1 and for RSA with MD2 or MD5 (1.3.14.3.2.21, 28, 24
   and 25), which it took for unknown ones. An OCSP response is refused if the name of its responder is
@@ -687,6 +729,9 @@ breaking: raise the requirements on all straumr crates together.
   `PssRule`, and `X25519Length`, replace `Malformed`. `PssParams::from_algorithm` fails with a
   `PssParamsError`, which does not speak of a key where a signature has the parameters. In `x509::Fault`,
   `PssParameters` says whose they are and which rule it is, and `X25519KeyLength` is for the key. What is refused is unchanged.
+- **straumr-crypto**: **Breaking change** for error matching. `PrivateKeyError::PemLabelMismatch`
+  reports a PKCS#8 PEM label that disagrees with the body about encryption. `Pkcs8FirstTag`
+  reports a sequence that starts with neither an INTEGER nor a SEQUENCE. These replace `Malformed`.
 - **straumr-crypto**: The documentation of `der::pkcs8::pbes2` said that parsing checks the integrity of a
   CBC envelope. Nothing does. `decrypt`, `decrypt_with_limits` and `decrypt_pem` do not parse, and about one wrong
   password in 256 gives `Ok` with other octets. A reader of private keys refuses what is no key, but can take a

@@ -353,6 +353,18 @@ paths = ["crates/straumr-tls/src/tls/conn/**/*.rs", "crates/straumr-tls/src/tls/
 exclude = ["crates/straumr-tls/src/tls/connection/opening_tests.rs", "crates/straumr-tls/src/tls/connection/signer_tests.rs"]
 message = "declare peer-facing bounds in crates/straumr-tls/src/tls/limits.rs"
 
+# What the tests of path validation run is what ships: no field, parameter, variant or step of it
+# is there for tests alone. Whatever is inside an item is indented or has something before it, so
+# only a whole item can have such a `cfg`: a module, a function, or an `impl` with what tests use.
+[[textlint]]
+name = "tls-pki-no-test-switches"
+pattern = '''[^\n][ \t]*#!?\[\s*cfg\b[^\]]*\btest\b|\bcfg_attr\s*\([^\]]*\btest\b|\bnot\s*\(\s*test\b|\bcfg!\s*\([^;{]*\btest\b'''
+require_live_paths = true
+paths = ["crates/straumr-tls/src/tls/pki/**/*.rs"]
+region = "code"
+multiline = true
+message = "put #[cfg(test)] at the left margin, on an item of its own, or tests run another verifier than ships"
+
 # The record-size limits are derived from the 2^14 plaintext fragment cap in
 # one place; elsewhere name `MAX_PLAINTEXT_FRAGMENT` and its relatives.
 [[textlint]]
@@ -1163,6 +1175,18 @@ test_code = "skip"
 allow_marker = "// diagnostics only:"
 allow_marker_above = 1
 message = "tell it as a ListenerEvent through the EventSink or WeakSink of the server, or say with // diagnostics only: on the line above why there is none"
+
+# How long the source of a reply may say nothing, and when it is asked for a heartbeat, is one rule
+# for every driver.
+[[textlint]]
+name = "source-silence-owner"
+pattern = '\.(?:silence|heartbeat)\b'
+require_live_paths = true
+paths = ["crates/straumr-server/src/**/*.rs"]
+exclude = ["crates/straumr-server/src/web/quiet.rs"]
+region = "code"
+test_code = "skip"
+message = "read the source through Patience and Quiet of web/quiet.rs"
 
 # The values that HTTP/2 gives a connection before any SETTINGS. In these files
 # either number is nearly always one of them.

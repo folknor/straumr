@@ -333,3 +333,14 @@ over the call and contains both. These call `Waker::wake` themselves on the wake
 Move: use `straumr_base::panics::wake` at each.
 
 Bench: N/A
+
+## SHR-055 - One accepted limit of telling a yield is not written down
+
+"Streams" in `reference/error-model.md` says when `straumr_time::ask` takes a yield for an empty stream: a stream that
+yields without a word or is read in another task, and `tokio::task::coop::cooperative` with the last of the budget.
+Tokio's unstable task dumps were accepted as a limit beside these, and neither the document nor the rustdoc of `ask`
+names them.
+
+Move: add them to the sentence in the reference document, after seeing what a dump does to such a poll.
+
+Bench: N/A

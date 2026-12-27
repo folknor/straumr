@@ -94,6 +94,14 @@ critical extension is no longer refused at once but framed and read past, so byt
 not before, and strict decoding accepts more certificates. `x509` has `Certificate::parse_der` and the comparison of it
 with inspection.
 
+a8c5f54a gave the rules of RSASSA-PSS parameters and of X25519 keys errors of their own (`keys/pss.rs` and
+`keys/public.rs` of straumr-crypto). What is refused, and in which order, is meant to be as before. `keys`,
+`private_keys` and `x509` reach them.
+
+80782dea rewrote how the `AlgorithmIdentifier` of a signature and the key become the algorithm that verifies it
+(`resolve` in `straumr-tls/src/signature_registry/resolve.rs`), with what is accepted meant to be as before. `x509`
+reaches it where it verifies the signatures of certificates, requests, CRLs and OCSP responses.
+
 From `devtools/fuzz`: `python3 run_all.py 10 - der pem keys private_keys pbes2 x509 csr crl ocsp sct mldsa_der`
 
 Bench: N/A
@@ -130,6 +138,12 @@ written before there is anything to run.
 told apart from an empty one, and the pump judges and uploads after so many steps counted across polls. Such a target
 needs a transport that puts a read off among its answers too.
 
+1d4929b9 changed how the asynchronous WebSocket driver judges a read that gave `Pending` (`watch_read` in `tokio.rs`):
+it goes through `straumr_time::ask` now. `async_driver` reaches it with a transport that wakes within the call. The same
+commit gave the reads of an opening (`opening.rs`) and the blocking stream of `dial` searches that go on past yields and
+interruptions up to a limit. No target runs an opening over a transport or the stream of `dial`, so only the tests cover
+those two.
+
 From `devtools/fuzz-ws`: `python3 run_all.py 60 1 blocking_driver async_driver`
 
 Bench: N/A
@@ -160,7 +174,7 @@ the version is undecided (`ClientSelector` in `tls/connection/select.rs`) and th
 an error names the rule. It rewrote the refusals of the message codecs and of both engines with it; what is refused,
 what is refused first and the alerts are meant to be as before. `client_hello` reaches the hello. The two
 `p384_mlkem1024` targets run whole handshakes but mutate only the key share, and `sct` reaches the separate
-`ReadCursor` of the list of SCTs. No target gives a client or a server bytes of its own choosing for the other
+cursor of the list of SCTs in `x509/sct.rs`. No target gives a client or a server bytes of its own choosing for the other
 messages, the server's among them; that target has to be written before there is anything to run for those.
 
 From `devtools/fuzz`: `python3 run_all.py 10 - client_hello p384_mlkem1024_client_share p384_mlkem1024_server_share sct`
@@ -206,6 +220,15 @@ judging of a head's errors in `straumr-ws/src/head.rs` changed with it.
 
 No target gives `UpgradeHeadScan` a shorter buffer on its next call: `server_head` only lets it grow. A target that
 grows and shrinks the buffer and compares with a fresh scanner would have to be written.
+
+71ea23e3 changed what the HPACK decoder keeps of a field that its list has no room for (`h2/hpack/`): a Huffman-coded
+name up to ten bytes in place of seven, and the lengths of a lost `:authority` and `:protocol` beside that of a `:path`,
+from which the server picks 414 or 431. `hpack` and `h2_server` reach it. What to look for: a table out of step after a
+list that is over its budget, scratch space that grows over its bound, and an oversized request with another status.
+
+1d4929b9 changed how the WebSocket client holds a response head: `Refusal` sizes its storage for the values from the
+head (`head.rs`), which `client_head` reaches, and the buffer of `ClientOpening` grows by its own rule and is wiped
+(`client/opening.rs`), which no target reaches.
 
 From `devtools/fuzz`:
 `python3 run_all.py 10 - field_section obs_fold reference_diff chunk_line http1_server http1_client h2_client h2_server hpack proxy_reply`

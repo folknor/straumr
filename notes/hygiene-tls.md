@@ -84,8 +84,8 @@ Move: these constants into `limits.rs`, widen the lint to `^\s*(pub..)?const \w+
 
 The textlint `tls-limits-owner` covers `conn/` and a few files, and leaves out `tls/pki`,
 `roots.rs` and `system/`. Somebody who asks what can be tuned about trust finds no list. The
-guide lists the search budgets but leaves out the policy tree (1000 nodes), the entries of a
-policy extension (256) and the attributes of an RDN (8), each of which can refuse a chain.
+guide lists the search budgets but leaves out the entries of a policy extension (256) and the
+attributes of an RDN (8), either of which can refuse a chain.
 
 Two of these numbers are related and nothing says so to the compiler.
 `VERIFY_LIMITS.certificate_bytes` and `MAX_HANDSHAKE_REASSEMBLY` are both `128 * 1024`. The framing of a Certificate message leaves less space for its entries than either
@@ -120,32 +120,10 @@ or `straumr-crypto/src/der/`. Inline numbers escape it.
 
 `docs/tls-trust.md`, "Path limits and search budgets", has about half of `VerifyLimits`: certificates, bytes, depth, signatures, expansions,
 closures and comparisons. It is a hand copy of `x509/limits.rs`, checked by `scripts/check_tls_evidence.py` under `tls-evidence`. The section leaves out the limits of 64 extensions,
-256 policy entries, 1,000 policy nodes and 8 attributes in an RDN. It also omits the SCT and PBES2 bounds. The caller can see a parse limit without its value. Move: `ParseLimit` can give the value, and the table in `docs/tls-trust.md` gets the rest. Enforce: a unit test
+256 policy entries and 8 attributes in an RDN. It also omits the SCT and PBES2 bounds. The caller can see a parse limit without its value. Move: `ParseLimit` can give the value, and the table in `docs/tls-trust.md` gets the rest. Enforce: a unit test
 that finds each number of `VERIFY_LIMITS` in that section, as `public_suffix.rs` reads its notice and generator.
 
 Bench: N/A
-
-## TLS-050 - Production never has a policy requirement, and tests run another verifier
-
-*From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
-
-`pki/policy.rs` begins: "used to decide whether a validated certification path satisfies a
-caller-supplied policy requirement." No caller can supply one. `PolicyOptions` is
-`#[cfg(test)]`. Outside tests `PolicyState::new` fixes the four inputs at "no requirement", and
-`user_set` is always `None`, so most of `has_acceptable_policy` is unreachable.
-
-The machinery itself is needed, since a CA can demand a policy. The user set is not.
-Worse for confidence, `Verifier` and `PolicyState::new` have an extra field and an extra
-argument under `cfg(test)`. What the unit tests exercise is not what ships.
-
-Repair: decide. Either offer the inputs in `CertificatePolicy`, which some closed networks
-need, or drop the user set and test with constraints in certificates alone.
-
-Enforce: a textlint against `#[cfg(test)]` on a parameter or a field in `tls/pki`.
-`CheckTime::Skip` is a third switch of the kind: it turns off validity checks and exists only
-in tests.
-
-Bench: PARTLY - `brokkr bench web-verify --staple none`, wall, and kv.allocations_per_op with `--build allocations`: the leaf and its issuer have certificatePolicies, so the policy state is in there, under the signatures. Missed: a caller's policy requirement, which nothing can set, and the state by itself.
 
 ## TLS-053 - Some codes of macOS are still only typed by hand
 
@@ -223,18 +201,22 @@ with the role's handlers as the only thing that differs. `Observed` is then impl
 
 Bench: COVERED - `brokkr bench tls-bulk --suite tls13-aes128-gcm,tls12-ecdhe-ecdsa-aes128-gcm --record-bytes 256`, wall, for the record paths of both versions (`feed` and `compact`); `brokkr bench tls-negotiation --versions tls12,tls13`, kv.us_per_handshake; `brokkr bench tls-idle --build allocations --side client,server --protocol tls12,tls13`, kv.inline_bytes_per_connection.
 
-## TLS-082 - `TlsServerSelected12` cannot be acted on
+## TLS-082 - A server and TLS with a proxy tell of no completed handshake
 
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
+*From `tls-engines`; paths relative to `crates/`.*
 
-It is reported once per downgrade, with no field: not which connection or suite, and nothing to tell
-two apart. Its counterpart, a server that serves TLS 1.2 to a client, has no event. A client pinned to
-1.2 has none either. If the question is "who still speaks 1.2", neither side answers it. The events
-of straumr-server have an `id`. The TLS engines have none to give.
+`Event::HttpTlsEstablished` says what TLS with an origin has settled, for every dial of the HTTP client and of a
+WebSocket, and `Event::handshake()` gives the version, suite, group and retry of any event that has them. The other two who run
+TLS here tell nothing. So "who still speaks 1.2" is answered for origins, and not for the clients of a server or for
+an `https` proxy.
 
-Move: a completed-handshake event with version, suite, group and whether there was a retry, all
-numeric or fieldless and so within the rules of the diagnostics crate, for both roles, emitted where
-`Connection` first sees completion. `TlsServerSelected12` is then a special case and can go.
+Move: a `ServerTlsEstablished { connection: ServerConnection, handshake }`, told where a listener's handshake is over and the
+`Info` of `straumr-server/src/tls.rs` is made, and a `ProxyTlsEstablished { route: ProxyRoute, handshake }`, told in `reach` of
+`straumr-proxy/src/connector.rs`, both with `HandshakeInfo::diagnostic()` and an arm in `Event::handshake()`. A login can need a new
+connection to the proxy, so the second can come several times for one route. That is right, and its documentation has to say so.
+`Acceptor::accept`, `accept_async` and `accept_http2` know no `ServerConnection`: their caller has the
+`Info`. straumr-tls itself tells nothing, since only whoever runs a connection knows which one it is.
+`docs/timeouts-and-errors.md` says at `HttpTlsEstablished` that these two are missing.
 
 Bench: N/A
 
@@ -252,38 +234,6 @@ The rules in `brokkr.toml` depend on spelling and on which paths they cover.
 
 Where a type can do it, as `ProtocolFault` does for the reason of a refusal, it is the better tool, since none of these
 patterns could be written so that the next variation is caught.
-
-Bench: N/A
-
-## TLS-090 - The `io::ErrorKind` of a TLS failure is chosen at each call site
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-
-`TlsStream::fail(kind, error)` takes both. All callers but one pass `InvalidData`, and `hear` passes `UnexpectedEof` for
-`Truncated`. `into_parts` uses `other` for `OutputQueued`. `stream::invalid` and `invalid` in straumr-http's `tls.rs` are the same function
-twice, and the example in the documentation of `Connection::drive` uses `other` for the same errors.
-
-A signer that failed, no entropy, no clock reading and a verifier that could not check are all `InvalidData`, which says that the
-peer sent something bad. The error model separates exactly these ("could not check is not refused"). The split exists in the crate, as
-`Error::client_fault`, but only under `cfg(feature = "ureq")` and `pub(crate)`.
-
-Move: `Error::kind()` in `tls/error.rs`, exhaustive, and `Failure::Own(Error)` without a kind. Make `client_fault`
-independent of ureq and public, with a role: straumr-proxy (`ProxyTlsFault`) and straumr-http want that answer as well. Do not
-add `From<tls::Error> for io::Error`, since `Error::of` relies on the stream having made the payload.
-Enforced by: the signature, since a kind can then not be passed.
-
-Bench: N/A
-
-## TLS-094 - The rule for issuers can be set on both policy and builder
-
-*From `tls-surface`; paths relative to `crates/straumr-tls/src/`.*
-
-`ClientPolicy::issuers` and `ClientConfigBuilder::issuers` write the same field, and the last call counts, whichever it was. The doc
-calls it "the one part of a policy that a builder can change". straumr-http has a third, `TlsPolicy::with_issuer_policy`, over
-both. It exists because `TlsPolicy::custom` hands over a finished configuration that must still be overridden, and a
-policy cannot be changed after that. Move: if `to_builder` gave access to narrow the policy
-(`narrow(|policy| ..)`, which can only remove), the special setter would go, since a rule for issuers is part of that. Enforced by: not
-having the method.
 
 Bench: N/A
 
@@ -371,29 +321,6 @@ Move: say what the code does in both.
 
 Bench: N/A
 
-## TLS-123 - The reader of SCT lists has a second cursor in the TLS codec
-
-*Paths relative to `crates/straumr-tls/src/`.*
-
-`tls/codec/mod.rs` has `Cursor`, under every TLS message, and `ReadCursor`, which only `x509/sct.rs` uses. An SCT list
-is read outside any TLS message and has errors of its own, so the reader of X.509 reaches into the TLS codec for a
-cursor whose error it replaces.
-
-Move: give `x509/sct.rs` a reader of its own, or one that both can use and that names no error of TLS.
-
-Bench: N/A
-
-## TLS-124 - The macro `described!` is written twice
-
-*Paths relative to `crates/straumr-tls/src/`.*
-
-`tls/fault.rs` and `x509/fault.rs` each define a `macro_rules! described` that makes a closed enum with a text per
-variant.
-
-Move: one macro, used by both.
-
-Bench: N/A
-
 ## TLS-125 - `CrlStore` cannot add every list of a PEM text
 
 *Paths relative to `crates/straumr-tls/src/tls/pki/`.*
@@ -402,39 +329,5 @@ Bench: N/A
 `add_pem`, which reads one CRL, so a caller with a bundle of lists has to split it.
 
 Move: `CrlStore::add_all_pem`, with a report like that of the roots.
-
-Bench: N/A
-
-## TLS-126 - A file of roots that starts with the digit 0 is read as DER
-
-*Paths relative to `crates/straumr-tls/src/`. From reading, not run.*
-
-The loader in `roots.rs` takes a file whose first byte is `0x30` for DER, since that is the tag of a SEQUENCE. It is
-also ASCII `0`, so a PEM bundle whose text before the first block starts with that digit is refused as a whole.
-
-Move: take a file for DER only if it reads as one certificate, or has no PEM block.
-
-Bench: N/A
-
-## TLS-127 - A critical `subjectAltName` with a form of name that is not read makes the certificate unreadable
-
-*Paths relative to `crates/straumr-tls/src/`. From reading, not run.*
-
-`SubjectAltNames::add` in `x509/cert/parse/checked.rs` frames an `otherName`, `x400Address`, `ediPartyName` or
-`registeredID` and records its form. If the extension is critical it then gives `x509::Error::UnsupportedName`. So
-`Certificate::parse_der` refuses the certificate, a peer's is `CertificateReason::Malformed(Some(UnsupportedName))`, "the
-certificate cannot be read", and `Identity::new` refuses a leaf of our own that peers can read, such as a client
-certificate with an empty subject and one critical `otherName`. The error also hides what is wrong in a later extension
-or in the key. The same contents without the critical bit are read. It takes a certificate with such a SAN, which some
-client certificates for Windows logon have, though mostly not critical.
-
-Move: `add` loses its `critical`, and `CaRole::check_critical_extensions` (`x509/mod.rs`) refuses a critical
-`subjectAltName` whose `forms` have one of the four, with `UnsupportedCritical`, as it does for every other critical
-extension that cannot be processed. `UnsupportedName` stays for a `directoryName` with a value of an unknown type, for
-`parse_general_names` and for requests. It changes what `parse_der` and `Identity::new` accept. Hostname verification,
-the rules for an empty subject and the name constraints were read for it, and none relies on the refusal. A test needs a
-critical SAN with a matching DNS name beside the `otherName`: without one the hostname check refuses the certificate
-anyway and hides a missing role check. Two tests in `x509/cert/build.rs` pin the present behaviour, and the last sentence
-on X.509 structures in `reference/error-model.md` names this exception and goes with it.
 
 Bench: N/A

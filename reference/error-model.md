@@ -229,7 +229,17 @@ If what a `TlsStream` returns has a `tls::Error` as its direct payload, that ver
 it. `tls::Error::of` looks at that payload and never further. An error of the
 transport below that would look the same is wrapped first, and `transport_error` gives it
 back. So the TLS of a proxy under the TLS of an origin is never taken for the origin's. An
-`io::Error` from anywhere else can hold any TLS error and proves nothing.
+`io::Error` from anywhere else can hold any TLS error and proves nothing. `tls::Error::into_io` makes these
+errors, for a stream and for whoever drives a `Connection`. There is no `From` for it, since a `?` would make one
+unnoticed.
+
+The kind of such an `io::Error` is chosen nowhere else, and goes by `TlsFailure::class` in straumr-diagnostics, which
+the ureq connector goes by too. `Truncated` is an end that nobody had announced (`UnexpectedEof`). `Peer` is what
+did not work out with this peer (`InvalidData`), and `Local` what this side could not do (`Other`), so
+"could not check" is not "refused" here either. The class says what the failure is evidence of and not who has
+to change something: a refusal that a server hears of is `Peer` to it, though its own certificate may be at fault.
+A kind does not say whether the stream goes on: the TLS error of a write that was refused alone can be the same as that of a
+stream that has failed.
 
 ureq passes on what its transport says, but takes some kinds of `io::Error` for the end of a
 body and rewraps others. So the connector for it gives a failure of TLS or of the connection
@@ -303,8 +313,9 @@ that straumr-crypto finds broken in the parameters of a key or a signature: it s
 whose parameters they are. What this
 crate only does not read has variants of its own. That a critical extension cannot be processed is no
 fault of the structure at all: the certificate is read, and whoever relies on it refuses it for the role that it has,
-as an `UnsupportedExtension`. A critical `subjectAltName` with a form of name that is not read is still an error of the reader,
-`UnsupportedName`.
+as an `UnsupportedExtension`. That goes for an extension that nobody here knows and for one with something in it that
+nobody here knows, such as a policy qualifier or an `otherName`. The reader only notes it. `UnsupportedName` is for a
+name that a reader has to return or compare and cannot.
 
 Text that should be PEM fails with a `PemError` of straumr-crypto, whoever reads it. A sound block of
 another kind is nobody's damage, and `OtherLabel` has its label only if it is one that the crate knows, since any other
@@ -453,7 +464,9 @@ a failure. Everything else that goes wrong with a goodbye is told in `Phase::Lin
 timeout, also one that has ended the stream and goes by the kind of an aborted connection, a verdict
 of TLS, or any other error of the system. The exceptions are the time of the connection, which has a
 phase of its own, a stop or an eviction, which excuses all of it, and what `Conn::excused` says of
-HTTP/2.
+HTTP/2: a connection whose end was told does not fail a second time as it closes, for one. What
+becomes of the end of the output and of the input behind it is decided in one place for every
+driver (`goodbye::close`).
 
 One goodbye is a part of a reply: that behind a body of unknown
 length to HTTP/1.0, which nothing but the end of the connection completes. `ServerConn` says so

@@ -53,39 +53,6 @@ family test that feeds both with one environment.
 
 Bench: N/A
 
-## EDGE-019 - Four error types repeat what can happen to a thread of a proxy lookup
-
-*Paths relative to `crates/straumr-proxy/src/`.*
-
-Work on a thread of its own (`aside.rs`) can find no place, be refused the thread, or lose it. `FileFailure`,
-`SettingsProgramFailure` and `MacOsSettingsFailure` each have a variant for each of the three (`ReaderCapacity`,
-`WorkerStart`, `Stopped`), and `NativePacFailure` has `CfNetworkCapacity`, `CfNetworkThread` and `CfNetworkPanicked`. So
-the conversion from `Unanswered`, the text, `Debug`, `source` and what `says` makes of them (`cache_settings_error` in
-`resolver.rs` for macOS) are written out for each type, and the first three once more in `resolver/news.rs`.
-
-Move, agreed in a spar: a public `WorkerFailure { Capacity, Stopped, Start(io::Error) }`, held by one variant
-`Worker(WorkerFailure)` in each of the four types, and `Unanswered` as `Expired` or `Worker(WorkerFailure)`. Each type
-keeps a deadline of its own, since time can also run out where there was no thread, as in `read_name` of `pac/wpad.rs`
-on the BSDs. `SettingsProgramFailure::ReadOutput(None)` stays apart from a lost supervisor. The text has to fit behind
-the name of a file as well as behind a colon. `ScriptFailure` stays out: a lost script thread is `Engine`, and is
-remembered if it was lost while the script was loaded. It waited only for `resolver/news.rs` and `pac/script/names.rs`,
-which belonged to other work.
-
-Bench: N/A
-
-## EDGE-032 - Whether an entry is in use is read from reference counts
-
-*From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
-
-In `logins.rs`, `Entry::is_needed` checks whether the strong count of the entry or its
-`nonces` exceeds one. In `pac/script/cache.rs`, `Cache::entry` checks
-`Arc::get_mut(entry).is_none()` and looks for a strong count of one when choosing a
-script to evict. Both hold the list lock during these checks. A weak reference can
-prevent mutable access, and a clone kept for debugging can change which entries
-survive. The login tests cover refusals and nonces under pressure.
-
-Bench: N/A
-
 ## EDGE-038 - `connector.rs` holds evidence, streams and diagnostics
 
 *From `proxy`; paths relative to `crates/straumr-proxy/src/`.*
@@ -146,41 +113,30 @@ Move: report outside of the pool, and still report when the caller has dropped i
 
 Bench: N/A
 
-## EDGE-090 - A PAC script is told that a name is missing when this host could not look it up
-
-*Paths relative to `crates/straumr-proxy/src/pac/script/`.*
-
-A lookup that fails for want of something on this host is `Unresolved::Local`, also where glibc says that the name does
-not exist. It is not kept, and a script that was loaded with it is loaded again. But `resolve` in `names.rs` still
-tells the script in that moment that the name does not exist, with the event `NameLookup`, so the script can answer
-`DIRECT`. Without a place or a thread for the lookup the function throws instead, and the lookup of the route ends in
-`ScriptFailure::Limit` if the script does not catch it.
-
-It takes a process at its limit of open files or memory, or a resolver that fails with `EAI_SYSTEM`, and a script on the
-portable engine that asks for a name in that moment.
-
-Move, agreed in a spar: throw for `Local`, and for a lookup whose thread panicked, with an event of its own in
-straumr-diagnostics. That holds for every `Local`, `EAI_SYSTEM` included, and the guide has to say so ("Names that a
-script asks for" in `docs/proxy-discovery.md`). `settle` in `names.rs` has to tell such a refusal from a lookup that never
-began. One that `harvest` finds later throws nothing, and only makes the load stale. Within one load or call the script
-is told the same again, but not past its deadline, which goes first. A script that catches the exception decides for
-itself, as it does now for the other shortages.
-
-Bench: N/A
-
-## EDGE-091 - A caller that is not polled can keep others from trying a proxy login
+## EDGE-092 - `PacUnreachable` takes a native failure that says nothing of a server
 
 *Paths relative to `crates/straumr-proxy/src/`. From reading, not run.*
 
-`logins.rs` lets one unproven password attempt through at a time, by an `async_lock::Mutex` for each login
-(`entry.gate.lock_arc().await` in `turn`), and the `Permit` holds the guard while the attempt goes on in its caller's
-future. If that future is kept and not polled, in a `select!` for one, during the attempt, the pause before it or the
-wait for the turn, all other connections that need the same login wait until their own deadline. It takes a login that
-is not proven yet and a caller that starts a connection and parks it.
+"Unreachable" is what lets traffic go past a named script. `PacUnreachable::Native` in `error.rs` holds any
+`NativePacFailure`, so also a refused thread, a timeout or a lack of places, none of which proves that. Nothing is wrong
+today: `judge` in `system/native_pac.rs` and the evaluation in `system/winhttp.rs` alone make one, both for codes of the
+system. It takes a later mistake to matter.
 
-The gate for dials of straumr-http lets a turn pass on from a caller that is not polled. That does not carry over as it
-is: a turn that goes on to the next while an attempt is open could send a wrong password twice, which this gate exists to
-prevent. The other gates of that kind in the crate, `Turn` in `work.rs` and `reporting` in `resolver/news.rs`, were not
-looked into.
+Move: a type of its own for the codes that prove it.
+
+Bench: N/A
+
+## EDGE-093 - The rustdoc of `Tunnel` does not say that it has to be closed
+
+*Paths relative to `crates/straumr-proxy/src/`. From reading, not run.*
+
+Through an `https` proxy a `Tunnel` (`connector.rs`) holds a TLS stream that `TlsSession::open` of straumr-http opened.
+That stream gives its end as soon as the peer has said goodbye, and before TLS 1.3 our answer can still be on its way
+then. An application that reads to the end and only drops the tunnel can cut the answer off, if output was stuck at that
+moment. No data is lost. `TlsSession::open` says this, the type that `ProxyConnector::connect` and `connect_tokio` give
+does not.
+
+Move: a paragraph in the rustdoc of `Tunnel`: close it at the end and do not only drop it, since an `https` proxy is
+told by a `close_notify` that the end was meant.
 
 Bench: N/A

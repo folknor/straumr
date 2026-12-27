@@ -124,18 +124,6 @@ branch in the buffer, test hooks inside production functions
 the family can call in.
 Bench: PARTLY - `brokkr bench http-send --protocol h1` and `brokkr bench server-reply --protocol h1`: wall and server_cpu_us_per_request with the branch and without it, probably below the noise. Missed: no bench turns wiping on, so what wiping costs needs a parameter once a driver has the setting.
 
-## HTTP-040 - The server finds out again which method a response answers
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-- `straumr-server/src/exchange.rs` `hands_off` finds out the request's method again to
-  ask `Status::hands_off`. `ServerConn` knows the method that a response answers also
-  after a failure (`answer_method`), and `response_kind`. A
-  `ServerConn::would_hand_off(status)` would replace the string comparison and its
-  comment on failed CONNECTs.
-
-Bench: COVERED - `brokkr bench server-reply --protocol h1`: server_cpu_us_per_request, as every HTTP/1.1 reply asks this. Expect a difference near the noise.
-
 ## HTTP-049 - `Duration::MAX`, `None` and "no timer" are three spellings of off
 
 *From `http-client`; paths relative to `crates/straumr-http/src/`.*
@@ -322,45 +310,6 @@ Tokio-only stop and polls the watch receiver with its waker.
 Direction: one `StopToken` with `stopping()`, `wait(timeout)` and an async `stopped()`.
 
 Bench: PARTLY - `brokkr bench server-idle --server blocking,tokio --state sync`: threads_start, cpu_ticks and voluntary_switches of handlers in wait_stop. Missed: an async wait for the stop, which no bench has.
-
-## HTTP-108 - The time rules of a body exist two or three times each
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-
-- **Silence and heartbeat of a source**: `Socket::pull` (`drive.rs`), `Runs::source`
-  for the Tokio `Socket` (`runtime.rs`) and `Runs::source` for `Page` (`h2/job.rs`).
-  Each computes a deadline from the clock and the silence timeout, filters `cfg.beat()` by
-  `reader.beats()`, keeps a tick, calls `reader.beat()` and checks the deadline again
-  after a ready poll. I found no difference in outcome, but the `drive.rs` test
-  `web_driver_a_late_heartbeat_is_still_silence` covers one of the three.
-- **16 KiB of upload progress per `upload_timeout`**: `UploadPump` (`exchange.rs`) with
-  `window`/`full`/`progress`, and `Mail::deliver`/`read_deadline` (`h2/mail.rs`) with
-  `waited`/`pace`/`progress`. The comment in `Inner` says "HTTP/1.1 counts in the same
-  way", which is a promise between two files and nothing more.
-- **16 KiB of output per `write_timeout`**: `h2::Stall`, a third copy of the same
-  accounting, now for the other direction.
-
-Direction: one sans-I/O `Pace { budget, spent, progress }` with `moved(n)`,
-`watch(waiting, now)` and `end()` for the last two bullets (`Stall` is nearly that), and
-one `Quiet { end, tick }` state machine with
-`poll(now, ready) -> Beat | Silent | WaitUntil` for the first.
-
-Enforcement: by type, once `Config::silence` and `Config::heartbeat` are read only by the
-constructor of `Quiet`. A textlint on `\.silence\b` outside of it would do.
-
-Bench: PARTLY - `brokkr bench server-upload --driver blocking,tokio --protocol h1,h2 --size 1048576` for the pace of uploads, `brokkr bench server-reply --driver blocking,tokio --protocol h1,h2 --reply stream --size 1048576` for silence and the pace of output: wall and server_cpu_us_per_request must not rise. Missed: heartbeats, and any of the times running out.
-
-## HTTP-110 - Two goodbyes
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-
-`Socket::close` in `runtime.rs` and `Conn::close` in `blocking/transport.rs` each call
-`end_output` and `discard`. Both set the phase, bound the write shutdown, distinguish a
-shutdown that ends the reply from one after it, and limit the discard by time and bytes.
-They share `Goodbye` and `failure::goodbye`, but each driver decides when to skip the
-wait and when a shutdown error ends the reply as a failure.
-
-Bench: PARTLY - `brokkr bench server-connect --closer server --driver blocking,tokio --tls no,yes`: wall and latency_p99_us of connections that the server ends. Missed: unread input to discard, the linger limit, and the goodbye of an evicted connection by itself (it is only part of `--mode evict`).
 
 ## HTTP-113 - The process-wide workers cannot be configured
 
