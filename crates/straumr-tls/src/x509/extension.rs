@@ -448,7 +448,9 @@ pub fn authority_key_identifier(issuer_ski: &[u8]) -> Extension {
 /// # Errors
 ///
 /// At least one subtree is required. DNS, email and URI constraints must be
-/// printable ASCII. An empty DNS constraint matches all DNS names.
+/// printable ASCII. An empty DNS constraint matches all DNS names. An IPv4-mapped
+/// IPv6 address is refused, as in [`subject_alt_name`]: no certificate can have it, so
+/// it would constrain nobody. Give the IPv4 address.
 pub fn name_constraints(
     permitted: &[GeneralName],
     excluded: &[GeneralName],
@@ -484,6 +486,9 @@ fn encode_subtrees(names: &[GeneralName]) -> Result<Vec<u8>, Error> {
         // A constraint carries address || mask, whereas a SAN carries just the address.
         let base = match n {
             GeneralName::Ip(IpAddr::V4(ip)) => host_subtree(&ip.octets()),
+            GeneralName::Ip(IpAddr::V6(ip)) if ip.to_ipv4_mapped().is_some() => {
+                return Err(Error::Malformed);
+            }
             GeneralName::Ip(IpAddr::V6(ip)) => host_subtree(&ip.octets()),
             GeneralName::Dns(s) | GeneralName::Email(s) | GeneralName::Uri(s) => {
                 ia5_name(s.as_bytes())?;
@@ -921,6 +926,21 @@ mod tests {
         ] {
             assert_eq!(result, Err(Error::Malformed));
         }
+    }
+
+    /// No certificate can have such an address, so a constraint on it would leave the IPv4
+    /// host free that it looks like.
+    #[test]
+    fn a_mapped_address_is_no_constraint() {
+        let v4 = core::net::Ipv4Addr::new(192, 0, 2, 1);
+        let mapped = [GeneralName::Ip(v4.to_ipv6_mapped().into())];
+        assert_eq!(name_constraints(&mapped, &[]), Err(Error::Malformed));
+        assert_eq!(name_constraints(&[], &mapped), Err(Error::Malformed));
+        let plain = [
+            GeneralName::Ip(v4.into()),
+            GeneralName::Ip(core::net::Ipv6Addr::LOCALHOST.into()),
+        ];
+        assert!(name_constraints(&plain, &plain).is_ok());
     }
 
     #[test]

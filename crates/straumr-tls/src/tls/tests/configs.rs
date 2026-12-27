@@ -648,6 +648,45 @@ fn a_server_refuses_an_unsuccessful_or_damaged_ocsp_response() {
     }
 }
 
+/// The setter refuses what no version can send, before it reads it, and `build` what the
+/// versions of the server cannot.
+#[test]
+fn an_ocsp_response_is_held_to_the_versions_that_send_it() {
+    use crate::x509::{Certificate, OcspResponseBuilder};
+    use straumr_crypto::der::{encode_octet_string, encode_sequence};
+
+    let own = ServerIdentity::new(ecdsa(CurveId::P384));
+    let refused = |size| own.clone().stapled_ocsp_response(vec![0; size]).err();
+    assert_eq!(refused((1 << 24) - 4), Some(ConfigError::StaplesTooLarge));
+    assert!(matches!(
+        refused((1 << 24) - 5),
+        Some(ConfigError::StapledOcsp(_))
+    ));
+
+    let key = ecdsa_key(b"large-ocsp");
+    let signer = CertSigner::Ecdsa(&key);
+    let cert = Certificate::from_der(self_signed(&signer, &validity())).unwrap();
+    let from = crate::x509::Time::utc(2030, 1, 1, 0, 0, 0);
+    let response = OcspResponseBuilder::good(&cert, &cert, from, None)
+        .unwrap()
+        .embed(encode_sequence(&encode_octet_string(&[0; 1 << 16])))
+        .sign(&signer)
+        .unwrap()
+        .to_der()
+        .to_vec();
+    assert!(response.len() > 1 << 16);
+    let own = own.stapled_ocsp_response(response).unwrap();
+    for (versions, expected) in [
+        (&[TLSv1_2][..], None),
+        (&[TLSv1_3], Some(ConfigError::StaplesTooLarge)),
+        (&[TLSv1_2, TLSv1_3], Some(ConfigError::StaplesTooLarge)),
+    ] {
+        let policy = ServerPolicy::public().versions(versions);
+        let server = ServerConfig::builder(policy, own.clone()).build();
+        assert_eq!(server.err(), expected, "{versions:?}");
+    }
+}
+
 /// The name may come later, and nothing else.
 #[test]
 fn what_cannot_be_used_is_no_configuration() {
@@ -671,7 +710,6 @@ fn what_cannot_be_used_is_no_configuration() {
     let large = Some(ConfigError::StaplesTooLarge);
     for versions in [&[TLSv1_2][..], &[TLSv1_3], &[TLSv1_2, TLSv1_3]] {
         assert_eq!(staple(versions, 1), None);
-        assert_eq!(staple(versions, (1 << 24) - 4), large);
         let old = versions == [TLSv1_2];
         assert_eq!(staple(versions, 1 << 16), large.clone().filter(|_| !old));
     }

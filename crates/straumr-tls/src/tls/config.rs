@@ -169,18 +169,18 @@ impl ServerSettings {
     }
 
     /// The clients that ask would refuse the server over a staple that they cannot read.
-    /// Whether each can be read by itself was settled when the identity was given it.
+    /// Whether each can be read by itself, and fits a message at all, was settled when the
+    /// identity was given it.
     fn check_staples(&self, versions: Versions) -> Result<(), ConfigError> {
         #[cfg(test)]
         if self.unchecked_staples {
             return Ok(());
         }
-        use super::codec::extension::{staples_fit, status_fits};
         let (ocsp, crl) = (self.identity.ocsp_response(), self.identity.crl());
-        let fits = if versions == Versions::Tls12 {
-            status_fits(ocsp)
-        } else {
-            staples_fit(ocsp, crl)
+        let fits = match versions {
+            // The response has a message of its own, and the CRL is not sent.
+            Versions::Tls12 => true,
+            Versions::Tls13 | Versions::Both => super::codec::extension::staples_fit(ocsp, crl),
         };
         if !fits {
             return Err(ConfigError::StaplesTooLarge);
@@ -834,10 +834,11 @@ pub enum ConfigError {
     StapledCrlUndated,
     /// Why [`ServerIdentity::stapled_ocsp_response`] could not read a successful response.
     StapledOcsp(crate::x509::OcspError),
-    /// The stapled CRL and OCSP response do not fit into the leaf's extensions
-    /// in a TLS 1.3 `Certificate` message: 65535 bytes, with 4 bytes of
-    /// framing for the CRL and 8 for the response. A server for TLS 1.2 alone has room for
-    /// 16 MiB.
+    /// What is stapled, a CRL, an OCSP response or both together, does not fit into the
+    /// leaf's extensions in a TLS 1.3 `Certificate` message: 65535 bytes, with 4 bytes of
+    /// framing for the CRL and 8 for the response. A server for TLS 1.2 alone has room for a
+    /// response of 16777211 bytes. [`ServerIdentity`] refuses a CRL or a response that is too
+    /// large for every version, and `build` what is too large for those of the server.
     StaplesTooLarge,
     /// The certificate list of the [`Identity`] is empty.
     IdentityChainEmpty,
@@ -920,7 +921,7 @@ impl core::fmt::Display for ConfigError {
             ConfigError::IdentityKeyMismatch => {
                 "the signing key does not match the public key of the leaf certificate"
             }
-            ConfigError::StaplesTooLarge => "the stapled CRL and OCSP response are too large",
+            ConfigError::StaplesTooLarge => "what is stapled does not fit the TLS message",
             ConfigError::InvalidServerName => "invalid TLS server name",
             ConfigError::NoUsableGroups => "no usable key-exchange group",
             ConfigError::NoUsableVersions => "no TLS version is left",

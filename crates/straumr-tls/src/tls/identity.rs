@@ -426,10 +426,16 @@ impl ServerIdentity {
     /// the leaf cert (RFC 6066 §8). The server only emits it when the
     /// client opted in by sending `status_request` in its ClientHello.
     ///
-    /// A responder error or any other failure of [`OcspResponse::from_der`] gives
-    /// [`ConfigError::StapledOcsp`]. The client still checks the signature, dates
-    /// and status for the leaf. The server builder checks the size for its TLS versions.
+    /// One that is too large for any version of TLS is [`ConfigError::StaplesTooLarge`],
+    /// whatever it says. A responder error or any other failure of
+    /// [`OcspResponse::from_der`] gives [`ConfigError::StapledOcsp`]. The client still checks
+    /// the signature, dates and status for the leaf. TLS 1.3 has less room, which is for the
+    /// `build` of the server to say.
     pub fn stapled_ocsp_response(mut self, der: Vec<u8>) -> Result<Self, ConfigError> {
+        // Size first: it bounds what is parsed.
+        if !super::codec::extension::status_fits(Some(&der)) {
+            return Err(ConfigError::StaplesTooLarge);
+        }
         let response = OcspResponse::from_der(der).map_err(ConfigError::StapledOcsp)?;
         self.ocsp_response = Some(response.into_der());
         Ok(self)
@@ -438,7 +444,9 @@ impl ServerIdentity {
     // Exercise the message length limits independently of the OCSP encoding.
     #[cfg(test)]
     pub(super) fn with_ocsp_size(mut self, size: usize) -> Self {
-        self.ocsp_response = Some(alloc::vec![0; size]);
+        let der = alloc::vec![0; size];
+        assert!(super::codec::extension::status_fits(Some(&der)));
+        self.ocsp_response = Some(der);
         self
     }
 
