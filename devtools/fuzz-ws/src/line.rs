@@ -342,10 +342,6 @@ impl Line {
         inner.gate_opened.map(|at| inner.millis(at))
     }
 
-    pub fn lost(&self) -> bool {
-        loss_of(&self.inner().calls).is_some()
-    }
-
     fn call<T: Size>(
         &self,
         cx: &mut Context<'_>,
@@ -671,8 +667,17 @@ pub const FAULTS: usize = 10;
 
 impl Faults {
     pub fn read(input: &mut Input<'_>) -> Self {
-        use io::ErrorKind::{BrokenPipe, ConnectionReset, NotConnected, Other, TimedOut};
-        let kinds = [BrokenPipe, ConnectionReset, TimedOut, NotConnected, Other];
+        use io::ErrorKind::{
+            BrokenPipe, ConnectionReset, NotConnected, Other, TimedOut, WouldBlock,
+        };
+        let kinds = [
+            BrokenPipe,
+            ConnectionReset,
+            TimedOut,
+            NotConnected,
+            Other,
+            WouldBlock,
+        ];
         let broken = input.byte();
         let after = usize::from(input.byte());
         let found = [Found::Writing, Found::Flushing, Found::Reading];
@@ -702,11 +707,16 @@ impl Faults {
         }
     }
 
-    /// The most that calls that are held off can cost in all: the run, and the few that the
-    /// answers hold off.
-    pub fn cost(&self) -> u64 {
-        self.run
-            .map_or(0, |(_, times, _)| (u64::from(times) + 100) * self.cost)
+    /// What the calls that were held off have cost since `from`, and the one that was under way.
+    pub fn cost(&self, calls: &[Call], from: u64) -> u64 {
+        let off = |call: &&Call| call.came == Came::Off && call.at >= from;
+        let off = u64::try_from(calls.iter().filter(off).count()).unwrap();
+        (off + 1) * u64::try_from(self.step().as_millis()).unwrap()
+    }
+
+    /// No time goes by in any call.
+    pub fn timed(&self) -> bool {
+        self.step().is_zero()
     }
 
     /// No long run, and no time goes by while anybody is at work. Then everything has its exact time.
@@ -818,6 +828,17 @@ impl Parts {
             wire.end(ms(self.last() + faults.last_after), end);
         }
     }
+}
+
+/// How many bytes the first calls have read, up to the one with this number.
+pub fn read_by(calls: &[Call], last: usize) -> usize {
+    let reads = calls[..=last].iter().filter(|call| call.way == Way::Read);
+    reads
+        .map(|call| match call.came {
+            Came::Bytes(n) => n,
+            _ => 0,
+        })
+        .sum()
 }
 
 /// The number of the read with which the first `n` bytes were all there.

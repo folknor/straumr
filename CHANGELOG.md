@@ -117,6 +117,9 @@ breaking: raise the requirements on all straumr crates together.
   reactor told of within one turn was read, and a blocking WebSocket read nothing. The kind of the failure no longer matters. An
   alert of the peer is told in place of the failed write on an open WebSocket too. `finish` and `shutdown` do not wait. For an upgraded stream of
   `straumr-server` on the blocking driver call the new `blocking::WebSocket::with_bounded_reads`.
+- **straumr-ws**: An opening whose stream fails a write with `TimedOut`, as the system does when it gives up on a connection,
+  says that the stream has ended, with the timeout as its source. `is_timeout()` was true for it, although the time of the
+  opening was not over, and a blocking client did not look for the server's refusal.
   **Breaking changes**: `blocking::connect_over` no longer looks for an answer once the request could not be written, since
   nothing would end that. `Punctual` requires `straumr_time::BoundedIo`.
 - **straumr-time**: `ask_past_loss` is for a poll whose caller has a limit of its own for how long it waits after

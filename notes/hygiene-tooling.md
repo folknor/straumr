@@ -142,51 +142,35 @@ From `devtools/fuzz-ws`: `python3 run_all.py 60 1 url`
 
 Bench: N/A
 
-## TOOL-053 - Fuzz the drivers of the WebSocket since bce234e9
+## TOOL-053 - The fuzz targets of transports that fail have yet to have their long run
 
-A run for the user to start; agents do not. bce234e9 changed the blocking and the asynchronous driver of `straumr-ws`,
-how they keep their timers and what a failed send wakes, and only the seeds and saved inputs have been replayed
-against them. The commit that let `tls::Stream` of `straumr-server` take part in those timers then changed in `ending.rs`,
-for both drivers, which failures count once both Closes are through. The targets `blocking_driver` and `async_driver` of
-`devtools/fuzz-ws` run them.
+*Paths relative to the repository.*
 
-4f5a59dc changed the blocking waits of these drivers again (`Waits::until`, `Until::bar`) and what an interrupted call
-does, which the same two targets reach. It also gave the asynchronous driver of `straumr-tls` and the session pump of
-`straumr-http` new control flow for interrupted calls: how often a call is made again in one poll, and what a read
-concludes after that. No target gives those two a transport that is interrupted, so only the tests cover them. A target
-for them needs `Interrupted` among the answers of the scripted transport of an asynchronous `TlsStream`, and has to be
-written before there is anything to run. The one for the TLS stream is TOOL-060.
+A run for the user to start; agents do not. `devtools/fuzz-ws` has four targets with a scripted transport that is
+interrupted, puts calls off, has no room for a while, fails for good and says a loss beside a read, on a clock that the
+target moves. Each says by the record of the calls what the caller has to hear, and when:
 
-6673aff8 rewrote the same two once more: the drivers ask a stream through `straumr_time::ask`, a read that was put off is
-told apart from an empty one, and the pump judges and uploads after so many steps counted across polls. Such a target
-needs a transport that puts a read off among its answers too.
+- `async_losses` and `blocking_losses` (`src/losses.rs`): the two drivers of `straumr-ws`, also in halves and as dialled.
+- `openings` (`src/openings.rs`): `connect_until` and `accept_until` on Tokio, `dial` on both drivers, and the blocking
+  `connect_over`.
+- `http_pump` (`src/pump.rs`): the session pump of `straumr-http`, over HTTP/1.1 and HTTP/2.
 
-1d4929b9 changed how the asynchronous WebSocket driver judges a read that gave `Pending` (`watch_read` in `tokio.rs`):
-it goes through `straumr_time::ask` now. `async_driver` reaches it with a transport that wakes within the call. The same
-commit gave the reads of an opening (`opening.rs`) and the blocking stream of `dial` searches that go on past yields and
-interruptions up to a limit. The one opening that a target runs over a transport, with the stream of `dial` below it
-(`dialled` in `devtools/fuzz-ws/src/drivers.rs`), is answered at once, in whole and well, so only the tests cover what
-those two searches do.
+They have only had runs of 20 seconds or less in debug mode, which are no pass. Six faults were put into the crates on
+purpose, and the seeds find all of them. `blocking_driver` and `async_driver` moved to the same transport, and what they
+reach in the drivers changed several times since their last long run.
 
-The work that has a WebSocket wait after a failed write for the peer's last words changed what both drivers and the
-opening do with what a peer sends (`Driver::lost` and `unanswered` in `ending.rs`; `receive`, `drive_client` and
-`refuse` in `opening.rs`; `take_in` in `blocking.rs`; `poll_fill` in `tokio.rs`): behind the failure they go on to read
-and parse for up to a second, without the times that judge a peer. `blocking_driver` and `async_driver` reach none of
-it, since their transport never fails a call for good and their blocking WebSocket is not one `with_bounded_reads`. A
-target needs a write and a flush that fail for good, a loss of output said beside a read (`straumr_time::say_loss`, and
-`news_of_loss` for the blocking driver), a clock that moves, and openings of a client whose answer comes from the input.
-It should demand: every call ends, what came before the Close is delivered however it is cut, and the error of the
-failed write is told unless a refusal or an alert of the peer explains it. It has to be written before there is anything
-to run.
+What these targets do not reach, or judge only loosely:
 
-The work that has the client wait after a failed write for the answer that says why changed the pump once more
-(`die`, `judge`, `room` and `flush` in `crates/straumr-http/src/session.rs`): a time for the final head, which the
-answer renews once it has begun and which stands still while the caller does not read. No target runs the pump. Such a
-target needs, beside the interrupted and put-off reads above, a write and a flush that fail, a loss of output said
-beside a read (`straumr_time::say_loss`, which the pump takes for a failed write), an answer that comes after that, and
-a clock that moves. It has to be written before there is anything to run.
+- the pool of `straumr-http` and what it does with several connections;
+- the blocking `connect` and `accept`, with their `_with` and `_until` forms, over a stream that keeps to a time: only
+  tests run them;
+- an opening whose time ends while a call is held off, or a blocking `dial` whose time ends during the wait for the last
+  answer: either the timeout or the failed write is let pass (HTTP-190);
+- a slow reader of a body that has filled its room and is not complete.
 
-From `devtools/fuzz-ws`: `python3 run_all.py 60 1 blocking_driver async_driver`
+What is left is the run, from `devtools/fuzz-ws`:
+
+    python3 run_all.py 60 - openings async_losses blocking_losses http_pump blocking_driver async_driver
 
 Bench: N/A
 
@@ -278,7 +262,8 @@ list that is over its budget, scratch space that grows over its bound, and an ov
 
 1d4929b9 changed how the WebSocket client holds a response head: `Refusal` sizes its storage for the values from the
 head (`head.rs`), which `client_head` reaches, and the buffer of `ClientOpening` grows by its own rule and is wiped
-(`client/opening.rs`), which no target reaches.
+(`client/opening.rs`). `openings` feeds that buffer, a byte at a time and as the input is cut (TOOL-053 has its
+command). It does not look at the wiping.
 
 The check of a WebSocket opening key (`is_opening_key` in `straumr-ws/src/keys.rs`) goes through the Base64 reader of
 `straumr-base` now, in place of rules of its own, with what is accepted meant to be as before. `server_head` and
@@ -385,6 +370,9 @@ only had short runs in debug mode, which are no pass. A `Client` gets a `gzip`, 
 connection, whole and cut up, and the result is compared with a second reading by an own inflater
 (`src/bodies/inflate.rs`), mbrotli and ruzstd. The input is kept in `artifacts/bodies` if the two disagree. The RFC of
 the coding then says which one is wrong.
+
+The client reads the envelope of `gzip` itself (`crates/straumr-http/src/decode/gzip.rs`) and gives the DEFLATE data to
+the decoder behind `flate2`. `bodies` reaches it, with members that have any of the header fields.
 
 Two departures from the formats are decided, and the target knows them:
 

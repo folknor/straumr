@@ -37,13 +37,13 @@ impl Role {
     }
 }
 
-/// Whatever goes wrong in the test, nothing started by the peer outlives this.
+/// Whatever goes wrong in the test, neither the peer nor what it starts lives longer.
 pub const LIFE: Duration = Duration::from_secs(20);
 /// How long the heir waits before it looks. A session that was given up is let go of
 /// by then, however long it pauses between two looks at its process.
 pub const HEIR_PAUSE: Duration = Duration::from_millis(500);
-pub const GO: &str = "go";
-pub const VERDICT: &str = "verdict";
+/// What the heir says if nobody has the other end of its stderr any more.
+pub const CLOSED: &str = "closed";
 pub const FAILURE: &str = "went wrong";
 pub const LATE: &str = "late";
 pub const FINAL: &str = "final";

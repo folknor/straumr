@@ -2,7 +2,7 @@ use super::*;
 use crate::ServerHandshake;
 use crate::opening::{self, OpeningIo, RefusingIo, Unopened};
 use std::task::Context;
-use straumr_time::{Cutoff, Way, is_news_of_loss};
+use straumr_time::{Cutoff, Way, is_news_of_loss, over};
 
 /// A stream that has until `end` for everything together.
 ///
@@ -56,6 +56,11 @@ impl<'a, S> By<'a, S> {
             };
             match operation.within(Some(bound), || call(self.stream)) {
                 Err(error) if operation.cut(&error) && !is_news_of_loss(&error) => {}
+                // A write is made again only after `WouldBlock`. This is the end of the stream, and
+                // not that of any time here.
+                Err(error) if way == Way::Write && error.kind() == io::ErrorKind::TimedOut => {
+                    return Poll::Ready(Err(over(error)));
+                }
                 result => return Poll::Ready(result),
             }
         }
@@ -492,14 +497,20 @@ mod tests {
                     let end = Deadline::NEVER;
                     let opened = connect_by(stream, "a", "/", &handshake, end, false, bounded);
                     let error = opened.map(drop).unwrap_err();
-                    // A timeout says that the time is over, and not that anything was lost.
-                    let looks = bounded && !matches!(kind, TimedOut | WouldBlock);
+                    // This one says that the time is over, and not that anything was lost.
+                    let looks = bounded && kind != WouldBlock;
                     if looks && reply == REFUSAL {
                         assert!(matches!(error, Error::Refused(r) if r.status() == 503));
                     } else {
+                        assert_eq!(error.is_timeout(), kind == WouldBlock);
+                        let Error::Io(error) = error else {
+                            panic!("{error:?}")
+                        };
+                        let first = straumr_time::ended_by(&error);
+                        assert_eq!(first.is_some(), kind == TimedOut);
+                        let first = first.unwrap_or(&error);
                         let told = if flush { "flush" } else { "write" };
-                        assert!(matches!(error, Error::Io(e)
-                            if e.kind() == kind && e.to_string() == told));
+                        assert_eq!((first.kind(), first.to_string().as_str()), (kind, told));
                     }
                 }
             }

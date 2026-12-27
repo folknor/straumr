@@ -5,10 +5,7 @@
 
 use std::{future::poll_fn, io, pin::Pin, sync::Arc};
 
-use straumr_fuzz_engine::{
-    Marks, Seed,
-    wire::{Found, Way},
-};
+use straumr_fuzz_engine::{Marks, Seed, wire::Way};
 use straumr_ws::{
     AcceptPolicy, ClientHandshake, ClientOpening, Clock, Connection, Cutoff, Deadline, DialError,
     Error, HeadReadError, Keepalive, Message, blocking, tokio as ws,
@@ -18,7 +15,7 @@ use crate::{
     drivers,
     line::{
         Blocking, Call, Came, FAULTS, Faults, Input, Last, Line, Parts, Said, Story, Virtual,
-        drive, loss_of, ms, read_of, told,
+        drive, loss_of, ms, read_by, read_of, told,
     },
 };
 
@@ -50,13 +47,6 @@ enum Out {
     Failed(io::ErrorKind),
     Alert,
     Timeout,
-}
-
-fn failed(kind: io::ErrorKind) -> Out {
-    match kind {
-        io::ErrorKind::TimedOut => Out::Timeout,
-        kind => Out::Failed(kind),
-    }
 }
 
 /// The stream error of an opening, whatever is around it.
@@ -257,10 +247,16 @@ impl Case {
             let behind = messages(conn, &bytes[n..]);
             let got = std::mem::take(&mut self.done.messages);
             assert!(behind.starts_with(&got), "{got:?} of {behind:?}");
+            // What was read together with the head is there, whatever fails later.
+            let calls = &self.done.calls;
+            let there = read_by(calls, read_of(calls, n).unwrap());
+            let mut with = reference(self.mode == Mode::Accept, &bytes[..n]);
+            let with = messages(with.connection.as_mut().unwrap(), &bytes[n..there]);
+            assert!(got.len() >= with.len(), "{with:?} came with the head");
             if self.faults.last == Last::Eof
                 && self.faults.breaks.is_none()
                 && self.faults.full.is_none()
-                && self.faults.exact()
+                && self.faults.timed()
                 && self.parts.last() + self.faults.last_after < 30_000
             {
                 assert_eq!(got, behind, "bytes behind the head");
@@ -268,6 +264,24 @@ impl Case {
                     marks.reached("bytes behind");
                 }
             }
+        }
+    }
+
+    /// What this end has to say goes out as soon as there is room, if anything does.
+    fn goes_out(&self, from: u64, len: usize, sent: Option<usize>, loss: Option<usize>) {
+        if !self.faults.timed() {
+            return;
+        }
+        let full = self.faults.full.filter(|full| full.after <= len);
+        let room = full.map_or(0, |full| u64::try_from(full.until.as_millis()).unwrap());
+        let room = from.max(room);
+        if let Some(at) = sent.or(loss) {
+            assert!(
+                self.done.calls[at].at <= room,
+                "it could have gone out before"
+            );
+        } else {
+            assert!(room >= self.deadline, "it could have gone out");
         }
     }
 
@@ -307,10 +321,10 @@ impl Case {
 
     fn at_the_time(&self, out: Out, at: u64) {
         assert_eq!(self.done.out, out);
-        if self.faults.exact() {
+        if self.faults.timed() {
             assert_eq!(self.done.at, at, "{out:?} at the wrong time");
         } else {
-            let most = at + self.faults.cost();
+            let most = at + self.faults.cost(&self.done.calls, at);
             assert!((at..=most).contains(&self.done.at), "{} {at}", self.done.at);
         }
     }
@@ -319,19 +333,15 @@ impl Case {
         let calls = &self.done.calls;
         let loss = loss_of(calls);
         let kind = self.faults.breaks.map(|breaks| breaks.kind);
-        // The dialer tells the failure of its stream as it was, under a name of its own.
-        let says = self
-            .faults
-            .breaks
-            .is_some_and(|b| b.found == Found::Reading);
-        let lost = kind.map(|kind| match self.mode {
-            Mode::Over => failed(kind),
-            Mode::Connect => Out::Failed(told(kind)),
-            _ if says => Out::Failed(told(kind)),
-            _ => Out::Failed(kind),
+        // Whatever the stream calls a timeout was its end, and not that of any time here.
+        let lost = kind.map(|kind| match (self.mode, kind) {
+            // But a blocking stream that has no room yet says it so.
+            (Mode::Over, io::ErrorKind::WouldBlock) => Out::Timeout,
+            _ => Out::Failed(told(kind)),
         });
         let sent = self.sent(found.output.len());
         self.closes(sent, loss);
+        self.goes_out(0, found.output.len(), sent, loss);
         if self.mode == Mode::Over
             && let Some(at) = loss
         {
@@ -353,7 +363,7 @@ impl Case {
             .and_then(|(n, out)| Some((read_of(calls, n)?, out)));
         let settled = settled.or_else(|| self.end());
         let there = open.and_then(|open| Some(self.arrives(found)?.max(open)));
-        if self.faults.exact() {
+        if self.faults.timed() {
             let expected = there.is_some_and(|there| there < until);
             assert_eq!(settled.is_some(), expected, "{there:?} of {until}");
         }
@@ -365,15 +375,22 @@ impl Case {
                 self.at_the_time(lost.unwrap(), until);
                 marks.reached("answer time");
             } else {
-                // If both times end together, either of the two is the truth.
-                let out = lost.filter(|lost| loss.is_some() && *lost == self.done.out);
+                // If the time goes by while the inner wait looks, the end of that comes first, and
+                // both are the truth.
+                let step = u64::try_from(self.faults.step().as_millis()).unwrap();
+                let crossed = calls.iter().any(|call| {
+                    let within = call.at..call.at + step;
+                    call.came == Came::Off && within.contains(&(self.deadline - 1))
+                });
+                let either = loss.is_some() && (crossed || self.mode == Mode::BlockingDial);
+                let out = lost.filter(|lost| either && *lost == self.done.out);
                 self.at_the_time(out.unwrap_or(Out::Timeout), self.deadline);
                 marks.reached("timeout");
             }
             return;
         };
         let when = calls[at].at;
-        if self.faults.exact() {
+        if self.faults.timed() {
             assert_eq!(Some(when), there, "input that was not read in time");
         }
         // What the peer says of it explains a failed write, and nothing else does.
@@ -409,12 +426,12 @@ impl Case {
         let settled = found
             .settled
             .and_then(|(n, out)| Some((read_of(calls, n)?, out)));
-        if self.faults.exact() {
+        if self.faults.timed() {
             let expected = self.arrives(found).is_some_and(|at| at < self.deadline);
             let ended = settled.is_some() || self.end().is_some();
             assert_eq!(ended, expected);
         }
-        let Some((_, out)) = settled else {
+        let Some((at, out)) = settled else {
             assert!(self.done.output.is_empty(), "an answer to nothing");
             match self.end() {
                 Some((at, out)) => self.at_the_time(out, calls[at].at),
@@ -432,13 +449,14 @@ impl Case {
         let failure = calls
             .iter()
             .position(|call| matches!(call.way, Way::Write | Way::Flush) && call.loss);
+        self.goes_out(calls[at].at, found.output.len(), sent, failure);
         if out == Out::Opened {
             assert_eq!(closes, 0);
             match (sent, failure) {
                 (Some(at), _) => self.at_the_time(Out::Opened, calls[at].at),
                 (_, Some(at)) => {
                     let kind = self.faults.breaks.unwrap().kind;
-                    self.at_the_time(failed(told(kind)), calls[at].at);
+                    self.at_the_time(Out::Failed(told(kind)), calls[at].at);
                 }
                 _ => self.at_the_time(Out::Timeout, self.deadline),
             }
@@ -459,15 +477,15 @@ impl Case {
                         failure.is_none_or(|failure| last.at <= calls[failure].at)
                     })
             );
-            if self.faults.exact() {
+            if self.faults.timed() {
                 let at = failure.map_or(self.deadline, |at| calls[at].at);
                 assert_eq!(self.done.at, at);
             }
             return marks.reached("refusal lost");
         };
         let until = self.deadline.min(calls[sent].at + SECOND);
-        assert!(self.done.at <= until + self.faults.cost());
-        if self.faults.exact() {
+        assert!(self.done.at <= until + self.faults.cost(calls, until));
+        if self.faults.timed() {
             assert_eq!(closes, 1, "the output ends once");
             // Whatever still comes is read, until the peer ends it too.
             let over = self.end().map_or(until, |(at, _)| calls[at].at);
@@ -587,9 +605,19 @@ const REQUEST: &[u8] =
 const BAD_REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
 
 fn seed(mode: u8, short: u8, faults: [u8; FAULTS], parts: &[(u8, &[u8])]) -> Vec<u8> {
+    answered(mode, short, faults, &[0x10, 0x20, 0x30, 0xFF, 0x70], parts)
+}
+
+/// `answers`: how the calls go. With none, each takes or gives all that it can.
+fn answered(
+    mode: u8,
+    short: u8,
+    faults: [u8; FAULTS],
+    answers: &[u8],
+    parts: &[(u8, &[u8])],
+) -> Vec<u8> {
     let mut seed = vec![mode, short];
     seed.extend(faults);
-    let answers = [0x10, 0x20, 0x30, 0xFF, 0x70];
     seed.push(u8::try_from(answers.len()).unwrap());
     seed.extend(answers);
     seed.push(u8::try_from(parts.len()).unwrap());
@@ -640,6 +668,17 @@ pub fn seeds() -> Vec<Seed> {
         add(name, seed(mode, 0, says, refusal), &["explained"]);
         add(name, seed(mode, 0, alert, &[(20, EARLY)]), &["explained"]);
         add(name, seed(mode, 0, cut, &[(20, SWITCH)]), &["loss stays"]);
+        // The end of the stream, though it calls that a timeout or says that it would block.
+        for kind in [2, 5] {
+            let named = [2 + 4 * kind, 0, 0, 0, 1, 90, 0, 0, 0, 0];
+            add(name, seed(mode, 0, named, &[(20, SWITCH)]), &["loss stays"]);
+        }
+        // The answer is good, and the read that brings it says that the output is lost.
+        add(
+            name,
+            answered(mode, 0, says, &[], &[(0, SWITCH)]),
+            &["loss stays"],
+        );
         add(
             name,
             seed(mode, 0, says, &[(90, EARLY), (20, REFUSAL)]),

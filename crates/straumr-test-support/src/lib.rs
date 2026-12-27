@@ -271,6 +271,15 @@ pub fn fixtures(manifest_dir: &str) -> PathBuf {
     }
 }
 
+/// A directory of the test alone, removed when this is dropped. If that does not work, the test
+/// fails.
+///
+/// Windows removes no directory that is the working directory of a process, or that holds a file
+/// which a program has opened without sharing its removal. So every process that uses this one has
+/// to be over by then: `output` waits for it, and one that is killed has to be waited for too.
+/// What it starts itself inherits the working directory, and the test cannot wait for that. If
+/// such a descendant can outlive its parent, start the parent elsewhere, and have the descendant
+/// speak with the test over a socket.
 pub struct Scratch(PathBuf);
 
 impl Scratch {

@@ -240,12 +240,12 @@ async fn receives(log: &Log<'_>, socket: &mut impl Socket) -> Option<Message> {
             Err(e) if e.is_timeout() => What::Nothing,
             Err(e) => What::Ended(Some(why(&e))),
         };
-        let (again, over) = (what == What::Nothing, what == What::Ended(None));
+        let over = what == What::Ended(None);
         log.add(begun, what);
         if over {
             return None;
         }
-        assert!(again || log.did.borrow().len() < 10_000, "no end");
+        assert!(log.did.borrow().len() < 10_000, "no end");
     }
 }
 
@@ -382,8 +382,11 @@ fn reference(plan: Plan, input: &[u8]) -> Found {
     }
 }
 
+/// With the payload, and where it ends in the output.
+type Frame = (Opcode, Vec<u8>, usize);
+
 /// The frames that went out, with their ends, and whether there is a part of one behind them.
-fn frames(mut bytes: &[u8]) -> (Vec<(Opcode, Vec<u8>, usize)>, bool) {
+fn frames(mut bytes: &[u8]) -> (Vec<Frame>, bool) {
     let mut all = Vec::new();
     let mut at = 0;
     while let Some((header, n)) = FrameHeader::decode(bytes).expect("legal frames") {
@@ -410,9 +413,8 @@ struct Case {
     /// When it is over behind the parts.
     last_at: u64,
     exact: bool,
-    cost: u64,
+    faults: Faults,
     full: bool,
-    lossy: bool,
     did: Vec<Did>,
     calls: Vec<Call>,
     output: Vec<u8>,
@@ -564,6 +566,20 @@ impl Case {
         self.loss.is_some_and(|loss| loss <= call)
     }
 
+    /// The read that ended the input, what it means without a Close before it, and whether that
+    /// explains a loss.
+    fn input_end(&self, calls: &[Call]) -> Option<(usize, Why, bool)> {
+        let last = calls.iter().position(|call| {
+            call.way == Way::Read && matches!(call.came, Came::Bytes(0) | Came::Failed(_))
+        });
+        last.map(|at| match self.last {
+            Last::Eof => (at, Why::Protocol(WsError::UnexpectedEof), false),
+            Last::Alert => (at, Why::Alert, true),
+            Last::Fails(kind) => (at, Why::Io(told(kind)), false),
+            Last::Silence => unreachable!("nothing ends the input"),
+        })
+    }
+
     /// The end of a connection without a Close of the peer.
     fn terminal(&self, end: &Did, told_as: Option<Why>, found: &Found, marks: &mut Marks) {
         let told_as = told_as.expect("an end without a Close has a reason");
@@ -571,15 +587,7 @@ impl Case {
         let fault = found
             .fault
             .and_then(|(n, e)| Some((read_of(calls, n)?, Why::Protocol(e), false)));
-        let last = calls.iter().position(|call| {
-            call.way == Way::Read && matches!(call.came, Came::Bytes(0) | Came::Failed(_))
-        });
-        let last = last.map(|at| match self.last {
-            Last::Eof => (at, Why::Protocol(WsError::UnexpectedEof), false),
-            Last::Alert => (at, Why::Alert, true),
-            Last::Fails(kind) => (at, Why::Io(told(kind)), false),
-            Last::Silence => unreachable!("nothing ends the input"),
-        });
+        let last = self.input_end(calls);
         let close = self.ending().map(|at| at + CLOSE);
         if let Some((at, own, explains)) = fault.or(last) {
             // It is settled as it is parsed, which can take until the receive that returns it.
@@ -591,10 +599,31 @@ impl Case {
                 .max(end.start);
             let lost = self.known_before(at) || self.loss.is_some_and(|loss| loss < end.from);
             let expected = if lost && !explains { self.lost } else { own };
+            self.in_time(at, end);
             if close.is_some_and(|close| when >= close) {
-                let late = Why::Protocol(WsError::CloseTimeout);
-                assert!([own, self.lost, late].contains(&told_as), "{told_as:?}");
+                // The search for a late Close may be over before it has come to this.
+                let late = if explains {
+                    own
+                } else if self.loss.is_some_and(|loss| loss < end.to) {
+                    self.lost
+                } else {
+                    Why::Protocol(WsError::CloseTimeout)
+                };
+                // What broke the rules was read, so only a search without end can miss it.
+                let looks = calls
+                    .iter()
+                    .filter(|c| close.is_some_and(|close| c.at >= close));
+                let missed = found.fault.is_none() || looks.count() >= SEARCH;
+                assert!(
+                    told_as == expected || missed && told_as == late,
+                    "{told_as:?}"
+                );
             } else {
+                if self.exact {
+                    // Its own last words can have to wait for room.
+                    let most = if self.full { when + CLOSE } else { when };
+                    assert!((when..=most).contains(&end.end), "{own:?} was known before");
+                }
                 assert_eq!(
                     told_as, expected,
                     "{own:?} at call {at}, loss {:?}",
@@ -630,12 +659,32 @@ impl Case {
             assert_eq!(end.end, at.max(end.start), "{expected:?} at the wrong time");
         } else {
             // A search is over after so many looks, and a yield is no silence.
-            let most = at.max(end.start) + self.cost;
+            let at = at.max(end.start);
+            let most = at + self.faults.cost(calls, at);
             assert!((at..=most).contains(&end.end), "{at} {} {most}", end.end);
         }
         if !settled && close.is_none_or(|close| at < close) {
             marks.reached("answer time");
         }
+    }
+
+    /// The read with this number was not waited for any longer than it may be.
+    fn in_time(&self, read: usize, end: &Did) {
+        if !self.exact {
+            return;
+        }
+        let heard = self.calls[..read]
+            .iter()
+            .rfind(|c| c.way == Way::Read && matches!(c.came, Came::Bytes(_)));
+        let idle = heard.map_or(0, |c| c.at) + IDLE;
+        let until = if self.known_before(read) {
+            self.asked().map_or(u64::MAX, |at| at + ANSWER)
+        } else {
+            idle
+        };
+        let close = self.closing().map_or(u64::MAX, |at| at + CLOSE);
+        let until = until.min(close).max(end.start);
+        assert!(self.calls[read].at <= until, "a wait that is too long");
     }
 
     /// Behind the Close of the peer there is only the failure to answer it.
@@ -699,15 +748,44 @@ impl Case {
                 "a goodbye that is too long"
             );
         }
-        assert_ne!(second.what, What::Finished(Err(self.lost)), "told twice");
+        // A shutdown that took too long is tried once more, and can take too long again.
+        let own = &self.calls[second.from..second.to];
+        let late = What::Finished(Err(Why::Protocol(WsError::CloseTimeout)));
+        let again = matches!(own, [call] if call.way == Way::Close && call.came == Came::Off);
+        let open = self.calls[first.from..first.to].last();
+        let open = open.is_some_and(|call| call.way == Way::Close && call.came == Came::Off);
+        let again = again && open && result.is_err() && second.what == late;
+        assert!(again || second.what == What::Finished(Ok(())), "told twice");
+        assert!(second.end <= second.start + self.faults.cost(own, second.start));
         if told_as.is_none() {
             // Nobody else could be told.
-            if self.loss.is_some_and(|loss| loss < first.from) {
+            let known = self.loss.is_some_and(|loss| loss < first.from);
+            if known {
                 assert_eq!(*result, Err(self.lost));
                 if self.exact {
                     assert_eq!(first.end, first.start, "nobody hears an answer");
                 }
                 marks.reached("finished");
+            } else if let Some(loss) = self.loss.map(|loss| self.calls[loss].at)
+                && loss < begun + CLOSE
+            {
+                // What the peer had done wrong before is the first failure, and so is the end of the
+                // input without a Close.
+                let before = &self.calls[..self.loss.unwrap()];
+                let fault = found
+                    .fault
+                    .and_then(|(n, fault)| read_of(before, n).map(|_| Why::Protocol(fault)));
+                let end = self.input_end(before).map(|(_, why, _)| why);
+                let said = matches!(found.messages.back(), Some((_, Message::Close(_))));
+                let told = fault.or(end.filter(|_| !said)).unwrap_or(self.lost);
+                // Behind both Closes a failed read is only told if it does not say that the peer has
+                // left.
+                let read = said && end.is_some_and(|end| *result == Err(end));
+                assert!(*result == Err(told) || read, "{result:?} and not {told:?}");
+                if self.exact {
+                    assert_eq!(first.end, loss, "a goodbye to nobody");
+                }
+                marks.reached("lost on the way");
             } else if self.loss.is_none()
                 && self.exact
                 && !self.full
@@ -757,6 +835,7 @@ impl Case {
 
     /// What went out is what was sent, once and in order, and a send that said so is through.
     fn output_is_whole(&self, marks: &mut Marks) {
+        let found = reference(self.plan, &self.parts.bytes());
         let (frames, cut) = frames(&self.output);
         let failed = |did: &Did| match did.what {
             What::Ended(why) => why.is_some(),
@@ -769,9 +848,30 @@ impl Case {
         let mut data = frames.iter().filter(|(opcode, ..)| opcode.is_data());
         let mut sent = 0;
         let loss = self.loss;
-        for did in &self.did {
-            let What::Sent(result) = &did.what else {
-                continue;
+        for (at, did) in self.did.iter().enumerate() {
+            // The other half writes its own part down when it has its turn, so there it only had to
+            // be under way.
+            let earlier = |(n, other): &(usize, &Did)| {
+                let begun = other.from <= did.to && other.start <= did.end;
+                // What the same half does later is no reason.
+                let other_half = matches!(other.what, What::Got(_) | What::Ended(_));
+                let read = || self.over_by(&found, did);
+                *n < at || self.plan.split && *n > at && other_half && begun && read()
+            };
+            let earlier: Vec<&Did> = self
+                .did
+                .iter()
+                .enumerate()
+                .filter(earlier)
+                .map(|(_, did)| did)
+                .collect();
+            let result = match &did.what {
+                What::Sent(result) => result,
+                What::Closed(result) => {
+                    self.said_closed(did, *result, &earlier, &frames);
+                    continue;
+                }
+                _ => continue,
             };
             let frame = data.next();
             if let Some((_, payload, _)) = frame {
@@ -788,14 +888,7 @@ impl Case {
                     assert_eq!(did.end, loss.max(did.start), "a sender slept over the loss");
                 }
             } else {
-                // The peer or this end has closed.
-                let closed = self.did.iter().any(|d| {
-                    matches!(
-                        d.what,
-                        What::Got(Message::Close(_)) | What::Ended(_) | What::Closed(_)
-                    )
-                });
-                assert!(closed || self.plan.split, "{result:?}");
+                self.refused(*result, &earlier);
             }
             sent += 1;
         }
@@ -806,10 +899,53 @@ impl Case {
         assert!(closes.count() <= 1, "more than one Close");
     }
 
+    /// Whether anything had come by the end of this that ends the connection, or a time was over.
+    fn over_by(&self, found: &Found, did: &Did) -> bool {
+        let calls = &self.calls[..did.to];
+        let close = found.messages.back();
+        let close = close.filter(|(_, message)| matches!(message, Message::Close(_)));
+        let last = found.fault.map(|(n, _)| n).or(close.map(|(n, _)| *n));
+        last.is_some_and(|n| read_of(calls, n).is_some())
+            || self.input_end(calls).is_some()
+            || did.end >= IDLE.min(CLOSE)
+    }
+
+    /// A Close can only fail for a loss, because it is not through in time, or because there was an
+    /// end before. If it does not, the frame is through.
+    fn said_closed(&self, did: &Did, result: Result<(), Why>, earlier: &[&Did], out: &[Frame]) {
+        let lost = self.loss.is_some_and(|loss| loss < did.to);
+        let close = out.iter().find(|frame| frame.0 == Opcode::Close);
+        let through = close.is_some_and(|close| close.2 <= did.flushed);
+        let late = self.ending().is_some_and(|at| did.end >= at + CLOSE);
+        if result.is_ok() {
+            assert!(through, "a Close that was not flushed");
+        } else if result == Err(Why::Protocol(WsError::CloseTimeout)) {
+            let known = self.loss.map(|loss| self.calls[loss].at);
+            let first = self
+                .closing()
+                .is_none_or(|at| known.is_none_or(|loss| loss >= at + CLOSE));
+            assert!(late && !through && first, "a Close that had time");
+        } else if !(lost && result == Err(self.lost)) {
+            self.refused(result, earlier);
+        }
+    }
+
+    /// Only what is closed refuses to send.
+    fn refused(&self, result: Result<(), Why>, earlier: &[&Did]) {
+        let over = |d: &&Did| {
+            matches!(
+                d.what,
+                What::Got(Message::Close(_)) | What::Ended(_) | What::Closed(_)
+            )
+        };
+        assert_eq!(result, Err(Why::Closed));
+        assert!(earlier.iter().any(over), "nothing is closed");
+    }
+
     /// A lone Ping is answered while the receiver waits, and so is a Close, with its own code.
     fn pings(&self, got: &[&Did], end: &Did, marks: &mut Marks) {
         let closed = self.did.iter().any(|d| matches!(d.what, What::Closed(_)));
-        if self.lossy || self.full || closed || !self.exact {
+        if self.loss.is_some() || self.full || closed || !self.exact {
             return;
         }
         let (frames, _) = frames(&self.output);
@@ -886,15 +1022,14 @@ fn run(data: &[u8], marks: &mut Marks, dialled: bool) {
         last: faults.last,
         last_at,
         exact: faults.exact(),
-        cost: faults.cost(),
         full: faults.full.is_some(),
-        lossy: faults.breaks.is_some(),
         did: log.did.into_inner(),
         output: line.output(),
         lost: Why::Io(told(kind)),
         parts,
         calls,
         loss,
+        faults,
     };
     case.check(marks);
 }
@@ -994,6 +1129,14 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked, Marked)> {
             &["finished", "send failed"],
         ),
         of(
+            "a goodbye that fails",
+            0x20,
+            [1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[],
+            &["lost on the way"],
+            &["lost on the way"],
+        ),
+        of(
             "a peer that goes",
             0x10,
             [0, 0, 0, 0, 2, 20, 0, 0, 0, 0],
@@ -1048,6 +1191,15 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked, Marked)> {
             &[(20, TEXT), (90, TEXT)],
             &["answer time", "send failed", "waited", "woken"],
             &["answer time", "send failed", "waited"],
+        ),
+        // Behind the sends the Close of the peer comes, and only the receiver has to do with it.
+        of(
+            "halves and a late Close",
+            0x42,
+            [0, 0, 0, 0, 1, 10, 0, 0, 0, 0],
+            &[(20, BYE)],
+            &["close", "waited"],
+            &["close", "waited"],
         ),
         of(
             "halves without room",

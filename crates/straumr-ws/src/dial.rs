@@ -22,7 +22,7 @@ use straumr_http::{
     socket::DnsPool,
     straumr_tls::tls::{Error as TlsError, HandshakeInfo},
 };
-use straumr_time::{Clock, Cutoff, poll_stream};
+use straumr_time::{Clock, Cutoff, over, poll_stream};
 
 use crate::{
     ClientHandshake, ClientOpening, Error, Refusal,
@@ -460,7 +460,8 @@ impl DialIo {
         if let Poll::Ready(Err(e)) = &result {
             self.failed |= e.kind() != io::ErrorKind::Interrupted;
         }
-        result
+        // What the stream calls a timeout is its end.
+        result.map_err(over)
     }
 }
 

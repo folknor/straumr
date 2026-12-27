@@ -3,14 +3,16 @@
 //! about Windows, where each driver watches stderr in a way of its own. The
 //! process is `src/bin/sftp_peer.rs`, which a published crate could not carry.
 
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use straumr_sftp::{
     Error, RemotePath, SessionOptions, SessionTimeout, Sftp, Timeout, tokio as driver,
 };
-use straumr_test_support::{HandClock, Scratch, eventually, eventually_async};
+use straumr_test_support::{HandClock, Peer, Scratch, patience};
 
 #[path = "../src/sftp_contract.rs"]
 #[expect(
@@ -36,6 +38,32 @@ fn peer(role: Role) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_sftp_peer"));
     command.arg(role.argument());
     command
+}
+
+/// How a descendant of the peer and the test hear of each other. Nobody can wait for the end of
+/// such a process, since its parent is gone, so it has no part in a directory of the test:
+/// Windows removes none that is the working directory of a process.
+#[derive(Clone)]
+struct Line(Arc<TcpListener>);
+
+impl Line {
+    fn new() -> Self {
+        Self(Arc::new(TcpListener::bind("127.0.0.1:0").unwrap()))
+    }
+    /// A peer whose descendant calls here.
+    fn peer(&self, role: Role) -> Command {
+        let mut command = peer(role);
+        command.arg(self.0.local_addr().unwrap().to_string());
+        command
+    }
+    /// Lets the descendant that has called go on, and waits for all that it has to say.
+    fn release(&self) -> String {
+        let mut descendant = Peer::accept_within(&self.0, patience());
+        descendant.write_all(b"g").unwrap();
+        let mut words = String::new();
+        descendant.read_to_string(&mut words).unwrap();
+        words
+    }
 }
 
 fn limit(time: Duration) -> SessionTimeout {
@@ -125,22 +153,20 @@ fn a_process_that_never_stops_writing_is_given_up_on_time() {
 /// Real time ends the test if a session whose clock stands still never does. That is
 /// longer than a session of these tests may take in real time.
 fn watched(test: impl FnOnce() + Send + 'static) {
-    straumr_test_support::watched(straumr_test_support::patience() * 4, test);
+    straumr_test_support::watched(patience() * 4, test);
 }
 
 /// Both drivers, with the standard error of the process in the file `log`.
 fn logged(
-    role: Role,
+    peer: impl Fn() -> Command,
     scratch: &Scratch,
     options: &SessionOptions,
     check: impl FnOnce(Result<Sftp, Error>) + Send + 'static,
     check_async: impl AsyncFnOnce(Result<driver::Sftp, Error>) + Send + 'static,
 ) {
     let start = || {
-        let mut command = peer(role);
-        command.current_dir(scratch.path());
         let file = std::fs::File::create(scratch.path().join(LOG)).unwrap();
-        (command, file, options.clone())
+        (peer(), file, options.clone())
     };
     let (command, file, still) = start();
     watched(move || check(Sftp::from_command_with_stderr(command, file, still)));
@@ -180,7 +206,7 @@ fn a_file_gets_all_that_a_failing_process_says() {
     let scratch = Scratch::new("sftp-log");
     let (log, same) = (scratch.path().join(LOG), scratch.path().join(LOG));
     logged(
-        Role::Flood,
+        || peer(Role::Flood),
         &scratch,
         &still(),
         move |result| {
@@ -200,7 +226,7 @@ fn a_file_gets_all_that_a_working_process_says() {
     let (log, same) = (scratch.path().join(LOG), scratch.path().join(LOG));
     let missing = || RemotePath::new("/missing").unwrap();
     logged(
-        Role::Chatty,
+        || peer(Role::Chatty),
         &scratch,
         &patient(),
         move |result| {
@@ -229,93 +255,69 @@ fn a_file_gets_all_that_a_working_process_says() {
 #[cfg(unix)]
 #[test]
 fn a_file_that_a_descendant_holds_delays_nothing() {
-    fn check(directory: &std::path::Path, result: Result<(), Error>) {
+    fn check(log: &std::path::Path, line: &Line, result: Result<(), Error>) {
         failed_without_words(&result.unwrap_err());
-        let log = || std::fs::read_to_string(directory.join(LOG)).unwrap();
+        let log = || std::fs::read_to_string(log).unwrap();
         assert_eq!(log(), format!("{FAILURE}\n"));
-        std::fs::write(directory.join(GO), "").unwrap();
-        let whole = format!("{FAILURE}\n{LATE}\n");
-        eventually("the last words of the descendant", || log() == whole);
-        std::fs::remove_file(directory.join(GO)).unwrap();
+        assert_eq!(line.release(), LATE);
+        assert_eq!(log(), format!("{FAILURE}\n{LATE}\n"));
     }
     let scratch = Scratch::new("sftp-log");
-    let (directory, same) = (scratch.path().to_owned(), scratch.path().to_owned());
+    let (log, same) = (scratch.path().join(LOG), scratch.path().join(LOG));
+    let line = Line::new();
+    let (first, second) = (line.clone(), line.clone());
     logged(
-        Role::Bequeath,
+        || line.peer(Role::Bequeath),
         &scratch,
         &still(),
-        move |result| check(&directory, result.map(drop)),
-        async move |result| check(&same, result.map(drop)),
+        move |result| check(&log, &first, result.map(drop)),
+        async move |result| check(&same, &second, result.map(drop)),
     );
 }
 
-/// A session that is over while a descendant of its process lives on and holds
+/// For a session that is over while a descendant of its process lives on and holds
 /// the pipes, as one that a `ProxyCommand` started does.
-struct Orphan {
-    scratch: Scratch,
+///
+/// Only the descendant answers, so a session that comes about shows that it
+/// has the pipes. It answers nothing more. The idle timeout begins with the session, so
+/// however long both processes take to start, that counts against the connect timeout.
+fn orphaned() -> SessionOptions {
+    SessionOptions {
+        idle_timeout: limit(Duration::from_secs(3)),
+        ..patient()
+    }
 }
 
-impl Orphan {
-    fn new() -> Self {
-        Self {
-            scratch: Scratch::new("sftp-orphan"),
-        }
-    }
-    fn path(&self, name: &str) -> PathBuf {
-        self.scratch.path().join(name)
-    }
-    fn command(&self) -> Command {
-        let mut command = peer(Role::Parent);
-        command.current_dir(self.scratch.path());
-        command
-    }
-    /// Only the descendant answers, so a session that comes about shows that it
-    /// has the pipes. It answers nothing more. The idle timeout counts from the
-    /// first message on, so both processes have to start within it.
-    fn options() -> SessionOptions {
-        SessionOptions {
-            idle_timeout: limit(Duration::from_secs(3)),
-            ..patient()
-        }
-    }
-    /// The session has given up: let the descendant look.
-    fn release(&self) {
-        std::fs::write(self.path(GO), "").unwrap();
-    }
-    fn judged(&self) -> bool {
-        let Ok(verdict) = std::fs::read_to_string(self.path(VERDICT)) else {
-            return false;
-        };
-        assert_eq!(verdict, "closed");
-        true
-    }
+fn is_idle(error: &Error) {
+    let Error::TimedOut { limit, .. } = error else {
+        panic!("{error}");
+    };
+    assert_eq!(*limit, Timeout::Idle);
 }
 
 #[test]
 fn stderr_is_let_go_while_a_descendant_holds_it() {
-    let orphan = Orphan::new();
-    let mut sftp = Sftp::from_command(orphan.command(), Orphan::options()).unwrap();
-    let error = sftp.stat(RemotePath::new("/").unwrap()).unwrap_err();
-    assert!(matches!(error, Error::TimedOut { .. }), "{error}");
-    orphan.release();
-    eventually("the descendant to look", || orphan.judged());
+    let line = Line::new();
+    let mut sftp = Sftp::from_command(line.peer(Role::Parent), orphaned()).unwrap();
+    is_idle(&sftp.stat(RemotePath::new("/").unwrap()).unwrap_err());
+    assert_eq!(line.release(), CLOSED);
     // The time limit alone has to do it, not the drop.
     drop(sftp);
 }
 
 #[test]
 fn stderr_is_let_go_while_a_descendant_holds_it_on_tokio() {
-    let orphan = Orphan::new();
+    let line = Line::new();
     // All of it inside the runtime: one that is not driven never drops the
-    // cancelled task, and one that is shut down drops any.
+    // cancelled task, and one that is shut down drops any. So the test may not
+    // block it either while the descendant looks.
     run(async {
-        let mut sftp = driver::Sftp::from_command(orphan.command(), Orphan::options())
+        let mut sftp = driver::Sftp::from_command(line.peer(Role::Parent), orphaned())
             .await
             .unwrap();
-        let error = sftp.stat(RemotePath::new("/").unwrap()).await.unwrap_err();
-        assert!(matches!(error, Error::TimedOut { .. }), "{error}");
-        orphan.release();
-        eventually_async("the descendant to look", async || orphan.judged()).await;
+        is_idle(&sftp.stat(RemotePath::new("/").unwrap()).await.unwrap_err());
+        let words = tokio::task::spawn_blocking(move || line.release()).await;
+        assert_eq!(words.unwrap(), CLOSED);
         drop(sftp);
     });
 }

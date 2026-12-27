@@ -3,16 +3,20 @@
 //! itself what it says and which pipes stay open.
 
 use std::io::{Read, Write};
-use std::path::Path;
+use std::net::TcpStream;
 use std::process::{Command, ExitCode, Stdio};
-use std::time::{Duration, Instant};
-use std::{fs, io, thread};
+use std::{io, thread};
 
 #[path = "../sftp_contract.rs"]
 mod contract;
 use contract::*;
 
 fn main() -> ExitCode {
+    thread::spawn(|| {
+        // real-time: how long this process may live if nobody ends it.
+        thread::sleep(LIFE);
+        std::process::exit(1);
+    });
     let role = Role::parse(&std::env::args().nth(1).unwrap());
     match role {
         // Says why it fails.
@@ -38,32 +42,24 @@ fn main() -> ExitCode {
             ExitCode::from(EXIT)
         }
         Role::Late => {
-            if wait_for_go() {
-                eprintln!("{LATE}");
-            }
+            let mut test = Line::connect();
+            test.wait();
+            eprintln!("{LATE}");
+            test.say(LATE);
             ExitCode::SUCCESS
         }
         // Complains until nobody listens, and answers nothing.
         Role::Babble => {
-            // A write can block for ever.
-            thread::spawn(|| {
-                // real-time: how long this process may live if nobody ends it.
-                thread::sleep(LIFE);
-                std::process::exit(1);
-            });
             let lines = format!("\n\n\n\n{STILL_HERE}\n").into_bytes().repeat(1000);
             while io::stderr().write_all(&lines).is_ok() {}
             ExitCode::SUCCESS
         }
-        Role::Silent => {
-            // real-time: the same.
-            thread::sleep(LIFE);
-            ExitCode::SUCCESS
-        }
+        Role::Silent => loop {
+            thread::park();
+        },
         // Leaves its pipes to a descendant that nobody kills.
         Role::Parent => {
-            let mut heir = Command::new(std::env::current_exe().unwrap())
-                .arg(Role::Heir.argument())
+            let mut heir = descendant(Role::Heir)
                 .stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit())
@@ -84,12 +80,18 @@ fn main() -> ExitCode {
     reason = "it has to outlive this process, which ends at once"
 )]
 fn bequeath() {
-    Command::new(std::env::current_exe().unwrap())
-        .arg(Role::Late.argument())
+    descendant(Role::Late)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
+}
+
+/// It gets the address of the test too.
+fn descendant(role: Role) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.arg(role.argument()).args(std::env::args().nth(2));
+    command
 }
 
 fn flood() {
@@ -120,42 +122,43 @@ fn refuse_everything() {
     }
 }
 
-/// Whether the working directory came to hold `go`.
-fn wait_for_go() -> bool {
-    let started = Instant::now();
-    while !Path::new(GO).exists() {
-        if started.elapsed() > LIFE {
-            return false;
-        }
-        // real-time: the pause between two looks.
-        thread::sleep(Duration::from_millis(10));
+/// The connection of a descendant to the test, whose side is `Line` in `tests/sftp_process.rs`.
+/// If the test is over, `wait` fails, and that ends the process.
+struct Line(TcpStream);
+
+impl Line {
+    fn connect() -> Self {
+        Self(TcpStream::connect(std::env::args().nth(2).unwrap()).unwrap())
     }
-    true
+    /// Until the test says to go on.
+    fn wait(&mut self) {
+        self.0.read_exact(&mut [0]).unwrap();
+    }
+    fn say(mut self, words: &str) {
+        self.0.write_all(words.as_bytes()).unwrap();
+    }
 }
 
-/// Opens an SFTP session, answers nothing after that, and once the working
-/// directory holds `go` finds out whether anybody still has the other end of
-/// stderr. The answer goes into `verdict`.
+/// Opens an SFTP session, answers nothing after that, and once the test says so
+/// finds out whether anybody still has the other end of stderr, and tells the test.
 fn heir() {
+    // Before the session is there, so that whoever has the session is called already.
+    let mut test = Line::connect();
     let mut init = [0; 9];
     io::stdin().read_exact(&mut init).unwrap();
     assert_eq!(init, [0, 0, 0, 5, 1, 0, 0, 0, 3]);
     let mut stdout = io::stdout();
     stdout.write_all(VERSION).unwrap();
     stdout.flush().unwrap();
-    if !wait_for_go() {
-        return;
-    }
+    test.wait();
     // real-time: longer than the drivers pause between two looks at stderr.
     thread::sleep(HEIR_PAUSE);
     // Once only. A reader stuck in a read would be freed by these bytes, and
     // the next write would find the pipe closed after all.
     let found = match io::stderr().write_all(LATE.as_bytes()) {
         Ok(()) => "open".to_owned(),
-        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => "closed".to_owned(),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => CLOSED.to_owned(),
         Err(error) => format!("unclear: {error:?}"),
     };
-    // Whoever sees the file sees all of it.
-    fs::write("draft", found).unwrap();
-    fs::rename("draft", VERDICT).unwrap();
+    test.say(&found);
 }

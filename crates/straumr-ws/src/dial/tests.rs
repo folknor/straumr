@@ -82,3 +82,63 @@ fn test_dial_types_are_send_and_sync() {
     #[cfg(feature = "tokio")]
     send(&Dialer::new().open("", &ClientHandshake::template()));
 }
+
+/// A stream that fails with this in whatever is asked of it.
+struct Fails(io::ErrorKind);
+impl Fails {
+    fn fail<T>(&self) -> Poll<io::Result<T>> {
+        Poll::Ready(Err(io::Error::new(self.0, "gone")))
+    }
+}
+impl AsyncRead for Fails {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        self.fail()
+    }
+}
+impl AsyncWrite for Fails {
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+        self.fail()
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.fail()
+    }
+    fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.fail()
+    }
+}
+
+#[test]
+fn a_dialled_stream_that_calls_its_end_a_timeout_is_not_out_of_time() {
+    use io::ErrorKind::{BrokenPipe, TimedOut, WouldBlock};
+
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    for kind in [TimedOut, WouldBlock, BrokenPipe] {
+        let mut io = DialIo {
+            io: Some(Box::new(Fails(kind))),
+            request_unflushed: false,
+            failed: false,
+            deadline: Cutoff::after(
+                Arc::clone(straumr_time::SystemClock::shared()),
+                Duration::MAX,
+            ),
+        };
+        let calls = [
+            io.poll_read(&mut cx, &mut [0]).map_ok(drop),
+            io.poll_write(&mut cx, b"a").map_ok(drop),
+            io.poll_flush(&mut cx),
+        ];
+        for call in calls {
+            let Poll::Ready(Err(error)) = call else {
+                panic!("{call:?}")
+            };
+            let first = straumr_time::ended_by(&error);
+            assert_eq!(first.is_some(), kind != BrokenPipe);
+            assert_eq!(first.unwrap_or(&error).kind(), kind);
+            assert!(!Error::Io(Arc::new(error)).is_timeout());
+        }
+    }
+}
