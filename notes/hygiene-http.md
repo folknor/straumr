@@ -312,35 +312,6 @@ Bench: PARTLY - `brokkr bench http-send --protocol h1` and `brokkr bench server-
 
 Bench: COVERED - `brokkr bench server-reply --protocol h1`: server_cpu_us_per_request, as every HTTP/1.1 reply asks this. Expect a difference near the noise.
 
-## HTTP-048 - Where name lookups and root loading run is decided by what other crates enable
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`offload::run` picks its thread pool by Cargo feature and not by driver: with `blocking` on it is the
-`blocking` crate's pool, otherwise `tokio::task::spawn_blocking`. `straumr-proxy` and the optional `dial` feature of `straumr-ws` turn
-`straumr-http/blocking` on. So adding either of them to a Tokio-only application moves the
-lookups and the root loading of its unchanged `Client::tokio` to other threads:
-
-- The pool's size then comes from the environment variable `BLOCKING_MAX_THREADS`, read by the `blocking`
-  crate, with 500 as its default and as the fallback for a value that does not parse. Tokio's
-  `max_blocking_threads` no longer counts.
-- A panic in the work is raised again in the caller with one pool and becomes an `io::Error` with the other.
-- The pool is shared with every `Body::reader` of the process, which holds a thread for as long as its read
-  blocks, and with the proxy's lookups. Enough stalled uploads delay all name lookups.
-
-`Driver::default()` changes with the same feature: `Tokio` alone, `Blocking` as soon as somebody else enables
-`blocking`. Tokio code that relies on the default would get sockets on the async-io reactor. In this
-workspace only one test uses it.
-
-Nothing in the README names `BLOCKING_MAX_THREADS` or says that the pool is shared.
-
-Repair: pass the `Driver` or `Home` to `offload::run`. Remove `Default` from `Driver`. Document the pool.
-
-Enforce: the first two by signature. An all-features test that a Tokio client offloads into its own runtime
-holds the behaviour.
-
-Bench: PARTLY - `brokkr bench http-connect --lookup system --callers 1,64 --driver tokio,tokio-current`: p50_us, p99_us and the wall for lookups on one pool or the other. Missed: a build without the `blocking` feature (the instrument always has it), root loading, and stalled uploads that fill the pool.
-
 ## HTTP-049 - `Duration::MAX`, `None` and "no timer" are three spellings of off
 
 *From `http-client`; paths relative to `crates/straumr-http/src/`.*
@@ -777,16 +748,5 @@ Bench: PARTLY - `brokkr bench ws-handshake --driver blocking,tokio --side server
   within its `abort_on_panic`, so one whose drop panics ends the process.
 
 It takes a waker or an error type of the application's that panics.
-
-Bench: N/A
-
-## HTTP-165 - The server counts events lost after receiver drop as well as overflow
-
-When `try_send` fails, `straumr-server/src/events.rs` adds one to the counter of lost events, whether
-the queue is full or the receiver has been dropped. An application that stops listening on purpose
-sees the number grow as if it were too slow.
-
-Move: name both causes in the README of the server, and add a test that drops the receiver while the
-sender still counts.
 
 Bench: N/A

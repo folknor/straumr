@@ -46,18 +46,6 @@ does: the field and the group operations of P-256. ECDSA, ECDH and RSA signing h
 
 Bench: PARTLY - `brokkr bench signature --key ecdsa-p256 --op sign,verify,keygen` (kv.us_per_op) and `brokkr bench key-agreement --group p256` (wall): whole operations. A single field or group operation is not measured by itself.
 
-## TOOL-047 - The WebSocket route fuzzer allows a second URL refusal
-
-`route` in `devtools/fuzz-ws/src/drivers.rs` accepts `DialError::Url(UrlError::Connector)` after
-`WsUrl::parse` succeeds if the HTTP parser refuses the authority. The target enables `dial`, so the
-first parse already has to build that origin. A regression that defers the refusal of `xn--a` to
-dialing could satisfy both assertions.
-
-Move: after a successful parse reject every URL error from dialing the same input. Keep a case that
-checks refusal of the invalid name at parse time.
-
-Bench: N/A
-
 ## TOOL-048 - `proxy-pac` asks for `load_us` and does not show it
 
 The instrument in `devtools/bench/src/proxy/pac.rs` prints `load_us`, the time until a script can be

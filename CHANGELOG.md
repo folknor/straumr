@@ -6,6 +6,12 @@ breaking: raise the requirements on all straumr crates together.
 
 ## Unreleased
 
+- **straumr-tls**: A server, `peek_client_hello` and `ClientHelloPeeker` refuse a `server_name` with an
+  empty host name, an entry that is cut off or two names of one type. They took the first name and
+  did not read on, and an empty one was `Some("")`.
+- **straumr-tls**: A client that offers TLS 1.2 and 1.3 ends the handshake on a `user_canceled` at the fatal
+  level before the server has chosen a version, as TLS 1.2 has it, with `Error::OfferRefused`.
+
 - **straumr-tls** distinguishes local TLS failures from peer refusals.
   **Breaking change** for error matching. Invalid exporter arguments now give
   `Error::Exporter`, broken engine invariants give `Error::Internal`, and
@@ -13,11 +19,39 @@ breaking: raise the requirements on all straumr crates together.
   give `HandshakeFailure`. The ureq connector treats these as local failures.
   Wire alerts are unchanged.
 
+- **straumr-tls**: `Identity::new` also refuses a certificate signed under the identifiers of
+  the OIW for DSA with the first SHA or SHA-1 and for RSA with MD2 or MD5 (1.3.14.3.2.21, 28, 24
+  and 25), which it took for unknown ones. An OCSP response is refused if the name of its responder is
+  no name, or a certificate in it no SEQUENCE. One with a row under an unknown hash algorithm is
+  read whatever parameters that has.
+- **straumr-crypto** and **straumr-tls**: a value of an unknown type can have a tag number of 31 or
+  more in an attribute of a request or a PKCS#8 key, in a policy qualifier and in a name, where the last
+  is `UnsupportedName`. An unknown digest in PSS parameters or an unknown PRF in an encrypted
+  key is `UnsupportedAlgorithm` whatever parameters it has.
+
+- **straumr-http**: Name lookups by the system and the loading of configured roots run on threads
+  of their own with either driver. They ran on the pool of the `blocking` crate or on Tokio's,
+  depending on what other crates had enabled. `BLOCKING_MAX_THREADS` and `max_blocking_threads` no
+  longer count for them. `ClientLimits::dns` limits the lookups, and 16 loads of roots can run at a time
+  in the process. Tokio's paused clock does not wait for either. Connections that wait for
+  the same load of the roots share its failure, where each of them loaded again in turn.
+  **Breaking change**: `Driver` has no `Default`. Name the driver.
+- **straumr-tls**: **Breaking change**: `RootCertStore::configured` fails with a `RootsError`, which
+  is there in every build and has the variant `NoSource`. It converts into an `io::Error` with
+  itself as the payload, and has a `kind`.
+
 - **straumr-ws** runs Tokio stream and clock callbacks outside driver locks. Both
   halves expose `stats`, `state` and `limits`. Use `RecvHalf::reunite` to recover
   the socket. If a receive is polling, `SendHalf` can buffer one `Sink::start_send`
   item until that poll ends. A refusal then reaches the next sending operation.
   Flush to learn the outcome.
+
+- **straumr-ws**: **Breaking change**: a send that finds no memory is refused with
+  `CallRefusal::AllocationFailed`, and the connection goes on. `WsError::AllocationFailed` is only
+  for a connection that has ended, so `WsError::close_code` is `None` for every refused call.
+  `Connection::release_memory` no longer loses an allocation failure that the next poll has to
+  tell. `WsUrl::parse` gives `UrlError::MalformedScheme` for a name that no URI scheme can have,
+  such as `1ws`, where it gave `InvalidScheme` for some.
 
 - **straumr-proxy** uses `gethostname` for portable WPAD on FreeBSD, NetBSD,
   OpenBSD and DragonFly BSD. Desktop helpers now get `CHARSET=UTF-8` even
@@ -137,6 +171,11 @@ breaking: raise the requirements on all straumr crates together.
   the reason at the end. **Breaking change** for observers. Match `SftpPipeFailed { op, kind }`
   in place of `SftpReadFailed` and `SftpProcessStopFailed`. The operation distinguishes
   reads, writes, flushes, shutdown, waits, kills and reaping.
+  It is a warning only if it is about the process or its standard error.
+- **straumr-sftp** no longer returns a session whose connection is known to have ended while it
+  opened. The blocking driver did if bytes followed the server's last answer. A process that
+  somebody else has reaped, as when the application ignores `SIGCHLD`, is not killed any more:
+  its number could be another's by then.
 - **straumr-sftp** now resolves the SSH program and snapshots the environment
   when preparing a command. Missing programs give `InvalidConfig` even on a
   direct connection. Bare names use only `PATH`. Use `SshConfig::environment`
@@ -180,9 +219,12 @@ breaking: raise the requirements on all straumr crates together.
   `list` and the `index`. It comes when a resolver takes a list into use, and `Bypass::parse` no
   longer sends it.
 - **straumr-proxy** reports helper outcomes, WPAD candidate failures and script load shortages
-  after the resolver publishes the shared result. A logger can use that result while reporting.
+  after the resolver publishes the shared result. A logger that asks the resolver meanwhile gets that
+  result for as long as it is cached. This holds for a `SettingsSource::reader` that calls
+  `SystemSettings::read` too.
 - **straumr-proxy** tries the other address family when a `socks5://` proxy replies that it
   does not support an address type. Skipped addresses do not count towards `with_socks_addresses`.
+  For a `socks4://` or `socks5://` proxy an IPv4-mapped IPv6 address counts as the IPv4 address that is sent.
 - **straumr-proxy**: If a SOCKS 5 proxy refuses several addresses of an origin and is silent then, the error
   is its latest refusal. It was the first.
 

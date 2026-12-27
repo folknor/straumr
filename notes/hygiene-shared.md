@@ -639,13 +639,3 @@ Move: decide it together with SHR-024. Either encode into one buffer that is wip
 `docs/security.md` that the header value itself is not wiped.
 
 Bench: N/A
-
-## SHR-044 - The RSA encrypted fixture loses the decryption cause
-
-The test helper `from_pkcs8_pem_encrypted` in `straumr-crypto/src/rsa/tests/fixtures.rs` turns every
-failure of `pbes2::decrypt_pem` into `der::Error::Malformed`. A test that fails there does not say
-whether the PEM, the password or the parameters were at fault.
-
-Move: hand the error on as it is.
-
-Bench: N/A

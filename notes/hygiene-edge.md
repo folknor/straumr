@@ -237,18 +237,6 @@ and a redirected script.
 
 Bench: N/A
 
-## EDGE-080 - An empty hostname skips the nearest WPAD domain
-
-In straumr-proxy's `pac/wpad.rs`, `qualify` joins an empty host name to the search
-suffix `office.example.com`, producing `.office.example.com`. `domains` strips the
-leading dot and treats `office` as the host label. If DHCP yields no script, the first
-DNS query can go to `wpad.example.com` instead of `wpad.office.example.com`.
-
-Test empty host name files and files containing only whitespace. Keep the nearest
-eligible suffix when the host label is missing.
-
-Bench: N/A
-
 ## EDGE-081 - Overlapping waits can miss the first proxy answer
 
 In straumr-proxy's `down.rs`, `DownList::before` returns `None` when the proxy has no

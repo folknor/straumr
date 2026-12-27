@@ -24,32 +24,21 @@ Written by codex with nobody beside it, in the order in which I would review the
 
 | Commit | Items | Why |
 |---|---|---|
-| c7a3dfb | TLS-080 | The client's hello and offer are handed over between the versions |
 | 6cb6c54 | TLS-004 | The builders of extensions refuse more, and IP constraints are encoded in another way |
-| a22f982 | TLS-057 | All encoding of handshake messages moved into the codec |
-| 2d97ee0 | CRY-070, CRY-071, CRY-086, CRY-087 | The engines of the P-256 and P-384 curves became types, and an erased one is gone |
 | b9fa872 | TLS-008 | What signing and decryption tell of a failure |
-| d50e1cf | CRY-025 | Which AES kernels run on which CPU |
 | c4741e8 | CRY-088 | What an unusable ML-DSA key is called |
 | 6bc23e9 | TLS-114 | Stapled responses are checked where a server is configured |
-| b72d956 | EDGE-060, EDGE-070 | How an SFTP session ends and what is told of it |
-| 80023dd, 085ec43, c276dd9, 5e103fa | HTTP-159, HTTP-153 with HTTP-163, HTTP-160, HTTP-161 | Small |
-| c6ab1ad, a21e35b, 6f057a6, 8dd7a49 | SHR-037, tests of the offer, TOOL-043, STR-908 with HTTP-097 | Tests, a lint, two error kinds |
+| c276dd9 | HTTP-160 | Small |
+| c6ab1ad, 6f057a6 | SHR-037, TOOL-043 | Tests, a lint |
 
 Written by codex, with a second codex session that argued about the design and the finished change:
 
 | Commit | Items | Why |
 |---|---|---|
-| fe10543 | HTTP-147, HTTP-148, HTTP-149, HTTP-164 | The split Tokio WebSocket was rewritten to run outside its locks: look for a lost wake and for messages out of order |
 | debb69a | TLS-070 | Which faults are ours and which the peer's, with their alerts |
-| f6353e0 | EDGE-078, EDGE-006, EDGE-036 | When a proxy is passed over, and the limits of discovery |
-| d884178 | EDGE-076, EDGE-077 | Reports outside the settings lock, SOCKS 5 without IPv6 |
-| 0d34a4c | HTTP-141 | What the WebSocket and HTTP/2 engines report, and when |
-| af1c5b0 | straumr#118 | Workers of synchronous handlers are admitted for the whole app |
-| ba904dd | BUG-079 | A test only |
 
-All others were written by Claude and argued over with codex. Of those one is worth a second look: 60abfb9, the one reader of
-certificates, CRLs and OCSP responses, because codex declined to search the finished change for wrong accepts.
+All others were written by Claude and argued over with codex. The commits that were in these tables and are not any more
+have been reviewed, and 60abfb9, the one reader of certificates, CRLs and OCSP responses, with them.
 
 ## What has never run
 
@@ -76,8 +65,6 @@ certificates, CRLs and OCSP responses, because codex declined to search the fini
 - f4b6f11 refuses private key files of EC and X25519 in version 2 of PKCS#8 that have no public key in them. They loaded
   before. Should they again?
 - Are the names `straumr-base` and `straumr-crypto` free on crates.io? Nobody has looked.
-- `crypto-split.md` describes a move that is finished. Every step was checked against the code: all are done but the timing
-  comparison, which was cancelled. Can the file go?
 
 ## The queue
 
@@ -94,10 +81,10 @@ Scouted, so an implementer can start from the report. Those in one line belong t
 
 Not scouted, and picked as the next ones worth it: TLS-117 (the tests that the review found missing), TLS-115 (an identity
 reads its certificates several times), TLS-116 (a refused ML-DSA key is told as a failed signature), EDGE-079 (a logger
-that asks the proxy resolver can wait for itself), EDGE-080, EDGE-081, HTTP-004, SHR-005, SHR-006, TOOL-046, and in `todo.md` the
+that asks the proxy resolver can wait for itself), EDGE-081, HTTP-004, SHR-005, SHR-006, TOOL-046, and in `todo.md` the
 lookup in a PAC script that tells a temporary failure from a missing name.
 
-Small ones that can go along with anything near them: CRY-089, HTTP-165, SHR-044, TOOL-047, TOOL-048.
+Small ones that can go along with anything near them: CRY-089, TOOL-048.
 
 The other entries of `notes/` have not been scouted. All were compared with the code when the work stopped. Some can only be
 settled on a Mac, on Windows or on a real Sandy Bridge and say so. CRY-047 and TLS-035 in `todo.md` are there to stay. The open
