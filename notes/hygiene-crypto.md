@@ -343,12 +343,3 @@ test helper `synthetic_pkcs8` relies on this behavior. Document it on the
 variant and all three functions, or parse the plaintext there too.
 
 Bench: N/A
-
-## CRY-089 - The PEM comment miscounts the bits left by one padding character
-
-In `crates/straumr-crypto/src/der/pem.rs`, `base64_decode` adds six bits for
-each data character and subtracts eight for each output byte. One `=` leaves two
-bits. Two `=` characters leave four. The check uses the computed count, but the
-comment above it says both cases leave four bits. Correct the comment.
-
-Bench: N/A

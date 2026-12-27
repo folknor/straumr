@@ -347,7 +347,12 @@ server.tls(listener, acceptor, stop).await?;
 ```
 
 The web servers offer HTTP/2 there, see below. Use `Identity::from_pem(chain, key)` for real certificates and
-`acceptor.set_identity(identity)` to reload them while running.
+`acceptor.set_identity(identity)` to reload them while running. It also takes a
+`straumr_tls::tls::Identity` whose key is in a device, and a `ServerIdentity`
+with a stapled response. To renew a staple, or the CRLs and roots for client
+certificates, take an `acceptor.snapshot()` first and hand the changed
+configuration to `acceptor.replace`, which refuses it if somebody else has
+changed the acceptor meanwhile. Without such a replacement,
 `Acceptor::private` restricts connections to TLS 1.3 with hybrid key exchange
 and P-384 certificates (matching `straumr_tls::tls::ClientPolicy::private()`),
 and `Acceptor::with_config` accepts a custom `ServerConfig` for client
@@ -420,7 +425,8 @@ TLS) and `with_hosts`.
 
 On `web::blocking::Server`, `Reply::takeover` runs the upgraded session on the
 connection's thread, while `Reply::session` parks idle sessions on the OS
-poller. On Tokio, `Reply::takeover_tokio` awaits the session in the connection's task, on
+poller. The timers of a blocking WebSocket run in a session that took over, with no timeout set
+on its stream, and `ws.shutdown_with(Stream::close)` ends both. On Tokio, `Reply::takeover_tokio` awaits the session in the connection's task, on
 every listener (watch `up.info.shutdown` during drain). So each route has a session of its
 own, and what it captures is dropped if the upgrade never comes about:
 

@@ -51,23 +51,6 @@ constructor, and report it as an `ExtraRootError`. From reading, not run.
 
 Bench: NONE - needs Windows and macOS, and a root on which the two parsers disagree.
 
-## Server
-
-## STR-916 - The Tokio servers do not notice that a Unix socket will never have room again
-
-Linux tells nobody who waits for room in a Unix stream socket that its write side was shut down, or that the peer has
-shut down reading and keeps the socket open. Tokio's `UnixStream` waits for readiness and tries no write before it, so
-`Socket::write` and `Line::poll_write` in `straumr-server/src/web/runtime.rs` hear of it only when a timeout ends the
-wait, and so does a session's own write to the stream that an upgrade hands it. With `write_timeout` at `Duration::MAX`
-and no `connection_timeout` nothing ends the server's wait, and the connection keeps its place for as long as the peer
-keeps the socket. It takes a Unix listener (`Listener::Unix` or `runtime::Local`), both limits off, output that does not
-fit into the socket, and a peer that calls `shutdown(Read)` without closing. With the default timeouts the wait ends in
-time, and only the reason told is the timeout and not the broken pipe. The blocking servers and
-`straumr_time::TimedSocket` try again every 100 ms for this. Move: the same retry in the Tokio driver, which has to get
-past Tokio's cached readiness, since a poll alone makes no system call. From reading, not reproduced on Tokio.
-
-Bench: PARTLY - `brokkr bench server-idle --server blocking,tokio --state stalled`, voluntary_switches_per_connection_s, is what a retry every 100 ms costs: the blocking server has it, the Tokio server would get it. Its clients never shut down reading, so the wait without an end does not show.
-
 ## Channels, locks and wakes
 
 ## STR-795 - Require the event-listener that wakes outside its lock, once there is one
@@ -77,8 +60,7 @@ of its list locked (`with_inner` around `notify` in its `intrusive.rs`, 5.4.2), 
 drops a replaced waker there. An executor that polls right inside `wake` locks up even if the
 poll gets its message, since dropping the listener takes that lock. A waker that panics there
 also leaves the count of notified listeners wrong. Tasks of a caller wait on such an event in: straumr-http, for the head of a response
-(`session.rs`), the gate of a dial (`client/pool.rs`), the configured roots (`tls.rs`) and a DNS
-permit (`socket.rs`); straumr-server, for a synchronous handler under `App::call` and for
+(`session.rs`) and the gate of a dial (`client/pool.rs`); straumr-server, for a synchronous handler under `App::call` and for
 `Reply::into_reader` (`web/sync.rs`), and for the `Body` of a request that was moved to another
 executor (`web/body.rs`, `web/blocking.rs`); straumr-proxy, for logins and shared lookups (`logins.rs`,
 `work.rs`). Tokio's scheduler and `block_on` never poll inside `wake`, so it takes another

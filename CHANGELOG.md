@@ -58,6 +58,16 @@ breaking: raise the requirements on all straumr crates together.
   with a pinned environment, so GLib can print non-ASCII settings when the
   requested locale is missing.
 
+- **straumr-proxy** reports nothing in the middle of a lookup any more. A refused thread, the
+  redirect of a script and whatever else happens while the settings are read or a script is
+  fetched or asked come once the result is there, so a logger can use the same resolver.
+  A `SettingsSource::reader` gets that for what it calls of straumr-proxy and straumr-http on its
+  own thread.
+- **straumr-proxy**: A panic in the PAC engine is `ScriptFailure::Engine` and ends one question. It was
+  `NoAnswer`, and set the script aside for 30 seconds.
+- **straumr-proxy**: A proxy that has answered somebody is not marked down for the silence of a
+  connection that had begun before that. It was if nothing was held against it by then.
+
 - **straumr-tls** caches certificate fields on inspection. An unsigned certificate can still
   be inspected. **Breaking changes** in `x509` follow.
   - Pass the `VerifiedRequest` returned by `verify_self_signed` by reference to
@@ -276,7 +286,8 @@ breaking: raise the requirements on all straumr crates together.
   `ServerIdentity::new(identity)` has `stapled_ocsp_response(der)?` and `stapled_crl(der)?` in place of
   the setters on `ServerConfigBuilder`, and `ServerConfig::builder` and `identity` take one, or an
   `Identity` as before. `ServerConfig::identity()` returns it. The OCSP setter refuses responder errors and malformed
-  responses, including empty input, with `ConfigError::StapledOcsp` carrying the `OcspError`.
+  responses, including empty input, with `ConfigError::StapledOcsp` carrying the `OcspError`, and before that
+  one too large for any version of TLS with `ConfigError::StaplesTooLarge`.
   The CRL setter refuses an unusable CRL even if the server turns out to be for TLS 1.2 alone.
 - **straumr-server**: The `Identity` of the listener converts into a `tls::ServerIdentity` too, so
   write `ServerConfig::builder(policy, identity)` without `.into()`.
@@ -374,8 +385,8 @@ breaking: raise the requirements on all straumr crates together.
   `PrivateKeyError::UnsupportedAlgorithm`, as a public one is, also if the curve is spelled out. It was called
   malformed. `ec::Error` has `UnsupportedCurve` for it.
 - **straumr-crypto**: **Breaking changes**: the PKCS#8 structure around a private key has one set of
-  rules, whatever type of key is in it. Version 2 without a public key is now refused for EC and
-  X25519 too. A public key in the structure has to have the implicit tag of RFC 5958, where RSA, EC
+  rules, whatever type of key is in it. Version 2 without a public key, which some software writes, is now
+  read for RSA and ML-DSA too. A public key in the structure has to have the implicit tag of RFC 5958, where RSA, EC
   and X25519 took an explicit one as well. The one inside an EC key of SEC 1 keeps its own. An ML-DSA
   key may have attributes, as the others may. What they say is not heeded, and they are gone when
   the key is written again.
@@ -400,6 +411,10 @@ breaking: raise the requirements on all straumr crates together.
   **Breaking change** for `BoxedEcdsaPrivateKey` callers. The error of `sign`, `sign_prehash` and
   `sign_natural` is now `RngError` and `ec::Error::Entropy` is gone. TLS and X.509 report nonce
   generation failures as `Entropy`.
+- **straumr-tls**: An `rsa::Error::Entropy` converts into `x509::Error::Entropy`, as for the other
+  kinds of key. It was inside `x509::Error::Rsa`. The text of `x509::Error::MlDsa` speaks of a key
+  or signature, and that of `tls::Error::Entropy` no longer says that there was no entropy where
+  the source had answered.
 - **straumr-crypto** preserves outer DER and PEM errors in `der::pkcs8::pbes2::Error::Der`.
   GCM encryption and PBKDF2 failures carry their causes in `Encryption` and `Kdf`.
   A wrong password, damaged ciphertext and a failed inner PKCS#8 parse still give `Decryption`.
@@ -635,6 +650,19 @@ breaking: raise the requirements on all straumr crates together.
   **Breaking change**: `blocking::accept` and `accept_with` take only what `accept_until` takes,
   a `TimedSocket` or a `TlsStream` over one. Put a `TcpStream` into `TimedSocket::new`. For any other
   stream there are `Acceptor` and `WebSocket::from_upgraded`.
+- **straumr-ws**: Added `blocking::connect_over`, which is `connect_with` over any stream with a
+  `Deadline`, and `WebSocket::shutdown_with`, which is `shutdown` for a stream that is not
+  `Punctual` and is told how to end it.
+- **straumr-server** and **straumr-ws**: The timers of a blocking WebSocket run over the stream of
+  `Reply::takeover` with no timeout set on it. Use `ws.shutdown_with(Stream::close)` to end both.
+  Over TLS a write to such a stream that runs out of time no longer ends the connection: it returns
+  what was taken, and the rest goes out first with the next call. A timeout of zero makes one
+  attempt.
+- **straumr-time**: Added `recalled` and `is_recalled`, for a read that ends early for a reason that
+  is not the peer's. The read of a taken-over stream that a stop of the server ends says so, and a
+  blocking WebSocket returns it as a timeout.
+- **straumr-ws**: On Tokio, the receiving half is woken whenever the sending one gives up the
+  output, also if the close timeout ran out in a send.
 - **straumr-time**: Added `TimedSocket::shutdown`.
 - **straumr-time**: Added `Operation` and `Bound`, with which a driver has a blocking call return for
   its own timers. A transport takes part with `Waits::until`, `nothing_by` and `no_room_by`.
@@ -721,9 +749,13 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-server**: A stream of yours that passes on the timeout of another connection of
   this crate has failed. It no longer gets a 408 or a `BodyError::Timeout`, as if a budget
   of its own connection had run out.
-- **straumr-server**: On a Unix socket under Linux, the blocking servers and
+- **straumr-server**: On a Unix socket under Linux, the servers and
   `blocking::Socket` find out within moments that the write side was shut down or that
   the peer has shut down its read side, also while they wait for room and without any timeout.
+  On Tokio that goes for an upgraded session as well, and `runtime::UnixStream` does it for a
+  socket that you give to `runtime::serve_connection`. **Breaking change**: on the Unix
+  listeners of `web::runtime`, `Stream::downcast` finds that type and not Tokio's `UnixStream`,
+  which `into_inner` gives.
 - **straumr-http**: `IdlePool::max_per_host` closes the excess as soon as connections
   become idle, except while a request waits that could use one, and a connection past
   `IdlePool::timeout` is never used again. An HTTP/2 connection whose server takes no
@@ -829,7 +861,7 @@ breaking: raise the requirements on all straumr crates together.
   an empty list, a path length without a CA or text that is not printable ASCII.
 - **straumr-tls**: `name_constraints` wrote an IP address without its mask, and `crl_distribution_points` a
   `SEQUENCE` too many around each URL, so certificates issued with either had a malformed extension. An address
-  now constrains that one host.
+  now constrains that one host, and an IPv4-mapped IPv6 address, which no certificate can have, is refused.
 - **straumr-diagnostics** and **straumr-tls**: The warning `TlsVerifierLimitReached` says that
   handshakes get no thread for their verifier since too many of them are at work, as when one
   hangs. It comes at most once a minute for each limit, with the number of handshakes refused.
@@ -973,6 +1005,11 @@ breaking: raise the requirements on all straumr crates together.
   `Event::HttpInvariant` reports a bug in the HTTP client at `Level::Error`, with its place in
   the source. `Event::WsCloseTimeout` is reported once if a WebSocket gives up output or the
   wait for the peer's Close, and no longer if only the end of the stream is missing.
+- **straumr-server**: `tls::Acceptor::set_identity` takes whatever converts into a
+  `tls::ServerIdentity`, so a certificate whose key is in a device can be rotated in a running server,
+  and with staples. `Acceptor::snapshot` and `Acceptor::replace` change anything else of the
+  configuration, such as a staple, the CRLs or the roots for client certificates, unless
+  somebody has changed it since the snapshot: that is `ReplaceError::Changed`.
 - **straumr-server**: `tls::Acceptor::set_identity` no longer holds up new handshakes while it
   prepares the certificate. A handler that waits in `blocking::Context` without
   `cancel_on_disconnect` wakes every `TransportConfig::read_slice` and not every

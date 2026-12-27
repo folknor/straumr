@@ -529,19 +529,6 @@ drain, cut. `reject` is the same function twice, with the two counters in
 
 Bench: PARTLY - `brokkr bench server-connect --driver blocking,tokio,tokio-multi`, also with `--mode queue --clients 256 --places 32` and with `--mode evict`: wall, latency_p99_us, evictions and spare_evictions, which one shared core must not make worse. Missed: rejected peers, more than one listener, and connections cut at the drain.
 
-## HTTP-099 - A certificate whose key is in a device cannot be rotated
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-
-`Acceptor::with_config` takes a `HandshakeSigner` by way of `tls::Identity::with_signer`, and its
-rustdoc recommends that. `set_identity` takes the server's own `Identity`, which can only come from
-PEM, DER or self-signing: there is `From<Identity> for tls::Identity` and nothing the other way.
-A stapled OCSP response cannot be renewed either: `set_identity` drops it, and there is no
-`set_config`. For a server that runs longer than its certificate that means a restart.
-Fix: `Acceptor::set_config(&ServerConfig)`, or `set_identity(impl Into<tls::Identity>)`.
-
-Bench: N/A
-
 ## HTTP-101 - Every server test has a harness and patience of its own
 
 *From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
@@ -703,35 +690,40 @@ for listeners on both servers.
 
 Bench: N/A
 
-## HTTP-129 - Nothing can interrupt a blocking WebSocket over a stream that takes no part in the bounds
+## HTTP-129 - The TLS stream of straumr-server still waits below TLS
 
-*From `ws`; paths relative to `crates/`.*
+*From `ws`; paths relative to `crates/straumr-server/src/`.*
 
-The keepalive, message, close and write timeouts of `straumr_ws::blocking` run while a call waits, over a stream that asks
-`straumr_time::Waits::until` how long it may wait: `TimedSocket`, also under a blocking `TlsStream`, and
-`dial::blocking::Stream`. Over any other they are looked at between calls only, and never without a read timeout:
+The reads, writes and flushes of an upgraded stream that a session took over take part in the bounds of
+`straumr_time::Waits`: they are attempted at once and waited for on top of TLS, by `Taken` in `blocking/taken.rs`.
+Two places do not yet:
 
-- the blocking `Stream` of an upgrade in `straumr-server/src/web/blocking.rs`, whose reads and writes keep their time by
-  `Deadline` and `left` and do not ask. Its default read timeout is a day, so a keepalive set there does as good as nothing.
-  Move: a `Waits` in it, `until` in `read` and `output`, and `nothing_by` and `no_room_by` for the errors. A parked session
-  waits for nothing and is not concerned. Enforced by: a test in which the only thing set is the keepalive. The stream
-  is not `straumr_ws::blocking::Punctual` either, a sealed trait of a crate that straumr-server does not depend on, so
-  there is no `WebSocket::shutdown` over it: a session has to follow `finish` with `Stream::close`, or no `close_notify`
-  goes out over TLS, and a wait for the client's end is up to it;
-- a bare `TcpStream`, and any stream of a caller. `WebSocket<S: Read + Write>` cannot tell them apart. A trait in place of
-  `Read + Write` would say at compile time which streams keep to the timers, at the price of a wrapper for every foreign
-  type.
+- `web::blocking::Stream::close` over TLS: the `Tls` arm of `finish_at_once` in `blocking/transport.rs` calls the
+  waiting `finish_writing`. So the close timeout of a WebSocket cannot interrupt `shutdown_with(Stream::close)`, and
+  a `close_notify` without room for the write timeout ends the connection. Move: a `finish_at_once` in
+  `tls/stream.rs` that keeps its progress. A failure to shut the socket after a successful goodbye is kept and
+  returned again. A goodbye that fails for good still shuts the socket and is returned.
+- The public `tls::Stream` of `tls::Acceptor::accept` does not ask at all. Move: its `Read`, `Write` and `close`
+  through `Taken`, with a `Waits` of its own.
+
+Enforced by: a record that is cut, then several calls of `close` without room: the payload once, one `close_notify`,
+the end. And a failure to shut the socket that is returned twice.
+
+That any other stream, such as a bare `TcpStream`, cannot be interrupted is settled: see the comment at
+`blocking::WebSocket::finish` in straumr-ws.
 
 Bench: N/A
 
 ## HTTP-130 - The time limit of a blocking WebSocket opening cannot interrupt every stream
 
-*From `ws`; paths relative to `crates/straumr-ws/`.*
+*From `ws`; paths relative to `crates/`.*
 
-`connect` and `connect_with` have 10 s in both drivers. On the blocking one that ends a wait only
-over the streams that HTTP-129 names as taking part. Over a bare `TcpStream` a peer that says nothing still keeps
-the thread. Requiring `Punctual` would refuse that at compile time, as `accept`, `accept_with`,
-`accept_until` and `connect_until` already do.
+`connect` and `connect_with` have 10 s in both drivers. On the blocking one a bare `TcpStream` whose peer says nothing
+still keeps the thread. `connect_over` is there for any stream, with a deadline and a rustdoc that says so. Left to do:
+have the other two require `Punctual`, in `straumr-ws/src/blocking.rs`, and move the two calls of `connect` over a
+`TlsStream<Peer>` in `straumr-server/tests/tls.rs` to `connect_over`, which that bound refuses. So it does for the
+`Memory` of `devtools/bench/src/ws/handshake.rs`. The docs that name who
+takes what follow: the module docs and README of straumr-ws, and `docs/timeouts-and-errors.md`.
 
 Bench: PARTLY - `brokkr bench ws-handshake --driver blocking,tokio --side server,client`: us_per_handshake, what the limit on every opening adds.
 

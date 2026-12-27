@@ -300,7 +300,8 @@ acceptor, so give both the same one.
 
 Some waits go by the system's clock whatever is configured, since they are about the
 system: a pause before another try for a thread, a descriptor or a socket, the pauses between
-questions to a signer, and the end of an idle worker thread. A `web::Concurrency` limit can be
+questions to a signer, the end of an idle worker thread, and the looks at a Unix socket that
+has no room, since Linux does not tell a writer that there will never be any. A `web::Concurrency` limit can be
 shared by several servers, so its timeout does as well. A thread that waits for a socket
 cannot be woken by a clock, so on one that does not keep the system's time the blocking
 servers look up now and then: every `read_slice` in a read, and at least every tenth of a second in a write.
@@ -634,7 +635,7 @@ straumr-diagnostics = { version = "0.0.1", features = ["observer"] }
 - `observer` enables `set_observer(fn(Event))`, installed once before starting
   drivers. It runs synchronously on the emitting thread, may be called
   concurrently, and must be quick, never panic, and never call back into
-  straumr:
+  straumr. The events of a proxy lookup come [after it](proxy-discovery.md#events-of-a-lookup):
 
 ```rust
 use std::io::Write;

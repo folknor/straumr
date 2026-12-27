@@ -208,44 +208,29 @@ that event.
 Bench: NONE - Measuring reaper wake-ups requires children that survive a kill request.
 The children in `sftp-close` exit when killed.
 
-## EDGE-074 - A lost PAC worker looks like a timeout
+## EDGE-083 - A test of a PAC load without an answer fails now and then
 
-*Paths relative to `crates/straumr-proxy/src/`. From reading, not run.*
+`a_load_without_an_answer_is_done_again_with_it` in `straumr-proxy/src/pac/script/names/tests.rs` failed twice on
+2026-12-27, each time once in a full `brokkr check`. The cause is not known, and the two reports differ:
 
-In `pac/script.rs`, `Worker::ask` returns `ScriptFailure::NoAnswer` when the deadline
-expires, when it cannot send the question or when the reply channel closes without an
-answer. In each case it sets the script aside and records the wait in `hung`, which
-triggers `ProxyPacWorkerQuarantined`.
-
-A panic on the worker thread during evaluation can close the channel. Distinguish that
-case from a timeout as `start` already does during loading with `LoadTimeout` and
-`Engine`. Test a panic during a call.
+- The last assertion failed, the one that compares the causes of `ask` with `NameTimeout` of the load and
+  `NamePending` of the question. A second thread waits there behind the lookup of the first while a hand clock runs
+  out, so the order of the two may matter.
+- `RecvError` at the `recv` in the resolver of `Slow`. That line also panics in a lookup thread that is left when a
+  test drops its sender, so this can be the message of such a thread and not the first failure.
 
 Bench: N/A
 
-## EDGE-079 - A logger can still wait on its own proxy settings read
+## EDGE-084 - A slow peer on a caller's own stream makes a warning at `close`
 
-Two events can reach a synchronous logger before straumr-proxy publishes a result. In
-`aside.rs` and `pac/script.rs`, a failed `NamedThread` start triggers
-`ThreadStartFailed` in straumr-diagnostics before the caller gets the error. During a
-PAC fetch in `pac/script/cache/fetch.rs`, straumr-http can report `HttpRedirect` before
-the script is available.
+`Event::level` in `straumr-diagnostics/src/lib.rs` gives `Warn` for `SftpShutdownTimedOut`, and its rustdoc says that
+peer-triggered failures stay at debug, transport timeouts included. A session over a stream of the caller's
+(`tokio::Sftp::from_io`) whose `close` waits past `shutdown_timeout` for a peer that does not read or does not hang up
+gives this warning with no process, no lost data and no unanswered request: the rustdoc of the event says that every
+request had its answer. With an `ssh` that had to be killed the warning is about a process of this host, and the event
+does not say which of the two it was. From reading, not run.
 
-A logger that uses the same resolver can wait for the read that called it. Deliver the
-events after publication. Test reentry under a hang guard with a refused thread start
-and a redirected script.
-
-Bench: N/A
-
-## EDGE-081 - Overlapping waits can miss the first proxy answer
-
-In straumr-proxy's `down.rs`, `DownList::before` returns `None` when the proxy has no
-record. If two waits start then and one gets an answer, `DownList::answered` has no
-record to remove. When the other wait ends in silence, `DownList::silent` has no
-earlier record ID to compare and can count that silence despite the answer.
-
-Qualify the guarantee in `docs/proxy-discovery.md` that an answer breaks a run of
-silence. Test the initially empty case alongside
-`an_answer_ends_the_silence_for_those_who_still_wait`, which starts with a record.
+Move: decide which level a stream without a process should get, and if it is debug, have the event or its level tell
+the two apart.
 
 Bench: N/A

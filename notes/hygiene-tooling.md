@@ -55,3 +55,27 @@ puts out has only `first_load_us`, so the figure that its own comment explains i
 Move: add `load_us` to the list.
 
 Bench: N/A
+
+## TOOL-049 - Fuzz the readers of keys, requests, certificates, CRLs and OCSP responses since cc06230e
+
+A run for the user to start; agents do not. cc06230e changed parsers of `straumr-crypto` and `straumr-tls`, and only
+the seeds and saved inputs have been replayed against them. A value of an unknown type can now have a tag number of 31
+or more in PKCS#8 and CSR attributes, in the values of a name and in unknown policy qualifiers. An OCSP response has
+the name of its responder and its list of certificates read more strictly, and an unknown hash in a row more
+leniently. PSS and PBES2 parameters are judged after the algorithm is known.
+
+From `devtools/fuzz`: `python3 run_all.py 10 - der keys private_keys pbes2 x509 csr crl ocsp`
+
+Bench: N/A
+
+## TOOL-050 - Fuzz the WebSocket `url` target since its two oracles changed
+
+A run for the user to start; agents do not. de145175 changed both checks of the `url` target in `devtools/fuzz-ws`, and
+only the seeds and saved inputs have been replayed against them. `drivers::refused` is a new oracle for names that are
+refused for the connector (`UrlError::Connector`); that check had not run since 085ec43, because `WsUrl::parse` refuses
+such names before the target got that far. `drivers::route` now fails on any URL error from dialing what `WsUrl::parse`
+accepted, so a mutated authority that parses and then fails to dial is a finding.
+
+From `devtools/fuzz-ws`: `python3 run_all.py 60 1 url`
+
+Bench: N/A

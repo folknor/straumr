@@ -24,20 +24,10 @@ Written by codex with nobody beside it, in the order in which I would review the
 
 | Commit | Items | Why |
 |---|---|---|
-| 6cb6c54 | TLS-004 | The builders of extensions refuse more, and IP constraints are encoded in another way |
-| b9fa872 | TLS-008 | What signing and decryption tell of a failure |
-| c4741e8 | CRY-088 | What an unusable ML-DSA key is called |
-| 6bc23e9 | TLS-114 | Stapled responses are checked where a server is configured |
 | c276dd9 | HTTP-160 | Small |
 | c6ab1ad, 6f057a6 | SHR-037, TOOL-043 | Tests, a lint |
 
-Written by codex, with a second codex session that argued about the design and the finished change:
-
-| Commit | Items | Why |
-|---|---|---|
-| debb69a | TLS-070 | Which faults are ours and which the peer's, with their alerts |
-
-All others were written by Claude and argued over with codex. The commits that were in these tables and are not any more
+All others were written by Claude and argued over with codex. The commits that codex wrote and that are not in this table
 have been reviewed, and 60abfb9, the one reader of certificates, CRLs and OCSP responses, with them.
 
 ## What has never run
@@ -59,13 +49,6 @@ have been reviewed, and 60abfb9, the one reader of certificates, CRLs and OCSP r
 - Before a release, a fuzz run of what changed: `cd devtools/fuzz && python3 run_all.py 10 - x509 csr crl client_hello`.
   `reference/fuzzes.md` says what ran and when, and `AGENTS.md` that agents do not start such runs by themselves.
 
-## Questions for the owner
-
-- May the workflows for Windows, macOS and the oldest Rust be started, once main is pushed as far as it goes?
-- f4b6f11 refuses private key files of EC and X25519 in version 2 of PKCS#8 that have no public key in them. They loaded
-  before. Should they again?
-- Are the names `straumr-base` and `straumr-crypto` free on crates.io? Nobody has looked.
-
 ## The queue
 
 Scouted, so an implementer can start from the report. Those in one line belong together:
@@ -80,8 +63,7 @@ Scouted, so an implementer can start from the report. Those in one line belong t
 7. CRY-033: the registry of signature algorithms.
 
 Not scouted, and picked as the next ones worth it: TLS-117 (the tests that the review found missing), TLS-115 (an identity
-reads its certificates several times), TLS-116 (a refused ML-DSA key is told as a failed signature), EDGE-079 (a logger
-that asks the proxy resolver can wait for itself), EDGE-081, HTTP-004, SHR-005, SHR-006, TOOL-046, and in `todo.md` the
+reads its certificates several times), TLS-116 (a refused ML-DSA key is told as a failed signature), HTTP-004, SHR-005, SHR-006, TOOL-046, and in `todo.md` the
 lookup in a PAC script that tells a temporary failure from a missing name.
 
 Small ones that can go along with anything near them: CRY-089, TOOL-048.
