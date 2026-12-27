@@ -41,7 +41,7 @@ fn test_blocking_echo_round_trip_and_close() {
         }
         seen
     });
-    let stream = TcpStream::connect(&addr).unwrap();
+    let stream = TimedSocket::new(TcpStream::connect(&addr).unwrap()).unwrap();
     let hs = ClientHandshake::try_new()
         .unwrap()
         .with_origin(&format!("http://{addr}"))
@@ -84,7 +84,7 @@ fn test_blocking_foreign_origin_refused_403() {
         let (stream, _) = l.accept().unwrap();
         blocking::accept(TimedSocket::new(stream).unwrap()).map(|_| ())
     });
-    let stream = TcpStream::connect(&addr).unwrap();
+    let stream = TimedSocket::new(TcpStream::connect(&addr).unwrap()).unwrap();
     let hs = ClientHandshake::try_new()
         .unwrap()
         .with_origin("https://evil.example")
@@ -115,7 +115,7 @@ fn test_blocking_policy_selects_protocol() {
         let (_ws, request) = blocking::accept_with(stream, &policy).unwrap();
         request.target().to_string()
     });
-    let stream = TcpStream::connect(&addr).unwrap();
+    let stream = TimedSocket::new(TcpStream::connect(&addr).unwrap()).unwrap();
     let hs = ClientHandshake::try_new()
         .unwrap()
         .with_protocols(&["rpc.v1", "rpc.v2"])
@@ -145,7 +145,7 @@ fn test_blocking_idle_timeout_through_read_timeout() {
             }
         }
     });
-    let stream = TcpStream::connect(&addr).unwrap();
+    let stream = TimedSocket::new(TcpStream::connect(&addr).unwrap()).unwrap();
     let mut ws = blocking::connect(stream, &addr, "/").unwrap();
     // Say nothing; the server gives up and sends 1001.
     let got = server.join().unwrap();

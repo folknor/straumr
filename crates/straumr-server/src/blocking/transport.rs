@@ -756,6 +756,10 @@ impl Socket<Transport> {
         if let Some(n) = self.held(buf, Deadline::NEVER)? {
             return Ok((Some(n), false));
         }
+        self.arrived_at_once(buf)
+    }
+    /// The same past what a look has found before.
+    pub fn arrived_at_once(&self, buf: &mut [u8]) -> io::Result<(Option<usize>, bool)> {
         self.at_once(|stream| match stream {
             Transport::Plain(socket) | Transport::Queued(socket, ..) => {
                 Ok((socket.try_read(buf)?, false))
@@ -777,6 +781,22 @@ impl Socket<Transport> {
             Transport::Plain(_) | Transport::Queued(..) => Ok(Some(())),
             #[cfg(feature = "tls")]
             Transport::Tls(stream, _) => stream.borrow_mut().flush_at_once(),
+        })
+    }
+    /// End the output behind all that is owed. `None` if that takes more room, and then another
+    /// call goes on. If there is nobody any more to tell of the end, nothing is left to end.
+    pub fn finish_at_once(&self) -> io::Result<Option<()>> {
+        self.at_once(|stream| match stream {
+            Transport::Plain(socket) => match socket.shutdown(Shutdown::Write) {
+                Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(Some(())),
+                shut => shut.map(Some),
+            },
+            Transport::Queued(_, outbox, _) => outbox.finish().map(Some),
+            #[cfg(feature = "tls")]
+            Transport::Tls(stream, _) => {
+                let left = self.io.write_timeout();
+                stream.borrow_mut().finish_writing(left).map(Some)
+            }
         })
     }
     fn at_once<T>(&self, op: impl FnOnce(&Transport) -> io::Result<T>) -> io::Result<T> {

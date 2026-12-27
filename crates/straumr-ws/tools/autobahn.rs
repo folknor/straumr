@@ -107,10 +107,11 @@ fn count(message: &Message) -> Result<usize> {
 
 fn blocking_client(port: u16) -> Result<()> {
     let host = format!("127.0.0.1:{port}");
-    let open = |path: &str| -> Result<blocking::WebSocket<TcpStream>> {
+    let open = |path: &str| -> Result<blocking::WebSocket<blocking::TimedSocket>> {
         let stream = TcpStream::connect(&host)?;
         #[expect(clippy::disallowed_methods, reason = "the run ends without its server")]
         stream.set_nodelay(true)?;
+        let stream = blocking::TimedSocket::new(stream)?;
         let handshake = ClientHandshake::try_new()?.with_limits(limits());
         Ok(blocking::connect_with(stream, &host, path, &handshake)?.0)
     };

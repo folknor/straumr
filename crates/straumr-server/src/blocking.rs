@@ -102,6 +102,8 @@ pub(crate) mod endpoint;
 pub(crate) mod listener;
 pub use context::{Context, Wait};
 use listener::Slot;
+#[cfg(any(feature = "tls", feature = "web"))]
+pub(crate) mod taken;
 pub(crate) mod transport;
 pub use endpoint::Socket;
 pub use listener::{Server, ShutdownHandle, StopToken};

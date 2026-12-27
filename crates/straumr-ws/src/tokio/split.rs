@@ -293,7 +293,7 @@ impl<S> Access<'_, S> {
             again: false,
             tell_other: false,
         };
-        let state = core.driver.conn.state();
+        let (state, abandoned) = (core.driver.conn.state(), core.driver.output_abandoned());
         let mut result = Poll::Pending;
         // panic: goes on once the peer can see the aborted connection.
         let mut caught = catch_unwind(AssertUnwindSafe(|| {
@@ -363,6 +363,7 @@ impl<S> Access<'_, S> {
         }
         // The peer may need to arm a timer this poll used up.
         turn.tell_other |= state != core.driver.conn.state()
+            || abandoned != core.driver.output_abandoned()
             || (core.timer.is_none() && core.wanted[side.other().index()].is_some());
         if let Some(place) = &mut parked {
             place.core = owned.take();

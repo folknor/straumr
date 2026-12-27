@@ -87,6 +87,9 @@ pub(crate) enum ReadFeedback {
     Eof,
     Failed(io::Error),
     Timeout(io::Error),
+    /// The stream has ended the read for its caller to look up, and nothing is known of the
+    /// peer. A pump returns it, and the driver never sees it.
+    Recalled(io::Error),
     /// A blocking read has found nothing by the time of a timer. That is the driver's
     /// to see to, and nothing to return.
     Due(io::Error),
@@ -104,6 +107,7 @@ impl ReadFeedback {
         match read {
             Ok(0) => Self::Eof,
             Ok(n) => Self::Bytes(n),
+            Err(e) if straumr_time::is_recalled(&e) => Self::Recalled(e),
             Err(e) if is_timeout(&e) => Self::Timeout(e),
             Err(e) => Self::Failed(e),
         }
@@ -264,8 +268,8 @@ impl Driver {
         self.shut = true;
     }
 
-    /// A split receiver waiting for input must learn of a failed write
-    /// even while the parser is still open.
+    /// Whether nothing more is written, which both halves have to hear of. The state of the
+    /// connection need not change with it: the parser can still be open, or closed already.
     #[cfg(feature = "tokio")]
     pub(crate) fn output_abandoned(&self) -> bool {
         self.abandoned.is_some()
@@ -547,6 +551,7 @@ impl Driver {
             }
             #[cfg(any(feature = "tokio", test))]
             ReadFeedback::Yielded => turn.read = Some(result),
+            ReadFeedback::Recalled(_) => unreachable!("the pump returns it"),
             ReadFeedback::Due(e) => {
                 self.silent(now);
                 // With nothing in `turn.read` the call goes on, in both directions. Past

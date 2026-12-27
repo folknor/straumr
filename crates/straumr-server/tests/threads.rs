@@ -756,7 +756,7 @@ fn websocket_sessions_drain() {
     assert_eq!(&frame, b"\x81\x01X");
     drop(peer);
 
-    let mut ws = straumr_ws::blocking::connect(server.connect(), "a", "/ws").unwrap();
+    let mut ws = straumr_ws::blocking::connect(server.connect().into_timed(), "a", "/ws").unwrap();
     ws.send_text("hello").unwrap();
     assert_eq!(ws.read().unwrap().as_text(), Some("hello"));
     server.stop.shutdown();
@@ -781,7 +781,7 @@ fn foreign_upgrades_and_abort() {
     let server = Running::start(Server::new(sockets()));
     let refused = server.ask(request("/tokio").as_bytes());
     assert!(refused.starts_with("HTTP/1.1 500"), "{refused}");
-    let mut ws = straumr_ws::blocking::connect(server.connect(), "a", "/ws").unwrap();
+    let mut ws = straumr_ws::blocking::connect(server.connect().into_timed(), "a", "/ws").unwrap();
     server.stop.abort();
     assert!(ws.read().is_err());
     let stop = server.stop.clone();
@@ -856,7 +856,7 @@ fn parked_sessions_echo_hear_news_and_drain() {
     drop(peer);
 
     let mut clients: Vec<_> = (0..20)
-        .map(|_| straumr_ws::blocking::connect(server.connect(), "a", "/ws").unwrap())
+        .map(|_| straumr_ws::blocking::connect(server.connect().into_timed(), "a", "/ws").unwrap())
         .collect();
     for (i, ws) in clients.iter_mut().enumerate() {
         ws.send_text(&format!("hello {i}")).unwrap();
@@ -1288,7 +1288,8 @@ fn a_parked_session_ends_when_its_peer_takes_nothing_for_the_write_timeout() {
 #[test]
 fn a_parked_websocket_answers_a_peer_that_sends_first() {
     let server = Running::start(Server::new(parked(std::sync::Arc::default())));
-    let mut peer = straumr_ws::blocking::connect(server.connect(), "a", "/ws").unwrap();
+    let mut peer =
+        straumr_ws::blocking::connect(server.connect().into_timed(), "a", "/ws").unwrap();
     let big = vec![7; FLOOD / 2];
     for round in 0..3 {
         peer.send_binary(&big).unwrap();
@@ -1594,7 +1595,8 @@ fn connection_timeout_ends_the_waits_of_a_silent_peer() {
     server.admission.max_pending = 1;
     server.admission.admission_timeout = Duration::from_secs(3600);
     let server = Running::start(server);
-    let mut session = straumr_ws::blocking::connect(server.connect(), "a", "/ws").unwrap();
+    let mut session =
+        straumr_ws::blocking::connect(server.connect().into_timed(), "a", "/ws").unwrap();
     let start = Instant::now();
     // The session never uses its stream again.
     assert!(session.read().is_err());
@@ -1608,7 +1610,7 @@ fn connection_timeout_ends_the_waits_of_a_silent_peer() {
         }
     ));
     // Its slot is free again.
-    drop(straumr_ws::blocking::connect(server.connect(), "a", "/ws").unwrap());
+    drop(straumr_ws::blocking::connect(server.connect().into_timed(), "a", "/ws").unwrap());
     server.finish();
 }
 
@@ -1662,7 +1664,8 @@ fn a_session_that_took_over_hears_that_its_time_is_up() {
     let mut server = Server::new(app).with_events(tx);
     server.config.transport.connection_timeout = Some(SHORT);
     let server = Running::start(server);
-    let _session = straumr_ws::blocking::connect(server.connect(), "a", "/ws").unwrap();
+    let _session =
+        straumr_ws::blocking::connect(server.connect().into_timed(), "a", "/ws").unwrap();
     let timeouts = end.recv_timeout(TIME).expect("the session goes on");
     assert!((1..100).contains(&timeouts), "{timeouts}");
     assert!(matches!(

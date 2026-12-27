@@ -279,7 +279,12 @@ impl Endpoint {
     }
     #[cfg(feature = "web")]
     pub(crate) fn wait_for_room(&self, limit: Duration) -> io::Result<bool> {
-        each!(self, s => wait(s, PollFlags::OUT, limit))
+        self.wait(PollFlags::OUT, limit)
+    }
+    /// See [`wait`](straumr_time::sockets::wait), also for how early it can come back.
+    #[cfg(any(feature = "tls", feature = "web"))]
+    pub(crate) fn wait(&self, flags: PollFlags, limit: Duration) -> io::Result<bool> {
+        each!(self, s => wait(s, flags, limit))
     }
     /// Read what is there without waiting. `None` if nothing is.
     pub(crate) fn try_read(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {

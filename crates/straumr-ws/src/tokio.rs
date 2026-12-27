@@ -210,11 +210,11 @@ impl Turn<'_, '_> {
     }
 
     /// A receiver makes room for the sender. A sender can finish the
-    /// receiver's held echo or fail the stream. Ordinary send progress
-    /// leaves a receiver waiting for input asleep.
+    /// receiver's held echo. Ordinary send progress leaves a receiver
+    /// waiting for input asleep. Of output that is given up both halves hear
+    /// at the end of the poll, however it came to that.
     fn wrote(&mut self, driver: &Driver) {
-        self.tell_other |=
-            self.side == Side::Recv || !driver.conn.is_open() || driver.output_abandoned();
+        self.tell_other |= self.side == Side::Recv || !driver.conn.is_open();
     }
 
     /// Runs one read, and tells whether a `Pending` from it only puts the read
@@ -413,11 +413,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
         if turn.split {
             self.apply_change(turn.wakers);
         }
-        if self.driver.no_room(now, attempts) {
-            // The state of the connection need not change with it, and the other half may
-            // wait for nothing else.
-            turn.tell_other = true;
-        } else {
+        if !self.driver.no_room(now, attempts) {
             attempts.write_pending = true;
         }
     }
@@ -1024,6 +1020,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
 
     /// Splits into halves that two tasks can hold. Both work on one
     /// connection. A competing poll waits for a wake without blocking.
+    /// If one half finds that the connection is over, or that nothing more can be
+    /// written, the other one is woken, whatever it waits for.
     /// Either half can inspect the last completed poll with `stats` and
     /// `state`. Judge rates from counter changes over time, including while
     /// a receive waits. A fixed frame count would reject legitimate long

@@ -90,15 +90,19 @@
 //! that goes out does not start it over. Bytes that come do, also if they are no message yet.
 //!
 //! That takes a stream that asks how long it may wait: a `TimedSocket`, also under a blocking
-//! `TlsStream`, the stream of `dial`, and any with `straumr_time::Waits` that asks
-//! `Waits::until`. **Nothing can interrupt a call of any other stream**, such as a bare
+//! `TlsStream`, the stream of `dial`, an upgraded one of `straumr-server` that was taken over, and
+//! any with `straumr_time::Waits` that asks `Waits::until`. **Nothing can interrupt a call of any other stream**, such as a bare
 //! `TcpStream`. There the timers are looked at between the calls, so give it a read timeout and a
 //! write timeout, and call `read` again after each. Allow for them in the
 //! [idle timeout](crate::Keepalive::with_idle_timeout).
 //!
-//! The opening handshake has [`OPENING_TIMEOUT`](crate::OPENING_TIMEOUT) on the same terms, or the
-//! time given to [`accept_until`] and [`connect_until`]. Those two, [`accept`] and [`accept_with`]
-//! take only streams that keep to it, see [`Punctual`].
+//! The opening handshake has [`OPENING_TIMEOUT`](crate::OPENING_TIMEOUT), or the time given to
+//! [`accept_until`] and [`connect_until`]. Those two, [`accept`] and [`accept_with`] take only
+//! streams that keep to it, see [`Punctual`]. [`connect`] and [`connect_with`] take any stream, on
+//! the terms above, and so does [`connect_over`] with a time of your own.
+//!
+//! An upgraded stream of `straumr-server` ends a read early when its server stops. That is an
+//! [`Error::is_timeout`] too, of whatever call was reading, and says nothing about the peer.
 //!
 //! The time is that of `std::time::Instant`, unless the connection was given another clock. That
 //! one has to go on together with the clock of the stream, or the timers come late.
@@ -107,8 +111,8 @@
 //!
 //! [`shutdown`](WebSocket::shutdown) ends the connection and its stream. To drop the stream alone
 //! says no `close_notify` over TLS, and input that nobody has read can make the system
-//! answer with a reset, which can cost the peer the last frames. A stream that is not
-//! [`Punctual`] has only [`finish`](WebSocket::finish), and its owner has to end it.
+//! answer with a reset, which can cost the peer the last frames. For a stream that is not
+//! [`Punctual`] there is [`shutdown_with`](WebSocket::shutdown_with), which is told how to end it.
 //!
 //! One deadline, the close timeout of the keepalive, runs from the first of
 //! this end's Close, the peer's, and a failure. Past it nothing more is handed
@@ -254,8 +258,8 @@ impl<S: Punctual> RefusingIo for By<'_, S> {
 /// [`WebSocket::shutdown`]. Nobody else can implement this, since a stream
 /// that waits on in spite of the deadline would go unnoticed.
 ///
-/// A `TlsStream` is one with the feature `tls` or `dial`. For any other stream there are [`Acceptor`](crate::Acceptor) and
-/// [`WebSocket::from_upgraded`].
+/// A `TlsStream` is one with the feature `tls` or `dial`. For any other stream there are [`connect_over`],
+/// [`Acceptor`](crate::Acceptor), [`WebSocket::from_upgraded`] and [`WebSocket::shutdown_with`].
 #[diagnostic::on_unimplemented(
     message = "nothing holds `{Self}` to a deadline",
     note = "put the socket into a `TimedSocket`, and any TLS over that",
@@ -365,7 +369,7 @@ pub fn accept<S: Punctual>(stream: S) -> Result<WebSocket<S>, Error> {
 /// # let addr = listener.local_addr()?;
 /// # let client = std::thread::spawn(move || {
 /// #     let hs = ClientHandshake::try_new().unwrap().with_origin("https://app.example").unwrap();
-/// #     let stream = std::net::TcpStream::connect(addr).unwrap();
+/// #     let stream = TimedSocket::new(std::net::TcpStream::connect(addr).unwrap()).unwrap();
 /// #     blocking::connect_with(stream, &addr.to_string(), "/chat", &hs).unwrap();
 /// # });
 /// let (stream, _) = listener.accept()?;
@@ -565,6 +569,51 @@ pub fn connect_until<S: Punctual>(
     connect_by(stream, host, path, handshake, deadline, true)
 }
 
+/// As [`connect_with`] over any stream, also one that is not [`Punctual`]: one that keeps a
+/// deadline by itself, a tunnel, or any TLS over those.
+///
+/// **Only the stream can end a wait.** One that asks `straumr_time::Waits` how long it may wait
+/// also has until `deadline`. Over any other, such as a bare `TcpStream`, that is looked at between
+/// the calls, and a server that says nothing keeps this thread for as long as the stream does. The
+/// timeouts of the stream hold as well, so give it some. The clock is that of `Instant::now`, and
+/// [`Deadline::NEVER`] leaves it all to the stream.
+///
+/// # Errors
+///
+/// As [`connect_with`].
+///
+/// # Examples
+///
+/// ```
+/// use std::{net::TcpStream, time::{Duration, Instant}};
+/// use straumr_ws::{ClientHandshake, Deadline, blocking};
+/// # use straumr_ws::blocking::TimedSocket;
+///
+/// # let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+/// # let addr = listener.local_addr()?.to_string();
+/// # let server = std::thread::spawn(move || {
+/// #     blocking::accept(TimedSocket::new(listener.accept().unwrap().0).unwrap()).unwrap();
+/// # });
+/// let stream = TcpStream::connect(&addr)?;
+/// stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+/// stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+/// let deadline = Deadline::after(Instant::now(), Duration::from_secs(10));
+/// let hs = ClientHandshake::try_new()?;
+/// let (ws, _) = blocking::connect_over(stream, &addr, "/", &hs, deadline)?;
+/// # drop(ws);
+/// # server.join().unwrap();
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn connect_over<S: Read + Write>(
+    stream: S,
+    host: &str,
+    path: &str,
+    handshake: &ClientHandshake,
+    deadline: Deadline,
+) -> Result<(WebSocket<S>, Option<String>), Error> {
+    connect_by(stream, host, path, handshake, deadline, false)
+}
+
 fn connect_by<S: Read + Write>(
     mut stream: S,
     host: &str,
@@ -689,7 +738,7 @@ impl<S: Read + Write> WebSocket<S> {
                     let result = self.put_out(&mut calls, turn, now, |stream, _| stream.flush());
                     self.driver.flushed(self.elapsed(), turn, result);
                 }
-                Err(Request::Exchange) => self.exchange(&mut calls, turn, now),
+                Err(Request::Exchange) => self.exchange(&mut calls, turn, now)?,
                 Err(Request::Read {
                     max,
                     discard: false,
@@ -697,15 +746,14 @@ impl<S: Read + Write> WebSocket<S> {
                     let bound = self.bound(&mut calls, turn, now, false);
                     let result = calls.read.within(bound, || self.take_in(max));
                     let result = self.unless_due(&mut calls, result);
-                    self.driver
-                        .read(self.elapsed(), turn, max.is_some(), result);
+                    self.heard(turn, max.is_some(), result)?;
                 }
                 Err(Request::Read { discard: true, .. }) => {
                     let bound = self.bound(&mut calls, turn, now, false);
                     let mut chunk = [0; crate::tuning::STACK_READ];
                     let read = calls.read.within(bound, || self.stream.read(&mut chunk));
                     let result = self.unless_due(&mut calls, ReadFeedback::of(read));
-                    self.driver.read(self.elapsed(), turn, false, result);
+                    self.heard(turn, false, result)?;
                 }
                 Err(Request::Shutdown) => {
                     let bound = self.bound(&mut calls, turn, now, false);
@@ -723,6 +771,21 @@ impl<S: Read + Write> WebSocket<S> {
                 }
             }
         }
+    }
+
+    /// What a read came to, for the driver. Every read comes by here, for the one that says
+    /// nothing of the peer and is the caller's alone.
+    fn heard(
+        &mut self,
+        turn: &mut Attempts,
+        limited: bool,
+        read: ReadFeedback,
+    ) -> Result<(), Error> {
+        if let ReadFeedback::Recalled(error) = read {
+            return Err(error.into());
+        }
+        self.driver.read(self.elapsed(), turn, limited, read);
+        Ok(())
     }
 
     /// Until when the next call of the stream may wait, for the timers of the connection.
@@ -802,7 +865,9 @@ impl<S: Read + Write> WebSocket<S> {
         let read = ReadFeedback::of(self.stream.read(&mut buf[..size]));
         match read {
             ReadFeedback::Bytes(n) => self.driver.conn.commit(n),
-            ReadFeedback::Timeout(_) => self.driver.conn.release_buffers(),
+            ReadFeedback::Timeout(_) | ReadFeedback::Recalled(_) => {
+                self.driver.conn.release_buffers();
+            }
             _ => {}
         }
         read
@@ -811,7 +876,12 @@ impl<S: Read + Write> WebSocket<S> {
     /// Reads while the output goes on as soon as there is room, until something is
     /// read or all is out. The peer may say nothing before it has the rest. Over a
     /// transport that cannot do this it is a plain read.
-    fn exchange(&mut self, calls: &mut Operations, turn: &mut Attempts, now: Duration) {
+    fn exchange(
+        &mut self,
+        calls: &mut Operations,
+        turn: &mut Attempts,
+        now: Duration,
+    ) -> Result<(), Error> {
         let Some(no_room) = turn.stuck.take().or_else(|| turn.write_timeout.take()) else {
             unreachable!("an exchange follows a write that timed out")
         };
@@ -821,18 +891,24 @@ impl<S: Read + Write> WebSocket<S> {
         });
         let read = match ended {
             // Nothing is stuck any more, or nothing more is to be sent.
-            Exchanged::Done(None) => return,
+            Exchanged::Done(None) => return Ok(()),
             Exchanged::Done(Some(read)) => read,
             Exchanged::NotNow(silence) => self.unless_due(calls, ReadFeedback::Timeout(silence)),
             Exchanged::Failed(error) => ReadFeedback::Failed(error),
             Exchanged::Unable => {
                 turn.write_timeout = Some(no_room);
-                let read = self.take_in(None);
-                return self.driver.read(self.elapsed(), turn, false, read);
+                let bound = self.bound(calls, turn, now, false);
+                let read = calls.read.within(bound, || self.take_in(None));
+                let read = self.unless_due(calls, read);
+                if matches!(read, ReadFeedback::Due(_)) {
+                    // The output has its next turn, whose time may be what is over.
+                    turn.write_timeout = None;
+                }
+                return self.heard(turn, false, read);
             }
         };
         turn.stuck = Some(no_room);
-        self.driver.read(self.elapsed(), turn, false, read);
+        self.heard(turn, false, read)
     }
 
     /// One operation in each direction. The output comes first, so that a peer that
@@ -1097,9 +1173,9 @@ impl<S: Read + Write> WebSocket<S> {
 
     /// Completes the closing handshake, starting it with
     /// [`CloseCode::NORMAL`] if nobody has: reads and drops messages until the
-    /// peer's Close. The stream is still there after that. For a [`Punctual`] one there is
-    /// [`shutdown`](Self::shutdown), which does this and then ends the stream. Any other has only
-    /// `Read + Write`, so its owner has to: over TLS with a `close_notify`.
+    /// peer's Close. The stream is still there after that. [`shutdown`](Self::shutdown) for a
+    /// [`Punctual`] one, and [`shutdown_with`](Self::shutdown_with) for any other, do this and
+    /// then end the stream.
     ///
     /// It lasts for the close timeout at most
     /// ([`Keepalive::DEFAULT_CLOSE_TIMEOUT`] by default),
@@ -1128,10 +1204,48 @@ impl<S: Read + Write> WebSocket<S> {
     /// ws.finish()?;
     /// # Ok::<(), straumr_ws::Error>(())
     /// ```
-    // Read + Write has no transport close operation, and not every stream that a
-    // WebSocket runs over can be a `Punctual` one.
+    // No trait in place of `Read + Write` tells here which streams keep to the timers. A sealed
+    // one would shut out those that do and are not of this crate: the upgraded streams of
+    // straumr-server, a tunnel, and whatever wraps a `TimedSocket`. An open one would be a
+    // promise that nobody checks. What takes any stream says what that means for the time.
     pub fn finish(&mut self) -> Result<(), Error> {
         self.pump(&mut Attempts::blocking(), Driver::finish)
+    }
+
+    /// As [`shutdown`](Self::shutdown) for a stream that is not [`Punctual`]. `end_output` ends
+    /// its output, of every layer: over TLS with a `close_notify`, and then that of the socket. For
+    /// an upgraded stream of `straumr-server` that is its `close`.
+    ///
+    /// After an [`Interrupted`](io::ErrorKind::Interrupted) `end_output` is called again while
+    /// there is time. A [`WouldBlock`](io::ErrorKind::WouldBlock) of the stream's own timeout is
+    /// returned, and the next call of this goes on, perhaps with another closure. So the stream has
+    /// to know how far it got, and not the closure. Any other error is final. The close timeout can
+    /// end no wait of a stream that does not take part, see [Timers](self#timers).
+    ///
+    /// # Errors
+    ///
+    /// As [`shutdown`](Self::shutdown).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::net::{Shutdown, TcpListener, TcpStream};
+    /// use straumr_ws::{Connection, blocking::WebSocket};
+    ///
+    /// # let listener = TcpListener::bind("127.0.0.1:0")?;
+    /// # let mut peer = TcpStream::connect(listener.local_addr()?)?;
+    /// # std::io::Write::write_all(&mut peer, &[0x88, 0x80, 0, 0, 0, 0])?;
+    /// # peer.shutdown(Shutdown::Write)?;
+    /// let (stream, _) = listener.accept()?;
+    /// let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server());
+    /// ws.shutdown_with(|stream| stream.shutdown(Shutdown::Write))?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn shutdown_with(
+        &mut self,
+        end_output: impl FnMut(&mut S) -> io::Result<()>,
+    ) -> Result<(), Error> {
+        self.pump_to_the_end(&mut Attempts::blocking(), Driver::end, end_output)
     }
 
     /// Writes everything queued and flushes the stream.
@@ -1195,7 +1309,7 @@ impl<S: Punctual> WebSocket<S> {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn shutdown(&mut self) -> Result<(), Error> {
-        self.pump_to_the_end(&mut Attempts::blocking(), Driver::end, |stream| {
+        self.shutdown_with(|stream| {
             let said = stream.say_goodbye();
             // It is said again, which the socket has to be open for.
             if matches!(&said, Err(e) if matches!(

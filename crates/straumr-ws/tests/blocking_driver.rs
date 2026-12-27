@@ -218,7 +218,14 @@ fn test_blocking_stream_deadline_ends_the_read() {
             .unwrap()
             .with_max_message(1 << 30),
     );
-    let (mut ws, _) = blocking::connect_with(stream, url.authority(), url.target(), &hs).unwrap();
+    let (mut ws, _) = blocking::connect_over(
+        stream,
+        url.authority(),
+        url.target(),
+        &hs,
+        straumr_ws::Deadline::NEVER,
+    )
+    .unwrap();
     assert_eq!(ws.connection().limits().max_message(), 1 << 30);
     // The deadline comes in the middle of the frame.
     ws.get_mut().then_soon = Some(100);
@@ -604,14 +611,15 @@ fn test_blocking_client_head_cut_anywhere() {
     for cut in 1..response.len() {
         let (a, b) = response.split_at(cut);
         let script = Script::reads([a.to_vec(), b.to_vec()]);
-        let (mut ws, protocol) = blocking::connect_with(script, "a", "/", &hs).unwrap();
+        let (mut ws, protocol) =
+            blocking::connect_over(script, "a", "/", &hs, straumr_ws::Deadline::NEVER).unwrap();
         assert_eq!(protocol, None);
         assert_eq!(ws.read().unwrap(), Message::text("first"), "cut {cut}");
         assert_eq!(ws.read().unwrap(), Message::text("second"), "cut {cut}");
     }
     let script = Script::reads([b"HTTP/1.1 503 Busy\r\nRetry-After: 5\r\n\r\n".to_vec()]);
     assert!(matches!(
-        blocking::connect(script, "a", "/"),
+        blocking::connect_over(script, "a", "/", &hs, straumr_ws::Deadline::NEVER),
         Err(Error::Refused(ref reply)) if reply.status() == 503
     ));
 }
@@ -1044,6 +1052,143 @@ fn test_blocking_message_past_stuck_output_waits_for_no_reply() {
             Message::Ping(ControlPayload::new(payload).unwrap())
         );
         assert_eq!(wire.late_writes.take(), 1);
+    }
+}
+
+/// Such as a server that stops. It says nothing about the peer, so no timer that is over goes by
+/// it, and it reaches the caller from wherever the driver was reading.
+#[test]
+fn test_blocking_recall_is_returned_and_is_no_silence() {
+    /// Recalls the first read and has the message for the second one. It has no room if `stuck`.
+    struct Recalls {
+        reads: VecDeque<Vec<u8>>,
+        told: bool,
+        stuck: Option<Waits>,
+        bare: bool,
+        clock: Arc<HandClock>,
+    }
+    impl Read for Recalls {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if !std::mem::replace(&mut self.told, true) {
+                self.clock.advance(Duration::from_secs(60));
+                return Err(straumr_time::recalled());
+            }
+            let piece = self.reads.pop_front().unwrap_or_default();
+            buf[..piece.len()].copy_from_slice(&piece);
+            Ok(piece.len())
+        }
+    }
+    impl Write for Recalls {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            match &self.stuck {
+                Some(_) if self.bare => Err(io::ErrorKind::WouldBlock.into()),
+                Some(waits) => Err(waits.no_room()),
+                None => Ok(bytes.len()),
+            }
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let open = |reads: &[Vec<u8>], stuck: bool, bare: bool| {
+        let clock = HandClock::new();
+        let stream = Recalls {
+            reads: reads.iter().cloned().collect(),
+            told: false,
+            stuck: stuck.then(Waits::default),
+            bare,
+            clock: Arc::clone(&clock),
+        };
+        let idle = Keepalive::new().with_idle_timeout(Duration::from_secs(5));
+        let conn = Connection::server().with_keepalive(idle);
+        WebSocket::from_upgraded_with_clock(stream, &[], conn, move || clock.time())
+    };
+    let recalled = |error: Error| {
+        assert!(error.is_timeout());
+        assert!(matches!(error, Error::Io(e) if straumr_time::is_recalled(&e)));
+    };
+    let here = client_frame(1, true, b"here");
+    // A plain read, one in an exchange, and one where no exchange is possible.
+    for (stuck, bare) in [(false, false), (true, false), (true, true)] {
+        let mut ws = open(std::slice::from_ref(&here), stuck, bare);
+        if stuck {
+            assert!(ws.send_text("stuck").unwrap_err().is_timeout());
+        }
+        recalled(ws.read().unwrap_err());
+        assert!(ws.connection().is_open());
+        assert_eq!(ws.read().unwrap(), Message::text("here"));
+    }
+    // While the end of the stream is awaited, whose time does not start over.
+    let mut ws = open(&[client_frame(8, true, b"")], false, false);
+    ws.get_mut().told = true;
+    assert!(matches!(ws.read(), Ok(Message::Close(None))));
+    ws.get_mut().told = false;
+    recalled(ws.shutdown_with(|_| Ok(())).unwrap_err());
+    ws.shutdown_with(|_| panic!("it has ended")).unwrap();
+}
+
+/// A stream in between that makes no promises for its output gives a bare `WouldBlock`, and its
+/// reads can be interrupted all the same.
+#[test]
+fn test_blocking_timers_run_behind_a_write_without_a_mark() {
+    struct Bare(TimedSocket);
+    impl Read for Bare {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+    impl Write for Bare {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0
+                .write(bytes)
+                .map_err(|error| io::Error::from(error.kind()))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let short = Duration::from_millis(50);
+    for idle in [true, false] {
+        let (mut socket, _peer) = unlimited();
+        socket.set_write_timeout(Some(short));
+        let conn = if idle {
+            Connection::server().with_keepalive(Keepalive::new().with_idle_timeout(short * 4))
+        } else {
+            Connection::server().with_write_timeout(short * 4)
+        };
+        let mut ws = WebSocket::from_upgraded(Bare(socket), &[], conn);
+        assert!(ws.send_binary(&vec![7; 16 << 20]).unwrap_err().is_timeout());
+        let ended = ws.read();
+        let expected = if idle {
+            matches!(ended, Err(Error::Protocol(WsError::IdleTimeout)))
+        } else {
+            matches!(ended, Err(Error::Protocol(WsError::WriteTimeout)))
+        };
+        assert!(expected, "{ended:?}");
+    }
+}
+
+/// The caller goes on with the end of the output after a timeout of the stream, and it is
+/// over with an error.
+#[test]
+fn test_blocking_shutdown_with_goes_on_where_the_stream_was() {
+    for fails in [false, true] {
+        let mut ws = server(Script::reads([client_frame(8, true, b"")]));
+        assert!(matches!(ws.read(), Ok(Message::Close(None))));
+        let blocked = ws.shutdown_with(|_| Err(io::ErrorKind::WouldBlock.into()));
+        assert!(blocked.unwrap_err().is_timeout());
+        let mut calls = 0;
+        let ended = ws.shutdown_with(|_| {
+            calls += 1;
+            Err(match calls {
+                1 => io::ErrorKind::Interrupted.into(),
+                _ if fails => io::ErrorKind::BrokenPipe.into(),
+                _ => return Ok(()),
+            })
+        });
+        assert_eq!(ended.is_err(), fails);
+        assert_eq!(calls, 2);
+        ws.shutdown_with(|_| panic!("it is over")).unwrap();
     }
 }
 

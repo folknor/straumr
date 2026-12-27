@@ -480,6 +480,49 @@ fn nothing(mark: Option<Mark>) -> io::Error {
     }
 }
 
+/// The payload of [`recalled`].
+#[derive(Debug)]
+pub(crate) struct Recalled;
+
+impl fmt::Display for Recalled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the call was ended for whoever made it to look up")
+    }
+}
+
+impl std::error::Error for Recalled {}
+
+/// The [`TimedOut`](ErrorKind::TimedOut) of a read that a transport ends early for a reason of
+/// its own, such as a server that stops. The stream is as usable as before, and the call can be
+/// made again.
+///
+/// Unlike a timeout it says nothing about the peer: there may be input that nobody has looked
+/// for. So a driver that judges the silence of its peer must not take it for that. It returns to
+/// its caller at once, out of an [`exchange`] too, whose step is then [`Done`](Step::Done). A
+/// transport may say it once only, so whoever swallows it takes the news from the application.
+///
+/// ```
+/// use std::io::ErrorKind;
+///
+/// let error = straumr_time::recalled();
+/// assert_eq!(error.kind(), ErrorKind::TimedOut);
+/// assert!(straumr_time::is_recalled(&error));
+/// assert!(!straumr_time::is_recalled(&ErrorKind::TimedOut.into()));
+/// ```
+#[must_use]
+pub fn recalled() -> io::Error {
+    io::Error::new(ErrorKind::TimedOut, Recalled)
+}
+
+/// Whether `error` is a [`recalled`] one itself. One that is the cause of another error does not
+/// count.
+#[must_use]
+pub fn is_recalled(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<Recalled>)
+}
+
 fn marked(error: &io::Error) -> Option<Mark> {
     let payload = error.get_ref()?;
     match payload.downcast_ref() {

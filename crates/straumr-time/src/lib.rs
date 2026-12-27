@@ -27,7 +27,8 @@ pub use socket::{Socket, TimedSocket};
 pub use system::SystemClock;
 pub use timer::{Timer, Wait};
 pub use waits::{
-    Bound, Exchanged, Operation, Step, Until, Waits, Watch, Way, exchange, without_waiting,
+    Bound, Exchanged, Operation, Step, Until, Waits, Watch, Way, exchange, is_recalled, recalled,
+    without_waiting,
 };
 
 /// The longest step in waiting for a deadline. Some timers refuse or overflow

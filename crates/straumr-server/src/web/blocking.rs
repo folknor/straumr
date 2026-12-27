@@ -79,6 +79,7 @@ use crate::{
         ShutdownHandle, StopToken, Stream as _,
         endpoint::{self, Security},
         listener::{Events, Listen, Origin, Slot},
+        taken::{Attempt, Taken, input},
         transport::{Life, Socket, Transport},
     },
     exchange::{Goodbye, UploadPump, UploadState, UploadStep, Waiting},
@@ -86,6 +87,7 @@ use crate::{
     time::Deadline,
 };
 use futures_lite::Stream as _;
+use rustix::event::PollFlags;
 #[cfg(unix)]
 use std::os::unix::net::UnixListener;
 use std::{
@@ -103,7 +105,7 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_base::Lock;
-use straumr_time::Clock;
+use straumr_time::{Clock, Waits, recalled};
 
 /// Serves an [`App`] on any number of listeners, which share its limits and
 /// its shutdown.
@@ -376,6 +378,7 @@ impl Worker {
             write: self.config.transport.write_timeout,
             told: false,
             read_slice,
+            waits: Waits::default(),
             outbox: None,
         };
         let up = |stream: Stream| Upgraded {
@@ -1593,8 +1596,12 @@ impl Feed for Borrowed {
 /// An upgraded connection, on TCP, TLS or a Unix socket. It keeps its
 /// admission slot until it is dropped, also on another thread.
 ///
+/// A blocking WebSocket over it keeps to its timers without any timeout of the stream, as long
+/// as the session is not parked. Its `shutdown_with(Stream::close)` ends both.
+///
 /// When the server stops, one read of a session that took over returns
-/// [`ErrorKind::TimedOut`] early. Look at [`ContextInfo::stopping`] after a
+/// [`ErrorKind::TimedOut`] early, which [`straumr_time::is_recalled`] tells from a timeout: there
+/// may be input. Look at [`ContextInfo::stopping`] after a
 /// timeout and say goodbye: later reads and writes work until the drain time
 /// ends. A parked session gets [`Event::Stopping`] for that, and its reads
 /// return [`ErrorKind::WouldBlock`] at once when nothing has arrived.
@@ -1610,9 +1617,12 @@ impl Feed for Borrowed {
 /// or close that returns `WouldBlock`, having taken nothing. A connection that
 /// is over, by `connection_timeout` for one, returns
 /// [`ErrorKind::ConnectionAborted`] or what the system says. It is over as
-/// well if TLS could not send a record in time, or if the peer of a parked
-/// session took nothing for the write timeout. A parked session is not called
-/// again after that, nor after a write that had no time left to begin with,
+/// well if the peer of a parked session took nothing for the write timeout. Over TLS a write
+/// returns what was taken, though the rest of it may have found no room in time. That goes out
+/// before anything else, with the next write, flush, read or close. Only [`close`](Self::close)
+/// waits for TLS itself, for the write timeout, whatever timers a WebSocket has. If that time
+/// runs out, the connection is over. A parked session is not called
+/// again after its connection is over, nor after a write that had no time left to begin with,
 /// whatever it returns, and wherever its stream is by then.
 ///
 /// Dropping it closes the socket without a TLS close_notify. Call
@@ -1623,12 +1633,13 @@ pub struct Stream {
     write: Duration,
     told: bool,
     read_slice: Duration,
+    waits: Waits,
     /// That of a parked session, whose reads never wait for input.
     outbox: Option<Arc<Outbox>>,
 }
 impl Stream {
     /// Bound every later read. The default is a day, and [`Duration::MAX`] is
-    /// no limit. A parked session's reads wait for nothing to arrive, so this
+    /// no limit. With zero it only looks for input. A parked session's reads wait for nothing to arrive, so this
     /// is not for them.
     pub fn set_read_timeout(&mut self, timeout: Duration) {
         self.read = timeout;
@@ -1647,11 +1658,33 @@ impl Stream {
     }
     /// End the write side, with close_notify on TLS. Reading remains possible.
     pub fn close(&mut self) -> io::Result<()> {
-        self.output(|stream, left| stream.finish_writing(left))
+        match &self.outbox {
+            Some(outbox) => self.output(outbox, |stream, left| stream.finish_writing(left)),
+            None => self.put_out(|| self.link.finish_at_once()),
+        }
     }
-    /// What it has sent counts, however late it is.
+    /// A read or a write of one that is not parked.
+    fn call(&self) -> Taken<'_> {
+        let clock = Arc::clone(self.link.io.clock());
+        Taken {
+            waits: &self.waits,
+            socket: self.link.slot().socket().clone(),
+            slice: self.read_slice.min(crate::clock::look(&*clock)),
+            clock,
+        }
+    }
+    /// Output that does not wait, for as long as it may take. `None` is for want of room.
+    fn put_out<T>(&self, mut op: impl FnMut() -> io::Result<Option<T>>) -> io::Result<T> {
+        self.call().write(
+            self.write,
+            || Ok(self.link.io.end()?),
+            || Ok(op()?.map_or(Attempt::Later(PollFlags::OUT), Attempt::Done)),
+        )
+    }
+    /// That of a parked session. What it has sent counts, however late it is.
     fn output<T>(
         &self,
+        outbox: &Outbox,
         mut op: impl FnMut(&mut &Transport, Duration) -> io::Result<T>,
     ) -> io::Result<T> {
         let end = Deadline::after(self.link.now(), self.write);
@@ -1667,12 +1700,7 @@ impl Stream {
             stream.end_at(io.clock(), until.get());
             op(&mut stream, left).map_err(|error| io.blame(error))
         })
-        .map_err(|error| {
-            if let Some(outbox) = &self.outbox {
-                return over(outbox, error);
-            }
-            crate::time::write_again(error)
-        })
+        .map_err(|error| over(outbox, error))
     }
 }
 /// The error of a parked session, which nobody would call to try again. So a
@@ -1708,49 +1736,68 @@ impl Read for Stream {
                 .map_err(|error| over(outbox, error))?
                 .ok_or(ErrorKind::WouldBlock.into());
         }
-        let (link, told) = (&self.link, &mut self.told);
-        let end = Deadline::after(link.now(), self.read);
-        let until = std::cell::Cell::new(end);
-        crate::time::retry(
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut told = self.told;
+        let link = &self.link;
+        let read = self.call().read(
+            self.read,
             || {
                 // Asked first: an abort is a stop too, and must not pass for
                 // one that leaves time to say goodbye.
-                let stopping = !*told && link.slot().stopping();
+                let stopping = !told && link.slot().stopping();
                 let outer = link.io.end()?;
                 if stopping {
-                    *told = true;
-                    return Err(crate::time::expired());
+                    // Before any input, or a peer that never stops sending would keep it back.
+                    told = true;
+                    return Err(recalled());
                 }
-                until.set(end.min(outer));
-                let now = link.now();
-                Ok(crate::time::left(end, now)?.min(outer.left(now)))
+                Ok(outer)
             },
-            |left| {
-                let mut stream = &link.stream;
-                stream.end_at(link.io.clock(), until.get());
-                match stream.read_within(buf, left.min(self.read_slice), left) {
+            || match link.arrived_at_once(buf)? {
+                (None, owes) => Ok(Attempt::Later(input(owes))),
+                (Some(0), _) => {
                     // The server may have cut it off itself.
-                    Ok(0) => link.remaining().map(|_| 0).map_err(Into::into),
-                    Ok(n) => Ok(n),
-                    Err(error) => Err(link.io.blame(error)),
+                    link.remaining()?;
+                    Ok(Attempt::Done(0))
                 }
+                (Some(n), _) => Ok(Attempt::Done(n)),
             },
-        )
-        .map_err(crate::time::for_application)
+        );
+        self.told = told;
+        read
     }
 }
 impl Write for Stream {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.output(|stream, left| {
-            let data = match &self.outbox {
-                Some(outbox) if !data.is_empty() => &data[..data.len().min(outbox.room()?)],
-                _ => data,
-            };
-            self.link.io.write_once(stream, data, left)
-        })
+        if let Some(outbox) = &self.outbox {
+            return self.output(outbox, |stream, left| {
+                let data = if data.is_empty() {
+                    data
+                } else {
+                    &data[..data.len().min(outbox.room()?)]
+                };
+                self.link.io.write_once(stream, data, left)
+            });
+        }
+        // TLS may have taken it and not sent it all. That is offered for the rest of the time,
+        // and whatever becomes of it, what was taken must not be written twice. The next call
+        // finds a failure again.
+        let mut taken = None;
+        let written = self.put_out(|| {
+            if taken.is_none() {
+                taken = self.link.write_at_once(data)?;
+            }
+            Ok(taken.filter(|_| !matches!(self.link.offer(), Ok(true))))
+        });
+        taken.map_or(written, Ok)
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.output(|stream, left| stream.flush_within(left))
+        match &self.outbox {
+            Some(outbox) => self.output(outbox, |stream, left| stream.flush_within(left)),
+            None => self.put_out(|| self.link.flush_at_once()),
+        }
     }
 }
 

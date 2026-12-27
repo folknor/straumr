@@ -1,0 +1,315 @@
+//! The calls of a stream that an application has taken over.
+//!
+//! Nothing below waits for them, TLS included. They are attempted at once, and what cannot go on
+//! is waited for here, above every record that has begun. So a wait can end at any moment, for a
+//! timeout, for a timer of the driver above, see [`Waits`], or for a look at the server, and the
+//! same call goes on later. An exchange of HTTP has it the other way round: there a record that is
+//! not sent in time is the end of the connection.
+use super::endpoint::{Endpoint, READABLE, SAMPLE};
+use crate::time::{Deadline, expired, for_application};
+use rustix::event::PollFlags;
+use std::{
+    io::{self, ErrorKind},
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
+use straumr_time::{Clock, Until, Waits, Watch, Way};
+
+/// What came of an attempt, or what the socket has to be ready for before the next.
+pub(crate) enum Attempt<T> {
+    Done(T),
+    Later(PollFlags),
+}
+
+/// What to wait for besides input, if TLS `owes` the peer something. The peer may say nothing
+/// before it has that.
+pub(crate) fn input(owes: bool) -> PollFlags {
+    if owes {
+        READABLE | PollFlags::OUT
+    } else {
+        READABLE
+    }
+}
+
+pub(crate) struct Taken<'a> {
+    pub waits: &'a Waits,
+    pub socket: Endpoint,
+    pub clock: Arc<dyn Clock>,
+    /// How long to wait at most before the server and the clock are looked at again.
+    pub slice: Duration,
+}
+
+impl Taken<'_> {
+    /// A read that has `timeout`. Before each attempt `look` says when the connection ends, or
+    /// why it has, or that the read is to end for another reason.
+    pub fn read<T>(
+        &self,
+        timeout: Duration,
+        mut look: impl FnMut() -> io::Result<Deadline>,
+        mut attempt: impl FnMut() -> io::Result<Attempt<T>>,
+    ) -> io::Result<T> {
+        let until = self.until(Way::Read, timeout);
+        if self.waits.suspended() {
+            let outer = self.begin(&mut look)?.1;
+            return match attempt().map_err(for_application)? {
+                Attempt::Done(done) => Ok(done),
+                Attempt::Later(_) => {
+                    self.waits.no_input(&until, || {
+                        Box::new(BothWays {
+                            socket: self.socket.clone(),
+                            clock: Arc::clone(&self.clock),
+                            slice: self.slice,
+                            outer,
+                        })
+                    });
+                    Err(self.waits.nothing_by(&until))
+                }
+            };
+        }
+        match self.complete(&until, true, look, attempt)? {
+            Some(done) => Ok(done),
+            None if until.bounded() => Err(self.waits.nothing_by(&until)),
+            None => Err(expired()),
+        }
+    }
+
+    /// A write, a flush or the end of the output, in the same way. Without room in time it can be
+    /// made again.
+    pub fn write<T>(
+        &self,
+        timeout: Duration,
+        mut look: impl FnMut() -> io::Result<Deadline>,
+        mut attempt: impl FnMut() -> io::Result<Attempt<T>>,
+    ) -> io::Result<T> {
+        if self.waits.suspended() {
+            self.begin(&mut look)?;
+            return match attempt().map_err(for_application)? {
+                Attempt::Done(done) => Ok(done),
+                Attempt::Later(_) => Err(self.waits.no_room()),
+            };
+        }
+        let until = self.until(Way::Write, timeout);
+        self.complete(&until, until.last_look(), look, attempt)?
+            .ok_or_else(|| self.waits.no_room_by(&until))
+    }
+
+    fn until(&self, way: Way, timeout: Duration) -> Until {
+        let own = Deadline::after(self.clock.now(), timeout);
+        self.waits.until(way, own, || self.clock.now())
+    }
+
+    /// The time an attempt begins at, and when the connection ends, which is later.
+    fn begin(
+        &self,
+        look: &mut impl FnMut() -> io::Result<Deadline>,
+    ) -> io::Result<(Instant, Deadline)> {
+        loop {
+            let outer = look().map_err(for_application)?;
+            let now = self.clock.now();
+            // If it has just passed, the next look says why.
+            if !outer.passed(now) {
+                return Ok((now, outer));
+            }
+        }
+    }
+
+    /// None once the time is over. With `last_look` that is only said of an attempt that began
+    /// after the end, since the process can have been stopped meanwhile, and without it no
+    /// attempt is begun after that.
+    fn complete<T>(
+        &self,
+        until: &Until,
+        last_look: bool,
+        mut look: impl FnMut() -> io::Result<Deadline>,
+        mut attempt: impl FnMut() -> io::Result<Attempt<T>>,
+    ) -> io::Result<Option<T>> {
+        const PAUSE: Duration = Duration::from_millis(1);
+        // Waits in a row that ended at once and led nowhere.
+        let mut in_vain = 0_u8;
+        loop {
+            let (began, outer) = self.begin(&mut look)?;
+            let over = until.end().passed(began);
+            if over && !last_look {
+                return Ok(None);
+            }
+            let flags = match attempt().map_err(for_application)? {
+                Attempt::Done(done) => return Ok(Some(done)),
+                Attempt::Later(flags) => flags,
+            };
+            if over {
+                return Ok(None);
+            }
+            let left = || until.end().min(outer).left(self.clock.now());
+            let mut step = left().min(self.slice);
+            if flags.contains(PollFlags::OUT) {
+                // Nobody may be told that there will never be room.
+                step = step.min(SAMPLE);
+            }
+            // real-time: it is about a thread that would spin.
+            let start = Instant::now();
+            match self.socket.wait(flags, step) {
+                Ok(_) => {}
+                // Some systems say the second of `poll` itself, for want of memory.
+                Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {}
+                Err(e) => return Err(for_application(e)),
+            }
+            // real-time: as above.
+            let waited = start.elapsed() >= PAUSE;
+            in_vain = if waited { 0 } else { in_vain.saturating_add(1) };
+            if in_vain > 1 {
+                thread::sleep(PAUSE.min(left()));
+            }
+        }
+    }
+}
+
+/// For an exchange, whose steps ask the server themselves. So this comes back for that.
+struct BothWays {
+    socket: Endpoint,
+    clock: Arc<dyn Clock>,
+    slice: Duration,
+    /// The end of the connection. The step behind it says so.
+    outer: Deadline,
+}
+
+impl Watch for BothWays {
+    fn now(&self) -> Instant {
+        self.clock.now()
+    }
+    fn wait(&self, end: Deadline) -> io::Result<()> {
+        let step = self.left(end.min(self.outer)).min(self.slice).min(SAMPLE);
+        match self.socket.wait(input(true), step) {
+            Err(e) if !matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => Err(e),
+            _ => Ok(()),
+        }
+    }
+}
+
+#[cfg(all(test, feature = "web"))]
+mod tests {
+    use super::*;
+    use crate::{Cancelled, blocking::endpoint::Security, clock::system};
+    use std::{
+        cell::Cell,
+        net::{TcpListener, TcpStream},
+    };
+    use straumr_test_support::{HandClock, patience, watched};
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    fn pair() -> (Endpoint, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let socket = listener.accept().unwrap().0;
+        socket.set_nonblocking(true).unwrap();
+        (Endpoint::Tcp(Arc::new(socket), Security::Plain), peer)
+    }
+    fn over() -> io::Error {
+        Cancelled::ConnectionDeadline.into()
+    }
+    fn is_over(error: &io::Error) -> bool {
+        crate::time::cancelled(error) == Some(Cancelled::ConnectionDeadline)
+    }
+
+    /// The connection ends between the look and the attempt, which is not made then.
+    #[test]
+    fn nothing_begins_after_the_end_of_the_connection() {
+        let (socket, _peer) = pair();
+        let clock = HandClock::new();
+        let waits = Waits::default();
+        let call = Taken {
+            waits: &waits,
+            socket,
+            clock: clock.handle(),
+            slice: HOUR,
+        };
+        let looks = Cell::new(0);
+        let look = || {
+            looks.set(looks.get() + 1);
+            if looks.get() == 2 {
+                looks.set(0);
+                return Err(over());
+            }
+            let end = Deadline::after(clock.time(), HOUR);
+            clock.slip(HOUR);
+            Ok(end)
+        };
+        let attempt = || -> io::Result<Attempt<()>> { panic!("it was begun") };
+        let calls = || {
+            assert!(is_over(&call.read(HOUR, look, attempt).unwrap_err()));
+            assert!(is_over(&call.write(HOUR, look, attempt).unwrap_err()));
+        };
+        calls();
+        straumr_time::without_waiting(&waits.no_room(), calls).unwrap();
+    }
+
+    /// Whoever waits in an exchange has no longer than the connection either.
+    #[test]
+    fn an_exchange_waits_for_no_more_than_the_connection_has() {
+        let (socket, _peer) = pair();
+        let Endpoint::Tcp(tcp, _) = &socket else {
+            unreachable!("made above")
+        };
+        // Until the system of the peer has no room either.
+        crate::blocking::endpoint::fill(tcp);
+        let short = Duration::from_millis(5);
+        // Best of a few, since any one of them may be held up.
+        let quickest = (0..5).map(|_| {
+            let start = Instant::now();
+            let watch = BothWays {
+                socket: socket.clone(),
+                clock: system(),
+                slice: HOUR,
+                outer: Deadline::after(start, short),
+            };
+            watch.wait(Deadline::NEVER).unwrap();
+            let took = start.elapsed();
+            assert!(took >= short, "there is room");
+            took
+        });
+        assert!(quickest.min().unwrap() < SAMPLE / 2);
+    }
+
+    /// Nothing happens on the socket when the clock moves on.
+    #[test]
+    fn a_wait_goes_by_the_clock_it_was_given() {
+        watched(patience(), || {
+            for exchanged in [false, true] {
+                let (socket, _peer) = pair();
+                let clock = HandClock::new();
+                let handle = clock.handle();
+                let end = Deadline::after(clock.time(), HOUR);
+                let waiting = thread::spawn(move || {
+                    let waits = Waits::default();
+                    let call = Taken {
+                        waits: &waits,
+                        socket,
+                        clock: handle,
+                        slice: Duration::from_millis(20),
+                    };
+                    let read = || {
+                        let nothing = || Ok(Attempt::<()>::Later(input(false)));
+                        call.read(HOUR, || Ok(Deadline::NEVER), nothing)
+                            .unwrap_err()
+                            .kind()
+                    };
+                    if !exchanged {
+                        return read();
+                    }
+                    let ended = straumr_time::exchange(&waits.no_room(), |_| {
+                        assert_eq!(read(), ErrorKind::WouldBlock);
+                        straumr_time::Step::<()>::Blocked
+                    });
+                    assert!(matches!(ended, straumr_time::Exchanged::NotNow(_)));
+                    ErrorKind::TimedOut
+                });
+                thread::sleep(Duration::from_millis(50));
+                assert!(!waiting.is_finished(), "by the time of the system");
+                assert!(!end.passed(clock.time()));
+                clock.slip(HOUR);
+                assert_eq!(waiting.join().unwrap(), ErrorKind::TimedOut);
+            }
+        });
+    }
+}

@@ -15,8 +15,8 @@ WebSocket (RFC 6455) for clients and servers in pure Rust: a sans-IO engine
 | `public-suffix` (default) | Rejects wildcard certificates matching a name directly under a public suffix such as `co.uk` |
 
 Without `dial` and `tls` this crate does not depend on `straumr-tls`. You can still bring a
-stream over any TLS to everything that takes any stream: `connect`, `connect_with`,
-`WebSocket::from_upgraded` and the Tokio driver.
+stream over any TLS to everything that takes any stream: `blocking::connect`, `connect_with` and `connect_over`,
+`WebSocket::from_upgraded`, `WebSocket::shutdown_with` and the Tokio driver.
 
 `dial` enables no trust roots on its own. By default it uses whichever root
 sources are enabled on `straumr-tls` in your dependency graph (on non-Unix
@@ -66,7 +66,8 @@ The dialer timeout covers only the opening handshake. After that, a `Keepalive` 
 `ClientHandshake` sends pings and lets a silent server go while `read` waits, in both
 drivers, and `with_write_timeout` ends a connection whose peer has stopped reading. Both
 work without any timeout on the stream. On the blocking driver that takes a stream which can be
-interrupted: that of `dial`, or a `TimedSocket`, also under a blocking `TlsStream`. The timeouts
+interrupted: that of `dial`, a `TimedSocket`, also under a blocking `TlsStream`, or one that a
+session of `straumr-server` has taken over. The timeouts
 set here are for calls that are to return before that. `set_keepalive` changes the timers of an
 open connection.
 

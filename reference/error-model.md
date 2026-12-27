@@ -97,7 +97,12 @@ blocking code: one call has its timeout once. A read says `WouldBlock` only afte
 the socket that began when the time was up, since the process can have been stopped meanwhile,
 and what came by then is no silence. Whatever timeout the system reports of such a socket is the
 end of the connection, as with one that is polled. The blocking servers have a clock of their
-own and look for a stop between two waits, so they have their own loop. What a single wait
+own and look for a stop between two waits, so they have their own loops. In an exchange of HTTP
+the wait is below TLS, and a record that is not sent in time ends the connection. Once an
+application has taken a stream over, reads, writes and flushes are attempted at once and
+waited for on top of TLS, so such a call can end at any moment, and a later one sends the rest of
+a record first. A write returns what TLS has taken, whatever becomes of the rest. The end of the
+output still waits below TLS, for the write timeout. What a single wait
 takes on each system is written once for both, in the hidden module `straumr_time::sockets`.
 
 A stream that sends before it reads, as a blocking `TlsStream` does, may find no room. It must
@@ -130,8 +135,16 @@ that set the bound knows the mark, by `Operation::cut`. It does its work and mak
 which has what was left of the transport's own timeout. So a timeout without the mark is the
 transport's, and is the caller's to hear of. A write that a deadline has ended for good is not
 tried once more at its end, and any other is. A transport that does not ask cannot be interrupted.
+An upgraded stream of the blocking server asks while a session has it to itself. A parked session
+waits for no input, and its output has the time of its queue.
 A bound can leave the transport's own timeout out, also one that has no end itself. A bound without
 an end marks nothing, since nothing can have ended by it.
+
+A transport can also end a read for a reason that has nothing to do with the peer, as that same
+stream does once when its server stops. It says `straumr_time::recalled`, a `TimedOut` with a mark
+of its own, and says it before it looks for input, or a peer that never stops sending could keep
+it back. So nobody may take it for silence. The blocking WebSocket returns it to its caller from
+wherever it was reading, without a word to its timers, and finds what is due with its next read.
 
 A stream that is polled waits with `Pending`, so a timeout that it returns itself, as the
 system does of a connection that is dead, has ended it, for a read too. The sockets of

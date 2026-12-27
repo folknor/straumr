@@ -226,7 +226,7 @@ fn family_blocking_streaming() {
 #[test]
 fn family_blocking_websocket_tls() {
     let (address, roots, server) = blocking_origin();
-    let socket = Peer::connect(address, LIMIT);
+    let socket = Peer::connect(address, LIMIT).into_timed();
     let stream = TlsStream::new(socket, Connection::client(&client_tls(roots)).unwrap()).unwrap();
     let mut ws =
         ws::blocking::connect(stream, &format!("localhost:{}", address.port()), "/ws").unwrap();

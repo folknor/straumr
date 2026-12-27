@@ -360,6 +360,9 @@ struct EagerState {
     stuck_flush: bool,
     stuck_shutdown: bool,
     fail_write: bool,
+    /// Writes that take nothing.
+    zero_write: bool,
+    fail_flush: bool,
     panicking_writes: bool,
     shutdowns: usize,
     eof: bool,
@@ -439,6 +442,9 @@ impl AsyncWrite for Eager {
         if s.fail_write {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
+        if s.zero_write {
+            return Poll::Ready(Ok(0));
+        }
         if s.panicking_writes {
             drop(s);
             panic_any("the stream");
@@ -468,6 +474,9 @@ impl AsyncWrite for Eager {
         if s.interrupts > 0 {
             s.interrupts -= 1;
             return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
+        }
+        if s.fail_flush {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         if s.stuck_flush || s.writes_left == Some(0) {
             s.waker = Some(cx.waker().clone());
@@ -2778,23 +2787,96 @@ async fn test_async_sink_contends_with_receive() {
     }
 }
 
+/// The receiver waits for input alone, and no wake comes from the stream or a timer.
 #[tokio::test]
 async fn test_async_failed_sender_wakes_a_quiet_receiver() {
-    let stream = Eager::default();
-    stream.set(|s| s.fail_write = true);
-    let (mut recv, mut send) = WebSocket::from_upgraded(stream, &[], Connection::server()).split();
+    type Fails = fn(&mut EagerState);
+    let ways: [(&str, Fails); 3] = [
+        ("write", |s| s.fail_write = true),
+        ("zero", |s| s.zero_write = true),
+        ("flush", |s| {
+            (s.write_at_most, s.quiet, s.fail_flush) = (100, true, true);
+        }),
+    ];
+    for (way, fails) in ways {
+        let stream = Eager::default();
+        stream.set(fails);
+        let (mut recv, mut send) =
+            WebSocket::from_upgraded(stream, &[], Connection::server()).split();
+        let wakes = Arc::new(Count(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut receive = pin!(recv.recv());
+        let mut cx = Context::from_waker(&waker);
+        assert!(receive.as_mut().poll(&mut cx).is_pending(), "{way}");
+        assert!(matches!(send.send("x").await, Err(Error::Io(_))), "{way}");
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1, "{way}");
+        assert!(matches!(receive.await, Some(Err(Error::Io(_)))), "{way}");
+    }
+}
+
+/// The time moves on without a word to the sleeps, so only the sender can tell the receiver.
+#[test]
+fn test_async_sender_that_runs_out_of_time_wakes_the_receiver() {
+    use straumr_ws::State;
+    let second = Duration::from_secs(1);
+    let split = |stuck: fn(&mut EagerState), conn: Connection| {
+        let clock = ManualClock(Arc::new(Mutex::new(Time {
+            now: std::time::Instant::now(),
+            alarm: None,
+        })));
+        let stream = Eager::default();
+        stream.set(stuck);
+        let handle = Arc::new(clock.clone());
+        let halves = WebSocket::from_upgraded_with_clock(stream, &[], conn, handle).split();
+        (halves, clock)
+    };
     let wakes = Arc::new(Count(AtomicUsize::new(0)));
     let waker = Waker::from(Arc::clone(&wakes));
-    let mut receive = pin!(recv.recv());
-    assert!(
-        receive
-            .as_mut()
-            .poll(&mut Context::from_waker(&waker))
-            .is_pending()
-    );
-    assert!(matches!(send.send("x").await, Err(Error::Io(_))));
+    let mut cx = Context::from_waker(&waker);
+    let mut idle = Context::from_waker(Waker::noop());
+
+    let conn = Connection::server().with_write_timeout(second);
+    let ((mut recv, mut send), clock) = split(|s| s.stuck_write = true, conn);
+    assert!(pin!(recv.recv()).poll(&mut cx).is_pending());
+    {
+        let mut sending = pin!(send.send("x"));
+        assert!(sending.as_mut().poll(&mut idle).is_pending());
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+        clock.0.lock().unwrap().now += second;
+        assert!(matches!(
+            sending.as_mut().poll(&mut idle),
+            Poll::Ready(Err(Error::Protocol(WsError::WriteTimeout)))
+        ));
+    }
+    assert_eq!(wakes.0.swap(0, Ordering::SeqCst), 1);
+    assert_eq!(recv.state(), State::Open);
+
+    // The echo of the peer's Close is out, and the flush behind it finds no room. Nothing
+    // is tried any more once the time to close is over, and the state was the last before.
+    let conn = Connection::server().with_keepalive(Keepalive::new().with_close_timeout(second));
+    let stuck: fn(&mut EagerState) = |s| {
+        (s.quiet, s.stuck_flush) = (true, true);
+        s.write_at_most = 100;
+        s.input = client_frame(0x8, true, b"");
+    };
+    let ((mut recv, mut send), clock) = split(stuck, conn);
+    assert!(pin!(recv.recv()).poll(&mut cx).is_pending());
+    assert_eq!(recv.state(), State::Closed);
+    clock.0.lock().unwrap().now += second;
+    assert!(matches!(
+        pin!(send.flush()).poll(&mut idle),
+        Poll::Ready(Err(Error::Protocol(WsError::CloseTimeout)))
+    ));
     assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
-    assert!(matches!(receive.await, Some(Err(Error::Io(_)))));
+    assert_eq!(recv.state(), State::Closed);
+    assert!(matches!(
+        pin!(recv.recv()).poll(&mut cx),
+        Poll::Ready(Some(Ok(Message::Close(None))))
+    ));
+    assert!(matches!(
+        pin!(recv.recv()).poll(&mut cx),
+        Poll::Ready(Some(Err(Error::Protocol(WsError::CloseTimeout))))
+    ));
 }
 
 #[test]

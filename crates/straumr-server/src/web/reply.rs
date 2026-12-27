@@ -928,6 +928,10 @@ impl Reply {
     /// caller validates the request and constructs the 101 with
     /// Response::switching_protocols. Other drivers answer 500.
     ///
+    /// The timers of a blocking WebSocket run in here, with no timeout set on the stream. Once
+    /// the server stops, one read of it says so with a timeout: see
+    /// [`Stream`](blocking::Stream).
+    ///
     /// If the connection is never handed over, `session` is dropped without a call, with all
     /// that it has captured, a permit for one. That is so once the reply itself is gone,
     /// which another may have taken the place of, if the server cannot do it (HTTP/2, or a
@@ -935,7 +939,8 @@ impl Reply {
     /// response is out or the stream is given away.
     ///
     /// ```
-    /// use straumr_server::{BodyLimit, web::{App, Reply}};
+    /// use std::io;
+    /// use straumr_server::{BodyLimit, web::{App, Reply, blocking::Stream}};
     /// use straumr_ws::{AcceptPolicy, Endpoint, Transport, blocking::WebSocket};
     ///
     /// let mut app = App::default();
@@ -947,7 +952,8 @@ impl Reply {
     ///     };
     ///     Reply::takeover(head, move |up| {
     ///         let mut ws = WebSocket::from_upgraded(up.stream, &up.leftover, connection);
-    ///         ws.send_text("welcome").map_err(std::io::Error::other)
+    ///         ws.send_text("welcome").map_err(io::Error::other)?;
+    ///         ws.shutdown_with(Stream::close).map_err(io::Error::other)
     ///     })
     /// });
     /// ```

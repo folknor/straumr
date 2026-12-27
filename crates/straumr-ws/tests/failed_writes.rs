@@ -211,7 +211,14 @@ fn connect(fault: Fault<'_>, input: Result<&'static [u8], Fault<'_>>) -> Vec<(Er
         };
         let blocked = stream();
         let reads = Arc::clone(&blocked.reads);
-        let error = blocking::connect_with(blocked, "a.example", "/", &handshake).unwrap_err();
+        let error = blocking::connect_over(
+            blocked,
+            "a.example",
+            "/",
+            &handshake,
+            straumr_ws::Deadline::NEVER,
+        )
+        .unwrap_err();
         told.push((error, reads.load(Ordering::Relaxed)));
         #[cfg(feature = "tokio")]
         {
@@ -403,7 +410,14 @@ fn a_failure_of_tls_has_the_kind_of_no_broken_connection() {
         let read = near.read(&mut [0]).unwrap_err();
         assert_eq!(TlsError::of(&read), Some(&expected));
         let handshake = ClientHandshake::try_new().unwrap();
-        let error = blocking::connect_with(near, "localhost", "/", &handshake).unwrap_err();
+        let error = blocking::connect_over(
+            near,
+            "localhost",
+            "/",
+            &handshake,
+            straumr_ws::Deadline::NEVER,
+        )
+        .unwrap_err();
         let error = io_error(error);
         assert_eq!(TlsError::of(&error), Some(&expected));
         assert!(!GONE.contains(&error.kind()), "{error:?}");

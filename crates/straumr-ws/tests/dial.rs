@@ -287,7 +287,9 @@ fn choked(full: io::ErrorKind) -> blocking::WebSocket<TlsStream<Choked>> {
         full,
     };
     let tls = TlsStream::new(choked, Connection::client(&config).unwrap()).unwrap();
-    let mut ws = blocking::connect(tls, "localhost", "/").unwrap();
+    let hs = ClientHandshake::try_new().unwrap();
+    let never = straumr_ws::Deadline::NEVER;
+    let (mut ws, _) = blocking::connect_over(tls, "localhost", "/", &hs, never).unwrap();
     assert_eq!(ws.read().unwrap(), Message::text("/"));
     ws
 }

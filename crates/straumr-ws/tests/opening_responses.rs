@@ -89,7 +89,7 @@ fn protocol_contract_opening_retries_flush_without_replaying_request() {
             flushes: 0,
             overreport,
         };
-        blocking::connect_with(stream, "example.com", "/", &client)
+        blocking::connect_over(stream, "example.com", "/", &client, Deadline::NEVER)
     };
     let (mut ws, _) = connect(false).unwrap();
     let mut request = Vec::new();
@@ -169,7 +169,8 @@ fn refusal_keeps_order_case_and_bytes_without_disclosing_values() {
 fn incomplete_response_at_eof_and_failed_refusal_write() {
     let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
     let stream = Scripted(Cursor::new(INTERIM.to_vec()));
-    let err = blocking::connect_with(stream, "example.com", "/", &handshake).unwrap_err();
+    let err = blocking::connect_over(stream, "example.com", "/", &handshake, Deadline::NEVER)
+        .unwrap_err();
     assert!(matches!(err, Error::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof));
 
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -191,7 +192,7 @@ fn test_blocking_opening_responses() {
     let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
     for (reply, switches) in cases() {
         let stream = Scripted(Cursor::new(reply));
-        match blocking::connect_with(stream, "example.com", "/", &handshake) {
+        match blocking::connect_over(stream, "example.com", "/", &handshake, Deadline::NEVER) {
             Ok((mut ws, _)) if switches => assert_eq!(ws.read().unwrap(), Message::text("hi")),
             Err(error) if !switches => assert_refused(error),
             _ => panic!("unexpected handshake outcome"),
@@ -370,7 +371,7 @@ fn test_opening_deadline_can_be_the_last_instant() {
     let last = Deadline::after(Instant::now(), huge);
     let peer = thread::spawn(move || {
         for _ in 0..2 {
-            let stream = TcpStream::connect(addr).unwrap();
+            let stream = TimedSocket::new(TcpStream::connect(addr).unwrap()).unwrap();
             thread::sleep(Duration::from_millis(50));
             blocking::connect(stream, "localhost", "/").unwrap();
         }
@@ -482,7 +483,8 @@ fn a_large_refusal_is_read_up_to_the_budget() {
     for (handshake, most) in [(default, 64 * 1024), (raised, 100_000)] {
         let connect = |wire| {
             let stream = Scripted(Cursor::new(wire));
-            blocking::connect_with(stream, "example.com", "/", &handshake).unwrap_err()
+            blocking::connect_over(stream, "example.com", "/", &handshake, Deadline::NEVER)
+                .unwrap_err()
         };
         assert!(matches!(connect(refusal(most)), Error::Refused(r) if r.status() == 403));
         let error = connect(refusal(most + 1));
@@ -731,7 +733,7 @@ fn failed_opening_write_checks_for_a_reply() {
             reply,
             read_error,
         };
-        blocking::connect_with(io, "example.com", "/", &client).unwrap_err()
+        blocking::connect_over(io, "example.com", "/", &client, Deadline::NEVER).unwrap_err()
     };
     for kind in [
         ErrorKind::BrokenPipe,
@@ -919,4 +921,24 @@ fn failed_opening_write_preserves_the_diallers_tls_peer() {
             TlsError::AlertReceived(AlertDescription::CertificateRequired)
         ))
     ));
+}
+
+/// The server says nothing. Whichever is first ends the wait, the deadline or the timeout of the
+/// stream.
+#[test]
+fn an_opening_over_any_stream_has_the_deadline_and_the_timeouts() {
+    use std::time::{Duration, Instant};
+    let short = Duration::from_millis(50);
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
+    for (timeout, deadline) in [(None, Some(short)), (Some(short), None)] {
+        let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut stream = TimedSocket::new(stream).unwrap();
+        stream.set_read_timeout(timeout);
+        let start = Instant::now();
+        let deadline = Deadline::after(start, deadline.unwrap_or(Duration::MAX));
+        let opened = blocking::connect_over(stream, "a.example", "/", &handshake, deadline);
+        assert!(opened.unwrap_err().is_timeout());
+        assert!(start.elapsed() >= short);
+    }
 }

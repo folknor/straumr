@@ -108,28 +108,17 @@ pub(crate) fn retry<T>(
 
 /// An error as the application gets it that has taken a stream over. It takes
 /// `TimedOut` and `WouldBlock` as a call to try again, so they are left to
-/// the budgets it set itself: an expired one stays `TimedOut` for a read, and
-/// a write says [`write_again`]. A connection that is over says so by its kind.
+/// the budgets it set itself, and to a read that ends early for a stop of the server. A
+/// connection that is over says so by its kind.
 #[cfg(any(feature = "tls", feature = "web"))]
 pub(crate) fn for_application(error: io::Error) -> io::Error {
     if let Some(reason) = cancelled(&error) {
         return io::Error::new(io::ErrorKind::ConnectionAborted, reason);
     }
-    if is_expired(&error) {
+    if is_expired(&error) || straumr_time::is_recalled(&error) {
         error
     } else {
         straumr_time::over(error)
-    }
-}
-
-/// The same for a write, flush or close, for which only `WouldBlock` says that
-/// it can go on.
-#[cfg(feature = "web")]
-pub(crate) fn write_again(error: io::Error) -> io::Error {
-    if is_expired(&error) {
-        io::ErrorKind::WouldBlock.into()
-    } else {
-        for_application(error)
     }
 }
 
@@ -184,9 +173,9 @@ mod tests {
     #[cfg(any(feature = "tls", feature = "web"))]
     #[test]
     fn the_application_tries_again_only_after_its_own_timeout() {
-        #[cfg(feature = "web")]
-        assert_eq!(write_again(expired()).kind(), io::ErrorKind::WouldBlock);
         assert_eq!(for_application(expired()).kind(), io::ErrorKind::TimedOut);
+        let recalled = for_application(straumr_time::recalled());
+        assert!(straumr_time::is_recalled(&recalled));
         let over = for_application(Cancelled::ConnectionDeadline.into());
         assert_eq!(over.kind(), io::ErrorKind::ConnectionAborted);
         assert!(over.get_ref().unwrap().is::<Cancelled>());
