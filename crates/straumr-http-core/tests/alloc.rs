@@ -425,8 +425,8 @@ fn test_server_reported_trailers_steady_state_allocates_nothing() {
     assert_eq!(m.allocations, 0, "requests with trailers allocated {m:?}");
 }
 
-/// The Tier-3 writer (A-210): a head of five borrowed fields written into a
-/// reused `Vec` allocates nothing, request after request.
+/// `write_head` writes five borrowed fields into a reused `Vec` without
+/// allocating, request after request.
 #[test]
 fn test_write_head_into_reused_vec_allocates_nothing() {
     let mut conn = ServerConn::new();
@@ -476,7 +476,7 @@ fn test_write_head_into_reused_vec_allocates_nothing() {
     assert_eq!(m.allocations, 0, "write_head allocated {m:?}");
 }
 
-/// A-224: writing only the head of a prebuilt full-body response, for a
+/// Writing only the head of a prebuilt full-body response, for a
 /// vectored send, allocates nothing and never copies the body.
 #[test]
 fn test_respond_head_only_allocates_nothing() {
@@ -514,8 +514,8 @@ fn test_respond_head_only_allocates_nothing() {
     assert_eq!(m.allocations, 0, "respond_head_only allocated {m:?}");
 }
 
-/// The standalone decoder (A-220): building one and decoding a body with
-/// extensions and trailers allocates nothing, the decoder included.
+/// Building a standalone `ChunkedDecoder` and decoding a body with
+/// extensions and trailers both allocate nothing.
 #[test]
 fn test_chunked_decoder_allocates_nothing() {
     const WIRE: &[u8] =

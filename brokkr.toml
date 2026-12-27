@@ -533,7 +533,7 @@ message = "use a per-item, cfg-scoped expect(dead_code, reason = ...)"
 # These are the forms that were found in the code.
 [[textlint]]
 name = "no-audit-labels"
-pattern = '\b(?:HIGH|MEDIUM|LOW|CRITICAL)(?: #?[0-9]|:|\))|\bHIGH-severity\b|\b(?:BN|FR|H|I|PKI|RSADH|T12|TLS-CORE)-[0-9]|\bTLS-[0-9]+(?:[^.0-9]|$)|\bF[0-9]+(?::| regression| companion)|\bFinding(?: [0-9]|:)|\(finding:|\b[Aa]udit (?:addition|finding)'
+pattern = '\b(?:HIGH|MEDIUM|LOW|CRITICAL)(?: #?[0-9]|:|\))|\bHIGH-severity\b|\b[Ii]ssue #[0-9]|\b(?:A|BN|FR|H|I|PKI|RSADH|T12|TLS-CORE)-[0-9]|\bTLS-[0-9]+(?:[^.0-9]|$)|\bF[0-9]+(?::| regression| companion)|\bFinding(?: [0-9]|:)|\(finding:|\b[Aa]udit (?:addition|finding)'
 require_live_paths = true
 paths = ["crates/**/*.rs", "devtools/**/*.rs"]
 region = "comment"

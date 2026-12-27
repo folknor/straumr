@@ -241,9 +241,9 @@ fn negotiate(
     Ok(suite)
 }
 
-/// Issue #85: `ServerPolicy::follow_client_cipher_order` makes the TLS 1.3 and
-/// TLS 1.2 servers follow the client's order (OpenSSL's default, PHP's
-/// `honor_cipher_order = false`); the default keeps the server's.
+/// TLS 1.3 and TLS 1.2 servers prefer their own cipher order by default.
+/// `ServerPolicy::follow_client_cipher_order` selects the client's order
+/// (OpenSSL's default, PHP's `honor_cipher_order = false`).
 #[test]
 fn server_can_follow_the_client_cipher_order() {
     let (chain, key) = ecdsa_identity();
@@ -325,9 +325,9 @@ fn auto_server_follows_the_client_cipher_order() {
     }
 }
 
-/// Issue #89: the suites of a policy restrict the TLS 1.2 server too. It
-/// used to be inert there, so a server configured for AES-256-GCM only
-/// still negotiated AES-128-GCM with a client offering both.
+/// The policy's cipher suites restrict the TLS 1.2 server too. It used
+/// to ignore that restriction and negotiate AES-128-GCM with a client
+/// offering both suites even when configured for AES-256-GCM only.
 #[test]
 fn tls12_server_honours_cipher_suites_restriction() {
     let (chain, key) = ecdsa_identity();
@@ -534,7 +534,7 @@ impl CaFixture {
     }
 }
 
-/// Issue #84: a client whose built-in verification rejects the server
+/// A client whose built-in verification rejects the server
 /// certificate sends the alert OpenSSL / rustls would - `unknown_ca`,
 /// `certificate_expired`, `certificate_revoked`, `bad_certificate` - and
 /// the server reports exactly that alert instead of an unexpected EOF.

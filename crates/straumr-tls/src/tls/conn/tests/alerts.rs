@@ -1,9 +1,8 @@
 use super::*;
 
-/// Issue #30 - `received_close_notify()` distinguishes a graceful TLS
-/// shutdown from an abrupt transport close. Before the peer's
-/// close_notify is processed the flag is false (so transport EOF at
-/// that point means truncation); after processing it flips to true.
+/// `received_close_notify()` distinguishes a graceful TLS shutdown from an
+/// abrupt transport close. The flag turns true only after processing the
+/// peer's `close_notify`. Until then, transport EOF means truncation.
 #[test]
 fn close_notify_sets_received_flag() {
     let (server_config, cert_der) = p384_server();
@@ -43,9 +42,9 @@ fn close_notify_sets_received_flag() {
     assert!(server.received_close_notify());
 }
 
-/// Issue #30 - `received_close_notify()` on the TLS 1.2 engines:
-/// false until the peer's close_notify is processed (transport EOF
-/// there means truncation), true after.
+/// Both TLS 1.2 engines report `received_close_notify()` as false until
+/// they process the peer's `close_notify`, then true. Earlier transport
+/// EOF means truncation.
 #[test]
 fn close_notify_sets_received_flag_12() {
     let (server_config, cert_der) = ecdsa_server12();

@@ -387,19 +387,6 @@ output of rustdoc.
 
 Bench: N/A
 
-## SHR-042 - Test comments point to unrelated tickets and unexplained review numbers
-
-- In `straumr-tls/src/tls/`, `conn/tests/alerts.rs` cites "Issue #30" twice and `tests/options.rs`
-  cites #85, #89 and #84. Those numbers here concern a server upload, GOAWAY, error printing and
-  HTTP/2 body readers respectively. None identifies the TLS behavior under test.
-- In `straumr-http-core/tests/`, `alloc.rs` cites A-210, A-224 and A-220, and `head_only.rs` cites
-  A-224. The labels give no way to find the reason for the checks.
-
-Move: retain the behavior and rationale in each comment. Remove the labels and cover these forms in
-the `no-audit-labels` comment rule in `brokkr.toml`, keeping unrelated terms such as SHA-224 clear.
-
-Bench: N/A
-
 ## SHR-046 - What an observer may call is said in two ways
 
 `set_observer` in `crates/straumr-diagnostics/src/lib.rs`, the README of that crate, the root README and
