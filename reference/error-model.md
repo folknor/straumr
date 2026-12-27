@@ -90,7 +90,8 @@ close, and there `transport_error` finds it. A read that can be made again gives
 `WouldBlock` or `TimedOut`. An answer to one call alone
 ends nothing: the rustdoc of `TlsStream` names the two it has.
 
-`Interrupted` is dealt with inside, by making the call again at once. So whoever has the
+`Interrupted` says nothing: not that anything moved, nor that there is no input or no room. It
+is dealt with inside, by making the call again. Blocking code does that at once. So whoever has the
 timeout has to keep it across interruptions, and a driver over somebody else's stream
 cannot. A `TcpStream` does not either. `straumr_time::TimedSocket` does, for sockets under
 blocking code: one call has its timeout once. A read says `WouldBlock` only after a look at
@@ -133,8 +134,23 @@ own. If the bound was first, the `WouldBlock` carries a mark for that one use of
 `TlsStream`, and so does that of the read that a write without room leads to. Only the driver
 that set the bound knows the mark, by `Operation::cut`. It does its work and makes the call again,
 which has what was left of the transport's own timeout. So a timeout without the mark is the
-transport's, and is the caller's to hear of. A write that a deadline has ended for good is not
-tried once more at its end, and any other is. A transport that does not ask cannot be interrupted.
+transport's, and is the caller's to hear of. A transport that does not ask cannot be interrupted.
+
+What ended a wait and whether anything may still be written are two questions. A write tries once more
+at the end of its wait. But some bounds forbid that, because the driver has given up by then, and so
+does a deadline that the call itself was given. After the first of those nothing more is
+begun, whichever end the wait had: that is `Until::bar`, and the mark names the end. A read looks
+once more in any case. A bound can leave out a timeout that is set on the transport, but not a deadline that
+the call was given. A write or a flush that may not wait now, within a
+`without_waiting` or an `exchange`, is attempted at once and knows only a deadline that it was itself
+given, no bound and nothing kept from an earlier call. So whoever makes an exchange looks at its
+own time before it offers output in it, as the blocking WebSocket does before each write.
+
+A bound ends exactly when its driver meant if both go by the same time, which
+`straumr_time::same_time` knows: they have the same clock, or two that keep the system's time. For any
+other two clocks what is left is counted anew on that of the transport, and a wait can end late by as long
+as the thread was held up meanwhile, but not early if both go on equally fast. So give the driver the very clock of the stream.
+
 An upgraded stream of the blocking server asks while a session has it to itself, and so does the
 stream of its `tls::Acceptor::accept`. A parked session
 waits for no input, and its output has the time of its queue.
@@ -146,6 +162,20 @@ stream does once when its server stops. It says `straumr_time::recalled`, a `Tim
 of its own, and says it before it looks for input, or a peer that never stops sending could keep
 it back. So nobody may take it for silence. The blocking WebSocket returns it to its caller from
 wherever it was reading, without a word to its timers, and finds what is due with its next read.
+
+Polled code makes an interrupted call again too, but only so often in one poll. Then it wakes its
+task and gives `Pending`, or a stream that is always interrupted would keep the timers of
+that thread from running. The TLS and HTTP drivers and the openings of WebSockets count that
+themselves. `straumr_time::poll_again` does it with the first interruption, and `poll_stream` in
+addition what the next paragraph asks for. Such a `Pending` is a yield, and whoever concludes something from
+a stream that has nothing keeps the two apart. `TlsStream` does not report lost output after a yield,
+as it does once there is nothing more to read, and an HTTP/1.1 connection sends its next request only after a read
+that found nothing, or what lay there already would pass for the answer. A search for the reason of a failed write
+counts its interruptions, since it has to end by itself, and so does the last look of the stream of `dial`
+when its time is up. After so many they pass for silence. Whoever hands an interruption
+on as `Pending` takes that distinction from those above it, as `TlsStream` does from the HTTP client: only
+what the stream directly below says is known there. This holds for the transport. A
+body that the application reads from, or a local file, is no stream in this sense.
 
 A stream that is polled waits with `Pending`, so a timeout that it returns itself, as the
 system does of a connection that is dead, has ended it, for a read too. The sockets of
@@ -223,6 +253,12 @@ Positions are evidence from one attempted path. A verifier that could not check 
 `VerifierUnavailable`, which is no certificate error and is sent as `internal_error`. The
 alert alone does not tell the two apart: a refusal that chose a closure alert is sent as
 `internal_error` too, and stays a refusal.
+
+What is wrong with an X.509 structure is `x509::Error::Malformed`, and its `Fault` names the field
+and the rule. Whoever reads the field names it, and nobody renames it on the way, so a question about one field of a
+certificate can fail over another that is read before it. `x509::Error::Der` has a failure of the DER reader. Rules
+of DER that the reader of a structure checks itself, such as a default that is spelled out, are a `Fault`. What this
+crate only does not read has variants of its own.
 
 ## Limits and time
 

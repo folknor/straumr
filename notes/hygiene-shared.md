@@ -43,9 +43,6 @@ Since then the cryptography has become `straumr-crypto`. Where an entry gives pa
   `HttpGoAway`, `HttpPingTimeout`, `HttpTlsFailed` and the `Ws*` and per-operation `Sftp*`
   events cannot be put together; only the server has an `id`. The README says
   events carry "connection IDs", without that restriction.
-- `ServerAcceptRetry` drops the `listener` that `ListenerEvent::AcceptRetry` has;
-  `ServerLingerLimit` and `ServerRejected` too have no listener, `ServerFailed` has one.
-  `ServerPollWaitFailed` comes from two pollers and does not say which.
 - `ServerRequestTimeout` has no id and no listener, and it is a 503 that the server
   gave.
 - `HttpRetirement::PoolDropped` does not say why the entry was dropped (`Entry::drop` in `straumr-http/src/session.rs`).
@@ -76,15 +73,11 @@ match.
 *From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
 *Identifiers that are at hand are left out.*
 
-  - `Event::ServerAcceptRetry`: no `listener`, although the `ListenerEvent` it is made
-    from has it.
-  - `Event::ServerRejected`: no `listener` and no `total`.
-  - `ListenerEvent::LingerLimit { id }`: no `peer` and no `listener`, unlike its three
-    siblings, although `Whose::linger_limit` has both in `self`.
-  - `ServerTaskPanicked`, `ServerStubFailed`, `ServerRequestTimeout`: no id at all.
+  - `Event::ServerRejected`: no `total`.
+  - `ServerTaskPanicked` has only the number of the server, `ServerStubFailed` and
+    `ServerRequestTimeout` have nothing. `ServerPollRegistrationFailed` has no listener.
 
-  Fix: one `Whose`-like struct as a field of all events of a connection. Then a new variant
-  cannot forget a part of it.
+  The other events of a connection have a `ServerConnection`.
 
 *From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
 *Events without the identifiers needed to act on them.*
@@ -93,14 +86,11 @@ match.
   scope in the closure of `App::request_timeout` before `next.run(req)` takes the
   request. It is also not a `ListenerEvent`, so with `with_events` a server that
   times out every request looks healthy.
-- `ServerEvicted { count }`. Both emitters (`Pressure::evict` in `runtime.rs`, and
+- `ServerEvicted { server, count }`. Both emitters (`Pressure::evict` in `runtime.rs`, and
   `accept_loop` in `blocking/listener.rs`) hold the list of ids and reduce it to its
   length.
-- `ServerTaskPanicked` has no fields. The closure in `Server::run` gets a `JoinError`
+- `ServerTaskPanicked` does not say which connection. The closure in `Server::run` gets a `JoinError`
   from a `JoinSet`, whose task id could be mapped to a connection.
-- `ServerAcceptRetry { kind }` and `ServerRejected { id }` drop the `listener` that the
-  `ListenerEvent` beside them has (`ListenerEvent::diagnostic` in `events.rs`, which is
-  another hunter's).
 
 Enforcement: partly. A test over `Event` that requires an `id`, `listener` or an
 exemption for each `Server*` variant would hold it.
@@ -186,62 +176,16 @@ behind the `observer` feature, and an `Arc<dyn Fn(Event)>` for the global one.
 
 Bench: N/A
 
-## SHR-017 - Interrupted calls on a stream follow several rules
+## SHR-017 - One copy of the wake after an interrupted read is left
 
-*From `foundations`; paths relative to `crates/`.*
-*Interrupted reads and writes of a polled stream: three rules.*
+*Paths relative to `crates/`.*
 
-- `straumr_time::poll_stream`: wake and return `Pending`, "giving the deadline a
-  turn". Used by the sockets of http, proxy and ws dial.
-- `straumr-tls/src/stream/asynchronous.rs`: `read_some` and the write loops
-  `continue` at once, without bound.
-- `straumr-ws/src/opening.rs`, `permit`: at once, but at most 64 calls a poll when there is a cutoff.
-  The established driver: a budget of 64 too (`tuning::TURN` in `tokio/split.rs` and `permit`).
+`retried` in `straumr-server/src/web/runtime.rs` turns an `Interrupted` of a polled stream into a wake and `Pending`
+by hand. `straumr_time::poll_again` is the same rule.
 
-`reference/error-model.md` ("Streams") states the second one for everybody:
-"`Interrupted` is dealt with inside, by making the call again at once." The rustdoc
-of `poll_stream` says the opposite. For the built-in sockets it makes no
-difference, since `poll_stream` is below. For a transport of the caller's that
-keeps saying `Interrupted`, a TLS stream spins inside one poll, the executor's
-thread is gone, and no `Cutoff::race` above ever gets its turn.
+Move: call `poll_again` there.
 
-Move: decide on the bounded one, state it once in the error model, and give
-`straumr-time` a small `Turns` budget for the drivers to use. tls has
-`limits::ASYNC_POLL_BUDGET` for the handshake already.
-
-Enforceable: textlint on `ErrorKind::Interrupted` in files that define a
-`poll_` function is too crude. A family test with a transport that always says
-`Interrupted`, driven under `Cutoff::race`, is the right check. ws has one for its
-own opening.
-
-*From `foundations`; paths relative to `crates/`.*
-
-- `reference/error-model.md`, "Streams": `Interrupted` "at once", against
-  `poll_stream` (SHR-017).
-
-*From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-*An interrupted call is repeated in six places.*
-
-`transport::retry`, `retry` in `driver/tokio.rs`, `Shared::attempt`, `write_batch`, which does it
-by hand between two calls of `attempt`, the loop in `driver/tokio/stderr.rs`, and
-`straumr_time::poll_stream`, which is `retry` of the Tokio driver plus a rule about
-timeouts.
-
-They are not all the same. The blocking ones must look whether the session is over first,
-and `write_batch` has to claim its bytes under a lock. But the one of the Tokio driver
-is a copy, and it has diverged: `poll_stream` turns a `TimedOut` or `WouldBlock` of the
-stream into `ConnectionAborted`, as `reference/error-model.md` demands under "Streams". A
-stream given to `tokio::Sftp::from_io` whose connection the system gave up on ends there
-as a `Failure` with a bare `TimedOut` in it. In this crate that is a cause and not a kind,
-so the harm is small: a caller that looks for `TimedOut` in the chain takes the death of a
-connection for a limit that ran out.
-
-Move: `poll_stream` for the transport. For local sources and sinks, which are not that
-stream, keep `retry` and say why.
-Enforce: a textlint on `ErrorKind::Interrupted` in `src/` outside `transport.rs` and
-`Shared::attempt`.
-
-Bench: PARTLY - `brokkr bench tls-stream --driver tokio,futures-io --read-bytes 1` (wall, kv.ns_per_read) for a budget in the TLS loops, and `brokkr bench sftp-ops --driver tokio` (us_per_op) for `poll_stream` in place of `retry`. Neither has a transport that says `Interrupted`, so the spin itself does not show.
+Bench: N/A
 
 ## SHR-022 - How often a wait looks up is chosen per site
 

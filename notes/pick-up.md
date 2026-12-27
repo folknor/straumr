@@ -53,16 +53,12 @@ have been reviewed, and 60abfb9, the one reader of certificates, CRLs and OCSP r
 
 Scouted, so an implementer can start from the report. Those in one line belong together:
 
-1. TLS-006, then TLS-069: the rest of the TLS error work, in this order, one after the other. The design is in
-   `TLS-069-design.md`.
-2. HTTP-012, HTTP-022, HTTP-024, HTTP-025: the HTTP core and its callers.
-3. HTTP-077, HTTP-119: what the server does not report, and ids that collide.
-4. SHR-024, EDGE-022 (with SHR-043): which secrets are wiped, and what the documentation promises.
-5. SHR-028: the reading of PEM. Of its report the part on CRY-088 is done.
-6. CRY-033: the registry of signature algorithms.
+1. TLS-069: the rest of the TLS error work. The design is in `TLS-069-design.md`.
+2. SHR-024, EDGE-022 (with SHR-043): which secrets are wiped, and what the documentation promises.
+3. SHR-028: the reading of PEM. Of its report the part on CRY-088 is done.
+4. CRY-033: the registry of signature algorithms.
 
-Not scouted, and picked as the next ones worth it: HTTP-004, SHR-005, SHR-006, TOOL-046, and in `todo.md` the
-lookup in a PAC script that tells a temporary failure from a missing name.
+Not scouted, and picked as the next ones worth it: HTTP-004, SHR-005, SHR-006, TOOL-046.
 
 A small one that can go along with anything near it: TOOL-048.
 

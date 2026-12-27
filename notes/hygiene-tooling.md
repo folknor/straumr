@@ -67,7 +67,12 @@ leniently. PSS and PBES2 parameters are judged after the algorithm is known.
 2c2ba4f0 changed the reader of PKCS#8 after that: a version 2 private key without its public key is now read, whatever
 its type. `private_keys` and `pbes2` in the command reach it; their seeds are all version 1.
 
-From `devtools/fuzz`: `python3 run_all.py 10 - der keys private_keys pbes2 x509 csr crl ocsp`
+60b8eb71 changed how `Identity::new` reads a chain: one strict reading of each certificate, from which the leaf's key,
+usage and match with the private key are now taken. What is refused is meant to be as before. The `mldsa_der` target
+reaches it with certificates it has mutated, and checks that an accepted leaf is for its key; only the seeds and saved
+inputs have been replayed against it. `x509`, `crl` and `ocsp` run no changed parser for this commit.
+
+From `devtools/fuzz`: `python3 run_all.py 10 - der keys private_keys pbes2 x509 csr crl ocsp mldsa_der`
 
 Bench: N/A
 
@@ -96,7 +101,7 @@ From `devtools/fuzz-ws`: `python3 run_all.py 60 1 blocking_driver async_driver`
 
 Bench: N/A
 
-## TOOL-052 - Fuzz the reader of server names in a ClientHello since ef450a93
+## TOOL-052 - Fuzz the reading of a ClientHello since ef450a93 and de7bce45
 
 A run for the user to start; agents do not. ef450a93 changed `parse_server_name` in
 `crates/straumr-tls/src/tls/codec/extension.rs`, and only the seeds and saved inputs have been replayed against it. It
@@ -109,6 +114,14 @@ The commit also changed how a client that offers TLS 1.2 and 1.3 judges an alert
 (`alert_policy` in `tls/conn/client.rs`, `InboundAlertPolicy::Unversioned`). No target reaches that: none gives a
 client of both versions bytes of its own choosing. Only the tests cover it. `client_hello` reaches the same rule where a
 server applies it to alerts ahead of the hello, which did not change in what it accepts.
+
+de7bce45 rewrote the checks of the limits on what a peer sends. Three of them are on the way of the peeker, and the
+target reaches them: the length of a ClientHello (`handshake_len` in `tls/codec/handshake.rs`), the number of extensions
+in a list (`parse_extensions` there) and the number of messages ahead of a hello (`ReceiveBudget` in
+`tls/conn/records.rs`). What is accepted, what is refused first and the alert are meant to be as before. No target
+reaches the limits that only a connection has: the reassembly of handshake messages (`records.rs`), the bytes kept while
+the version is undecided (`ClientSelector` in `tls/connection/select.rs`) and the cookie of a HelloRetryRequest
+(`tls/conn/client.rs`).
 
 From `devtools/fuzz`: `python3 run_all.py 10 - client_hello`
 

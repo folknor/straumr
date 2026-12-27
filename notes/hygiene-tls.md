@@ -28,23 +28,6 @@ Since then the cryptography has become `straumr-crypto`. Where an entry gives pa
 
 ---
 
-## TLS-006 - `Error::Malformed` says nothing, some two hundred times
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-The readers and builders under `x509/` use `Error::Malformed` throughout. It carries no field, no rule and no position, and `Display` is "malformed X.509 structure". So a refused peer is
-`CertificateReason::Malformed(Some(Malformed))`, the diagnostic event is `CertificateRejection::Malformed`, and an operator learns
-that something in 2 KB of DER is wrong. Rule 6 of `reference/error-model.md` says of our errors: "They say which field broke
-which rule." This one does not. It is a unit variant, so the information is lost where it is known. The comments at the sites
-already hold the text.
-
-Move: `Malformed(Fault)` with a closed, `Copy` enum of rules ("empty subjectAltName", "duplicate extension", "notBefore after
-notAfter", "explicit FALSE", ...). It holds no text of the peer's, so rule 6 stays intact, and tests could pin the reason
-instead of "is malformed", which today passes for the wrong cause as well. Enforce: by the type, as a unit
-`Malformed` no longer exists.
-
-Bench: N/A
-
 ## TLS-012 - The limits of the TLS crate have several homes, and no page lists them
 
 *From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
@@ -139,58 +122,6 @@ or `straumr-crypto/src/der/`. Inline numbers escape it.
 closures and comparisons. It is a hand copy of `x509/limits.rs`, checked by `scripts/check_tls_evidence.py` under `tls-evidence`. The section leaves out the limits of 64 extensions,
 256 policy entries, 1,000 policy nodes and 8 attributes in an RDN. It also omits the SCT and PBES2 bounds. The caller can see a parse limit without its value. Move: `ParseLimit` can give the value, and the table in `docs/tls-trust.md` gets the rest. Enforce: a unit test
 that finds each number of `VERIFY_LIMITS` in that section, as `public_suffix.rs` reads its notice and generator.
-
-Bench: N/A
-
-## TLS-023 - Whether an exported private key is wiped depends on its type
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-*The same secret is wiped or not, by key type.*
-
-`PrivateKey::to_pkcs8_der` of ML-DSA returns `Zeroizing<Vec<u8>>`. The ones of RSA, ECDSA and X25519, and the two for SEC1 and PKCS#1,
-return `Vec<u8>`, and `into_plain` exists to take the wrapper off. The PEM writers wrap the result again
-(for example, `Zeroizing::new(self.to_pkcs8_der())`), and an application that does not know has the key left in freed
-memory. All `*_pem` functions return a `String`. Reading is alike: `base64_decode` and `pem_decode` build the bytes in a
-`Zeroizing` buffer and return a plain one.
-
-Inside, two spellings of the same care exist: `Zeroizing::der_tlv` and `der_concat` (RSA, ML-DSA), whose comment says why, and the older
-`Zeroizing::new(encode_octet_string(..))` with a hand-sized `Vec` and a loop (`encode_curve_private_key`, `to_sec1_der` and
-`to_pkcs8_der` in `straumr-crypto/src/ec/boxed.rs`). The older one ends in a plain `encode_sequence`.
-
-RSA and EC keys also have `to_pkcs8_*_encrypted`; X25519 and ML-DSA lack those methods. `AnyPrivateKey` can read
-all four and write none. Move: a `Secret` return type for all of them, the `der_*` helpers everywhere, and the writers on
-`AnyPrivateKey`. Enforce: the signature. A text rule for `fn to_(?:pkcs8|pkcs1|sec1)\w* .*-> .*(?:Vec<u8>|String)` would hold it.
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-*Five ways to build a PKCS#8 key, and two promises about wiping it.*
-
-The envelope (version, algorithm, OCTET STRING) is assembled in
-`straumr-crypto/src/rsa/codec.rs::to_pkcs8_der`, `straumr-crypto/src/ec/boxed.rs::to_pkcs8_der`,
-`der::pkcs8::encode_curve_private_key` (X25519) and
-`straumr-crypto/src/mldsa/encoding.rs::to_pkcs8_der`; the SEC1 form in `straumr-crypto/src/ec/boxed.rs` is a fifth of the
-same shape. RSA and ML-DSA use `Zeroizing::der_tlv` and `der_concat`. EC and X25519
-size a `Vec` by hand and `extend_from_slice`. All four need the same care, and the
-helpers that give it exist in `straumr-crypto/src/der/writer.rs`.
-
-The results differ as well: ML-DSA returns `Zeroizing<Vec<u8>>`, and RSA, EC and
-X25519 return a plain `Vec<u8>` with the private key in it. The PEM writers
-wrap it again; outside callers have to know. All `*_pem` forms return a plain
-`String`.
-
-One `der::pkcs8::encode(alg, params, key) -> Zeroizing<Vec<u8>>` for all four.
-Enforceable by return type: private key material leaves only in `Zeroizing`.
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-*Raw secret bytes leave the types in three ways.*
-
-- `BoxedEcdsaPrivateKey::to_bytes` returns `Zeroizing<Vec<u8>>`.
-- `X25519PrivateKey::to_bytes` returns `[u8; 32]` and tells the caller to wipe it.
-- `MlKem*DecapsKey::to_bytes` returns `[u8; 2400]` or `[u8; 3168]`, likewise.
-
-Imports have the same split: `X25519PrivateKey::from_bytes` and
-`MlKem*DecapsKey::from_bytes_validated` take the array by value, so a copy stays
-with the caller, while `from_seeds` and ML-DSA borrow. Return `Zeroizing` and
-borrow on import.
 
 Bench: N/A
 
@@ -464,5 +395,36 @@ only, so a caller cannot change the roots and keep the rest without remembering 
 one staple and keep the other, and the getters of the staples are `pub(crate)`.
 
 Move: decide which of these an application that reloads needs, and give it those.
+
+Bench: N/A
+
+## TLS-120 - A key in a device cannot request a certificate
+
+*Paths relative to `crates/straumr-tls/src/x509/`.*
+
+Certificates, CRLs and OCSP responses can be prepared, signed elsewhere and finished (`prepare`, `tbs`, `finish`).
+`CertificationRequest` in `csr.rs` has only functions that take a `CertSigner`, which needs the key in the process. A
+random source of the caller's can be given to them, a signature made elsewhere cannot.
+
+Move: a `CertificationRequest::prepare(sig_alg, subject, subject_key, extensions)` that makes the checks of
+`create_with_extensions`, and a `PreparedRequest`, exported from `mod.rs`. A request holds the key that has to verify it,
+so its `finish` can check the signature, which `PreparedCertificate::finish` cannot.
+
+Bench: N/A
+
+## TLS-121 - Two module docs of certificate verification describe less than the code does
+
+*Paths relative to `crates/straumr-tls/src/`. Documentation only.*
+
+- The module doc of `x509/crl.rs` says that the chain validator uses a `CrlStore` "to short-circuit any
+  signed-by-the-anchor certificate that appears in a covering CRL". `check_edge` in `tls/pki/search.rs` calls
+  `check_revocation` for each certificate of a path under whatever issued it, so also for those under an intermediate,
+  and a list that names the issuer but cannot be used makes the path fail.
+- The module doc of `tls/pki/verify.rs` states the rules for the leaf for servers only ("it must include
+  `id-kp-serverAuth`"), while `check_leaf_profile` in that file takes a `ChainPurpose` and asks for the purpose of a
+  client where a client is judged. It also says "Search the supplied issuer pool with a shared work budget", and that
+  search is in `search.rs`.
+
+Move: say what the code does in both.
 
 Bench: N/A

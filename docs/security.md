@@ -99,7 +99,12 @@ limits.
   known one without the method with 405, ahead of any check in such a layer, so a client
   without credentials can find out which paths there are. A check that is to come
   before that belongs in `App::layer`. The server gives a few answers without any
-  layer, such as that to a malformed head, and tells its listener of them. With
+  layer, such as that to a malformed head, and tells its listener of them.
+  The server decodes no request, and content in a coding, such as gzip, does not reach a
+  handler: behind the layers of its route it is answered with 415. A handler that is to
+  have the encoded bytes says so with `Route::any_content_coding`. The `BodyLimit` of
+  the route holds for the encoded input, and again for a body that a layer puts in its place.
+  A layer that decodes has to bound its output while it makes it. With
   `App::rewrite_path` the routes, all layers and the handler go by the new path alone. An
   app that is called by another one rewrites it again, after the checks of the first.
   CORS is off by default (`permissive_cors` is opt-in). No layer sees a preflight that
@@ -371,8 +376,10 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
 - **`straumr-tls` (`#![deny(unsafe_code)]`):** Windows CryptoAPI and
   macOS Security.framework bindings (`src/system/`).
 - **`straumr-proxy` (`#![deny(unsafe_code)]`):** Windows WinHTTP
-  (`src/system/winhttp.rs`), Windows SSPI (`src/auth/sspi.rs`), and macOS
-  CFNetwork and System Configuration (`src/system/cfnetwork.rs`).
+  (`src/system/winhttp.rs`), Windows SSPI (`src/auth/sspi.rs`), macOS
+  CFNetwork and System Configuration (`src/system/cfnetwork.rs`), and for PAC scripts
+  `getaddrinfo` on Unix (`src/pac/script/names/system.rs`) and `gethostname` on the BSDs
+  (`src/pac/wpad.rs`).
 - **`straumr-server` (`#![deny(unsafe_code)]`):** `kqueue` calls for idle
   connection parking (`src/web/park.rs`) and Windows `NtOpenFile` to open
   static files without traversing symlinks or junctions

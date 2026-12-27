@@ -482,6 +482,29 @@ region = "code"
 test_code = "skip"
 message = "keep limbs in Limbs, which wipes itself on drop and cannot grow"
 
+# A private key in PEM goes through the secret pair, whose buffers are wiped. The types cannot
+# say so where a key only passes through, and the plain pair would compile there. No `region`:
+# under "code" the label is not seen.
+[[textlint]]
+name = "private-key-pem-is-secret"
+pattern = '\bpem_(?:en|de)code\s*\([^;{}]*?\bPRIVATE KEY"'
+require_live_paths = true
+paths = ["crates/*/src/**/*.rs"]
+multiline = true
+test_code = "skip"
+message = "use pem_encode_secret or pem_decode_secret, or the PEM writer of the key"
+
+# The readers of any private key have the label in a variable. An encrypted one is no exception:
+# what is under that label can be a key in the open.
+[[textlint]]
+name = "private-key-readers-decode-secrets"
+pattern = '\b(?:pem|base64)_decode\b'
+require_live_paths = true
+paths = ["crates/straumr-crypto/src/keys/private.rs", "crates/straumr-crypto/src/der/pkcs8.rs", "crates/straumr-crypto/src/der/pkcs8/**/*.rs"]
+region = "code"
+test_code = "skip"
+message = "use pem_decode_secret or base64_decode_secret"
+
 # Code unused on some targets says so per item with `expect(dead_code)`, so the
 # attribute fails the build the day the code becomes used or goes away.
 [[textlint]]

@@ -86,20 +86,6 @@ and for numeric literals in `Config::new`.
 
 Bench: N/A
 
-## HTTP-012 - The adaptive window can be on and do nothing
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`Config::adaptive_window(true)` needs `set_time` as input arrives. Without it the
-window stays where it was and nobody is told: `handle` just finds `self.now` to be
-`None`. Both drivers do call it. A caller of the sans-IO engine gets a silent
-performance fault.
-
-Move: `feed(bytes, now)`, or `Config` without the switch and
-`Connection::adapt(now)`. Then the missing clock does not compile.
-
-Bench: PARTLY - `brokkr bench http-body --protocol h2`: client_window_first against client_window_last shows that the window still grows through the client's driver. Missed: a caller of the sans-IO engine that sets no time; every bench goes through a driver that does.
-
 ## HTTP-013 - The resets and connection ends of HTTP/2 have no event of their own
 
 *From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -186,75 +172,11 @@ Enforce: by the types.
 
 Bench: N/A
 
-## HTTP-022 - Two functions make a head from parts, by different rules
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`HeadBuffer::request` / `response` and `OwnedRequestHead::build` build heads from start-line parts
-and `(name, value)` pairs, write the HTTP/1.1 form and interpret it.
-
-- `HeadBuffer` checks each field and makes the spans itself, without the scanner.
-  Whitespace around a value is an error. It has one budget, given as a number, and
-  a ceiling of 65,536 fields and no separate line budget.
-- `build` writes text and scans it. Whitespace around a value is trimmed. It has the
-  full `Limits`.
-
-Used by `straumr-ws` (the first) and by `straumr-server`'s in-process calls (the
-second). `map_request` for HTTP/2 is a third with its own checks before the parser.
-Which rules apply to a head that did not come over HTTP/1.1 depends on the crate it
-came through.
-
-Move: `OwnedRequestHead::build` with a reusable buffer covers `HeadBuffer`, which
-is what sets that one apart. A response counterpart of `build` is missing and would
-be needed.
-
-Bench: PARTLY - `brokkr bench ws-handshake --side server,client --transport memory` for HeadBuffer (us_per_handshake), `brokkr bench http-compress --type png --bytes 1 --requests 2000000` for OwnedRequestHead::build (us_per_request), `brokkr bench server-reply --protocol h2` for map_request (server_cpu_us_per_request). They give the cost of a merge; that the rules differ is not seen.
-
-## HTTP-024 - The client engine's caller parses frames again to learn what is arriving
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`straumr-http/src/session/http2.rs` has `Incoming`, which reassembles frame headers
-from the bytes it has just fed to the core, to know which stream a partial `HEADERS`
-or `DATA` belongs to. For the server's needs the core has `receiving_head()` and
-`field_blocks()`. So there are two readers of the frame sequence, and the second has
-to be kept in step with what the core accepts ("Only count bytes accepted by the
-core, which alone validates the input").
-
-Move: `Connection::receiving() -> Option<Receiving { stream, fields: bool }>` for
-both, and `Incoming` goes, with the public need for `FrameHeader`, `flags` and
-`HEADER_LEN` there.
-
-Bench: COVERED - `brokkr bench http-body --protocol h2` and `brokkr bench http-send --protocol h2`: wall, and avg_cores of the sidecar's window phase. The second reader runs for all input of both; its share is small, so take several rounds.
-
-## HTTP-025 - Body tokens come from a process-wide counter
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`BodyToken::issue` takes from a `static`. The reason is in the comment: a token must
-not fit another connection, or the same one after a reset. It cannot be handed in
-and has no effect that a test has to wait for. The one path that depends on it,
-`BodyTokenExhausted`, cannot be reached by any test, so
-`UsageError::InvalidState(BodyTokenExhausted)` and the "issue before emitting the
-head" order in `write_request` and `plan_response` are untested.
-
-The branch for targets without 64-bit atomics (a `Lock<u64>`) is compiled by no
-sweep: `aarch64`, `riscv64`, `windows*` and `macos*` all have them. It is also
-alone. `straumr-http`, `straumr-server` and `straumr-sftp` use `AtomicU64` without
-a condition. So the only users it serves are of this crate alone on such a target.
-
-Move: drop the branch, or add a 32-bit sweep (`when = "off"`, like the others) and
-decide it for the workspace. For exhaustion, an issuer with a settable start under
-`cfg(test)`.
-
-Bench: N/A
-
 ## HTTP-026 - Two invariants of the HTTP core rest on order
 
 *From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
 
-Nothing with a lock or a suspension is in this crate apart from HTTP-025. Two invariants
-rest on order:
+Nothing with a lock or a suspension is in this crate. Two invariants rest on order:
 
 - `Connection::poll` relies on "a step that lends a part of the connection queues
   no event", with a `debug_assert`. `Step` and `Queued` are two types, so half of
@@ -438,25 +360,6 @@ public `Duration` fields of the config types and requires each name on the page.
 
 Bench: N/A
 
-## HTTP-077 - Significant things in the server that nobody reports
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-
-  - The first event that is dropped because the channel is full. There is a counter, but
-    whoever does not poll it never learns that the log has gaps.
-  - The end of a streak of accept failures. `AcceptRetry` is told once per streak, so
-    after it an operator cannot tell a server that has recovered from one that has been
-    deaf for an hour.
-  - The start: which listeners, plain or TLS. `ServerAccepted` numbers a listener that no
-    event has introduced.
-  - An identity that has expired or is about to. `Identity::self_signed` lasts a year, its
-    doc says that a process that lives longer has to renew it, and neither `Acceptor::new`
-    nor a handshake says anything once that is overdue. As far as I read,
-    `tls::Identity::new` does not look at the validity either. The clients see it, the server
-    does not.
-
-Bench: N/A
-
 ## HTTP-086 - The accept loop, admission and drain exist twice
 
 *From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
@@ -474,8 +377,8 @@ drain, cut. `reject` is the same function twice, with the two counters in
 
   The project has a sans-IO rule for protocols, and this is the same case: an
   `AdmissionCore` with "what happened" in, "what to do" out, and two thin drivers. That is
-  a real rewrite, and the one that would pay most in this scope: finding HTTP-077 has to be
-  fixed twice without it, as had other findings of the two loops. Enforced by structure.
+  a real rewrite, and the one that would pay most in this scope: what a server says of its
+  start and of a listener that recovers had to be written twice without it, as had other findings of the two loops. Enforced by structure.
 
 Bench: PARTLY - `brokkr bench server-connect --driver blocking,tokio,tokio-multi`, also with `--mode queue --clients 256 --places 32` and with `--mode evict`: wall, latency_p99_us, evictions and spare_evictions, which one shared core must not make worse. Missed: rejected peers, more than one listener, and connections cut at the drain.
 
@@ -582,21 +485,6 @@ that every `serve_connection` takes.
 
 Bench: N/A
 
-## HTTP-116 - Refusing any `content-encoding` is only mentioned in passing
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-
-`App::dispatch` answers 415 if the header is there at all, before routing. That covers
-`content-encoding: identity`, a GET, a path that does not exist (415 instead of 404), and
-a handler that wants the encoded bytes, such as a proxy or an object store. The tests
-(`reject_bombs_before_admission`) show that it is meant against decompression bombs, but
-this crate decompresses nothing. The rustdoc of `App::layer` mentions the 415. The rule
-cannot be turned off.
-
-Direction: a policy per route or app, `identity` let through, and routing first.
-
-Bench: N/A
-
 ## HTTP-118 - The server's socket is lent and given back by promise
 
 *From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
@@ -622,21 +510,6 @@ operations only on the first. For `Source`, separate `Unstarted` and `Started`.
 Enforcement: `brokkr.toml` has the precedent, `tls-engine-no-expect-set`, which forbids
 `expect("... set ...")` in the TLS engines for just this reason. The same rule fits
 `src/web/**` once these are gone.
-
-Bench: N/A
-
-## HTTP-119 - The ids of two servers collide
-
-*From `server-web`; paths relative to `crates/straumr-server/`, or its `src/web/`.*
-
-Every server counts its connections from one, and the blocking server its listeners from
-zero with no counterpart to `runtime::Server::listener`. Sharing one `App` between
-servers is supported (see `Threads` in `sync.rs`). Their `ServerFailed { id, listener }` cannot be
-told apart in the process-wide diagnostics, and neither can `req.info.id` in the app's own
-log.
-
-Direction: one process-wide counter for ids, or a server number in `Whose`. The offset
-for listeners on both servers.
 
 Bench: N/A
 

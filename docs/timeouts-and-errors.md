@@ -88,7 +88,7 @@ ALPN list, and a driver of a single connection give an `io::Error` of the kind
 | `HeadTimeouts::idle` | `None` / `Some(60 s)` (`streaming`) | Separate wait for the first byte between keep-alive requests. When `None`, `head` covers that wait too. On HTTP/2 it runs while the connection is [idle](#the-end-of-an-http2-connection) and no field block is on its way, and only a request starts it again: a `PING` does not. |
 | `Admission::admission_timeout` | 5 s | Time an accepted connection may wait in the queue for a slot (capped by `connection_timeout`). |
 | `Admission::handshake_timeout` | 10 s | TLS handshake (or Tokio accept hook), starting once the connection has its slot. |
-| `Admission::head_grace` | 2 s | Time a peer waiting for a head may hold its slot before being evicted for a queued peer. `Duration::MAX` evicts only idle connections. |
+| `Admission::head_grace` | 2 s | Time a peer waiting for a head may hold its slot before being evicted for a queued peer. `Duration::MAX` evicts only idle connections. More may be evicted than were needed in the end, because one that is slow to leave is not counted on for peers that come later; the places are free for the next ones. |
 | `Admission::drain_timeout` | 30 s | Time for admitted exchanges to finish after graceful `shutdown()`. |
 | `blocking::Config::body_timeout` | 30 s | Total time to collect an admitted request body, including interim responses. |
 | `web::Config::upload_timeout` | 30 s | Wait for each `straumr_server::BLOCK` bytes (16 KiB) of decoded request body progress. It runs from a read that finds nothing until the next bytes or the end of the body come, also if that read was given up, for example by a `select`. It is checked when something comes or the body is read again. On HTTP/2 it no longer counts once the handler has answered. |
@@ -146,8 +146,8 @@ informational responses in front of it (`ClientHandshake::try_with_max_response_
 one is rejected with `ResponseRejected::HeadTooLarge` whatever its status, also a refusal that
 would be `Error::Refused` otherwise. A parsed head of an HTTP server or client, as for
 `AcceptPolicy::upgrade`, has only the limits of whoever read it. One that is put together from
-single fields (`ServerHandshake::from_request`, `ClientHandshake::verify`) may have 32 MiB and
-65,536 fields.
+single fields (`ServerHandshake::from_request`, `ClientHandshake::verify`) may have a start line of
+16 MiB, 16 MiB of fields and 65,536 of them.
 
 `Dialer` also accepts `with_address`, `with_resolver`, `with_dns_pool`, `with_clock`,
 `with_entropy`, `with_connector` and `with_tls`.
@@ -327,7 +327,7 @@ blocking code:
 
 - **Signals reset OS timeouts on Unix.** On Linux, a signal interrupts a timed
   socket call even with `SA_RESTART`, and stopping/continuing the process does
-  too. Because `read_exact`, `io::copy`, and straumr drivers retry `Interrupted`
+  too. Because `read_exact`, `io::copy`, and straumr's blocking drivers retry `Interrupted`
   immediately, signals arriving faster than the timeout postpone it forever.
 - **Windows invalidates the socket after a timeout.** A bare `TcpStream` on
   Windows reports `TimedOut` and is unusable afterwards.
@@ -789,7 +789,12 @@ and returns the connection-ending `ConnectionError` directly, never both).
 Sending is non-blocking (`try_send`): a slow or dropped receiver loses events
 without blocking the server, and `dropped_events()` (on `ShutdownHandle`,
 `web::runtime::AdmissionStats`, or `EventSink`) counts every event that found no room or
-no receiver.
+no receiver. For a full channel the diagnostics have a `ServerEventsDropped` as well, at `Warn`: for
+the first event lost in that way, and then each time that their `total` has doubled. A
+receiver that is gone is not told of, since dropping it was the application's doing.
+
+Give each server a channel of its own. Events about a connection have its `id`, which no other
+connection in the process has, but the others do not say which server they are from.
 
 ```rust,no_run
 use std::{net::TcpListener, sync::mpsc};
@@ -824,26 +829,44 @@ goes wrong with the closing otherwise, such as a client that does not take the e
 a `Failure` in `Phase::Linger`, unless the server stops. A streamed reply without a length to an HTTP/1.0 client is only whole
 with the end of the connection, so if that fails it is a `Failure` in `Phase::Response`.
 
-Every `ListenerEvent` emitted by `straumr-server` (`Rejected`, `AcceptFailed`, `AcceptRetry`,
-`Failure`, `Panicked`, `LingerLimit`, `Refused`, `PollWaitFailed`, `PollWaitFatal`,
-`PollRegistrationFailed`, `Evicted`, `Stopping`, `Drained`, `TaskPanicked`) is also reported in
-redacted form to `straumr-diagnostics` (`ServerRejected`, `ServerAcceptFailed`,
-`ServerAcceptRetry`, `ServerFailed`, `ServerPanicked`, `ServerLingerLimit`, `ServerRefused`,
-`ServerPollWaitFailed`, `ServerPollWaitFatal`, `ServerPollRegistrationFailed`, `ServerEvicted`,
-`ServerStopping`, `ServerDrained`, `ServerTaskPanicked`). The one exception is `NoThread`, since
+Every `ListenerEvent` emitted by `straumr-server` (`Listening`, `Rejected`, `AcceptFailed`,
+`AcceptRetry`, `Recovered`, `Failure`, `Panicked`, `LingerLimit`, `Refused`, `PollWaitFailed`,
+`PollWaitFatal`, `PollRegistrationFailed`, `Evicted`, `Stopping`, `Drained`, `TaskPanicked`) is also
+reported in redacted form to `straumr-diagnostics` (`ServerListening`, one for each listener,
+`ServerRejected`, `ServerAcceptFailed`, `ServerAcceptRetry`, `ServerRecovered`, `ServerFailed`,
+`ServerPanicked`, `ServerLingerLimit`, `ServerRefused`, `ServerPollWaitFailed`,
+`ServerPollWaitFatal`, `ServerPollRegistrationFailed`, `ServerEvicted`, `ServerStopping`,
+`ServerDrained`, `ServerTaskPanicked`). The one exception is `NoThread`, since
 `ThreadStartFailed` has said so there already. Use `straumr-diagnostics` for unified
 stack-wide metrics and logs, and `with_events` when you need the server's
 `Peer`, `FailureCause`, or full `io::Error` cause chain.
 
 Some things only the diagnostics hear. `ServerAccepted` comes for each connection that got a
 place, and in a small channel would take the room of the failures. `ServerRequestTimeout` comes from
-the layer of `App::request_timeout`, which knows no server. `ServerPathLockUnavailable` and
+the layer of `App::request_timeout`, which knows no server. `ServerEventsDropped` is above, and
+`ServerIdentityAges` [below](#a-certificate-that-ages). `ServerPathLockUnavailable` and
 `ServerSocketCleanupFailed` are about a path, and `EntropyUnavailable` can come before there is a
 server.
 
-Pass the connection ID, listener index and peer in `blocking::ConnectionInfo`
-before the event sink in `blocking::serve_connection`. Its default identifies
-an in-process connection with both numbers zero.
+A process can have several servers, also with one `App`. These numbers tell them apart:
+
+- The `id` of a connection is unique in the process, in the events as in `ContextInfo::id`. So the log
+  of an application and the diagnostics can be joined by it alone.
+- `server`, in the diagnostics, is the number of a server in the process. `ShutdownHandle::server()` and
+  `AdmissionStats::server()` have it, and `ServerListening` says which ports it has. It is zero for a
+  `serve_connection`, which has no server.
+- `listener` counts the listeners of one server, from the field `listener` of either web server, or is what
+  `blocking::Server::with_listener` was given. It is zero otherwise, so set it if the listeners of
+  several servers have to be told apart by it.
+
+For a connection of your own pass its ID, listener number and peer in `blocking::ConnectionInfo`
+or `web::ContextInfo`. `next_connection_id()` gives an ID that no server has given or will give. The
+default identifies an in-process connection with both numbers zero.
+
+`Listening` says that a server is ready to accept, and on what. It is one event with all listeners,
+in which `Security::Hook` is a listener of `tcp_with`, whose hook may or may not do TLS. A stop can follow at once.
+A server that cannot start returns its error and has no events, not even of its end. As any event it is
+lost if there is no room, so it is no substitute for a check that the server answers.
 
 `AcceptFailed` says that a listener is broken and accepts nobody any more. The others go
 on. Only when the last one has failed does the server drain its connections and return the
@@ -855,10 +878,26 @@ not wait for new connections (`WaitsFor::Listeners`) or for those that are parke
 (`WaitsFor::Connections`). `PollRegistrationFailed` says that the system does not watch the socket
 of a parked connection, which is then looked at now and then instead. These two are told once
 per streak, in the diagnostics too: the next one comes only after a wait has succeeded, or a socket
-was taken, in between.
+was taken, in between. `AcceptRetry` is as well, for each listener: it cannot accept, for want of
+file descriptors for one, and tries again until it can.
+
+The end of a streak of `AcceptRetry` or `PollWaitFailed` is a `Recovered`, which says `from` what. In the
+diagnostics it is a warning too, so that whoever hears of the one hears of the other. Its
+`since_first_failure` is no measure of an outage: a listener has a success to show only once
+somebody connects. The end of a `NoThread` or of a `PollRegistrationFailed` is not told.
 
 `ServerFailed.cause` preserves the failure category without payloads.
 Application and internal failures log at Warn, other connection failures at Debug.
+
+#### A certificate that ages
+
+A server serves its certificate whatever the date is: the clock of its host can be what is wrong. If the
+leaf is not valid yet, has less than a tenth of its time left or is over, the diagnostics have a
+`ServerIdentityAges`, at `Warn`, with that `stage` and both ends of its validity. `tls::Acceptor` looks when it
+gets a certificate and when a handshake begins, by the clock of its `ServerConfig`. It tells each stage
+once for as long as it keeps the leaf, whatever else is replaced, such as a staple. An acceptor
+can be that of several servers, so no `ListenerEvent` says this. One that nobody connects to
+does not look, so renew by a timer and not by this event. The certificates above the leaf do not count.
 
 #### Requests without room
 

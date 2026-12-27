@@ -28,6 +28,13 @@ breaking: raise the requirements on all straumr crates together.
   One of our own that cannot be built is `Error::Internal`, which the ureq connector treats as a local
   failure. Wire alerts are unchanged.
 
+- **straumr-tls**: A malformed certificate, request, CRL, OCSP response or list of SCTs is told by the rule
+  that it breaks. **Breaking change** for error matching: `x509::Error::Malformed` holds an `x509::Fault`,
+  such as `EmptyAltNames` or `Name(NameField::Issuer, NameRule::Control)`, and its message is the sentence of the
+  rule. It was "malformed X.509 structure" for all of them. The fields and rules are in `x509::fault`. The builders give
+  the same faults. What is refused, and which alert is sent, is unchanged. `CrlReason::from_u8` returns an
+  `Option`, since a number that is no reason breaks no rule by itself.
+
 - **straumr-tls**: `Identity::new` also refuses a certificate signed under the identifiers of
   the OIW for DSA with the first SHA or SHA-1 and for RSA with MD2 or MD5 (1.3.14.3.2.21, 28, 24
   and 25), which it took for unknown ones. An OCSP response is refused if the name of its responder is
@@ -49,6 +56,21 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-server**: An error that two sides get, such as a reply's producer and the report of the
   connection, keeps more of its types as the direct payload, among them `InvalidSetting`, `HandoffRefused` and
   `PathError`. A timeout or a cancellation below TLS is recognised in it too.
+- **straumr-server** and **straumr-diagnostics**: Several servers in a process can be told apart.
+  **Breaking changes**: the `id` of a connection is unique in the process and no longer counts from one in
+  each server. `next_connection_id` gives one for a stream of your own. Every event of a server in the
+  diagnostics has its number, `server`, which is also `ShutdownHandle::server` and
+  `AdmissionStats::server`, and those about a connection have a `ServerConnection` in place of `id` and
+  `listener`. `ServerAcceptRetry` has its listener, `ServerPollWaitFailed` says what for, and
+  `ListenerEvent::LingerLimit` has the peer and the listener. The blocking web server has the field
+  `listener` for the first number, as the Tokio one has, and `blocking::Server` has `with_listener`.
+- **straumr-server** and **straumr-diagnostics**: More of what matters to an operator is told.
+  `ListenerEvent::Listening`, or `ServerListening`, says on what a server listens and whether by TLS.
+  `Recovered`, or `ServerRecovered`, says that a listener accepts again or that a wait has worked again. The
+  diagnostics warn of a `with_events` channel that is full (`ServerEventsDropped`), and with
+  `ServerIdentityAges` of a certificate that a `tls::Acceptor` serves and that is not valid yet, over, or in
+  the last tenth of its time. A server that cannot start has no events of its end any more.
+- **straumr-tls**: Added `ServerConfig::clock`.
 
 - **straumr-http**: Name lookups by the system and the loading of configured roots run on threads
   of their own with either driver. They ran on the pool of the `blocking` crate or on Tokio's,
@@ -124,6 +146,17 @@ breaking: raise the requirements on all straumr crates together.
   the computation with less. The signatures are the same as before. **Breaking change**:
   `PssSpec::sign_with_salt` takes the random source for the blinding. A shared reference to an
   `EntropySource` is an `RngCore`.
+- **straumr-crypto**: An exported private key wipes itself, whatever its type. **Breaking changes**: the
+  DER and PEM writers of the RSA, EC, X25519 and ML-DSA keys, `to_bytes` of an EC key and
+  `pbes2::decrypt` with its variants return a `SecretBytes` or a `SecretPem` in place of a `Vec<u8>`, a
+  `String` or a `Zeroizing`. Both can be passed on as a slice or a `str` and given to `std::fs::write`, but not
+  changed, since a buffer that grows leaves the key in the old one. Encrypted keys are still a `Vec<u8>` or
+  a `String`. `as_bytes` lends the octets of an `X25519PrivateKey` and of an ML-KEM decapsulation key in
+  place of `to_bytes`, and `from_bytes` and `from_bytes_validated` of these take a reference.
+  New are `AnyPrivateKey::to_pkcs8_der`, PEM and encryption for every type of key and for
+  `AnyPrivateKey` (`to_pkcs8_pem`, `to_pkcs8_der_encrypted`, `to_pkcs8_pem_encrypted`),
+  `mldsa::PrivateKey::from_pkcs8_pem`, and in `der` `pem_encode_secret`, `pem_decode_secret` and
+  `base64_decode_secret` for secrets in formats of your own.
 - **straumr-tls**: Certificates, requests, CRLs and OCSP responses can be signed with a random source
   of your own. Prepare them for `CertSigner::algorithm` and sign with `CertSigner::sign_with_rng`.
   `Certificate::prepare_general` and `prepare_from_csr` prepare what `issue_general` and
@@ -203,8 +236,36 @@ breaking: raise the requirements on all straumr crates together.
   is refused with `UrlError::Connector` when the `WsUrl` is parsed, and no longer when it is dialled.
 - **straumr-time**: **Breaking change**: `Bound::end` is a `Deadline`. One that never ends can still
   leave the timeouts of the transport out.
-- **straumr-http-core**: `HeadBuffer` refuses more than 65,536 fields with
-  `PeerError::TooManyHeaders`, as the readers of raw heads do.
+- **straumr-time** and **straumr-ws**: A blocking WebSocket ends its waits exactly when a timer is due if the
+  stream goes by the same clock. If the thread was held up at the wrong moment, a wait could end late by
+  that long, and the time for a goodbye could be gone. **Breaking changes**: `Bound::clock` is an
+  `Arc<dyn Clock>`, and so is the clock that `blocking::WebSocket::from_upgraded_with_clock` takes: give it
+  that of the stream. For a transport of your own, `Waits::until` takes its clock in place of a function,
+  and `Until::bar`, a `Deadline` after which no write may begin, replaces `Until::last_look`. New are
+  `same_time` and `SystemClock::shared`.
+- **straumr-tls**, **straumr-http** and **straumr-sftp**: An asynchronous transport of your own whose calls are
+  interrupted (`ErrorKind::Interrupted`) is asked again a limited number of times in one poll, and then
+  other tasks get a turn. One that was always interrupted kept a `TlsStream` in a single poll for ever, so that no
+  timeout could end it. The HTTP client took an interruption for the end of the connection. A
+  timeout that such a stream reports to an SFTP session is the end of its connection, a
+  `ConnectionAborted` with the original as its source. straumr-time has `poll_again` for drivers
+  of your own.
+- **straumr-http-core**: A head made from parts goes by the rules of the wire, whoever makes it.
+  **Breaking changes**: `OwnedResponseHead::build` is new and replaces `HeadBuffer` together with
+  `OwnedRequestHead::build`, and both take `Limits`. `Limits::ceilings` is for a head that somebody else
+  has limited. `OwnedRequestHead::build` refuses whitespace around a value, which it removed, and so does a
+  request given to a web server of straumr-server in the process.
+- **straumr-ws**: **Breaking change**: `ClientHandshake::verify` refuses whitespace around the value
+  of every field with `ResponseRejected::HttpHead`. It let `Upgrade`, `Connection` and
+  `Sec-WebSocket-Extensions` of a 101 have some. For it and `ServerHandshake::from_request` the start line
+  and the fields can have 16 MiB each, where it was 32 MiB for both together, and 65,536 fields as before.
+- **straumr-http-core**: **Breaking changes** for who drives HTTP/2 without a driver of ours. The windows grow
+  for whoever polls with `Connection::poll_at` and the time. That replaces `Config::adaptive_window`,
+  which did nothing without `set_time`, and `set_time`. `Connection::receiving` says which field block or
+  `DATA` has begun and is not whole, with its stream, and replaces `receiving_head` and `field_blocks`.
+  `web::Http2::adaptive_window` of straumr-server is as it was.
+- **straumr-http-core**: **Breaking change**: `InvalidState::BodyTokenExhausted` is gone, since no process
+  lives to see it. The crate needs a target with 64-bit atomics now, as the crates above it did.
 - **straumr-ws**: **Breaking change**: `InvalidLimit::budget`, a `Budget`, replaces `name`. It is
   written as the name was.
 - **straumr-server**: **Breaking change**: `PathError::Route` has a `TypeName` in place of a
@@ -260,6 +321,13 @@ breaking: raise the requirements on all straumr crates together.
   and has the `query`. `ScriptFailure::Threw` and `DoesNotLoad` have a field `at` with the line and
   column. An exception of a host function that ends a call is `ScriptFailure::Limit`, or `NoAnswer` if
   it came of the deadline, and a limit of the engine is `ExecutionLimit`. All were `Threw`.
+
+- **straumr-proxy**: A PAC script in Boa that asks for a name while no name server answers, or one refuses
+  to say, is told as before that there is no such name, but that is no longer kept for `dns_ttl`. The
+  name is asked for again after five seconds, a script that was loaded without it is loaded again then,
+  and `ProxyPacShortage` tells of it.
+- **straumr-proxy**: Where the application ignores `SIGCHLD` or reaps every child, settings that a
+  helper gives fail with `SettingsProgramFailure::Reaped`, whose message says so. It was `Wait`.
 
 - **straumr-proxy** and **straumr-diagnostics**: The events about proxies say which route they are
   about, by its place in the resolver's list and the scheme (`ProxyRoute`). New are `ProxyAnsweredAgain`,
@@ -511,7 +579,14 @@ breaking: raise the requirements on all straumr crates together.
   another one with 415 and leave the rest of the request usable. `json_blocking` and
   `form_blocking` are for synchronous handlers. The error is `BodyError::UnsupportedType`.
   **Breaking change**: `json` and `form` of `Body` and `BlockingBody`, which never looked, are now
-  `json_any_type` and `form_any_type`. Use those of `Request` unless a sender gets the type wrong.
+  `json_any_type` and `form_any_type` of `Request`, with `_blocking` behind the name for synchronous
+  handlers. Use `json` and `form` unless a sender gets the type wrong.
+- **straumr-server**: A request with a `content-encoding` is no longer answered with 415 whatever it
+  is. `identity` is no coding, a request without content has none, an unknown path is a 404,
+  and the layers of the route come first, so one of them can decode the content. For a handler that
+  wants the encoded bytes there is `Route::any_content_coding`. The 415 has `accept-encoding: identity`
+  and is a `BodyError::UnsupportedCoding` in `Reply::error`, which the listener hears of if the reply is passed on. The
+  readers of JSON and forms never take encoded bytes for the content.
 - **straumr-server**: `Part::text` and `Part::collect` read a small field of a multipart form
   whole, with a cap of its own. **Breaking changes**: `Request::multipart(limits)` replaces
   `Multipart::new(request, limits)` and answers another type than `multipart/form-data` with 415
@@ -834,7 +909,7 @@ breaking: raise the requirements on all straumr crates together.
   and the listener of `straumr-server` hears `Http2Error::ResetsSpent`. The client of
   `straumr-http` sends its next requests on another connection.
   Their defaults and that of `max_unread_answers` grow with `max_concurrent_streams`.
-  Added `Connection::field_blocks`, and `output_end` and `acknowledged`, which say how much of
+  Added `output_end` and `acknowledged` of `Connection`, which say how much of
   the output the peer has read by its `PING` ACKs. `ResponseHead::send` refuses a 2xx to a CONNECT, and
   `send_trailers` refuses a CONNECT without a final response.
   **Breaking change**: `h2::conn::ResetCause::Local` carries a `StreamError` with the
