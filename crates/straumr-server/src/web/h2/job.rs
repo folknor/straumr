@@ -4,22 +4,21 @@ use super::mail::{End, Mail, Over, Part};
 use crate::{
     BodyError, Cancelled, HandoffRefused, Method, Phase,
     exchange::{BLOCK, UploadFailure, UploadState},
-    failure::{Failed, silent},
-    time::Deadline,
+    failure::Failed,
     web::{
         App, Config, Reply, ReplyBody, Request, Source, Trailers, Whose,
         blocks::{Block, Blocks},
         drive::{self, Runs, Unsent},
+        quiet::{self, Patience, Wait},
         sync,
     },
 };
-use futures_lite::{AsyncRead, FutureExt as _};
+use futures_lite::FutureExt as _;
 use std::{
     future::poll_fn,
     io,
     ops::Deref,
     panic::AssertUnwindSafe,
-    pin::Pin,
     sync::Arc,
     task::{Context, Poll},
 };
@@ -137,30 +136,16 @@ fn gone() -> Cancelled {
 impl Runs for Page<'_> {
     async fn source(&mut self, source: &mut Source, out: &mut [u8]) -> Result<usize, Failed> {
         let clock = self.cfg.transport.clocks.clock();
-        let end = Deadline::after(clock.now(), self.cfg.silence);
-        let reader = source.reader();
-        let beat = self.cfg.beat().filter(|_| reader.beats());
-        let next = || beat.map_or(Deadline::NEVER, |every| Deadline::after(clock.now(), every));
-        let mut tick = next();
+        let mut quiet = Patience::of(self.cfg).read(source, clock);
         poll_fn(|cx: &mut Context<'_>| {
-            loop {
-                if end.passed(clock.now()) {
-                    return Poll::Ready(Err(silent()));
-                }
-                if let Poll::Ready(read) = Pin::new(&mut *reader).poll_read(cx, out) {
-                    let read = read.map_err(Failed::application);
-                    if read.is_ok() && end.passed(clock.now()) {
-                        return Poll::Ready(Err(silent()));
-                    }
-                    return Poll::Ready(read);
-                }
-                if !tick.passed(clock.now()) {
-                    self.mail.wake_at(cx, end.min(tick));
-                    return Poll::Pending;
-                }
-                reader.beat();
-                tick = next();
+            if let Poll::Ready(read) = quiet.poll(cx, out) {
+                return Poll::Ready(quiet::told(read));
             }
+            match quiet.wait() {
+                Wait::Again => cx.waker().wake_by_ref(),
+                Wait::Until(end) => self.mail.wake_at(cx, end),
+            }
+            Poll::Pending
         })
         .await
     }
@@ -305,7 +290,7 @@ async fn buffered(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BodyFraming, FinalStatus, Response};
+    use crate::{BodyFraming, FinalStatus, Response, time::Deadline};
     use std::{
         sync::atomic::{AtomicUsize, Ordering},
         task::Waker,
@@ -353,6 +338,40 @@ mod tests {
             if let Poll::Ready(done) = done {
                 return (done, parts);
             }
+        }
+    }
+
+    /// Its heartbeat is always due, on a clock that stands still. The turn goes back to the
+    /// connection, which comes again without a call from the source.
+    #[test]
+    fn a_source_in_the_middle_of_an_event_is_polled_again_and_keeps_nobody() {
+        use crate::{clock::hand, web::sse};
+        let calls = Arc::new(sse::Calls::default());
+        let waker = Waker::from(Arc::clone(&calls));
+        let mut cx = Context::from_waker(&waker);
+        let clock = hand::clock();
+        let state = UploadState::duplex(BodyFraming::None, Deadline::NEVER, &clock);
+        let pace = std::time::Duration::MAX;
+        let mail = Mail::new(1, Arc::default(), Arc::new(state), clock, pace);
+        let mut cfg = Config {
+            silence: std::time::Duration::from_nanos(1),
+            ..Config::default()
+        };
+        cfg.transport.clocks = hand::clocks();
+        let mut page = Page {
+            mail: &mail,
+            cfg: &cfg,
+        };
+        let ReplyBody::Stream(mut body) = Reply::sse(sse::Unfinished::default()).body else {
+            unreachable!("just made")
+        };
+        let mut out = [0; 64];
+        let first = std::pin::pin!(page.source(&mut body.source, &mut out)).poll(&mut cx);
+        assert!(matches!(first, Poll::Ready(Ok(n)) if n > 0));
+        let mut next = std::pin::pin!(page.source(&mut body.source, &mut out));
+        for polls in 1..4 {
+            assert!(next.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(calls.count(), polls);
         }
     }
 

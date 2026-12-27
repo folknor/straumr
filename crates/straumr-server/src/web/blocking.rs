@@ -82,8 +82,9 @@ use crate::{
         taken::{Attempt, Taken, input},
         transport::{Life, Socket, Transport},
     },
-    exchange::{Goodbye, UploadPump, UploadState, UploadStep, Waiting},
+    exchange::{UploadPump, UploadState, UploadStep, Waiting},
     failure::{CutShort, Failed, departed},
+    goodbye::Goodbye,
     time::Deadline,
 };
 use futures_lite::Stream as _;
@@ -1417,8 +1418,7 @@ impl Upload {
             }
             result
         };
-        self.pump
-            .waited(self.link.now().saturating_duration_since(start));
+        self.pump.waited(start, self.link.now());
         match result {
             Ok(0) => self.conn.feed_eof(),
             Ok(n) => {
@@ -1931,8 +1931,7 @@ mod tests {
                     None,
                     super::super::Whose::default(),
                 ),
-                silence: cfg.silence,
-                heartbeat: None,
+                patience: crate::web::quiet::Patience::of(&cfg),
                 on_disconnect: cfg.on_disconnect,
                 ahead: Ahead::default(),
             };

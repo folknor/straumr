@@ -48,7 +48,7 @@ impl super::Config {
     /// Actual heartbeat interval for a quiet event stream. None disables
     /// heartbeats. Half the silence budget can round down to zero.
     pub fn effective_heartbeat(&self) -> Option<std::time::Duration> {
-        self.beat()
+        super::quiet::Patience::of(self).interval()
     }
 }
 
@@ -267,6 +267,41 @@ impl AsyncRead for Events {
                 Poll::Pending => return Poll::Pending,
             }
         }
+    }
+}
+
+/// Begins an event and never goes on, nor calls anybody.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct Unfinished(bool);
+#[cfg(test)]
+impl AsyncRead for Unfinished {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        out: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        if std::mem::replace(&mut self.0, true) {
+            return Poll::Pending;
+        }
+        out[..5].copy_from_slice(b"data:");
+        Poll::Ready(Ok(5))
+    }
+}
+/// How often a task was woken.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct Calls(std::sync::atomic::AtomicUsize);
+#[cfg(test)]
+impl Calls {
+    pub fn count(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+#[cfg(test)]
+impl std::task::Wake for Calls {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

@@ -92,10 +92,11 @@ use crate::{
     Phase, RequestHead, Response, ServerConn, UploadLimit,
     events::Whose,
     exchange::{
-        BLOCK, BodyBudget, Exchange, Goodbye, Head, HeadFailure, UploadPump, UploadStep,
-        declared_length, expectation_refusal, head_out,
+        BLOCK, BodyBudget, Exchange, Head, HeadFailure, UploadPump, UploadStep, declared_length,
+        expectation_refusal, head_out,
     },
     failure::Failed,
+    goodbye::Goodbye,
 };
 mod context;
 pub(crate) mod endpoint;
@@ -410,7 +411,7 @@ impl Driver {
         let deadline = self.io.write_deadline();
         let mut out = Vec::new();
         let date = self.io.date();
-        let candidate = if Exchange::hands_off(conn, response.status()) {
+        let candidate = if conn.would_hand_off(response.status()) {
             Err(Failed::application(crate::HandoffRefused.into()))
         } else if response.body_bytes().is_none() {
             Err(Failed::application(io::Error::new(

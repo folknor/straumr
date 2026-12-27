@@ -2,10 +2,14 @@
 use super::{endpoint::Endpoint, *};
 use crate::{
     TransportConfig,
-    exchange::Goodbye,
+    goodbye::{self, Closes, Goodbye, Place},
     time::{MAX_WAIT, left},
 };
-use std::sync::Arc;
+use std::{
+    future::Future as _,
+    sync::Arc,
+    task::{self, Poll, Waker},
+};
 use straumr_time::Clock;
 
 /// What ends a connection whatever it does: a stop of the server, or its own
@@ -344,129 +348,62 @@ impl Conn {
         self.config.clocks.date()
     }
 
-    /// Close a connection that is done. What goes wrong with that during a
-    /// stop or an eviction is no failure of the connection's, and neither is
-    /// it that there was no time left: the server ends it itself. Nor is it one that the
-    /// client has left, see [`goodbye`](crate::failure::goodbye). An end that a
-    /// reply still needs is as much a part of it as its last byte, and fails like that.
+    /// See [`goodbye::close`].
     pub(crate) fn close(&self, stream: &mut impl Stream, goodbye: Goodbye) -> Result<(), Failed> {
-        let ended = match self.end_output(stream, goodbye) {
-            Err(error) if goodbye.ends_reply => {
-                return Err(Failed::wire(error).during(Phase::Response));
-            }
-            ended => ended,
-        };
-        let result = ended.and_then(|begun| match begun {
-            Some((start, outer)) => self.discard(stream, goodbye.unread, start, outer),
-            None => Ok(()),
-        });
-        if self.excused() {
-            return Ok(());
+        let mut closing = Closing(self, stream);
+        let closing = std::pin::pin!(goodbye::close(&mut closing, goodbye, &self.config));
+        match closing.poll(&mut task::Context::from_waker(Waker::noop())) {
+            Poll::Ready(closed) => closed,
+            Poll::Pending => unreachable!("a blocking stream waits within its calls"),
         }
-        crate::failure::goodbye(result)
     }
+}
 
-    /// Whether the server ends the connection itself, to stop or for another peer.
-    fn excused(&self) -> bool {
-        self.slot().is_some_and(Slot::woken)
+/// None of its calls is ever pending.
+struct Closing<'a, S>(&'a Conn, &'a mut S);
+impl<S: Stream> Closes for Closing<'_, S> {
+    fn enter(&mut self, phase: Phase) {
+        self.0.phase(phase);
     }
-
-    // Half-close even with no discard budget. A peer uploading past either
-    // cap may still see a reset. Successful flush never proves delivery.
-    // Gives the start and the bound of the time for what is unread, unless the socket is
-    // shut already.
-    fn end_output(
-        &self,
-        stream: &mut impl Stream,
-        goodbye: Goodbye,
-    ) -> io::Result<Option<(Instant, Deadline)>> {
-        // Whoever cuts this off goes by the phase.
-        self.phase(goodbye.phase());
-        let shut = self.slot().is_some_and(Slot::closing);
-        let (now, outer) = self.budget()?;
-        if shut && !goodbye.ends_reply {
-            return Ok(None);
-        }
-        let end = goodbye.output(&self.config, now, outer);
-        stream.end_at(self.clock(), end);
+    fn leave_place(&mut self) -> Place {
+        self.0.slot().map_or(Place::Kept, Slot::closing)
+    }
+    fn now(&self) -> Instant {
+        self.0.now()
+    }
+    fn whose(&self) -> &Whose {
+        &self.0.whose
+    }
+    fn has_input(&self, unread: bool) -> bool {
+        (unread || self.0.discarded.get()) && !self.0.ended.get()
+    }
+    fn is_stopping(&self) -> bool {
+        self.0.slot().is_some_and(Slot::woken)
+    }
+    /// Goes by its own time, since a stream of the application's can say anything.
+    fn over(&self, _: &io::Error) -> Option<Cancelled> {
+        self.0.remaining().err()
+    }
+    async fn finish(&mut self, time: Duration) -> io::Result<Instant> {
+        let Self(conn, stream) = self;
+        // One sample for all of it, or no time would be left of a very short one.
+        let (now, outer) = conn.budget()?;
+        let end = Deadline::after(now, time).min(outer);
+        stream.end_at(conn.clock(), end);
         stream
             .finish_writing(end.left(now))
-            .map_err(|error| self.blame(error))?;
-        self.left(end)?;
-        let start = if goodbye.ends_reply { self.now() } else { now };
-        Ok(Some((start, outer)))
+            .map_err(|error| conn.blame(error))?;
+        conn.left(end)?;
+        Ok(now)
     }
-
-    fn discard(
-        &self,
-        stream: &mut impl Stream,
-        unread: bool,
-        start: Instant,
-        outer: Deadline,
-    ) -> io::Result<()> {
-        self.phase(Phase::Linger);
-        let unread = (unread || self.discarded.get()) && !self.ended.get();
-        let Some((deadline, mut left)) = lingering(&self.config, start, outer, unread) else {
-            return Ok(());
-        };
-        let mut buf = [0; crate::DISCARD_BLOCK];
-        while left > 0 {
-            let n = left.min(buf.len());
-            match self.read(stream, deadline, &mut buf[..n]) {
-                Ok(0) => return Ok(()),
-                Ok(n) => left -= n,
-                // Nothing the client sent here is used, so nothing is lost if it
-                // leaves, as a TLS peer often does without close_notify.
-                Err(error) => {
-                    if let Err(failed) = crate::failure::goodbye(Err(error)) {
-                        self.remaining()?;
-                        if !self.excused() {
-                            self.failure(Phase::Linger, failed);
-                        }
-                    }
-                    return Ok(());
-                }
-            }
-        }
-        self.whose.linger_limit();
-        Ok(())
+    /// The TLS stream of a connection that has lost its place waits for no room.
+    async fn finish_now(&mut self, time: Duration) {
+        let _gone = self.finish(time).await;
     }
-}
-
-impl Goodbye {
-    /// What the connection does while its output ends.
-    pub(crate) fn phase(self) -> Phase {
-        if self.ends_reply {
-            Phase::Response
-        } else {
-            Phase::Linger
-        }
+    async fn skip(&mut self, buf: &mut [u8], end: Deadline) -> io::Result<usize> {
+        let Self(conn, stream) = self;
+        conn.read(*stream, end, buf)
     }
-    /// When the output has to have ended. With zero linger we still owe the peer
-    /// a FIN or a TLS close_notify, and what a reply needs has the time of any other
-    /// write of it.
-    pub(crate) fn output(self, cfg: &TransportConfig, now: Instant, outer: Deadline) -> Deadline {
-        let linger = cfg.linger_timeout;
-        let write = if linger.is_zero() || self.ends_reply {
-            cfg.write_timeout
-        } else {
-            cfg.write_timeout.min(linger)
-        };
-        // Never quite over at once: the FIN itself takes no time.
-        Deadline::after(now, write.max(Duration::from_nanos(1))).min(outer)
-    }
-}
-/// How long and how much to read of what is `unread`. The time starts together with that
-/// of the output, unless a reply had to end first.
-pub(crate) fn lingering(
-    cfg: &TransportConfig,
-    start: Instant,
-    outer: Deadline,
-    unread: bool,
-) -> Option<(Deadline, usize)> {
-    let linger = cfg.linger_timeout;
-    (unread && !linger.is_zero())
-        .then(|| (Deadline::after(start, linger).min(outer), cfg.linger_bytes))
 }
 
 /// What carries an admitted connection.
@@ -659,10 +596,8 @@ impl Conn {
 pub(crate) struct Socket<S> {
     pub stream: S,
     pub(crate) io: Conn,
-    /// Budget for each read of an asynchronous response source.
-    pub(crate) silence: Duration,
-    /// How often to ask a quiet event stream among them for a heartbeat.
-    pub(crate) heartbeat: Option<Duration>,
+    /// With asynchronous response sources.
+    pub(crate) patience: crate::web::quiet::Patience,
     /// Whether to look at the peer while such a source, or a handler, has
     /// nothing.
     pub(crate) on_disconnect: crate::web::OnDisconnect,
@@ -693,8 +628,7 @@ impl Socket<Transport> {
         Ok(Self {
             stream,
             io,
-            silence: web.silence,
-            heartbeat: web.beat(),
+            patience: crate::web::quiet::Patience::of(web),
             on_disconnect: web.on_disconnect,
             ahead: Default::default(),
         })

@@ -1,6 +1,7 @@
 use super::{
     ahead::Ahead,
     blocks::{Block, Blocks, Owed, expect_eof},
+    quiet::{Patience, Silent, Wait},
     *,
 };
 use crate::{
@@ -11,14 +12,14 @@ use crate::{
         transport::{Conn, Life, Socket},
     },
     exchange::{
-        Exchange, Goodbye, Head, HeadFailure, UploadPump, UploadState, UploadStep, Waiting,
-        instead, prepare,
+        Exchange, Head, HeadFailure, UploadPump, UploadState, UploadStep, Waiting, instead, prepare,
     },
-    failure::{Failed, Kept, departed, silent},
+    failure::{Failed, Kept, departed},
+    goodbye::Goodbye,
     time::Deadline,
 };
 use futures_lite::future::{block_on, or, poll_fn};
-use futures_lite::{AsyncRead as _, AsyncReadExt, FutureExt as _, io::Cursor};
+use futures_lite::{AsyncReadExt, FutureExt as _, io::Cursor};
 use std::{
     any::Any,
     future::Future,
@@ -223,7 +224,7 @@ pub(crate) trait Wire: Runs {
         self.read(b, deadline).await
     }
     async fn write(&mut self, b: &[u8], deadline: Deadline) -> io::Result<()>;
-    /// See [`Conn::close`].
+    /// See [`goodbye::close`](crate::goodbye::close).
     async fn close(&mut self, goodbye: Goodbye) -> Result<(), Failed>;
     /// Wait for the application's part of a request. A driver may end that with
     /// the peer's departure, and asks before each look how much of the request
@@ -372,8 +373,7 @@ impl<S: Stream> Socket<S> {
                 None,
                 whose,
             ),
-            silence: cfg.silence,
-            heartbeat: cfg.beat(),
+            patience: Patience::of(cfg),
             on_disconnect: cfg.on_disconnect,
             ahead: Ahead::default(),
         }
@@ -389,11 +389,13 @@ impl<S> Socket<S> {
         buf: &mut [u8],
         mut arrived: impl Glance<S>,
     ) -> Result<usize, Failed> {
-        let deadline = Deadline::after(self.io.now(), self.silence);
+        let clock = Arc::clone(self.io.clock());
+        let mut quiet = self.patience.read(source, &clock);
+        let silence = quiet.end();
         let left = |io: &Conn| {
-            io.until(deadline).map_err(|error| {
+            io.until(silence).map_err(|error| {
                 if crate::exchange::phase_timeout(&error) {
-                    silent()
+                    Silent.into()
                 } else {
                     Failed::wire(error)
                 }
@@ -401,32 +403,27 @@ impl<S> Socket<S> {
         };
         let signal = blocking::Signal::here();
         let waker = Waker::from(Arc::clone(&signal));
-        let mut timer = Timer::new(Arc::clone(self.io.clock()), waker.clone());
+        let mut timer = Timer::new(Arc::clone(&clock), waker.clone());
         let mut cx = task::Context::from_waker(&waker);
-        let reader = source.reader();
-        let beat = self.heartbeat.filter(|_| reader.beats());
-        let next = |io: &Conn| {
-            let after = |every| Deadline::after(io.now(), every);
-            beat.map_or(Deadline::NEVER, after)
-        };
-        let mut tick = next(&self.io);
         loop {
-            left(&self.io)?;
-            if let Poll::Ready(result) = Pin::new(&mut *reader).poll_read(&mut cx, buf) {
-                let n = result.map_err(Failed::application)?;
-                left(&self.io)?;
-                return Ok(n);
+            // The end of the connection comes before a silence, on both sides of the poll.
+            self.io.end()?;
+            match quiet.poll(&mut cx, buf) {
+                Poll::Ready(Ok(Err(own))) => return Err(Failed::application(own)),
+                Poll::Ready(read) => {
+                    self.io.end()?;
+                    return quiet::told(read);
+                }
+                Poll::Pending => {}
             }
             // The body of the request is nobody's any more.
             let more = self.on_disconnect.watches()
                 && self.look(Some(0), left, &mut arrived)? == Found::More;
-            let now = self.io.now();
-            if tick.passed(now) {
-                reader.beat();
-                tick = next(&self.io);
-            } else if !more {
-                left(&self.io)?;
-                let end = self.io.end()?.min(deadline).min(tick);
+            let Wait::Until(until) = quiet.wait() else {
+                continue;
+            };
+            if !more {
+                let end = self.io.end()?.min(until);
                 // The mark comes last. A clock in between may have used up its unpark.
                 if let Some(left) = timer.wait(end).left(Some(self.glance_at()))
                     && !signal.take()
@@ -687,12 +684,6 @@ impl App {
 }
 pub(super) use crate::exchange::BLOCK;
 impl Config {
-    /// How long a source may be quiet before it is asked for a heartbeat. The
-    /// silence goes on until there is one, so that has to come well before.
-    pub(crate) fn beat(&self) -> Option<Duration> {
-        let every = self.heartbeat.get();
-        (every != Duration::MAX).then(|| every.min(self.silence / 2))
-    }
     pub(super) fn budget(&self, duration: Duration) -> Deadline {
         Deadline::after(self.transport.clocks.now(), duration)
     }
@@ -965,8 +956,7 @@ impl Upload {
                             }
                             Waited::Closed => return self.attend(w, c, false, task.as_mut()).await,
                             Waited::Received(Ok(())) => {
-                                let now = cfg.transport.clocks.now();
-                                self.pump.waited(now.saturating_duration_since(start));
+                                self.pump.waited(start, cfg.transport.clocks.now());
                             }
                             Waited::Received(Err(e)) => {
                                 if e.cause == FailureCause::Internal {
@@ -1342,7 +1332,7 @@ async fn answer(
     // CONNECT success depends on the request method. The wire must also
     // be able to deliver the requested handoff before we send its head, and
     // what is left of an upload would be taken for the new protocol.
-    let tunnel = Exchange::hands_off(c, reply.response.status());
+    let tunnel = c.would_hand_off(reply.response.status());
     let taken = match &reply.body {
         ReplyBody::Upgrade(upgrade) => tunnel && !unread && w.takes(upgrade),
         _ => !tunnel,
@@ -1876,8 +1866,7 @@ mod tests {
         let mut socket = Socket {
             stream: (),
             io: Conn::new(transport, hand::now(), None, Whose::default()),
-            silence: cfg.silence,
-            heartbeat: None,
+            patience: Patience::of(&cfg),
             on_disconnect: OnDisconnect::Ignore,
             ahead: Ahead::default(),
         };
@@ -1909,13 +1898,17 @@ mod tests {
             }
         }
         for (takes, beats) in [(vec![1, 0], true), (vec![1, 4], false), (vec![5], false)] {
-            let mut transport = Config::default().transport;
+            let cfg = Config {
+                silence: SECOND * 5,
+                heartbeat: crate::NonZeroDuration::new(SECOND).unwrap(),
+                ..Config::default()
+            };
+            let mut transport = cfg.transport.clone();
             transport.clocks = hand::clocks();
             let mut socket = Socket {
                 stream: (),
                 io: Conn::new(transport, hand::now(), None, Whose::default()),
-                silence: SECOND * 5,
-                heartbeat: Some(SECOND),
+                patience: Patience::of(&cfg),
                 on_disconnect: OnDisconnect::Ignore,
                 ahead: Ahead::default(),
             };

@@ -702,6 +702,29 @@ impl ServerConn {
         matches!(self.state, RequestPhase::Upgraded(..))
     }
 
+    /// Whether a response with this status would give the connection to another protocol, if it
+    /// may be sent at all: a 101, or a 2xx to a `CONNECT`, also to one that was refused with a
+    /// parse error. Ask before the response is written if there may be nobody to take the
+    /// connection over. Whether it may be sent is for [`prepare_response`](Self::prepare_response)
+    /// to say.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_http_core::{FinalStatus, ServerConn};
+    ///
+    /// let mut conn = ServerConn::new();
+    /// let _ = conn.feed(b"CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\n\r\n");
+    /// conn.poll().unwrap();
+    /// assert!(conn.would_hand_off(FinalStatus::OK));
+    /// assert!(!conn.would_hand_off(FinalStatus::FORBIDDEN));
+    /// ```
+    #[must_use]
+    pub fn would_hand_off(&self, status: crate::FinalStatus) -> bool {
+        let kind = response_kind(self.answer_method(), status.as_status());
+        matches!(kind, ResponseKind::HandOff(_))
+    }
+
     /// Input that has arrived and that the connection has not taken yet: after
     /// [`ServerEvent::Upgraded`], the first bytes of the new protocol.
     ///
@@ -2401,7 +2424,9 @@ mod tests {
             assert_eq!(conn.feed(wire.as_bytes()), wire.len());
             assert_eq!(conn.poll().unwrap_err(), error);
             let mut out = Vec::new();
+            assert!(!conn.would_hand_off(crate::FinalStatus::BAD_REQUEST));
             for status in [crate::FinalStatus::OK, crate::FinalStatus::NO_CONTENT] {
+                assert!(conn.would_hand_off(status));
                 assert_eq!(
                     conn.respond(&Response::new(status), &mut out),
                     Err(UsageError::InvalidState(

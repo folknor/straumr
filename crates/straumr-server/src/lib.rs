@@ -62,6 +62,8 @@ pub mod blocking;
 mod events;
 mod exchange;
 mod failure;
+mod goodbye;
+mod pace;
 pub use events::{
     EventSink, ListenerEvent, ListenerTransport, ListensOn, Security, Streak, WaitsFor,
     next_connection_id,

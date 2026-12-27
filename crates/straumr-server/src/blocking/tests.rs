@@ -265,7 +265,7 @@ fn a_budget_that_is_off_stays_off() {
     assert!(matches!(conn.poll(), Ok(crate::ServerEvent::Request(_))));
     let mut pump = UploadPump::new(Deadline::NEVER, Duration::MAX, ms(10), false);
     #[cfg(feature = "web")]
-    pump.waited(ms(5));
+    pump.waited(clock(), clock() + ms(5));
     assert!(matches!(
         pump.poll(&mut conn, clock()),
         Ok(UploadStep::Read(Deadline::NEVER, UploadLimit::Total))
@@ -731,6 +731,74 @@ fn a_goodbye_to_a_client_that_has_left_is_no_failure() {
     ] {
         let (ended, told) = serve(UPLOAD, Some(then), &|_| Ok(()));
         assert!(ended.is_none() && told == failures, "{then:?}: {told}");
+    }
+}
+
+/// Neither the time that is up a moment later, nor what a stream of the application's calls its
+/// error, is the end of this connection.
+#[test]
+fn only_its_own_time_ends_a_connection_that_discards() {
+    /// Moves on between a read and whoever asks for the time next but one.
+    struct Later(std::sync::atomic::AtomicUsize);
+    impl Clock for Later {
+        fn now(&self) -> Instant {
+            let asked = &self.0;
+            if asked.load(std::sync::atomic::Ordering::Relaxed) > 0
+                && asked.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) == 1
+            {
+                // This one is still in time.
+                let now = hand::now();
+                hand::pass(ms(1000));
+                return now;
+            }
+            hand::now()
+        }
+        fn sleep_until(&self, _: Instant) -> straumr_time::Sleep {
+            Box::pin(std::future::pending())
+        }
+    }
+    struct Reads(std::sync::Arc<Later>, fn() -> io::Error);
+    impl Stream for Reads {
+        fn read_within(&mut self, _: &mut [u8], _: Duration, _: Duration) -> io::Result<usize> {
+            self.0.0.store(1, std::sync::atomic::Ordering::Relaxed);
+            Err((self.1)())
+        }
+        fn write_within(&mut self, data: &[u8], _: Duration) -> io::Result<usize> {
+            Ok(data.len())
+        }
+        fn flush_within(&mut self, _: Duration) -> io::Result<()> {
+            Ok(())
+        }
+        fn finish_writing(&mut self, _: Duration) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let gone: fn() -> io::Error = || io::ErrorKind::ConnectionReset.into();
+    let other: fn() -> io::Error = || Cancelled::ConnectionDeadline.into();
+    for (error, total, told) in [(gone, Some(ms(500)), 0), (other, None, 1)] {
+        hand::set(Instant::now());
+        let clock = std::sync::Arc::new(Later(0.into()));
+        let config = Config {
+            transport: crate::TransportConfig {
+                connection_timeout: total,
+                clocks: crate::Clocks {
+                    monotonic: Some(std::sync::Arc::<Later>::clone(&clock)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        let (tx, events) = mpsc::sync_channel(4);
+        let sink = EventSink::new(tx);
+        let whose = Whose {
+            events: sink.weak(),
+            ..Whose::default()
+        };
+        let driver = Driver::new(config, hand::now(), None, whose);
+        let mut stream = Reads(clock, error);
+        driver.io.close(&mut stream, Goodbye::unread(true)).unwrap();
+        assert_eq!(events.try_iter().count(), told);
     }
 }
 

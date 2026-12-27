@@ -7,6 +7,7 @@
 use crate::{
     BodyError, Phase, UploadLimit,
     exchange::{BLOCK, UploadState},
+    pace::{self, Pace},
     time::Deadline,
     web::{Trailers, body::Feed},
 };
@@ -90,8 +91,6 @@ pub(super) struct Mail {
     bell: Arc<Bell>,
     pub state: Arc<UploadState>,
     clock: Arc<dyn Clock>,
-    /// Time for each [`crate::BLOCK`] bytes of the body.
-    pace: Duration,
     inner: Lock<Inner>,
 }
 struct Inner {
@@ -116,14 +115,12 @@ struct Inner {
     /// If the connection has yet to hear of that.
     parks: Option<bool>,
     reader: Option<Waker>,
-    /// Since when a read has found nothing, what was waited for before that, and
-    /// what has come of it. This goes on until something comes, also if that read
-    /// was given up: a source is not told of that, and cannot tell a reader that is
-    /// gone from one that has yet to be polled again. All that is charged is the
-    /// silence of a client that could have sent. HTTP/1.1 counts in the same way.
-    waits: Option<Instant>,
-    waited: Duration,
-    progress: usize,
+    /// The client is waited for once a read has found nothing, until something comes, also if
+    /// that read was given up: a source is not told of that, and cannot tell a reader that is
+    /// gone from one that has yet to be polled again. So this has nothing to do with `reader`
+    /// and `give_up`, which say whom to wake and when. All that is charged is the silence of a
+    /// client that could have sent.
+    pace: Pace,
     give_up: Deadline,
 
     part: Option<Part>,
@@ -163,7 +160,6 @@ impl Mail {
             bell,
             state,
             clock,
-            pace,
             inner: Lock::new(Inner {
                 listed: false,
                 due: false,
@@ -180,9 +176,7 @@ impl Mail {
                 dropped: 0,
                 parks: None,
                 reader: None,
-                waits: None,
-                waited: Duration::ZERO,
-                progress: 0,
+                pace: Pace::new(pace),
                 give_up: Deadline::NEVER,
                 part: None,
                 sending: false,
@@ -232,16 +226,17 @@ impl Mail {
         let now = self.clock.now();
         let mut inner = self.inner.lock();
         // A wake at the deadline does not guarantee a poll before the
-        // next delivery. Settle the wait before a block or EOF erases it.
-        if let Some(since) = inner.waits.take() {
-            let (end, limit) = self.read_deadline(since, inner.waited);
+        // next delivery. Settle the wait before a block or EOF erases it. If there is none,
+        // whoever reads next finds out about the total.
+        if inner.pace.since().is_some() {
+            let (end, limit) = self.read_deadline(&inner.pace);
+            inner.pace.watch(false, now);
             if end.passed(now) {
                 drop(inner);
                 let _told = self.state.fail(BodyError::Timeout(limit));
                 self.stir();
                 return false;
             }
-            inner.waited += now.saturating_duration_since(since);
         }
         inner.ended |= last;
         let wanted = !inner.unwanted;
@@ -253,11 +248,7 @@ impl Mail {
             }
             inner.data.extend_from_slice(data);
         }
-        inner.progress += data.len();
-        if inner.progress >= BLOCK {
-            inner.progress %= BLOCK;
-            inner.waited = Duration::ZERO;
-        }
+        inner.pace.moved(data.len());
         let reader = inner.stop_waiting();
         drop(inner);
         wake_all(reader);
@@ -450,22 +441,14 @@ impl Mail {
         self.ring(inner);
     }
 
-    fn read_deadline(&self, since: Instant, waited: Duration) -> (Deadline, UploadLimit) {
+    /// Of the wait there is, by what is known now.
+    fn read_deadline(&self, pace: &Pace) -> (Deadline, UploadLimit) {
         let total = self.state.total();
         // The reply is under way, and only the total holds for the rest.
         if self.state.answered() {
             (total, UploadLimit::Total)
         } else {
-            let left = match straumr_time::limit(self.pace) {
-                Some(pace) => pace.saturating_sub(waited),
-                None => Duration::MAX,
-            };
-            let end = Deadline::after(since, left);
-            if end < total {
-                (end, UploadLimit::Progress)
-            } else {
-                (total, UploadLimit::Total)
-            }
+            pace::first(pace.end(), total)
         }
     }
 
@@ -507,8 +490,8 @@ impl Mail {
         if inner.ended {
             return Poll::Ready(Ok(0));
         }
-        let since = *inner.waits.get_or_insert(now);
-        let (end, limit) = self.read_deadline(since, inner.waited);
+        inner.pace.watch(true, now);
+        let (end, limit) = self.read_deadline(&inner.pace);
         if end.passed(now) {
             drop(inner);
             return Poll::Ready(Err(self.state.fail(BodyError::Timeout(limit))));

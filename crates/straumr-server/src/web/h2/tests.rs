@@ -10,31 +10,6 @@ use straumr_http_core::{
     },
 };
 
-/// Only a wait for the peer counts, and a block starts it again.
-#[test]
-fn a_stall_counts_the_wait_alone_and_until_the_next_block() {
-    let start = Instant::now();
-    let at = |ms| start + Duration::from_millis(ms);
-    let budget = Duration::from_millis(100);
-    let mut stall = Stall::default();
-    assert_eq!(stall.end(budget), Deadline::NEVER);
-    stall.watch(true, at(0));
-    assert_eq!(stall.end(budget), Deadline::at(at(100)));
-    // Less than a block changes nothing.
-    stall.moved(BLOCK - 1);
-    stall.watch(true, at(10));
-    assert_eq!(stall.end(budget), Deadline::at(at(100)));
-    // The application is what holds it up, and that time is not the peer's.
-    stall.watch(false, at(40));
-    assert_eq!(stall.end(budget), Deadline::NEVER);
-    stall.watch(true, at(1000));
-    assert_eq!(stall.end(budget), Deadline::at(at(1060)));
-    stall.moved(1);
-    stall.watch(true, at(1050));
-    assert_eq!(stall.end(budget), Deadline::at(at(1150)));
-    assert_eq!(stall.end(Duration::MAX), Deadline::NEVER);
-}
-
 /// It comes out in order and in full however the parts and the reads fall, and
 /// every byte is told as taken once.
 #[test]
@@ -241,18 +216,6 @@ fn an_upload_must_make_progress_before_its_deadline() {
             ));
         }
     }
-}
-
-#[test]
-fn a_write_across_a_block_boundary_counts_towards_the_next_block() {
-    let start = Instant::now();
-    let budget = Duration::from_secs(1);
-    let mut stall = Stall::default();
-    stall.moved(BLOCK - 1);
-    stall.moved(BLOCK);
-    stall.watch(true, start);
-    stall.moved(1);
-    assert_eq!(stall.end(budget), Deadline::NEVER);
 }
 
 /// Five readers can consume the whole shared window without any of them
@@ -1350,6 +1313,33 @@ fn h2_an_oversized_request_that_comes_late_is_refused() {
             assert_eq!(over.limit(), crate::LimitKind::HeaderListSize);
         }
     }
+}
+
+/// The client may still have sent something, and what goes wrong with that is nobody's business.
+#[test]
+fn h2_what_follows_a_failure_that_was_told_is_excused() {
+    let app = App::default();
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
+    let mut link = Quiet(crate::web::drive::memory_link(), Vec::new());
+    let mut cx = Context::from_waker(Waker::noop());
+    let client = ClientConn::new(crate::h2::conn::Config::default());
+    conn.input = client.output().to_vec();
+    // DATA on stream zero.
+    conn.input.extend([0, 0, 1, 0, 0, 0, 0, 0, 0, 9]);
+    let over = loop {
+        match conn.turn(&mut link, &mut cx) {
+            Turn::Again => {}
+            Turn::Wait => panic!("nothing is left to wait for"),
+            Turn::Over(over) => break over,
+        }
+    };
+    let failed = over.result.unwrap_err();
+    assert!(matches!(
+        failed.cause,
+        FailureCause::Http2(Http2Error::Connection(_))
+    ));
+    assert_eq!((over.close, over.excused), (Some(true), true));
 }
 
 /// The place of the connection is somebody else's.

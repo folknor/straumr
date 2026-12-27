@@ -3,6 +3,7 @@
 
 use super::endpoint::{Bell, Endpoint, Security, Source};
 use super::*;
+use crate::goodbye::Place;
 use crate::{
     ListenerError, ListenerEvent, Peer, Streak, WaitsFor,
     admission::{AcceptBackoff, AdmissionQueue, Demand, Places, Stage, Victim},
@@ -671,15 +672,21 @@ impl Slot {
     }
 
     /// The connection is about to close by itself, so from here on nobody
-    /// makes it do so but by force. Whether that has happened already: there
-    /// is nothing left to shut then, and macOS makes an error of trying.
-    pub fn closing(&self) -> bool {
-        let mut state = self.stop().lock();
-        state.places.close(self.whose.id);
-        state.places.holder_mut(self.whose.id).is_some_and(|entry| {
+    /// makes it do so but by force. If the server has shut the socket already, there
+    /// is nothing left to shut, and macOS makes an error of trying. One that was evicted
+    /// can still have a goodbye to say.
+    pub fn closing(&self) -> Place {
+        let (mut state, id) = (self.stop().lock(), self.whose.id);
+        let evicted = state.places.close(id);
+        let shut = state.places.holder_mut(id).is_some_and(|entry| {
             entry.reading_head = false;
             entry.shut
-        })
+        });
+        match (shut, evicted) {
+            (true, _) => Place::Shut,
+            (false, true) => Place::Wanted,
+            (false, false) => Place::Kept,
+        }
     }
 
     /// Between requests, `since` then, anybody may have the place. False if
@@ -1318,7 +1325,7 @@ impl Listen {
             // Not for a peer that has gone. If a stop has shut the connection,
             // nothing that fails afterwards is worth a word. And that is no reason
             // to keep everybody else waiting: it costs one accepted peer each time.
-            if !slot.closing() {
+            if slot.closing() != Place::Shut {
                 slot.failure(Failed::wire(error));
             }
             return None;

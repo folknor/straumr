@@ -32,26 +32,26 @@
 //! }
 //! ```
 use super::{
-    App, Config, ContextInfo, Handoff, OnDisconnect, Peer, Reader, Source, Threads, Upgrade,
-    Upgraded, Whose,
+    App, Config, ContextInfo, Handoff, OnDisconnect, Peer, Source, Threads, Upgrade, Upgraded,
+    Whose,
     ahead::Ahead,
     blocking::waits,
     drive::{self, Cut, Wire},
     h2,
+    quiet::{self, Patience, Wait},
 };
 use crate::{
     Cancelled, ConnectionError, EventSink, InvalidSetting, ListenerEvent, Phase, Security, Streak,
     admission::{AcceptBackoff, AdmissionQueue, Demand, Places, Stage, Victim},
-    blocking::transport::lingering,
     events::{Counts, Failing, next_connection_id},
-    exchange::Goodbye,
-    failure::{CutShort, Failed, departed, silent},
+    failure::{CutShort, Failed, departed},
+    goodbye::{self, Closes, Goodbye, Place},
     time::{Deadline, expired, left},
 };
 use futures_lite::FutureExt as _;
 use std::{
     collections::HashMap,
-    future::{Future, pending, poll_fn},
+    future::{Future, poll_fn},
     io,
     pin::Pin,
     sync::{
@@ -227,61 +227,55 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Socket<'_, S> {
             Err(if called_back { CutShort.into() } else { late })
         })
     }
-    /// Gives the start of the time for what is unread, unless the place is another's.
-    async fn end_output(&mut self, goodbye: Goodbye) -> io::Result<Option<Instant>> {
-        // Whoever drops the task goes by the phase.
-        *self.phase = goodbye.phase();
-        let stream = self.stream.as_mut().expect(HELD);
-        if self.place.close() && !goodbye.ends_reply {
-            // A goodbye that has to wait for the peer would hold the place.
-            drop(futures_lite::future::poll_once(stream.shutdown()).await);
-            return Ok(None);
+}
+impl<S: AsyncRead + AsyncWrite + Unpin> Closes for Socket<'_, S> {
+    fn enter(&mut self, phase: Phase) {
+        *self.phase = phase;
+    }
+    fn leave_place(&mut self) -> Place {
+        if self.place.close() {
+            Place::Wanted
+        } else {
+            Place::Kept
         }
+    }
+    fn now(&self) -> Instant {
+        self.cfg.transport.clocks.now()
+    }
+    fn whose(&self) -> &Whose {
+        &self.whose
+    }
+    fn has_input(&self, unread: bool) -> bool {
+        unread && !self.inlet.eof
+    }
+    fn is_stopping(&self) -> bool {
+        *self.stop.borrow()
+    }
+    fn over(&self, error: &io::Error) -> Option<Cancelled> {
+        crate::time::cancelled(error)
+    }
+    async fn finish(&mut self, time: Duration) -> io::Result<Instant> {
         let clock = self.cfg.transport.clocks.clock();
         let start = clock.now();
         // Nobody wants it, and it is out of the peer's way.
         self.inlet.ahead.clear();
-        let end = goodbye.output(&self.cfg.transport, start, Deadline::NEVER);
-        timed(clock, self.total, end, |cx| {
+        let stream = self.stream.as_mut().expect(HELD);
+        timed(clock, self.total, Deadline::after(start, time), |cx| {
             Pin::new(&mut *stream).poll_shutdown(cx)
         })
         .await?;
-        Ok(Some(if goodbye.ends_reply {
-            clock.now()
-        } else {
-            start
-        }))
+        Ok(start)
     }
-    async fn discard(&mut self, unread: bool, start: Instant) -> io::Result<()> {
-        *self.phase = Phase::Linger;
-        let unread = unread && !self.inlet.eof;
-        let cfg = &self.cfg.transport;
-        let Some((deadline, mut left)) = lingering(cfg, start, Deadline::NEVER, unread) else {
-            return Ok(());
-        };
+    async fn finish_now(&mut self, _: Duration) {
         let stream = self.stream.as_mut().expect(HELD);
-        let mut buf = [0; crate::DISCARD_BLOCK];
-        while left > 0 {
-            let n = left.min(buf.len());
-            let read = timed(cfg.clocks.clock(), self.total, deadline, |cx| {
-                self.inlet.poll_read(cx, stream, &mut buf[..n])
-            });
-            match read.await {
-                Ok(0) => return Ok(()),
-                Ok(n) => left -= n,
-                Err(error) if crate::time::cancelled(&error).is_some() => return Err(error),
-                Err(error) => {
-                    if let Err(failed) = crate::failure::goodbye(Err(error))
-                        && !*self.stop.borrow()
-                    {
-                        self.whose.failure(Phase::Linger, failed);
-                    }
-                    return Ok(());
-                }
-            }
-        }
-        self.whose.linger_limit();
-        Ok(())
+        drop(futures_lite::future::poll_once(stream.shutdown()).await);
+    }
+    async fn skip(&mut self, buf: &mut [u8], end: Deadline) -> io::Result<usize> {
+        let stream = self.stream.as_mut().expect(HELD);
+        timed(self.cfg.transport.clocks.clock(), self.total, end, |cx| {
+            self.inlet.poll_read(cx, stream, buf)
+        })
+        .await
     }
 }
 /// Run `task` until `end`, None if that came first. The clock is asked before every poll of
@@ -588,19 +582,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
         .await
     }
     async fn close(&mut self, goodbye: Goodbye) -> Result<(), Failed> {
-        let result = match self.end_output(goodbye).await {
-            Err(error) if goodbye.ends_reply => {
-                return Err(Failed::wire(error).during(Phase::Response));
-            }
-            Ok(Some(start)) => self.discard(goodbye.unread, start).await,
-            ended => ended.map(drop),
-        };
-        // The server ends it itself then, as on the blocking servers. What
-        // goes wrong with that is no failure of the connection's.
-        if *self.stop.borrow() {
-            return Ok(());
-        }
-        crate::failure::goodbye(result)
+        let cfg = &self.cfg.transport;
+        goodbye::close(self, goodbye, cfg).await
     }
     async fn handle<T>(
         &mut self,
@@ -667,54 +650,36 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
 impl<S: AsyncRead + AsyncWrite + Unpin> drive::Runs for Socket<'_, S> {
     async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> Result<usize, Failed> {
         let clock = self.cfg.transport.clocks.clock();
-        let end = Deadline::after(clock.now(), self.cfg.silence);
-        if end.passed(clock.now()) {
-            return Err(silent());
-        }
-        let watch = self.cfg.on_disconnect != OnDisconnect::Ignore;
+        let mut quiet = Patience::of(self.cfg).read(r, clock);
+        let watch = self.cfg.on_disconnect.watches();
         let stream = self.stream.as_mut().expect(HELD);
-        let reader = r.reader();
-        let beat = self.cfg.beat().filter(|_| reader.beats());
-        let mut poll = |reader: &mut Reader, cx: &mut Context<'_>| {
-            if let Poll::Ready(read) = futures_lite::AsyncRead::poll_read(Pin::new(reader), cx, b) {
-                return Poll::Ready(read.map_err(Failed::application));
-            }
-            if !watch {
-                return Poll::Pending;
+        // Most reads find something, and need none.
+        let mut alarm = None;
+        poll_fn(|cx| {
+            if let Poll::Ready(read) = quiet.poll(cx, b) {
+                return Poll::Ready(quiet::told(read));
             }
             // The body of the request is nobody's any more.
-            let gone = self.inlet.poll_gone(cx, stream, Some(0));
-            gone.map(Err)
-        };
-        let read = async {
-            let Some(every) = beat else {
-                return poll_fn(|cx| poll(reader, cx)).await;
-            };
-            loop {
-                let tick = within(clock, Deadline::after(clock.now(), every), pending::<()>());
-                // The source is polled before it, and may use up the budget of the
-                // task every time. The timer would never be seen to end then.
-                let tick = tokio::task::unconstrained(tick);
-                let read = async { Some(poll_fn(|cx| poll(reader, cx)).await) };
-                if let Some(read) = read
-                    .or(async {
-                        tick.await;
-                        None
-                    })
-                    .await
-                {
-                    return read;
-                }
-                // However short that was, the source may be silent for too long.
-                futures_lite::future::yield_now().await;
-                reader.beat();
+            if watch && let Poll::Ready(gone) = self.inlet.poll_gone(cx, stream, Some(0)) {
+                return Poll::Ready(Err(gone));
             }
-        };
-        let n = within(clock, end, read).await.ok_or_else(silent)??;
-        if end.passed(clock.now()) {
-            return Err(silent());
-        }
-        Ok(n)
+            let again = match quiet.wait() {
+                Wait::Again => true,
+                Wait::Until(end) => {
+                    let alarm = alarm.get_or_insert_with(|| alarm_of(clock));
+                    alarm.set(end);
+                    // The source is polled before it, and may use up the budget of the task every
+                    // time. The timer would never be seen to end then.
+                    let ends = tokio::task::unconstrained(poll_fn(|cx| alarm.poll(cx)));
+                    std::pin::pin!(ends).poll(cx).is_ready()
+                }
+            };
+            if again {
+                cx.waker().wake_by_ref();
+            }
+            Poll::Pending
+        })
+        .await
     }
     fn alive(&self) -> Result<(), Cancelled> {
         connected(self.total, self.cfg.transport.clocks.now())
@@ -1873,6 +1838,46 @@ async fn a_reply_that_waits_for_its_end_is_not_over() {
         assert_eq!(phase, expected);
         assert_eq!(waits(phase), expected == Phase::Linger);
     }
+}
+
+/// Its heartbeat is always due, on a clock that stands still. The turn goes back to the
+/// runtime, which comes again without a call from the source.
+#[cfg(test)]
+#[tokio::test]
+async fn a_source_in_the_middle_of_an_event_is_polled_again_and_keeps_nobody() {
+    use super::{Reply, sse};
+    use crate::{BodyLimit, Method, clock::hand};
+    let mut app = App::default();
+    app.route(Method::GET, "/", BodyLimit(0), |_| async {
+        Reply::sse(sse::Unfinished::default())
+    });
+    let mut config = Config {
+        silence: Duration::from_nanos(1),
+        ..Config::default()
+    };
+    config.transport.clocks = hand::clocks();
+    let stream = Gone {
+        input: b"GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+        error: None,
+        stop: None,
+        stays: true,
+    };
+    let (info, sink) = (ContextInfo::default(), EventSink::default());
+    let mut serving = std::pin::pin!(serve_connection(stream, &app, config, info, sink));
+    let calls = Arc::new(sse::Calls::default());
+    let waker = std::task::Waker::from(Arc::clone(&calls));
+    for polls in 1..4 {
+        let polled = serving.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(polled.is_pending());
+        assert_eq!(calls.count(), polls);
+    }
+    // Which ends once the time moves.
+    hand::pass(Duration::from_secs(1));
+    let polled = serving.as_mut().poll(&mut Context::from_waker(&waker));
+    let Poll::Ready(Err(ended)) = polled else {
+        panic!("it was silent for too long")
+    };
+    assert_eq!(ended.cause, crate::FailureCause::Application);
 }
 
 /// The caller of `serve_connection` may have dropped its sender long ago. Only

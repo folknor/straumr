@@ -32,7 +32,6 @@ use crate::{
         Config, Context, Decision, Driver, Final, Server, ShutdownHandle, endpoint::Endpoint,
     },
     events::Whose,
-    exchange::Exchange,
     failure::Failed,
 };
 use std::{io, net::SocketAddr, ops::ControlFlow, sync::Arc, thread, time::Duration};
@@ -171,7 +170,7 @@ impl Reply {
         let Some(response) = self.response else {
             return Ok(ControlFlow::Break(()));
         };
-        let candidate = if self.hand_off == Exchange::hands_off(conn, response.status()) {
+        let candidate = if self.hand_off == conn.would_hand_off(response.status()) {
             Ok(response)
         } else {
             Err(Failed::application(crate::HandoffRefused.into()))

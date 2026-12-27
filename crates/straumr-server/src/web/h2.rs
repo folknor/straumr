@@ -14,8 +14,10 @@ use super::{
 use crate::{
     BodyError, BodyFraming, Cancelled, FailureCause, Http2Error, InvalidLimit, Method, PeerError,
     Phase,
-    exchange::{BLOCK, Goodbye, HeadFailure, UploadState},
+    exchange::{BLOCK, HeadFailure, UploadState},
     failure::{Failed, departed},
+    goodbye::Goodbye,
+    pace::Pace,
     time::Deadline,
 };
 use job::Job;
@@ -347,12 +349,14 @@ pub(super) async fn serve<L: Link>(link: &mut L, start: Start<'_>) -> Result<(),
     if !failed {
         link.excuse(excused);
     }
-    if let Some(unread) = close
-        && let Err(failure) = link.wire().close(Goodbye::unread(unread)).await
-        && !failed
-        && !excused
-    {
-        ended = link.report(failure.during(Phase::Linger));
+    if let Some(unread) = close {
+        let goodbye = Goodbye {
+            excused: failed || excused,
+            ..Goodbye::unread(unread)
+        };
+        if let Err(failure) = link.wire().close(goodbye).await {
+            ended = link.report(failure.during(Phase::Linger));
+        }
     }
     // Whatever still runs has no connection any more, but the place of one.
     link.release();
@@ -381,41 +385,6 @@ enum Turn<T> {
     Again,
     Wait,
     Over(T),
-}
-
-/// Time in which something should have moved, but has not. It counts only while
-/// the peer is what everything waits for, and starts again with every block.
-#[derive(Default)]
-struct Stall {
-    since: Option<Instant>,
-    spent: Duration,
-    moved: usize,
-}
-impl Stall {
-    fn moved(&mut self, n: usize) {
-        self.moved += n;
-        if self.moved >= BLOCK {
-            self.moved %= BLOCK;
-            self.spent = Duration::ZERO;
-            // What is left of the wait is that for the next block.
-            self.since = None;
-        }
-    }
-    fn watch(&mut self, waits: bool, now: Instant) {
-        if waits {
-            self.since.get_or_insert(now);
-        } else if let Some(since) = self.since.take() {
-            self.spent += now.saturating_duration_since(since);
-        }
-    }
-    fn end(&self, budget: Duration) -> Deadline {
-        match (self.since, straumr_time::limit(budget)) {
-            (Some(since), Some(budget)) => {
-                Deadline::after(since, budget.saturating_sub(self.spent))
-            }
-            _ => Deadline::NEVER,
-        }
-    }
 }
 
 enum Running<'a> {
@@ -461,7 +430,7 @@ struct Stream<'a> {
     block: Vec<u8>,
     at: usize,
     end: Option<End>,
-    stall: Stall,
+    stall: Pace,
     until: Deadline,
 }
 impl Stream<'_> {
@@ -494,7 +463,7 @@ impl Stream<'_> {
         self.open = false;
         (self.head, self.end, self.at) = (None, None, 0);
         self.block = Vec::new();
-        self.stall = Stall::default();
+        self.stall.renew();
     }
     /// The body goes as well. Whoever still reads it hears why, so this comes
     /// before the work on the request is dropped.
@@ -566,7 +535,7 @@ struct Conn<'a> {
     flushed: bool,
     /// A write accepted reply bytes that the transport may still hold.
     buffered_reply: bool,
-    stall: Stall,
+    stall: Pace,
     /// The last stream served of each urgency.
     turns: [u32; 8],
     round: usize,
@@ -631,6 +600,7 @@ impl<'a> Conn<'a> {
             since,
         } = start;
         let limits = http2.limits(cfg.exchange.limits);
+        let stall = Pace::new(cfg.transport.write_timeout);
         Self {
             app,
             #[cfg(feature = "tokio")]
@@ -650,7 +620,7 @@ impl<'a> Conn<'a> {
             owed: 0,
             flushed: true,
             buffered_reply: false,
-            stall: Stall::default(),
+            stall,
             turns: [0; 8],
             round: 0,
             eof: false,
@@ -1074,7 +1044,7 @@ impl<'a> Conn<'a> {
             block: Vec::new(),
             at: 0,
             end: None,
-            stall: Stall::default(),
+            stall: Pace::new(cfg.transport.write_timeout),
             until: Deadline::NEVER,
         }
     }
@@ -1287,10 +1257,11 @@ impl<'a> Conn<'a> {
         Ok(any)
     }
 
-    /// Nothing moves. See whether that is all, and how long it may last.
+    /// Nothing moves, or much has. See whether that is all, and how long it may last. Output has been tried
+    /// before this: a wait whose time is up, but which is over by now, is not held against the
+    /// client. The connection may have been busy with the work of another request all along.
     fn settle<L: Link>(&mut self, link: &mut L, cx: &mut Context<'_>) -> Turn<Over> {
         let now = self.now();
-        let budget = self.cfg.transport.write_timeout;
         let silent = self.engine.output().is_empty() && self.flushed;
         let room = self.engine.connection_send_window() > 0;
         let (mut blocked, mut starved) = (false, false);
@@ -1309,7 +1280,7 @@ impl<'a> Conn<'a> {
             blocked |= pending;
             starved |= pending && !room;
             stream.stall.watch(shut && room, now);
-            let until = stream.stall.end(budget);
+            let until = stream.stall.end();
             // Without its input there will never be room.
             if until.passed(now) || (self.eof && pending && (shut || !room)) {
                 late.push(number);
@@ -1326,9 +1297,9 @@ impl<'a> Conn<'a> {
         // A client that opens its window for a moment, while there is still a reply
         // that waits, has taken nothing yet and gets no new time for that.
         if silent && !blocked {
-            self.stall = Stall::default();
+            self.stall.renew();
         }
-        let mut until = self.stall.end(budget);
+        let mut until = self.stall.end();
         // Once the goodbye has a deadline, a blocked control frame (even
         // the final GOAWAY) cannot buy another write timeout.
         if !silent && let Some(farewell) = self.farewell {

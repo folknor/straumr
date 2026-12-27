@@ -2,12 +2,15 @@
 #[cfg(feature = "web")]
 use crate::failure::Kept;
 use crate::{
-    BodyError, ExchangeConfig, RequestHead, ServerEvent, UploadLimit, failure::Failed,
+    BodyError, ExchangeConfig, RequestHead, ServerEvent, UploadLimit,
+    failure::Failed,
+    goodbye::Goodbye,
+    pace::{self, Pace},
     time::Deadline,
 };
 use crate::{
-    BodyFraming, BodyLimit, BodyPlan, HttpDate, Method, PeerError, PreparedResponse, Progress,
-    Response, ServerConn,
+    BodyFraming, BodyLimit, BodyPlan, HttpDate, PeerError, PreparedResponse, Progress, Response,
+    ServerConn,
 };
 use std::{
     io,
@@ -267,25 +270,6 @@ pub(crate) struct Exchange {
     since: Option<Instant>,
 }
 
-/// How a driver closes a connection. By then everything has gone to the system that it
-/// had to say, except where `ends_reply`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Goodbye {
-    /// There may be input that nobody has read.
-    pub unread: bool,
-    /// Nothing but the end of the connection says that the last reply is whole, as
-    /// for one of unknown length to HTTP/1.0. So that is still a part of it.
-    pub ends_reply: bool,
-}
-impl Goodbye {
-    pub fn unread(unread: bool) -> Self {
-        Self {
-            unread,
-            ends_reply: false,
-        }
-    }
-}
-
 pub(crate) enum Head<'a> {
     Read(Deadline),
     Call(RequestHead<'a>),
@@ -352,23 +336,6 @@ impl Exchange {
         self.since.filter(|_| conn.progress() == Progress::Idle)
     }
 
-    /// Whether a response with this status gives the connection to another
-    /// protocol: a 101, or a 2xx to CONNECT. A driver that has no taker for
-    /// it must refuse before the head is written.
-    pub fn hands_off(conn: &ServerConn, status: crate::FinalStatus) -> bool {
-        // A request that failed has lost its head. That of a CONNECT can only
-        // fail at the head, and the engine refuses a 2xx to it.
-        let method = if conn
-            .request()
-            .is_some_and(|head| head.method_str() == "CONNECT")
-        {
-            Method::CONNECT
-        } else {
-            Method::GET
-        };
-        status.as_status().hands_off(&method)
-    }
-
     pub fn before_reply(conn: &mut ServerConn, failed: bool, stopping: bool) -> bool {
         let unread = failed || conn.progress() == Progress::Body;
         if unread || stopping {
@@ -395,6 +362,7 @@ impl Exchange {
             return Some(Goodbye {
                 unread: unread || buffered,
                 ends_reply: persistence == Persistence::CloseAfter(CloseReason::UntilClose),
+                excused: false,
             });
         }
         let timeouts = self.cfg.head_timeouts;
@@ -854,9 +822,7 @@ pub const BLOCK: usize = 16 * 1024;
 /// only once input is needed: content that came with the head answers the
 /// expectation by itself (RFC 9110 section 10.1.1).
 pub(crate) struct UploadPump {
-    progress: usize,
-    window: Duration,
-    full: Duration,
+    pace: Pace,
     total: Deadline,
     write: Duration,
     expect: bool,
@@ -871,9 +837,7 @@ pub(crate) enum UploadStep<'a> {
 impl UploadPump {
     pub fn new(total: Deadline, window: Duration, write: Duration, expect: bool) -> Self {
         Self {
-            progress: 0,
-            window,
-            full: window,
+            pace: Pace::new(window),
             total,
             write,
             expect,
@@ -890,11 +854,7 @@ impl UploadPump {
         match conn.poll().map_err(BodyError::from)? {
             ServerEvent::Body(bytes) => {
                 self.expect = false;
-                self.progress += bytes.len();
-                if self.progress >= BLOCK {
-                    self.progress %= BLOCK;
-                    self.window = self.full;
-                }
+                self.pace.moved(bytes.len());
                 Ok(UploadStep::Data(bytes))
             }
             ServerEvent::NeedInput => self.need(now),
@@ -912,12 +872,8 @@ impl UploadPump {
         Ok(if self.expect {
             UploadStep::Continue(Deadline::after(now, self.write).min(self.total))
         } else {
-            let progress = Deadline::after(now, self.window);
-            if progress < self.total {
-                UploadStep::Read(progress, UploadLimit::Progress)
-            } else {
-                UploadStep::Read(self.total, UploadLimit::Total)
-            }
+            let (end, limit) = pace::first(self.pace.from(now), self.total);
+            UploadStep::Read(end, limit)
         })
     }
     /// The interim response, to be sent now. It is asked for no more. That the engine
@@ -929,12 +885,11 @@ impl UploadPump {
         made.map_err(|error| Failed::internal(io::Error::other(error)))?;
         Ok(out)
     }
+    /// The client was waited for, from `start` until `now`.
     #[cfg(feature = "web")]
-    pub fn waited(&mut self, elapsed: Duration) {
-        // Less than no limit is still none.
-        if let Some(window) = straumr_time::limit(self.window) {
-            self.window = window.saturating_sub(elapsed);
-        }
+    pub fn waited(&mut self, start: Instant, now: Instant) {
+        self.pace.watch(true, start);
+        self.pace.watch(false, now);
     }
 }
 

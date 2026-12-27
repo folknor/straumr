@@ -2590,6 +2590,32 @@ fn the_time_of_a_connection_hides_no_goodbye() {
     });
 }
 
+/// What the client did wrong is told, and that it does not leave after that is no second failure.
+#[test]
+fn a_connection_that_has_failed_does_not_fail_again_as_it_closes() {
+    everywhere(|at| {
+        let server = start_with(at, app(), |setup| {
+            setup.config.transport.linger_timeout = MOMENT;
+        });
+        let mut client = server.client();
+        let get = client.get("/");
+        client.wait(get);
+        // DATA on stream zero.
+        let wrong = [0, 0, 1, 0, 0, 0, 0, 0, 0, 9];
+        client.io.write_all(&wrong).unwrap();
+        client.io.flush().unwrap();
+        let mut buf = [0; 1024];
+        while client.io.read(&mut buf).is_ok_and(|n| n > 0) {}
+        // The server waits for the client to go for so long, and gives up.
+        thread::sleep(MOMENT * 3);
+        let told = failures(&server.finish());
+        let [(Phase::Head, FailureCause::Http2(Http2Error::Connection(_)))] = &told[..] else {
+            panic!("{at:?} {told:?}");
+        };
+        drop(client);
+    });
+}
+
 /// Nor does it hide what the client did wrong, while that takes no goodbye.
 #[test]
 fn the_time_of_a_connection_hides_no_broken_rule() {
