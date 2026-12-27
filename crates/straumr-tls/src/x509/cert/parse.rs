@@ -172,6 +172,8 @@ impl Certificate {
     ///
     /// That it can be read does not mean that this crate verifies such signatures, nor that
     /// [`subject_public_key`](Self::subject_public_key) admits an RSA key of that size.
+    /// One with a critical extension that this crate does not know is read, and so is one with
+    /// critical policies that have a qualifier it does not know. Path validation refuses both.
     /// This does not establish trust, check dates against a clock or verify a signature.
     pub fn parse_der(der: &[u8]) -> Result<Self, Error> {
         Self::decode_checked(der)?;
@@ -562,17 +564,15 @@ impl Certificate {
     /// certificate has no such extension. `anyPolicy` (2.5.29.32.0) is
     /// surfaced like any other OID - the policy-tree validator interprets it.
     ///
-    /// Policy qualifiers are parsed-past but not returned (only the leading
-    /// `policyIdentifier` of each `PolicyInformation` is needed for path
-    /// validation).
+    /// Policy qualifiers have to be framed as such and are not returned. Path validation
+    /// refuses a certificate with one that RFC 5280 does not define if the extension is
+    /// critical, and that is no fault here.
     ///
     /// At most 256 `PolicyInformation` entries are accepted; a longer list is
     /// [`Error::LimitExceeded`] (it bounds RFC 5280 §6.1 policy-tree fan-out).
     pub fn certificate_policies(&self) -> Result<Option<Vec<PolicyOid>>, Error> {
-        // Whoever only reads the policies does not act on the
-        // extension. Path validation refuses what it cannot process.
         self.read_extension(oid::CERTIFICATE_POLICIES, |value| {
-            parse_certificate_policies(value, false)
+            Ok(parse_certificate_policies(value)?.oids)
         })
     }
 
@@ -753,14 +753,22 @@ pub(crate) fn certifies(
     }
 }
 
-/// RFC 5280 §4.2.1.4: whoever cannot interpret a `critical` extension,
-/// qualifiers included, MUST reject the certificate. The RFC defines two
-/// qualifiers, which ask nothing of path validation: a pointer to a practice
-/// statement and a notice to display. Any other is refused then.
-fn parse_certificate_policies(value: &[u8], critical: bool) -> Result<Vec<PolicyOid>, Error> {
+/// What path validation needs of `certificatePolicies`.
+struct PolicyList {
+    oids: Vec<PolicyOid>,
+    /// See [`Policies::foreign_qualifier`].
+    foreign_qualifier: bool,
+}
+
+/// The RFC defines two qualifiers, which ask nothing of path validation: a pointer to a
+/// practice statement and a notice to display. Another one need not be a fault of the
+/// certificate, so it is only framed and noted here. `CaRole::check_critical_extensions`
+/// refuses it where the extension is critical.
+fn parse_certificate_policies(value: &[u8]) -> Result<PolicyList, Error> {
     // id-qt-cps and id-qt-unotice.
     const QUALIFIERS: [Oid<'static>; 2] = [oid::CPS_URI, oid::USER_NOTICE];
     let mut oids = Vec::new();
+    let mut foreign_qualifier = false;
     let mut seq = Reader::only_sequence(value)?;
     // RFC 5280 §4.2.1.4: `certificatePolicies ::= SEQUENCE SIZE
     // (1..MAX) OF PolicyInformation` - an empty list is malformed.
@@ -795,9 +803,8 @@ fn parse_certificate_policies(value: &[u8], critical: bool) -> Result<Vec<Policy
                 let id = qualifier.read_oid()?;
                 if QUALIFIERS.contains(&id) {
                     qualifier.read_element()?;
-                } else if critical {
-                    return Err(Error::Malformed(Fault::CriticalQualifier));
                 } else {
+                    foreign_qualifier = true;
                     // Its type is up to the identifier, so any tag will do.
                     qualifier.read_unknown()?;
                 }
@@ -807,7 +814,10 @@ fn parse_certificate_policies(value: &[u8], critical: bool) -> Result<Vec<Policy
         pi.finish()?;
     }
 
-    Ok(oids)
+    Ok(PolicyList {
+        oids,
+        foreign_qualifier,
+    })
 }
 
 fn parse_policy_mappings(value: &[u8]) -> Result<Vec<(PolicyOid, PolicyOid)>, Error> {
@@ -2174,7 +2184,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let b = PolicyOid::from_static(straumr_crypto::oid!(1, 2, 4));
         let policies = certificate_policies(&[&a, &b]).unwrap();
         assert_eq!(
-            parse_certificate_policies(&policies.value, policies.critical).unwrap(),
+            parse_certificate_policies(&policies.value).unwrap().oids,
             [a.clone(), b.clone()]
         );
         let mappings = policy_mappings(&[(&a, &b)]).unwrap();
@@ -2802,27 +2812,41 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let any = encode_oid(oid::ANY_POLICY);
         let list = |entries: &[Vec<u8>]| encode_sequence(&entries.concat());
         let nothing = encode_sequence(&[]);
-        let unknown = list(&[encode_sequence(&one)]);
-        for (value, critical, fault) in [
-            (nothing.clone(), false, Fault::EmptyPolicies),
-            (
-                list(&[encode_sequence(&one), encode_sequence(&one)]),
-                false,
-                Fault::DuplicatePolicy,
-            ),
+        // A qualifier that nobody here knows, whose value has a tag number of 31.
+        let qualified = |value: &[u8]| {
+            let qualifier = encode_sequence(&[&one[..], value].concat());
+            list(&[one.clone(), encode_sequence(&qualifier)])
+        };
+        let foreign = qualified(&[0x9f, 0x1f, 1, 0]);
+        let twice = Error::Malformed(Fault::DuplicatePolicy);
+        for (value, error) in [
+            (nothing.clone(), Error::Malformed(Fault::EmptyPolicies)),
+            (list(&[encode_sequence(&one), encode_sequence(&one)]), twice),
             (
                 list(&[list(&[one.clone(), nothing.clone()])]),
-                false,
-                Fault::EmptyQualifiers,
+                Error::Malformed(Fault::EmptyQualifiers),
+            ),
+            // The unknown qualifier hides nothing, in it or behind it.
+            (
+                list(&[qualified(&[])]),
+                Error::Der(straumr_crypto::der::Error::Truncated),
             ),
             (
-                list(&[list(&[one.clone(), unknown])]),
-                true,
-                Fault::CriticalQualifier,
+                list(&[qualified(&[5, 0, 5, 0])]),
+                Error::Der(straumr_crypto::der::Error::TrailingData),
             ),
+            (list(&[foreign.clone(), encode_sequence(&one)]), twice),
         ] {
-            let read = parse_certificate_policies(&value, critical);
-            assert_eq!(read.err(), Some(Error::Malformed(fault)), "{value:02x?}");
+            let read = parse_certificate_policies(&value);
+            assert_eq!(read.err(), Some(error), "{value:02x?}");
+        }
+        for (entries, noted) in [
+            (vec![foreign.clone(), encode_sequence(&any)], true),
+            (vec![encode_sequence(&any), foreign], true),
+            (vec![encode_sequence(&any), encode_sequence(&one)], false),
+        ] {
+            let read = parse_certificate_policies(&list(&entries)).unwrap();
+            assert_eq!((read.oids.len(), read.foreign_qualifier), (2, noted));
         }
         let mapped = |from: &Vec<u8>, to: &Vec<u8>| list(&[list(&[from.clone(), to.clone()])]);
         for (value, fault) in [

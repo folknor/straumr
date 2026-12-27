@@ -266,7 +266,7 @@ fn authenticate<'r, E: From<OcspCheckError>>(
     super::verify::verify_cert_against_issuer(&responder, issuer_key, policy).map_err(|err| {
         match err {
             SignatureFault::Refused(refusal) => crate::x509::Error::from(refusal).into(),
-            SignatureFault::Invalid => OcspCheckError::ResponderSignature,
+            SignatureFault::Invalid(cause) => OcspCheckError::ResponderSignature(cause),
         }
     })?;
     charge()?;

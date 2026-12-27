@@ -129,6 +129,9 @@ are enforced, on every platform (see
   extension that `straumr-tls` does not recognize on a trust anchor
   (`StoreError::UnsupportedCritical`). `certificatePolicies` and `policyMappings`
   are not recognized there, although a certificate that a peer sends may have them.
+  Where `straumr-tls` checks the critical extensions of such a certificate, `certificatePolicies` with
+  a qualifier other than the two of RFC 5280 count as unsupported
+  (`CertificateReason::UnsupportedCritical`).
   An ML-DSA root is also refused if its `keyUsage` asserts encryption or key
   agreement (`StoreError::ForbiddenKeyUsage`).
 - **Exact pins:** adding a non-issuing certificate to `RootCertStore` pins that

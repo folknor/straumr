@@ -466,7 +466,12 @@ mod tests {
         let namesake = named("weak root", "somebody", P256);
         assert_eq!(
             why(judge(&strict(&[namesake.root()]), &[weak.leaf(&leaf)])),
-            Fault::at(Reason::InvalidSignature, 0)
+            Fault::at(
+                Reason::InvalidSignature(Some(crate::x509::Error::Ec(
+                    straumr_crypto::ec::Error::Verification
+                ))),
+                0
+            )
         );
         // Revoked as well.
         let mut crls = CrlStore::new();

@@ -416,7 +416,9 @@ fn external_issuance_binds_the_algorithm_and_the_exact_signed_bytes() {
         (
             ParameterSet::MlDsa65,
             true,
-            Some(CertificateReason::InvalidSignature),
+            Some(CertificateReason::InvalidSignature(Some(Error::MlDsa(
+                straumr_crypto::mldsa::Error::Verification,
+            )))),
         ),
         (
             ParameterSet::MlDsa44,

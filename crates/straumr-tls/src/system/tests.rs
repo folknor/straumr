@@ -393,7 +393,7 @@ fn system_codes_names_and_sizes() {
         (code::WRONG_PURPOSE, Reason::Purpose, 43),
         (code::NAME_MISMATCH, Reason::NameMismatch, 42),
         (code::EXPLICIT_DISTRUST, Reason::Distrusted, 42),
-        (code::BAD_SIGNATURE, Reason::InvalidSignature, 42),
+        (code::BAD_SIGNATURE, Reason::InvalidSignature(None), 42),
         (code::INVALID_NAME, other(code::INVALID_NAME), 42),
         (code::BASIC_CONSTRAINTS, other(code::BASIC_CONSTRAINTS), 42),
         (0x8000_4005, other(0x8000_4005), 46),
@@ -1736,6 +1736,13 @@ fn refused_at(reason: Reason, position: impl Into<Option<usize>>) -> Result<(), 
     Err(VerifierError::Refused(Fault::at(reason, position).into()))
 }
 
+/// What our own check of a signature by another key says.
+fn not_by_the_issuer() -> Reason {
+    Reason::InvalidSignature(Some(crate::x509::Error::Ec(
+        straumr_crypto::ec::Error::Verification,
+    )))
+}
+
 /// The platform is told to take a supplied root, so what it grants is ours to say, and the
 /// platform need not have read its limits. One that the machine trusts is the machine's.
 #[test]
@@ -1809,7 +1816,7 @@ fn a_supplied_root_vouches_for_the_whole_path() {
     *forged.last_mut().unwrap() ^= 1;
     let forged = Certificate::from_der(forged).unwrap();
     let judged = judge_both(&[&forged], &[], &[&forged, &pki.middle, &pki.root], &any);
-    assert_eq!(judged.supplied, refused_at(Reason::InvalidSignature, 0));
+    assert_eq!(judged.supplied, refused_at(not_by_the_issuer(), 0));
     // One that is not the issuer by its name.
     let judged = judge_both(&[&leaf], &[], &[&leaf, &pki.root], &any);
     assert_eq!(judged.supplied, refused_at(Reason::UnknownIssuer, 0));
@@ -2082,7 +2089,7 @@ fn a_supplied_root_that_did_not_sign_itself() {
 
     let server = by_another_key(&[subject_alt_name(&[San::Dns("server.example".into())]).unwrap()]);
     let judged = judge_both(&[&server], &[], &[&server], &any);
-    assert_eq!(judged.supplied, refused_at(Reason::InvalidSignature, 0));
+    assert_eq!(judged.supplied, refused_at(not_by_the_issuer(), 0));
     let server = own_ca(&key());
     assert_eq!(
         judge_both(&[&server], &[], &[&server], &any).supplied,

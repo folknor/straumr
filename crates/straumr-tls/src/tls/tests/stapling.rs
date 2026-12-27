@@ -17,6 +17,10 @@ use straumr_crypto::ec::BoxedEcdsaPrivateKey;
 
 const V13: ProtocolVersion = ProtocolVersion::TLSv1_3;
 
+/// Of a sound signature that somebody else made.
+const WRONG_KEY: crate::x509::Error =
+    crate::x509::Error::Ec(straumr_crypto::ec::Error::Verification);
+
 /// A certificate, its key and its name.
 struct Ca {
     cert: Certificate,
@@ -369,7 +373,7 @@ fn staples_belong_to_certificates_of_the_path() {
         (
             &good,
             &forged,
-            Err(invalid(OcspCheckError::InvalidSignature)),
+            Err(invalid(OcspCheckError::InvalidSignature(WRONG_KEY))),
         ),
     ] {
         for (entry, [x, y]) in [(2, [one, other]), (1, [other, one])] {
@@ -564,6 +568,90 @@ fn responder(ca: &Ca, name: &str, key: &BoxedEcdsaPrivateKey, serial: u64) -> Ce
     .unwrap()
 }
 
+/// Whoever is told that a signature does not verify hears what the verification found, such as
+/// that it is no DER: of a certificate, of a response and of the responder's certificate.
+#[test]
+fn a_signature_that_does_not_verify_says_why() {
+    use crate::x509::Error as X509;
+    use straumr_crypto::der::{Reader, encode_bit_string, encode_sequence};
+    type Sign<'a> = &'a dyn Fn(&[u8]) -> Vec<u8>;
+    let ca = Ca::root("staple cause ca");
+    let stranger = ecdsa_key(b"staple cause stranger");
+    let (leaf, key) = ca.leaf(3);
+    let responder_key = ecdsa_key(b"staple cause responder");
+    let delegate = responder(&ca, "responder", &responder_key, 10);
+    let roots = roots_of(&ca.der());
+    // The certificate with another signature on it.
+    let signed_again = |cert: &Certificate, sign: Sign<'_>| {
+        let mut fields = Reader::only_sequence(cert.to_der()).unwrap();
+        let tbs = fields.read_element().unwrap();
+        let algorithm = fields.read_element().unwrap();
+        let signature = encode_bit_string(&sign(tbs));
+        encode_sequence(&[tbs, algorithm, &signature].concat())
+    };
+    let good = || OcspResponseBuilder::good(&leaf, &ca.cert, now(), None).unwrap();
+    let null = |_: &[u8]| vec![5, 0];
+    let forged = |tbs: &[u8]| CertSigner::Ecdsa(&stranger).sign(tbs).unwrap();
+    let ways: [Sign<'_>; 2] = [&null, &forged];
+    for (sign, malformed) in ways.into_iter().zip([true, false]) {
+        // What a caller hears of the certificate alone is what path validation has to say.
+        let odd_leaf = signed_again(&leaf, sign);
+        let direct = Certificate::from_der(odd_leaf.clone()).unwrap();
+        let direct = direct.verify_signature_with(&CertSigner::Ecdsa(&ca.key).public_key());
+        let cause = direct.unwrap_err();
+        assert_eq!(cause == WRONG_KEY, !malformed);
+        assert_eq!(
+            matches!(cause, X509::Ec(straumr_crypto::ec::Error::Der(_))),
+            malformed
+        );
+
+        let odd_response = good()
+            .prepare(CertSigner::Ecdsa(&ca.key).algorithm())
+            .unwrap();
+        let signature = sign(odd_response.tbs());
+        let odd_response = odd_response.finish(&signature).unwrap();
+        let odd_delegate = good()
+            .delegated_responder_cert(signed_again(&delegate, sign))
+            .sign(&CertSigner::Ecdsa(&responder_key))
+            .unwrap();
+        assert_eq!(
+            odd_response.check_for_cert(&leaf, &ca.cert, &now()),
+            Err(OcspCheckError::InvalidSignature(cause))
+        );
+        assert_eq!(
+            odd_delegate.check_for_cert(&leaf, &ca.cert, &now()),
+            Err(OcspCheckError::ResponderSignature(cause))
+        );
+        let staple = |response: crate::x509::OcspResponse| Some(response.to_der().to_vec());
+        let sound = leaf.to_der().to_vec();
+        for (chain, staple, expected) in [
+            (
+                odd_leaf,
+                None,
+                refused(Reason::InvalidSignature(Some(cause))),
+            ),
+            (
+                sound.clone(),
+                staple(odd_response),
+                unreliable(OcspCheckError::InvalidSignature(cause), 0, 0),
+            ),
+            (
+                sound,
+                staple(odd_delegate),
+                unreliable(OcspCheckError::ResponderSignature(cause), 0, 0),
+            ),
+        ] {
+            let server = server(vec![chain], &key, vec![staple]);
+            let error = verdict(&roots, &server).unwrap_err();
+            assert_eq!(error, expected);
+            // The cause is at the end of what is printed, whichever of the two it is.
+            let said = alloc::format!("{}", crate::WithCauses(&error));
+            let cause = alloc::format!("{}", crate::WithCauses(&cause));
+            assert!(said.ends_with(&cause), "{said}");
+        }
+    }
+}
+
 /// The response names its signer (RFC 6960 section 4.2.2.3), by its name or by its
 /// key. It is looked for wherever it stands, and where several answer to the name,
 /// as a renewed responder and its predecessor do, one that holds is enough.
@@ -627,15 +715,15 @@ fn a_response_is_judged_by_whoever_it_names() {
             "signed by somebody else",
             good().delegated_responder_cert(der(&new)),
             &old_key,
-            refused(OcspCheckError::InvalidSignature),
-            refused(OcspCheckError::InvalidSignature),
+            refused(OcspCheckError::InvalidSignature(WRONG_KEY)),
+            refused(OcspCheckError::InvalidSignature(WRONG_KEY)),
         ),
         (
             "embedded and not named",
             good().embed(der(&new)),
             &new_key,
-            refused(OcspCheckError::InvalidSignature),
-            refused(OcspCheckError::InvalidSignature),
+            refused(OcspCheckError::InvalidSignature(WRONG_KEY)),
+            refused(OcspCheckError::InvalidSignature(WRONG_KEY)),
         ),
     ] {
         let response = builder.sign(&CertSigner::Ecdsa(signer)).unwrap();

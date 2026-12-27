@@ -216,11 +216,15 @@ fn compare_limbo() {
         );
     }
     use CertificateReason::{ForbiddenKeyUsage, InvalidSignature};
+    let wrong = straumr_tls::x509::Error::MlDsa(straumr_crypto::mldsa::Error::Verification);
     let mut mldsa = BTreeMap::from([
         ("rfc9881::ml-dsa-44", None),
         ("rfc9881::ml-dsa-65", None),
         ("rfc9881::ml-dsa-87", None),
-        ("rfc9881::ml-dsa-44-bad-signature", Some(InvalidSignature)),
+        (
+            "rfc9881::ml-dsa-44-bad-signature",
+            Some(InvalidSignature(Some(wrong))),
+        ),
         (
             "rfc9881::ml-dsa-44-key-encipherment",
             Some(ForbiddenKeyUsage(KeyUsageBit::KeyEncipherment)),

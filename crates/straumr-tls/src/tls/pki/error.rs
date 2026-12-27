@@ -90,7 +90,9 @@ pub enum CertificateReason {
     /// a local trust anchor, even if the peer sent that too, or an issuer that
     /// Windows or macOS had from elsewhere.
     P256Issuer,
-    /// It has a critical extension that this crate does not know.
+    /// It has a critical extension that this crate does not know or cannot process where the
+    /// certificate stands, or `certificatePolicies` that are critical and have a qualifier
+    /// that it does not know. The certificate need not have a defect.
     UnsupportedCritical(UnsupportedExtension),
     /// The peer sent a certificate with the name of the issuer looked for, and
     /// that one cannot be used, for the reason given. The position is its own.
@@ -127,13 +129,17 @@ pub enum CertificateReason {
     Distrusted,
     /// CRLs name its issuer, and none of them can be used.
     RevocationUndetermined,
-    /// Its signature algorithm is unknown, or cannot be used with the key of
-    /// the issuer that was tried.
+    /// Its signature algorithm is unknown, or there is no way to check it with the key of
+    /// the issuer that was tried, such as an ML-DSA key of another parameter set. A key of
+    /// another kind can also be [`InvalidSignature`](Self::InvalidSignature).
     UnsupportedAlgorithm,
     /// Its signature algorithm is not one the signature policy allows.
     DisallowedAlgorithm,
-    /// Its signature does not verify with the key of the issuer that was tried.
-    InvalidSignature,
+    /// The signature on it does not verify. Where this crate has checked it, that is with the
+    /// key of the issuer that was tried, and the cause has what the verification
+    /// found. Not every algorithm tells a malformed signature from one by another key or over
+    /// other data. A system or another verifier may give no cause.
+    InvalidSignature(Option<crate::x509::Error>),
     /// It is outside its validity period: expired, or not valid yet.
     Expired,
     /// An OCSP response stapled on it does not vouch for it.
@@ -237,7 +243,7 @@ impl core::fmt::Display for CertificateReason {
             Self::DisallowedAlgorithm => {
                 "the signature algorithm is not allowed by the signature policy"
             }
-            Self::InvalidSignature => "the signature does not verify",
+            Self::InvalidSignature(_) => "the signature on the certificate does not verify",
             Self::Expired => "the certificate has expired or is not yet valid",
             Self::OcspResponse(_) => "a stapled OCSP response does not vouch for the certificate",
             Self::Revoked => "the certificate is revoked",
@@ -258,7 +264,7 @@ impl core::fmt::Display for CertificateReason {
 impl core::error::Error for CertificateReason {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            Self::Malformed(Some(cause)) => Some(cause),
+            Self::Malformed(Some(cause)) | Self::InvalidSignature(Some(cause)) => Some(cause),
             Self::RejectedIssuerCandidate(reason) => Some(&**reason),
             Self::OcspResponse(refusal) => Some(refusal),
             Self::StapledCrl(refusal) => Some(refusal),
@@ -276,7 +282,7 @@ impl CertificateReason {
     fn severity(&self) -> u8 {
         match self {
             Self::UnknownIssuer => 0,
-            Self::InvalidSignature
+            Self::InvalidSignature(_)
             | Self::ExactAnchorRequired
             | Self::RejectedIssuerCandidate(_) => 1,
             Self::SelfSigned => 2,
@@ -364,7 +370,7 @@ impl CertificateReason {
             Self::RevocationUndetermined => Cause::RevocationUndetermined,
             Self::UnsupportedAlgorithm => Cause::UnsupportedAlgorithm,
             Self::DisallowedAlgorithm => Cause::DisallowedAlgorithm,
-            Self::InvalidSignature => Cause::InvalidSignature,
+            Self::InvalidSignature(_) => Cause::InvalidSignature,
             Self::Expired => Cause::Expired,
             Self::OcspResponse(_) => Cause::OcspResponse,
             Self::Revoked => Cause::Revoked,
@@ -396,8 +402,9 @@ impl From<OcspCheckError> for CertificateReason {
 /// What a check of one certificate's signature under one key found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SignatureFault {
+    /// Nothing was checked.
     Refused(SignatureRefusal),
-    Invalid,
+    Invalid(crate::x509::Error),
 }
 
 /// A reason with the evidence for it. Whatever check finds the fault says which
@@ -459,7 +466,8 @@ impl Fault {
 pub enum StoreError {
     /// The trust anchor is no certificate this crate can read.
     Certificate(crate::x509::Error),
-    /// The trust anchor has a critical extension that this crate does not know.
+    /// The trust anchor has a critical extension that this crate does not know, or does not
+    /// process on a trust anchor.
     UnsupportedCritical(UnsupportedExtension),
     /// The trust anchor asserts a key usage that its kind of key cannot have.
     ForbiddenKeyUsage(KeyUsageBit),
@@ -499,7 +507,7 @@ mod tests {
         use CertificateReason::*;
         for pair in [
             UnknownIssuer,
-            InvalidSignature,
+            InvalidSignature(None),
             SelfSigned,
             Distrusted,
             Expired,
@@ -532,7 +540,7 @@ mod tests {
         let expired = || Box::new(Expired);
         let candidate = Fault::at(RejectedIssuerCandidate(expired()), 1);
         let mut kept = candidate.clone();
-        kept.remember(Fault::at(InvalidSignature, 0));
+        kept.remember(Fault::at(InvalidSignature(None), 0));
         assert_eq!(kept, candidate);
         kept.remember(Fault::at(Purpose, 0));
         assert_eq!(kept.reason, Purpose);

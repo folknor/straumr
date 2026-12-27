@@ -486,14 +486,17 @@ pub enum OcspCheckError {
     SignaturePolicy,
     /// The signature verification budget ran out.
     SignatureLimit,
-    InvalidSignature,
+    /// The signature of the response does not verify with the key of the signer that was tried.
+    InvalidSignature(Error),
     /// The response names a signer that is neither the issuer nor among the
     /// certificates it came with.
     ResponderId,
     ResponderIssuer,
     ResponderKeyUsage,
     ResponderCa,
-    ResponderSignature,
+    /// The signature on the certificate of the responder does not verify with the key of the
+    /// issuer.
+    ResponderSignature(Error),
     ResponderPurpose,
     ResponderCriticalExtension(UnsupportedExtension),
     ResponderValidity,
@@ -522,7 +525,7 @@ impl From<Unverified> for OcspCheckError {
     fn from(error: Unverified) -> Self {
         match error {
             Unverified::Unchecked(error) => error.into(),
-            Unverified::Failed(_) => Self::InvalidSignature,
+            Unverified::Failed(cause) => Self::InvalidSignature(cause),
         }
     }
 }
@@ -533,12 +536,14 @@ impl core::fmt::Display for OcspCheckError {
             Self::X509(_) => "a certificate, key or algorithm for the OCSP check cannot be used",
             Self::SignaturePolicy => "OCSP signature outside policy",
             Self::SignatureLimit => "OCSP signature verification limit exceeded",
-            Self::InvalidSignature => "invalid OCSP response signature",
+            Self::InvalidSignature(_) => "the signature of the OCSP response does not verify",
             Self::ResponderId => "nobody known has the name the OCSP response gives its signer",
             Self::ResponderIssuer => "wrong OCSP responder issuer",
             Self::ResponderKeyUsage => "invalid OCSP responder key usage",
             Self::ResponderCa => "OCSP responder has CA authority",
-            Self::ResponderSignature => "invalid responder certificate signature",
+            Self::ResponderSignature(_) => {
+                "the signature on the certificate of the OCSP responder does not verify"
+            }
             Self::ResponderPurpose => "missing OCSP signing purpose",
             Self::ResponderCriticalExtension(_) => "unsupported critical responder extension",
             Self::ResponderValidity => "responder outside validity period",
@@ -557,7 +562,10 @@ impl core::fmt::Display for OcspCheckError {
 impl core::error::Error for OcspCheckError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            Self::X509(error) | Self::InvalidNonce(error) => Some(error),
+            Self::X509(error)
+            | Self::InvalidSignature(error)
+            | Self::ResponderSignature(error)
+            | Self::InvalidNonce(error) => Some(error),
             _ => None,
         }
     }
@@ -3596,7 +3604,9 @@ mod tests {
         let bad = OcspResponse::from_der(der).unwrap();
         assert_eq!(
             bad.check_for_cert(&leaf, &issuer, &end),
-            Err(OcspCheckError::InvalidSignature)
+            Err(OcspCheckError::InvalidSignature(Error::Rsa(
+                straumr_crypto::rsa::Error::Verification
+            )))
         );
     }
 

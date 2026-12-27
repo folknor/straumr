@@ -85,7 +85,7 @@ pub(super) fn verify_cert_against_issuer(
         .check_chain_signature(issuer_key, &cert.algorithm)
         .map_err(SignatureFault::Refused)?;
     cert.verify_signature_with(issuer_key)
-        .map_err(|_| SignatureFault::Invalid)
+        .map_err(SignatureFault::Invalid)
 }
 
 /// Whether `cert` names itself as its issuer and its own key signed it.
@@ -375,7 +375,12 @@ mod tests {
         let fields = Certificate::decode_checked(cert.to_der()).unwrap().fields;
         let judged = |key: &AnyPublicKey, policy| verify_cert_against_issuer(&fields, key, policy);
         assert_eq!(judged(&signer.public_key(), &modern), Ok(()));
-        assert_eq!(judged(&other, &modern), Err(SignatureFault::Invalid));
+        // The policy has let the pair pass, so the cause is about the two and not about it.
+        let mismatch = crate::x509::Error::UnsupportedAlgorithm;
+        assert_eq!(
+            judged(&other, &modern),
+            Err(SignatureFault::Invalid(mismatch))
+        );
         for (key, policy, refusal) in [
             (
                 &AnyPublicKey::X25519(x25519),
@@ -410,7 +415,7 @@ mod tests {
         assert_eq!(response.verify_signature_with(&other), unsupported);
         assert_eq!(
             response.verify_signature_with_policy(&other, &modern),
-            Err(OcspCheckError::InvalidSignature)
+            Err(OcspCheckError::InvalidSignature(mismatch))
         );
         assert_eq!(
             response.verify_signature_with_policy(&other, &SignaturePolicy::private()),
@@ -732,7 +737,12 @@ mod tests {
                 ChainPurpose::Server
             )
             .verify(&[bogus.to_der().to_vec()])),
-            Fault::at(Reason::InvalidSignature, 0)
+            Fault::at(
+                Reason::InvalidSignature(Some(crate::x509::Error::Rsa(
+                    straumr_crypto::rsa::Error::Verification
+                ))),
+                0
+            )
         );
     }
 

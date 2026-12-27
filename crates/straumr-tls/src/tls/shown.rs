@@ -250,6 +250,20 @@ mod tests {
             issue(("a", &middle), ("b", &p384), &ca),
         ];
         let below_mid = || leaf(("mid", &middle));
+        // Critical policies with a qualifier that nobody here knows. Peers may know it, so the
+        // certificate counts as one that can be read.
+        let foreign = Extension {
+            oid: crate::x509::oid::CERTIFICATE_POLICIES.into(),
+            critical: true,
+            value: {
+                let id = encode_oid(straumr_crypto::oid!(1, 2, 3));
+                let qualifier = encode_sequence(&[&id[..], &[5, 0]].concat());
+                let policy = encode_sequence(&[id, encode_sequence(&qualifier)].concat());
+                encode_sequence(&policy)
+            },
+        };
+        let odd = |by| issue(by, ("mid", &middle), &[ca[0].clone(), foreign.clone()]);
+        let odd_leaf = [end.clone(), vec![foreign.clone()]].concat();
         for (chain, forbidden) in [
             (vec![leaf(("old", &p256)), old.clone()], Some(0)),
             (vec![leaf(("new", &p384)), new.clone()], None),
@@ -258,6 +272,15 @@ mod tests {
             (vec![leaf(("old", &p256)), new.clone()], None),
             (vec![below_mid(), under_old.clone(), old.clone()], Some(1)),
             (vec![below_mid(), under_old.clone()], None),
+            (vec![below_mid(), odd(("old", &p256)), old.clone()], Some(1)),
+            (vec![below_mid(), odd(("new", &p384)), new.clone()], None),
+            (
+                vec![
+                    issue(("old", &p256), ("leaf", &key), &odd_leaf),
+                    old.clone(),
+                ],
+                Some(0),
+            ),
             // One way is enough, in any order.
             (
                 vec![

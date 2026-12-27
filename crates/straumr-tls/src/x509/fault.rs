@@ -70,7 +70,6 @@ described! {
         EmptyPolicies = "the certificatePolicies are an empty list",
         DuplicatePolicy = "the certificatePolicies have a policy twice",
         EmptyQualifiers = "a policy in the certificatePolicies has an empty list of qualifiers",
-        CriticalQualifier = "the certificatePolicies are critical and have an unknown qualifier",
         EmptyPolicyMappings = "the policyMappings are an empty list",
         MappedFromAnyPolicy = "the policyMappings have anyPolicy as an issuerDomainPolicy",
         MappedToAnyPolicy = "the policyMappings have anyPolicy as a subjectDomainPolicy",

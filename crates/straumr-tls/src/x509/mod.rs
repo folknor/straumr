@@ -177,7 +177,9 @@ impl core::fmt::Display for Error {
             Error::Ec(_) => f.write_str("an elliptic curve key or signature cannot be used"),
             Error::Rsa(_) => f.write_str("an RSA key or signature cannot be used"),
             Error::MlDsa(_) => f.write_str("an ML-DSA key or signature cannot be used"),
-            Error::UnsupportedAlgorithm => f.write_str("unsupported X.509 algorithm"),
+            Error::UnsupportedAlgorithm => f.write_str(
+                "the algorithm or the kind of key is not supported, or the two do not go together",
+            ),
             Error::DisallowedAlgorithm => {
                 f.write_str("the signature policy does not permit the signature algorithm")
             }
@@ -215,7 +217,8 @@ mod mldsa_tests;
 #[cfg(test)]
 mod structure_tests;
 
-/// The extension a certificate, a CRL or an OCSP response was refused for. It
+/// The extension a certificate, a CRL or an OCSP response was refused for. This crate cannot
+/// process it where it stands, or cannot process something in it. It
 /// is always a critical one, but for a CRL: [`CrlError`] says which others that is refused
 /// for. Inspect its identifier explicitly: peer-supplied identifiers are excluded
 /// from diagnostic formatting.
@@ -262,12 +265,18 @@ impl cert::CaRole {
         }
     }
 
+    /// Refuses a critical extension that cannot be processed: one that nobody here knows, or
+    /// not in this role, or `certificatePolicies` with a qualifier that nobody here knows. RFC
+    /// 5280 §4.2 and §4.2.1.4 ask this of whoever relies on the certificate. It says nothing
+    /// against the certificate, so a strict reader lets it pass, and whoever goes on to trust
+    /// one has to come here.
     pub(crate) fn check_critical_extensions(
         self,
         cert: &cert::CertFields<'_>,
     ) -> Result<(), UnsupportedExtension> {
         for &id in &cert.critical {
-            if !self.recognizes_critical(id) {
+            let foreign = id == oid::CERTIFICATE_POLICIES && cert.policies.foreign_qualifier;
+            if foreign || !self.recognizes_critical(id) {
                 return Err(id.into());
             }
         }

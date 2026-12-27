@@ -899,7 +899,7 @@ impl Verifier<'_> {
                 failure.reason,
                 CertificateReason::UnknownIssuer
                     | CertificateReason::RejectedIssuerCandidate(_)
-                    | CertificateReason::InvalidSignature
+                    | CertificateReason::InvalidSignature(_)
                     | CertificateReason::ExactAnchorRequired
             )
             && !self
@@ -1114,7 +1114,9 @@ impl Verifier<'_> {
                 SignatureFault::Refused(SignatureRefusal::DisallowedAlgorithm) => {
                     Fault::at(Reason::DisallowedAlgorithm, child.index)
                 }
-                SignatureFault::Invalid => Fault::at(Reason::InvalidSignature, child.index),
+                SignatureFault::Invalid(cause) => {
+                    Fault::at(Reason::InvalidSignature(Some(cause)), child.index)
+                }
             })?;
         check_revocation(
             &child.cert,
@@ -1429,16 +1431,25 @@ mod tests {
                 .unwrap(),
         );
         let cert = Certificate::decode_checked(cert.to_der()).unwrap().fields;
-        let policy = SignaturePolicy::empty();
-        let mut work = Work::new(Judgement::begin());
-        for _ in 0..2 {
-            assert_eq!(
-                work.signature(0, &cert, &key, &policy),
-                Ok(Err(SignatureFault::Refused(
-                    SignatureRefusal::DisallowedAlgorithm
-                )))
-            );
-            assert_eq!(work.signatures.remaining, VERIFY_LIMITS.signatures - 1);
+        let stranger = IssuerKey::new(AnyPublicKey::Rsa(rsa_test_key_b().public_key().clone()));
+        let wrong = crate::x509::Error::Rsa(straumr_crypto::rsa::Error::Verification);
+        for (key, policy, fault) in [
+            (
+                &key,
+                SignaturePolicy::empty(),
+                SignatureFault::Refused(SignatureRefusal::DisallowedAlgorithm),
+            ),
+            (
+                &stranger,
+                SignaturePolicy::modern(),
+                SignatureFault::Invalid(wrong),
+            ),
+        ] {
+            let mut work = Work::new(Judgement::begin());
+            for _ in 0..2 {
+                assert_eq!(work.signature(0, &cert, key, &policy), Ok(Err(fault)));
+                assert_eq!(work.signatures.remaining, VERIFY_LIMITS.signatures - 1);
+            }
         }
     }
 

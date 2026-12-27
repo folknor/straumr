@@ -439,6 +439,20 @@ mod tests {
             (CertificateReason::Expired, 1),
             (CertificateReason::Malformed(None), 1),
             (CertificateReason::Malformed(Some(malformed())), 3),
+            (CertificateReason::InvalidSignature(None), 1),
+            // Of a key of another kind than the signature.
+            (
+                CertificateReason::InvalidSignature(Some(crate::x509::Error::UnsupportedAlgorithm)),
+                2,
+            ),
+            (
+                CertificateReason::OcspResponse(OcspRefusal::Check(
+                    OcspCheckError::ResponderSignature(crate::x509::Error::Rsa(
+                        straumr_crypto::rsa::Error::Verification,
+                    )),
+                )),
+                5,
+            ),
             (
                 CertificateReason::RejectedIssuerCandidate(CertificateReason::Expired.into()),
                 2,

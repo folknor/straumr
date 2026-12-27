@@ -10,8 +10,9 @@
 //! tree without duplicating certificate or OID contents.
 //!
 //! Scope / simplifications relative to the full RFC algorithm:
-//!   * Policy qualifiers are not surfaced (the parser discards them, and refuses
-//!     one that RFC 5280 does not define in a critical extension); the tree
+//!   * Policy qualifiers are not surfaced (the parser discards them, and
+//!     `CaRole::check_critical_extensions` refuses one that RFC 5280 does not
+//!     define in a critical extension); the tree
 //!     carries policy OIDs and their expected-policy sets, which is all that
 //!     the "is the tree non-empty for the required policies" decision needs.
 //!   * `anyPolicy` qualifiers and the special qualifier-propagation rules are
@@ -680,6 +681,7 @@ mod tests {
         let upper = Policies {
             oids: vec![POLICY_A.clone()],
             mappings: vec![],
+            foreign_qualifier: false,
             limits: PolicyLimits {
                 explicit: Some(2),
                 mapping: Some(1),
@@ -689,11 +691,13 @@ mod tests {
         let mut rekey = Policies {
             oids: vec![PolicyOid::ANY],
             mappings: vec![],
+            foreign_qualifier: false,
             limits: PolicyLimits::default(),
         };
         let absent = Policies {
             oids: vec![],
             mappings: vec![],
+            foreign_qualifier: false,
             limits: PolicyLimits::default(),
         };
         let opts = PolicyOptions::none();
@@ -752,40 +756,95 @@ mod tests {
         let plain = extension::certificate_policies(&[POLICY_A]).unwrap();
         let cps = straumr_crypto::oid!(1, 3, 6, 1, 5, 5, 7, 2, 1);
         let unknown = straumr_crypto::oid!(1, 2, 3, 4);
-        let malformed = crate::x509::Error::Malformed(crate::x509::Fault::CriticalQualifier);
-        let no_string = crate::x509::Error::Der(straumr_crypto::der::Error::Malformed);
+        let id = crate::x509::oid::CERTIFICATE_POLICIES;
+        let unsupported = Reason::UnsupportedCritical(id.into());
+        let no_tag = crate::x509::Error::Der(straumr_crypto::der::Error::Malformed);
+        let no_tag = Reason::Malformed(Some(no_tag));
         let [.., long] = crate::x509::oid::of_any_size();
         for (qualifier, value, critical, refused) in [
             (cps, &uri[..], true, None),
             (long.as_oid(), &uri, false, None),
-            (long.as_oid(), &uri, true, Some(malformed)),
+            (long.as_oid(), &uri, true, Some(&unsupported)),
             (unknown, &uri, false, None),
-            (unknown, &uri, true, Some(malformed)),
+            (unknown, &uri, true, Some(&unsupported)),
             (unknown, &high, false, None),
-            (unknown, &high, true, Some(malformed)),
-            // A pointer to a practice statement is a string.
-            (cps, &high, false, Some(no_string)),
+            (unknown, &high, true, Some(&unsupported)),
+            // No type of a known one has such a tag.
+            (cps, &high, false, Some(&no_tag)),
+            (cps, &high, true, Some(&no_tag)),
         ] {
             let odd = policies(qualifier, value, critical);
-            let reason = || Reason::Malformed(refused);
-            for (issuer, leaf, fault) in [
-                (&plain, &odd, Fault::at(reason(), 0)),
-                (
-                    &odd,
-                    &plain,
-                    Fault::at(Reason::RejectedIssuerCandidate(reason().into()), 1),
-                ),
-            ] {
+            let at_leaf = refused.map(|reason| Fault::at(reason.clone(), 0));
+            let at_issuer = refused
+                .map(|reason| Fault::at(Reason::RejectedIssuerCandidate(reason.clone().into()), 1));
+            for (issuer, leaf, fault) in [(&plain, &odd, at_leaf), (&odd, &plain, at_issuer)] {
                 let (store, chain) =
                     build_chain(core::slice::from_ref(issuer), core::slice::from_ref(leaf));
                 let verdict = verify(&store, &chain, &PolicyOptions::require(&[POLICY_A]));
-                if refused.is_none() {
+                let Some(fault) = fault else {
                     assert_eq!(verdict, Ok(()));
-                } else {
-                    let error = verdict.unwrap_err();
-                    assert_eq!(error.alert(), AlertDescription::BadCertificate);
-                    assert_eq!(why_err(error), fault);
-                }
+                    continue;
+                };
+                let error = verdict.unwrap_err();
+                assert_eq!(error.alert(), AlertDescription::BadCertificate);
+                assert_eq!(why_err(error), fault);
+            }
+        }
+
+        // The first that cannot be processed is told, in the order of the certificate, and what
+        // is wrong with an extension behind comes before either.
+        let odd = policies(unknown, &high, true);
+        let private = Extension {
+            oid: straumr_crypto::oid!(1, 2, 3, 5).into(),
+            critical: true,
+            value: vec![5, 0],
+        };
+        let empty = Extension {
+            oid: crate::x509::oid::POLICY_CONSTRAINTS.into(),
+            critical: true,
+            value: encode_sequence(&[]),
+        };
+        let fault = crate::x509::Fault::EmptyPolicyConstraints;
+        for (extensions, reason) in [
+            (
+                [private.clone(), odd.clone()],
+                Reason::UnsupportedCritical(private.oid.as_oid().into()),
+            ),
+            ([odd.clone(), private], unsupported.clone()),
+            (
+                [odd, empty],
+                Reason::Malformed(Some(crate::x509::Error::Malformed(fault))),
+            ),
+        ] {
+            let (store, chain) = build_chain(&[], &extensions);
+            let verdict = verify(&store, &chain, &PolicyOptions::none());
+            assert_eq!(why(verdict), Fault::at(reason, 0));
+        }
+
+        // No strict reader calls such a certificate malformed, so each that goes on to trust
+        // one has to refuse it by itself.
+        use crate::tls::{ReferenceName, StoreError, config::NameCheck, pki::platform_leaf};
+        let name = ReferenceName::parse("leaf.example").unwrap();
+        for critical in [false, true] {
+            let odd = policies(unknown, &high, critical);
+            let (_, chain) = build_chain(&[], core::slice::from_ref(&odd));
+            let leaf = Certificate::parse_der(&chain[0]).unwrap();
+            assert_eq!(
+                leaf.certificate_policies(),
+                Ok(Some(vec![POLICY_A.clone()]))
+            );
+            for check in [NameCheck::Required, NameCheck::Exempt] {
+                let refused = platform_leaf(&chain[0], &name, check, false).err();
+                assert_eq!(
+                    refused.map(|e| e.reason().clone()),
+                    critical.then(|| unsupported.clone())
+                );
+            }
+            // An anchor does not process the policies at all if they are critical.
+            for odd in [&odd, &policies(cps, &uri, critical)] {
+                let added = RootCertStore::new().add_der(anchor_with(core::slice::from_ref(odd)));
+                let refused = critical.then(|| StoreError::UnsupportedCritical(id.into()));
+                assert_eq!(added.err(), refused);
             }
         }
     }
@@ -1011,6 +1070,7 @@ mod tests {
                 (POLICY_B.clone(), POLICY_C.clone()),
                 (POLICY_A.clone(), POLICY_C.clone()),
             ],
+            foreign_qualifier: false,
             limits: PolicyLimits::default(),
         };
         let state = |cap| PolicyState::new(&opts, PolicyLimits::default(), cap).unwrap();

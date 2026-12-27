@@ -180,6 +180,9 @@ pub(crate) struct PolicyLimits {
 #[derive(Debug, Default)]
 pub(crate) struct Policies {
     pub oids: Vec<PolicyOid>,
+    /// Whether there is a qualifier that RFC 5280 does not define. What it means is not
+    /// known here, which matters where the extension is critical.
+    pub foreign_qualifier: bool,
     pub mappings: Vec<(PolicyOid, PolicyOid)>,
     pub limits: PolicyLimits,
 }
@@ -276,7 +279,10 @@ impl<'a> Contents<'a> {
             oid::EXT_KEY_USAGE => self.eku = parse_extended_key_usages(value)?,
             oid::NAME_CONSTRAINTS => self.names = Some(parse_name_constraints(value)?),
             oid::CERTIFICATE_POLICIES => {
-                self.policies.oids = parse_certificate_policies(value, critical)?;
+                PolicyList {
+                    oids: self.policies.oids,
+                    foreign_qualifier: self.policies.foreign_qualifier,
+                } = parse_certificate_policies(value)?;
             }
             oid::POLICY_MAPPINGS => self.policies.mappings = parse_policy_mappings(value)?,
             oid::POLICY_CONSTRAINTS => {

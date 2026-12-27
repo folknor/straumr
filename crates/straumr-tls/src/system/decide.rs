@@ -147,7 +147,7 @@ pub(super) fn refusal(code: u32) -> CertificateError {
         code::WRONG_USAGE | code::WRONG_PURPOSE => (Reason::Purpose, Alert::UnsupportedCertificate),
         code::NAME_MISMATCH => (Reason::NameMismatch, Alert::BadCertificate),
         code::EXPLICIT_DISTRUST => (Reason::Distrusted, Alert::BadCertificate),
-        code::BAD_SIGNATURE => (Reason::InvalidSignature, Alert::BadCertificate),
+        code::BAD_SIGNATURE => (Reason::InvalidSignature(None), Alert::BadCertificate),
         code::INVALID_NAME | code::BASIC_CONSTRAINTS => (other, Alert::BadCertificate),
         _ => (other, Alert::CertificateUnknown),
     };

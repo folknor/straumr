@@ -105,14 +105,14 @@ fn of_check(error: &OcspCheckError) -> StapleRejection {
         OcspCheckError::SignaturePolicy
         | OcspCheckError::SignatureLimit
         | OcspCheckError::X509(Error::UnsupportedAlgorithm) => StapleRejection::Algorithm,
-        OcspCheckError::InvalidSignature => StapleRejection::Signature,
+        OcspCheckError::InvalidSignature(_) => StapleRejection::Signature,
         // What is left to read once there is a pair are the certificates in the response.
         OcspCheckError::X509(_)
         | OcspCheckError::ResponderId
         | OcspCheckError::ResponderIssuer
         | OcspCheckError::ResponderKeyUsage
         | OcspCheckError::ResponderCa
-        | OcspCheckError::ResponderSignature
+        | OcspCheckError::ResponderSignature(_)
         | OcspCheckError::ResponderPurpose
         | OcspCheckError::ResponderCriticalExtension(_)
         | OcspCheckError::ResponderValidity => StapleRejection::Signer,
