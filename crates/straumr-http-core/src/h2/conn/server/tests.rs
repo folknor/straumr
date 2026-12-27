@@ -2860,7 +2860,67 @@ fn a_request_over_a_limit_of_http1_has_the_error_that_it_has_there() {
     }
 }
 
-/// The next event, which has to be of an oversized request.
+/// The target of a `CONNECT` is its authority, and that of an extended one its path,
+/// which has a `GET` before it in HTTP/1.1. It counts as such also if there was no
+/// room for it, or none for the `:protocol` that tells the two apart.
+#[test]
+fn the_target_of_an_oversized_connect_is_known() {
+    const LINE: usize = 64;
+    let limits = Limits::new().try_with_max_start_line(LINE).unwrap();
+    let line = (fields::refusal(limits.over_start_line()), 414);
+    let list = |n| (Rejection::OverLimit(OverLimit::header_list(n)), 431);
+    let plain = LINE - "CONNECT  HTTP/1.1\r\n".len();
+    let extended = LINE - "GET  HTTP/1.1\r\n".len();
+    // The size of the list, the length of the authority, that of the path of an
+    // extended one.
+    for (size, authority, path, (want, status)) in [
+        (50, plain, None, list(50)),
+        (50, plain + 1, None, line),
+        (100, 4000, None, line),
+        // The protocol is lost with the path.
+        (100, 1, Some(extended), list(100)),
+        (100, 1, Some(extended + 1), line),
+        // The authority is stored, and is not the target.
+        (200, 100, Some(1), list(200)),
+        // Nor is it if it was lost.
+        (50, 100, Some(1), list(50)),
+        (50, 100, Some(extended + 1), line),
+    ] {
+        for extended_allowed in [true, false] {
+            let config = Config::new()
+                .request_limits(limits)
+                .connect_protocol(extended_allowed)
+                .try_max_header_list_size(size)
+                .unwrap();
+            let (mut conn, _) = open(config);
+            let authority = match path {
+                // It has to have a port.
+                None => format!("{}:443", "h".repeat(authority - 4)),
+                Some(_) => "h".repeat(authority),
+            };
+            let target = path.map(|n| format!("/{}", "p".repeat(n - 1)));
+            let mut all: Vec<(&[u8], &[u8])> = vec![
+                (b":method", b"CONNECT"),
+                (b":authority", authority.as_bytes()),
+            ];
+            if let Some(target) = &target {
+                all.extend([
+                    (&b":scheme"[..], &b"https"[..]),
+                    (b":path", target.as_bytes()),
+                    (b":protocol", b"websocket"),
+                ]);
+            }
+            let wire = Client::bare().headers(1, &all, false).take();
+            assert_eq!(conn.feed(&wire), wire.len());
+            let head = oversized(&mut conn);
+            let case = (size, authority.len(), path);
+            assert_eq!(head.reason(), want, "{case:?}");
+            assert_eq!(head.error().status().as_u16(), status, "{case:?}");
+            assert_eq!(head.method(), Some(&Method::CONNECT));
+        }
+    }
+}
+
 /// The limits are exactly what each request takes in HTTP/1.1, and the size of the
 /// list is left to follow from them. It has room, and with a byte or a field less it
 /// is the limit of HTTP/1.1 that refuses.
@@ -2938,6 +2998,7 @@ fn a_request_that_fits_the_limits_of_http1_fits_the_list() {
     }
 }
 
+/// The next event, which has to be of an oversized request.
 fn oversized(conn: &mut ServerConn) -> OversizedHead {
     match conn.poll() {
         Ok(Some(Event::Request {

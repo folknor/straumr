@@ -181,7 +181,8 @@ impl Decoder {
             let remaining = list.budget().saturating_sub(list.size());
             let table_limit = if index_it { self.table.max() } else { 0 };
             let limit = remaining.max(table_limit).saturating_sub(FIELD_OVERHEAD);
-            // Enough to recognise a lost `:method` or `:path`, whatever is left.
+            // Enough to recognise a lost field that the list remembers something of,
+            // whatever is left.
             let name_room = limit.max(NAME_ROOM);
             let (name, name_len) = if name_index == 0 {
                 self.string(block, &mut pos, name_room)?
@@ -284,6 +285,7 @@ fn resolve<'a>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::Measured;
     use super::*;
 
     #[test]
@@ -326,9 +328,9 @@ mod tests {
         let mut decoder = Decoder::new(4096);
         let mut list = HeaderList::new(32);
         // Never indexed. Each zero byte sequence of 40 bits decodes to eight '0's.
-        let mut block = vec![0x10, 0x85, 0, 0, 0, 0, 0, 0x81, 0x1f];
+        let mut block = [&[0x10, 0x8f][..], &[0; 15], &[0x81, 0x1f]].concat();
         decoder.decode(&block, &mut list).unwrap();
-        assert_eq!(list.size(), 41);
+        assert_eq!(list.size(), 57);
         assert!(list.is_oversized());
         // No more than it takes to recognise a name.
         assert!(decoder.scratch.capacity() < 2 * NAME_ROOM);
@@ -336,12 +338,10 @@ mod tests {
         assert_eq!(decoder.decode(&block, &mut list), Err(HpackError::Huffman));
     }
 
-    /// What there was no room for is recognised in whatever form it comes, and
-    /// takes no more room in the table than that has.
-    #[test]
-    fn the_first_method_and_path_are_known_without_room_for_them() {
-        let string = |text: &[u8], huffman: bool, out: &mut Vec<u8>| {
-            if huffman {
+    /// A literal for the table, its name by an index or spelled out.
+    fn literal(index: Option<u8>, name: &[u8], value: &[u8], coded: bool) -> Vec<u8> {
+        let string = |text: &[u8], out: &mut Vec<u8>| {
+            if coded {
                 int::encode(huffman::encoded_len(text), 7, 0x80, out);
                 huffman::encode(text, out);
             } else {
@@ -349,26 +349,34 @@ mod tests {
                 out.extend_from_slice(text);
             }
         };
-        // The name by its index in the static table, or spelled out.
-        let field = |index: Option<u8>, name: &[u8], value: &[u8], coded: bool| {
-            let mut out = Vec::new();
-            match index {
-                Some(index) => out.push(0x40 | index),
-                None => {
-                    out.push(0x40);
-                    string(name, coded, &mut out);
-                }
-            }
-            string(value, coded, &mut out);
-            out
-        };
+        let mut out = vec![0x40 | index.unwrap_or(0)];
+        if index.is_none() {
+            string(name, &mut out);
+        }
+        string(value, &mut out);
+        out
+    }
+
+    /// The lengths of the path, the authority and the protocol.
+    fn lengths(list: &HeaderList) -> [Option<usize>; 3] {
+        [Measured::Path, Measured::Authority, Measured::Protocol].map(|which| list.len_of(which))
+    }
+
+    /// What there was no room for is recognised in whatever form it comes, and
+    /// takes no more room in the table than that has.
+    #[test]
+    fn the_first_of_each_is_known_without_room_for_it() {
         let long = [b'M'; METHOD_ROOM + 1];
         for index in [true, false] {
             for coded in [true, false] {
-                // Neither the list nor the table takes anything.
+                // The list takes nothing, and the table nothing or everything.
                 for table in [0, 4096] {
-                    let method = |value| field(index.then_some(2), b":method", value, coded);
-                    let path = field(index.then_some(4), b":path", &[b'/'; 500], coded);
+                    let method = |value| literal(index.then_some(2), b":method", value, coded);
+                    let path = |n| literal(index.then_some(4), b":path", &vec![b'/'; n], coded);
+                    let host =
+                        |n| literal(index.then_some(1), b":authority", &vec![b'h'; n], coded);
+                    // Not in the static table.
+                    let protocol = |n| literal(None, b":protocol", &vec![b'p'; n], coded);
                     for (first, bytes) in [
                         (&b"HEAD"[..], Some(&b"HEAD"[..])),
                         (&b"G T"[..], Some(&b"G T"[..])),
@@ -376,27 +384,89 @@ mod tests {
                         // It is known to be there, so the next one is not the first.
                         (&long[..], None),
                     ] {
-                        let block = [method(first), path.clone(), method(b"GET")].concat();
+                        let block = [
+                            method(first),
+                            path(500),
+                            host(300),
+                            // An empty one is one too.
+                            protocol(0),
+                            method(b"GET"),
+                            path(1),
+                            host(1),
+                            protocol(1),
+                        ]
+                        .concat();
                         let mut decoder = Decoder::new(table);
                         let mut list = HeaderList::new(0);
                         decoder.decode(&block, &mut list).unwrap();
                         assert!(list.is_oversized() && list.is_empty());
                         let found = list.method().unwrap();
                         assert_eq!((found.len, found.bytes), (first.len(), bytes));
-                        assert_eq!(list.path_len(), Some(500));
+                        assert_eq!(lengths(&list), [Some(500), Some(300), Some(0)]);
                         let held = if table == 0 {
                             0
                         } else {
-                            let fields = [first.len() + 7, 500 + 5, 3 + 7];
-                            fields.map(|n| n + FIELD_OVERHEAD).iter().sum()
+                            let first = [first.len() + 7, 500 + 5, 300 + 10, 9];
+                            let second = [3 + 7, 1 + 5, 1 + 10, 1 + 9];
+                            let fields = [first, second].concat();
+                            fields.iter().map(|n| n + FIELD_OVERHEAD).sum()
                         };
                         assert_eq!(decoder.table_size(), held);
                         // The next section knows nothing of it.
                         decoder.decode(b"", &mut list).unwrap();
-                        assert!(list.method().is_none() && list.path_len().is_none());
+                        assert!(list.method().is_none());
+                        assert_eq!(lengths(&list), [None; 3]);
                     }
                 }
             }
+        }
+    }
+
+    /// One that was stored came first, however long one after it is.
+    #[test]
+    fn a_stored_field_is_before_a_lost_one_of_its_name() {
+        let mut list = HeaderList::new(10 + 5 + FIELD_OVERHEAD);
+        let host = |n| literal(None, b":authority", &vec![b'h'; n], false);
+        let block = [host(5), host(54)].concat();
+        Decoder::new(0).decode(&block, &mut list).unwrap();
+        assert_eq!((list.len(), list.is_oversized()), (1, true));
+        assert_eq!(lengths(&list), [None, Some(5), None]);
+    }
+
+    /// A name that starts like one that is known is another one, also if the rest of
+    /// it was not kept.
+    #[test]
+    fn a_longer_name_is_not_taken_for_a_known_one() {
+        for name in [&b":authorityx"[..], b":protocolx", b":pathx", b":methodx"] {
+            for coded in [true, false] {
+                let mut list = HeaderList::new(0);
+                let block = literal(None, name, &[b'a'; 54], coded);
+                Decoder::new(0).decode(&block, &mut list).unwrap();
+                assert_eq!(list.size(), name.len() + 54 + FIELD_OVERHEAD);
+                assert!(list.method().is_none());
+                assert_eq!(lengths(&list), [None; 3]);
+            }
+        }
+    }
+
+    /// A field from the dynamic table is known as well, or its name is, also when the
+    /// new entry pushes that one out or finds no room itself.
+    #[test]
+    fn a_lost_field_is_known_by_an_index_into_the_table() {
+        for (block, len, held) in [
+            (vec![0xbe], 1, 42),
+            (literal(Some(62), b"", b"websocket", true), 9, 50),
+            (literal(Some(62), b"", &[b'p'; 24], true), 24, 0),
+        ] {
+            let mut decoder = Decoder::new(64);
+            let mut list = HeaderList::new(0);
+            let seed = literal(None, b":protocol", b"x", false);
+            decoder.decode(&seed, &mut list).unwrap();
+            assert_eq!(decoder.table_size(), 42);
+            decoder.decode(&block, &mut list).unwrap();
+            assert!(list.is_empty());
+            assert_eq!(lengths(&list), [None, None, Some(len)]);
+            assert_eq!(decoder.table_size(), held);
         }
     }
 }

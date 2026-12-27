@@ -21,7 +21,7 @@ use crate::{
 };
 
 use super::error::{Malformed, Rejection};
-use crate::h2::hpack::{HeaderField, HeaderList};
+use crate::h2::hpack::{HeaderField, HeaderList, Measured};
 
 pub(crate) use crate::fields::is_h2_connection_specific as is_connection_specific;
 use crate::fields::is_trailer_forbidden;
@@ -152,16 +152,18 @@ pub(super) const fn refusal(error: PeerError) -> Rejection {
 }
 
 /// Which limit a head breaks whose list is over its budget `most`, as far as the
-/// request line tells: HTTP/1.1 judges that first.
+/// request line tells: HTTP/1.1 judges that first. A `CONNECT` with a `:protocol` is
+/// an extended one here even if this side does not take those. It is refused either
+/// way, and has no other form in HTTP/1.1 to be measured by.
 pub(super) fn over_budget(list: &HeaderList, limits: &Limits, most: u32) -> Rejection {
     let method = list.method();
     let connect = method.and_then(|m| m.bytes) == Some(b"CONNECT");
-    let extended = connect && list.get(":protocol").is_some();
-    let target = if connect && !extended {
-        list.get(":authority").map(<[u8]>::len)
+    let extended = connect && list.len_of(Measured::Protocol).is_some();
+    let target = list.len_of(if connect && !extended {
+        Measured::Authority
     } else {
-        list.path_len()
-    };
+        Measured::Path
+    });
     let method = if extended {
         b"GET".len()
     } else {

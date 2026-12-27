@@ -14,13 +14,14 @@
 //! each field is checked against it before its bytes are copied. A block
 //! over the budget is still decoded to the end, so the dynamic table stays
 //! in step with the peer's, but no field past the budget is in the list, and
-//! of what is lost it only remembers the start of a `:method` and the length of
-//! that and of a `:path`, which the refusal depends on. The list
+//! of what is lost it only remembers the start of the first `:method` and the
+//! length of that and of the first `:path`, `:authority` and `:protocol`, which the
+//! refusal depends on. The list
 //! reports [`is_oversized`](HeaderList::is_oversized) and the request can be
 //! refused with 414 or 431 without ending the connection. The work a block costs
 //! is linear in its length. Alongside the list and dynamic table, Huffman
 //! scratch holds at most the larger of their two budgets for one field, or a few
-//! bytes to recognise a `:method` that there was no room for.
+//! bytes to recognise one of those four that there was no room for.
 //! Allocations are reused across blocks.
 //!
 //! # Examples
@@ -190,7 +191,7 @@ impl fmt::Debug for HeaderField<'_> {
 }
 
 /// The longest name that is recognised of a field there was no room for.
-const NAME_ROOM: usize = b":method".len();
+const NAME_ROOM: usize = b":authority".len();
 /// The longest `:method` that is kept although there was no room for it. Those in
 /// the registry are shorter.
 const METHOD_ROOM: usize = 32;
@@ -207,6 +208,33 @@ struct LostMethod {
 pub(crate) struct FirstMethod<'a> {
     pub(crate) len: usize,
     pub(crate) bytes: Option<&'a [u8]>,
+}
+
+/// A pseudo-field whose length is known also if there was no room for it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Measured {
+    Path,
+    Authority,
+    Protocol,
+}
+
+/// What is remembered of the fields that were not stored: the first `:method`, and
+/// the length of the first of each that is [`Measured`].
+#[derive(Clone, Copy)]
+struct Lost {
+    method: Option<LostMethod>,
+    path: Option<usize>,
+    authority: Option<usize>,
+    protocol: Option<usize>,
+}
+
+impl Lost {
+    const NOTHING: Self = Self {
+        method: None,
+        path: None,
+        authority: None,
+        protocol: None,
+    };
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -256,10 +284,9 @@ pub struct HeaderList {
     budget: usize,
     size: usize,
     oversized: bool,
-    /// The length of the first `:path` that was not stored.
-    lost_path: Option<usize>,
-    /// The first `:method` that was not stored. One that was came before it.
-    lost_method: Option<LostMethod>,
+    /// Once a field is not stored, no later one is. So a field that was stored came
+    /// before any of its name in here.
+    lost: Lost,
 }
 
 impl HeaderList {
@@ -272,8 +299,7 @@ impl HeaderList {
             budget,
             size: 0,
             oversized: false,
-            lost_path: None,
-            lost_method: None,
+            lost: Lost::NOTHING,
         }
     }
 
@@ -294,8 +320,7 @@ impl HeaderList {
         self.fields.clear();
         self.size = 0;
         self.oversized = false;
-        self.lost_path = None;
-        self.lost_method = None;
+        self.lost = Lost::NOTHING;
     }
 
     /// Empties the list and zeroes the bytes it held, including spare
@@ -303,7 +328,7 @@ impl HeaderList {
     pub fn wipe(&mut self) {
         self.bytes.clear();
         wipe::spare(self.bytes.spare_capacity_mut());
-        if let Some(lost) = &mut self.lost_method {
+        if let Some(lost) = &mut self.lost.method {
             wipe::slice(&mut lost.bytes);
         }
         self.clear();
@@ -365,10 +390,15 @@ impl HeaderList {
         !self.oversized
     }
 
-    /// The length of the value of `:path`, also if there was no room for it.
+    /// The length of the first value of `which`, also if there was no room for it.
     /// That tells a target that is too long from headers that are.
-    pub(crate) fn path_len(&self) -> Option<usize> {
-        self.get(":path").map(<[u8]>::len).or(self.lost_path)
+    pub(crate) fn len_of(&self, which: Measured) -> Option<usize> {
+        let (name, lost) = match which {
+            Measured::Path => (":path", self.lost.path),
+            Measured::Authority => (":authority", self.lost.authority),
+            Measured::Protocol => (":protocol", self.lost.protocol),
+        };
+        self.get(name).map(<[u8]>::len).or(lost)
     }
 
     /// The first `:method`, also if there was no room for it: what may be answered
@@ -379,7 +409,7 @@ impl HeaderList {
             bytes: Some(bytes),
         });
         stored.or_else(|| {
-            self.lost_method.as_ref().map(|lost| FirstMethod {
+            self.lost.method.as_ref().map(|lost| FirstMethod {
                 len: lost.len,
                 bytes: lost.bytes.get(..lost.len),
             })
@@ -390,19 +420,21 @@ impl HeaderList {
     /// longer than any this side knows. Of a `value` of `len` bytes the end can be
     /// missing, but not of a `:method` that is no longer than [`METHOD_ROOM`].
     fn lose(&mut self, name: Option<&[u8]>, value: &[u8], len: usize) {
-        match name {
-            Some(b":path") => {
-                let _ = self.lost_path.get_or_insert(len);
-            }
-            Some(b":method") if self.lost_method.is_none() => {
+        let first = match name {
+            Some(b":path") => &mut self.lost.path,
+            Some(b":authority") => &mut self.lost.authority,
+            Some(b":protocol") => &mut self.lost.protocol,
+            Some(b":method") if self.lost.method.is_none() => {
                 let mut bytes = [0; METHOD_ROOM];
                 for (to, from) in bytes.iter_mut().zip(value) {
                     *to = *from;
                 }
-                self.lost_method = Some(LostMethod { len, bytes });
+                self.lost.method = Some(LostMethod { len, bytes });
+                return;
             }
-            _ => {}
-        }
+            _ => return,
+        };
+        let _ = first.get_or_insert(len);
     }
 
     /// Adds a field if it fits the budget; returns whether it was stored.
