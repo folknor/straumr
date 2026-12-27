@@ -202,7 +202,7 @@ impl<'a> Reader<'a> {
     /// parser would - and `read_element` hands those boundaries straight to
     /// signature verification. No ASN.1 structure this crate supports uses a
     /// tag number ≥ 31, so the form is rejected outright. Only
-    /// [`read_unknown`](Self::read_unknown) takes it.
+    /// [`read_unknown`](Self::read_unknown) takes it, and with it the framing of a `SET OF`.
     fn read_tag(&mut self) -> Result<u8, Error> {
         let tag = self.read_u8()?;
         // DER has no end-of-contents marker. Universal tag 15 is reserved.
@@ -214,6 +214,9 @@ impl<'a> Reader<'a> {
 
     /// Reads a `SET OF`, returning a sub-reader over its elements, which have to be in
     /// the order of their complete encodings (X.690 §11.6). Equal ones may repeat.
+    ///
+    /// They are framed as [`read_unknown`](Self::read_unknown) does, since the values of an
+    /// attribute can be of any type. Whoever knows the type reads each of them as that.
     pub fn read_set_of(&mut self) -> Result<Self, Error> {
         self.read_tagged_set_of(tag::SET)
     }
@@ -225,7 +228,7 @@ impl<'a> Reader<'a> {
         let mut elements = Self::new(bytes);
         let mut previous: &[u8] = &[];
         while !elements.is_empty() {
-            let current = elements.read_element()?;
+            let current = elements.read_unknown()?;
             if current < previous {
                 return Err(Error::Malformed);
             }

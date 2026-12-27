@@ -343,17 +343,19 @@ fn walk<'a>(
         while !set.is_empty() {
             let mut atv = set.read_sequence()?;
             let oid = atv.read_oid()?;
-            let value_der = atv.read_element()?;
+            // The value has whatever type the attribute gives it, so any tag will do. The first
+            // octet of one with a number of 31 or more is that of no type known here.
+            let value_der = atv.read_unknown()?;
             // Strict DER: exactly `SEQUENCE { type, value }`.
             atv.finish()?;
-            let (tag, contents) = Reader::new(value_der).read_any()?;
-            let kind = match ValueKind::of(oid, tag) {
+            let kind = match ValueKind::of(oid, value_der[0]) {
                 Err(Error::UnsupportedName) => {
                     unsupported = true;
                     continue;
                 }
                 kind => kind?,
             };
+            let (tag, contents) = Reader::new(value_der).read_any()?;
             match kind {
                 ValueKind::Text => check_text(tag, contents)?,
                 ValueKind::Bits if is_canonical_bit_string(contents) => {}
@@ -751,7 +753,15 @@ mod tests {
         let good = one(oid::COMMON_NAME, tag::UTF8_STRING, b"x");
         assert_eq!(read(&[&foreign]), Some(Error::UnsupportedName));
         assert_eq!(read(&[&foreign, &good]), Some(Error::UnsupportedName));
+        // A tag number of 31 and more is another type too, but a common name is a string.
+        let high = |id: Oid<'_>, value: &[u8]| {
+            let atv = encode_sequence(&[&encode_oid(id)[..], value].concat());
+            encode_tlv(tag::SET, &atv)
+        };
+        let far = high(POSTAL_ADDRESS, &[0x9f, 0x1f, 1, 0]);
+        assert_eq!(read(&[&far, &good]), Some(Error::UnsupportedName));
         for bad in [
+            high(oid::COMMON_NAME, &[0x9f, 0x1f, 1, 0]),
             encode_tlv(tag::SET, &[]),
             one(oid::COMMON_NAME, tag::UTF8_STRING, b"\n"),
             one(oid::X500_UNIQUE_IDENTIFIER, tag::BIT_STRING, &[8, 0]),

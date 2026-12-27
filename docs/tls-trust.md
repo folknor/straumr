@@ -326,7 +326,9 @@ authorized by that issuer), current, and `good`. A response without a
 to every intermediate on the accepted path as well as the leaf.
 
 - The whole response has to be well-formed before any status in it counts, a revocation
-  included: every row, every list of extensions, and a nonce that is marked critical. Of
+  included: every row, every list of extensions, the name or key hash of the responder, and
+  a nonce that is marked critical. What `straumr-tls` does not know, such as an extension that is
+  not critical or an unknown hash algorithm, is only checked for its framing. Of
   the certificates in it, only one that the response names as its signer is judged.
 - A delegated responder certificate is checked for issuer, validity,
   `id-kp-OCSPSigning` EKU, distrust, and CRLs (unless it carries

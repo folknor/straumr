@@ -793,6 +793,9 @@ mod tests {
             encode_tlv(0xa3, &[5, 0]),
             encode_tlv(0xa3, &[0x30, 0, 0x30, 0]),
             encode_tlv(0xa3, &[0x30, 0, 0x31, 0]),
+            // An extended attribute is a SEQUENCE.
+            encode_tlv(0xa3, &[0x30, 0, 0x31, 3, 2, 1, 1]),
+            encode_tlv(0xa3, &[0x30, 0, 0x31, 3, 0x9f, 0x1f, 0]),
             encode_tlv(0xa3, &[0x30, 0, 5, 0]),
             party(&[0x30, 0]),
             party(&[0xa1, 3, tag::PRINTABLE_STRING, 1, 0]),

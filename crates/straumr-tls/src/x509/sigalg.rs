@@ -157,8 +157,8 @@ fn is_directly_below(oid: Oid<'_>, parent: Oid<'_>) -> bool {
 }
 
 /// Whether the signature that `algorithm` names rests on MD2, MD4, MD5 or
-/// SHA-1, in RSASSA-PSS also as the mask. It does not have to be one that this crate can
-/// verify, and one that nobody here has heard of is not broken.
+/// SHA-1, or on the SHA that came before it, in RSASSA-PSS also as the mask. It does not have
+/// to be one that this crate can verify, and one that nobody here has heard of is not broken.
 pub(crate) fn uses_broken_hash(algorithm: &AlgorithmIdentifier<'_>) -> Result<bool, Error> {
     let oid = algorithm.oid();
     if oid == algorithm_oid::ID_RSASSA_PSS {
@@ -168,9 +168,15 @@ pub(crate) fn uses_broken_hash(algorithm: &AlgorithmIdentifier<'_>) -> Result<bo
         let (message, mask) = PssParams::named_digests(algorithm)?;
         return Ok(broken(message) || mask.is_some_and(broken));
     }
-    // One octet is one arc below 128.
-    Ok(matches!(oid.below(oid::PKCS1_ARC), Some([2..=5]))
-        || matches!(oid.below(oid::OIW), Some([2..=4 | 13 | 15 | 27 | 29]))
+    // One octet is one arc below 128. In the arc of the OIW: 2 to 4 are RSA with MD4 or MD5, 13
+    // and 21 DSA and 15 RSA with the first SHA, 24 and 25 RSA with MD2 and MD5, 27 and 28 DSA
+    // and 29 RSA with SHA-1.
+    let oiw = matches!(
+        oid.below(oid::OIW),
+        Some([2..=4 | 13 | 15 | 21 | 24 | 25 | 27..=29])
+    );
+    Ok(oiw
+        || matches!(oid.below(oid::PKCS1_ARC), Some([2..=5]))
         || matches!(oid, oid::DSA_WITH_SHA1 | oid::ECDSA_WITH_SHA1))
 }
 
@@ -287,6 +293,21 @@ mod tests {
                 found,
             })
         };
+        let foreign_digest = |over_message| {
+            let id = encode_oid(straumr_crypto::oid!(1, 2, 3, 4));
+            let foreign = encode_sequence(&[id, encode_integer(&[7])].concat());
+            let (message, mask) = if over_message {
+                (&foreign, &hash)
+            } else {
+                (&hash, &foreign)
+            };
+            let mgf = [encode_oid(algorithm_oid::ID_MGF1), mask.clone()].concat();
+            let fields = [
+                encode_context(0, message),
+                encode_context(1, &encode_sequence(&mgf)),
+            ];
+            encode_sequence(&fields.concat())
+        };
         let read = |mgf1_hash| {
             Ok(PssParams {
                 hash: HashId::Sha256,
@@ -299,6 +320,9 @@ mod tests {
             // The default of the trailer field is written out here, and may be.
             (good.clone(), read(HashId::Sha384)),
             (encode_sequence(&[]), Err(Error::UnsupportedAlgorithm)),
+            // Another digest can have parameters of its own, over the message as in the mask.
+            (foreign_digest(true), Err(Error::UnsupportedAlgorithm)),
+            (foreign_digest(false), Err(Error::UnsupportedAlgorithm)),
             (null.clone(), Err(wrong_tag(tag::NULL))),
             (
                 encode_sequence(&[encode_context(0, &hash), salt].concat()),

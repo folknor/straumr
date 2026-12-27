@@ -414,6 +414,8 @@ fn an_envelope_is_the_same_everywhere() {
             (certs(&[]), true),
             (certs(&encode_sequence(&[])), true),
             (certs(&[0x30, 5]), false),
+            // This is no certificate, damaged or not.
+            (certs(&encode_integer(&[1])), false),
             (null.clone(), false),
             (encode_context(1, &encode_sequence(&[])), false),
             ([certs(&[]), null.clone()].concat(), false),

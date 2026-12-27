@@ -736,9 +736,11 @@ mod tests {
     #[test]
     fn an_unknown_qualifier_is_refused_only_in_a_critical_extension() {
         use straumr_crypto::der::{encode_oid, encode_sequence, encode_string, tag};
-        let policies = |qualifier: Oid<'_>, critical| {
-            let value = encode_string(tag::IA5_STRING, "https://cps.example/");
-            let qualifier = encode_sequence(&[encode_oid(qualifier), value].concat());
+        let uri = encode_string(tag::IA5_STRING, "https://cps.example/");
+        // The type of a qualifier that nobody knows can have any tag.
+        let high = [0x9f, 0x1f, 1, 0];
+        let policies = |qualifier: Oid<'_>, value: &[u8], critical| {
+            let qualifier = encode_sequence(&[&encode_oid(qualifier)[..], value].concat());
             let policy = [encode_oid(POLICY_A.oid()), encode_sequence(&qualifier)].concat();
             Extension {
                 oid: crate::x509::oid::CERTIFICATE_POLICIES.into(),
@@ -749,28 +751,34 @@ mod tests {
         let plain = extension::certificate_policies(&[POLICY_A]).unwrap();
         let cps = straumr_crypto::oid!(1, 3, 6, 1, 5, 5, 7, 2, 1);
         let unknown = straumr_crypto::oid!(1, 2, 3, 4);
-        let malformed = || Reason::Malformed(Some(crate::x509::Error::Malformed));
+        let malformed = crate::x509::Error::Malformed;
+        let no_string = crate::x509::Error::Der(straumr_crypto::der::Error::Malformed);
         let [.., long] = crate::x509::oid::of_any_size();
-        for (qualifier, critical, accepted) in [
-            (cps, true, true),
-            (long.as_oid(), false, true),
-            (long.as_oid(), true, false),
-            (unknown, false, true),
-            (unknown, true, false),
+        for (qualifier, value, critical, refused) in [
+            (cps, &uri[..], true, None),
+            (long.as_oid(), &uri, false, None),
+            (long.as_oid(), &uri, true, Some(malformed)),
+            (unknown, &uri, false, None),
+            (unknown, &uri, true, Some(malformed)),
+            (unknown, &high, false, None),
+            (unknown, &high, true, Some(malformed)),
+            // A pointer to a practice statement is a string.
+            (cps, &high, false, Some(no_string)),
         ] {
-            let odd = policies(qualifier, critical);
+            let odd = policies(qualifier, value, critical);
+            let reason = || Reason::Malformed(refused);
             for (issuer, leaf, fault) in [
-                (&plain, &odd, Fault::at(malformed(), 0)),
+                (&plain, &odd, Fault::at(reason(), 0)),
                 (
                     &odd,
                     &plain,
-                    Fault::at(Reason::RejectedIssuerCandidate(malformed().into()), 1),
+                    Fault::at(Reason::RejectedIssuerCandidate(reason().into()), 1),
                 ),
             ] {
                 let (store, chain) =
                     build_chain(core::slice::from_ref(issuer), core::slice::from_ref(leaf));
                 let verdict = verify(&store, &chain, &PolicyOptions::require(&[POLICY_A]));
-                if accepted {
+                if refused.is_none() {
                     assert_eq!(verdict, Ok(()));
                 } else {
                     assert_eq!(why(verdict), fault);

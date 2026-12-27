@@ -456,15 +456,18 @@ fn dn_rdns(name_der: &[u8]) -> Directory<'_> {
         while !set.is_empty() {
             let mut atv = set.read_sequence().ok()?;
             let ty = atv.read_oid().ok()?;
-            let der = atv.read_element().ok()?;
+            let der = atv.read_unknown().ok()?;
             atv.finish().ok()?;
-            let (t, v) = straumr_crypto::der::Reader::new(der).read_any().ok()?;
+            // Framed already, so what fails here is a tag number that no known type has.
+            let value = straumr_crypto::der::Reader::new(der).read_any();
+            let value = value.map(|(t, v)| NameValue::decode(ty, t, v));
             atvs.push(Attribute {
                 oid: ty,
                 der,
-                value: match NameValue::decode(ty, t, v) {
-                    Ok(NameValue::Text(s)) => normalize_dir_string(&s).map(NameValue::Text),
-                    bits => bits.ok(),
+                value: match value {
+                    Ok(Ok(NameValue::Text(s))) => normalize_dir_string(&s).map(NameValue::Text),
+                    Ok(Ok(bits @ NameValue::Bits(_))) => Some(bits),
+                    Ok(Err(_)) | Err(_) => None,
                 },
             });
         }
@@ -2815,6 +2818,27 @@ mod tests {
             let mine = key("Corp CA", tag::UTF8_STRING);
             assert_eq!(keys.iter().filter(|key| **key == mine).count(), 1);
         }
+
+        // A value whose tag number is 31 or more is one of these, and its neighbours are read.
+        let beside = |high: [u8; 4], cn| {
+            let private = encode_oid(straumr_crypto::oid!(1, 2, 3, 4));
+            let odd = encode_sequence(&[&private[..], &high].concat());
+            let common = [
+                encode_oid(oid::COMMON_NAME),
+                encode_string(tag::UTF8_STRING, cn),
+            ];
+            let common = encode_sequence(&common.concat());
+            encode_sequence(&[odd, common].map(|atv| encode_tlv(tag::SET, &atv)).concat())
+        };
+        let (one, two) = ([0x9f, 0x1f, 1, 1], [0x9f, 0x1f, 1, 2]);
+        assert_eq!(
+            name_key(&beside(one, "Corp")),
+            name_key(&beside(one, "CORP"))
+        );
+        assert_ne!(
+            name_key(&beside(one, "Corp")),
+            name_key(&beside(two, "Corp"))
+        );
 
         let lost = |s| name("US", tag::UTF8_STRING, s);
         assert_eq!(name_key(&lost("\u{e000}")), name_key(&lost("\u{e000}")));

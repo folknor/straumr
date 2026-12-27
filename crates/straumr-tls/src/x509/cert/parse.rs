@@ -767,10 +767,14 @@ fn parse_certificate_policies(value: &[u8], critical: bool) -> Result<Vec<Policy
             while !qualifiers.is_empty() {
                 let mut qualifier = qualifiers.read_sequence()?;
                 let id = qualifier.read_oid()?;
-                if critical && !QUALIFIERS.contains(&id) {
+                if QUALIFIERS.contains(&id) {
+                    qualifier.read_element()?;
+                } else if critical {
                     return Err(Error::Malformed);
+                } else {
+                    // Its type is up to the identifier, so any tag will do.
+                    qualifier.read_unknown()?;
                 }
-                qualifier.read_element()?;
                 qualifier.finish()?;
             }
         }
@@ -1019,8 +1023,15 @@ fn check_unread_name(form: Form, value: &[u8]) -> Result<(), Error> {
             if r.peek_tag() == Some(tag::SEQUENCE) && r.read_sequence()?.is_empty() {
                 return Err(Error::Malformed);
             }
-            if r.peek_tag() == Some(tag::SET) && r.read_set_of()?.is_empty() {
-                return Err(Error::Malformed);
+            if r.peek_tag() == Some(tag::SET) {
+                let mut extended = r.read_set_of()?;
+                if extended.is_empty() {
+                    return Err(Error::Malformed);
+                }
+                // ExtensionAttribute ::= SEQUENCE { .. }
+                while !extended.is_empty() {
+                    extended.read_sequence()?;
+                }
             }
         }
         // The caller reads these itself.

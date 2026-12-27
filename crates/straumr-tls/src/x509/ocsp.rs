@@ -75,7 +75,7 @@ use super::extension::Extensions;
 use super::signed::{Envelope, KeptSignature, Signed, Unverified, place};
 use super::time::Window;
 use super::{
-    CertSigner, Certificate, CrlReason, Error, Extension, SerialNumber, SignatureAlgId,
+    CertSigner, Certificate, CrlReason, Error, Extension, Name, SerialNumber, SignatureAlgId,
     SignatureAlgorithmIdentifier, Time, UnsupportedExtension, oid,
 };
 use crate::signature_registry::SignaturePolicy;
@@ -226,7 +226,13 @@ impl<'a> ResponderId<&'a [u8]> {
         let (choice, value) = data.read_any()?;
         let mut value = Reader::new(value);
         let id = if choice == tag::context(1) {
-            Self::Name(value.read_element()?)
+            let name = value.read_element()?;
+            // It is compared as it is encoded, so a value in it of a type that is not read
+            // here is no matter. Everything else that is wrong with a name is.
+            match Name::skip(&mut Reader::new(name)) {
+                Ok(()) | Err(Error::UnsupportedName) => Self::Name(name),
+                Err(error) => return Err(error),
+            }
         } else if choice == tag::context(2) {
             Self::Key(value.read_octet_string()?)
         } else {
@@ -283,7 +289,7 @@ fn read_answer(der: &[u8]) -> Result<&[u8], OcspError> {
 
 /// All of a `BasicOCSPResponse`, read in one pass. There is no other reader of one.
 ///
-/// The certificates in it are only told from each other. Which of them matters is for
+/// The certificates in it are only told from each other, each a SEQUENCE. Which of them matters is for
 /// [`OcspResponse::named`] to say, and a damaged one beside it is no fault of the response.
 struct Basic<'a> {
     /// There is no RFC 6960 §4 mandate that the algorithm identifier
@@ -307,7 +313,9 @@ impl<'a> Basic<'a> {
         if fields.peek_tag() == Some(tag::context(0)) {
             let mut list = Reader::only_sequence(fields.read_tlv(tag::context(0))?)?;
             while !list.is_empty() {
-                certs.push(list.read_element()?);
+                let cert = list.read_element()?;
+                Reader::only_sequence(cert)?;
+                certs.push(cert);
             }
         }
         fields.finish()?;
@@ -659,7 +667,10 @@ impl OcspResponse {
     /// * a critical nonce cannot be read. One that is not critical only fails
     ///   [`nonce`](Self::nonce), and a check that asks for one.
     ///
-    /// The certificates in it are not looked into. Nothing in it is authentic before it is
+    /// Each certificate in it has to be a SEQUENCE, and is not looked into further. Nor is
+    /// what this crate has no reader for, which is only framed: the parameters of an
+    /// algorithm that it does not know, the value of an extension, and one of another type
+    /// than it reads in the name of the responder. Nothing in it is authentic before it is
     /// checked, see [`check_for_cert`](Self::check_for_cert).
     pub fn from_der(der: Vec<u8>) -> Result<Self, OcspError> {
         let Basic {
@@ -988,8 +999,11 @@ fn read_single_response(reader: &mut Reader<'_>) -> Result<OcspSingleResponse, O
     // Tolerate either no parameters or a NULL parameter - RFC 6960 §4.3 picks
     // SHA-1 by default and RFC 5754 §2 says the parameters field MUST be
     // absent for SHA-2 family OIDs but historical responders emit NULL. We
-    // accept either form.
-    hash_alg.null_or_nothing()?;
+    // accept either form. An algorithm that is not known here can have others. Its row is
+    // about no certificate that anybody here asks for, and no fault of the rows beside it.
+    if OcspHash::from_oid(hash_alg.oid()).is_some() {
+        hash_alg.null_or_nothing()?;
+    }
     let issuer_name_hash = cert_id.read_octet_string()?.to_vec();
     let issuer_key_hash = cert_id.read_octet_string()?.to_vec();
     let serial = SerialNumber::read(&mut cert_id)?;
@@ -2725,6 +2739,112 @@ mod tests {
                 handmade_response(&[], &of(true)),
                 Err(OcspError::UnsupportedExtension(id.as_oid().into()))
             );
+        }
+    }
+
+    /// A name has to be one, whoever is asked for. A value in it that this crate does not
+    /// read is still a value.
+    #[test]
+    fn the_name_of_a_responder_is_a_name() {
+        let (issuer, leaf, key) = issuer_and_leaf();
+        let at = Time::utc(2026, 1, 1, 0, 0, 0);
+        let good = OcspResponseBuilder::good(&leaf, &issuer, at, None).unwrap();
+        let data = good.build_tbs_response_data().unwrap();
+        let mut fields = Reader::only_sequence(&data).unwrap();
+        fields.read_element().unwrap();
+        let rest = fields.remaining();
+        let signer = CertSigner::Rsa(&key);
+        let read = |named: &[u8]| {
+            let responder = encode_context(1, named);
+            let prepared = PreparedOcsp {
+                tbs: encode_sequence(&[&responder[..], rest].concat()),
+                algid: signer.algorithm_identifier(),
+                certs: Vec::new(),
+            };
+            OcspResponse::from_der(prepared.assemble(&[1])).map(drop)
+        };
+        let with = |id: Oid<'_>, value: &[u8]| {
+            let attribute = encode_sequence(&[&encode_oid(id)[..], value].concat());
+            encode_sequence(&encode_tlv(tag::SET, &attribute))
+        };
+        let private = straumr_crypto::oid!(1, 2, 3, 4);
+        let foreign = with(private, &encode_sequence(&encode_null()));
+        // What is not read hides nothing after it in the same name.
+        let rdns = Reader::only_sequence(&foreign).unwrap().remaining();
+        let hiding = encode_sequence(&[rdns, &encode_tlv(tag::SET, &[])].concat());
+        for fine in [
+            issuer.subject_der().unwrap(),
+            &foreign,
+            &with(private, &[0x9f, 0x1f, 1, 0]),
+        ] {
+            assert_eq!(read(fine), Ok(()), "{fine:02x?}");
+        }
+        for bad in [
+            Vec::new(),
+            encode_integer(&[1]),
+            encode_sequence(&encode_tlv(tag::SET, &[])),
+            with(oid::COMMON_NAME, &encode_tlv(tag::UTF8_STRING, b"\n")),
+            with(oid::COMMON_NAME, &encode_null()),
+            [foreign, encode_null()].concat(),
+            hiding,
+        ] {
+            let refused = read(&bad);
+            assert!(
+                matches!(refused, Err(OcspError::Invalid(_))),
+                "{bad:02x?} {refused:?}"
+            );
+        }
+    }
+
+    /// Another row can name its certificate by a hash that nobody here knows, with whatever
+    /// parameters that has. Those of a hash that is known are none or `NULL`.
+    #[test]
+    fn an_unknown_hash_in_a_row_spoils_no_other() {
+        use straumr_crypto::der::algorithm_identifier_with;
+        let (issuer, leaf, key) = issuer_and_leaf();
+        let at = Time::utc(2026, 1, 1, 0, 0, 0);
+        let good = OcspResponseBuilder::good(&leaf, &issuer, at, None).unwrap();
+        let data = good.build_tbs_response_data().unwrap();
+        let mut fields = Reader::only_sequence(&data).unwrap();
+        let head = [
+            fields.read_element().unwrap(),
+            fields.read_element().unwrap(),
+        ]
+        .concat();
+        let row = fields.read_sequence().unwrap().remaining();
+        // The rest of the `CertID` is that of the certificate, so the hash alone tells the
+        // rows apart, and the other one says something else.
+        let mut id = Reader::only_sequence(row).unwrap().read_sequence().unwrap();
+        id.read_element().unwrap();
+        let named = id.remaining();
+        let signer = CertSigner::Rsa(&key);
+        let number = encode_integer(&[7]);
+        for (hash, fine) in [
+            (straumr_crypto::oid!(1, 2, 3, 4), true),
+            (algorithm_oid::ID_SHA256, false),
+        ] {
+            let id = [&algorithm_identifier_with(hash, &number)[..], named];
+            let time = at.to_generalized_time().unwrap();
+            let revoked = encode_tlv(tag::context(1), &time);
+            let other = [encode_sequence(&id.concat()), revoked, time];
+            let other = encode_sequence(&other.concat());
+            let rows = encode_sequence(&[&other[..], row].concat());
+            let tbs = encode_sequence(&[&head[..], &rows].concat());
+            let signature = signer.sign(&tbs).unwrap();
+            let response = PreparedOcsp {
+                tbs,
+                algid: signer.algorithm_identifier(),
+                certs: Vec::new(),
+            }
+            .finish(&signature);
+            assert_eq!(response.is_ok(), fine, "{hash:?}");
+            if let Ok(response) = response {
+                assert_eq!(response.responses().len(), 2);
+                assert_eq!(
+                    response.check_for_cert(&leaf, &issuer, &at),
+                    Ok(OcspCertStatus::Good)
+                );
+            }
         }
     }
 

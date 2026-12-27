@@ -498,9 +498,6 @@ fn parse_kdf<'a>(
     }
     let prf = AlgorithmIdentifier::read(&mut p)?;
     p.finish()?;
-    // PRF parameters are NULL per RFC 8018 §B.1.2; accept absent too for
-    // lenient parsing.
-    prf.null_or_nothing()?;
     let kdf = if prf.oid() == algorithm_oid::HMAC_WITH_SHA256 {
         KdfChoice::Pbkdf2HmacSha256 { iterations }
     } else if prf.oid() == algorithm_oid::HMAC_WITH_SHA512 {
@@ -508,6 +505,9 @@ fn parse_kdf<'a>(
     } else {
         return Err(Error::UnsupportedAlgorithm);
     };
+    // The parameters of these two are NULL per RFC 8018 §B.1.2; accept absent too for
+    // lenient parsing. Another PRF can have some of its own.
+    prf.null_or_nothing()?;
     Ok((kdf, salt))
 }
 
@@ -1084,27 +1084,40 @@ mod tests {
     }
 
     /// Handcraft an EncryptedPrivateKeyInfo with HMAC-SHA-1 PRF - we
-    /// refuse it entirely.
+    /// refuse it entirely. So we do one that nobody here knows, whatever parameters it has,
+    /// while those of a PRF that is known are held to its rules.
     #[test]
     fn reject_unsupported_prf() {
         let salt = [0u8; 16];
         // hmacWithSHA1 OID: 1.2.840.113549.2.7
         let hmac_sha1 = crate::oid!(1, 2, 840, 113549, 2, 7);
-        let prf = algorithm_identifier(hmac_sha1, true);
-        let kdf_params = encode_sequence(
-            &[
-                encode_octet_string(&salt),
-                encode_integer(&100_000u32.to_be_bytes()),
-                prf,
-            ]
-            .concat(),
-        );
-        let cipher_algid = encode_aes256_cbc_algid(&[0; 16]);
-        let blob = envelope(&kdf_params, cipher_algid, &[0; 16]);
-        assert_eq!(
-            decrypt(&blob, b"x").map(|_| ()),
-            Err(Error::UnsupportedAlgorithm)
-        );
+        let number = encode_integer(&[7]);
+        let foreign = algorithm_identifier_with(crate::oid!(1, 2, 3, 4), &number);
+        let odd = algorithm_identifier_with(algorithm_oid::HMAC_WITH_SHA256, &number);
+        let wrong_tag = crate::der::Error::UnexpectedTag {
+            expected: crate::der::tag::NULL,
+            found: crate::der::tag::INTEGER,
+        };
+        for (prf, refused) in [
+            (
+                algorithm_identifier(hmac_sha1, true),
+                Error::UnsupportedAlgorithm,
+            ),
+            (foreign, Error::UnsupportedAlgorithm),
+            (odd, Error::Der(wrong_tag)),
+        ] {
+            let kdf_params = encode_sequence(
+                &[
+                    encode_octet_string(&salt),
+                    encode_integer(&100_000u32.to_be_bytes()),
+                    prf,
+                ]
+                .concat(),
+            );
+            let cipher_algid = encode_aes256_cbc_algid(&[0; 16]);
+            let blob = envelope(&kdf_params, cipher_algid, &[0; 16]);
+            assert_eq!(decrypt(&blob, b"x").map(|_| ()), Err(refused));
+        }
     }
 
     /// Outer algorithm OID != PBES2 -> UnsupportedAlgorithm.

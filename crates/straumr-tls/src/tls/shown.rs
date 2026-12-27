@@ -361,7 +361,14 @@ mod tests {
                 plain(straumr_crypto::oid!(1, 2, 840, 10040, 4, 3), false),
                 true,
             ),
+            // Of the OIW: the first SHA, MD2, MD5, and SHA-1 twice.
+            (plain(straumr_crypto::oid!(1, 3, 14, 3, 2, 21), false), true),
+            (plain(straumr_crypto::oid!(1, 3, 14, 3, 2, 24), false), true),
+            (plain(straumr_crypto::oid!(1, 3, 14, 3, 2, 25), false), true),
+            (plain(straumr_crypto::oid!(1, 3, 14, 3, 2, 28), false), true),
             (plain(straumr_crypto::oid!(1, 3, 14, 3, 2, 29), false), true),
+            // DES in CBC mode is no signature.
+            (plain(straumr_crypto::oid!(1, 3, 14, 3, 2, 7), false), false),
             // Left out is SHA-1, for the message and for the mask.
             (pss(&[]), true),
             (pss(&sound[..1]), true),

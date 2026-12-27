@@ -204,13 +204,16 @@ impl CertificationRequest {
         Self::from_der(sign(signer, &subject, extensions)?)
     }
 
-    /// Reads all of a request. It is refused, as a certificate would be, for anything that is
+    /// Reads the structure of all of a request, down to what the next paragraph lists. It is
+    /// refused, as a certificate would be, for anything in it that is
     /// not strict DER or left over, a version other than 1, no signature, a subject that cannot
     /// be read, a second `extensionRequest`, an extension that is there twice, and more than
     /// 64 extensions.
     ///
-    /// The key, the signature's algorithm and the values of the extensions can still be of a
-    /// kind that this crate does not know, and only who asks for them hears of it. Before
+    /// The key, the signature's algorithm and the values of the extensions are framed and not
+    /// looked into. They can be damaged, or of a kind that this crate does not know, and only
+    /// who asks for them hears of it. So it is with the values of any attribute other than the
+    /// `extensionRequest`, and those nobody can ask for here. Before
     /// [`verify_self_signed`](Self::verify_self_signed) nobody
     /// has shown to hold the key, and what the accessors return is a claim.
     pub fn from_der(der: Vec<u8>) -> Result<Self, Error> {
@@ -766,6 +769,10 @@ mod tests {
         assert!(read(&[ordered, straumr_crypto::der::encode_null()].concat()).is_err());
         assert!(read(&encode_context(0, &[b, a].concat())).is_err());
         assert!(read(&encode_context(0, &attr(1, &[]))).is_err());
+        // The tag number of a value that nobody here knows can be one that nothing here uses.
+        let high = attr(1, &[0x9f, 0x1f, 1, 0]);
+        assert!(read(&encode_context(0, &high)).unwrap().is_empty());
+        assert!(read(&encode_context(0, &[0x9f, 0x1f, 1, 0])).is_err());
         let unordered = [encode_integer(&[2]), encode_integer(&[1])].concat();
         assert!(read(&encode_context(0, &attr(1, &unordered))).is_err());
 

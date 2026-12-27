@@ -114,7 +114,8 @@ pub enum Error {
     UnsupportedName,
 }
 
-/// A bound on what this crate reads of one certificate, request, CRL or list of SCTs.
+/// A bound on what this crate reads of one certificate, request, CRL, OCSP response or list
+/// of SCTs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ParseLimit {

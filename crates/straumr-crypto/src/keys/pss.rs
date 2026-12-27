@@ -219,10 +219,12 @@ impl<'a> Written<'a> {
     }
 }
 
-/// The digest that `algorithm` names, with `NULL` or without parameters (RFC 4055 §2.1).
+/// The digest that `algorithm` names, with `NULL` or without parameters (RFC 4055 §2.1). What
+/// another digest has for parameters is no fault.
 fn supported_hash(algorithm: &AlgorithmIdentifier<'_>) -> Result<HashId, PublicKeyError> {
+    let hash = HashId::from_oid(algorithm.oid()).ok_or(PublicKeyError::UnsupportedAlgorithm)?;
     algorithm.null_or_nothing()?;
-    HashId::from_oid(algorithm.oid()).ok_or(PublicKeyError::UnsupportedAlgorithm)
+    Ok(hash)
 }
 
 #[cfg(test)]

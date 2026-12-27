@@ -120,6 +120,11 @@ mod tests {
             &[encode_integer(&[2]), encode_integer(&[1])].concat()
         )));
         assert!(!parse(&[0x30, 0x01]));
+        // A value can have a tag number that nothing here uses, in its one encoding.
+        assert!(parse(&attribute(1, &[0x9f, 0x1f, 1, 0])));
+        assert!(!parse(&attribute(1, &[0x9f, 0x1e, 1, 0])));
+        assert!(!parse(&attribute(1, &[0x9f, 0x1f, 2, 0])));
+        assert!(!parse(&[0x9f, 0x1f, 1, 0]));
 
         // Nobody reads what an attribute is, so any identifier will do that is one.
         let typed = |id: &[u8]| {
