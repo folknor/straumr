@@ -59,7 +59,7 @@ pub(crate) fn verification_time(
 ) -> Result<Time, Error> {
     pinned
         .copied()
-        .or_else(|| clock.unix().map(|now| Time::from_unix(now.as_secs())))
+        .or_else(|| straumr_time::unix(clock).map(|now| Time::from_unix(now.as_secs())))
         .ok_or(Error::NoVerificationTime)
 }
 

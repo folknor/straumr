@@ -66,8 +66,8 @@ mod goodbye;
 mod locks;
 mod pace;
 pub use events::{
-    EventSink, ListenerEvent, ListenerTransport, ListensOn, Security, Streak, WaitsFor,
-    next_connection_id,
+    Connections, EventSink, ListenerEvent, ListenerTransport, ListensOn, Security, ServerStats,
+    Streak, WaitsFor, next_connection_id,
 };
 pub use exchange::{BLOCK, HandoffRefused, HeadErrors};
 #[cfg(feature = "web")]
@@ -103,6 +103,7 @@ const _: () = {
     assert::<Stopped>();
     assert::<ListenerEvent>();
     assert::<EventSink>();
+    assert::<ServerStats>();
     #[cfg(feature = "web")]
     {
         assert::<web::Concurrency>();

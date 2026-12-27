@@ -36,7 +36,7 @@ impl Patience {
     }
     /// For one read of `reader`, whose time begins now.
     pub fn read<'a>(self, reader: &'a mut Reader, clock: &'a Arc<dyn Clock>) -> Quiet<'a> {
-        let now = clock.now();
+        let now = straumr_time::now(clock.as_ref());
         let every = self.heartbeat.filter(|_| reader.beats());
         Quiet {
             reader,
@@ -88,7 +88,7 @@ impl Quiet<'_> {
         self.end
     }
     fn in_time(&self) -> Result<(), Silent> {
-        if self.end.passed(self.clock.now()) {
+        if self.end.passed(straumr_time::now(self.clock.as_ref())) {
             return Err(Silent);
         }
         Ok(())
@@ -110,7 +110,7 @@ impl Quiet<'_> {
     /// If a heartbeat is due, the next poll may give it, see [`Reader::beat`]. That alone does
     /// not begin the silence anew.
     pub fn wait(&mut self) -> Wait {
-        let now = self.clock.now();
+        let now = straumr_time::now(self.clock.as_ref());
         if self.tick.passed(now) {
             self.reader.beat();
             self.tick = tick(self.every, now);

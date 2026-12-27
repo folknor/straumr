@@ -136,24 +136,28 @@ pub(super) mod tests {
     use core::task::Context;
     use std::sync::mpsc;
     use std::task::Wake;
-    use std::time::Duration;
 
-    struct Unpark(std::thread::Thread);
-    impl Wake for Unpark {
+    /// Leave for one more poll, however often it is given. The executor may be gone by then.
+    struct Again(mpsc::SyncSender<()>);
+    impl Wake for Again {
         fn wake(self: Arc<Self>) {
-            self.0.unpark();
+            let _given = self.0.try_send(());
         }
     }
 
+    /// Polls only what was woken, so a wake that is lost shows.
     pub(in crate::stream) fn block_on<T>(future: impl Future<Output = T>) -> T {
-        let waker = Arc::new(Unpark(std::thread::current())).into();
+        let (again, wakes) = mpsc::sync_channel(1);
+        let waker = Arc::new(Again(again)).into();
         let mut cx = Context::from_waker(&waker);
         let mut future = pin!(future);
         loop {
             if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
                 return value;
             }
-            std::thread::park_timeout(Duration::from_secs(1));
+            wakes
+                .recv_timeout(straumr_test_support::patience())
+                .expect("nobody wakes it");
         }
     }
 
@@ -192,7 +196,7 @@ pub(super) mod tests {
     fn a_wait_keeps_one_waker_and_lets_go_of_it() {
         let (_kept, over) = promise::<()>(None);
         let mut wait: Pin<Box<dyn Future<Output = ()>>> = Box::pin(over.wait());
-        let tasks = [(); 2].map(|()| Arc::new(Unpark(std::thread::current())));
+        let tasks = [(); 2].map(|()| Arc::new(Again(mpsc::sync_channel(1).0)));
         for task in &tasks {
             let waker = Arc::clone(task).into();
             let polled = wait.as_mut().poll(&mut Context::from_waker(&waker));

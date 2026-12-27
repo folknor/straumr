@@ -148,7 +148,7 @@ impl Logins {
             address: proxy.address(),
             login: login.clone(),
         };
-        let now = self.clock.now();
+        let now = straumr_time::now(self.clock.as_ref());
         let mut list = self.list.lock();
         if let Some((_, entry)) = list.iter().find(|(k, _)| *k == key) {
             return Ok(Some(std::sync::Arc::<_>::clone(entry)));
@@ -471,7 +471,7 @@ impl Drop for Permit {
         // The clock is somebody else's. It is not asked under the lock, and if it panics the
         // turn is over all the same.
         let mut now = None;
-        contain(|| now = Some(self.clock.now()));
+        contain(|| now = Some(straumr_time::now(self.clock.as_ref())));
         let turn = self.leave();
         // In one step with the end of the turn: nobody may find that without the pause.
         let paused = self.entry.login.change(|login| {

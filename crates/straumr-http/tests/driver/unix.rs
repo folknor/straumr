@@ -247,3 +247,53 @@ fn an_upload_ends_if_a_unix_server_reads_no_more() {
         serve.join().unwrap();
     }
 }
+
+/// It says that it reads no more, and only later why. Most likely the write of the client has
+/// failed by then. The tests of the pump have that order for certain.
+#[cfg(unix)]
+#[test]
+fn a_refusal_that_comes_after_a_failed_write_is_the_answer() {
+    let drivers = if cfg!(feature = "tokio") { 2 } else { 1 };
+    for on_tokio in [false, true].into_iter().take(drivers) {
+        let scratch = straumr_test_support::Scratch::new("driver-unix-late");
+        let path = scratch.path().join("s.sock");
+        let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let serve = thread::spawn(move || {
+            let mut s = Peer::new(l.accept().unwrap().0, patience());
+            s.read_exact(&mut [0; 4]).unwrap();
+            s.shutdown(std::net::Shutdown::Read).unwrap();
+            // real-time: nothing tells that the write of the client has failed.
+            thread::sleep(T);
+            s.write_all(b"HTTP/1.1 413 No\r\nContent-Length: 2\r\n\r\nno")
+                .unwrap();
+        });
+        let (status, body) = straumr_test_support::watched(patience(), move || {
+            let config = Config {
+                connector: Arc::new(Unix::new(&path)),
+                // Its time stands still, so a slow machine changes nothing.
+                clock: Some(HandClock::new()),
+                ..Config::default()
+            };
+            let request = Request::new(Method::POST, "http://daemon/")
+                .unwrap()
+                .body(Body::bytes(vec![b'x'; 8 << 20]));
+            #[cfg(feature = "tokio")]
+            if on_tokio {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                return runtime.block_on(async {
+                    let answer = Client::tokio(config).send(request).await.unwrap();
+                    (answer.status, answer.bytes().await.unwrap())
+                });
+            }
+            assert!(!on_tokio);
+            let answer = BlockingClient::new(config).send(request).unwrap();
+            (answer.status, answer.bytes().unwrap())
+        });
+        assert_eq!(status, 413);
+        assert_eq!(body, b"no");
+        serve.join().unwrap();
+    }
+}

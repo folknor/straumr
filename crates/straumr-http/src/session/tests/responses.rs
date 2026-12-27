@@ -19,7 +19,7 @@ fn an_answer_that_came_before_the_connection_broke_is_read() {
         let body = Body::bytes(vec![b'x'; UPLOAD_BLOCK * 4]);
         let (mut p, mut call) = pumped(h1, Duration::MAX, body);
         p.script.0.lock().unwrap().breaks = Some(parts.iter().map(|part| part.to_vec()).collect());
-        p.run();
+        p.search();
         let (head, mut reader) = call.answer().unwrap();
         assert_eq!(head.status.as_u16(), 413);
         if whole {
@@ -39,34 +39,167 @@ fn an_answer_that_came_before_the_connection_broke_is_read() {
     }
 }
 
-#[test]
-fn a_failed_write_gives_the_reactor_a_turn_to_report_the_answer() {
-    let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+const REFUSAL: &[u8] = b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 2\r\n\r\n";
+/// Just within the time that an answer is waited for.
+const ALMOST: Duration = LAST_ANSWER_TIME.saturating_sub(Duration::from_nanos(1));
+fn later(p: &Pumped, by: Duration) {
+    p.script.0.lock().unwrap().now += by;
+}
+/// The write has failed, and the pump sleeps with nothing to read.
+fn broken(p: &mut Pumped) {
     p.script.0.lock().unwrap().breaks = Some(Vec::new());
-    assert!(p.turn());
-    assert!(p.script.0.lock().unwrap().broke);
-    p.push(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 2\r\n\r\nn");
-    // The rest of it gets a turn too.
-    assert!(p.turn());
-    p.push(b"o");
     p.run();
+    assert!(p.script.0.lock().unwrap().broke && !p.done);
+}
+
+/// A server can say that it reads no more, and what it thinks of the request only after that.
+#[test]
+fn an_answer_that_comes_after_a_failed_write_is_waited_for() {
+    let (mut p, mut call) = pumped(h1, Duration::MAX, Body::bytes(vec![b'x'; UPLOAD_BLOCK * 4]));
+    broken(&mut p);
+    assert!(!call.pipe.finished());
+    later(&p, ALMOST);
+    p.push(REFUSAL);
+    p.run();
+    // It has begun, and each part of it has as long.
+    for part in [b"n", b"o"] {
+        later(&p, ALMOST);
+        p.push(part);
+        p.run();
+    }
     let (head, mut reader) = call.answer().unwrap();
     assert_eq!(head.status.as_u16(), 413);
     assert_eq!(take(&mut reader, 2).unwrap(), b"no");
     assert_eq!(read(reader).1.unwrap(), 0);
+    assert!(p.done && p.output().is_empty());
 
-    // An answer that does not go on ends after one turn without anything.
+    // One that does not go on.
     let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
-    p.script.0.lock().unwrap().breaks = Some(Vec::new());
-    assert!(p.turn());
-    p.push(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 2\r\n\r\nn");
-    assert!(p.turn());
-    assert!(!p.turn());
-    assert!(p.done);
+    broken(&mut p);
+    p.push(&[REFUSAL, b"n"].concat());
+    p.run();
+    later(&p, ALMOST);
+    p.run();
+    assert!(!p.done);
     let (_, mut reader) = call.answer().unwrap();
+    // What the caller takes of it is no sign of the server.
     assert_eq!(take(&mut reader, 1).unwrap(), b"n");
+    p.run();
+    assert!(!p.done);
+    later(&p, Duration::from_nanos(1));
+    p.run();
+    assert!(p.done);
     let error = take(&mut reader, 1).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Transport);
+}
+
+/// Without any limit of the caller's own. Only a final head gives more time.
+#[test]
+fn the_wait_for_an_answer_after_a_failed_write_has_an_end() {
+    for parts in [
+        &[][..],
+        &[&b"HTTP/1.1 4"[..], b"13 No\r\n"],
+        &[b"HTTP/1.1 103 Early\r\n\r\n", b"HTTP/1.1 103 Early\r\n\r\n"],
+    ] {
+        let (mut w, first) = wired(h1);
+        let mut cfg = Config::clone(&w.work.session.cfg);
+        (cfg.head_timeout, cfg.idle_timeout) = (Duration::MAX, Duration::MAX);
+        w.work.session.cfg = Arc::new(Settings::new(cfg).unwrap());
+        let mut call = queued(first, Deadline::NEVER, Body::empty());
+        let mut p = pump_of(w);
+        broken(&mut p);
+        for part in parts {
+            later(&p, LAST_ANSWER_TIME / 4);
+            p.push(part);
+            p.run();
+        }
+        let asked = u32::try_from(parts.len()).unwrap();
+        later(&p, ALMOST - LAST_ANSWER_TIME / 4 * asked);
+        p.run();
+        assert!(!p.done);
+        later(&p, Duration::from_nanos(1));
+        p.run();
+        assert!(p.done);
+        let error = call.answer().err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::Transport);
+        let cause = std::error::Error::source(&error).unwrap();
+        let cause = cause.downcast_ref::<io::Error>().unwrap();
+        assert_eq!(cause.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(evidence(&call).dispatch, Dispatch::MaybeSent);
+    }
+}
+
+/// A limit that is nearer still holds, but the failure is that of the write.
+#[test]
+fn a_failed_write_gives_a_request_no_more_time() {
+    let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+    p.script.0.lock().unwrap().flushes = false;
+    p.run();
+    let half = LAST_ANSWER_TIME / 2;
+    later(&p, Duration::from_secs(HEAD) - half);
+    p.script.0.lock().unwrap().flushes = true;
+    broken(&mut p);
+    later(&p, half);
+    p.run();
+    assert!(p.done);
+    assert_eq!(call.refusal(), ErrorKind::Transport);
+}
+
+/// The frames of the connection, and those for others, give a stream no more time.
+#[test]
+fn each_stream_waits_for_its_own_answer_after_a_failed_write() {
+    let (mut p, mut first) = pumped(h2, Duration::MAX, Body::empty());
+    p.push(&SETTINGS);
+    p.run();
+    p.entry.capacity().set_max(2);
+    let mut second = queued(p.entry.reserve().unwrap(), Deadline::NEVER, Body::empty());
+    broken(&mut p);
+    p.push(&H2_HEAD);
+    p.run();
+    let half = LAST_ANSWER_TIME / 2;
+    later(&p, half);
+    p.push(&[0, 0, 1, 0, 0, 0, 0, 0, 1, b'a']);
+    p.push(&[0, 0, 8, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    p.run();
+    assert!(!second.pipe.finished());
+    later(&p, half);
+    p.run();
+    assert_eq!(second.refusal(), ErrorKind::Transport);
+    assert!(!p.done && !first.pipe.finished());
+    p.push(&[0, 0, 1, 0, 1, 0, 0, 0, 1, b'b']);
+    p.run();
+    assert_eq!(read(first.answer().unwrap().1).0, b"ab");
+    assert!(p.done);
+}
+
+/// It does not read, so that nothing comes is not the server's doing.
+#[test]
+fn the_wait_after_a_failed_write_stands_still_for_a_slow_caller() {
+    let n = crate::limits::H1_READ_AHEAD * 2;
+    let mut answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", n + 1).into_bytes();
+    answer.resize(answer.len() + n, b'a');
+    let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+    p.script.0.lock().unwrap().breaks = Some(vec![answer]);
+    p.run();
+    let (_, mut reader) = call.answer().unwrap();
+    later(&p, LAST_ANSWER_TIME * 5);
+    p.run();
+    assert!(!p.done);
+    for _ in 0..n {
+        assert_eq!(take(&mut reader, 1).unwrap(), b"a");
+        p.run();
+    }
+    // There is room now, and all of the time.
+    later(&p, ALMOST);
+    p.run();
+    assert!(!p.done);
+    later(&p, Duration::from_nanos(1));
+    p.run();
+    assert!(p.done);
+    assert_eq!(
+        take(&mut reader, 1).unwrap_err().kind(),
+        ErrorKind::Transport
+    );
 }
 
 #[test]

@@ -1,0 +1,512 @@
+//! Who is connected to a server, and how the server ends. This is one for every driver: a stop,
+//! a cut, an eviction and the end of the drain are decided here, under one lock, and told to the
+//! others in one order. A driver has only the means to reach a connection and to wake whoever
+//! waits, see [`Driver`].
+use super::{Demand, Places, Stage, Victim};
+use crate::{
+    Admission, Cancelled, EventSink, ListenerEvent, ListensOn, StopSource, events::Counts,
+    locks::RegistryLock, time::Deadline,
+};
+use std::{
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
+use straumr_base::{RankedGuard, panics::contain};
+use straumr_time::Clock;
+
+/// Why a connection is woken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// The server stops, and there is time for what goes on.
+    Stop,
+    /// Another peer needs the place.
+    Evict,
+    /// It is over, whatever goes on.
+    Cut,
+}
+
+/// What the accept loop, or whoever waits for the end of the server, may want to hear of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Change {
+    /// A connection has given its place back.
+    Left,
+    /// Somebody could make room for those that wait.
+    Room,
+    /// The server stops, or cuts off whoever is left.
+    Stopped,
+}
+
+/// How the threads or the tasks of a server are reached. What to tell them, and when, is none of
+/// its business.
+pub(crate) trait Driver {
+    /// By what a connection is reached.
+    type Holder;
+    /// What is left to do for a connection once nothing is locked.
+    type Call;
+    /// Under the lock of the registry, so that the connection and whoever wakes it agree on what
+    /// has been done to its socket. It runs no code of others.
+    fn wake(holder: &mut Self::Holder, id: u64, why: Why) -> Option<Self::Call>;
+    /// The calls that came of that, with nothing locked.
+    fn call(&self, calls: Vec<Self::Call>);
+    /// With nothing locked. If nobody waits right now, whoever does so next has to find it.
+    fn ring(&self, change: Change);
+    /// Somebody has found that the drain time is over, before whoever waits for the drain. Where
+    /// a session has its output behind a lock, that is held here, so this takes no other and calls
+    /// nobody who does.
+    fn expired(&self);
+}
+
+pub(crate) struct Registry<W> {
+    pub places: Places<W>,
+    /// What a stop leaves the connections, once the server serves.
+    pub drain: Duration,
+    pub stop: Stop,
+    news: News,
+}
+
+/// What the run of the server has yet to tell of the stop. Whoever stops the server may be
+/// anywhere, and the server may have ended before that thread gets to run again. So it only leaves
+/// word here, and the run tells all of it, in order.
+#[derive(Clone, Copy, Default)]
+struct News {
+    stopping: bool,
+    forced: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Stop {
+    No,
+    /// Stopped before configuration. No connection could have registered,
+    /// and none can register now, so there is no drain deadline.
+    BeforeStart,
+    /// Since then.
+    Draining(Instant),
+    /// Whatever is left is cut off, for the `reason` that came first: nobody
+    /// is told of another one. Whoever finds that the drain time has ended
+    /// says so here. The connections are cut in a step of their own, `cut`, for
+    /// it may be found under other locks.
+    Over {
+        reason: Reason,
+        cut: bool,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Reason {
+    Expired,
+    Forced,
+}
+impl From<Reason> for Cancelled {
+    fn from(reason: Reason) -> Self {
+        match reason {
+            Reason::Expired => Self::DrainExpired,
+            Reason::Forced => Self::Forced,
+        }
+    }
+}
+
+impl<W> Registry<W> {
+    fn new(counts: Arc<Counts>) -> Self {
+        Self {
+            places: Places::new(counts),
+            drain: Admission::default().drain_timeout,
+            stop: Stop::No,
+            news: News::default(),
+        }
+    }
+
+    pub fn stopped(&self) -> bool {
+        !matches!(self.stop, Stop::No)
+    }
+
+    /// When the connections that are left have to end, or why they had to.
+    /// Never while there is no stop. This looks at no clock.
+    pub fn deadline(&self) -> Result<Deadline, Cancelled> {
+        match self.stop {
+            Stop::No | Stop::BeforeStart => Ok(Deadline::NEVER),
+            Stop::Draining(start) => Ok(Deadline::after(start, self.drain)),
+            Stop::Over { reason, .. } => Err(reason.into()),
+        }
+    }
+
+    /// The same at `now`. An abort that has come since the clock was asked
+    /// counts, and not a time that ended after it.
+    fn check(&mut self, now: Instant) -> Result<Deadline, Cancelled> {
+        let end = self.deadline()?;
+        if end.passed(now) {
+            let reason = Reason::Expired;
+            self.stop = Stop::Over { reason, cut: false };
+            return Err(reason.into());
+        }
+        Ok(end)
+    }
+}
+
+/// The registry of a server, with its stop and its clock.
+pub(crate) struct Hall<D: Driver> {
+    state: RegistryLock<Registry<D::Holder>>,
+    clock: OnceLock<Arc<dyn Clock>>,
+    /// The same stop for the application, which it hears of without this registry. It has its
+    /// mark whenever `state` says that the server stops, for whoever hears of it there may ask
+    /// here next.
+    stop: StopSource,
+    pub driver: D,
+}
+
+impl<D: Driver> Hall<D> {
+    /// How many connections there are is told to `counts`.
+    pub fn new(driver: D, counts: Arc<Counts>) -> Self {
+        Self {
+            state: RegistryLock::new(Registry::new(counts)),
+            clock: OnceLock::new(),
+            stop: StopSource::new(),
+            driver,
+        }
+    }
+
+    /// Publish the clock and both budgets before admitting anyone. A server
+    /// can hand out handles while all three are still mutable.
+    pub fn configure(&self, clock: Arc<dyn Clock>, admission: Admission) {
+        let mut state = self.lock();
+        state.drain = admission.drain_timeout;
+        state.places.grace = admission.head_grace;
+        let set = self.clock.set(clock).is_ok();
+        assert!(set, "listener configured twice");
+    }
+
+    /// None before [`configure`](Self::configure).
+    pub fn configured(&self) -> Option<&Arc<dyn Clock>> {
+        self.clock.get()
+    }
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        self.configured().expect("configured before admission")
+    }
+    pub fn now(&self) -> Instant {
+        straumr_time::now(self.clock().as_ref())
+    }
+    pub fn lock(&self) -> RankedGuard<'_, Registry<D::Holder>> {
+        self.state.lock()
+    }
+    #[cfg(test)]
+    pub fn is_locked(&self) -> bool {
+        self.state.try_lock().is_none()
+    }
+    pub fn token(&self) -> crate::StopToken {
+        self.stop.token()
+    }
+
+    /// An untimed stop holds the lock continuously from the clock lookup
+    /// through the stop, so configuration and admission cannot pass it.
+    /// A configured clock can itself call back into the registry.
+    fn stopping_at(&self) -> (RankedGuard<'_, Registry<D::Holder>>, Option<Instant>) {
+        let state = self.lock();
+        let Some(clock) = self.configured() else {
+            return (state, None);
+        };
+        drop(state);
+        let now = straumr_time::now(clock.as_ref());
+        (self.lock(), Some(now))
+    }
+
+    /// Take nobody any more, and give those that are there the drain time from now on.
+    pub fn shutdown(&self) {
+        let (mut state, now) = self.stopping_at();
+        if state.stopped() {
+            return;
+        }
+        state.stop = now.map_or(Stop::BeforeStart, Stop::Draining);
+        state.news.stopping = true;
+        self.tell(state, Why::Stop);
+    }
+
+    /// Cut off everybody at once, unless the drain time has ended before.
+    pub fn abort(&self) {
+        let (mut state, now) = self.stopping_at();
+        // If it has, that is what ended them. One that ends as this comes may
+        // be either, but the same for everybody.
+        if let Some(now) = now {
+            let _end = state.check(now);
+        }
+        self.cut(state, Reason::Forced);
+    }
+
+    /// Cut off everybody, for `reason` if there is none yet. That is settled, and done as far as
+    /// [`Driver::wake`] does it, before any code of the application runs, which the server may
+    /// be unwinding over.
+    fn cut(&self, mut state: RankedGuard<'_, Registry<D::Holder>>, reason: Reason) {
+        let late = state.stopped();
+        let reason = match state.stop {
+            Stop::Over { cut: true, .. } => return,
+            Stop::Over { reason, .. } => reason,
+            Stop::No | Stop::BeforeStart | Stop::Draining(_) => reason,
+        };
+        state.stop = Stop::Over { reason, cut: true };
+        // Nobody is left to cut off, and nobody comes after a stop.
+        if late && state.places.len() == 0 {
+            return;
+        }
+        state.news.forced = true;
+        self.tell(state, Why::Cut);
+    }
+
+    /// Of a stop that `state` has.
+    fn tell(&self, mut state: RankedGuard<'_, Registry<D::Holder>>, why: Why) {
+        self.stop.mark();
+        let woken = state.places.holders_mut();
+        let calls = woken.filter_map(|(id, holder)| D::wake(holder, id, why));
+        let calls = calls.collect();
+        drop(state);
+        self.driver.ring(Change::Stopped);
+        self.driver.call(calls);
+        // Code of others, so it comes once the server has done its own part.
+        self.stop.notify();
+    }
+
+    /// The next thing there is to tell of a stop, once each. Only the [`Term`] does.
+    fn news(&self) -> Option<ListenerEvent> {
+        let mut state = self.lock();
+        let News { stopping, forced } = &mut state.news;
+        if std::mem::take(stopping) {
+            return Some(ListenerEvent::Stopping { forced: false });
+        }
+        std::mem::take(forced).then_some(ListenerEvent::Stopping { forced: true })
+    }
+
+    /// How many more could come, which is nobody after a stop.
+    pub fn free(&self, limit: usize) -> usize {
+        let state = self.lock();
+        if state.stopped() {
+            return 0;
+        }
+        state.places.free(limit)
+    }
+
+    /// Take a place. None after a stop: that and the place are settled together.
+    pub fn enter(
+        self: &Arc<Self>,
+        (id, listener): (u64, usize),
+        now: Instant,
+        holder: D::Holder,
+    ) -> Option<Seat<D>> {
+        let mut state = self.lock();
+        if state.stopped() {
+            return None;
+        }
+        state.places.admit(id, listener, now, holder);
+        Some(Seat {
+            hall: Arc::clone(self),
+            id,
+        })
+    }
+
+    /// Have connections make room for whoever waits at `now`. Which ones, and
+    /// when to ask again if those are not enough.
+    pub fn evict(
+        &self,
+        demand: Option<Demand>,
+        limit: usize,
+        now: Instant,
+    ) -> (Vec<Victim>, Deadline) {
+        let mut state = self.lock();
+        if state.stopped() {
+            return (Vec::new(), Deadline::NEVER);
+        }
+        let (victims, next) = state.places.evict(demand, limit, now);
+        let calls = victims.iter().filter_map(|victim| {
+            let holder = state.places.holder_mut(victim.id);
+            D::wake(
+                holder.expect("chosen under this lock"),
+                victim.id,
+                Why::Evict,
+            )
+        });
+        let calls = calls.collect();
+        drop(state);
+        self.driver.call(calls);
+        (victims, next)
+    }
+
+    /// When a stop ends the connections, or why it has, and the time it is by
+    /// `clock`. That is asked last, so whatever else it is held against has
+    /// lost none to a wait for the lock.
+    pub fn check(&self, clock: impl FnOnce() -> Instant) -> Result<(Instant, Deadline), Cancelled> {
+        let end = self.lock().deadline()?;
+        let now = clock();
+        if !end.passed(now) {
+            return Ok((now, end));
+        }
+        // An abort may have come meanwhile. Nobody is told of the end before
+        // it is the reason for everybody.
+        let mut state = self.lock();
+        let first = matches!(state.stop, Stop::Draining(_));
+        let end = state.check(now);
+        drop(state);
+        if first && end.is_err() {
+            // The run has yet to cut off the others, and may think it has time.
+            self.driver.expired();
+        }
+        end.map(|end| (now, end))
+    }
+
+    /// Why the connections that are left had to end, if they had to. This looks at no clock.
+    #[cfg(all(feature = "web", feature = "tokio"))]
+    pub fn reason(&self) -> Option<Cancelled> {
+        self.lock().deadline().err()
+    }
+
+    /// Whoever is left once the drain is over is counted and cut off in one step.
+    fn drain(&self, now: Instant) -> Drain {
+        let mut state = self.lock();
+        let count = state.places.len();
+        if count > 0
+            && let Ok(until) = state.check(now)
+        {
+            return Drain::Wait { until, count };
+        }
+        self.cut(state, Reason::Expired);
+        Drain::Over(Completion { survivors: count })
+    }
+}
+
+/// The place of a connection, until this is dropped.
+pub(crate) struct Seat<D: Driver> {
+    pub hall: Arc<Hall<D>>,
+    pub id: u64,
+}
+#[cfg(all(feature = "web", feature = "tokio"))]
+impl<D: Driver> Seat<D> {
+    /// That of a connection without a server. Nobody waits for it, and nobody stops it here.
+    pub fn alone(driver: D, whose: (u64, usize), clock: Arc<dyn Clock>, holder: D::Holder) -> Self {
+        let hall = Arc::new(Hall::new(driver, Arc::default()));
+        hall.configure(clock, Admission::default());
+        let seat = hall.enter(whose, hall.now(), holder);
+        seat.expect("nobody knows of the hall yet")
+    }
+}
+/// What the connection does, for every driver. `also` changes what the driver keeps of it, in the
+/// same step. False if the place is another's: the connection has to close.
+impl<D: Driver> Seat<D> {
+    /// It waits for a head from now on, or has work to do. After a stop it can do neither.
+    pub fn turn(&self, to_head: bool, also: impl FnOnce(&mut D::Holder)) -> bool {
+        // The application's clock can itself ask how many places are taken.
+        let now = to_head.then(|| self.hall.now());
+        self.enter(
+            |state| {
+                let stage = now.map_or(Stage::Busy, |now| state.places.head(now));
+                (!state.stopped()).then_some(stage)
+            },
+            also,
+        )
+    }
+    /// Between requests, `since` then, anybody may have the place.
+    pub fn idle(&self, since: Instant) -> bool {
+        self.enter(|_| Some(Stage::Idle(since)), |_| {})
+    }
+    /// Something has come, after which the connection is idle no more. If that was too late, the
+    /// next [`turn`](Self::turn) says so.
+    pub fn resume(&self) {
+        let now = self.hall.now();
+        let _kept = self.enter(|state| Some(state.places.head(now)), |_| {});
+    }
+    fn enter(
+        &self,
+        stage: impl FnOnce(&Registry<D::Holder>) -> Option<Stage>,
+        also: impl FnOnce(&mut D::Holder),
+    ) -> bool {
+        let mut state = self.hall.lock();
+        let Some(stage) = stage(&state) else {
+            return false;
+        };
+        let entered = state.places.enter(self.id, stage);
+        if entered.kept
+            && let Some(holder) = state.places.holder_mut(self.id)
+        {
+            also(holder);
+        }
+        drop(state);
+        if entered.wake {
+            self.hall.driver.ring(Change::Room);
+        }
+        entered.kept
+    }
+}
+impl<D: Driver> Drop for Seat<D> {
+    fn drop(&mut self) {
+        let holder = self.hall.lock().places.remove(self.id);
+        // Closing a socket is none of the registry's business.
+        drop(holder);
+        self.hall.driver.ring(Change::Left);
+    }
+}
+
+/// How a drain goes.
+pub(crate) enum Drain {
+    /// For this many connections. Ask again then, or when there is a [`Change`].
+    Wait {
+        until: Deadline,
+        count: usize,
+    },
+    Over(Completion),
+}
+/// That the drain is over, and for how many connections it came too early. Only [`Term::drain`]
+/// makes one.
+pub(crate) struct Completion {
+    survivors: usize,
+}
+impl Completion {
+    #[cfg(any(test, all(feature = "web", feature = "tokio")))]
+    pub fn survivors(&self) -> usize {
+        self.survivors
+    }
+}
+
+/// A server from the time it listens until it has ended, which this tells of. The channel is
+/// open for as long as this is there. If it is dropped before the end, then whoever ran the
+/// server was dropped or has panicked: that cuts off everybody, and there is no
+/// [`Drained`](ListenerEvent::Drained).
+pub(crate) struct Term<D: Driver> {
+    hall: Arc<Hall<D>>,
+    sink: EventSink,
+}
+impl<D: Driver> Term<D> {
+    pub fn begin(hall: Arc<Hall<D>>, sink: EventSink, listeners: Vec<ListensOn>) -> Self {
+        let term = Self { hall, sink };
+        term.sink.emit(ListenerEvent::Listening { listeners });
+        term
+    }
+    /// The [`Door`](super::Door) is closed, or somebody has stopped the server already.
+    pub fn stop(&self) {
+        self.hall.shutdown();
+        self.tell();
+    }
+    /// How it goes with the connections that are left after that, at `now`.
+    pub fn drain(&self, now: Instant) -> Drain {
+        let drain = self.hall.drain(now);
+        self.tell();
+        drain
+    }
+    /// The driver waits for nothing any more, and has let go of what is the application's. How
+    /// many connections were left at the end of the drain.
+    pub fn finish(self, Completion { survivors }: Completion) -> usize {
+        let sink = self.sink.clone();
+        // With the clock, whose drop may panic as well. There is no news any more.
+        drop(self);
+        sink.emit(ListenerEvent::Drained { survivors });
+        survivors
+    }
+    /// One at a time: if telling the first panics, the other is still there for the drop.
+    fn tell(&self) {
+        while let Some(event) = self.hall.news() {
+            self.sink.emit(event);
+        }
+    }
+}
+impl<D: Driver> Drop for Term<D> {
+    /// This asks no clock, which may be what has panicked.
+    fn drop(&mut self) {
+        contain(|| self.hall.cut(self.hall.lock(), Reason::Forced));
+        while let Some(event) = self.hall.news() {
+            contain(|| self.sink.emit(event));
+        }
+    }
+}

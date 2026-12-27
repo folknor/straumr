@@ -68,9 +68,8 @@ impl ServerSelector {
     /// Whether the client offers TLS 1.3, and the buffers for the engine that
     /// it then has, or `None` as long as its hello is incomplete.
     ///
-    /// What is behind the hello in its last record is looked at last of all. An
-    /// engine that reads the records itself comes to it after the record
-    /// version, and nothing may depend on it before the hello decodes.
+    /// What is behind the hello in its last record is not looked at here. The
+    /// engine comes to it once it has handled the hello.
     fn decide(&mut self) -> Result<Option<(bool, Opened)>, Error> {
         let Some(hello) = self.opening.read(&self.unread)? else {
             self.opening.compact(&mut self.unread);
@@ -81,7 +80,7 @@ impl ServerSelector {
             self.opening.check_tls12_records()?;
         }
         let opening = core::mem::take(&mut self.opening);
-        let io = opening.into_buffers(core::mem::take(&mut self.unread), hello)?;
+        let io = opening.into_buffers(core::mem::take(&mut self.unread), hello);
         Ok(Some((offers13, io)))
     }
 
@@ -310,12 +309,12 @@ impl SessionEngine for ClientSelector {
         c.read_tls(wire);
         if let Err(error) = c.process_new_packets() {
             // One read can have the hello and what came to be refused after it.
-            if c.negotiated_cipher_suite().is_some() || c.hello_retry_request_seen() {
+            if c.observed().committed_to_tls13() {
                 self.keep_tls13();
             }
             return Err(error);
         }
-        if let Some(hello) = c.take_downgrade() {
+        if let Some(hello) = c.take_handoff() {
             // Server selected TLS 1.2: build a 1.2 engine adopting our sent
             // ClientHello, then replay the full buffered server flight into
             // it. It is installed even if the replay fails, with its alert.
@@ -332,7 +331,7 @@ impl SessionEngine for ClientSelector {
         // to 1.3; stop buffering. A HelloRetryRequest commits the server to
         // 1.3 just the same (RFC 8446 §4.1.4 - the engine refuses a 1.2
         // ServerHello after one), so nothing after it can ever be replayed.
-        if c.negotiated_cipher_suite().is_some() || c.hello_retry_request_seen() {
+        if c.observed().committed_to_tls13() {
             self.keep_tls13();
             return Ok(());
         }

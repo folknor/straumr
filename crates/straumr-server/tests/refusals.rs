@@ -24,11 +24,8 @@ enum Kind {
 }
 const BOTH: [Kind; 2] = [Kind::Threads, Kind::Tokio];
 
-/// What the counters of a server say: the refused requests and the lost events.
-type Counts = Box<dyn Fn() -> (u64, u64)>;
-
 /// Serve `app` while `client` runs. The events go to a channel with so much room, or
-/// nowhere.
+/// nowhere. With the events come how many requests were refused and how many events lost.
 fn serve(
     kind: Kind,
     app: App,
@@ -38,27 +35,25 @@ fn serve(
     let (listener, addr) = support::loopback();
     let (tx, events) = mpsc::sync_channel(room.unwrap_or(1));
     let tx = room.map(|_| tx);
-    let (running, counts): (_, Counts) = match kind {
+    let (running, stats) = match kind {
         Kind::Threads => {
             let mut server = web::blocking::Server::new(app).tcp(listener);
             if let Some(tx) = tx {
                 server = server.with_events(tx);
             }
-            let stats = server.shutdown_handle();
-            let counts = move || (stats.refused(), stats.dropped_events());
-            (Running::serving(addr, server).any(), Box::new(counts))
+            let stats = server.shutdown_handle().stats();
+            (Running::serving(addr, server).any(), stats)
         }
         Kind::Tokio => {
             let mut server = runtime::Server::new(app);
             if let Some(tx) = tx {
                 server = server.with_events(tx);
             }
-            let stats = server.admission_stats();
+            let stats = server.stats();
             let running = Running::on_runtime(addr, |stopped| async move {
                 server.tcp(support::on_tokio(listener), stopped).await
             });
-            let counts = move || (stats.refused(), stats.dropped_events());
-            (running.any(), Box::new(counts))
+            (running.any(), stats)
         }
     };
     client(addr);
@@ -69,7 +64,7 @@ fn serve(
     if room.is_some_and(|room| room > 2) {
         assert_eq!(end, [End::Stopping, End::Drained]);
     }
-    (rest, counts())
+    (rest, (stats.refused(), stats.dropped_events()))
 }
 
 /// The status of each answer, all of one connection.

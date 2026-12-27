@@ -47,6 +47,7 @@ fn main() -> ExitCode {
         Role::Babble => {
             // A write can block for ever.
             thread::spawn(|| {
+                // real-time: how long this process may live if nobody ends it.
                 thread::sleep(LIFE);
                 std::process::exit(1);
             });
@@ -55,6 +56,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Role::Silent => {
+            // real-time: the same.
             thread::sleep(LIFE);
             ExitCode::SUCCESS
         }
@@ -125,6 +127,7 @@ fn wait_for_go() -> bool {
         if started.elapsed() > LIFE {
             return false;
         }
+        // real-time: the pause between two looks.
         thread::sleep(Duration::from_millis(10));
     }
     true
@@ -143,7 +146,7 @@ fn heir() {
     if !wait_for_go() {
         return;
     }
-    // Longer than the drivers pause between two looks at stderr.
+    // real-time: longer than the drivers pause between two looks at stderr.
     thread::sleep(HEIR_PAUSE);
     // Once only. A reader stuck in a read would be freed by these bytes, and
     // the next write would find the pipe closed after all.

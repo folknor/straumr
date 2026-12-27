@@ -142,12 +142,15 @@ fn test_blocking_write_timeout_ends_a_send() {
 #[test]
 fn test_blocking_write_timeout_covers_what_a_read_sends() {
     let (mut near, mut far) = unlimited();
-    near.set_write_timeout(Some(Duration::ZERO));
-    // The system can find more room a little later.
-    for _ in 0..3 {
-        while near.write(&[0; 1 << 16]).is_ok() {}
-        while near.write(&[0]).is_ok() {}
-        thread::sleep(TICK);
+    // The system can find more room a little later, so each write waits for some.
+    near.set_write_timeout(Some(TICK));
+    for block in [&[0; 1 << 16][..], &[0]] {
+        let full = loop {
+            if let Err(error) = near.write(block) {
+                break error;
+            }
+        };
+        assert_eq!(full.kind(), io::ErrorKind::WouldBlock);
     }
     near.set_write_timeout(None);
     far.write_all(&client_frame(9, true, &[1; 100])).unwrap();

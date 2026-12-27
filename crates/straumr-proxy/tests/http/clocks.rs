@@ -34,6 +34,7 @@ fn a_fresh_deadline_is_not_taken_for_a_late_one() {
     let timeout = Duration::from_millis(50);
     // Stands still, so on the system's clock its deadlines are soon past.
     let clock = HandClock::new();
+    // real-time: this has to pass there.
     std::thread::sleep(timeout * 2);
     let c = BlockingClient::new(Config {
         clock: Some(clock.handle()),
@@ -165,6 +166,7 @@ async fn the_runtimes_clock_need_not_be_the_systems() {
     let (_held, hold) = std::sync::mpsc::channel::<()>();
     drop(tokio::task::spawn_blocking(move || hold.recv()));
     tokio::time::pause();
+    // real-time: this has to pass there.
     std::thread::sleep(timeout * 2);
     let c = straumr_http::Client::tokio(config(explicit(&format!("http://{addr}")), timeout));
     let url = format!("http://localhost:{}/", origin.port());

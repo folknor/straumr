@@ -102,11 +102,21 @@ fn a_request_moved_off_the_blocking_server_does_not_block_where_it_reads() {
                 straumr_server::Method::POST,
                 "/",
                 BodyLimit(6),
-                move |req| {
-                    let read = waiting(tx.clone(), req.body.collect(BodyLimit(6)));
-                    let task = handle.spawn(read);
+                move |mut req| {
+                    use futures_lite::AsyncReadExt;
+                    let tx = tx.clone();
+                    // It has to wait twice, for each half.
+                    let task = handle.spawn(async move {
+                        let mut body = [0; 6];
+                        for half in body.chunks_mut(3) {
+                            let read = waiting(tx.clone(), req.body.read_exact(half));
+                            read.await.unwrap();
+                        }
+                        assert_eq!(req.body.read(&mut [0]).await.unwrap(), 0);
+                        body.to_vec()
+                    });
                     async {
-                        let body = task.await.unwrap().unwrap();
+                        let body = task.await.unwrap();
                         Response::new(straumr_server::FinalStatus::OK).body(body)
                     }
                 },
@@ -119,7 +129,7 @@ fn a_request_moved_off_the_blocking_server_does_not_block_where_it_reads() {
             reads.recv_timeout(patience()).expect("the read blocks");
             moved.runs();
             moved.send(b"abc");
-            std::thread::sleep(SHORT);
+            reads.recv_timeout(patience()).expect("it blocks once more");
             moved.runs();
             moved.send(b"def");
             moved.expect("200", "abcdef");
@@ -169,8 +179,12 @@ fn a_body_given_up_elsewhere_is_no_longer_waited_for() {
                     let mut body = req.body;
                     let mut buf = [0; 6];
                     let read = futures_lite::AsyncReadExt::read(&mut body, &mut buf);
+                    // By then a thread waits at the socket for it. The answer is the same if not.
+                    // real-time: nothing tells when one does.
                     assert!(timeout(SHORT, read).await.is_err());
                     drop(body);
+                    // Past the time for an upload, which a thread would spend at the socket.
+                    // real-time: nothing tells that none does.
                     sleep(SHORT * 6).await;
                 });
                 async {
@@ -191,6 +205,8 @@ fn a_body_given_up_elsewhere_is_no_longer_waited_for() {
 #[test]
 fn a_body_read_can_race_something_else_on_the_blocking_server() {
     let (cancel, cancelled) = async_channel::bounded::<()>(1);
+    let (tx, waits) = std::sync::mpsc::channel();
+    let (given_up, gone_on) = std::sync::mpsc::channel();
     let mut moved = Moved::start(support::BEYOND, |_| {
         let mut app = App::default();
         app.route(
@@ -198,7 +214,7 @@ fn a_body_read_can_race_something_else_on_the_blocking_server() {
             "/",
             BodyLimit(6),
             move |req| {
-                let cancelled = cancelled.clone();
+                let (cancelled, tx, given_up) = (cancelled.clone(), tx.clone(), given_up.clone());
                 async move {
                     let (mut body, mut buf) = (req.body, [0; 6]);
                     let read = futures_lite::AsyncReadExt::read(&mut body, &mut buf);
@@ -206,8 +222,9 @@ fn a_body_read_can_race_something_else_on_the_blocking_server() {
                         cancelled.recv().await.ok();
                         None
                     });
-                    let first = first.await;
+                    let first = waiting(tx, first).await;
                     assert_eq!(first, None);
+                    given_up.send(()).unwrap();
                     // The read goes on, for whoever asks next.
                     let rest = body.blocking().collect(BodyLimit(6));
                     Response::new(straumr_server::FinalStatus::OK).body(rest.unwrap())
@@ -217,8 +234,10 @@ fn a_body_read_can_race_something_else_on_the_blocking_server() {
         app
     });
     moved.send(UPLOAD);
-    std::thread::sleep(SHORT);
+    waits.recv_timeout(patience()).unwrap();
     cancel.send_blocking(()).unwrap();
+    gone_on.recv_timeout(patience()).unwrap();
+    // real-time: nothing tells that the second read waits. The answer is the same.
     std::thread::sleep(SHORT);
     moved.send(b"abcdef");
     moved.expect("200", "abcdef");
@@ -344,7 +363,7 @@ async fn an_upload_ends_with_the_app_it_was_given_to_on_tokio() {
 /// The read was given up, but the body is kept, and with it the wish for input
 /// that the read left behind. Nobody can read the answer to that once the app
 /// has replied, so the peer is not told to go on.
-#[tokio::test(flavor = "current_thread")]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_demand_does_not_outlive_the_app_the_upload_was_given_to() {
     use std::sync::Arc;
     let (release, gate) = async_channel::bounded::<()>(1);
@@ -394,15 +413,17 @@ async fn a_demand_does_not_outlive_the_app_the_upload_was_given_to() {
                 .await;
         done.map(drop)
     });
+    // The inner app has replied by then, and all wait for the gate.
+    paused::settle().await;
+    let early = futures_lite::future::poll_once(peer.read_u8()).await;
+    assert!(early.is_none(), "{early:?}");
     let mut out = [0; 17];
-    let early = timeout(SHORT, peer.read_exact(&mut out)).await;
-    assert!(early.is_err(), "{}", String::from_utf8_lossy(&out));
     release.send(()).await.unwrap();
-    let read = timeout(patience(), peer.read_exact(&mut out)).await;
+    let read = paused::within(patience(), peer.read_exact(&mut out)).await;
     read.unwrap().unwrap();
     assert_eq!(&out, b"HTTP/1.1 200 OK\r\n");
     drop(peer);
-    timeout(patience(), serving)
+    paused::within(patience(), serving)
         .await
         .unwrap()
         .unwrap()
@@ -426,6 +447,8 @@ fn a_refused_body_ends_the_wait(routed: bool) {
             });
         }
         inner.layer(|mut req, _| async move {
+            // Past the time for an upload, which a thread would spend at the socket.
+            // real-time: nothing tells that none does.
             std::thread::sleep(SHORT * 6);
             let read = futures_lite::AsyncReadExt::read(&mut req.body, &mut [0; 6]).await;
             assert_eq!(read.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
@@ -491,6 +514,8 @@ fn a_connection_does_not_outlive_a_panic_in_a_read() {
     let serving = std::thread::spawn(move || server.serve());
     std::io::Write::write_all(&mut peer, UPLOAD).unwrap();
     reads.recv_timeout(patience()).unwrap();
+    // A worker that has yet to ask for the time before it reads panics as well.
+    // real-time: nothing tells when it waits at the socket.
     std::thread::sleep(SHORT);
     ARMED.store(true, Ordering::SeqCst);
     std::io::Write::write_all(&mut peer, b"abc").unwrap();

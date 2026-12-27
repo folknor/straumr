@@ -177,8 +177,6 @@ fn run_with12(server: (ServerConfig12, Vec<u8>), suites: &[CipherSuite], groups:
 
     assert!(!client.is_handshaking(), "client did not finish");
     assert!(!server.is_handshaking(), "server did not finish");
-    assert_eq!(client.transcript_len_for_test(), 0);
-    assert_eq!(server.transcript_len_for_test(), 0);
 
     // Suite agreement.
     assert_eq!(
@@ -364,6 +362,7 @@ mod key_update;
 mod keylog;
 mod negotiation;
 mod options;
+mod phases;
 mod records;
 mod retry;
 mod signing;

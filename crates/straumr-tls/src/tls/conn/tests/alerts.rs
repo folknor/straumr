@@ -67,7 +67,7 @@ fn close_notify_sets_received_flag_12() {
     assert!(!client.received_close_notify());
     assert!(!server.received_close_notify());
 
-    server.send_close_notify();
+    server.send_close_notify().unwrap();
     let s = server.write_tls();
     assert!(!s.is_empty());
     client.read_tls(&s);
@@ -75,7 +75,7 @@ fn close_notify_sets_received_flag_12() {
     assert!(client.received_close_notify());
     assert!(!server.received_close_notify());
 
-    client.send_close_notify();
+    client.send_close_notify().unwrap();
     let c = client.write_tls();
     server.read_tls(&c);
     server.process_new_packets().unwrap();
@@ -105,7 +105,7 @@ fn tls12_send_after_own_close_notify_is_refused() {
     drive_pair(&mut client, &mut server);
     assert!(!client.is_handshaking() && !server.is_handshaking());
 
-    client.send_close_notify();
+    client.send_close_notify().unwrap();
     assert!(matches!(
         client.send_application_data(b"too late"),
         Err(Error::InappropriateState)
@@ -127,13 +127,13 @@ fn tls12_send_after_own_close_notify_is_refused() {
     server.process_new_packets().unwrap();
     assert!(server.received_close_notify());
 
-    server.send_close_notify();
+    server.send_close_notify().unwrap();
     assert!(matches!(
         server.send_application_data(b"too late"),
         Err(Error::InappropriateState)
     ));
     let _ = server.write_tls();
-    server.send_close_notify();
+    server.send_close_notify().unwrap();
     assert!(
         server.write_tls().is_empty(),
         "second close_notify is a no-op"
@@ -157,8 +157,8 @@ fn no_alert_follows_our_close_notify() {
             .unwrap();
         let (to_client, to_server) = (server.write_tls(), client.write_tls());
         if closed {
-            client.send_close_notify();
-            server.send_close_notify();
+            client.send_close_notify().unwrap();
+            server.send_close_notify().unwrap();
             client.write_tls();
             server.write_tls();
         }
@@ -184,7 +184,7 @@ fn input_after_close_notify_is_ignored() {
     let junk: &[u8] = &[23, 3, 3, 0, 5, 1, 2, 3, 4, 5];
 
     let (mut client, mut server) = drive_ems_handshake();
-    client.send_close_notify();
+    client.send_close_notify().unwrap();
     let mut wire = client.write_tls();
     wire.extend_from_slice(junk);
     server.read_tls(&wire);
@@ -198,11 +198,11 @@ fn input_after_close_notify_is_ignored() {
         "no fatal alert after a clean close"
     );
     // Our own close_notify still goes out.
-    server.send_close_notify();
+    server.send_close_notify().unwrap();
     assert!(!server.write_tls().is_empty());
 
     let (mut client, mut server) = drive_ems_handshake();
-    server.send_close_notify();
+    server.send_close_notify().unwrap();
     let mut wire = server.write_tls();
     wire.extend_from_slice(junk);
     client.read_tls(&wire);
@@ -437,7 +437,7 @@ fn tls12_no_flight_follows_an_early_close_notify() {
     let (mut client, mut server) = pair();
     server.read_tls(&client.write_tls());
     server.process_new_packets().unwrap();
-    client.send_close_notify();
+    client.send_close_notify().unwrap();
     client.read_tls(&server.write_tls());
     assert_eq!(client.process_new_packets(), Err(Error::InappropriateState));
     assert_eq!(client.write_tls(), goodbye);
@@ -448,7 +448,7 @@ fn tls12_no_flight_follows_an_early_close_notify() {
     server.process_new_packets().unwrap();
     client.read_tls(&server.write_tls());
     client.process_new_packets().unwrap();
-    server.send_close_notify();
+    server.send_close_notify().unwrap();
     server.read_tls(&client.write_tls());
     assert_eq!(server.process_new_packets(), Err(Error::InappropriateState));
     assert_eq!(server.write_tls(), goodbye);

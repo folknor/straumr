@@ -55,6 +55,8 @@ impl Taken<'_> {
             let outer = self.begin(&mut look)?.1;
             return match attempt().map_err(for_application)? {
                 Attempt::Done(done) => Ok(done),
+                // Not to be waited for by an exchange, which would tell of it only after that.
+                Attempt::Later(_) if let Some(news) = self.waits.news_of_loss(&until) => Err(news),
                 Attempt::Later(_) => {
                     self.waits.no_input(&until, || {
                         Box::new(BothWays {
@@ -119,7 +121,7 @@ impl Taken<'_> {
     }
 
     fn until(&self, way: Way, timeout: Duration) -> Until {
-        let own = Deadline::after(self.clock.now(), timeout);
+        let own = Deadline::after(straumr_time::now(self.clock.as_ref()), timeout);
         self.waits.until(way, own, &self.clock)
     }
 
@@ -130,7 +132,7 @@ impl Taken<'_> {
     ) -> io::Result<(Instant, Deadline)> {
         loop {
             let outer = look().map_err(for_application)?;
-            let now = self.clock.now();
+            let now = straumr_time::now(self.clock.as_ref());
             // If it has just passed, the next look says why.
             if !outer.passed(now) {
                 return Ok((now, outer));
@@ -157,12 +159,19 @@ impl Taken<'_> {
             let over = until.end().passed(began);
             let flags = match attempt().map_err(for_application)? {
                 Attempt::Done(done) => return Ok(Some(done)),
+                // Only a read is ever asked to tell of one.
+                Attempt::Later(_) if let Some(news) = self.waits.news_of_loss(until) => {
+                    return Err(news);
+                }
                 Attempt::Later(flags) => flags,
             };
             if over {
                 return Ok(None);
             }
-            let left = until.end().min(outer).left(self.clock.now());
+            let left = until
+                .end()
+                .min(outer)
+                .left(straumr_time::now(self.clock.as_ref()));
             let mut step = left.min(self.slice);
             if vain.failed() {
                 thread::sleep(PAUSE.min(step));
@@ -199,7 +208,7 @@ struct BothWays {
 
 impl Watch for BothWays {
     fn now(&self) -> Instant {
-        self.clock.now()
+        straumr_time::now(self.clock.as_ref())
     }
     /// The step behind it looks at the server too, so it comes as soon as after a wait.
     fn pause(&self, length: Duration) {
@@ -223,8 +232,9 @@ mod tests {
     use std::{
         cell::Cell,
         net::{TcpListener, TcpStream},
+        sync::atomic::{AtomicUsize, Ordering},
     };
-    use straumr_test_support::{HandClock, patience, watched};
+    use straumr_test_support::{HandClock, eventually, patience, watched};
 
     const HOUR: Duration = Duration::from_secs(3600);
 
@@ -277,6 +287,56 @@ mod tests {
         };
         calls();
         straumr_time::without_waiting(&waits.no_room(), calls).unwrap();
+    }
+
+    /// TLS has found out in the attempt that it can send nothing any more, and nothing has come.
+    #[test]
+    fn a_read_does_not_wait_before_its_caller_has_heard_of_a_loss() {
+        let (socket, _peer) = pair();
+        let waits = TransportWaits::default();
+        let clock = HandClock::new();
+        let call = Taken {
+            waits: &waits,
+            socket,
+            clock: clock.handle(),
+            slice: Duration::from_millis(1),
+        };
+        let tries = Cell::new(0);
+        let read = || {
+            call.read(
+                HOUR,
+                || Ok(Deadline::NEVER),
+                || {
+                    straumr_time::say_loss(|| ErrorKind::BrokenPipe.into());
+                    tries.set(tries.get() + 1);
+                    if tries.get() == 3 {
+                        clock.advance(HOUR);
+                    }
+                    Ok(Attempt::<()>::Later(input(false)))
+                },
+            )
+            .unwrap_err()
+        };
+        for suspended in [false, true] {
+            tries.set(0);
+            let until_loss = || straumr_time::read_until_loss(read);
+            let (told, lost) = if suspended {
+                straumr_time::without_waiting(&waits.no_room(), until_loss).unwrap()
+            } else {
+                until_loss()
+            };
+            assert!(
+                straumr_time::is_news_of_loss(&told),
+                "{suspended}: {told:?}"
+            );
+            assert_eq!(lost.unwrap().kind(), ErrorKind::BrokenPipe);
+            assert_eq!(tries.get(), 1);
+        }
+        // From then on it has the whole time of the stream.
+        tries.set(0);
+        let (over, _) = straumr_time::read_past_loss(read);
+        assert_eq!(over.kind(), ErrorKind::TimedOut);
+        assert!(tries.get() > 3);
     }
 
     /// The socket has room all along, and the attempt makes nothing of it.
@@ -367,6 +427,8 @@ mod tests {
                 write(Duration::MAX).unwrap_err().kind()
             });
             is_full.recv().unwrap();
+            // It waits at the socket by then, and ends the same if not.
+            // real-time: nothing tells when it does.
             thread::sleep(Duration::from_millis(50));
             assert!(!writing.is_finished(), "there is room");
             socket.shutdown(std::net::Shutdown::Write).unwrap();
@@ -383,6 +445,8 @@ mod tests {
                 let clock = HandClock::new();
                 let handle = clock.handle();
                 let end = Deadline::after(clock.time(), HOUR);
+                let tries = Arc::<AtomicUsize>::default();
+                let tried = Arc::clone(&tries);
                 let waiting = thread::spawn(move || {
                     let waits = TransportWaits::default();
                     let call = Taken {
@@ -392,7 +456,10 @@ mod tests {
                         slice: Duration::from_millis(20),
                     };
                     let read = || {
-                        let nothing = || Ok(Attempt::<()>::Later(input(false)));
+                        let nothing = || {
+                            tried.fetch_add(1, Ordering::SeqCst);
+                            Ok(Attempt::<()>::Later(input(false)))
+                        };
                         call.read(HOUR, || Ok(Deadline::NEVER), nothing)
                             .unwrap_err()
                             .kind()
@@ -407,7 +474,8 @@ mod tests {
                     assert!(matches!(ended, straumr_time::Exchanged::NotNow(_)));
                     ErrorKind::TimedOut
                 });
-                thread::sleep(Duration::from_millis(50));
+                // It comes back from its waits and goes on, while the clock stands still.
+                eventually("more tries", || tries.load(Ordering::SeqCst) > 3);
                 assert!(!waiting.is_finished(), "by the time of the system");
                 assert!(!end.passed(clock.time()));
                 clock.slip(HOUR);

@@ -101,7 +101,7 @@ struct Silence {
 
 /// Which use of a bound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Mark(u64);
+pub(crate) struct Mark(u64);
 
 /// The direction of a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,7 +228,7 @@ impl fmt::Debug for Operation {
 }
 
 impl Operation {
-    /// Does `work` within `bound`. Without one it is only done.
+    /// Does `work` within `bound`. Without one nothing ends its waits.
     pub fn within<T>(&mut self, bound: Option<Bound>, work: impl FnOnce() -> T) -> T {
         /// Takes the bound away, after a panic too.
         struct Ends;
@@ -242,9 +242,6 @@ impl Operation {
         let kept = std::mem::take(&mut self.kept);
         let goes_on = std::mem::take(&mut self.goes_on);
         self.mark = None;
-        if bound.is_none() && !goes_on {
-            return work();
-        }
         let mark = Mark(LAST_MARK.fetch_add(1, Ordering::Relaxed));
         let active = Active {
             bound,
@@ -271,8 +268,9 @@ impl Operation {
         done
     }
 
-    /// Whether the bound of the last call ended it, and not a timeout of the transport.
-    /// `error` is what the call gave.
+    /// Whether the bound of the last call ended it, or the [news](crate::news_of_loss) of a loss,
+    /// and not a timeout of the transport. `error` is what the call gave. The next call has what
+    /// was left of that timeout.
     pub fn cut(&mut self, error: &io::Error) -> bool {
         self.goes_on = self.mark.is_some() && marked(error) == self.mark;
         self.goes_on
@@ -473,8 +471,8 @@ impl TransportWaits {
                 // In this order, so that the wait does not end before the bound does. Nobody
                 // knows how the two clocks stand to each other at one moment, so a pause of the
                 // thread between the readings makes it end later.
-                let left = bound.end.left(bound.clock.now());
-                Deadline::after(clock.now(), left)
+                let left = bound.end.left(crate::now(bound.clock.as_ref()));
+                Deadline::after(crate::now(clock.as_ref()), left)
             };
             if !bound.last_look {
                 until.bar = until.bar.min(end);
@@ -510,6 +508,22 @@ impl TransportWaits {
     pub fn nothing_by(&self, until: &Until) -> io::Error {
         self.keep(until);
         nothing(until.mark)
+    }
+
+    /// [`news_of_loss`](crate::news_of_loss) for a transport whose read may have waited, with
+    /// an asynchronous stream inside for one. The next call goes on with the timeout of this one.
+    #[must_use]
+    pub fn news_of_loss(&self, until: &Until) -> Option<io::Error> {
+        if !crate::loss::is_news() {
+            return None;
+        }
+        let kept = BOUNDS.try_with(|all| {
+            let mut all = all.borrow_mut();
+            let active = all.last_mut().filter(|_| !until.inherited)?;
+            let own = (Arc::clone(&self.0), until.own);
+            Some((active.mark, active.kept[until.way as usize].replace(own)))
+        });
+        Some(news(kept.ok().flatten().map(|(mark, _)| mark)))
     }
 
     /// The next call goes on with the timeout of this one.
@@ -600,6 +614,43 @@ fn nothing(mark: Option<Mark>) -> io::Error {
     }
 }
 
+/// The payload of [`news_of_loss`](crate::news_of_loss).
+#[derive(Debug)]
+pub(crate) struct News(Option<Mark>);
+
+impl fmt::Display for News {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the read was given up to tell that output was lost")
+    }
+}
+
+impl std::error::Error for News where Self: Send + Sync + 'static {}
+
+pub(crate) fn news(mark: Option<Mark>) -> io::Error {
+    io::Error::new(ErrorKind::WouldBlock, News(mark))
+}
+
+/// A blocking stream that keeps to the [`Bound`]s of whoever drives it, or says that it does not
+/// at the moment. A driver that could do without a read makes one only of such a stream.
+///
+/// While [`bounded`](Self::bounded) is true that is a promise for every read, write and flush,
+/// whatever it does inside:
+///
+/// - It asks [`TransportWaits::until`] before it waits, and returns by then, on a clock that goes on
+///   together with the driver's. Interruptions do not keep it longer: it makes those calls
+///   again itself, and gives up once the time is over.
+/// - Want of room is [`TransportWaits::no_room`], and in [`without_waiting`] nothing waits.
+///
+/// A stream over another one, as TLS is, can promise that only if the one below does, whose
+/// writes and flushes it may need for a read.
+///
+/// Nobody checks this. A stream that waits on in spite of it holds up the thread, for ever
+/// if its peer is silent.
+pub trait BoundedIo: io::Read + io::Write {
+    /// Whether the promise holds for the next call.
+    fn bounded(&self) -> bool;
+}
+
 /// The payload of [`recalled`].
 #[derive(Debug)]
 pub(crate) struct Recalled;
@@ -647,7 +698,10 @@ fn marked(error: &io::Error) -> Option<Mark> {
     let payload = error.get_ref()?;
     match payload.downcast_ref() {
         Some(NoRoom(_, mark)) => *mark,
-        None => payload.downcast_ref().map(|Nothing(mark)| *mark),
+        None => match payload.downcast_ref() {
+            Some(News(mark)) => *mark,
+            None => payload.downcast_ref().map(|Nothing(mark)| *mark),
+        },
     }
 }
 

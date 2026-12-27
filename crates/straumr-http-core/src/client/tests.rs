@@ -1,23 +1,3 @@
-/// With wiping on, the bytes of a finished response are zeroed when the
-/// next request starts, so they do not wait in the buffer for the
-/// connection to end (0.10).
-#[test]
-fn test_set_wipe_zeroes_a_finished_response_at_the_next_request() {
-    use crate::{Limits, Request};
-    for wipe in [true, false] {
-        let mut conn = ClientConn::with_limits(Limits::new());
-        conn.set_wipe(wipe);
-        let get = Request::get("/").header("host", "a");
-        conn.send_request(&get, &mut Vec::new()).unwrap();
-        let _taken =
-            conn.feed(b"HTTP/1.1 200 OK\r\nSet-Cookie: sid=SECRET\r\nContent-Length: 2\r\n\r\nok");
-        while !matches!(conn.poll(), Ok(ClientEvent::ResponseEnd)) {}
-        conn.send_request(&get, &mut Vec::new()).unwrap();
-        let held = conn.buf.range(0, 128).windows(6).any(|w| w == b"SECRET");
-        assert_eq!(held, !wipe, "wipe {wipe}");
-    }
-}
-
 use super::*;
 use crate::BodyFraming;
 

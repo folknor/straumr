@@ -29,7 +29,7 @@ use straumr_server::{
     blocking::{self, Decision, Stream},
     web::{self, App, BodyFilter, Config, ContextInfo, Reply, Request, multipart::Limits, runtime},
 };
-use straumr_test_support::{AskedClock, Peer, patience};
+use straumr_test_support::{AskedClock, HandClock, Peer, eventually, patience};
 
 mod support;
 
@@ -684,9 +684,8 @@ fn a_late_panic_of_a_worker_still_reaches_the_channel() {
                 runtime::serve_connection(stream, &app, config, info, EventSink::new(tx).into());
             done.await.map(drop)
         });
-        while running.try_recv().is_err() {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        straumr_test_support::eventually_async("the handler", async || running.try_recv().is_ok())
+            .await;
         serving.abort();
         assert!(serving.await.unwrap_err().is_cancelled());
     });
@@ -912,13 +911,21 @@ fn what_ends_an_upload_names_its_phase() {
         let failed = if total != Duration::MAX {
             // The standalone driver has nobody to stop it.
             let mut config = Config::default();
+            let clock = HandClock::new();
             config.transport.connection_timeout = total;
+            config.transport.clocks.monotonic = Some(clock.handle());
+            // This thread is the connection's.
+            let ends = thread::spawn(move || {
+                let begun = reading.recv_timeout(patience());
+                clock.advance(total);
+                begun.expect("it was the upload that ended");
+            });
             let stream = blocking::Socket::new(listener.accept().unwrap().0).unwrap();
             let info = ContextInfo::default();
             let ended =
                 web::serve_connection(stream, &app, config, info, EventSink::new(tx).into());
             let ended = ended.err().unwrap();
-            reading.try_recv().expect("it was the upload that ended");
+            ends.join().unwrap();
             (ended.phase, ended.cause)
         } else {
             let server = web::blocking::Server::new(app)
@@ -927,6 +934,8 @@ fn what_ends_an_upload_names_its_phase() {
             let stop = server.shutdown_handle();
             let serving = thread::spawn(move || server.serve().unwrap());
             reading.recv_timeout(patience()).unwrap();
+            // An abort before the read has got as far as the socket ends it as well.
+            // real-time: nothing tells when it has.
             thread::sleep(SHORT);
             stop.abort();
             serving.join().unwrap();
@@ -1072,7 +1081,7 @@ fn what_finds_no_room_is_counted_on_tokio_too() {
     });
     let (tx, events) = mpsc::sync_channel(1);
     let server = runtime::Server::new(app).with_events(tx);
-    let stats = server.admission_stats();
+    let stats = server.stats();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1155,6 +1164,7 @@ fn a_listener_that_panics_takes_no_parked_session_along() {
         })
         .collect();
     // They have been called, and are about to be parked.
+    // real-time: nothing tells that they are. Those that are not end the same.
     thread::sleep(SHORT);
     PANIC.store(true, Ordering::SeqCst);
     // It wakes the listener, which asks for the time.

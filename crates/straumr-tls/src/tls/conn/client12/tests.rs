@@ -1,8 +1,9 @@
 use super::*;
 use crate::test_dates::validity;
+use crate::tls::conn::engine::Phase;
 use crate::tls::conn::{host, loopback};
 use crate::tls::refusal::expect::*;
-use crate::tls::{ProtocolFault, RecordRule};
+use crate::tls::{AlertDescription, ContentType, ProtocolFault, RecordRule};
 
 fn extension(ty: ExtensionType, rule: ExtensionRule) -> Error {
     ProtocolFault::Extension(Message::ServerHello, ty, rule).into()
@@ -16,17 +17,53 @@ fn generates_only_offered_ephemerals() {
     assert_eq!(groups, [NamedGroup::SECP384R1]);
 }
 
-/// Settles a hello on `c` as its ServerHello would, without one.
-fn test_hello(c: &mut ClientConnection12) -> SuiteParams {
-    let suite = lookup_tls12(CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256).unwrap();
-    c.session = Session12::Hello(Hello12 {
-        suite,
-        client_random: c.client_random,
-        server_random: [0u8; 32],
-    });
-    suite
+impl ClientConnection12 {
+    fn state_now(&mut self) -> &mut ClientState12 {
+        match &mut self.phase {
+            Phase::Handshaking(state) => state,
+            _ => panic!("not in a handshake"),
+        }
+    }
+
+    /// Goes on to where the server's Finished is due, as if there had been a flight of each side,
+    /// except that no `ChangeCipherSpec` can come.
+    fn pass_flights(&mut self) {
+        let Phase::Handshaking(now) = core::mem::replace(&mut self.phase, Phase::Ended) else {
+            panic!("not in a handshake");
+        };
+        let ClientState12::ServerHello(offered) = *now else {
+            panic!("the hello was answered");
+        };
+        let suite = lookup_tls12(CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256).unwrap();
+        let hello = Hello12 {
+            suite,
+            client_random: offered.random,
+            server_random: [0; 32],
+            extended: true,
+        };
+        let transcript = offered.transcript.with_alg(suite.hash);
+        let own = offered.ephemerals.choose(NamedGroup::X25519).unwrap();
+        let premaster = own.agree(&[9; 32], Message::ServerKeyExchange).unwrap();
+        let (keys, _) = Keys12::derive(hello, premaster, &transcript, None);
+        self.records.hello_received();
+        let flown = Box::new(Flown12 {
+            keys,
+            transcript,
+            server: VerifiedServer::for_test(),
+        });
+        self.phase = Phase::Handshaking(Box::new(ClientState12::Finished(flown)));
+    }
+
+    /// As if the ServerHello that was just handled had echoed `status_request`.
+    fn promise_staple(&mut self) {
+        let ClientState12::Certificate(_, status) = self.state_now() else {
+            panic!("no Certificate is due");
+        };
+        *status = true;
+    }
 }
-use crate::tls::codec::{ClientHello, ExtensionType, hs_type, read_record};
+
+use crate::tls::codec::{ClientHello, ExtensionType, hs_type, read_handshake, read_record};
 
 #[test]
 fn suite_filter_keeps_order_and_repetitions() {
@@ -123,7 +160,7 @@ fn client12_omits_sni_for_ip_literals() {
             sni,
             "{name}"
         );
-        assert_eq!(c.server_name, host(name));
+        assert_eq!(c.side.server_name, host(name));
     }
 }
 
@@ -230,55 +267,27 @@ fn client12_reads_an_unasked_record_size_limit_first() {
     }
 }
 
-/// A peer that claims a giant handshake-message length and then dribbles
-/// fragments that never complete the message must be rejected with
-/// our own limit once the reassembly buffer would exceed
-/// `MAX_HANDSHAKE_REASSEMBLY`, rather than growing without bound.
+/// A message that says it has 16 MiB is refused before any of it is kept.
 #[test]
-fn client12_caps_handshake_reassembly() {
-    use crate::tls::codec::write_record;
+fn client12_refuses_a_giant_message_at_its_header() {
     let mut rng = crate::test_util::drbg(b"c12-reasm", b"nonce");
-    let mut c = ClientConnection12::new(
+    let mut conn = ClientConnection12::new(
         ClientConfig12::trusting(RootCertStore::new()),
         host("example.com"),
         &mut rng,
     )
     .unwrap();
-    // Flush the ClientHello so the client is waiting for a ServerHello.
-    let _ = c.write_tls();
-
-    // First fragment: a handshake header claiming a ~16 MiB message, with
-    // a small slice of body so `pop_handshake` can never complete.
-    let mut first = alloc::vec![hs_type::SERVER_HELLO, 0xFF, 0xFF, 0xFF];
-    first.extend_from_slice(&[0u8; 16 * 1024 - 4]);
     let mut rec = Vec::new();
-    write_record(
+    crate::tls::codec::write_record(
         &mut rec,
         ContentType::Handshake,
         ProtocolVersion::TLSv1_2,
-        &first,
+        &[hs_type::SERVER_HELLO, 0xFF, 0xFF, 0xFF],
     )
     .unwrap();
-    c.read_tls(&rec);
-    c.process_new_packets().unwrap();
-
-    // Records of 16 KiB fill the buffer to its bound, and the next one is too much.
-    let chunk = alloc::vec![0u8; 16 * 1024];
-    let fits = MAX_HANDSHAKE_REASSEMBLY.max() / chunk.len() - 1;
-    let over = Err(Error::Limit(crate::tls::TlsLimit::HandshakeReassembly));
-    for n in 0..=fits {
-        let mut rec = Vec::new();
-        write_record(
-            &mut rec,
-            ContentType::Handshake,
-            ProtocolVersion::TLSv1_2,
-            &chunk,
-        )
-        .unwrap();
-        c.read_tls(&rec);
-        let expected = if n < fits { Ok(()) } else { over.clone() };
-        assert_eq!(c.process_new_packets(), expected, "{n}");
-    }
+    conn.read_tls(&rec);
+    let over = Err(Error::Limit(crate::tls::TlsLimit::HandshakeMessage));
+    assert_eq!(conn.process_new_packets(), over);
 }
 
 /// A ServerHello picking an unsupported cipher suite is rejected with
@@ -376,7 +385,7 @@ fn client12_accepts_no_ems_when_requirement_disabled() {
     let sh = synth_sh_record(CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, exts);
     c.read_tls(&sh);
     assert_eq!(c.process_new_packets(), Ok(()));
-    assert_eq!(c.state, State::WaitCertificate);
+    assert!(matches!(c.state_now(), ClientState12::Certificate(..)));
 }
 
 /// A ServerHello selecting TLS 1.3 via `supported_versions` from a 1.2
@@ -472,9 +481,12 @@ fn client12_compacts_the_inbound_buffer_once_per_call() {
     // whatever the outcome, the consumed prefix is dropped and the
     // partial record is kept for the next call.
     drop(c.process_new_packets());
-    assert_eq!(c.rec.io.in_off, 0, "the read cursor is reset by compaction");
     assert_eq!(
-        c.rec.io.inbuf.len(),
+        c.records.io.in_off, 0,
+        "the read cursor is reset by compaction"
+    );
+    assert_eq!(
+        c.records.io.inbuf.len(),
         partial.len(),
         "only the incomplete trailing record stays buffered"
     );
@@ -535,23 +547,44 @@ fn client12_rejects_server_finished_without_change_cipher_spec() {
 /// What could have come instead depends on what came before.
 #[test]
 fn client12_names_the_message_that_was_due() {
-    let mut rng = crate::test_util::drbg(b"c12-due", b"nonce");
-    let config = ClientConfig12::trusting(RootCertStore::new());
-    let mut c = ClientConnection12::new(config, host("example.com"), &mut rng).unwrap();
-    let early = |due| Err(ProtocolFault::OutOfTurn(Message::Finished, due).into());
-    assert_eq!(
-        c.on_certificate_status(hs_type::FINISHED, &[], &[]),
-        early(Due::StatusOrKeyExchange)
-    );
-    assert_eq!(
-        c.on_server_hello_done(hs_type::FINISHED, &[], &[]),
-        early(Due::HelloDoneOrRequest)
-    );
-    c.cert_request_received = true;
-    assert_eq!(
-        c.on_server_hello_done(hs_type::FINISHED, &[], &[]),
-        early(Due::ServerHelloDone)
-    );
+    use crate::tls::conn::{ServerConfig12, ServerConnection12};
+    let (chain, key) = p256_identity();
+    // Of the server's flight, which has one message in each record.
+    for (asks, messages, due) in [
+        (false, 1, Due::Certificate),
+        (false, 2, Due::StatusOrKeyExchange),
+        (false, 3, Due::HelloDoneOrRequest),
+        (true, 4, Due::ServerHelloDone),
+    ] {
+        let mut client = unchecked_client(b"c12-due", None);
+        let config = ServerConfig12::with_ecdsa(chain.clone(), key.clone()).configure(|opts| {
+            if asks {
+                let mut roots = RootCertStore::new();
+                roots.add_der(chain[0].clone()).unwrap();
+                let auth = crate::tls::ClientAuth::new(roots, true).unwrap();
+                opts.client_auth = Some(auth);
+            }
+        });
+        let mut server =
+            ServerConnection12::new(config, crate::test_util::drbg(b"c12-due-s", b"nonce"));
+        server.read_tls(&client.write_tls());
+        server.process_new_packets().unwrap();
+        let flight = server.write_tls();
+        let mut at = 0;
+        for message in 0..messages {
+            let len = read_record(&flight[at..]).unwrap().unwrap().len;
+            client.read_tls(&flight[at..at + len]);
+            client.process_new_packets().unwrap();
+            at += len;
+            if message == 0 {
+                client.promise_staple();
+            }
+        }
+        assert_eq!(
+            client.handle_handshake_for_test(&[hs_type::FINISHED, 0, 0, 0]),
+            Err(ProtocolFault::OutOfTurn(Message::Finished, due).into())
+        );
+    }
 }
 
 fn plaintext_finished(len: u8, expected: &Error, code: u8) {
@@ -564,13 +597,7 @@ fn plaintext_finished(len: u8, expected: &Error, code: u8) {
     )
     .unwrap();
     let _ = c.write_tls();
-    // Move the engine to where the server's Finished is expected.
-    c.state = State::WaitServerFinished;
-    c.ems_negotiated = true;
-    let suite = test_hello(&mut c);
-    c.session.derive([0u8; 48].into()).unwrap();
-    c.transcript.set_alg(suite.hash);
-    assert!(!c.rec.peer_keys_active());
+    c.pass_flights();
 
     let mut msg = alloc::vec![hs_type::FINISHED, 0, 0, len];
     msg.resize(4 + usize::from(len), 0);
@@ -621,11 +648,7 @@ fn client12_refuses_a_session_ticket() {
     );
 
     let mut c = start();
-    c.state = State::WaitServerFinished;
-    c.ems_negotiated = true;
-    let suite = test_hello(&mut c);
-    c.session.derive([0u8; 48].into()).unwrap();
-    c.transcript.set_alg(suite.hash);
+    c.pass_flights();
     // NewSessionTicket { lifetime_hint = 3600, ticket = 0xEE * 16 }.
     let mut msg = alloc::vec![hs_type::NEW_SESSION_TICKET, 0, 0, 22];
     msg.extend_from_slice(&3600u32.to_be_bytes());
@@ -696,8 +719,6 @@ fn client12_chain_verification_without_a_clock_fails_closed() {
 #[test]
 fn client12_promised_staple_left_out_reaches_the_verifier() {
     use crate::tls::conn::{ServerConfig12, ServerConnection12};
-    use crate::x509::{CertSigner, Certificate, DistinguishedName};
-    use straumr_crypto::ec::EcdsaPrivateKey;
     struct Refuses;
     impl crate::tls::CertificateVerifier for Refuses {
         fn verify(
@@ -707,8 +728,41 @@ fn client12_promised_staple_left_out_reaches_the_verifier() {
             Err(AlertDescription::AccessDenied.into())
         }
     }
-    let mut rng = crate::test_util::drbg(b"c12-staple-left-out", b"nonce");
-    let key = EcdsaPrivateKey::try_generate(straumr_crypto::ec::CurveId::P256, &mut rng).unwrap();
+    let (chain, key) = p256_identity();
+    for refuses in [false, true] {
+        let server_cfg = ServerConfig12::with_ecdsa(chain.clone(), key.clone());
+        let verifier: Option<Arc<dyn crate::tls::CertificateVerifier>> = if refuses {
+            Some(Arc::new(Refuses))
+        } else {
+            None
+        };
+        let mut client = unchecked_client(b"c12-staple-left-out", verifier);
+        let srng = crate::test_util::drbg(b"c12-staple-left-out-s", b"nonce");
+        let mut server = ServerConnection12::new(server_cfg, srng);
+        server.read_tls(&client.write_tls());
+        server.process_new_packets().unwrap();
+        let flight = server.write_tls();
+        let hello = read_record(&flight).unwrap().unwrap().len;
+        client.read_tls(&flight[..hello]);
+        client.process_new_packets().unwrap();
+        client.promise_staple();
+        client.read_tls(&flight[hello..]);
+        let outcome = client.process_new_packets();
+        if !refuses {
+            outcome.unwrap();
+            assert!(matches!(client.state_now(), ClientState12::Finished(_)));
+        } else {
+            assert_eq!(outcome, Err(by_alert(AlertDescription::AccessDenied)));
+        }
+    }
+}
+
+/// A self-signed certificate for `loopback.example`, and its key.
+fn p256_identity() -> (Vec<Vec<u8>>, straumr_crypto::ec::EcdsaPrivateKey) {
+    use crate::x509::{CertSigner, Certificate, DistinguishedName};
+    use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
+    let mut rng = crate::test_util::drbg(b"c12-p256", b"nonce");
+    let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&key),
         &DistinguishedName::common_name("loopback.example"),
@@ -718,34 +772,18 @@ fn client12_promised_staple_left_out_reaches_the_verifier() {
         &["loopback.example"],
     )
     .unwrap();
-    for refuses in [false, true] {
-        let chain = alloc::vec![cert.to_der().to_vec()];
-        let server_cfg = ServerConfig12::with_ecdsa(chain, key.clone());
-        let client_cfg = ClientConfig12::trusting(RootCertStore::new()).configure(|opts| {
-            opts.chain_status = crate::tls::config::ChainStatus::Unchecked;
-            if refuses {
-                opts.peer_verifier = Some(Arc::new(Refuses));
-            }
-        });
-        let mut client = ClientConnection12::new(client_cfg, loopback(), &mut rng).unwrap();
-        let srng = crate::test_util::drbg(b"c12-staple-left-out-s", b"nonce");
-        let mut server = ServerConnection12::new(server_cfg, srng);
-        server.read_tls(&client.write_tls());
-        server.process_new_packets().unwrap();
-        let flight = server.write_tls();
-        let hello = read_record(&flight).unwrap().unwrap().len;
-        client.read_tls(&flight[..hello]);
-        client.process_new_packets().unwrap();
-        assert_eq!(client.state, State::WaitCertificate);
-        // As if the ServerHello had echoed `status_request`.
-        client.server_echoed_ocsp_staple = true;
-        client.read_tls(&flight[hello..]);
-        let outcome = client.process_new_packets();
-        if !refuses {
-            outcome.unwrap();
-            assert_eq!(client.state, State::WaitServerFinished);
-        } else {
-            assert_eq!(outcome, Err(by_alert(AlertDescription::AccessDenied)));
-        }
-    }
+    (alloc::vec![cert.to_der().to_vec()], key)
+}
+
+/// A client that leaves the chain of its server to `verifier`, if there is one.
+fn unchecked_client(
+    seed: &[u8],
+    verifier: Option<Arc<dyn crate::tls::CertificateVerifier>>,
+) -> ClientConnection12 {
+    let config = ClientConfig12::trusting(RootCertStore::new()).configure(|opts| {
+        opts.chain_status = crate::tls::config::ChainStatus::Unchecked;
+        opts.peer_verifier = verifier;
+    });
+    let mut rng = crate::test_util::drbg(seed, b"nonce");
+    ClientConnection12::new(config, loopback(), &mut rng).unwrap()
 }

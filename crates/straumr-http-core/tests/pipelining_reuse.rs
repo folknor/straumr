@@ -1,7 +1,6 @@
 #![cfg(feature = "client")]
 
-//! Client pipelining, connection reuse and buffer pooling,
-//! and wiping of consumed input.
+//! Client pipelining, connection reuse and buffer pooling.
 
 mod common;
 
@@ -341,41 +340,38 @@ fn test_shrink_idle_after_empty_lines() {
             Some(common::over_start_line(32)),
         ),
     ] {
-        for wipe in [false, true] {
-            let mut conn = ServerConn::with_limits(limits);
-            conn.set_wipe(wipe);
-            let _feed_result = conn.feed(b"GET /a HTTP/1.1\r\nHost: a\r\n\r\n");
-            assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
-            assert!(matches!(conn.poll(), Ok(ServerEvent::RequestEnd)));
-            conn.respond(
-                &Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
-                &mut Vec::new(),
-            )
-            .unwrap();
-            for byte in lines.as_bytes().chunks(1) {
-                assert_eq!(conn.feed(byte), 1);
-                assert!(matches!(conn.poll(), Ok(ServerEvent::NeedInput)));
-                assert_eq!(conn.progress(), Progress::Idle);
-                assert!(conn.shrink_idle(), "{lines:?}");
-                assert!(!conn.shrink_idle(), "nothing left to free");
+        let mut conn = ServerConn::with_limits(limits);
+        let _feed_result = conn.feed(b"GET /a HTTP/1.1\r\nHost: a\r\n\r\n");
+        assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
+        assert!(matches!(conn.poll(), Ok(ServerEvent::RequestEnd)));
+        conn.respond(
+            &Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        for byte in lines.as_bytes().chunks(1) {
+            assert_eq!(conn.feed(byte), 1);
+            assert!(matches!(conn.poll(), Ok(ServerEvent::NeedInput)));
+            assert_eq!(conn.progress(), Progress::Idle);
+            assert!(conn.shrink_idle(), "{lines:?}");
+            assert!(!conn.shrink_idle(), "nothing left to free");
+        }
+        // Input that was not polled for is kept, whatever it is.
+        let mut other = ServerConn::new();
+        assert_eq!(other.feed(b"\r\n\r"), 3);
+        assert!(!other.shrink_idle());
+        assert_eq!(conn.feed(next.as_bytes()), next.len());
+        assert_eq!(conn.feed(b"\r\nHost: a\r\n\r\n"), 13);
+        match (conn.poll(), error) {
+            (Ok(ServerEvent::Request(r)), None) => {
+                let line = next.trim_start();
+                assert_eq!(
+                    r.raw().bytes(),
+                    [line, "\r\nHost: a\r\n\r\n"].concat().as_bytes()
+                );
             }
-            // Input that was not polled for is kept, whatever it is.
-            let mut other = ServerConn::new();
-            assert_eq!(other.feed(b"\r\n\r"), 3);
-            assert!(!other.shrink_idle());
-            assert_eq!(conn.feed(next.as_bytes()), next.len());
-            assert_eq!(conn.feed(b"\r\nHost: a\r\n\r\n"), 13);
-            match (conn.poll(), error) {
-                (Ok(ServerEvent::Request(r)), None) => {
-                    let line = next.trim_start();
-                    assert_eq!(
-                        r.raw().bytes(),
-                        [line, "\r\nHost: a\r\n\r\n"].concat().as_bytes()
-                    );
-                }
-                (Err(e), Some(error)) => assert_eq!(e, error, "{lines:?} {next:?}"),
-                (event, _) => panic!("{lines:?} {next:?}: {event:?}"),
-            }
+            (Err(e), Some(error)) => assert_eq!(e, error, "{lines:?} {next:?}"),
+            (event, _) => panic!("{lines:?} {next:?}: {event:?}"),
         }
     }
 }
@@ -396,137 +392,76 @@ fn test_client_reuse_reset_and_shrink() {
     assert!(conn.can_send());
 }
 
-fn contains(hay: &[u8], needle: &[u8]) -> bool {
-    hay.windows(needle.len()).any(|w| w == needle)
-}
-
-/// With wiping on, a finished request's bytes are zero
-/// once the next request starts, and nothing is left on release.
+/// Requests fed in uneven pieces, so that the small buffer is compacted many times with
+/// input pending. Each is read as it was sent.
 #[test]
-fn test_wipe_zeroes_finished_requests_and_the_released_buffer() {
-    let secret = b"session=SECRET-TOKEN-1234";
-    let request = format!(
-        "POST /login HTTP/1.1\r\nHost: a\r\nCookie: {}\r\nContent-Length: 11\r\n\r\npassword=hi",
-        String::from_utf8_lossy(secret)
-    );
-    let run = |wipe: bool| -> Vec<u8> {
-        let mut conn = ServerConn::new();
-        conn.set_wipe(wipe);
-        let _feed_result = conn.feed(request.as_bytes());
-        while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
-        conn.respond(
-            &Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
-            &mut Vec::new(),
-        )
-        .unwrap();
-        // The next poll releases the finished request.
-        assert!(matches!(conn.poll().unwrap(), ServerEvent::NeedInput));
-        let _feed_result = conn.feed(b"GET /next HTTP/1.1\r\nHost: a\r\n\r\n");
-        assert!(matches!(conn.poll().unwrap(), ServerEvent::Request(_)));
-        // Take the storage without wiping it on the way out, to see what
-        // the buffer held while the next request was in progress.
-        conn.set_wipe(false);
-        conn.into_buffer()
-    };
-    let kept = run(false);
-    assert!(
-        contains(&kept, secret),
-        "control: without wiping the bytes stay"
-    );
-    let wiped = run(true);
-    assert!(!contains(&wiped, secret));
-    assert!(!contains(&wiped, b"password=hi"));
-    assert!(
-        contains(&wiped, b"GET /next"),
-        "the request in progress is kept"
-    );
-
-    // Released with wiping on: the storage comes back zeroed.
-    let mut conn = ServerConn::new();
-    conn.set_wipe(true);
-    let _feed_result = conn.feed(request.as_bytes());
-    assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
-    let back = conn.into_buffer();
-    assert!(back.iter().all(|&b| b == 0));
-}
-
-/// `reset` with wiping on zeroes the whole buffer, so a
-/// request cut off mid-body (the socket closed) leaves no credentials for
-/// the next peer of a pooled connection. Wiping is switched off after the
-/// reset so the storage is taken as the reset left it; the control run
-/// without wiping shows the secret would otherwise stay.
-#[test]
-fn test_wipe_on_reset_zeroes_a_request_cut_off_mid_body() {
-    let secret = b"RESET-SECRET";
-    let run = |wipe: bool| -> Vec<u8> {
-        let mut conn = ServerConn::new();
-        conn.set_wipe(wipe);
-        let _feed_result = conn.feed(
-            b"POST / HTTP/1.1\r\nHost: a\r\nCookie: session=RESET-SECRET\r\nContent-Length: 10\r\n\r\nab",
-        );
-        assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
-        conn.reset();
-        conn.set_wipe(false);
-        conn.into_buffer()
-    };
-    let kept = run(false);
-    assert!(
-        contains(&kept, secret),
-        "control: without wiping, reset keeps the bytes"
-    );
-    let wiped = run(true);
-    assert!(!contains(&wiped, secret));
-    assert!(!contains(&wiped, b"Cookie"));
-    assert!(wiped.iter().all(|&b| b == 0));
-}
-
-/// Compaction moves the unread bytes to the front; with wiping on, the
-/// stale copies it leaves behind are zeroed too.
-#[test]
-fn test_wipe_covers_stale_copies_left_by_compaction() {
+fn test_requests_survive_repeated_compaction() {
     let limits = Limits::new()
         .try_with_max_start_line(64)
         .unwrap()
         .try_with_max_header_bytes(128)
         .unwrap();
-    let secret = "Authorization: Bearer STALE-COPY-SECRET";
-    let one = format!("GET /a HTTP/1.1\r\nHost: a\r\n{secret}\r\n\r\n");
-    // 600 requests of about 70 bytes wrap the 17 KiB buffer several times,
-    // fed in uneven pieces so compaction happens with input pending.
-    let wire = one.repeat(600);
-    let run = |wipe: bool| -> Vec<u8> {
-        let mut conn = ServerConn::with_limits(limits);
-        conn.set_wipe(wipe);
-        let mut out = Vec::new();
-        let mut rest: &[u8] = wire.as_bytes();
-        while !rest.is_empty() {
-            let piece = &rest[..rest.len().min(997)];
-            let n = conn.feed(piece);
-            rest = &rest[n..];
-            loop {
-                match conn.poll().unwrap() {
-                    ServerEvent::RequestEnd => {
-                        out.clear();
-                        conn.respond(
-                            &Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
-                            &mut out,
-                        )
-                        .unwrap();
-                    }
-                    ServerEvent::NeedInput => break,
-                    _ => {}
+    let request = |n: usize| {
+        format!("GET /{n} HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer some-token-{n}\r\n\r\n")
+    };
+    let wire: String = (0..600).map(request).collect();
+    assert!(wire.len() > 2 * limits.buffer_capacity());
+    let mut conn = ServerConn::with_limits(limits);
+    let mut rest = wire.as_bytes();
+    let mut read = 0;
+    while !rest.is_empty() {
+        let n = conn.feed(&rest[..rest.len().min(997)]);
+        rest = &rest[n..];
+        loop {
+            match conn.poll().unwrap() {
+                ServerEvent::Request(head) => {
+                    assert_eq!(head.raw().bytes(), request(read).as_bytes());
+                    read += 1;
                 }
+                ServerEvent::RequestEnd => {
+                    conn.respond(
+                        &Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
+                        &mut Vec::new(),
+                    )
+                    .unwrap();
+                }
+                ServerEvent::NeedInput => break,
+                _ => {}
             }
         }
-        assert_eq!(conn.requests_served(), 600);
-        conn.set_wipe(false);
-        conn.into_buffer()
-    };
-    assert!(
-        contains(&run(false), b"STALE-COPY-SECRET"),
-        "control: without wiping, old requests stay in the buffer"
-    );
-    assert!(!contains(&run(true), b"STALE-COPY-SECRET"));
+    }
+    assert_eq!((read, conn.requests_served()), (600, 600));
+}
+
+/// A head that is longer than the first allocation of the buffer, which grows while the
+/// start of the head is in it.
+#[test]
+fn test_a_head_is_whole_after_the_buffer_has_grown() {
+    let fields: String = (0..60)
+        .map(|i| format!("x-pad-{i:02}: {}\r\n", "p".repeat(90)))
+        .collect();
+    let request = format!("GET / HTTP/1.1\r\nHost: a\r\n{fields}\r\n");
+    let mut server = ServerConn::new();
+    let mut heads = 0;
+    for piece in request.as_bytes().chunks(1000) {
+        assert_eq!(server.feed(piece), piece.len());
+        if let ServerEvent::Request(head) = server.poll().unwrap() {
+            assert_eq!(head.raw().bytes(), request.as_bytes());
+            heads += 1;
+        }
+    }
+    let response = format!("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n{fields}\r\n");
+    let mut client = ClientConn::new();
+    client.send_request(&get("/"), &mut Vec::new()).unwrap();
+    for piece in response.as_bytes().chunks(1000) {
+        assert_eq!(client.feed(piece), piece.len());
+        if let ClientEvent::Response(head) = client.poll().unwrap() {
+            assert_eq!(head.header("x-pad-00"), Some("p".repeat(90).as_bytes()));
+            assert_eq!(head.header("x-pad-59"), Some("p".repeat(90).as_bytes()));
+            heads += 1;
+        }
+    }
+    assert_eq!(heads, 2);
 }
 
 /// RFC 9112 section 9.6: once the response being read says the connection

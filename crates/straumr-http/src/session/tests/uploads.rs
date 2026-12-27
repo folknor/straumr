@@ -167,7 +167,7 @@ fn readers_that_panic_cost_nobody_an_answer() {
         calls.extend(others.map(|r| queued(r, Deadline::NEVER, bombs())));
         let mut p = pump_of(w);
         p.script.0.lock().unwrap().breaks = Some(vec![frame.to_vec()]);
-        p.run();
+        p.search();
         assert!(p.done);
         for call in &mut calls {
             let error = call.answer().err().unwrap();

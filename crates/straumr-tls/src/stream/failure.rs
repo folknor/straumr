@@ -115,6 +115,22 @@ impl Failure {
         }
     }
 
+    /// Whether the transport said it. Only that is told beside a read, where nobody can see which
+    /// of several streams it is about. Any other failure can name this TLS session, and comes as the
+    /// error of a call, which each stream above makes its own.
+    pub(super) fn of_transport(&self) -> bool {
+        match self {
+            Self::System(_) | Self::Below(..) => true,
+            Self::Own(_) | Self::Panicked => false,
+        }
+    }
+
+    /// Whether a read goes on to wait for input although this has ended the output, since its
+    /// caller ends that wait.
+    pub(super) fn is_waited_out(&self) -> bool {
+        self.of_transport() && straumr_time::waits_past_loss()
+    }
+
     /// One and the same, however often it is asked for.
     pub(super) fn error(&self) -> io::Error {
         match self {

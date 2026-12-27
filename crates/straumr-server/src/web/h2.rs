@@ -377,6 +377,15 @@ struct Over {
     /// Nobody is to hear if that goodbye fails.
     excused: bool,
 }
+/// What a turn has found at the socket.
+enum Found {
+    /// It has nothing now, or was not asked.
+    Nothing,
+    /// Something is in `input`, or the read is to be made again.
+    Moved,
+    End,
+    Failed(io::Error),
+}
 enum Turn<T> {
     Again,
     /// Nothing moves until then. Whoever has called decides if that is waited for.
@@ -549,7 +558,8 @@ struct Conn<'a> {
     /// The field block on its way, by the number of those before it, and since
     /// when it is.
     head: Option<(u64, Instant)>,
-    /// The idle slot has been marked busy receiving a head.
+    /// The place was told that a head has begun, since it was last told of a request or that it
+    /// is idle.
     resumed: bool,
     shrunk: bool,
     /// How long to wait for a client that has nothing under way to say that it has
@@ -662,6 +672,8 @@ impl<'a> Conn<'a> {
         Poll::Pending
     }
 
+    /// Read, take in what was read, answer it and write. Whatever is judged at the end of a turn
+    /// has seen all that was read by then, and the output that came of it was tried.
     fn turn<L: Link>(&mut self, link: &mut L, cx: &mut Context<'_>) -> Turn<Over> {
         link.begin();
         if let Err(over) = link.alive() {
@@ -677,6 +689,7 @@ impl<'a> Conn<'a> {
             self.dismiss(self.now());
         }
         self.hear_stop(link, cx);
+        let found = self.read(link, cx);
         // A read and its timer may become ready together. Check before
         // dispatch, while the previous field block is still identifiable.
         if self.last.is_none() && !self.input.is_empty() {
@@ -686,64 +699,57 @@ impl<'a> Conn<'a> {
                 return Turn::Again;
             }
         }
-        let mut moved = false;
+        let mut moved = !matches!(found, Found::Nothing);
         if self.last.is_none() {
             // Nobody takes what is left of it after that.
-            moved = !self.input.is_empty();
+            moved |= !self.input.is_empty();
+            // First, since the end of one request makes room for the next.
             moved |= self.hear(cx);
             if let Err(error) = self.digest(link, cx) {
                 self.finish(Err(Http2Error::Connection(error).into()));
             }
             // Another read can follow without a call to settle.
             if moved {
-                self.track_head(self.now());
+                self.track_head(link, self.now());
             }
             moved |= self.fill();
         }
         self.tell(link);
-        match self.write(link, cx) {
+        // The end of the input or of the socket comes behind what was there to say, but ahead of
+        // what the write has come to: it was there first.
+        let wrote = self.write(link, cx);
+        let ended = self.last.is_some();
+        match found {
+            Found::Nothing | Found::Moved => {}
+            // It can end the connection, which the next turn tells.
+            Found::End => self.end_of_input(),
+            Found::Failed(error) => {
+                let failed = if self.idle.is_none() {
+                    departed(error)
+                } else {
+                    Failed::wire(error)
+                };
+                return Turn::Over(self.cut_off(link, failed));
+            }
+        }
+        match wrote {
             Ok(wrote) => moved |= wrote,
             Err(error) => return Turn::Over(self.cut_off(link, Failed::wire(error))),
         }
-        if self.last.is_some() {
-            // Whoever wants the place does not wait for room.
-            if self.evicted || (self.engine.output().is_empty() && self.flushed) {
-                let excused = self.excused(link);
-                let result = self.last.take().unwrap_or(Ok(()));
-                // One that has done nothing wrong has had its time to read all
-                // there was. What it still sends changes nothing.
-                let wrong = self.told || result.is_err();
-                let unread = !self.eof && !self.evicted && wrong;
-                return Turn::Over(Over {
-                    result,
-                    close: Some(unread),
-                    excused,
-                });
-            }
-        } else if self.input.is_empty() && !self.eof {
-            let mut buf = [0; BLOCK];
-            match link.poll_read(cx, &mut buf) {
-                Poll::Ready(Ok(0)) => {
-                    self.end_of_input();
-                    moved = true;
-                }
-                Poll::Ready(Ok(n)) => {
-                    self.input.extend_from_slice(&buf[..n]);
-                    moved = true;
-                }
-                Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {
-                    moved = true;
-                }
-                Poll::Ready(Err(error)) => {
-                    let failed = if self.idle.is_none() {
-                        departed(error)
-                    } else {
-                        Failed::wire(error)
-                    };
-                    return Turn::Over(self.cut_off(link, failed));
-                }
-                Poll::Pending => {}
-            }
+        // Whoever wants the place does not wait for room.
+        let out = self.evicted || (self.engine.output().is_empty() && self.flushed);
+        if ended && out {
+            let excused = self.excused(link);
+            let result = self.last.take().unwrap_or(Ok(()));
+            // One that has done nothing wrong has had its time to read all
+            // there was. What it still sends changes nothing.
+            let wrong = self.told || result.is_err();
+            let unread = !self.eof && !self.evicted && wrong;
+            return Turn::Over(Over {
+                result,
+                close: Some(unread),
+                excused,
+            });
         }
         // However much goes on, the time of whoever waits runs out.
         self.round = (self.round + 1) % ROUNDS;
@@ -756,6 +762,23 @@ impl<'a> Conn<'a> {
         }
     }
 
+    /// Read once, if there is still anybody to read for. What was read before goes first.
+    fn read<L: Link>(&mut self, link: &mut L, cx: &mut Context<'_>) -> Found {
+        if self.last.is_some() || self.eof || !self.input.is_empty() {
+            return Found::Nothing;
+        }
+        let mut buf = [0; BLOCK];
+        match link.poll_read(cx, &mut buf) {
+            Poll::Ready(Ok(0)) => Found::End,
+            Poll::Ready(Ok(n)) => {
+                self.input.extend_from_slice(&buf[..n]);
+                Found::Moved
+            }
+            Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => Found::Moved,
+            Poll::Ready(Err(error)) => Found::Failed(error),
+            Poll::Pending => Found::Nothing,
+        }
+    }
     /// Look if the server stops. From then on no more requests are taken.
     fn hear_stop<L: Link>(&mut self, link: &mut L, cx: &mut Context<'_>) {
         if !self.stopped && link.poll_stop(cx).is_ready() {
@@ -1417,27 +1440,26 @@ impl<'a> Conn<'a> {
     fn heads<L: Link>(&mut self, link: &mut L, now: Instant) -> Option<Deadline> {
         let busy = self.busy_now();
         let mut kept = true;
-        if !busy && self.idle.is_none() {
+        let ended = !busy && self.idle.is_none();
+        if ended {
             self.idle = Some(now);
             link.wire().phase(Phase::Head);
-            kept = link.wire().idle(now);
         }
-        let begun = self.block().is_some();
+        // If the next request has begun by the end of the last one, the connection is not idle in
+        // between, or somebody else could get the place there.
+        self.track_head(link, now);
+        // Told once. That a head has begun is over if nothing came of it.
         if let Some(since) = self.idle.filter(|_| self.served)
-            && begun != self.resumed
+            && self.head.is_none()
+            && (ended || self.resumed)
         {
-            self.resumed = begun;
-            if begun {
-                link.wire().resume();
-            } else {
-                kept &= link.wire().idle(since);
-            }
+            self.resumed = false;
+            kept = link.wire().idle(since);
         }
         if !kept && !self.evicted {
             // The next turn hears of it.
             return None;
         }
-        self.track_head(now);
         let mut end = self.head_deadline();
         if let Some(since) = self.idle {
             // Before the first request there is nothing to let go of.
@@ -1464,15 +1486,22 @@ impl<'a> Conn<'a> {
             Receiving::Data { .. } => None,
         }
     }
-    fn track_head(&mut self, now: Instant) {
-        if let Some(block) = self.block() {
-            // One read can finish a field block and begin another, with or
-            // without an event for the first. The latter gets its own time.
-            if self.head.is_none_or(|(known, _)| known != block) {
-                self.head = Some((block, now));
-            }
-        } else {
+    /// Go by what has been parsed. Once a head is known to have begun nobody else gets the place
+    /// for a connection between two requests, so this comes before anything else is done.
+    fn track_head<L: Link>(&mut self, link: &mut L, now: Instant) {
+        let Some(block) = self.block() else {
             self.head = None;
+            return;
+        };
+        // One read can finish a field block and begin another, with or
+        // without an event for the first. The latter gets its own time.
+        if self.head.is_none_or(|(known, _)| known != block) {
+            self.head = Some((block, now));
+        }
+        // Not for each of them: with every call the grace of the place begins anew.
+        if self.served && self.idle.is_some() && !self.resumed {
+            self.resumed = true;
+            link.wire().resume();
         }
     }
     fn head_deadline(&self) -> Deadline {

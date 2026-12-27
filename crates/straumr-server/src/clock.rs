@@ -74,17 +74,17 @@ impl Clocks {
     /// The monotonic time.
     #[must_use]
     pub fn now(&self) -> Instant {
-        self.clock().now()
+        straumr_time::now(self.clock().as_ref())
     }
 
     /// The wall time, if it is known.
     #[must_use]
     pub fn time(&self) -> Option<SystemTime> {
-        SystemTime::UNIX_EPOCH.checked_add(self.wall.unix()?)
+        SystemTime::UNIX_EPOCH.checked_add(straumr_time::unix(self.wall.as_ref())?)
     }
 
     pub(crate) fn date(&self) -> Option<HttpDate> {
-        let seconds = self.wall.unix()?.as_secs();
+        let seconds = straumr_time::unix(self.wall.as_ref())?.as_secs();
         Some(DATE.with(|cache| *cache.borrow_mut().update(seconds)))
     }
 
@@ -97,7 +97,7 @@ impl Clocks {
 
 /// See [`Clocks::look`].
 pub(crate) fn look(clock: &dyn Clock) -> std::time::Duration {
-    if clock.keeps_system_time() {
+    if straumr_time::keeps_system_time(clock) {
         straumr_time::MAX_WAIT
     } else {
         straumr_time::sockets::SAMPLE

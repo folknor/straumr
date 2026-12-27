@@ -101,6 +101,7 @@ pub fn accept_until(listener: &TcpListener, deadline: Instant) -> io::Result<Tcp
                         "test peer did not connect",
                     ));
                 }
+                // real-time: the pause between two looks at the queue.
                 thread::sleep(remaining.min(Duration::from_millis(1)));
             }
             Err(error) => return Err(error),
@@ -176,6 +177,7 @@ impl Peer {
                 Err(error)
                     if error.kind() == io::ErrorKind::WouldBlock && start.elapsed() < limit =>
                 {
+                    // real-time: the pause between two looks.
                     thread::sleep(Duration::from_millis(1));
                 }
                 result => return result,

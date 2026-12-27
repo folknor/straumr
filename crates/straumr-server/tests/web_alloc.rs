@@ -124,18 +124,18 @@ mod drive {
             // Time before the first request cannot age the reply's buffers.
             peer.write_all(b"\r\n").await.unwrap();
             assert!(poll_once(&mut serving).await.is_none());
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::time::advance(Duration::from_secs(2)).await;
             peer.write_all(get).await.unwrap();
             assert!(poll_once(&mut serving).await.is_none());
             // Half a block leaves room for small allocations in the runtime.
             let warm = live();
             for bytes in [b"\r\n".as_slice(), b"\r"] {
-                tokio::time::sleep(Duration::from_millis(400)).await;
+                tokio::time::advance(Duration::from_millis(400)).await;
                 peer.write_all(bytes).await.unwrap();
                 assert!(poll_once(&mut serving).await.is_none());
                 assert!(live() + 8192 > warm, "freed the block early");
             }
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            tokio::time::advance(Duration::from_millis(400)).await;
             if readable_at_expiry {
                 // Input wins over a ready timer. Poll between timer ticks
                 // so a new zero-duration sleep would still be pending.

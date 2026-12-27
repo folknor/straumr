@@ -107,7 +107,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use straumr_time::{Clock, TransportWaits, recalled};
+use straumr_time::{BoundedIo, Clock, TransportWaits, recalled};
 
 mod asks;
 use asks::{Ask, ParkCell};
@@ -504,7 +504,7 @@ async fn parked(
     };
     let in_time = || {
         slot.remaining()?;
-        if end.passed(clock.now()) {
+        if end.passed(straumr_time::now(clock)) {
             return Err(Cancelled::ConnectionDeadline);
         }
         Ok(())
@@ -1613,7 +1613,8 @@ impl Feed for Borrowed {
 /// admission slot until it is dropped, also on another thread.
 ///
 /// A blocking WebSocket over it keeps to its timers without any timeout of the stream, as long
-/// as the session is not parked. Its `shutdown_with(Stream::close)` ends both.
+/// as the session is not parked. Its `shutdown_with(Stream::close)` ends both, and with its
+/// `with_bounded_reads()` it hears why the peer has left although a write has failed.
 ///
 /// When the server stops, one read of a session that took over returns
 /// [`ErrorKind::TimedOut`] early, which [`straumr_time::is_recalled`] tells from a timeout: there
@@ -1720,15 +1721,14 @@ impl Stream {
     }
 }
 /// The error of a parked session, which nobody would call to try again. So a
-/// time that has run out is the end of the connection, also if the session
-/// makes nothing of the error. What the system says is for the session to
+/// time that has run out is the end of the connection, as is a cancellation, also if the session
+/// makes nothing of the error. The outbox keeps it, to know it again in what the session says.
+/// What the system says is for the session to
 /// judge: a peer that takes no more may still send.
 fn over(outbox: &Outbox, mut error: io::Error) -> io::Error {
     // What came first counts, and that may have been something else.
-    if crate::time::is_expired(&error) {
+    if crate::time::is_expired(&error) || crate::time::cancelled(&error).is_some() {
         error = outbox.fail(error);
-    } else if crate::time::cancelled(&error).is_some() {
-        error = outbox.check().err().unwrap_or(error);
     }
     crate::time::for_application(error)
 }
@@ -1783,6 +1783,13 @@ impl Read for Stream {
         );
         self.told = told;
         read
+    }
+}
+/// Not that of a parked session. Its reads wait for nothing, so that nobody would call it again
+/// once the time to wait for input is over.
+impl BoundedIo for Stream {
+    fn bounded(&self) -> bool {
+        self.outbox.is_none()
     }
 }
 impl Write for Stream {

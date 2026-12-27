@@ -737,7 +737,10 @@ impl Transport for Pipes {
 fn begin(options: &SessionOptions) -> (Arc<dyn Clock>, Deadline) {
     let clock = options.clock.clone();
     let clock = clock.unwrap_or_else(|| Arc::new(SystemClock));
-    let deadline = Deadline::after(clock.now(), options.connect_timeout.get());
+    let deadline = Deadline::after(
+        straumr_time::now(clock.as_ref()),
+        options.connect_timeout.get(),
+    );
     (clock, deadline)
 }
 

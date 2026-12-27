@@ -91,6 +91,7 @@ impl Loopback {
                 let stream = match listener.accept() {
                     Ok((stream, _)) => stream,
                     Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        // real-time: the pause between two looks at the queue.
                         thread::park_timeout(Duration::from_millis(5));
                         continue;
                     }
@@ -389,18 +390,9 @@ fn unknown_and_changed_host_keys_are_refused() {
         .host_key_policy(HostKeyPolicy::AcceptNew);
     let session = connect(&config).unwrap();
     // Standard error is read beside the session.
-    let started = Instant::now();
-    while ACCEPTED.load(Ordering::Relaxed) == 0 {
-        assert!(
-            started.elapsed() < straumr_test_support::patience(),
-            "not reported"
-        );
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "wait for the stderr collector thread"
-        )]
-        thread::sleep(Duration::from_millis(5));
-    }
+    straumr_test_support::eventually("the report of the new key", || {
+        ACCEPTED.load(Ordering::Relaxed) != 0
+    });
     drop(session);
     connect(&config).unwrap().close().unwrap();
     let strict = config.host_key_policy(HostKeyPolicy::Strict);

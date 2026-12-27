@@ -25,7 +25,7 @@ use straumr_proxy::{
     ProxyTlsFault, Resolver, Route, RouteTaken, SocksReply, Target, TimeLimit, TlsPolicy,
     straumr_tls::tls::Trust,
 };
-use straumr_test_support::{ClosedPort, HandClock, Peer};
+use straumr_test_support::{ClosedPort, HandClock, Peer, eventually};
 use support::*;
 
 fn resolver(routes: &[&str]) -> Resolver {
@@ -82,16 +82,13 @@ impl<T, F: Future<Output = Result<T, ConnectError>>> Attempt<F> {
     }
     /// Until it waits for something in a poll that began after `ready` was true.
     fn waits_after(&mut self, ready: impl Fn() -> bool) {
-        loop {
+        eventually("what it is to wait after", || {
             let last = ready();
             if last || self.is_woken() {
                 self.waits();
             }
-            if last {
-                return;
-            }
-            thread::park_timeout(Duration::from_millis(1));
-        }
+            last
+        });
     }
     fn wake(&self) {
         while !self.is_woken() {
@@ -376,7 +373,6 @@ fn bytes_after_the_reply_belong_to_the_tunnel() {
     let plain = serve(|mut s| {
         head_so_far(&mut s);
         drop(s.write_all(REPLY));
-        thread::sleep(Duration::from_millis(200));
     });
     let (server, policy) = identity(&[]);
     let secure = serve(move |s| {

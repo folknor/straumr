@@ -6,6 +6,39 @@ breaking: raise the requirements on all straumr crates together.
 
 ## Unreleased
 
+- **straumr-server**: `ServerStats` has the numbers of a server, the same for every kind, and `connections()` of it
+  says how many connections are open and how many of those are idle. The Tokio server could say neither.
+  **Breaking changes**: `ShutdownHandle::stats()` gives it in place of `server`, `active`, `rejected`, `refused` and
+  `dropped_events` of the handle, and `web::runtime::Server::stats()` in place of `admission_stats()`.
+  `AdmissionStats` is gone. `active()` is `connections().open` now, a `u32`.
+- **straumr-server**: An HTTP/2 connection whose next request has begun to arrive no longer counts as idle for a moment,
+  in which it could lose its place to another peer. That holds for a request that comes as the last one ends, and for
+  one on a connection that was idle already. What has arrived also counts before the time for it is judged.
+- **straumr-server**: If a blocking server gets no thread for a connection, it tells of that before it gives the place
+  of the connection back.
+- **straumr-server**: If the time of a connection is up, or the server is aborted, while a parked session reads, the
+  event says so. It blamed the application.
+- **straumr-diagnostics**: `NamedThread::spawn_with` hands a value to a new thread, and gives it back with the error if
+  there is none.
+- **straumr-http-core**: **Breaking changes**: `ServerConn::set_wipe`, `ClientConn::set_wipe`,
+  `OwnedRequestHead::wipe` and `HeaderList::wipe` are gone, and `OwnedRequestHead::set_headers` no longer
+  wipes the head that it replaces or one that it refuses. Only the engines of HTTP/1.1 could wipe their input
+  by themselves, and neither `straumr-server` nor `straumr-http` turned that on. HTTP messages are not wiped from memory. `docs/security.md` says what is.
+- **straumr-http**: What `basic` and `bearer` allocate for a login is wiped from memory. The buffers that a
+  request is sent from are not.
+- **straumr-tls**: `ClientConfigBuilder::max_certificate_message` and `ClientAuth::max_certificate_message`
+  set how long the Certificate message of the peer may be, by a `CertificateMessageLimit` from 1 KiB to
+  512 KiB. The default stays 128 KiB. No other limit of the handshake can be set.
+  **Breaking changes**: `CertificateMessage` and `HandshakeMessage` replace `HandshakeReassembly` in
+  `TlsLimit`, and in `TlsFailureLimit` of **straumr-diagnostics**. A message that is too long is refused at its
+  header, and the peer hears `certificate_unknown` or `decode_error` in place of `record_overflow`. What
+  follows a message in its record no longer counts against it.
+- **straumr-tls**: A TLS 1.3 server that waits for an external signature refuses a handshake message of the client
+  at its first byte. One that came in parts was taken if its end came after the signature.
+  `Connection::tls_exporter` looks at its arguments only once the handshake is complete, in TLS 1.2 too, and before that is
+  always `InappropriateState`.
+  **Breaking changes** for error matching: `ProtocolFault::AfterEnd` and the variants `SecondRetry`, `MissingRetry`,
+  `MissingRetrySuite` and `MissingStagedKey` of `InternalFault` are gone. Nothing can fail like that any more.
 - **straumr-tls**: `ParseLimit::max` gives how many are read at most, and the text of a `ParseLimit` has the
   number too.
 - **straumr-http-core**: A limit that a peer went over says which and how much it allows.
@@ -55,6 +88,22 @@ breaking: raise the requirements on all straumr crates together.
   secret again waited for itself for good.
 - **straumr-server**: An error of the application that comes after another failure of an upload or a connection is
   dropped with no lock held.
+- **straumr-http**: After a failed write the client waits up to a second for the head of an answer, and then for the
+  body as long as that goes on. Only an answer that had come already was read, so a `413` could be lost to
+  `ErrorKind::Transport`. That holds over TLS too, whether a write or a read finds out that nothing goes out any more.
+- **straumr-ws**: After a failed write a WebSocket waits up to a second for what the peer still says, over TLS too: the
+  opening of a client for a refusal, and a receive for messages and the Close. On Tokio only what the
+  reactor told of within one turn was read, and a blocking WebSocket read nothing. The kind of the failure no longer matters. An
+  alert of the peer is told in place of the failed write on an open WebSocket too. `finish` and `shutdown` do not wait. For an upgraded stream of
+  `straumr-server` on the blocking driver call the new `blocking::WebSocket::with_bounded_reads`.
+  **Breaking changes**: `blocking::connect_over` no longer looks for an answer once the request could not be written, since
+  nothing would end that. `Punctual` requires `straumr_time::BoundedIo`.
+- **straumr-time**: `ask_past_loss` is for a poll whose caller has a limit of its own for how long it waits after
+  the output of the stream was lost, and `read_past_loss` for any read. A `TlsStream` goes on to wait for it, and says the loss
+  beside that. A blocking read that has yet to find out goes through `read_until_loss`. `waits_past_loss`, `say_loss` and `news_of_loss` are
+  for a stream that takes part, and `apart` for what a stream polls or wakes on the side. `LAST_ANSWER_TIME` is how long the
+  clients here wait. `BoundedIo` is a blocking stream that keeps to the `Bound`s of its driver: `TimedSocket`, a `TlsStream` over one, the
+  stream of `straumr_ws::blocking::dial` and the upgraded ones of `straumr-server`.
 - **straumr-http**: `Error::connection_ended_without_input` says that the connection of a request is known
   to have ended before HTTP got anything from it.
 - **straumr-proxy**: Where Boa runs PAC scripts, a server of scripts counts as unreachable for hanging up only if
@@ -135,8 +184,7 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-ws**: The blocking stream of `dial` looks once more when its time is up, and again if that read was
   put off. It could report a timeout with input there. On Tokio, a read that TLS below put off is no silence
   of the peer. Over a stream that is not Tokio's, a task that has used its share of a turn is woken again, where its
-  timers could sleep on. After a failed write, an opening looks for the server's answer behind a read
-  that was put off, and ends if every read is interrupted.
+  timers could sleep on.
 - **straumr-ws**: `ClientOpening`, and with it every client here, wipes what it collects of the server's answer
   from memory, and a `Refusal` the values of its fields. They can hold a cookie.
 - **straumr-diagnostics** and every crate that reports to it: An event says which connection, session or
@@ -320,14 +368,18 @@ breaking: raise the requirements on all straumr crates together.
   it works again, in the diagnostics as well. A blocking server tells of a stop once it runs, in
   order, and no longer from the thread that stops it. A Tokio server whose future is dropped
   says that it stops, and tasks that it has aborted are no `ServerTaskPanicked`.
+- **straumr-server**: The blocking and the Tokio servers admit, evict, turn away, stop and drain by the same
+  code. A Tokio server tells `Drained` once the connections that it cut off have ended, behind their failures,
+  and not at all if it is dropped before that. Its `drain_timeout` counts from the stop. Every server accepts from its listeners in turn, and gives a place that comes
+  free just as somebody connects to whoever has waited, and that peer a place in the queue. If a
+  blocking server panics, those that waited are counted as rejected too.
 - **straumr-server**: An error that two sides get, such as a reply's producer and the report of the
   connection, keeps more of its types as the direct payload, among them `InvalidSetting`, `HandoffRefused` and
   `PathError`. A timeout or a cancellation below TLS is recognised in it too.
 - **straumr-server** and **straumr-diagnostics**: Several servers in a process can be told apart.
   **Breaking changes**: the `id` of a connection is unique in the process and no longer counts from one in
   each server. `next_connection_id` gives one for a stream of your own. Every event of a server in the
-  diagnostics has its number, `server`, which is also `ShutdownHandle::server` and
-  `AdmissionStats::server`, and those about a connection have a `ServerConnection` in place of `id` and
+  diagnostics has its number, `server`, which is also `ServerStats::server`, and those about a connection have a `ServerConnection` in place of `id` and
   `listener`. `ServerAcceptRetry` has its listener, `ServerPollWaitFailed` says what for, and
   `ListenerEvent::LingerLimit` has the peer and the listener. The blocking web server has the field
   `listener` for the first number, as the Tokio one has, and `blocking::Server` has `with_listener`.

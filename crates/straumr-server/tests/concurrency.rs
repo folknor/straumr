@@ -11,7 +11,7 @@ use straumr_server::{
     BodyLimit, Cancelled, FailureCause, FinalStatus, ListenerEvent, Method, Phase, Response,
     web::{App, Concurrency, NoPlace, Refusal, Request, blocking::Server},
 };
-use straumr_test_support::{Peer, patience};
+use straumr_test_support::{HandClock, Peer, eventually, patience, read_head};
 
 mod support;
 use support::{BEYOND, Running};
@@ -54,9 +54,17 @@ fn held() -> (
     };
     (hold, seen, release)
 }
-fn quiet<T: std::fmt::Debug>(seen: &Receiver<T>) {
-    let nothing = seen.recv_timeout(Duration::from_millis(50));
-    assert!(matches!(nothing, Err(RecvTimeoutError::Timeout)));
+/// Nothing more has run. The app that could have told of it is gone with its server.
+#[track_caller]
+fn nothing_more<T: std::fmt::Debug + PartialEq>(seen: &Receiver<T>) {
+    let last = seen.recv_timeout(patience());
+    assert_eq!(last, Err(RecvTimeoutError::Disconnected));
+}
+/// Whether another one that wants to wait for this is turned away.
+fn is_full(limit: &Concurrency) -> bool {
+    let turn = futures_lite::future::poll_once(limit.acquire());
+    let turn = futures_lite::future::block_on(turn);
+    matches!(turn, Some(Err(NoPlace::Full)))
 }
 
 #[cfg(target_os = "linux")]
@@ -111,25 +119,10 @@ fn routes_share_a_limit_and_wait_without_a_thread() {
         })
         .collect();
     // The queue is full once all of them are in it.
-    let start = Instant::now();
-    loop {
-        let refused = limit.acquire();
-        let refused = futures_lite::future::block_on(futures_lite::future::poll_once(refused));
-        if matches!(refused, Some(Err(NoPlace::Full))) {
-            break;
-        }
-        assert!(start.elapsed() < patience(), "they do not wait");
-        thread::sleep(Duration::from_millis(5));
-    }
+    eventually("all of them to wait", || is_full(&limit));
+    // One runs. Other tests of this process have a few of their own.
     #[cfg(target_os = "linux")]
-    {
-        let start = Instant::now();
-        // One runs. Other tests of this process have a few of their own.
-        while workers() > WAITING / 2 {
-            assert!(start.elapsed() < patience(), "{} threads", workers());
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
+    eventually("the threads to go", || workers() <= WAITING / 2);
     status(&mut server.send(get("/one")), 503);
     // And does not ask for an upload that it has no room for.
     let head = "Expect: 100-continue\r\n";
@@ -191,10 +184,13 @@ fn an_upload_is_received_before_the_wait() {
         Response::new(FinalStatus::OK).body(body)
     });
     let server = Running::start(Server::new(app));
-    let whole = post("/", "", "abcde");
-    let (begun, rest) = whole.split_at(whole.len() - 2);
-    let mut slow = server.send(begun);
-    quiet(&seen);
+    let whole = post("/", "Expect: 100-continue\r\n", "abcde");
+    let (head, body) = whole.split_at(whole.len() - 5);
+    let mut slow = server.send(head);
+    // Somebody waits for the upload, and the other one comes in the middle of it.
+    assert!(read_head(&mut slow).starts_with("HTTP/1.1 100"));
+    let (begun, rest) = body.split_at(3);
+    slow.write_all(begun.as_bytes()).unwrap();
     assert!(status(&mut server.send(post("/", "", "abc")), 200).ends_with("abc"));
     assert_eq!(seen.recv_timeout(patience()).unwrap(), 3);
     slow.write_all(rest.as_bytes()).unwrap();
@@ -208,9 +204,9 @@ fn an_upload_is_received_before_the_wait() {
     );
     status(&mut server.send(format!("{chunked}nothex\r\n")), 400);
     status(&mut server.send(post("/", "", "abcdef")), 413);
-    quiet(&seen);
     drop(limit.acquire_blocking().unwrap());
     server.finish();
+    nothing_more(&seen);
 }
 
 /// The place is taken without a worker, which only the call itself needs.
@@ -275,16 +271,7 @@ fn a_client_that_leaves_gives_up_its_place_in_the_queue() {
     server.config.on_disconnect = OnDisconnect::EndRequest;
     let server = Running::start(server);
     let waits_for = |full: bool| {
-        let start = Instant::now();
-        loop {
-            let turn = futures_lite::future::poll_once(limit.acquire());
-            let turn = futures_lite::future::block_on(turn);
-            if matches!(turn, Some(Err(NoPlace::Full))) == full {
-                break;
-            }
-            assert!(start.elapsed() < patience(), "full: not {full}");
-            thread::sleep(Duration::from_millis(2));
-        }
+        eventually(&format!("full: {full}"), || is_full(&limit) == full);
     };
     for request in [get("/"), post("/", "", "abc"), get("/")] {
         let peer = server.send(&request);
@@ -297,8 +284,8 @@ fn a_client_that_leaves_gives_up_its_place_in_the_queue() {
     drop(place);
     status(&mut last, 204);
     assert_eq!(seen.recv_timeout(patience()).unwrap(), "collected");
-    quiet(&seen);
     server.finish();
+    nothing_more(&seen);
 }
 
 /// Sends when it is dropped, and may panic then.
@@ -345,20 +332,22 @@ fn an_async_handler_that_never_ends_goes_with_its_connection() {
         let mut server = Server::new(app).with_events(tx);
         server.admission.drain_timeout = SHORT;
         server.worker_idle_timeout = Duration::from_millis(20);
+        let clock = HandClock::new();
         if end == End::Time {
             server.config.transport.connection_timeout = SHORT;
+            server.config.transport.clocks.monotonic = Some(clock.handle());
         }
         let server = Running::start(server);
         let start = Instant::now();
         let mut peer = server.send(&if body { post("/", "", "abc") } else { get("/") });
         seen.recv_timeout(patience()).unwrap();
         match end {
-            End::Time => {}
+            End::Time => clock.advance(SHORT),
             End::Drain | End::Panic => server.stop.shutdown(),
             End::Abort => server.stop.abort(),
         }
         dropped.recv_timeout(patience()).expect("it is still there");
-        if end != End::Abort {
+        if matches!(end, End::Drain | End::Panic) {
             assert!(start.elapsed() >= SHORT);
         }
         let mut rest = Vec::new();
@@ -430,6 +419,7 @@ fn async_channel(wait: u64) -> (JoinHandle<()>, impl Future<Output = ()> + Send)
     let shared = Arc::<Mutex<Shared>>::default();
     let ours = Arc::clone(&shared);
     let thread = thread::spawn(move || {
+        // real-time: the moments of a race with whoever waits, all of them right.
         thread::sleep(Duration::from_micros(wait % 4 * 100));
         let mut shared = ours.lock().unwrap();
         shared.done = true;

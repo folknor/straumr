@@ -3,6 +3,7 @@ use crate::test_dates::validity;
 use crate::test_util::rsa_test_key_a;
 use crate::tls::ContentType;
 use crate::tls::codec::read_record;
+use crate::tls::conn::engine::Phase;
 use crate::tls::refusal::expect::{Fault, *};
 use crate::tls::{FormRule, KeyShareRule, ProtocolFault, RecordRule};
 use crate::x509::{Certificate, DistinguishedName, Time, Validity};
@@ -20,7 +21,7 @@ struct ScriptedRng {
     data: Vec<u8>,
     pos: usize,
 }
-impl straumr_crypto::rng::CryptoRng for ScriptedRng {}
+impl CryptoRng for ScriptedRng {}
 impl RngCore for ScriptedRng {
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), straumr_crypto::rng::RngError> {
         for b in dest.iter_mut() {
@@ -28,6 +29,23 @@ impl RngCore for ScriptedRng {
             self.pos += 1;
         }
         Ok(())
+    }
+}
+
+impl<R: RngCore + CryptoRng> ServerConnection<R> {
+    fn state_now(&self) -> Option<&ServerState> {
+        match &self.phase {
+            Phase::Handshaking(state) => Some(state),
+            _ => None,
+        }
+    }
+
+    /// The group that it asked for with a HelloRetryRequest, if a second hello is due.
+    fn asked(&self) -> Option<NamedGroup> {
+        match self.state_now() {
+            Some(ServerState::SecondHello(asked)) => Some(asked.group),
+            _ => None,
+        }
     }
 }
 
@@ -93,7 +111,7 @@ fn rfc8448_server_hello_byte_exact() {
 
 /// A server flight suspended for an external `CertificateVerify`
 /// signature must not outlive the connection: once a fatal error has
-/// parked the engine in `Closed`, `provide_signature` is refused instead
+/// ended it, `provide_signature` is refused instead
 /// of emitting CertificateVerify + Finished and reviving the handshake.
 #[test]
 fn provide_signature_cannot_revive_a_closed_connection() {
@@ -104,28 +122,28 @@ fn provide_signature_cannot_revive_a_closed_connection() {
     // rsa_pss_rsae_sha256, which the RFC 8448 ClientHello offers.
     let cfg = ServerConfig::with_external(chain, alloc::vec![SignatureScheme::RSA_PSS_RSAE_SHA256])
         .with_groups(alloc::vec![NamedGroup::X25519]);
-    let mut server = ServerConnection::new(
-        cfg,
-        ScriptedRng {
-            data: alloc::vec![0u8; 64],
-            pos: 0,
-        },
+    let cfg = Arc::new(cfg);
+    let rng = || ScriptedRng {
+        data: alloc::vec![0u8; 64],
+        pos: 0,
+    };
+    // No message may come now, by the state alone. In plaintext the record is refused before.
+    let mut server = ServerConnection::new(Arc::clone(&cfg), rng());
+    server.handle_handshake_for_test(&client_hello).unwrap();
+    assert!(server.pending_signature().is_some());
+    assert_eq!(
+        server.handle_handshake_for_test(&[hs_type::FINISHED, 0, 0, 0]),
+        Err(ProtocolFault::BeforeServerFinished(Message::Finished).into())
     );
 
+    let mut server = ServerConnection::new(cfg, rng());
     let mut record = alloc::vec![0x16, 0x03, 0x01];
     record.extend_from_slice(&u16::try_from(client_hello.len()).unwrap().to_be_bytes());
     record.extend_from_slice(&client_hello);
     server.read_tls(&record);
     server.process_new_packets().unwrap();
-    assert!(server.state == State::AwaitingCertVerifySignature);
     assert!(server.pending_signature().is_some());
     let _ = server.write_tls();
-
-    // No message may come now, by the state alone. In plaintext the record is refused before.
-    assert_eq!(
-        server.dispatch_handshake(&[hs_type::FINISHED, 0, 0, 0]),
-        Err(ProtocolFault::BeforeServerFinished(Message::Finished).into())
-    );
 
     // A stray plaintext handshake message while suspended is fatal and
     // closes the connection, taking the parked flight with it.
@@ -134,13 +152,7 @@ fn provide_signature_cannot_revive_a_closed_connection() {
         server.process_new_packets(),
         Err(RecordRule::PlaintextHandshake.into())
     );
-    assert!(matches!(
-        server.state,
-        State::Closed(Closed {
-            reason: CloseReason::Failed,
-            completed: false
-        })
-    ));
+    assert!(matches!(server.phase, Phase::Ended));
     assert!(server.pending_signature().is_none());
     let _ = server.write_tls();
 
@@ -149,13 +161,7 @@ fn provide_signature_cannot_revive_a_closed_connection() {
         server.provide_signature(&[0u8; 256]),
         Err(Error::InappropriateState)
     ));
-    assert!(matches!(
-        server.state,
-        State::Closed(Closed {
-            reason: CloseReason::Failed,
-            completed: false
-        })
-    ));
+    assert!(matches!(server.phase, Phase::Ended));
     assert!(!server.wants_write());
 }
 
@@ -205,11 +211,7 @@ fn server_rejects_psk_not_last_in_clienthello() {
         ],
     };
     let raw = ch.encode();
-    // raw = msg_type(1) || length(3) || body. Body is raw[4..].
-    let body = &raw[4..];
-    let err = server
-        .on_client_hello(hs_type::CLIENT_HELLO, body, &raw)
-        .unwrap_err();
+    let err = server.handle_handshake_for_test(&raw).unwrap_err();
     assert_eq!(err, ProtocolFault::PskOrder.into());
 }
 
@@ -232,7 +234,7 @@ fn forged_ch_result(
         extensions,
     };
     let raw = ch.encode();
-    server.on_client_hello(hs_type::CLIENT_HELLO, &raw[4..], &raw)
+    server.handle_handshake_for_test(&raw)
 }
 
 #[test]
@@ -334,7 +336,7 @@ fn default_server_after_ch(
     let rng = crate::test_util::drbg(b"default-server", b"nonce");
     let mut server = ServerConnection::new(test_server_config(), rng);
     let raw = forged_hello(groups, shares).encode();
-    let res = server.on_client_hello(hs_type::CLIENT_HELLO, &raw[4..], &raw);
+    let res = server.handle_handshake_for_test(&raw);
     (server, res)
 }
 
@@ -361,14 +363,7 @@ fn forged_hello(groups: &[NamedGroup], shares: &[(NamedGroup, Vec<u8>)]) -> Clie
 fn default_server_retries_on_empty_key_share() {
     let (server, res) = default_server_after_ch(&[NamedGroup::SECP384R1], &[]);
     res.expect("an empty key_share must trigger a HelloRetryRequest");
-    assert!(server.state == State::WaitClientHelloRetry);
-    assert!(matches!(
-        server.hrr,
-        Some(Retry::Requested {
-            group: NamedGroup::SECP384R1,
-            ..
-        })
-    ));
+    assert_eq!(server.asked(), Some(NamedGroup::SECP384R1));
 }
 
 #[test]
@@ -464,15 +459,11 @@ fn the_best_common_group_wins_shared_or_not() {
         let context = alloc::format!("{supported:?} {shared:?}");
         assert_eq!(result, Ok(()), "{context}");
         if retry {
-            assert!(server.state == State::WaitClientHelloRetry, "{context}");
-            assert!(
-                matches!(server.hrr, Some(Retry::Requested { group, .. }) if group == expected),
-                "{context}"
-            );
-            assert_eq!(server.negotiated_group, None, "{context}");
+            assert_eq!(server.asked(), Some(expected), "{context}");
+            assert_eq!(server.negotiated_group(), None, "{context}");
         } else {
-            assert!(server.hrr.is_none(), "{context}");
-            assert_eq!(server.negotiated_group, Some(expected), "{context}");
+            assert!(!server.hello_retry_request_sent(), "{context}");
+            assert_eq!(server.negotiated_group(), Some(expected), "{context}");
         }
     }
 }
@@ -486,13 +477,13 @@ fn the_second_hello_answers_what_was_asked() {
     let answer = |change: &dyn Fn(&mut ClientHello), shares: &[NamedGroup]| {
         let (mut server, first) = default_server_after_ch(&[X, P], &[valid_share(X)]);
         assert_eq!(first, Ok(()));
-        assert!(server.state == State::WaitClientHelloRetry);
+        assert_eq!(server.asked(), Some(P));
         let shares: Vec<_> = shares.iter().map(|&g| valid_share(g)).collect();
         let mut hello = forged_hello(&[X, P], &shares);
         change(&mut hello);
         let raw = hello.encode();
-        let result = server.on_client_hello_retry(hs_type::CLIENT_HELLO, &raw[4..], &raw);
-        result.map(|()| server.negotiated_group)
+        let result = server.handle_handshake_for_test(&raw);
+        result.map(|()| server.negotiated_group())
     };
     let same = |_: &mut ClientHello| ();
     assert_eq!(answer(&same, &[P]), Ok(Some(P)));
@@ -518,60 +509,6 @@ fn the_second_hello_answers_what_was_asked() {
     );
 }
 
-/// RFC 8446 §4.1.4. A retry needs both the outstanding request and
-/// the original suite. Only an internal state error can lose either.
-#[test]
-fn hello_retry_needs_the_saved_request_and_suite() {
-    use crate::tls::codec::write_record;
-    let x = NamedGroup::X25519;
-    let mut record = Vec::new();
-    write_record(
-        &mut record,
-        ContentType::Handshake,
-        ProtocolVersion::TLSv1_2,
-        &forged_hello(&[x], &[valid_share(x)]).encode(),
-    )
-    .unwrap();
-    for lose_request in [true, false] {
-        let (mut server, result) = default_server_after_ch(&[x], &[]);
-        result.unwrap();
-        assert!(server.state == State::WaitClientHelloRetry);
-        server.write_tls();
-        if lose_request {
-            server.hrr = None;
-        } else {
-            server.suite = None;
-        }
-        server.read_tls(&record);
-        let fault = if lose_request {
-            crate::tls::InternalFault::MissingRetry
-        } else {
-            crate::tls::InternalFault::MissingRetrySuite
-        };
-        assert_eq!(server.process_new_packets(), Err(Error::Internal(fault)));
-        assert_eq!(server.write_tls(), [21, 3, 3, 0, 2, 2, 40]);
-    }
-}
-
-/// RFC 8446 §4.1.4. The dispatcher never asks twice. Exercise
-/// the emission guard directly, before any alert can be queued.
-#[test]
-#[cfg_attr(
-    debug_assertions,
-    should_panic(expected = "second HelloRetryRequest attempted")
-)]
-fn hello_retry_cannot_be_emitted_twice() {
-    let x = NamedGroup::X25519;
-    let (mut server, result) = default_server_after_ch(&[x], &[]);
-    result.unwrap();
-    let suite = server.suite.unwrap();
-    let err = server
-        .emit_hello_retry_request(forged_hello(&[x], &[]), Vec::new(), suite, x)
-        .unwrap_err();
-    assert_eq!(err, Error::Internal(crate::tls::InternalFault::SecondRetry));
-    assert_eq!(err.alert().as_u8(), 40);
-}
-
 /// A bad share for the best group is the client's fault. It is not asked for
 /// again, and no other group takes its place.
 #[test]
@@ -584,7 +521,7 @@ fn a_bad_share_for_the_best_group_ends_the_handshake() {
     );
     let point = ProtocolFault::KeyShare(Message::ClientHello, KeyShareRule::Point);
     assert_eq!(result, Err(point.into()));
-    assert!(server.hrr.is_none());
+    assert!(!server.hello_retry_request_sent());
 }
 
 /// A client without a group of ours cannot be served (`handshake_failure`,
@@ -600,7 +537,7 @@ fn default_server_refuses_clients_without_a_common_group() {
     ] {
         let (server, res) = default_server_after_ch(&[group], shares);
         assert_eq!(res, Err(Error::NothingInCommon(Negotiated::Group)));
-        assert!(server.hrr.is_none());
+        assert!(!server.hello_retry_request_sent());
     }
 }
 
@@ -690,14 +627,12 @@ fn an_offered_psk_is_checked_and_passed_over() {
         }
         .encode();
         let mut server = ServerConnection::new(test_server_config(), crng);
-        server
-            .on_client_hello(hs_type::CLIENT_HELLO, &raw[4..], &raw)
-            .map(|()| {
-                (
-                    server.state == State::WaitClientFinished,
-                    server.hrr.is_some(),
-                )
-            })
+        server.handle_handshake_for_test(&raw).map(|()| {
+            (
+                matches!(server.state_now(), Some(ServerState::ClientFinished(..))),
+                server.asked().is_some(),
+            )
+        })
     };
     // Also with a binder no hash of ours has.
     let good = ext::client_pre_shared_key(&[(b"ticket", 32), (b"other", 64)]).1;
@@ -732,9 +667,9 @@ fn an_offered_psk_is_checked_and_passed_over() {
 }
 
 /// Builds a TLS 1.3 `Certificate` handshake message (header + body) from a
-/// single-cert chain, returning `(body, raw)`. Empty
+/// single-cert chain. Empty
 /// `certificate_request_context` and empty per-cert extensions.
-fn encode_client_certificate_13(cert_der: &[u8]) -> (Vec<u8>, Vec<u8>) {
+fn encode_client_certificate_13(cert_der: &[u8]) -> Vec<u8> {
     let mut entries = Vec::new();
     let len = cert_der.len();
     entries.extend_from_slice(&[
@@ -763,7 +698,21 @@ fn encode_client_certificate_13(cert_der: &[u8]) -> (Vec<u8>, Vec<u8>) {
         bl.to_le_bytes()[0],
     ]);
     raw.extend_from_slice(&body);
-    (body, raw)
+    raw
+}
+
+/// A server that has answered a hello, and asked for a certificate.
+fn awaiting_certificate(
+    config: ServerConfig,
+    seed: &[u8],
+) -> ServerConnection<straumr_crypto::rng::HmacDrbg<Sha256>> {
+    let mut server = ServerConnection::new(config, crate::test_util::drbg(seed, b"nonce"));
+    let x = NamedGroup::X25519;
+    let hello = forged_hello(&[x], &[valid_share(x)]).encode();
+    server.handle_handshake_for_test(&hello).unwrap();
+    let due = matches!(server.state_now(), Some(ServerState::ClientCertificate(..)));
+    assert!(due);
+    server
 }
 
 /// The TLS 1.3 mTLS server enforces the client cert's
@@ -799,13 +748,10 @@ fn tls13_mtls_rejects_expired_client_cert() {
             opts.client_auth = Some(crate::tls::ClientAuth::new(roots, true).unwrap());
         })
         .configure(|opts| opts.verification_time = Some(Time::utc(2026, 1, 1, 0, 0, 0)));
-    let rng = crate::test_util::drbg(b"f1-13-s", b"nonce");
-    let mut s = ServerConnection::new(cfg, rng);
-    s.state = State::WaitClientCertificate;
-
-    let (body, raw) = encode_client_certificate_13(&cert_der);
+    let mut s = awaiting_certificate(cfg, b"f1-13-s");
+    let raw = encode_client_certificate_13(&cert_der);
     assert_eq!(
-        why(s.on_client_certificate(hs_type::CERTIFICATE, &body, &raw)),
+        why(s.handle_handshake_for_test(&raw)),
         Fault::at(Reason::Expired, 0)
     );
 }
@@ -839,16 +785,15 @@ fn tls13_mtls_accepts_valid_client_cert() {
             opts.client_auth = Some(crate::tls::ClientAuth::new(roots, true).unwrap());
         })
         .configure(|opts| opts.verification_time = Some(Time::utc(2026, 1, 1, 0, 0, 0)));
-    let rng = crate::test_util::drbg(b"f1-13-s-ok", b"nonce");
-    let mut s = ServerConnection::new(cfg, rng);
-    s.state = State::WaitClientCertificate;
-
-    let (body, raw) = encode_client_certificate_13(&cert_der);
-    s.on_client_certificate(hs_type::CERTIFICATE, &body, &raw)
+    let mut s = awaiting_certificate(cfg, b"f1-13-s-ok");
+    s.handle_handshake_for_test(&encode_client_certificate_13(&cert_der))
         .expect("in-window client cert should be accepted");
-    assert_eq!(s.client_cert_chain.as_ref().unwrap().as_slice().len(), 1);
-    assert!(s.client_leaf_key.is_some());
-    assert!(s.state == State::WaitClientCertVerify);
+    let Some(ServerState::ClientCertificateVerify(_, client)) = s.state_now() else {
+        panic!("a CertificateVerify is due");
+    };
+    assert_eq!(client.chain().as_slice(), [cert_der]);
+    // Judged, and not proved: nobody hears of it yet.
+    assert!(s.peer_certificates().is_none());
 }
 
 /// RFC 8446 §4.2.8.2: P-256/P-384 key shares must be uncompressed
@@ -884,7 +829,7 @@ fn compressed_ec_key_share_is_rejected() {
         }
         .encode();
         assert_eq!(
-            server.on_client_hello(hs_type::CLIENT_HELLO, &ch1[4..], &ch1),
+            server.handle_handshake_for_test(&ch1),
             Err(ProtocolFault::KeyShare(Message::ClientHello, KeyShareRule::Length).into())
         );
     }

@@ -26,7 +26,7 @@ use std::{
     },
     task::{Context, Poll, ready},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use straumr_diagnostics::{Event, ServerRefusal};
 use straumr_server::{
@@ -38,7 +38,7 @@ use straumr_server::{
     stub::{self, Rule, Stub},
     web::{self, App, ContextInfo, Reply, runtime},
 };
-use straumr_test_support::{HandClock, Peer, SkewedClock};
+use straumr_test_support::{HandClock, Peer, SkewedClock, eventually, patience};
 
 /// Of every phase that a row does not limit itself. None of them is to run out.
 const UNUSED_BUDGET: Duration = Duration::from_secs(10);
@@ -1049,6 +1049,7 @@ fn app(row: &Row, calls: &Calls) -> App {
     }
     get("/timer-writer", |_| {
         Reply::writer(Response::new(FinalStatus::OK), Some(5), |out| {
+            // real-time: a timer is what needs the runtime.
             let pause = async { tokio::time::sleep(Duration::from_millis(1)).await };
             tokio::runtime::Handle::current().block_on(pause);
             out.write_all(TEXT)
@@ -1061,6 +1062,7 @@ fn app(row: &Row, calls: &Calls) -> App {
     app.route(Method::GET, "/timer", BodyLimit(0), move |_| {
         timed.fetch_add(1, Ordering::SeqCst);
         async {
+            // real-time: a timer is what needs the runtime.
             tokio::time::sleep(Duration::from_millis(1)).await;
             Response::new(FinalStatus::OK).body(TEXT)
         }
@@ -1149,6 +1151,7 @@ impl Stream for Script {
             if self.end == End::Eof || self.finished {
                 return Ok(0);
             }
+            // real-time: the peer is silent, and the driver's clock goes on as the system's does.
             thread::sleep(wait);
             return Err(ErrorKind::WouldBlock.into());
         };
@@ -1234,11 +1237,9 @@ fn talk(addr: SocketAddr, segments: &[Vec<u8>], end: End, queued: bool) -> Vec<u
         // There is room for one to wait, so a third is turned away as soon
         // as this one does.
         let _third = TcpStream::connect(addr).unwrap();
-        let start = Instant::now();
-        while REJECTED.swap(0, Ordering::SeqCst) == 0 {
-            assert!(start.elapsed() < UNUSED_BUDGET, "nobody was turned away");
-            thread::sleep(Duration::from_millis(1));
-        }
+        eventually("somebody to be turned away", || {
+            REJECTED.swap(0, Ordering::SeqCst) != 0
+        });
         SKEW.fetch_add(UNUSED_BUDGET.as_secs() + 1, Ordering::SeqCst);
         ahead.write_all(b"x").unwrap();
         let mut reply = Vec::new();
@@ -1493,7 +1494,7 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
                     }
                 };
                 let (out, result) =
-                    tokio::time::timeout(UNUSED_BUDGET, async { tokio::join!(client, server) })
+                    tokio::time::timeout(patience(), async { tokio::join!(client, server) })
                         .await
                         .unwrap();
                 let (result, leftover) = split(result);

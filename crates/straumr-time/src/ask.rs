@@ -38,7 +38,7 @@ pub enum Asked<T> {
 /// ```
 pub fn come_again<T>(cx: &Context<'_>) -> Poll<T> {
     put_off();
-    cx.waker().wake_by_ref();
+    crate::apart(|| cx.waker().wake_by_ref());
     Poll::Pending
 }
 
@@ -46,6 +46,18 @@ pub fn come_again<T>(cx: &Context<'_>) -> Poll<T> {
 #[doc(hidden)]
 pub fn put_off() {
     PUT_OFF.set(true);
+}
+
+/// Puts the mark back as it was, also if the poll panics and somebody around it goes on.
+pub(crate) struct Restore(bool);
+impl Drop for Restore {
+    fn drop(&mut self) {
+        PUT_OFF.set(self.0);
+    }
+}
+/// Begins without a mark, for as long as this is kept.
+pub(crate) fn unmarked() -> Restore {
+    Restore(PUT_OFF.replace(false))
 }
 
 /// Polls a stream and tells apart the two things that `Pending` can mean.
@@ -57,16 +69,10 @@ pub fn put_off() {
 ///
 /// What is heard here goes no further. A stream that asks another one and then puts off its own
 /// caller says so again, and one that polls something else on the side, such as output during a
-/// read, does that within an `ask` of its own.
+/// read, does that within an `ask` of its own, or [`apart`](crate::apart) if it is nothing to
+/// this stream.
 pub fn ask<T>(cx: &mut Context<'_>, poll: impl FnOnce(&mut Context<'_>) -> Poll<T>) -> Asked<T> {
-    /// Also if the poll panics and somebody around it goes on.
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            PUT_OFF.set(self.0);
-        }
-    }
-    let _around = Restore(PUT_OFF.replace(false));
+    let _around = unmarked();
     if let Poll::Ready(ready) = poll(cx) {
         return Asked::Ready(ready);
     }
@@ -77,7 +83,7 @@ pub fn ask<T>(cx: &mut Context<'_>, poll: impl FnOnce(&mut Context<'_>) -> Poll<
     // the stream is not Tokio's it may have looked, and does not wake the task then.
     #[cfg(feature = "tokio")]
     if !tokio::task::coop::has_budget_remaining() {
-        cx.waker().wake_by_ref();
+        crate::apart(|| cx.waker().wake_by_ref());
         return Asked::PutOff;
     }
     Asked::Nothing

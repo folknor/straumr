@@ -72,8 +72,8 @@ fn stop_before_the_final_clock_accepts_nobody() {
         Some(HandClock::at(Instant::now() + Duration::from_secs(3600)));
     server.admission.drain_timeout = Duration::ZERO;
     assert_eq!(server.serve().unwrap(), 0);
-    assert_eq!(stop.active(), 0);
-    assert_eq!(stop.rejected(), 0);
+    assert_eq!(stop.stats().connections().open, 0);
+    assert_eq!(stop.stats().rejected(), 0);
 }
 
 #[cfg(feature = "tokio")]

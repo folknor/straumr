@@ -1,6 +1,6 @@
 //! Host dependencies, filesystem isolation, connected peers and servers of them, heads of HTTP,
-//! closed ports, a clock moved by hand, the dates of certificates, hang guards, allocation counts, a look at what is freed,
-//! the diagnostics that one thread hears, hex and streams of numbers for workspace tests.
+//! closed ports, a clock moved by hand, Tokio time that stands still, the dates of certificates, hang
+//! guards, allocation counts, a look at what is freed, the diagnostics that one thread hears, hex and streams of numbers for workspace tests.
 #![deny(unsafe_code)]
 
 #[allow(unsafe_code)]
@@ -16,10 +16,13 @@ mod hex;
 mod machine;
 mod net;
 mod observed;
+#[cfg(feature = "tokio")]
+pub mod paused;
 mod peer;
 pub mod random;
 mod server;
 mod wait;
+mod woken;
 pub use clock::{AskedClock, HandClock, SkewedClock};
 pub use dates::{EXPIRED, VALID_FROM, VALID_UNTIL, recent_validity};
 pub use head::{head_so_far, read_head};
@@ -29,7 +32,10 @@ pub use net::ClosedPort;
 pub use observed::{observe, observed};
 pub use peer::{Peer, accept_until};
 pub use server::Server;
+#[cfg(feature = "tokio")]
+pub use wait::eventually_async;
 pub use wait::{eventually, guarded, patience, watched};
+pub use woken::{WhenWoken, when_woken};
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};

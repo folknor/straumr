@@ -424,6 +424,9 @@ impl ServerConn {
     /// read into an empty slice returns 0, which is not the end of the
     /// input.
     ///
+    /// The slice is initialized, and can hold bytes of earlier input, also of that
+    /// before a [`reset`](Self::reset).
+    ///
     /// # Examples
     ///
     /// ```
@@ -553,7 +556,6 @@ impl ServerConn {
         let empty = self.scanner.skip_empty_lines(msg, &self.limits);
         if empty > 0 {
             self.buf.consume(empty);
-            self.buf.wipe_consumed();
             self.buf.pin_at_pos();
         }
         let start = self.buf.pin();
@@ -654,7 +656,6 @@ impl ServerConn {
     }
 
     fn next_exchange(&mut self) {
-        self.buf.wipe_consumed();
         self.buf.unpin();
         self.buf.pin_at_pos();
         self.scanner.reset();
@@ -1198,12 +1199,12 @@ impl ServerConn {
     }
 
     /// Returns the connection to its initial state for a new socket,
-    /// keeping the buffer and field-index allocations (and the limits,
-    /// [`set_report_trailers`](Self::set_report_trailers), and
-    /// [`set_wipe`](Self::set_wipe) settings). Everything per connection
-    /// starts over: buffered input, the request in progress, keep-alive
-    /// (allowed again), and the request count. With wiping on, the whole
-    /// buffer is zeroed first.
+    /// keeping the buffer and field-index allocations (and the limits and
+    /// the [`set_report_trailers`](Self::set_report_trailers) setting).
+    /// Everything per connection starts over: buffered input, the request in
+    /// progress, keep-alive (allowed again), and the request count. The parser
+    /// reads nothing of the old input again, but its bytes stay in the
+    /// buffer, and [`read_buf`](Self::read_buf) can show them.
     ///
     /// # Examples
     ///
@@ -1228,8 +1229,8 @@ impl ServerConn {
         self.requests_served = 0;
     }
 
-    /// Gives the input buffer's storage back (for a pool), wiped first when
-    /// [`set_wipe`](Self::set_wipe) is on.
+    /// Gives the input buffer's storage back, for a pool. What the peer sent is
+    /// still in it, credentials too.
     ///
     /// # Examples
     ///
@@ -1290,24 +1291,6 @@ impl ServerConn {
             self.trailers.fields = Vec::new();
         }
         freed
-    }
-
-    /// When `true`, the bytes of every finished request (head, body, and
-    /// framing) are zeroed before the buffer is reused, stale copies left by
-    /// compaction and the old block left by growth are zeroed, and the whole
-    /// buffer is zeroed on
-    /// [`reset`](Self::reset), [`into_buffer`](Self::into_buffer), and drop,
-    /// so credentials do not linger in memory between requests. Costs
-    /// another pass over each request's bytes. Off by default.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut conn = straumr_http_core::ServerConn::new();
-    /// conn.set_wipe(true);
-    /// ```
-    pub fn set_wipe(&mut self, wipe: bool) {
-        self.buf.set_wipe(wipe);
     }
 
     #[inline]

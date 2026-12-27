@@ -1,25 +1,25 @@
 use super::*;
 
-/// One byte per write, and the third gets `reply`.
+/// One byte per write, and the third gets `reply` once it is let go.
 async fn third_write(
     reply: impl Fn(u32) -> Option<Vec<u8>> + Send + Clone + 'static,
-) -> (Sftp, Arc<Notify>) {
+) -> (Sftp, Arc<Stage>) {
     let options = SessionOptions {
         chunk_size: straumr_sftp::ChunkSize::new(1).unwrap(),
         ..quick()
     };
-    let third = Arc::new(Notify::new());
-    let at_third = Arc::clone(&third);
+    let stage = Arc::new(Stage::default());
+    let server = Arc::clone(&stage);
     let mut writes = 0;
     let sftp = scripted_async_with(options, &[], move |r| {
         writes += u32::from(r.kind == WRITE);
         let reply = (r.kind == WRITE && writes == 3).then(|| reply.clone());
-        let third = Arc::clone(&third);
+        let stage = Arc::clone(&server);
         async move {
             match reply {
                 Some(reply) => {
-                    third.notify_one();
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    stage.asked.notify_one();
+                    stage.go.notified().await;
                     reply(r.id)
                 }
                 None => Some(done(r.kind, r.id)),
@@ -27,21 +27,23 @@ async fn third_write(
         }
     })
     .await;
-    (sftp, at_third)
+    (sftp, stage)
 }
 
 #[test]
 fn a_write_that_fails_halfway_says_how_far_it_came() {
     run(async {
         let refuse = |id| Some(status(id, StatusCode::PermissionDenied.as_raw()));
-        let (mut sftp, _) = third_write(refuse).await;
+        let (mut sftp, stage) = third_write(refuse).await;
+        stage.go.notify_one();
         let file = open_for_writing(&mut sftp).await;
         let error = sftp.write_at(&file, 7, b"12345").await.unwrap_err();
         assert!(matches!(error, Error::PartialWrite { confirmed: 2, .. }));
         assert!(error.is_permission_denied());
         assert!(sftp.is_usable());
 
-        let (mut sftp, _) = third_write(|_| None).await;
+        let (mut sftp, stage) = third_write(|_| None).await;
+        stage.go.notify_one();
         let file = open_for_writing(&mut sftp).await;
         let error = sftp.write_at(&file, 7, b"12345").await.unwrap_err();
         let Error::Unconfirmed { change, .. } = error else {
@@ -58,7 +60,9 @@ fn a_write_that_fails_halfway_says_how_far_it_came() {
         assert_eq!(change, expected);
 
         // The third is confirmed, and the fourth cannot be sent any more.
-        let (mut sftp, _) = third_write(|id| Some([status(id, 0), BROKEN.to_vec()].concat())).await;
+        let end = |id| Some([status(id, 0), BROKEN.to_vec()].concat());
+        let (mut sftp, stage) = third_write(end).await;
+        stage.go.notify_one();
         let file = open_for_writing(&mut sftp).await;
         let error = sftp.write_at(&file, 7, b"12345").await.unwrap_err();
         let Error::PartialWrite {
@@ -77,15 +81,16 @@ fn a_write_that_fails_halfway_says_how_far_it_came() {
 #[test]
 fn a_dropped_write_stops_where_it_was() {
     run(async {
-        let (mut sftp, third) = third_write(|id| Some(status(id, 0))).await;
+        let (mut sftp, stage) = third_write(|id| Some(status(id, 0))).await;
         let append = OpenOptions::write().append();
         let file = sftp.open(remote("/a"), append, &Attrs::default()).await;
         let file = file.unwrap();
         tokio::select! {
             biased;
             result = sftp.write_at(&file, 0, b"12345") => panic!("{result:?}"),
-            () = third.notified() => {}
+            () = stage.asked.notified() => {}
         }
+        stage.go.notify_one();
         stat(&mut sftp).await.unwrap();
         let dropped = only(sftp.take_dropped_changes());
         assert_eq!(dropped.outcome, Outcome::Stopped);
@@ -248,7 +253,7 @@ fn a_refused_write_ends_the_wait_for_the_source() {
 /// if the upload is dropped there.
 #[test]
 fn a_checkpoint_moves_while_the_source_is_waited_for() {
-    run(async {
+    paused::run(|| async {
         let options = SessionOptions {
             chunk_size: straumr_sftp::ChunkSize::new(4).unwrap(),
             ..quick()
@@ -258,7 +263,8 @@ fn a_checkpoint_moves_while_the_source_is_waited_for() {
         let mut checkpoint = UploadCheckpoint::default();
         let options = UploadOptions::default();
         let upload = sftp.upload_with(remote("/a"), Stuck(3), &options, &mut checkpoint);
-        tokio::time::timeout(Duration::from_millis(200), upload)
+        // Everything has been answered long before that.
+        paused::within(Duration::from_millis(200), upload)
             .await
             .unwrap_err();
         assert_eq!(checkpoint.offset(), 12);

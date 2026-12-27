@@ -135,6 +135,7 @@ fn a_form_can_be_read_in_both_ways_by_turns() {
     .unwrap();
     for piece in pieces {
         asks.recv_timeout(straumr_test_support::patience()).unwrap();
+        // real-time: nothing tells that the read waits by now. The answer is the same.
         std::thread::sleep(Duration::from_millis(30));
         peer.write_all(piece.as_bytes()).unwrap();
     }

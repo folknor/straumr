@@ -313,7 +313,7 @@ fn test_encoder_signals_table_size_changes() {
 }
 
 #[test]
-fn test_header_list_wipe_and_debug() {
+fn test_header_list_debug_shows_no_value() {
     let mut list = HeaderList::new(4096);
     Decoder::new(4096)
         .decode(b"\x10\x08password\x06secret", &mut list)
@@ -321,9 +321,6 @@ fn test_header_list_wipe_and_debug() {
     let shown = format!("{list:?}");
     assert!(!shown.contains("secret"), "{shown}");
     assert!(shown.contains("password"));
-    list.wipe();
-    assert!(list.is_empty());
-    assert!(list.bytes.iter().all(|&b| b == 0));
 }
 
 /// Encodes one field, and checks that the peer decodes it alone, to the same

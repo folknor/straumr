@@ -182,10 +182,13 @@ addition what is said below of timeouts. Such a `Pending` is a yield, and whoeve
 a stream that has nothing keeps the two apart. `TlsStream` does not report lost output after a yield
 alone, as it does once there is nothing more to read, and an HTTP/1.1 connection sends its next request only after a read
 that found nothing, or what lay there already would pass for the answer. It waits for such a read without a limit
-of its own. Everything else has one. A search for the reason of a failed write counts the reads that said
-nothing, since it has to end by itself, also in the opening of a WebSocket, and so does the last look of the
-stream of `dial`, which begins when its time is up. After so many a yield passes for silence. While the HTTP client can write, it judges its
-peer after so many steps too, counted across polls, whatever the reads said.
+of its own. Everything else has one. A search for the reason of a failed write has to end by itself. That of
+`TlsStream` counts the reads that said
+nothing, and so does the last look of the
+stream of `dial`, which begins when its time is up. After so many a yield passes for silence. The HTTP client and
+the WebSockets have a time for their search instead, since one turn of a reactor is no promise that the news of an answer has come. A
+WebSocket counts such reads only behind the end of that time. The HTTP client judges its
+peer after so many steps, counted across polls, whatever the reads said, and also after a failed write.
 
 `Poll` has no word for a yield, so it is said beside the result: `straumr_time::come_again` marks the call that
 runs in this thread, wakes the task and gives `Pending`, and whoever polls through `straumr_time::ask` hears
@@ -207,6 +210,35 @@ another look. An end that waits for its own answer is no yield: before TLS 1.3 t
 `end_before_answer`, as `TlsPolicy` of straumr-http does for the connections of the HTTP client, and closes the
 stream at the end. And `Nothing` is what the layers know at that moment. What
 arrives between that read and the next request cannot be told from an answer by anybody.
+
+Who ends the wait for input after output was lost is said in the same way. A peer can wait for what it will
+never get, so an asynchronous `TlsStream` that finds no input then ends its reads after its search, and a
+blocking one does not look.
+But an answer can still come. The HTTP client and the WebSockets have a time of their own to wait for it, which is the same for
+all, `straumr_time::LAST_ANSWER_TIME`, whatever the failure was. Only what it runs from is theirs. The head of a response, a refusal and
+the Close of a peer have it once. Only the body of a response has it again each time that it goes on, and each HTTP
+exchange for itself. So they read through
+`straumr_time::ask_past_loss`. For as long as that one call runs, every `TlsStream` below keeps its `Pending`,
+and says a loss beside whatever the read came to (`say_loss`), each time. No stream is left in another mode, and no
+connector has to choose one. Only what the transport reported is said. A failure of TLS itself comes to the reader
+as an error behind the data, through the layers in between, or that of a proxy would pass for one of the
+origin. The reader takes the loss for a failed write before it does anything with data, an end, or a read that was put
+off or interrupted: an upload that the loss has cut short has it as the cause, and the connection is not given to
+anybody else. A read that failed for good says by its own error what it was: the loss, an alert that explains it, or
+another failure of TLS. What a stream does on the side that has nothing
+to do with the read, such as to call a waker, it does within `straumr_time::apart`. A transport that polls another
+connection in its `poll_read` and does not do so can have a loss there taken for one here.
+
+A blocking read cannot say anything before it returns, and only its stream can end it. So a driver begins such a
+search only over a stream that promises to keep to its `Bound`s, a `straumr_time::BoundedIo`. That covers
+writes and flushes too, since TLS may need them for a read. Nobody can infer the promise from a call that has kept to it: the
+two directions of a stream can be two objects. As long as the driver knows of no loss it reads through `read_until_loss`, and a stream that
+would wait although it has found one returns `news_of_loss`, a `WouldBlock` with a mark. TLS hands that on like any other,
+where an error would be the end of the input to a layer above. The driver begins its time and makes the read
+again through `read_past_loss`, with what was left of the timeout of the stream. Only if it was sending as well, in an
+`exchange`, that is over with the loss, and the read behind it is a new one. A stream that keeps no such promise is not read once
+its output is lost, or the known failure could be followed by a wait without end. A parked session of the server does not make it
+either, though its reads never wait: nobody would call it again when the time is over.
 
 This holds for the transport. A body that the application reads from, or a local file, is no stream in this sense.
 
@@ -449,11 +481,13 @@ failure, unless it is directly the `BodyError` of the request.
 A driver that serves one connection returns what ended it as a `ConnectionError`. What goes
 wrong besides, and everything in a listener, goes to one `EventSink`. Its channel never waits
 for the receiver: an event without room is dropped and counted. A request holds the channel
-weakly, and work that may outlive its connection strongly. So do the listener and the poller
-until each has nothing more to say. The process-wide diagnostics hear all of it as well, in
+weakly, and work that may outlive its connection strongly. So do the listener and whoever watches the
+poller until each has nothing more to say. The process-wide diagnostics hear all of it as well, in
 short. Of a peer that got a place, and of a TLS handshake that was done in time, only they do, since those would
 take the room of the failures.
-Whoever stops a blocking server leaves word of it with the state of the stop, and the listener tells
+Who has a place, whom to let in, evict or turn away, and how a server ends, is decided once for every
+server, in `admission`. A blocking and a Tokio server differ in how they wait, start a connection and reach
+it. Whoever stops a server leaves word of it with the state of the stop, and only the run of the server tells
 it: a thread that stops the server may get no further before the server has ended. A listener that cannot recover is
 retired and told of as `AcceptFailed`, while the others go on. Only if it was the last one, or
 could not be made ready, does that end the server, as a `ListenerError`: it names the listener and what that

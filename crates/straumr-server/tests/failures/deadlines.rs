@@ -11,9 +11,10 @@ fn spent() -> io::Error {
 }
 
 /// A stream of the caller's that says nothing more after its input, or passes on what
-/// another connection has said.
+/// another connection has said. Whoever waits for more has waited for [`SHORT`] by the clock.
 struct Relay {
     wire: Memory,
+    clock: Arc<HandClock>,
     fails: bool,
 }
 impl Relay {
@@ -21,20 +22,16 @@ impl Relay {
         if !self.wire.input.is_empty() {
             return self.wire.read_within(buf, patience(), patience());
         }
-        Err(if self.fails {
-            spent()
-        } else {
-            ErrorKind::WouldBlock.into()
-        })
+        if self.fails {
+            return Err(spent());
+        }
+        self.clock.advance(SHORT);
+        Err(ErrorKind::WouldBlock.into())
     }
 }
 impl Stream for Relay {
-    fn read_within(&mut self, buf: &mut [u8], wait: Duration, _: Duration) -> io::Result<usize> {
-        let read = self.next(buf);
-        if matches!(&read, Err(error) if error.kind() == ErrorKind::WouldBlock) {
-            thread::sleep(wait.min(SHORT));
-        }
-        read
+    fn read_within(&mut self, buf: &mut [u8], _: Duration, _: Duration) -> io::Result<usize> {
+        self.next(buf)
     }
     fn write_within(&mut self, data: &[u8], left: Duration) -> io::Result<usize> {
         self.wire.write_within(data, left)
@@ -101,8 +98,10 @@ fn the_expired_budget_of_another_connection_is_a_failure_of_the_stream() {
                 let at = format!("{driver:?} {phase:?} fails={fails}");
                 let wire = Memory::new(input.as_bytes());
                 let out = Arc::clone(&wire.out);
-                let relay = Relay { wire, fails };
+                let clock = HandClock::new();
                 let mut config = Config::default();
+                config.transport.clocks.monotonic = Some(clock.handle());
+                let relay = Relay { wire, clock, fails };
                 // No budget of this connection can be up if the stream fails.
                 let budget = if fails { Duration::MAX } else { SHORT };
                 config.exchange.head_timeouts.head = budget;

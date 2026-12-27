@@ -114,24 +114,26 @@ fn a_protocol_error_during_startup_is_reported_as_such() {
 
 #[test]
 fn a_server_that_says_nothing_hits_the_connect_timeout() {
-    // By hand here and below: a bound on real time would fail on a busy machine.
-    let clock = HandClock::new();
-    clock.run_out(Duration::from_secs(5), || true);
-    let options = on(&clock);
-    let error = scripted(options, |read, _| {
-        read.read_to_end(&mut Vec::new()).map(drop)
-    })
-    .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            Error::TimedOut {
-                limit: Timeout::Connect,
-                ..
-            }
-        ),
-        "{error}"
-    );
+    straumr_test_support::watched(straumr_test_support::patience(), || {
+        // By hand here and below: a bound on real time would fail on a busy machine.
+        let clock = HandClock::new();
+        clock.run_out(Duration::from_secs(5), || true);
+        let options = on(&clock);
+        let error = scripted(options, |read, _| {
+            read.read_to_end(&mut Vec::new()).map(drop)
+        })
+        .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::TimedOut {
+                    limit: Timeout::Connect,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+    });
 }
 
 #[test]
@@ -205,24 +207,26 @@ fn the_deadline_holds_against_a_busy_server() {
 
 #[test]
 fn a_server_that_stops_reading_cannot_hold_an_upload() {
-    let clock = HandClock::new();
-    let (release, stopped) = mpsc::channel::<()>();
-    let mut sftp = scripted(on(&clock), move |read, write| {
-        write.write_all(&version(&[]))?;
-        let open = read_request(read)?;
-        write.write_all(&handle(open.id, b"h"))?;
-        // Leave the upload in the pipe until the client has timed out.
-        read_request(read)?;
-        clock.run_out(Duration::from_secs(5), || true);
-        let _released = stopped.recv();
-        Ok(())
-    })
-    .unwrap();
-    let error = sftp
-        .upload(common::remote("/a"), io::repeat(7))
-        .unwrap_err();
-    drop(release);
-    assert!(matches!(error, Error::TimedOut { .. }), "{error}");
+    straumr_test_support::watched(straumr_test_support::patience(), || {
+        let clock = HandClock::new();
+        let (release, stopped) = mpsc::channel::<()>();
+        let mut sftp = scripted(on(&clock), move |read, write| {
+            write.write_all(&version(&[]))?;
+            let open = read_request(read)?;
+            write.write_all(&handle(open.id, b"h"))?;
+            // Leave the upload in the pipe until the client has timed out.
+            read_request(read)?;
+            clock.run_out(Duration::from_secs(5), || true);
+            let _released = stopped.recv();
+            Ok(())
+        })
+        .unwrap();
+        let error = sftp
+            .upload(common::remote("/a"), io::repeat(7))
+            .unwrap_err();
+        drop(release);
+        assert!(matches!(error, Error::TimedOut { .. }), "{error}");
+    });
 }
 
 #[test]
@@ -282,19 +286,22 @@ fn text_in_an_error_is_made_safe_to_print() {
 
 #[test]
 fn the_interrupt_is_called_when_the_session_ends() {
-    let (server_read, client_write) = io::pipe().unwrap();
-    let (client_read, _server_write) = io::pipe().unwrap();
-    let (sender, called) = mpsc::channel();
-    let clock = HandClock::new();
-    clock.run_out(Duration::from_secs(5), || true);
-    let options = on(&clock);
-    let interrupt = Box::new(move || sender.send(()).unwrap());
-    let result = straumr_sftp::Sftp::from_io(client_read, client_write, Some(interrupt), options);
-    assert!(matches!(result, Err(Error::TimedOut { .. })));
-    called
-        .recv_timeout(straumr_test_support::patience())
-        .unwrap();
-    drop(server_read);
+    straumr_test_support::watched(straumr_test_support::patience(), || {
+        let (server_read, client_write) = io::pipe().unwrap();
+        let (client_read, _server_write) = io::pipe().unwrap();
+        let (sender, called) = mpsc::channel();
+        let clock = HandClock::new();
+        clock.run_out(Duration::from_secs(5), || true);
+        let options = on(&clock);
+        let interrupt = Box::new(move || sender.send(()).unwrap());
+        let result =
+            straumr_sftp::Sftp::from_io(client_read, client_write, Some(interrupt), options);
+        assert!(matches!(result, Err(Error::TimedOut { .. })));
+        called
+            .recv_timeout(straumr_test_support::patience())
+            .unwrap();
+        drop(server_read);
+    });
 }
 
 #[test]

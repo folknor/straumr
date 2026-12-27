@@ -1,3 +1,5 @@
+use super::blocking::Blocking;
+use super::drive::{Next, Shaking};
 use super::*;
 use crate::test_dates::validity;
 use crate::{
@@ -11,13 +13,21 @@ use crate::{
     x509::{CertSigner, Certificate, DistinguishedName},
 };
 use alloc::{boxed::Box, collections::VecDeque, rc::Rc, sync::Arc};
+use core::time::Duration;
 use core::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
-use std::{format, string::ToString, vec};
+use std::{
+    format,
+    io::{Read, Write},
+    string::ToString,
+    time::Instant,
+    vec,
+};
 use straumr_crypto::rng::EntropySource;
-use straumr_time::TransportWaits;
+use straumr_test_support::HandClock;
+use straumr_time::{Deadline, TransportWaits, Until, Way};
 
 const TLS12: ProtocolVersion = ProtocolVersion::TLSv1_2;
 const TLS13: ProtocolVersion = ProtocolVersion::TLSv1_3;
@@ -58,21 +68,84 @@ struct Pipe {
     suspended: Option<bool>,
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
     wakers: [Option<core::task::Waker>; 2],
-    /// A write found no room.
-    refused: bool,
+    /// How many writes and flushes were refused. Without `waits` the errors can say which one it
+    /// was.
+    refusals: usize,
+    numbered: bool,
     /// The fatal alert that the peer got.
     alert: Option<AlertDescription>,
     /// With it a driver can have this wait for nothing.
     waits: Option<TransportWaits>,
-    /// How many of the next reads, writes with flushes, and closes are interrupted, and how many
-    /// were.
-    interrupts: [usize; 3],
+    /// The time that waits of its own have, and the clock of that.
+    ends: Deadline,
+    clock: Arc<HandClock>,
+    /// How often somebody waited for this from outside of its calls. That takes a second each time.
+    watches: Rc<Cell<usize>>,
+    /// What becomes of the next calls, by direction, as runs of the same. After that they do what
+    /// they can.
+    script: [VecDeque<(usize, Cue)>; 3],
+    /// How many calls were interrupted, by direction.
     interrupted: [usize; 3],
-    /// How many of the next polled reads are put off.
-    #[cfg(any(feature = "tokio", feature = "futures-io"))]
-    puts_off: usize,
+    /// The peer of a TLS stream over the one that has this. Its records are the data of the peer
+    /// here.
+    above: Option<Connection>,
+    /// A write takes nothing, and does not say why.
+    void: bool,
+    /// The error of a read that finds nothing panics as it is dropped.
+    brittle: bool,
     /// How often a read and a write found nothing to do and could have waited.
     waited: [usize; 2],
+}
+
+/// The directions of a script. Writes and flushes are one.
+const READ: usize = 0;
+const WRITE: usize = 1;
+#[cfg(any(feature = "tokio", feature = "futures-io"))]
+const CLOSE: usize = 2;
+
+/// What becomes of a call.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cue {
+    /// It does what it can.
+    #[cfg(any(feature = "tokio", feature = "futures-io"))]
+    Go,
+    Interrupted,
+    /// There is no input, no room, or the transport is not closed yet.
+    #[cfg(any(feature = "tokio", feature = "futures-io"))]
+    Nothing,
+    /// Only of a polled read.
+    #[cfg(any(feature = "tokio", feature = "futures-io"))]
+    PutOff,
+}
+
+/// Which one it was.
+#[derive(Debug)]
+struct Refusal(usize);
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "refusal {}", self.0)
+    }
+}
+impl std::error::Error for Refusal {}
+
+/// Each wait takes a second, and says that there may be something.
+struct Watching {
+    clock: Arc<HandClock>,
+    watches: Rc<Cell<usize>>,
+}
+impl straumr_time::Watch for Watching {
+    fn now(&self) -> Instant {
+        self.clock.time()
+    }
+    fn pause(&self, _: Duration) {
+        panic!("every wait took a second");
+    }
+    fn wait(&self, _: Deadline) -> io::Result<bool> {
+        self.watches.set(self.watches.get() + 1);
+        assert!(self.watches.get() < 100, "it waits for ever");
+        self.clock.slip(Duration::from_secs(1));
+        Ok(true)
+    }
 }
 
 impl Pipe {
@@ -101,13 +174,18 @@ impl Pipe {
             suspended: None,
             #[cfg(any(feature = "tokio", feature = "futures-io"))]
             wakers: [None, None],
-            refused: false,
+            refusals: 0,
+            numbered: false,
             alert: None,
             waits: None,
-            interrupts: [0; 3],
+            ends: Deadline::NEVER,
+            clock: HandClock::new(),
+            watches: Rc::default(),
+            script: Default::default(),
             interrupted: [0; 3],
-            #[cfg(any(feature = "tokio", feature = "futures-io"))]
-            puts_off: 0,
+            above: None,
+            void: false,
+            brittle: false,
             waited: [0; 2],
         }
     }
@@ -127,14 +205,53 @@ impl Pipe {
             self.waited[way] += 1;
         }
     }
-    fn interrupt(&mut self, way: usize) -> io::Result<()> {
-        if self.interrupts[way] == 0 {
+    fn cues<const N: usize>(&mut self, way: usize, runs: [(usize, Cue); N]) {
+        self.script[way] = runs.into();
+    }
+    /// What the script has for this call.
+    fn cue(&mut self, way: usize) -> io::Result<()> {
+        let Some((left, cue)) = self.script[way].front_mut() else {
             return Ok(());
+        };
+        let cue = *cue;
+        *left -= 1;
+        if *left == 0 {
+            self.script[way].pop_front();
         }
-        self.interrupts[way] -= 1;
-        self.interrupted[way] += 1;
-        assert!(self.interrupted[way] < 100_000, "one poll never ends");
-        Err(ErrorKind::Interrupted.into())
+        match cue {
+            #[cfg(any(feature = "tokio", feature = "futures-io"))]
+            Cue::Go => Ok(()),
+            Cue::Interrupted => {
+                self.interrupted[way] += 1;
+                assert!(self.interrupted[way] < 100_000, "one poll never ends");
+                Err(ErrorKind::Interrupted.into())
+            }
+            #[cfg(any(feature = "tokio", feature = "futures-io"))]
+            Cue::Nothing => Err(ErrorKind::WouldBlock.into()),
+            #[cfg(any(feature = "tokio", feature = "futures-io"))]
+            Cue::PutOff => panic!("nobody polls"),
+        }
+    }
+    /// How long a call may wait, if this can be asked.
+    fn until(&self, way: Way) -> Option<Until> {
+        let waits = self.waits.as_ref()?;
+        Some(waits.until(way, self.ends, &self.clock.handle()))
+    }
+    /// The error of output that is not taken, as a `TimedSocket` has it: one that could not have
+    /// waited knows no bound.
+    fn refusal(&mut self, kind: ErrorKind) -> io::Error {
+        self.refusals += 1;
+        if kind != ErrorKind::WouldBlock {
+            return kind.into();
+        }
+        match &self.waits {
+            Some(waits) if waits.suspended() => waits.no_room(),
+            Some(waits) => {
+                waits.no_room_by(&waits.until(Way::Write, self.ends, &self.clock.handle()))
+            }
+            None if self.numbered => io::Error::new(kind, Refusal(self.refusals)),
+            None => kind.into(),
+        }
     }
     fn give_way(&mut self) {
         if self.broken {
@@ -149,13 +266,28 @@ impl Pipe {
 
 impl Read for Pipe {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        self.interrupt(0)?;
+        self.cue(READ)?;
         self.reads += 1;
+        let until = self.until(Way::Read);
         if self.inbox.is_empty() {
             if self.ended {
                 return Ok(0);
             }
             self.wait(0);
+            if self.brittle {
+                return Err(io::Error::new(self.silence, BrittleError));
+            }
+            if let (Some(waits), Some(until), ErrorKind::WouldBlock) =
+                (&self.waits, until, self.silence)
+            {
+                waits.no_input(&until, || {
+                    Box::new(Watching {
+                        clock: Arc::clone(&self.clock),
+                        watches: Rc::clone(&self.watches),
+                    })
+                });
+                return Err(waits.nothing_by(&until));
+            }
             return Err(self.silence.into());
         }
         let n = out.len().min(self.inbox.len()).min(self.piece);
@@ -169,18 +301,13 @@ impl Read for Pipe {
 }
 impl Write for Pipe {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.interrupt(1)?;
+        self.cue(WRITE)?;
+        if self.void {
+            return Ok(0);
+        }
         if self.room == 0 {
-            self.refused = true;
             self.wait(1);
-            if let Some(waits) = self
-                .waits
-                .as_ref()
-                .filter(|_| self.full == ErrorKind::WouldBlock)
-            {
-                return Err(waits.no_room());
-            }
-            return Err(self.full.into());
+            return Err(self.refusal(self.full));
         }
         let n = data.len().min(self.room);
         self.room -= n;
@@ -194,9 +321,9 @@ impl Write for Pipe {
     )]
     fn flush(&mut self) -> io::Result<()> {
         self.give_way();
-        self.interrupt(1)?;
+        self.cue(WRITE)?;
         if let Some(kind) = self.flushes.pop_front() {
-            return Err(kind.into());
+            return Err(self.refusal(kind));
         }
         if let Some(begun) = &mut self.slow {
             *begun = !*begun;
@@ -212,6 +339,16 @@ impl Write for Pipe {
                 }
             }
         }
+        if let Some(above) = &mut self.above {
+            let said = self.peer.recv();
+            if !said.is_empty() {
+                above.feed(&said).unwrap();
+            }
+            let answer = above.pop();
+            if !answer.is_empty() {
+                self.peer.send(&answer).unwrap();
+            }
+        }
         self.collect();
         Ok(())
     }
@@ -220,8 +357,8 @@ impl Write for Pipe {
 fn open(version: ProtocolVersion) -> TlsStream<Pipe> {
     open_logged(version, Arc::new(Silent))
 }
-/// The session is the only one that keeps `log`.
-fn open_logged(version: ProtocolVersion, log: Arc<dyn KeyLog>) -> TlsStream<Pipe> {
+/// A client and a server that have said nothing yet. The client is the only one that keeps `log`.
+fn ends(version: ProtocolVersion, log: Arc<dyn KeyLog>) -> (Connection, Connection) {
     let valid = validity();
     let (cert, key) = Certificate::loopback_server(&valid, &[]).unwrap();
     let server = ServerConfig::builder(
@@ -240,12 +377,33 @@ fn open_logged(version: ProtocolVersion, log: Arc<dyn KeyLog>) -> TlsStream<Pipe
     .key_log(log)
     .build()
     .unwrap();
-    let pipe = Pipe::new(Connection::server(&server));
-    let mut stream = TlsStream::new(pipe, Connection::client(&client).unwrap()).unwrap();
+    (
+        Connection::client(&client).unwrap(),
+        Connection::server(&server),
+    )
+}
+/// The session is the only one that keeps `log`.
+fn open_logged(version: ProtocolVersion, log: Arc<dyn KeyLog>) -> TlsStream<Pipe> {
+    let (client, server) = ends(version, log);
+    let mut stream = TlsStream::new(Pipe::new(server), client).unwrap();
     // Takes in whatever follows the handshake.
     let error = stream.read(&mut [0]).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::WouldBlock);
     stream
+}
+
+#[derive(Debug)]
+struct BrittleError;
+impl fmt::Display for BrittleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("nothing yet")
+    }
+}
+impl std::error::Error for BrittleError {}
+impl Drop for BrittleError {
+    fn drop(&mut self) {
+        std::panic::panic_any("the transport");
+    }
 }
 
 struct Silent;
@@ -669,6 +827,96 @@ fn what_comes_beside_a_signer_is_bounded() {
     assert!(data.iter().all(|byte| *byte == 7));
 }
 
+/// A handshake gives back what stopped it as the transport said it, and does not read on when
+/// there is no room.
+#[test]
+fn a_blocking_handshake_ends_with_the_error_of_its_transport() {
+    for error in [ErrorKind::WouldBlock, ErrorKind::TimedOut] {
+        for output in [true, false] {
+            let (conn, mut pipe) = unsigned(Fault::Waits, false, false);
+            pipe.inbox.clear();
+            (pipe.full, pipe.silence) = (error, error);
+            if output {
+                pipe.room = 0;
+            } else {
+                pipe.flushes = VecDeque::from([error]);
+            }
+            let pipe = Lent(Rc::new(RefCell::new(pipe)));
+            let failed = TlsStream::new(pipe.clone(), conn).unwrap_err();
+            assert_eq!(failed.kind(), error);
+            assert!(transport_error(&failed).is_none(), "it is the error itself");
+            assert_eq!(pipe.0.borrow().reads, 0);
+        }
+        // The other end has said nothing yet.
+        let (conn, mut pipe) = unsigned(Fault::Waits, true, false);
+        pipe.inbox.clear();
+        pipe.silence = error;
+        assert_eq!(kind(TlsStream::new(pipe, conn)), error);
+    }
+}
+
+/// An end whose handshake has come as far as its signer.
+fn parked<S: Read + Write>(pipe: S, conn: Connection) -> TlsStream<S> {
+    let mut stream = TlsStream::start(pipe, conn);
+    let (mut port, mut shaking) = (Blocking::default(), Shaking::default());
+    loop {
+        match stream.shake(&mut port, &mut shaking) {
+            Ok(Next::Again) => {}
+            Ok(Next::Input) => stream.take_in(&shaking.storage).unwrap(),
+            Ok(Next::Signer(_)) => return stream,
+            Ok(Next::Done) | Err(_) => panic!("nobody has signed"),
+        }
+    }
+}
+
+/// Whoever waits can report both, and an alert ends the handshake whatever became of the signer.
+#[test]
+fn a_blocking_wait_hears_an_alert_beside_the_signer() {
+    for lost in [false, true] {
+        for at_server in [true, false] {
+            let watch: Arc<Watch> = Arc::default();
+            let (conn, pipe) = watched(Fault::Waits, at_server, false, &watch);
+            let pipe = Lent(Rc::new(RefCell::new(pipe)));
+            let mut before = None;
+            let error = TlsStream::new_awaiting(pipe.clone(), conn, |pipe, _, buf| {
+                // One that is interrupted has not looked yet, and is asked again.
+                if before.is_none() {
+                    let resumed = watch.resumed.load(Ordering::Relaxed);
+                    before = Some((pipe.0.borrow().room, resumed));
+                    return Err(ErrorKind::Interrupted.into());
+                }
+                watch.go.store(true, Ordering::Relaxed);
+                let alert = AlertDescription::HandshakeFailure;
+                pipe.0.borrow_mut().peer.abort_with_alert(alert);
+                pipe.0.borrow_mut().collect();
+                Ok(Awaited {
+                    signer: Some(if lost {
+                        Err(ErrorKind::TimedOut.into())
+                    } else {
+                        Ok(())
+                    }),
+                    input: Some(pipe.read(buf)?),
+                })
+            });
+            let (error, (room, resumed)) = (error.unwrap_err(), before.unwrap());
+            let told = Ok(AlertDescription::HandshakeFailure);
+            nobody_signed(&error, told, &watch, &pipe.0.borrow(), room);
+            assert_eq!(watch.resumed.load(Ordering::Relaxed), resumed);
+        }
+    }
+}
+
+/// Whoever waits for a signer is not shown what the peer sent before.
+#[test]
+fn a_wait_for_a_signer_begins_with_an_empty_buffer() {
+    let (conn, pipe) = unsigned(Fault::Waits, true, false);
+    let failed = TlsStream::new_awaiting(pipe, conn, |_, _, buf| {
+        assert!(!buf.is_empty() && buf.iter().all(|byte| *byte == 0));
+        Err(io::Error::new(ErrorKind::TimedOut, "seen"))
+    });
+    assert_eq!(failed.unwrap_err().to_string(), "seen");
+}
+
 /// The peer takes only a part, or is gone. That is not what went wrong.
 #[test]
 fn an_alert_that_does_not_arrive_changes_nothing() {
@@ -679,7 +927,7 @@ fn an_alert_that_does_not_arrive_changes_nothing() {
             let pipe = Lent(Rc::new(RefCell::new(pipe)));
             let error = TlsStream::new(pipe.clone(), conn).unwrap_err();
             assert!(matches!(Error::of(&error), Some(Error::SignerFailed(_))));
-            assert!(pipe.0.borrow().refused, "all of it was tried");
+            assert!(pipe.0.borrow().refusals > 0, "all of it was tried");
         }
     }
 }
@@ -690,18 +938,11 @@ fn a_signer_that_nobody_can_wait_for_has_failed() {
     use core::error::Error as _;
     for at_server in [true, false] {
         let (conn, pipe) = unsigned(Fault::Refuses, at_server, false);
-        let mut stream = TlsStream::start(pipe, conn);
-        loop {
-            match stream.conn.drive().unwrap() {
-                Step::WantRead => stream.receive().unwrap(),
-                Step::WantWrite => stream.push().unwrap(),
-                Step::WantSigner(_) => break,
-                Step::Complete => panic!("nobody has signed"),
-            }
-        }
+        let mut stream = parked(pipe, conn);
+        let mut port = Blocking::default();
         let sent = stream.get_ref().room;
         let error = stream.signer_lost(ErrorKind::WouldBlock.into());
-        let error = stream.unsigned(error);
+        let error = stream.unsigned(&mut port, error);
         assert_eq!(error.kind(), ErrorKind::Other);
         let error = Error::of(&error).unwrap();
         assert!(matches!(error, Error::SignerFailed(_)));
@@ -906,6 +1147,30 @@ fn a_read_past_output_that_failed_stays_failed() {
         ));
         assert_eq!(s.get_ref().reads, reads);
     }
+}
+
+/// It is known before the error that brought it out is let go of.
+#[test]
+fn a_lost_write_is_kept_before_anything_of_the_transport_is_dropped() {
+    let mut s = open(TLS13);
+    hang_up(&mut s);
+    assert_eq!(s.write(b"x").unwrap(), 1);
+    s.get_mut().brittle = true;
+    panics(|| s.read_past_output(&mut [0]));
+    assert_eq!(kind(s.read_past_output(&mut [0])), ErrorKind::BrokenPipe);
+}
+
+#[test]
+fn a_write_that_takes_nothing_is_the_end_of_the_output() {
+    let mut s = open(TLS13);
+    s.get_mut().void = true;
+    assert_eq!(s.write(b"x").unwrap(), 1);
+    s.get_mut().void = false;
+    for _ in 0..2 {
+        assert_eq!(kind(s.write(b"x")), ErrorKind::WriteZero);
+        assert_eq!(kind(s.flush()), ErrorKind::WriteZero);
+    }
+    assert!(s.get_ref().unflushed.is_empty());
 }
 
 /// A goodbye that could not be delivered is no reason to doubt what the peer says
@@ -1162,123 +1427,6 @@ fn input_can_be_read_past_blocked_output() {
     let peer = &mut stream.get_mut().peer;
     assert_eq!(peer.recv().len(), 1002);
     assert!(peer.peer_key_updates() <= 2);
-}
-
-/// Whatever the peer sends, one wait for room is all there is, and none for input.
-#[test]
-fn a_read_without_room_takes_what_is_there_and_does_not_wait() {
-    let mut stream = open(TLS13);
-    stream.get_mut().waits = Some(TransportWaits::default());
-    stream.get_mut().room = 100;
-    stream.get_mut().piece = 3;
-    assert_eq!(stream.write(&[7; 1000]).unwrap(), 1000);
-    let mut out = [0; 8];
-    let mut read = |stream: &mut TlsStream<Pipe>| {
-        stream.get_mut().waited = [0; 2];
-        let read = stream.read(&mut out);
-        assert_eq!(stream.get_ref().waited, [0, 1]);
-        read.map(|n| out[..n].to_vec())
-            .map_err(|error| error.kind())
-    };
-    assert_eq!(read(&mut stream), Err(ErrorKind::WouldBlock));
-    for _ in 0..3 {
-        // New keys to answer for, in records that hold no data.
-        stream.get_mut().peer.insist_on_key_update().unwrap();
-        stream.get_mut().collect();
-    }
-    assert_eq!(read(&mut stream), Err(ErrorKind::WouldBlock));
-    // A record of which the end is still missing.
-    stream.get_mut().say(b"theirs");
-    let missing = stream.get_mut().inbox.split_off(9);
-    assert_eq!(read(&mut stream), Err(ErrorKind::WouldBlock));
-    stream.get_mut().inbox = missing;
-    assert_eq!(read(&mut stream).unwrap(), b"theirs");
-    stream.get_mut().room = usize::MAX;
-    stream.flush().unwrap();
-    assert_eq!(stream.get_mut().peer.recv().len(), 1000);
-}
-
-/// Then the peer may answer to what it got, and the read is one like any other.
-#[test]
-fn a_read_waits_again_once_there_was_room() {
-    let mut stream = open(TLS13);
-    stream.get_mut().waits = Some(TransportWaits::default());
-    stream.get_mut().room = 0;
-    assert_eq!(stream.write(b"x").unwrap(), 1);
-    stream.get_mut().peer.insist_on_key_update().unwrap();
-    stream.get_mut().collect();
-    stream.get_mut().waited = [0; 2];
-    stream.get_mut().room_after_read = Some(usize::MAX);
-    assert_eq!(kind(stream.read(&mut [0])), ErrorKind::WouldBlock);
-    assert_eq!(stream.get_ref().waited, [1, 1]);
-    assert!(!stream.output_owed());
-    assert_eq!(stream.get_mut().peer.recv(), b"x");
-}
-
-/// As if a TLS stream above had no room: that all is sent here frees nobody to wait.
-#[test]
-fn a_read_for_a_stream_without_room_does_not_wait() {
-    let mut stream = open(TLS13);
-    let waits = TransportWaits::default();
-    let above = waits.no_room();
-    stream.get_mut().waits = Some(waits);
-    stream.get_mut().room = 0;
-    assert_eq!(stream.write(b"x").unwrap(), 1);
-    stream.get_mut().peer.insist_on_key_update().unwrap();
-    stream.get_mut().collect();
-    stream.get_mut().waited = [0; 2];
-    stream.get_mut().room_after_read = Some(usize::MAX);
-    let reads = stream.get_ref().reads;
-    let read = straumr_time::without_waiting(&above, || kind(stream.read(&mut [0])));
-    assert_eq!(read, Some(ErrorKind::WouldBlock));
-    assert_eq!(stream.get_ref().reads, reads + 2, "it looked again");
-    assert!(!stream.output_owed());
-    assert_eq!(stream.get_ref().waited, [0; 2]);
-    assert_eq!(kind(stream.read(&mut [0])), ErrorKind::WouldBlock);
-    assert_eq!(stream.get_ref().waited, [1, 0]);
-}
-
-/// Nothing was owed when the read began.
-#[test]
-fn an_answer_without_room_does_not_hide_what_comes_after_the_question() {
-    let mut stream = open(TLS13);
-    stream.get_mut().waits = Some(TransportWaits::default());
-    stream.get_mut().room = 0;
-    stream.get_mut().peer.insist_on_key_update().unwrap();
-    stream.get_mut().collect();
-    stream.get_mut().piece = stream.get_ref().inbox.len();
-    stream.get_mut().say(b"theirs");
-    stream.get_mut().waited = [0; 2];
-    let mut out = [0; 8];
-    assert!(!stream.output_owed());
-    assert_eq!(stream.read(&mut out).unwrap(), 6);
-    assert!(stream.output_owed());
-    assert_eq!(stream.get_ref().waited, [0, 1]);
-}
-
-/// What has gone wrong for good is said as before.
-#[test]
-fn a_failure_ends_a_read_without_room() {
-    for input in [false, true] {
-        let mut stream = open(TLS13);
-        stream.get_mut().waits = Some(TransportWaits::default());
-        stream.get_mut().room = 0;
-        assert_eq!(stream.write(b"x").unwrap(), 1);
-        stream.get_mut().waited = [0; 2];
-        let expected = if input {
-            stream.get_mut().ended = true;
-            ErrorKind::UnexpectedEof
-        } else {
-            stream.get_mut().peer.insist_on_key_update().unwrap();
-            stream.get_mut().collect();
-            stream.get_mut().full_after_read = Some(ErrorKind::BrokenPipe);
-            ErrorKind::BrokenPipe
-        };
-        for _ in 0..2 {
-            assert_eq!(kind(stream.read(&mut [0])), expected);
-        }
-        assert_eq!(stream.get_ref().waited[0], 0);
-    }
 }
 
 /// TLS 1.3 leaves our side open, and the end of theirs stays the end.
@@ -1587,20 +1735,7 @@ fn a_panic_replaces_no_failure_from_before() {
     assert_eq!(kind(s.flush()), ErrorKind::Other);
 }
 
-/// The wait for input is allowed again after a panic in a read that had no room.
-#[test]
-fn a_panic_in_a_read_without_room_leaves_no_wait_suspended() {
-    let mut s = open(TLS13);
-    s.get_mut().waits = Some(TransportWaits::default());
-    s.get_mut().room = 0;
-    assert_eq!(s.write(b"x").unwrap(), 1);
-    s.get_mut().say(b"theirs");
-    s.get_mut().broken = true;
-    panics(|| s.read(&mut [0]));
-    assert_eq!(s.get_ref().suspended, Some(true), "it could have waited");
-    assert!(!s.get_ref().waits.as_ref().unwrap().suspended());
-    assert_eq!(kind(s.read(&mut [0])), ErrorKind::Other);
-}
-
+mod loss;
+mod room;
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
 mod sides;

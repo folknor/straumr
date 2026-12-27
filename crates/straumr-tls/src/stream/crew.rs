@@ -801,6 +801,7 @@ mod tests {
         watched(patience(), || {
             let crew: &'static Crew = Box::leak(Box::new(Crew::new(TIME)));
             let (hand, end) = used(crew);
+            // real-time: the threads of a crew go by the system's, and this is past their time.
             thread::sleep(3 * TIME);
             assert_eq!(end.try_recv(), Err(mpsc::TryRecvError::Empty));
             let (ran, runs) = mpsc::channel();
@@ -835,13 +836,13 @@ mod tests {
         use std::os::unix::net::UnixStream;
         let (device, mut peer) = UnixStream::pair().unwrap();
         let readiness = Readiness::new(device.into());
-        let writer = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(5));
-            peer.write_all(b"x").unwrap();
-            peer
-        });
-        block_on(wait_ready(readiness, Duration::from_millis(50))).unwrap();
-        drop(writer.join().unwrap());
+        // Also if it is over before the next poll: that has to have been told.
+        let wait = wait_ready(readiness, Duration::from_millis(50));
+        let mut wait = pin!(straumr_test_support::when_woken(wait));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        peer.write_all(b"x").unwrap();
+        block_on(wait).unwrap();
     }
 
     /// One that has begun, however often it was not ready.

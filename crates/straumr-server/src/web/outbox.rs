@@ -63,7 +63,9 @@ use std::{
     thread::{self, ThreadId},
     time::{Duration, Instant},
 };
-use straumr_base::{RankedGuard, Signal, nothing_locked, panics::let_go};
+#[cfg(test)]
+use straumr_base::nothing_locked;
+use straumr_base::{RankedGuard, Signal, panics::let_go};
 use straumr_time::{Clock, sockets::Vain};
 
 pub(crate) struct Outbox {
@@ -223,10 +225,10 @@ impl Outbox {
             return (false, earlier, Some(error));
         }
         // A budget cut short by the time of the connection looks like one that
-        // ran out by itself.
+        // ran out by itself. A cancellation says why, and nothing that came since does.
         let (error, lost) = match self.cutoff(now) {
-            Err(reason) => (reason.into(), Some(error)),
-            Ok(_) => (error, None),
+            Err(reason) if cancelled(&error).is_none() => (reason.into(), Some(error)),
+            _ => (error, None),
         };
         let failure = Failure(Arc::new(error));
         let counts = failure.error();
@@ -275,8 +277,7 @@ impl Outbox {
     }
 
     pub fn now(&self) -> Instant {
-        nothing_locked();
-        self.clock.now()
+        straumr_time::now(self.clock.as_ref())
     }
 
     /// Whether an instant of this clock is one of its own.
@@ -328,8 +329,7 @@ impl Outbox {
     /// is what the timeout is now: the peer may take nothing for as long.
     pub fn room(&self) -> io::Result<usize> {
         let mut vain = Vain::new(PACE);
-        // What the queue was when it last got shorter, and the time from then.
-        let mut stalled: Option<(usize, Deadline)> = None;
+        let mut stall = Stall::default();
         // It goes on for as long as the socket takes any.
         let mut helping = false;
         loop {
@@ -357,15 +357,11 @@ impl Outbox {
                 Ok(Offer::Full) if len < self.limit => return Ok(self.limit - len),
                 Ok(Offer::Full) => {
                     // Nobody adds to it meanwhile.
-                    let end = match stalled {
-                        Some((before, end)) if len == before => end,
-                        _ => {
-                            // Another thread may have had the room.
-                            vain.moved();
-                            Deadline::after(now, state.timeout)
-                        }
-                    };
-                    stalled = Some((len, end));
+                    let (end, moved) = stall.end(len, now, state.timeout);
+                    if moved {
+                        // Another thread may have had the room.
+                        vain.moved();
+                    }
                     let window = state.end.left(now);
                     crate::time::left(end, now)
                         .and_then(|left| Ok(self.cutoff(now)?.min(window).min(left).min(SAMPLE)))
@@ -547,6 +543,25 @@ impl Outbox {
                 state.dated = true;
             }
         }
+    }
+}
+
+/// How long whoever waits for room in a full queue lets it stay as it is: what the queue was
+/// when it last got shorter, and the end of the time from then.
+#[derive(Default)]
+struct Stall(Option<(usize, Deadline)>);
+impl Stall {
+    /// The end of the wait, with `len` in the queue at `now`, and whether it is a new one. Whoever
+    /// has sent some of the queue, that begins the time anew, with the timeout there is by then.
+    fn end(&mut self, len: usize, now: Instant, timeout: Duration) -> (Deadline, bool) {
+        if let Some((before, end)) = self.0
+            && before == len
+        {
+            return (end, false);
+        }
+        let end = Deadline::after(now, timeout);
+        self.0 = Some((len, end));
+        (end, true)
     }
 }
 

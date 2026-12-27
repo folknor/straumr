@@ -497,7 +497,7 @@ impl Resolver {
         // anything when it is dropped: ask for these settings, for one.
         let mut expired = None;
         let entry = {
-            let now = self.0.clock.now();
+            let now = straumr_time::now(self.0.clock.as_ref());
             let mut read = read.lock();
             if read.done().is_some_and(|(at, reading)| {
                 reading

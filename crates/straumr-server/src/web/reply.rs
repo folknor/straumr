@@ -932,7 +932,8 @@ impl Reply {
     ///         Err(refused) => return refused.response().into(),
     ///     };
     ///     Reply::takeover(head, move |up| {
-    ///         let mut ws = WebSocket::from_upgraded(up.stream, &up.leftover, connection);
+    ///         let mut ws = WebSocket::from_upgraded(up.stream, &up.leftover, connection)
+    ///             .with_bounded_reads();
     ///         ws.send_text("welcome").map_err(io::Error::other)?;
     ///         ws.shutdown_with(Stream::close).map_err(io::Error::other)
     ///     })

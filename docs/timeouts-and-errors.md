@@ -145,7 +145,7 @@ ALPN list, and a driver of a single connection give an `io::Error` of the kind
 | `Admission::admission_timeout` | 5 s | Time an accepted connection may wait in the queue for a slot (capped by `connection_timeout`). |
 | `Admission::handshake_timeout` | 10 s | TLS handshake (or Tokio accept hook), starting once the connection has its slot. |
 | `Admission::head_grace` | 2 s | Time a peer waiting for a head may hold its slot before being evicted for a queued peer. `Duration::MAX` evicts only idle connections. More may be evicted than were needed in the end, because one that is slow to leave is not counted on for peers that come later; the places are free for the next ones. |
-| `Admission::drain_timeout` | 30 s | Time for admitted exchanges to finish after graceful `shutdown()`. |
+| `Admission::drain_timeout` | 30 s | Time for admitted exchanges to finish after graceful `shutdown()`, or after the `shutdown` future of a Tokio server. It counts from the stop on every server. |
 | `blocking::Config::body_timeout` | 30 s | Total time to collect an admitted request body, including interim responses. |
 | `web::Config::upload_timeout` | 30 s | Wait for each `straumr_server::BLOCK` bytes (16 KiB) of decoded request body progress. It runs from a read that finds nothing until the next bytes or the end of the body come, also if that read was given up, for example by a `select`. It is checked when something comes or the body is read again. On HTTP/2 it no longer counts once the handler has answered. |
 | `web::Config::upload_total` | off | Total time to read a request body. |
@@ -209,21 +209,22 @@ A TLS stream has no timeout, for its handshake or after it. The caller limits bo
 `straumr-http`, `straumr-server`, `straumr-ws` and `straumr-proxy` do this for the connections
 that they make or accept, under the timeouts above and below.
 
-These can be set, in `ClientConfigBuilder` and `ServerConfigBuilder` and in `OcspCheckOptions`:
+These can be set, in `ClientConfigBuilder`, `ServerConfigBuilder`, `ClientAuth` and `OcspCheckOptions`:
 
 | Setting | Default | What it bounds |
 | --- | --- | --- |
 | `record_size_limit` | not sent | The records that the peer may send, by `RecordSizeLimit`. |
+| `ClientConfigBuilder::max_certificate_message`, `ClientAuth::max_certificate_message` | 128 KiB | The Certificate message of a server or of a client, with the whole chain and what is stapled to it. From 1 KiB to 512 KiB. A longer one is `TlsLimit::CertificateMessage`, and the peer hears `certificate_unknown`. |
 | `OcspCheckOptions::with_max_age` | 24 hours (`OcspCheckOptions::DEFAULT_MAX_AGE`) | Age of an OCSP response that names no `nextUpdate`, when you check it yourself. A handshake always goes by the default. |
 
-No setting changes the bounds of the engines and drivers. A connection that reaches one has failed
+No setting changes the other bounds of the engines and drivers. A connection that reaches one has failed
 with `Error::Limit`, whose `TlsLimit` names it, unless the table says otherwise.
 [HANDSHAKE.md](../crates/straumr-tls/HANDSHAKE.md#limits) has more on them, and
 [TLS trust](tls-trust.md#path-limits-and-search-budgets) has those on certificates.
 
 | Bound | Value | What it bounds |
 | --- | --- | --- |
-| Handshake reassembly | 128 KiB | Bytes of handshake messages that wait for the rest of one. A certificate chain of the peer has to fit. |
+| Handshake message | 128 KiB | Any message but a ClientHello and a Certificate that is due, by the length that its header gives. |
 | ClientHello | 64 KiB | The message, with its header. |
 | Version selection | 64 KiB | What a client that offers both versions keeps until the ServerHello is complete. |
 | Retry cookie | 8 KiB | The cookie of a HelloRetryRequest. |
@@ -506,9 +507,8 @@ try again every tenth of a second, and the write fails with `BrokenPipe`:
   blocking driver.
 
 The connector `straumr_http::Unix` does this by itself, on both drivers and for
-`straumr-ws` as well, and so do the Unix listeners of `straumr-server`. After a write has failed,
-the HTTP client still tries to read an answer that is there already. It does not wait for one
-that the server sends later.
+`straumr-ws` as well, and so do the Unix listeners of `straumr-server`. The HTTP client then still
+[waits a moment for an answer](#an-answer-after-a-failed-write).
 
 ## Reading errors
 
@@ -607,6 +607,49 @@ keeps one of any size, or several that take up to 1 MiB of memory together. The 
 other is lost, and a read of it fails with the reset, unless something else such as
 `upload_total` has ended the body by then. If the work is dropped as well, synchronous code that still
 reads gets the error that ended the request.
+
+### An answer after a failed write
+
+A server can refuse an upload and read no more of it. The write of the client fails then, and the
+answer that says why, a `413` for one, can still be on its way. So once `straumr-http` finds that a
+write has failed, whatever the failure, it sends nothing more, begins no other request on that
+connection, and reads on:
+
+- The head of the final response has one second to be complete. Interim responses and parts of a
+  head do not add to that.
+- After the head the body may go on for as long as something of it comes at least every second.
+  Over HTTP/1.1 the time stands still while the client reads nothing because you have not
+  taken what is there.
+- On HTTP/2 each request waits for its own answer, and other frames give it no more time.
+
+If the time is up, the request fails with the error of the write, usually `ErrorKind::Transport`, and so it
+does if `head_timeout` or `idle_timeout` is over first. The total timeout is still a `TotalTimeout`. No
+setting makes the wait longer, and a server that sends nothing is not waited for any longer with all
+timeouts off. A connection that ends in both directions, as TCP does after a reset, ends the wait at
+once.
+
+All of this holds over `https` and through an `https` proxy too. TLS can also find out in a read that
+nothing goes out any more, since it has questions of the peer to answer there. The client takes that for
+a failed write. For other callers an asynchronous `TlsStream` that has lost its output ends its reads soon after
+it finds no more input. One with a limit of its own can read through `straumr_time::ask_past_loss`, as the client does.
+
+`straumr-ws` waits as long, on Tokio and on blocking streams:
+
+- A client's opening whose request cannot be written has one second for the server's refusal to be complete, and
+  no more than is left of the whole opening. Then the error of the write is told.
+- On an open WebSocket a receive goes on after a failed write, and gives every message that comes and the
+  peer's Close. That ends one second after the first receive that needed more input, whatever
+  has come meanwhile, and what is there at the end is still read. `close_timeout` can end it sooner, and behind
+  that only the Close is still looked for, as at any other end. Nothing else times the peer meanwhile. Then the receive gives the error of the write. An alert of a TLS peer is told in its place.
+- `finish` and `shutdown` do not wait for an answer, since nobody would get it. A send fails at once.
+
+A blocking read can only be ended by its stream. So a blocking WebSocket waits only over one that keeps to
+the time: a `TimedSocket`, TLS over that, the stream of `dial`, or any other `straumr_time::BoundedIo`. `connect`, `accept` and
+`dial` take care of that. For a stream that was upgraded elsewhere, such as that of `straumr-server`, call
+`with_bounded_reads()` on the WebSocket. Over any other stream, and in `connect_over`, the failure is told without
+another read. So it is in a parked session of `straumr-server`.
+
+`Request::expect_continue` gives a server the chance to refuse a request before its body goes out.
 
 ### How the client ends a connection
 
@@ -1069,14 +1112,24 @@ Every server listener accepts a bounded `mpsc::SyncSender<ListenerEvent>` via
 `with_events(tx)` (single-connection `serve_connection` takes an `EventSink`,
 those of the web layer inside `web::Resources`, and returns the connection-ending `ConnectionError` directly, never both).
 Sending is non-blocking (`try_send`): a slow or dropped receiver loses events
-without blocking the server, and `dropped_events()` (on `ShutdownHandle`,
-`web::runtime::AdmissionStats`, or `EventSink`) counts every event that found no room or
-no receiver. For a full channel the diagnostics have a `ServerEventsDropped` as well, at `Warn`: for
+without blocking the server, and `dropped_events()` (on `ServerStats` or `EventSink`) counts every
+event that found no room or no receiver. For a full channel the diagnostics have a `ServerEventsDropped` as well, at `Warn`: for
 the first event lost in that way, and then each time that their `total` has doubled. A
 receiver that is gone is not told of, since dropping it was the application's doing.
 
 Give each server a channel of its own. Events about a connection have its `id`, which no other
 connection in the process has, but the others do not say which server they are from.
+
+A `ServerStats` has the numbers of a server, for a monitor: `ShutdownHandle::stats()` gives that of a
+blocking server, and `web::runtime::Server::stats()` that of a Tokio server. Beside what was rejected, refused
+or lost, `connections()` says how many connections have a place now (`open`), and how many of
+those are between two requests and were not told to make room (`idle`). Both are of one moment. The others need not have a
+request in progress: they can shake hands, have yet to send a request, or be on their way out.
+
+What ends a connection of a listener is told before its place is given back, also if the system had no
+thread for it. So whoever sees `open` go down finds that event in the channel, if there was room for
+it. Two things can come later: a `TaskPanicked`, which is found once the task is gone, and what the
+work on a request of HTTP/2 still has to tell when its connection is over.
 
 ```rust,no_run
 use std::{net::TcpListener, sync::mpsc};
@@ -1138,8 +1191,7 @@ A process can have several servers, also with one `App`. These numbers tell them
 
 - The `id` of a connection is unique in the process, in the events as in `ContextInfo::id`. So the log
   of an application and the diagnostics can be joined by it alone.
-- `server`, in the diagnostics, is the number of a server in the process. `ShutdownHandle::server()` and
-  `AdmissionStats::server()` have it, and `ServerListening` says which ports it has. It is zero for a
+- `server`, in the diagnostics, is the number of a server in the process. `ServerStats::server()` has it, and `ServerListening` says which ports it has. It is zero for a
   `serve_connection`, which has no server.
 - `listener` counts the listeners of one server, from the field `listener` of either web server, or is what
   `blocking::Server::with_listener` was given. It is zero otherwise, so set it if the listeners of
@@ -1157,6 +1209,13 @@ lost if there is no room, so it is no substitute for a check that the server ans
 `AcceptFailed` says that a listener is broken and accepts nobody any more. The others go
 on. Only when the last one has failed does the server drain its connections and return the
 error, as a `ListenerError`.
+
+`Stopping` says that the server takes nobody any more, and with `forced` that it cuts off whoever is left.
+The second can follow the first, or come alone, as after an `abort()`. `Drained` comes last of what
+the run of a server tells: how many connections there still were as it stopped waiting for them. A Tokio server has ended the tasks of those by then, so their failures come
+before it. The threads of a blocking server can go on, and have more to report. A server whose run
+was dropped or has panicked has no `Drained`. Peers that still waited for a place are each
+`Rejected` however the server ends.
 
 With `PollWaitFatal` the system cannot wait for the listeners at all, and a blocking server
 ends with that error. After a `PollWaitFailed` it tries again: `waits_for` says whether it could
@@ -1194,7 +1253,7 @@ room as well: no worker under `App::max_workers`, no thread to make one, no plac
 has cancelled. It gets a 503, or its stream is refused before the application sees it. That is
 no failure of anybody's code, so there is no `Failure` for it but a `Refused`, with a
 `web::Refusal` that says which of these it was. `refused()` counts them, on
-`ShutdownHandle`, `web::runtime::AdmissionStats` or `EventSink`, with or without a channel.
+`ServerStats` or `EventSink`, with or without a channel.
 
 Each request counts once, for the first reason that comes up. A layer finds that reason in
 `Reply::refusal()`, by which it knows this 503 from one of the application's own, and may answer

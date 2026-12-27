@@ -8,8 +8,8 @@ use super::SigningKey;
 use super::codec::SignatureScheme;
 use super::config::{CertificateVerification, ChainStatus, Common, NameCheck};
 use super::{
-    CertificateVerifier, ClientAuth, CrlStore, Error, Identity, IssuerPolicy, KeyLog,
-    RecordSizeLimit, RootCertStore, WallClock,
+    CertificateMessageLimit, CertificateVerifier, ClientAuth, CrlStore, Error, Identity,
+    IssuerPolicy, KeyLog, RecordSizeLimit, RootCertStore, WallClock,
 };
 use crate::signature_registry::{SignaturePolicy, Use, find_by_tls_scheme, operation};
 use crate::x509::Time;
@@ -42,6 +42,7 @@ pub(crate) struct ClientCommon {
     pub core: EngineCommon,
     pub roots: RootCertStore,
     pub request_stapled_crl: bool,
+    pub certificate_message: CertificateMessageLimit,
     pub chain_status: ChainStatus,
     pub name_check: NameCheck,
     pub identity: Option<Arc<EngineIdentity>>,
@@ -161,6 +162,7 @@ impl Default for ClientCommon {
             core: EngineCommon::default(),
             roots: RootCertStore::new(),
             request_stapled_crl: false,
+            certificate_message: CertificateMessageLimit::DEFAULT,
             chain_status: ChainStatus::Verified,
             name_check: NameCheck::Required,
             identity: None,

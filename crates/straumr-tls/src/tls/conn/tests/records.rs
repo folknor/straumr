@@ -568,9 +568,7 @@ fn tls12_record_size_limit_enforced_on_receive_and_honoured_on_send() {
     assert!(server.record_size_limit_negotiated());
 
     let ok = alloc::vec![0x44u8; 256];
-    server
-        .emit_unfragmented_application_data_for_test(&ok)
-        .unwrap();
+    server.send_early(&ok).unwrap();
     client.read_tls(&server.write_tls());
     client.process_new_packets().unwrap();
     assert_eq!(client.take_received_plaintext(), ok);
@@ -590,18 +588,14 @@ fn tls12_record_size_limit_enforced_on_receive_and_honoured_on_send() {
     assert_eq!(client.take_received_plaintext(), payload);
 
     let too_big = alloc::vec![0x66u8; 300];
-    server
-        .emit_unfragmented_application_data_for_test(&too_big)
-        .unwrap();
+    server.send_early(&too_big).unwrap();
     client.read_tls(&server.write_tls());
     let err = client.process_new_packets().unwrap_err();
     assert_eq!(err, RecordRule::NegotiatedLength.into());
 
     // And the server enforces the limit it echoed on the client's records.
     let (mut client, mut server) = rsl_loopback_12(Some(256), Some(256), b"rsl12-rx-s");
-    client
-        .emit_unfragmented_application_data_for_test(&too_big)
-        .unwrap();
+    client.send_early(&too_big).unwrap();
     server.read_tls(&client.write_tls());
     let err = server.process_new_packets().unwrap_err();
     assert_eq!(err, RecordRule::NegotiatedLength.into());
@@ -616,43 +610,10 @@ fn tls12_record_size_limit_not_enforced_unless_negotiated() {
     assert!(!client.record_size_limit_negotiated());
     assert!(!server.record_size_limit_negotiated());
     let big = alloc::vec![0x77u8; 4000];
-    server
-        .emit_unfragmented_application_data_for_test(&big)
-        .unwrap();
+    server.send_early(&big).unwrap();
     client.read_tls(&server.write_tls());
     client.process_new_packets().unwrap();
     assert_eq!(client.take_received_plaintext(), big);
-}
-
-/// The transcript must stop growing once the handshake is
-/// done. Post-handshake `KeyUpdate` / `NewSessionTicket` bytes are not an
-/// input to any transcript hash, so buffering them let a peer grow our
-/// heap five bytes at a time for the life of the connection, with no
-/// ceiling and nothing ever reclaimed.
-#[test]
-fn post_handshake_messages_do_not_grow_the_transcript() {
-    let (server_config, cert_der) = rsa_server();
-    let (mut client, mut server) =
-        connected_pair_with_identity(server_config, cert_der, b"ku-transcript");
-
-    assert_eq!(
-        server.transcript_len_for_test(),
-        0,
-        "the transcript buffer is released at the Connected transition"
-    );
-    assert_eq!(client.transcript_len_for_test(), 0);
-
-    for _ in 0..8 {
-        client.request_key_update().unwrap();
-        let c = client.write_tls();
-        server.read_tls(&c);
-        server.process_new_packets().unwrap();
-        let s = server.write_tls();
-        client.read_tls(&s);
-        client.process_new_packets().unwrap();
-    }
-    assert_eq!(server.transcript_len_for_test(), 0);
-    assert_eq!(client.transcript_len_for_test(), 0);
 }
 
 /// RFC 8446 §5.1: handshake messages MUST NOT span a key

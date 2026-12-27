@@ -36,8 +36,8 @@ impl Life {
     /// The time, and the end by what is known now, from one clock sample.
     pub(crate) fn budget(&self) -> Result<(Instant, Deadline), Cancelled> {
         let (now, drain) = match &self.slot {
-            Some(slot) => slot.check(|| self.clock.now())?,
-            None => (self.clock.now(), Deadline::NEVER),
+            Some(slot) => slot.check(|| straumr_time::now(self.clock.as_ref()))?,
+            None => (straumr_time::now(self.clock.as_ref()), Deadline::NEVER),
         };
         if self.total.passed(now) {
             return Err(Cancelled::ConnectionDeadline);

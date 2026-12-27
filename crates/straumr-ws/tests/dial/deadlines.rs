@@ -106,6 +106,7 @@ fn test_deadline_at_each_stage() {
 #[test]
 fn test_timeouts_can_be_off_or_huge() {
     let slow = serve(|s| {
+        // real-time: nothing tells that the client waits, and has set its timers.
         thread::sleep(SHORT);
         echo(s);
     });

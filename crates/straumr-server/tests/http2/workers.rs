@@ -134,8 +134,10 @@ fn synchronous_handlers_of_one_connection_run_at_once() {
         let mut app = app();
         app.max_workers(4);
         let meeting = Arc::new(Barrier::new(4));
-        let met = Arc::clone(&meeting);
+        let begun = Arc::new(AtomicUsize::new(0));
+        let (met, count) = (Arc::clone(&meeting), Arc::clone(&begun));
         app.blocking_route(Method::GET, "/meet", BodyLimit(0), move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
             met.wait();
             ok().body(&b"met"[..])
         });
@@ -159,7 +161,8 @@ fn synchronous_handlers_of_one_connection_run_at_once() {
         }
         // There are four places, and none is waited for.
         let three: Vec<_> = (0..3).map(|_| client.get("/meet")).collect();
-        thread::sleep(MOMENT);
+        client.flush().unwrap();
+        reaches(&begun, 4 + 3);
         let last = client.get("/meet");
         assert_eq!(client.wait(last).status, 200);
         for meet in three {
@@ -201,16 +204,12 @@ fn a_synchronous_handler_keeps_its_place_until_it_returns() {
         assert_eq!(begun.load(Ordering::SeqCst), 1);
         let mut refused = 1;
         gate.wait();
-        let start = Instant::now();
-        loop {
+        eventually("the place to be free", || {
             let next = client.get("/");
-            if client.wait(next).status == 200 {
-                break;
-            }
-            refused += 1;
-            assert!(start.elapsed() < patience(), "it never gets the place back");
-            thread::sleep(Duration::from_millis(2));
-        }
+            let served = client.wait(next).status == 200;
+            refused += usize::from(!served);
+            served
+        });
         drop(client);
         assert_eq!(out_of_streams(&server.finish()), refused);
     });
@@ -223,6 +222,7 @@ fn a_synchronous_handler_that_was_given_up_keeps_its_place() {
         let gate = Arc::new(Barrier::new(2));
         let begun = Arc::new(AtomicUsize::new(0));
         let quit = Arc::new(AtomicUsize::new(0));
+        let given_up = Arc::new(AtomicUsize::new(0));
         let mut app = app();
         let (waits, count) = (Arc::clone(&gate), Arc::clone(&begun));
         app.blocking_route(Method::GET, "/busy", BodyLimit(0), move |_| {
@@ -230,9 +230,9 @@ fn a_synchronous_handler_that_was_given_up_keeps_its_place() {
             waits.wait();
             ok()
         });
-        let told = Arc::clone(&quit);
+        let (told, gave) = (Arc::clone(&quit), Arc::clone(&given_up));
         app.layer(move |req, next| {
-            let told = Arc::clone(&told);
+            let (told, gave) = (Arc::clone(&told), Arc::clone(&gave));
             async move {
                 if req.head.view().path() != "/busy" {
                     return next.run(req).await;
@@ -244,7 +244,9 @@ fn a_synchronous_handler_that_was_given_up_keeps_its_place() {
                     }
                     std::task::Poll::Ready(Reply::from(ok()))
                 });
-                futures_lite::future::or(next.run(req), late).await
+                let reply = futures_lite::future::or(next.run(req), late).await;
+                gave.fetch_add(1, Ordering::SeqCst);
+                reply
             }
         });
         let server = start_with(at, app, |setup| {
@@ -262,20 +264,15 @@ fn a_synchronous_handler_that_was_given_up_keeps_its_place() {
         // The server has heard of it.
         server.event();
         quit.store(1, Ordering::SeqCst);
-        thread::sleep(MOMENT / 3);
+        reaches(&given_up, 1);
         let refused = client.get("/");
         let cause = client.wait(refused).reset.unwrap();
         assert!(matches!(cause, ResetCause::Peer(ErrorCode::REFUSED_STREAM)));
         gate.wait();
-        let start = Instant::now();
-        loop {
+        eventually("the place to be free", || {
             let next = client.get("/");
-            if client.wait(next).status == 200 {
-                break;
-            }
-            assert!(start.elapsed() < patience(), "it never gets the place back");
-            thread::sleep(Duration::from_millis(2));
-        }
+            client.wait(next).status == 200
+        });
         drop(client);
         server.finish();
     });

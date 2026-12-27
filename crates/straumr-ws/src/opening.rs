@@ -5,13 +5,17 @@ use std::{
     future::poll_fn,
     io,
     task::{Context, Poll, ready},
+    time::Duration,
 };
 
-use straumr_time::{Asked, Cutoff, ask, put_off};
+use straumr_time::{
+    Asked, Cutoff, LAST_ANSWER_TIME, ask, is_news_of_loss, put_off, read_past_loss, read_until_loss,
+};
 
 use crate::{
     AcceptPolicy, Accepted, Acceptor, ClientHandshake, ClientOpening, Connection, Error,
     RequestRefusal,
+    error::{is_timeout, said_by_peer},
 };
 
 /// The time that `accept`, `accept_with`, `connect` and `connect_with` have for the whole
@@ -29,12 +33,37 @@ pub(crate) trait OpeningIo {
         None
     }
 
-    /// Whether the stream may have a socket of tokio's below it. A read of one
-    /// is pending until the runtime has polled its reactor and heard of input,
-    /// although the system has it already.
-    #[cfg(feature = "tokio")]
-    fn on_tokio(&self) -> bool {
+    /// From here on everything has `time` at most, and never more than it had. What is polled has
+    /// to be [raced](within) against the cutoff that this gives.
+    fn cap(&mut self, time: Duration) -> Option<Cutoff>;
+
+    /// Whether the time that [`cap`](Self::cap) gave is over, if no cutoff sees to that. A blocking
+    /// read looks once more behind its end, so what it has found can have come too late.
+    fn expired(&self) -> bool {
         false
+    }
+
+    /// The stream has said beside a read that it can send nothing any more.
+    fn lost(&mut self) {}
+
+    /// Whether a read ends when the time does. If not, none is made that the opening could do
+    /// without.
+    fn bounded(&self) -> bool {
+        true
+    }
+
+    /// The timeout, if the time of the whole opening is over and nobody else sees to that.
+    fn in_time(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Waits for `work` until the end that [`cap`](OpeningIo::cap) gave. None if it came too late. A
+/// blocking stream keeps to it by itself.
+async fn within<T>(end: Option<Cutoff>, work: impl Future<Output = T>) -> Option<T> {
+    match end {
+        Some(end) => end.race(async { Ok(work.await) }, ()).await.ok(),
+        None => Some(work.await),
     }
 }
 
@@ -48,7 +77,7 @@ pub(crate) trait RefusingIo: OpeningIo {
 
 /// Why there is no connection for a request.
 pub(crate) enum Unopened {
-    /// With the response that is still to be [sent](send).
+    /// With the response that is still to be [sent](refuse).
     Refused(RequestRefusal, Vec<u8>),
     Failed(io::Error),
 }
@@ -73,55 +102,76 @@ fn permit(io: &impl OpeningIo, cx: &Context<'_>, calls: &mut usize) -> Poll<()> 
     Poll::Ready(())
 }
 
-enum ReadMode {
-    Wait,
-    /// Only for what is there already. A read that was put off or interrupted has not said that
-    /// there is nothing, so the search goes on, but only so often, since it has to end by itself.
-    AfterWriteFailure(io::Error),
+/// What a read is to do about output that is lost.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Listen {
+    /// Nothing. The stream ends the read if it finds out.
+    No,
+    /// Tell of it, so that the search for an answer can begin.
+    UntilLoss,
+    /// Go on. It is known, and the search has a time of its own.
+    PastLoss,
 }
 
+/// Why there was no head.
+enum Cut {
+    Failed(io::Error),
+    /// The stream can send nothing any more, and all that was read has been parsed.
+    Lost(io::Error),
+}
+
+/// Gives what `parse` made of the input, and a loss that was found out with it.
+///
 /// What is read is parsed before the poll ends, so the buffer is on the stack
 /// and not in the future. A task that opens a connection and then serves it
 /// would keep that room for as long as it runs.
 async fn receive<T>(
     io: &mut impl OpeningIo,
-    mode: &ReadMode,
+    listen: Listen,
     mut parse: impl FnMut(&[u8]) -> Option<T>,
-) -> io::Result<T> {
-    let searching = matches!(mode, ReadMode::AfterWriteFailure(_));
-    let over = || Poll::Ready(Err(io::ErrorKind::WouldBlock.into()));
-    // Reads of a search that said nothing, across polls.
-    let mut unheard = 0;
+) -> Result<(T, Option<io::Error>), Cut> {
     poll_fn(|cx| {
         let mut chunk = [0; crate::tuning::STACK_READ];
         let mut calls = 0;
         loop {
             ready!(permit(io, cx, &mut calls));
-            let read = ask(cx, |cx| io.poll_read(cx, &mut chunk));
-            let interrupted =
-                matches!(&read, Asked::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted);
-            if searching && (interrupted || matches!(read, Asked::PutOff)) {
-                unheard += 1;
-                if unheard >= crate::tuning::TURN {
-                    return over();
-                }
+            let mut read = || ask(cx, |cx| io.poll_read(cx, &mut chunk));
+            let (read, loss) = match listen {
+                Listen::No => (read(), None),
+                Listen::UntilLoss => read_until_loss(read),
+                Listen::PastLoss => (read_past_loss(read).0, None),
+            };
+            if loss.is_some() {
+                io.lost();
             }
-            let n = match read {
-                Asked::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+            let failed = match read {
+                Asked::Ready(Ok(n)) if n > 0 => {
+                    let chunk = chunk.get(..n);
+                    let Some(chunk) = chunk else {
+                        return Poll::Ready(Err(Cut::Failed(io::ErrorKind::InvalidData.into())));
+                    };
+                    if let Some(result) = parse(chunk) {
+                        return Poll::Ready(Ok((result, loss)));
+                    }
+                    None
                 }
-                Asked::Ready(Ok(n)) => n,
-                Asked::Ready(Err(_)) if interrupted => continue,
-                Asked::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Asked::Nothing if searching => return over(),
-                Asked::Nothing => return Poll::Pending,
-                Asked::PutOff => {
+                Asked::Ready(Ok(_)) => Some(io::ErrorKind::UnexpectedEof.into()),
+                Asked::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => None,
+                Asked::Ready(Err(e)) if is_news_of_loss(&e) => Some(e),
+                // It says itself what it was.
+                Asked::Ready(Err(e)) => return Poll::Ready(Err(Cut::Failed(e))),
+                Asked::Nothing if loss.is_none() => return Poll::Pending,
+                Asked::PutOff if loss.is_none() => {
                     put_off();
                     return Poll::Pending;
                 }
+                Asked::Nothing | Asked::PutOff => None,
             };
-            if let Some(result) = parse(chunk.get(..n).ok_or(io::ErrorKind::InvalidData)?) {
-                return Poll::Ready(Ok(result));
+            if let Some(loss) = loss {
+                return Poll::Ready(Err(Cut::Lost(loss)));
+            }
+            if let Some(error) = failed {
+                return Poll::Ready(Err(Cut::Failed(error)));
             }
         }
     })
@@ -135,7 +185,7 @@ pub(crate) async fn accept(
 ) -> Result<Accepted, Unopened> {
     let mut acceptor = Acceptor::numbered(policy.clone(), connection);
     let mut bytes = crate::conn::memory::WipedVec::default();
-    let answer = receive(io, &ReadMode::Wait, |chunk| {
+    let answer = receive(io, Listen::No, |chunk| {
         // budget: max_head: at most one read beyond the head.
         let needed = bytes.len() + chunk.len();
         if needed > bytes.capacity() {
@@ -146,8 +196,11 @@ pub(crate) async fn accept(
         }
         bytes.extend_from_slice(chunk);
         acceptor.reply(&bytes).transpose()
-    })
-    .await?;
+    });
+    let answer = match answer.await {
+        Ok((answer, _)) => answer,
+        Err(Cut::Failed(error) | Cut::Lost(error)) => return Err(error.into()),
+    };
     match answer {
         Ok(accepted) => {
             send(io, &accepted.response).await?;
@@ -159,7 +212,7 @@ pub(crate) async fn accept(
 
 /// Whether a refusal went out. The refusal is the error that matters, so a failure to say
 /// it is only reported.
-pub(crate) fn told(sent: &io::Result<()>, connection: u64) -> bool {
+fn told(sent: &io::Result<()>, connection: u64) -> bool {
     if let Err(error) = sent {
         straumr_diagnostics::report!(straumr_diagnostics::Event::WsRefusalWriteFailed {
             connection,
@@ -167,6 +220,19 @@ pub(crate) fn told(sent: &io::Result<()>, connection: u64) -> bool {
         });
     }
     sent.is_ok()
+}
+
+/// Sends a refusal, and [ends](goodbye) the connection behind it if it went out.
+pub(crate) async fn refuse(io: &mut impl RefusingIo, response: &[u8], connection: u64) {
+    let end = io.cap(Duration::MAX);
+    let sent = within(end, send(io, response)).await;
+    let sent = sent.filter(|_| !io.expired());
+    let sent = sent.unwrap_or_else(|| Err(io::ErrorKind::TimedOut.into()));
+    if told(&sent, connection) {
+        let end = io.cap(crate::tuning::GOODBYE_TIME);
+        // It has done what it could, in time or not.
+        let _late = within(end, goodbye(io)).await;
+    }
 }
 
 /// Ends a connection behind a refusal that went out in full. If input is left when a socket
@@ -177,7 +243,7 @@ pub(crate) fn told(sent: &io::Result<()>, connection: u64) -> bool {
 /// It follows every refusal: that nothing was left by the last read says nothing about what is
 /// on its way. After a failed write it must not run, since the end of the output can
 /// send what a stream still holds.
-pub(crate) async fn goodbye(io: &mut impl RefusingIo) {
+async fn goodbye(io: &mut impl RefusingIo) {
     // Whether or not the client hears of the end, it can have the refusal.
     let _ended = poll_fn(|cx| {
         let mut calls = 0;
@@ -217,57 +283,64 @@ pub(crate) async fn connect(
     drive_client(io, ClientOpening::new(handshake.clone(), host, path)?).await
 }
 
+/// Sends the request and reads the answer.
+///
+/// The server may have answered and closed before the request was out, or refuse it and read no
+/// more of it. So a failed write, whatever the failure, is not the end: the answer has
+/// [`LAST_ANSWER_TIME`] to be complete, and never more than the opening has. That time is
+/// fixed, or a server could put off the word of the failure with interim responses. It takes a
+/// stream that ends a read in time.
 pub(crate) async fn drive_client(
     io: &mut impl OpeningIo,
     mut opening: ClientOpening,
 ) -> Result<(Connection, Option<String>), Error> {
-    use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
-
-    // The server may have answered and closed before the request went out.
-    // An unrelated failure gives no reason to attempt a blocking read. The kind decides
-    // alone: a `TlsStream` gives a failure of its own TLS none of these three.
     let sent = send(io, opening.request()).await;
-    let mode = match sent {
-        Ok(()) => ReadMode::Wait,
-        Err(e) if !matches!(e.kind(), BrokenPipe | ConnectionReset | ConnectionAborted) => {
-            return Err(e.into());
-        }
-        Err(e) => {
-            // The write heard of the end from the system, most likely before
-            // the reactor did. Give it a turn before checking for a reply.
-            #[cfg(feature = "tokio")]
-            if io.on_tokio() {
-                ::tokio::task::yield_now().await;
-            }
-            ReadMode::AfterWriteFailure(e)
-        }
-    };
-    let reply = receive(io, &mode, |chunk| {
+    let mut parse = |chunk: &[u8]| {
         let answer = opening.feed(chunk).transpose()?;
         Some(answer.map(|mut opened| {
             opened.connection.feed_all(opened.leftover);
             (opened.connection, opened.protocol)
         }))
-    })
-    .await;
-
-    // Even a verified 101 cannot make the stream writable again. Keep the
-    // original cause unless the peer explains why the connection ended.
-    match (mode, reply) {
-        (ReadMode::Wait, reply) => reply?,
-        (_, Ok(Err(refusal @ Error::Refused(_)))) => Err(refusal),
-        (_, Err(read)) if ended_by_peer(&read) => Err(read.into()),
-        (ReadMode::AfterWriteFailure(write), _) => Err(write.into()),
+    };
+    let lost = match sent {
+        Ok(()) => {
+            let listen = if io.bounded() {
+                Listen::UntilLoss
+            } else {
+                Listen::No
+            };
+            match receive(io, listen, &mut parse).await {
+                Ok((reply, None)) => return reply,
+                Ok((reply, Some(lost))) => return Err(refusal(reply).unwrap_or(lost.into())),
+                Err(Cut::Failed(error)) => return Err(error.into()),
+                Err(Cut::Lost(lost)) => lost,
+            }
+        }
+        // To a blocking stream that is the end of the time, and no failure.
+        Err(e) if io.cutoff().is_none() && is_timeout(&e) => return Err(e.into()),
+        Err(e) if !io.bounded() => return Err(e.into()),
+        Err(e) => e,
+    };
+    let end = io.cap(LAST_ANSWER_TIME);
+    let heard = within(end, receive(io, Listen::PastLoss, &mut parse)).await;
+    let explained = match heard.filter(|_| !io.expired()) {
+        Some(Ok((reply, _))) => refusal(reply),
+        Some(Err(Cut::Failed(read))) if said_by_peer(&read) => Some(read.into()),
+        _ => None,
+    };
+    if let Some(explained) = explained {
+        return Err(explained);
     }
+    io.in_time()?;
+    Err(lost.into())
 }
 
-/// Whether the stream says that the peer gave the reason, as a `TlsStream` does of an alert.
-/// It is asked without naming its type, since anybody may bring one, whatever features this
-/// crate has. The payload itself has to say so. A cause below it can be about another connection.
-fn ended_by_peer(error: &io::Error) -> bool {
-    error
-        .get_ref()
-        .is_some_and(|payload| straumr_base::SaidByPeer::marks(payload))
+/// What an answer says of a failed write. Even a verified 101 cannot make the stream writable
+/// again, and what breaks the rules explains nothing.
+fn refusal<T>(reply: Result<T, Error>) -> Option<Error> {
+    reply
+        .err()
+        .filter(|error| matches!(error, Error::Refused(_)))
 }
 
 pub(crate) async fn send(io: &mut impl OpeningIo, mut bytes: &[u8]) -> io::Result<()> {

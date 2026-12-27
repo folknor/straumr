@@ -294,7 +294,7 @@ fn a_pipe_has_heartbeats_between_events_only() {
                 for byte in event.bytes() {
                     tx.write_all(&[byte]).await.unwrap();
                     if byte == b':' {
-                        // Long enough for a heartbeat at the wrong place.
+                        // real-time: long enough for a heartbeat at the wrong place.
                         tokio::time::sleep(SHORT * 3).await;
                     }
                 }

@@ -20,7 +20,7 @@ use std::{
     sync::{Arc, Weak, mpsc},
     time::{Duration, Instant},
 };
-use straumr_base::{RankedGuard, Signal, nothing_locked, panics::contain};
+use straumr_base::{RankedGuard, Signal, panics::contain};
 use straumr_time::{Clock, Timer};
 
 /// Why a parked connection runs again.
@@ -333,9 +333,8 @@ impl Poller {
     }
 
     fn now(&self) -> Now {
-        nothing_locked();
         Now {
-            clock: self.clock.now(),
+            clock: straumr_time::now(self.clock.as_ref()),
             // real-time: for what the system does not tell of.
             system: Instant::now(),
         }

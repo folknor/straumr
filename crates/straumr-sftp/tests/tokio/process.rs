@@ -69,15 +69,10 @@ fn the_process_is_killed_even_if_its_last_words_are_not_awaited() {
             Err(error) => panic!("{error}"),
         };
         assert!(alive());
+        // real-time: the end of its output gets here, and its last words are waited for.
         let stat = tokio::time::timeout(Duration::from_millis(200), sftp.stat(common::remote("/")));
         assert!(stat.await.is_err(), "still waiting for the process to end");
-        for _ in 0..100 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            if !alive() {
-                break;
-            }
-        }
-        assert!(!alive(), "neither killed nor reaped");
+        eventually_async("the process to be killed and reaped", async || !alive()).await;
         // Nobody has been told yet that the session has ended.
         assert!(matches!(
             sftp.stat(common::remote("/")).await,
@@ -109,18 +104,9 @@ fn inherited_stderr_does_not_delay_process_failure() {
         .unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(1));
         assert!(matches!(error, Error::Connect(failure) if failure.message == "final"));
-        loop {
-            let status = fs::read_to_string(&marker).unwrap_or_default();
-            if !status.is_empty() {
-                assert_eq!(status, "closed");
-                break;
-            }
-            assert!(
-                started.elapsed() < Duration::from_secs(3),
-                "stderr probe did not run"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let status = || fs::read_to_string(&marker).unwrap_or_default();
+        eventually_async("the probe of stderr", async || !status().is_empty()).await;
+        assert_eq!(status(), "closed");
     });
 }
 
@@ -203,14 +189,10 @@ async fn last_words_inline() {
         woken: std::sync::atomic::AtomicBool::new(false),
     });
     Waker::from(task).wake();
-    let started = Instant::now();
-    while !clock.waits(Duration::from_secs(2)) {
-        assert!(
-            started.elapsed() < straumr_test_support::patience(),
-            "no last words"
-        );
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
+    eventually_async("the wait for the last words", async || {
+        clock.waits(Duration::from_secs(2))
+    })
+    .await;
     fs::write(&marker, "").unwrap();
     let result = tokio::time::timeout(straumr_test_support::patience(), result).await;
     match result.expect("woken by the end of stderr").unwrap() {

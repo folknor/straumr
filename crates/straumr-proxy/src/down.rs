@@ -255,7 +255,11 @@ impl DownList {
 
     /// Asked right before the proxy is dialled.
     pub fn before(&self, proxy: &Proxy, share: Duration) -> Wait {
-        let (now, proxy, class) = (self.clock.now(), proxy.address(), class(share));
+        let (now, proxy, class) = (
+            straumr_time::now(self.clock.as_ref()),
+            proxy.address(),
+            class(share),
+        );
         let mut known = self.known.lock();
         let record = known.proxies.get(&proxy);
         let chain = record.and_then(|record| record.short[class]);
@@ -290,7 +294,7 @@ impl DownList {
     /// The proxy could not be reached. Whether that puts it behind for `reader`, for whom
     /// it was not before.
     pub fn failed(&self, proxy: &Proxy, reader: Reader) -> bool {
-        let now = self.clock.now();
+        let now = straumr_time::now(self.clock.as_ref());
         let mut known = self.known.lock();
         known.change(proxy.address(), reader, now, |record| {
             record.down = record.down.max(Some(now));
@@ -312,7 +316,7 @@ impl DownList {
         reader: Reader,
     ) -> Vec<T> {
         let mut news = Vec::new();
-        let now = self.clock.now();
+        let now = straumr_time::now(self.clock.as_ref());
         let (place, winner) = (place(target), winner.address());
         let mut known = self.known.lock();
         for (beaten, tag) in beaten.map(|(proxy, tag)| (proxy.address(), tag)) {
@@ -347,7 +351,7 @@ impl DownList {
 
     /// Whether some proxy goes before another for `target`, if both are asked for a tunnel.
     pub fn has_winners(&self, target: &Target, reader: Reader) -> bool {
-        let now = self.clock.now();
+        let now = straumr_time::now(self.clock.as_ref());
         let known = self.known.lock();
         let mut rivals = known.rivals.get(&place(target)).into_iter().flatten();
         rivals.any(|rival| reader.is_fresh(rival.at, now))
@@ -370,7 +374,7 @@ impl DownList {
     /// Indexes of `routes` in the order in which to try them. Nothing here ever moves a
     /// proxy behind a direct route.
     pub fn order(&self, routes: &[Route], target: &Tunnels<'_>, reader: Reader) -> Vec<usize> {
-        let now = self.clock.now();
+        let now = straumr_time::now(self.clock.as_ref());
         let mut order: Vec<_> = (0..routes.len()).collect();
         let known = self.known.lock();
         if known.proxies.is_empty() && known.rivals.is_empty() {
@@ -406,7 +410,7 @@ impl Wait {
     /// The proxy did not answer while it was waited for. The result is that of
     /// [`DownList::failed`].
     pub fn silent(self, reader: Reader, waited: Duration) -> bool {
-        let now = self.list.clock.now();
+        let now = straumr_time::now(self.list.clock.as_ref());
         let class = self.class;
         let mut known = self.list.known.lock();
         // Somebody was answered in the meantime.

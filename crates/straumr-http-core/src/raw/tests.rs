@@ -75,6 +75,25 @@ fn test_owned_head_view_equals_original() {
     assert_eq!(rebuilt, owned);
 }
 
+/// Vectors that held a longer head with more fields give the shorter one, and nothing of
+/// what was in them.
+#[test]
+fn a_head_is_rebuilt_from_reused_vectors() {
+    let long = b"POST /long?q HTTP/1.1\r\nHost: other\r\nCookie: s=1\r\nContent-Length: 0\r\n\r\n";
+    let short = b"GET / HTTP/1.0\r\nHost: a\r\n\r\n";
+    let (mut bytes, mut fields, _) = owned_parts(long);
+    let mut conn = ServerConn::new();
+    assert_eq!(conn.feed(short), short.len());
+    let Ok(ServerEvent::Request(req)) = conn.poll() else {
+        panic!()
+    };
+    let facts = req.copy_into(&mut bytes, &mut fields);
+    let rebuilt = OwnedRequestHead::from_parts(bytes, fields, facts).unwrap();
+    assert_eq!(rebuilt, req.to_owned());
+    assert_eq!(rebuilt.view().raw().bytes(), short);
+    assert_eq!(rebuilt.view().headers().count(), 1);
+}
+
 #[test]
 fn connect_with_a_star_in_the_host_is_authority_form() {
     let (bytes, fields, facts) =

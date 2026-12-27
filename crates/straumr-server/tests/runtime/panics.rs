@@ -118,11 +118,9 @@ fn a_panic_is_reported_once_whenever_its_waiter_leaves() {
             release.send(()).unwrap();
         }
         expected.push((id, ServerPhase::Handler));
-        let start = std::time::Instant::now();
-        while panics(LISTENER).len() < expected.len() {
-            assert!(start.elapsed() < patience(), "nobody reports {id}");
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        straumr_test_support::eventually(&format!("the report of {id}"), || {
+            panics(LISTENER).len() >= expected.len()
+        });
         assert_eq!(panics(LISTENER), expected);
     }
 }
@@ -244,13 +242,7 @@ async fn late_panic(listener: usize, len: Option<u64>) {
     assert!(serving.await.unwrap_err().is_cancelled());
     assert_eq!(panics(listener), []);
     release.send(()).unwrap();
-    timeout(patience(), async {
-        while panics(listener).is_empty() {
-            sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .expect("nobody reports it");
+    eventually_async("the report", async || !panics(listener).is_empty()).await;
     let response = straumr_diagnostics::ServerPhase::Response;
     assert_eq!(panics(listener), [(7, response)]);
 }

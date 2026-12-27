@@ -1,4 +1,5 @@
 use super::*;
+use straumr_test_support::eventually_async;
 
 /// What a process had said by the end of the time is in the error, for both
 /// drivers, and nothing more is waited for.
@@ -55,9 +56,10 @@ fn last_words_that_nobody_waits_for_are_kept() {
             // One task reads the words, and ends when it has them. The other waits for
             // the process, which stays. The same poll that waits on the clock starts it.
             let tasks = tokio::runtime::Handle::current().metrics();
-            while !clock.waits(Duration::from_secs(15)) || tasks.num_alive_tasks() != 1 {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
+            eventually_async("the wait for the process alone", async || {
+                clock.waits(Duration::from_secs(15)) && tasks.num_alive_tasks() == 1
+            })
+            .await;
         };
         tokio::select! {
             result = stat(&mut sftp) => panic!("{result:?}"),

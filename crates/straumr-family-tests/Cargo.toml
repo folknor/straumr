@@ -17,7 +17,7 @@ straumr-http = { workspace = true, features = ["high-level-client", "tokio"] }
 straumr-proxy = { workspace = true, features = ["http-connector", "pac", "tokio"] }
 straumr-server = { workspace = true, features = ["compression", "extract", "multipart", "stub", "tls", "tokio", "web"] }
 straumr-sftp = { workspace = true, features = ["tokio"] }
-straumr-test-support.workspace = true
+straumr-test-support = { workspace = true, features = ["tokio"] }
 straumr-test-tls.workspace = true
 straumr-time = { workspace = true, features = ["socket"] }
 straumr-tls = { workspace = true, features = ["native-roots", "system-trust", "tokio", "ureq", "webpki-roots"] }

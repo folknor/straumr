@@ -288,9 +288,9 @@ mod tests {
 
     #[test]
     fn a_zero_is_no_subject() {
-        let timeout = |id| Event::ServerRequestTimeout { id, listener: 0 };
-        assert_eq!(timeout(0).subject(), None);
-        assert_eq!(timeout(2).subject(), Some(EventSubject::Connection(2)));
+        let request = |id| Event::ServerRequestTimeout { id, listener: 0 };
+        assert_eq!(request(0).subject(), None);
+        assert_eq!(request(2).subject(), Some(EventSubject::Connection(2)));
         let late = |owner| Event::ProcessOutlivesKill {
             owner,
             pid: 1,

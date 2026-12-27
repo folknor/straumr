@@ -23,6 +23,26 @@
 //!   ([`MAX_CONSECUTIVE_KEY_UPDATES`]), the one message that costs us a key
 //!   schedule and may oblige us to answer.
 //!
+//! # What can be set
+//!
+//! One bound alone: how long the Certificate message of the peer may be
+//! ([`certificate_message`]). A peer that means well can have a longer one than the default, with
+//! post-quantum certificates and what is stapled to each, and nobody can work around that. No such
+//! peer is known for the others:
+//!
+//! - those above stop a peer that has no use for the connection;
+//! - the ClientHello, what a client keeps until it knows the version, the number of extensions and
+//!   the cookie of a retry are far above what any peer needs, and bound the work before anybody is
+//!   authenticated or, for the cookie, keep room in our own hello;
+//! - plaintext and output that wait are up to the caller, who can take them;
+//! - early data is always declined;
+//! - the threads for verifiers belong to the process, and no configuration owns them.
+//!
+//! A number that is public can also be set wrongly against the others. So none is there for
+//! tests alone.
+//!
+//! # How they relate
+//!
 //! The tightest bound that applies wins. The assertions below keep each one
 //! below the looser layer it backs up, and keep a real handshake well inside
 //! all of them.
@@ -199,18 +219,32 @@ pub(crate) const MAX_CONSECUTIVE_KEY_UPDATES: Bound<u32> =
 pub(crate) const MAX_SENT_KEY_UPDATES: Bound<u64> =
     Bound::new((1 << 48) - 1, TlsLimit::SentKeyUpdates);
 
-/// Maximum bytes the handshake-message reassembly buffer is allowed to hold
-/// at once. The TLS record layer caps a single record's plaintext at
-/// 2¹⁴ bytes, but a handshake message may legally span many records -
-/// its own 3-byte length field allows up to 2²⁴ − 1 ≈ 16 MiB. Without a
-/// ceiling, a peer that streams a giant length-claim or a slow drip of
-/// fragments can grow `hs_pending` without bound and pin memory.
+/// Any handshake message that has no limit of its own, with its four-byte header. Its 3-byte
+/// length field allows up to 2²⁴ − 1 ≈ 16 MiB, and most hold no more than one or two lists of
+/// 2^16-1 bytes. The exception is the `CertificateStatus` of TLS 1.2, with one OCSP response.
 ///
-/// 128 KiB comfortably covers a real-world chain (4-5 X.509 certs of a few
-/// kilobytes each, a hybrid ML-KEM keyshare blob) with margin to spare, and is far below what an oversized
-/// handshake message could justify.
-pub(crate) const MAX_HANDSHAKE_REASSEMBLY: Bound<usize> =
-    Bound::new(128 * 1024, TlsLimit::HandshakeReassembly);
+/// It is what a message says of itself that counts, so one that is too long is refused at its
+/// header. Of what waits to be complete there is never more than one message that was accepted so,
+/// and the record that brought its last bytes.
+pub(crate) const MAX_HANDSHAKE_MESSAGE: Bound<usize> =
+    Bound::new(128 * 1024, TlsLimit::HandshakeMessage);
+
+/// The Certificate message of the peer, with its header, where one is due and no other limit is
+/// configured. A public chain takes a few KiB. In TLS 1.3 each certificate can have an OCSP
+/// response with it, and the leaf a CRL.
+pub(crate) const DEFAULT_CERTIFICATE_MESSAGE: usize = 128 * 1024;
+
+/// The least that can be configured for it. A message without a certificate always fits.
+pub(crate) const MIN_CERTIFICATE_MESSAGE: usize = 1024;
+
+/// The most that can be configured for it. The certificates of a peer may have as much together
+/// ([`VERIFY_LIMITS`]), which the framing and the staples keep them below.
+pub(crate) const MAX_CERTIFICATE_MESSAGE: usize = 512 * 1024;
+
+/// The bound that a [`CertificateMessageLimit`](super::CertificateMessageLimit) stands for.
+pub(crate) const fn certificate_message(max: usize) -> Bound<usize> {
+    Bound::new(max, TlsLimit::CertificateMessage)
+}
 
 /// ClientHello including its four-byte handshake header, in every engine.
 pub(crate) const MAX_CLIENT_HELLO: Bound<usize> = Bound::new(64 * 1024, TlsLimit::ClientHello);
@@ -284,7 +318,8 @@ pub(crate) const DRIVER_WRITE_CHUNK: usize = MAX_PLAINTEXT_FRAGMENT;
 /// back the rest, and so an end of the peer behind it is not heard. The total of the
 /// session counts, so it holds for one that was fed before a driver had it. What
 /// is read during the wait is not charged to [`MAX_QUIET_BYTES`]: how much the
-/// rest of the handshake may take must not depend on how long the signer took.
+/// rest of the handshake may take must not depend on how long the signer took. A client whose
+/// server has shown a chain near [`MAX_CERTIFICATE_MESSAGE`] does not listen at all.
 pub(crate) const SIGNER_LISTEN_BYTES: usize = 512 * 1024;
 
 /// How long a driver first waits before it asks again a signer that has no readiness to wait
@@ -335,9 +370,19 @@ const _: () = {
 // Checks that nobody waits for are refused before all the threads are taken by them.
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
 const _: () = assert!(ABANDONED_VERIFIER_THREADS < VERIFIER_THREADS);
-// A whole handshake flight (several messages, each up to the reassembly cap)
+// A whole handshake flight (several messages, each up to the cap)
 // fits inside the driver's quiet budget.
-const _: () = assert!(MAX_QUIET_BYTES.max() >= 4 * MAX_HANDSHAKE_REASSEMBLY.max());
+const _: () = assert!(MAX_QUIET_BYTES.max() >= 4 * MAX_HANDSHAKE_MESSAGE.max());
+// So does one with the longest Certificate message that can be configured, in the smallest records
+// that `record_size_limit` can ask for, and two more of the longest messages. The records are full
+// and have no padding: a peer that does otherwise can still meet the budget.
+const _: () = {
+    let payload = MAX_CERTIFICATE_MESSAGE + 2 * MAX_HANDSHAKE_MESSAGE.max();
+    let certificate = MAX_CERTIFICATE_MESSAGE.div_ceil(MIN_RECORD_SIZE_LIMIT as usize - 1);
+    assert!(payload + certificate * (RECORD_HEADER_LEN + 1 + 16) < MAX_QUIET_BYTES.max());
+};
+const _: () = assert!(MIN_CERTIFICATE_MESSAGE < DEFAULT_CERTIFICATE_MESSAGE);
+const _: () = assert!(DEFAULT_CERTIFICATE_MESSAGE < MAX_CERTIFICATE_MESSAGE);
 // The driver's byte budget binds before the core's message count whenever
 // the messages are anywhere near full records.
 const _: () =
@@ -349,15 +394,16 @@ const _: () = assert!(
 // A run of key updates is cut off before the general message count.
 const _: () = assert!(MAX_CONSECUTIVE_KEY_UPDATES.max() < MAX_QUIET_MESSAGES.max() as u32);
 const _: () = assert!((MAX_EMPTY_RECORDS.max() as u16) < MAX_QUIET_MESSAGES.max());
-// The handshake buffer accommodates a complete ClientHello and the
-// ServerHello a deferred client retains for version selection.
-const _: () = assert!(MAX_CLIENT_HELLO.max() <= MAX_HANDSHAKE_REASSEMBLY.max());
-const _: () = assert!(MAX_HS_PEEK.max() <= MAX_HANDSHAKE_REASSEMBLY.max());
-// Neither limit in bytes on the certificates of a peer can refuse what came in a Certificate
-// message that fitted into the handshake buffer: they are parts of it. A chain that was not
-// received in a handshake, or that a platform has put together, can still go over either.
-const _: () = assert!(MAX_HANDSHAKE_REASSEMBLY.max() <= VERIFY_LIMITS.certificate_bytes);
-const _: () = assert!(MAX_HANDSHAKE_REASSEMBLY.max() <= VERIFY_LIMITS.chain_bytes);
+// A ClientHello has the tighter limit, and a client that waits for its version gives up on a
+// ServerHello that is longer than what it keeps.
+const _: () = assert!(MAX_CLIENT_HELLO.max() <= MAX_HANDSHAKE_MESSAGE.max());
+const _: () = assert!(MAX_HS_PEEK.max() <= MAX_HANDSHAKE_MESSAGE.max());
+// The limit on the certificates of a peer together can refuse nothing that came in a Certificate
+// message, whatever is configured, and by default that on each of them cannot either: they are
+// parts of it. A chain that was not received in a handshake, or that a platform has put together,
+// can still go over both.
+const _: () = assert!(MAX_CERTIFICATE_MESSAGE <= VERIFY_LIMITS.chain_bytes);
+const _: () = assert!(DEFAULT_CERTIFICATE_MESSAGE <= VERIFY_LIMITS.certificate_bytes);
 // An echoed cookie fits in one ClientHello.
 const _: () = assert!(MAX_HRR_COOKIE_LEN.max() < u16::MAX as usize);
 // 16384 bytes of early data in records of 63: 261 of them, each with a header,
@@ -380,7 +426,9 @@ fn published_limits_match_the_engines() {
         (SIGNER_LISTEN_BYTES, ", since"),
         (REJECTED_EARLY_DATA_BUDGET, ", record headers"),
         (MAX_CLIENT_HELLO.max(), " ClientHello"),
-        (MAX_HANDSHAKE_REASSEMBLY.max(), " and a chain"),
+        (MAX_HANDSHAKE_MESSAGE.max(), " for any other message"),
+        (DEFAULT_CERTIFICATE_MESSAGE, " for the Certificate"),
+        (MAX_CERTIFICATE_MESSAGE, " at most"),
     ] {
         assert_eq!(bytes % 1024, 0);
         assert!(handbook.contains(&format!("{} KiB{suffix}", bytes / 1024)));
@@ -455,11 +503,16 @@ fn published_limits_match_the_engines() {
     assert!(handbook.contains(&format!("can approach {} KiB", wire / 1024)));
     let identity = include_str!("identity.rs");
     assert!(identity.contains(&format!("{certificates} certificates")));
-    assert!(identity.contains(&format!("{} KiB", MAX_HANDSHAKE_REASSEMBLY.max() / 1024)));
-    for source in [
-        include_str!("config.rs"),
-        include_str!("codec/extension.rs"),
-    ] {
+    assert!(identity.contains(&format!("{} KiB", DEFAULT_CERTIFICATE_MESSAGE / 1024)));
+    let config = include_str!("config.rs");
+    let (least, most) = (
+        MIN_CERTIFICATE_MESSAGE / 1024,
+        MAX_CERTIFICATE_MESSAGE / 1024,
+    );
+    assert!(config.contains(&format!("from {least} KiB to {most} KiB")));
+    let default = DEFAULT_CERTIFICATE_MESSAGE / 1024;
+    assert!(config.contains(&format!("{default} KiB unless")));
+    for source in [config, include_str!("codec/extension.rs")] {
         assert!(source.contains(&format!("{MAX_ALPN_BYTES} bytes")));
     }
 }

@@ -494,7 +494,7 @@ impl Pool {
                     Look::Failed(error) => {
                         // As in `enter`: that dial may not be needed any more. Nothing
                         // pins the origin behind a failed gate, so it can be gone.
-                        let now = clock.now();
+                        let now = straumr_time::now(clock.as_ref());
                         let reused = self
                             .lock()
                             .get(key)
@@ -512,7 +512,7 @@ impl Pool {
                         });
                     }
                 };
-                let now = clock.now();
+                let now = straumr_time::now(clock.as_ref());
                 if mine {
                     waiter.lead();
                     own.sort_out(route.after, now);
@@ -589,7 +589,7 @@ impl Pool {
         let timeout = || Error::timeout(ConnectStage::Pool, deadline.end());
         // The clock is the caller's own code, so it is not asked with the
         // lock held.
-        let now = deadline.clock().now();
+        let now = straumr_time::now(deadline.clock().as_ref());
         if deadline.end().passed(now) {
             return Err(timeout());
         }

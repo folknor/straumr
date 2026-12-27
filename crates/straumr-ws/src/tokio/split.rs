@@ -94,7 +94,8 @@ impl<S> Shared<S> {
         if self.parked.lock().panicked {
             return;
         }
-        let now = Millis::from_duration(elapsed(self.start, self.clock.now()));
+        let now =
+            Millis::from_duration(elapsed(self.start, straumr_time::now(self.clock.as_ref())));
         let mut parked = self.parked.lock();
         if parked.panicked {
             return;

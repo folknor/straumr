@@ -8,7 +8,7 @@ use std::{
     thread,
     time::Duration,
 };
-use straumr_test_support::{HandClock, Peer};
+use straumr_test_support::{HandClock, Peer, eventually};
 use straumr_test_tls::ServerCertificate;
 use straumr_time::TimedSocket;
 use straumr_tls::{
@@ -54,10 +54,13 @@ fn guarded(socket: TcpStream, work: impl FnOnce()) {
 /// small segment unacknowledged its system holds the next one back, for as long as this
 /// side's puts off the acknowledgement. Nobody but the caller reads meanwhile.
 fn arrived(socket: &TcpStream) {
-    while let Err(error) = socket.peek(&mut [0]) {
-        assert_eq!(error.kind(), ErrorKind::WouldBlock);
-        thread::sleep(Duration::from_millis(1));
-    }
+    eventually("input", || match socket.peek(&mut [0]) {
+        Ok(_) => true,
+        Err(error) => {
+            assert_eq!(error.kind(), ErrorKind::WouldBlock);
+            false
+        }
+    });
 }
 
 /// One TLS session over what is already there.
@@ -126,6 +129,7 @@ fn talk<C, P>(
     // From here on the peer says nothing until it has every message, and nobody
     // flushes: the read alone gets the rest out.
     let reader = thread::spawn(move || {
+        // real-time: the read has to find no room first, and nothing tells of that.
         thread::sleep(WRITE * 2);
         for _ in 0..sent {
             assert_eq!(peer.read().unwrap(), Message::Binary(vec![7; BLOCK]));

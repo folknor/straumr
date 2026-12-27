@@ -286,7 +286,8 @@ mod tests {
             (Error::BadRecordMac, true),
             (Error::NotTls, true),
             (Error::Limit(TlsLimit::QuietBytes), true),
-            (Error::Limit(TlsLimit::HandshakeReassembly), true),
+            (Error::Limit(TlsLimit::CertificateMessage), true),
+            (Error::Limit(TlsLimit::HandshakeMessage), true),
             (
                 Error::Internal(crate::tls::InternalFault::RecordLength),
                 false,

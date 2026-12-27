@@ -1,4 +1,4 @@
-//! TLS 1.2 client state machine (RFC 5246) - ECDHE-AEAD.
+//! The TLS 1.2 client handshake (RFC 5246) - ECDHE-AEAD.
 //!
 //! [`ClientConnection12`] drives a full two-round-trip TLS 1.2 client handshake using
 //! the AEAD-ECDHE suites only:
@@ -8,11 +8,10 @@
 //! * `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` / `AES_256_GCM_SHA384` /
 //!   `CHACHA20_POLY1305_SHA256`
 //!
-//! The state machine is a separate type from [`super::client::ClientConnection`]
-//! (TLS 1.3): the wire formats, key schedule (PRF vs HKDF), and record-protection
+//! It is another [`Side`] than the TLS 1.3 client ([`super::client`]), for
+//! the wire formats, key schedule (PRF vs HKDF), and record-protection
 //! semantics differ. TLS 1.2 carries the content type in the record header.
-//! Only AES-GCM carries an explicit eight-byte nonce. Sharing a single type
-//! would obscure both paths.
+//! Only AES-GCM carries an explicit eight-byte nonce.
 //!
 //! Supports mTLS via [`crate::tls::ClientConfigBuilder::identity`] (sharing the same
 //! [`crate::tls::opts::EngineIdentity`] type as the TLS 1.3 client). Every
@@ -20,57 +19,37 @@
 //! ticket, so a server that sends one all the same breaks the protocol (RFC
 //! 5077 §3.3: it has to be announced in the ServerHello, which RFC 5246
 //! §7.4.1.4 allows only in answer to a client that asked).
-//!
-//! # Record layer
-//!
-//! Records go through [`Records12`], shared with the TLS 1.2 server, over the
-//! same [`super::records::RecordBuffers`] the TLS 1.3 core uses; the alert and
-//! close rules run in [`record12::drive`].
 
-use super::common::{CloseReason, Closed};
-use crate::tls::SupportedCipherSuite;
-#[cfg(test)]
-use crate::tls::limits::MAX_HANDSHAKE_REASSEMBLY;
-
-use crate::tls::SigningKey;
-
+use super::completion::{Established, PeerFinished};
+use super::engine::{Cx, Engine, Progress, Received, RecordLayer, Side, Step, send};
+use super::keys12::{Hello12, Keys12};
+use super::peer::{ServerCertificates, VerifiedServer};
+use super::record12::Records12;
 use crate::tls::codec::extension as ext;
-use straumr_crypto::rng::RngCore;
-
-use crate::tls::codec::handshake12::{
-    CertificateRequest12, ClientKeyExchange, ServerHelloDone, ServerKeyExchange, signed_message,
-};
+use crate::tls::codec::handshake12::{CertificateRequest12, ClientKeyExchange, ServerHelloDone};
 use crate::tls::codec::{
     CertificateFormat, CertificateList, CertificateVerify, CipherSuite, ClientHello, ExtensionType,
-    Finished, NamedGroup, Random, ServerHello, SignatureScheme, hs_type, read_handshake,
+    NamedGroup, Random, ServerHello, SignatureScheme, hs_type,
 };
-use crate::tls::crypto::aead12::RecordCrypter12;
 #[cfg(test)]
 use crate::tls::crypto::default_suites;
 use crate::tls::crypto::kex::ecdhe::{Curve, EcdheKey};
-use crate::tls::crypto::{SigKind, SuiteParams, lookup_tls12};
-
-use crate::tls::crypto::prf::{
-    ExporterInput, Label, extended_master_secret, finished_verify_data, master_secret,
-    tls12_exporter,
-};
-
-use super::record12::{self, Engine12, Hello12, Inbound, Records12, Session12, VersionRule};
-use crate::tls::crypto::sign::key_fits_ecdhe_ecdsa;
-
-use crate::tls::ReferenceName;
-use crate::tls::crypto::{Transcript, verify_signature};
+use crate::tls::crypto::prf::Label;
+use crate::tls::crypto::sign::{SigningSeed, sign_client_certificate_verify};
+use crate::tls::crypto::{Transcript, lookup_tls12};
+use crate::tls::opts::{ClientCommon, EngineIdentity};
 use crate::tls::plan::ClientPlan;
 use crate::tls::{
-    Alert, AlertDescription, ContentType, Due, Error, ExtensionRule, FormRule,
-    HandshakeField as Field, HandshakeMessage as Message, ProtocolFault as Fault, ProtocolVersion,
-    VersionFault,
+    CertificateMessageLimit, Due, Error, ExtensionRule, FormRule, HandshakeField as Field,
+    HandshakeMessage as Message, ProtocolFault as Fault, ProtocolVersion, ReferenceName,
+    SigningKey, SupportedCipherSuite, VersionFault,
 };
 #[cfg(test)]
 use crate::tls::{RootCertStore, Versions};
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use straumr_crypto::keys::AnyPublicKey;
+use straumr_crypto::rng::{CryptoRng, RngCore};
 
 /// Configuration for a TLS 1.2 client connection.
 ///
@@ -78,7 +57,7 @@ use straumr_crypto::keys::AnyPublicKey;
 /// ([`crate::tls::opts::EngineIdentity`], shared with the TLS 1.3 path).
 #[derive(Clone)]
 pub(crate) struct ClientConfig12 {
-    pub(crate) common: Arc<crate::tls::opts::ClientCommon>,
+    pub(crate) common: Arc<ClientCommon>,
     /// What a hello of its own says. A client that adopts one for both versions
     /// reads that instead.
     pub(crate) plan: ClientPlan,
@@ -92,14 +71,14 @@ pub(crate) struct ClientConfig12 {
 impl ClientConfig12 {
     #[cfg(test)]
     pub fn trusting(roots: RootCertStore) -> Self {
-        let common = crate::tls::opts::ClientCommon {
+        let common = ClientCommon {
             roots,
             ..Default::default()
         };
         let plan = ClientPlan::of_defaults(&common, Versions::Tls12);
         Self::new(Arc::new(common), plan)
     }
-    pub(crate) fn new(common: Arc<crate::tls::opts::ClientCommon>, plan: ClientPlan) -> Self {
+    pub(crate) fn new(common: Arc<ClientCommon>, plan: ClientPlan) -> Self {
         ClientConfig12 {
             common,
             plan,
@@ -119,59 +98,89 @@ impl ClientConfig12 {
     }
 }
 
-/// Whether the leaf's public key is compatible with `kind` (matches what the
-/// negotiated suite's signature half requires).
-fn key_matches_sig_kind(key: &AnyPublicKey, kind: SigKind) -> bool {
-    match (key, kind) {
-        // A PSS-restricted leaf still authenticates `ECDHE-RSA-*` suites:
-        // the ServerKeyExchange signature is verified through the registry
-        // under the scheme the server chose, and the `rsa_pss_*` entries
-        // honour the restriction while `rsa_pkcs1_*` refuse the key.
-        (AnyPublicKey::Rsa(_) | AnyPublicKey::RsaPss(..), SigKind::Rsa) => true,
-        (_, SigKind::Ecdsa) => key_fits_ecdhe_ecdsa(key),
-        // Any other pairing fits no suite: reject explicitly so the
-        // connection visibly fails rather than misinterpreting the leaf
-        // later.
-        (
-            AnyPublicKey::Ecdsa(_) | AnyPublicKey::X25519(_) | AnyPublicKey::MlDsa(_),
-            SigKind::Rsa,
-        ) => false,
-    }
+/// A TLS 1.2 client connection.
+pub(crate) type ClientConnection12 = Engine<Client12>;
+
+/// What a TLS 1.2 client keeps.
+pub(crate) struct Client12 {
+    pub(super) config: ClientConfig12,
+    pub(super) server_name: Option<ReferenceName>,
 }
 
-/// Whether a client with these groups can be shown a certificate on `curve`. RFC 8422
-/// §5.3 has them limit it, whatever the key exchange uses.
-pub(super) fn admits_signing_curve(
-    groups: &[NamedGroup],
-    curve: straumr_crypto::ec::CurveId,
-) -> bool {
-    use straumr_crypto::ec::CurveId;
-    let named = match curve {
-        CurveId::P256 => NamedGroup::SECP256R1,
-        CurveId::P384 => NamedGroup::SECP384R1,
-        CurveId::P521 => NamedGroup::SECP521R1,
-    };
-    groups.contains(&named)
-}
-
-/// The client handshake progress.
-#[derive(PartialEq, Eq, Debug)]
-enum State {
-    WaitServerHello,
-    WaitCertificate,
+/// The client handshake progress, by what is due.
+pub(crate) enum ClientState12 {
+    ServerHello(Box<Offered12>),
+    /// The flag says whether the server echoed `status_request`.
+    Certificate(Box<Running12>, bool),
     /// RFC 6066 §8: after `Certificate`, a server that echoed
     /// `status_request` in SH may send a `CertificateStatus` (type 22).
-    WaitCertificateStatus,
-    WaitServerKeyExchange,
+    CertificateStatus(Box<Running12>, Box<ServerCertificates>),
+    ServerKeyExchange(Box<Running12>, Box<ServerCertificates>),
     /// The server has passed the configured checks and proved possession
     /// of the leaf key by signing the exchange. A CertificateRequest may
-    /// still arrive before ServerHelloDone.
-    WaitServerHelloDone,
-    /// We've sent our ClientKeyExchange / ChangeCipherSpec / Finished;
-    /// expecting the server's ChangeCipherSpec then encrypted Finished.
-    WaitServerFinished,
-    Connected,
-    Closed(Closed),
+    /// still arrive before.
+    ServerHelloDone(Box<Exchanged12>, CertificateAnswer12),
+    /// We've sent our ClientKeyExchange / ChangeCipherSpec / Finished, and
+    /// expect the server's ChangeCipherSpec, then its encrypted Finished.
+    Finished(Box<Flown12>),
+}
+
+/// What our hello offered, however it was sent.
+struct Offer12 {
+    /// In preference order.
+    suites: Vec<SupportedCipherSuite>,
+    groups: Vec<NamedGroup>,
+    /// The `signature_algorithms`, which can be those of TLS 1.3 too.
+    schemes: Vec<SignatureScheme>,
+    /// Whether it asked for an OCSP response.
+    ocsp: bool,
+}
+
+/// Our hello is out.
+pub(crate) struct Offered12 {
+    offer: Offer12,
+    random: Random,
+    transcript: Transcript<()>,
+    ephemerals: Ephemerals,
+    signing_seed: Option<SigningSeed>,
+}
+
+/// Both hellos are known.
+pub(crate) struct Running12 {
+    hello: Hello12,
+    offer: Offer12,
+    transcript: Transcript,
+    ephemerals: Ephemerals,
+    signing_seed: Option<SigningSeed>,
+}
+
+/// The server has proved who it is, and sent its half of the key exchange.
+pub(crate) struct Exchanged12 {
+    hello: Hello12,
+    transcript: Transcript,
+    server: VerifiedServer,
+    /// Of the group that the server chose. The others are gone.
+    own: EcdheKey,
+    point: Vec<u8>,
+    signing_seed: Option<SigningSeed>,
+}
+
+/// Our flight is out.
+pub(crate) struct Flown12 {
+    keys: Box<Keys12>,
+    transcript: Transcript,
+    server: VerifiedServer,
+}
+
+/// What the server's `CertificateRequest` has us do.
+pub(crate) enum CertificateAnswer12 {
+    /// There was none, so there is no `Certificate` of ours either.
+    NotAsked,
+    /// Our identity is not "suitable" for the request, or there is none. RFC 5246 §7.4.6 has
+    /// us send an empty `Certificate`, and the server decides whether that is fatal.
+    Without,
+    /// Our `CertificateVerify` is under this.
+    Under(SignatureScheme, Arc<EngineIdentity>),
 }
 
 /// An ephemeral key for every group we can be asked for, since a client learns the group
@@ -191,15 +200,13 @@ impl Ephemerals {
             .map(Self)
     }
 
-    /// The premaster secret with a server that sent `peer`, and our share.
-    fn agree(&self, group: NamedGroup, peer: &[u8]) -> Result<(Premaster, Vec<u8>), Error> {
-        let key = self.0.iter().find(|(g, _)| *g == group);
+    /// The one for `group`.
+    fn choose(self, group: NamedGroup) -> Result<EcdheKey, Error> {
+        let key = self.0.into_iter().find(|(g, _)| *g == group);
         let (_, key) = key.ok_or(Error::InappropriateState)?;
-        Ok((key.agree(peer, Message::ServerKeyExchange)?, key.share()))
+        Ok(key)
     }
 }
-
-type Premaster = straumr_crypto::Zeroizing<Vec<u8>>;
 
 // Both a fresh offer and a handoff keep the recognized suites in wire
 // order. Membership then supplies the parameters for the chosen suite.
@@ -213,91 +220,11 @@ fn suites_for_tls12(
         .collect()
 }
 
-/// A TLS 1.2 client connection.
-///
-/// Created by [`ClientConnection12::new`]; drive it with `read_tls` /
-/// `write_tls` / `process_new_packets` exactly like the TLS 1.3 client.
-pub struct ClientConnection12 {
-    pub(crate) signing_seed: Option<crate::tls::crypto::sign::SigningSeed>,
-    config: ClientConfig12,
-    server_name: Option<ReferenceName>,
-    state: State,
-    /// The record layer: buffers, both directions' keys, the CCS window and
-    /// our close_notify flag.
-    rec: Records12,
-    /// True once we have answered a post-handshake `HelloRequest` with a
-    /// warning `no_renegotiation` alert. We reply once per connection and
-    /// silently ignore any further prompts, so a server streaming them
-    /// cannot make us queue an unbounded number of alerts.
-    hello_request_warned: bool,
-
-    /// Buffered handshake transcript hash (RFC 5246 §7.4.9).
-    transcript: Transcript,
-
-    /// Dropped once the master secret is derived.
-    ephemerals: Option<Ephemerals>,
-
-    /// Our random, sent in the ClientHello.
-    client_random: Random,
-    /// Our offered suites (preference order).
-    offered_suites: Vec<crate::tls::SupportedCipherSuite>,
-    /// Our offered groups.
-    offered_groups: Vec<NamedGroup>,
-
-    /// The suite and randoms (set on SH), then the master secret derived
-    /// from the ECDHE premaster + randoms.
-    session: Session12,
-
-    /// What the server's `Certificate` carried. Unjudged until
-    /// `ServerKeyExchange`.
-    cert_chain: Option<crate::tls::CertChain>,
-    /// The `SignatureScheme` the peer's handshake signature carried and
-    /// verified under, for the negotiated-parameter report. `None` until
-    /// then.
-    peer_signature_scheme: Option<SignatureScheme>,
-    /// The `signature_algorithms` our ClientHello actually carried - the
-    /// TLS 1.2 list, or the TLS 1.3 one of an adopted version-spanning
-    /// ClientHello - which the server's `ServerKeyExchange` scheme must be
-    /// one of (RFC 5246 §7.4.3).
-    offered_sig_schemes: Vec<SignatureScheme>,
-    /// Negotiated ECDHE share from `ServerKeyExchange`: (group, peer point).
-    peer_share: Option<(NamedGroup, Vec<u8>)>,
-    /// Negotiated ALPN, if any.
-    alpn_negotiated: Option<Vec<u8>>,
-
-    /// mTLS: set to `true` after we see a server `CertificateRequest`.
-    /// Drives whether we emit our own `Certificate` (+ CertificateVerify) in
-    /// the client flight that follows ServerHelloDone.
-    cert_request_received: bool,
-    /// mTLS: the scheme our `CertificateVerify` will carry, settled when the
-    /// `CertificateRequest` arrives - our key's own scheme, provided the
-    /// request lists it and the key's certificate type (RFC 5246 §7.4.4).
-    /// `None` when the configured identity is not "suitable" for the
-    /// request, in which case §7.4.6 has us send an empty `Certificate`.
-    client_cert_scheme: Option<SignatureScheme>,
-    /// RFC 7627 §3 - set when the server echoed `extended_master_secret`
-    /// in its ServerHello. Drives the master-secret derivation choice
-    /// (EMS vs legacy).
-    pub(crate) ems_negotiated: bool,
-    /// Whether our ClientHello asked for an OCSP response.
-    offered_ocsp: bool,
-    /// RFC 6066 §8: server echoed an empty `status_request` in SH. We then
-    /// allow a `CertificateStatus` handshake message (type 22) right after
-    /// `Certificate`. If the SH echo is absent the server is not stapling,
-    /// and the `WaitCertificateStatus` transition is skipped.
-    server_echoed_ocsp_staple: bool,
-    /// RFC 6066 §8: the OCSP response DER carried in `CertificateStatus`,
-    /// unjudged until `ServerKeyExchange`.
-    peer_ocsp_response: Option<Vec<u8>>,
-}
-
-// The master secret lives in `session`, which scrubs it on drop.
-
 impl ClientConnection12 {
     /// Starts a client handshake to `server_name`, emitting the `ClientHello`.
     /// The configuration plan supplies the suites and groups. Entropy
     /// for the client random and ephemeral keys comes from `rng`.
-    pub fn new<R: RngCore + straumr_crypto::rng::CryptoRng>(
+    pub fn new<R: RngCore + CryptoRng>(
         config: ClientConfig12,
         server_name: Option<ReferenceName>,
         rng: &mut R,
@@ -309,7 +236,7 @@ impl ClientConnection12 {
 
     /// Test shorthand for [`Self::try_new_with_offer`] that panics on error.
     #[cfg(test)]
-    pub(crate) fn new_with_offer<R: RngCore + straumr_crypto::rng::CryptoRng>(
+    pub(crate) fn new_with_offer<R: RngCore + CryptoRng>(
         config: ClientConfig12,
         server_name: Option<ReferenceName>,
         rng: &mut R,
@@ -324,7 +251,7 @@ impl ClientConnection12 {
     /// key-exchange-group offer. The given suites are filtered to those we
     /// recognise; unknown codepoints are silently dropped. Fails with
     /// `Error::Internal` when the ClientHello cannot be encoded.
-    pub(crate) fn try_new_with_offer<R: RngCore + straumr_crypto::rng::CryptoRng>(
+    pub(crate) fn try_new_with_offer<R: RngCore + CryptoRng>(
         config: ClientConfig12,
         server_name: Option<ReferenceName>,
         rng: &mut R,
@@ -334,55 +261,38 @@ impl ClientConnection12 {
         let ephemerals = Ephemerals::try_generate(rng, groups)?;
         let mut random: Random = [0u8; 32];
         rng.try_fill_bytes(&mut random).map_err(Error::Entropy)?;
-
-        let offered_suites = suites_for_tls12(suites.iter().copied());
-
-        let offered_sig_schemes = config.tls12_signature_schemes();
-        let offered_ocsp = config.common.requests_ocsp();
-        let mut conn = ClientConnection12 {
-            signing_seed: crate::tls::crypto::sign::SigningSeed::reserve(
-                config.common.identity.as_deref(),
-                rng,
-            )?,
+        let offer = Offer12 {
+            suites: suites_for_tls12(suites.iter().copied()),
+            groups: groups.to_vec(),
+            schemes: config.tls12_signature_schemes(),
+            ocsp: config.common.requests_ocsp(),
+        };
+        let signing_seed = SigningSeed::reserve(config.common.identity.as_deref(), rng)?;
+        let side = Client12 {
             config,
             server_name,
-            state: State::WaitServerHello,
-            rec: Records12::new(),
-            hello_request_warned: false,
-            transcript: Transcript::new(),
-            ephemerals: Some(ephemerals),
-            client_random: random,
-            offered_suites,
-            offered_groups: groups.to_vec(),
-            session: Session12::Unnegotiated,
-
-            cert_chain: None,
-            peer_signature_scheme: None,
-            offered_sig_schemes,
-            offered_ocsp,
-            peer_share: None,
-            alpn_negotiated: None,
-            cert_request_received: false,
-            client_cert_scheme: None,
-            // We offer EMS (RFC 7627 §3) on every ClientHello.
-            ems_negotiated: false,
-            server_echoed_ocsp_staple: false,
-            peer_ocsp_response: None,
         };
-        let hello = conn.build_client_hello(groups)?;
-        // Update the transcript even though the hash isn't selected yet -
-        // `Transcript` buffers the bytes and applies the hash on demand once
-        // `set_alg` is called (when we process SH).
-        conn.transcript.update(&hello);
-        conn.rec.emit_plain(ContentType::Handshake, &hello);
-        conn.rec.check_write_error()?;
-        Ok(conn)
+        let hello = side.hello(random, &offer)?;
+        let mut transcript = Transcript::new();
+        transcript.update(&hello);
+        let mut records = Records12::of_client();
+        records.emit_handshake(&hello);
+        records.check_write_error()?;
+        let offered = Offered12 {
+            offer,
+            random,
+            transcript,
+            ephemerals,
+            signing_seed,
+        };
+        let state = ClientState12::ServerHello(Box::new(offered));
+        Ok(Engine::at(side, records, state))
     }
 
     /// Resume at ServerHello with the hybrid offer and its exact transcript.
     /// TLS 1.2 sends its ECDHE key only in ClientKeyExchange, so generate
     /// fresh keys for the advertised curves this engine can complete.
-    pub(crate) fn adopt_sent_client_hello<R: RngCore + straumr_crypto::rng::CryptoRng>(
+    pub(crate) fn adopt_sent_client_hello<R: RngCore + CryptoRng>(
         config: ClientConfig12,
         server_name: Option<ReferenceName>,
         hello: super::SentHello,
@@ -390,62 +300,52 @@ impl ClientConnection12 {
     ) -> Result<Self, Error> {
         let super::SentHello {
             transcript,
-            random: client_random,
+            random,
             suites,
             mut groups,
-            schemes: offered_sig_schemes,
+            schemes,
             extensions,
             signing_seed,
         } = hello;
         if !extensions.contains(&ExtensionType::EXTENDED_MASTER_SECRET) {
             return Err(Error::Internal(crate::tls::InternalFault::MissingEmsOffer));
         }
-        let offered_ocsp = extensions.contains(&ExtensionType::STATUS_REQUEST);
         // Validate the server's choices against the TLS 1.2 subset of the
         // actual advertisement, which can differ from a pinned 1.2 offer.
-        let offered_suites = suites_for_tls12(suites);
         groups.retain(|&g| {
             crate::tls::NamedGroup::from_wire(g).is_some_and(crate::tls::NamedGroup::in_tls12)
         });
         let ephemerals = Ephemerals::try_generate(rng, &groups)?;
-
-        Ok(ClientConnection12 {
+        let offered = Offered12 {
+            offer: Offer12 {
+                suites: suites_for_tls12(suites),
+                groups,
+                schemes,
+                ocsp: extensions.contains(&ExtensionType::STATUS_REQUEST),
+            },
+            random,
+            transcript,
+            ephemerals,
             signing_seed,
+        };
+        let side = Client12 {
             config,
             server_name,
-            state: State::WaitServerHello,
-            // Nothing queued: the 1.3 engine already sent the ClientHello.
-            rec: Records12::new(),
-            hello_request_warned: false,
-            transcript,
-            ephemerals: Some(ephemerals),
-            client_random,
-            offered_suites,
-            offered_groups: groups,
-            session: Session12::Unnegotiated,
-
-            cert_chain: None,
-            peer_signature_scheme: None,
-            offered_sig_schemes,
-            offered_ocsp,
-            peer_share: None,
-            alpn_negotiated: None,
-            cert_request_received: false,
-            client_cert_scheme: None,
-            ems_negotiated: false,
-            server_echoed_ocsp_staple: false,
-            peer_ocsp_response: None,
-        })
+        };
+        // Nothing queued: the 1.3 engine already sent the ClientHello.
+        let state = ClientState12::ServerHello(Box::new(offered));
+        Ok(Engine::at(side, Records12::of_client(), state))
     }
+}
 
-    /// Builds the ClientHello with all the TLS-1.2-required extensions.
-    /// Encodes this engine's ClientHello. Fallible rather than panicking:
+impl Client12 {
+    /// The ClientHello with all the TLS-1.2-required extensions. Fallible rather than panicking:
     /// the hello carries caller-configured lists, and one that would overflow a
     /// wire length prefix is refused with `Error::Internal`.
-    fn build_client_hello(&self, groups: &[NamedGroup]) -> Result<Vec<u8>, Error> {
+    fn hello(&self, random: Random, offer: &Offer12) -> Result<Vec<u8>, Error> {
         let mut extensions: Vec<(ExtensionType, Vec<u8>)> = Vec::new();
-        extensions.push(ext::supported_groups_list(groups));
-        extensions.push(ext::signature_algorithms_list(&self.offered_sig_schemes));
+        extensions.push(ext::supported_groups_list(&offer.groups));
+        extensions.push(ext::signature_algorithms_list(&offer.schemes));
         extensions.extend(ext::certificate_schemes(
             &self.config.plan.certificate_schemes,
         ));
@@ -461,14 +361,9 @@ impl ClientConnection12 {
             extensions.insert(0, ext::try_server_name(host)?);
         }
         if !self.config.common.alpn_protocols.is_empty() {
-            let protos: Vec<&[u8]> = self
-                .config
-                .common
-                .alpn_protocols
-                .iter()
-                .map(alloc::vec::Vec::as_slice)
-                .collect();
-            extensions.push(ext::try_alpn_protocols(&protos)?);
+            let protocols = self.config.common.alpn_protocols.iter();
+            let protocols: Vec<&[u8]> = protocols.map(Vec::as_slice).collect();
+            extensions.push(ext::try_alpn_protocols(&protocols)?);
         }
         if let Some(limit) = self.config.common.record_size_limit {
             extensions.push(ext::record_size_limit(
@@ -478,841 +373,425 @@ impl ClientConnection12 {
         // RFC 6066 §8: advertise OCSP stapling. The server echoes an empty
         // `status_request` in ServerHello and then sends a
         // `CertificateStatus` handshake message right after `Certificate`.
-        if self.offered_ocsp {
+        if offer.ocsp {
             extensions.push(ext::status_request_ocsp());
         }
 
         ClientHello {
             legacy_version: ProtocolVersion::TLSv1_2.as_u16(),
-            random: self.client_random,
+            random,
             // Empty: this client resumes nothing.
             session_id: Vec::new(),
-            cipher_suites: self
-                .offered_suites
-                .iter()
-                .map(|id| id.params().suite)
-                .collect(),
+            cipher_suites: offer.suites.iter().map(|id| id.params().suite).collect(),
             extensions,
         }
         .try_encode()
     }
+}
 
-    /// The negotiated cipher suite, available once the
-    /// `ServerHello` has been processed.
-    pub fn negotiated_cipher_suite(&self) -> Option<SupportedCipherSuite> {
-        self.visible_suite().map(|s| s.id)
-    }
-
-    fn visible_suite(&self) -> Option<SuiteParams> {
-        self.session.hello().map(|h| h.suite)
-    }
-
-    /// The ECDHE group of the key exchange, once `ServerKeyExchange` fixed
-    /// it.
-    pub fn negotiated_group(&self) -> Option<NamedGroup> {
-        self.peer_share.as_ref().map(|(g, _)| *g)
-    }
-
-    /// Protocol version string (`"TLSv1.2"`) once a SH has been processed.
-    #[expect(
-        dead_code,
-        reason = "engine accessors the public Connection answers on its own"
-    )]
-    pub fn protocol_version(&self) -> Option<&'static str> {
-        self.visible_suite().map(|_| "TLSv1.2")
-    }
-
-    /// What the server presented, judged or not: the public accessor withholds
-    /// it until the handshake completes.
-    pub fn peer_certificates(&self) -> Option<&crate::tls::CertChain> {
-        self.cert_chain.as_ref()
-    }
-
-    /// The IANA `SignatureScheme` code point of the peer's verified
-    /// handshake signature - its `ServerKeyExchange` - once verified.
-    pub fn peer_signature_scheme(&self) -> Option<SignatureScheme> {
-        self.peer_signature_scheme
-    }
-
-    /// The ALPN protocol the server selected, if any.
-    pub fn alpn_protocol(&self) -> Option<&[u8]> {
-        self.alpn_negotiated.as_deref()
-    }
-
-    #[expect(
-        dead_code,
-        reason = "engine accessors the public Connection answers on its own"
-    )]
-    pub fn client_random(&self) -> [u8; 32] {
-        self.client_random
-    }
-
-    /// Borrow the live secret for cross-peer agreement tests.
-    #[cfg(test)]
-    pub fn master_secret(&self) -> Option<&crate::tls::secret::MasterSecret> {
-        self.session.master()
-    }
-
-    /// DER bytes of the OCSP response stapled by the peer (RFC 6066 §8), when
-    /// the server sent a `CertificateStatus`: about the leaf alone. Judged or not, like
-    /// [`Self::peer_certificates`].
-    pub fn peer_ocsp_responses(&self) -> &[Option<Vec<u8>>] {
-        core::slice::from_ref(&self.peer_ocsp_response)
-    }
-
-    pub(crate) fn record_size_limit_negotiated(&self) -> bool {
-        self.rec.inbound_record_size_limit.is_some()
-    }
-
-    /// Whether the handshake negotiated RFC 7627 Extended Master Secret.
-    pub fn ems_negotiated(&self) -> bool {
-        self.ems_negotiated
-    }
-
-    /// RFC 5705 §4 - TLS 1.2 application-layer Exporter. Derives `out.len()`
-    /// bytes of keying material from the negotiated `master_secret` under
-    /// `(label, context)`:
-    ///
-    /// ```text
-    ///   PRF(master_secret, label,
-    ///       client_random ‖ server_random
-    ///       [‖ uint16(len(context)) ‖ context])
-    /// ```
-    ///
-    /// `context = None` matches openssl's `SSL_export_keying_material` with
-    /// `use_context = 0`; `context = Some(_)` matches `use_context = 1`. An
-    /// empty `Some(&[])` is *not* equivalent to `None`.
-    ///
-    /// The arguments come first: what [`ExporterInput::new`] refuses is
-    /// `Err(Error::Exporter(_))` at any time. Then it is `Err(InappropriateState)` until
-    /// the server's Finished is verified, although the master secret is there before, and
-    /// without Extended Master Secret.
-    pub fn tls_exporter(
-        &self,
-        label: &[u8],
-        context: Option<&[u8]>,
-        out: &mut [u8],
-    ) -> Result<(), Error> {
-        let input = ExporterInput::new(label, context)?;
-        if !self.is_handshake_complete() || !self.ems_negotiated {
-            return Err(Error::InappropriateState);
-        }
-        let (h, master) = self.session.keyed()?;
-        tls12_exporter(
-            h.suite.hash,
-            master.bytes(),
-            input,
-            &h.client_random,
-            &h.server_random,
-            out,
-        );
+/// `struct { } HelloRequest`: a non-empty body is malformed.
+fn check_hello_request(message: Received<'_>) -> Result<(), Error> {
+    if message.body.is_empty() {
         Ok(())
+    } else {
+        let place = Message::HelloRequest.field(Field::Body);
+        Err(place.breaks(FormRule::NotEmpty))
     }
+}
 
-    /// Feeds received TLS bytes into the input buffer.
-    pub fn read_tls(&mut self, bytes: &[u8]) {
-        self.rec.io.feed(bytes);
-    }
-
-    /// Removes and returns all bytes queued for transmission.
-    #[cfg(test)]
-    pub fn write_tls(&mut self) -> Vec<u8> {
-        self.rec.io.write_tls()
-    }
-
-    /// [`write_tls`](Self::write_tls) appending to `out`; returns the count.
-    /// Into an empty `out` the buffers trade places, so nothing allocates.
-    pub fn write_tls_into(&mut self, out: &mut Vec<u8>) -> usize {
-        self.rec.io.write_tls_into(out)
-    }
-
-    /// Whether there are bytes queued for transmission.
-    pub fn wants_write(&self) -> bool {
-        self.rec.io.wants_write()
-    }
-
-    /// Bytes queued for transmission and not yet drained.
-    pub(crate) fn pending_output(&self) -> usize {
-        self.rec.io.pending_output()
-    }
-
+impl Side for Client12 {
+    type Records = Records12;
+    type State = ClientState12;
+    type Handoff = core::convert::Infallible;
     #[cfg(feature = "ureq")]
-    pub(crate) fn input_drained(&self) -> bool {
-        self.rec.io.input_drained()
+    const IS_CLIENT: bool = true;
+
+    fn certificate_due(&self, state: &ClientState12) -> Option<CertificateMessageLimit> {
+        matches!(state, ClientState12::Certificate(..))
+            .then_some(self.config.common.certificate_message)
     }
 
-    #[cfg(test)]
-    pub(crate) fn transcript_len_for_test(&self) -> usize {
-        self.transcript.buffered_len()
-    }
-
-    /// Whether the handshake is still in progress.
-    pub fn is_handshaking(&self) -> bool {
-        !matches!(self.state, State::Connected | State::Closed(_))
-    }
-
-    /// True once the handshake has actually completed: the server's Finished
-    /// verified. Unlike `!is_handshaking()`, this stays `false` when the
-    /// connection was closed (by an error or a peer alert) before completion,
-    /// so it is the signal to base "peer authenticated" decisions on.
-    pub fn is_handshake_complete(&self) -> bool {
-        matches!(
-            self.state,
-            State::Connected
-                | State::Closed(Closed {
-                    completed: true,
-                    ..
-                })
-        )
-    }
-
-    pub(crate) fn queued_close_notify(&self) -> bool {
-        self.rec.sent_close_notify()
-    }
-
-    /// True once the peer's close_notify alert has been processed.
-    ///
-    /// After transport EOF, a `false` here means the TLS stream was cut
-    /// without a graceful shutdown - for EOF-delimited application
-    /// protocols that is a truncation attack indicator (RFC 5246 §7.2.1).
-    pub fn received_close_notify(&self) -> bool {
-        matches!(
-            self.state,
-            State::Closed(Closed {
-                reason: CloseReason::Graceful,
-                ..
-            })
-        )
-    }
-
-    /// Queues application data, refused before the handshake completes and
-    /// after our `close_notify`.
-    pub fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error> {
-        self.rec.check_write_error()?;
-        if self.state != State::Connected {
-            return Err(Error::InappropriateState);
+    fn on_message(
+        cx: &mut Cx<'_, Self>,
+        state: ClientState12,
+        message: Received<'_>,
+    ) -> Step<Self> {
+        // It means nothing during a handshake, and RFC 5246 §7.4.1.1 excludes it from the
+        // transcript.
+        if message.kind == hs_type::HELLO_REQUEST {
+            check_hello_request(message)?;
+            return Ok(Progress::Continue(state));
         }
-        self.rec.send_application_data(data)
-    }
-
-    /// Test hook: emits one protected `application_data` record carrying all
-    /// of `data`, bypassing the peer-limit fragmentation of
-    /// `send_application_data`, to exercise the peer's RFC 8449 receive-side
-    /// enforcement.
-    #[cfg(test)]
-    pub(crate) fn emit_unfragmented_application_data_for_test(
-        &mut self,
-        data: &[u8],
-    ) -> Result<(), Error> {
-        self.rec.emit_encrypted(ContentType::ApplicationData, data)
-    }
-
-    /// Removes and returns any received application plaintext.
-    #[cfg(test)]
-    pub fn take_received_plaintext(&mut self) -> Vec<u8> {
-        self.rec.io.take_received()
-    }
-
-    /// [`take_received_plaintext`](Self::take_received_plaintext) appending
-    /// to `out`; returns the count. Into an empty `out` the buffers trade
-    /// places, so nothing allocates.
-    pub fn take_received_into(&mut self, out: &mut Vec<u8>) -> usize {
-        self.rec.io.take_received_into(out)
-    }
-
-    /// Queues a `close_notify` warning alert. Idempotent: a second call is a
-    /// no-op. Afterwards [`Self::send_application_data`] is refused
-    /// (RFC 5246 §7.2.1); the read side stays open for the peer's own
-    /// `close_notify` and any data it sends before it. A write failure is
-    /// reported by the next call to `process_new_packets` or
-    /// `send_application_data`.
-    pub fn send_close_notify(&mut self) {
-        self.rec.send_close_notify();
-        // A handshake that is not complete never will be. What is left is to hear how it
-        // ends.
-        if self.is_handshaking() {
-            self.session.forget_master();
-            self.ephemerals = None;
-            self.signing_seed = None;
-            self.rec.forget_staged_write_key();
-        }
-    }
-
-    pub(crate) fn check_write_error(&self) -> Result<(), Error> {
-        self.rec.check_write_error()
-    }
-
-    /// Queues a fatal alert with `description` and closes the connection
-    /// (see [`crate::tls::Connection::abort_with_alert`]).
-    pub(crate) fn abort(&mut self, description: AlertDescription) {
-        drop(self.rec.emit_alert(Alert::fatal(description)));
-        self.close(CloseReason::Failed);
-    }
-
-    fn close(&mut self, reason: CloseReason) {
-        if !matches!(self.state, State::Closed(_)) {
-            self.state = State::Closed(Closed {
-                reason,
-                completed: self.is_handshake_complete(),
-            });
-        }
-    }
-
-    /// Processes all buffered records, advancing the handshake; see
-    /// [`record12::drive`].
-    pub fn process_new_packets(&mut self) -> Result<(), Error> {
-        record12::drive(self)
-    }
-}
-
-impl Engine12 for ClientConnection12 {
-    fn records(&mut self) -> &mut Records12 {
-        &mut self.rec
-    }
-
-    fn inbound(&self) -> Inbound {
-        Inbound {
-            version: if self.state == State::WaitServerHello {
-                VersionRule::ServerFirstFlight
-            } else {
-                VersionRule::Negotiated
+        match state {
+            ClientState12::ServerHello(offered) => on_server_hello(cx, *offered, message),
+            ClientState12::Certificate(mut running, status) => {
+                message.require(hs_type::CERTIFICATE, Due::Certificate)?;
+                // Kept unjudged. The chain, the staple that may follow and the
+                // caller's verifier are judged together at `ServerKeyExchange`, whose
+                // signature is the first use of the leaf key.
+                let certificates = Box::new(ServerCertificates {
+                    chain: super::peer::server_chain12(message.body)?,
+                    ocsp: Vec::new(),
+                    crl: None,
+                });
+                running.transcript.update(message.raw);
+                Ok(Progress::Continue(if status {
+                    ClientState12::CertificateStatus(running, certificates)
+                } else {
+                    ClientState12::ServerKeyExchange(running, certificates)
+                }))
+            }
+            ClientState12::CertificateStatus(mut running, mut certificates) => match message.kind {
+                hs_type::CERTIFICATE_STATUS => {
+                    let whole = Message::CertificateStatus.field(Field::Body);
+                    let response = ext::parse_certificate_status(message.body, whole)?;
+                    certificates.ocsp.push(Some(response));
+                    running.transcript.update(message.raw);
+                    let next = ClientState12::ServerKeyExchange(running, certificates);
+                    Ok(Progress::Continue(next))
+                }
+                // RFC 6066 §8: a server "MAY also choose not to send a
+                // CertificateStatus message, even if [it] has sent a
+                // status_request extension in the server hello message".
+                hs_type::SERVER_KEY_EXCHANGE => {
+                    on_server_key_exchange(cx, *running, *certificates, message)
+                }
+                _ => Err(message.out_of_turn(Due::StatusOrKeyExchange)),
             },
-            awaiting_finished: self.state == State::WaitServerFinished,
-            connected: self.state == State::Connected,
+            ClientState12::ServerKeyExchange(running, certificates) => {
+                on_server_key_exchange(cx, *running, *certificates, message)
+            }
+            ClientState12::ServerHelloDone(exchanged, answer) => {
+                on_server_hello_done(cx, exchanged, &answer, message)
+            }
+            ClientState12::Finished(flown) => {
+                let Flown12 {
+                    keys,
+                    mut transcript,
+                    server,
+                } = *flown;
+                let server =
+                    PeerFinished::tls12(server, &keys, cx.records, &mut transcript, message)?;
+                Established::client12(cx.records, keys, server).map(Progress::Complete)
+            }
         }
     }
 
-    fn received_close_notify(&self) -> bool {
-        self.received_close_notify()
-    }
-
-    fn handshake_completed(&self) -> bool {
-        self.is_handshake_complete()
-    }
-
-    fn handle_handshake(&mut self, msg: &[u8]) -> Result<(), Error> {
-        ClientConnection12::handle_handshake(self, msg)
-    }
-
-    fn close(&mut self, reason: CloseReason) {
-        ClientConnection12::close(self, reason);
+    /// This client never renegotiates.
+    fn on_post_handshake(records: &mut Records12, message: Received<'_>) -> Result<(), Error> {
+        if message.kind != hs_type::HELLO_REQUEST {
+            return Err(Fault::AfterFinished(message.name()).into());
+        }
+        check_hello_request(message)?;
+        records.decline_renegotiation()
     }
 }
 
-impl ClientConnection12 {
-    fn handle_handshake(&mut self, msg: &[u8]) -> Result<(), Error> {
-        let (msg_type, body) = read_handshake(msg)?;
+fn on_server_hello(
+    cx: &mut Cx<'_, Client12>,
+    offered: Offered12,
+    message: Received<'_>,
+) -> Step<Client12> {
+    const THIS: Message = Message::ServerHello;
+    message.require(hs_type::SERVER_HELLO, Due::ServerHello)?;
+    let Offered12 {
+        offer,
+        random: client_random,
+        transcript,
+        ephemerals,
+        signing_seed,
+    } = offered;
+    let common = &cx.side.config.common;
+    let sh = ServerHello::decode(message.body)?;
 
-        // RFC 5246 §7.4.1.1 excludes HelloRequest from the transcript.
-        if matches!(self.state, State::Closed(_)) {
-            return Err(Fault::AfterEnd(Message::of(msg_type)).into());
-        }
-        if msg_type == hs_type::HELLO_REQUEST {
-            // `struct { } HelloRequest`: a non-empty body is malformed.
-            if !body.is_empty() {
-                let place = Message::HelloRequest.field(Field::Body);
-                return Err(place.breaks(FormRule::NotEmpty));
-            }
-            if self.state != State::Connected {
-                return Ok(());
-            }
-            // One warning per connection; further prompts are ignored so a
-            // stream of them cannot make us queue an unbounded backlog.
-            if !self.hello_request_warned {
-                self.hello_request_warned = true;
-                self.rec
-                    .emit_alert(Alert::warning(AlertDescription::NoRenegotiation))?;
-            }
-            return Ok(());
-        }
-
-        match self.state {
-            State::WaitServerHello => self.on_server_hello(msg_type, body, msg),
-            State::WaitCertificate => self.on_certificate(msg_type, body, msg),
-            State::WaitCertificateStatus => self.on_certificate_status(msg_type, body, msg),
-            State::WaitServerKeyExchange => self.on_server_key_exchange(msg_type, body, msg),
-            State::WaitServerHelloDone => self.on_server_hello_done(msg_type, body, msg),
-            State::WaitServerFinished => self.on_server_finished(msg_type, body),
-            State::Connected => Err(Fault::AfterFinished(Message::of(msg_type)).into()),
-            State::Closed(_) => Err(Fault::AfterEnd(Message::of(msg_type)).into()),
-        }
+    // What we still need to guard against is the server selecting TLS 1.3
+    // via the `supported_versions` extension. If we see that, the server
+    // thinks it's doing 1.3 - bail.
+    if ext::find(&sh.extensions, ExtensionType::SUPPORTED_VERSIONS).is_some() {
+        return Err(VersionFault::ServerHello12Extension.into());
     }
 
-    fn on_server_hello(&mut self, msg_type: u8, body: &[u8], raw: &[u8]) -> Result<(), Error> {
-        const THIS: Message = Message::ServerHello;
-        if msg_type != hs_type::SERVER_HELLO {
-            return Err(Fault::OutOfTurn(Message::of(msg_type), Due::ServerHello).into());
-        }
-        let sh = ServerHello::decode(body)?;
-
-        // What we still need to guard against is the server selecting TLS 1.3
-        // via the `supported_versions` extension. If we see that, the server
-        // thinks it's doing 1.3 - bail.
-        if ext::find(&sh.extensions, ExtensionType::SUPPORTED_VERSIONS).is_some() {
-            return Err(VersionFault::ServerHello12Extension.into());
-        }
-
-        // Only extensions legal in a TLS 1.2 ServerHello that this client
-        // offers (RFC 5246 §7.4.1.4). EMS and record limits are checked
-        // against the actual offer below, including after a version handoff.
-        let unasked = |ty| Err(Fault::Extension(THIS, ty, ExtensionRule::Unasked).into());
-        for (ty, data) in &sh.extensions {
-            match *ty {
-                ExtensionType::EC_POINT_FORMATS => {
-                    ext::check_ec_point_formats(data, THIS)?;
-                }
-                ExtensionType::SERVER_NAME => {
-                    if super::common::sni_host_name(self.server_name.as_ref()).is_none() {
-                        return unasked(*ty);
-                    }
-                    ext::check_empty(data, THIS, *ty)?;
-                }
-                ExtensionType::STATUS_REQUEST if !self.offered_ocsp => return unasked(*ty),
-                ExtensionType::ALPN if self.config.common.alpn_protocols.is_empty() => {
+    // Only extensions legal in a TLS 1.2 ServerHello that this client
+    // offers (RFC 5246 §7.4.1.4). EMS and record limits are checked
+    // against the actual offer below, including after a version handoff.
+    let unasked = |ty| Err(Fault::Extension(THIS, ty, ExtensionRule::Unasked).into());
+    for (ty, data) in &sh.extensions {
+        match *ty {
+            ExtensionType::EC_POINT_FORMATS => {
+                ext::check_ec_point_formats(data, THIS)?;
+            }
+            ExtensionType::SERVER_NAME => {
+                if super::common::sni_host_name(cx.side.server_name.as_ref()).is_none() {
                     return unasked(*ty);
                 }
-                ExtensionType::ALPN
-                | ExtensionType::EXTENDED_MASTER_SECRET
-                | ExtensionType::RENEGOTIATION_INFO
-                | ExtensionType::RECORD_SIZE_LIMIT
-                | ExtensionType::STATUS_REQUEST => (),
-                _ => return Err(Fault::Extension(THIS, *ty, ExtensionRule::NotOfTls12).into()),
+                ext::check_empty(data, THIS, *ty)?;
             }
-        }
-
-        // Selected suite must be one we offered AND one we recognise. (The
-        // SCSV pseudo-suite 0x5600 is never in `offered_suites`, so a server
-        // echoing it as the selected suite gets rejected here.)
-        let suite = self
-            .offered_suites
-            .iter()
-            .find(|id| id.params().suite == sh.cipher_suite)
-            .ok_or(Fault::UnofferedSuite12)?
-            .params();
-
-        // RFC 5746 §3.4: if the client included `renegotiation_info` (which
-        // we always do), the server MUST echo it with an empty body in SH.
-        let reneg = ext::find(&sh.extensions, ExtensionType::RENEGOTIATION_INFO)
-            .ok_or(Fault::NoSecureRenegotiation)?;
-        ext::check_renegotiation_info(reneg, THIS)?;
-
-        let alpn = ext::find(&sh.extensions, ExtensionType::ALPN)
-            .map(|body| super::common::check_alpn(body, &self.config.common.alpn_protocols, THIS))
-            .transpose()?;
-        // Optional record_size_limit echo (RFC 8449): the server's value
-        // bounds what we send; the value we offered now binds what the server
-        // sends under the keys this handshake establishes. An echo we never
-        // solicited is an unsupported extension (RFC 5246 §7.4.1.4).
-        if let Some(rsl) = ext::find(&sh.extensions, ExtensionType::RECORD_SIZE_LIMIT) {
-            let limit = ext::parse_record_size_limit(rsl, THIS)?;
-            let Some(ours) = self.config.common.record_size_limit else {
-                return unasked(ExtensionType::RECORD_SIZE_LIMIT);
-            };
-            self.rec.peer_record_size_limit = Some(limit);
-            self.rec.inbound_record_size_limit = Some(ours);
-        }
-        // RFC 6066 §8: only a server that echoes an empty `status_request`
-        // here may send a `CertificateStatus` right after `Certificate`.
-        if let Some(sr_body) = ext::find(&sh.extensions, ExtensionType::STATUS_REQUEST) {
-            ext::check_empty(sr_body, THIS, ExtensionType::STATUS_REQUEST)?;
-            self.server_echoed_ocsp_staple = true;
-        }
-        // Both ClientHello builders offer EMS. Validate the empty echo (RFC 7627 §5.1).
-        if let Some(ems_body) = ext::find(&sh.extensions, ExtensionType::EXTENDED_MASTER_SECRET) {
-            ext::check_empty(ems_body, THIS, ExtensionType::EXTENDED_MASTER_SECRET)?;
-            self.ems_negotiated = true;
-        } else {
-            self.ems_negotiated = false;
-            // RFC 7627 §5.3: when the server doesn't echo our offer,
-            // the connection MUST abort if EMS is required (the
-            // default). Without EMS the master secret is not bound to
-            // the handshake transcript, opening the triple-handshake
-            // family of cross-protocol attacks.
-            if self.config.common.require_extended_master_secret {
-                return Err(Error::ExtendedMasterSecretRequired);
+            ExtensionType::STATUS_REQUEST if !offer.ocsp => return unasked(*ty),
+            ExtensionType::ALPN if common.alpn_protocols.is_empty() => {
+                return unasked(*ty);
             }
+            ExtensionType::ALPN
+            | ExtensionType::EXTENDED_MASTER_SECRET
+            | ExtensionType::RENEGOTIATION_INFO
+            | ExtensionType::RECORD_SIZE_LIMIT
+            | ExtensionType::STATUS_REQUEST => (),
+            _ => return Err(Fault::Extension(THIS, *ty, ExtensionRule::NotOfTls12).into()),
         }
+    }
 
-        // Pin the negotiated hash on the transcript now that we know it.
-        self.transcript.set_alg(suite.hash);
-        self.transcript.update(raw);
+    // Selected suite must be one we offered AND one we recognise. (The
+    // SCSV pseudo-suite 0x5600 is never among those, so a server
+    // echoing it as the selected suite gets rejected here.)
+    let suite = offer
+        .suites
+        .iter()
+        .find(|id| id.params().suite == sh.cipher_suite)
+        .ok_or(Fault::UnofferedSuite12)?
+        .params();
 
-        self.alpn_negotiated = alpn;
-        self.session = Session12::Hello(Hello12 {
+    // RFC 5746 §3.4: if the client included `renegotiation_info` (which
+    // we always do), the server MUST echo it with an empty body in SH.
+    let reneg = ext::find(&sh.extensions, ExtensionType::RENEGOTIATION_INFO)
+        .ok_or(Fault::NoSecureRenegotiation)?;
+    ext::check_renegotiation_info(reneg, THIS)?;
+
+    let alpn = ext::find(&sh.extensions, ExtensionType::ALPN)
+        .map(|body| super::common::check_alpn(body, &common.alpn_protocols, THIS))
+        .transpose()?;
+    // Optional record_size_limit echo (RFC 8449): the server's value
+    // bounds what we send; the value we offered now binds what the server
+    // sends under the keys this handshake establishes. An echo we never
+    // solicited is an unsupported extension (RFC 5246 §7.4.1.4).
+    if let Some(rsl) = ext::find(&sh.extensions, ExtensionType::RECORD_SIZE_LIMIT) {
+        let limit = ext::parse_record_size_limit(rsl, THIS)?;
+        let Some(ours) = common.record_size_limit else {
+            return unasked(ExtensionType::RECORD_SIZE_LIMIT);
+        };
+        cx.records.peer_record_size_limit = Some(limit);
+        cx.records.inbound_record_size_limit = Some(ours);
+    }
+    // RFC 6066 §8: only a server that echoes an empty `status_request`
+    // here may send a `CertificateStatus` right after `Certificate`.
+    let status = ext::find(&sh.extensions, ExtensionType::STATUS_REQUEST);
+    if let Some(body) = status {
+        ext::check_empty(body, THIS, ExtensionType::STATUS_REQUEST)?;
+    }
+    // Both ClientHello builders offer EMS. Validate the empty echo (RFC 7627 §5.1).
+    let extended = ext::find(&sh.extensions, ExtensionType::EXTENDED_MASTER_SECRET);
+    match extended {
+        Some(body) => ext::check_empty(body, THIS, ExtensionType::EXTENDED_MASTER_SECRET)?,
+        // RFC 7627 §5.3: when the server doesn't echo our offer,
+        // the connection MUST abort if EMS is required (the
+        // default). Without EMS the master secret is not bound to
+        // the handshake transcript, opening the triple-handshake
+        // family of cross-protocol attacks.
+        None if common.require_extended_master_secret => {
+            return Err(Error::ExtendedMasterSecretRequired);
+        }
+        None => {}
+    }
+
+    // Pin the negotiated hash on the transcript now that we know it.
+    let mut transcript = transcript.with_alg(suite.hash);
+    transcript.update(message.raw);
+    cx.records.hello_received();
+    cx.observed.alpn = alpn;
+    cx.observed.suite = Some(suite.id);
+    let running = Running12 {
+        hello: Hello12 {
             suite,
-            client_random: self.client_random,
+            client_random,
             server_random: sh.random,
-        });
+            extended: extended.is_some(),
+        },
+        offer,
+        transcript,
+        ephemerals,
+        signing_seed,
+    };
+    let next = ClientState12::Certificate(Box::new(running), status.is_some());
+    Ok(Progress::Continue(next))
+}
 
-        self.state = State::WaitCertificate;
-        Ok(())
-    }
+/// Judges the server and verifies the signature that proves it holds the
+/// leaf key. Nothing past this message is reached without both.
+fn on_server_key_exchange(
+    cx: &mut Cx<'_, Client12>,
+    running: Running12,
+    certificates: ServerCertificates,
+    message: Received<'_>,
+) -> Step<Client12> {
+    let Running12 {
+        hello,
+        offer,
+        mut transcript,
+        ephemerals,
+        signing_seed,
+    } = running;
+    let (server, exchange) = certificates.prove12(
+        &cx.side.config.common,
+        cx.side.server_name.as_ref(),
+        (&offer.groups, &offer.schemes),
+        &hello,
+        &mut transcript,
+        message,
+    )?;
+    cx.observed.peer_signature_scheme = Some(server.scheme());
+    cx.observed.group = Some(exchange.group);
+    let exchanged = Exchanged12 {
+        hello,
+        transcript,
+        server,
+        own: ephemerals.choose(exchange.group)?,
+        point: exchange.point,
+        signing_seed,
+    };
+    let next = ClientState12::ServerHelloDone(Box::new(exchanged), CertificateAnswer12::NotAsked);
+    Ok(Progress::Continue(next))
+}
 
-    fn on_certificate(&mut self, msg_type: u8, body: &[u8], raw: &[u8]) -> Result<(), Error> {
-        if msg_type != hs_type::CERTIFICATE {
-            return Err(Fault::OutOfTurn(Message::of(msg_type), Due::Certificate).into());
+fn on_server_hello_done(
+    cx: &mut Cx<'_, Client12>,
+    mut exchanged: Box<Exchanged12>,
+    answer: &CertificateAnswer12,
+    message: Received<'_>,
+) -> Step<Client12> {
+    let asked = !matches!(answer, CertificateAnswer12::NotAsked);
+    // mTLS: a `CertificateRequest` (RFC 5246 §7.4.4) MAY appear between
+    // ServerKeyExchange and ServerHelloDone.
+    if message.kind == hs_type::CERTIFICATE_REQUEST {
+        // RFC 5246 §7.4.4 permits exactly one. Every copy of a repeated one would be
+        // appended to the
+        // transcript, which has no total cap - a
+        // server could grow our heap 1:1 with what it sends,
+        // indefinitely.
+        if asked {
+            return Err(Fault::Repeated(Message::CertificateRequest).into());
         }
-        // Kept unjudged. The chain, the staple that may follow and the
-        // caller's verifier are judged together at `ServerKeyExchange`, whose
-        // signature is the first use of the leaf key.
-        self.cert_chain = Some(super::peer::server_chain12(body)?);
-        self.transcript.update(raw);
-        // RFC 6066 §8: a server that echoed `status_request` may send a
-        // `CertificateStatus` next.
-        self.state = if self.server_echoed_ocsp_staple {
-            State::WaitCertificateStatus
-        } else {
-            State::WaitServerKeyExchange
-        };
-        Ok(())
+        let request = CertificateRequest12::decode(message.body)?;
+        let answer = answer_to(cx.side.config.common.identity.as_ref(), &request)?;
+        exchanged.transcript.update(message.raw);
+        let next = ClientState12::ServerHelloDone(exchanged, answer);
+        return Ok(Progress::Continue(next));
     }
+    let due = if asked {
+        Due::ServerHelloDone
+    } else {
+        Due::HelloDoneOrRequest
+    };
+    message.require(hs_type::SERVER_HELLO_DONE, due)?;
+    let _ = ServerHelloDone::decode(message.body)?;
+    exchanged.transcript.update(message.raw);
 
-    /// Test-only: emits any record under the client's write keys.
-    #[cfg(test)]
-    pub(super) fn test_emit_encrypted(
-        &mut self,
-        ct: ContentType,
-        payload: &[u8],
-    ) -> Result<(), Error> {
-        self.rec.emit_encrypted(ct, payload)
+    // Complete ECDHE and compute the premaster.
+    let premaster = exchanged
+        .own
+        .agree(&exchanged.point, Message::ServerKeyExchange)?;
+    let point = crate::tls::crypto::kex::outgoing(exchanged.own.share());
+    let Exchanged12 {
+        hello,
+        mut transcript,
+        server,
+        own,
+        point: _,
+        signing_seed,
+    } = *exchanged;
+    drop(own);
+
+    // If the server asked for a client cert, our Certificate comes
+    // FIRST (RFC 5246 §7.3) - feed it into the transcript before the CKE
+    // so the EMS session_hash includes it. Neither message is sent before
+    // there is a signature, or a client that cannot sign would show its
+    // certificate, in the clear, ahead of the alert.
+    let chain = match answer {
+        CertificateAnswer12::NotAsked => None,
+        CertificateAnswer12::Without => Some(&[][..]),
+        CertificateAnswer12::Under(_, identity) => Some(identity.chain()),
+    };
+    let certificate =
+        chain.map(|chain| CertificateList::encode(chain, CertificateFormat::Tls12, |_| Vec::new()));
+    if let Some(certificate) = &certificate {
+        transcript.update(certificate);
     }
+    let cke = ClientKeyExchange { point }.encode();
+    transcript.update(&cke);
+    let key_log = cx.side.config.common.key_log.as_ref();
+    let (keys, pair) = Keys12::derive(hello, premaster, &transcript, key_log);
 
-    /// Keeps the staple for the judgement at `ServerKeyExchange`.
-    fn on_certificate_status(
-        &mut self,
-        msg_type: u8,
-        body: &[u8],
-        raw: &[u8],
-    ) -> Result<(), Error> {
-        self.state = State::WaitServerKeyExchange;
-        match msg_type {
-            hs_type::CERTIFICATE_STATUS => {}
-            // RFC 6066 §8: a server "MAY also choose not to send a
-            // CertificateStatus message, even if [it] has sent a
-            // status_request extension in the server hello message".
-            hs_type::SERVER_KEY_EXCHANGE => {
-                return self.on_server_key_exchange(msg_type, body, raw);
+    // CertificateVerify (RFC 5246 §7.4.8) is signed over the raw concatenated handshake
+    // messages from CH up to and including ClientKeyExchange - the signer hashes
+    // them internally per its scheme.
+    let verify = match answer {
+        CertificateAnswer12::Under(scheme, identity) => {
+            let signature = sign_client_certificate_verify(
+                identity.key(),
+                *scheme,
+                transcript.buffered_bytes(),
+                signing_seed,
+                ProtocolVersion::TLSv1_2,
+            )?;
+            let verify = CertificateVerify {
+                scheme: *scheme,
+                signature: &signature,
             }
-            _ => {
-                return Err(
-                    Fault::OutOfTurn(Message::of(msg_type), Due::StatusOrKeyExchange).into(),
-                );
-            }
+            .encode();
+            transcript.update(&verify);
+            Some(verify)
         }
-        let whole = Message::CertificateStatus.field(Field::Body);
-        self.peer_ocsp_response = Some(ext::parse_certificate_status(body, whole)?);
-        self.transcript.update(raw);
-        Ok(())
+        CertificateAnswer12::NotAsked | CertificateAnswer12::Without => None,
+    };
+    for message in certificate.iter().chain([&cke]).chain(&verify) {
+        cx.records.emit_handshake(message);
     }
 
-    /// Judges the server and verifies the signature that proves it holds the
-    /// leaf key. Nothing past this message is reached without both.
-    fn on_server_key_exchange(
-        &mut self,
-        msg_type: u8,
-        body: &[u8],
-        raw: &[u8],
-    ) -> Result<(), Error> {
-        if msg_type != hs_type::SERVER_KEY_EXCHANGE {
-            return Err(Fault::OutOfTurn(Message::of(msg_type), Due::ServerKeyExchange).into());
+    // ChangeCipherSpec is outside the transcript. Everything after it is protected, starting
+    // with our Finished, and the server's comes under the other key.
+    cx.records.change_write_key(pair.client);
+    cx.records.expect_change(pair.server)?;
+    let finished = keys.finished(Label::CLIENT_FINISHED, &transcript);
+    send(cx.records, &mut transcript, &finished);
+    cx.records.check_write_error()?;
+    let flown = Flown12 {
+        keys,
+        transcript,
+        server,
+    };
+    Ok(Progress::Continue(ClientState12::Finished(Box::new(flown))))
+}
+
+/// The scheme our identity signs the `CertificateVerify` under, if
+/// the server's `CertificateRequest` admits it (RFC 5246 §7.4.4 and
+/// §7.4.8: the scheme "MUST be one of those present in the
+/// supported_signature_algorithms field", and the key must be of a
+/// listed `certificate_types` entry - `rsa_sign` (1) for RSA,
+/// `ecdsa_sign` (64) for ECDSA).
+///
+/// Configuration validation excludes keys requiring external signing.
+fn answer_to(
+    identity: Option<&Arc<EngineIdentity>>,
+    request: &CertificateRequest12,
+) -> Result<CertificateAnswer12, Error> {
+    let Some(own) = identity else {
+        return Ok(CertificateAnswer12::Without);
+    };
+    let cert_type = match own.key() {
+        SigningKey::Rsa(_) => crate::tls::codec::handshake12::RSA_SIGN,
+        SigningKey::Ecdsa(_) => crate::tls::codec::handshake12::ECDSA_SIGN,
+        SigningKey::MlDsa(_) | SigningKey::External { .. } => {
+            return Err(Error::UnsupportedKeyType);
         }
-        let ske = ServerKeyExchange::decode(body)?;
-
-        // Group must be one we offered.
-        if !self.offered_groups.contains(&ske.group) {
-            return Err(Fault::UnofferedGroup12.into());
-        }
-        // RFC 5246 §7.4.3: the signature's (hash, signature) pair "MUST be
-        // one of those present in the signature_algorithms extension" of our
-        // ClientHello, which may have been one for both versions. A server signing under a
-        // scheme it was not offered is choosing our verifier for us:
-        // `illegal_parameter`.
-        if !self.offered_sig_schemes.contains(&ske.scheme) {
-            return Err(Fault::UnofferedScheme(Message::ServerKeyExchange).into());
-        }
-
-        let hello = self.session.negotiated()?;
-        let leaf_key = super::peer::judge_server(
-            &self.config.common,
-            self.server_name.as_ref(),
-            &super::peer::ServerEvidence {
-                chain: self.cert_chain.as_ref().ok_or(Error::InappropriateState)?,
-                stapled: super::peer::Stapled {
-                    ocsp: self.peer_ocsp_responses(),
-                    crl: None,
-                },
-            },
-            |key| {
-                // The leaf's key family must match the suite's signature half.
-                if !hello
-                    .suite
-                    .sig_kind
-                    .is_some_and(|kind| key_matches_sig_kind(key, kind))
-                {
-                    return Err(Fault::CertificateSuite.into());
-                }
-                match key {
-                    // Not a lack of common ground: the server saw our groups.
-                    AnyPublicKey::Ecdsa(key)
-                        if !admits_signing_curve(&self.offered_groups, key.curve()) =>
-                    {
-                        Err(Fault::CertificateCurve.into())
-                    }
-                    // The groups limit no other kind.
-                    AnyPublicKey::Ecdsa(_)
-                    | AnyPublicKey::Rsa(_)
-                    | AnyPublicKey::RsaPss(..)
-                    | AnyPublicKey::X25519(_)
-                    | AnyPublicKey::MlDsa(_) => Ok(()),
-                }
-            },
-        )?;
-
-        // Verify the SKE signature: `signed_message(cr, sr, group, point)`
-        // signed under the leaf key per scheme `ske.scheme`.
-        let msg = signed_message(
-            &hello.client_random,
-            &hello.server_random,
-            ske.group,
-            &ske.point,
-        );
-        verify_signature(
-            ProtocolVersion::TLSv1_2,
-            Message::ServerKeyExchange,
-            ske.scheme,
-            &leaf_key,
-            &msg,
-            &ske.signature,
-            &self.config.common.signature_policy,
-        )?;
-        self.peer_signature_scheme = Some(ske.scheme);
-
-        self.peer_share = Some((ske.group, ske.point.clone()));
-        self.transcript.update(raw);
-        self.state = State::WaitServerHelloDone;
-        Ok(())
+    };
+    // RFC 5246 §7.4.4: the list is for our certificates as well. To send others
+    // would reveal in the clear who we are, and can end a handshake that goes on
+    // without a certificate. A server that accepts more than it lists loses by
+    // this, but nothing tells it from the other kind.
+    if !request.cert_types.contains(&cert_type) || !own.chain_is_listed(&request.sig_schemes) {
+        return Ok(CertificateAnswer12::Without);
     }
-
-    fn on_server_hello_done(&mut self, msg_type: u8, body: &[u8], raw: &[u8]) -> Result<(), Error> {
-        // mTLS: a `CertificateRequest` (RFC 5246 §7.4.4) MAY appear between
-        // ServerKeyExchange and ServerHelloDone. Parse for structure, record
-        // the request, and stay in `WaitServerHelloDone`.
-        if msg_type == hs_type::CERTIFICATE_REQUEST {
-            // RFC 5246 §7.4.4 permits exactly one. Accepting a repeat keeps
-            // us in `WaitServerHelloDone` while every copy is appended to the
-            // transcript, which buffers forever and has no total cap - a
-            // server could grow our heap 1:1 with what it sends,
-            // indefinitely.
-            if self.cert_request_received {
-                return Err(Fault::Repeated(Message::CertificateRequest).into());
-            }
-            let cr = CertificateRequest12::decode(body)?;
-            self.cert_request_received = true;
-            self.client_cert_scheme = self.suitable_client_cert_scheme(&cr)?;
-            self.transcript.update(raw);
-            return Ok(());
-        }
-        if msg_type != hs_type::SERVER_HELLO_DONE {
-            let due = if self.cert_request_received {
-                Due::ServerHelloDone
-            } else {
-                Due::HelloDoneOrRequest
-            };
-            return Err(Fault::OutOfTurn(Message::of(msg_type), due).into());
-        }
-        let _ = ServerHelloDone::decode(body)?;
-        self.transcript.update(raw);
-
-        // Complete ECDHE and compute the premaster.
-        let (group, peer_point) = self
-            .peer_share
-            .as_ref()
-            .cloned()
-            .ok_or(Error::InappropriateState)?;
-        let own = self.ephemerals.take().ok_or(Error::InappropriateState)?;
-        let (premaster, our_point) = own.agree(group, &peer_point)?;
-        drop(own);
-        let our_point = crate::tls::crypto::kex::outgoing(our_point);
-
-        // RFC 5246 §7.4.7.1 - the CKE goes into the transcript next. We need
-        // its hash captured BEFORE we feed any further messages so the EMS
-        // `session_hash` exactly matches `Hash(CH..CKE)` (RFC 7627 §4).
-        // mTLS: if the server asked for a client cert, our Certificate comes
-        // FIRST (RFC 5246 §7.3) - feed it into the transcript before the CKE
-        // so the EMS session_hash includes it. Neither message is sent before
-        // there is a signature, or a client that cannot sign would show its
-        // certificate, in the clear, ahead of the alert.
-        let hello = self.session.negotiated()?;
-        let suite = hello.suite;
-        let certificate = self
-            .cert_request_received
-            .then(|| self.client_certificate());
-        if let Some(certificate) = &certificate {
-            self.transcript.update(certificate);
-        }
-
-        let cke = ClientKeyExchange { point: our_point }.encode();
-        self.transcript.update(&cke);
-        // RFC 7627 §4 binds EMS to the transcript through ClientKeyExchange.
-        let cr = hello.client_random;
-        let sr = hello.server_random;
-        let master = if self.ems_negotiated {
-            let session_hash = self.transcript.current_hash()?;
-            extended_master_secret(suite.hash, &premaster, session_hash.as_slice())
-        } else {
-            master_secret(suite.hash, &premaster, &cr, &sr)
-        };
-        // The raw ECDHE premaster is no longer needed once the master secret is
-        // derived; scrub it so it does not linger in freed memory.
-        drop(premaster);
-
-        if let Some(kl) = self.config.common.key_log.as_ref() {
-            kl.log_master_secret(&cr, master.bytes());
-        }
-
-        // key_block (RFC 5246 §6.3): the two write keys and the two write
-        // IVs, laid out per the suite's AEAD (RFC 5288 §3 / RFC 7905 §2) by
-        // `derive_pair`, which also scrubs the expansion buffer.
-        let (client_crypter, server_crypter) =
-            RecordCrypter12::derive_pair(suite.hash, suite.aead, master.bytes(), &sr, &cr);
-
-        // CertificateVerify is signed over the transcript through CKE.
-        let verify = match (&certificate, self.client_cert_scheme) {
-            (Some(_), Some(scheme)) => Some(self.client_certificate_verify(scheme)?),
-            _ => None,
-        };
-        for message in certificate.iter().chain([&cke]).chain(&verify) {
-            self.rec.emit_plain(ContentType::Handshake, message);
-        }
-
-        // Emit ChangeCipherSpec (plaintext, outside the transcript) and
-        // protect everything after it, starting with our Finished.
-        self.rec.change_write_key(client_crypter.into());
-        // Park the server crypter; we install it on the server's CCS.
-        self.rec.stage_read(server_crypter.into());
-
-        // Compute and emit our Finished.
-        let th = self.transcript.current_hash()?;
-        let verify_data = finished_verify_data(
-            suite.hash,
-            master.bytes(),
-            Label::CLIENT_FINISHED,
-            th.as_slice(),
-        );
-        let finished = Finished(&verify_data).encode();
-        self.session.derive(master)?;
-        // Transcript update BEFORE encrypting - the server's Finished
-        // verify_data is over `Hash(CH..client_Finished)`.
-        self.transcript.update(&finished);
-        self.rec.emit_encrypted(ContentType::Handshake, &finished)?;
-
-        self.state = State::WaitServerFinished;
-        Ok(())
-    }
-
-    /// mTLS: the scheme our identity signs the `CertificateVerify` under, if
-    /// the server's `CertificateRequest` admits it (RFC 5246 §7.4.4 and
-    /// §7.4.8: the scheme "MUST be one of those present in the
-    /// supported_signature_algorithms field", and the key must be of a
-    /// listed `certificate_types` entry - `rsa_sign` (1) for RSA,
-    /// `ecdsa_sign` (64) for ECDSA).
-    /// `Ok(None)` when our identity is not "suitable" (§7.4.6): an empty
-    /// `Certificate` follows, and the server decides whether that is fatal.
-    ///
-    /// Configuration validation excludes keys requiring external signing.
-    fn suitable_client_cert_scheme(
-        &self,
-        cr: &CertificateRequest12,
-    ) -> Result<Option<SignatureScheme>, Error> {
-        let Some(cc) = self.config.common.identity.as_deref() else {
-            return Ok(None);
-        };
-        let cert_type = match cc.key() {
-            SigningKey::Rsa(_) => crate::tls::codec::handshake12::RSA_SIGN,
-            SigningKey::Ecdsa(_) => crate::tls::codec::handshake12::ECDSA_SIGN,
-            SigningKey::MlDsa(_) | SigningKey::External { .. } => {
-                return Err(Error::UnsupportedKeyType);
-            }
-        };
-        if !cr.cert_types.contains(&cert_type) {
-            return Ok(None);
-        }
-        // RFC 5246 §7.4.4: the list is for our certificates as well. To send others
-        // would reveal in the clear who we are, and can end a handshake that goes on
-        // without a certificate. A server that accepts more than it lists loses by
-        // this, but nothing tells it from the other kind.
-        if !cc.chain_is_listed(&cr.sig_schemes) {
-            return Ok(None);
-        }
-        Ok(cc.negotiate(ProtocolVersion::TLSv1_2, &cr.sig_schemes))
-    }
-
-    /// mTLS: our `Certificate` message (RFC 5246 §7.4.6). The chain is our
-    /// configured one, or empty when no client cert is configured or the server's
-    /// request does not admit it, for which there is no `client_cert_scheme`. The
-    /// server then decides per its `required` flag.
-    fn client_certificate(&self) -> Vec<u8> {
-        let identity = self.config.common.identity.as_deref();
-        let presented = identity.filter(|_| self.client_cert_scheme.is_some());
-        let chain = presented.map_or(&[][..], |cc| cc.chain());
-        CertificateList::encode(chain, CertificateFormat::Tls12, |_| Vec::new())
-    }
-
-    /// mTLS: our `CertificateVerify` message (RFC 5246 §7.4.8), which is put into
-    /// the transcript. The signature is over the raw concatenated handshake
-    /// messages from CH up to and including ClientKeyExchange - the signer hashes
-    /// them internally per its scheme.
-    fn client_certificate_verify(&mut self, scheme: SignatureScheme) -> Result<Vec<u8>, Error> {
-        let identity = self.config.common.identity.as_deref();
-        let signature = crate::tls::crypto::sign::sign_client_certificate_verify(
-            identity.ok_or(Error::InappropriateState)?.key(),
-            scheme,
-            self.transcript.buffered_bytes(),
-            self.signing_seed.take(),
-            ProtocolVersion::TLSv1_2,
-        )?;
-        let msg = CertificateVerify {
-            scheme,
-            signature: &signature,
-        }
-        .encode();
-        self.transcript.update(&msg);
-        Ok(msg)
-    }
-
-    fn on_server_finished(&mut self, msg_type: u8, body: &[u8]) -> Result<(), Error> {
-        if msg_type != hs_type::FINISHED {
-            return Err(Fault::OutOfTurn(Message::of(msg_type), Due::Finished).into());
-        }
-        let body = Finished::decode_tls12(body)?;
-        if !self.rec.peer_keys_active() {
-            return Err(Fault::FinishedBeforeChange.into());
-        }
-        let (hello, master) = self.session.keyed()?;
-        let suite = hello.suite;
-
-        // The server authenticated the transcript through the client Finished.
-        let th = self.transcript.current_hash()?;
-        crate::tls::crypto::prf::verify_finished(
-            suite.hash,
-            master.bytes(),
-            Label::SERVER_FINISHED,
-            th.as_slice(),
-            body,
-        )?;
-
-        // No more ChangeCipherSpec allowed.
-        self.rec.close_ccs_window();
-        // Unused if the server asked for no certificate.
-        self.signing_seed = None;
-        // Kept for exporters alone, and those need the extension.
-        if !self.ems_negotiated {
-            self.session.forget_master();
-        }
-        self.transcript.seal();
-        self.state = State::Connected;
-        Ok(())
-    }
+    let scheme = own.negotiate(ProtocolVersion::TLSv1_2, &request.sig_schemes);
+    Ok(scheme.map_or(CertificateAnswer12::Without, |scheme| {
+        CertificateAnswer12::Under(scheme, Arc::clone(own))
+    }))
 }
 
 #[cfg(test)]

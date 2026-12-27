@@ -733,6 +733,7 @@ fn synchronous_arguments_are_made_where_the_handler_runs() {
     impl FromRequestParts<()> for Thread {
         type Rejection = FinalStatus;
         async fn from_request_parts(_: &mut Parts<'_>, (): &()) -> Result<Self, FinalStatus> {
+            // real-time: it blocks its thread, which is what a synchronous handler's may.
             std::thread::sleep(Duration::from_millis(1));
             Ok(Self(std::thread::current().id()))
         }
@@ -784,8 +785,9 @@ fn typed_handlers_on_both_servers() {
     use std::{
         io::{Read as _, Write as _},
         net::{TcpListener, TcpStream},
-        thread::{sleep, spawn},
+        thread::spawn,
     };
+    use straumr_test_support::read_head;
     /// It has no way of its own for synchronous handlers.
     struct Awaits(u8);
     impl FromRequest<()> for Awaits {
@@ -820,15 +822,21 @@ fn typed_handlers_on_both_servers() {
     };
     let ask = |address: SocketAddr, path: &str| {
         let mut peer = TcpStream::connect(address).unwrap();
+        // Whoever reads the body says so, and has to wait for it then.
+        let waits = path != "/unread";
+        let expect = if waits {
+            "Expect: 100-continue\r\n"
+        } else {
+            ""
+        };
         let head = "Host: a\r\nConnection: close\r\nContent-Type: application/json";
         write!(
             peer,
-            "POST {path} HTTP/1.1\r\n{head}\r\nContent-Length: 1\r\n\r\n"
+            "POST {path} HTTP/1.1\r\n{head}\r\n{expect}Content-Length: 1\r\n\r\n"
         )
         .unwrap();
-        if path != "/unread" {
-            // So that somebody has to wait for it.
-            sleep(Duration::from_millis(20));
+        if waits {
+            assert!(read_head(&mut peer).starts_with("HTTP/1.1 100"));
             peer.write_all(b"7").unwrap();
         }
         let mut out = String::new();

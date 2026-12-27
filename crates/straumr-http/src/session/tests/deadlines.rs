@@ -432,9 +432,15 @@ fn reads_that_are_put_off_after_a_failed_write_have_an_end() {
     for found in [true, false] {
         let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
         p.script.0.lock().unwrap().breaks = Some(Vec::new());
-        assert!(p.turn());
+        assert!(!p.turn() && !p.done);
         p.put_off(if found { 5 } else { usize::MAX });
         p.push(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n");
+        if !found {
+            for _ in 0..PUMP_STEPS_PER_POLL * 3 {
+                assert!(p.turn());
+            }
+            p.script.0.lock().unwrap().now += LAST_ANSWER_TIME;
+        }
         p.run();
         if found {
             assert_eq!(call.answer().unwrap().0.status.as_u16(), 413);
@@ -525,24 +531,24 @@ fn a_ping_that_is_interrupted_does_not_put_off_its_limit() {
 fn interrupted_reads_after_a_failed_write_are_no_silence_and_have_an_end() {
     let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
     p.script.0.lock().unwrap().breaks = Some(Vec::new());
-    assert!(p.turn());
+    assert!(!p.turn() && !p.done);
     p.interrupt([PUMP_STEPS_PER_POLL / 2, 0, 0, 0]);
     p.push(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n");
     p.run();
     assert_eq!(call.answer().unwrap().0.status.as_u16(), 413);
 
-    // HTTP/2 writes at once. The first read is before the write that fails, and the
-    // others count over both polls.
     let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
     p.script.0.lock().unwrap().breaks = Some(Vec::new());
-    let early = PUMP_STEPS_PER_POLL / 2;
-    p.interrupt([early, 0, 0, 0]);
-    assert!(p.turn());
-    assert!(p.script.0.lock().unwrap().broke);
-    assert_eq!(p.interrupted()[0], early);
     p.interrupt([usize::MAX, 0, 0, 0]);
+    for _ in 0..3 {
+        assert!(p.turn());
+        assert_eq!(p.interrupted()[0], PUMP_STEPS_PER_POLL);
+    }
+    assert!(p.script.0.lock().unwrap().broke);
+    p.script.0.lock().unwrap().now += LAST_ANSWER_TIME;
+    p.turn();
+    assert_eq!(p.interrupted()[0], PUMP_STEPS_PER_POLL);
+    assert_eq!(call.refusal(), ErrorKind::Transport);
     p.run();
     assert!(p.done);
-    assert_eq!(p.interrupted()[0], PUMP_STEPS_PER_POLL - (early - 1));
-    assert_eq!(call.refusal(), ErrorKind::Transport);
 }

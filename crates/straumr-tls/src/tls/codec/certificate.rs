@@ -2,7 +2,9 @@
 
 use super::handshake::{encode_extensions, encode_handshake, hs_type};
 use super::{Cursor, Error, RawExtension, parse_extensions, with_len_u24};
-use crate::tls::pki::{CertificateReason, MAX_CERTIFICATE_ENTRIES, PathLimit};
+use crate::tls::pki::{
+    CertificateReason, MAX_CERTIFICATE_ENTRIES, PathLimit, check_certificate_size,
+};
 use crate::tls::{FormRule, HandshakeField, HandshakeMessage, ProtocolFault};
 use alloc::vec::Vec;
 
@@ -83,6 +85,8 @@ impl<'a> CertificateList<'a> {
             if der.is_empty() {
                 return Err(certificates.breaks(FormRule::EmptyEntry));
             }
+            // Not every kind of trust comes to the limits of a path, and all read the leaf.
+            check_certificate_size(entries.len(), der)?;
             let extensions = match format {
                 CertificateFormat::Tls12 => Vec::new(),
                 CertificateFormat::Tls13Server => {
@@ -122,6 +126,7 @@ mod tests {
     use crate::tls::{
         FormRule as R, HandshakeField as F, HandshakeMessage as M, ProtocolFault as P,
     };
+    use alloc::vec::Vec;
 
     #[test]
     fn only_tls13_frames_context_and_entry_extensions() {
@@ -178,6 +183,24 @@ mod tests {
                     decode(&[1, 1, 0, 0, 0]),
                     Err(P::RequestContext(M::Certificate).into())
                 );
+            }
+        }
+    }
+
+    /// Before anything reads it, whoever is trusted. The entries around it are fine.
+    #[test]
+    fn a_certificate_has_its_limit_in_the_list() {
+        use crate::tls::Error;
+        use crate::tls::pki::{CertificateReason, Fault, PathLimit};
+        let most = crate::x509::limits::VERIFY_LIMITS.certificate_bytes;
+        for format in [Tls12, Tls13Server, Tls13Client] {
+            for (len, fits) in [(most, true), (most + 1, false)] {
+                let chain = [alloc::vec![1], alloc::vec![2; len], alloc::vec![3]];
+                let message = CertificateList::encode(&chain, format, |_| Vec::new());
+                let list = CertificateList::decode(&message[4..], format).map(|list| list.len());
+                let reason = CertificateReason::Limit(PathLimit::CertificateBytes);
+                let over = Error::from(Fault::at(reason, 1));
+                assert_eq!(list, if fits { Ok(3) } else { Err(over) });
             }
         }
     }

@@ -1007,7 +1007,7 @@ fn the_exact_terms_of_each_server_profile() {
         ours.read_tls(&connection.write_tls());
         ours.process_new_packets().unwrap();
         // An empty context, and the length of the extensions.
-        let request = &ours.certificate_request;
+        let request = ours.certificate_request();
         let length = usize::from(u16::from_be_bytes([request[1], request[2]]));
         assert_eq!((request[0], length), (0, request.len() - 3));
         let lists = codec::parse_extensions(&request[3..], Message::CertificateRequest).unwrap();

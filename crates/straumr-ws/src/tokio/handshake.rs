@@ -5,7 +5,7 @@ use straumr_time::{Cutoff, over};
 
 /// A stream that is polled waits with `Pending`. What it calls a timeout itself
 /// is its end, and not that of the deadline of the opening.
-struct TokioIo<'a, S>(&'a mut S, &'a Cutoff);
+struct TokioIo<'a, S>(&'a mut S, Cutoff);
 
 impl<S: AsyncRead + AsyncWrite + Unpin> OpeningIo for TokioIo<'_, S> {
     fn poll_read(&mut self, cx: &mut Context<'_>, chunk: &mut [u8]) -> Poll<io::Result<usize>> {
@@ -23,11 +23,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> OpeningIo for TokioIo<'_, S> {
     }
 
     fn cutoff(&self) -> Option<&Cutoff> {
-        Some(self.1)
+        Some(&self.1)
     }
 
-    fn on_tokio(&self) -> bool {
-        true
+    fn cap(&mut self, time: Duration) -> Option<Cutoff> {
+        self.1 = self.1.within(time);
+        Some(self.1.clone())
     }
 }
 
@@ -142,30 +143,22 @@ pub async fn accept_until<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let late = || io::Error::from(io::ErrorKind::TimedOut);
     let connection = straumr_diagnostics::next_connection_id();
     // Only this race decides what the caller hears. A refusal that came out of it stands,
     // whatever becomes of the time after that.
     let opened = {
-        let mut io = TokioIo(&mut stream, deadline);
+        let mut io = TokioIo(&mut stream, deadline.clone());
         let opening = pin!(opening::accept(&mut io, policy, connection));
-        deadline.race(opening, Unopened::Failed(late())).await
+        deadline
+            .race(opening, Unopened::Failed(io::ErrorKind::TimedOut.into()))
+            .await
     };
     let accepted = match opened {
         Ok(accepted) => accepted,
         Err(Unopened::Failed(error)) => return Err(error.into()),
         Err(Unopened::Refused(refused, response)) => {
-            let mut io = TokioIo(&mut stream, deadline);
-            let sent = deadline.race(opening::send(&mut io, &response), late());
-            if opening::told(&sent.await, connection) {
-                let end = deadline.within(crate::tuning::GOODBYE_TIME);
-                let mut io = TokioIo(&mut stream, &end);
-                let goodbye = async {
-                    opening::goodbye(&mut io).await;
-                    Ok(())
-                };
-                let _late: Result<(), ()> = end.race(goodbye, ()).await;
-            }
+            let mut io = TokioIo(&mut stream, deadline.clone());
+            opening::refuse(&mut io, &response, connection).await;
             return Err(Error::Request(refused));
         }
     };
@@ -190,7 +183,8 @@ fn by_default() -> Cutoff {
 /// # Errors
 ///
 /// [`Error::Io`], which [is a timeout](Error::is_timeout) once the time is over, [`Error::Refused`], [`Error::Response`], [`Error::Config`] or
-/// [`Error::Protocol`] if the random source fails.
+/// [`Error::Protocol`] if the random source fails. If the request cannot be written, the server has
+/// up to a second to say why, and its refusal is the error then.
 ///
 /// # Examples
 ///
@@ -236,8 +230,8 @@ async fn connect_on<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let (connection, protocol) =
-        opening::connect(&mut TokioIo(&mut stream, deadline), host, path, handshake).await?;
+    let mut io = TokioIo(&mut stream, deadline.clone());
+    let (connection, protocol) = opening::connect(&mut io, host, path, handshake).await?;
     let ws =
         WebSocket::from_upgraded_with_clock(stream, &[], connection, Arc::clone(deadline.clock()));
     Ok((ws, protocol))

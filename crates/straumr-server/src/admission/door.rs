@@ -1,0 +1,352 @@
+//! What becomes of every peer that connects, for every driver. A driver tells what its listeners
+//! have given, and does what comes of that: it starts a connection, waits, or closes. It accepts,
+//! waits and starts by its own means, and decides nothing.
+use super::{
+    AcceptBackoff, AdmissionQueue,
+    hall::{Driver, Hall, Seat},
+};
+use crate::{
+    Admission, EventSink, ListenerError, ListenerEvent, Peer, Streak,
+    events::{Failing, next_connection_id},
+    time::Deadline,
+};
+use std::{
+    io,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use straumr_base::panics::contain;
+
+/// Where a connection came from.
+pub(crate) struct Origin {
+    /// Its number, which need not be its place among those of the server.
+    pub listener: usize,
+    pub peer: Peer,
+    pub start: Instant,
+}
+
+/// A peer that has connected.
+pub(crate) struct Arrival<S> {
+    pub id: u64,
+    pub socket: S,
+    pub origin: Origin,
+}
+
+/// One that is to be served, for as long as the seat is there.
+pub(crate) struct Admitted<S, D: Driver> {
+    pub arrival: Arrival<S>,
+    pub seat: Seat<D>,
+}
+
+/// What a driver has to do.
+pub(crate) enum Step<S, D: Driver> {
+    Admit(Admitted<S, D>),
+    Wait(Wait),
+    /// Nobody comes any more.
+    Close,
+}
+
+/// Until one of the [listeners](Door::open) has something, there is a
+/// [`Change`](super::Change), or one of these times comes. It does no harm to ask again earlier.
+pub(crate) struct Wait {
+    /// By the clock of the server.
+    pub until: Deadline,
+    /// By the time of the system: what it had run out of comes back by its own.
+    pub retry: Option<Instant>,
+    /// The time of the system that this was found at. The listeners that are left out of it are
+    /// those that `retry` is for.
+    pub now: Instant,
+}
+
+struct Listener<L> {
+    socket: L,
+    retry: AcceptBackoff,
+    accepts: Failing,
+}
+
+/// A peer that nothing is decided of yet.
+struct Fresh<S> {
+    id: u64,
+    socket: S,
+    listener: usize,
+    peer: Peer,
+}
+
+pub(crate) struct Door<L, S, D: Driver> {
+    hall: Arc<Hall<D>>,
+    sink: EventSink,
+    limit: usize,
+    accept_retry: Duration,
+    /// The number of the first listener.
+    first: usize,
+    /// None for one that failed for good. It keeps its index.
+    listeners: Vec<Option<Listener<L>>>,
+    /// Whose turn it is.
+    cursor: usize,
+    queue: AdmissionQueue<Arrival<S>>,
+    /// Here while clocks and observers run, which can panic. Every peer that has come is let in
+    /// or counted as rejected.
+    fresh: Option<Fresh<S>>,
+    /// The last listener has failed with this.
+    failed: Option<io::Error>,
+    /// How a connection is reached by its socket.
+    holder: fn(&S) -> D::Holder,
+}
+
+impl<L, S, D: Driver> Door<L, S, D> {
+    pub fn new(
+        (hall, sink): (Arc<Hall<D>>, EventSink),
+        admission: Admission,
+        connection_timeout: Duration,
+        (first, listeners): (usize, Vec<L>),
+        holder: fn(&S) -> D::Holder,
+    ) -> Self {
+        let listeners = listeners.into_iter().map(|socket| {
+            Some(Listener {
+                socket,
+                retry: AcceptBackoff::default(),
+                accepts: Failing::default(),
+            })
+        });
+        Self {
+            hall,
+            sink,
+            limit: admission.max_connections,
+            accept_retry: admission.accept_retry,
+            first,
+            listeners: listeners.collect(),
+            cursor: 0,
+            queue: AdmissionQueue::new(admission, connection_timeout),
+            fresh: None,
+            failed: None,
+            holder,
+        }
+    }
+
+    /// The listeners to try, in turn behind the last one that gave something, and by what index to name them in
+    /// [`accepted`](Self::accepted). `now` is that of the [`Wait`].
+    pub fn open(&self, now: Instant) -> impl Iterator<Item = (usize, &L)> {
+        let (before, from) = self.listeners.split_at(self.cursor);
+        let from = from.iter().enumerate();
+        let from = from.map(|(index, listener)| (self.cursor + index, listener));
+        let in_turn = from.chain(before.iter().enumerate());
+        in_turn.filter_map(move |(index, listener)| {
+            let listener = listener.as_ref()?;
+            let tries = listener.retry.until(now).is_none();
+            tries.then_some((index, &listener.socket))
+        })
+    }
+
+    /// A listener has given a peer, or has failed to. Whom to let in after that, which may be
+    /// one who has waited. Whoever has come is settled by then.
+    pub fn accepted(
+        &mut self,
+        index: usize,
+        result: io::Result<(S, Peer)>,
+    ) -> Option<Admitted<S, D>> {
+        // One peer from each in turn, so none starves another.
+        self.cursor = (index + 1) % self.listeners.len();
+        let number = self.first + index;
+        let Some(listener) = &mut self.listeners[index] else {
+            debug_assert!(false, "it was just tried");
+            return None;
+        };
+        let (socket, peer) = match result {
+            Ok(given) => given,
+            Err(error) if retryable_accept(&error) => {
+                // real-time: what the system had run out of comes back by its own.
+                listener.retry.fail(Instant::now(), self.accept_retry);
+                if listener.accepts.failed() {
+                    self.sink.emit(ListenerEvent::AcceptRetry {
+                        listener: number,
+                        error,
+                    });
+                }
+                return None;
+            }
+            Err(error) => {
+                self.retire(index, error);
+                return None;
+            }
+        };
+        listener.retry = AcceptBackoff::default();
+        let recovered = listener
+            .accepts
+            .succeeded(Streak::Accept { listener: number });
+        self.fresh = Some(Fresh {
+            id: next_connection_id(),
+            socket,
+            listener: number,
+            peer,
+        });
+        // The peer has been here since before the report, however long that takes.
+        let start = self.hall.now();
+        if let Some(event) = recovered {
+            self.sink.emit(event);
+        }
+        self.settle(Some(start)).0
+    }
+
+    /// One broken socket does not take down the others. The event says that it is gone.
+    fn retire(&mut self, index: usize, error: io::Error) {
+        let (listener, kind) = (self.first + index, error.kind());
+        // Closed before the report. A test on Linux forces EINVAL by shutting down a clone, which
+        // itself stops connects even if the server keeps its descriptor, so a refused connect
+        // alone cannot test this drop.
+        self.listeners[index] = None;
+        if self.listeners.iter().all(Option::is_none) {
+            self.failed = Some(ListenerError::wrap(listener, "accept", error));
+        }
+        self.sink
+            .emit(ListenerEvent::AcceptFailed { listener, kind });
+    }
+
+    /// The last listener has failed. There is nothing more to do but to [close](Self::close).
+    #[cfg(all(feature = "web", feature = "tokio"))]
+    pub fn has_failed(&self) -> bool {
+        self.failed.is_some()
+    }
+
+    /// What to do now. The stop comes first, and then those that wait.
+    pub fn next(&mut self) -> Step<S, D> {
+        if self.failed.is_some() || self.hall.lock().stopped() {
+            return Step::Close;
+        }
+        let (admitted, now) = self.settle(None);
+        if let Some(admitted) = admitted {
+            return Step::Admit(admitted);
+        }
+        // Nobody goes for a peer whose time is up by the same clock.
+        let (victims, next) = self.hall.evict(self.queue.demand(), self.limit, now);
+        self.sink.evicted(&victims);
+        // real-time: as `Wait::now` says.
+        let now = Instant::now();
+        let listeners = self.listeners.iter().flatten();
+        Step::Wait(Wait {
+            until: self.queue.next_deadline().min(next),
+            retry: listeners.filter_map(|l| l.retry.until(now)).min(),
+            now,
+        })
+    }
+
+    /// The end of the wait of whoever waits longest.
+    pub fn next_deadline(&self) -> Deadline {
+        self.queue.next_deadline()
+    }
+
+    /// The one decision on who gets a place: whoever has waited longest, and only if nobody waits
+    /// a fresh one, if there is one that came at `start`. Otherwise that one waits, or is rejected. With it the
+    /// time that nobody who still waits has run out of.
+    fn settle(&mut self, start: Option<Instant>) -> (Option<Admitted<S, D>>, Instant) {
+        // Counted first: that may wait for a lock, and nobody whose time is up meanwhile may be
+        // let in. Only this gives places away. Others only make room.
+        let mut free = self.hall.free(self.limit);
+        let Self {
+            queue, hall, sink, ..
+        } = self;
+        let now = loop {
+            let now = queue.expire(|| hall.now(), |peer| reject(sink, &peer));
+            if free > 0 {
+                break now;
+            }
+            // Clocks and reports take their time, and a place may have come free meanwhile.
+            free = hall.free(self.limit);
+            if free == 0 {
+                break now;
+            }
+        };
+        let mut admitted = None;
+        if free > 0 {
+            if let Some(first) = self.queue.pop() {
+                admitted = self.enter(first, now);
+            } else if let Some(fresh) = self.take_fresh(start) {
+                return (self.enter(fresh, now), now);
+            }
+        }
+        if let Some(fresh) = self.take_fresh(start)
+            && let Err(fresh) = self.queue.push(fresh.origin.start, now, fresh)
+        {
+            reject(&self.sink, &fresh);
+        }
+        (admitted, now)
+    }
+
+    fn take_fresh(&mut self, start: Option<Instant>) -> Option<Arrival<S>> {
+        let start = start?;
+        self.fresh.take().map(|fresh| Arrival {
+            id: fresh.id,
+            socket: fresh.socket,
+            origin: Origin {
+                listener: fresh.listener,
+                peer: fresh.peer,
+                start,
+            },
+        })
+    }
+
+    /// None if the server has been stopped meanwhile.
+    fn enter(&self, arrival: Arrival<S>, now: Instant) -> Option<Admitted<S, D>> {
+        let (id, listener) = (arrival.id, arrival.origin.listener);
+        let holder = (self.holder)(&arrival.socket);
+        let Some(seat) = self.hall.enter((id, listener), now, holder) else {
+            reject(&self.sink, &arrival);
+            return None;
+        };
+        self.sink.accepted(id, listener);
+        Some(Admitted { arrival, seat })
+    }
+
+    /// Close the listeners, and turn away whoever waits. The error of the last listener if that
+    /// had failed, also if a stop came before anybody has looked.
+    pub fn close(mut self) -> io::Result<()> {
+        // Or the system goes on connecting peers for all of the drain time, whom nobody will ever
+        // answer, and a successor cannot have the address.
+        self.listeners.clear();
+        // One at a time: if telling of one panics, the others are still there for the drop.
+        while let Some(peer) = self.queue.pop() {
+            reject(&self.sink, &peer);
+        }
+        self.failed.take().map_or(Ok(()), Err)
+    }
+}
+
+/// Whoever runs the server was dropped, or has panicked.
+impl<L, S, D: Driver> Drop for Door<L, S, D> {
+    fn drop(&mut self) {
+        // The path of one can have something to report.
+        for listener in self.listeners.drain(..) {
+            contain(|| drop(listener));
+        }
+        while let Some(peer) = self.queue.pop() {
+            contain(|| reject(&self.sink, &peer));
+        }
+        if let Some(fresh) = self.fresh.take() {
+            contain(|| self.sink.reject(fresh.id, fresh.peer, fresh.listener));
+        }
+    }
+}
+
+fn reject<S>(sink: &EventSink, peer: &Arrival<S>) {
+    sink.reject(peer.id, peer.origin.peer, peer.origin.listener);
+}
+
+pub(super) fn retryable_accept(error: &io::Error) -> bool {
+    // Only a listener that is broken itself is retired. Unknown errors can concern a single
+    // peer (including firewall refusals) or transient resource pressure.
+    #[cfg(unix)]
+    {
+        use rustix::io::Errno;
+        !matches!(
+            Errno::from_io_error(error),
+            Some(Errno::BADF | Errno::INVAL | Errno::NOTSOCK)
+        )
+    }
+    #[cfg(windows)]
+    {
+        // WSAEINVAL (socket is not listening), WSAENOTSOCK (invalid socket).
+        !matches!(error.raw_os_error(), Some(10022 | 10038))
+    }
+}
+
+#[cfg(test)]
+mod tests;

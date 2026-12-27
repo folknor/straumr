@@ -113,7 +113,7 @@ fn start(kind: Kind, acceptor: Acceptor, clock: Option<Arc<dyn Clock>>) -> Serve
             let server = blocking::Server::from_listener(secure, config).unwrap();
             let server = server.with_tls(acceptor).with_listener(FIRST);
             let stop = server.shutdown_handle();
-            let number = stop.server();
+            let number = stop.stats().server();
             let serve = move || {
                 let left = server.serve(|_| -> Answer {
                     Decision::Respond(Response::new(FinalStatus::NO_CONTENT))
@@ -131,7 +131,7 @@ fn start(kind: Kind, acceptor: Acceptor, clock: Option<Arc<dyn Clock>>) -> Serve
             server.config.transport.clocks.monotonic = clock;
             server.admission.handshake_timeout = BEYOND;
             let running = Running::serving(on_secure, server);
-            let number = running.stop.server();
+            let number = running.stop.stats().server();
             served(number, Some(on_plain), running.any())
         }
         Kind::Tokio | Kind::Mixed | Kind::Hook => {
@@ -139,7 +139,7 @@ fn start(kind: Kind, acceptor: Acceptor, clock: Option<Arc<dyn Clock>>) -> Serve
             server.listener = FIRST;
             server.config.transport.clocks.monotonic = clock;
             server.admission.handshake_timeout = BEYOND;
-            let number = server.admission_stats().server();
+            let number = server.stats().server();
             let running = Running::on_runtime(on_secure, move |stop| async move {
                 let [plain, secure] = [plain, secure].map(support::on_tokio);
                 match kind {

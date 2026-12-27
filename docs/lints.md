@@ -112,12 +112,42 @@ serves the whole process, and `TokioClock`.
 A test moves `HandClock` of `straumr-test-support` by hand. `test-clock-owner` finds any other clock in a
 test, and a comment `// own clock:` on the line above says what `HandClock` cannot do there.
 
+A test that sleeps to show that something does not happen passes by mistake on a slow machine, and one that
+sleeps so that something gets somewhere first can fail there. So a test moves its clock, or waits for a count,
+a message or an answer: a peer of its own can say what it has got and hold its answer back.
+`eventually` of `straumr-test-support` looks again and again, and so does `eventually_async` on a runtime.
+
+On a Tokio runtime whose time stands still, with everything in memory, time passes only once no task can go
+on. `paused` of `straumr-test-support` has what such a test needs: `pass` lets time pass, `within` limits work,
+`settle` returns when nobody can go on, and `run` makes the runtime and guards it from outside, in real time.
+The first three panic where the time runs. Tokio's own `sleep` and `timeout` in a test are therefore real
+ones. Measure with Tokio's `Instant` there: the system's does not go along when the time is moved.
+
+Tokio's `timeout` polls the work once more when the time is up. Work that was ready and that nobody woke passes
+then, so such a limit shows no wake that is lost. `within` does not do that: the work is polled `when_woken`,
+which `straumr-test-support` also has by itself for any other runtime. The branches of a `join!` share a waker, so each
+whose wakes are the point needs a `when_woken` of its own.
+
+`tests-no-sleep` and `unit-tests-no-sleep` find every sleep in the integration and the unit tests, and in the
+crates that are only for tests. `tests-no-own-wait` finds a `recv_timeout`, a `park_timeout` or a `timeout` that has
+a time of its own, which is a sleep under another name. What nothing tells of, as that the system has handed on bytes
+or that a thread waits at a socket, says so in a comment `// real-time:` on the line above. On a slow
+machine such a test should rather prove less than fail. The comment is no leave to choose another guard against hanging.
+The rules know the usual spellings and a sleep that is imported under another name, not one that is passed on in
+a variable.
+
+In `straumr-sftp` the [bans of clippy](#options-of-connected-sockets) take the place of the two rules on sleeps. They go by the path of
+the function, whatever its name in the file, but see only what is compiled on the host. Each sleep there has an
+expectation of its own with the reason, and `sftp-bans-have-no-module-wide-exception` finds one that
+covers a module or a whole test.
+
 A test that only waits so as not to hang waits for `patience()`, which
 [a variable](test-environment.md) sets for all of them. A limit under test, or one that must never be reached
 beside it, is a number of its own, under a name that says what it is: were it to follow the variable, a
 slow machine would test something else. `test-patience-owner` knows such waits by the names they had
-before, and by a `recv_timeout` with a number of seconds. The crates that `straumr-test-support` itself
-needs keep their own and say so with `// own patience:`.
+before. The crates that `straumr-test-support` itself needs have a `PATIENCE` of their own, which
+`tests-no-own-wait` lets pass and whose definition says `// own patience:`. The tests of the server also have `PROMPT`, and
+`test-prompt-owner` keeps that name to them.
 
 ## Times that can be off
 
@@ -166,8 +196,10 @@ asks `straumr_base::nothing_locked()` first, unless one of these does so already
   cause of somebody else's.
 - `report!` and `emit` of `straumr-diagnostics` ask even if no observer is set, or the events are
   gathered to be told later. So no event is reported with a lock held.
-- The timers of `straumr-time` ask before they call a clock. A clock that is called directly has
-  nobody to ask for it.
+- The timers of `straumr-time` and its functions `now`, `unix`, `keeps_system_time` and `sleep_until`
+  ask before calling an application's clock. Use those functions for direct calls. The text rule
+  `checked-clock` looks for bare calls by name, except for known receivers with methods of the
+  same name and the system clock. Poll and drop a sleep with no lock held as well.
 
 A lock that is held for code of others on purpose, or that nobody ever locks, stays a plain one, with a
 comment `// unranked:` above that says why. The initialiser of a `OnceLock` or `LazyLock` is not

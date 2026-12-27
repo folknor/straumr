@@ -1509,7 +1509,7 @@ pub(crate) async fn drive<W: Wire>(
 ) -> Result<Option<(W, Vec<u8>, W::Handoff)>, Failed> {
     info.clocks = cfg.transport.clocks.clone();
     let clock = cfg.transport.clocks.clock();
-    let since = clock.now();
+    let since = straumr_time::now(clock.as_ref());
     let http2 = cfg.http2.filter(|_| w.multiplexes());
     #[cfg(feature = "tls")]
     let (encrypted, chosen) = {

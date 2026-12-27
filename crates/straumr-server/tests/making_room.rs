@@ -3,17 +3,18 @@
 #![cfg(all(feature = "web", feature = "tls", feature = "tokio"))]
 use std::{
     io::Write,
-    sync::mpsc,
+    sync::{Arc, Mutex, mpsc},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use straumr_server::{
-    Admission, BodyError, BodyLimit, FinalStatus, ListenerEvent, Method, Response, TransportConfig,
+    Admission, BodyError, BodyLimit, FinalStatus, ListenerEvent, Method, Response, ServerStats,
+    TransportConfig,
     blocking::{self, Decision},
     tls::{Acceptor, Identity},
     web::{self, App, runtime},
 };
-use straumr_test_support::{Peer, SkewedClock, patience};
+use straumr_test_support::{HandClock, Peer, SkewedClock, eventually, patience};
 use straumr_tls::{
     TlsStream,
     tls::{ClientPolicy, Connection},
@@ -23,8 +24,9 @@ mod support;
 use support::{AnyStop, BEYOND, Running, Stream, until_over, without_the_end};
 
 const GRACE: Duration = Duration::from_millis(500);
-/// How long the handler of `/slow` takes.
-const SLOW: Duration = Duration::from_millis(900);
+/// How long somebody waits for a place at most. Nothing else here takes as long, so whoever
+/// waits for that waits for no grace.
+const QUEUE: Duration = Duration::from_secs(1000);
 const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
 const LAST: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
 const PART: &[u8] = b"GET / HTTP/1.1\r\nHo";
@@ -49,16 +51,25 @@ fn everywhere(test: impl Fn(Kind, bool) + Sync) {
 }
 
 /// What the handler of `/watch` was told, to see a server stop.
-static WATCHED: std::sync::Mutex<Option<web::ContextInfo>> = std::sync::Mutex::new(None);
+static WATCHED: Mutex<Option<web::ContextInfo>> = Mutex::new(None);
 
 struct Served {
     identity: Option<Identity>,
-    events: std::sync::Mutex<mpsc::Receiver<ListenerEvent>>,
+    events: Mutex<mpsc::Receiver<ListenerEvent>>,
+    stats: ServerStats,
     running: Running<AnyStop>,
+    /// The handler of `/slow` says when it runs, and returns once it is told to.
+    entered: Mutex<mpsc::Receiver<()>>,
+    release: mpsc::Sender<()>,
 }
 
-fn start(kind: Kind, tls: bool, admission: Admission) -> Served {
-    start_with(kind, tls, admission, |_| {})
+/// By a clock that nobody else moves.
+fn start(kind: Kind, tls: bool, admission: Admission) -> (Served, Arc<HandClock>) {
+    let clock = HandClock::new();
+    let server = start_with(kind, tls, admission, |transport| {
+        transport.clocks.monotonic = Some(clock.handle());
+    });
+    (server, clock)
 }
 fn start_with(
     kind: Kind,
@@ -71,6 +82,14 @@ fn start_with(
     let (listener, addr) = support::loopback();
     let (tx, events) = mpsc::sync_channel(64);
     let answer = || Response::text(FinalStatus::OK, "done");
+    let (enter, entered) = mpsc::channel();
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = Arc::new(Mutex::new(gate));
+    let hold = move || {
+        enter.send(()).unwrap();
+        gate.lock().unwrap().recv_timeout(patience()).unwrap();
+    };
+    let held = hold.clone();
     let mut app = App::default();
     app.blocking_route(Method::GET, "/", BodyLimit(0), move |_| answer());
     app.blocking_route(Method::GET, "/watch", BodyLimit(0), move |req| {
@@ -78,9 +97,10 @@ fn start_with(
         answer()
     });
     app.blocking_route(Method::GET, "/slow", BodyLimit(0), move |_| {
-        thread::sleep(SLOW);
+        held();
         answer()
     });
+    let stats;
     let running = match kind {
         Kind::Blocking => {
             let mut config = blocking::Config {
@@ -99,10 +119,11 @@ fn start_with(
                 server = server.with_tls(acceptor);
             }
             let stop = server.shutdown_handle();
+            stats = stop.stats();
             let serve = move || {
                 let served = server.serve(move |head| -> Answer {
                     if head.target() == "/slow" {
-                        thread::sleep(SLOW);
+                        hold();
                     }
                     Decision::Respond(answer())
                 });
@@ -119,12 +140,14 @@ fn start_with(
             .with_events(tx);
             server.admission = admission;
             set(&mut server.config.transport);
+            stats = server.shutdown_handle().stats();
             Running::serving(addr, server).any()
         }
         Kind::Tokio => {
             let mut server = runtime::Server::new(app).with_events(tx);
             server.admission = admission;
             set(&mut server.config.transport);
+            stats = server.stats();
             Running::on_runtime(addr, |stopped| async move {
                 let listener = support::on_tokio(listener);
                 match acceptor {
@@ -137,8 +160,11 @@ fn start_with(
     };
     Served {
         identity,
-        events: std::sync::Mutex::new(events),
+        events: Mutex::new(events),
+        stats,
         running,
+        entered: Mutex::new(entered),
+        release,
     }
 }
 
@@ -205,7 +231,7 @@ fn full(places: usize, head_grace: Duration) -> Admission {
         max_connections: places,
         max_pending: 4,
         // None of these may be what ends anything here.
-        admission_timeout: BEYOND,
+        admission_timeout: QUEUE,
         handshake_timeout: BEYOND,
         head_grace,
         ..Admission::default()
@@ -239,8 +265,8 @@ fn a_peer_that_sends_no_request_makes_room() {
             ] {
                 scope.spawn(move || {
                     let at = format!("{kind:?} tls={tls} {late:?}");
-                    let server = start(kind, tls, full(1, GRACE));
-                    let mut since = Instant::now();
+                    let (server, clock) = start(kind, tls, full(1, GRACE));
+                    let mut left = GRACE;
                     let mut old: Box<dyn Stream> = match late {
                         Late::Silent => Box::new(server.tcp()),
                         Late::First => {
@@ -252,24 +278,37 @@ fn a_peer_that_sends_no_request_makes_room() {
                         Late::Ready(start) => {
                             let mut client = server.client();
                             client.write_all(start).unwrap();
+                            if tls {
+                                // It has shaken hands, so its grace has begun, without anybody
+                                // who waits.
+                                left = GRACE / 2;
+                                clock.advance(GRACE - left);
+                            }
                             client
                         }
                         Late::Second => {
                             let mut client = server.client();
                             client.write_all(GET).unwrap();
                             answered(&mut *client);
-                            since = Instant::now();
+                            support::until_open(&server.stats, 1, 1);
+                            // The grace of the first is over, and says nothing of the second.
+                            clock.advance(GRACE);
                             client.write_all(PART).unwrap();
-                            // Until it is no longer idle.
-                            thread::sleep(GRACE / 2);
+                            // One that is still idle for the server would have to go at once.
+                            support::until_open(&server.stats, 1, 0);
+                            left = GRACE / 2;
+                            clock.advance(GRACE - left);
                             client
                         }
                     };
-                    let mut new = server.client();
+                    let new = server.tcp();
+                    eventually(&format!("{at}: the rest of the grace"), || {
+                        clock.waits(left)
+                    });
+                    clock.advance(left);
+                    let mut new = server.client_on(new);
                     new.write_all(LAST).unwrap();
                     served(&mut *new);
-                    let took = since.elapsed();
-                    assert!(took >= GRACE, "{at}: {took:?}");
                     gone(&mut *old);
                     // That is no failure of anybody's.
                     let events = server.finish();
@@ -285,13 +324,21 @@ fn a_peer_that_sends_no_request_makes_room() {
 #[test]
 fn a_request_on_its_way_is_waited_for() {
     everywhere(|kind, tls| {
-        let server = start(kind, tls, full(1, Admission::default().head_grace));
-        let peers = [(); 3].map(|()| server.tcp());
+        let mut admission = full(1, GRACE);
+        admission.max_pending = 3;
+        let (server, clock) = start(kind, tls, admission);
+        let [a, b, c] = [(); 3].map(|()| server.tcp());
+        // One has the place and somebody waits for it, and no request is there.
+        eventually("the grace", || clock.waits(GRACE));
+        clock.advance(GRACE / 2);
+        // Others come at a later moment, and nobody has to go for them either. With this one all
+        // places to wait are taken, so the next is turned away once the server has seen to all.
+        let peers = [a, b, c, server.tcp()];
+        gone(&mut server.tcp());
         thread::scope(|scope| {
             for peer in peers {
                 let server = &server;
                 scope.spawn(move || {
-                    thread::sleep(Duration::from_millis(200));
                     let mut client = server.client_on(peer);
                     client.write_all(LAST).unwrap();
                     served(&mut *client);
@@ -299,7 +346,10 @@ fn a_request_on_its_way_is_waited_for() {
             }
         });
         let events = server.finish();
-        assert!(events.is_empty(), "{kind:?} tls={tls}: {events:?}");
+        assert!(
+            matches!(events[..], [ListenerEvent::Rejected { total: 1, .. }]),
+            "{kind:?} tls={tls}: {events:?}"
+        );
     });
 }
 
@@ -308,15 +358,17 @@ fn a_request_on_its_way_is_waited_for() {
 #[test]
 fn an_idle_connection_goes_before_a_late_one() {
     everywhere(|kind, tls| {
-        let server = start(kind, tls, full(2, GRACE));
+        let (server, clock) = start(kind, tls, full(2, GRACE));
         let mut late = server.client();
         late.write_all(PART).unwrap();
-        thread::sleep(GRACE + GRACE / 2);
         let mut idle = server.client();
         idle.write_all(GET).unwrap();
         answered(&mut *idle);
-        // The answer is there before the server waits for more.
-        thread::sleep(GRACE / 2);
+        // The answer is there before the server waits for more, and until then the late one
+        // would have to go.
+        support::until_open(&server.stats, 2, 1);
+        // That one came before this, so it has its place, and here its grace ends.
+        clock.advance(GRACE * 2);
 
         let mut new = server.client();
         new.write_all(LAST).unwrap();
@@ -329,29 +381,34 @@ fn an_idle_connection_goes_before_a_late_one() {
     });
 }
 
-/// A request that the application has is never given up for another.
+/// A request that the application has is never given up for another, whether its grace is
+/// over before the other comes or not.
 #[test]
 fn a_request_in_progress_keeps_its_place() {
     everywhere(|kind, tls| {
-        let server = start(kind, tls, full(1, GRACE));
-        let start = Instant::now();
-        let mut busy = server.client();
-        busy.write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            .unwrap();
-        thread::scope(|scope| {
-            scope.spawn(|| {
-                thread::sleep(GRACE / 4);
-                let mut new = server.client();
-                new.write_all(LAST).unwrap();
-                served(&mut *new);
-                assert!(start.elapsed() >= SLOW, "{kind:?} tls={tls}");
-            });
+        for late in [false, true] {
+            let (server, clock) = start(kind, tls, full(1, GRACE));
+            let mut busy = server.client();
+            busy.write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            let entered = server.entered.lock().unwrap().recv_timeout(patience());
+            entered.unwrap();
+            if late {
+                clock.advance(GRACE * 2);
+            }
+            let new = server.tcp();
+            // For as long as it may, and for the end of no grace.
+            eventually("the other to wait", || clock.waits(QUEUE));
+            server.release.send(()).unwrap();
             answered(&mut *busy);
-        });
-        // It was idle after that, and had to go.
-        gone(&mut *busy);
-        let events = server.finish();
-        assert_eq!(evicted(&events), 1, "{kind:?} tls={tls}");
+            let mut new = server.client_on(new);
+            new.write_all(LAST).unwrap();
+            served(&mut *new);
+            // It was idle after its answer, and had to go.
+            gone(&mut *busy);
+            let events = server.finish();
+            assert_eq!(evicted(&events), 1, "{kind:?} tls={tls} late={late}");
+        }
     });
 }
 
@@ -423,11 +480,21 @@ fn making_room_can_be_turned_off() {
             if !queue {
                 admission.max_pending = 0;
             }
-            let server = start(kind, tls, admission);
+            let (server, clock) = start(kind, tls, admission);
             let mut old = server.client();
+            if !queue {
+                // So that it has its place, and has had it for long.
+                old.write_all(GET).unwrap();
+                answered(&mut *old);
+                clock.advance(GRACE);
+            }
             old.write_all(PART).unwrap();
-            thread::sleep(GRACE / 5);
-            gone(&mut server.tcp());
+            let mut new = server.tcp();
+            if queue {
+                eventually("the other to wait", || clock.waits(GRACE));
+                clock.advance(GRACE);
+            }
+            gone(&mut new);
             old.write_all(REST).unwrap();
             served(&mut *old);
             let events = server.finish();
@@ -484,7 +551,8 @@ fn a_stop_that_is_noticed_late_is_no_failure() {
                         client
                     })
                     .collect();
-                // Until the server waits for the rest.
+                // Nothing tells of empty lines, or of a first head that is not whole.
+                // real-time: until the server has all of that. The end is the same if not.
                 thread::sleep(Duration::from_millis(100));
                 let events = server.finish();
                 assert!(

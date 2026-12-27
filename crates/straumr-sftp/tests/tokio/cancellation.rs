@@ -3,13 +3,15 @@ use super::*;
 /// Poll `future` until it has been pending `times` times, then drop it.
 /// Returns its output if it ended before that.
 async fn drop_after<T>(times: usize, future: impl Future<Output = T>) -> Option<T> {
-    let mut future = Box::pin(future);
+    let mut future = std::pin::pin!(future);
     for _ in 0..times {
-        let polled = std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await;
-        if let Poll::Ready(value) = polled {
+        if let Poll::Ready(value) = once(future.as_mut()).await {
             return Some(value);
         }
-        // Let the runtime and the server move.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the server is a process, and nothing tells how far it has come"
+        )]
         tokio::time::sleep(Duration::from_micros(200)).await;
     }
     None
@@ -163,44 +165,153 @@ fn a_rename_outlives_the_future_that_asked_for_it() {
     }
 }
 
+/// The server's end of a session, for a test that does one thing after the other.
+struct Wire {
+    requests: DuplexStream,
+    replies: DuplexStream,
+    /// The start of a request whose rest is still to come.
+    begun: Vec<u8>,
+    /// The kinds of all requests, in the order in which they came.
+    came: Vec<u8>,
+}
+
+impl Wire {
+    /// The pipe for the requests holds only so much.
+    async fn connected(room: usize) -> (Sftp, Self) {
+        let (write, mut requests) = tokio::io::duplex(room);
+        let (read, mut replies) = tokio::io::duplex(1000);
+        replies.write_all(&version(&[])).await.unwrap();
+        let mut init = [0; 9];
+        let (sftp, _) = tokio::join!(
+            Sftp::from_io(read, write, quick()),
+            requests.read_exact(&mut init)
+        );
+        let wire = Self {
+            requests,
+            replies,
+            begun: Vec::new(),
+            came: Vec::new(),
+        };
+        (sftp.unwrap(), wire)
+    }
+
+    /// Whatever of the next request is there.
+    async fn part(&mut self, most: usize) -> usize {
+        let mut part = vec![0; most];
+        let count = self.requests.read(&mut part).await.unwrap();
+        self.begun.extend_from_slice(&part[..count]);
+        count
+    }
+
+    /// The next request, or nothing if the client has hung up.
+    async fn next(&mut self) -> Option<common::Seen> {
+        loop {
+            let length = self.begun.first_chunk::<4>();
+            let whole = length.map_or(4, |length| 4 + u32::from_be_bytes(*length) as usize);
+            let missing = whole - self.begun.len();
+            if missing == 0 {
+                break;
+            }
+            if self.part(missing).await == 0 {
+                assert_eq!(self.begun, [], "the end of a request is missing");
+                return None;
+            }
+        }
+        let packet = std::mem::take(&mut self.begun);
+        let request = common::read_request(&mut packet.as_slice()).unwrap();
+        self.came.push(request.kind);
+        Some(request)
+    }
+
+    /// Returns once all of the answer is in the pipe.
+    async fn answer(&mut self, request: &common::Seen) {
+        let id = request.id;
+        let answer = match request.kind {
+            OPEN => handle(id, b"h"),
+            STAT => attrs(id, 1, 1),
+            _ => status(id, StatusCode::Ok.as_raw()),
+        };
+        self.replies.write_all(&answer).await.unwrap();
+    }
+}
+
+/// How far a close has come when its future is dropped.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+enum Came {
+    NeverPolled,
+    BehindAnotherRequest,
+    HalfWritten,
+    ToTheServer,
+    ToItsAnswer,
+}
+
 #[test]
 fn a_file_whose_close_is_dropped_is_closed_by_the_next_operation() {
-    // The close is dropped at each point, beginning with the wait for an
-    // earlier dropped request.
-    for times in 1..12 {
-        run(async {
-            let closes = Arc::new(AtomicUsize::new(0));
-            let count = Arc::clone(&closes);
-            let mut sftp = scripted(&[], move |r| {
-                if r.kind == CLOSE {
-                    count.fetch_add(1, Ordering::Relaxed);
+    // The length, the kind, the ID and a handle of one byte.
+    const CLOSE_BYTES: usize = 4 + 1 + 4 + (4 + 1);
+    for came in [
+        Came::NeverPolled,
+        Came::BehindAnotherRequest,
+        Came::HalfWritten,
+        Came::ToTheServer,
+        Came::ToItsAnswer,
+    ] {
+        paused::run(move || async move {
+            let (mut sftp, mut wire) = Wire::connected(CLOSE_BYTES - 1).await;
+            let (path, none) = (common::remote("/a"), Attrs::default());
+            let (file, ()) = tokio::join!(
+                sftp.open(path, straumr_sftp::OpenOptions::read(), &none),
+                async {
+                    let open = wire.next().await.unwrap();
+                    wire.answer(&open).await;
                 }
-                async move {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                    Some(match r.kind {
-                        OPEN => handle(r.id, b"h"),
-                        STAT => attrs(r.id, 1, 1),
-                        _ => status(r.id, StatusCode::Ok.as_raw()),
-                    })
-                }
-            })
-            .await;
-            let file = sftp
-                .open(
-                    common::remote("/a"),
-                    straumr_sftp::OpenOptions::read(),
-                    &Attrs::default(),
-                )
-                .await
-                .unwrap();
-            assert!(
-                drop_after(1, sftp.stat(common::remote("/b")))
-                    .await
-                    .is_none()
             );
-            drop_after(times, sftp.close_file(file)).await;
-            sftp.stat(common::remote("/c")).await.unwrap();
-            assert_eq!(closes.load(Ordering::Relaxed), 1, "dropped after {times}");
+            let earlier = tokio::select! {
+                biased;
+                result = sftp.stat(common::remote("/b")) => panic!("{result:?}"),
+                earlier = wire.next() => earlier.unwrap(),
+            };
+            let mut owed = Some(earlier);
+            let mut close = Box::pin(sftp.close_file(file.unwrap()));
+            if came >= Came::BehindAnotherRequest {
+                assert!(once(close.as_mut()).await.is_pending());
+            }
+            if came >= Came::HalfWritten {
+                wire.answer(&owed.take().unwrap()).await;
+                assert!(once(close.as_mut()).await.is_pending());
+            }
+            if came >= Came::ToTheServer {
+                let request = tokio::select! {
+                    biased;
+                    result = close.as_mut() => panic!("{result:?}"),
+                    request = wire.next() => request.unwrap(),
+                };
+                assert_eq!(request.kind, CLOSE);
+                owed = Some(request);
+            }
+            if came >= Came::ToItsAnswer {
+                wire.answer(&owed.take().unwrap()).await;
+            }
+            drop(close);
+            if came == Came::HalfWritten {
+                assert_eq!(wire.part(CLOSE_BYTES).await, CLOSE_BYTES - 1);
+                assert_eq!(wire.begun[4], CLOSE);
+            }
+            // To the end of the session, so that a second close cannot come later.
+            let client = async {
+                sftp.stat(common::remote("/c")).await.unwrap();
+                sftp.close().await.unwrap();
+            };
+            let server = async {
+                if let Some(request) = owed {
+                    wire.answer(&request).await;
+                }
+                while let Some(request) = wire.next().await {
+                    wire.answer(&request).await;
+                }
+            };
+            tokio::join!(client, server);
+            assert_eq!(wire.came, [OPEN, STAT, CLOSE, STAT], "{came:?}");
         });
     }
 }

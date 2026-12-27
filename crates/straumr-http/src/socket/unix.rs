@@ -126,7 +126,6 @@ mod tests {
         future::{block_on, poll_fn, poll_once, zip},
     };
     use straumr_test_support::{patience, watched};
-    use straumr_time::SAMPLE;
 
     /// With no room left.
     async fn full() -> (AsyncIoUnixStream, Async<UnixStream>, usize) {
@@ -152,20 +151,22 @@ mod tests {
                 block_on(async {
                     let (mut near, far, _) = full().await;
                     let own = near.socket.get_ref().try_clone().unwrap();
-                    // On a thread of its own, or its timer would wake the write as well.
-                    let shut = std::thread::spawn(move || {
-                        // The write waits by then, and has looked in vain.
-                        std::thread::sleep(SAMPLE * 3 / 2);
-                        if by_the_peer {
-                            far.get_ref().shutdown(Shutdown::Read).unwrap();
-                        } else {
-                            own.shutdown(Shutdown::Write).unwrap();
+                    let mut polls = 0;
+                    // It has found no room twice and a look is set. No timer of the test can wake it.
+                    let ended = poll_fn(|cx| {
+                        let written = Pin::new(&mut near).poll_write(cx, b"x");
+                        polls += 1;
+                        if polls == 2 {
+                            assert!(written.is_pending());
+                            if by_the_peer {
+                                far.get_ref().shutdown(Shutdown::Read).unwrap();
+                            } else {
+                                own.shutdown(Shutdown::Write).unwrap();
+                            }
                         }
-                        far
+                        written
                     });
-                    let ended = near.write(b"x").await;
-                    drop(shut.join().unwrap());
-                    ended
+                    ended.await
                 })
             });
             assert_eq!(ended.unwrap_err().kind(), ErrorKind::BrokenPipe);

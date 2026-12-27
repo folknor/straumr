@@ -55,7 +55,7 @@ fn close() -> Vec<u8> {
 }
 
 /// A server ends first and then waits for the client, which `end` has end its stream.
-fn serves<S, P>(near: S, mut far: P, end: impl FnOnce(&mut P))
+fn serves<S, P>(near: S, mut far: P, held: TcpStream, end: impl FnOnce(&mut P))
 where
     S: Punctual + Send + 'static,
     P: Read + Write,
@@ -76,20 +76,25 @@ where
         server_frame(8, true, &close_payload(1000, "")),
     ];
     assert_eq!(heard, expected.concat());
-    thread::sleep(SHORT);
-    assert!(!ending.is_finished(), "it does not wait for the client");
     far.write_all(b"more that nobody wants").unwrap();
     end(&mut far);
     ending.join().unwrap().unwrap();
+    // It has waited for the client's end, or these would still be there.
+    drop(far);
+    let mut left = Vec::new();
+    Peer::new(held, patience()).read_to_end(&mut left).unwrap();
+    assert!(left.is_empty(), "{} bytes are left", left.len());
 }
 
 #[test]
 fn a_server_ends_its_stream_in_front_of_unread_input() {
-    let (near, far, _held) = sockets();
-    serves(near, far, |far| far.shutdown(Shutdown::Write).unwrap());
-    let (near, far, _held) = sockets();
+    let (near, far, held) = sockets();
+    serves(near, far, held, |far| {
+        far.shutdown(Shutdown::Write).unwrap();
+    });
+    let (near, far, held) = sockets();
     let (near, far) = secured(near, far);
-    serves(near, far, |far| far.close().unwrap());
+    serves(near, far, held, |far| far.close().unwrap());
 }
 
 /// A client waits for the server's end, and says its own after that.

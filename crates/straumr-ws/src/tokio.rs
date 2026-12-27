@@ -84,9 +84,9 @@
 //! read may never leave, and the deadline ends the wait for it.
 //!
 //! A stream that cannot be written may still hold what the peer said, and why
-//! it left. After a write failure, receiving gives the reactor one more turn when
-//! a read finds nothing, and again after each input that came. Then it reports the
-//! failure.
+//! it left, or that can be on its way. So after a write failure receiving goes on for up to a
+//! second from the first time that it needs input, and never past the close timeout, with everything
+//! that comes. Then it reports the failure. [`finish`](WebSocket::finish) does not wait for an answer.
 //!
 //! If the stream or the clock panics, the panic goes on in the call that ran into
 //! it, and the connection is over. The other half is woken and gets an
@@ -136,7 +136,7 @@ use ::tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 pub use straumr_time::TokioClock;
 #[cfg(unix)]
 pub use straumr_time::UnixStream;
-use straumr_time::{Asked, Clock, Deadline, Sleep, ask};
+use straumr_time::{Asked, Clock, Deadline, Sleep, ask, ask_past_loss};
 use sync_wrapper::SyncWrapper;
 
 use crate::locks::{ParkedLock, SlotsLock};
@@ -223,14 +223,25 @@ impl Turn<'_, '_> {
     /// Runs one read, and tells whether a `Pending` from it only puts the read
     /// off: the stream says so, or asked for another poll within the call without a
     /// word. In either case the task is woken, now or after the poll.
-    fn watch_read<T>(&mut self, read: impl FnOnce(&mut Context<'_>) -> Poll<T>) -> (Poll<T>, bool) {
+    ///
+    /// If somebody `listens` for what the peer says, the read goes on past the loss of the output,
+    /// which is given too. Otherwise the stream ends it by itself.
+    fn watch_read<T>(
+        &mut self,
+        listens: bool,
+        read: impl FnOnce(&mut Context<'_>) -> Poll<io::Result<T>>,
+    ) -> (Poll<io::Result<T>>, bool, Option<io::Error>) {
         let before = self.wakers.take_fired();
-        let asked = ask(self.cx, read);
+        let (asked, loss) = if listens {
+            ask_past_loss(self.cx, read)
+        } else {
+            (ask(self.cx, read), None)
+        };
         let again = self.wakers.restore_fired(before);
         match asked {
-            Asked::Ready(result) => (Poll::Ready(result), again),
-            Asked::Nothing => (Poll::Pending, again),
-            Asked::PutOff => (Poll::Pending, true),
+            Asked::Ready(result) => (Poll::Ready(result), again, loss),
+            Asked::Nothing => (Poll::Pending, again, loss),
+            Asked::PutOff => (Poll::Pending, true, loss),
         }
     }
 }
@@ -254,9 +265,6 @@ struct Core<S> {
     /// The stream says that it is shut down: the peer closed first. TLS can
     /// mean its goodbye by that, and then its flush says so too.
     shut_already: bool,
-    /// A pending read after a failed write has given the reactor a turn, and
-    /// nothing was read since.
-    retried_read: bool,
     /// A poll did. The driver is at its end, and the clock may be what panicked.
     panicked: bool,
     clock: Arc<dyn Clock>,
@@ -296,8 +304,7 @@ impl<S> Core<S> {
             // Nothing depends on the time any more.
             return Duration::ZERO;
         }
-        nothing_locked();
-        elapsed(self.start, self.clock.now())
+        elapsed(self.start, straumr_time::now(self.clock.as_ref()))
     }
 
     // A single Cutoff::wait would hide intermediate wakes. At each step
@@ -317,14 +324,16 @@ impl<S> Core<S> {
             }
             let timer = self.timer.get_or_insert_with(|| {
                 // Can come before `first`.
-                let at = Deadline::at(first).wake(self.clock.now()).unwrap_or(first);
+                let at = Deadline::at(first)
+                    .wake(straumr_time::now(self.clock.as_ref()))
+                    .unwrap_or(first);
                 Timer {
                     at,
-                    sleep: SyncWrapper::new(self.clock.sleep_until(at)),
+                    sleep: SyncWrapper::new(straumr_time::sleep_until(self.clock.as_ref(), at)),
                 }
             });
             let pending = timer.sleep.get_mut().as_mut().poll(turn.cx).is_pending();
-            let now = self.clock.now();
+            let now = straumr_time::now(self.clock.as_ref());
             if pending && now < timer.at {
                 return Poll::Pending;
             }
@@ -389,7 +398,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                     }
                 }
                 Err(Request::Read { max, discard }) => {
-                    let result = self.poll_fill(turn, max.unwrap_or(usize::MAX), discard);
+                    let result =
+                        self.poll_fill(turn, &mut attempts, max.unwrap_or(usize::MAX), discard);
                     let now = self.observe(turn);
                     self.driver.read(now, &mut attempts, max.is_some(), result);
                 }
@@ -438,6 +448,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
     fn poll_fill(
         &mut self,
         turn: &mut Turn<'_, '_>,
+        attempts: &mut Attempts,
         read_limit: usize,
         discard: bool,
     ) -> ReadFeedback {
@@ -446,7 +457,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
         }
         let conn = &mut self.driver.conn;
         let stream = Pin::new(&mut self.stream);
-        let (result, again, n) = if !discard && conn.holds_input() {
+        let (result, again, loss, n) = if !discard && conn.holds_input() {
             let bytes = conn.read_buf();
             if bytes.is_empty() {
                 // Poll the engine for the pending allocation error before any I/O.
@@ -454,46 +465,34 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
             }
             let size = read_limit.min(bytes.len());
             let mut buf = ReadBuf::new(&mut bytes[..size]);
-            let (result, again) = turn.watch_read(|cx| stream.poll_read(cx, &mut buf));
+            let (result, again, loss) = turn.watch_read(true, |cx| stream.poll_read(cx, &mut buf));
             let n = buf.filled().len();
             if matches!(result, Poll::Ready(Ok(()))) {
                 conn.commit(n);
             }
-            (result, again, n)
+            (result, again, loss, n)
         } else {
             // Most polls of an idle connection find nothing: they must not
             // allocate a buffer to learn that.
             let size = STACK_READ.min(conn.limits().input_buffer()).min(read_limit);
             let mut stack = [const { MaybeUninit::<u8>::uninit() }; STACK_READ];
             let mut buf = ReadBuf::uninit(stack.get_mut(..size).unwrap_or(&mut []));
-            let (result, again) = turn.watch_read(|cx| stream.poll_read(cx, &mut buf));
+            let (result, again, loss) =
+                turn.watch_read(!discard, |cx| stream.poll_read(cx, &mut buf));
             if !discard && matches!(result, Poll::Ready(Ok(()))) {
                 conn.feed_all(buf.filled());
             }
-            (result, again, buf.filled().len())
+            (result, again, loss, buf.filled().len())
         };
+        if let Some(loss) = loss {
+            let now = self.observe(turn);
+            self.driver.lost(now, attempts, loss);
+        }
         match result {
             Poll::Ready(Ok(())) if n == 0 => ReadFeedback::Eof,
-            Poll::Ready(Ok(())) => {
-                self.retried_read = false;
-                ReadFeedback::Bytes(n)
-            }
+            Poll::Ready(Ok(())) => ReadFeedback::Bytes(n),
             Poll::Ready(Err(e)) => ReadFeedback::Failed(e),
             Poll::Pending if again => ReadFeedback::Yielded,
-            Poll::Pending if !self.retried_read && self.driver.write_failure().is_some() => {
-                // The write can fail before the reactor learns of a Close
-                // already in the socket. Do not wait for a socket wake, and
-                // do this once until something is read, so that it ends.
-                self.retried_read = true;
-                if std::pin::pin!(::tokio::task::yield_now())
-                    .poll(turn.cx)
-                    .is_pending()
-                {
-                    ReadFeedback::Yielded
-                } else {
-                    ReadFeedback::Pending
-                }
-            }
             Poll::Pending => ReadFeedback::Pending,
         }
     }
@@ -756,9 +755,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
                 driver: Driver::new(connection, leftover),
                 admission: split::Admission::Vacant,
                 shut_already: false,
-                retried_read: false,
                 panicked: false,
-                start: clock.now(),
+                start: straumr_time::now(clock.as_ref()),
                 clock,
                 timer: None,
                 wanted: [None; 2],

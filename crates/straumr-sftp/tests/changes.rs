@@ -1,9 +1,5 @@
 //! What is known about a change whose answer is late, lost or never read.
 #![cfg(feature = "tokio")]
-#![expect(
-    clippy::disallowed_methods,
-    reason = "test peers and callers can stall independently of the session clock"
-)]
 
 mod common;
 
@@ -43,8 +39,9 @@ use straumr_sftp::{
     LocalOp, Mode, Mutation, Op, OpenOptions, Outcome, PathPair, Publication, RemoteFile, Result,
     SessionOptions, SymlinkTarget, Timeout, UploadCheckpoint, UploadMode, UploadOptions, Violation,
 };
+use straumr_test_support::{eventually, paused};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 
 const EXTENSIONS: &[(&str, &str)] = &[
     (Extension::POSIX_RENAME.name, "1"),
@@ -91,13 +88,8 @@ struct Stage {
     armed: AtomicBool,
     asked: Notify,
     go: Notify,
-    requests: AtomicUsize,
-}
-
-impl Stage {
-    fn requests(&self) -> usize {
-        self.requests.load(Ordering::SeqCst)
-    }
+    /// Their kinds, in the order in which they came.
+    requests: Mutex<Vec<u8>>,
 }
 
 /// Answers everything, but for the first request once the stage is armed: it
@@ -108,7 +100,7 @@ async fn staged(act: Act) -> (Sftp, Arc<Stage>) {
     let sftp = scripted_async(EXTENSIONS, move |r| {
         let stage = Arc::clone(&server);
         async move {
-            stage.requests.fetch_add(1, Ordering::SeqCst);
+            stage.requests.lock().unwrap().push(r.kind);
             if !stage.armed.swap(false, Ordering::SeqCst) {
                 return Some(done(r.kind, r.id));
             }
@@ -304,7 +296,7 @@ fn a_change_that_begins_too_late_leaves_no_trace() {
         run(async {
             let (mut sftp, stage) = staged(Act::Answer).await;
             let file = open_for_writing(&mut sftp).await;
-            let before = stage.requests();
+            let before = stage.requests.lock().unwrap().clone();
             sftp.set_deadline(Duration::ZERO);
             let result = perform(&mut sftp, op, file).await;
             assert!(
@@ -317,7 +309,7 @@ fn a_change_that_begins_too_late_leaves_no_trace() {
                 ),
                 "{op}: {result:?}"
             );
-            assert_eq!(stage.requests(), before);
+            assert_eq!(*stage.requests.lock().unwrap(), before);
             let files = usize::from(op != Op::Close);
             assert_unsent_closes(sftp.take_dropped_changes(), files);
         });

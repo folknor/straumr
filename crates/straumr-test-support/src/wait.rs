@@ -45,7 +45,22 @@ pub fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
     let start = Instant::now();
     while !condition() {
         assert!(start.elapsed() < limit, "waited {limit:?} for {what}");
+        // real-time: the pause between two looks. The condition is what is waited for.
         thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// [`eventually`] on a runtime, whose other tasks go on meanwhile. The condition may poll
+/// something once before it looks. It has to return each time, since the guard is asked only between
+/// two looks. Not for a runtime whose time is paused, which this would move.
+#[cfg(feature = "tokio")]
+pub async fn eventually_async(what: &str, mut condition: impl AsyncFnMut() -> bool) {
+    let limit = patience();
+    let start = Instant::now();
+    while !condition().await {
+        assert!(start.elapsed() < limit, "waited {limit:?} for {what}");
+        // real-time: the pause between two looks. The condition is what is waited for.
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
 }
 

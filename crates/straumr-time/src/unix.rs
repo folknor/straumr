@@ -150,7 +150,7 @@ impl AsyncWrite for UnixStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sockets::SAMPLE;
+    use crate::{sockets::SAMPLE, tests::PATIENCE};
     use std::{
         future::{Future, poll_fn},
         net::Shutdown,
@@ -160,16 +160,11 @@ mod tests {
             atomic::{AtomicBool, Ordering},
         },
         task::{Wake, Waker},
-        time::Duration,
     };
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         time::timeout,
     };
-
-    /// A test that hangs fails.
-    // own patience: straumr-test-support is built on this crate.
-    const LONG: Duration = Duration::from_secs(10);
 
     #[test]
     fn it_can_be_shared_as_tokios_can() {
@@ -202,29 +197,33 @@ mod tests {
                 let (mut near, far, _) = full().await;
                 let own = near.as_fd().try_clone_to_owned().unwrap();
                 let peer = far.as_fd().try_clone_to_owned().unwrap();
-                // On a thread of its own, or its timer would wake the write as well.
-                let shut = std::thread::spawn(move || {
-                    // The write waits by then, and has looked in vain.
-                    std::thread::sleep(SAMPLE * 3 / 2);
-                    let (socket, side) = if by_the_peer {
-                        (peer, Shutdown::Read)
+                let (socket, side) = if by_the_peer {
+                    (peer, Shutdown::Read)
+                } else {
+                    (own, Shutdown::Write)
+                };
+                let mut vain = 0;
+                // It has found no room twice and a look is set. No timer of the test can wake it.
+                let write = poll_fn(move |cx| {
+                    let near = Pin::new(&mut near);
+                    let written = if vectored {
+                        near.poll_write_vectored(cx, &[IoSlice::new(b""), IoSlice::new(b"x")])
                     } else {
-                        (own, Shutdown::Write)
+                        near.poll_write(cx, b"x")
                     };
-                    socket2::SockRef::from(&socket).shutdown(side).unwrap();
+                    // Without budget it has not been to the socket.
+                    if written.is_pending() && has_budget_remaining() {
+                        vain += 1;
+                        if vain == 2 {
+                            socket2::SockRef::from(&socket).shutdown(side).unwrap();
+                        }
+                    }
+                    written
                 });
                 // In a task of its own, or the timeout would poll it once more at its end.
-                let write = tokio::spawn(async move {
-                    if vectored {
-                        near.write_vectored(&[IoSlice::new(b""), IoSlice::new(b"x")])
-                            .await
-                    } else {
-                        near.write(b"x").await
-                    }
-                });
-                let ended = timeout(LONG, write).await.expect("nobody noticed");
+                let write = tokio::spawn(write);
+                let ended = timeout(PATIENCE, write).await.expect("nobody noticed");
                 let ended = ended.unwrap();
-                shut.join().unwrap();
                 drop(far);
                 assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
             }
@@ -243,7 +242,7 @@ mod tests {
             let n = near.write(b"ab").await.unwrap();
             (near, n)
         });
-        let (mut near, n) = timeout(LONG, write).await.unwrap().unwrap();
+        let (mut near, n) = timeout(PATIENCE, write).await.unwrap().unwrap();
         assert!(n > 0);
         sent += n;
         let rest = vec![3; 1 << 20];
@@ -253,7 +252,7 @@ mod tests {
         };
         let mut all = Vec::new();
         let both = async { tokio::join!(write, far.read_to_end(&mut all)).1 };
-        timeout(LONG, both).await.unwrap().unwrap();
+        timeout(PATIENCE, both).await.unwrap().unwrap();
         assert_eq!(first + all.len(), sent + rest.len());
         let (old, new) = all.split_at(sent - n - first);
         assert!(old.iter().all(|b| *b == 1));
@@ -283,6 +282,7 @@ mod tests {
             polls += 1;
             Pin::new(&mut near).poll_write(cx, b"x")
         });
+        // real-time: a look goes by the system's clock.
         assert!(timeout(SAMPLE * 7 / 2, write).await.is_err());
         assert!((2..=6).contains(&polls), "{polls}");
     }
@@ -292,7 +292,7 @@ mod tests {
     #[tokio::test]
     async fn a_look_leaves_the_turn_to_others() {
         let (mut near, mut far, sent) = full().await;
-        // The look is due, and has woken whoever set it.
+        // real-time: the look goes by the system's clock, and has to be due from here on.
         tokio::time::sleep(SAMPLE * 3 / 2).await;
         far.read_exact(&mut vec![0; sent]).await.unwrap();
         // So has the reactor.
@@ -317,7 +317,9 @@ mod tests {
                 tokio::task::yield_now().await;
             }
         };
-        timeout(LONG, wake).await.expect("nobody wakes the write");
+        timeout(PATIENCE, wake)
+            .await
+            .expect("nobody wakes the write");
         let nothing = far.try_read(&mut [0]).unwrap_err();
         assert_eq!(nothing.kind(), io::ErrorKind::WouldBlock);
         assert_eq!(near.write(b"x").await.unwrap(), 1);

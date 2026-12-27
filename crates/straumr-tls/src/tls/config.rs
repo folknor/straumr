@@ -76,6 +76,7 @@ pub(crate) struct ClientSettings {
     pub(crate) common: Common,
     pub(crate) identity: Option<Identity>,
     pub(crate) request_stapled_crl: bool,
+    pub(crate) certificate_message: CertificateMessageLimit,
 }
 
 impl ClientSettings {
@@ -254,6 +255,7 @@ impl core::fmt::Debug for ClientConfig {
             common,
             identity,
             request_stapled_crl,
+            certificate_message,
         } = self.settings.as_ref();
         f.debug_struct("ClientConfig")
             .field("common", common)
@@ -262,6 +264,7 @@ impl core::fmt::Debug for ClientConfig {
             .field("identity", &identity.is_some())
             .field("trust", &self.trust)
             .field("request_stapled_crl", request_stapled_crl)
+            .field("max_certificate_message", &certificate_message.bytes())
             .finish()
     }
 }
@@ -326,6 +329,7 @@ impl ClientConfig {
                 common: Common::default(),
                 identity: None,
                 request_stapled_crl: false,
+                certificate_message: CertificateMessageLimit::DEFAULT,
             },
             trust: NoTrustYet(()),
             server_name: None,
@@ -786,8 +790,8 @@ impl Versions {
 /// It comes from the `build` of [`ClientConfigBuilder`] and [`ServerConfigBuilder`],
 /// [`ClientPolicy::offer`], [`Trust::roots`], [`ClientAuth::new`], [`Identity::new`],
 /// [`Identity::with_signer`], what a [`ServerIdentity`] is given to staple,
-/// [`ClientConfig::check_automatic_signing`], the ureq connector and
-/// [`RecordSizeLimit::new`]. A connection cannot fail for any of it.
+/// [`ClientConfig::check_automatic_signing`], the ureq connector,
+/// [`RecordSizeLimit::new`] and [`CertificateMessageLimit::new`]. A connection cannot fail for any of it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub enum ConfigError {
@@ -824,6 +828,8 @@ pub enum ConfigError {
     Alpn,
     /// A record limit outside the RFC 8449 bounds.
     RecordSizeLimit,
+    /// A [`CertificateMessageLimit`] outside of its range.
+    CertificateMessageLimit,
     /// The platform or a verifier of the caller's decides about servers, and something else
     /// that decides trust is also configured: CRLs, a
     /// pinned verification time, a policy that permits other signatures on certificates
@@ -949,6 +955,14 @@ impl core::fmt::Display for ConfigError {
                     "record_size_limit must be {} to {} bytes",
                     super::limits::MIN_RECORD_SIZE_LIMIT,
                     super::limits::MAX_RECORD_SIZE_LIMIT
+                );
+            }
+            ConfigError::CertificateMessageLimit => {
+                return write!(
+                    f,
+                    "max_certificate_message must be {} to {} bytes",
+                    super::limits::MIN_CERTIFICATE_MESSAGE,
+                    super::limits::MAX_CERTIFICATE_MESSAGE
                 );
             }
             ConfigError::PlatformVerifierConflict => {
@@ -1128,6 +1142,21 @@ impl<T> ClientConfigBuilder<T> {
         self
     }
 
+    /// How long the Certificate message of a server may be, [128 KiB unless it is
+    /// set](CertificateMessageLimit::DEFAULT). It holds the whole chain, and in TLS 1.3 also the
+    /// OCSP responses of the certificates and a stapled CRL, so a chain of large post-quantum
+    /// certificates can need more.
+    ///
+    /// A longer one ends the handshake with
+    /// [`TlsLimit::CertificateMessage`](super::TlsLimit::CertificateMessage) as soon as the
+    /// server has said how long it is. The [limits](super::PathLimit) on the certificates
+    /// themselves stay as they are. For the clients of a server see
+    /// [`ClientAuth::max_certificate_message`].
+    pub fn max_certificate_message(mut self, limit: CertificateMessageLimit) -> Self {
+        self.settings.certificate_message = limit;
+        self
+    }
+
     fn name(&self) -> Result<Option<super::ReferenceName>, ConfigError> {
         let Some(name) = &self.pending_name else {
             return Ok(self.server_name.clone());
@@ -1252,8 +1281,42 @@ impl RecordSizeLimit {
     }
 }
 
+/// How many bytes the Certificate message of a peer may have, its header of four included: from 1 KiB to 512 KiB.
+///
+/// A connection can have to keep that much for a peer that is not authenticated yet.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CertificateMessageLimit(usize);
+impl CertificateMessageLimit {
+    /// 128 KiB unless it is set.
+    pub const DEFAULT: Self = Self(super::limits::DEFAULT_CERTIFICATE_MESSAGE);
+
+    /// Fails with [`ConfigError::CertificateMessageLimit`] outside of the range.
+    pub fn new(bytes: usize) -> Result<Self, ConfigError> {
+        if (super::limits::MIN_CERTIFICATE_MESSAGE..=super::limits::MAX_CERTIFICATE_MESSAGE)
+            .contains(&bytes)
+        {
+            Ok(Self(bytes))
+        } else {
+            Err(ConfigError::CertificateMessageLimit)
+        }
+    }
+    pub fn bytes(self) -> usize {
+        self.0
+    }
+    pub(crate) fn bound(self) -> super::limits::Bound<usize> {
+        super::limits::certificate_message(self.0)
+    }
+}
+
 #[test]
 fn configured_limits() {
+    for n in [0, 1023, 512 * 1024 + 1, usize::MAX] {
+        let refused = Err(ConfigError::CertificateMessageLimit);
+        assert_eq!(CertificateMessageLimit::new(n), refused);
+    }
+    for n in [1024, 512 * 1024] {
+        assert_eq!(CertificateMessageLimit::new(n).unwrap().bytes(), n);
+    }
     for n in [0, 63, 16386, u16::MAX] {
         assert_eq!(RecordSizeLimit::new(n), Err(ConfigError::RecordSizeLimit));
     }

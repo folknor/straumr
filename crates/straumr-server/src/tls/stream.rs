@@ -17,7 +17,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use straumr_time::{Clock, TransportWaits};
+use straumr_time::{BoundedIo, Clock, TransportWaits, sockets::at_once};
 use straumr_tls::{Awaited, SignerWait, TlsStream, tls::Connection};
 
 /// One TLS operation can take many socket operations, and a read can write.
@@ -117,7 +117,7 @@ impl Wire {
         if self.called_back() {
             return Err(CutShort.into());
         }
-        let left = left(self.read_end, self.clock.now());
+        let left = left(self.read_end, straumr_time::now(self.clock.as_ref()));
         let left = left.map_err(|_| io::Error::new(ErrorKind::WouldBlock, WireTimeout))?;
         Ok(left.min(drain))
     }
@@ -198,8 +198,8 @@ impl Wire {
     ) -> io::Result<T> {
         let budget = || {
             let drain = self.remaining()?;
-            let left =
-                left(end, self.clock.now()).map_err(|_| io::Error::new(over, WireTimeout))?;
+            let left = left(end, straumr_time::now(self.clock.as_ref()))
+                .map_err(|_| io::Error::new(over, WireTimeout))?;
             Ok(left.min(drain))
         };
         let steps = || match slice {
@@ -243,7 +243,7 @@ impl Read for Wire {
                 *left -= 1;
                 endpoint::read(&*self.socket, buf, Duration::ZERO)?
             }
-            None if self.restless => (&*self.socket).read(buf)?,
+            None if self.restless => at_once(|| (&*self.socket).read(buf))?,
             None => self.attempt(
                 endpoint::READABLE,
                 (self.read_end, ErrorKind::WouldBlock),
@@ -274,7 +274,7 @@ impl Write for Wire {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.restless {
             self.remaining()?;
-            return (&*self.socket).write(endpoint::first(buf));
+            return at_once(|| (&*self.socket).write(endpoint::first(buf)));
         }
         // Whole, whether or not there is room. What fails here ends the stream.
         #[cfg(feature = "web")]
@@ -447,7 +447,7 @@ impl Channel {
         });
         let tls = tls.map_err(handshake_error)?;
         // The last flight can be done just too late.
-        left(end, tls.get_ref().clock.now())?;
+        left(end, straumr_time::now(tls.get_ref().clock.as_ref()))?;
         let info = Info::new(tls.connection())?;
         Ok(Self {
             tls,
@@ -530,14 +530,15 @@ impl Channel {
         self.at_once(|tls| {
             let read = tls.read_past_output(buf);
             // An answer to the peer goes out with whatever there is room for.
-            // If it never can, the connection is over, once all that has come
-            // is read.
+            // If it never can, TLS tells whoever listens, also beside data. And
+            // it says what that means for a read that has found nothing: the
+            // end, or a wait that its caller ends.
             if tls.output_owed()
                 && let Err(lost) = tls.flush()
                 && lost.kind() != ErrorKind::WouldBlock
                 && matches!(&read, Err(e) if e.kind() == ErrorKind::WouldBlock)
             {
-                return Err(lost);
+                return tls.read_past_output(buf);
             }
             read
         })
@@ -556,7 +557,7 @@ impl Channel {
 
     fn start(&mut self, read: Duration, write: Duration) {
         let wire = self.tls.get_mut();
-        let now = wire.clock.now();
+        let now = straumr_time::now(wire.clock.as_ref());
         let end = std::mem::replace(&mut self.end, Deadline::NEVER);
         wire.read_end = Deadline::after(now, read).min(end);
         wire.write_end = Deadline::after(now, write).min(end);
@@ -609,6 +610,13 @@ impl Read for Stream {
             let (read, owes) = channel.read_at_once(buf)?;
             Ok(read.map_or(Attempt::Later(input(owes)), Attempt::Done))
         })
+    }
+}
+
+/// Its waits are made here, above TLS, and end by the timers of a driver.
+impl BoundedIo for Stream {
+    fn bounded(&self) -> bool {
+        true
     }
 }
 

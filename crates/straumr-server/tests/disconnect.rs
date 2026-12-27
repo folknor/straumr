@@ -7,7 +7,7 @@ use std::{
     net::{Shutdown, SocketAddr},
     pin::Pin,
     sync::{Arc, Mutex, mpsc as std_mpsc},
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
     time::Duration,
 };
 use straumr_server::{
@@ -15,9 +15,12 @@ use straumr_server::{
     Response,
     web::{self, App, Config, ContextInfo, OnDisconnect, Reply, Request, runtime},
 };
-use straumr_test_support::{Peer, patience, read_head};
+use straumr_test_support::{HandClock, Peer, patience, paused, read_head};
 use support::{AnyStop, BEYOND, Running};
-use tokio::sync::{mpsc, oneshot};
+use tokio::{
+    io::AsyncWriteExt as _,
+    sync::{mpsc, oneshot},
+};
 
 const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
 const NEXT: &[u8] = b"GET /next HTTP/1.1\r\nHost: a\r\n\r\n";
@@ -83,6 +86,34 @@ impl End {
         }
         peer
     }
+}
+
+/// One connection in memory, with room for so many bytes.
+fn in_memory(
+    app: App,
+    config: Config,
+    room: usize,
+) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
+    let (stream, peer) = tokio::io::duplex(room);
+    let serving = tokio::spawn(async move {
+        let info = ContextInfo::default();
+        let served = runtime::serve_connection(stream, &app, config, info, Default::default());
+        assert!(served.await.unwrap().is_none());
+    });
+    (peer, serving)
+}
+async fn head(peer: &mut tokio::io::DuplexStream) -> String {
+    let mut out = Vec::new();
+    while !out.ends_with(b"\r\n\r\n") {
+        out.push(tokio::io::AsyncReadExt::read_u8(peer).await.unwrap());
+    }
+    String::from_utf8(out).unwrap()
+}
+async fn all(peer: &mut tokio::io::DuplexStream) -> String {
+    let mut out = String::new();
+    let read = tokio::io::AsyncReadExt::read_to_string(peer, &mut out);
+    read.await.unwrap();
+    out
 }
 
 fn config(on_disconnect: OnDisconnect) -> Config {
@@ -257,19 +288,50 @@ fn a_quiet_source_is_dropped_when_the_client_leaves() {
     }
 }
 
+/// A [`Quiet`] source that counts how often it is asked, and can be made to be asked again.
+struct Counted(Quiet, Arc<Mutex<(usize, Option<Waker>)>>);
+impl futures_lite::AsyncRead for Counted {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        let mut asked = self.1.lock().unwrap();
+        *asked = (asked.0 + 1, Some(cx.waker().clone()));
+        drop(asked);
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
 /// Half a close is none unless the application says so.
 #[test]
 fn a_client_that_only_stops_sending_still_gets_its_reply() {
-    let (app, finish, mut dropped) = quiet(None);
-    let server = Served::start(app, config(OnDisconnect::Ignore));
-    let mut peer = server.connect();
-    peer.write_all(GET).unwrap();
-    read_head(&mut peer);
-    peer.shutdown(Shutdown::Write).unwrap();
-    std::thread::sleep(Duration::from_millis(100));
-    assert!(dropped.try_recv().is_err());
-    finish.send(()).unwrap();
-    assert_eq!(rest(&mut peer), "0\r\n\r\n");
+    paused::run(|| async {
+        let (finish, told) = oneshot::channel();
+        let (tx, mut dropped) = mpsc::unbounded_channel();
+        let asked = Arc::default();
+        let source = Counted(Quiet(Some(Guard(tx)), told), Arc::clone(&asked));
+        let source = Mutex::new(Some(source));
+        let mut app = App::default();
+        app.route(Method::GET, "/", BodyLimit(0), move |_| {
+            let source = source.lock().unwrap().take().unwrap();
+            async move { Reply::stream(Response::new(FinalStatus::OK), None, source) }
+        });
+        let (mut peer, serving) = in_memory(app, config(OnDisconnect::Ignore), 1024);
+        peer.write_all(GET).await.unwrap();
+        head(&mut peer).await;
+        peer.shutdown().await.unwrap();
+        paused::settle().await;
+        // The server has something to do once more, with the end there to be found.
+        let (before, waker) = asked.lock().unwrap().clone();
+        waker.unwrap().wake();
+        paused::settle().await;
+        assert!(asked.lock().unwrap().0 > before);
+        assert!(dropped.try_recv().is_err());
+        finish.send(()).unwrap();
+        assert_eq!(all(&mut peer).await, "0\r\n\r\n");
+        serving.await.unwrap();
+    });
 }
 
 #[test]
@@ -313,11 +375,14 @@ fn elsewhere<F: Future<Output = ()> + Send + 'static>(
     let after = Duration::from_millis(200);
     if driver == Driver::Tokio {
         tokio::spawn(async move {
+            // If the driver has not read as much as it keeps by then, this reads what is there.
+            // real-time: nothing tells when it has.
             tokio::time::sleep(after).await;
             read(body).await;
         });
     } else {
         std::thread::spawn(move || {
+            // real-time: as above.
             std::thread::sleep(after);
             futures_lite::future::block_on(read(body));
         });
@@ -457,6 +522,8 @@ fn a_handler_goes_on_unless_it_is_to_end_as_well() {
         let mut peer = server.connect();
         peer.write_all(GET).unwrap();
         peer.shutdown(Shutdown::Write).unwrap();
+        // A server that is wrong here has some time to find the end of the socket.
+        // real-time: one that is right never looks for it, so nothing can tell.
         std::thread::sleep(Duration::from_millis(100));
         assert!(dropped.try_recv().is_err());
         release.send(()).unwrap();
@@ -495,6 +562,8 @@ fn a_handler_that_keeps_a_failed_body_goes_on_without_its_client() {
         peer.write_all(LONGER).unwrap();
         seen.recv_timeout(patience()).unwrap();
         let _other = End::Reset.leave(peer, driver);
+        // A server that is wrong here has some time to find the end of the socket.
+        // real-time: one that is right never looks for it, so nothing can tell.
         std::thread::sleep(Duration::from_millis(100));
         assert!(dropped.try_recv().is_err(), "{driver:?}: it was dropped");
         finish.send(()).unwrap();
@@ -545,10 +614,12 @@ fn a_handler_that_waits_finds_its_body_and_the_next_request_after_it() {
         let sending = std::thread::spawn(move || {
             for part in sent.chunks(7001) {
                 writer.write_all(part).unwrap();
+                // real-time: so that it comes in many reads, during the wait and after it.
                 std::thread::sleep(Duration::from_millis(2));
             }
             writer.write_all(NEXT).unwrap();
         });
+        // real-time: nothing tells how much the driver has read ahead. The answer is the same.
         std::thread::sleep(Duration::from_millis(100));
         release.send(()).unwrap();
         assert!(
@@ -588,6 +659,7 @@ fn a_handler_that_gets_its_body_answers_before_the_client_has_left() {
         peer.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\na")
             .unwrap();
         if turn % 2 == 0 {
+            // real-time: two orders of a race, both of them right.
             std::thread::sleep(Duration::from_millis(1));
         }
         peer.write_all(if short { b"b" } else { b"bcd" }).unwrap();
@@ -628,9 +700,12 @@ fn a_takeover_has_what_was_read_ahead() {
     peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n")
         .unwrap();
     for part in [b"ab", b"cd"] {
+        // What the driver has not read ahead by then, the new protocol finds in the stream.
+        // real-time: nothing tells when it has.
         std::thread::sleep(Duration::from_millis(30));
         peer.write_all(part).unwrap();
     }
+    // real-time: as above.
     std::thread::sleep(Duration::from_millis(30));
     release.send(()).unwrap();
     assert_eq!(seen.recv_timeout(patience()).unwrap(), b"abcd");
@@ -646,11 +721,13 @@ fn a_handler_on_a_blocking_stream_ends_with_the_connection() {
             &b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\nx"[..],
         ] {
             let (tx, mut dropped) = mpsc::unbounded_channel();
+            let (entered, begun) = std_mpsc::channel();
             let mut app = App::default();
             for method in [Method::GET, Method::POST] {
-                let tx = tx.clone();
+                let (tx, entered) = (tx.clone(), entered.clone());
                 app.route(method, "/", BodyLimit(9), move |_| {
                     let guard = Guard(tx.clone());
+                    entered.send(()).unwrap();
                     async move {
                         let _guard = guard;
                         std::future::pending::<Response>().await
@@ -658,10 +735,14 @@ fn a_handler_on_a_blocking_stream_ends_with_the_connection() {
                 });
             }
             let mut config = config(mode);
-            config.transport.connection_timeout = Duration::from_millis(100);
+            let (clock, total) = (HandClock::new(), Duration::from_millis(100));
+            config.transport.connection_timeout = total;
+            config.transport.clocks.monotonic = Some(clock.handle());
             let server = Served::stream(app, config);
             let mut peer = server.connect();
             peer.write_all(request).unwrap();
+            begun.recv_timeout(patience()).unwrap();
+            clock.advance(total);
             wait(&mut dropped, &format!("{mode:?}"));
             let event = support::next(&server.events);
             let ListenerEvent::Failure { phase, cause, .. } = event else {
@@ -677,57 +758,73 @@ fn a_handler_on_a_blocking_stream_ends_with_the_connection() {
 /// also if there is no time to be idle.
 #[test]
 fn a_pipelined_request_is_kept() {
-    let (app, finish, _dropped) = quiet(None);
-    let mut config = config(OnDisconnect::EndRequest);
-    config.exchange.head_timeouts.idle = Some(Duration::ZERO);
-    let server = Served::start(app, config);
-    let mut peer = server.connect();
-    peer.write_all(GET).unwrap();
-    read_head(&mut peer);
-    peer.write_all(b"\r\n").unwrap();
-    for part in NEXT.chunks(10) {
-        peer.write_all(part).unwrap();
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    finish.send(()).unwrap();
-    let out = rest(&mut peer);
-    assert!(out.starts_with("0\r\n\r\nHTTP/1.1 200"), "{out}");
-    assert!(out.ends_with("next"), "{out}");
+    paused::run(|| async {
+        let (app, finish, _dropped) = quiet(None);
+        let mut config = config(OnDisconnect::EndRequest);
+        config.exchange.head_timeouts.idle = Some(Duration::ZERO);
+        let (mut peer, serving) = in_memory(app, config, 1024);
+        peer.write_all(GET).await.unwrap();
+        head(&mut peer).await;
+        peer.write_all(b"\r\n").await.unwrap();
+        for part in NEXT.chunks(10) {
+            peer.write_all(part).await.unwrap();
+            paused::settle().await;
+        }
+        finish.send(()).unwrap();
+        let out = all(&mut peer).await;
+        assert!(out.starts_with("0\r\n\r\nHTTP/1.1 200"), "{out}");
+        assert!(out.ends_with("next"), "{out}");
+        serving.await.unwrap();
+    });
 }
 
 /// Nothing is served that comes after a gap, and the client hears that the
 /// connection closes if there is still a head to say so.
 #[test]
 fn input_that_was_dropped_ends_the_connection_after_the_reply() {
+    // Far less than a server keeps, so it has taken the most of what was sent.
+    const ROOM: usize = 1024;
     // The head of the empty one waits for its source.
     for (length, version, out) in [
         (None, "1.1", "0\r\n\r\n"),
         (Some(0), "1.0", ""),
         (Some(0), "1.1", ""),
     ] {
-        let (app, finish, _dropped) = quiet(length);
-        let server = Served::start(app, config(OnDisconnect::EndReply));
-        let mut peer = server.connect();
-        let get = format!("GET / HTTP/{version}\r\nHost: a\r\nConnection: keep-alive\r\n\r\n");
-        peer.write_all(get.as_bytes()).unwrap();
-        let early = length.is_none().then(|| read_head(&mut peer));
-        peer.write_all(&NEXT.repeat(FLOOD / NEXT.len())).unwrap();
-        std::thread::sleep(Duration::from_millis(300));
-        finish.send(()).unwrap();
-        let head = early.unwrap_or_else(|| {
-            let head = read_head(&mut peer);
-            assert!(head.contains("connection: close\r\n"), "{head}");
-            head
+        paused::run(move || async move {
+            let (app, finish, _dropped) = quiet(length);
+            let (mut peer, serving) = in_memory(app, config(OnDisconnect::EndReply), ROOM);
+            let get = format!("GET / HTTP/{version}\r\nHost: a\r\nConnection: keep-alive\r\n\r\n");
+            peer.write_all(get.as_bytes()).await.unwrap();
+            // Until it waits for the source.
+            paused::settle().await;
+            let early = match length {
+                None => Some(head(&mut peer).await),
+                Some(_) => None,
+            };
+            let flood = NEXT.repeat(FLOOD / NEXT.len());
+            peer.write_all(&flood).await.unwrap();
+            finish.send(()).unwrap();
+            let head = match early {
+                Some(head) => head,
+                None => {
+                    let head = head(&mut peer).await;
+                    assert!(head.contains("connection: close\r\n"), "{head}");
+                    head
+                }
+            };
+            assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+            assert_eq!(all(&mut peer).await, out);
+            serving.await.unwrap();
         });
-        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-        assert_eq!(rest(&mut peer), out);
     }
 }
 
 /// What a client sends early is the first of the new protocol, whoever read it.
-#[tokio::test(flavor = "current_thread")]
-async fn an_upgrade_has_what_was_read_ahead() {
-    use tokio::io::AsyncWriteExt;
+#[test]
+fn an_upgrade_has_what_was_read_ahead() {
+    paused::run(upgraded_with_what_was_read_ahead);
+}
+async fn upgraded_with_what_was_read_ahead() {
     let (go, gate) = oneshot::channel::<()>();
     let gate = Mutex::new(Some(gate));
     let mut app = App::default();
@@ -748,9 +845,9 @@ async fn an_upgrade_has_what_was_read_ahead() {
         )
         .await
         .unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        paused::settle().await;
         peer.write_all(b"cd").await.unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        paused::settle().await;
         go.send(()).unwrap();
     };
     let (served, ()) = tokio::join!(served, client);
@@ -816,6 +913,7 @@ fn the_blocking_server_keeps_a_pipelined_upload() {
         b"POST / HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 4\r\n\r\nab",
     )
     .unwrap();
+    // real-time: nothing tells that the server has read ahead. The answer is the same.
     std::thread::sleep(Duration::from_millis(250));
     finish.send(()).unwrap();
     peer.write_all(b"cd").unwrap();
@@ -888,15 +986,19 @@ fn an_end_that_was_read_is_not_read_again() {
 /// A TLS 1.2 client says goodbye and takes nothing any more, not even the answer, with its
 /// connection still open.
 #[cfg(feature = "tls")]
-#[tokio::test]
-async fn a_client_that_leaves_tls_and_reads_no_answer_has_left() {
+#[test]
+fn a_client_that_leaves_tls_and_reads_no_answer_has_left() {
+    paused::run(leaves_tls_and_reads_no_answer);
+}
+#[cfg(feature = "tls")]
+async fn leaves_tls_and_reads_no_answer() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use straumr_server::tls::{Acceptor, Identity};
     use straumr_tls::{
         TlsStream,
         tls::{ClientPolicy, Connection, ProtocolVersion},
     };
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, ReadBuf};
+    use tokio::io::{AsyncReadExt as _, DuplexStream, ReadBuf};
     struct Gate(DuplexStream, Arc<AtomicBool>);
     impl tokio::io::AsyncRead for Gate {
         fn poll_read(
@@ -945,18 +1047,17 @@ async fn a_client_that_leaves_tls_and_reads_no_answer_has_left() {
         let client = Connection::client(&client).unwrap();
         let mut peer = TlsStream::new_async(far, client).await.unwrap();
         peer.write_all(GET).await.unwrap();
-        let mut head = [0; 12];
-        peer.read_exact(&mut head).await.unwrap();
-        // The rest of the head is out as well then.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(peer.read_u8().await.unwrap());
+        }
+        paused::settle().await;
         full.store(true, Ordering::Relaxed);
         peer.shutdown().await.unwrap();
         peer
     };
     let both = async { tokio::join!(serving, leaving) };
-    let (served, _peer) = tokio::time::timeout(patience(), both)
-        .await
-        .expect("it is not heard");
+    let (served, _peer) = both.await;
     let left = Cancelled::PeerDisconnected(ErrorKind::ConnectionAborted);
     assert_eq!(served.err().unwrap().cause, FailureCause::Cancelled(left));
     dropped.recv().await.unwrap();
@@ -1028,6 +1129,8 @@ fn a_client_that_leaves_tls_ends_its_request() {
                     .unwrap();
             }
             entered.recv_timeout(patience()).unwrap();
+            // A client that leaves before the handler or its read waits has left as well.
+            // real-time: nothing tells when they do.
             std::thread::sleep(Duration::from_millis(50));
             peer.close().unwrap();
             wait(&mut dropped, &format!("{version:?} {body:?}"));

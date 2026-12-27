@@ -74,6 +74,7 @@ fn next(listener: &TcpListener, stop: &AtomicBool) -> Option<TcpStream> {
                 if stopping {
                     return None;
                 }
+                // real-time: the pause between two looks at the queue.
                 thread::sleep(Duration::from_millis(1));
             }
             // The second is somebody who left before he was accepted.

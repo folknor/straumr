@@ -34,6 +34,7 @@ use std::{
 
 use common::{client_frame, close_payload, raw, server_frame};
 use futures_util::{SinkExt, StreamExt, stream};
+use straumr_test_support::{patience, paused, watched, when_woken};
 use straumr_time::{Clock, Sleep};
 use straumr_ws::frame::ControlPayload;
 use straumr_ws::{
@@ -44,7 +45,7 @@ use straumr_ws::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex},
     net::{TcpListener, TcpStream},
-    time::{Instant, sleep, timeout},
+    time::Instant,
 };
 
 fn server(stream: DuplexStream) -> WebSocket<DuplexStream> {
@@ -153,6 +154,8 @@ struct EagerState {
     read_at_most: usize,
     written_calls: usize,
     interrupted_reads: bool,
+    /// A read says that nothing can be sent any more, as TLS does.
+    lost: bool,
     fail_read: bool,
     /// Reads that fail with `Interrupted` first.
     read_interrupts: usize,
@@ -213,6 +216,9 @@ impl AsyncRead for Eager {
             drop(s);
             callback();
             s = self.0.lock().unwrap();
+        }
+        if s.lost {
+            straumr_time::say_loss(|| io::ErrorKind::WriteZero.into());
         }
         if s.fail_read {
             return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));

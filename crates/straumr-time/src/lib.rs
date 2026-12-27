@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 mod ask;
 mod clock;
 mod locks;
+mod loss;
 mod over;
 #[cfg(feature = "socket")]
 mod socket;
@@ -25,7 +26,14 @@ pub use ask::put_off;
 pub use ask::{Asked, ask, come_again};
 #[cfg(feature = "tokio")]
 pub use clock::TokioClock;
-pub use clock::{Alarm, Clock, Cutoff, CutoffSource, Sleep, WallClock, same_time};
+pub use clock::{
+    Alarm, Clock, Cutoff, CutoffSource, Sleep, WallClock, keeps_system_time, now, same_time,
+    sleep_until, unix,
+};
+pub use loss::{
+    LAST_ANSWER_TIME, apart, ask_past_loss, is_news_of_loss, news_of_loss, read_past_loss,
+    read_until_loss, say_loss, waits_past_loss,
+};
 #[doc(hidden)]
 pub use over::known;
 pub use over::{ended_by, lasting, over, poll_again, poll_stream};
@@ -36,8 +44,8 @@ pub use timer::{Timer, TimerWait};
 #[cfg(all(unix, feature = "socket", feature = "tokio"))]
 pub use unix::UnixStream;
 pub use waits::{
-    Bound, Exchanged, Operation, Step, TransportWaits, Until, Watch, Way, exchange, is_recalled,
-    recalled, without_waiting,
+    Bound, BoundedIo, Exchanged, Operation, Step, TransportWaits, Until, Watch, Way, exchange,
+    is_recalled, recalled, without_waiting,
 };
 
 /// The longest step in waiting for a deadline. Some timers refuse or overflow
@@ -253,6 +261,10 @@ fn last_instant(start: Instant, beyond: Duration) -> Instant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A test that hangs fails.
+    // own patience: straumr-test-support is built on this crate.
+    pub(crate) const PATIENCE: Duration = Duration::from_secs(10);
 
     #[test]
     fn pauses_saturate_even_when_doubling_overflows() {

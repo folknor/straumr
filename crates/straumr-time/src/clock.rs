@@ -38,15 +38,45 @@ pub trait Clock: Send + Sync {
     }
 }
 
+/// Read [`Clock::now`] with the debug check that no lock is held.
+#[must_use]
+#[track_caller]
+pub fn now(clock: &dyn Clock) -> Instant {
+    nothing_locked();
+    clock.now()
+}
+
+/// Ask [`Clock::keeps_system_time`] with the same check as [`now`].
+#[must_use]
+#[track_caller]
+pub fn keeps_system_time(clock: &dyn Clock) -> bool {
+    nothing_locked();
+    clock.keeps_system_time()
+}
+
+/// Make a [`Clock::sleep_until`] with the same check as [`now`].
+/// Poll and drop the returned sleep without a lock as well.
+#[track_caller]
+pub fn sleep_until(clock: &dyn Clock, at: Instant) -> Sleep {
+    nothing_locked();
+    clock.sleep_until(at)
+}
+
+/// Read [`WallClock::unix`] with the same check as [`now`].
+#[must_use]
+#[track_caller]
+pub fn unix(clock: &dyn WallClock) -> Option<Duration> {
+    nothing_locked();
+    clock.unix()
+}
+
 /// Whether an instant of one clock is known to be the same time on the other: they are one
 /// and the same, or both [keep the system's time](Clock::keeps_system_time). No otherwise,
 /// also if they only look alike.
 #[must_use]
 pub fn same_time(one: &Arc<dyn Clock>, other: &Arc<dyn Clock>) -> bool {
-    Arc::ptr_eq(one, other) || {
-        nothing_locked();
-        one.keeps_system_time() && other.keeps_system_time()
-    }
+    Arc::ptr_eq(one, other)
+        || (keeps_system_time(one.as_ref()) && keeps_system_time(other.as_ref()))
 }
 
 /// The time by the calendar, for certificates, dates in messages and the like. It can
@@ -117,13 +147,6 @@ impl fmt::Debug for Cutoff {
             .field("end", &self.end)
             .finish_non_exhaustive()
     }
-}
-
-/// A clock is code of others.
-#[track_caller]
-fn now(clock: &dyn Clock) -> Instant {
-    nothing_locked();
-    clock.now()
 }
 
 impl Cutoff {
@@ -292,7 +315,7 @@ impl Alarm {
                 let Some(at) = end.wake(now) else {
                     return Poll::Pending;
                 };
-                let sleep = clock.sleep_until(at);
+                let sleep = sleep_until(clock.as_ref(), at);
                 self.armed.insert(Armed { at, sleep })
             }
         };
@@ -305,11 +328,11 @@ impl Alarm {
                 return Poll::Ready(());
             }
             // One step per poll so immediately ready sleeps cannot starve work.
-            if !end.passed(clock.now()) {
+            if !end.passed(crate::now(clock.as_ref())) {
                 cx.waker().wake_by_ref();
             }
         }
-        if end.passed(clock.now()) {
+        if end.passed(crate::now(clock.as_ref())) {
             self.armed = None;
             return Poll::Ready(());
         }

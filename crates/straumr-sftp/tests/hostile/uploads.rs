@@ -229,8 +229,9 @@ impl Read for InStep {
             return Ok(0);
         }
         if self.1 < 20 {
-            let wait = straumr_test_support::patience();
-            self.0.recv_timeout(wait).map_err(io::Error::other)?;
+            self.0
+                .recv_timeout(straumr_test_support::patience())
+                .map_err(io::Error::other)?;
         }
         self.1 -= 1;
         buf.fill(1);

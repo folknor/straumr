@@ -508,7 +508,7 @@ fn too_late(total: &Cutoff, connect: &Cutoff) -> Option<ErrorKind> {
     if connect.end() == straumr_time::Deadline::NEVER {
         return None;
     }
-    let now = total.clock().now();
+    let now = straumr_time::now(total.clock().as_ref());
     if total.end().passed(now) {
         Some(ErrorKind::TotalTimeout)
     } else {

@@ -121,6 +121,7 @@ impl ClientEngines {
             common,
             identity,
             request_stapled_crl,
+            certificate_message,
         } = settings;
         // The verifier that runs: that of the platform with what this adds to it, or the
         // one of the caller's that stands beside the built-in check.
@@ -143,6 +144,7 @@ impl ClientEngines {
                     .roots()
                     .map_or_else(RootCertStore::new, RootCertStore::clone),
                 request_stapled_crl: *request_stapled_crl,
+                certificate_message: *certificate_message,
                 chain_status: trust.chain_status(),
                 name_check: trust.name_check(),
                 identity: own,

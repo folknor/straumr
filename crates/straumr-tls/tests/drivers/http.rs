@@ -78,7 +78,8 @@ fn drivers_ureq() {
             if mode == "handshake" {
                 let mut bytes = [0; 5];
                 socket.read_exact(&mut bytes).unwrap();
-                thread::sleep(Duration::from_secs(1));
+                // Until the client goes away.
+                std::io::copy(&mut socket, &mut std::io::sink()).ok();
                 return;
             }
             let mut s = TlsStream::new(socket, Connection::server(&cfg)).unwrap();
@@ -86,7 +87,7 @@ fn drivers_ureq() {
             s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhe")
                 .unwrap();
             if mode == "body" {
-                thread::sleep(Duration::from_secs(1));
+                std::io::copy(&mut s, &mut std::io::sink()).ok();
                 return;
             }
             s.write_all(b"llo").unwrap();

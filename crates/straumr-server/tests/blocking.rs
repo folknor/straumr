@@ -1,6 +1,6 @@
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -8,7 +8,7 @@ use straumr_server::blocking::{Config, Decision, Server, Stream, serve_connectio
 use straumr_server::{
     BodyError, BodyLimit, FailureCause, InvalidSetting, ListenerEvent, Phase, RequestHead, Response,
 };
-use straumr_test_support::{Peer, patience, read_head};
+use straumr_test_support::{HandClock, Peer, patience, read_head};
 
 type Answer = Decision<fn(Result<Vec<u8>, BodyError>) -> Response>;
 const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
@@ -121,52 +121,88 @@ fn test_expect_keep_alive_and_curl() {
     join.join().unwrap();
 }
 
+/// A client that has sent some of its request at once, and says one more byte at a time. Each
+/// takes [`PACE`](Self::PACE) of the clock.
+struct Dripping<'a> {
+    clock: Arc<HandClock>,
+    start: &'a [u8],
+    drip: u8,
+    drips: &'a mut u32,
+    out: &'a mut Vec<u8>,
+}
+impl Dripping<'_> {
+    const PACE: Duration = Duration::from_millis(30);
+    /// As many as fit into the time for them, the last of them just not.
+    const MOST: u32 = 6;
+}
+impl Stream for Dripping<'_> {
+    fn read_within(&mut self, buf: &mut [u8], _: Duration, _: Duration) -> io::Result<usize> {
+        if !self.start.is_empty() {
+            return self.start.read(buf);
+        }
+        if !self.out.is_empty() {
+            // It leaves with its answer.
+            return Ok(0);
+        }
+        assert!(*self.drips < Self::MOST, "each byte has bought more time");
+        *self.drips += 1;
+        self.clock.advance(Self::PACE);
+        buf[0] = self.drip;
+        Ok(1)
+    }
+    fn write_within(&mut self, data: &[u8], _: Duration) -> io::Result<usize> {
+        self.out.extend_from_slice(data);
+        Ok(data.len())
+    }
+    fn flush_within(&mut self, _: Duration) -> io::Result<()> {
+        Ok(())
+    }
+    fn finish_writing(&mut self, _: Duration) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[test]
 fn test_slow_head_and_body_use_total_deadlines() {
-    let config = Config {
-        exchange: straumr_server::ExchangeConfig {
-            head_timeouts: straumr_server::HeadTimeouts {
-                head: Duration::from_millis(180),
-                idle: None,
-            },
-            ..Default::default()
-        },
-        body_timeout: Duration::from_millis(180),
-        ..Config::default()
-    };
-    let server = Server::bind("127.0.0.1:0", config).unwrap();
-    let addr = server.local_addr().unwrap();
-    let stop = server.shutdown_handle();
-    let join = thread::spawn(move || server.serve(echo).unwrap());
-
-    for (prefix, drip) in [
+    let budget = Dripping::PACE * Dripping::MOST;
+    for (start, drip) in [
         (&b"GET /"[..], b'a'),
         (
             &b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n"[..],
             b'b',
         ),
     ] {
-        let mut stream = connect(addr);
-        stream.write_all(prefix).unwrap();
-        let mut sender = stream.try_clone().unwrap();
-        let drip_thread = thread::spawn(move || {
-            for _ in 0..25 {
-                if sender.write_all(&[drip]).is_err() {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(30));
-            }
-        });
-        let start = Instant::now();
-        assert!(read_head(&mut stream).starts_with("HTTP/1.1 408 "));
-        assert!(start.elapsed() < Duration::from_millis(600));
-        // Its own side alone, which ends the drip. The server has closed the
-        // other, and macOS refuses to shut that once more.
-        stream.shutdown(Shutdown::Write).unwrap();
-        drip_thread.join().unwrap();
+        let clock = HandClock::new();
+        let began = clock.time();
+        let mut config = Config {
+            exchange: straumr_server::ExchangeConfig {
+                head_timeouts: straumr_server::HeadTimeouts {
+                    head: budget,
+                    idle: None,
+                },
+                ..Default::default()
+            },
+            body_timeout: budget,
+            ..Config::default()
+        };
+        config.transport.clocks.monotonic = Some(clock.handle());
+        let (mut drips, mut out) = (0, Vec::new());
+        let stream = Dripping {
+            clock: Arc::clone(&clock),
+            start,
+            drip,
+            drips: &mut drips,
+            out: &mut out,
+        };
+        let info = straumr_server::blocking::ConnectionInfo::default();
+        let events = straumr_server::EventSink::default();
+        // What it makes of the connection after its answer is not asked here.
+        let _ended = serve_connection(stream, config, info, events, echo);
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 408 "), "{out}");
+        assert_eq!(drips, Dripping::MOST);
+        assert_eq!(clock.time() - began, budget);
     }
-    stop.shutdown();
-    join.join().unwrap();
 }
 
 #[test]
@@ -269,8 +305,10 @@ fn test_connection_cap_and_shutdown_drain_deadline_under_load() {
     assert_eq!(active.read(&mut [0]).unwrap(), 0);
 }
 
+/// Every byte that it takes costs time by the clock.
 struct SlowWriter<'a> {
     request: &'a [u8],
+    clock: Arc<HandClock>,
 }
 
 impl Stream for SlowWriter<'_> {
@@ -279,7 +317,7 @@ impl Stream for SlowWriter<'_> {
     }
     fn write_within(&mut self, _: &[u8], left: Duration) -> io::Result<usize> {
         let cost = Duration::from_millis(5);
-        thread::sleep(left.min(cost));
+        self.clock.advance(left.min(cost));
         if left < cost {
             return Err(io::ErrorKind::WouldBlock.into());
         }
@@ -295,15 +333,16 @@ impl Stream for SlowWriter<'_> {
 
 #[test]
 fn test_slow_response_progress_does_not_refresh_write_deadline() {
-    let stream = SlowWriter { request: GET };
-    let config = Config {
-        transport: straumr_server::TransportConfig {
-            write_timeout: Duration::from_millis(60),
-            ..Default::default()
-        },
-        ..Config::default()
+    let clock = HandClock::new();
+    let stream = SlowWriter {
+        request: GET,
+        clock: Arc::clone(&clock),
     };
-    let start = Instant::now();
+    let budget = Duration::from_millis(60);
+    let mut config = Config::default();
+    config.transport.write_timeout = budget;
+    config.transport.clocks.monotonic = Some(clock.handle());
+    let start = clock.time();
     let error = serve_connection(
         stream,
         config,
@@ -319,7 +358,7 @@ fn test_slow_response_progress_does_not_refresh_write_deadline() {
     .unwrap_err();
     assert_eq!(error.phase, Phase::Response);
     assert_eq!(error.error.kind(), io::ErrorKind::TimedOut);
-    assert!(start.elapsed() < support::PROMPT);
+    assert_eq!(clock.time() - start, budget);
 }
 
 #[test]
@@ -388,7 +427,10 @@ fn a_setting_that_cannot_be_used_is_found_in_the_error() {
     let listening = Server::bind("127.0.0.1:0", config.clone()).unwrap();
     let served = listening.serve(handler).unwrap_err();
     let driven = serve_connection(
-        SlowWriter { request: GET },
+        SlowWriter {
+            request: GET,
+            clock: HandClock::new(),
+        },
         config.clone(),
         straumr_server::blocking::ConnectionInfo::default(),
         straumr_server::EventSink::default(),
@@ -447,6 +489,8 @@ fn test_tcp_backpressure_ends_the_response_write() {
     // Read a little at a time while the response fills the transport buffers.
     for _ in 0..5 {
         stream.read_exact(&mut [0]).unwrap();
+        // It takes about as long as the server has for its write.
+        // real-time: the system runs out of room, and nothing tells when.
         thread::sleep(Duration::from_millis(30));
     }
     assert!(matches!(
@@ -589,7 +633,7 @@ fn shutdown_during_active_response_never_dispatches_pipeline_or_waits_for_idle()
         drop(c);
         assert_eq!(join.join().unwrap(), 0);
         assert_eq!(rx.iter().count(), 1);
-        assert_eq!(stop.active(), 0);
+        assert_eq!(stop.stats().connections().open, 0);
     }
 }
 
@@ -633,10 +677,10 @@ fn idle_partial_and_keep_alive_readers_wake_without_dispatch() {
         clients[1].write_all(b"GET /").unwrap();
         clients[2].write_all(GET).unwrap();
         assert!(read_head(&mut clients[2]).starts_with("HTTP/1.1 200 "));
-        assert_eq!(stop.active(), 3);
+        assert_eq!(stop.stats().connections().open, 3);
         if abort || drain.is_zero() {
             // The client has the response before the server is done with it.
-            thread::sleep(Duration::from_millis(100));
+            support::until_open(&stop.stats(), 3, 1);
         }
         if abort {
             stop.abort();
@@ -659,7 +703,7 @@ fn idle_partial_and_keep_alive_readers_wake_without_dispatch() {
 
 #[test]
 fn aborted_body_drops_completion_and_stuck_handler_is_counted() {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
     for stuck in [false, true] {
         let server = Server::bind("127.0.0.1:0", Config::default()).unwrap();
         let addr = server.local_addr().unwrap();
@@ -753,7 +797,7 @@ fn panic_and_invalid_output_are_observable_and_release_capacity() {
     stop.shutdown();
     join.join().unwrap();
     // Two failures, and that the server stops and has drained.
-    assert_eq!(stop.dropped_events(), 4);
+    assert_eq!(stop.stats().dropped_events(), 4);
     assert!(
         matches!(rx.recv().unwrap(),ListenerEvent::Failure{phase:Phase::Response,error,..} if error.get_ref().and_then(|e| e.downcast_ref::<straumr_server::UsageError>())==Some(&straumr_server::UsageError::InvalidHeaderName))
     );
@@ -790,7 +834,7 @@ fn early_close_signals_cap_after_half_close_and_bounds_slow_uploads() {
     let mut out = Vec::new();
     c.read_to_end(&mut out).unwrap();
     assert!(out.ends_with(b"\r\n\r\ndenied"));
-    assert_eq!(stop.active(), 1);
+    assert_eq!(stop.stats().connections().open, 1);
     c.write_all(&[1; 4096]).unwrap();
     assert!(matches!(
         support::next(&rx),
@@ -950,7 +994,7 @@ fn listener_classifies_head_failures_even_with_empty_responses() {
 #[test]
 fn a_write_ends_by_a_clock_that_is_moved_by_hand() {
     use straumr_server::blocking::{ConnectionInfo, Socket};
-    use straumr_test_support::{HandClock, watched};
+    use straumr_test_support::watched;
     const HOUR: Duration = Duration::from_secs(3600);
     watched(patience(), || {
         let clock = HandClock::new();
@@ -980,7 +1024,8 @@ fn a_write_ends_by_a_clock_that_is_moved_by_hand() {
         });
         calls.recv().unwrap();
         while !serving.is_finished() {
-            std::thread::sleep(Duration::from_millis(20));
+            // real-time: lets the write fill what the system keeps. Nothing tells when it is full.
+            thread::sleep(Duration::from_millis(20));
             clock.advance(HOUR);
         }
         let error = serving.join().unwrap().unwrap_err();

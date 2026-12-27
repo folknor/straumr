@@ -1,0 +1,266 @@
+//! What may come when: every state of a handshake takes the message it waits for, and only a
+//! peer that did all it was asked for completes one.
+
+use super::*;
+use crate::tls::opts::EngineIdentity;
+use crate::tls::{CertificateMessageLimit, ClientAuth, Due, TlsLimit};
+use alloc::sync::Arc;
+
+/// A client with a certificate and a TLS 1.2 server that requires it.
+fn mutual12(seed: &[u8]) -> (ClientConnection12, ServerConnection12<HmacDrbg<Sha256>>) {
+    let (server_config, server_cert) = ecdsa_server12();
+    let (client_cert, client_key) = p384_client_cert(seed);
+    let (mut roots, mut server_roots) = (RootCertStore::new(), RootCertStore::new());
+    roots.add_der(server_cert).unwrap();
+    server_roots.add_der(client_cert.clone()).unwrap();
+    let server_config = server_config.configure(|opts| {
+        opts.client_auth = Some(ClientAuth::new(server_roots, true).unwrap());
+    });
+    let identity = EngineIdentity::with_ecdsa(alloc::vec![client_cert], client_key);
+    let config = client_config12(roots).configure(|opts| opts.identity = Some(Arc::new(identity)));
+    let mut rng = crate::test_util::drbg(seed, b"c");
+    let client = ClientConnection12::new(config, loopback(), &mut rng).unwrap();
+    let server = ServerConnection12::new(server_config, crate::test_util::drbg(seed, b"s"));
+    (client, server)
+}
+
+fn records(wire: &[u8]) -> Vec<&[u8]> {
+    let mut rest = wire;
+    let mut out = Vec::new();
+    while !rest.is_empty() {
+        let (record, behind) = rest.split_at(read_record(rest).unwrap().unwrap().len);
+        out.push(record);
+        rest = behind;
+    }
+    out
+}
+
+/// A client that has shown a certificate has to prove that it is its own before it changes its
+/// keys. The keys are known by then, so nothing but the state can tell.
+#[test]
+fn tls12_no_change_of_keys_comes_before_the_proof() {
+    // Certificate, ClientKeyExchange, CertificateVerify, ChangeCipherSpec, Finished.
+    for before in 0..=3 {
+        let (mut client, mut server) = mutual12(b"early-change");
+        server.read_tls(&client.write_tls());
+        server.process_new_packets().unwrap();
+        client.read_tls(&server.write_tls());
+        client.process_new_packets().unwrap();
+        let flight = client.write_tls();
+        let flight = records(&flight);
+        assert_eq!((flight.len(), flight[3][0]), (5, 20));
+        for record in &flight[..before] {
+            server.read_tls(record);
+            server.process_new_packets().unwrap();
+        }
+        server.read_tls(flight[3]);
+        let changed = server.process_new_packets();
+        if before < 3 {
+            let turn = RecordRule::ChangeCipherSpecTurn;
+            assert_eq!(changed, Err(turn.into()), "{before}");
+            assert!(!server.is_handshaking());
+        } else {
+            changed.unwrap();
+            server.read_tls(flight[4]);
+            server.process_new_packets().unwrap();
+            assert!(server.is_handshake_complete() && server.peer_certificates().is_some());
+        }
+    }
+}
+
+/// Whoever is asked for a certificate and goes on without a `Certificate` gets nowhere.
+#[test]
+fn a_required_certificate_cannot_be_passed_over() {
+    let skipped = |message| Err(ProtocolFault::OutOfTurn(message, Due::Certificate).into());
+    let (mut client, mut server) = mutual12(b"passed-over");
+    server.read_tls(&client.write_tls());
+    server.process_new_packets().unwrap();
+    client.read_tls(&server.write_tls());
+    client.process_new_packets().unwrap();
+    let flight = client.write_tls();
+    server.read_tls(records(&flight)[1]);
+    let refused = server.process_new_packets();
+    assert_eq!(refused, skipped(Message::ClientKeyExchange));
+
+    let (config, cert) = rsa_server();
+    let (client_cert, _) = p384_client_cert(b"passed-over");
+    let mut roots = RootCertStore::new();
+    roots.add_der(client_cert).unwrap();
+    let config = config.configure(|opts| {
+        opts.client_auth = Some(ClientAuth::new(roots, true).unwrap());
+    });
+    let (mut client, mut server) = pair13(config, cert, b"passed-over");
+    server.read_tls(&client.write_tls());
+    server.process_new_packets().unwrap();
+    server.write_tls();
+    // What is in it does not matter, right or wrong.
+    let mut finished = alloc::vec![hs_type::FINISHED, 0, 0, 32];
+    finished.resize(36, 0);
+    let refused = server.handle_handshake_for_test(&finished);
+    assert_eq!(refused, skipped(Message::Finished));
+    assert!(!server.is_handshake_complete() && !server.is_handshaking());
+}
+
+fn pair13(
+    config: ServerConfig,
+    cert: Vec<u8>,
+    seed: &[u8],
+) -> (ClientConnection, ServerConnection<HmacDrbg<Sha256>>) {
+    let mut roots = RootCertStore::new();
+    roots.add_der(cert).unwrap();
+    let mut rng = crate::test_util::drbg(seed, b"c");
+    let client = ClientConnection::new_with_offer(
+        client_config(roots),
+        loopback(),
+        &mut rng,
+        &[CipherSuite::AES_128_GCM_SHA256],
+        &[NamedGroup::X25519],
+    );
+    let server = ServerConnection::new(config, crate::test_util::drbg(seed, b"s"));
+    (client, server)
+}
+
+/// A client can say nothing between its hello and our Finished. While that waits for a
+/// signature, a message that has only begun is refused by its first byte, and not once it is
+/// complete, which could be when it would be right.
+#[test]
+fn nothing_begins_while_a_server_waits_for_its_signature() {
+    use crate::tls::codec::SignatureScheme;
+    let (_, cert) = p384_server();
+    let begun = Err(ProtocolFault::BeforeServerFinished(Message::Finished).into());
+    for (parts, behind) in [
+        (&[&[20u8][..]][..], false),
+        (&[&[20, 0, 0, 48]], false),
+        (&[&[20, 0], &[0, 48]], false),
+        (&[&[20, 0]], true),
+    ] {
+        let scheme = SignatureScheme::ECDSA_SECP384R1_SHA384;
+        let config = ServerConfig::with_external(alloc::vec![cert.clone()], alloc::vec![scheme]);
+        let (mut client, mut server) = pair13(config, cert.clone(), b"begun-early");
+        server.read_tls(&client.write_tls());
+        server.process_new_packets().unwrap();
+        client.read_tls(&server.write_tls());
+        client.process_new_packets().unwrap();
+        assert!(server.pending_signature().is_some());
+        let mut key = client.client_handshake_traffic_secret().unwrap().crypter();
+        for part in parts {
+            server.read_tls(&key.encrypt(ContentType::Handshake, part).unwrap());
+        }
+        if behind {
+            // A record that would be refused for itself.
+            server.read_tls(&[99, 3, 3, 0, 1, 0]);
+        }
+        assert_eq!(server.process_new_packets(), begun);
+        assert!(server.pending_signature().is_none());
+        let late = server.provide_signature(&[0; 64]);
+        assert_eq!(late, Err(Error::InappropriateState));
+    }
+
+    // An alert is no message of the handshake.
+    let config = ServerConfig::with_external(
+        alloc::vec![cert.clone()],
+        alloc::vec![SignatureScheme::ECDSA_SECP384R1_SHA384],
+    );
+    let (mut client, mut server) = pair13(config, cert, b"begun-early");
+    server.read_tls(&client.write_tls());
+    server.process_new_packets().unwrap();
+    server.read_tls(&[21, 3, 3, 0, 2, 1, 90]);
+    server.process_new_packets().unwrap();
+    assert!(server.pending_signature().is_some());
+}
+
+/// A goodbye does not lift the limit on a Certificate that was due by then, nor does it let the
+/// handshake go on.
+#[test]
+fn a_goodbye_keeps_the_limit_of_the_certificate_that_was_due() {
+    for (length, expected) in [
+        (1021u16, Some(Error::Limit(TlsLimit::CertificateMessage))),
+        (1020, None),
+    ] {
+        let (mut client, mut server) = mutual12(b"goodbye-limit");
+        client.side.config.options().certificate_message =
+            CertificateMessageLimit::new(1024).unwrap();
+        server.read_tls(&client.write_tls());
+        server.process_new_packets().unwrap();
+        let flight = server.write_tls();
+        client.read_tls(records(&flight)[0]);
+        client.process_new_packets().unwrap();
+        client.send_close_notify().unwrap();
+        assert!(client.is_handshaking());
+        let goodbye = client.write_tls();
+        assert_eq!(goodbye, [21, 3, 3, 0, 2, 1, 0]);
+
+        let mut message = alloc::vec![hs_type::CERTIFICATE, 0];
+        message.extend_from_slice(&length.to_be_bytes());
+        let record = |body: &[u8]| {
+            let mut out = Vec::new();
+            let version = ProtocolVersion::TLSv1_2;
+            crate::tls::codec::write_record(&mut out, ContentType::Handshake, version, body)
+                .unwrap();
+            out
+        };
+        client.read_tls(&record(&message));
+        let header = client.process_new_packets();
+        assert_eq!(header.err(), expected);
+        if expected.is_none() {
+            client.read_tls(&record(&alloc::vec![0; usize::from(length)]));
+            let whole = client.process_new_packets();
+            assert_eq!(whole, Err(Error::InappropriateState));
+        }
+        assert!(client.write_tls().is_empty(), "nothing follows a goodbye");
+    }
+}
+
+/// The end of the handshake, data and a failure can come in one read. What was authenticated
+/// before the failure is still given out.
+#[test]
+fn a_failure_behind_the_handshake_leaves_what_came_before_it() {
+    fn check<C: Side, S: Side>(client: &mut Engine<C>, server: &mut Engine<S>) {
+        server.read_tls(&client.write_tls());
+        server.process_new_packets().unwrap();
+        client.read_tls(&server.write_tls());
+        client.process_new_packets().unwrap();
+        // A TLS 1.2 client is complete only behind the server's Finished, but has its key.
+        client.send_early(b"last words").unwrap();
+        client.send_early(b"x").unwrap();
+        let mut wire = client.write_tls();
+        *wire.last_mut().unwrap() ^= 1;
+        server.read_tls(&wire);
+        assert_eq!(server.process_new_packets(), Err(Error::BadRecordMac));
+        assert!(server.is_handshake_complete());
+        assert_eq!(server.take_received_plaintext(), b"last words");
+        let again = server.process_new_packets();
+        assert_eq!(again, Ok(()), "there is nothing left to read");
+    }
+    let (config, cert) = rsa_server();
+    let (mut client, mut server) = pair13(config, cert, b"one-read");
+    check(&mut client, &mut server);
+    let (mut client, mut server) = mutual12(b"one-read");
+    check(&mut client, &mut server);
+}
+
+/// An alert that ends the connection is told also when the peer has used up what it may send
+/// without data. TLS 1.2 charges for it as for any other.
+#[test]
+fn the_last_alert_at_the_quiet_limit() {
+    let most = usize::from(crate::tls::limits::MAX_QUIET_MESSAGES.max());
+    let canceled = [21, 3, 3, 0, 2, 1, 90].repeat(most);
+    let fatal = [21, 3, 3, 0, 2, 2, 40];
+    let quiet = Error::Limit(TlsLimit::QuietMessages);
+    let told = Error::AlertReceived(crate::tls::AlertDescription::HandshakeFailure);
+
+    let mut client = x25519_client(b"quiet-alert");
+    client.write_tls();
+    client.read_tls(&canceled);
+    client.process_new_packets().unwrap();
+    client.read_tls(&fatal);
+    assert_eq!(client.process_new_packets(), Err(told));
+    assert!(client.write_tls().is_empty());
+
+    let (mut client, _) = mutual12(b"quiet-alert");
+    client.write_tls();
+    client.read_tls(&canceled);
+    client.process_new_packets().unwrap();
+    client.read_tls(&fatal);
+    assert_eq!(client.process_new_packets(), Err(quiet));
+}

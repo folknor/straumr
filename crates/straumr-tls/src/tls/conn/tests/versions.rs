@@ -276,8 +276,14 @@ fn tls13_passes_over_the_fallback_scsv() {
 #[test]
 fn tls12_ems_handshake_negotiates_extension() {
     let (client, server) = drive_ems_handshake();
-    assert!(client.ems_negotiated(), "client must see EMS echoed");
-    assert!(server.ems_negotiated(), "server must have echoed EMS");
+    assert!(
+        client.extended_master_secret().unwrap(),
+        "client must see EMS echoed"
+    );
+    assert!(
+        server.extended_master_secret().unwrap(),
+        "server must have echoed EMS"
+    );
     let cm = client.master_secret().expect("client master");
     let sm = server.master_secret().expect("server master");
     assert_eq!(cm, sm, "EMS-derived master must agree across peers");
@@ -290,8 +296,8 @@ fn tls12_ems_handshake_negotiates_extension() {
 #[test]
 fn tls12_ems_required_when_offered_by_both() {
     let (client, server) = drive_ems_handshake();
-    assert!(client.ems_negotiated());
-    assert!(server.ems_negotiated());
+    assert!(client.extended_master_secret().unwrap());
+    assert!(server.extended_master_secret().unwrap());
     // Application data flows under the EMS-derived keys.
     let mut c = client;
     let mut s = server;
@@ -325,15 +331,17 @@ fn tls12_legacy_fallback_when_server_omits_ems() {
     let server_config = server_config.configure(|opts| opts.require_extended_master_secret = false);
     let mut server = ServerConnection12::new(server_config, srng);
     // Server pretends it doesn't support EMS - silently skips the echo.
-    server.test_force_no_ems = true;
+    server.force_no_ems_for_test();
 
     drive_pair(&mut client, &mut server);
     assert!(!client.is_handshaking() && !server.is_handshaking());
-    assert!(!client.ems_negotiated());
-    assert!(!server.ems_negotiated());
-    // The master_secrets still agree - both peers used the same legacy
-    // PRF inputs.
-    assert_eq!(client.master_secret(), server.master_secret());
+    assert!(!client.extended_master_secret().unwrap());
+    assert!(!server.extended_master_secret().unwrap());
+    // Both peers used the same legacy PRF inputs.
+    client.send_application_data(b"legacy").unwrap();
+    server.read_tls(&client.write_tls());
+    server.process_new_packets().unwrap();
+    assert_eq!(server.take_received_plaintext(), b"legacy");
 }
 
 #[test]
@@ -355,13 +363,13 @@ fn tls12_no_ems_carries_data_and_exports_nothing() {
         &[NamedGroup::X25519],
     );
     let mut server = ServerConnection12::new(server_config, srng);
-    server.test_force_no_ems = true;
+    server.force_no_ems_for_test();
     drive_pair(&mut client, &mut server);
-    assert!(!client.ems_negotiated() && !server.ems_negotiated());
+    assert!(!client.extended_master_secret().unwrap() && !server.extended_master_secret().unwrap());
     assert!(!client.is_handshaking() && !server.is_handshaking());
     let mut out = [0; 32];
-    assert!(client.tls_exporter(b"test", None, &mut out).is_err());
-    assert!(server.tls_exporter(b"test", None, &mut out).is_err());
+    assert!(client.tls_exporter(b"test", b"", &mut out).is_err());
+    assert!(server.tls_exporter(b"test", b"", &mut out).is_err());
     client.send_application_data(b"hello").unwrap();
     server.read_tls(&client.write_tls());
     server.process_new_packets().unwrap();

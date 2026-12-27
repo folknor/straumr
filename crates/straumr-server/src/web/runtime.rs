@@ -43,14 +43,16 @@ use super::{
 };
 use crate::{
     Cancelled, ConnectionError, EventSink, InvalidSetting, ListenerEvent, Phase, Security,
-    StopSource, Stopped, Streak,
-    admission::{AcceptBackoff, AdmissionQueue, Demand, Places, Stage, Victim},
-    events::{Counts, Failing, next_connection_id},
+    ServerStats, Stopped,
+    admission::{
+        Admitted, Arrival, Change, Door, Drain, Driver, Hall, Origin, Seat, Step, Term, Why,
+    },
+    events::Counts,
     failure::{CutShort, Failed, departed},
     goodbye::{self, Closes, Goodbye, Place},
     time::{Deadline, expired, left},
 };
-use futures_lite::FutureExt as _;
+use futures_lite::{FutureExt as _, future::poll_once};
 use std::{
     any::Any,
     collections::HashMap,
@@ -59,14 +61,14 @@ use std::{
     io,
     pin::Pin,
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc::SyncSender,
     },
     task::{Context, Poll},
     time::{Duration, Instant},
 };
-use straumr_base::{RankedGuard, nothing_locked, panics::discard};
+use straumr_base::{nothing_locked, panics::discard};
 use straumr_time::{Alarm, Clock, Cutoff, SystemClock, TokioClock};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
@@ -75,103 +77,77 @@ use tokio::{
     task::JoinSet,
 };
 
-/// The places of a server, and what tells its accept loop of changes.
+/// How the tasks of a server are reached.
 #[derive(Default)]
-struct Pressure {
-    places: crate::locks::PlacesLock<Places<Arc<Notify>>>,
+struct Tokio {
+    /// It keeps a wake that comes while the one who runs the server is busy.
     changed: Notify,
 }
-
-impl Pressure {
-    fn lock(&self) -> RankedGuard<'_, Places<Arc<Notify>>> {
-        self.places.lock()
+impl Driver for Tokio {
+    /// Told once if the connection has to make room.
+    type Holder = Arc<Notify>;
+    type Call = Arc<Notify>;
+    fn wake(holder: &mut Arc<Notify>, _: u64, why: Why) -> Option<Arc<Notify>> {
+        match why {
+            // The stop has a token for that, and the server drops the tasks that are left.
+            Why::Stop | Why::Cut => None,
+            Why::Evict => Some(Arc::clone(holder)),
+        }
     }
-
-    /// Have connections make room for whoever waits. Which ones, and when to ask
-    /// again, if those are not enough.
-    fn evict(&self, demand: Option<Demand>, limit: usize, now: Instant) -> (Vec<Victim>, Deadline) {
-        let mut places = self.lock();
-        let (victims, next) = places.evict(demand, limit, now);
-        let chosen = victims.iter().filter_map(|victim| {
-            let wake = places.holder(victim.id);
-            debug_assert!(wake.is_some(), "chosen under this lock");
-            wake.map(Arc::clone)
-        });
-        let wakes: Vec<_> = chosen.collect();
-        drop(places);
+    fn call(&self, wakes: Vec<Arc<Notify>>) {
         // Of tasks. One that has ended meanwhile is not there to notice.
         nothing_locked();
         wakes.iter().for_each(|wake| wake.notify_one());
-        (victims, next)
+    }
+    fn ring(&self, _: Change) {
+        self.changed.notify_one();
+    }
+    fn expired(&self) {
+        self.changed.notify_one();
     }
 }
 
 #[cfg(test)]
 pub(super) fn evict_idle_connection() {
-    let pressure = Arc::new(Pressure::default());
-    let held = Held::admit(Arc::clone(&pressure), (1, 3), crate::clock::system());
+    let held = Held::alone((1, 3), crate::clock::system());
     let now = Instant::now();
-    assert!(held.enter(Stage::Idle(now)));
-    let mut pending = AdmissionQueue::new(crate::Admission::default(), Duration::MAX);
-    pending.push(now, ()).unwrap();
-    let (evicted, _) = pressure.evict(pending.demand(), 1, now);
+    assert!(held.seat.idle(now));
+    let mut pending = crate::admission::AdmissionQueue::new(Default::default(), Duration::MAX);
+    pending.push(now, now, ()).unwrap();
+    let (evicted, _) = held.seat.hall.evict(pending.demand(), 1, now);
     EventSink::default().evicted(&evicted);
     assert!(held.evicted());
 }
 
 /// The place of a connection, from its admission until this is dropped.
 struct Held {
-    pressure: Arc<Pressure>,
-    id: u64,
-    clock: Arc<dyn Clock>,
+    seat: Seat<Tokio>,
     /// Told once if the connection has to make room.
     wake: Arc<Notify>,
 }
 
 impl Held {
-    fn admit(pressure: Arc<Pressure>, (id, listener): (u64, usize), clock: Arc<dyn Clock>) -> Self {
-        let wake = Arc::default();
-        let now = clock.now();
-        pressure.lock().admit(id, listener, now, Arc::clone(&wake));
+    fn new(seat: Seat<Tokio>) -> Self {
+        let wake = seat.hall.lock().places.holder(seat.id).map(Arc::clone);
+        debug_assert!(wake.is_some(), "a seat has its place");
         Self {
-            pressure,
-            id,
-            clock,
-            wake,
+            wake: wake.unwrap_or_default(),
+            seat,
         }
     }
 
-    /// False if the place is another's: the connection has to close.
-    fn enter(&self, stage: Stage) -> bool {
-        let entered = self.pressure.lock().enter(self.id, stage);
-        if entered.wake {
-            self.pressure.changed.notify_one();
-        }
-        entered.kept
-    }
-
-    /// The same, for one that waits for a head from now on.
-    fn head(&self) -> bool {
-        let now = self.clock.now();
-        let stage = self.pressure.lock().head(now);
-        self.enter(stage)
+    /// Nobody waits for the place of a connection without a listener.
+    fn alone(whose: (u64, usize), clock: Arc<dyn Clock>) -> Self {
+        Self::new(Seat::alone(Tokio::default(), whose, clock, Arc::default()))
     }
 
     /// It closes from here on. Whether it had to.
     fn close(&self) -> bool {
-        self.pressure.lock().close(self.id)
+        self.seat.hall.lock().places.close(self.seat.id)
     }
 
     fn evicted(&self) -> bool {
-        self.pressure.lock().evicted(self.id)
-    }
-}
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        let wake = self.pressure.lock().remove(self.id);
-        drop(wake);
-        self.pressure.changed.notify_one();
+        self.seat.hall.lock().places.evicted(self.seat.id)
     }
 }
 
@@ -304,7 +280,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O> Closes for Socket<'_, S, O> {
     }
     async fn finish(&mut self, time: Duration) -> io::Result<Instant> {
         let clock = self.cfg.transport.clocks.clock();
-        let start = clock.now();
+        let start = straumr_time::now(clock.as_ref());
         // Nobody wants it, and it is out of the peer's way.
         self.inlet.ahead.clear();
         let stream = &mut self.stream;
@@ -341,7 +317,7 @@ async fn within<T>(
         // The clock and its sleep, which is polled or dropped.
         nothing_locked();
         // The one reading of a poll, since this is around every read and write.
-        let now = clock.now();
+        let now = straumr_time::now(clock.as_ref());
         if end.passed(now) {
             return Poll::Ready(None);
         }
@@ -349,7 +325,9 @@ async fn within<T>(
             return Poll::Ready(Some(done));
         }
         if sleep.is_none() {
-            sleep = end.wake(now).map(|at| clock.sleep_until(at));
+            sleep = end
+                .wake(now)
+                .map(|at| straumr_time::sleep_until(clock.as_ref(), at));
         }
         if let Some(waiting) = &mut sleep
             && waiting.as_mut().poll(cx).is_ready()
@@ -381,13 +359,13 @@ async fn timed<T>(
 ) -> io::Result<T> {
     // One poll of the connection can run the handler and any number
     // of immediately ready operations before the outer timer runs again.
-    let now = clock.now();
+    let now = straumr_time::now(clock.as_ref());
     connected(total, now)?;
     left(d, now)?;
     // Retry inside the original wait.
     let work = poll_fn(|cx| straumr_time::poll_again(task(cx), cx));
     let result = within(clock, d, work).await;
-    let now = clock.now();
+    let now = straumr_time::now(clock.as_ref());
     connected(total, now)?;
     let result = result.ok_or_else(expired)??;
     left(d, now)?;
@@ -429,8 +407,8 @@ impl Handshake {
         self,
         opening: impl Future<Output = Result<T, Failed>>,
     ) -> Result<T, Failed> {
-        let end = Deadline::after(self.clock.now(), self.budget);
-        let in_time = || left(end, self.clock.now()).map_err(Failed::wire);
+        let end = Deadline::after(straumr_time::now(self.clock.as_ref()), self.budget);
+        let in_time = || left(end, straumr_time::now(self.clock.as_ref())).map_err(Failed::wire);
         in_time()?;
         let opened = within(&self.clock, end, opening).await;
         let opened = opened.ok_or_else(|| Failed::wire(expired()))??;
@@ -460,7 +438,9 @@ async fn bounded<T>(
         {
             Err(Unfinished::Failed(failed.at(Phase::Connection)))
         }
-        Ok(done) if !settled(&done) && end.passed(clock.now()) => Err(Unfinished::Over),
+        Ok(done) if !settled(&done) && end.passed(straumr_time::now(clock.as_ref())) => {
+            Err(Unfinished::Over)
+        }
         result => result.map_err(Unfinished::Failed),
     }
 }
@@ -470,15 +450,15 @@ async fn bounded<T>(
 pub(crate) struct Ends {
     /// The time of the connection was up.
     over: AtomicBool,
-    /// Set by the server. Unset if somebody has dropped that.
-    server: Arc<OnceLock<Cancelled>>,
+    /// It knows why it cuts off whoever is left, if there is one.
+    server: Option<Arc<Hall<Tokio>>>,
 }
 impl Ends {
     pub(super) fn known(&self) -> Option<Cancelled> {
         if self.over.load(Ordering::Acquire) {
             return Some(Cancelled::ConnectionDeadline);
         }
-        self.server.get().copied()
+        self.server.as_ref().and_then(|hall| hall.reason())
     }
 }
 /// Why a connection did not get to its end.
@@ -666,21 +646,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'_, S, O> {
         self.stop.stopping()
     }
     fn idle(&mut self, since: Instant) -> bool {
-        self.place.enter(Stage::Idle(since))
+        self.place.seat.idle(since)
     }
     fn resume(&mut self) {
-        let _kept = self.place.head();
+        self.place.seat.resume();
     }
     fn head(&mut self, head: bool) -> bool {
         self.head = head;
-        if self.stopping() {
-            return false;
-        }
-        if head {
-            self.place.head()
-        } else {
-            self.place.enter(Stage::Busy)
-        }
+        // The stop of a caller's connection is known to nobody else.
+        !self.stopping() && self.place.seat.turn(head, |_| {})
     }
 }
 impl<S: AsyncRead + AsyncWrite + Unpin, O> drive::Runs for Socket<'_, S, O> {
@@ -948,15 +922,17 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> Result<Option<Handoff<S>>, ConnectionError> {
     let Resources { threads, events } = resources;
     let clock = own_clock(&mut cfg);
-    // Nobody waits for the place of a connection without a listener.
-    let place = Held::admit(Arc::default(), (info.id, info.listener), Arc::clone(&clock));
+    let place = Held::alone((info.id, info.listener), Arc::clone(&clock));
     let whose = Whose {
         events: events.weak(),
         ..info.whose()
     };
     let (mut phase, mut ended) = (Phase::Setup, None);
     let stop = info.stop.clone();
-    let total = Deadline::after(clock.now(), cfg.transport.connection_timeout);
+    let total = Deadline::after(
+        straumr_time::now(clock.as_ref()),
+        cfg.transport.connection_timeout,
+    );
     let ends = Arc::<Ends>::default();
     let served = bounded(
         &clock,
@@ -1011,11 +987,11 @@ impl App {
         self.has_deadline = true;
         self.layer(move |req, next| async move {
             let clock = Arc::clone(&next.clock);
-            let deadline = Deadline::after(clock.now(), budget);
+            let deadline = Deadline::after(straumr_time::now(clock.as_ref()), budget);
             let (id, listener) = (req.info.id, req.info.listener);
-            if !deadline.passed(clock.now())
+            if !deadline.passed(straumr_time::now(clock.as_ref()))
                 && let Some(reply) = within(&clock, deadline, next.run(req)).await
-                && !deadline.passed(clock.now())
+                && !deadline.passed(straumr_time::now(clock.as_ref()))
             {
                 return reply;
             }
@@ -1047,74 +1023,6 @@ impl Drop for Running {
     }
 }
 
-/// Cancellation ends admission just like a normal stop. Account for every
-/// waiting socket and signal even workers that outlive the JoinSet.
-struct StopOnDrop<'a, S> {
-    server: &'a Server,
-    stop: &'a StopSource,
-    pending: AdmissionQueue<(S, Peer, usize, u64, Instant)>,
-}
-
-impl<S> Drop for StopOnDrop<'_, S> {
-    fn drop(&mut self) {
-        for (_, peer, listener, id, _) in self.pending.drain() {
-            self.server.reject(id, peer, listener);
-        }
-        self.stop.stop();
-    }
-}
-
-/// Says that the server ends if nobody else does: whatever runs it was dropped, or has
-/// panicked. It goes after the tasks and the queue of the server.
-struct Farewell {
-    events: EventSink,
-    told: bool,
-}
-impl Farewell {
-    /// Whoever is left is cut off.
-    fn force(&mut self) {
-        if !std::mem::replace(&mut self.told, true) {
-            self.events.emit(ListenerEvent::Stopping { forced: true });
-        }
-    }
-    fn drained(&mut self, survivors: usize) {
-        self.told = true;
-        self.events.emit(ListenerEvent::Drained { survivors });
-    }
-}
-impl Drop for Farewell {
-    fn drop(&mut self) {
-        self.force();
-    }
-}
-
-/// Counts what a server has turned away or could not tell. Clones can outlive
-/// the server, and do not keep its event channel open.
-#[derive(Clone, Default)]
-pub struct AdmissionStats(Arc<Counts>);
-
-impl AdmissionStats {
-    /// The number of this server in the process-wide diagnostics.
-    pub fn server(&self) -> u64 {
-        self.0.server()
-    }
-    /// Accepted sockets refused during admission, including queued ones
-    /// discarded on shutdown.
-    pub fn rejected(&self) -> u64 {
-        self.0.rejected.load(Ordering::Relaxed)
-    }
-    /// The requests that there was no room for, see [`ListenerEvent::Refused`]. They are
-    /// counted without a channel too.
-    pub fn refused(&self) -> u64 {
-        self.0.refused.load(Ordering::Relaxed)
-    }
-    /// Events that the channel of [`Server::with_events`] had no room or no
-    /// receiver for.
-    pub fn dropped_events(&self) -> u64 {
-        self.0.dropped.load(Ordering::Relaxed)
-    }
-}
-
 mod listener;
 use listener::{Accepted, Listen, Setup, next_accept};
 pub use listener::{Listener, Listeners};
@@ -1137,20 +1045,20 @@ pub struct Server {
     /// many may run at once is the [`App`]'s
     /// [`max_workers`](App::max_workers), shared with every server of the app.
     pub worker_idle_timeout: Duration,
-    admission_stats: AdmissionStats,
+    counts: Arc<Counts>,
     events: EventSink,
 }
 impl Server {
     pub fn new(app: App) -> Self {
-        let admission_stats = AdmissionStats(Arc::new(Counts::of_server()));
+        let counts = Arc::new(Counts::of_server());
         Self {
             app: Arc::new(app),
             config: Config::default(),
             admission: crate::Admission::default(),
             listener: 0,
             worker_idle_timeout: crate::tuning::web::DEFAULT_WORKER_IDLE_TIMEOUT,
-            events: EventSink::counting(Arc::clone(&admission_stats.0)),
-            admission_stats,
+            events: EventSink::counting(Arc::clone(&counts)),
+            counts,
         }
     }
     /// Check admission and the range of listener numbers for this many
@@ -1162,7 +1070,7 @@ impl Server {
 
     /// Attach a bounded channel for what goes wrong and for the end of the server, as on
     /// the blocking servers. A receiver that is slow or gone loses events, which
-    /// [`AdmissionStats::dropped_events`] counts, and holds up nothing. The
+    /// [`ServerStats::dropped_events`] counts, and holds up nothing. The
     /// channel closes once the server is done, whatever the application still
     /// has of its requests. Only work on another thread that may still have a
     /// panic to report holds it open for longer, see
@@ -1173,12 +1081,10 @@ impl Server {
         self.events = self.events.with_channel(tx);
         self
     }
-    fn reject(&self, id: u64, peer: Peer, listener: usize) {
-        self.events.reject(id, peer, listener);
-    }
-    /// Obtain a live counter before transferring the server to its driver.
-    pub fn admission_stats(&self) -> AdmissionStats {
-        self.admission_stats.clone()
+    /// How many connections the server has, and what it has turned away or could not tell. Take
+    /// this before serving.
+    pub fn stats(&self) -> ServerStats {
+        ServerStats::new(Arc::clone(&self.counts))
     }
 
     /// Serve any combination of HTTP and HTTPS listeners. Each TLS listener
@@ -1296,124 +1202,73 @@ impl Server {
         self.validate(listeners.len())?;
         let clock = own_clock(&mut self.config);
         let config = Arc::new(self.config.clone());
-        let mut ending = Farewell {
-            events: self.events.clone(),
-            told: false,
-        };
-        let on = listeners.iter().enumerate();
-        let on = on.map(|(index, l)| l.listens_on(self.listener + index, security));
-        self.events.emit(ListenerEvent::Listening {
-            listeners: on.collect(),
-        });
+        let hall = Arc::new(Hall::new(Tokio::default(), Arc::clone(&self.counts)));
+        hall.configure(Arc::clone(&clock), self.admission);
+        // They are the application's, and their drop may look at the stop or wait for it.
+        let mut shutdown = Box::pin(shutdown);
+        let accept = Arc::new(accept);
+        // If this is dropped or panics, the door goes first, with whoever waits there. Then
+        // the stop is told, also to workers that outlive the tasks. Then those go.
         let mut tasks = Tasks::default();
         // Closed once no request has a task any more.
         let (alive, requests) = async_channel::bounded(1);
-        let cut = Arc::new(OnceLock::new());
-        let limit = self.admission.max_connections;
-        let stop = StopSource::new();
-        let pressure = Arc::new(Pressure::default());
-        pressure.lock().grace = self.admission.head_grace;
-        // This loop alone gives places away. Others only make room.
-        let free = || pressure.lock().free(limit);
-        let accept = Arc::new(accept);
+        let on = listeners.iter().enumerate();
+        let on = on.map(|(index, l)| l.listens_on(self.listener + index, security));
+        let term = Term::begin(Arc::clone(&hall), self.events.clone(), on.collect());
+        let mut door = Door::new(
+            (Arc::clone(&hall), self.events.clone()),
+            self.admission,
+            self.config.transport.connection_timeout,
+            (self.listener, listeners),
+            |_| Arc::default(),
+        );
         let threads = Threads::of_server(self.worker_idle_timeout, self.events.weak());
-        tokio::pin!(shutdown);
-        let mut signal = StopOnDrop {
-            server: &self,
-            stop: &stop,
-            pending: AdmissionQueue::new(self.admission, self.config.transport.connection_timeout),
-        };
-        let pending = &mut signal.pending;
-        // None for a listener that failed for good. It keeps its index.
-        let mut listeners: Vec<_> = listeners
-            .into_iter()
-            .map(|listener| Some((listener, AcceptBackoff::default())))
-            .collect();
-        let mut accepts: Vec<_> = listeners.iter().map(|_| Failing::default()).collect();
-        let mut live = listeners.len();
-        let mut cursor = 0;
         let mut alarm = alarm_of(&clock);
-        let reject = |(_, peer, listener, id, _)| self.reject(id, peer, listener);
-        let result = loop {
-            let now = pending.expire(|| clock.now(), reject);
-            let (evicted, next) = pressure.evict(pending.demand(), limit, now);
-            self.events.evicted(&evicted);
-            alarm.set(pending.next_deadline().min(next));
-            // real-time: what the system had run out of comes back by its own.
-            let now = Instant::now();
-            let backoff = listeners
-                .iter()
-                .flatten()
-                .filter_map(|(_, retry)| retry.until(now))
-                .min();
-            let backoff = backoff.map(|at| at.min(now + straumr_time::MAX_WAIT));
-            let (stream, peer, listener, id, start) = tokio::select! {
-                biased;
-                _ = &mut shutdown => break Ok(()),
-                _ = tasks.join_next(&self.events), if !tasks.is_empty() => continue,
-                _ = poll_fn(|cx| alarm.poll(cx)) => continue,
-                _ = std::future::ready(()), if !pending.is_empty() && free() != 0 => {
-                    let Some((stream, peer, listener, id, start)) = pending.admit(free(), || clock.now(), reject) else {
-                        continue;
-                    };
-                    (stream, peer, listener, id, start)
-                }
-                _ = pressure.changed.notified() => continue,
-                // Not the runtime's: that may be paused.
-                _ = async { SystemClock.sleep_until(backoff.unwrap_or(now)).await }, if backoff.is_some() => continue,
-                (index, next) = next_accept(&listeners, &mut cursor, now) => match next {
-                    Ok((stream, peer)) => {
-                        debug_assert!(listeners[index].is_some(), "it was just polled");
-                        if let Some((_, retry)) = &mut listeners[index] {
-                            *retry = AcceptBackoff::default();
-                        }
-                        let listener = self.listener + index;
-                        let start = clock.now();
-                        let id = next_connection_id();
-                        // After `start`: the report is none of the peer's time.
-                        if let Some(event) = accepts[index].succeeded(Streak::Accept { listener }) {
-                            self.events.emit(event);
-                        }
-                        if pending.is_empty() && free() != 0 {
-                            (stream, peer, listener, id, start)
-                        } else {
-                            if pending.push(start, (stream, peer, listener, id, start)).is_err() {
-                                self.reject(id, peer, listener);
+        loop {
+            // A queue that gets many places at once would hold up the runtime. Nobody is
+            // accepted here whom nothing is decided of.
+            tokio::task::consume_budget().await;
+            if poll_once(shutdown.as_mut()).await.is_some() {
+                break;
+            }
+            let admitted = match door.next() {
+                Step::Admit(admitted) => admitted,
+                Step::Close => break,
+                Step::Wait(wait) => {
+                    alarm.set(wait.until);
+                    let retry = wait.retry;
+                    tokio::select! {
+                        biased;
+                        () = shutdown.as_mut() => break,
+                        _ = tasks.join_next(&self.events), if !tasks.is_empty() => continue,
+                        _ = poll_fn(|cx| alarm.poll(cx)) => continue,
+                        () = hall.driver.changed.notified() => continue,
+                        // Not the runtime's: that may be paused.
+                        () = async { SystemClock.sleep_until(retry.unwrap_or(wait.now)).await }, if retry.is_some() => continue,
+                        (index, result) = next_accept(&door, wait.now) => {
+                            match door.accepted(index, result) {
+                                Some(admitted) => admitted,
+                                None if door.has_failed() => break,
+                                None => continue,
                             }
-                            continue;
                         }
                     }
-                    Err(e) if crate::blocking::listener::retryable_accept(&e) => {
-                        debug_assert!(listeners[index].is_some(), "it was just polled");
-                        if let Some((_, retry)) = &mut listeners[index] {
-                            // real-time: as above.
-                            retry.fail(Instant::now(), self.admission.accept_retry);
-                        }
-                        if accepts[index].failed() {
-                            let listener = self.listener + index;
-                            self.events.emit(ListenerEvent::AcceptRetry { listener, error: e });
-                        }
-                        continue;
-                    }
-                    Err(e) => {
-                        let listener = self.listener + index;
-                        // Close before reporting. The Linux test forces EINVAL
-                        // by shutting down a clone, which itself stops connects
-                        // even if the server keeps its descriptor.
-                        listeners[index] = None;
-                        self.events.emit(ListenerEvent::AcceptFailed { listener, kind: e.kind() });
-                        // One broken socket does not take down the others.
-                        // The event says that it is gone.
-                        live -= 1;
-                        if live == 0 {
-                            break Err(crate::ListenerError::wrap(listener, "accept", e));
-                        }
-                        continue;
-                    }
-                },
+                }
             };
-            self.events.accepted(id, listener);
-            let stop = stop.token();
+            let Admitted { arrival, seat } = admitted;
+            let Arrival {
+                id,
+                socket: stream,
+                origin,
+            } = arrival;
+            let Origin {
+                listener,
+                peer,
+                start,
+            } = origin;
+            // Before the task, which may be dropped without ever running.
+            let place = Held::new(seat);
+            let stop = hall.token();
             let info = ContextInfo {
                 peer,
                 id,
@@ -1434,12 +1289,10 @@ impl Server {
                 #[cfg(feature = "tls")]
                 http2: cfg.http2.is_some(),
             };
-            // Before the task, which may be dropped without ever running.
-            let place = Held::admit(Arc::clone(&pressure), (id, listener), Arc::clone(&clock));
             let accept = Arc::clone(&accept);
             let threads = Threads::clone(&threads);
             let ends = Arc::new(Ends {
-                server: Arc::clone(&cut),
+                server: Some(Arc::clone(&hall)),
                 ..Ends::default()
             });
             let alive = alive.clone();
@@ -1476,7 +1329,7 @@ impl Server {
                         };
                         // The handshake has a budget of its own, which may outlast
                         // the connection's. No request is served then.
-                        if let Err(over) = connected(total, clock.now()) {
+                        if let Err(over) = connected(total, straumr_time::now(clock.as_ref())) {
                             // It may have been called back meanwhile.
                             if stop.stopping() || place.evicted() {
                                 return Ok(Ended::Cut);
@@ -1507,7 +1360,7 @@ impl Server {
                         };
                         let served = connection(ready.stream, &app, &cfg, info, host).await?;
                         if let Some((up, session)) = served {
-                            connected(total, clock.now())?;
+                            connected(total, straumr_time::now(clock.as_ref()))?;
                             *phase = Phase::Upgrade;
                             let up = Upgraded {
                                 stream: Stream::new(up.stream),
@@ -1541,33 +1394,37 @@ impl Server {
                     }
                 }
             });
-        };
-        // Or the system goes on connecting peers for all of the drain time,
-        // whom nobody will ever answer, and a successor cannot have the
-        // address.
-        drop(listeners);
-        drop(signal);
-        self.events.emit(ListenerEvent::Stopping { forced: false });
-        let drained = Deadline::after(clock.now(), self.admission.drain_timeout);
-        within(&clock, drained, async {
-            while tasks.join_next(&self.events).await {}
-        })
-        .await;
-        // Some may be done that nobody has looked at in time.
-        while tasks.try_join_next(&self.events) {}
-        if !tasks.is_empty() {
-            ending.force();
-            ending.drained(tasks.len());
-            let _first = cut.set(Cancelled::DrainExpired);
-            tasks.running.abort_all();
-            while tasks.join_next(&self.events).await {}
-        } else {
-            ending.drained(0);
         }
+        let result = door.close();
+        term.stop();
+        drop(shutdown);
+        let over = loop {
+            match term.drain(hall.now()) {
+                Drain::Over(over) => break over,
+                Drain::Wait { until, .. } => {
+                    alarm.set(until);
+                    tokio::select! {
+                        biased;
+                        _ = tasks.join_next(&self.events), if !tasks.is_empty() => {}
+                        _ = poll_fn(|cx| alarm.poll(cx)) => {}
+                        () = hall.driver.changed.notified() => {}
+                    }
+                }
+            }
+        };
+        drop(alarm);
+        if over.survivors() > 0 {
+            tasks.running.abort_all();
+        }
+        while tasks.join_next(&self.events).await {}
         // Those of HTTP/2 were told to end with their connections. Whoever waits
         // for the server may take away what they use.
         drop(alive);
         let _closed = requests.recv().await;
+        // The application's, whose drop may panic. A server that has drained says so last, and
+        // nothing can drop it from here on.
+        drop((accept, threads, config, self, clock, hall));
+        term.finish(over);
         result
     }
 }
@@ -1579,9 +1436,6 @@ struct Tasks {
     whose: HashMap<tokio::task::Id, (u64, Peer, usize)>,
 }
 impl Tasks {
-    fn len(&self) -> usize {
-        self.running.len()
-    }
     fn is_empty(&self) -> bool {
         self.running.is_empty()
     }
@@ -1596,10 +1450,6 @@ impl Tasks {
     /// Waits for the next that is over. False if there is none.
     async fn join_next(&mut self, events: &EventSink) -> bool {
         let joined = self.running.join_next_with_id().await;
-        self.ended(joined, events)
-    }
-    fn try_join_next(&mut self, events: &EventSink) -> bool {
-        let joined = self.running.try_join_next_with_id();
         self.ended(joined, events)
     }
     fn ended(

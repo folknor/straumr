@@ -15,8 +15,6 @@ mod suite;
 
 pub(crate) use aead::{AEAD_TAG_LEN, RecordCrypter};
 pub(crate) use hash::Transcript;
-#[cfg(test)]
-pub(crate) use schedule::HashAlg;
 pub(crate) use schedule::{KeySchedule, Secret, TrafficSecret, tls_exporter};
 pub(crate) use sign::{certificate_verify_content, verify_signature};
 pub use suite::SupportedCipherSuite;

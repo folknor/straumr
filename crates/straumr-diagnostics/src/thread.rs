@@ -1,10 +1,12 @@
 //! How the family starts its threads: named alike, and with one event for a thread
 //! that the system refuses, but for the one that would tell of it. It is here since every crate with threads depends on this
 //! one, which has the event.
+use crate::locks::HandoverLock;
 use std::{
     fmt::{self, Write},
     io,
     panic::{AssertUnwindSafe, catch_unwind},
+    sync::Arc,
     thread,
 };
 use straumr_base::panics::Contained;
@@ -59,6 +61,22 @@ impl NamedThread {
             .inspect_err(|error| self.report_refusal(error))
     }
 
+    /// The same with something that the thread is to have. If there is no thread it comes back
+    /// with the error. With [`spawn`](Self::spawn) it would be dropped in there, before the caller
+    /// knows of the refusal.
+    pub fn spawn_with<V: Send + 'static, T: Send + 'static>(
+        self,
+        given: V,
+        run: impl FnOnce(V) -> T + Send + 'static,
+    ) -> Result<ThreadHandle<T>, (V, io::Error)> {
+        let (ours, theirs) = Handover::pair(given);
+        self.spawn(move || {
+            let given = theirs.take();
+            run(given)
+        })
+        .map_err(|error| (ours.take(), error))
+    }
+
     pub(crate) fn report_refusal(self, error: &io::Error) {
         crate::report!(crate::Event::ThreadStartFailed {
             name: self.name,
@@ -84,6 +102,21 @@ impl NamedThread {
             Contained::new(Some(catch_unwind(AssertUnwindSafe(run))))
         };
         builder.spawn(run).map(ThreadHandle)
+    }
+}
+
+/// What goes to a thread, or back if that does not start. One of the two takes it, and what is
+/// left of this has nothing.
+struct Handover<V>(Arc<HandoverLock<Option<V>>>);
+
+impl<V> Handover<V> {
+    fn pair(given: V) -> (Self, Self) {
+        let shared = Arc::new(HandoverLock::new(Some(given)));
+        (Self(Arc::clone(&shared)), Self(shared))
+    }
+    fn take(self) -> V {
+        let given = self.0.lock().take();
+        given.expect("a thread that was refused has not run")
     }
 }
 
@@ -194,6 +227,60 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Says on which thread it is dropped, and if that is for a panic.
+    struct Given(mpsc::Sender<(thread::ThreadId, bool)>);
+    impl Drop for Given {
+        fn drop(&mut self) {
+            let _told = self.0.send((thread::current().id(), thread::panicking()));
+        }
+    }
+
+    /// The system drops what the thread was to run, and so does this.
+    #[test]
+    fn what_a_refused_thread_was_to_have_comes_back() {
+        let (dropped, drops) = mpsc::channel();
+        let (ours, theirs) = Handover::pair(Given(dropped));
+        let run = move || drop(theirs.take());
+        drop(run);
+        assert!(drops.try_recv().is_err());
+        drop(ours.take());
+        assert_eq!(drops.try_recv(), Ok((thread::current().id(), false)));
+    }
+
+    /// Although the other end is still there.
+    #[test]
+    fn what_a_thread_has_goes_with_it() {
+        let (dropped, drops) = mpsc::channel();
+        let (ours, theirs) = Handover::pair(Given(dropped));
+        let run = move || {
+            let _given = theirs.take();
+            panic!("the thread");
+        };
+        let handle = NamedThread::new("read").spawn::<()>(run).unwrap();
+        let id = handle.thread().id();
+        assert!(handle.join().is_err());
+        assert_eq!(drops.try_recv(), Ok((id, true)));
+        assert!(ours.0.lock().is_none());
+    }
+
+    #[test]
+    fn a_thread_gets_what_it_is_given() {
+        let double = |n: u32| n * 2;
+        let handle = NamedThread::new("read").spawn_with(21, double).unwrap();
+        assert_eq!(handle.join().unwrap(), 42);
+    }
+
+    /// Elsewhere the standard library may not take such a size for the system to refuse.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn the_system_refuses_a_thread() {
+        let greedy = NamedThread::new("read").with_stack_size(1 << 60);
+        let refused = greedy.spawn_with(7, drop::<u32>);
+        let (given, error) = refused.err().unwrap();
+        assert_eq!(given, 7);
+        assert!(error.raw_os_error().is_some(), "{error:?}");
     }
 
     #[test]

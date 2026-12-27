@@ -34,7 +34,7 @@ impl Aging {
             return;
         }
         let mut now = None;
-        contain(|| now = clock.unix());
+        contain(|| now = straumr_time::unix(clock));
         if let Some(event) = now.and_then(|now| self.news(now.as_secs())) {
             // diagnostics only: an acceptor can be that of several servers, or of none.
             report!(event);

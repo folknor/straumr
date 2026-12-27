@@ -96,20 +96,13 @@ async fn stuck<F: Future>(
     mut ready: impl FnMut() -> bool,
 ) -> Pin<Box<F>> {
     let mut future = Box::pin(future);
-    let begun = Instant::now();
-    loop {
+    eventually_async("the local wait", async || {
         let ready = ready();
-        let polled = std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await;
-        assert!(polled.is_pending(), "not stuck");
-        if ready && clock.waits(HOUR) {
-            return future;
-        }
-        assert!(
-            begun.elapsed() < straumr_test_support::patience(),
-            "not there"
-        );
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
+        assert!(once(future.as_mut()).await.is_pending(), "not stuck");
+        ready && clock.waits(HOUR)
+    })
+    .await;
+    future
 }
 
 /// Drop the call, or let its deadline pass.

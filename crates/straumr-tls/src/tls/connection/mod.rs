@@ -500,7 +500,7 @@ impl Connection {
                 if self.session.seen().negotiated().cipher_suite.is_none() =>
             {
                 let retry = match self.session.seen().negotiated().retry {
-                    Some(engine::Retry::Received(request)) => Some(request),
+                    Some(super::conn::Retry::Received(request)) => Some(request),
                     _ => None,
                 };
                 Error::OfferRefused(OfferRefused::new(alert, Arc::clone(offer), retry))
@@ -584,7 +584,8 @@ impl Connection {
     /// hash length in output bytes. TLS 1.2 refuses the labels of its own
     /// handshake, such as `key expansion`, and a context past 65,535 bytes.
     /// [`Error::Exporter`] identifies the invalid argument. It leaves `out`
-    /// untouched and the connection usable.
+    /// untouched and the connection usable. Whether anything can be exported is asked first, and
+    /// if not that is [`Error::InappropriateState`], whatever the arguments are.
     pub fn tls_exporter(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error> {
         self.session.live()?.exporter(label, context, out)
     }
@@ -846,9 +847,8 @@ impl Connection {
         self.session.seen().negotiated().record_size_limit
     }
 
-    /// The engine's report once the handshake has completed. What the peer
-    /// presented is private to the engine before that, since the engine keeps
-    /// it from before it is judged and still has it after refusing it.
+    /// The engine's report once the handshake has completed. Before that the engine tells of
+    /// no certificate either, but of the scheme of a signature that it has verified.
     fn established(&self) -> Option<engine::EngineReport<'_>> {
         self.is_handshake_complete()
             .then(|| self.session.seen().negotiated())

@@ -176,6 +176,7 @@ fn test_a_dialled_read_sends_what_is_stuck() {
             sent += 1;
         }
         let peer = thread::spawn(move || {
+            // real-time: nothing tells that the read below waits, with the rest still to be sent.
             thread::sleep(SHORT * 2);
             go.send(sent).unwrap();
         });

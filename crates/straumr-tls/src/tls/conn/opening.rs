@@ -113,11 +113,11 @@ impl Opening {
     }
 
     /// The buffers of an engine that has read the records of the hello and not looked at the
-    /// message yet. `wire` is what [`read`](Self::read) found it in, unchanged.
-    pub(crate) fn into_buffers(self, wire: Vec<u8>, offer: DecodedHello) -> Result<Opened, Error> {
+    /// message yet. What its last record has behind it is for that engine to judge. `wire` is what [`read`](Self::read) found it in, unchanged.
+    pub(crate) fn into_buffers(self, wire: Vec<u8>, offer: DecodedHello) -> Opened {
         let mut hs_pending = self.hello;
-        hs_pending.push(&wire[self.at - self.behind..self.at])?;
-        Ok(Opened {
+        hs_pending.push(&wire[self.at - self.behind..self.at]);
+        Opened {
             offer,
             io: RecordBuffers {
                 inbuf: wire,
@@ -126,6 +126,6 @@ impl Opening {
                 budget: self.budget,
                 ..RecordBuffers::default()
             },
-        })
+        }
     }
 }

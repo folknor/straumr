@@ -155,7 +155,7 @@ does, which the same two targets reach. It also gave the asynchronous driver of 
 `straumr-http` new control flow for interrupted calls: how often a call is made again in one poll, and what a read
 concludes after that. No target gives those two a transport that is interrupted, so only the tests cover them. A target
 for them needs `Interrupted` among the answers of the scripted transport of an asynchronous `TlsStream`, and has to be
-written before there is anything to run.
+written before there is anything to run. The one for the TLS stream is TOOL-060.
 
 6673aff8 rewrote the same two once more: the drivers ask a stream through `straumr_time::ask`, a read that was put off is
 told apart from an empty one, and the pump judges and uploads after so many steps counted across polls. Such a target
@@ -164,8 +164,27 @@ needs a transport that puts a read off among its answers too.
 1d4929b9 changed how the asynchronous WebSocket driver judges a read that gave `Pending` (`watch_read` in `tokio.rs`):
 it goes through `straumr_time::ask` now. `async_driver` reaches it with a transport that wakes within the call. The same
 commit gave the reads of an opening (`opening.rs`) and the blocking stream of `dial` searches that go on past yields and
-interruptions up to a limit. No target runs an opening over a transport or the stream of `dial`, so only the tests cover
-those two.
+interruptions up to a limit. The one opening that a target runs over a transport, with the stream of `dial` below it
+(`dialled` in `devtools/fuzz-ws/src/drivers.rs`), is answered at once, in whole and well, so only the tests cover what
+those two searches do.
+
+The work that has a WebSocket wait after a failed write for the peer's last words changed what both drivers and the
+opening do with what a peer sends (`Driver::lost` and `unanswered` in `ending.rs`; `receive`, `drive_client` and
+`refuse` in `opening.rs`; `take_in` in `blocking.rs`; `poll_fill` in `tokio.rs`): behind the failure they go on to read
+and parse for up to a second, without the times that judge a peer. `blocking_driver` and `async_driver` reach none of
+it, since their transport never fails a call for good and their blocking WebSocket is not one `with_bounded_reads`. A
+target needs a write and a flush that fail for good, a loss of output said beside a read (`straumr_time::say_loss`, and
+`news_of_loss` for the blocking driver), a clock that moves, and openings of a client whose answer comes from the input.
+It should demand: every call ends, what came before the Close is delivered however it is cut, and the error of the
+failed write is told unless a refusal or an alert of the peer explains it. It has to be written before there is anything
+to run.
+
+The work that has the client wait after a failed write for the answer that says why changed the pump once more
+(`die`, `judge`, `room` and `flush` in `crates/straumr-http/src/session.rs`): a time for the final head, which the
+answer renews once it has begun and which stands still while the caller does not read. No target runs the pump. Such a
+target needs, beside the interrupted and put-off reads above, a write and a flush that fail, a loss of output said
+beside a read (`straumr_time::say_loss`, which the pump takes for a failed write), an answer that comes after that, and
+a clock that moves. It has to be written before there is anything to run.
 
 From `devtools/fuzz-ws`: `python3 run_all.py 60 1 blocking_driver async_driver`
 
@@ -181,24 +200,27 @@ one seed is the RFC 8448 hello, and it checks that a complete hello stays comple
 error, not what name was read.
 
 The commit also changed how a client that offers TLS 1.2 and 1.3 judges an alert before the server has chosen
-(`alert_policy` in `tls/conn/client.rs`, `InboundAlertPolicy::Unversioned`). No target reaches that: none gives a
-client of both versions bytes of its own choosing. Only the tests cover it. `client_hello` reaches the same rule where a
-server applies it to alerts ahead of the hello, which did not change in what it accepts.
+(`InboundAlertPolicy::Unversioned`, set by `ConnectionCore::new_client` in `tls/conn/record13.rs`). No target reaches
+that: none gives a client of both versions bytes of its own choosing. Only the tests cover it. `client_hello` reaches the
+same rule where a server applies it to alerts ahead of the hello, which did not change in what it accepts.
 
 de7bce45 rewrote the checks of the limits on what a peer sends. Three of them are on the way of the peeker, and the
-target reaches them: the length of a ClientHello (`handshake_len` in `tls/codec/handshake.rs`), the number of extensions
-in a list (`parse_extensions` there) and the number of messages ahead of a hello (`ReceiveBudget` in
-`tls/conn/records.rs`). What is accepted, what is refused first and the alert are meant to be as before. No target
-reaches the limits that only a connection has: the reassembly of handshake messages (`records.rs`), the bytes kept while
-the version is undecided (`ClientSelector` in `tls/connection/select.rs`) and the cookie of a HelloRetryRequest
-(`tls/conn/client.rs`).
+target reaches them: the length of a ClientHello, the number of extensions in a list (`parse_extensions` in
+`tls/codec/handshake.rs`) and the number of messages ahead of a hello (`ReceiveBudget` in `tls/conn/records.rs`). What
+is accepted, what is refused first and the alert are meant to be as before. No target reaches the limits that only a
+connection has: the lengths of the other handshake messages, the bytes kept while the version is undecided
+(`ClientSelector` in `tls/connection/select.rs`) and the cookie of a HelloRetryRequest (`tls/conn/client.rs`).
+
+The work that made the limit of the Certificate message a setting moved the check of the length of a ClientHello from
+`handshake_len`, which is gone, into `HandshakeReassembly::push_client_hello` (`tls/conn/records.rs`), with what is
+accepted and the alert meant to be as before. `client_hello` reaches it.
 
 99b8f40b then replaced the cursor under every TLS message (`tls/codec/mod.rs`): each read is told what it reads, and
 an error names the rule. It rewrote the refusals of the message codecs and of both engines with it; what is refused,
 what is refused first and the alerts are meant to be as before. `client_hello` reaches the hello. The two
 `p384_mlkem1024` targets run whole handshakes but mutate only the key share, and `sct` reaches the separate
 cursor of the list of SCTs in `x509/sct.rs`. No target gives a client or a server bytes of its own choosing for the other
-messages, the server's among them; that target has to be written before there is anything to run for those.
+messages, the server's among them; TOOL-059 is that target.
 
 The work that put secrets and codepoints into types changed the codecs again: identifiers are made from what is read
 through `from_wire` (`tls/codec/primitives.rs`), and the length prefixes are written without a conversion that could
@@ -308,5 +330,93 @@ signed again, as `sign_again` in `x509.rs` does, and `CertificatePolicy::verify_
 find panics and runs that take far longer than the size of the chain accounts for.
 
 From `devtools/fuzz`, once it is written: `python3 run_all.py 10 - NAME_OF_THE_NEW_TARGET`
+
+Bench: N/A
+
+## TOOL-059 - No fuzz target gives the four TLS handshakes messages of its own choosing
+
+*Paths relative to `crates/straumr-tls/src/tls/`.*
+
+A target has to be written first; then a run for the user to start.
+
+All four engines run in one drain (`conn/engine.rs`) over rewritten states, and only tests cover what they do with a
+peer that does not keep to the protocol:
+
+- the states of both roles and both versions, with what completes a connection (`conn/completion.rs`) and who the peer
+  is (`conn/peer.rs`);
+- the record layers, the one of TLS 1.2 with its explicit read epochs (`conn/record12.rs`);
+- the length of a handshake message, which is judged where it is asked for, by the state that will handle it, and no
+  longer where bytes are appended (`HandshakeReassembly::pop` in `conn/records.rs`);
+- the limit of 128 KiB for each certificate, which `CertificateList::decode` (`codec/certificate.rs`) checks.
+
+The target should drive both roles and both versions, and a client that offers both, with a real peer of ours in the same
+process, and change, drop, repeat, reorder and cut records, and insert handshake messages. Records under a key have to
+be sealed again for a change to get past the AEAD; the secrets for that are in the key log. It should demand: no panic,
+no completion without the certificate of the peer where one is required, the same outcome for a flight whole and cut
+anywhere, and nothing but an alert sent after a failure.
+
+From `devtools/fuzz`, once it is written: `python3 run_all.py 10 - NAME_OF_THE_NEW_TARGET`
+
+Bench: N/A
+
+## TOOL-060 - No fuzz target runs the TLS stream over a transport that misbehaves
+
+*Paths relative to `crates/straumr-tls/src/`.*
+
+A target has to be written first; then a run for the user to start.
+
+The rules of the stream are written once, in `stream/drive.rs`, for the blocking and the asynchronous driver
+(`stream/blocking.rs`, `stream/asynchronous.rs`): what ends which direction, when the peer is told, and in which order
+data, failure and end are given. A stream also says a loss of output beside a read for a caller that listens
+(`straumr_time::read_past_loss` and `ask_past_loss`), and a blocking one ends a read with `news_of_loss` for a caller of
+`read_until_loss`, to be read again. An asynchronous handshake counts its steps anew in each poll (`Turn` in
+`stream/asynchronous.rs`). All of that was rewritten, and no target reaches a `TlsStream`. TOOL-053 tells of the earlier
+changes to its handling of interrupted and put-off reads, and TOOL-059 of the engine below it.
+
+The target should run a stream of each driver against a peer of ours in the same process over a scripted transport,
+whose reads, writes and flushes take part of the bytes, block or are pending, are put off, are interrupted, fail or end.
+It should demand: no panic, a bounded number of calls in one poll, data that was authenticated before a failure given
+before it, nothing given after the end, and the same data and outcome however the peer is cut.
+
+From `devtools/fuzz`, once it is written: `python3 run_all.py 10 - NAME_OF_THE_NEW_TARGET`
+
+Bench: N/A
+
+## TOOL-062 - No fuzz target runs a connection of straumr-server
+
+*Paths relative to `crates/straumr-server/src/web/`.*
+
+A target has to be written first; then a run for the user to start.
+
+The targets `http1_server` and `h2_server` of `devtools/fuzz` run the engines of `straumr-http-core`. What the server
+does over them reads a client too, and only tests cover it. A turn of an HTTP/2 connection (`Conn::turn` in `h2.rs`)
+reads, parses, answers, writes and then judges: the time for a head, whether the connection is idle, and what becomes
+of the end of the input or a failed read behind the write. That order was rewritten.
+
+The target should give `serve_connection` of the Tokio driver (`runtime.rs`) a scripted stream whose client bytes,
+HTTP/1.1 and HTTP/2, come from the input, cut into reads anywhere, between reads that are pending or are interrupted,
+with writes that take a part, fail or end. It should demand: no panic, an end of every connection, and the same requests
+at the application and the same responses however the bytes are cut. `devtools/fuzz` depends on `straumr-server`
+already, without its feature `tokio`. `App::exchange` takes no runtime and speaks HTTP/2 too, but has all of the input
+at once. The blocking `serve_connection` of `drive.rs` refuses HTTP/2. What a connection tells its place in a listener
+(`idle`, `resume`) is reached by none of these.
+
+From `devtools/fuzz`, once it is written: `python3 run_all.py 10 - NAME_OF_THE_NEW_TARGET`
+
+Bench: N/A
+
+## TOOL-063 - A wait on the system's time outside tests needs no reason
+
+*Paths relative to the repository.*
+
+The text rule `real-clock-read` in `brokkr.toml` finds a read of the system's time outside tests and asks for a comment
+`// real-time:`. Nothing finds a wait on the system's time there: `thread::sleep`, `thread::park_timeout`, Tokio's
+`sleep` and `timeout`. There are such places in the sources of several crates, found by reading and not judged one by
+one. A test that moves a clock by hand waits through each of them in real time.
+
+Move: a rule for these waits like the one for the reads, and a reason at each place that keeps the system's time, or
+the injected clock in its stead. Open: whether it also takes Tokio's `interval` and waits on condition variables with a
+limit; how it tells the server's own `self.sleep` from the system's; whether waits for a socket to become ready count;
+and whether it leaves out the crates that are only for tests.
 
 Bench: N/A

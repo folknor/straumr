@@ -342,6 +342,7 @@ mod disk {
     #[cfg(unix)]
     #[test]
     fn other_bytes_of_the_same_length_and_time_have_another_tag() {
+        use std::os::unix::fs::MetadataExt as _;
         let root = straumr_test_support::Scratch::new("tag");
         let path = root.path().join("index.html");
         let publish = |data: &[u8]| {
@@ -350,12 +351,20 @@ mod disk {
             file.set_modified(UNIX_EPOCH).unwrap();
             let meta = file.metadata().unwrap();
             assert_eq!(meta.modified().unwrap(), UNIX_EPOCH);
-            local_tag(&meta, "identity")
+            meta
         };
         let first = publish(b"app-1.js");
-        // Longer than a tick of the clock that filesystems go by.
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        assert_ne!(publish(b"app-2.js"), first);
+        let changed = |meta: &std::fs::Metadata| (meta.ctime(), meta.ctime_nsec());
+        let mut second = publish(b"app-2.js");
+        // The clock that filesystems go by has to tick in between.
+        straumr_test_support::eventually("a later change", || {
+            second = publish(b"app-2.js");
+            changed(&second) != changed(&first)
+        });
+        assert_ne!(
+            local_tag(&second, "identity"),
+            local_tag(&first, "identity")
+        );
     }
 
     pub struct Directory {

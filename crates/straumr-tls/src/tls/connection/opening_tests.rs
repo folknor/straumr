@@ -328,19 +328,14 @@ fn what_is_behind_the_hello_is_judged_last() {
             47,
         ),
         (foreign, true, VersionFault::OpeningRecord.into(), 70),
-        (
-            handshake(&[&old[..], &TOO_LONG].concat()),
-            true,
-            LONG_HELLO,
-            50,
-        ),
+        // RFC 8446 §5.1: a change of keys follows the hello, and not one byte comes between.
+        // What the bytes are does not matter.
         (
             handshake(&[&new[..], &TOO_LONG].concat()),
             true,
-            LONG_HELLO,
-            50,
+            RecordRule::BehindMessage(Message::ClientHello).into(),
+            10,
         ),
-        // RFC 8446 §5.1: a change of keys follows the hello, and not one byte comes between.
         (
             handshake(&[&new[..], &[1]].concat()),
             true,
@@ -358,8 +353,17 @@ fn what_is_behind_the_hello_is_judged_last() {
         assert_eq!(ends(BOTH, &wire), (error, vec![[2, code]]));
     }
 
+    // In TLS 1.2 the hello is answered first.
+    let mut server = self::server(BOTH);
+    let wire = handshake(&[&old[..], &TOO_LONG].concat());
+    assert_eq!(server.feed(&wire), Err(LONG_HELLO));
+    assert_eq!(server.negotiated_version(), Some(TLSv1_2));
+    let out = server.pop();
+    assert_eq!(out[5], 2);
+    assert!(out.ends_with(&alert([2, 50])));
+
     // In a record of its own the same byte comes after the change.
-    let mut server = server(BOTH);
+    let mut server = self::server(BOTH);
     server.feed(&handshake(&new)).unwrap();
     assert_eq!(
         server.feed(&handshake(&[1])),
@@ -537,7 +541,8 @@ fn a_version_is_known_beside_a_refusal_in_the_same_read() {
 /// A client that gives up on the answer to its offer has agreed on no version.
 #[test]
 fn a_client_that_gives_up_has_no_version() {
-    let mut endless = vec![2, 0xff, 0xff, 0xff];
+    // Not too long for a message, but for what such a client keeps.
+    let mut endless = vec![2, 1, 0xff, 0xfc];
     endless.resize(16384, 0);
     let endless = record(ContentType::Handshake, &endless).repeat(MAX_HS_PEEK.max() / 16384 + 1);
     for by_caller in [false, true] {

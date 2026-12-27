@@ -16,7 +16,9 @@ use straumr_server::{
         *,
     },
 };
-use straumr_test_support::{Peer as Client, patience, read_head};
+use straumr_test_support::{
+    HandClock, Peer as Client, eventually_async, patience, paused, read_head,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -34,7 +36,7 @@ fn demo() -> Response {
     Response::switching_protocols("demo")
 }
 
-#[tokio::test(flavor = "current_thread")]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn slow_reader_silence_and_truncation() {
     for kind in 0..4 {
         let (s, mut peer) = tokio::io::duplex(512);
@@ -53,7 +55,8 @@ async fn slow_reader_silence_and_truncation() {
                     1 => {
                         let (tx, reply) = runtime::sse();
                         tokio::spawn(async move {
-                            sleep(Duration::from_secs(1)).await;
+                            // Far longer than it may be silent. It would end well after that.
+                            paused::pass(Duration::from_secs(1)).await;
                             drop(tx);
                         });
                         reply
@@ -81,7 +84,7 @@ async fn slow_reader_silence_and_truncation() {
             heartbeat: straumr_server::NonZeroDuration::new(Duration::MAX).unwrap(),
             ..Config::default()
         };
-        let result = timeout(
+        let result = paused::within(
             support::PROMPT,
             runtime::serve_connection(s, &app, cfg, ContextInfo::default(), Default::default()),
         )
@@ -236,7 +239,7 @@ async fn a_stopped_server_closes_its_listeners_before_it_drains() {
     stop.send(()).unwrap();
     timeout(patience(), async {
         while TcpStream::connect(addr).await.is_ok() {
-            sleep(Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
@@ -320,7 +323,7 @@ async fn unix_listener() {
     assert!(!std::path::Path::new(&path).exists());
 }
 
-#[tokio::test(flavor = "current_thread")]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn cancelled_demand_and_error_latch() {
     for test in 0..3 {
         let (mut peer, s) = tokio::io::duplex(2048);
@@ -349,13 +352,12 @@ async fn cancelled_demand_and_error_latch() {
             move |mut r| async move {
                 use futures_lite::AsyncReadExt;
                 if test == 0 {
-                    assert!(
-                        timeout(Duration::from_millis(5), r.body.read(&mut [0; 1]))
-                            .await
-                            .is_err()
-                    );
+                    let mut byte = [0; 1];
+                    let read = r.body.read(&mut byte);
+                    let read = paused::within(Duration::from_millis(5), read).await;
+                    assert!(read.is_err());
                     drop(r.body);
-                    sleep(Duration::from_millis(100)).await;
+                    paused::pass(SHORT * 2).await;
                     return Response::new(straumr_server::FinalStatus::FORBIDDEN);
                 }
                 assert!(r.body.read(&mut [0; 1]).await.is_err());
@@ -383,7 +385,7 @@ async fn cancelled_demand_and_error_latch() {
             upload_timeout: SHORT,
             ..Config::default()
         };
-        timeout(
+        paused::within(
             support::PROMPT,
             runtime::serve_connection(s, &app, cfg, ContextInfo::default(), Default::default()),
         )
@@ -402,7 +404,7 @@ async fn cancelled_demand_and_error_latch() {
         }
     }
 }
-#[tokio::test(flavor = "current_thread")]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn separate_idle_timer() {
     let (mut peer, s) = tokio::io::duplex(512);
     let mut app = App::default();
@@ -428,7 +430,9 @@ async fn separate_idle_timer() {
     let mut out = [0; 128];
     let n = peer.read(&mut out).await.unwrap();
     assert!(out[..n].starts_with(b"HTTP/1.1 204"));
-    sleep(Duration::from_millis(120)).await;
+    // It waits for the next request from here on, and for longer than a head may take.
+    paused::settle().await;
+    paused::pass(SHORT * 2).await;
     peer.write_all(GET).await.unwrap();
     peer.shutdown().await.unwrap();
     let mut response = String::new();
@@ -478,7 +482,7 @@ async fn stalled_upload_never_fakes_eof() {
     assert!(rx.recv().await.unwrap().is_err());
 }
 
-#[tokio::test(flavor = "current_thread")]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn request_budget_covers_upload_and_handler_but_not_subscription() {
     let mut app = App::default();
     app.layer(|r, next| async move {
@@ -506,7 +510,7 @@ async fn request_budget_covers_upload_and_handler_but_not_subscription() {
         |_| async {
             let (mut tx, rx) = tokio::io::duplex(64);
             tokio::spawn(async move {
-                sleep(SHORT * 2).await;
+                paused::pass(SHORT * 2).await;
                 tx.write_all(b"{}\n").await.unwrap();
             });
             Reply::tokio(
@@ -533,7 +537,7 @@ async fn request_budget_covers_upload_and_handler_but_not_subscription() {
             },
             ..Config::default()
         };
-        timeout(
+        paused::within(
             support::PROMPT,
             runtime::serve_connection(s, &app, cfg, ContextInfo::default(), Default::default()),
         )
@@ -552,6 +556,9 @@ async fn request_budget_covers_upload_and_handler_but_not_subscription() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn admission_waiters_expire_together_and_idle_slots_are_reused() {
+    // How long somebody waits for a place. Nothing else here takes as long.
+    const QUEUE: Duration = Duration::from_secs(1000);
+    let clock = HandClock::new();
     let mut app = App::default();
     let release = std::sync::Arc::new(tokio::sync::Notify::new());
     let ready = std::sync::Arc::<_>::clone(&release);
@@ -575,10 +582,13 @@ async fn admission_waiters_expire_together_and_idle_slots_are_reused() {
         }
     });
     let mut server = Server::new(app);
-    let stats = server.admission_stats();
+    let stats = server.stats();
+    server.config.transport.clocks.monotonic = Some(clock.handle());
+    server.config.transport.write_timeout = support::BEYOND;
+    server.config.silence = support::BEYOND;
     server.admission.max_connections = 1;
     server.admission.max_pending = 4;
-    server.admission.admission_timeout = Duration::from_millis(200);
+    server.admission.admission_timeout = QUEUE;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = oneshot::channel();
@@ -592,24 +602,21 @@ async fn admission_waiters_expire_together_and_idle_slots_are_reused() {
     for _ in 0..4 {
         waiting.push(TcpStream::connect(addr).await.unwrap());
     }
+    // For this one there is no room to wait, and nobody's time is up.
     let mut overflow = TcpStream::connect(addr).await.unwrap();
-    assert_eq!(
-        timeout(SHORT, overflow.read(&mut prefix))
-            .await
-            .unwrap()
-            .unwrap(),
-        0
-    );
-    timeout(Duration::from_millis(600), async {
-        for mut s in waiting {
-            assert_eq!(s.read(&mut prefix).await.unwrap(), 0);
-        }
-    })
-    .await
-    .unwrap();
+    let over = timeout(patience(), overflow.read(&mut prefix)).await;
+    assert_eq!(over.unwrap().unwrap(), 0);
+    assert_eq!(stats.rejected(), 1);
+    clock.advance(QUEUE);
+    for mut s in waiting {
+        let over = timeout(patience(), s.read(&mut prefix)).await;
+        assert_eq!(over.unwrap().unwrap(), 0);
+    }
     assert_eq!(stats.rejected(), 5);
     let mut next = TcpStream::connect(addr).await.unwrap();
     next.write_all(GET).await.unwrap();
+    // The first has the place still, and is idle once its reply has ended.
+    eventually_async("the next to wait", async || clock.waits(QUEUE)).await;
     release.notify_one();
     timeout(patience(), next.read_exact(&mut prefix))
         .await
@@ -788,7 +795,7 @@ async fn listeners_share_admission_ids_and_idle_eviction() {
     let mut response = Vec::new();
     while !response.ends_with(b";") {
         assert_ne!(
-            timeout(SHORT, idle.read_buf(&mut response))
+            timeout(patience(), idle.read_buf(&mut response))
                 .await
                 .unwrap()
                 .unwrap(),
@@ -812,10 +819,8 @@ async fn listeners_share_admission_ids_and_idle_eviction() {
     };
     let before = id(&String::from_utf8(response).unwrap(), "8-");
     assert!(before != 0 && before < id(&out, "9-"), "{out}");
-    assert_eq!(
-        timeout(SHORT, idle.read(&mut [0])).await.unwrap().unwrap(),
-        0
-    );
+    let over = timeout(patience(), idle.read(&mut [0])).await;
+    assert_eq!(over.unwrap().unwrap(), 0);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
@@ -825,21 +830,27 @@ async fn listeners_share_admission_ids_and_idle_eviction() {
 #[test]
 fn an_empty_line_does_not_save_an_idle_peer_from_eviction() {
     use std::io::{Read, Write};
-    fn talk(addr: std::net::SocketAddr) {
+    fn talk(addr: std::net::SocketAddr, stats: &straumr_server::ServerStats, clock: &HandClock) {
         let ask = || {
             let mut peer = Client::connect(addr, patience());
             peer.write_all(GET).unwrap();
             read_head(&mut peer);
-            std::thread::sleep(SHORT);
             peer
         };
-        let (mut old, mut young) = (ask(), ask());
+        // Each is idle for longer than the one after it, and an empty line comes later still.
+        let mut old = ask();
+        support::until_open(stats, 1, 1);
+        clock.advance(SHORT);
+        let mut young = ask();
+        support::until_open(stats, 2, 2);
+        clock.advance(SHORT);
         old.write_all(b"\r\n").unwrap();
+        // real-time: until the server has read that. It changes nothing, so nothing tells.
         std::thread::sleep(SHORT);
         let _third = ask();
         assert_eq!(old.read(&mut [0]).unwrap(), 0);
-        young.set_read_timeout(Some(SHORT));
-        assert!(young.read(&mut [0]).is_err());
+        young.write_all(GET).unwrap();
+        assert!(read_head(&mut young).starts_with("HTTP/1.1 204"));
     }
     let app = || {
         let mut app = App::default();
@@ -852,9 +863,11 @@ fn an_empty_line_does_not_save_an_idle_peer_from_eviction() {
     let addr = listener.local_addr().unwrap();
     let mut server = blocking::Server::new(app()).tcp(listener);
     server.admission.max_connections = 2;
+    let clock = HandClock::new();
+    server.config.transport.clocks.monotonic = Some(clock.handle());
     let stop = server.shutdown_handle();
     let serving = std::thread::spawn(move || server.serve());
-    talk(addr);
+    talk(addr, &stop.stats(), &clock);
     stop.shutdown();
     assert_eq!(serving.join().unwrap().unwrap(), 0);
 
@@ -867,7 +880,10 @@ fn an_empty_line_does_not_save_an_idle_peer_from_eviction() {
             let addr = listener.local_addr().unwrap();
             let mut server = Server::new(app());
             server.admission.max_connections = 2;
-            let client = tokio::task::spawn_blocking(move || talk(addr));
+            let clock = HandClock::new();
+            server.config.transport.clocks.monotonic = Some(clock.handle());
+            let stats = server.stats();
+            let client = tokio::task::spawn_blocking(move || talk(addr, &stats, &clock));
             server
                 .tcp(listener, async { client.await.unwrap() })
                 .await
@@ -897,7 +913,7 @@ async fn mixed_listeners_share_slots_and_shutdown() {
     let mut server = Server::new(app);
     server.admission.max_connections = 1;
     server.admission.max_pending = 0;
-    let stats = server.admission_stats();
+    let stats = server.stats();
     let (stop, rx) = oneshot::channel();
     let task = tokio::spawn(server.serve(
         [
@@ -912,13 +928,8 @@ async fn mixed_listeners_share_slots_and_shutdown() {
     active.read_exact(&mut prefix).await.unwrap();
     assert_eq!(&prefix, b"HTTP/1.1 204");
     let mut rejected = TcpStream::connect(addr).await.unwrap();
-    assert_eq!(
-        timeout(SHORT, rejected.read(&mut prefix))
-            .await
-            .unwrap()
-            .unwrap(),
-        0
-    );
+    let over = timeout(patience(), rejected.read(&mut prefix)).await;
+    assert_eq!(over.unwrap().unwrap(), 0);
     assert_eq!(stats.rejected(), 1);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
@@ -953,7 +964,7 @@ async fn total_deadline_preempts_the_first_read() {
     let mut cfg = Config::default();
     cfg.transport.connection_timeout = Duration::ZERO;
     let result = timeout(
-        SHORT,
+        support::PROMPT,
         runtime::serve_connection(
             s,
             &App::default(),
@@ -1105,7 +1116,7 @@ async fn cancelling_the_listener_reports_queued_rejections() {
     server.admission.max_pending = 1;
     server.admission.head_grace = Duration::MAX;
     server.admission.admission_timeout = Duration::MAX;
-    let stats = server.admission_stats();
+    let stats = server.stats();
     let serving = tokio::spawn(server.tcp(listener, std::future::pending()));
     let _busy = TcpStream::connect(addr).await.unwrap();
     let _queued = TcpStream::connect(addr).await.unwrap();
@@ -1206,22 +1217,18 @@ async fn a_unix_client_that_reads_no_more_is_found_without_any_timeout() {
                 peer.write_all(request).await.unwrap();
                 peer.read_exact(&mut [0; 9]).await.unwrap();
                 // By then the server waits for room.
+                // real-time: it is the system that has none, and nothing tells when.
                 sleep(SHORT).await;
                 socket2::SockRef::from(&peer)
                     .shutdown(std::net::Shutdown::Read)
                     .unwrap();
-                timeout(patience(), async {
-                    loop {
-                        if let Ok(event) = events.try_recv()
-                            && !matches!(event, ListenerEvent::Listening { .. })
-                        {
-                            return event;
-                        }
-                        sleep(Duration::from_millis(5)).await;
-                    }
+                let mut told = None;
+                eventually_async("the server to find out", async || {
+                    told = events.try_recv().ok();
+                    matches!(&told, Some(event) if !matches!(event, ListenerEvent::Listening { .. }))
                 })
-                .await
-                .expect("the server finds out")
+                .await;
+                told.unwrap()
             };
             let mut told = None;
             let clients = async { told = Some(client.await) };

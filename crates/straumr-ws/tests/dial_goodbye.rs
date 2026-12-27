@@ -247,6 +247,10 @@ enum Then {
     /// It does not take the request, but there is a refusal.
     BreaksAndRefuses,
     BreaksInFlush,
+    /// It takes the request, and finds out in a read that nothing more goes out.
+    Loses,
+    /// The same with a refusal in that read.
+    LosesAndRefuses,
     BreaksInRead,
     /// The peer was first.
     Ends,
@@ -289,6 +293,8 @@ impl Seen {
 
 struct Line {
     then: Then,
+    /// The time for an answer passes in the read that finds none.
+    impatient: bool,
     closing: Closing,
     head: Vec<u8>,
     reply: Vec<u8>,
@@ -310,8 +316,13 @@ impl AsyncRead for Line {
         if self.interrupts(0) {
             return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
         }
+        if matches!(self.then, Then::Loses | Then::LosesAndRefuses) {
+            straumr_time::say_loss(|| io::ErrorKind::BrokenPipe.into());
+        }
         match self.then {
-            Then::Refuses | Then::BreaksAndRefuses => self.reply = REFUSAL.to_vec(),
+            Then::Refuses | Then::BreaksAndRefuses | Then::LosesAndRefuses => {
+                self.reply = REFUSAL.to_vec();
+            }
             Then::BreaksInRead => return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into())),
             Then::Ends => return Poll::Ready(Ok(0)),
             Then::Opens | Then::OpensLate => {
@@ -324,6 +335,10 @@ impl AsyncRead for Line {
             }
             _ => {
                 self.seen.waits(cx);
+                if self.then == Then::BreaksInFlush || self.then == Then::Loses && self.impatient {
+                    // Nothing comes in the time that is left for an answer.
+                    self.clock.advance(straumr_time::LAST_ANSWER_TIME);
+                }
                 return Poll::Pending;
             }
         }
@@ -401,6 +416,7 @@ impl Drop for Turn {
 /// Waits once before it hands over the stream, and leaves a waker of that wait behind in it.
 struct Lines {
     then: Then,
+    impatient: bool,
     closing: Closing,
     forwards: bool,
     clock: Arc<HandClock>,
@@ -421,6 +437,7 @@ impl Connector for Lines {
             .await;
             let line = Line {
                 then: self.then,
+                impatient: self.impatient,
                 closing: self.closing,
                 head: Vec::new(),
                 reply: Vec::new(),
@@ -450,9 +467,13 @@ struct Given {
     seen: Arc<Seen>,
 }
 fn given(then: Then, closing: Closing, forwards: bool) -> Given {
+    given_as(then, closing, forwards, false)
+}
+fn given_as(then: Then, closing: Closing, forwards: bool, impatient: bool) -> Given {
     let (clock, seen) = (HandClock::new(), Arc::<Seen>::default());
     let lines = Lines {
         then,
+        impatient,
         closing,
         forwards,
         clock: Arc::clone(&clock),
@@ -484,6 +505,8 @@ fn whoever_waits_in_vain_tries_once_to_close_and_wakes_nobody() {
         // A close could send the rest of the request.
         (Then::Stalls, Closing::Done, &[StreamGone]),
         (Then::Holds, Closing::Done, &[StreamGone]),
+        // It waits for an answer that its caller gives up.
+        (Then::Loses, Closing::Done, &[StreamGone]),
     ] {
         for time_is_up in [false, true] {
             let case = format!("{then:?} {closing:?} {time_is_up}");
@@ -545,11 +568,13 @@ fn a_dial_that_fails_closes_only_a_stream_that_works() {
             &[StreamGone],
         ),
         (Then::BreaksInFlush, Closing::Done, broken, &[StreamGone]),
+        (Then::Loses, Closing::Done, broken, &[StreamGone]),
+        (Then::LosesAndRefuses, Closing::Done, refused, &[StreamGone]),
         (Then::BreaksInRead, Closing::Done, broken, &[StreamGone]),
     ] {
         for on_tokio in [false, true] {
             let case = format!("{then:?} {closing:?} {on_tokio}");
-            let given = given(then, closing, false);
+            let given = given_as(then, closing, false, true);
             let request = ClientHandshake::template();
             let failure = if on_tokio {
                 let dial = ws::dial(URL, &request, &given.dialer);

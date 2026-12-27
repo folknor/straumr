@@ -11,14 +11,14 @@ use std::{
         mpsc,
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use straumr_http_core::OutgoingBody;
 use straumr_server::{
     BodyError, BodyLimit, FinalStatus, Method, Response, UsageError,
     web::{self, App, BodyFilter, Config, ContextInfo, NoWorker, Reply, Request, blocking::Server},
 };
-use straumr_test_support::{AskedClock, Peer, patience};
+use straumr_test_support::{AskedClock, Peer, eventually, patience};
 
 #[path = "filter/sent_on.rs"]
 mod sent_on;
@@ -452,12 +452,12 @@ fn a_writer_on_a_worker_hears_that_it_has_said_too_much() {
             out.write_all(b"ab")?;
             // The driver finds out, and not the worker.
             out.flush()?;
-            let error = loop {
-                if let Err(error) = out.flush() {
-                    break error;
-                }
-                thread::sleep(Duration::from_millis(1));
-            };
+            let mut failed = None;
+            eventually("the driver to find out", || {
+                failed = out.flush().err();
+                failed.is_some()
+            });
+            let error = failed.unwrap();
             tx.send(mismatched(&error)).unwrap();
             Err(error)
         });
@@ -482,6 +482,8 @@ fn a_silent_filter_does_not_keep_a_worker() {
     impl Read for Endless {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             let _started = self.0.send(());
+            // It goes on for as long as anybody reads.
+            // real-time: at a pace that others can live with.
             thread::sleep(Duration::from_millis(1));
             buf[0] = b'x';
             Ok(1)
@@ -521,11 +523,7 @@ fn a_silent_filter_does_not_keep_a_worker() {
             ));
         }
         let failed = (kind == 2).then_some(reader);
-        let start = Instant::now();
-        while call().is_err() {
-            assert!(start.elapsed() < patience(), "the worker is still taken");
-            thread::sleep(Duration::from_millis(1));
-        }
+        eventually("the worker to be free", || call().is_ok());
         drop(failed);
     }
 }
@@ -538,9 +536,7 @@ fn a_silent_empty_body_does_not_keep_a_worker() {
     app.route(Method::GET, "/", BodyLimit(0), move |_| {
         let tx = tx.clone();
         let reply = Reply::writer(ok(), Some(0), move |out| {
-            while out.flush().is_ok() {
-                thread::sleep(Duration::from_millis(1));
-            }
+            eventually("the end of the connection", || out.flush().is_err());
             tx.send(()).unwrap();
             Ok(())
         });

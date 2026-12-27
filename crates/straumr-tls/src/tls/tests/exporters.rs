@@ -54,14 +54,7 @@ fn exporter_argument_errors_leave_the_connection_usable() {
             assert_eq!(out, [0xa5; 16]);
             assert_eq!(conn.pending_output(), queued);
         };
-        check(
-            &client,
-            if twelve {
-                &refused
-            } else {
-                &Error::InappropriateState
-            },
-        );
+        check(&client, &Error::InappropriateState);
         drive_pair(&mut client, &mut server);
         for conn in [&mut client, &mut server] {
             check(conn, &refused);

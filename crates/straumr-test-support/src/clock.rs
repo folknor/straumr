@@ -240,12 +240,17 @@ impl HandClock {
     /// From another thread, let the time run out for every wait that has just
     /// `left` to go, once `ready` says so. One whose wake is lost is not waited
     /// for with that much left any more, so nothing wakes it a second time.
+    ///
+    /// Bound the operation that waits with [`crate::watched`] or a timeout on
+    /// its task. This thread can diagnose a missing sleep but cannot interrupt
+    /// the operation, which can even be blocked on something else.
     pub fn run_out(self: &Arc<Self>, left: Duration, ready: impl Fn() -> bool + Send + 'static) {
         let clock = Arc::downgrade(self);
         let limit = crate::patience();
         std::thread::spawn(move || {
             let mut start = Instant::now();
             loop {
+                // real-time: the pause between two looks.
                 std::thread::sleep(Duration::from_millis(1));
                 let Some(clock) = clock.upgrade() else { return };
                 if ready() {

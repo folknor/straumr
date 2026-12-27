@@ -32,7 +32,7 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_
 
 [dev-dependencies]
 straumr-diagnostics = { workspace = true, features = ["observer"] }
-straumr-test-support.workspace = true
+straumr-test-support = { workspace = true, features = ["tokio"] }
 proptest = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["rt", "time", "process", "io-util", "macros", "sync", "test-util"] }
 

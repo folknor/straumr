@@ -60,8 +60,6 @@ mod tables;
 
 use std::fmt;
 
-use straumr_base::wipe;
-
 pub use decoder::Decoder;
 pub use encoder::Encoder;
 pub(crate) use int::MAX_TABLE_SIZE;
@@ -319,17 +317,6 @@ impl HeaderList {
         self.size = 0;
         self.oversized = false;
         self.lost = Lost::NOTHING;
-    }
-
-    /// Empties the list and zeroes the bytes it held, including spare
-    /// capacity, so a credential does not linger in memory that is reused.
-    pub fn wipe(&mut self) {
-        self.bytes.clear();
-        wipe::spare(self.bytes.spare_capacity_mut());
-        if let Some(lost) = &mut self.lost.method {
-            wipe::slice(&mut lost.bytes);
-        }
-        self.clear();
     }
 
     /// The number of fields stored.

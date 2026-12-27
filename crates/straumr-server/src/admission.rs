@@ -1,8 +1,16 @@
-use crate::{Admission, InvalidSetting, time::Deadline};
+use crate::{Admission, InvalidSetting, events::Counts, time::Deadline};
 use std::{
     collections::{HashMap, VecDeque},
+    sync::Arc,
     time::{Duration, Instant},
 };
+
+mod door;
+mod hall;
+pub(crate) use door::{Admitted, Arrival, Door, Origin, Step};
+#[cfg(test)]
+pub(crate) use hall::Stop;
+pub(crate) use hall::{Change, Completion, Drain, Driver, Hall, Registry, Seat, Term, Why};
 
 impl Admission {
     /// Check listener settings before binding or serving. Zero time budgets
@@ -41,11 +49,9 @@ impl AcceptBackoff {
         self.retry.filter(|until| *until > now)
     }
 
-    /// Return whether this is the first failure since a successful accept.
     /// The delay is a pause and no timeout, so there is always another try.
-    pub(crate) fn fail(&mut self, now: Instant, delay: Duration) -> bool {
-        let until = now + straumr_time::wait_step(delay);
-        self.retry.replace(until).is_none()
+    pub(crate) fn fail(&mut self, now: Instant, delay: Duration) {
+        self.retry = Some(now + straumr_time::wait_step(delay));
     }
 }
 
@@ -75,18 +81,15 @@ impl<T> AdmissionQueue<T> {
         }
     }
 
-    pub(crate) fn push(&mut self, now: Instant, peer: T) -> Result<(), T> {
-        if self.waiting.len() >= self.capacity {
+    /// One that has come at `start` waits from then on, unless that is over by `now`.
+    pub(crate) fn push(&mut self, start: Instant, now: Instant, peer: T) -> Result<(), T> {
+        let end = Deadline::after(start, self.timeout);
+        if self.waiting.len() >= self.capacity || end.passed(now) {
             return Err(peer);
         }
-        self.waiting
-            .push_back((Deadline::after(now, self.timeout), peer));
+        self.waiting.push_back((end, peer));
         self.joined += 1;
         Ok(())
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.waiting.is_empty()
     }
 
     /// When the oldest waiter expires. Never if nobody waits or there is no limit.
@@ -98,7 +101,8 @@ impl<T> AdmissionQueue<T> {
 
     /// Releasing a socket and reporting its rejection can take time. Check
     /// the next peer on a fresh clock sample before admitting it or arming
-    /// its timer. The returned sample belongs to the new front.
+    /// its timer. The returned sample belongs to the new front. If one of the
+    /// two panics, whoever is still in time stays.
     pub(crate) fn expire(
         &mut self,
         mut clock: impl FnMut() -> Instant,
@@ -113,16 +117,8 @@ impl<T> AdmissionQueue<T> {
         now
     }
 
-    pub(crate) fn admit(
-        &mut self,
-        slots_free: usize,
-        clock: impl FnMut() -> Instant,
-        reject: impl FnMut(T),
-    ) -> Option<T> {
-        self.expire(clock, reject);
-        if slots_free == 0 {
-            return None;
-        }
+    /// Whoever has waited longest. Have those [expire](Self::expire) first whose time is up.
+    pub(crate) fn pop(&mut self) -> Option<T> {
         self.waiting.pop_front().map(|(_, peer)| peer)
     }
 
@@ -132,10 +128,6 @@ impl<T> AdmissionQueue<T> {
             first: self.joined - self.waiting.len() as u64,
             last: self.joined - 1,
         })
-    }
-
-    pub(crate) fn drain(&mut self) -> impl Iterator<Item = T> + '_ {
-        self.waiting.drain(..).map(|(_, peer)| peer)
     }
 }
 
@@ -175,25 +167,26 @@ struct Place<W> {
     evicted: Option<u64>,
     holder: W,
 }
+impl<W> Place<W> {
+    /// What [`Connections::idle`](crate::Connections::idle) counts.
+    fn is_idle(&self) -> bool {
+        matches!(self.stage, Stage::Idle(_)) && self.evicted.is_none()
+    }
+}
 
 /// Who has a place on the server. Whether a connection goes on or makes room
 /// is decided here, under one lock, for every driver.
 pub(crate) struct Places<W> {
+    /// Whoever adds or takes away one says so to [`recount`](Self::recount).
     held: HashMap<u64, Place<W>>,
+    /// How many of them are [idle](Place::is_idle).
+    idle: usize,
+    /// Where the application reads how many there are.
+    counts: Arc<Counts>,
     /// How long a peer may take for a head before another one is preferred.
     pub grace: Duration,
     /// Somebody waits whom nobody makes room for yet.
     uncovered: bool,
-}
-
-impl<W> Default for Places<W> {
-    fn default() -> Self {
-        Self {
-            held: HashMap::new(),
-            grace: Duration::MAX,
-            uncovered: false,
-        }
-    }
 }
 
 /// What came of a change of stage.
@@ -207,6 +200,29 @@ pub(crate) struct Entered {
 }
 
 impl<W> Places<W> {
+    pub fn new(counts: Arc<Counts>) -> Self {
+        Self {
+            held: HashMap::new(),
+            idle: 0,
+            counts,
+            grace: Duration::MAX,
+            uncovered: false,
+        }
+    }
+    /// The one way to change the stage of a place or its mark, if it is there.
+    fn change<T>(&mut self, id: u64, change: impl FnOnce(&mut Place<W>) -> T) -> Option<T> {
+        let place = self.held.get_mut(&id)?;
+        let was_idle = place.is_idle();
+        let done = change(place);
+        let is_idle = place.is_idle();
+        self.recount(was_idle, is_idle);
+        Some(done)
+    }
+    /// A place has come, changed or gone. One that is not there is not idle.
+    fn recount(&mut self, was_idle: bool, is_idle: bool) {
+        self.idle = self.idle + usize::from(is_idle) - usize::from(was_idle);
+        self.counts.publish(self.held.len(), self.idle);
+    }
     pub fn len(&self) -> usize {
         self.held.len()
     }
@@ -219,8 +235,10 @@ impl<W> Places<W> {
     pub fn holder_mut(&mut self, id: u64) -> Option<&mut W> {
         self.held.get_mut(&id).map(|place| &mut place.holder)
     }
-    pub fn holders_mut(&mut self) -> impl Iterator<Item = &mut W> {
-        self.held.values_mut().map(|place| &mut place.holder)
+    pub fn holders_mut(&mut self) -> impl Iterator<Item = (u64, &mut W)> {
+        self.held
+            .iter_mut()
+            .map(|(id, place)| (*id, &mut place.holder))
     }
     /// The stage of whoever waits for a head from `now` on.
     pub fn head(&self, now: Instant) -> Stage {
@@ -236,16 +254,22 @@ impl<W> Places<W> {
         };
         let before = self.held.insert(id, place);
         debug_assert!(before.is_none());
+        self.recount(false, false);
     }
     pub fn remove(&mut self, id: u64) -> Option<W> {
-        self.held.remove(&id).map(|place| place.holder)
+        let place = self.held.remove(&id)?;
+        self.recount(place.is_idle(), false);
+        Some(place.holder)
     }
     pub fn enter(&mut self, id: u64, stage: Stage) -> Entered {
-        let place = self.held.get_mut(&id).filter(|p| p.evicted.is_none());
-        let kept = place.is_some();
-        if let Some(place) = place {
-            place.stage = stage;
-        }
+        let entered = self.change(id, |place| {
+            let kept = place.evicted.is_none();
+            if kept {
+                place.stage = stage;
+            }
+            kept
+        });
+        let kept = entered.unwrap_or(false);
         Entered {
             kept,
             wake: kept && self.uncovered && stage != Stage::Busy,
@@ -253,10 +277,11 @@ impl<W> Places<W> {
     }
     /// It closes by itself from here on. Whether it had to.
     pub fn close(&mut self, id: u64) -> bool {
-        self.held.get_mut(&id).is_some_and(|place| {
+        let evicted = self.change(id, |place| {
             place.stage = Stage::Busy;
             place.evicted.is_some()
-        })
+        });
+        evicted.unwrap_or(false)
     }
     pub fn evicted(&self, id: u64) -> bool {
         self.held.get(&id).is_some_and(|p| p.evicted.is_some())
@@ -265,8 +290,7 @@ impl<W> Places<W> {
     /// Have it make room, whatever it does. Whether it is there.
     #[cfg(all(test, feature = "tls"))]
     pub fn evict_now(&mut self, id: u64) -> bool {
-        let place = self.held.get_mut(&id);
-        place.map(|place| place.evicted = Some(0)).is_some()
+        self.change(id, |place| place.evicted = Some(0)).is_some()
     }
 
     /// Choose who makes room for those that wait: whoever is between two
@@ -328,9 +352,11 @@ impl<W> Places<W> {
         self.uncovered = ready.len() < wanted;
         let mut victims = Vec::with_capacity(ready.len());
         for (.., id) in ready {
-            let place = self.held.get_mut(&id).expect("chosen from these");
-            place.evicted = Some(demand.last);
-            let listener = place.listener;
+            let listener = self.change(id, |place| {
+                place.evicted = Some(demand.last);
+                place.listener
+            });
+            let listener = listener.expect("chosen from these");
             victims.push(Victim { id, listener });
         }
         let next = if self.uncovered {
@@ -347,6 +373,15 @@ mod tests {
     use super::*;
     use crate::time::MAX_WAIT;
 
+    fn admit<T>(
+        queue: &mut AdmissionQueue<T>,
+        clock: impl FnMut() -> Instant,
+        reject: impl FnMut(T),
+    ) -> Option<T> {
+        queue.expire(clock, reject);
+        queue.pop()
+    }
+
     #[test]
     fn queue_is_bounded_fifo_and_expires_at_deadline() {
         let now = Instant::now();
@@ -360,18 +395,20 @@ mod tests {
                 ..Admission::default()
             };
             let mut queue = AdmissionQueue::new(config, connection);
-            assert_eq!(queue.push(now, 1), Ok(()));
-            assert_eq!(queue.push(now + step, 2), Ok(()));
-            assert_eq!(queue.push(now + step, 3), Err(3));
-            assert_eq!(queue.admit(0, || now, |_| panic!()), None);
+            assert_eq!(queue.push(now, now, 1), Ok(()));
+            assert_eq!(queue.push(now + step, now + step, 2), Ok(()));
+            assert_eq!(queue.push(now + step, now + step, 3), Err(3));
+            assert_eq!(queue.expire(|| now, |_| panic!()), now);
             assert_eq!(queue.next_deadline(), Deadline::at(now + step * 2));
             let mut rejected = Vec::new();
-            let next = queue.admit(1, || now + step * 2, |peer| rejected.push(peer));
+            let next = admit(&mut queue, || now + step * 2, |peer| rejected.push(peer));
             assert_eq!(rejected, [1]);
             assert_eq!(next, Some(2));
+            // There is room, and one that was told of too late has no time left.
+            assert_eq!(queue.push(now, now + step * 2, 4), Err(4));
         }
         let mut queue = AdmissionQueue::new(Admission::default(), Duration::ZERO);
-        assert_eq!(queue.push(now, 1), Err(1));
+        assert_eq!(queue.push(now, now, 1), Err(1));
     }
 
     #[test]
@@ -386,12 +423,12 @@ mod tests {
         );
         let start = Instant::now();
         for i in 0..3 {
-            queue.push(start + step * i, i).unwrap();
+            queue.push(start + step * i, start + step * i, i).unwrap();
         }
         let now = std::cell::Cell::new(start + step * 3);
         let mut rejected = Vec::new();
-        let next = queue.admit(
-            1,
+        let next = admit(
+            &mut queue,
             || now.get(),
             |peer| {
                 rejected.push(peer);
@@ -412,15 +449,14 @@ mod tests {
                 ..Admission::default()
             };
             let mut queue = AdmissionQueue::new(config, Duration::MAX);
-            assert_eq!(queue.push(now, 1), Ok(()));
+            assert_eq!(queue.push(now, now, 1), Ok(()));
             assert_eq!(queue.next_deadline() != Deadline::NEVER, ends);
             queue.expire(|| now + MAX_WAIT * 9, |_| panic!("expired early"));
         }
         let mut backoff = AcceptBackoff::default();
-        assert!(backoff.fail(now, Duration::MAX));
+        backoff.fail(now, Duration::MAX);
         assert_eq!(backoff.until(now), Some(now + MAX_WAIT));
         assert_eq!(backoff.until(now + MAX_WAIT), None);
-        assert!(!backoff.fail(now + MAX_WAIT, Duration::ZERO));
     }
 
     const STEP: Duration = Duration::from_secs(1);
@@ -429,7 +465,7 @@ mod tests {
     fn places(now: Instant, n: u64) -> Places<()> {
         let mut places = Places {
             grace: STEP * 2,
-            ..Places::default()
+            ..Places::new(Arc::default())
         };
         for id in 1..=n {
             places.admit(id, 0, now, ());
@@ -473,6 +509,56 @@ mod tests {
         assert!(!places.enter(1, Stage::Busy).kept);
         assert!(places.close(1) && places.evicted(1));
         assert!(!places.close(2));
+    }
+
+    /// Several are idle all along, so that one that is counted twice, or not at all, shows.
+    #[test]
+    fn the_numbers_follow_every_place() {
+        let now = Instant::now();
+        let mut places = places(now, 5);
+        let stats = crate::ServerStats::new(Arc::clone(&places.counts));
+        let mut are = |open: u32, idle: u32, change: &mut dyn FnMut(&mut Places<()>)| {
+            change(&mut places);
+            let told = stats.connections();
+            assert_eq!((told.open, told.idle), (open, idle));
+            let counted = places.held.values().filter(|place| place.is_idle());
+            assert_eq!(counted.count(), idle as usize);
+        };
+        let enter = |id, stage| {
+            move |places: &mut Places<()>| {
+                let _entered = places.enter(id, stage);
+            }
+        };
+        are(5, 0, &mut |_| {});
+        for (id, idle) in [(1, 1), (2, 2), (3, 3)] {
+            are(5, idle, &mut enter(id, Stage::Idle(now)));
+        }
+        are(5, 3, &mut enter(3, Stage::Idle(now + STEP)));
+        are(5, 2, &mut enter(3, Stage::Head(Deadline::NEVER)));
+        are(5, 3, &mut enter(3, Stage::Idle(now)));
+        are(5, 2, &mut enter(3, Stage::Busy));
+        are(5, 3, &mut enter(3, Stage::Idle(now)));
+        // Nobody of this number.
+        are(5, 3, &mut enter(9, Stage::Idle(now)));
+
+        // The first has to go. Whatever it does until it has gone changes nothing.
+        are(5, 2, &mut |places| {
+            assert_eq!(evict(places, waiting(0, 0), 5, now).0, [1]);
+        });
+        are(5, 2, &mut enter(1, Stage::Idle(now)));
+        are(5, 2, &mut |places| assert!(places.close(1)));
+        are(5, 2, &mut |places| assert!(places.close(1)));
+        are(4, 2, &mut |places| assert!(places.remove(1).is_some()));
+        are(4, 2, &mut |places| assert!(places.remove(1).is_none()));
+        // One that goes without having closed, one that closes, and one that was never idle.
+        are(3, 1, &mut |places| assert!(places.remove(2).is_some()));
+        are(3, 0, &mut |places| assert!(!places.close(3)));
+        are(2, 0, &mut |places| assert!(places.remove(3).is_some()));
+        are(2, 0, &mut |places| {
+            assert_eq!(evict(places, waiting(1, 1), 2, now + STEP * 2).0, [4]);
+        });
+        are(1, 0, &mut |places| assert!(places.remove(4).is_some()));
+        are(2, 0, &mut |places| places.admit(6, 0, now, ()));
     }
 
     /// A peer that has just come has its request on the way.
@@ -632,9 +718,9 @@ mod tests {
         let mut queue = AdmissionQueue::new(Admission::default(), Duration::MAX);
         assert!(queue.demand().is_none());
         for i in 0..3 {
-            queue.push(now, i).unwrap();
+            queue.push(now, now, i).unwrap();
         }
-        assert_eq!(queue.admit(1, || now, |_| panic!()), Some(0));
+        assert_eq!(admit(&mut queue, || now, |_| panic!()), Some(0));
         let demand = queue.demand().unwrap();
         assert_eq!((demand.first, demand.last), (1, 2));
     }

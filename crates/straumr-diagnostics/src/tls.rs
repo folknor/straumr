@@ -191,7 +191,8 @@ pub enum TlsFailureLimit {
     ClientHello,
     VersionSelection,
     Extensions,
-    HandshakeReassembly,
+    CertificateMessage,
+    HandshakeMessage,
     RetryCookie,
     EarlyDataSkip,
     EarlyDataSkipAfterRetry,
@@ -212,7 +213,8 @@ impl TlsFailureLimit {
             Self::ClientHello
             | Self::VersionSelection
             | Self::Extensions
-            | Self::HandshakeReassembly
+            | Self::CertificateMessage
+            | Self::HandshakeMessage
             | Self::RetryCookie
             | Self::EarlyDataSkip
             | Self::EarlyDataSkipAfterRetry

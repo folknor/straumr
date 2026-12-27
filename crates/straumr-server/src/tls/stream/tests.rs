@@ -206,15 +206,10 @@ fn a_peer_that_is_gone_leaves_nothing_to_shut() {
     assert_eq!(wire.write(b"unread").unwrap(), 6);
     while peer.peek(&mut [0]).unwrap() == 0 {}
     drop(peer);
-    let start = Instant::now();
     // By then the system says so, to whoever asks the socket itself.
-    while wire.socket.shutdown(std::net::Shutdown::Write).is_ok() {
-        assert!(
-            start.elapsed() < straumr_test_support::patience(),
-            "no reset"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    straumr_test_support::eventually("the reset", || {
+        wire.socket.shutdown(std::net::Shutdown::Write).is_err()
+    });
     wire.shut().unwrap();
     assert!(wire.write(b"x").is_err());
 }
@@ -261,7 +256,9 @@ fn a_read_on_a_clock_that_stands_still_comes_back() {
         wire.slice = None;
         let read = std::thread::scope(|scope| {
             let reading = scope.spawn(|| wire.read(&mut [0]).unwrap_err());
-            std::thread::sleep(Duration::from_millis(20));
+            // Asked before each wait, so it is not the first one that ends it.
+            let asked = clock.readings();
+            straumr_test_support::eventually("more waits", || clock.readings() > asked + 4);
             clock.slip(HOUR);
             reading.join().unwrap()
         });
@@ -292,6 +289,8 @@ fn a_stop_ends_the_wait_for_output_unless_that_is_the_goodbye() {
         let slot = Arc::clone(wire.slot.as_ref().unwrap());
         let end = std::thread::scope(|scope| {
             let writing = scope.spawn(|| fill(&mut wire));
+            // There is no room by then and it waits for some. It ends the same if not.
+            // real-time: nothing tells when it does.
             std::thread::sleep(Duration::from_millis(100));
             slot.meet(fate);
             writing.join().unwrap()
@@ -360,6 +359,7 @@ fn a_look_does_not_wait_for_a_client_that_takes_nothing() {
                 break;
             }
             assert_eq!(read.unwrap(), None);
+            // real-time: the pause between two looks, which have to be quick by the same time.
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(start.elapsed() < LOOK_TIME / 2, "it waits");
@@ -379,7 +379,7 @@ fn a_look_does_not_wait_for_a_client_that_takes_nothing() {
 /// Whichever of the two clocks stands still, or is far from the other.
 #[test]
 fn a_stream_goes_by_the_clock_of_whoever_drives_it() {
-    use straumr_test_support::{HandClock, patience, watched};
+    use straumr_test_support::{HandClock, eventually, patience, watched};
     use straumr_tls::tls::{ClientConfig, ClientPolicy, RootCertStore, Trust};
     const HOUR: Duration = Duration::from_secs(3600);
     const SHORT: Duration = Duration::from_millis(20);
@@ -423,8 +423,9 @@ fn a_stream_goes_by_the_clock_of_whoever_drives_it() {
                 let reading = scope.spawn(|| {
                     blocking::Stream::read_within(&mut stream, &mut [0], MAX_WAIT, HOUR * 9)
                 });
-                std::thread::sleep(SHORT);
                 if !drivers.keeps_system_time() {
+                    let asked = hand.readings();
+                    eventually("more waits", || hand.readings() > asked + 4);
                     assert!(!reading.is_finished(), "by the system's time");
                     hand.slip(HOUR);
                 }

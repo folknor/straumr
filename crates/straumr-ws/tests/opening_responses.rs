@@ -330,6 +330,12 @@ fn within(limit: std::time::Duration) -> straumr_ws::Cutoff {
     straumr_ws::Cutoff::after(clock, limit)
 }
 
+/// The other end is in the middle of its opening by then, most likely.
+fn meanwhile() {
+    // real-time: nothing tells that it waits at the socket. If not, a test shows less.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+}
+
 /// Only the deadline counts, also one that never comes, and what the socket had is back after it.
 #[test]
 fn an_opening_by_a_deadline_passes_over_the_timeouts() {
@@ -342,7 +348,7 @@ fn an_opening_by_a_deadline_passes_over_the_timeouts() {
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let server = thread::spawn(move || {
         let stream = listener.accept().unwrap().0;
-        thread::sleep(Duration::from_millis(50));
+        meanwhile();
         blocking::accept(TimedSocket::new(stream).unwrap()).unwrap()
     });
     let mut client = TimedSocket::new(client).unwrap();
@@ -372,7 +378,7 @@ fn test_opening_deadline_can_be_the_last_instant() {
     let peer = thread::spawn(move || {
         for _ in 0..2 {
             let stream = TimedSocket::new(TcpStream::connect(addr).unwrap()).unwrap();
-            thread::sleep(Duration::from_millis(50));
+            meanwhile();
             blocking::connect(stream, "localhost", "/").unwrap();
         }
     });
@@ -409,7 +415,7 @@ async fn test_tokio_opening_survives_the_steps_of_its_wait() {
     let send = async {
         use tokio::io::AsyncWriteExt;
         client.write_all(&request[..40]).await.unwrap();
-        tokio::time::sleep(straumr_time::MAX_WAIT * 2).await;
+        straumr_test_support::paused::pass(straumr_time::MAX_WAIT * 2).await;
         client.write_all(&request[40..]).await.unwrap();
         client
     };
@@ -554,7 +560,7 @@ fn an_opening_by_a_deadline_leaves_the_options_of_the_socket_alone() {
         // Somebody else changes one while the opening waits.
         let changed = Some(Duration::from_secs(5));
         let peer = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
+            meanwhile();
             #[expect(clippy::disallowed_methods, reason = "this thread has both ends")]
             observer.set_read_timeout(changed).unwrap(); // held-peer
             let request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
@@ -691,106 +697,129 @@ fn client_opening_terminal_results_and_budget() {
     }
 }
 
-#[derive(Debug)]
-struct Ended<'a> {
-    kind: std::io::ErrorKind,
-    flush: bool,
-    reply: &'a [u8],
-    read_error: Option<std::io::Error>,
-}
-impl Read for Ended<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        assert_ne!(self.kind, std::io::ErrorKind::TimedOut);
-        if let Some(error) = self.read_error.take() {
-            return Err(error);
-        }
-        self.reply.read(&mut buf[..7])
-    }
-}
-impl Write for Ended<'_> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.flush {
-            Ok(buf.len())
-        } else {
-            Err(std::io::Error::new(self.kind, "write"))
-        }
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Err(std::io::Error::new(self.kind, "flush"))
-    }
-}
-
-#[test]
-fn failed_opening_write_checks_for_a_reply() {
-    use std::io::{self, ErrorKind};
-    use straumr_tls::tls::{AlertDescription, Error as TlsError};
-
-    let client = ClientHandshake::with_nonce(*b"the sample nonce");
-    let connect = |kind, flush, reply: &[u8], read_error| {
-        let io = Ended {
-            kind,
-            flush,
-            reply,
-            read_error,
-        };
-        blocking::connect_over(io, "example.com", "/", &client, Deadline::NEVER).unwrap_err()
-    };
-    for kind in [
-        ErrorKind::BrokenPipe,
-        ErrorKind::ConnectionReset,
-        ErrorKind::ConnectionAborted,
-    ] {
-        for flush in [false, true] {
-            assert_refused(connect(kind, flush, &[INTERIM, REFUSAL].concat(), None));
-            for reply in [INTERIM, SWITCH, &REFUSAL[..10], b""] {
-                let error = connect(kind, flush, reply, None);
-                assert!(matches!(error, Error::Io(e) if e.kind() == kind &&
-                    e.to_string() == if flush { "flush" } else { "write" }));
-            }
-        }
-    }
-    let timeout = connect(ErrorKind::TimedOut, false, REFUSAL, None);
-    assert!(timeout.is_timeout());
-    let alert = TlsError::AlertReceived(AlertDescription::CertificateRequired);
-    let read = io::Error::new(ErrorKind::InvalidData, alert);
-    let error = connect(ErrorKind::BrokenPipe, false, b"", Some(read));
-    assert!(matches!(error, Error::Io(e) if matches!(TlsError::of(&e),
-        Some(TlsError::AlertReceived(AlertDescription::CertificateRequired)))));
-}
-
-/// The paused clock moves only when everything waits, so an opening that
-/// waited for more would run into the timeout.
+/// The answer has a second from the failure, and no more than the opening has.
 #[cfg(feature = "tokio")]
 #[tokio::test(start_paused = true)]
-async fn failed_opening_write_reads_ready_bytes_only() {
+async fn failed_opening_write_waits_a_second_for_the_answer() {
+    use straumr_time::LAST_ANSWER_TIME as SECOND;
     use tokio::io::{AsyncWriteExt, duplex, join, split};
-    use tokio::time::{Duration, Instant, timeout};
+    use tokio::time::{Duration, Instant};
 
+    #[derive(PartialEq)]
+    enum End {
+        Refused,
+        Broken,
+        TimedOut,
+    }
     let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
-    for reply in [REFUSAL, INTERIM] {
+    let minute = Duration::from_secs(60);
+    let halves = REFUSAL.split_at(20);
+    let cases: [(&[&[u8]], Duration, End, Duration); 5] = [
+        (&[REFUSAL], minute, End::Refused, Duration::ZERO),
+        (&[halves.0, halves.1], minute, End::Refused, SECOND * 2 / 5),
+        // What is no final answer gives it no more time.
+        (&[INTERIM; 9], minute, End::Broken, SECOND),
+        (&[INTERIM, SWITCH], minute, End::Broken, SECOND * 2 / 5),
+        (&[INTERIM; 9], SECOND / 2, End::TimedOut, SECOND / 2),
+    ];
+    for (reply, limit, end, took) in cases {
         let (client, mut server) = duplex(4096);
-        server.write_all(reply).await.unwrap();
-        let (reader, _) = split(client);
+        let (reader, _writer) = split(client);
         let (writer, peer) = duplex(1);
         drop(peer);
+        let deadline = within(limit);
         let stream = join(reader, writer);
-        let result = straumr_ws::tokio::connect_with(stream, "a.example", "/", &handshake);
+        let opening =
+            straumr_ws::tokio::connect_until(stream, "a.example", "/", &handshake, &deadline);
         let start = Instant::now();
-        let error = timeout(Duration::from_secs(1), result)
-            .await
-            .expect("must not wait for more response bytes")
-            .unwrap_err();
-        assert_eq!(start.elapsed(), Duration::ZERO);
+        let answer = async {
+            for part in reply {
+                server.write_all(part).await.unwrap();
+                straumr_test_support::paused::pass(SECOND * 2 / 5).await;
+            }
+            std::future::pending::<()>().await;
+        };
+        let error = tokio::select! {
+            opened = opening => opened.unwrap_err(),
+            () = answer => unreachable!(),
+        };
+        assert_eq!(start.elapsed(), took);
+        match end {
+            End::Refused => assert_refused(error),
+            End::Broken => {
+                assert!(
+                    matches!(error, Error::Io(e) if e.kind() == std::io::ErrorKind::BrokenPipe)
+                );
+            }
+            End::TimedOut => assert!(error.is_timeout()),
+        }
+    }
+}
+
+/// TLS can find out in a read that it has lost its output.
+#[cfg(feature = "tokio")]
+#[tokio::test(start_paused = true)]
+async fn a_loss_beside_a_read_is_a_failed_write() {
+    use std::{
+        io::{self, ErrorKind},
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    struct Lost(&'static [u8]);
+    impl AsyncRead for Lost {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            straumr_time::say_loss(|| ErrorKind::ConnectionReset.into());
+            if self.0.is_empty() {
+                return Poll::Pending;
+            }
+            buf.put_slice(std::mem::take(&mut self.0));
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl AsyncWrite for Lost {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(bytes.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            unreachable!()
+        }
+    }
+    let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
+    let second = straumr_time::LAST_ANSWER_TIME;
+    for (reply, wait) in [
+        (REFUSAL, std::time::Duration::ZERO),
+        // Nothing can be sent on it.
+        (SWITCH, std::time::Duration::ZERO),
+        (INTERIM, second),
+        (b"", second),
+    ] {
+        let start = tokio::time::Instant::now();
+        let opened = straumr_ws::tokio::connect_with(Lost(reply), "a.example", "/", &handshake);
+        let error = opened.await.unwrap_err();
+        assert_eq!(start.elapsed(), wait);
         if reply == REFUSAL {
             assert_refused(error);
         } else {
-            assert!(matches!(error, Error::Io(e) if e.kind() == std::io::ErrorKind::BrokenPipe));
+            assert!(matches!(error, Error::Io(e) if e.kind() == ErrorKind::ConnectionReset));
         }
     }
 }
 
 /// A read that was put off or interrupted has not said that there is no answer. One that says
-/// nothing else does not keep the failure back, though no time limits this.
+/// nothing else does not keep the failure back for longer.
 #[cfg(feature = "tokio")]
 #[tokio::test]
 async fn failed_opening_write_searches_past_reads_that_say_nothing() {
@@ -802,7 +831,12 @@ async fn failed_opening_write_searches_past_reads_that_say_nothing() {
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
     /// Whether each read in turn is interrupted, and not put off, and how many there are.
-    struct Broken(&'static [bool], usize);
+    /// The time is over once many have been made.
+    struct Broken(
+        &'static [bool],
+        usize,
+        std::sync::Arc<straumr_test_support::HandClock>,
+    );
     impl AsyncRead for Broken {
         fn poll_read(
             mut self: Pin<&mut Self>,
@@ -814,6 +848,9 @@ async fn failed_opening_write_searches_past_reads_that_say_nothing() {
                 return Poll::Ready(Ok(()));
             }
             self.1 -= 1;
+            if usize::MAX - self.1 == 1000 {
+                self.2.advance(straumr_time::LAST_ANSWER_TIME);
+            }
             if self.0[self.1 % self.0.len()] {
                 Poll::Ready(Err(ErrorKind::Interrupted.into()))
             } else {
@@ -840,9 +877,9 @@ async fn failed_opening_write_searches_past_reads_that_say_nothing() {
     let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
     for how in [&[false][..], &[true], &[false, true]] {
         for (times, found) in [(3, true), (usize::MAX, false)] {
-            let stream = Broken(how, times);
-            let clock = std::sync::Arc::new(straumr_ws::tokio::TokioClock::current());
-            let never = straumr_ws::Cutoff::after(clock, std::time::Duration::MAX);
+            let clock = straumr_test_support::HandClock::new();
+            let never = straumr_ws::Cutoff::after(clock.handle(), std::time::Duration::MAX);
+            let stream = Broken(how, times, clock);
             let opening =
                 straumr_ws::tokio::connect_until(stream, "a.test", "/", &handshake, &never);
             let error = opening.await.unwrap_err();
@@ -961,19 +998,28 @@ fn failed_opening_write_preserves_the_diallers_tls_peer() {
     use straumr_tls::tls::{AlertDescription, Error as TlsError};
     use straumr_ws::{DialError, Dialer};
 
+    /// The request does not get out, and behind that lies the reason.
+    struct Rejecting;
+    impl Read for Rejecting {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            let alert = TlsError::AlertReceived(AlertDescription::CertificateRequired);
+            Err(io::Error::new(ErrorKind::InvalidData, alert))
+        }
+    }
+    impl Write for Rejecting {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(ErrorKind::ConnectionReset.into())
+        }
+    }
     struct Alert;
     impl Connector for Alert {
         fn connect(&self, _: Target) -> Connect<'_> {
             Box::pin(async {
-                let alert = TlsError::AlertReceived(AlertDescription::CertificateRequired);
-                let stream = Ended {
-                    kind: ErrorKind::ConnectionReset,
-                    flush: true,
-                    reply: b"",
-                    read_error: Some(io::Error::new(ErrorKind::InvalidData, alert)),
-                };
-                let mut transport =
-                    Transport::origin(futures_lite::io::AssertAsync::new(stream), Protocol::Http1);
+                let stream = futures_lite::io::AssertAsync::new(Rejecting);
+                let mut transport = Transport::origin(stream, Protocol::Http1);
                 transport.tls_peer = Some(TlsPeer::Origin);
                 Ok(transport)
             })

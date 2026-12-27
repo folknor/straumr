@@ -1,5 +1,5 @@
 use super::*;
-use crate::stream::asynchronous::Wire;
+use crate::stream::asynchronous::{Both, Wire};
 use core::task::{Context, Poll, Waker};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind, panic_any},
@@ -27,8 +27,11 @@ impl Lone {
 }
 impl Wire<Pipe> for Lone {
     fn read(io: &mut Pipe, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
-        if io.puts_off > 0 {
-            io.puts_off -= 1;
+        if let Some((left, Cue::PutOff)) = io.script[READ].front_mut() {
+            *left -= 1;
+            if *left == 0 {
+                io.script[READ].pop_front();
+            }
             return straumr_time::come_again(cx);
         }
         Self::poll(io, cx, 0, |io| Read::read(io, buf))
@@ -39,12 +42,14 @@ impl Wire<Pipe> for Lone {
     fn flush(io: &mut Pipe, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Self::poll(io, cx, 1, Write::flush)
     }
-    fn close(io: &mut Pipe, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        io.interrupt(2)?;
-        io.closes += 1;
-        io.flushes.extend(core::mem::take(&mut io.lost));
-        let kind = core::mem::replace(&mut io.closing, ErrorKind::NotConnected);
-        Poll::Ready(Err(kind.into()))
+    fn close(io: &mut Pipe, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Self::poll(io, cx, WRITE, |io| {
+            io.cue(CLOSE)?;
+            io.closes += 1;
+            io.flushes.extend(core::mem::take(&mut io.lost));
+            let kind = core::mem::replace(&mut io.closing, ErrorKind::NotConnected);
+            Err(kind.into())
+        })
     }
 }
 
@@ -60,122 +65,6 @@ impl Wire<Lent> for Lone {
     }
     fn close(io: &mut Lent, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         <Self as Wire<Pipe>>::close(&mut io.0.borrow_mut(), cx)
-    }
-}
-
-/// Whether the verifier keeps the handshake on the executor or not.
-#[test]
-fn an_asynchronous_handshake_that_is_not_signed_says_so() {
-    fn handshake(pipe: Lent, conn: Connection) -> io::Result<TlsStream<Lent>> {
-        let mut shaking = core::pin::pin!(TlsStream::handshake::<Lone>(pipe, conn));
-        let mut cx = Context::from_waker(Waker::noop());
-        for _ in 0..10_000 {
-            if let Poll::Ready(result) = shaking.as_mut().poll(&mut cx) {
-                return result;
-            }
-            // For the timer and the verifier, on threads of their own.
-            std::thread::sleep(core::time::Duration::from_millis(1));
-        }
-        panic!("it goes on");
-    }
-    for blocks in [false, true] {
-        ends_unsigned(handshake, blocks);
-    }
-}
-
-/// Polls whenever it is woken until it is done, and has `meanwhile` look now and then.
-fn finish<T>(shaking: impl Future<Output = T>, mut meanwhile: impl FnMut()) -> T {
-    let mut shaking = core::pin::pin!(shaking);
-    let task = Arc::new(Task(AtomicUsize::new(1)));
-    let waker = Waker::from(Arc::clone(&task));
-    let mut cx = Context::from_waker(&waker);
-    for _ in 0..10_000 {
-        if task.0.swap(0, Ordering::Relaxed) > 0
-            && let Poll::Ready(result) = shaking.as_mut().poll(&mut cx)
-        {
-            return result;
-        }
-        meanwhile();
-        std::thread::sleep(core::time::Duration::from_millis(1));
-    }
-    panic!("it goes on");
-}
-
-/// The transport tells whoever read last.
-fn arrived(pipe: &Lent) {
-    let waker = pipe.0.borrow_mut().wakers[0].take();
-    waker.expect("nobody listens").wake();
-}
-
-#[test]
-fn an_asynchronous_wait_for_a_signer_hears_the_peer_leave() {
-    for blocks in [false, true] {
-        for at_server in [true, false] {
-            for (leave, expected) in leavings() {
-                let watch = Arc::new(Watch::idle());
-                let (conn, pipe) = watched(Fault::Waits, at_server, blocks, &watch);
-                let pipe = Lent(Rc::new(RefCell::new(pipe)));
-                let mut room = None;
-                let shaking = TlsStream::handshake::<Lone>(pipe.clone(), conn);
-                let error = finish(shaking, || {
-                    // It has been asked, so the handshake waits for it. Only the
-                    // transport can wake that.
-                    if room.is_none() && watch.resumed.load(Ordering::Relaxed) > 0 {
-                        room = Some(pipe.0.borrow().room);
-                        leave(&mut pipe.0.borrow_mut());
-                        arrived(&pipe);
-                    }
-                });
-                let error = error.unwrap_err();
-                nobody_signed(&error, expected, &watch, &pipe.0.borrow(), room.unwrap());
-            }
-        }
-    }
-}
-
-#[test]
-fn a_server_that_goes_on_is_held_back_until_the_client_has_signed() {
-    for blocks in [false, true] {
-        let watch: Arc<Watch> = Arc::default();
-        let (conn, pipe) = watched(Fault::Waits, false, blocks, &watch);
-        let pipe = Lent(Rc::new(RefCell::new(pipe)));
-        let shaking = TlsStream::handshake::<Lone>(pipe.clone(), conn);
-        let (mut all, mut left, mut still) = (0, 0, 0);
-        let mut s = finish(shaking, || {
-            if watch.resumed.load(Ordering::Relaxed) == 0 {
-                return;
-            }
-            if all == 0 {
-                pipe.0.borrow_mut().go_on();
-                all = pipe.0.borrow().inbox.len();
-                left = all;
-                return arrived(&pipe);
-            }
-            let now = pipe.0.borrow().inbox.len();
-            still = if now == left { still + 1 } else { 0 };
-            left = now;
-            // The verifier's thread may take its time over any piece.
-            if all - left >= SIGNER_LISTEN_BYTES / 2 && still >= 50 {
-                watch.go.store(true, Ordering::Relaxed);
-            }
-        })
-        .unwrap();
-        let taken = all - left;
-        assert!(taken >= SIGNER_LISTEN_BYTES / 2, "{taken}");
-        assert!(taken <= SIGNER_LISTEN_BYTES + DRIVER_READ_CHUNK, "{taken}");
-        let mut got = 0;
-        let mut cx = Context::from_waker(Waker::noop());
-        for _ in 0..10_000 {
-            let read = s.poll_plain::<Lone>(&mut cx, |data| {
-                got += data.len();
-                data.len()
-            });
-            assert!(matches!(read, Poll::Ready(Ok(())) | Poll::Pending));
-            if got == EARLY {
-                break;
-            }
-        }
-        assert_eq!(got, EARLY);
     }
 }
 
@@ -598,7 +487,7 @@ const ONCE: usize = crate::tls::limits::ASYNC_POLL_BUDGET + 1;
 #[test]
 fn interruptions_without_end_give_others_a_turn() {
     let (tasks, mut s) = (Tasks::new(), open(TLS13));
-    s.get_mut().interrupts = [usize::MAX; 3];
+    s.get_mut().script = [(); 3].map(|()| [(usize::MAX, Cue::Interrupted)].into());
     for _ in 0..3 {
         assert!(tasks.read(&mut s).is_pending());
         assert!(tasks.woken().0);
@@ -616,11 +505,11 @@ fn interruptions_without_end_give_others_a_turn() {
     assert!(tasks.read(&mut s).is_pending());
     assert_eq!(tasks.woken(), (true, true));
     assert_eq!(cuts(&mut s)[0], ONCE);
-    s.get_mut().interrupts[1] = 0;
+    s.get_mut().cues(WRITE, []);
     assert!(tasks.close(&mut s).is_pending());
     assert!(tasks.woken().1);
     assert_eq!(cuts(&mut s), [0, 0, ONCE]);
-    s.get_mut().interrupts = [0; 3];
+    s.get_mut().script = Default::default();
     assert!(tasks.close(&mut s).is_ready());
     assert!(s.get_ref().peer.received_close_notify());
 }
@@ -644,11 +533,11 @@ fn a_read_says_whether_it_found_nothing_or_was_put_off() {
         }
     };
     assert!(!put_off(&mut s));
-    s.get_mut().interrupts[0] = ONCE;
+    s.get_mut().cues(READ, [(ONCE, Cue::Interrupted)]);
     assert!(put_off(&mut s));
     assert!(!put_off(&mut s));
     // The transport itself puts it off, as our sockets do.
-    s.get_mut().puts_off = 1;
+    s.get_mut().cues(READ, [(1, Cue::PutOff)]);
     assert!(put_off(&mut s));
     assert!(!put_off(&mut s));
     // One byte for each read.
@@ -658,11 +547,11 @@ fn a_read_says_whether_it_found_nothing_or_was_put_off() {
     s.get_mut().piece = usize::MAX;
     assert!(tasks.read(&mut s).is_ready());
     // Output that cannot leave is no answer about the input.
-    s.get_mut().interrupts[1] = usize::MAX;
+    s.get_mut().cues(WRITE, [(usize::MAX, Cue::Interrupted)]);
     assert!(tasks.write(&mut s, b"x").is_ready());
     assert!(!put_off(&mut s));
     // It is lost, and the reactor gets a turn to find out why.
-    s.get_mut().interrupts[1] = 0;
+    s.get_mut().cues(WRITE, []);
     s.get_mut().full = ErrorKind::BrokenPipe;
     room(&mut s, 0);
     assert!(put_off(&mut s));
@@ -686,36 +575,11 @@ fn an_end_that_waits_for_its_answer_is_not_put_off() {
     assert!(matches!(tasks.read(&mut s), Poll::Ready(Ok(()))));
 }
 
-/// A socket that puts reads off has not said that it is empty, and lost output is not told
-/// before what may lie there.
-#[test]
-fn a_transport_that_puts_reads_off_hides_no_answer_and_no_failed_write() {
-    for found in [true, false] {
-        let (tasks, mut s) = (Tasks::new(), open(TLS13));
-        s.get_mut().full = ErrorKind::BrokenPipe;
-        room(&mut s, 0);
-        assert!(matches!(tasks.write(&mut s, b"x"), Poll::Ready(Ok(1))));
-        s.get_mut().puts_off = usize::MAX;
-        for _ in 1..ONCE {
-            tasks.woken();
-            assert!(tasks.read(&mut s).is_pending());
-            assert!(tasks.woken().0);
-        }
-        if found {
-            s.get_mut().puts_off = 0;
-            s.get_mut().say(b"answer");
-            assert!(matches!(tasks.read(&mut s), Poll::Ready(Ok(()))));
-        } else {
-            assert_eq!(failed(tasks.read(&mut s)), ErrorKind::BrokenPipe);
-        }
-    }
-}
-
 /// Every record costs another look for room, and each of these has one attempt left.
 #[test]
 fn interrupted_output_does_not_multiply_with_the_input() {
     let (tasks, mut s) = (Tasks::new(), open(TLS13));
-    s.get_mut().interrupts[1] = usize::MAX;
+    s.get_mut().cues(WRITE, [(usize::MAX, Cue::Interrupted)]);
     assert!(tasks.write(&mut s, b"x").is_ready());
     cuts(&mut s);
     s.get_mut().say(b"answer");
@@ -724,39 +588,40 @@ fn interrupted_output_does_not_multiply_with_the_input() {
     assert!(cuts(&mut s)[1] <= ONCE * 2);
 }
 
-/// It does not say that nothing has come, so what was lost is not told yet.
+/// Nobody comes back to send it, so there is nothing to wake for. It has attempts of its own,
+/// also after the output before it has used up all others.
 #[test]
-fn an_interrupted_read_after_a_failed_write_is_not_the_end() {
+fn a_last_alert_has_its_own_attempts_and_wakes_nobody() {
+    let bad = [&[23, 3, 3, 0, 32][..], &[0; 32]].concat();
     let (tasks, mut s) = (Tasks::new(), open(TLS13));
-    s.get_mut().full = ErrorKind::BrokenPipe;
-    room(&mut s, 0);
-    assert!(matches!(tasks.write(&mut s, b"x"), Poll::Ready(Ok(1))));
-    s.get_mut().interrupts[0] = ONCE * 3;
-    for _ in 0..3 {
-        tasks.woken();
-        assert!(tasks.read(&mut s).is_pending());
-        assert!(tasks.woken().0);
-    }
-    s.get_mut().say(b"answer");
-    assert!(matches!(tasks.read(&mut s), Poll::Ready(Ok(()))));
-    assert!(tasks.read(&mut s).is_pending());
-    assert_eq!(failed(tasks.read(&mut s)), ErrorKind::BrokenPipe);
+    s.get_mut().cues(WRITE, [(usize::MAX, Cue::Interrupted)]);
+    s.get_mut().inbox.clone_from(&bad);
+    assert_eq!(failed(tasks.read(&mut s)), ErrorKind::InvalidData);
+    assert_eq!(tasks.woken(), (false, false));
+    assert_eq!(cuts(&mut s), [0, ONCE, 0]);
+
+    let (tasks, mut s) = (Tasks::new(), open(TLS13));
+    s.get_mut().cues(WRITE, [(usize::MAX, Cue::Interrupted)]);
+    assert!(tasks.write(&mut s, b"x").is_ready());
+    s.get_mut().cues(WRITE, [(ONCE + 5, Cue::Interrupted)]);
+    s.get_mut().inbox = bad;
+    assert_eq!(failed(tasks.read(&mut s)), ErrorKind::InvalidData);
+    assert_eq!(s.get_ref().alert, Some(AlertDescription::BadRecordMac));
 }
 
-/// Nothing else comes, and the reader hears of the loss in the end.
+/// A flush of the transport's own is the writer's, and sends nothing that a reader waits for.
 #[test]
-fn interruptions_without_end_hide_no_failed_write() {
+fn a_reader_hears_nothing_of_a_flush_that_owed_nothing() {
     let (tasks, mut s) = (Tasks::new(), open(TLS13));
-    s.get_mut().full = ErrorKind::BrokenPipe;
     room(&mut s, 0);
-    assert!(matches!(tasks.write(&mut s, b"x"), Poll::Ready(Ok(1))));
-    s.get_mut().interrupts[0] = usize::MAX;
-    for _ in 1..ONCE {
-        tasks.woken();
-        assert!(tasks.read(&mut s).is_pending());
-        assert!(tasks.woken().0);
-    }
-    assert_eq!(failed(tasks.read(&mut s)), ErrorKind::BrokenPipe);
+    assert!(tasks.write(&mut s, b"x").is_ready());
+    assert!(tasks.read(&mut s).is_pending());
+    // It is sent without any of the two.
+    s.get_mut().room = usize::MAX;
+    Write::flush(&mut s).unwrap();
+    tasks.woken();
+    assert!(tasks.flush(&mut s).is_ready());
+    assert_eq!(tasks.woken(), (false, false));
 }
 
 /// The end of the peer's output comes with an answer to send.
@@ -765,30 +630,16 @@ fn an_end_waits_for_an_answer_that_is_interrupted() {
     let (tasks, mut s) = (Tasks::new(), open(TLS12));
     s.get_mut().peer.close().unwrap();
     s.get_mut().collect();
-    s.get_mut().interrupts[1] = ONCE * 2;
+    s.get_mut().cues(WRITE, [(ONCE * 2, Cue::Interrupted)]);
     for _ in 0..2 {
-        assert!(tasks.read(&mut s).is_pending());
+        let mut cx = Context::from_waker(Waker::noop());
+        // It says nothing about the input, and the reader is woken all the same.
+        let asked = straumr_time::ask(&mut cx, |_| tasks.read(&mut s));
+        assert!(matches!(asked, straumr_time::Asked::Nothing));
         assert!(tasks.woken().0);
     }
     assert!(matches!(tasks.read(&mut s), Poll::Ready(Ok(()))));
     assert!(s.get_ref().peer.received_close_notify());
-}
-
-/// Interruptions of every call are nobody's business. Only the last alert is given up after
-/// too many of them, since nobody polls again who could send it.
-#[test]
-fn an_interrupted_handshake_goes_on() {
-    for cuts in [5, 100] {
-        let (conn, mut pipe) = unsigned(Fault::Refuses, true, false);
-        pipe.interrupts = [cuts; 3];
-        let pipe = Lent(Rc::new(RefCell::new(pipe)));
-        let shaking = TlsStream::handshake::<Lone>(pipe.clone(), conn);
-        let error = finish(shaking, || ()).unwrap_err();
-        let error = Error::of(&error).unwrap();
-        assert!(matches!(error, Error::SignerFailed(_)), "{error:?}");
-        let told = (cuts < ONCE).then_some(AlertDescription::InternalError);
-        assert_eq!(pipe.0.borrow().alert, told);
-    }
 }
 
 #[test]
@@ -802,43 +653,6 @@ fn a_reader_goes_on_while_nothing_is_taken() {
     assert!(s.backlog() < 64, "the answers pile up");
 }
 
-/// A reader that waits hears of the failure from the writer, then takes what
-/// is there, and never waits again.
-#[test]
-fn a_reader_takes_what_is_ready_after_a_failed_write() {
-    for (end, expected) in endings() {
-        let (tasks, mut s) = (Tasks::new(), open(TLS13));
-        assert!(tasks.read(&mut s).is_pending());
-        s.get_mut().say(b"answer");
-        end(s.get_mut());
-        s.get_mut().full = ErrorKind::BrokenPipe;
-        room(&mut s, 0);
-        tasks.woken();
-        assert!(tasks.write(&mut s, b"x").is_ready());
-        assert!(tasks.woken().0);
-        assert!(matches!(tasks.read(&mut s), Poll::Ready(Ok(()))));
-        if expected == Err((ErrorKind::BrokenPipe, false))
-            && !s.get_ref().ended
-            && s.get_ref().silence == ErrorKind::WouldBlock
-        {
-            assert!(tasks.read(&mut s).is_pending());
-            assert!(tasks.woken().0);
-        }
-        for _ in 0..2 {
-            let Poll::Ready(last) = tasks.read(&mut s) else {
-                panic!("it waits")
-            };
-            match expected {
-                Ok(()) => last.unwrap(),
-                Err((kind, tls)) => {
-                    let error = last.unwrap_err();
-                    assert_eq!((error.kind(), Error::of(&error).is_some()), (kind, tls));
-                }
-            }
-        }
-    }
-}
-
 #[test]
 fn the_async_quiet_limit_is_independent_of_read_ahead() {
     let (tasks, mut s) = (Tasks::new(), at_quiet_limit(0));
@@ -846,64 +660,6 @@ fn the_async_quiet_limit_is_independent_of_read_ahead() {
     assert!(matches!(tasks.read(&mut s), Poll::Ready(Ok(()))));
     let mut s = at_quiet_limit(1);
     assert_eq!(failed(tasks.read(&mut s)), ErrorKind::InvalidData);
-}
-
-#[test]
-fn a_pending_read_after_a_failed_write_can_still_find_an_alert() {
-    let (tasks, mut s) = (Tasks::new(), open(TLS13));
-    s.get_mut().full = ErrorKind::BrokenPipe;
-    room(&mut s, 0);
-    assert!(matches!(tasks.write(&mut s, b"x"), Poll::Ready(Ok(1))));
-    assert!(tasks.read(&mut s).is_pending());
-    assert!(tasks.woken().0);
-    let alert = crate::tls::AlertDescription::CertificateRequired;
-    s.get_mut().peer.abort_with_alert(alert);
-    s.get_mut().collect();
-    for _ in 0..2 {
-        let Poll::Ready(Err(e)) = tasks.read(&mut s) else {
-            panic!("missing alert")
-        };
-        assert_eq!(Error::of(&e), Some(&Error::AlertReceived(alert)));
-    }
-}
-
-/// The transport puts a read off between any two parts of what it has, as
-/// Tokio does to a task that has used its share of a turn.
-#[test]
-fn a_read_that_is_put_off_again_after_a_failed_write_is_not_the_end() {
-    let (tasks, mut s) = (Tasks::new(), open(TLS13));
-    s.get_mut().full = ErrorKind::BrokenPipe;
-    room(&mut s, 0);
-    assert!(matches!(tasks.write(&mut s, b"x"), Poll::Ready(Ok(1))));
-    for _ in 0..3 {
-        tasks.woken();
-        assert!(tasks.read(&mut s).is_pending());
-        assert!(tasks.woken().0);
-        s.get_mut().say(b"part");
-        assert!(matches!(tasks.read(&mut s), Poll::Ready(Ok(()))));
-    }
-    // Nothing comes any more, and one turn is all there is for that.
-    assert!(tasks.read(&mut s).is_pending());
-    assert!(tasks.woken().0);
-    for _ in 0..2 {
-        assert_eq!(failed(tasks.read(&mut s)), ErrorKind::BrokenPipe);
-    }
-}
-
-#[test]
-fn an_async_read_that_failed_stays_failed() {
-    let (tasks, mut s) = (Tasks::new(), open(TLS13));
-    s.get_mut().full = ErrorKind::BrokenPipe;
-    room(&mut s, 0);
-    assert!(matches!(tasks.write(&mut s, b"x"), Poll::Ready(Ok(1))));
-    assert!(tasks.read(&mut s).is_pending());
-    assert!(tasks.woken().0);
-    assert_eq!(failed(tasks.read(&mut s)), ErrorKind::BrokenPipe);
-    let reads = s.get_ref().reads;
-    s.get_mut().peer.close().unwrap();
-    s.get_mut().collect();
-    assert_eq!(failed(tasks.read(&mut s)), ErrorKind::BrokenPipe);
-    assert_eq!(s.get_ref().reads, reads);
 }
 
 /// A system reports a peer that is gone as a timeout. To a reader that would
@@ -952,3 +708,167 @@ fn an_answer_does_not_wait_for_the_next_poll() {
         assert_eq!(got, said);
     }
 }
+
+/// Polls once with nothing left of what Tokio gives a task for one turn.
+#[cfg(feature = "tokio")]
+fn without_budget<T>(poll: impl FnOnce() -> T) -> T {
+    use core::pin::pin;
+    use tokio::task::coop;
+    let mut poll = Some(poll);
+    let runtime = tokio::runtime::Builder::new_current_thread().build();
+    runtime.unwrap().block_on(core::future::poll_fn(|cx| {
+        while coop::has_budget_remaining() {
+            assert!(pin!(coop::consume_budget()).poll(cx).is_ready());
+        }
+        Poll::Ready(poll.take().unwrap()())
+    }))
+}
+
+/// The transport is not Tokio's, so nobody knows whether it has looked. It is the reader that
+/// asks, and the writer has no part in that. Both hear once there is room.
+#[cfg(feature = "tokio")]
+#[test]
+fn a_reader_that_tokio_holds_back_wakes_no_writer() {
+    for ended in [false, true] {
+        let (tasks, mut s) = (Tasks::new(), open(if ended { TLS12 } else { TLS13 }));
+        room(&mut s, 0);
+        if ended {
+            // The reader waits only for the answer to leave, and looks for no input any more.
+            say_goodbye(&mut s);
+            assert!(tasks.read(&mut s).is_pending());
+        } else {
+            assert!(tasks.write(&mut s, b"x").is_ready());
+        }
+        assert!(tasks.flush(&mut s).is_pending());
+        tasks.woken();
+        s.get_mut().wakers[WRITE] = None;
+        let (reads, refusals) = (s.get_ref().reads, s.get_ref().refusals);
+        assert!(without_budget(|| tasks.read(&mut s)).is_pending());
+        assert_eq!(tasks.woken(), (true, false));
+        assert_eq!(s.get_ref().refusals, refusals + 1);
+        assert_eq!(s.get_ref().reads == reads, ended);
+        room(&mut s, 1);
+        assert_eq!(tasks.woken(), (true, true));
+    }
+}
+
+/// What the stream owes is everybody's. A flush of the transport's own and its close are
+/// the writer's, and nothing in them is news for a reader.
+#[test]
+fn only_the_writer_hears_of_a_flush_or_a_close_of_the_transport() {
+    /// The transport has the waker that it is given in this poll, while a reader waits.
+    fn hears(
+        s: &mut TlsStream<Pipe>,
+        tasks: &Tasks,
+        poll: impl FnOnce(&mut TlsStream<Pipe>) -> Poll<io::Result<()>>,
+    ) -> (bool, bool) {
+        assert!(tasks.read(s).is_pending());
+        s.get_mut().wakers[WRITE] = None;
+        assert!(poll(s).is_pending());
+        tasks.woken();
+        let waker = s.get_mut().wakers[WRITE].take();
+        waker.expect("nobody listens").wake();
+        tasks.woken()
+    }
+    let (tasks, mut s) = (Tasks::new(), open(TLS13));
+    room(&mut s, 0);
+    assert!(tasks.write(&mut s, b"x").is_ready());
+    let shared = hears(&mut s, &tasks, |s| tasks.flush(s));
+    assert_eq!(shared, (true, true), "it is still what was written");
+    // That goes out first in the same poll, with the waker for both.
+    let own = hears(&mut s, &tasks, |s| {
+        s.get_mut().room = usize::MAX;
+        s.get_mut().cues(WRITE, [(2, Cue::Go), (1, Cue::Nothing)]);
+        tasks.flush(s)
+    });
+    assert_eq!(own, (false, true));
+    assert_eq!(s.get_mut().peer.recv(), b"x");
+    let again = hears(&mut s, &tasks, |s| {
+        s.get_mut().cues(WRITE, [(1, Cue::Nothing)]);
+        tasks.flush(s)
+    });
+    assert_eq!(again, (false, true));
+
+    // So does the goodbye.
+    let close = hears(&mut s, &tasks, |s| {
+        s.get_mut().cues(CLOSE, [(1, Cue::Nothing)]);
+        tasks.close(s)
+    });
+    assert_eq!(close, (false, true));
+    assert!(s.get_ref().peer.received_close_notify());
+    // The transport says that it was closed before, and is flushed.
+    let after = hears(&mut s, &tasks, |s| {
+        s.get_mut().lost = vec![ErrorKind::WouldBlock];
+        tasks.close(s)
+    });
+    assert_eq!((after, s.get_ref().closes), ((false, true), 1));
+    let again = hears(&mut s, &tasks, |s| {
+        s.get_mut().flushes = [ErrorKind::WouldBlock].into();
+        tasks.close(s)
+    });
+    assert_eq!(again, (false, true));
+    assert!(matches!(tasks.close(&mut s), Poll::Ready(Ok(()))));
+    assert_eq!(s.get_ref().closes, 1);
+}
+
+/// What is owed, the transport's own flush, its close and the flush after that. A poll puts up with
+/// so many interruptions of all of them together, and goes on if the next call is not one.
+#[test]
+fn the_calls_of_one_flush_or_close_share_their_attempts() {
+    use Cue::{Go, Interrupted};
+    #[derive(Clone, Copy, Debug)]
+    enum Last {
+        Flush,
+        Close,
+        FlushAfterClose,
+    }
+    const SOME: usize = 10;
+    for last in [Last::Flush, Last::Close, Last::FlushAfterClose] {
+        for over in [0, 1] {
+            let (tasks, mut s) = (Tasks::new(), open(TLS13));
+            room(&mut s, 0);
+            assert!(tasks.write(&mut s, b"x").is_ready());
+            let first = (SOME, Interrupted);
+            let rest = (ONCE - 1 - SOME + over, Interrupted);
+            let pipe = s.get_mut();
+            pipe.room = usize::MAX;
+            // Two calls send what is written, and two more the goodbye.
+            match last {
+                Last::Flush => pipe.cues(WRITE, [first, (2, Go), rest]),
+                Last::Close => {
+                    pipe.cues(WRITE, [first]);
+                    pipe.cues(CLOSE, [rest]);
+                }
+                Last::FlushAfterClose => {
+                    pipe.cues(CLOSE, [first]);
+                    pipe.cues(WRITE, [(4, Go), rest]);
+                }
+            }
+            let poll = |s: &mut TlsStream<Pipe>| match last {
+                Last::Flush => tasks.flush(s),
+                Last::Close | Last::FlushAfterClose => tasks.close(s),
+            };
+            if over == 1 {
+                assert!(poll(&mut s).is_pending(), "{last:?}");
+                assert_eq!(tasks.woken(), (false, true));
+                assert_eq!(cuts(&mut s).iter().sum::<usize>(), ONCE);
+                assert!(!s.output_owed(), "{last:?}");
+                let closes = usize::from(matches!(last, Last::FlushAfterClose));
+                assert_eq!(s.get_ref().closes, closes);
+            }
+            assert!(
+                matches!(poll(&mut s), Poll::Ready(Ok(()))),
+                "{last:?}, {over}"
+            );
+            assert!(s.get_ref().script.iter().all(VecDeque::is_empty));
+            assert_eq!(
+                s.get_ref().closes,
+                usize::from(!matches!(last, Last::Flush))
+            );
+            assert_eq!(s.get_mut().peer.recv(), b"x");
+        }
+    }
+}
+
+mod handshake;
+mod loss;

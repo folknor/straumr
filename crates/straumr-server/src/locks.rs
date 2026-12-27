@@ -12,8 +12,8 @@ straumr_base::lock_classes! {
     /// What a session has yet to send.
     #[cfg(feature = "web")]
     Outbox: OutboxLock under [];
-    /// The connections of a blocking server, and whether it stops. The time that output has left
-    /// depends on that.
+    /// The connections of a server, and whether it stops. The time that the output of a session
+    /// has left depends on that.
     Registry: RegistryLock under [#[cfg(feature = "web")] Outbox];
     /// What wakes the accept loop.
     AcceptWake: AcceptWakeLock under [];
@@ -88,7 +88,4 @@ straumr_base::lock_classes! {
     /// The trailers of a reply.
     #[cfg(feature = "web")]
     Trailers: TrailersLock under [];
-    /// The connections of the server on Tokio.
-    #[cfg(all(feature = "web", feature = "tokio"))]
-    Places: PlacesLock under [];
 }

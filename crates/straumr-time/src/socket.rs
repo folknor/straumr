@@ -2,7 +2,7 @@
 use crate::sockets::{SAMPLE, timespec};
 use crate::{
     Deadline, SystemClock, TransportWaits, Until, Watch, Way, over,
-    sockets::{PACE, READABLE, STEP, Vain, first, no_linger, wait},
+    sockets::{ATTEMPTS, PACE, READABLE, STEP, Vain, first, no_linger, wait},
 };
 use rustix::event::PollFlags;
 #[cfg(unix)]
@@ -318,6 +318,12 @@ impl<S: Socket> Read for TimedSocket<S> {
     }
 }
 
+impl<S: Socket> crate::BoundedIo for TimedSocket<S> {
+    fn bounded(&self) -> bool {
+        true
+    }
+}
+
 impl<S: Socket> Write for TimedSocket<S> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         self.write_by(data, end(self.write_timeout), false)
@@ -354,13 +360,24 @@ fn complete<T>(
     let not_now = || Err(ErrorKind::WouldBlock.into());
     // An error queue that nobody empties says for ever that the socket is ready.
     let mut vain = Vain::new(PACE);
+    // An attempt that was cut short says nothing, but not even signals without end may hold up
+    // the caller once its time is over.
+    let mut cut_late = 0;
     loop {
         let began = steps.now();
         if bar.passed(began) {
             return not_now();
         }
         match steps.attempt() {
-            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {
+                if end.passed(began) {
+                    cut_late += 1;
+                    if cut_late == ATTEMPTS {
+                        return not_now();
+                    }
+                }
+                continue;
+            }
             Err(error) if error.kind() == ErrorKind::WouldBlock => {}
             result => return result.map_err(over),
         }
@@ -415,6 +432,7 @@ impl<T, S: Socket, F: FnMut(&S) -> io::Result<T>> Steps<T> for OnSocket<'_, S, F
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::PATIENCE;
     use ErrorKind::{Interrupted, TimedOut, WouldBlock};
     use rustix::net::sockopt::{set_socket_linger, socket_linger};
     use std::{cell::Cell, collections::VecDeque, net::TcpListener, thread};
@@ -533,6 +551,9 @@ mod tests {
         let cut = Attempt(1, Err(Interrupted));
         assert_eq!(run(0, true, &[cut, cut, NOT_NOW]).0, Err(WouldBlock));
         assert_eq!(run(0, true, &[cut, cut, Attempt(0, Ok(1))]).0, Ok(1));
+        // If nothing else ever comes, that has to do.
+        let endless = [cut; ATTEMPTS];
+        assert_eq!(run(0, true, &endless).0, Err(WouldBlock));
     }
 
     /// The process can be stopped before, in and after every step. What came by the
@@ -717,7 +738,7 @@ mod tests {
         let clone = near.get_ref().try_clone().unwrap();
         let (done, end) = std::sync::mpsc::channel::<()>();
         let guard = thread::spawn(move || {
-            if end.recv_timeout(MS * 10_000) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            if end.recv_timeout(PATIENCE) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
                 clone.shutdown(std::net::Shutdown::Both).unwrap();
             }
         });
@@ -728,6 +749,7 @@ mod tests {
                     Err(error) if error.kind() == WouldBlock => {}
                     read => break assert_eq!(read.unwrap(), 1),
                 }
+                // real-time: the pause between two looks. The guard has the time.
                 thread::sleep(MS);
             }
             for _ in 0..2 {
@@ -804,6 +826,12 @@ mod tests {
         full
     }
 
+    /// Another thread waits at its socket by then, most likely.
+    fn meanwhile() {
+        // real-time: nothing tells that it does. What it hears is the same if not.
+        thread::sleep(MS * 50);
+    }
+
     #[test]
     fn an_exchange_waits_for_input_and_for_room() {
         use crate::Exchanged::Done;
@@ -818,7 +846,7 @@ mod tests {
 
         near.set_read_timeout(None);
         let peer = thread::spawn(move || {
-            thread::sleep(MS * 30);
+            meanwhile();
             far.write_all(b"x").unwrap();
             far
         });
@@ -828,7 +856,7 @@ mod tests {
 
         let full = fill(&mut near);
         let peer = thread::spawn(move || {
-            thread::sleep(MS * 30);
+            meanwhile();
             io::copy(&mut far, &mut io::sink()).unwrap()
         });
         let ended = crate::exchange(&full, |last| both_ways(&mut near, last, true));
@@ -843,7 +871,7 @@ mod tests {
         let (mut near, _far) = pair();
         let clone = near.get_ref().try_clone().unwrap();
         let waiting = thread::spawn(move || near.read(&mut [0]));
-        thread::sleep(MS * 20);
+        meanwhile();
         clone.shutdown(std::net::Shutdown::Both).unwrap();
         assert_eq!(waiting.join().unwrap().unwrap(), 0);
     }
@@ -916,7 +944,7 @@ mod tests {
         let full = io::copy(&mut io::repeat(0), &mut near).unwrap_err();
         near.set_read_timeout(Some(Duration::from_secs(20)));
         let peer = thread::spawn(move || {
-            thread::sleep(MS * 30);
+            meanwhile();
             far.shutdown(std::net::Shutdown::Read).unwrap();
             far
         });
@@ -950,7 +978,7 @@ mod tests {
             let mut near = TimedSocket::new(near).unwrap();
             near.set_write_timeout(Some(Duration::from_secs(20)));
             let waiting = thread::spawn(move || io::copy(&mut io::repeat(0), &mut near));
-            thread::sleep(MS * 50);
+            meanwhile();
             if by_the_peer {
                 far.shutdown(Shutdown::Read).unwrap();
             } else {

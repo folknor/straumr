@@ -93,7 +93,6 @@ described! {
         /// No such message may come once the handshake is over for the peer.
         AfterFinished(got: HandshakeMessage) = "{got} came behind the Finished of the peer",
         /// The connection had ended.
-        AfterEnd(got: HandshakeMessage) = "{got} came after the end of the connection",
         /// The server waits for its own signature, without which it has not finished its flight.
         BeforeServerFinished(got: HandshakeMessage) =
             "{got} came before the server had sent its Finished",
@@ -407,7 +406,6 @@ impl ProtocolFault {
             | Self::OutOfTurn(..)
             | Self::Repeated(_)
             | Self::AfterFinished(_)
-            | Self::AfterEnd(_)
             | Self::BeforeServerFinished(_) => A::UnexpectedMessage,
             Self::NoSecureRenegotiation
             | Self::RenegotiatedConnection(_)

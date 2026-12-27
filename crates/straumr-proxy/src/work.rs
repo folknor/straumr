@@ -277,9 +277,9 @@ impl<T: Send + 'static> Claim<T> {
             // the work panics.
             let (result, spent) = told_after(move || {
                 let mut claim = self;
-                let start = own.clock.now();
+                let start = straumr_time::now(own.clock.as_ref());
                 let result = work(&mut claim.turn, &own.budget());
-                let spent = own.clock.now().saturating_duration_since(start);
+                let spent = straumr_time::now(own.clock.as_ref()).saturating_duration_since(start);
                 (result, spent)
             });
             (after(result), spent)
@@ -359,7 +359,7 @@ impl<T: Send + Sync + 'static> Flight<T> {
         if let Some(done) = self.done.get() {
             return &done.value;
         }
-        let joined = time.clock.now();
+        let joined = straumr_time::now(time.clock.as_ref());
         // The result ends every wait, also the one for a place.
         let published = async {
             self.done.wait().await;
@@ -371,9 +371,9 @@ impl<T: Send + Sync + 'static> Flight<T> {
         {
             let (this, clock) = (Arc::clone(self), Arc::clone(&time.clock));
             let fill = move |_: &mut Held<()>, budget: &Cutoff| {
-                let started = clock.now();
+                let started = straumr_time::now(clock.as_ref());
                 let (value, more) = work(budget);
-                let at = clock.now();
+                let at = straumr_time::now(clock.as_ref());
                 let more = keep(&value, more);
                 // Only the holder of the claim gets here, and only once.
                 drop(this.done.set_blocking(Done { started, at, value }));

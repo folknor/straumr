@@ -6,7 +6,7 @@ use std::{
     net::{TcpListener, TcpStream},
     thread,
 };
-use straumr_test_support::{AskedClock, HandClock, Peer, patience};
+use straumr_test_support::{AskedClock, HandClock, Peer, eventually, patience};
 
 fn tcp(socket: &Endpoint) -> &TcpStream {
     match socket {
@@ -390,6 +390,14 @@ fn parks_expires_notifies_and_stops() {
     assert_eq!(rx.try_recv(), Ok((6, Reason::Finished)));
 }
 
+/// Whether what is registered under this key is still there, and nobody is to run it. A call
+/// that means it settles that before it returns.
+fn is_left_alone(poller: &Poller, key: u64) -> bool {
+    let table = poller.table();
+    let parked = table.parked.get(&key);
+    parked.is_some_and(|parked| !parked.roused)
+}
+
 /// Only one that waits for that, once for each registration, and never on
 /// the thread that calls.
 #[test]
@@ -430,7 +438,8 @@ fn whoever_is_roused_runs_on_a_thread_of_the_server() {
     }
     park(Interest::Later);
     poller.rouse(1);
-    assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+    assert!(is_left_alone(&poller, 1));
+    assert!(rx.try_recv().is_err());
     drop(watcher);
 
     // Without the watcher, to see what is left in the table.
@@ -477,7 +486,9 @@ fn a_registration_is_claimed_only_by_whoever_means_it() {
     let old = park(Interest::Later);
     assert!(!poller.notify(1));
     poller.recall(1, old + 1);
-    assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+    assert!(is_left_alone(&poller, 1));
+    assert_eq!(poller.table().parked[&1].serial, old);
+    assert!(rx.try_recv().is_err());
     poller.recall(1, old);
     assert_eq!(rx.recv_timeout(patience()).unwrap(), Reason::Notified);
     let new = park(Interest::Later);
@@ -576,6 +587,7 @@ fn a_clock_that_panics_costs_a_pause_and_nobody_the_poller() {
         let task = Box::new(move |why| sent.send(why).unwrap());
         poller.park(1, socket.clone(), Interest::Input, Times::default(), task);
         // The watcher waits by now, or is about to.
+        // real-time: nothing tells which, and either is right.
         thread::sleep(Duration::from_millis(20));
         PANICS.store(panics, SeqCst);
         client.write_all(b"x").unwrap();
@@ -625,11 +637,7 @@ fn the_end_leaves_nobody_behind_and_waits_for_nobody() {
         let told = [rx.recv_timeout(patience()), rx.recv_timeout(patience())];
         assert!(told.iter().all(Result::is_ok), "{told:?}");
         assert!(told.contains(&Ok(Reason::Finished)), "{told:?}");
-        let start = Instant::now();
-        while left.strong_count() > 0 {
-            assert!(start.elapsed() < patience(), "the poller goes on");
-            thread::sleep(Duration::from_millis(1));
-        }
+        eventually("the end of the poller", || left.strong_count() == 0);
     }
 }
 
@@ -822,7 +830,7 @@ fn a_poller_on_a_clock_that_stands_still_looks_and_expires() {
         poller.park(key, socket, Interest::Input, times, Box::new(task));
     }
     assert_eq!(rx.recv_timeout(patience()).unwrap(), (1, Reason::Ready));
-    straumr_test_support::eventually("a sleep of the watcher", || clock.waits(HOUR));
+    eventually("a sleep of the watcher", || clock.waits(HOUR));
     assert_eq!(poller.parked(), 1);
     clock.advance(HOUR);
     assert_eq!(rx.recv_timeout(patience()).unwrap(), (2, Reason::Expired));

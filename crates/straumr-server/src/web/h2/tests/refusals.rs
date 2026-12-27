@@ -134,67 +134,6 @@ fn h2_an_oversized_request_that_comes_late_is_refused() {
     }
 }
 
-/// The place of the connection is somebody else's.
-struct Taken;
-impl crate::web::drive::Runs for Taken {
-    type Inline = std::convert::Infallible;
-}
-impl Wire for Taken {
-    type Handoff = std::convert::Infallible;
-    fn takes(&self, upgrade: crate::web::Upgrade) -> Result<Self::Handoff, crate::web::Upgrade> {
-        Err(upgrade)
-    }
-    fn cut(&self) -> Cut {
-        Cut::Dropped
-    }
-    async fn read(&mut self, _: &mut [u8], _: Deadline) -> io::Result<usize> {
-        Ok(0)
-    }
-    async fn write(&mut self, _: &[u8], _: Deadline) -> io::Result<()> {
-        Ok(())
-    }
-    async fn close(&mut self, _: Goodbye) -> Result<(), Failed> {
-        Ok(())
-    }
-    fn head(&mut self, _: bool) -> bool {
-        false
-    }
-}
-impl Stay for Taken {
-    fn alive(&self) -> Result<(), Cancelled> {
-        Ok(())
-    }
-    fn phase(&mut self, _: Phase) {}
-    fn poll_wait(&mut self, _: &mut Context<'_>, _: Deadline) -> Poll<()> {
-        Poll::Pending
-    }
-    fn poll_stop(&mut self, _: &mut Context<'_>) -> Poll<()> {
-        Poll::Pending
-    }
-}
-impl Link for Taken {
-    type Wire = Self;
-    type Left = Self;
-    fn wire(&mut self) -> &mut Self {
-        self
-    }
-    fn poll_read(&mut self, _: &mut Context<'_>, _: &mut [u8]) -> Poll<io::Result<usize>> {
-        Poll::Pending
-    }
-    fn poll_write(&mut self, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
-        Poll::Pending
-    }
-    fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Pending
-    }
-    fn poll_evicted(&mut self, _: &mut Context<'_>) -> Poll<()> {
-        Poll::Pending
-    }
-    fn release(self) -> Self {
-        self
-    }
-}
-
 /// Without a place for its work the client is told to come back, and that is all
 /// there is to tell. If the connection has lost its own, the request has failed.
 #[test]
@@ -218,7 +157,7 @@ fn h2_an_oversized_request_without_a_place_is_refused() {
             conn.left.push(Arc::clone(&busy));
             digest(&mut conn, &mut crate::web::drive::memory_link());
         } else {
-            digest(&mut conn, &mut Taken);
+            digest(&mut conn, &mut Script::default());
         }
         assert!(conn.streams.is_empty() && !conn.fill());
         assert_eq!(conn.engine.open_streams(), 0);

@@ -1,4 +1,4 @@
-use crate::waits::{NoRoom, Nothing, Recalled};
+use crate::waits::{News, NoRoom, Nothing, Recalled};
 use std::{
     error::Error,
     fmt,
@@ -48,7 +48,7 @@ pub fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
     if let Some(Over(source)) = error.downcast_ref() {
         return Some(Known::Around("Over", source));
     }
-    straumr_base::plain!(error; NoRoom, Nothing, Recalled)
+    straumr_base::plain!(error; News, NoRoom, Nothing, Recalled)
 }
 
 /// The error of a stream that is over. To whoever reads or writes, `TimedOut`

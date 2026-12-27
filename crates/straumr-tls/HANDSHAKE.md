@@ -41,7 +41,9 @@ write, flush, close and shutdown, and by reads once there is nothing left for th
 to return, unless the peer had said goodbye by then. An asynchronous read, and
 `TlsStream::read_past_output`, take what the transport has ready before they report
 it, so an early answer or an alert is not lost with the write that ran into the
-closed connection. A blocking `read` does not look, since it could wait for a peer
+closed connection. A caller with a limit of its own can read through
+`straumr_time::ask_past_loss`, or `read_past_loss` if the read blocks. Then the read goes on to wait for input, and the loss is
+said beside it. Otherwise a blocking `read` does not look, since it could wait for a peer
 that waits for the lost output. A transport that
 only has no room (`WouldBlock`) has not failed: the next call sends the rest.
 
@@ -159,7 +161,7 @@ this crate does not know, are not judged. A signature from outside of this crate
 key of the leaf before it is sent.
 
 Check `peer_certificates()` for the credentials presented, once the handshake has
-completed.
+completed. A server that requires a certificate completes none without having verified one.
 
 `Connection::alpn_selected` reports the protocol when the server queues
 its selection or the client accepts the message carrying it. TLS 1.2
@@ -343,7 +345,7 @@ Extended Master Secret. A first byte that cannot begin a TLS record is `Error::N
 A bound that is reached is `Error::Limit`, whose `TlsLimit` says which. Two are not: a full
 output queue, after which the same call can be made again, and too many or too large certificates
 in a list that could be read, which are an `Error::Certificate`. A record of the peer that is longer than TLS
-or the negotiated `record_size_limit` allows is a broken rule, an `Error::Protocol`. The alert `record_overflow` alone does not tell that from too many handshake bytes.
+or the negotiated `record_size_limit` allows is a broken rule, an `Error::Protocol`.
 
 * Drain `Connection::pop` and `recv` regularly. A failed `feed` is terminal.
   A prefix may already have been accepted. Never retry the same bytes.
@@ -356,8 +358,12 @@ or the negotiated `record_size_limit` allows is a broken rule, an `Error::Protoc
   hello is incomplete a server keeps the message and a bounded input buffer,
   whichever versions it speaks, and no history of the records. The buffer that
   the peeker is shown is the caller's and can approach 407 KiB before there is
-  an answer. Handshake reassembly is bounded at 128 KiB and a chain at 64 certificates within
-  that byte budget. Once the complete messages are processed, a connection keeps a buffer for
+  an answer.
+* The other handshake messages have a limit by the length that their header gives, so one that is too
+  long is refused before it is kept: 128 KiB for any other message, and 128 KiB for the Certificate
+  of a peer where one is due. The latter alone can be set, to 512 KiB at most, with
+  `ClientConfigBuilder::max_certificate_message` and `ClientAuth::max_certificate_message`. A
+  chain has 64 certificates at most, of 128 KiB each, whatever is set. Once the complete messages are processed, a connection keeps a buffer for
   reassembly only while part of another waits. At most 4 MiB of plaintext may await collection.
 * The receiver permits 32 empty application records without data or a handshake message among them. A separate
   1,024-event budget covers empty records, alerts that end nothing, change_cipher_spec
@@ -383,14 +389,14 @@ examples and the code responsible for each rule.
 | The exact offer of a client and the exact terms of a server, by profile | `policy.rs`, `plan.rs` | `the_exact_offer_of_each_profile`, `the_exact_terms_of_each_server_profile`, `a_profile_takes_more_certificates_than_it_can_name`, `an_impossible_narrowing_builds_nothing` |
 | Versions follow the range, the suites and the groups, and no peer lowers them | `config.rs`, `connection/mod.rs`, `connection/select.rs` | `suites_decide_the_versions_of_both_roles`, `auto_client_aborts_on_downgrade_sentinel` |
 | A server that chooses the version keeps the checks of the opening records, hands the count of alerts and the bytes of the handshake to the engine, and replays no records | `conn/opening.rs`, `connection/select.rs`, `peek.rs` | `what_is_no_hello_gets_one_alert`, `what_is_behind_the_hello_is_judged_last`, `the_major_version_of_an_early_record_is_judged_by_the_version_chosen`, `alerts_ahead_of_the_hello_count_for_the_engine`, `test_an_endless_hello_is_kept_without_its_records` |
-| A client that offered both versions passes over an alert only where both would, until the server has chosen | `codec/alert.rs`, `conn/client.rs`, `conn/common.rs` | `a_client_judges_alerts_by_both_versions_until_one_is_chosen` |
+| A client that offered both versions passes over an alert only where both would, until the server has chosen | `codec/alert.rs`, `conn/client.rs`, `conn/engine.rs` | `a_client_judges_alerts_by_both_versions_until_one_is_chosen` |
 | [Where a server's extensions may appear](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.2), and that they answer the last ClientHello | `codec/extension.rs`, `conn/client.rs`, `conn/peer.rs` | `every_extension_of_a_server_certificate_is_judged`, `requests_and_tickets_refuse_only_misplaced_extensions`, `client_rejects_unsolicited_extensions` |
 | [Key updates](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.7.3): who is silent answers once, one request at a time, and the limit of a sender | `conn/record13.rs` | `a_silent_endpoint_answers_once_and_again_before_its_data`, `a_request_waits_for_the_one_before_it`, `there_is_a_last_key_update` |
 | An offer that says only what is accepted, and a request that names the keys that can answer | `plan.rs`, all engines | `every_choice_of_a_server_is_acceptable`, `tls12_offers_ecdsa_only_if_every_answer_is_acceptable`, `what_tls12_cannot_have_is_still_offered_in_tls13`, `a_request_names_the_kinds_of_keys_that_can_answer`, `a_client_sends_no_chain_that_the_server_cannot_take` |
 | What a [signature scheme](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.2.3) stands for in each version, in offers and checks alike, and no empty lists | `../signature_registry/`, `config.rs`, `crypto/sign.rs`, `codec/handshake12.rs` | `a_tls_scheme_has_one_meaning_for_a_version_and_use`, `a_policy_means_the_same_in_both_versions`, `a_version_without_permitted_signatures_is_off`, `certificate_request_12_has_no_empty_vectors` |
 | [TLS 1.2 record boundaries](https://www.rfc-editor.org/rfc/rfc5246.html#section-6.2.1), plaintext length and alert reassembly | `conn/record12.rs`, `codec/alert.rs` | `tls12_plaintext_records_have_no_room_for_ciphertext_expansion`, `tls12_alerts_follow_message_boundaries`, `tls12_alerts_after_version_selection` |
 | [Record size limits](https://www.rfc-editor.org/rfc/rfc8449.html#section-4) as the version has them | `config.rs`, both TLS 1.2 engines | `a_record_size_limit_is_announced_as_its_version_has_it` |
-| TLS 1.3 key transitions, Finished, authentication and alerts | `conn/common.rs`, `conn/record13.rs`, both role engines, `crypto/sign.rs` | `client_rejects_handshake_bytes_trailing_finished_across_key_change`, `finished_mismatch_is_decrypt_error`, `signature_lists_have_distinct_scopes`, `a_server_takes_a_plaintext_alert_until_a_record_opens`, `openssl_clients_that_refuse_the_certificate_are_understood` |
+| TLS 1.3 key transitions, Finished, authentication and alerts | `conn/engine.rs`, `conn/record13.rs`, both role engines, `crypto/sign.rs` | `client_rejects_handshake_bytes_trailing_finished_across_key_change`, `finished_mismatch_is_decrypt_error`, `signature_lists_have_distinct_scopes`, `a_server_takes_a_plaintext_alert_until_a_record_opens`, `openssl_clients_that_refuse_the_certificate_are_understood` |
 | [Record layer](https://www.rfc-editor.org/rfc/rfc8446.html#section-5), fragmentation, nonce limits and closure | `crypto/aead.rs`, `crypto/aead12.rs`, `conn/records.rs`, `conn/record12.rs`, `conn/record13.rs`, `connection/` | `inner_plaintext_limit_includes_padding`, `per_aead_record_caps_and_the_closing_alert_exception`, `capacity_and_terminal_alert_slot`, `legacy_record_version_is_ignored_but_authenticated`, `receive_limits_and_progress`, `no_alert_follows_our_close_notify` |
 | [TLS 1.2 state transitions](https://www.rfc-editor.org/rfc/rfc5246.html#section-7.4), downgrade protection and EMS | `conn/client12.rs`, `conn/server12.rs`, `crypto/prf.rs` | `tls12_client_rejects_handshake_fragment_spanning_ccs`, `tls12_change_of_keys_has_one_order_of_faults`, `tls12_server_writes_downgrade_sentinel`, `tls12_no_ems_carries_data_and_exports_nothing`, `tls12_finished_mismatch_is_decrypt_error` |
 | [The version a server chooses](https://www.rfc-editor.org/rfc/rfc5246.html#appendix-E.1), and that a TLS 1.2 ServerHello answers what was offered | `codec/handshake.rs`, both client engines | `a_server_that_chooses_an_older_version_is_told_that`, `a_tls12_server_hello_may_have_no_extensions`, `client12_refuses_alpn_it_did_not_offer` |
@@ -402,10 +408,11 @@ examples and the code responsible for each rule.
 | The keys of issuers follow the `IssuerPolicy`, on every path and for both roles, and a refused path hides no other | `pki/issuers.rs`, `pki/search.rs`, `conn/peer.rs`, `connection/translate.rs`, `../system/path.rs` | `every_issuer_is_judged_and_the_leaf_is_not`, `a_private_authority_is_exempt_only_as_the_named_anchor`, `refused_issuers_cost_the_others_nothing`, `a_handshake_applies_the_issuer_policy`, `system_judges_the_issuers_of_the_path` |
 | The path that Windows or macOS chose has only permitted keys and signatures | `../system/path.rs` | `the_operation_is_worked_out_from_the_real_key`, `a_key_that_is_not_permitted_by_name_is_none`, `system_judges_the_issuers_of_the_path` |
 | Offered PSKs, early data and session tickets lead to a full handshake or a refusal | `codec/extension.rs`, `codec/handshake.rs`, `conn/server.rs`, `conn/record13.rs`, both client engines | `an_offered_psk_is_checked_and_passed_over`, `openssl_clients_with_a_psk_get_a_full_handshake`, `the_second_hello_ends_the_early_data`, `skip_early_data_budget_is_bounded`, `unasked_session_tickets_are_dropped`, `client12_refuses_a_session_ticket`, `client_hellos_ask_for_no_tickets` |
-| A client sends its certificate only with its signature, and one that cannot sign says no more than `internal_error` | both client engines, `connection/mod.rs`, `../stream.rs` | `a_client_shows_its_certificate_only_with_a_signature`, `a_client_whose_own_key_fails_shows_no_certificate`, `a_wrong_signature_stays_here`, `a_blocking_handshake_that_is_not_signed_says_so` |
-| Each direction has its own time: a server is read under its application key from its Finished on, also while a client waits for a signature, and what it sent is given out after completion | `conn/client.rs`, `conn/record13.rs`, `conn/common.rs` | `a_server_goes_on_while_the_client_waits_for_a_signature`, `a_server_that_gives_up_withdraws_the_request`, `provide_signature_after_failure_does_not_resurrect_connection` |
+| A client sends its certificate only with its signature, and one that cannot sign says no more than `internal_error` | both client engines, `connection/mod.rs`, `../stream.rs`, `../stream/drive.rs` | `a_client_shows_its_certificate_only_with_a_signature`, `a_client_whose_own_key_fails_shows_no_certificate`, `a_wrong_signature_stays_here`, `a_blocking_handshake_that_is_not_signed_says_so` |
+| Each direction has its own time: a server is read under its application key from its Finished on, also while a client waits for a signature, and what it sent is given out after completion | `conn/client.rs`, `conn/record13.rs`, `conn/engine.rs` | `a_server_goes_on_while_the_client_waits_for_a_signature`, `a_server_that_gives_up_withdraws_the_request`, `provide_signature_after_failure_does_not_resurrect_connection` |
+| A message is taken only in the state that waits for it, and a handshake is complete only with a verified Finished and the evidence of who the peer is | `conn/engine.rs`, `conn/completion.rs`, `conn/peer.rs`, all four handshakes | `a_required_certificate_cannot_be_passed_over`, `tls12_no_change_of_keys_comes_before_the_proof`, `nothing_begins_while_a_server_waits_for_its_signature`, `a_failure_behind_the_handshake_leaves_what_came_before_it` |
 | A broken rule is told by its name and place, and has one alert | `fault.rs`, `codec/`, `conn/` | `a_rule_is_a_sentence_with_its_place_and_an_alert`, `the_first_fault_of_a_server_hello_is_told`, `retry_precedence`, `version_precedence`, `identities_and_binders` |
-| Nobody who has said goodbye during the handshake sends more of it | `conn/common.rs`, `conn/record12.rs` | `tls12_no_flight_follows_an_early_close_notify`, `a_goodbye_withdraws_the_request` |
+| Nobody who has said goodbye during the handshake sends more of it | `conn/engine.rs`, `conn/record12.rs` | `tls12_no_flight_follows_an_early_close_notify`, `a_goodbye_withdraws_the_request`, `a_goodbye_keeps_the_limit_of_the_certificate_that_was_due` |
 | [Secrets are forgotten](https://www.rfc-editor.org/rfc/rfc8446.html#section-6) with a connection that failed, whoever noticed | `connection/session.rs`, `../stream/failure.rs` | `a_failed_handshake_leaves_no_engine`, `a_connection_that_fails_later_keeps_what_was_settled`, `a_stream_that_failed_and_is_over_has_no_secrets_left`, `a_blocking_transport_that_panics_ends_both_directions`, `a_goodbye_after_a_failed_read_needs_no_secrets_once_it_is_said` |
 | Nothing goes to a peer that has ended the connection with an alert | `connection/mod.rs` | `a_client_that_gives_up_early_is_heard_and_sent_nothing`, `an_alert_of_the_peer_drops_what_was_queued` |
 | Ed25519 authenticates nobody | `../signature_registry/`, `conn/peer.rs`, `crypto/sign.rs` | `ed25519_is_refused_from_either_role`, `openssl_ed25519_identities_find_no_scheme`, `verifiers_refuse_by_cause` |

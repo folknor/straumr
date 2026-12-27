@@ -813,7 +813,7 @@ fn ca_signed_ecdsa_leaf_12() -> (ServerConfig12, Vec<u8>, Vec<u8>) {
 /// in the issuer. OpenSSL issued these four, and the root is trusted.
 #[test]
 fn ed25519_is_refused_from_either_role() {
-    use super::peer::{ServerEvidence, Stapled, judge_client, judge_server};
+    use super::peer::{ServerCertificates, judge_client, judge_server};
     let der = |pem| straumr_crypto::der::pem_decode(pem, "CERTIFICATE").unwrap();
     let root = der(include_str!(
         "../../../../testdata/ed25519_refusal_root.pem"
@@ -839,13 +839,14 @@ fn ed25519_is_refused_from_either_role() {
         let mut config = client_config(roots.clone());
         config.options().verification_time = Some(fixture_time());
         let common = &config.options().clone();
-        let evidence = ServerEvidence {
-            chain: &chain,
-            stapled: Stapled::default(),
+        let evidence = ServerCertificates {
+            chain,
+            ocsp: Vec::new(),
+            crl: None,
         };
         let server = judge_server(common, loopback().as_ref(), &evidence, |_| Ok(()));
         assert_eq!(why_err(server.err().unwrap()), expected);
-        let client = judge_client(common, &roots, &chain);
+        let client = judge_client(common, &roots, &evidence.chain);
         assert_eq!(why_err(client.err().unwrap()), expected);
     }
 }

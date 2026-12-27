@@ -43,6 +43,8 @@ impl Challenges {
         })
     }
 
+    /// The token of the proxy. It is not wiped, and neither is the reply that it came in:
+    /// this crate wipes what it makes of a login and sends, not what it receives.
     pub(super) fn token(&self, scheme: LoginScheme) -> Result<Option<Vec<u8>>> {
         let invalid = || {
             Error::Protocol(crate::ProxyViolation::Http(

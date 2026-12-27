@@ -198,9 +198,11 @@ mod polled {
     }
 }
 
-/// What each driver reports, and how often it read.
+/// What the driver reports that is polled, and how often it read. A blocking one is looked at
+/// here as well: over a stream that keeps to no time it reads nothing.
 fn connect(fault: Fault<'_>, input: Result<&'static [u8], Fault<'_>>) -> Vec<(Error, usize)> {
     let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
+    #[cfg_attr(not(feature = "tokio"), expect(unused_mut))]
     let mut told = Vec::new();
     for flush in [false, true] {
         let stream = || Broken {
@@ -211,6 +213,7 @@ fn connect(fault: Fault<'_>, input: Result<&'static [u8], Fault<'_>>) -> Vec<(Er
         };
         let blocked = stream();
         let reads = Arc::clone(&blocked.reads);
+        let expected = fault();
         let error = blocking::connect_over(
             blocked,
             "a.example",
@@ -219,7 +222,10 @@ fn connect(fault: Fault<'_>, input: Result<&'static [u8], Fault<'_>>) -> Vec<(Er
             straumr_ws::Deadline::NEVER,
         )
         .unwrap_err();
-        told.push((error, reads.load(Ordering::Relaxed)));
+        let error = io_error(error);
+        assert_eq!(error.kind(), expected.kind());
+        assert_eq!(error.to_string(), expected.to_string());
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
         #[cfg(feature = "tokio")]
         {
             let polled = stream();
@@ -344,11 +350,13 @@ fn any_other_end_leaves_the_failure_of_the_write() {
     }
 }
 
-/// The kind of a failed write decides whether to look for an answer, whatever the
-/// payload. A blocking read can wait.
+/// Whatever the write said, the answer is looked for.
 #[test]
-fn the_kind_of_a_failed_write_decides_whether_to_read() {
-    for kind in GONE {
+fn the_kind_of_a_failed_write_does_not_matter() {
+    let kinds = GONE
+        .into_iter()
+        .chain([ErrorKind::InvalidData, ErrorKind::Other]);
+    for kind in kinds {
         let write = || io::Error::new(kind, TlsError::BadRecordMac);
         for (error, _) in connect(&write, Ok(REFUSAL)) {
             assert!(is_refused(&error), "{error:?}");
@@ -359,16 +367,9 @@ fn the_kind_of_a_failed_write_decides_whether_to_read() {
             assert_eq!(TlsError::of(&error), Some(&TlsError::BadRecordMac));
         }
     }
-    for (error, reads) in connect(&|| invalid(TlsError::BadRecordMac), Ok(REFUSAL)) {
-        assert_eq!(reads, 0);
-        assert_eq!(
-            TlsError::of(&io_error(error)),
-            Some(&TlsError::BadRecordMac)
-        );
-    }
 }
 
-/// So a session that has failed is not read again for an answer.
+/// Such a session repeats its failure to whoever reads, so there is no answer to find.
 #[test]
 fn a_failure_of_tls_has_the_kind_of_no_broken_connection() {
     /// The far end breaks it, and this is what the near one says from then on.

@@ -288,7 +288,10 @@ impl Exchange {
             Self {
                 cfg,
                 clock: Arc::clone(clock),
-                deadline: Deadline::after(clock.now(), cfg.head_timeouts.head),
+                deadline: Deadline::after(
+                    straumr_time::now(clock.as_ref()),
+                    cfg.head_timeouts.head,
+                ),
                 idle: false,
                 since: None,
             },
@@ -301,11 +304,14 @@ impl Exchange {
         // nothing.
         if self.idle && conn.progress() != Progress::Idle {
             self.idle = false;
-            self.deadline = Deadline::after(self.clock.now(), self.cfg.head_timeouts.head);
+            self.deadline = Deadline::after(
+                straumr_time::now(self.clock.as_ref()),
+                self.cfg.head_timeouts.head,
+            );
         }
         let event = conn.poll();
         // What is malformed is that however late it is found.
-        if event.is_ok() && self.deadline.passed(self.clock.now()) {
+        if event.is_ok() && self.deadline.passed(straumr_time::now(self.clock.as_ref())) {
             return Ok(Head::Failed(HeadFailure::Timeout));
         }
         Ok(match event {
@@ -355,7 +361,7 @@ impl Exchange {
         begun: bool,
         transition: impl FnOnce() -> bool,
     ) -> Option<Goodbye> {
-        let now = self.clock.now();
+        let now = straumr_time::now(self.clock.as_ref());
         let buffered = !conn.remaining_input().is_empty();
         let persistence = conn.persistence();
         if !persistence.is_keep_alive() || conn.is_upgraded() || !transition() {
@@ -565,7 +571,9 @@ impl UploadState {
     /// Without a limit the clock is not asked.
     fn is_late(&self) -> bool {
         let total = self.total.as_ref();
-        total.is_some_and(|(end, clock)| *end != Deadline::NEVER && end.passed(clock.now()))
+        total.is_some_and(|(end, clock)| {
+            *end != Deadline::NEVER && end.passed(straumr_time::now(clock.as_ref()))
+        })
     }
     fn flow(&self) -> straumr_base::RankedGuard<'_, UploadFlow> {
         self.flow.lock()

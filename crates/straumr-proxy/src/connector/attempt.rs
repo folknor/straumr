@@ -378,7 +378,7 @@ impl Attempt {
         let early = *self.last.lock();
         if let Some(early) = early
             && matches!(done, Ok(_) | Err((Error::Timeout { .. }, ..)))
-            && early <= self.plan.end.clock().now()
+            && early <= straumr_time::now(self.plan.end.clock().as_ref())
         {
             return Err(self.given_up(early));
         }

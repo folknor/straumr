@@ -629,6 +629,7 @@ mod tests {
             for _ in 0..8 {
                 scope.spawn(|| {
                     DESK.start(|_| {
+                        // real-time: nothing tells that the others have come to ask.
                         std::thread::sleep(FIRST_PAUSE);
                         started.fetch_add(1, SeqCst);
                         Ok(())
@@ -699,6 +700,7 @@ mod tests {
             let begun = Instant::now();
             while !done() {
                 assert!(begun.elapsed() < Duration::from_secs(30), "{what}");
+                // real-time: the pause between two looks.
                 std::thread::sleep(FIRST_PAUSE);
             }
         };

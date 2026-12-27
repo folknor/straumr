@@ -230,6 +230,7 @@ fn ecdsa_p256_identity() -> (EcdsaPrivateKey, Vec<u8>) {
 
 mod alerts;
 mod authentication;
+mod certificate_message;
 mod client_auth;
 mod configs;
 mod endings;

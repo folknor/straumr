@@ -157,7 +157,7 @@ impl Cache {
 
     fn entry(&self, source: &Source) -> Result<CachedScript> {
         // The application supplies the clock and can re-enter the resolver.
-        let now = self.runtime.clock.now();
+        let now = straumr_time::now(self.runtime.clock.as_ref());
         // What goes is dropped after the lock: a failure can have the error of a TLS policy of
         // the application, which can do anything then, such as ask for this script.
         let mut gone = Vec::new();

@@ -217,7 +217,7 @@ impl Names {
 pub(super) fn contradict_the_load() -> bool {
     let runtime = RUNTIME.with_borrow(Runtime::clone);
     // Not while the names are borrowed: it is code of others.
-    let now = runtime.clock.now();
+    let now = straumr_time::now(runtime.clock.as_ref());
     NAMES.with_borrow_mut(|names| {
         names.refresh(now, runtime.tuning.dns_ttl);
         names.stale
@@ -242,7 +242,7 @@ pub(super) fn resolve(host: &str) -> Result<Vec<IpAddr>, Refused> {
     }
     let runtime = RUNTIME.with_borrow(Runtime::clone);
     // Not while the names are borrowed, for this and the wait run code of others.
-    let now = runtime.clock.now();
+    let now = straumr_time::now(runtime.clock.as_ref());
     let known = NAMES.with_borrow_mut(|names| {
         names.refresh(now, runtime.tuning.dns_ttl);
         names.known(host).map(<[IpAddr]>::to_vec)
@@ -352,7 +352,7 @@ fn ask(host: &str, deadline: &Cutoff, runtime: &Runtime) -> Result<Asked, Lack> 
     let (name, runtime) = (host.to_string(), runtime.clone());
     let lookup = begin(&until, places, move |_slot| {
         let answer = (runtime.resolver)(&name);
-        (runtime.clock.now(), answer)
+        (straumr_time::now(runtime.clock.as_ref()), answer)
     });
     match lookup {
         Ok(lookup) => Ok(Asked { until, lookup }),

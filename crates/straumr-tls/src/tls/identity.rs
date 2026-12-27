@@ -132,8 +132,9 @@ impl Identity {
     /// TLS 1.2 is disabled if a certificate uses an ML-DSA key or signature,
     /// or its subject algorithm identifier cannot be read.
     ///
-    /// A peer can take less than fits a message. This crate reads 64 certificates and
-    /// 128 KiB at most.
+    /// A peer can take less than fits a message. This crate reads 64 certificates, and
+    /// in a message 128 KiB unless [more is
+    /// configured](super::ClientConfigBuilder::max_certificate_message).
     pub fn new(chain: Vec<Vec<u8>>, key: SigningKey) -> Result<Self, ConfigError> {
         let public = key.public_key();
         Self::checked(chain, key, None, public.as_ref())

@@ -159,11 +159,17 @@ enum Ends {
     /// `drain_timeout`.
     Drain,
 }
-fn ending(end: Ends) -> impl Fn(&mut Setup) {
+/// The time of a connection goes by `clock`, which the test moves once the server has got far
+/// enough.
+fn ending(end: Ends, clock: &Arc<HandClock>) -> impl Fn(&mut Setup) {
+    let clock = clock.handle();
     move |setup| match end {
         Ends::Broken | Ends::Left => {}
         Ends::Slow => setup.config.transport.write_timeout = MOMENT,
-        Ends::Time => setup.config.transport.connection_timeout = MOMENT * 3,
+        Ends::Time => {
+            setup.config.transport.connection_timeout = MOMENT;
+            setup.config.transport.clocks.monotonic = Some(Arc::clone(&clock));
+        }
         Ends::Drain => setup.expire_after(MOMENT),
     }
 }
@@ -183,8 +189,9 @@ fn whoever_reads_a_body_hears_what_has_ended_the_connection() {
             (Ends::Drain, OnDisconnect::EndRequest),
         ] {
             let (app, begun, told) = holding();
+            let clock = HandClock::new();
             let server = start_with(at, app, |setup| {
-                ending(end)(setup);
+                ending(end, &clock)(setup);
                 setup.config.on_disconnect = policy;
             });
             let wide = conn::Config::default()
@@ -209,7 +216,8 @@ fn whoever_reads_a_body_hears_what_has_ended_the_connection() {
                     }
                 }
                 Ends::Drain => server.stop(),
-                Ends::Left | Ends::Time => {}
+                Ends::Time => clock.advance(MOMENT),
+                Ends::Left => {}
             }
             let kept = (end != Ends::Left).then_some(client);
             let error = lost(&told);
@@ -263,10 +271,14 @@ fn a_whole_upload_outlives_its_stream() {
             let (go, gate) = tokio::sync::watch::channel(false);
             let mut app = app();
             let begins = Arc::clone(&begun);
+            let gone = Arc::<AtomicUsize>::default();
+            let ends = Arc::clone(&gone);
             app.route(Method::POST, "/later", BodyLimit(1 << 20), move |req| {
                 let (tx, mut gate) = (tx.clone(), gate.clone());
                 begins.fetch_add(1, Ordering::SeqCst);
+                let guard = Guard(Arc::clone(&ends));
                 async move {
+                    let _guard = guard;
                     gate.wait_for(|go| *go).await.unwrap();
                     let body = req.body.collect(BodyLimit(1 << 20)).await;
                     let same = body.as_ref().map(|body| *body == [7; SIZE]);
@@ -310,10 +322,12 @@ fn a_whole_upload_outlives_its_stream() {
                 while client.io.read(&mut buf).is_ok_and(|n| n > 0) {}
                 client.io = Box::new(io::Cursor::new(Vec::new()));
             }
-            go.send_replace(true);
             if policy == OnDisconnect::EndRequest {
-                assert!(read.recv_timeout(MOMENT).is_err());
-            } else {
+                // Before the gate opens, or the server stops, which would end them too.
+                reaches(&gone, uploads);
+            }
+            go.send_replace(true);
+            if policy == OnDisconnect::Ignore {
                 let mut whole = 0;
                 for _ in &posts {
                     match read.recv_timeout(patience()).unwrap() {
@@ -337,6 +351,8 @@ fn a_whole_upload_outlives_its_stream() {
             // What the handlers make of that is not told again.
             let events = server.finish();
             assert!(events.is_empty(), "{at:?} {events:?}");
+            // Nobody has read any more than that.
+            assert!(read.try_recv().is_err());
         }
     });
 }
@@ -383,6 +399,8 @@ fn a_read_that_was_given_up_leaves_the_time_running() {
                 Box::new(stream)
             };
             reaches(&begun, 1);
+            // Past the time for the upload, while nobody reads it.
+            // real-time: nothing tells that the server has found that out.
             thread::sleep(MOMENT * 2);
             go.send_replace(true);
             let error = read.recv_timeout(patience()).unwrap();
@@ -413,7 +431,8 @@ fn whoever_reads_a_body_over_http1_hears_that_the_time_is_up() {
             ),
         ] {
             let (app, begun, told) = holding();
-            let server = start_with(at, app, ending(end));
+            let clock = HandClock::new();
+            let server = start_with(at, app, ending(end, &clock));
             let mut stream = server.stream(&[b"http/1.1"]);
             stream
                 .write_all(b"POST /hold HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\npart")
@@ -422,6 +441,8 @@ fn whoever_reads_a_body_over_http1_hears_that_the_time_is_up() {
             reaches(&begun, 1);
             if end == Ends::Drain {
                 server.stop();
+            } else {
+                clock.advance(MOMENT);
             }
             let error = lost(&told);
             assert_eq!(error.kind(), kind, "{at:?} {end:?} {error:?}");
@@ -537,6 +558,7 @@ fn whoever_writes_a_reply_hears_what_has_ended_it() {
                             break error;
                         }
                         if end != Ends::Slow {
+                            // real-time: its pace, or the client would never see the end of it.
                             thread::sleep(Duration::from_millis(5));
                         }
                     };
@@ -546,7 +568,8 @@ fn whoever_writes_a_reply_hears_what_has_ended_it() {
                 });
                 async { reply }
             });
-            let server = start_with(at, app, ending(end));
+            let clock = HandClock::new();
+            let server = start_with(at, app, ending(end, &clock));
             let mut stream = None;
             let mut client = None;
             if http2 {
@@ -570,6 +593,9 @@ fn whoever_writes_a_reply_hears_what_has_ended_it() {
             let blind = at.0 == Kind::Threads && !http2 && way == Way::Empty && end == Ends::Left;
             if end == Ends::Drain || blind {
                 server.stop();
+            }
+            if end == Ends::Time {
+                clock.advance(MOMENT);
             }
             let at = format!("{at:?} {end:?} http2={http2} {way:?}");
             if blind {
@@ -621,34 +647,59 @@ fn a_producer_that_was_silent_for_too_long_hears_that() {
             if at.0 == Kind::Threads && !http2 {
                 continue;
             }
+            let clock = HandClock::new();
             let (tx, told) = mpsc::channel();
+            let (flushed, taken) = mpsc::channel();
+            let (cut_off, silent) = mpsc::channel::<()>();
+            let silent = Arc::new(Mutex::new(silent));
             let mut app = app();
             app.route(Method::GET, "/quiet", BodyLimit(0), move |_| {
-                let tx = tx.clone();
+                let (tx, silent) = (tx.clone(), Arc::clone(&silent));
+                let flushed = flushed.clone();
                 let reply = Reply::writer(ok(), None, move |out| {
                     out.write_all(b"x")?;
                     out.flush()?;
-                    thread::sleep(MOMENT * 3);
+                    flushed.send(()).unwrap();
+                    // Until the client knows that nobody has waited for longer.
+                    silent.lock().unwrap().recv_timeout(patience()).unwrap();
                     let error = out.write_all(b"y").and_then(|()| out.flush());
                     tx.send(error.unwrap_err()).unwrap();
                     Ok(())
                 });
                 async { reply }
             });
-            let server = start_with(at, app, |setup| setup.config.silence = MOMENT);
-            if http2 {
-                let mut client = server.client();
-                let get = client.get("/quiet");
-                assert!(client.wait(get).reset.is_some());
-            } else {
-                let mut stream = server.stream(&[b"http/1.1"]);
-                stream
-                    .write_all(b"GET /quiet HTTP/1.1\r\nHost: a\r\n\r\n")
-                    .unwrap();
-                stream.flush().unwrap();
-                let _cut_off = stream.read_to_end(&mut Vec::new());
-            }
-            let error = told.recv_timeout(patience()).unwrap();
+            let server = start_with(at, app, |setup| {
+                setup.config.silence = MOMENT;
+                setup.config.transport.clocks.monotonic = Some(clock.handle());
+            });
+            let error = thread::scope(|scope| {
+                scope.spawn(|| {
+                    if http2 {
+                        let mut client = server.client();
+                        let get = client.get("/quiet");
+                        assert!(client.wait(get).reset.is_some());
+                    } else {
+                        let mut stream = server.stream(&[b"http/1.1"]);
+                        stream
+                            .write_all(b"GET /quiet HTTP/1.1\r\nHost: a\r\n\r\n")
+                            .unwrap();
+                        stream.flush().unwrap();
+                        let _end = stream.read_to_end(&mut Vec::new());
+                    }
+                    cut_off.send(()).unwrap();
+                });
+                taken.recv_timeout(patience()).unwrap();
+                let mut error = None;
+                eventually("the end of a silent reply", || {
+                    // The wait for the first byte may still be there, so once is not always enough.
+                    if clock.waits(MOMENT) {
+                        clock.advance(MOMENT);
+                    }
+                    error = told.try_recv().ok();
+                    error.is_some()
+                });
+                error.unwrap()
+            });
             assert_eq!(error.kind(), io::ErrorKind::TimedOut);
             assert!(error.get_ref().is_some(), "{at:?} {error:?}");
             let mut causes = failures(&server.finish());
@@ -680,14 +731,18 @@ fn a_failed_upload_is_told_if_its_handler_does_not_come_back() {
             if fate == Fate::Goes && !http2 {
                 continue;
             }
+            let clock = HandClock::new();
             let begun = Arc::<AtomicUsize>::default();
             let count = Arc::clone(&begun);
             let dropped = Arc::<AtomicUsize>::default();
             let drops = Arc::clone(&dropped);
             let mut app = app();
+            let entered = Arc::<AtomicUsize>::default();
+            let enters = Arc::clone(&entered);
             app.route(Method::POST, "/lose", BodyLimit(4), move |req| {
                 let count = Arc::clone(&count);
                 let guard = Guard(Arc::clone(&drops));
+                enters.fetch_add(1, Ordering::SeqCst);
                 async move {
                     let _guard = guard;
                     assert!(req.body.collect(BodyLimit(4)).await.is_err());
@@ -701,20 +756,31 @@ fn a_failed_upload_is_told_if_its_handler_does_not_come_back() {
                     setup.config.upload_timeout = MOMENT;
                 }
                 if fate == Fate::Time {
-                    setup.config.transport.connection_timeout = MOMENT * 3;
+                    setup.config.transport.connection_timeout = BEYOND;
+                    setup.config.transport.clocks.monotonic = Some(clock.handle());
                 }
                 if fate == Fate::Goes {
                     setup.config.on_disconnect = OnDisconnect::Ignore;
                     setup.expire_after(MOMENT);
                 }
             });
+            // Until the upload has failed. The time for one that is late begins with it.
+            let failed = || {
+                reaches(&entered, 1);
+                eventually("the end of the upload", || {
+                    if late {
+                        clock.advance(MOMENT / 4);
+                    }
+                    begun.load(Ordering::SeqCst) > 0
+                });
+            };
             let part: &[u8] = if late { b"par" } else { b"parts" };
             let mut kept: Option<Box<dyn std::any::Any>>;
             if http2 {
                 let mut client = server.client();
                 let post = client.post("/lose");
                 client.send(post, part, false);
-                reaches(&begun, 1);
+                failed();
                 if matches!(fate, Fate::Dropped | Fate::Goes) {
                     client.conn.reset(post, ErrorCode::CANCEL);
                     client.flush().unwrap();
@@ -736,10 +802,14 @@ fn a_failed_upload_is_told_if_its_handler_does_not_come_back() {
                 write!(stream, "{}\r\n", part.len()).unwrap();
                 stream.write_all(part).unwrap();
                 stream.flush().unwrap();
-                reaches(&begun, 1);
+                failed();
                 kept = (fate != Fate::Dropped).then(|| Box::new(stream) as _);
             }
             let at = format!("{at:?} {fate:?} http2={http2} late={late}");
+            // Both are told at the end.
+            if fate == Fate::Time {
+                clock.advance(BEYOND);
+            }
             let first = server.event();
             let cause = if late {
                 FailureCause::Timeout

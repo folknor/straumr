@@ -36,8 +36,9 @@ pub use crate::ident::{DnsName, ReferenceName};
 pub use codec::ExtensionType;
 pub(crate) use config::Versions;
 pub use config::{
-    CertificateVerification, CertificateVerifier, ClientConfig, ClientConfigBuilder, ConfigError,
-    NoTrustYet, PeerCertificates, RecordSizeLimit, ServerConfig, ServerConfigBuilder,
+    CertificateMessageLimit, CertificateVerification, CertificateVerifier, ClientConfig,
+    ClientConfigBuilder, ConfigError, NoTrustYet, PeerCertificates, RecordSizeLimit, ServerConfig,
+    ServerConfigBuilder,
 };
 pub use connection::{Connection, HandshakeInfo, SignatureRequest, Step};
 pub use crypto::SupportedCipherSuite;

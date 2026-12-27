@@ -15,12 +15,7 @@ async fn test_async_cancelled_send_is_sent_once() {
     let _ = read.unwrap();
     assert_eq!(got, server_frame(0x1, true, &[b'y'; 100]));
     // Nothing follows.
-    let mut more = [0; 1];
-    assert!(
-        timeout(Duration::from_millis(20), peer.read(&mut more))
-            .await
-            .is_err()
-    );
+    assert!(once(pin!(peer.read(&mut [0]))).await.is_pending());
 }
 
 #[tokio::test]
@@ -29,11 +24,9 @@ async fn test_async_cancelled_feed_queues_nothing() {
     let mut ws = server(stream);
     ws.feed(vec![1u8; 70_000]).await.unwrap();
     assert_eq!(ws.connection().buffered_output(), 70_010);
-    {
-        let mut feed = pin!(ws.feed("never"));
-        assert!(once(feed.as_mut()).await.is_pending());
+    for never in ["this", "nor this"] {
+        assert!(once(pin!(ws.feed(never))).await.is_pending());
     }
-    drop(timeout(Duration::from_millis(1), ws.feed("nor this")).await);
     let mut all = vec![0; 70_010];
     let (flushed, _) = tokio::join!(ws.flush(), peer.read_exact(&mut all));
     flushed.unwrap();
@@ -135,7 +128,11 @@ async fn test_async_sink_readiness_survives_a_keepalive_ping() {
         recv.recv().await.unwrap().unwrap(),
         Message::Ping(ControlPayload::new(b"a").unwrap())
     );
-    assert!(timeout(Duration::from_secs(2), recv.recv()).await.is_err());
+    assert!(
+        paused::within(Duration::from_secs(2), recv.recv())
+            .await
+            .is_err()
+    );
     stream.set(|s| s.input = client_frame(0x9, true, b"b"));
     assert_eq!(
         recv.recv().await.unwrap().unwrap(),

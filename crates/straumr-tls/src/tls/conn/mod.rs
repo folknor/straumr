@@ -1,8 +1,11 @@
-//! Connection state machines over the sans-I/O [`record13::ConnectionCore`].
+//! The sans-I/O engines: one [`Engine`] over two record layers and four handshakes.
 
 mod client;
 mod client12;
 mod common;
+mod completion;
+mod engine;
+mod keys12;
 mod opening;
 pub(crate) mod peer;
 mod record12;
@@ -15,6 +18,8 @@ pub(crate) use client::ClientConfig;
 pub(crate) use client::{ClientConnection, SentHello};
 pub(crate) use client12::ClientConfig12;
 pub(crate) use client12::ClientConnection12;
+pub(crate) use completion::Established;
+pub(crate) use engine::{Engine, Observations, RecordLayer, Retry, Side};
 pub(crate) use opening::{Opened, Opening};
 // The buffer hand-over behind `Connection::pop_into` and `recv_into`.
 pub(crate) use records::drain_into;

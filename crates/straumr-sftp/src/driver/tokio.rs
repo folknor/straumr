@@ -54,7 +54,7 @@ impl Timer {
     }
 
     fn now(&self) -> Instant {
-        self.0.cutoff().clock().now()
+        straumr_time::now(self.0.cutoff().clock().as_ref())
     }
 
     /// Ready once `deadline` has passed. Otherwise `cx` is woken then, or

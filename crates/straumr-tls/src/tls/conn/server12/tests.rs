@@ -2,8 +2,12 @@ use super::*;
 use crate::test_dates::validity;
 use crate::tls::codec::write_record;
 use crate::tls::codec::{CipherSuite, ClientHello, ServerHello, hs_type, read_record};
+use crate::tls::conn::engine::Phase;
 use crate::tls::refusal::expect::{Fault, *};
-use crate::tls::{FormRule, HandshakeField as Field, ProtocolFault, RecordRule, VersionFault};
+use crate::tls::{
+    ContentType, FormRule, HandshakeField as Field, ProtocolFault, RecordRule,
+    SupportedCipherSuite, VersionFault,
+};
 
 fn test_rsa_server_config() -> ServerConfig12 {
     use crate::test_util::rsa_test_key_a;
@@ -60,8 +64,6 @@ fn server12_rsa_scheme_follows_the_client_offer() {
 /// A Finished that has not the length of one is told that, also before the keys changed.
 #[test]
 fn server12_reads_a_finished_before_it_asks_for_the_keys() {
-    let rng = crate::test_util::drbg(b"s12-finished", b"nonce");
-    let mut server = ServerConnection12::new(test_rsa_server_config(), rng);
     let length = Message::Finished
         .field(Field::Body)
         .breaks(FormRule::Length);
@@ -69,59 +71,39 @@ fn server12_reads_a_finished_before_it_asks_for_the_keys() {
         (11, length, 50),
         (12, ProtocolFault::FinishedBeforeChange.into(), 10),
     ] {
-        let result = server.on_client_finished(hs_type::FINISHED, &[0; 12][..len], &[]);
+        let rng = crate::test_util::drbg(b"s12-finished", b"nonce");
+        let mut server = ServerConnection12::new(test_rsa_server_config(), rng);
+        let groups = ext::supported_groups_list(&[NamedGroup::X25519]);
+        let hello = rsa_hello(Some(groups));
+        server.handle_handshake_for_test(&hello).unwrap();
+        let mut exchange = alloc::vec![hs_type::CLIENT_KEY_EXCHANGE, 0, 0, 33, 32];
+        exchange.resize(4 + 33, 9);
+        server.handle_handshake_for_test(&exchange).unwrap();
+        let mut finished = alloc::vec![hs_type::FINISHED, 0, 0, len];
+        finished.resize(4 + usize::from(len), 0);
+        let result = server.handle_handshake_for_test(&finished);
         let error = result.unwrap_err();
         assert_eq!(error, expected);
         assert_eq!(error.alert().as_u8(), code);
     }
 }
 
-/// A peer that claims a giant handshake-message length in the 3-byte
-/// header and then dribbles fragments that never complete the message
-/// must be rejected with our own limit once the reassembly buffer
-/// would exceed `MAX_HANDSHAKE_REASSEMBLY`, rather than growing without
-/// bound (memory DoS, pre-authentication).
+/// A message that says it has 16 MiB is refused before any of it is kept.
 #[test]
-fn server12_caps_handshake_reassembly() {
-    let cfg = test_rsa_server_config();
+fn server12_refuses_a_giant_message_at_its_header() {
     let rng = crate::test_util::drbg(b"s12-reasm", b"nonce");
-    let mut s = ServerConnection12::new(cfg, rng);
-
-    // First fragment: a handshake header claiming a ~16 MiB Certificate
-    // (0xFFFFFF body), with a small slice of body so `pop_handshake`
-    // can never complete. Subsequent records dribble more body bytes.
-    let mut first = alloc::vec![hs_type::CERTIFICATE, 0xFF, 0xFF, 0xFF];
-    first.extend_from_slice(&[0u8; 16 * 1024 - 4]);
+    let mut conn = ServerConnection12::new(test_rsa_server_config(), rng);
     let mut rec = Vec::new();
-    write_record(
+    crate::tls::codec::write_record(
         &mut rec,
         ContentType::Handshake,
         ProtocolVersion::TLSv1_2,
-        &first,
+        &[hs_type::CERTIFICATE, 0xFF, 0xFF, 0xFF],
     )
     .unwrap();
-    s.read_tls(&rec);
-    // The first record alone is under the cap; draining it yields no
-    // complete message yet (Ok(None) - buffer just grows).
-    s.process_new_packets().unwrap();
-
-    // Records of 16 KiB fill the buffer to its bound, and the next one is too much.
-    let chunk = alloc::vec![0u8; 16 * 1024];
-    let fits = MAX_HANDSHAKE_REASSEMBLY.max() / chunk.len() - 1;
-    let over = Err(Error::Limit(crate::tls::TlsLimit::HandshakeReassembly));
-    for n in 0..=fits {
-        let mut rec = Vec::new();
-        write_record(
-            &mut rec,
-            ContentType::Handshake,
-            ProtocolVersion::TLSv1_2,
-            &chunk,
-        )
-        .unwrap();
-        s.read_tls(&rec);
-        let expected = if n < fits { Ok(()) } else { over.clone() };
-        assert_eq!(s.process_new_packets(), expected, "{n}");
-    }
+    conn.read_tls(&rec);
+    let over = Err(Error::Limit(crate::tls::TlsLimit::HandshakeMessage));
+    assert_eq!(conn.process_new_packets(), over);
 }
 
 /// A server with no offered cipher suites matching ours says so.
@@ -209,8 +191,12 @@ fn tls12_optional_ec_extensions_and_explicit_versions() {
         let raw = rsa_hello(extra);
         let rng = crate::test_util::drbg(b"ec-formats", b"nonce");
         let mut server = ServerConnection12::new(test_rsa_server_config(), rng);
-        server.on_client_hello(hs_type::CLIENT_HELLO, &raw[4..], &raw)?;
-        Ok::<_, Error>(server.peer_formats)
+        server.handle_handshake_for_test(&raw)?;
+        let out = server.write_tls();
+        let answer = read_record(&out).unwrap().unwrap().fragment;
+        let answer = ServerHello::decode(&answer[4..]).unwrap();
+        let echo = ext::find(&answer.extensions, ExtensionType::EC_POINT_FORMATS);
+        Ok::<_, Error>(echo.is_some())
     };
     assert_eq!(hello(None), Ok(false));
     assert_eq!(
@@ -506,8 +492,8 @@ fn server12_rejects_empty_handshake_fragment() {
 }
 
 /// Builds a TLS 1.2 `Certificate` handshake message (header + body) and
-/// returns `(body, raw)` from a single-cert chain.
-fn encode_client_certificate_12(cert_der: &[u8]) -> (Vec<u8>, Vec<u8>) {
+/// returns it, from a single-cert chain.
+fn encode_client_certificate_12(cert_der: &[u8]) -> Vec<u8> {
     // CertificateList: u24 outer length wrapping u24-prefixed entries.
     let mut entries = Vec::new();
     let len = cert_der.len();
@@ -534,7 +520,17 @@ fn encode_client_certificate_12(cert_der: &[u8]) -> (Vec<u8>, Vec<u8>) {
         bl.to_le_bytes()[0],
     ]);
     raw.extend_from_slice(&body);
-    (body, raw)
+    raw
+}
+
+/// A server that has answered a hello, and asked for a certificate.
+fn awaiting_certificate(
+    config: ServerConfig12,
+    seed: &[u8],
+) -> ServerConnection12<straumr_crypto::rng::HmacDrbg<straumr_crypto::hash::Sha256>> {
+    let mut server = ServerConnection12::new(config, crate::test_util::drbg(seed, b"nonce"));
+    server.handle_handshake_for_test(&rsa_hello(None)).unwrap();
+    server
 }
 
 /// A TLS 1.2 mTLS server enforces the client certificate's
@@ -574,14 +570,11 @@ fn tls12_mtls_rejects_expired_client_cert() {
             opts.client_auth = Some(crate::tls::ClientAuth::new(roots, true).unwrap());
         })
         .configure(|opts| opts.verification_time = Some(Time::utc(2026, 1, 1, 0, 0, 0)));
-    let rng = crate::test_util::drbg(b"f1-s12", b"nonce");
-    let mut s = ServerConnection12::new(server_cfg, rng);
-    s.state = State::WaitClientCertificate;
-
-    let (body, raw) = encode_client_certificate_12(&cert_der);
+    let mut s = awaiting_certificate(server_cfg, b"f1-s12");
+    let raw = encode_client_certificate_12(&cert_der);
     // Expired cert must be rejected now that `now` is enforced (F1).
     assert_eq!(
-        why(s.on_client_certificate(hs_type::CERTIFICATE, &body, &raw)),
+        why(s.handle_handshake_for_test(&raw)),
         Fault::at(Reason::Expired, 0)
     );
 }
@@ -616,16 +609,16 @@ fn tls12_mtls_accepts_valid_client_cert() {
             opts.client_auth = Some(crate::tls::ClientAuth::new(roots, true).unwrap());
         })
         .configure(|opts| opts.verification_time = Some(Time::utc(2026, 1, 1, 0, 0, 0)));
-    let rng = crate::test_util::drbg(b"f1-s12-ok", b"nonce");
-    let mut s = ServerConnection12::new(server_cfg, rng);
-    s.state = State::WaitClientCertificate;
-
-    let (body, raw) = encode_client_certificate_12(&cert_der);
-    s.on_client_certificate(hs_type::CERTIFICATE, &body, &raw)
+    let mut s = awaiting_certificate(server_cfg, b"f1-s12-ok");
+    s.handle_handshake_for_test(&encode_client_certificate_12(&cert_der))
         .expect("in-window client cert should be accepted");
-    assert_eq!(s.client_cert_chain.as_ref().unwrap().as_slice().len(), 1);
-    assert!(s.client_leaf_key.is_some());
-    assert_eq!(s.state, State::WaitClientKeyExchange);
+    let Phase::Handshaking(state) = &s.phase else {
+        panic!("not in a handshake");
+    };
+    let ServerState12::ClientKeyExchange(_, ClientAnswer::Shown(client)) = &**state else {
+        panic!("a ClientKeyExchange is due");
+    };
+    assert_eq!(client.chain().as_slice(), [cert_der]);
 }
 
 /// RFC 5246 §7.4.1.2: `SessionID<0..32>`. A longer one is `decode_error`.
@@ -703,7 +696,7 @@ fn server12_clamps_record_size_limit_above_protocol_max() {
     let mut s = ServerConnection12::new(cfg, rng);
     s.read_tls(&hello_with_limit(65535));
     assert!(s.process_new_packets().is_ok());
-    assert!(s.peer_offered_record_size_limit);
+    assert!(s.records.peer_record_size_limit.is_some());
 
     let cfg = test_rsa_server_config();
     let rng = crate::test_util::drbg(b"s12-rsl", b"nonce");

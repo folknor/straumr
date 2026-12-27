@@ -423,7 +423,7 @@ fn rejects_tls12_server_hello_after_hello_retry_request() {
     client.read_tls(&out);
     let err = client.process_new_packets().unwrap_err();
     assert_eq!(err, ProtocolFault::VersionAfterRetry.into());
-    assert!(!client.downgrade_requested());
+    assert!(client.take_handoff().is_none());
 }
 
 /// End-to-end HelloRetryRequest: a client that supports P-384 but shares only

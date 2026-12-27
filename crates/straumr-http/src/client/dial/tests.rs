@@ -4,6 +4,7 @@ use crate::{OriginHost, limits::OFFER_TIME, testing::Bomb};
 use futures_lite::future::{block_on, poll_once};
 use std::sync::atomic::AtomicUsize;
 use straumr_base::Lock;
+use straumr_test_support::{eventually, patience, paused, watched};
 use tokio::{io::DuplexStream, sync::Semaphore};
 use tokio_util::compat::TokioAsyncReadCompatExt;
 
@@ -179,7 +180,7 @@ impl Scene {
 }
 
 async fn within(offers: u32, caller: impl Future<Output = Got>) -> Got {
-    tokio::time::timeout(OFFER_TIME * offers + OFFER_TIME / 2, caller)
+    paused::within(OFFER_TIME * offers + OFFER_TIME / 2, caller)
         .await
         .expect("it waits for somebody who is not polled")
 }
@@ -198,7 +199,7 @@ async fn a_dial_goes_on_without_its_caller() {
             scene.go();
         }
         let mut second = scene.parked().await;
-        tokio::time::sleep(OFFER_TIME * 4).await;
+        paused::pass(OFFER_TIME * 4).await;
         if !early {
             scene.go();
         }
@@ -229,53 +230,60 @@ async fn who_left_its_dial_to_others_has_no_claim_on_the_connection() {
 /// poll is over. The caller does not come again.
 #[test]
 fn a_wake_during_the_last_poll_is_heard() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-        .unwrap();
-    let home = Home::Runtime(runtime.handle().clone());
-    let pool = Pool::new(&Config::default(), ClientPurpose::Application);
-    let key = Arc::new(Url::parse("http://a.test/").unwrap().origin());
-    let end = Cutoff::after(home.clock(), Duration::from_secs(5));
-    let checkout = || {
-        pool.checkout(
-            &key,
-            Protocol::Http2,
-            RoutePartition::Shared,
-            &home,
-            0,
-            &end,
-        )
-    };
-    let Ok(Checkout::Dial(ticket)) = block_on(checkout()) else {
-        panic!()
-    };
-    let mut polls = 0;
-    let work = std::future::poll_fn(move |cx| {
-        polls += 1;
-        if polls == 2 {
-            cx.waker().wake_by_ref();
-            // The attendant's thread has time to look.
-            std::thread::sleep(Duration::from_millis(30));
-        }
-        if polls < 3 {
-            return Poll::Pending;
-        }
-        let io = futures_lite::io::Cursor::new(Vec::new());
-        Poll::Ready(Ok(Transport::origin(io, Protocol::Http2)))
-    });
-    let gate = Arc::clone(ticket.gate().unwrap());
-    let mut dialing = Dialing::new(ticket, &end, work);
-    let mut dial = || block_on(poll_once(std::future::poll_fn(|cx| dialing.poll(cx))));
-    assert!(dial().is_none());
-    std::thread::scope(|scope| {
-        let second = scope.spawn(|| runtime.block_on(checkout()));
-        while !gate.is_attended() {
-            std::thread::yield_now();
-        }
+    watched(patience(), || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let home = Home::Runtime(runtime.handle().clone());
+        let pool = Pool::new(&Config::default(), ClientPurpose::Application);
+        let key = Arc::new(Url::parse("http://a.test/").unwrap().origin());
+        let end = Cutoff::after(home.clock(), Duration::MAX);
+        let checkout = || {
+            pool.checkout(
+                &key,
+                Protocol::Http2,
+                RoutePartition::Shared,
+                &home,
+                0,
+                &end,
+            )
+        };
+        let Ok(Checkout::Dial(ticket)) = block_on(checkout()) else {
+            panic!()
+        };
+        let gate = Arc::clone(ticket.gate().unwrap());
+        // It has been polled, and is called for whatever comes now.
+        let attended = move || eventually("the attendant", || gate.is_attended());
+        let (tasks, looks) = (runtime.handle().clone(), attended.clone());
+        let mut polls = 0;
+        let work = std::future::poll_fn(move |cx| {
+            polls += 1;
+            if polls == 2 {
+                cx.waker().wake_by_ref();
+                looks();
+                // It may still be on its way to the dial. The runtime has one thread, so the
+                // next task comes after that.
+                let (told, behind) = std::sync::mpsc::channel();
+                tasks.spawn(async move { told.send(()).unwrap() });
+                behind.recv_timeout(patience()).unwrap();
+            }
+            if polls < 3 {
+                return Poll::Pending;
+            }
+            let io = futures_lite::io::Cursor::new(Vec::new());
+            Poll::Ready(Ok(Transport::origin(io, Protocol::Http2)))
+        });
+        let mut dialing = Dialing::new(ticket, &end, work);
+        let mut dial = || block_on(poll_once(std::future::poll_fn(|cx| dialing.poll(cx))));
         assert!(dial().is_none());
-        let second = second.join().unwrap();
-        assert!(matches!(second, Ok(Checkout::Dialed(..))));
+        std::thread::scope(|scope| {
+            let second = scope.spawn(|| runtime.block_on(checkout()));
+            attended();
+            assert!(dial().is_none());
+            let second = second.join().unwrap();
+            assert!(matches!(second, Ok(Checkout::Dialed(..))));
+        });
     });
 }
 
@@ -290,7 +298,7 @@ async fn a_total_timeout_says_how_far_the_dial_came_without_its_caller() {
     let mut first = Box::pin(scene.client.send(request));
     assert!(poll_once(&mut first).await.is_none());
     let mut second = scene.parked().await;
-    let waited = tokio::time::timeout(OFFER_TIME * 4, &mut second);
+    let waited = paused::within(OFFER_TIME * 4, &mut second);
     assert!(waited.await.is_err());
     assert_eq!(scene.dials(), 2);
     tokio::time::advance(Duration::from_secs(1)).await;
@@ -306,7 +314,7 @@ async fn a_dial_that_waits_for_its_peer_is_not_overtaken() {
     let scene = Scene::with(&[Ends::Connects], |cfg| cfg.max_connections_per_host = 9);
     let mut first = scene.parked().await;
     let mut second = scene.parked().await;
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    paused::pass(Duration::from_secs(5)).await;
     assert!(poll_once(&mut second).await.is_none());
     assert_eq!(scene.dials(), 1);
     scene.go();
@@ -343,10 +351,10 @@ async fn who_loses_its_turn_keeps_its_order() {
     let mut fourth = scene.parked().await;
     drop(first);
     // The second has let it go by, and it is the third's now, which does the same.
-    tokio::time::sleep(OFFER_TIME * 3 / 2).await;
+    paused::pass(OFFER_TIME * 3 / 2).await;
     assert!(poll_once(&mut second).await.is_none());
     assert_eq!(scene.dials(), 1);
-    tokio::time::sleep(OFFER_TIME).await;
+    paused::pass(OFFER_TIME).await;
     assert!(poll_once(&mut fourth).await.is_none());
     assert_eq!(scene.dials(), 1);
     assert!(poll_once(&mut second).await.is_none());
@@ -373,10 +381,11 @@ async fn a_dial_ends_with_the_time_of_its_caller_though_nobody_polls_that() {
     let mut first = scene.at("a.test", 0, Duration::from_secs(1));
     assert!(poll_once(&mut first).await.is_none());
     let mut second = scene.parked().await;
-    let early = tokio::time::timeout(Duration::from_secs(1), &mut second);
+    // Before the time of the first is up, and then past it.
+    let early = paused::within(Duration::from_millis(999), &mut second);
     assert!(early.await.is_err());
     assert_eq!(scene.dials(), 1);
-    let late = tokio::time::timeout(OFFER_TIME * 2, &mut second);
+    let late = paused::within(OFFER_TIME * 2, &mut second);
     assert!(late.await.is_err());
     assert_eq!(scene.dials(), 2, "the second caller dials for itself");
     scene.go();
@@ -471,11 +480,11 @@ async fn what_nobody_takes_over_is_not_kept() {
     let _first = scene.parked().await;
     let mut second = scene.parked().await;
     scene.go();
-    tokio::time::sleep(OFFER_TIME * 4).await;
+    paused::pass(OFFER_TIME * 4).await;
     let other = || scene.at("b.test", 0, Duration::MAX);
     let full = ErrorKind::PoolFull(crate::PoolLimit::Connections);
     assert_eq!(kind(other().await), full);
-    tokio::time::sleep(HANDOVER_TIME).await;
+    paused::pass(HANDOVER_TIME).await;
     let mut elsewhere = other();
     assert!(poll_once(&mut elsewhere).await.is_none());
     assert_eq!(scene.dials(), 2);
@@ -493,7 +502,7 @@ async fn a_second_attempt_takes_over_nothing_from_before_the_loss() {
         let _second = scene.parked().await;
         let mut after = scene.client.pool.lost();
         scene.go();
-        tokio::time::sleep(OFFER_TIME * 4).await;
+        paused::pass(OFFER_TIME * 4).await;
         if !lost_before {
             after = scene.client.pool.lost();
         }
@@ -509,7 +518,7 @@ async fn the_last_to_leave_closes_what_nobody_took_over() {
     let scene = Scene::new(&[Ends::Connects]);
     let callers = [scene.parked().await, scene.parked().await];
     scene.go();
-    tokio::time::sleep(OFFER_TIME * 4).await;
+    paused::pass(OFFER_TIME * 4).await;
     let mut peer = scene.steps.peers.lock().pop().unwrap();
     assert!(poll_once(peer.read(&mut [0])).await.is_none());
     drop(callers);
@@ -531,7 +540,7 @@ async fn who_comes_as_the_last_one_leaves_waits_for_the_room() {
     }));
     let callers = [scene.parked().await, scene.parked().await];
     scene.go();
-    tokio::time::sleep(OFFER_TIME * 4).await;
+    paused::pass(OFFER_TIME * 4).await;
     drop(callers);
     let (newcomer, polled) = came.lock().take().unwrap();
     assert_eq!(polled, Poll::Pending);
@@ -547,7 +556,7 @@ async fn an_origin_stays_while_anybody_waits_there() {
     let first = scene.parked().await;
     let parked = [scene.parked().await, scene.parked().await];
     drop(first);
-    tokio::time::sleep(OFFER_TIME * 4).await;
+    paused::pass(OFFER_TIME * 4).await;
     let other = || scene.at("b.test", 0, Duration::MAX);
     let full = ErrorKind::PoolFull(crate::PoolLimit::Origins);
     assert_eq!(kind(other().await), full);

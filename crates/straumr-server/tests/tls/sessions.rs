@@ -20,6 +20,8 @@ fn websocket_over_the_threaded_listener() {
         let mut ws = websocket(stream, "/wss");
         if stopping {
             server.stop();
+            // A session that has yet to hear of the stop answers the same.
+            // real-time: nothing tells when it has, and waits again.
             thread::sleep(Duration::from_millis(200));
         }
         ws.send_text("hello").unwrap();
@@ -93,6 +95,7 @@ fn a_parked_session_over_tls_leaves_its_output_to_the_server() {
         // One record, whose rest is owed once the output is out. Nothing else
         // comes to remind anybody of it.
         peer.write_all(b"abc").unwrap();
+        // real-time: nothing tells that the record is there. It is owed the same if it comes later.
         thread::sleep(Duration::from_millis(50));
         go.send(()).unwrap();
         // Before the peer has taken any.
@@ -139,7 +142,7 @@ fn a_record_that_is_not_sent_in_time_ends_a_parked_session() {
         .unwrap();
     let mut stream = lent.recv_timeout(patience()).unwrap();
     stream.set_write_timeout(budget);
-    // It is parked by then, most likely.
+    // real-time: it is parked by then, most likely, and ends the same if not.
     thread::sleep(Duration::from_millis(50));
     let limit = Instant::now() + patience() * 2;
     let first = events.recv_timeout(patience());
@@ -182,17 +185,16 @@ fn a_parked_session_over_tls_passes_on_why_its_output_failed() {
             Ok(move |_: Event| -> io::Result<Next> {
                 // It can fail in here already, before TLS is asked.
                 drop(stream.write_all(&vec![7; 16 << 20]));
-                let limit = Instant::now() + patience();
-                loop {
-                    assert!(Instant::now() < limit, "the peer has all the time it wants");
-                    if let Err(error) = stream.flush() {
-                        assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
-                        let said = straumr_tls::transport_error(&error);
-                        assert_eq!(said.unwrap().kind(), ErrorKind::TimedOut);
-                        return Err(io::Error::other(error));
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                }
+                let mut failed = None;
+                eventually("the end of the time that the peer has", || {
+                    failed = stream.flush().err();
+                    failed.is_some()
+                });
+                let error = failed.unwrap();
+                assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
+                let said = straumr_tls::transport_error(&error);
+                assert_eq!(said.unwrap().kind(), ErrorKind::TimedOut);
+                Err(io::Error::other(error))
             })
         })
     });

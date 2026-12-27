@@ -594,19 +594,9 @@ fn the_file_for_stderr_is_not_kept() {
 
 /// What the descendant in [`common::inherited_pipe_command`] found.
 fn probe(marker: &std::path::Path) -> String {
-    let started = Instant::now();
-    loop {
-        let status = fs::read_to_string(marker).unwrap_or_default();
-        if !status.is_empty() {
-            return status;
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "the probe did not run"
-        );
-        #[expect(clippy::disallowed_methods, reason = "wait for the probe process")]
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let status = || fs::read_to_string(marker).unwrap_or_default();
+    straumr_test_support::eventually("the probe", || !status().is_empty());
+    status()
 }
 
 #[test]

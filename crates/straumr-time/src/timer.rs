@@ -77,8 +77,7 @@ impl Timer {
 
     #[must_use]
     pub fn now(&self) -> Instant {
-        nothing_locked();
-        self.alarm.cutoff().clock().now()
+        crate::now(self.alarm.cutoff().clock().as_ref())
     }
 
     /// Get ready for a wait until `end`, on the clock of this timer. Once it is over, ask
@@ -86,11 +85,11 @@ impl Timer {
     pub fn wait(&mut self, end: Deadline) -> TimerWait {
         nothing_locked();
         let clock = self.alarm.cutoff().clock();
-        if clock.keeps_system_time() {
+        if crate::keeps_system_time(clock.as_ref()) {
             if end == Deadline::NEVER {
                 return TimerWait::Signalled;
             }
-            let now = clock.now();
+            let now = crate::now(clock.as_ref());
             if end.passed(now) {
                 return TimerWait::Expired;
             }

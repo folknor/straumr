@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use straumr_sftp::{
     Error, RemotePath, SessionOptions, SessionTimeout, Sftp, Timeout, tokio as driver,
 };
-use straumr_test_support::{HandClock, Scratch};
+use straumr_test_support::{HandClock, Scratch, eventually, eventually_async};
 
 #[path = "../src/sftp_contract.rs"]
 #[expect(
@@ -234,11 +234,8 @@ fn a_file_that_a_descendant_holds_delays_nothing() {
         let log = || std::fs::read_to_string(directory.join(LOG)).unwrap();
         assert_eq!(log(), format!("{FAILURE}\n"));
         std::fs::write(directory.join(GO), "").unwrap();
-        let started = Instant::now();
-        while log() != format!("{FAILURE}\n{LATE}\n") {
-            assert!(started.elapsed() < Duration::from_secs(15), "{}", log());
-            std::thread::sleep(PAUSE);
-        }
+        let whole = format!("{FAILURE}\n{LATE}\n");
+        eventually("the last words of the descendant", || log() == whole);
         std::fs::remove_file(directory.join(GO)).unwrap();
     }
     let scratch = Scratch::new("sftp-log");
@@ -256,14 +253,12 @@ fn a_file_that_a_descendant_holds_delays_nothing() {
 /// the pipes, as one that a `ProxyCommand` started does.
 struct Orphan {
     scratch: Scratch,
-    started: Instant,
 }
 
 impl Orphan {
     fn new() -> Self {
         Self {
             scratch: Scratch::new("sftp-orphan"),
-            started: Instant::now(),
         }
     }
     fn path(&self, name: &str) -> PathBuf {
@@ -288,10 +283,6 @@ impl Orphan {
         std::fs::write(self.path(GO), "").unwrap();
     }
     fn judged(&self) -> bool {
-        assert!(
-            self.started.elapsed() < LIFE + Duration::from_secs(10),
-            "the descendant never looked"
-        );
         let Ok(verdict) = std::fs::read_to_string(self.path(VERDICT)) else {
             return false;
         };
@@ -300,8 +291,6 @@ impl Orphan {
     }
 }
 
-const PAUSE: Duration = Duration::from_millis(20);
-
 #[test]
 fn stderr_is_let_go_while_a_descendant_holds_it() {
     let orphan = Orphan::new();
@@ -309,9 +298,7 @@ fn stderr_is_let_go_while_a_descendant_holds_it() {
     let error = sftp.stat(RemotePath::new("/").unwrap()).unwrap_err();
     assert!(matches!(error, Error::TimedOut { .. }), "{error}");
     orphan.release();
-    while !orphan.judged() {
-        std::thread::sleep(PAUSE);
-    }
+    eventually("the descendant to look", || orphan.judged());
     // The time limit alone has to do it, not the drop.
     drop(sftp);
 }
@@ -328,9 +315,7 @@ fn stderr_is_let_go_while_a_descendant_holds_it_on_tokio() {
         let error = sftp.stat(RemotePath::new("/").unwrap()).await.unwrap_err();
         assert!(matches!(error, Error::TimedOut { .. }), "{error}");
         orphan.release();
-        while !orphan.judged() {
-            tokio::time::sleep(PAUSE).await;
-        }
+        eventually_async("the descendant to look", async || orphan.judged()).await;
         drop(sftp);
     });
 }

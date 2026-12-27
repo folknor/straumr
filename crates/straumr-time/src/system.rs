@@ -252,7 +252,7 @@ impl Drop for SystemSleep {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Cutoff, MAX_WAIT};
+    use crate::{Cutoff, MAX_WAIT, tests::PATIENCE};
     use futures_lite::future::{block_on, poll_once};
     use std::{
         panic::{AssertUnwindSafe, catch_unwind},
@@ -265,9 +265,8 @@ mod tests {
     };
 
     const SHORT: Duration = Duration::from_millis(5);
-    /// A test that hangs fails.
-    // own patience: straumr-test-support is built on this crate.
-    const LONG: Duration = Duration::from_secs(10);
+    /// For a sleep that is not to end in a test, however patient that is.
+    const BEYOND: Duration = Duration::from_secs(3600);
 
     fn threads(run: Box<dyn FnOnce() + Send>) -> io::Result<()> {
         thread::Builder::new().spawn(run).map(drop)
@@ -291,7 +290,7 @@ mod tests {
                 tx.send(n).unwrap();
             });
         }
-        let mut ended: Vec<_> = (0..3).map(|_| rx.recv_timeout(LONG).unwrap()).collect();
+        let mut ended: Vec<_> = (0..3).map(|_| rx.recv_timeout(PATIENCE).unwrap()).collect();
         ended.sort_unstable();
         assert_eq!(ended, [1, 2, 3]);
         assert!(timers.state.lock().due.is_empty());
@@ -300,7 +299,7 @@ mod tests {
     #[test]
     fn a_sleep_that_is_dropped_leaves_nothing() {
         let timers = timers(threads);
-        let mut sleep = Box::pin(SystemSleep::on(timers, Instant::now() + LONG));
+        let mut sleep = Box::pin(SystemSleep::on(timers, Instant::now() + BEYOND));
         for _ in 0..3 {
             assert!(block_on(poll_once(&mut sleep)).is_none());
             assert_eq!(timers.state.lock().due.len(), 1);
@@ -328,7 +327,7 @@ mod tests {
                 .poll(&mut Context::from_waker(&waker))
                 .is_pending()
         );
-        rx.recv_timeout(LONG).unwrap();
+        rx.recv_timeout(PATIENCE).unwrap();
         block_on(SystemSleep::on(timers, Instant::now() + SHORT));
     }
 
@@ -371,24 +370,34 @@ mod tests {
     fn a_sleep_that_comes_while_the_thread_starts_is_not_forgotten() {
         static TIMERS: Timers = Timers::new(|run| {
             threads(run)?;
+            // real-time: nothing tells that it waits. It hears of the next one the same if not.
             thread::sleep(SHORT * 4);
-            thread::spawn(|| {
-                block_on(SystemSleep::on(&TIMERS, Instant::now() + SHORT * 10));
-                ENDED.store(1, Ordering::Release);
+            let (told, asked) = mpsc::channel();
+            thread::spawn(move || {
+                let mut sleep = Box::pin(SystemSleep::on(&TIMERS, Instant::now() + SHORT * 10));
+                let ended = block_on(poll_once(&mut sleep));
+                told.send(()).unwrap();
+                if ended.is_none() {
+                    // Until then it would keep the time by itself.
+                    while TIMERS.state.lock().keeper != Keeper::Running {
+                        thread::yield_now();
+                    }
+                    block_on(sleep);
+                }
+                ENDED.0.send(()).unwrap();
             });
-            while TIMERS.state.lock().due.len() < 2 {
-                thread::yield_now();
-            }
+            asked.recv_timeout(PATIENCE).unwrap();
             Ok(())
         });
-        static ENDED: AtomicUsize = AtomicUsize::new(0);
-        let mut late = Box::pin(SystemSleep::on(&TIMERS, Instant::now() + LONG * 2));
+        type Word = (mpsc::SyncSender<()>, std::sync::Mutex<mpsc::Receiver<()>>);
+        static ENDED: LazyLock<Word> = LazyLock::new(|| {
+            let (told, ended) = mpsc::sync_channel(1);
+            (told, std::sync::Mutex::new(ended))
+        });
+        let mut late = Box::pin(SystemSleep::on(&TIMERS, Instant::now() + BEYOND));
         assert!(block_on(poll_once(&mut late)).is_none());
-        let start = Instant::now();
-        while ENDED.load(Ordering::Acquire) == 0 {
-            assert!(start.elapsed() < LONG, "nobody wakes it");
-            thread::sleep(SHORT);
-        }
+        let ended = ENDED.1.lock().unwrap().recv_timeout(PATIENCE);
+        ended.expect("nobody wakes it");
     }
 
     /// A task may run inside its wake.
@@ -411,7 +420,7 @@ mod tests {
                 .poll(&mut Context::from_waker(&waker))
                 .is_pending()
         );
-        rx.recv_timeout(LONG).unwrap();
+        rx.recv_timeout(PATIENCE).unwrap();
     }
 
     /// The timer neither panics nor fires on the largest finite timeout.

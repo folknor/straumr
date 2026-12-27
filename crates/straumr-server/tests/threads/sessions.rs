@@ -171,6 +171,7 @@ fn parked_sessions_echo_hear_news_and_drain() {
     assert_eq!(&frame, b"\x81\x01X");
     // Half a frame, then the rest: the session waits in between.
     peer.write_all(b"\x81\x82\x01\x02").unwrap();
+    // real-time: nothing tells that it does. The answer is the same.
     thread::sleep(Duration::from_millis(20));
     peer.write_all(b"\x03\x04ok").unwrap();
     peer.read_exact(&mut [0; 4]).unwrap();
@@ -318,7 +319,7 @@ fn a_parked_session_ends_with_a_write_that_has_no_time_left() {
         let held = (how == "elsewhere").then(|| {
             let mut stream = lent.recv_timeout(patience()).unwrap();
             calls.recv_timeout(patience()).unwrap();
-            // It is most likely parked by then, and ends the same if not.
+            // real-time: it is most likely parked by then, and ends the same if not.
             thread::sleep(SHORT / 4);
             spend(&mut stream, "write");
             stream
@@ -439,7 +440,8 @@ fn a_parked_session_hears_of_a_ring_and_a_stop_once_its_output_is_out() {
     );
     let mut peer = connect(&server);
     peer.write_all(b"ab").unwrap();
-    // The bytes are there once the peer's own system has handed them over.
+    // Nobody is to look before the bytes are there.
+    // real-time: the peer's own system hands them over, and nothing tells when.
     thread::sleep(SHORT / 4);
     go.send(()).unwrap();
     let hear = || events.recv_timeout(patience()).unwrap();
@@ -448,20 +450,18 @@ fn a_parked_session_hears_of_a_ring_and_a_stop_once_its_output_is_out() {
     for _ in 0..1000 {
         notify.notify();
     }
-    assert_eq!(
-        events.recv_timeout(SHORT / 2).err(),
-        Some(mpsc::RecvTimeoutError::Timeout)
-    );
+    // real-time: nothing tells that it is not called.
+    let called = events.recv_timeout(SHORT / 2);
+    assert_eq!(called.err(), Some(mpsc::RecvTimeoutError::Timeout));
     let mut got = vec![0; FLOOD];
     peer.read_exact(&mut got).unwrap();
     // The read comes first, whatever else there is.
     let (event, seen, _) = hear();
     assert_eq!((event, &seen[..]), (Event::Readable, &b"b"[..]));
     server.stop.shutdown();
-    assert_eq!(
-        events.recv_timeout(SHORT / 2).err(),
-        Some(mpsc::RecvTimeoutError::Timeout)
-    );
+    // real-time: as above.
+    let called = events.recv_timeout(SHORT / 2);
+    assert_eq!(called.err(), Some(mpsc::RecvTimeoutError::Timeout));
     got.clear();
     peer.read_to_end(&mut got).unwrap();
     assert!(got.len() == FLOOD + 3 && got.ends_with(b"\x07bye"));
@@ -570,6 +570,8 @@ fn a_session_that_is_done_with_has_sent_everything() {
 fn a_parked_session_ends_when_its_peer_takes_nothing_for_the_write_timeout() {
     use straumr_server::{Cancelled, FailureCause};
     for total in [Duration::MAX, SHORT] {
+        let clock = HandClock::new();
+        let (opens, opened) = mpsc::channel();
         let (tx, events) = mpsc::sync_channel(4);
         let (server, connect) = demo(
             |server| {
@@ -579,10 +581,14 @@ fn a_parked_session_ends_when_its_peer_takes_nothing_for_the_write_timeout() {
                     Duration::MAX
                 };
                 server.config.transport.connection_timeout = total;
+                if total != Duration::MAX {
+                    server.config.transport.clocks.monotonic = Some(clock.handle());
+                }
                 server.admission.max_connections = 1;
                 *server = std::mem::replace(server, Server::new(App::default())).with_events(tx);
             },
-            |mut up, _| {
+            move |mut up, _| {
+                let _told = opens.send(());
                 Ok(move |_: Event| {
                     up.stream.write_all(&vec![7; FLOOD])?;
                     Ok(Next::Wait)
@@ -590,6 +596,8 @@ fn a_parked_session_ends_when_its_peer_takes_nothing_for_the_write_timeout() {
             },
         );
         let peer = connect(&server);
+        opened.recv_timeout(patience()).unwrap();
+        clock.advance(SHORT);
         let ListenerEvent::Failure { phase, cause, .. } = support::next(&events) else {
             panic!("another event");
         };
@@ -623,6 +631,8 @@ fn a_parked_websocket_answers_a_peer_that_sends_first() {
         for small in 0..10 {
             peer.send_text(&format!("{round}.{small}")).unwrap();
         }
+        // The peer takes nothing for a while, so that the server is left with output.
+        // real-time: the system runs out of room, and nothing tells when.
         thread::sleep(SHORT / 4);
         assert!(matches!(peer.read().unwrap(), Message::Binary(got) if got == big));
         for small in 0..10 {
@@ -645,8 +655,9 @@ fn a_session_that_sends_more_than_it_may_leave_waits_for_its_peer() {
         move |mut up, _| {
             let tx = tx.clone();
             Ok(move |_: Event| {
-                tx.send(Duration::ZERO).unwrap();
+                // Before the peer hears of it, or it could have slept for long by then.
                 let start = Instant::now();
+                tx.send(Duration::ZERO).unwrap();
                 up.stream.write_all(&vec![7; FLOOD])?;
                 up.stream.close()?;
                 tx.send(start.elapsed()).unwrap();
@@ -656,6 +667,7 @@ fn a_session_that_sends_more_than_it_may_leave_waits_for_its_peer() {
     );
     let mut peer = connect(&server);
     sent.recv_timeout(patience()).unwrap();
+    // real-time: the write has to wait at the socket for about that long, which it measures.
     thread::sleep(SHORT);
     let mut got = Vec::new();
     peer.read_to_end(&mut got).unwrap();
@@ -664,29 +676,75 @@ fn a_session_that_sends_more_than_it_may_leave_waits_for_its_peer() {
     server.finish();
 }
 
+/// Its stream has told it so, and whatever it makes of that is not the application's failure.
+#[test]
+fn the_time_of_a_connection_can_end_in_a_call_of_its_session() {
+    use straumr_server::{Cancelled, FailureCause};
+    let clock = std::sync::Arc::new(HandClock::new());
+    let (tx, events) = mpsc::sync_channel(8);
+    let hand = std::sync::Arc::clone(&clock);
+    let (server, connect) = demo(
+        |server| {
+            server.config.transport.connection_timeout = SHORT;
+            server.config.transport.clocks.monotonic = Some(clock.handle());
+            *server = std::mem::replace(server, Server::new(App::default())).with_events(tx);
+        },
+        move |mut up, _| {
+            let hand = std::sync::Arc::clone(&hand);
+            Ok(move |_: Event| {
+                hand.advance(SHORT);
+                let read = up.stream.read(&mut [0; 8]);
+                Err::<Next, _>(io::Error::other(read.unwrap_err()))
+            })
+        },
+    );
+    let _peer = connect(&server);
+    let ListenerEvent::Failure {
+        phase,
+        cause,
+        error,
+        ..
+    } = support::next(&events)
+    else {
+        panic!("another event");
+    };
+    let over = FailureCause::Cancelled(Cancelled::ConnectionDeadline);
+    assert_eq!((phase, cause), (Phase::Connection, over), "{error:?}");
+    server.finish();
+}
+
 #[test]
 fn connection_timeout_ends_the_waits_of_a_silent_peer() {
     use straumr_server::{Cancelled, FailureCause};
     let (tx, events) = mpsc::sync_channel(8);
-    let mut server = Server::new(parked(std::sync::Arc::default())).with_events(tx);
-    server.config.transport.connection_timeout = SHORT * 2;
+    let opened = std::sync::Arc::default();
+    let mut server = Server::new(parked(std::sync::Arc::clone(&opened))).with_events(tx);
+    let clock = HandClock::new();
+    server.config.transport.connection_timeout = SHORT;
+    server.config.transport.clocks.monotonic = Some(clock.handle());
     server.admission.max_connections = 1;
     server.admission.max_pending = 1;
     server.admission.admission_timeout = Duration::from_secs(3600);
     let server = Running::start(server);
     let mut session =
         straumr_ws::blocking::connect(server.connect().into_timed(), "a", "/ws").unwrap();
-    // The session never uses its stream again.
+    // The peer can hear of the switch before the session is there.
+    eventually("the session", || !opened.lock().unwrap().is_empty());
+    // It never uses its stream again.
+    clock.advance(SHORT);
     let error = session.read().unwrap_err();
     assert!(!error.is_timeout(), "the session outlived its time");
-    assert!(matches!(
-        support::next(&events),
-        ListenerEvent::Failure {
-            phase: Phase::Connection,
-            cause: FailureCause::Cancelled(Cancelled::ConnectionDeadline),
-            ..
-        }
-    ));
+    let ListenerEvent::Failure {
+        phase,
+        cause,
+        error,
+        ..
+    } = support::next(&events)
+    else {
+        panic!("another event");
+    };
+    let over = FailureCause::Cancelled(Cancelled::ConnectionDeadline);
+    assert_eq!((phase, cause), (Phase::Connection, over), "{error:?}");
     // Its slot is free again.
     drop(straumr_ws::blocking::connect(server.connect().into_timed(), "a", "/ws").unwrap());
     server.finish();
@@ -698,13 +756,14 @@ fn connection_timeout_ends_the_waits_of_a_silent_peer() {
 fn a_session_that_took_over_hears_that_its_time_is_up() {
     use straumr_server::{Cancelled, FailureCause};
     let (heard, end) = mpsc::channel();
+    let (tries, tried) = mpsc::channel();
     let mut app = App::default();
     app.blocking_route(
         straumr_server::Method::GET,
         "/ws",
         BodyLimit(0),
         move |req| {
-            let heard = heard.clone();
+            let (heard, goes_on) = (heard.clone(), tries.clone());
             let upgrade = AcceptPolicy::new()
                 .with_endpoint(Endpoint::Known(Transport::Plain))
                 .upgrade(&req.head.view(), req.info.id)
@@ -716,7 +775,10 @@ fn a_session_that_took_over_hears_that_its_time_is_up() {
                 let mut timeouts = 0;
                 let error = loop {
                     match ws.read() {
-                        Err(error) if error.is_timeout() => timeouts += 1,
+                        Err(error) if error.is_timeout() => {
+                            timeouts += 1;
+                            let _told = goes_on.send(());
+                        }
                         result => break result.unwrap_err(),
                     }
                 };
@@ -740,10 +802,17 @@ fn a_session_that_took_over_hears_that_its_time_is_up() {
     );
     let (tx, events) = mpsc::sync_channel(8);
     let mut server = Server::new(app).with_events(tx);
-    server.config.transport.connection_timeout = SHORT;
+    let clock = HandClock::new();
+    server.config.transport.connection_timeout = BEYOND;
+    server.config.transport.clocks.monotonic = Some(clock.handle());
     let server = Running::start(server);
     let _session =
         straumr_ws::blocking::connect(server.connect().into_timed(), "a", "/ws").unwrap();
+    eventually("a read that ran out of time", || {
+        clock.advance(SHORT / 8);
+        tried.try_recv().is_ok()
+    });
+    clock.advance(BEYOND);
     let timeouts = end.recv_timeout(patience()).expect("the session goes on");
     assert!((1..100).contains(&timeouts), "{timeouts}");
     assert!(matches!(
@@ -778,7 +847,7 @@ fn a_session_that_took_over_hears_that_it_is_cut_off() {
     peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n")
         .unwrap();
     assert_eq!(end.recv_timeout(patience()).unwrap(), None);
-    // It is most likely in its read by then, and hears the same if not.
+    // real-time: it is most likely in its read by then, and hears the same if not.
     thread::sleep(Duration::from_millis(50));
     server.stop.abort();
     assert_eq!(

@@ -14,7 +14,7 @@ use std::{net::TcpListener, sync::Arc};
 pub(crate) use straumr_time::sockets::PACE;
 #[cfg(any(feature = "tls", feature = "web"))]
 pub(crate) use straumr_time::sockets::SAMPLE;
-pub(crate) use straumr_time::sockets::{READABLE, first, no_linger, timespec, wait};
+pub(crate) use straumr_time::sockets::{READABLE, at_once, first, no_linger, timespec, wait};
 
 /// Do `op` on a non-blocking socket, and once more after a [`wait`] if it has
 /// to. [`WouldBlock`](io::ErrorKind::WouldBlock) can come back early too.
@@ -263,14 +263,11 @@ impl Endpoint {
     /// and never zero of something.
     #[cfg(feature = "web")]
     pub(crate) fn try_write(&self, data: &[u8]) -> io::Result<Option<usize>> {
-        loop {
-            return match each!(self, s => write(s, data, Duration::ZERO)) {
-                Ok(0) if !data.is_empty() => Err(io::ErrorKind::WriteZero.into()),
-                Ok(n) => Ok(Some(n)),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
-                Err(e) => Err(e),
-            };
+        match at_once(|| each!(self, s => write(s, data, Duration::ZERO))) {
+            Ok(0) if !data.is_empty() => Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => Ok(Some(n)),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(e) => Err(e),
         }
     }
     /// How long to wait for room at a time where nobody may be told that there will
@@ -295,13 +292,10 @@ impl Endpoint {
     }
     /// Read what is there without waiting. `None` if nothing is.
     pub(crate) fn try_read(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
-        loop {
-            return match each!(self, s => read(s, buf, Duration::ZERO)) {
-                Ok(n) => Ok(Some(n)),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
-                Err(e) => Err(e),
-            };
+        match at_once(|| each!(self, s => read(s, buf, Duration::ZERO))) {
+            Ok(n) => Ok(Some(n)),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(e) => Err(e),
         }
     }
     /// End the connection with a reset when it is closed.
@@ -558,6 +552,7 @@ pub(crate) fn fill(mut socket: &TcpStream) {
                 if quiet.elapsed() >= SAMPLE * 3 {
                     return;
                 }
+                // real-time: the system hands on bytes by its own, and has to refuse for a while.
                 std::thread::sleep(Duration::from_millis(1));
             }
             result => {
@@ -726,7 +721,11 @@ mod tests {
                 }
             }
         });
-        blocked.recv_timeout(limit).unwrap();
+        blocked
+            .recv_timeout(straumr_test_support::patience())
+            .unwrap();
+        // It waits at the socket by then, and ends the same if not.
+        // real-time: nothing tells when it does.
         std::thread::sleep(Duration::from_millis(50));
         assert!(socket.wake(true));
         let error = waiting.join().unwrap();
@@ -768,6 +767,7 @@ mod tests {
                 }
             });
             begun.recv().unwrap();
+            // real-time: as in the test above.
             std::thread::sleep(Duration::from_millis(50));
             if by_the_peer {
                 far.shutdown(Shutdown::Read).unwrap();
@@ -788,6 +788,7 @@ mod tests {
                 |left| socket.read_within(&mut [0; 8], left, left),
             )
         });
+        // real-time: as in the tests above.
         std::thread::sleep(Duration::from_millis(20));
         handle.shutdown(Shutdown::Both).unwrap();
         assert_eq!(waiting.join().unwrap().unwrap(), 0);

@@ -9,7 +9,7 @@ use std::{
     thread::{self, JoinHandle},
     time::Duration,
 };
-use straumr_server::{ListenerEvent, blocking::ShutdownHandle};
+use straumr_server::{ListenerEvent, ServerStats, blocking::ShutdownHandle};
 use straumr_test_support::{Peer, eventually, patience};
 
 /// For a setting that is not to end anything in a test, however patient that is.
@@ -162,6 +162,16 @@ pub fn loopback() -> (TcpListener, SocketAddr) {
 pub fn on_tokio(listener: TcpListener) -> tokio::net::TcpListener {
     listener.set_nonblocking(true).unwrap();
     tokio::net::TcpListener::from_std(listener).unwrap()
+}
+
+/// Returns once the server has so many connections, and so many of them are idle. That there is
+/// none says that all are gone only if they were there before.
+#[track_caller]
+pub fn until_open(stats: &ServerStats, open: u32, idle: u32) {
+    eventually(&format!("{open} connections, {idle} idle"), || {
+        let now = stats.connections();
+        (now.open, now.idle) == (open, idle)
+    });
 }
 
 /// A connection, with TLS or without.

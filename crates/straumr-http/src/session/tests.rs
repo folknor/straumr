@@ -12,6 +12,7 @@ mod deadlines;
 mod dispatch;
 mod exchanges;
 mod failures;
+mod losses;
 mod responses;
 mod retirement;
 mod shutdown;
@@ -250,6 +251,8 @@ struct Scripted {
     puts_off: usize,
     /// After this many reads one is put off, and from then on flushes wait.
     put_off_after: Option<usize>,
+    /// Every read says that the output is lost, with this.
+    loses: Option<io::ErrorKind>,
     /// The end of the last sleep that was asked for.
     sleeps: Option<Instant>,
 }
@@ -306,6 +309,10 @@ impl AsyncRead for Script {
         let mut s = self.0.lock().unwrap();
         let stall = Duration::from_secs(std::mem::take(&mut s.stall));
         s.now += stall;
+        if let Some(kind) = s.loses {
+            s.broke = true;
+            straumr_time::say_loss(|| kind.into());
+        }
         s.interrupt(0)?;
         if let Some(left) = s.put_off_after.take() {
             match left.checked_sub(1) {
@@ -415,6 +422,13 @@ impl Pumped {
     fn pass(&self, seconds: u64) {
         self.script.0.lock().unwrap().now += Duration::from_secs(seconds);
     }
+    /// Runs, and once more when nothing has come for as long as an answer is waited for
+    /// after a failed write.
+    fn search(&mut self) {
+        self.run();
+        self.script.0.lock().unwrap().now += LAST_ANSWER_TIME;
+        self.run();
+    }
     fn output(&self) -> Vec<u8> {
         self.script.0.lock().unwrap().output.clone()
     }
@@ -475,6 +489,7 @@ fn pump_of<E: Engine>(w: Wired<E>) -> Pumped {
         bombs: false,
         puts_off: 0,
         put_off_after: None,
+        loses: None,
         sleeps: None,
     })));
     work.io = Contained::new(Box::new(script.clone()));

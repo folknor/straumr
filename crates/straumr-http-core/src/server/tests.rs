@@ -157,41 +157,36 @@ fn test_streamed_error_response_is_awaited_before_closing() {
 }
 
 /// Empty lines are let go of when they are read: they hold no memory of an
-/// idle connection, are wiped like any request, and are not in the head.
+/// idle connection, and are not in the head.
 #[test]
 fn test_empty_lines_are_let_go_of() {
-    for wipe in [false, true] {
-        let mut conn = ServerConn::new();
-        conn.set_wipe(wipe);
-        let head = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
-        assert_eq!(conn.feed(head), head.len());
-        assert_eq!(events(&mut conn), vec!["req /", "end"]);
-        conn.respond(
-            &Response::new(crate::FinalStatus::NO_CONTENT),
-            &mut Vec::new(),
-        )
-        .unwrap();
-        for (line, unread) in [(&b"\r\n"[..], 0), (b"\r", 1)] {
-            assert_eq!(conn.feed(line), line.len());
-            assert!(matches!(conn.poll(), Ok(ServerEvent::NeedInput)));
-            assert_eq!(conn.remaining_input().len(), unread);
-            assert_eq!(conn.buf.pin(), conn.buf.pos());
-            conn.scanner.fields.reserve(1);
-            conn.trailers.fields.reserve(1);
-            assert!(conn.shrink_idle());
-            assert_eq!(conn.buf.storage_capacity(), unread);
-            assert_eq!(conn.scanner.fields.capacity(), 0);
-            assert_eq!(conn.trailers.fields.capacity(), 0);
-        }
-        assert_eq!(conn.feed(b"\n"), 1);
-        assert_eq!(conn.feed(head), head.len());
-        let Ok(ServerEvent::Request(request)) = conn.poll() else {
-            panic!("a request");
-        };
-        assert_eq!(request.raw().bytes(), head);
-        let gone = if wipe { b"\0\0" } else { b"\r\n" };
-        assert_eq!(conn.buf.range(0, 2), gone);
+    let mut conn = ServerConn::new();
+    let head = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+    assert_eq!(conn.feed(head), head.len());
+    assert_eq!(events(&mut conn), vec!["req /", "end"]);
+    conn.respond(
+        &Response::new(crate::FinalStatus::NO_CONTENT),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    for (line, unread) in [(&b"\r\n"[..], 0), (b"\r", 1)] {
+        assert_eq!(conn.feed(line), line.len());
+        assert!(matches!(conn.poll(), Ok(ServerEvent::NeedInput)));
+        assert_eq!(conn.remaining_input().len(), unread);
+        assert_eq!(conn.buf.pin(), conn.buf.pos());
+        conn.scanner.fields.reserve(1);
+        conn.trailers.fields.reserve(1);
+        assert!(conn.shrink_idle());
+        assert_eq!(conn.buf.storage_capacity(), unread);
+        assert_eq!(conn.scanner.fields.capacity(), 0);
+        assert_eq!(conn.trailers.fields.capacity(), 0);
     }
+    assert_eq!(conn.feed(b"\n"), 1);
+    assert_eq!(conn.feed(head), head.len());
+    let Ok(ServerEvent::Request(request)) = conn.poll() else {
+        panic!("a request");
+    };
+    assert_eq!(request.raw().bytes(), head);
 }
 
 /// Serves `wire`, checking that a parser asking for input has room for
@@ -239,16 +234,13 @@ fn test_eager_reads_copy_no_more_than_the_input() {
     chunks.extend(b"1\r\nx\r\n".repeat(50_000));
     chunks.extend_from_slice(b"0\r\n\r\n");
     let requests = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n".repeat(10_000);
-    for wipe in [false, true] {
-        for (wire, served) in [(&chunks, (1, 50_000)), (&requests, (10_000, 0))] {
-            let mut conn = ServerConn::new();
-            conn.set_wipe(wipe);
-            assert_eq!(serve(&mut conn, wire, true), served);
-            let cap = conn.limits.buffer_capacity();
-            assert!(conn.buf.compacted > 0, "the buffer never filled");
-            assert!(conn.buf.compacted <= wire.len(), "{}", conn.buf.compacted);
-            assert!(conn.buf.regrown < cap, "{}", conn.buf.regrown);
-        }
+    for (wire, served) in [(&chunks, (1, 50_000)), (&requests, (10_000, 0))] {
+        let mut conn = ServerConn::new();
+        assert_eq!(serve(&mut conn, wire, true), served);
+        let cap = conn.limits.buffer_capacity();
+        assert!(conn.buf.compacted > 0, "the buffer never filled");
+        assert!(conn.buf.compacted <= wire.len(), "{}", conn.buf.compacted);
+        assert!(conn.buf.regrown < cap, "{}", conn.buf.regrown);
     }
 }
 

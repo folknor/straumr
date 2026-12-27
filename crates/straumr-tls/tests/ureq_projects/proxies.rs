@@ -310,6 +310,7 @@ fn ureq_has_one_limit_for_the_proxy_and_the_server_behind_it() {
     let (url, roots, _, task) = peer(|listener, _| {
         let mut socket = accept(listener);
         read_head(&mut socket);
+        // real-time: ureq goes by the system's clock, and this is a part of its limit.
         thread::sleep(TAKEN);
         socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
         // Takes the hello and says nothing, until the client goes away.

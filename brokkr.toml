@@ -66,6 +66,7 @@ features = [
     "straumr-server/files", "straumr-server/compression", "straumr-server/extract",
     "straumr-server/stub",
     "straumr-sftp/tokio",
+    "straumr-test-support/tokio",
     "straumr-time/socket", "straumr-time/tcp", "straumr-time/tokio",
     "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
@@ -123,6 +124,7 @@ features = [
     "straumr-server/files", "straumr-server/compression", "straumr-server/extract",
     "straumr-server/stub",
     "straumr-sftp/tokio",
+    "straumr-test-support/tokio",
     "straumr-time/socket", "straumr-time/tcp", "straumr-time/tokio",
     "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
@@ -741,6 +743,7 @@ features = [
     "straumr-server/files", "straumr-server/compression", "straumr-server/extract",
     "straumr-server/stub",
     "straumr-sftp/tokio",
+    "straumr-test-support/tokio",
     "straumr-time/socket", "straumr-time/tcp", "straumr-time/tokio",
     "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
@@ -805,6 +808,7 @@ features = [
     "straumr-server/files", "straumr-server/compression", "straumr-server/extract",
     "straumr-server/stub",
     "straumr-sftp/tokio",
+    "straumr-test-support/tokio",
     "straumr-time/socket", "straumr-time/tcp", "straumr-time/tokio",
     "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
@@ -1064,18 +1068,83 @@ multiline = true
 test_code = "skip"
 message = "show it with straumr_base::Shown and the crate's known"
 
-# The client takes its clock from its configuration, so a test moves one by hand and waits
-# for what it needs to have happened. A sleep makes it slow, and wrong on a machine that is
-# slower still. What has to run in real time says why, on the line above.
+# A test moves a clock by hand, or waits for a count, a message or an answer. A sleep makes it slow, and
+# wrong on a machine that is slower still. On a runtime of Tokio whose time stands still it is `pass` of
+# straumr_test_support::paused, which checks that. What has to run in real time says why, on the line above.
+# In straumr-sftp clippy bans both sleeps by their path, and an expectation at the place gives the reason.
+# `scripts/tests/test_checks.py` has examples for these rules and the next ones.
 [[textlint]]
-name = "http-tests-no-sleep"
-pattern = '\b(?:thread|time)::sleep\('
+name = "tests-no-sleep"
+pattern = '\b(?:thread|time)::sleep\b|\bsleep\s*\(|\bsleep\s+as\b'
 require_live_paths = true
-paths = ["crates/straumr-http/tests/**/*.rs"]
+paths = ["crates/*/tests/**/*.rs", "crates/straumr-family-tests/src/**/*.rs", "crates/straumr-test-support/src/**/*.rs", "crates/straumr-test-tls/src/**/*.rs"]
+exclude = ["crates/straumr-sftp/tests/**"]
 region = "code"
 allow_marker = "// real-time:"
 allow_marker_above = 1
-message = "move a clock by hand and wait for the event, or say why with // real-time: on the line above"
+message = "wait for the event, take straumr_test_support::paused, or say why with // real-time: on the line above"
+
+# The same for unit tests. The code beside them sleeps for good reasons.
+[[textlint]]
+name = "unit-tests-no-sleep"
+pattern = '\b(?:thread|time)::sleep\b|\bsleep\s*\(|\bsleep\s+as\b'
+except = ['\bsleeper\.sleep\(']
+require_live_paths = true
+paths = ["crates/*/src/**/*.rs"]
+exclude = ["crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**", "crates/straumr-sftp/src/**"]
+region = "code"
+test_code = "only"
+allow_marker = "// real-time:"
+allow_marker_above = 1
+message = "wait for the event, take straumr_test_support::paused, or say why with // real-time: on the line above"
+
+# An expectation for a whole module would hide every sleep in it, and every open of a file.
+[[textlint]]
+name = "sftp-bans-have-no-module-wide-exception"
+pattern = '#(?:!\[[^\]]*\bdisallowed_methods\b[^\]]*\]|\[[^\]]*\bdisallowed_methods\b[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\b)'
+require_live_paths = true
+paths = ["crates/straumr-sftp/src/**/*.rs", "crates/straumr-sftp/tests/**/*.rs"]
+region = "code"
+multiline = true
+message = "put the expectation on the statement or the function, with its reason"
+
+# A wait with a time of its own shows on a slow machine that nothing has happened yet, or fails
+# although all is well. What has to happen is waited for with patience(), or in the server with PROMPT if
+# something else would bring it about later. A method `timeout` is a setting, and `Error::timeout` an error.
+# The pattern ends with the first argument, so that no other one excuses it. An exception holds for each line
+# of the match: where the argument is an expression over several lines, one of them can excuse the rest.
+[[textlint]]
+name = "tests-no-own-wait"
+pattern = '(?:\b(?:recv_timeout|park_timeout|time::timeout(?:_at)?)|(?:^|[^.:\w])timeout(?:_at)?)\s*\(\s*[^\s,)][^,)]*[,)]'
+except = [
+    '\b(?:recv_timeout|park_timeout|timeout)\((?:\d+ \* )?(?:\w+::)*(?:patience\(\)|PROMPT)(?: \* \d+)?[,)]',
+    '\b(?:recv_timeout|park_timeout|timeout)\(PATIENCE[,)]',
+    '^\s*(?:\w+::)*(?:patience\(\)|PROMPT),$',
+    '\bfn timeout\(',
+]
+require_live_paths = true
+paths = ["crates/*/src/**/*.rs", "crates/*/tests/**/*.rs"]
+region = "code"
+multiline = true
+test_code = "only"
+allow_marker = "// real-time:"
+allow_marker_above = 1
+message = "wait for patience(), take straumr_test_support::paused, or say why with // real-time: on the line above"
+
+# Clock callbacks belong behind the lock check. The other now methods belong to
+# drivers, transports, the server's Clocks, retry policies and Boa. The unix
+# methods below read a TLS timestamp or add a listener.
+[[textlint]]
+name = "checked-clock"
+pattern = '(?:\.\s*|\b(?:Wall)?Clock\s*::\s*)(?:now|unix|keeps_system_time|sleep_until)\b\s*\('
+except = ['\b(?:self|clocks|hall|io|link|outbox|stop(?:\(\))?|wire|conn|timer|transport|watch|steps|again|monotonic|0|1)\.now\(', '\b(?:time|self)\.unix\(', '\bSystemClock\.(?:now|sleep_until)\(']
+require_live_paths = true
+paths = ["crates/*/src/**/*.rs"]
+exclude = ["crates/straumr-time/src/clock.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**"]
+region = "code"
+multiline = true
+test_code = "skip"
+message = "call now, unix, keeps_system_time or sleep_until of straumr_time so debug builds check that no lock is held"
 
 # Whoever is given a clock keeps to it, or a test that moves the time by hand waits for the
 # system's as well. What has to go by the system's time says why.
@@ -1136,11 +1205,12 @@ allow_marker_above = 1
 message = "use HandClock of straumr_test_support, or say with // own clock: on the line above what it cannot do"
 
 # How long a test waits before it calls something stuck is one setting for all of them. The rule goes by
-# the names that such times had. A time that is itself under test, or set to never come, has a name
-# that says so. The marker is for the crates that straumr-test-support is built on.
+# the names that such times had, and by the one name that `tests-no-own-wait` takes for a patience. A time
+# that is itself under test, or set to never come, has a name that says so. The marker is for the crates
+# that straumr-test-support is built on.
 [[textlint]]
 name = "test-patience-owner"
-pattern = '\bconst\s+(?:TIME|LONG|LIMIT|TEN|PATIENCE|WATCHDOG)\s*:\s*(?:\w+::)*Duration\s*=\s*(?:\w+::)*Duration::from_secs\(|\brecv_timeout\(\s*(?:\w+::)*Duration::from_secs\('
+pattern = '\bconst\s+(?:TIME|LONG|LIMIT|TEN|WATCHDOG)\s*:\s*(?:\w+::)*Duration\s*=\s*(?:\w+::)*Duration::from_secs\(|\b(?:const|static|let|as)\s+(?:mut\s+)?PATIENCE\b'
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs", "crates/*/tests/**/*.rs"]
 region = "code"
@@ -1148,6 +1218,17 @@ test_code = "only"
 allow_marker = "// own patience:"
 allow_marker_above = 1
 message = "wait for patience() of straumr_test_support, or name the time after what it is a setting of"
+
+# The other name that `tests-no-own-wait` lets pass.
+[[textlint]]
+name = "test-prompt-owner"
+pattern = '\b(?:const|static|let|as)\s+(?:mut\s+)?PROMPT\b'
+require_live_paths = true
+paths = ["crates/*/src/**/*.rs", "crates/*/tests/**/*.rs"]
+exclude = ["crates/straumr-server/tests/support/mod.rs"]
+region = "code"
+test_code = "only"
+message = "PROMPT is that of the server's tests/support, and no other time has its name"
 
 # The certificates of tests are valid for the same years, so that none of them is the first to run out.
 # The tests of the calendar itself have dates of their own.

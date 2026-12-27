@@ -59,6 +59,13 @@ poll. `poll_again` does only the latter, for whoever deals with the timeouts its
 A stream says that with `come_again`, as those two do, and `ask` tells whoever polls it whether
 there was nothing or the call was only put off.
 
+A stream that has lost its output, as TLS can, soon ends its reads as well, since the peer may wait
+for what it will never get. `read_past_loss` is for a caller that has a limit of its own: the read
+goes on to wait, and the caller is told of the loss beside it. `ask_past_loss` is that for whoever
+polls, and `LAST_ANSWER_TIME` how long the clients here wait then. A stream takes part with
+`waits_past_loss` and `say_loss`, and a blocking one with `news_of_loss`, by which it returns to
+a caller that does not know yet and reads with `read_until_loss`. What a stream polls or wakes on the side it does `apart`.
+
 `without_waiting` lets a layered blocking stream (such as TLS) look for input
 without blocking when its output has no room, and `TransportWaits` lets custom blocking
 transports participate in that mechanism. When a write finds no room,
@@ -69,7 +76,8 @@ transports participate in that mechanism. When a write finds no room,
 `Bound`, through the same layers, and tells that from a timeout of the transport, which is
 kept for the next call. A transport takes part by asking `TransportWaits::until` before it waits, and
 begins no write after `Until::bar`. If driver and transport go by the `same_time`, a wait ends exactly
-with the bound, and otherwise it can end a little late.
+with the bound, and otherwise it can end a little late. A stream that promises all of this, for
+whatever it does within a call, is a `BoundedIo`.
 
 ## Features
 

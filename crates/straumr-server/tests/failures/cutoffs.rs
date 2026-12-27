@@ -116,13 +116,14 @@ fn a_tokio_server_that_is_dropped_says_that_it_ends() {
             peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
                 .unwrap();
             running.recv().await.unwrap();
-            let mut first = None;
+            let mut first = Vec::new();
             if draining {
                 stop.send(()).unwrap();
-                while first.is_none() {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                    first = events.try_recv().ok();
-                }
+                straumr_test_support::eventually_async("word of the stop", async || {
+                    first.extend(events.try_iter());
+                    matches!(first.last(), Some(ListenerEvent::Stopping { .. }))
+                })
+                .await;
             }
             serving.abort();
             assert!(serving.await.unwrap_err().is_cancelled());
@@ -436,7 +437,7 @@ fn a_blocking_server_says_why_it_has_cut_off_what_is_left() {
         static LISTENS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
     static PANIC: AtomicBool = AtomicBool::new(false);
-    let clock = AskedClock::new(|| {
+    let clock = HandClock::asked(|_| {
         if LISTENS.get() && PANIC.swap(false, Ordering::SeqCst) {
             panic!("test clock panic");
         }
@@ -504,10 +505,14 @@ fn a_blocking_server_says_why_it_has_cut_off_what_is_left() {
         running.recv_timeout(patience()).expect(&at);
         PANIC.store(cut == Cut::Unwound, Ordering::SeqCst);
         stop.shutdown();
-        if cut == Cut::Aborted {
-            thread::sleep(SHORT);
+        if cut != Cut::Unwound {
+            eventually("the wait for what is left", || clock.waits(drain));
             assert!(!serving.is_finished(), "{at}");
-            stop.abort();
+            if cut == Cut::Aborted {
+                stop.abort();
+            } else {
+                clock.advance(drain);
+            }
         }
         match serving.join() {
             Ok(left) => assert!(left == 1 && cut != Cut::Unwound, "{at}: {left}"),

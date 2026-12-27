@@ -3,60 +3,79 @@
 //! Its bytes live in the [`RecordBuffers`] the TLS 1.3 [`ConnectionCore`]
 //! keeps too; what differs is the protection and what a record means. TLS 1.2
 //! records keep their real content type under protection (RFC 5246 §6.2.3:
-//! no `TLSInnerPlaintext` byte), the peer's `ChangeCipherSpec` is the key
-//! change rather than a middlebox courtesy (§7.1), and each direction has its
-//! own pending key waiting for that CCS. [`drive`] is the processing loop both
-//! engines run over it, so alert handling and the close rules exist once.
+//! no `TLSInnerPlaintext` byte), and the peer's `ChangeCipherSpec` is the key
+//! change rather than a middlebox courtesy (§7.1).
 //!
 //! [`ConnectionCore`]: super::record13::ConnectionCore
 
-use super::common::CloseReason;
+use super::engine::{Inbound, Incoming, RecordLayer};
 use super::records::RecordBuffers;
 use crate::tls::codec::{
     AlertAction, Framing, InboundAlertPolicy, MAX_PLAINTEXT_FRAGMENT, ParsedRecord,
-    RECORD_HEADER_LEN, Random, RecordHeader, fragments, is_legal_record_version, read_record_with,
+    RECORD_HEADER_LEN, RecordHeader, fragments, is_legal_record_version, read_record_with,
     write_record,
 };
-use crate::tls::crypto::SuiteParams;
 use crate::tls::crypto::aead12::RecordCrypter12;
 use crate::tls::{
-    Alert, AlertDescription, AlertLevel, ContentType, Error, InternalFault, ProtocolVersion,
-    RecordRule, VersionFault,
+    Alert, AlertDescription, AlertLevel, ContentType, Error, ProtocolFault, ProtocolVersion,
+    RecordRule, RecordSizeLimit, VersionFault,
 };
 use alloc::boxed::Box;
-use alloc::vec::Vec;
 use core::ops::Range;
 
-/// One decoded inbound message.
-pub(super) enum Incoming12 {
-    /// A complete handshake message, header included.
-    Handshake(Vec<u8>),
-    /// Application data arrived and is buffered for the reader.
-    ApplicationData,
-    Alerts(AlertAction),
-}
-
-/// Which `legacy_record_version` an inbound record may carry.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum VersionRule {
-    /// The client's first flight: any `{03,XX}` (RFC 5246 Appendix E.1).
-    ClientFirstFlight,
-    /// The server's first flight: a legal record version, or any `{03,XX}`
-    /// on an alert, which a peer may send before it picks a version.
-    ServerFirstFlight,
-    /// Every record after the hello: TLS 1.2 exactly.
-    Negotiated,
-}
-
-/// What the engine's state allows in the next records.
+/// Which `legacy_record_version` the records of the peer's first flight may carry. Every record
+/// after its hello has TLS 1.2 exactly.
 #[derive(Clone, Copy)]
-pub(super) struct Inbound {
-    pub(super) version: VersionRule,
-    /// The peer's `ChangeCipherSpec` is due: the engine waits for its
-    /// `Finished`.
-    pub(super) awaiting_finished: bool,
-    /// The handshake is over, so application data may arrive.
-    pub(super) connected: bool,
+enum FirstFlight {
+    /// Any `{03,XX}` (RFC 5246 Appendix E.1).
+    Client,
+    /// A legal record version, or any `{03,XX}` on an alert, which a peer may send before it
+    /// picks a version.
+    Server,
+}
+
+impl FirstFlight {
+    fn takes(self, content_type: ContentType, version: u16) -> bool {
+        match self {
+            Self::Server if content_type != ContentType::Alert => is_legal_record_version(version),
+            Self::Client | Self::Server => version >> 8 == 3,
+        }
+    }
+}
+
+/// What opens the peer's records, and so what those records may be.
+enum ReadEpoch12 {
+    /// Before its hello was taken.
+    FirstFlight(FirstFlight),
+    Plaintext,
+    /// Its `ChangeCipherSpec` is due, which puts this key in use.
+    ChangeDue(Box<RecordCrypter12>),
+    /// The key is in use, and its Finished is due under it.
+    Finishing(Box<RecordCrypter12>),
+    /// The handshake is complete: application data may come, and no `ChangeCipherSpec`.
+    Application(Box<RecordCrypter12>),
+}
+
+impl ReadEpoch12 {
+    fn crypter_mut(&mut self) -> Option<&mut RecordCrypter12> {
+        match self {
+            Self::FirstFlight(_) | Self::Plaintext | Self::ChangeDue(_) => None,
+            Self::Finishing(key) | Self::Application(key) => Some(key),
+        }
+    }
+
+    fn is_keyed(&self) -> bool {
+        matches!(self, Self::Finishing(_) | Self::Application(_))
+    }
+
+    fn check_version(&self, content_type: ContentType, version: u16) -> Result<(), Error> {
+        match self {
+            Self::FirstFlight(rule) if rule.takes(content_type, version) => Ok(()),
+            Self::FirstFlight(_) => Err(VersionFault::OpeningRecord.into()),
+            _ if version == ProtocolVersion::TLSv1_2.as_u16() => Ok(()),
+            _ => Err(RecordRule::Version.into()),
+        }
+    }
 }
 
 /// The TLS 1.2 record layer of one connection.
@@ -64,82 +83,90 @@ pub(crate) struct Records12 {
     pub(super) io: RecordBuffers,
     /// Our protection, once our own `ChangeCipherSpec` is out.
     write: Option<Box<RecordCrypter12>>,
-    /// The peer's protection, once its `ChangeCipherSpec` is in.
-    read: Option<Box<RecordCrypter12>>,
-    /// The peer's key, derived and waiting for its `ChangeCipherSpec`.
-    pending_read: Option<Box<RecordCrypter12>>,
-    /// Our key, derived and waiting for our `ChangeCipherSpec`.
-    pending_write: Option<Box<RecordCrypter12>>,
-    /// `true` while a `ChangeCipherSpec` may arrive (from the hello to the
-    /// peer's `Finished`).
-    ccs_window_open: bool,
-    /// The peer's `ChangeCipherSpec` was processed; RFC 5246 §7.1 allows one.
-    ccs_received: bool,
+    read: ReadEpoch12,
     /// The first byte of a two-byte alert split across records.
     alert_level: Option<AlertLevel>,
     /// First failure to queue a record from an infallible send operation.
     write_error: Option<Error>,
     /// We queued our `close_notify`; nothing but it follows (RFC 5246 §7.2.1).
     sent_close_notify: bool,
+    received_close_notify: bool,
+    /// We have answered a request to renegotiate. There is one answer in the life of a
+    /// connection, so that a peer that goes on asking cannot make us queue without bound.
+    declined_renegotiation: bool,
     /// The peer's `record_size_limit` (RFC 8449), bounding the plaintext of
     /// every protected record we send.
-    pub(super) peer_record_size_limit: Option<crate::tls::RecordSizeLimit>,
+    pub(super) peer_record_size_limit: Option<RecordSizeLimit>,
     /// Our own `record_size_limit`, once the peer acknowledged it: a larger
     /// protected record from the peer is a fatal `record_overflow` (RFC 8449
     /// §4).
-    pub(super) inbound_record_size_limit: Option<crate::tls::RecordSizeLimit>,
+    pub(super) inbound_record_size_limit: Option<RecordSizeLimit>,
 }
 
 impl Records12 {
-    pub(super) fn sent_close_notify(&self) -> bool {
-        self.sent_close_notify
+    pub(super) fn of_client() -> Self {
+        Self::new(FirstFlight::Server)
     }
 
-    pub(super) fn new() -> Self {
+    pub(super) fn of_server(io: RecordBuffers) -> Self {
+        Self {
+            io,
+            ..Self::new(FirstFlight::Client)
+        }
+    }
+
+    fn new(peer: FirstFlight) -> Self {
         Records12 {
             io: RecordBuffers::default(),
             write: None,
-            read: None,
-            pending_read: None,
-            pending_write: None,
-            ccs_window_open: true,
-            ccs_received: false,
+            read: ReadEpoch12::FirstFlight(peer),
             alert_level: None,
             write_error: None,
             sent_close_notify: false,
+            received_close_notify: false,
+            declined_renegotiation: false,
             peer_record_size_limit: None,
             inbound_record_size_limit: None,
         }
     }
 
-    pub(super) fn check_write_error(&self) -> Result<(), Error> {
-        match &self.write_error {
-            Some(error) => Err(error.clone()),
-            None => Ok(()),
+    /// The peer's hello was taken, so the version is settled.
+    pub(super) fn hello_received(&mut self) {
+        if matches!(self.read, ReadEpoch12::FirstFlight(_)) {
+            self.read = ReadEpoch12::Plaintext;
         }
     }
 
-    /// Whether the peer's `ChangeCipherSpec` has installed its key, which is
-    /// what its `Finished` must be protected under.
-    pub(super) fn peer_keys_active(&self) -> bool {
-        self.read.is_some() && self.ccs_received
+    /// Nothing but its Finished is left for the peer to send, and that comes under `key`, behind
+    /// a `ChangeCipherSpec`. Before this one is out of turn.
+    pub(super) fn expect_change(&mut self, key: Box<RecordCrypter12>) -> Result<(), Error> {
+        if !matches!(self.read, ReadEpoch12::Plaintext) {
+            return Err(Error::InappropriateState);
+        }
+        self.read = ReadEpoch12::ChangeDue(key);
+        Ok(())
     }
 
-    /// Parks both derived keys until the `ChangeCipherSpec` of each side.
-    pub(super) fn stage_keys(&mut self, read: Box<RecordCrypter12>, write: Box<RecordCrypter12>) {
-        self.pending_read = Some(read);
-        self.pending_write = Some(write);
+    /// Whether the peer's Finished, which has just come, was under its new key.
+    pub(super) fn check_changed(&self) -> Result<(), Error> {
+        match self.read {
+            ReadEpoch12::Finishing(_) => Ok(()),
+            _ => Err(ProtocolFault::FinishedBeforeChange.into()),
+        }
     }
 
-    /// The handshake will not complete, so our staged key is never put to use. The
-    /// peer's stays: it can still send its `ChangeCipherSpec` and a last alert.
-    pub(super) fn forget_staged_write_key(&mut self) {
-        self.pending_write = None;
-    }
-
-    /// Parks the peer's key until its `ChangeCipherSpec`.
-    pub(super) fn stage_read(&mut self, read: Box<RecordCrypter12>) {
-        self.pending_read = Some(read);
+    /// The handshake is complete.
+    pub(super) fn open_application(&mut self) -> Result<(), Error> {
+        match core::mem::replace(&mut self.read, ReadEpoch12::Plaintext) {
+            ReadEpoch12::Finishing(key) => {
+                self.read = ReadEpoch12::Application(key);
+                Ok(())
+            }
+            other => {
+                self.read = other;
+                Err(Error::InappropriateState)
+            }
+        }
     }
 
     /// Sends our `ChangeCipherSpec` and protects everything after it under
@@ -151,20 +178,17 @@ impl Records12 {
         }
     }
 
-    /// Sends our `ChangeCipherSpec` and switches to the staged write key.
-    pub(super) fn change_to_staged_write_key(&mut self) -> Result<(), Error> {
-        let write = self.pending_write.take().ok_or(Error::InappropriateState)?;
-        self.change_write_key(write);
-        self.check_write_error()
-    }
-
-    /// The handshake is over: a further `ChangeCipherSpec` is a violation.
-    pub(super) fn close_ccs_window(&mut self) {
-        self.ccs_window_open = false;
+    /// Answers a request to renegotiate with a warning (RFC 5746 §4.2), once, and passes over
+    /// it after that.
+    pub(super) fn decline_renegotiation(&mut self) -> Result<(), Error> {
+        if core::mem::replace(&mut self.declined_renegotiation, true) {
+            return Ok(());
+        }
+        self.emit_alert(Alert::warning(AlertDescription::NoRenegotiation))
     }
 
     /// Frames `payload` unprotected, in records of at most 2^14 bytes.
-    pub(super) fn emit_plain(&mut self, ct: ContentType, payload: &[u8]) {
+    fn emit_plain(&mut self, ct: ContentType, payload: &[u8]) {
         if self.write_error.is_some() {
             return;
         }
@@ -187,7 +211,7 @@ impl Records12 {
     }
 
     /// Queues an alert, protected once our write key is in.
-    pub(super) fn emit_alert(&mut self, alert: Alert) -> Result<(), Error> {
+    fn emit_alert(&mut self, alert: Alert) -> Result<(), Error> {
         // RFC 5246 §7.2.1: nothing follows our own close_notify.
         if self.sent_close_notify {
             return Ok(());
@@ -200,16 +224,116 @@ impl Records12 {
         }
     }
 
-    /// Queues a `close_notify` warning alert, once.
-    pub(super) fn send_close_notify(&mut self) {
-        if self.sent_close_notify || self.write_error.is_some() {
-            return;
-        }
-        match self.emit_alert(Alert::warning(AlertDescription::CloseNotify)) {
-            Ok(()) => self.sent_close_notify = true,
-            Err(error) => {
-                self.write_error.get_or_insert(error);
+    /// RFC 8449 §4: a protected record whose plaintext exceeds the
+    /// `record_size_limit` we advertised is a fatal `record_overflow`.
+    fn check_inbound_record_size_limit(&self, plaintext_len: usize) -> Result<(), Error> {
+        match self.inbound_record_size_limit {
+            Some(limit) if !limit.accepts_inbound(ProtocolVersion::TLSv1_2, plaintext_len) => {
+                Err(RecordRule::NegotiatedLength.into())
             }
+            _ => Ok(()),
+        }
+    }
+
+    /// Removes the peer's protection from the fragment at `frag` in place,
+    /// once its key is in, and returns where the plaintext lies in `inbuf`.
+    fn open(&mut self, header: &RecordHeader, frag: Range<usize>) -> Result<Range<usize>, Error> {
+        let Some(c) = self.read.crypter_mut() else {
+            return Ok(frag);
+        };
+        let (_ct, r) = c.decrypt_in_place(header, &mut self.io.inbuf[frag.clone()])?;
+        self.check_inbound_record_size_limit(r.len())?;
+        Ok(frag.start + r.start..frag.start + r.end)
+    }
+
+    /// The peer's `ChangeCipherSpec`: exactly `[0x01]`, once (RFC 5246 §7.1), and only when all
+    /// that is left is its Finished. RFC 5246 §6.2.1: no handshake message spans the key
+    /// change, so nothing read in plaintext may be left half-assembled.
+    fn change_read_key(&mut self, content: Range<usize>) -> Result<(), Error> {
+        if matches!(self.read, ReadEpoch12::Application(_)) {
+            return Err(RecordRule::ChangeCipherSpecTurn.into());
+        }
+        if self.io.inbuf[content] != [0x01] {
+            return Err(RecordRule::ChangeCipherSpecContent.into());
+        }
+        let read = core::mem::replace(&mut self.read, ReadEpoch12::Plaintext);
+        let ReadEpoch12::ChangeDue(key) = read else {
+            let twice = matches!(read, ReadEpoch12::Finishing(_));
+            self.read = read;
+            return Err(if twice {
+                RecordRule::ChangeCipherSpecTwice.into()
+            } else {
+                RecordRule::ChangeCipherSpecTurn.into()
+            });
+        };
+        if !self.io.hs_pending.is_empty() {
+            return Err(RecordRule::HandshakeInterrupted.into());
+        }
+        if self.alert_level.is_some() {
+            return Err(RecordRule::AlertInterrupted.into());
+        }
+        self.read = ReadEpoch12::Finishing(key);
+        self.io.budget.control()
+    }
+
+    /// RFC 5246 sections 6.2.1 and 7.2. An alert record can hold several
+    /// messages or part of one. Charge each complete alert once and stop
+    /// at the first one that ends the connection.
+    fn alerts(&mut self, plain: Range<usize>, complete: bool) -> Result<AlertAction, Error> {
+        if plain.is_empty() {
+            return Err(RecordRule::EmptyAlert.into());
+        }
+        for &byte in &self.io.inbuf[plain] {
+            let Some(level) = self.alert_level.take() else {
+                self.alert_level = Some(AlertLevel::decode(byte)?);
+                continue;
+            };
+            let alert = Alert {
+                level,
+                description: AlertDescription::from_u8(byte),
+            };
+            self.io.budget.control()?;
+            match InboundAlertPolicy::Tls12.classify(alert, complete) {
+                AlertAction::Continue => {}
+                action => {
+                    self.received_close_notify = action == AlertAction::Close;
+                    return Ok(action);
+                }
+            }
+        }
+        Ok(AlertAction::Continue)
+    }
+}
+
+impl RecordLayer for Records12 {
+    fn io(&self) -> &RecordBuffers {
+        &self.io
+    }
+
+    fn io_mut(&mut self) -> &mut RecordBuffers {
+        &mut self.io
+    }
+
+    fn reads_application(&self) -> bool {
+        matches!(self.read, ReadEpoch12::Application(_))
+    }
+
+    fn end_drain(&mut self) -> Result<(), Error> {
+        self.check_write_error()
+    }
+
+    fn check_write_error(&self) -> Result<(), Error> {
+        match &self.write_error {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+
+    fn emit_handshake(&mut self, message: &[u8]) {
+        if self.write.is_none() {
+            self.emit_plain(ContentType::Handshake, message);
+        } else if let Err(error) = self.emit_encrypted(ContentType::Handshake, message) {
+            self.write_error.get_or_insert(error);
         }
     }
 
@@ -217,14 +341,17 @@ impl Records12 {
     /// peer's `record_size_limit` (RFC 5246 §6.2.1; RFC 8449 §4: in TLS 1.2
     /// the limit is the plaintext fragment length itself). The whole write
     /// is refused up front if the key's record budget cannot carry it.
-    pub(super) fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error> {
-        if self.sent_close_notify {
+    ///
+    /// The peer's `close_notify` ends our side as well (RFC 5246 §7.2.1).
+    fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error> {
+        self.check_write_error()?;
+        if self.sent_close_notify || self.received_close_notify {
             return Err(Error::InappropriateState);
         }
         let cap = self
             .peer_record_size_limit
             .map_or(MAX_PLAINTEXT_FRAGMENT, |l| {
-                l.send_cap(crate::tls::ProtocolVersion::TLSv1_2)
+                l.send_cap(ProtocolVersion::TLSv1_2)
             });
         let chunks = fragments(data, cap);
         let write = self.write.as_ref().ok_or(Error::InappropriateState)?;
@@ -240,68 +367,55 @@ impl Records12 {
         Ok(())
     }
 
-    /// RFC 8449 §4: a protected record whose plaintext exceeds the
-    /// `record_size_limit` we advertised is a fatal `record_overflow`.
-    fn check_inbound_record_size_limit(&self, plaintext_len: usize) -> Result<(), Error> {
-        match self.inbound_record_size_limit {
-            Some(limit)
-                if !limit.accepts_inbound(crate::tls::ProtocolVersion::TLSv1_2, plaintext_len) =>
-            {
-                Err(RecordRule::NegotiatedLength.into())
-            }
-            _ => Ok(()),
-        }
+    #[cfg(test)]
+    fn send_early(&mut self, data: &[u8]) -> Result<(), Error> {
+        self.emit_encrypted(ContentType::ApplicationData, data)
     }
 
-    /// Removes the peer's protection from the fragment at `frag` in place,
-    /// once its key is in, and returns where the plaintext lies in `inbuf`.
-    fn open(&mut self, header: &RecordHeader, frag: Range<usize>) -> Result<Range<usize>, Error> {
-        let Some(c) = self.read.as_mut() else {
-            return Ok(frag);
-        };
-        let (_ct, r) = c.decrypt_in_place(header, &mut self.io.inbuf[frag.clone()])?;
-        self.check_inbound_record_size_limit(r.len())?;
-        Ok(frag.start + r.start..frag.start + r.end)
+    fn send_close_notify(&mut self) -> Result<(), Error> {
+        self.check_write_error()?;
+        if !self.sent_close_notify {
+            self.emit_alert(Alert::warning(AlertDescription::CloseNotify))
+                .inspect_err(|error| {
+                    self.write_error.get_or_insert(error.clone());
+                })?;
+            self.sent_close_notify = true;
+        }
+        Ok(())
     }
 
-    /// RFC 5246 sections 6.2.1 and 7.2. An alert record can hold several
-    /// messages or part of one. Charge each complete alert once and stop
-    /// at the first one that ends the connection.
-    fn alerts(&mut self, plain: Range<usize>, connected: bool) -> Result<AlertAction, Error> {
-        if plain.is_empty() {
-            return Err(RecordRule::EmptyAlert.into());
-        }
-        for &byte in &self.io.inbuf[plain] {
-            let Some(level) = self.alert_level.take() else {
-                self.alert_level = Some(AlertLevel::decode(byte)?);
-                continue;
-            };
-            let alert = Alert {
-                level,
-                description: AlertDescription::from_u8(byte),
-            };
-            self.io.budget.control()?;
-            let action = InboundAlertPolicy::Tls12.classify(alert, connected);
-            if action != AlertAction::Continue {
-                return Ok(action);
-            }
-        }
-        Ok(AlertAction::Continue)
+    fn send_alert(&mut self, description: AlertDescription) {
+        drop(self.emit_alert(Alert::fatal(description)));
     }
 
-    /// Pulls the next decoded message from the inbound buffer, or `Ok(None)`
-    /// if more bytes are needed. The read cursor moves past each record
-    /// before it is looked at, so an error leaves nothing to re-read.
-    pub(super) fn next_message(&mut self, at: Inbound) -> Result<Option<Incoming12>, Error> {
+    fn alert_for(error: &Error) -> AlertDescription {
+        error.alert_tls12()
+    }
+
+    fn sent_close_notify(&self) -> bool {
+        self.sent_close_notify
+    }
+
+    fn received_close_notify(&self) -> bool {
+        self.received_close_notify
+    }
+
+    fn record_size_limit_negotiated(&self) -> bool {
+        self.inbound_record_size_limit.is_some()
+    }
+
+    /// The read cursor moves past each record before it is looked at, so an error leaves
+    /// nothing to re-read.
+    fn next_message(&mut self, at: Inbound) -> Result<Option<Incoming>, Error> {
         loop {
             // A complete buffered handshake message takes priority.
-            if let Some(msg) = self.io.hs_pending.pop() {
+            if let Some(msg) = self.io.hs_pending.pop(at.certificate)? {
                 self.io.budget.control()?;
-                return Ok(Some(Incoming12::Handshake(msg)));
+                return Ok(Some(Incoming::Handshake(msg)));
             }
 
             // Only protected records have room for ciphertext expansion.
-            let framing = if self.read.is_some() {
+            let framing = if self.read.is_keyed() {
                 Framing::Any
             } else {
                 Framing::Plaintext
@@ -316,60 +430,13 @@ impl Records12 {
             else {
                 return Ok(None);
             };
-            let valid = match at.version {
-                VersionRule::ClientFirstFlight => version >> 8 == 3,
-                VersionRule::ServerFirstFlight if content_type == ContentType::Alert => {
-                    version >> 8 == 3
-                }
-                VersionRule::ServerFirstFlight => is_legal_record_version(version),
-                VersionRule::Negotiated => version == ProtocolVersion::TLSv1_2.as_u16(),
-            };
-            if !valid {
-                return Err(match at.version {
-                    VersionRule::Negotiated => RecordRule::Version.into(),
-                    VersionRule::ClientFirstFlight | VersionRule::ServerFirstFlight => {
-                        VersionFault::OpeningRecord.into()
-                    }
-                });
-            }
+            self.read.check_version(content_type, version)?;
             // The header is the AAD; the fragment is decrypted where it is.
             let frag = self.io.in_off + RECORD_HEADER_LEN..self.io.in_off + len;
             self.io.in_off += len;
 
             match content_type {
-                ContentType::ChangeCipherSpec => {
-                    // Exactly `[0x01]`, inside the window, once per direction
-                    // (RFC 5246 §7.1), and only when the engine waits for the
-                    // peer's Finished with its key staged. RFC 5246 §6.2.1:
-                    // no handshake message spans the key change, so nothing
-                    // read in plaintext may be left half-assembled.
-                    let broken = if !self.ccs_window_open {
-                        Some(RecordRule::ChangeCipherSpecTurn)
-                    } else if self.io.inbuf[frag] != [0x01] {
-                        Some(RecordRule::ChangeCipherSpecContent)
-                    } else if self.ccs_received {
-                        Some(RecordRule::ChangeCipherSpecTwice)
-                    } else if !at.awaiting_finished {
-                        Some(RecordRule::ChangeCipherSpecTurn)
-                    } else if !self.io.hs_pending.is_empty() {
-                        Some(RecordRule::HandshakeInterrupted)
-                    } else if self.alert_level.is_some() {
-                        Some(RecordRule::AlertInterrupted)
-                    } else {
-                        None
-                    };
-                    if let Some(rule) = broken {
-                        return Err(rule.into());
-                    }
-                    // The engine stages the key before it waits for the Finished.
-                    let read = self
-                        .pending_read
-                        .take()
-                        .ok_or(Error::Internal(InternalFault::MissingStagedKey))?;
-                    self.read = Some(read);
-                    self.io.budget.control()?;
-                    self.ccs_received = true;
-                }
+                ContentType::ChangeCipherSpec => self.change_read_key(frag)?,
                 ContentType::Handshake => {
                     // TLS 1.2 keeps the real content type on a protected
                     // record, so a handshake record is opened when a read
@@ -384,182 +451,27 @@ impl Records12 {
                     let RecordBuffers {
                         inbuf, hs_pending, ..
                     } = &mut self.io;
-                    hs_pending.push(&inbuf[plain])?;
+                    hs_pending.push(&inbuf[plain]);
                 }
                 ContentType::ApplicationData => {
-                    if self.read.is_none() {
+                    if !self.read.is_keyed() {
                         return Err(RecordRule::ApplicationDataWithoutKey.into());
                     }
                     let plain = self.open(&header, frag)?;
-                    if !at.connected {
+                    // The peer is not authenticated yet, so nobody is ever shown this.
+                    if !self.reads_application() {
                         return Err(RecordRule::EarlyApplicationData.into());
                     }
                     self.io.budget.account(self.io.app_in.len(), plain.len())?;
                     let RecordBuffers { inbuf, app_in, .. } = &mut self.io;
                     app_in.extend_from_slice(&inbuf[plain]);
-                    return Ok(Some(Incoming12::ApplicationData));
+                    return Ok(Some(Incoming::ApplicationData));
                 }
                 ContentType::Alert => {
                     let plain = self.open(&header, frag)?;
-                    return Ok(Some(Incoming12::Alerts(self.alerts(plain, at.connected)?)));
+                    return Ok(Some(Incoming::Alerts(self.alerts(plain, at.complete)?)));
                 }
                 ContentType::Unknown(_) => return Err(RecordRule::UnknownType.into()),
-            }
-        }
-    }
-}
-
-/// What the two hellos settle, set together: a suite never exists without
-/// both randoms.
-#[derive(Clone, Copy)]
-pub(crate) struct Hello12 {
-    pub(crate) suite: SuiteParams,
-    pub(crate) client_random: Random,
-    pub(crate) server_random: Random,
-}
-
-/// How far a TLS 1.2 handshake has negotiated. The master secret exists
-/// only beside the hello it was derived under, so a handler that needs
-/// both takes them from one place instead of trusting the call order; one
-/// reached out of order fails with `InappropriateState` rather than a panic.
-#[derive(Default)]
-pub(crate) enum Session12 {
-    #[default]
-    Unnegotiated,
-    Hello(Hello12),
-    Keyed(Hello12, crate::tls::secret::MasterSecret),
-}
-
-impl Session12 {
-    pub(crate) fn hello(&self) -> Option<Hello12> {
-        match self {
-            Session12::Unnegotiated => None,
-            Session12::Hello(h) | Session12::Keyed(h, _) => Some(*h),
-        }
-    }
-
-    /// The hello, for a handler that runs after it.
-    pub(super) fn negotiated(&self) -> Result<Hello12, Error> {
-        self.hello().ok_or(Error::InappropriateState)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn master(&self) -> Option<&crate::tls::secret::MasterSecret> {
-        match self {
-            Session12::Keyed(_, m) => Some(m),
-            _ => None,
-        }
-    }
-
-    /// The hello and the master secret, for a handler that runs after the
-    /// key exchange.
-    pub(super) fn keyed(&self) -> Result<(Hello12, &crate::tls::secret::MasterSecret), Error> {
-        match self {
-            Session12::Keyed(h, m) => Ok((*h, m)),
-            _ => Err(Error::InappropriateState),
-        }
-    }
-
-    /// Adds the master secret to the negotiated hello.
-    pub(super) fn derive(&mut self, master: crate::tls::secret::MasterSecret) -> Result<(), Error> {
-        let Session12::Hello(h) = self else {
-            return Err(Error::InappropriateState);
-        };
-        let h = *h;
-        *self = Session12::Keyed(h, master);
-        Ok(())
-    }
-
-    /// Drops the master secret. What the hellos settled stays known.
-    pub(super) fn forget_master(&mut self) {
-        if let Session12::Keyed(h, _) = self {
-            *self = Session12::Hello(*h);
-        }
-    }
-}
-
-/// What [`drive`] needs from a TLS 1.2 engine.
-pub(super) trait Engine12 {
-    fn records(&mut self) -> &mut Records12;
-    /// What the current state allows in the next records.
-    fn inbound(&self) -> Inbound;
-    /// The handshake completed: the peer was authenticated.
-    fn handshake_completed(&self) -> bool;
-    fn handle_handshake(&mut self, msg: &[u8]) -> Result<(), Error>;
-    /// Parks the engine in its closed state.
-    fn close(&mut self, reason: CloseReason);
-    fn received_close_notify(&self) -> bool;
-}
-
-/// Queues the fatal alert for `error` and closes the engine.
-pub(super) fn fail<E: Engine12>(engine: &mut E, error: &Error) {
-    drop(
-        engine
-            .records()
-            .emit_alert(Alert::fatal(error.alert_tls12())),
-    );
-    engine.close(CloseReason::Failed);
-}
-
-/// Processes every buffered record, advancing the handshake. On a protocol
-/// error it queues a fatal alert and returns the error.
-///
-/// Once the peer's `close_notify` has been processed, everything received
-/// after it - records coalesced behind the alert or fed later - is discarded
-/// unread (RFC 5246 §7.2.1 ends the read side; RFC 8446 §6.1 spells out
-/// "MUST be ignored", which the TLS 1.3 engines do too) rather than failing
-/// the cleanly closed connection with a fatal alert.
-pub(super) fn drive<E: Engine12>(engine: &mut E) -> Result<(), Error> {
-    engine.records().check_write_error()?;
-    if engine.received_close_notify() {
-        engine.records().io.discard_input();
-        return Ok(());
-    }
-    let r = drain(engine);
-    if engine.received_close_notify() {
-        engine.records().io.discard_input();
-        return r;
-    }
-    // One compaction per call, on the success and the error path alike,
-    // rather than one memmove per record.
-    engine.records().io.compact();
-    r
-}
-
-fn drain<E: Engine12>(engine: &mut E) -> Result<(), Error> {
-    loop {
-        let at = engine.inbound();
-        match engine.records().next_message(at) {
-            Ok(Some(Incoming12::Handshake(msg))) => {
-                // Our close_notify went out before the handshake completed:
-                // the flight this message may call for cannot follow it (RFC
-                // 5246 §7.2.1).
-                if engine.records().sent_close_notify && !engine.handshake_completed() {
-                    engine.close(CloseReason::Failed);
-                    return Err(Error::InappropriateState);
-                }
-                if let Err(e) = engine.handle_handshake(&msg) {
-                    fail(engine, &e);
-                    return Err(e);
-                }
-                engine.records().check_write_error()?;
-            }
-            // `next_message` refuses application data before the
-            // handshake completes, so what arrives here is readable.
-            Ok(Some(Incoming12::ApplicationData | Incoming12::Alerts(AlertAction::Continue))) => {}
-            Ok(Some(Incoming12::Alerts(AlertAction::Close))) => {
-                engine.close(CloseReason::Graceful);
-                return Ok(());
-            }
-            Ok(Some(Incoming12::Alerts(AlertAction::Fatal(description)))) => {
-                engine.close(CloseReason::PeerAlert(description));
-                engine.records().close_ccs_window();
-                return Err(Error::AlertReceived(description));
-            }
-            Ok(None) => return Ok(()),
-            Err(e) => {
-                fail(engine, &e);
-                return Err(e);
             }
         }
     }
@@ -571,8 +483,12 @@ mod tests {
     use crate::tls::crypto::AeadAlg;
     use straumr_crypto::cipher::{AeadAlgorithm, AeadKey};
 
-    /// A failed write is returned to whoever asked for it, and only the infallible
-    /// `send_close_notify` has to keep its failure. That one is not replaced.
+    fn key() -> Box<RecordCrypter12> {
+        RecordCrypter12::new(AeadKey::zeroed(AeadAlgorithm::Aes128Gcm), &[0; 4]).into()
+    }
+
+    /// A failed write is returned to whoever asked for it, and what fails without anybody to
+    /// ask is kept. The first of those is not replaced.
     #[test]
     fn a_kept_write_failure_is_the_first() {
         use crate::tls::{InternalFault as I, TlsLimit};
@@ -580,24 +496,31 @@ mod tests {
         let seal = Err(Error::Internal(I::RecordSeal(AeadError::InputTooLong)));
         let length = Err(Error::Internal(I::RecordLength));
         let long = alloc::vec![0; MAX_PLAINTEXT_FRAGMENT + 1];
-        let mut write = RecordCrypter12::new(AeadKey::zeroed(AeadAlgorithm::Aes128Gcm), &[0; 4]);
-        write.fail_seals_for_test();
-        let mut records = Records12::new();
-        records.write = Some(write.into());
         let data = ContentType::ApplicationData;
-        assert_eq!(records.emit_encrypted(data, &long), length);
-        assert_eq!(records.send_application_data(b"x"), seal);
-        records.check_write_error().unwrap();
-        records.send_close_notify();
-        assert_eq!(records.check_write_error(), seal);
-        assert_eq!(records.emit_encrypted(data, &long), seal);
-        assert!(records.io.write_tls().is_empty());
+        for flight in [false, true] {
+            let mut write = key();
+            write.fail_seals_for_test();
+            let mut records = Records12::of_client();
+            records.write = Some(write);
+            assert_eq!(records.emit_encrypted(data, &long), length);
+            assert_eq!(records.send_application_data(b"x"), seal);
+            records.check_write_error().unwrap();
+            if flight {
+                records.emit_handshake(&[20, 0, 0, 0]);
+            } else {
+                assert_eq!(records.send_close_notify(), seal);
+            }
+            assert_eq!(records.check_write_error(), seal);
+            assert_eq!(records.emit_encrypted(data, &long), seal);
+            assert_eq!(records.send_close_notify(), seal);
+            assert!(records.io.write_tls().is_empty());
+        }
 
         // The queue is asked before the key. TLS 1.3 has it the other way round.
-        let mut write = RecordCrypter12::new(AeadKey::zeroed(AeadAlgorithm::Aes128Gcm), &[0; 4]);
+        let mut write = key();
         write.set_seq_for_test(AeadAlg::Aes128Gcm.write_records_per_key().max());
-        let mut records = Records12::new();
-        records.write = Some(write.into());
+        let mut records = Records12::of_client();
+        records.write = Some(write);
         let full = crate::tls::limits::MAX_PENDING_OUTPUT;
         records.io.outbuf.resize(full, 0);
         assert_eq!(
@@ -613,19 +536,102 @@ mod tests {
 
     #[test]
     fn close_notify_at_write_cap_latches_error() {
-        let mut write = RecordCrypter12::new(AeadKey::zeroed(AeadAlgorithm::Aes128Gcm), &[0; 4]);
+        let mut write = key();
         write.set_seq_for_test(AeadAlg::Aes128Gcm.write_records_per_key().max());
-        let mut records = Records12::new();
-        records.write = Some(write.into());
+        let mut records = Records12::of_client();
+        records.write = Some(write);
 
+        let full = Err(Error::Limit(crate::tls::TlsLimit::WriteKeyRecords));
         for _ in 0..2 {
-            records.send_close_notify();
-            assert_eq!(
-                records.check_write_error(),
-                Err(Error::Limit(crate::tls::TlsLimit::WriteKeyRecords))
-            );
+            assert_eq!(records.send_close_notify(), full);
+            assert_eq!(records.check_write_error(), full);
             assert!(!records.sent_close_notify);
             assert!(records.io.write_tls().is_empty());
         }
+    }
+
+    /// Each epoch has its own answer to a `ChangeCipherSpec`, and only one takes it.
+    #[test]
+    fn a_change_of_keys_has_one_place() {
+        use RecordRule::{
+            ChangeCipherSpecContent as Content, ChangeCipherSpecTurn as Turn,
+            ChangeCipherSpecTwice as Twice, HandshakeInterrupted,
+        };
+        let at = Inbound {
+            certificate: None,
+            handshake: true,
+            complete: false,
+        };
+        let outcome = |read, before: &[u8], body: u8| {
+            let mut records = Records12::of_client();
+            records.read = read;
+            records.io.feed(before);
+            records.io.feed(&[20, 3, 3, 0, 1, body]);
+            let done = records.next_message(at).map(|message| {
+                assert!(message.is_none());
+            });
+            (done, records.check_changed().is_ok())
+        };
+        let refused = |rule: RecordRule| Err(rule.into());
+        let first = || ReadEpoch12::FirstFlight(FirstFlight::Server);
+        for (read, wrong, right) in [
+            (first(), Content, Turn),
+            (ReadEpoch12::Plaintext, Content, Turn),
+            (ReadEpoch12::Application(key()), Turn, Turn),
+        ] {
+            let again = match &read {
+                ReadEpoch12::Application(_) => ReadEpoch12::Application(key()),
+                ReadEpoch12::Plaintext => ReadEpoch12::Plaintext,
+                _ => first(),
+            };
+            assert_eq!(outcome(read, &[], 2), (refused(wrong), false));
+            assert_eq!(outcome(again, &[], 1), (refused(right), false));
+        }
+        let finishing = || ReadEpoch12::Finishing(key());
+        assert_eq!(outcome(finishing(), &[], 2), (refused(Content), true));
+        assert_eq!(outcome(finishing(), &[], 1), (refused(Twice), true));
+
+        let due = || ReadEpoch12::ChangeDue(key());
+        assert_eq!(outcome(due(), &[], 2), (refused(Content), false));
+        assert_eq!(outcome(due(), &[], 1), (Ok(()), true));
+        let half = [22, 3, 3, 0, 1, 20];
+        let part = outcome(due(), &half, 1);
+        assert_eq!(part, (refused(HandshakeInterrupted), false));
+    }
+
+    /// Half an alert is not a message that is passed over, so it cannot span the change either.
+    #[test]
+    fn an_alert_does_not_span_the_change_of_keys() {
+        let mut records = Records12::of_client();
+        records.read = ReadEpoch12::ChangeDue(key());
+        records.io.feed(&[21, 3, 3, 0, 1, 1, 20, 3, 3, 0, 1, 1]);
+        let at = Inbound {
+            certificate: None,
+            handshake: true,
+            complete: false,
+        };
+        let half = records.next_message(at);
+        assert!(matches!(
+            half,
+            Ok(Some(Incoming::Alerts(AlertAction::Continue)))
+        ));
+        let refused = records.next_message(at).err();
+        assert_eq!(refused, Some(RecordRule::AlertInterrupted.into()));
+    }
+
+    /// The key that comes with the change is not left behind by one that is refused.
+    #[test]
+    fn epochs_are_entered_in_order() {
+        let state = Err(Error::InappropriateState);
+        let mut records = Records12::of_client();
+        assert_eq!(records.expect_change(key()), state);
+        assert_eq!(records.open_application(), state);
+        records.hello_received();
+        assert_eq!(records.open_application(), state);
+        assert_eq!(records.expect_change(key()), Ok(()));
+        assert_eq!(records.expect_change(key()), state);
+        assert_eq!(records.open_application(), state);
+        assert!(records.check_changed().is_err());
+        assert!(!records.reads_application());
     }
 }

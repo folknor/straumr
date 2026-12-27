@@ -769,16 +769,15 @@ fn guide_websocket() {
     contains_once(tuning, "const GOODBYE_BYTES: usize = 1024 * 1024;");
     contains_once(
         include_str!("../../straumr-ws/src/blocking/handshake.rs"),
-        "end.min(Deadline::after(Instant::now(), crate::tuning::GOODBYE_TIME))",
+        "self.end = self.whole.min(Deadline::after(Instant::now(), time));",
     );
     contains_once(
         include_str!("../../straumr-ws/src/tokio/handshake.rs"),
-        "deadline.within(crate::tuning::GOODBYE_TIME)",
+        "self.1 = self.1.within(time);",
     );
-    contains_once(
-        include_str!("../../straumr-ws/src/opening.rs"),
-        "let mut left = crate::tuning::GOODBYE_BYTES;",
-    );
+    let opening = include_str!("../../straumr-ws/src/opening.rs");
+    contains_once(opening, "io.cap(crate::tuning::GOODBYE_TIME)");
+    contains_once(opening, "let mut left = crate::tuning::GOODBYE_BYTES;");
     let refusal = GUIDE
         .lines()
         .find(|line| line.starts_with("| The end of a refused opening,"))

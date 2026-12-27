@@ -4,9 +4,8 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     process::{Child, Stdio},
-    time::{Duration, Instant},
 };
-use straumr_test_support::Peer as Socket;
+use straumr_test_support::{Peer as Socket, eventually};
 use straumr_tls::{
     TlsStream,
     tls::{
@@ -412,20 +411,17 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
         }
         let mut peer = Peer(cmd.spawn().unwrap());
         let peer_addr = (!server).then(|| accept_addr(&mut peer));
-        let start = Instant::now();
-        let socket = loop {
-            if let Ok(s) = match &listen {
+        let mut found = None;
+        eventually("a connection", || {
+            let socket = match &listen {
                 Some(l) => l.accept().map(|x| x.0),
                 None => TcpStream::connect(peer_addr.unwrap()),
-            } {
-                break bound(s);
-            }
-            assert!(
-                peer.0.try_wait().unwrap().is_none()
-                    && start.elapsed() < straumr_test_support::patience()
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        };
+            };
+            found = socket.ok();
+            assert!(found.is_some() || peer.0.try_wait().unwrap().is_none());
+            found.is_some()
+        });
+        let socket = bound(found.unwrap());
         if let Case::BadShare(damage) = case {
             let mut socket = socket;
             let mut conn = conn;
@@ -823,18 +819,13 @@ fn openssl_staples_for_the_whole_chain() {
 /// the extension types of the ClientHello in it.
 fn offered_extensions(socket: &Socket) -> Vec<u16> {
     let mut wire = vec![0; 16 * 1024];
-    let start = Instant::now();
-    let record = loop {
+    let mut len = 0;
+    eventually("the whole first record", || {
         let n = socket.peek(&mut wire).unwrap();
-        if n >= 5 {
-            let len = 5 + usize::from(u16::from_be_bytes([wire[3], wire[4]]));
-            if n >= len {
-                break &wire[..len];
-            }
-        }
-        assert!(start.elapsed() < straumr_test_support::patience());
-        std::thread::sleep(Duration::from_millis(5));
-    };
+        len = 5 + usize::from(u16::from_be_bytes([wire[3], wire[4]]));
+        n >= 5 && n >= len
+    });
+    let record = &wire[..len];
     // Record and handshake headers, version, random.
     let mut at = 5 + 4 + 2 + 32;
     at += 1 + usize::from(record[at]);
@@ -854,23 +845,18 @@ fn offered_extensions(socket: &Socket) -> Vec<u16> {
 fn wait_for_early_data(socket: &Socket) {
     const APPLICATION_DATA: u8 = 23;
     let mut wire = vec![0; 16 * 1024];
-    let start = Instant::now();
-    loop {
+    eventually("early data", || {
         let n = socket.peek(&mut wire).unwrap();
         let mut rest = &wire[..n];
         while let [kind, _, _, hi, lo, body @ ..] = rest {
             if *kind == APPLICATION_DATA {
-                return;
+                return true;
             }
             let len = usize::from(u16::from_be_bytes([*hi, *lo]));
             rest = body.get(len..).unwrap_or(&[]);
         }
-        assert!(
-            start.elapsed() < straumr_test_support::patience(),
-            "no early data"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+        false
+    });
 }
 
 /// An OpenSSL client that offers an external PSK, and one that resumes a

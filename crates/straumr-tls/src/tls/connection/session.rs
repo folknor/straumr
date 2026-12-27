@@ -126,11 +126,9 @@ impl Remains {
             ..Self::default()
         };
         engine.write_into(&mut remains.output);
-        // What the peer sent and what it showed are given out only after the end of the
-        // handshake, here as before.
-        if remains.complete {
-            engine.take_received_into(&mut remains.received);
-        }
+        // An engine gives out what the peer sent, and tells what it showed, only after the end
+        // of the handshake.
+        engine.take_received_into(&mut remains.received);
         let EngineReport {
             cipher_suite,
             group,
@@ -145,10 +143,8 @@ impl Remains {
             record_size_limit,
         } = engine.negotiated();
         remains.alpn = alpn.map(<[u8]>::to_vec);
-        if remains.complete {
-            remains.peer_certificates = peer_certificates.cloned();
-            remains.peer_ocsp_responses = peer_ocsp_responses.to_vec();
-        }
+        remains.peer_certificates = peer_certificates.cloned();
+        remains.peer_ocsp_responses = peer_ocsp_responses.to_vec();
         remains.settled = EngineReport {
             cipher_suite,
             group,

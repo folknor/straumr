@@ -152,9 +152,10 @@ pub enum ListenerEvent {
     ///
     /// A server that was stopped before it began to listen says so once it does.
     Stopping { forced: bool },
-    /// The server waits no longer for its connections, of which this many were left. That is
-    /// how it was at that moment: some may be about to end, and what still runs can have
-    /// more to report. There is none from a server whose run was dropped or has panicked.
+    /// The server has ended its drain, with this many connections left, which it has cut off. That
+    /// is how it was at that moment: some may have been about to end. The tasks of a Tokio
+    /// server are over by the time this is told, while the threads of a blocking one can still run
+    /// and have more to report. There is none from a server whose run was dropped or has panicked.
     Drained { survivors: usize },
     /// The task of a connection has panicked outside of anything that is told as
     /// [`Panicked`](Self::Panicked), such as in the `Drop` of what it held.
@@ -487,8 +488,25 @@ pub(crate) struct Counts {
     /// receiver can leave between a send that finds no room and its counting, and others that
     /// find nobody there would take the first number from it.
     full: AtomicU64,
+    /// Both numbers of [`Connections`] in one, so that they are of the same moment.
+    connections: AtomicU64,
 }
 impl Counts {
+    /// To be called with the registry of the server locked that they are from, or an older
+    /// pair could come after a newer one.
+    pub fn publish(&self, open: usize, idle: usize) {
+        let half = |count| u64::from(u32::try_from(count).unwrap_or(u32::MAX));
+        let both = half(open) << 32 | half(idle);
+        self.connections.store(both, Ordering::Release);
+    }
+    fn connections(&self) -> Connections {
+        let both = self.connections.load(Ordering::Acquire);
+        let half = |bits: u64| u32::try_from(bits & u64::from(u32::MAX)).unwrap_or(u32::MAX);
+        Connections {
+            open: half(both >> 32),
+            idle: half(both),
+        }
+    }
     /// Those of a server, which this gives its number.
     pub fn of_server() -> Self {
         static LAST: AtomicU64 = AtomicU64::new(0);
@@ -501,6 +519,65 @@ impl Counts {
         self.server
     }
 }
+/// How many connections a server has. Both numbers are of one moment, and may have changed since.
+/// Each stops at `u32::MAX`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Connections {
+    /// Those that have a place, which [`Admission::max_connections`](crate::Admission) limits. A
+    /// connection has it from before any handshake until the server is done with it: also while the
+    /// application has it after an upgrade, and as it closes. A request of HTTP/2 that was cut off
+    /// may still be on its way out after that. Peers that wait for a place are not among them.
+    pub open: u32,
+    /// Those of them that are between two requests and were not told to make room for another
+    /// peer. The others need not have a request in progress: one that has yet to send its first
+    /// is among them, and one whose next request has only begun to come.
+    pub idle: u32,
+}
+
+/// The numbers of a server, for a monitor. Clones share them. They can outlive the server, and
+/// keep neither its event channel open nor its clock.
+///
+/// They come from [`blocking::ShutdownHandle::stats`](crate::blocking::ShutdownHandle::stats) and
+/// from `web::runtime::Server::stats`.
+#[derive(Clone)]
+pub struct ServerStats(Arc<Counts>);
+impl ServerStats {
+    pub(crate) fn new(counts: Arc<Counts>) -> Self {
+        Self(counts)
+    }
+    /// The number of this server in the process-wide diagnostics.
+    pub fn server(&self) -> u64 {
+        self.0.server()
+    }
+    /// How many connections there are now. This waits for nobody.
+    pub fn connections(&self) -> Connections {
+        self.0.connections()
+    }
+    /// Accepted sockets that got no place, with those that still waited for one at a stop.
+    pub fn rejected(&self) -> u64 {
+        self.0.rejected.load(Ordering::Relaxed)
+    }
+    /// The requests that there was no room for, see [`ListenerEvent::Refused`]. They are
+    /// counted without a channel too.
+    #[cfg(feature = "web")]
+    pub fn refused(&self) -> u64 {
+        self.0.refused.load(Ordering::Relaxed)
+    }
+    /// Events that the channel of the server had no room or no receiver for.
+    pub fn dropped_events(&self) -> u64 {
+        self.0.dropped.load(Ordering::Relaxed)
+    }
+}
+impl fmt::Debug for ServerStats {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerStats")
+            .field("server", &self.server())
+            .field("connections", &self.connections())
+            .finish_non_exhaustive()
+    }
+}
+
 /// One more of them, and how many that makes.
 fn count(counter: &AtomicU64) -> u64 {
     counter.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
@@ -874,6 +951,23 @@ fn a_full_channel_is_told_at_each_doubling_and_one_without_a_reader_never() {
     drop(rx);
     assert_eq!(told, [1, 2, 4, 8]);
     assert_eq!(counts.dropped.load(Ordering::Relaxed), 18);
+}
+
+#[test]
+fn the_connections_come_as_a_pair_that_stops_at_its_limit() {
+    let counts = Arc::new(Counts::of_server());
+    let stats = ServerStats::new(Arc::clone(&counts));
+    assert_eq!(stats.connections(), Connections::default());
+    for (open, idle) in [(3, 2), (u32::MAX, 0), (u32::MAX, u32::MAX)] {
+        counts.publish(open as usize, idle as usize);
+        assert_eq!(stats.connections(), Connections { open, idle });
+    }
+    #[cfg(target_pointer_width = "64")]
+    {
+        counts.publish(1 << 40, 1);
+        let (open, idle) = (u32::MAX, 1);
+        assert_eq!(stats.connections(), Connections { open, idle });
+    }
 }
 
 #[test]

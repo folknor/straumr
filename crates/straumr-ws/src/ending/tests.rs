@@ -217,37 +217,207 @@ fn sender_cannot_take_the_receivers_outcome_or_flush_abandoned_bytes() {
     d.finish(LATE, recv).unwrap().unwrap();
 }
 
+/// A driver whose write has failed.
+fn broken() -> Driver {
+    broken_on(Connection::server())
+}
+fn broken_on(connection: Connection) -> Driver {
+    let mut d = Driver::new(connection, &[]);
+    d.conn.send_text("data").unwrap();
+    let send = &mut Attempts::default();
+    assert!(matches!(d.drain(NOW, send), Err(Request::Write)));
+    d.wrote(NOW, send, Err(io::ErrorKind::BrokenPipe.into()));
+    d
+}
+fn gone(step: &Step<Message>) -> bool {
+    matches!(step, Ok(Err(Error::Io(e))) if e.kind() == io::ErrorKind::BrokenPipe)
+}
+/// The close timeout is five seconds from the failure.
+const ANSWER: Duration = LAST_ANSWER_TIME;
+const MS: Duration = Duration::from_millis(1);
+
 #[test]
 fn only_quiescence_ends_pollable_input_after_a_write_failure() {
-    for blocking in [false, true] {
-        let mut d = Driver::new(Connection::server(), &[]);
-        d.conn.send_text("data").unwrap();
-        let send = &mut Attempts::default();
-        assert!(matches!(d.drain(NOW, send), Err(Request::Write)));
-        d.wrote(NOW, send, Err(io::ErrorKind::BrokenPipe.into()));
-        if !blocking {
-            for feedback in [ReadFeedback::Skipped, ReadFeedback::Yielded] {
-                let t = &mut Attempts::default();
-                assert!(matches!(receive(&mut d, NOW, t), Err(Request::Read { .. })));
-                d.read(NOW, t, false, feedback);
-                assert!(matches!(receive(&mut d, NOW, t), Err(Request::Wait(None))));
-                assert!(d.conn.is_open());
+    let mut d = broken();
+    // The time runs from the first look, and not from the failure.
+    let start = MS * 700;
+    let look = |d: &mut Driver, now, feedback| {
+        let t = &mut Attempts::default();
+        assert!(matches!(receive(d, now, t), Err(Request::Read { .. })));
+        d.read(now, t, false, feedback);
+        receive(d, now, t)
+    };
+    for feedback in [ReadFeedback::Skipped, ReadFeedback::Yielded] {
+        assert!(matches!(
+            look(&mut d, start, feedback),
+            Err(Request::Wait(None))
+        ));
+    }
+    let end = start + ANSWER;
+    // Nothing that comes puts the end off, nor does another call.
+    assert_eq!(d.conn.feed(&[0x81]), 1);
+    let bytes = look(&mut d, start + MS * 500, ReadFeedback::Bytes(1));
+    assert!(matches!(bytes, Err(Request::Read { .. })));
+    let wait = look(&mut d, end - MS, ReadFeedback::Pending);
+    assert!(matches!(wait, Err(Request::Wait(Some(Millis(1700))))));
+    // What is there at the end is still read.
+    for feedback in [ReadFeedback::Yielded, ReadFeedback::Bytes(0)] {
+        let step = look(&mut d, end, feedback);
+        assert!(matches!(
+            step,
+            Err(Request::Wait(None) | Request::Read { .. })
+        ));
+    }
+    assert!(gone(&look(&mut d, end, ReadFeedback::Pending)));
+    assert_eq!(d.conn.state(), State::Closed);
+    let t = &mut Attempts::default();
+    assert!(matches!(receive(&mut d, end, t), Ok(Err(Error::Closed))));
+}
+
+/// The time of a message is no time of the last words, which can come in any pieces.
+#[test]
+fn a_slow_close_is_no_overdue_message_once_the_output_is_lost() {
+    let keepalive = crate::Keepalive::new().with_message_timeout(MS * 100);
+    for cuts in [&[2, 4, 6][..], &[2, 6], &[1, 2, 3, 4, 5, 6]] {
+        let mut d = broken_on(Connection::server().with_keepalive(keepalive));
+        let (mut now, mut from) = (NOW, 0);
+        for &to in cuts {
+            let t = &mut Attempts::default();
+            assert!(matches!(receive(&mut d, now, t), Err(Request::Read { .. })));
+            assert_eq!(d.conn.feed(&CLOSE[from..to]), to - from);
+            d.read(now, t, false, ReadFeedback::Bytes(to - from));
+            if to == CLOSE.len() {
+                assert_eq!(
+                    receive(&mut d, now, t).unwrap().unwrap(),
+                    Message::Close(None)
+                );
+                assert!(gone(&receive(&mut d, now, t)));
+            } else {
+                assert!(
+                    matches!(receive(&mut d, now, t), Err(Request::Read { .. })),
+                    "{cuts:?}"
+                );
             }
+            (now, from) = (now + MS * 150, to);
         }
+    }
+}
+
+/// Looks that say nothing are only counted once the time is over.
+#[test]
+fn a_stream_that_never_says_ends_too() {
+    for cut in [false, true] {
+        let mut d = broken();
+        let mut looks = 0;
+        let mut now = NOW;
+        loop {
+            let t = &mut Attempts::default();
+            let step = receive(&mut d, now, t);
+            if gone(&step) {
+                break;
+            }
+            assert!(matches!(step, Err(Request::Read { .. })));
+            let feedback = if cut {
+                ReadFeedback::Failed(io::ErrorKind::Interrupted.into())
+            } else {
+                ReadFeedback::Yielded
+            };
+            d.read(now, t, false, feedback);
+            looks += 1;
+            if looks == 500 {
+                now = ANSWER;
+            }
+            assert!(looks < 1000);
+        }
+        assert_eq!(looks, 500 + TURN);
+    }
+}
+
+#[test]
+fn a_blocking_read_waits_for_an_answer_only_if_it_ends_in_time() {
+    let t = &mut Attempts::blocking();
+    assert!(gone(&receive(&mut broken(), NOW, t)));
+
+    let mut d = broken();
+    t.bounded = true;
+    assert!(matches!(receive(&mut d, NOW, t), Err(Request::Read { .. })));
+    assert_eq!(d.limit(NOW, t, false), Some((Millis(1000), false)));
+    let nothing = || io::Error::from(io::ErrorKind::WouldBlock);
+    // Too early, by another clock.
+    d.read(ANSWER - MS, t, false, ReadFeedback::Due(nothing()));
+    assert!(matches!(
+        receive(&mut d, ANSWER - MS, t),
+        Err(Request::Read { .. })
+    ));
+    // The stream's own timeout is the caller's.
+    d.read(ANSWER - MS, t, false, ReadFeedback::Timeout(nothing()));
+    assert!(matches!(receive(&mut d, ANSWER - MS, t), Ok(Err(e)) if e.is_timeout()));
+    assert!(matches!(
+        receive(&mut d, ANSWER - MS, t),
+        Err(Request::Read { .. })
+    ));
+    d.read(ANSWER, t, false, ReadFeedback::Due(nothing()));
+    assert!(gone(&receive(&mut d, ANSWER, t)));
+}
+
+#[test]
+fn whoever_only_ends_the_connection_looks_for_no_answer() {
+    for blocking in [false, true] {
         let t = &mut Attempts {
             blocking,
+            bounded: true,
+            // What a pollable stream says of its end, which is tried all the same.
+            shutdown: Some(Poll::Ready(Ok(()))),
             ..Attempts::default()
         };
-        if !blocking {
-            assert!(matches!(receive(&mut d, NOW, t), Err(Request::Read { .. })));
-            d.read(NOW, t, false, ReadFeedback::Pending);
-        }
-        assert!(
-            matches!(receive(&mut d, NOW, t), Ok(Err(Error::Io(e))) if e.kind() == io::ErrorKind::BrokenPipe)
-        );
-        assert_eq!(d.conn.state(), State::Closed);
-        assert!(matches!(receive(&mut d, NOW, t), Ok(Err(Error::Closed))));
+        let ended = broken().finish(NOW, t).unwrap();
+        assert!(matches!(ended, Err(Error::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe));
     }
+}
+
+/// The sender still hears of the write.
+#[test]
+fn an_alert_explains_a_failed_write() {
+    let mut d = broken();
+    let t = &mut Attempts::default();
+    assert!(matches!(receive(&mut d, NOW, t), Err(Request::Read { .. })));
+    #[derive(Debug)]
+    struct Alert(&'static straumr_base::SaidByPeer);
+    impl std::fmt::Display for Alert {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an alert")
+        }
+    }
+    impl std::error::Error for Alert {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(self.0)
+        }
+    }
+    let alert = io::Error::new(
+        io::ErrorKind::InvalidData,
+        Alert(straumr_base::SaidByPeer::by::<Alert>()),
+    );
+    d.read(NOW, t, false, ReadFeedback::Failed(alert));
+    let told = receive(&mut d, NOW, t).unwrap().unwrap_err();
+    assert!(matches!(told, Error::Io(e) if e.to_string() == "an alert"));
+    assert!(matches!(d.sendable(NOW), Err(Error::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe));
+}
+
+/// It is a failed write from there on, but what was read with it is told first.
+#[test]
+fn a_loss_that_a_read_finds_is_a_failed_write() {
+    let mut d = Driver::new(Connection::server(), &[]);
+    let t = &mut Attempts::default();
+    assert!(matches!(receive(&mut d, NOW, t), Err(Request::Read { .. })));
+    d.lost(NOW, t, io::ErrorKind::BrokenPipe.into());
+    assert_eq!(d.conn.feed(&[0x81, 0x80, 0, 0, 0, 0]), 6);
+    d.read(NOW, t, false, ReadFeedback::Bytes(6));
+    assert!(d.sendable(NOW).is_err());
+    assert_eq!(receive(&mut d, NOW, t).unwrap().unwrap(), Message::text(""));
+    d.lost(NOW, t, io::ErrorKind::ConnectionReset.into());
+    assert!(matches!(receive(&mut d, NOW, t), Err(Request::Read { .. })));
+    d.read(ANSWER, t, false, ReadFeedback::Pending);
+    assert!(gone(&receive(&mut d, ANSWER, t)));
 }
 
 #[test]

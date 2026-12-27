@@ -125,8 +125,14 @@
 //! Messages leave in order. A Close queued behind data that the peer does
 //! not read may never leave, and the deadline ends the wait for it.
 //!
-//! A stream that cannot be written is not read again, since that could wait
-//! for ever: what was already received is delivered, then the failure.
+//! A stream that cannot be written may still hold what the peer said, and why it left, or that can
+//! be on its way. So [`read`](WebSocket::read) goes on for up to a second from the first time that it
+//! needs input after that, and never past the close timeout, with everything that comes. Then it
+//! gives the failure. That takes a stream which keeps to the time: any that [`accept`], [`connect`]
+//! or `dial` was given, and any other [`BoundedIo`] after
+//! [`with_bounded_reads`](WebSocket::with_bounded_reads). Any other stream is not read again, since
+//! that could wait for ever: what was already received is delivered, then the failure.
+//! [`finish`](WebSocket::finish) and `shutdown` do not wait for an answer.
 //!
 //! ## Replies
 //!
@@ -146,8 +152,8 @@ use std::{
 
 use straumr_time::sockets::PACE;
 use straumr_time::{
-    Bound, Clock, Deadline, Exchanged, Operation, Step as Next, SystemClock, exchange,
-    without_waiting,
+    Bound, BoundedIo, Clock, Deadline, Exchanged, Operation, Step as Next, SystemClock, exchange,
+    read_past_loss, read_until_loss, without_waiting,
 };
 pub use straumr_time::{Socket, TimedSocket};
 
@@ -183,7 +189,7 @@ pub use handshake::{
     note = "for a `straumr_tls::TlsStream` turn on the feature `tls` of straumr-ws",
     note = "a client can open a WebSocket over any other stream with `connect_over`"
 )]
-pub trait Punctual: Read + Write + Sealed {}
+pub trait Punctual: BoundedIo + Sealed {}
 pub(crate) use sealed::Sealed;
 mod sealed {
     use super::{Read, Socket, TimedSocket, io};
@@ -241,6 +247,9 @@ pub struct WebSocket<S> {
     driver: Driver,
     start: Instant,
     clock: Arc<dyn Clock>,
+    /// Asks the stream whether a read of it ends in time. Without this it is taken to wait for
+    /// ever.
+    bounded: Option<fn(&S) -> bool>,
 }
 
 /// The reads and the writes of one call.
@@ -299,13 +308,46 @@ impl<S: Read + Write> WebSocket<S> {
         Self {
             stream,
             driver: Driver::new(connection, leftover),
-            start: clock.now(),
+            start: straumr_time::now(clock.as_ref()),
             clock,
+            bounded: None,
         }
     }
 
+    /// Has [`read`](Self::read) wait a second for what the peer still says once the stream can send
+    /// nothing any more: see [The end](self#the-end). [`accept`], [`connect`] and `dial` turn it on
+    /// by themselves. It is for a stream that was upgraded elsewhere, such as those of
+    /// `straumr-server`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::net::{TcpListener, TcpStream};
+    /// use straumr_ws::{Connection, blocking::{TimedSocket, WebSocket}};
+    ///
+    /// # let listener = TcpListener::bind("127.0.0.1:0")?;
+    /// # let _peer = TcpStream::connect(listener.local_addr()?)?;
+    /// let stream = TimedSocket::new(listener.accept()?.0)?;
+    /// let ws = WebSocket::from_upgraded(stream, &[], Connection::server()).with_bounded_reads();
+    /// # assert!(ws.connection().is_open());
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    #[must_use]
+    pub fn with_bounded_reads(mut self) -> Self
+    where
+        S: BoundedIo,
+    {
+        self.bounded = Some(S::bounded);
+        self
+    }
+
+    /// Asked each time, since the stream can change, also by way of [`get_mut`](Self::get_mut).
+    fn is_bounded(&self) -> bool {
+        self.bounded.is_some_and(|bounded| bounded(&self.stream))
+    }
+
     fn elapsed(&self) -> Duration {
-        crate::ending::elapsed(self.start, self.clock.now())
+        crate::ending::elapsed(self.start, straumr_time::now(self.clock.as_ref()))
     }
 
     fn pump<T>(
@@ -328,6 +370,7 @@ impl<S: Read + Write> WebSocket<S> {
         let mut calls = Operations::default();
         loop {
             let now = self.elapsed();
+            turn.bounded = self.is_bounded();
             match step(&mut self.driver, now, turn) {
                 Ok(result) => return result,
                 Err(Request::Write) => {
@@ -346,7 +389,7 @@ impl<S: Read + Write> WebSocket<S> {
                     discard: false,
                 }) => {
                     let bound = self.bound(&mut calls, turn, now, false);
-                    let result = calls.read.within(bound, || self.take_in(max));
+                    let result = calls.read.within(bound, || self.take_in(turn, max));
                     let result = self.unless_due(&mut calls, result);
                     self.heard(turn, max.is_some(), result)?;
                 }
@@ -445,32 +488,51 @@ impl<S: Read + Write> WebSocket<S> {
         result
     }
 
-    /// Tells the time of a timer from a timeout of the stream.
+    /// Tells the time of a timer from a timeout of the stream, and has the next read go on with that
+    /// if this one was not over.
     fn unless_due(&self, calls: &mut Operations, read: ReadFeedback) -> ReadFeedback {
         match read {
             ReadFeedback::Timeout(error) if calls.read.cut(&error) => {
                 calls.early = self.too_early(calls);
                 ReadFeedback::Due(error)
             }
+            ReadFeedback::News(error) => {
+                calls.read.cut(&error);
+                ReadFeedback::News(error)
+            }
             read => read,
         }
     }
 
-    /// One read of the stream.
-    fn take_in(&mut self, max: Option<usize>) -> ReadFeedback {
+    /// One read of the stream. What it says of the output is seen to here, before anybody can
+    /// take the read for silence.
+    fn take_in(&mut self, turn: &mut Attempts, max: Option<usize>) -> ReadFeedback {
+        let bounded = self.is_bounded();
+        let known = self.driver.write_failure().is_some();
         let buf = self.driver.conn.read_buf();
         if buf.is_empty() {
             // Poll the engine for the pending allocation error before any I/O.
             return ReadFeedback::Bytes(0);
         }
         let size = max.map_or(buf.len(), |limit| limit.min(buf.len()));
-        let read = ReadFeedback::of(self.stream.read(&mut buf[..size]));
+        let mut read = || self.stream.read(&mut buf[..size]);
+        let (read, loss) = match (bounded, known) {
+            (false, _) => (read(), None),
+            (true, false) => read_until_loss(read),
+            (true, true) => read_past_loss(read),
+        };
+        let read = ReadFeedback::of(read);
         match read {
             ReadFeedback::Bytes(n) => self.driver.conn.commit(n),
             ReadFeedback::Timeout(_) | ReadFeedback::Recalled(_) => {
                 self.driver.conn.release_buffers();
             }
             _ => {}
+        }
+        let failed =
+            matches!(&read, ReadFeedback::Failed(e) if e.kind() != io::ErrorKind::Interrupted);
+        if let Some(loss) = loss.filter(|_| !failed) {
+            self.driver.lost(self.elapsed(), turn, loss);
         }
         read
     }
@@ -500,7 +562,7 @@ impl<S: Read + Write> WebSocket<S> {
             Exchanged::Unable => {
                 turn.write_timeout = Some(no_room);
                 let bound = self.bound(calls, turn, now, false);
-                let read = calls.read.within(bound, || self.take_in(None));
+                let read = calls.read.within(bound, || self.take_in(turn, None));
                 let read = self.unless_due(calls, read);
                 if matches!(read, ReadFeedback::Due(_)) {
                     // The output has its next turn, whose time may be what is over.
@@ -550,7 +612,15 @@ impl<S: Read + Write> WebSocket<S> {
             }
         }
         turn.asked = now;
-        match self.take_in(None) {
+        let read = self.take_in(turn, None);
+        if matches!(read, ReadFeedback::Timeout(_) | ReadFeedback::News(_))
+            && self.driver.write_failure().is_some()
+        {
+            // It has just come out that there is nothing more to send. The read for the rest is
+            // one of its own, with the time that there is for that.
+            return Next::Done(None);
+        }
+        match read {
             ReadFeedback::Timeout(_) if moved => Next::Again,
             ReadFeedback::Timeout(_) => Next::Blocked,
             ReadFeedback::Failed(e) if e.kind() == io::ErrorKind::Interrupted => {
@@ -806,10 +876,10 @@ impl<S: Read + Write> WebSocket<S> {
     /// ws.finish()?;
     /// # Ok::<(), straumr_ws::Error>(())
     /// ```
-    // No trait in place of `Read + Write` tells here which streams keep to the timers. A sealed
-    // one would shut out those that do and are not of this crate: the upgraded streams of
-    // straumr-server, a tunnel, and whatever wraps a `TimedSocket`. An open one would be a
-    // promise that nobody checks. What takes any stream says what that means for the time.
+    // This takes any stream, and says what that means for the time. A sealed trait in place of
+    // `Read + Write` would shut out those that keep to the timers and are not of this crate, and
+    // `BoundedIo` is a promise that nobody checks. It is asked for only where a stream that breaks
+    // it would be read in vain, see `with_bounded_reads`.
     pub fn finish(&mut self) -> Result<(), Error> {
         self.pump(&mut Attempts::blocking(), Driver::finish)
     }

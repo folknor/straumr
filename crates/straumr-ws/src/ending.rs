@@ -5,15 +5,15 @@
 
 use std::{io, sync::Arc, task::Poll, time::Duration};
 
-use straumr_time::over;
+use straumr_time::{LAST_ANSWER_TIME, is_news_of_loss, over};
 
 use crate::{
     close::CloseCode,
     conn::{Connection, Drain, GiveUp, Polled, State},
-    error::{Error, WsError, is_timeout},
+    error::{Error, WsError, is_timeout, said_by_peer},
     keepalive::Millis,
     message::Message,
-    tuning::SEARCH_READ,
+    tuning::{SEARCH_READ, TURN},
 };
 
 /// At the last representable instant all finite timers are due, even
@@ -90,6 +90,9 @@ pub(crate) enum ReadFeedback {
     /// The stream has ended the read for its caller to look up, and nothing is known of the
     /// peer. A pump returns it, and the driver never sees it.
     Recalled(io::Error),
+    /// A blocking read was given up to tell of a [loss](Driver::lost), and is made again. A pump
+    /// sees to what is left of the stream's timeout.
+    News(io::Error),
     /// A blocking read has found nothing by the time of a timer. That is the driver's
     /// to see to, and nothing to return.
     Due(io::Error),
@@ -108,6 +111,7 @@ impl ReadFeedback {
             Ok(0) => Self::Eof,
             Ok(n) => Self::Bytes(n),
             Err(e) if straumr_time::is_recalled(&e) => Self::Recalled(e),
+            Err(e) if is_news_of_loss(&e) => Self::News(e),
             Err(e) if is_timeout(&e) => Self::Timeout(e),
             Err(e) => Self::Failed(e),
         }
@@ -117,6 +121,10 @@ impl ReadFeedback {
 #[derive(Default)]
 pub(crate) struct Attempts {
     blocking: bool,
+    /// A blocking read ends by the time of a timer.
+    pub(crate) bounded: bool,
+    /// The call only ends the connection, and nobody gets what is read.
+    finishing: bool,
     /// An explicit blocking flush also flushes a clean stream.
     flush_stream: bool,
     pub(crate) write_pending: bool,
@@ -206,6 +214,10 @@ pub(crate) struct Driver {
     search: Ending,
     delivery: Delivery,
     abandoned: Option<Abandoned>,
+    /// Until when input is waited for once the output was lost.
+    answer_end: Option<Millis>,
+    /// Looks after that which were put off or interrupted.
+    unheard: usize,
     dirty: bool,
     /// This end's Close was written and flushed while the peer's was awaited.
     /// Only a Pong can follow it.
@@ -233,6 +245,8 @@ impl Driver {
             conn,
             delivery: Delivery::Reading,
             abandoned: None,
+            answer_end: None,
+            unheard: 0,
             dirty: false,
             close_out: false,
             read_done: false,
@@ -322,6 +336,80 @@ impl Driver {
         match &self.abandoned {
             Some(why @ (Abandoned::Write(_) | Abandoned::Stalled)) => Some(why.error()),
             _ => None,
+        }
+    }
+
+    /// The stream has found in a read that it can send nothing any more. That is a failed write.
+    /// It comes before what was read is parsed, and not beside a read that failed for good: that
+    /// knows the reason itself, or a better one.
+    pub(crate) fn lost(&mut self, now: Duration, turn: &mut Attempts, loss: io::Error) {
+        if self.abandoned.is_none() {
+            // budget: fixed: one error
+            self.abandon(now, turn, Abandoned::Write(Arc::new(over(loss))));
+        }
+    }
+
+    /// Whether no more input is waited for since the output was lost, though more is needed.
+    ///
+    /// The peer may have said why it left, or have sent messages, and that can still be on its
+    /// way. So whoever receives waits for it, [`LAST_ANSWER_TIME`] at most and never past the
+    /// close deadline. The time runs from the first look and not from the failure, which a
+    /// sender can have found long before, and nothing starts it over: a peer that says
+    /// something now and then would otherwise put off the word of the failure for ever. What is
+    /// there when it is over is still read, up to the first look that finds nothing.
+    ///
+    /// A call that only ends the connection has nobody to give an answer to. And a blocking
+    /// stream that keeps to no time could hold it for ever.
+    fn unanswered(&mut self, now: Duration, turn: &Attempts) -> bool {
+        if self.write_failure().is_none() {
+            return false;
+        }
+        if turn.finishing || turn.blocking && !turn.bounded {
+            return true;
+        }
+        self.answer_end.get_or_insert_with(|| {
+            // Rounded up, or a part of a millisecond would be missing.
+            let part = Duration::from_nanos(999_999);
+            Millis::from_duration(now.saturating_add(part)) + LAST_ANSWER_TIME
+        });
+        turn.quiet() && self.answer_due(now) || self.unheard >= TURN
+    }
+
+    fn answer_due(&self, now: Duration) -> bool {
+        self.answer_end
+            .is_some_and(|end| end <= Millis::from_duration(now))
+    }
+
+    /// A look was put off or cut short, so nobody knows whether there is input. It only counts
+    /// once there is no time left.
+    fn unheard(&mut self, now: Duration) {
+        self.unheard += usize::from(self.answer_due(now));
+    }
+
+    /// Whether the peer is still held to its times: that it says something, and gets a message
+    /// done. It is not once it cannot be told. What ends the connection then is the time for its
+    /// last words, however they are cut.
+    fn judges(&self) -> bool {
+        self.write_failure().is_none()
+    }
+
+    /// When there is something to do though nothing has come.
+    fn next_timer(&self) -> Option<Millis> {
+        if self.judges() {
+            self.conn.next_deadline()
+        } else {
+            [self.conn.close_deadline(), self.answer_end]
+                .into_iter()
+                .flatten()
+                .min()
+        }
+    }
+
+    fn check_progress(&mut self, now: Duration) -> Result<(), WsError> {
+        if self.judges() {
+            self.conn.check_progress(now)
+        } else {
+            Ok(())
         }
     }
 
@@ -458,7 +546,7 @@ impl Driver {
     ) -> Option<(Millis, bool)> {
         let close = self.conn.close_deadline();
         let timers = if !write || turn.receiving {
-            self.conn.next_deadline()
+            self.next_timer()
         } else {
             None
         };
@@ -498,7 +586,8 @@ impl Driver {
 
     fn give_up(&mut self, now: Duration, error: Error) {
         self.conn.start_ending(now);
-        let error = self.write_failure().unwrap_or(error);
+        let explains = matches!(&error, Error::Io(e) if said_by_peer(e));
+        let error = self.write_failure().filter(|_| !explains).unwrap_or(error);
         self.conn.give_up(match error {
             Error::Io(_) | Error::Protocol(WsError::WriteTimeout) => GiveUp::Transport,
             _ => GiveUp::CloseTimeout,
@@ -540,6 +629,7 @@ impl Driver {
             // be now: the process may have been stopped since, and what came
             // meanwhile lies there unread.
             ReadFeedback::Failed(e) if e.kind() == io::ErrorKind::Interrupted => {
+                self.unheard(now);
                 if turn.blocking {
                     self.silent(turn.asked);
                 }
@@ -575,13 +665,17 @@ impl Driver {
                 turn.read = Some(result);
             }
             #[cfg(any(feature = "tokio", test))]
-            ReadFeedback::Yielded => turn.read = Some(result),
+            ReadFeedback::Yielded => {
+                self.unheard(now);
+                turn.read = Some(result);
+            }
             ReadFeedback::Recalled(_) => unreachable!("the pump returns it"),
+            ReadFeedback::News(_) => {}
             ReadFeedback::Due(e) => {
                 self.silent(now);
                 // With nothing in `turn.read` the call goes on, in both directions. Past
-                // the close deadline it was the last look.
-                if self.watch(now) {
+                // the close deadline, or that of an answer, it was the last look.
+                if self.watch(now) || self.answer_due(now) {
                     turn.read = Some(ReadFeedback::Timeout(e));
                 }
             }
@@ -596,7 +690,7 @@ impl Driver {
     fn silent(&mut self, now: Duration) {
         if !matches!(self.delivery, Delivery::Ended(_))
             && !self.watch(now)
-            && self.write_failure().is_none()
+            && self.judges()
             && let Err(e) = self.conn.tick(now)
         {
             self.hold(now, Err(e));
@@ -631,7 +725,7 @@ impl Driver {
             // A yielding stream has arranged its own wake. Returning an
             // already due timer here could spend the whole search in one poll.
             return Request::Wait(if turn.quiet() {
-                self.conn.next_deadline()
+                self.next_timer()
             } else {
                 None
             });
@@ -668,7 +762,7 @@ impl Driver {
                 Ok(Polled::Message(message)) => {
                     // A caller-owned buffer has already changed. Return it
                     // immediately, even if the next message is overdue.
-                    if let Err(e) = self.conn.check_progress(now) {
+                    if let Err(e) = self.check_progress(now) {
                         self.hold(now, Err(e));
                     }
                     return Ok(Ok(message));
@@ -679,21 +773,19 @@ impl Driver {
                         // What was discarded may have been a Ping. Its
                         // answer would be a write past the deadline.
                         self.conn.withdraw_pong();
-                    } else if let Err(e) = self.conn.check_progress(now) {
+                    } else if let Err(e) = self.check_progress(now) {
                         self.hold(now, Err(e));
                     }
                 }
                 Ok(Polled::NeedInput) => {
                     let quiet = turn.quiet();
-                    if (late && (quiet || self.search.exhausted()))
-                        || ((turn.blocking || quiet) && self.write_failure().is_some())
-                    {
+                    if (late && (quiet || self.search.exhausted())) || self.unanswered(now, turn) {
                         self.give_up(now, WsError::CloseTimeout.into());
                         break;
                     }
                     if fresh
                         && !late
-                        && let Err(e) = self.conn.check_progress(now)
+                        && let Err(e) = self.check_progress(now)
                     {
                         self.hold(now, Err(e));
                         break;
@@ -816,6 +908,7 @@ impl Driver {
     /// [`Delivery::Ended`], for [`told`](Self::told). An error returned from here has
     /// settled nothing: the Close was refused, or a blocking stream timed out.
     fn handshake(&mut self, now: Duration, turn: &mut Attempts) -> Step<()> {
+        turn.finishing = true;
         if self.sendable(now).is_ok() {
             if let Err(e) = self.conn.close(CloseCode::NORMAL, "") {
                 return Ok(Err(Error::refused(e)));

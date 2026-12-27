@@ -359,8 +359,6 @@ impl Dialer {
     async fn establish(&self, opening: Opening) -> Result<Opened, DialError> {
         let Opening { target, client } = opening;
         let deadline = target.deadline.clone();
-        #[cfg(feature = "tokio")]
-        let driver = target.driver;
         let Transport {
             // Declared before the stream, so that it is dropped after it. The route can hold the
             // turn to try a password at a proxy, and nothing may go out once another has that.
@@ -373,9 +371,7 @@ impl Dialer {
             io: Some(io),
             request_unflushed: false,
             failed: false,
-            deadline: &deadline,
-            #[cfg(feature = "tokio")]
-            driver,
+            deadline: deadline.clone(),
         };
         if !matches!(route, TransportRoute::Origin(Protocol::Http1)) {
             return Err(DialError::Connector(HttpError::with_source(
@@ -440,18 +436,16 @@ struct Opening {
 /// close can send that, and it can hold a password. Nor is there one after a failure, also
 /// where the server's refusal was found behind that. What TLS itself still owes, such as the
 /// answer to a key update, may go out.
-struct DialIo<'a> {
+struct DialIo {
     /// Taken only by what consumes this.
     io: Option<Box<dyn Duplex>>,
     /// From the first attempt to write until a flush has succeeded.
     request_unflushed: bool,
     failed: bool,
-    deadline: &'a Cutoff,
-    #[cfg(feature = "tokio")]
-    driver: Driver,
+    deadline: Cutoff,
 }
 
-impl DialIo<'_> {
+impl DialIo {
     /// For the user of the connection, who decides about its end from now on.
     fn into_inner(mut self) -> Box<dyn Duplex> {
         self.io.take().expect("only a consumed stream is taken")
@@ -470,7 +464,7 @@ impl DialIo<'_> {
     }
 }
 
-impl Drop for DialIo<'_> {
+impl Drop for DialIo {
     fn drop(&mut self) {
         let Some(mut io) = self.io.take() else {
             return;
@@ -540,7 +534,7 @@ impl std::task::Wake for Slot {
     }
 }
 
-impl OpeningIo for DialIo<'_> {
+impl OpeningIo for DialIo {
     fn poll_read(&mut self, cx: &mut Context<'_>, chunk: &mut [u8]) -> Poll<io::Result<usize>> {
         self.call(|io| io.poll_read(cx, chunk))
     }
@@ -559,12 +553,16 @@ impl OpeningIo for DialIo<'_> {
     }
 
     fn cutoff(&self) -> Option<&Cutoff> {
-        Some(self.deadline)
+        Some(&self.deadline)
     }
 
-    #[cfg(feature = "tokio")]
-    fn on_tokio(&self) -> bool {
-        self.driver == Driver::Tokio
+    fn lost(&mut self) {
+        self.failed = true;
+    }
+
+    fn cap(&mut self, time: Duration) -> Option<Cutoff> {
+        self.deadline = self.deadline.within(time);
+        Some(self.deadline.clone())
     }
 }
 

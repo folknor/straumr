@@ -6,7 +6,7 @@
 use alloc::sync::Arc;
 
 use super::CertificateVerifier;
-use super::config::ConfigError;
+use super::config::{CertificateMessageLimit, ConfigError};
 use super::pki::RootCertStore;
 
 /// How a client decides whether a server is the one it asked for.
@@ -220,6 +220,7 @@ impl core::fmt::Debug for Trust {
 pub struct ClientAuth {
     pub(crate) roots: RootCertStore,
     pub(crate) required: bool,
+    pub(crate) certificate_message: CertificateMessageLimit,
 }
 
 impl ClientAuth {
@@ -233,7 +234,18 @@ impl ClientAuth {
         Ok(Self {
             roots: anchored(roots)?,
             required,
+            certificate_message: CertificateMessageLimit::DEFAULT,
         })
+    }
+
+    /// How long the Certificate message of a client may be, as
+    /// [`ClientConfigBuilder::max_certificate_message`](super::ClientConfigBuilder::max_certificate_message)
+    /// says for that of a server. Until it has sent one, nobody knows who the client is, so
+    /// each connection that is accepted can make the server keep that much.
+    #[must_use = "it returns the changed policy"]
+    pub fn max_certificate_message(mut self, limit: CertificateMessageLimit) -> Self {
+        self.certificate_message = limit;
+        self
     }
 }
 

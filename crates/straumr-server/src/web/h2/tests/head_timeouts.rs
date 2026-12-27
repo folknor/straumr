@@ -56,6 +56,120 @@ fn a_partial_head_has_its_own_deadline_across_other_replies() {
     assert_eq!(conn.heads(&mut link, later), deadline(later));
 }
 
+/// Somebody else could have the place of a connection that is idle, if only for a moment. The
+/// next request comes as the last reply goes out, in whichever turn that is.
+#[test]
+fn a_connection_whose_next_head_has_begun_is_not_idle_in_between() {
+    let app = App::default();
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let mut client = ClientConn::new(crate::h2::conn::Config::default());
+    client.send_request(&parts(Method::GET), true).unwrap();
+    let first = said(&mut client);
+    client.send_request(&parts(Method::GET), true).unwrap();
+    let next = said(&mut client);
+    let (last, most) = next.split_last().unwrap();
+    for round in 0..ROUNDS {
+        for (then, expected) in [
+            (most, ["busy", "resume"]),
+            // Idle after the second.
+            (&next[..], ["busy", "idle"]),
+            // No request at all.
+            (&PING[..], ["busy", "idle"]),
+        ] {
+            let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
+            conn.round = round;
+            let mut link = Script::open();
+            link.give(&first[..]);
+            link.give(then);
+            assert!(run(&mut conn, &mut link).is_pending());
+            assert_eq!(link.told, expected, "{round}");
+            if then == most {
+                link.give(&[*last][..]);
+                assert!(run(&mut conn, &mut link).is_pending());
+                assert_eq!(link.told, ["busy", "resume", "busy", "idle"], "{round}");
+            }
+        }
+    }
+}
+
+/// It gives way to others after so many turns, and is not idle any more by then. The last of
+/// them need not be one that looks at the times.
+#[test]
+fn an_idle_connection_takes_its_place_back_as_soon_as_a_head_begins() {
+    let app = App::default();
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let mut client = ClientConn::new(crate::h2::conn::Config::default());
+    client.send_request(&parts(Method::GET), true).unwrap();
+    let first = said(&mut client);
+    client.send_request(&parts(Method::GET), true).unwrap();
+    let next = said(&mut client);
+    for round in 0..ROUNDS {
+        let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
+        let mut link = Script::open();
+        link.give(&first[..]);
+        assert!(run(&mut conn, &mut link).is_pending());
+        assert_eq!(link.told, ["busy", "idle"]);
+
+        conn.round = round;
+        for _ in 1..ROUNDS {
+            let again = io::ErrorKind::Interrupted.into();
+            link.reads.push_back(Err(again));
+        }
+        link.give(&next[..next.len() - 1]);
+        assert!(run(&mut conn, &mut link).is_pending());
+        assert!(link.reads.is_empty());
+        assert_eq!(link.told, ["busy", "idle", "resume"], "{round}");
+    }
+}
+
+/// A block of fields need not come to a request. The one behind it has a time of its own, and the
+/// place is told once. If there is none, the connection has been idle all along.
+#[test]
+fn a_block_that_was_no_request_leaves_the_place_as_it_was() {
+    let app = App::default();
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let cfg = clocked();
+    for more in [false, true] {
+        let mut conn = conn(&app, cfg.clone(), &info, &threads, hand::now());
+        let mut link = Script::open();
+        let mut client = ClientConn::new(crate::h2::conn::Config::default());
+        let stream = client.send_request(&parts(Method::POST), false).unwrap();
+        link.give(said(&mut client));
+        // It has its answer, and nobody waits for the rest of it.
+        assert!(run(&mut conn, &mut link).is_pending());
+        assert_eq!(link.told, ["busy", "idle"]);
+        let since = hand::now();
+        let deadline = |start| Deadline::after(start, cfg.exchange.head_timeouts.head);
+
+        client.send_trailers(stream, &[]).unwrap();
+        // Empty trailers are a frame header alone.
+        let mut begun = said(&mut client);
+        let mut rest = begun.split_off(8);
+        assert_eq!(rest.len(), 1);
+        let first = later(Duration::from_millis(100));
+        link.give(begun);
+        assert!(run(&mut conn, &mut link).is_pending());
+        assert_eq!(link.told, ["busy", "idle", "resume"]);
+        assert_eq!(conn.head_deadline(), deadline(first));
+
+        let second = later(Duration::from_millis(100));
+        if more {
+            client.send_request(&parts(Method::GET), true).unwrap();
+            let next = said(&mut client);
+            rest.extend_from_slice(&next[..next.len() - 1]);
+        }
+        link.give(rest);
+        assert!(run(&mut conn, &mut link).is_pending());
+        if more {
+            assert_eq!(link.told, ["busy", "idle", "resume"]);
+            assert_eq!(conn.head_deadline(), deadline(second));
+        } else {
+            assert_eq!(link.told, ["busy", "idle", "resume", "idle"]);
+            assert_eq!(link.idle, [since, since]);
+        }
+    }
+}
+
 /// Trailers that are refused have been received as well.
 #[test]
 fn refused_trailers_leave_the_next_head_its_time() {

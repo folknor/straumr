@@ -8,10 +8,13 @@
 #![cfg(feature = "tokio")]
 
 use std::{
+    future::poll_fn,
+    pin::pin,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
+    task::Poll,
     time::Duration,
 };
 
@@ -24,7 +27,7 @@ use tokio::{
     sync::broadcast,
 };
 
-use straumr_test_support::Heap;
+use straumr_test_support::{Heap, paused};
 
 #[global_allocator]
 static GLOBAL: Heap = Heap::new();
@@ -43,12 +46,6 @@ async fn warm(a: &mut DuplexStream, b: &mut DuplexStream) {
     let _ = b.read_exact(&mut got).await.unwrap();
     b.write_all(&HI).await.unwrap();
     let _ = a.read_exact(&mut got).await.unwrap();
-}
-
-/// Lets every woken task run until it waits again: the time is paused, and goes on
-/// only then.
-async fn settle() {
-    tokio::time::sleep(Duration::from_millis(300)).await;
 }
 
 /// A masked "hi", and its echo.
@@ -110,7 +107,7 @@ async fn test_ten_thousand_idle_connections() {
         let _ = peer.read_exact(&mut echo).await.unwrap();
         assert_eq!(echo, [0x81, 2, b'h', b'i']);
     }
-    settle().await;
+    paused::settle().await;
     let idle = (heap() - before) / CONNECTIONS;
     println!("heap per idle connection: {idle} bytes, task included ({size} before tokio's part)");
     let (a, _b) = duplex(64);
@@ -126,7 +123,7 @@ async fn test_ten_thousand_idle_connections() {
 
     // Idle means idle: nothing is polled, nothing allocated.
     let allocations = GLOBAL.allocations();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    paused::pass(Duration::from_millis(200)).await;
     let idle_allocations = GLOBAL.allocations() - allocations;
     assert!(idle_allocations < 10, "{idle_allocations} while idle");
 
@@ -138,7 +135,7 @@ async fn test_ten_thousand_idle_connections() {
         let _ = peer.read_exact(&mut got).await.unwrap();
         assert_eq!(got, frame);
     }
-    settle().await;
+    paused::settle().await;
     let after = (heap() - before) / CONNECTIONS;
     println!("after a broadcast: {after} bytes");
     assert!(after <= idle + 256, "{after} bytes after a broadcast");
@@ -148,13 +145,13 @@ async fn test_ten_thousand_idle_connections() {
     for peer in &mut peers {
         peer.write_all(&HI[..5]).await.unwrap();
     }
-    settle().await;
+    paused::settle().await;
     let partial = (heap() - before) / CONNECTIONS;
     println!("with a partial frame: {partial} bytes");
     assert!(partial <= after + 4096 + 256, "{partial}");
 
     drop(peers);
-    settle().await;
+    paused::settle().await;
     assert_eq!(done.load(Ordering::SeqCst), CONNECTIONS);
 
     // The timer is there only with a keepalive, and the size of the halves.
@@ -167,7 +164,10 @@ async fn test_ten_thousand_idle_connections() {
             straumr_ws::NonZeroDuration::new(Duration::from_secs(30)).unwrap(),
         ));
     let (mut recv, _send) = WebSocket::from_upgraded(a, &[], conn).split();
-    drop(tokio::time::timeout(Duration::from_millis(1), first(&mut recv)).await);
+    // One poll, with the waker of this task: what is counted is the connection's.
+    let mut first = pin!(first(&mut recv));
+    let waits = poll_fn(|cx| Poll::Ready(first.as_mut().poll(cx).is_pending()));
+    assert!(waits.await);
     let with_timer = heap() - base - held;
     println!("split, with a keepalive: {with_timer} bytes");
     assert!(with_timer <= 1536, "{with_timer}");

@@ -212,16 +212,14 @@ fn a_goodbye_goes_on_for_a_moment_if_nobody_is_held_up() {
     assert!(came.lock().unwrap().take().unwrap().granted());
 }
 
-/// The proxy is asked once there is a request, which waits in the queue until then. All
-/// that can end that wait does so without its caller.
-#[test]
-fn a_request_waits_for_a_proxy_to_be_ready() {
-    #[derive(Default)]
-    struct Asked {
-        count: std::sync::atomic::AtomicUsize,
-        ready: AtomicBool,
-        waker: std::sync::Mutex<Option<Waker>>,
-    }
+#[derive(Default)]
+struct Asked {
+    count: std::sync::atomic::AtomicUsize,
+    ready: AtomicBool,
+    waker: std::sync::Mutex<Option<Waker>>,
+}
+/// A proxy that says when it is ready.
+fn hook(asked: &Arc<Asked>) -> Box<dyn ForwardProxy> {
     struct Hook(Arc<Asked>);
     impl ForwardProxy for Hook {
         fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<()> {
@@ -253,6 +251,32 @@ fn a_request_waits_for_a_proxy_to_be_ready() {
             Ok(())
         }
     }
+    Box::new(Hook(Arc::clone(asked)))
+}
+
+/// Another thread can queue it when the pump has just seen that there is none.
+#[test]
+fn a_request_that_comes_between_two_looks_waits_for_the_proxy_too() {
+    let asked = Arc::<Asked>::default();
+    let (mut w, first) = wired(|cfg, _| http1::H1Engine::new(cfg, Some(hook(&asked))));
+    let mut cx = Context::from_waker(Waker::noop());
+    let now = w.now;
+    let (ready, _) = w.work.session.poll_next(&mut cx);
+    let end = Deadline::after(now, Duration::from_secs(5));
+    let _call = w.queue(first, end, Body::empty());
+    let s = &mut w.work.session;
+    assert!(!s.begin_next(now, ready));
+    assert_eq!(s.poll_next(&mut cx), (false, end));
+    asked.ready.store(true, SeqCst);
+    assert_eq!(s.poll_next(&mut cx), (true, Deadline::NEVER));
+    assert!(s.begin_next(now, true));
+    assert_eq!(s.active.len(), 1);
+}
+
+/// The proxy is asked once there is a request, which waits in the queue until then. All
+/// that can end that wait does so without its caller.
+#[test]
+fn a_request_waits_for_a_proxy_to_be_ready() {
     #[derive(Clone, Copy, Debug)]
     enum Ends {
         Ready,
@@ -262,8 +286,7 @@ fn a_request_waits_for_a_proxy_to_be_ready() {
     }
     for ends in [Ends::Ready, Ends::Late, Ends::GivenUp, Ends::Closed] {
         let asked = Arc::<Asked>::default();
-        let hook = Box::new(Hook(Arc::clone(&asked)));
-        let (w, first) = wired(|cfg, _| http1::H1Engine::new(cfg, Some(hook)));
+        let (w, first) = wired(|cfg, _| http1::H1Engine::new(cfg, Some(hook(&asked))));
         let end = w.now + Duration::from_secs(5);
         let mut p = pump_of(w);
         p.run();

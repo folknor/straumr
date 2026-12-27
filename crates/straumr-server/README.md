@@ -473,8 +473,9 @@ It also hears what the server listens on, that the system cannot accept or wait 
 can again, which connections had to make room, that
 the server stops, and how many connections were left when it had drained. The `id` of a connection is
 unique in the process, whichever server it is from.
-The shutdown handle, or `admission_stats()` of the Tokio server, exposes
-`rejected`, `refused`, and `dropped_events`. Each event the server cannot send because
+`stats()` of the shutdown handle, or of the Tokio server, gives a `ServerStats` with
+`rejected`, `refused` and `dropped_events`, and with `connections`: how many are open now, and how many of
+those are idle. Each event the server cannot send because
 the channel is full or the receiver has been dropped adds one to `dropped_events`, and the
 diagnostics warn of a channel that is full. Settings that
 cannot be used are found before anybody is served, and `InvalidSetting::of` has the reason. Each error's

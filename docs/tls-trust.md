@@ -294,8 +294,10 @@ verifiers):
 
 - At most **64 certificates** in the chain.
 - At most **128 KiB** per certificate and **512 KiB** total across the pool.
-- In a TLS handshake, the entire `Certificate` handshake message must also fit
-  within the **128 KiB** handshake reassembly limit (see
+- In a TLS handshake, the entire `Certificate` message, with what is stapled in it, has at most
+  **128 KiB**. A chain that needs more, as one of large post-quantum certificates can, takes
+  `ClientConfigBuilder::max_certificate_message`, or at a server
+  `ClientAuth::max_certificate_message`. They go up to **512 KiB** (see
   [HANDSHAKE.md](../crates/straumr-tls/HANDSHAKE.md#limits)).
 
 Built-in path search limits (shared across all candidate branches; exhausting

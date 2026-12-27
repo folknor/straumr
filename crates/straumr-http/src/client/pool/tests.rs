@@ -1,6 +1,7 @@
 use super::*;
 use RoutePartition::{Path, Shared};
 use futures_lite::future::poll_once;
+use straumr_test_support::paused;
 
 fn key(host: &str) -> Arc<url::Origin> {
     Arc::new(Url::parse(&format!("https://{host}/")).unwrap().origin())
@@ -496,13 +497,13 @@ async fn callers_that_come_back_take_turns_with_those_that_wait() {
                         Checkout::Dialed(..) => panic!("nobody left one"),
                         Checkout::Dial(ticket) => {
                             assert!(given_up);
-                            tokio::time::sleep(Duration::from_millis(3)).await;
+                            paused::pass(Duration::from_millis(3)).await;
                             drop(ticket);
-                            tokio::time::sleep(Duration::from_millis(1)).await;
+                            paused::pass(Duration::from_millis(1)).await;
                             continue;
                         }
                     };
-                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    paused::pass(Duration::from_millis(1)).await;
                     done[i].fetch_add(1, SeqCst);
                     drop(place);
                 }
@@ -519,7 +520,7 @@ async fn callers_that_come_back_take_turns_with_those_that_wait() {
             }
             let turns = done.each_ref().map(|n| n.load(SeqCst));
             assert!(begun.elapsed() < Duration::from_secs(1), "{turns:?}");
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            paused::pass(Duration::from_millis(1)).await;
         }
         let turns = done.each_ref().map(|n| n.load(SeqCst));
         let most = turns.iter().max().unwrap();
@@ -623,7 +624,7 @@ async fn a_second_attempt_waits_only_for_connections_after_the_loss() {
             panic!()
         };
         tokio::spawn(async move { drop(before) });
-        tokio::time::sleep(OFFER_TIME / 2).await;
+        paused::pass(OFFER_TIME / 2).await;
         assert!(poll_once(&mut third).await.is_none());
         tokio::spawn(async move { drop(held) });
         assert!(matches!(third.await, Ok(Checkout::Reused(_))));

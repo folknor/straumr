@@ -57,8 +57,8 @@ fn client_discards_ephemeral_keys_after_server_hello() {
     client.read_tls(&server.write_tls());
     client.process_new_packets().unwrap();
     assert!(client.is_handshake_complete());
-    assert!(!client.holds_ephemeral_keys());
-    assert!(!client.holds_handshake_secrets());
+    assert!(!client.holds_ephemeral_keys() && !client.holds_key_schedule());
+    assert!(client.server_handshake_traffic_secret().is_none());
 }
 
 #[test]
@@ -335,7 +335,7 @@ fn tls12_finished_mismatch_is_decrypt_error() {
     let srng = crate::test_util::drbg(b"fin12-mismatch-s", b"nonce");
     let mut client = ClientConnection12::new(client_config, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection12::new(server_config, srng);
-    server.test_force_no_ems = true;
+    server.force_no_ems_for_test();
 
     let mut renamed = false;
     let result = pump12_with(&mut client, &mut server, |from_server, flight| {

@@ -1690,6 +1690,7 @@ dependencies = [
  "socket2",
  "straumr-diagnostics",
  "straumr-time",
+ "tokio",
 ]
 
 [[package]]

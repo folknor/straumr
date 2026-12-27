@@ -8,7 +8,7 @@ use straumr_base::{
     nothing_locked,
     panics::{let_go, waker_of},
 };
-use straumr_time::{Asked, Deadline, TransportWaits, Until, Watch, Way, ask};
+use straumr_time::{Asked, BoundedIo, Deadline, TransportWaits, Until, Watch, Way, ask};
 
 /// Opens a connection to a `ws://` or `wss://` URL and returns it ready
 /// to use, with the subprotocol the server selected.
@@ -67,7 +67,8 @@ pub fn dial(
         wakes: Arc::default(),
         room_awaited: false,
     };
-    let ws = WebSocket::from_upgraded_with_clock(stream, &[], opened.connection, opened.clock);
+    let ws = WebSocket::from_upgraded_with_clock(stream, &[], opened.connection, opened.clock)
+        .with_bounded_reads();
     Ok((ws, opened.protocol))
 }
 
@@ -162,7 +163,7 @@ struct Woken {
 
 impl Watch for Woken {
     fn now(&self) -> Instant {
-        self.clock.now()
+        straumr_time::now(self.clock.as_ref())
     }
 
     fn pause(&self, length: Duration) {
@@ -286,9 +287,12 @@ impl Stream {
         let io = &mut self.io;
         let poll = |cx: &mut Context<'_>| poll(Pin::new(&mut *io), cx);
         let done = match until {
-            None => attempt(&self.wakes, || false, poll).ok_or_else(|| self.waits.no_room()),
+            None => {
+                attempt(&self.wakes, || false, || None, poll).ok_or_else(|| self.waits.no_room())
+            }
             Some(until) => {
-                let done = wait(&self.wakes, &self.clock, until.end(), until.bar(), poll);
+                let (end, bar) = (until.end(), until.bar());
+                let done = wait(&self.wakes, &self.clock, end, bar, || None, poll);
                 done.ok_or_else(|| self.waits.no_room_by(&until))
             }
         };
@@ -314,9 +318,12 @@ impl Stream {
 ///
 /// A stream that was interrupted or gives up its turn has not said that there is nothing,
 /// so it is asked again. It says so itself, or only wakes whoever polls it.
+///
+/// `news` is asked behind each poll that gave nothing, for an error that is to end the call.
 fn attempt<T>(
     wakes: &Arc<Wakes>,
     barred: impl Fn() -> bool,
+    news: impl Fn() -> Option<io::Error>,
     mut poll: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,
 ) -> Option<io::Result<T>> {
     let waker = Waker::from(Arc::clone(wakes));
@@ -329,6 +336,7 @@ fn attempt<T>(
         let before = wakes.count();
         match ask(&mut cx, |cx| poll_stream(poll(cx), cx)) {
             Asked::Ready(done) => return Some(done),
+            _ if let Some(news) = news() => return Some(Err(news)),
             Asked::Nothing if wakes.count() == before => break,
             Asked::Nothing | Asked::PutOff => {}
         }
@@ -348,11 +356,13 @@ fn wait<T>(
     clock: &Arc<dyn Clock>,
     end: Deadline,
     bar: Deadline,
+    news: impl Fn() -> Option<io::Error>,
     mut poll: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,
 ) -> Option<io::Result<T>> {
     let mut alarm = Cutoff::after(Arc::clone(clock), Duration::MAX).alarm();
     alarm.set(end);
-    let passed = |end: Deadline| end != Deadline::NEVER && end.passed(clock.now());
+    let passed =
+        |end: Deadline| end != Deadline::NEVER && end.passed(straumr_time::now(clock.as_ref()));
     let done = future::block_on(poll_fn(|cx| {
         if passed(end) {
             return Poll::Ready(None);
@@ -363,11 +373,19 @@ fn wait<T>(
         if let Poll::Ready(done) = poll_stream(poll(cx), cx) {
             return Poll::Ready(Some(done));
         }
+        if let Some(news) = news() {
+            return Poll::Ready(Some(Err(news)));
+        }
         alarm.poll(cx).map(|()| None)
     }));
-    done.or_else(|| attempt(wakes, || passed(bar), poll))
+    done.or_else(|| attempt(wakes, || passed(bar), news, poll))
 }
 
+impl BoundedIo for Stream {
+    fn bounded(&self) -> bool {
+        true
+    }
+}
 impl Punctual for Stream {}
 impl Sealed for Stream {
     /// That of the socket too, which cannot be reached by itself.
@@ -388,8 +406,10 @@ impl io::Read for Stream {
         let io = &mut self.io;
         let poll = |cx: &mut Context<'_>| Pin::new(&mut *io).poll_read(cx, buf);
         let suspended = self.waits.suspended();
+        // TLS below stays pending when it finds that its output is lost, and says so beside that.
+        let news = || self.waits.news_of_loss(&until);
         let done = if suspended {
-            let done = attempt(&self.wakes, || false, poll);
+            let done = attempt(&self.wakes, || false, news, poll);
             if done.is_none() {
                 self.waits.no_input(&until, || {
                     // budget: fixed: two handles in a box
@@ -402,7 +422,8 @@ impl io::Read for Stream {
             done
         } else {
             // What has come by the end is found, whatever may be written then.
-            wait(&self.wakes, &self.clock, until.end(), Deadline::NEVER, poll)
+            let end = until.end();
+            wait(&self.wakes, &self.clock, end, Deadline::NEVER, news, poll)
         };
         done.unwrap_or_else(|| {
             Err(if suspended || until.bounded() {
@@ -575,6 +596,59 @@ fn a_read_that_was_put_off_is_no_silence_at_the_end() {
     }
 }
 
+/// TLS says that its output is lost, and goes on to wait. The read comes back with that once, and
+/// what is left of its timeout is there for the next one.
+#[test]
+fn a_loss_below_ends_one_read() {
+    use io::{ErrorKind, Read};
+    use straumr_time::{is_news_of_loss, read_past_loss, read_until_loss};
+    struct Lost(Arc<straumr_test_support::HandClock>);
+    impl AsyncRead for Lost {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            // Each look takes a while.
+            self.0.advance(Duration::from_secs(3));
+            straumr_time::say_loss(|| ErrorKind::BrokenPipe.into());
+            Poll::Pending
+        }
+    }
+    impl AsyncWrite for Lost {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(ErrorKind::BrokenPipe.into()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(ErrorKind::BrokenPipe.into()))
+        }
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    let hand = straumr_test_support::HandClock::new();
+    let start = hand.time();
+    let mut stream = stream(Lost(Arc::clone(&hand)));
+    stream.clock = hand.handle();
+    stream.read_timeout = Some(Duration::from_secs(5));
+    let mut read = straumr_time::Operation::default();
+    let (told, loss) = read.within(None, || read_until_loss(|| stream.read(&mut [0])));
+    let told = told.unwrap_err();
+    assert!(is_news_of_loss(&told));
+    assert_eq!(loss.unwrap().kind(), ErrorKind::BrokenPipe);
+    assert_eq!(hand.time() - start, Duration::from_secs(3));
+    assert!(read.cut(&told));
+    let (told, _) = read.within(None, || read_past_loss(|| stream.read(&mut [0])));
+    let told = told.unwrap_err();
+    assert!(!is_news_of_loss(&told) && crate::error::is_timeout(&told));
+    // The second look was over the end already, and the last one is made after it.
+    assert_eq!(hand.time() - start, Duration::from_secs(9));
+}
+
 /// The process can have been stopped behind a look that found nothing.
 #[test]
 fn what_came_by_the_end_is_found_there() {
@@ -582,14 +656,21 @@ fn what_came_by_the_end_is_found_there() {
     let clock = hand.handle();
     let end = Deadline::after(clock.now(), Duration::from_secs(1));
     let mut looks = 0;
-    let done = wait(&Arc::default(), &clock, end, Deadline::NEVER, |_| {
-        looks += 1;
-        if looks == 1 {
-            hand.advance(Duration::from_secs(1));
-            return Poll::Pending;
-        }
-        Poll::Ready(Ok(looks))
-    });
+    let done = wait(
+        &Arc::default(),
+        &clock,
+        end,
+        Deadline::NEVER,
+        || None,
+        |_| {
+            looks += 1;
+            if looks == 1 {
+                hand.advance(Duration::from_secs(1));
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(looks))
+        },
+    );
     assert_eq!(done.unwrap().unwrap(), 2);
 }
 
@@ -600,11 +681,18 @@ fn an_interrupted_write_is_not_made_again_past_the_bar() {
     let clock = hand.handle();
     let end = Deadline::after(clock.now(), Duration::from_secs(1));
     let mut calls = 0;
-    let done = wait(&Arc::default(), &clock, end, end, |_| {
-        calls += 1;
-        hand.advance(Duration::from_secs(1));
-        Poll::Ready(Err::<(), _>(io::ErrorKind::Interrupted.into()))
-    });
+    let done = wait(
+        &Arc::default(),
+        &clock,
+        end,
+        end,
+        || None,
+        |_| {
+            calls += 1;
+            hand.advance(Duration::from_secs(1));
+            Poll::Ready(Err::<(), _>(io::ErrorKind::Interrupted.into()))
+        },
+    );
     assert!(done.is_none());
     assert_eq!(calls, 1);
 }

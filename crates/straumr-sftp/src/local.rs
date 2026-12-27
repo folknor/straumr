@@ -462,17 +462,10 @@ mod tests {
                 }
             });
             // It has found the gate.
-            let begun = std::time::Instant::now();
-            while Arc::strong_count(&gate) == known {
-                assert!(
-                    begun.elapsed() < straumr_test_support::patience(),
-                    "no gate"
-                );
-                std::thread::yield_now();
-            }
+            straumr_test_support::eventually("the gate", || Arc::strong_count(&gate) != known);
             #[expect(
                 clippy::disallowed_methods,
-                reason = "give the file opener time to run on another thread"
+                reason = "nothing tells that the other thread waits at the gate"
             )]
             std::thread::sleep(Duration::from_millis(30));
             assert!(!other.is_finished());

@@ -523,7 +523,6 @@ impl OwnedRequestHead {
             return Err(UsageError::InvalidRequest(limits.over_header_bytes()));
         }
         let start = &old[..self.facts.info.start_line as usize + b"\r\n".len()];
-        // In one piece, so that no copy of a credential is left behind as it grows.
         let mut bytes = Vec::with_capacity(start.len() + section);
         bytes.extend_from_slice(start);
         for line in kept {
@@ -533,23 +532,15 @@ impl OwnedRequestHead {
             write_field(&mut bytes, name, value);
         }
         bytes.extend_from_slice(b"\r\n");
-        let read = parts::scan(&bytes, &limits).and_then(|(fields, start_line)| {
-            let info = interpret_request(&bytes, start_line, &fields, &limits)?;
-            Ok((fields, info))
-        });
-        // Nobody can wipe later what is not kept, whichever that is.
-        match read {
-            Ok((fields, info)) => {
-                erase(std::mem::replace(&mut self.block.bytes, bytes));
-                self.block.fields = fields;
-                self.facts = HeadFacts { info };
-                Ok(())
-            }
-            Err(error) => {
-                erase(bytes);
-                Err(UsageError::InvalidRequest(error))
-            }
-        }
+        let (fields, info) = parts::scan(&bytes, &limits)
+            .and_then(|(fields, start_line)| {
+                let info = interpret_request(&bytes, start_line, &fields, &limits)?;
+                Ok((fields, info))
+            })
+            .map_err(UsageError::InvalidRequest)?;
+        self.block = crate::headers::FieldBlock { bytes, fields };
+        self.facts = HeadFacts { info };
+        Ok(())
     }
 
     /// Rebuilds an owned head from copied parts ([`RequestHead::copy_into`]),
@@ -624,40 +615,6 @@ impl OwnedRequestHead {
     pub fn into_parts(self) -> (Vec<u8>, Vec<FieldSpan>, HeadFacts) {
         (self.block.bytes, self.block.fields, self.facts)
     }
-
-    /// Drops the head, zeroing its bytes first, including any spare
-    /// capacity (a vector reused through [`RequestHead::copy_into`] can
-    /// still hold an earlier, longer head there). A plain drop frees the
-    /// bytes as they are, so an `Authorization` or `Cookie` value lingers
-    /// in freed memory; call this where
-    /// [`ServerConn::set_wipe`](crate::ServerConn::set_wipe) is on. A clone
-    /// is a separate copy and needs its own `wipe`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_http_core::{ServerConn, ServerEvent};
-    ///
-    /// let mut conn = ServerConn::new();
-    /// conn.set_wipe(true);
-    /// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer s3cret\r\n\r\n");
-    /// let ServerEvent::Request(req) = conn.poll().unwrap() else { panic!() };
-    /// let head = req.to_owned();
-    /// assert_eq!(head.view().path(), "/");
-    /// head.wipe();
-    /// ```
-    pub fn wipe(self) {
-        erase(self.block.bytes);
-    }
-}
-
-/// Frees them with zeros in all of the allocation.
-fn erase(mut bytes: Vec<u8>) {
-    let capacity = bytes.capacity();
-    bytes.resize(capacity, 0);
-    crate::buffer::zero(&mut bytes);
-    #[cfg(all(test, feature = "client"))]
-    crate::wipe_growth::inspect(&bytes);
 }
 
 impl fmt::Debug for OwnedRequestHead {

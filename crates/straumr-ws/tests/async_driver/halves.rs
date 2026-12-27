@@ -28,14 +28,16 @@ async fn test_async_split_both_ways_through_a_small_pipe() {
         }
         drop(sender.await.unwrap());
         // Keep answering until the other end has all of it too.
-        drop(timeout(Duration::from_millis(50), recv.recv()).await);
+        drop(paused::within(Duration::from_millis(50), recv.recv()).await);
         got
     }
     let (a, b) = duplex(7);
     let (ar, aw) = client(a).split();
     let (br, bw) = server(b).split();
-    let both = async { tokio::join!(run(ar, aw), run(br, bw)) };
-    let (a, b) = timeout(Duration::from_secs(10), both)
+    // Each by its own wakes, or one would be polled with the other.
+    let (a, b) = (when_woken(run(ar, aw)), when_woken(run(br, bw)));
+    let both = async { tokio::join!(a, b) };
+    let (a, b) = paused::within(Duration::from_secs(10), both)
         .await
         .expect("a wakeup was lost");
     for got in [a, b] {
@@ -53,7 +55,7 @@ async fn test_async_reader_writing_a_pong_does_not_strand_the_sender() {
     let (stream, mut peer) = duplex(64);
     let (mut recv, mut send) = server(stream).split();
     let sender = tokio::spawn(async move { send.send("x".repeat(100_000)).await });
-    tokio::task::yield_now().await;
+    paused::settle().await;
     // The sender is parked on a full pipe. Now the reader takes over the
     // stream's write waker.
     peer.write_all(&client_frame(0x9, true, b"p"))
@@ -67,9 +69,9 @@ async fn test_async_reader_writing_a_pong_does_not_strand_the_sender() {
         // Dropped while the sender still waits.
         drop(recv);
     });
-    tokio::task::yield_now().await;
+    paused::settle().await;
     let mut all = vec![0; 100_000 + 10 + 3];
-    timeout(Duration::from_secs(5), peer.read_exact(&mut all))
+    paused::within(Duration::from_secs(5), peer.read_exact(&mut all))
         .await
         .expect("the sender sleeps on a writable stream")
         .unwrap();
@@ -99,22 +101,23 @@ impl Wake for Inline {
     }
 }
 
-#[tokio::test]
-async fn test_async_waker_that_polls_inline_does_not_deadlock() {
+#[test]
+fn test_async_waker_that_polls_inline_does_not_deadlock() {
     let stream = Eager::default();
     stream.set(|s| s.write_at_most = 3);
-    let ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server());
-    let (recv, mut send) = ws.split();
-    let inline = Arc::new(Inline {
-        half: Mutex::new(Some(recv)),
-        polls: AtomicUsize::new(0),
-    });
-    let done = std::thread::spawn(move || {
+    let io = stream.clone();
+    let polls = watched(patience(), move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .unwrap();
         runtime.block_on(async {
+            let ws = WebSocket::from_upgraded(io, &[], Connection::server());
+            let (recv, mut send) = ws.split();
+            let inline = Arc::new(Inline {
+                half: Mutex::new(Some(recv)),
+                polls: AtomicUsize::new(0),
+            });
             let waker = Waker::from(Arc::clone(&inline));
             // The receiving half registers the inline waker.
             let mut half = inline.half.lock().unwrap().take().unwrap();
@@ -126,17 +129,6 @@ async fn test_async_waker_that_polls_inline_does_not_deadlock() {
             inline.polls.load(Ordering::SeqCst)
         })
     });
-    let polls = tokio::task::spawn_blocking(move || {
-        for _ in 0..500 {
-            if done.is_finished() {
-                return done.join().unwrap();
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        panic!("deadlock");
-    })
-    .await
-    .unwrap();
     assert!(polls > 0);
     assert_eq!(stream.output(), server_frame(0x1, true, b"hello"));
 }
@@ -273,7 +265,7 @@ async fn test_async_a_contender_is_not_a_transport_wake() {
             .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(1)));
         let (mut recv, mut send) = WebSocket::from_upgraded(stream.clone(), &[], conn).split();
         assert!(once(pin!(recv.recv())).await.is_pending());
-        sleep(Duration::from_secs(2)).await;
+        paused::pass(Duration::from_secs(2)).await;
         let wakes = Arc::new(Count(AtomicUsize::new(0)));
         let waker = Waker::from(Arc::clone(&wakes));
         let back = Arc::new(Mutex::new(None));

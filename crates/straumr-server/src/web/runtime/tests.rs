@@ -1,4 +1,5 @@
 use super::*;
+use crate::StopSource;
 use {
     crate::clock::{hand, system},
     straumr_test_support::AskedClock,
@@ -15,7 +16,7 @@ fn every_setting_of_the_server_is_known() {
         admission: _,
         listener,
         worker_idle_timeout,
-        admission_stats: _,
+        counts: _,
         events: _,
     } = Server::new(App::default());
     assert_eq!(listener, 0);
@@ -90,6 +91,8 @@ struct Gone {
     stop: Option<StopSource>,
     /// It has not ended its input, and says nothing more.
     stays: bool,
+    /// The server has begun to end its output.
+    ends: Arc<Notify>,
 }
 impl AsyncRead for Gone {
     fn poll_read(
@@ -116,6 +119,7 @@ impl AsyncWrite for Gone {
         Poll::Ready(Ok(()))
     }
     fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.ends.notify_one();
         if let Some(stop) = &self.stop {
             stop.stop();
         }
@@ -170,6 +174,7 @@ async fn a_goodbye_that_fails_during_a_stop_is_no_failure() {
                 error: Some(error),
                 stop: stop.then_some(source),
                 stays: false,
+                ends: Arc::default(),
             };
             let (tx, events) = std::sync::mpsc::sync_channel(4);
             let sink = EventSink::new(tx);
@@ -202,6 +207,7 @@ async fn a_stop_excuses_what_goes_wrong_behind_the_goodbye() {
             error: None,
             stop: stop.then_some(source),
             stays: true,
+            ends: Arc::default(),
         };
         let mut config = Config::default();
         config.transport.linger_timeout = Duration::from_millis(20);
@@ -227,7 +233,7 @@ async fn a_reply_that_waits_for_its_end_is_not_over() {
     let (app, old) = unmeasured();
     let measured = b"GET /none HTTP/1.0\r\n\r\n";
     for (input, expected) in [(old, Phase::Response), (measured, Phase::Linger)] {
-        let place = Held::admit(Arc::default(), (1, 0), system());
+        let place = Held::alone((1, 0), system());
         let (mut phase, mut ended) = (Phase::Setup, None);
         let host = Host {
             total: Deadline::NEVER,
@@ -244,10 +250,21 @@ async fn a_reply_that_waits_for_its_end_is_not_over() {
             error: None,
             stop: None,
             stays: false,
+            ends: Arc::default(),
         };
+        let ends = Arc::clone(&stream.ends);
         let (info, cfg) = (ContextInfo::default(), Config::default());
         let serving = connection(stream, &app, &cfg, info, host);
-        assert!(timeout(Duration::from_millis(50), serving).await.is_err());
+        let waits_for_its_end = async {
+            tokio::select! {
+                biased;
+                _ = serving => panic!("it is over"),
+                () = ends.notified() => {}
+            }
+        };
+        timeout(straumr_test_support::patience(), waits_for_its_end)
+            .await
+            .unwrap();
         assert_eq!(phase, expected);
         assert_eq!(waits(phase), expected == Phase::Linger);
     }
@@ -273,6 +290,7 @@ async fn a_source_in_the_middle_of_an_event_is_polled_again_and_keeps_nobody() {
         error: None,
         stop: None,
         stays: true,
+        ends: Arc::default(),
     };
     let (info, sink) = (ContextInfo::default(), EventSink::default());
     let mut serving = std::pin::pin!(serve_connection(stream, &app, config, info, sink.into()));
@@ -694,7 +712,7 @@ async fn an_interruption_is_no_error_to_http2() {
         }
     }
     let info = ContextInfo::default();
-    let place = Held::admit(Arc::default(), (info.id, info.listener), system());
+    let place = Held::alone((info.id, info.listener), system());
     let socket = Socket {
         stream: Fickle(false),
         cfg: &Config::default(),
@@ -727,7 +745,7 @@ async fn an_interruption_is_no_error_to_http2() {
 #[tokio::test]
 async fn idle_buffers_expire_even_with_empty_lines_ready() {
     let info = ContextInfo::default();
-    let place = Held::admit(Arc::default(), (info.id, info.listener), system());
+    let place = Held::alone((info.id, info.listener), system());
     let mut socket = Socket {
         stream: tokio::io::join(&b"\r\n"[..], tokio::io::sink()),
         cfg: &Config::default(),
@@ -768,4 +786,176 @@ fn listener_settings_use_the_last_number() {
     server.validate(1).unwrap();
     server.admission.accept_retry = Duration::ZERO;
     assert_eq!(server.validate(1), Err(InvalidSetting::NoAcceptRetry));
+}
+
+/// A server with a handler that never ends, and no time for the drain. Its events come in this
+/// order, and the last only if somebody waits for the end.
+#[tokio::test]
+async fn a_server_says_that_it_has_drained_once_it_has_ended_everything() {
+    use crate::{BodyLimit, Method, Response};
+    for dropped in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+            .await
+            .unwrap();
+        let (enter, entered) = tokio::sync::oneshot::channel::<()>();
+        let enter = std::sync::Mutex::new(Some(enter));
+        let mut app = App::default();
+        app.route(Method::GET, "/", BodyLimit(0), move |_| {
+            enter.lock().unwrap().take().unwrap().send(()).unwrap();
+            std::future::pending::<Response>()
+        });
+        let (tx, events) = std::sync::mpsc::sync_channel(16);
+        let mut server = Server::new(app).with_events(tx);
+        server.admission.drain_timeout = Duration::ZERO;
+        let mut serving = Box::pin(server.tcp(listener, async { entered.await.unwrap() }));
+        let mut told = Vec::new();
+        let forced =
+            |event: &ListenerEvent| matches!(event, ListenerEvent::Stopping { forced: true });
+        let run = async {
+            loop {
+                let ended = poll_once(serving.as_mut()).await;
+                told.extend(events.try_iter());
+                if dropped && told.iter().any(forced) {
+                    // It has yet to hear of the task that it has aborted.
+                    assert!(ended.is_none());
+                    break;
+                }
+                if let Some(ended) = ended {
+                    ended.unwrap();
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        timeout(straumr_test_support::patience(), run)
+            .await
+            .unwrap();
+        drop(serving);
+        // The task has the channel for as long as it has something to tell.
+        let rest = async {
+            loop {
+                match events.try_recv() {
+                    Ok(event) => told.push(event),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => tokio::task::yield_now().await,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+        };
+        timeout(straumr_test_support::patience(), rest)
+            .await
+            .unwrap();
+        let told: Vec<_> = told
+            .iter()
+            .map(|event| match event {
+                ListenerEvent::Listening { .. } => "listening",
+                ListenerEvent::Stopping { forced: false } => "stopping",
+                ListenerEvent::Stopping { forced: true } => "forced",
+                ListenerEvent::Failure {
+                    phase: Phase::Handler,
+                    cause: crate::FailureCause::Cancelled(Cancelled::DrainExpired),
+                    ..
+                } => "failure",
+                ListenerEvent::Drained { survivors: 1 } => "drained",
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let all = ["listening", "stopping", "forced", "failure", "drained"];
+        assert_eq!(told, all[..if dropped { 4 } else { 5 }]);
+    }
+}
+
+/// The future that stops the server may wait for the stop as it is dropped, and the hook of the
+/// application may panic. That is no end of a drain.
+#[tokio::test]
+async fn what_the_application_gave_a_server_is_dropped_in_time() {
+    struct Bomb(Arc<std::sync::OnceLock<crate::StopToken>>, Arc<AtomicBool>);
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            let stopping = self.0.get().is_some_and(crate::StopToken::stopping);
+            self.1.store(stopping, Ordering::Relaxed);
+            panic!("test drop panic");
+        }
+    }
+    /// Is there once a request has come, unless it only looks on.
+    struct Shutdown {
+        stops: tokio::sync::mpsc::UnboundedReceiver<crate::StopToken>,
+        stop: Option<crate::StopToken>,
+        ready: Option<tokio::sync::oneshot::Sender<()>>,
+        ends: bool,
+        seen: Arc<AtomicBool>,
+    }
+    impl Future for Shutdown {
+        type Output = ();
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            if self.stop.is_none() {
+                self.stop = std::task::ready!(self.stops.poll_recv(cx));
+                self.ready.take().unwrap().send(()).unwrap();
+            }
+            if self.ends {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+    impl Drop for Shutdown {
+        fn drop(&mut self) {
+            let stopping = self.stop.as_ref().is_some_and(crate::StopToken::stopping);
+            self.seen.store(stopping, Ordering::Relaxed);
+        }
+    }
+    use crate::{BodyLimit, FinalStatus, Method, Response};
+    for cancelled in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let (tx, stops) = tokio::sync::mpsc::unbounded_channel();
+        let (stop, hook_saw) = <(Arc<std::sync::OnceLock<_>>, Arc<AtomicBool>)>::default();
+        let told = Arc::clone(&stop);
+        let mut app = App::default();
+        app.route(Method::GET, "/", BodyLimit(0), move |req| {
+            told.set(req.info.stop.clone()).unwrap();
+            tx.send(req.info.stop).unwrap();
+            async { Response::new(FinalStatus::OK) }
+        });
+        let seen = Arc::new(AtomicBool::new(false));
+        let (ready, is_ready) = tokio::sync::oneshot::channel();
+        let shutdown = Shutdown {
+            stops,
+            stop: None,
+            ready: Some(ready),
+            ends: !cancelled,
+            seen: Arc::clone(&seen),
+        };
+        let (tx, events) = std::sync::mpsc::sync_channel(16);
+        let server = Server::new(app).with_events(tx);
+        let bomb = Bomb(stop, Arc::clone(&hook_saw));
+        let serving = tokio::spawn(server.tcp_with(listener, shutdown, move |socket| {
+            let _bomb = &bomb;
+            async { Ok::<_, io::Error>(socket) }
+        }));
+        timeout(straumr_test_support::patience(), is_ready)
+            .await
+            .unwrap()
+            .unwrap();
+        if cancelled {
+            serving.abort();
+        }
+        let ended = timeout(straumr_test_support::patience(), serving);
+        assert!(ended.await.unwrap().is_err());
+        assert!(seen.load(Ordering::Relaxed) && hook_saw.load(Ordering::Relaxed));
+        let told: Vec<_> = events.try_iter().collect();
+        let drained = |event: &ListenerEvent| matches!(event, ListenerEvent::Drained { .. });
+        assert!(!told.iter().any(drained), "{told:?}");
+        let stops = |event: &ListenerEvent| matches!(event, ListenerEvent::Stopping { .. });
+        assert!(told.iter().any(stops), "{told:?}");
+    }
 }

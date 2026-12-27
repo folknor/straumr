@@ -644,8 +644,6 @@ fn what_a_peer_presented_is_reported_only_after_completion() {
                 Connection::server(&server_cfg.build().unwrap()),
             ];
             let mut first_error = None;
-            // An end held a certificate that it did not report yet.
-            let mut withheld = [false; 2];
             for flight in 0..5 {
                 let (from, to) = (flight % 2, (flight + 1) % 2);
                 drop(ends[from].drive());
@@ -675,15 +673,12 @@ fn what_a_peer_presented_is_reported_only_after_completion() {
                         response.filter(|_| done),
                         "{v:?}: {case}"
                     );
-                    withheld[to] |=
-                        !done && end.session.seen().negotiated().peer_certificates.is_some();
+                    // Not even its engine tells of one before.
+                    let report = end.session.seen().negotiated();
+                    assert_eq!(report.peer_certificates.is_some(), done, "{v:?}: {case}");
                 }
             }
             assert_eq!(first_error, refused, "{v:?}: {case}");
-            assert!(withheld[0], "{v:?}: {case}");
-            if case == "accepted" || case == "client's last record" {
-                assert!(withheld[1], "{v:?}: {case}");
-            }
             // Only a TLS 1.3 client is done before the server judges it.
             let server_refused = refused.is_some_and(|(end, _)| end == 1);
             assert_eq!(

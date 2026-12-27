@@ -434,6 +434,7 @@ fn an_idle_thread_ends_with_its_pool() {
         }
         drop(threads.reserve().unwrap());
         assert_eq!(threads.0.ids.load(Ordering::Relaxed), 1);
+        // real-time: a wait for so long that ends too early does so at once, most likely.
         assert!(seen.recv_timeout(Duration::from_millis(20)).is_err());
         drop(threads);
         assert_eq!(
@@ -451,6 +452,7 @@ fn a_reservation_given_back_starts_the_idle_time_again() {
     let since = threads.spare()[0].until.instant().unwrap();
     let reserved = threads.reserve().unwrap();
     let held = Duration::from_millis(20);
+    // real-time: that is what the pool goes by.
     std::thread::sleep(held);
     drop(reserved);
     assert_eq!(threads.0.ids.load(Ordering::Relaxed), 1);
@@ -461,6 +463,7 @@ fn a_reservation_given_back_starts_the_idle_time_again() {
 fn a_reserved_thread_outlives_its_idle_time_and_then_ends() {
     let threads = Threads::new(Duration::ZERO);
     let reserved = threads.reserve().unwrap();
+    // real-time: that is what the pool goes by. Nothing tells that the thread stays.
     std::thread::sleep(Duration::from_millis(20));
     assert!(threads.spare().is_empty());
     let (job, seen) = witness();

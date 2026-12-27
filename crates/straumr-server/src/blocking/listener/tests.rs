@@ -1,4 +1,5 @@
 use super::*;
+use crate::admission::Stop;
 
 #[test]
 fn wait_resource_pressure_and_listener_context() {
@@ -16,35 +17,6 @@ fn wait_resource_pressure_and_listener_context() {
     assert!(std::error::Error::source(payload).is_some());
 }
 
-#[cfg(all(test, target_os = "linux"))]
-#[test]
-fn linux_retries_pending_errors_and_resource_pressure() {
-    use rustix::io::Errno;
-    for errno in [
-        Errno::PERM,
-        Errno::INTR,
-        Errno::NFILE,
-        Errno::MFILE,
-        Errno::CONNABORTED,
-        Errno::CONNRESET,
-        Errno::PROTO,
-        Errno::NETDOWN,
-        Errno::NOPROTOOPT,
-        Errno::HOSTDOWN,
-        Errno::NONET,
-        Errno::HOSTUNREACH,
-        Errno::OPNOTSUPP,
-        Errno::NETUNREACH,
-        Errno::NOBUFS,
-        Errno::NOMEM,
-    ] {
-        assert!(retryable_accept(&errno.into()), "{errno}");
-    }
-    for errno in [Errno::BADF, Errno::INVAL, Errno::NOTSOCK] {
-        assert!(!retryable_accept(&errno.into()));
-    }
-}
-
 #[cfg(test)]
 use straumr_test_support::{AskedClock, HandClock, patience};
 
@@ -55,42 +27,41 @@ fn the_listener_never_calls_the_clock_under_the_registry_lock() {
         static HANDLE: std::cell::OnceCell<ShutdownHandle> = const { std::cell::OnceCell::new() };
     }
     let clock = AskedClock::new(|| {
-        HANDLE.with(|handle| assert!(handle.get().unwrap().0.state.try_lock().is_some()));
+        HANDLE.with(|handle| assert!(!handle.get().unwrap().0.is_locked()));
     });
     let stop = Events::default().stop;
     stop.configure(clock, crate::Admission::default());
     HANDLE.with(|handle| assert!(handle.set(stop.clone()).is_ok()));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let entry = Entry {
-        socket: Endpoint::Tcp(Arc::new(socket), Security::Plain),
-        reading_head: false,
-        #[cfg(feature = "web")]
-        polite: false,
-        shut: false,
-    };
-    stop.lock().places.admit(1, 0, Instant::now(), entry);
+    let _seat = stop.0.enter((1, 0), Instant::now(), busy(socket)).unwrap();
     stop.shutdown();
     assert_eq!(stop.wait(Duration::ZERO), 1);
 }
 
 #[cfg(test)]
-fn draining() -> (ShutdownHandle, straumr_test_support::Peer) {
+fn busy(socket: TcpStream) -> Entry {
+    Entry {
+        reading_head: false,
+        ..Entry::new(&Endpoint::Tcp(Arc::new(socket), Security::Plain))
+    }
+}
+/// As a server that listens nowhere has it.
+#[cfg(test)]
+fn term(stop: &ShutdownHandle) -> Term<Blocking> {
+    Term::begin(Arc::clone(&stop.0), EventSink::default(), Vec::new())
+}
+/// With one connection, which has a request.
+#[cfg(test)]
+fn draining() -> (ShutdownHandle, straumr_test_support::Peer, Seat<Blocking>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let peer = straumr_test_support::Peer::connect(address, patience());
     let socket = listener.accept().unwrap().0;
-    let entry = Entry {
-        socket: Endpoint::Tcp(Arc::new(socket), Security::Plain),
-        reading_head: false,
-        #[cfg(feature = "web")]
-        polite: false,
-        shut: false,
-    };
     let stop = ShutdownHandle::detached();
-    stop.lock().places.admit(1, 0, Instant::now(), entry);
+    let seat = stop.0.enter((1, 0), Instant::now(), busy(socket)).unwrap();
     stop.shutdown();
-    (stop, peer)
+    (stop, peer, seat)
 }
 
 #[cfg(test)]
@@ -100,7 +71,7 @@ fn everybody_hears_the_first_reason() {
     let late = now + Duration::from_secs(3600);
 
     // An abort comes while a connection asks its clock, which is late.
-    let (stop, _peer) = draining();
+    let (stop, _peer, _seat) = draining();
     let aborted = || {
         stop.abort();
         late
@@ -109,14 +80,14 @@ fn everybody_hears_the_first_reason() {
 
     // A connection finds the end of the drain time before the listener does,
     // and an abort has the sockets still to shut.
-    let (stop, mut peer) = draining();
+    let (stop, mut peer, _seat) = draining();
     assert_eq!(stop.check(|| late), Err(Cancelled::DrainExpired));
     stop.abort();
     assert_eq!(stop.check(|| now), Err(Cancelled::DrainExpired));
     assert_eq!(io::Read::read(&mut peer, &mut [0]).unwrap(), 0);
 
     // Nobody has found it before the abort itself.
-    let (stop, _peer) = draining();
+    let (stop, _peer, _seat) = draining();
     stop.set_drain(Duration::ZERO);
     stop.abort();
     assert_eq!(stop.check(|| now), Err(Cancelled::DrainExpired));
@@ -126,11 +97,11 @@ fn everybody_hears_the_first_reason() {
 #[cfg(test)]
 #[test]
 fn a_listener_that_sleeps_hears_that_the_drain_time_has_ended() {
-    let (stop, _peer) = draining();
+    let (stop, _peer, _seat) = draining();
     let listener = stop.clone();
     let (tx, told) = mpsc::channel();
     let _listens = std::thread::spawn(move || {
-        let mut sleeper = Sleeper::new(&listener, listener.clock());
+        let mut sleeper = Sleeper::new(&listener, listener.0.clock());
         let first = std::cell::Cell::new(true);
         // The lock is free again only once it sleeps.
         sleeper.sleep(Deadline::NEVER, None, |_| {
@@ -140,29 +111,26 @@ fn a_listener_that_sleeps_hears_that_the_drain_time_has_ended() {
             }
             false
         });
-        tx.send(Some(listener.drained())).unwrap();
+        let over = listener.drained(&term(&listener));
+        tx.send(Some(over.survivors())).unwrap();
     });
-    let within = patience();
-    assert_eq!(told.recv_timeout(within), Ok(None));
+    assert_eq!(told.recv_timeout(patience()), Ok(None));
     let late = Instant::now() + Duration::from_secs(3600);
     assert!(stop.check(|| late).is_err());
-    assert_eq!(told.recv_timeout(within), Ok(Some(1)));
+    assert_eq!(told.recv_timeout(patience()), Ok(Some(1)));
 }
 
 #[cfg(test)]
 #[test]
 fn a_worker_that_left_after_expiry_is_not_counted() {
-    let (stop, _peer) = draining();
-    let registration = Registration {
-        id: 1,
-        stop: stop.clone(),
-    };
-    assert_eq!(stop.active(), 1);
+    let (stop, _peer, seat) = draining();
+    let stats = stop.stats();
+    assert_eq!(stats.connections().open, 1);
     let late = Instant::now() + Duration::from_secs(3600);
     assert_eq!(stop.check(|| late), Err(Cancelled::DrainExpired));
-    assert_eq!(stop.active(), 1);
-    drop(registration);
-    assert_eq!(stop.drained(), 0);
+    assert_eq!(stats.connections().open, 1);
+    drop(seat);
+    assert_eq!(stop.drained(&term(&stop)).survivors(), 0);
 }
 
 #[cfg(all(test, feature = "web"))]
@@ -170,14 +138,15 @@ fn a_worker_that_left_after_expiry_is_not_counted() {
 fn nobody_is_cut_off_after_a_clean_drain() {
     use std::sync::atomic::AtomicU64;
     let told = Arc::new(AtomicU64::new(0));
-    let (stop, _peer) = draining();
+    let (stop, _peer, seat) = draining();
     let count = Arc::clone(&told);
     stop.on_stop(move || {
         count.fetch_add(1, Ordering::Relaxed);
     });
-    drop(stop.lock().places.remove(1));
-    assert_eq!(stop.drained(), 0);
-    stop.cut(stop.lock(), Reason::Expired);
+    drop(seat);
+    let term = term(&stop);
+    let over = stop.drained(&term);
+    assert_eq!(term.finish(over), 0);
     stop.abort();
     assert_eq!(told.load(Ordering::Relaxed), 0);
 }

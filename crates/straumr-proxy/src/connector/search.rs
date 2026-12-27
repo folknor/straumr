@@ -223,7 +223,7 @@ impl<'a> Search<'a> {
     }
 
     fn now(&self) -> Instant {
-        self.plan.end.clock().now()
+        straumr_time::now(self.plan.end.clock().as_ref())
     }
 
     fn failures(&mut self) -> Vec<FailedRoute> {

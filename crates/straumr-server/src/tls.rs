@@ -242,8 +242,7 @@ impl Identity {
         clock: &dyn straumr_time::WallClock,
         rng: &mut (impl RngCore + CryptoRng),
     ) -> io::Result<Self> {
-        let now = clock
-            .unix()
+        let now = straumr_time::unix(clock)
             .ok_or_else(|| io::Error::other("certificate clock unavailable"))?
             .as_secs();
         let expires = now
@@ -569,7 +568,7 @@ impl Acceptor {
         budget: Duration,
         clock: Arc<dyn straumr_time::Clock>,
     ) -> io::Result<Stream> {
-        let end = crate::time::Deadline::after(clock.now(), budget);
+        let end = crate::time::Deadline::after(straumr_time::now(clock.as_ref()), budget);
         let socket = crate::blocking::Socket::new(socket)?.release();
         Stream::accept(self.connection(false), Arc::new(socket), end, clock)
     }

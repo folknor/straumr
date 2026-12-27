@@ -55,9 +55,10 @@ So do not be timid:
 | `crates/straumr-http-core` | Shared HTTP/1.1 and HTTP/2 grammar and sans-IO engines |
 | `crates/straumr-proxy` | proxy discovery and tunnels |
 | `crates/straumr-sftp` | SFTP client over the system `ssh` |
-| `crates/straumr-base` | What every crate shares and has once: what `Debug` shows of a foreign error, the printing of an error with its causes, what becomes of a panic that is stopped, locks that a panic does not poison, and the wiping of memory |
-| `crates/straumr-diagnostics` | Structured events shared across crates, delivered to an observer or the application logger, and the one way to start a thread |
-| `crates/straumr-test-support` | Unpublished helpers for isolated filesystems, host dependencies, socket peers, closed ports, a manual clock, hang guards, allocation counts, a look at freed memory, hex and fixed streams of numbers in workspace tests |
+| `crates/straumr-base` | What every crate shares and has once: what `Debug` shows of a foreign error, the printing of an error with its causes, what becomes of a panic that is stopped, locks that a panic does not poison and the check of the order in which they are taken, the wiping of memory, Base64, and the calendar |
+| `crates/straumr-diagnostics` | Structured events shared across crates, delivered to an observer or the application logger, the one way to start a thread, and to kill a process |
+| `crates/straumr-test-support` | Unpublished helpers for isolated filesystems, host dependencies, socket peers and servers of them, heads of HTTP, closed ports, a manual clock, hang guards, the dates of test certificates, the diagnostics that one thread hears, allocation counts, a look at freed memory, hex and fixed streams of numbers in workspace tests |
+| `crates/straumr-test-tls` | Unpublished certificates of loopback servers, for the tests of the crates above straumr-tls |
 | `crates/straumr-time` | What a timeout means: `Duration::MAX` is off, and how far ahead a driver arms. Also the TCP keepalive of dialled and accepted sockets |
 | `devtools/` | Unpublished workspace members for working on the crates: the fuzzers, each run from its own directory with `run_all.py`, and `bench`, the instruments behind the script benches (`brokkr bench`; `brokkr.d/benches.toml` says how they measure) |
 | `docs/`, `reference/`, `notes/` | see Document folders below |

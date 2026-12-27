@@ -3,27 +3,14 @@ use super::*;
 #[test]
 fn a_dropped_open_closes_its_file_once() {
     run(async {
-        let closes = Arc::new(AtomicUsize::new(0));
-        let count = Arc::clone(&closes);
-        let mut sftp = scripted_async(&[], move |r| {
-            if r.kind == CLOSE {
-                count.fetch_add(1, Ordering::SeqCst);
-            }
-            async move {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-                Some(done(r.kind, r.id))
-            }
-        })
-        .await;
+        let (mut sftp, stage) = staged(Act::Answer).await;
         let new = OpenOptions::write().create_new();
         let file = Attrs::default();
-        let open = sftp.open(remote("/a"), new, &file);
-        tokio::time::timeout(Duration::from_millis(1), open)
-            .await
-            .unwrap_err();
+        drop_at_request(&stage, sftp.open(remote("/a"), new, &file)).await;
+        stage.go.notify_one();
         stat(&mut sftp).await.unwrap();
         stat(&mut sftp).await.unwrap();
-        assert_eq!(closes.load(Ordering::SeqCst), 1);
+        assert_eq!(*stage.requests.lock().unwrap(), [OPEN, CLOSE, STAT, STAT]);
         assert_eq!(only(sftp.take_dropped_changes()).outcome, Outcome::Done);
     });
 }
@@ -35,7 +22,6 @@ async fn refuses_closes() -> (Sftp, Arc<Mutex<Vec<u8>>>) {
     let sftp = scripted_async(&[], move |r| {
         seen.lock().unwrap().push(r.kind);
         async move {
-            tokio::time::sleep(Duration::from_millis(1)).await;
             Some(match r.kind {
                 CLOSE => status(r.id, StatusCode::Failure.as_raw()),
                 kind => done(kind, r.id),
@@ -214,7 +200,7 @@ fn closes(dropped: &DroppedChanges) -> Vec<(String, Outcome)> {
 /// is dropped or the session ends.
 #[test]
 fn closes_of_dropped_files_are_told_one_by_one() {
-    run(async {
+    paused::run(|| async {
         for last in ["/fine", "/end"] {
             let mut sftp = closing(|id, name| match name {
                 b"/late" => Some(Vec::new()),
@@ -228,7 +214,8 @@ fn closes_of_dropped_files_are_told_one_by_one() {
                 files.push(open_named(&mut sftp, path).await);
             }
             drop(files);
-            let waiting = tokio::time::timeout(Duration::from_millis(50), stat(&mut sftp));
+            // Everything that is answered has come long before that.
+            let waiting = paused::within(Duration::from_millis(50), stat(&mut sftp));
             let ends = last == "/end";
             match waiting.await {
                 Ok(result) => {

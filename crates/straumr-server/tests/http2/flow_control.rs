@@ -85,6 +85,8 @@ fn a_slow_client_gets_all_of_it() {
             .auto_release(true);
         let mut client = Client::new(stream, config);
         let large: Vec<_> = (0..8).map(|_| client.get("/large")).collect();
+        // The client takes nothing for a while.
+        // real-time: the system runs out of room, and nothing tells when.
         thread::sleep(MOMENT);
         let post = client.post("/collect");
         client.send(post, &vec![0; 1 << 20], true);
@@ -104,6 +106,7 @@ fn read_slowly(client: &mut Client, streams: &[StreamId]) {
         while !client.on(stream).over() {
             let _probe = client.conn.ping();
             client.receive().unwrap();
+            // real-time: how slowly it reads.
             thread::sleep(Duration::from_micros(200));
         }
         assert_eq!(client.on(stream).body, vec![7; LARGE]);

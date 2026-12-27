@@ -340,6 +340,7 @@ fn a_timeout_can_be_off_or_huge() {
     let origin = greeter();
     let slow = serve(|mut s| {
         head_so_far(&mut s);
+        // real-time: the client goes by the system's clock, and has to wait.
         thread::sleep(Duration::from_millis(100));
         drop(s.write_all(b"HTTP/1.1 200 OK\r\n\r\nhello\n"));
         drop(s.read(&mut [0]));
@@ -372,6 +373,7 @@ fn a_timeout_can_be_off_or_huge() {
             use straumr_http::{BlockingClient, Config, Request};
             let proxy = serve(|mut s| {
                 head_so_far(&mut s);
+                // real-time: as above.
                 thread::sleep(Duration::from_millis(100));
                 s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
                 head_so_far(&mut s);

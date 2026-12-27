@@ -1099,7 +1099,7 @@ fn ureq_projects_transport_timeouts() {
                     tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\no")
                         .unwrap();
                     if reason == Timeout::Connect {
-                        // A connection deadline must stop applying after TLS setup.
+                        // real-time: a connection deadline of ureq must stop applying after TLS setup.
                         thread::sleep(DEADLINE * 2);
                         tls.write_all(b"k").unwrap();
                         tls.close().unwrap();

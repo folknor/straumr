@@ -63,7 +63,36 @@ fn an_endless_delivery_does_not_keep_a_dead_connection() {
 
 /// Takes the first messages and then fails, and hangs up only when it is
 /// dropped, as a connection does.
-struct Failing(Option<Arc<Notify>>, usize);
+struct Failing {
+    /// How many more it takes.
+    takes: usize,
+    /// Hears of each that was taken.
+    taken: Option<mpsc::UnboundedSender<()>>,
+    /// Hears that it was dropped.
+    gone: Option<Arc<Notify>>,
+}
+
+impl Failing {
+    fn after(takes: usize) -> Self {
+        Self {
+            takes,
+            taken: None,
+            gone: None,
+        }
+    }
+
+    fn telling(takes: usize) -> (Self, mpsc::UnboundedReceiver<()>) {
+        let (taken, messages) = mpsc::unbounded_channel();
+        let mut failing = Self::after(takes);
+        failing.taken = Some(taken);
+        (failing, messages)
+    }
+
+    fn saying_when_gone(mut self, gone: Arc<Notify>) -> Self {
+        self.gone = Some(gone);
+        self
+    }
+}
 
 impl AsyncWrite for Failing {
     fn poll_write(
@@ -71,10 +100,13 @@ impl AsyncWrite for Failing {
         _: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.1 == 0 {
+        if self.takes == 0 {
             return Poll::Ready(Err(io::Error::other(Mark(9))));
         }
-        self.1 -= 1;
+        self.takes -= 1;
+        if let Some(taken) = &self.taken {
+            let _told = taken.send(());
+        }
         Poll::Ready(Ok(buf.len()))
     }
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -87,7 +119,7 @@ impl AsyncWrite for Failing {
 
 impl Drop for Failing {
     fn drop(&mut self) {
-        if let Some(gone) = self.0.take() {
+        if let Some(gone) = self.gone.take() {
             gone.notify_one();
         }
     }
@@ -104,9 +136,8 @@ fn a_writer_that_failed_is_let_go_and_its_error_is_kept() {
             server.write_all(&common::version(&[])).await.unwrap();
             hung_up.notified().await;
         });
-        let mut sftp = Sftp::from_io(read, Failing(Some(gone), 1), quick())
-            .await
-            .unwrap();
+        let write = Failing::after(1).saying_when_gone(gone);
+        let mut sftp = Sftp::from_io(read, write, quick()).await.unwrap();
         // The request was never taken, so nothing can have come of it.
         let error = sftp.remove_file(remote("/a")).await.unwrap_err();
         let Error::Closed(failure) = error else {
@@ -122,28 +153,28 @@ fn a_writer_that_failed_is_let_go_and_its_error_is_kept() {
 #[test]
 fn nothing_waits_for_a_source_whose_data_cannot_be_sent() {
     use tokio::io::AsyncWriteExt;
-    run(async {
+    paused::run(|| async {
         let (read, mut server) = tokio::io::duplex(1000);
         server.write_all(&common::version(&[])).await.unwrap();
-        let mut sftp = Sftp::from_io(read, Failing(None, 2), quick())
-            .await
-            .unwrap();
+        // It takes the opening message and the open.
+        let (write, mut taken) = Failing::telling(2);
+        let mut sftp = Sftp::from_io(read, write, quick()).await.unwrap();
+        taken.recv().await.unwrap();
         let answer = async {
-            // Once the open has been taken by the writer.
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            taken.recv().await.unwrap();
             server.write_all(&handle(0, b"h")).await.unwrap();
             std::future::pending::<()>().await;
         };
         let options = UploadOptions::default();
         let mut checkpoint = UploadCheckpoint::default();
-        let begun = std::time::Instant::now();
+        let begun = tokio::time::Instant::now();
         tokio::select! {
             result = sftp.upload_with(remote("/a"), Stuck(1), &options, &mut checkpoint) => {
                 assert!(matches!(result, Err(Error::Closed(_))), "{result:?}");
             }
             () = answer => {}
         }
-        assert!(begun.elapsed() < Duration::from_secs(3), "the idle timeout");
+        assert_eq!(begun.elapsed(), Duration::ZERO, "the idle timeout");
         assert_eq!(checkpoint.offset(), 0);
     });
 }
@@ -182,7 +213,7 @@ fn a_failed_flush_is_not_forgotten() {
             server.write_all(&status(0, 0)).await.unwrap();
             std::future::pending::<()>().await;
         });
-        let write = NoFlush(Failing(Some(gone), 9), false);
+        let write = NoFlush(Failing::after(9).saying_when_gone(gone), false);
         let mut sftp = Sftp::from_io(read, write, quick()).await.unwrap();
         sftp.remove_file(remote("/a")).await.unwrap();
         assert!(!sftp.is_usable());
@@ -198,21 +229,21 @@ fn a_failed_flush_is_not_forgotten() {
 #[test]
 fn nobody_waits_for_the_reply_to_what_was_not_sent() {
     use tokio::io::AsyncWriteExt;
-    let begun = std::time::Instant::now();
-    run(async {
+    paused::run(|| async {
+        let begun = tokio::time::Instant::now();
         let (read, mut server) = tokio::io::duplex(1000);
         server.write_all(&common::version(&[])).await.unwrap();
-        let mut sftp = Sftp::from_io(read, Failing(None, 1), quick())
+        let mut sftp = Sftp::from_io(read, Failing::after(1), quick())
             .await
             .unwrap();
         let result = sftp.remove_file(remote("/a")).await;
         assert!(matches!(result, Err(Error::Closed(_))), "{result:?}");
 
         let (read, _server) = tokio::io::duplex(1000);
-        let result = Sftp::from_io(read, Failing(None, 0), quick()).await;
+        let result = Sftp::from_io(read, Failing::after(0), quick()).await;
         assert!(matches!(result, Err(Error::Connect(_))), "{result:?}");
+        assert_eq!(begun.elapsed(), Duration::ZERO, "the idle timeout");
     });
-    assert!(begun.elapsed() < Duration::from_secs(3), "the idle timeout");
 }
 
 /// The flush is still going on when the reply comes, and fails while closing.
@@ -286,13 +317,14 @@ fn a_mute_connection_is_not_kept_for_a_sink() {
         let (read, mut server) = tokio::io::duplex(1000);
         let gone = Arc::new(Notify::new());
         // It takes the opening message, an open, an FSTAT and one read.
-        let write = Failing(None, 4);
+        let (write, mut taken) = Failing::telling(4);
         let read = Watched(read, Arc::clone(&gone));
         server.write_all(&common::version(&[])).await.unwrap();
         let mut sftp = Sftp::from_io(read, write, quick()).await.unwrap();
+        taken.recv().await.unwrap();
         let serve = async {
             for reply in [handle(0, b"h"), attrs(1, 4, 1), data(2, b"ab")] {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                taken.recv().await.unwrap();
                 server.write_all(&reply).await.unwrap();
             }
             gone.notified().await;

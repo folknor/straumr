@@ -60,10 +60,10 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Securit
 
 [dev-dependencies]
 straumr-diagnostics = { workspace = true, features = ["observer"] }
-straumr-test-support.workspace = true
+straumr-test-support = { workspace = true, features = ["tokio"] }
 # For the README.
 straumr-time = { workspace = true, features = ["socket"] }
-tokio = { workspace = true, features = ["io-util", "rt", "time"]}
+tokio = { workspace = true, features = ["io-util", "rt", "sync", "time"]}
 serde_json.workspace = true
 # json loads serde_json, whose impls for integers and strings break inference
 # that only works while the standard library has the sole impl.

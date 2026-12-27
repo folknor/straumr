@@ -71,8 +71,6 @@ pub use redact::Hidden;
 mod server;
 pub mod status;
 mod tuning;
-#[cfg(all(test, feature = "client"))]
-mod wipe_growth;
 pub mod wire;
 mod write;
 

@@ -93,11 +93,14 @@ async fn an_accepted_socket_has_the_keepalive_asked_for() {
                 async { Err::<TcpStream, _>(std::io::ErrorKind::Other.into()) }
             },
         );
-        let socket = tokio::select! {
-            socket = accepted.recv() => socket.unwrap(),
-            ended = serving => panic!("{ended:?}"),
-            () = tokio::time::sleep(Duration::from_secs(10)) => panic!("nothing accepted"),
+        let accepting = async {
+            tokio::select! {
+                socket = accepted.recv() => socket.unwrap(),
+                ended = serving => panic!("{ended:?}"),
+            }
         };
+        let accepting = tokio::time::timeout(straumr_test_support::patience(), accepting);
+        let socket = accepting.await.expect("nothing accepted");
         let on = socket2::SockRef::from(&socket).keepalive().unwrap();
         assert_eq!(on.then(|| idle(&socket)), expected, "{asked:?}");
     }

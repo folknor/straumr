@@ -6,10 +6,15 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# Tests on a runtime of Tokio, with time that stands still or runs.
+tokio = ["dep:tokio"]
+
 [dependencies]
 straumr-diagnostics = { workspace = true, features = ["observer"] }
 straumr-time = { workspace = true, features = ["socket"] }
 socket2.workspace = true
+tokio = { workspace = true, optional = true, features = ["rt", "test-util", "time"] }
 
 [lints]
 workspace = true

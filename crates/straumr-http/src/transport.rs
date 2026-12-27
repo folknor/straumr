@@ -292,6 +292,14 @@ pub struct Transport {
     /// `BrokenPipe` is taken for the end of what the peer sends, as it is from a socket: see
     /// [`Error::connection_ended_without_input`]. A stream of your own that repeats a failed write
     /// to whoever reads gives that error a payload.
+    ///
+    /// After a failed write or flush the client goes on reading for a moment, since the answer can
+    /// still come. A stream whose directions fail apart keeps such a read `Pending`, and one that
+    /// fails it ends the wait. An asynchronous `TlsStream` that has lost only its output does the
+    /// former for this client, also one that you open yourself, and also below a stream of yours that
+    /// hands each read on. A stream
+    /// that polls another connection in its own `poll_read` does that within
+    /// `straumr_time::apart`, or a loss there is taken for one of this connection.
     pub io: Box<dyn Duplex>,
     /// Whose TLS it is that `io` runs itself, so that an error with a
     /// [`tls::Error`](straumr_tls::tls::Error) as its payload is about that peer:

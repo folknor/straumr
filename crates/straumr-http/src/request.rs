@@ -1,6 +1,9 @@
 use super::*;
 use crate::error::Unbuilt;
+use bytes::Bytes;
 use std::time::{Duration, SystemTime};
+use straumr_base::base64;
+use straumr_crypto::Zeroizing;
 
 /// Request framing and authority come exclusively from the body and URL.
 ///
@@ -35,6 +38,26 @@ pub struct Request {
     /// HTTP/1.1, and nothing about who sees the URL.
     pub never_index_target: bool,
 }
+/// Bytes that are overwritten when they are dropped. They never move, since the buffer
+/// has room for all of them from the start.
+struct Secret(Zeroizing<Vec<u8>>);
+
+impl Secret {
+    fn of<const N: usize>(parts: [&[u8]; N]) -> Self {
+        let len = parts.iter().map(|part| part.len()).sum();
+        let mut bytes = Zeroizing::new(Vec::with_capacity(len));
+        for part in parts {
+            bytes.extend_from_slice(part);
+        }
+        Self(bytes)
+    }
+}
+impl AsRef<[u8]> for Secret {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 /// The names, one for each field. A value can be or hold a secret under any
 /// name: a token of the application's own, or a signed URL in `Location`.
 pub(crate) struct DebugHeaders<'a>(pub(crate) &'a HeaderMap);
@@ -135,9 +158,14 @@ impl Request {
         }
         Ok(self)
     }
+    /// Sets `authorization`, as [`Self::header`] does. What this allocates for the token is
+    /// overwritten when the last clone of the value goes. Sending the request copies it into
+    /// buffers that are not.
     pub fn bearer(self, token: &str) -> Result<Self> {
-        self.header("authorization", format!("Bearer {token}"))
+        self.authorization([b"Bearer ", token.as_bytes()])
     }
+    /// Sets `authorization`. The copies that this makes of the login are overwritten, as with
+    /// [`Self::bearer`].
     pub fn basic(self, user: &str, password: &str) -> Result<Self> {
         if user.contains(':')
             || user
@@ -147,8 +175,23 @@ impl Request {
         {
             return Err(Unbuilt::Invalid(InvalidRequest::BasicCredentials).into());
         }
-        let pair = straumr_base::base64::encode(format!("{user}:{password}").as_bytes());
-        self.header("authorization", format!("Basic {pair}"))
+        let pair = Secret::of([user.as_bytes(), b":", password.as_bytes()]);
+        let mut text = Secret(Zeroizing::new(Vec::with_capacity(base64::encoded_len(
+            &pair.0,
+        ))));
+        text.0.extend(base64::groups(&pair.0).flatten());
+        self.authorization([b"Basic ", &text.0])
+    }
+    fn authorization(mut self, value: [&[u8]; 2]) -> Result<Self> {
+        // The value is the buffer itself, so there is no other copy.
+        let value = Bytes::from_owner(Secret::of(value));
+        let mut value = HeaderValue::from_maybe_shared(value)
+            .map_err(|_| Unbuilt::Invalid(InvalidRequest::HeaderValue))?;
+        value.set_sensitive(true);
+        self.headers
+            .try_insert(http::header::AUTHORIZATION, value)
+            .map_err(|_| Unbuilt::HeaderMap)?;
+        Ok(self)
     }
     pub fn query(mut self, fields: &impl Serialize) -> Result<Self> {
         let q = serde_urlencoded::to_string(fields)

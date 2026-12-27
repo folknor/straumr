@@ -92,14 +92,14 @@ fn on_threads(shared: &Arc<App>, first: usize) -> (u64, Vec<(u64, usize)>, [Sock
     let answers = vec![ask(addrs[0]), ask(addrs[0])];
     stop.shutdown();
     assert_eq!(serving.join().unwrap(), 0);
-    (stop.server(), answers, addrs)
+    (stop.stats().server(), answers, addrs)
 }
 
 fn on_tokio(shared: &Arc<App>, first: usize) -> (u64, Vec<(u64, usize)>, [SocketAddr; 2]) {
     let mut server = runtime::Server::new(App::default());
     server.app = Arc::clone(shared);
     server.listener = first;
-    let stats = server.admission_stats();
+    let stats = server.stats();
     let mut found = None;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -206,8 +206,8 @@ fn a_channel_that_is_full_is_told_to_the_diagnostics() {
         let _end = peer.read_to_end(&mut Vec::new());
         assert_eq!(stop.wait(patience()), 0);
     }
-    assert_eq!(stop.dropped_events(), 5);
-    let server = stop.server();
+    assert_eq!(stop.stats().dropped_events(), 5);
+    let server = stop.stats().server();
     let told = seen(|event| match event {
         Event::ServerEventsDropped { server: of, total } if of == server => Some(total),
         _ => None,

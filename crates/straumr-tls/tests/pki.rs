@@ -639,6 +639,7 @@ fn survey(
                 None => eprintln!("failed    {entry}  {e} ({e:?})"),
             },
         }
+        // real-time: these are the servers of others, asked at an easy pace.
         std::thread::sleep(Duration::from_secs(1));
     }
 }

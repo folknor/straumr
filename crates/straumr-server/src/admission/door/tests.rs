@@ -1,0 +1,441 @@
+use super::*;
+use crate::{
+    Cancelled, ListensOn,
+    admission::{Change, Drain, Stage, Term, Why},
+};
+use std::{
+    cell::Cell,
+    panic::{AssertUnwindSafe, catch_unwind},
+    rc::Rc,
+    sync::mpsc::{Receiver, sync_channel},
+};
+use straumr_test_support::{AskedClock, HandClock};
+
+const STEP: Duration = Duration::from_secs(1);
+const PEER: Peer = Peer::Tcp(std::net::SocketAddr::new(
+    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+    1,
+));
+
+thread_local! {
+    /// Why connections were woken.
+    static WOKEN: std::cell::RefCell<Vec<Why>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Leaves as the clock is asked next.
+    static LEAVES: Cell<Option<Admitted<&'static str, Nobody>>> = const { Cell::new(None) };
+}
+
+/// A driver that only writes down whom it is to reach.
+#[derive(Default)]
+struct Nobody;
+impl Driver for Nobody {
+    type Holder = ();
+    type Call = ();
+    fn wake((): &mut (), _: u64, why: Why) -> Option<()> {
+        WOKEN.with_borrow_mut(|woken| woken.push(why));
+        None
+    }
+    fn call(&self, _: Vec<()>) {}
+    fn ring(&self, _: Change) {}
+    fn expired(&self) {}
+}
+
+/// A listener that says when it is closed.
+struct Closes(Rc<Cell<u32>>);
+impl Drop for Closes {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() + 1);
+    }
+}
+
+struct Server {
+    hall: Arc<Hall<Nobody>>,
+    sink: EventSink,
+    events: Receiver<ListenerEvent>,
+    closed: Rc<Cell<u32>>,
+}
+type Doors = Door<Closes, &'static str, Nobody>;
+
+/// Two seconds in the queue, and one of grace. The first listener is number 7.
+fn server(
+    clock: Arc<dyn straumr_time::Clock>,
+    listeners: u32,
+    limits: (usize, usize),
+) -> (Server, Doors) {
+    let admission = Admission {
+        max_connections: limits.0,
+        max_pending: limits.1,
+        admission_timeout: STEP * 2,
+        head_grace: STEP,
+        // Longer than any test takes.
+        accept_retry: STEP * 3600,
+        drain_timeout: STEP * 5,
+        ..Admission::default()
+    };
+    let hall = Arc::new(Hall::new(Nobody, Arc::default()));
+    hall.configure(clock, admission);
+    let (tx, events) = sync_channel(32);
+    let sink = EventSink::new(tx);
+    let closed = Rc::<Cell<u32>>::default();
+    let sockets = (0..listeners).map(|_| Closes(Rc::clone(&closed)));
+    let door = Door::new(
+        (Arc::clone(&hall), sink.clone()),
+        admission,
+        Duration::MAX,
+        (7, sockets.collect()),
+        |_| (),
+    );
+    let server = Server {
+        hall,
+        sink,
+        events,
+        closed,
+    };
+    (server, door)
+}
+impl Server {
+    /// How many were turned away since the last time, if that is all that was told.
+    fn rejected(&self) -> usize {
+        let told: Vec<_> = self.events.try_iter().collect();
+        let all = |event: &ListenerEvent| matches!(event, ListenerEvent::Rejected { .. });
+        assert!(told.iter().all(all), "{told:?}");
+        told.len()
+    }
+    fn begin(&self) -> Term<Nobody> {
+        let term = Term::begin(
+            Arc::clone(&self.hall),
+            self.sink.clone(),
+            Vec::<ListensOn>::new(),
+        );
+        let told = self.events.try_recv();
+        assert!(matches!(told, Ok(ListenerEvent::Listening { .. })));
+        term
+    }
+}
+fn who(admitted: Option<&Admitted<&'static str, Nobody>>) -> Option<&'static str> {
+    admitted.map(|admitted| admitted.arrival.socket)
+}
+fn wait(door: &mut Doors) -> Wait {
+    match door.next() {
+        Step::Wait(wait) => wait,
+        Step::Admit(admitted) => panic!("{} came in", admitted.arrival.socket),
+        Step::Close => panic!("it closes"),
+    }
+}
+fn admit(door: &mut Doors) -> Admitted<&'static str, Nobody> {
+    match door.next() {
+        Step::Admit(admitted) => admitted,
+        _ => panic!("nobody comes in"),
+    }
+}
+fn open(door: &Doors, wait: &Wait) -> Vec<usize> {
+    door.open(wait.now).map(|(index, _)| index).collect()
+}
+fn refused() -> io::Error {
+    io::ErrorKind::ConnectionAborted.into()
+}
+fn broken() -> io::Error {
+    #[cfg(unix)]
+    return rustix::io::Errno::INVAL.into();
+    #[cfg(windows)]
+    return io::Error::from_raw_os_error(10022);
+}
+
+#[test]
+fn who_comes_is_let_in_waits_or_is_turned_away() {
+    let clock = HandClock::new();
+    let (server, mut door) = server(clock.handle(), 1, (1, 1));
+    let first = door.accepted(0, Ok(("first", PEER))).unwrap();
+    assert_eq!(first.arrival.origin.listener, 7);
+    assert!(door.accepted(0, Ok(("second", PEER))).is_none());
+    assert_eq!(server.rejected(), 0);
+    assert!(door.accepted(0, Ok(("third", PEER))).is_none());
+    assert_eq!(server.rejected(), 1);
+    // The grace of the first ends before the wait of the second.
+    assert_eq!(wait(&mut door).until, Deadline::at(clock.time() + STEP));
+
+    // Its place comes free as somebody new connects. Whoever has waited gets it.
+    drop(first);
+    let second = door.accepted(0, Ok(("fourth", PEER)));
+    assert_eq!(who(second.as_ref()), Some("second"));
+    assert_eq!(server.rejected(), 0);
+    drop(second);
+    assert_eq!(admit(&mut door).arrival.socket, "fourth");
+    assert_eq!(server.rejected(), 0);
+}
+
+/// Also as somebody new connects, who has a time of his own.
+#[test]
+fn nobody_gets_a_place_whose_time_is_up() {
+    for fresh in [false, true] {
+        let clock = HandClock::new();
+        let (server, mut door) = server(clock.handle(), 1, (1, 1));
+        let first = door.accepted(0, Ok(("first", PEER))).unwrap();
+        assert!(
+            first
+                .seat
+                .hall
+                .lock()
+                .places
+                .enter(first.arrival.id, Stage::Busy)
+                .kept
+        );
+        assert!(door.accepted(0, Ok(("second", PEER))).is_none());
+        assert_eq!(wait(&mut door).until, Deadline::at(clock.time() + STEP * 2));
+        clock.advance(STEP * 2);
+        drop(first);
+        if fresh {
+            let third = door.accepted(0, Ok(("third", PEER)));
+            assert_eq!(who(third.as_ref()), Some("third"));
+        } else {
+            assert_eq!(wait(&mut door).until, Deadline::NEVER);
+        }
+        assert_eq!(server.rejected(), 1);
+    }
+}
+
+/// Nobody waits, or somebody who is still in time.
+#[test]
+fn a_place_that_comes_free_while_the_clock_is_asked_is_not_overlooked() {
+    for queue in [0, 1] {
+        let clock = AskedClock::new(|| drop(LEAVES.take()));
+        let (server, mut door) = server(clock.handle(), 1, (1, queue));
+        let first = door.accepted(0, Ok(("first", PEER)));
+        if queue > 0 {
+            assert!(door.accepted(0, Ok(("second", PEER))).is_none());
+        }
+        LEAVES.set(first);
+        let next = door.next();
+        let next = match next {
+            Step::Admit(admitted) => Some(admitted),
+            _ => door.accepted(0, Ok(("third", PEER))),
+        };
+        let expected = if queue > 0 { "second" } else { "third" };
+        assert_eq!(who(next.as_ref()), Some(expected));
+        assert_eq!(server.rejected(), 0);
+    }
+    // The third connects while the first is there, which leaves behind the look at the places.
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
+    let clock = AskedClock::new(move || {
+        if count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+            drop(LEAVES.take());
+        }
+    });
+    let (server, mut door) = server(clock.handle(), 1, (1, 0));
+    LEAVES.set(door.accepted(0, Ok(("first", PEER))));
+    // Once for the start of the peer, and then for the queue.
+    asked.store(0, std::sync::atomic::Ordering::Relaxed);
+    let third = door.accepted(0, Ok(("third", PEER)));
+    assert_eq!(who(third.as_ref()), Some("third"));
+    assert_eq!(server.rejected(), 0);
+}
+
+/// Two seconds pass with each look at the clock, which is all that anybody may wait.
+#[test]
+fn whoever_was_told_of_too_late_does_not_wait() {
+    let clock = HandClock::ticking(STEP * 2);
+    let (server, mut door) = server(clock.handle(), 1, (1, 1));
+    let _first = door.accepted(0, Ok(("first", PEER))).unwrap();
+    assert!(door.accepted(0, Ok(("second", PEER))).is_none());
+    assert_eq!(server.rejected(), 1);
+    assert_eq!(door.next_deadline(), Deadline::NEVER);
+}
+
+/// Without a queue there is still the place that is free right now, and without a place nobody.
+#[test]
+fn a_limit_of_zero_refuses_what_it_limits() {
+    let clock = HandClock::new();
+    let (server, mut door) = server(clock.handle(), 1, (1, 0));
+    let first = door.accepted(0, Ok(("first", PEER)));
+    assert_eq!(who(first.as_ref()), Some("first"));
+    assert!(door.accepted(0, Ok(("second", PEER))).is_none());
+    assert_eq!(server.rejected(), 1);
+    let (server, mut door) = self::server(clock.handle(), 1, (0, 9));
+    assert!(door.accepted(0, Ok(("first", PEER))).is_none());
+    assert_eq!(server.rejected(), 1);
+}
+
+#[test]
+fn the_listeners_take_turns_and_one_that_has_failed_has_none() {
+    let clock = HandClock::new();
+    let (server, mut door) = server(clock.handle(), 3, (9, 0));
+    let mut seats = Vec::new();
+    let now = wait(&mut door);
+    assert_eq!(open(&door, &now), [0, 1, 2]);
+    seats.push(door.accepted(1, Ok(("a", PEER))));
+    let now = wait(&mut door);
+    assert!(now.retry.is_none());
+    assert_eq!(open(&door, &now), [2, 0, 1]);
+
+    // This one pauses, and is told of once.
+    for _ in 0..2 {
+        assert!(door.accepted(2, Err(refused())).is_none());
+    }
+    let told: Vec<_> = server.events.try_iter().collect();
+    assert!(matches!(
+        told[..],
+        [ListenerEvent::AcceptRetry { listener: 9, .. }]
+    ));
+    let now = wait(&mut door);
+    assert!(now.retry.is_some_and(|at| at > now.now));
+    assert_eq!(open(&door, &now), [0, 1]);
+    seats.push(door.accepted(2, Ok(("b", PEER))));
+    let told: Vec<_> = server.events.try_iter().collect();
+    let from = Streak::Accept { listener: 9 };
+    assert!(matches!(told[..], [ListenerEvent::Recovered { from: f, .. }] if f == from));
+
+    // This one is gone, and the others keep their numbers.
+    assert!(door.accepted(0, Err(broken())).is_none());
+    assert_eq!(server.closed.get(), 1);
+    let told: Vec<_> = server.events.try_iter().collect();
+    assert!(matches!(
+        told[..],
+        [ListenerEvent::AcceptFailed { listener: 7, .. }]
+    ));
+    let now = wait(&mut door);
+    assert_eq!(open(&door, &now), [1, 2]);
+    assert!(door.close().is_ok());
+    assert_eq!(server.closed.get(), 3);
+}
+
+/// Also if a stop comes before anybody has asked what to do next.
+#[test]
+fn the_error_of_the_last_listener_is_that_of_the_server() {
+    for stop in [false, true] {
+        let (server, mut door) = server(HandClock::new().handle(), 1, (1, 1));
+        let _first = door.accepted(0, Ok(("first", PEER)));
+        assert!(door.accepted(0, Ok(("second", PEER))).is_none());
+        assert!(door.accepted(0, Err(broken())).is_none());
+        if stop {
+            server.hall.shutdown();
+        } else {
+            assert!(matches!(door.next(), Step::Close));
+        }
+        let error = door.close().unwrap_err();
+        assert_eq!(error.to_string(), "listener 7 could not accept");
+        let told: Vec<_> = server.events.try_iter().collect();
+        assert!(matches!(
+            told[..],
+            [
+                ListenerEvent::AcceptFailed { listener: 7, .. },
+                ListenerEvent::Rejected { .. }
+            ]
+        ));
+    }
+}
+
+#[test]
+fn nobody_gets_a_place_after_a_stop() {
+    let (server, mut door) = server(HandClock::new().handle(), 1, (1, 1));
+    server.hall.shutdown();
+    assert!(door.accepted(0, Ok(("first", PEER))).is_none());
+    assert!(matches!(door.next(), Step::Close));
+    assert!(door.close().is_ok());
+    assert_eq!(server.rejected(), 1);
+}
+
+/// The clock panics while somebody waits and somebody new has just come.
+#[test]
+fn whoever_has_come_is_counted_however_the_server_ends() {
+    thread_local! {
+        static BROKEN: Cell<bool> = const { Cell::new(false) };
+    }
+    let clock = AskedClock::new(|| assert!(!BROKEN.get(), "test clock panic"));
+    let (server, mut door) = server(clock.handle(), 1, (1, 1));
+    let term = server.begin();
+    let _first = door.accepted(0, Ok(("first", PEER)));
+    assert!(door.accepted(0, Ok(("second", PEER))).is_none());
+    BROKEN.set(true);
+    let run = AssertUnwindSafe(|| {
+        let _term = term;
+        let mut door = door;
+        drop(door.accepted(0, Ok(("third", PEER))));
+    });
+    assert!(catch_unwind(run).is_err());
+    assert_eq!(server.closed.get(), 1);
+    let told: Vec<_> = server.events.try_iter().collect();
+    assert!(matches!(
+        told[..],
+        [
+            ListenerEvent::Rejected { total: 1, .. },
+            ListenerEvent::Rejected { total: 2, .. },
+            ListenerEvent::Stopping { forced: true }
+        ]
+    ));
+    assert_eq!(server.hall.lock().deadline(), Err(Cancelled::Forced));
+}
+
+/// The count and the cut are one step: a server that says it has left somebody behind has cut
+/// him off.
+#[test]
+fn a_drain_ends_with_the_last_connection_or_cuts_it_off() {
+    for late in [false, true] {
+        // Of other tests, if they run on one thread.
+        drop(WOKEN.take());
+        let clock = HandClock::new();
+        let (server, mut door) = server(clock.handle(), 1, (1, 0));
+        let term = server.begin();
+        let first = door.accepted(0, Ok(("first", PEER)));
+        assert!(door.close().is_ok());
+        term.stop();
+        let end = Deadline::at(clock.time() + STEP * 5);
+        let Drain::Wait { until, count: 1 } = term.drain(clock.time()) else {
+            panic!("there is one, and time")
+        };
+        assert_eq!(until, end);
+        let first = if late {
+            clock.advance(STEP * 5);
+            first
+        } else {
+            drop(first);
+            None
+        };
+        let Drain::Over(over) = term.drain(clock.time()) else {
+            panic!("it is over")
+        };
+        assert_eq!(over.survivors(), usize::from(late));
+        // Nobody changes that any more.
+        server.hall.abort();
+        assert_eq!(server.hall.lock().deadline(), Err(Cancelled::DrainExpired));
+        assert_eq!(term.finish(over), usize::from(late));
+        drop(first);
+        let told = server.events.try_iter().map(|event| match event {
+            ListenerEvent::Stopping { forced } => usize::from(forced),
+            ListenerEvent::Drained { survivors } => 10 + survivors,
+            other => panic!("{other:?}"),
+        });
+        let woken = WOKEN.take();
+        assert_eq!(woken, [Why::Stop, Why::Cut][..=usize::from(late)]);
+        let expected: &[usize] = if late { &[0, 1, 11] } else { &[0, 10] };
+        assert_eq!(told.collect::<Vec<_>>(), expected);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_retries_pending_errors_and_resource_pressure() {
+    use rustix::io::Errno;
+    for errno in [
+        Errno::PERM,
+        Errno::INTR,
+        Errno::NFILE,
+        Errno::MFILE,
+        Errno::CONNABORTED,
+        Errno::CONNRESET,
+        Errno::PROTO,
+        Errno::NETDOWN,
+        Errno::NOPROTOOPT,
+        Errno::HOSTDOWN,
+        Errno::NONET,
+        Errno::HOSTUNREACH,
+        Errno::OPNOTSUPP,
+        Errno::NETUNREACH,
+        Errno::NOBUFS,
+        Errno::NOMEM,
+    ] {
+        assert!(retryable_accept(&errno.into()), "{errno}");
+    }
+    for errno in [Errno::BADF, Errno::INVAL, Errno::NOTSOCK] {
+        assert!(!retryable_accept(&errno.into()));
+    }
+}

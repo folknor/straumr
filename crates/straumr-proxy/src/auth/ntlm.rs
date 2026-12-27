@@ -196,7 +196,13 @@ impl Exchange for Client {
             })
             .map_err(Error::Entropy)?;
         self.done = true;
-        authenticate(self, challenge, client, filetime(self.clock.unix())).map(Some)
+        authenticate(
+            self,
+            challenge,
+            client,
+            filetime(straumr_time::unix(self.clock.as_ref())),
+        )
+        .map(Some)
     }
 }
 

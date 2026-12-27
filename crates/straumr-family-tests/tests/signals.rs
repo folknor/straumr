@@ -21,6 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_server::tls::{Acceptor, Identity};
+use straumr_test_support::eventually;
 use straumr_time::{Deadline, TimedSocket};
 use straumr_tls::{
     TlsStream,
@@ -29,7 +30,7 @@ use straumr_tls::{
 use straumr_ws::{ClientHandshake, Keepalive, NonZeroDuration, WsError, blocking};
 
 const TIMEOUT: Duration = Duration::from_millis(100);
-const BETWEEN: Duration = Duration::from_millis(2);
+const STOPPED: Duration = Duration::from_millis(2);
 const SIGUSR1: c_int = 10;
 
 unsafe extern "C" {
@@ -60,16 +61,14 @@ fn under_signals<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -
         }
     });
     let id = start.recv().unwrap();
-    let begun = Instant::now();
-    while !done.load(Ordering::SeqCst) && !worker.is_finished() {
-        assert!(
-            begun.elapsed() < straumr_test_support::patience(),
-            "the timeout never came"
-        );
+    eventually("the timeout", || {
+        if done.load(Ordering::SeqCst) || worker.is_finished() {
+            return true;
+        }
         // SAFETY: the thread is not joined, and so its ID is valid, before this ends.
         assert_eq!(unsafe { pthread_kill(id, SIGUSR1) }, 0);
-        thread::sleep(BETWEEN);
-    }
+        false
+    });
     drop(release);
     worker.join().unwrap()
 }
@@ -305,7 +304,6 @@ impl Reader {
     /// Until not one of its threads runs any more.
     fn stop(&self) {
         self.signal(Signal::STOP);
-        let begun = Instant::now();
         let threads = format!("/proc/{}/task", self.child.id());
         let stopped = || {
             std::fs::read_dir(&threads).unwrap().all(|thread| {
@@ -314,13 +312,7 @@ impl Reader {
                 stat.rsplit_once(") ").unwrap().1.starts_with('T')
             })
         };
-        while !stopped() {
-            assert!(
-                begun.elapsed() < straumr_test_support::patience(),
-                "it goes on"
-            );
-            thread::sleep(BETWEEN);
-        }
+        eventually("every thread to stop", stopped);
     }
     fn said(mut self) -> String {
         let mut said = String::new();
@@ -360,17 +352,16 @@ fn the_child_reads() {
 #[test]
 fn a_process_that_is_stopped_all_the_time_gets_its_timeout() {
     let mut reader = Reader::new(TIMEOUT);
-    let begun = Instant::now();
-    while reader.child.try_wait().unwrap().is_none() {
-        assert!(
-            begun.elapsed() < straumr_test_support::patience(),
-            "the timeout never came"
-        );
+    eventually("the timeout", || {
+        if reader.child.try_wait().unwrap().is_some() {
+            return true;
+        }
         reader.signal(Signal::STOP);
-        thread::sleep(BETWEEN);
+        // real-time: it stays stopped for so long.
+        thread::sleep(STOPPED);
         reader.signal(Signal::CONT);
-        thread::sleep(BETWEEN);
-    }
+        false
+    });
     let said = reader.said();
     assert!(said.contains("the read gave Err(WouldBlock)"), "{said}");
 }
@@ -379,9 +370,11 @@ fn a_process_that_is_stopped_all_the_time_gets_its_timeout() {
 fn what_came_while_the_process_was_stopped_is_read() {
     let timeout = TIMEOUT * 5;
     let mut reader = Reader::new(timeout);
+    // real-time: it is about to read, and nothing tells that it does.
     thread::sleep(timeout / 10);
     reader.stop();
     reader.peer.write_all(b"x").unwrap();
+    // real-time: the timeout is that of another process, and passes while it is stopped.
     thread::sleep(timeout * 2);
     reader.signal(Signal::CONT);
     let said = reader.said();

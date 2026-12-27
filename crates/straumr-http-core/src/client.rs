@@ -679,7 +679,8 @@ impl ClientConn {
     /// As with [`ServerConn::read_buf`](crate::ServerConn::read_buf), it is
     /// never empty after [`ClientEvent::NeedInput`], and at other times it
     /// can be while input waits to be processed: then
-    /// [`poll`](Self::poll) until `NeedInput`.
+    /// [`poll`](Self::poll) until `NeedInput`. It can hold bytes of earlier
+    /// input.
     ///
     /// # Examples
     ///
@@ -980,7 +981,9 @@ impl ClientConn {
 
     /// Returns the connection to its initial state for a new socket,
     /// keeping the buffer and field-index allocations and the limits and
-    /// reporting settings. Requests still outstanding are forgotten.
+    /// reporting settings. Requests still outstanding are forgotten. The bytes
+    /// of the old input stay in the buffer, as with
+    /// [`ServerConn::reset`](crate::ServerConn::reset).
     ///
     /// # Examples
     ///
@@ -1002,7 +1005,8 @@ impl ClientConn {
         self.queue.clear();
     }
 
-    /// Gives the input buffer's storage back, for a pool.
+    /// Gives the input buffer's storage back, for a pool. What the server sent is
+    /// still in it, credentials too.
     ///
     /// # Examples
     ///
@@ -1321,7 +1325,6 @@ impl ClientConn {
 
     /// Drops the current (interim) head and waits for the next one.
     fn next_head(&mut self) {
-        self.buf.wipe_consumed();
         self.buf.unpin();
         self.buf.pin_at_pos();
         self.scanner.reset();
@@ -1517,24 +1520,6 @@ impl ClientConn {
     /// ```
     pub fn set_report_trailers(&mut self, report: bool) {
         self.trailer_mode = TrailerMode::reporting(report);
-    }
-
-    /// When `true`, the bytes of every finished response (head, body, and
-    /// framing) are zeroed before the buffer is reused, stale copies left by
-    /// compaction and growth are zeroed, and the whole buffer is zeroed on
-    /// [`reset`](Self::reset), [`into_buffer`](Self::into_buffer), and drop,
-    /// so `set-cookie` values and tokens in bodies do not linger in memory.
-    /// Costs another pass over each response's bytes. Off by default; the same
-    /// as [`ServerConn::set_wipe`](crate::ServerConn::set_wipe).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut conn = straumr_http_core::ClientConn::new();
-    /// conn.set_wipe(true);
-    /// ```
-    pub fn set_wipe(&mut self, wipe: bool) {
-        self.buf.set_wipe(wipe);
     }
 
     /// Sets the opt-in tolerances for responses (see [`ClientLeniency`]);

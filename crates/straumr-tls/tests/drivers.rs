@@ -689,20 +689,23 @@ fn tokio_a_verifiers_panic_ends_the_handshake_that_asked_it() {
 #[cfg(feature = "tokio")]
 #[test]
 fn tokio_blocking_verifier_leaves_the_executor_alone() {
-    use std::{
-        sync::{Arc, Mutex, mpsc},
-        time::Duration,
-    };
+    use std::sync::{Arc, Mutex, mpsc};
     use straumr_tls::tls::{CertificateVerifier, PeerCertificates, VerifierError};
-    use tokio::io::duplex;
-    struct Waits(Mutex<mpsc::Receiver<()>>);
+    use tokio::{io::duplex, sync::oneshot};
+    /// Says that it was asked, and waits to be let go.
+    struct Waits(Mutex<(Option<oneshot::Sender<()>>, mpsc::Receiver<()>)>);
     impl CertificateVerifier for Waits {
         fn verify(&self, _: &PeerCertificates<'_>) -> Result<(), VerifierError> {
-            let rx = self
+            let mut gate = self
                 .0
                 .lock()
                 .map_err(|_| VerifierError::unavailable("poisoned"))?;
-            rx.recv_timeout(patience())
+            let asked = gate.0.take();
+            asked
+                .and_then(|asked| asked.send(()).ok())
+                .ok_or_else(|| VerifierError::unavailable("asked twice"))?;
+            gate.1
+                .recv_timeout(patience())
                 .map_err(VerifierError::unavailable)
         }
         fn blocks(&self) -> bool {
@@ -716,6 +719,7 @@ fn tokio_blocking_verifier_leaves_the_executor_alone() {
     runtime.block_on(async {
         for version in [TLSv1_2, TLSv1_3] {
             let (tx, rx) = mpsc::channel();
+            let (asked, waits) = oneshot::channel();
             let (key, cert, _, roots) = support::identity("p384");
             let server = ServerConfig::builder(
                 ServerPolicy::public(),
@@ -728,7 +732,7 @@ fn tokio_blocking_verifier_leaves_the_executor_alone() {
                 Trust::roots(roots).unwrap(),
             )
             .server_name("localhost")
-            .certificate_verifier(Arc::new(Waits(Mutex::new(rx))))
+            .certificate_verifier(Arc::new(Waits(Mutex::new((Some(asked), rx)))))
             .build()
             .unwrap();
             let client = Connection::client(&client).unwrap();
@@ -740,7 +744,7 @@ fn tokio_blocking_verifier_leaves_the_executor_alone() {
                     .map(|_| ())
             });
             let release = tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                waits.await.unwrap();
                 tx.send(()).unwrap();
             });
             tokio::time::timeout(patience(), TlsStream::new_async(b, client))

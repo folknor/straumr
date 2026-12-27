@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_diagnostics::{CertificateRejection, Event, TlsRole, TlsVerifierLimit};
-use straumr_test_support::{patience, watched};
+use straumr_test_support::{eventually_async, patience, watched};
 use straumr_tls::{
     TlsStream, VerifierLimit,
     tls::{
@@ -223,9 +223,7 @@ async fn refusing(ends: &Ends) -> bool {
 
 /// Until there is room again.
 async fn room(ends: &Ends) {
-    while refusing(ends).await {
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
+    eventually_async("room for a check", async || !refusing(ends).await).await;
 }
 
 /// What the process says of its limits and of peers, on whichever thread.

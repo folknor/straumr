@@ -4,17 +4,22 @@ use std::{
     io::{self, ErrorKind, Read, Write},
     net::{SocketAddr, TcpListener},
     process::Stdio,
-    sync::mpsc,
+    sync::{
+        Arc, Mutex, Once,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
 use straumr_server::{
     BodyError, BodyLimit, EventSink, FailureCause, InvalidSetting, ListenerEvent, Phase, Response,
+    ServerStats,
     blocking::{self, Decision},
     tls::{Acceptor, Identity, Info},
     web::{self, App, ContextInfo, Reply, runtime},
 };
-use straumr_test_support::{Peer, patience};
+use straumr_test_support::{HandClock, Peer, eventually, patience};
 use straumr_tls::{
     TlsStream,
     tls::{
@@ -158,17 +163,27 @@ fn start(
     telling(kind, acceptor, handshake, connections).0
 }
 
-/// A server and what it tells.
-fn telling(
+/// A server, what it tells and its numbers.
+type Told = (Running<AnyStop>, mpsc::Receiver<ListenerEvent>, ServerStats);
+
+fn telling(kind: Kind, acceptor: Acceptor, handshake: Duration, connections: usize) -> Told {
+    timed(None, kind, acceptor, handshake, connections)
+}
+
+/// The same by a clock of the test's.
+fn timed(
+    clock: Option<&Arc<HandClock>>,
     kind: Kind,
     acceptor: Acceptor,
     handshake: Duration,
     connections: usize,
-) -> (Running<AnyStop>, mpsc::Receiver<ListenerEvent>) {
+) -> Told {
+    let clock = clock.map(HandClock::handle);
     let (tx, events) = mpsc::sync_channel(32);
+    let stats;
     let running = match kind {
         Kind::Blocking => {
-            let config = blocking::Config {
+            let mut config = blocking::Config {
                 exchange: straumr_server::ExchangeConfig {
                     keep_alive: true,
                     ..Default::default()
@@ -181,12 +196,14 @@ fn telling(
                 },
                 ..blocking::Config::default()
             };
+            config.transport.clocks.monotonic = clock;
             let server = blocking::Server::bind("127.0.0.1:0", config)
                 .unwrap()
                 .with_events(tx)
                 .with_tls(acceptor);
             let addr = server.local_addr().unwrap();
             let stop = server.shutdown_handle();
+            stats = stop.stats();
             let serve = move || {
                 let left = server.serve_with_context(|_, ctx| -> ContextAnswer {
                     Decision::Respond(Response::text(
@@ -210,6 +227,8 @@ fn telling(
             server.admission.handshake_timeout = handshake;
             server.admission.max_connections = connections;
             server.admission.max_pending = 1;
+            server.config.transport.clocks.monotonic = clock;
+            stats = server.shutdown_handle().stats();
             Running::serving(addr, server).any()
         }
         Kind::Tokio => {
@@ -225,6 +244,8 @@ fn telling(
             server.admission.handshake_timeout = handshake;
             server.admission.max_connections = connections;
             server.admission.max_pending = 1;
+            server.config.transport.clocks.monotonic = clock;
+            stats = server.stats();
             Running::on_runtime(addr, |stopped| async move {
                 let listener = support::on_tokio(listener);
                 server.tls(listener, acceptor, stopped).await
@@ -232,7 +253,32 @@ fn telling(
             .any()
         }
     };
-    (running, events)
+    (running, events, stats)
+}
+
+/// The servers of this process that have run a handshake to its end, which their clients can
+/// think a little earlier. Told from the first call on.
+fn secured() -> std::sync::MutexGuard<'static, Vec<u64>> {
+    use straumr_diagnostics::{Event, set_observer};
+    static SECURED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    static OBSERVED: Once = Once::new();
+    OBSERVED.call_once(|| {
+        let observer = |event| {
+            if let Event::ServerTlsEstablished { connection, .. } = event {
+                SECURED.lock().unwrap().push(connection.server);
+            }
+        };
+        set_observer(observer).unwrap();
+    });
+    SECURED.lock().unwrap()
+}
+
+/// Returns once somebody waits for a place. Only one may, so another one is turned away then.
+fn until_one_waits(addr: SocketAddr, events: &mpsc::Receiver<ListenerEvent>) {
+    let mut third = tcp(addr);
+    let event = support::next(events);
+    assert!(matches!(event, ListenerEvent::Rejected { .. }), "{event:?}");
+    assert_eq!(support::until_over(&mut third), b"");
 }
 
 async fn echo(up: web::Upgraded<runtime::Stream>) -> io::Result<()> {
@@ -349,7 +395,10 @@ fn a_client_that_leaves_with_its_goodbye_has_not_failed() {
     let mut told = Vec::new();
     for kind in ALL {
         let id = identity();
-        let (server, events) = telling(kind, Acceptor::new(id.clone()).unwrap(), BEYOND, 32);
+        let acceptor = Acceptor::new(id.clone()).unwrap();
+        let (server, events, stats) = telling(kind, acceptor, BEYOND, 32);
+        let listening = events.recv_timeout(patience()).unwrap();
+        assert!(matches!(listening, ListenerEvent::Listening { .. }));
         for (version, alpn) in [(TLSv1_2, &h1), (TLSv1_3, &h1), (TLSv1_3, &h2)] {
             if kind == Kind::Blocking && alpn == &h2 {
                 continue;
@@ -387,11 +436,10 @@ fn a_client_that_leaves_with_its_goodbye_has_not_failed() {
                     peer.close().unwrap();
                     drop(peer);
                 }
-                // Before the stop, which would excuse it.
-                while let Ok(event) = events.recv_timeout(Duration::from_millis(100)) {
-                    if matches!(event, ListenerEvent::Listening { .. }) {
-                        continue;
-                    }
+                // Before the stop, which would excuse it. Each of them had its place, and gives
+                // that back once it has told what went wrong.
+                support::until_open(&stats, 0, 0);
+                for event in events.try_iter() {
                     let alpn = String::from_utf8_lossy(alpn);
                     told.push(format!("{kind:?} {version:?} {alpn} {reset}: {event:?}"));
                 }
@@ -514,47 +562,100 @@ fn a_private_acceptor_serves_private_clients() {
     }
 }
 
+/// What a client says first, which is all that this takes down.
+struct Hello(Vec<u8>);
+impl Read for Hello {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(ErrorKind::ConnectionAborted.into())
+    }
+}
+impl Write for Hello {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.0.extend_from_slice(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The time stands still but where the test moves it. So nobody is held up by those who stall,
+/// and each has its whole time and no more, however slow the machine is.
 #[test]
 fn stalled_dripping_and_garbage_handshakes() {
     let budget = Duration::from_millis(1500);
+    let least = Duration::from_nanos(1);
     for kind in ALL {
         let id = identity();
-        let server = start(kind, Acceptor::new(id.clone()).unwrap(), budget, 8);
-        let start = Instant::now();
-        let mut silent = tcp(server.addr);
+        let clock = HandClock::new();
+        let acceptor = Acceptor::new(id.clone()).unwrap();
+        let (server, events, stats) = timed(Some(&clock), kind, acceptor, budget, 8);
+        // The time of these runs once they have an answer. Nothing tells of the others below.
+        let mut answered = [(); 2].map(|()| {
+            let mut hello = Hello(Vec::new());
+            let client = Connection::client(&trust(&id).build().unwrap()).unwrap();
+            assert!(TlsStream::new(&mut hello, client).is_err());
+            let mut peer = tcp(server.addr);
+            peer.write_all(&hello.0).unwrap();
+            peer.read_exact(&mut [0]).unwrap();
+            peer
+        });
+        let silent = tcp(server.addr);
         let mut partial = tcp(server.addr);
         partial.write_all(&[22, 3, 1, 1, 0, 1]).unwrap();
-        let mut dripping = tcp(server.addr);
-        let mut writer = dripping.try_clone().unwrap();
-        let drip = thread::spawn(move || {
-            for byte in [22, 3, 1, 1, 0, 1, 0, 0].into_iter().chain([0; 90]) {
-                if writer.write_all(&[byte]).is_err() {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(25));
-            }
-        });
-        // Read as a record header, this announces 8 KiB that never come.
-        let mut plain = tcp(server.addr);
-        plain.write_all(GET).unwrap();
-        let mut garbage = tcp(server.addr);
-        drop(garbage.write_all(&[b'G'; 20000]));
-        let mut reply = Vec::new();
-        drop(garbage.read_to_end(&mut reply));
-        assert!(!reply.starts_with(b"HTTP"));
-        // All of them are still pending, and nobody else waits for that.
-        ask(&mut connect(server.addr, trust(&id)).unwrap());
-        assert!(start.elapsed() < budget, "{kind:?}");
-        for peer in [&mut silent, &mut partial, &mut plain, &mut dripping] {
-            drop(peer.read(&mut [0; 64]));
-            assert!(start.elapsed() >= budget - Duration::from_millis(50));
-            assert!(
-                start.elapsed() < budget + Duration::from_millis(500),
-                "{kind:?}"
-            );
+        // Whoever does not speak TLS is refused at the first byte, and not in HTTP. Each has gone
+        // by the end of its round: the server may wait for that, by a clock that stands still.
+        for said in [GET, &[b'G'; 20000][..]] {
+            let mut foreign = tcp(server.addr);
+            drop(foreign.write_all(said));
+            let mut reply = Vec::new();
+            drop(foreign.read_to_end(&mut reply));
+            assert!(!reply.starts_with(b"HTTP"));
         }
-        drip.join().unwrap();
+        // The four before them are still pending, and nobody else waits for that.
+        ask(&mut connect(server.addr, trust(&id)).unwrap());
+        support::until_open(&stats, 4, 0);
+
+        // Parts of a record that is never whole come over the whole of the time.
+        let quarter = budget / 4;
+        for byte in [23, 3, 3] {
+            answered[1].write_all(&[byte]).unwrap();
+            // If the server has yet to read it, this shows less of what a part buys: nothing.
+            // real-time: nothing tells the client that it has.
+            thread::sleep(Duration::from_millis(25));
+            clock.advance(quarter);
+        }
+        clock.advance(quarter - least);
+        ask(&mut connect(server.addr, trust(&id)).unwrap());
+        support::until_open(&stats, 4, 0);
+        // The clock stays there until both have gone.
+        clock.advance(least);
+        for peer in &mut answered {
+            let _flight = support::until_over(peer);
+        }
+        // The server may have got to the others later, and they have as much time from then on.
+        let mut others = [silent, partial];
+        eventually("the end of the others", || {
+            clock.advance(quarter);
+            stats.connections().open == 0
+        });
+        for peer in &mut others {
+            let _alert = support::until_over(peer);
+        }
         server.finish();
+        let late = support::without_the_end(events)
+            .into_iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    ListenerEvent::Failure {
+                        phase: Phase::Handshake,
+                        cause: FailureCause::Timeout,
+                        ..
+                    }
+                )
+            });
+        assert_eq!(late.count(), 4, "{kind:?}");
     }
 }
 
@@ -562,32 +663,44 @@ fn stalled_dripping_and_garbage_handshakes() {
 fn handshakes_hold_an_admission_slot() {
     let id = identity();
     for kind in APPS {
-        let server = start(kind, Acceptor::new(id.clone()).unwrap(), BEYOND, 1);
+        let clock = HandClock::new();
+        let acceptor = Acceptor::new(id.clone()).unwrap();
+        let (server, events, _) = timed(Some(&clock), kind, acceptor, BEYOND, 1);
         let stalled = tcp(server.addr);
-        thread::sleep(Duration::from_millis(50));
-        let waiting = {
-            let addr = server.addr;
-            let config = trust(&id);
-            thread::spawn(move || ask(&mut connect(addr, config).unwrap()))
-        };
-        thread::sleep(Duration::from_millis(150));
-        assert!(!waiting.is_finished());
+        let waiting = tcp(server.addr);
+        // It begins its handshake at once, and gets on with it only after the first has gone.
+        let gone = Arc::new(AtomicBool::new(false));
+        let freed = Arc::clone(&gone);
+        let client = Connection::client(&trust(&id).build().unwrap()).unwrap();
+        let asking = thread::spawn(move || {
+            let mut stream = TlsStream::new(waiting, client).unwrap();
+            assert!(freed.load(Ordering::SeqCst), "it had no place yet");
+            ask(&mut stream);
+        });
+        until_one_waits(server.addr, &events);
+        // For the end of the grace that the first has, which has the place.
+        let grace = straumr_server::Admission::default().head_grace;
+        eventually("the grace of the first", || clock.waits(grace));
+        gone.store(true, Ordering::SeqCst);
         drop(stalled);
-        waiting.join().unwrap();
+        asking.join().unwrap();
         server.finish();
     }
 
     let (tx, events) = mpsc::sync_channel(8);
-    let config = blocking::Config {
+    let clock = HandClock::new();
+    let budget = Duration::from_millis(300);
+    let mut config = blocking::Config {
         admission: straumr_server::Admission {
             max_connections: 1,
-            handshake_timeout: Duration::from_millis(300),
+            handshake_timeout: budget,
 
             max_pending: 0,
             ..straumr_server::Admission::default()
         },
         ..blocking::Config::default()
     };
+    config.transport.clocks.monotonic = Some(clock.handle());
     let server = blocking::Server::bind("127.0.0.1:0", config)
         .unwrap()
         .with_tls(Acceptor::new(id.clone()).unwrap())
@@ -600,12 +713,16 @@ fn handshakes_hold_an_admission_slot() {
         })
     });
     let _stalled = tcp(addr);
-    while stop.active() == 0 {
-        thread::sleep(Duration::from_millis(5));
-    }
+    support::until_open(&stop.stats(), 1, 0);
     assert!(connect(addr, trust(&id)).is_err());
     let rejected = support::next(&events);
     assert!(matches!(rejected, ListenerEvent::Rejected { .. }));
+    // Its time may begin only now, for all that anybody can tell.
+    let stats = stop.stats();
+    eventually("the end of the first", || {
+        clock.advance(budget);
+        stats.connections().open == 0
+    });
     match support::next(&events) {
         ListenerEvent::Failure { phase, error, .. } => {
             assert_eq!(phase, Phase::Handshake);
@@ -624,12 +741,17 @@ fn waiting_for_a_slot_costs_nothing_of_the_handshake() {
     let budget = Duration::from_millis(700);
     for kind in ALL {
         let id = identity();
-        let server = start(kind, Acceptor::new(id.clone()).unwrap(), budget, 1);
+        let clock = HandClock::new();
+        let acceptor = Acceptor::new(id.clone()).unwrap();
+        drop(secured());
+        let (server, events, stats) = timed(Some(&clock), kind, acceptor, budget, 1);
         let holder = connect(server.addr, trust(&id)).unwrap();
+        eventually("the server's end of the handshake", || {
+            secured().contains(&stats.server())
+        });
         let waiting = tcp(server.addr);
-        // One may wait, so this one is turned away once that one does.
-        assert_eq!(tcp(server.addr).read(&mut [0; 1]).unwrap_or(0), 0);
-        thread::sleep(budget + Duration::from_millis(50));
+        until_one_waits(server.addr, &events);
+        clock.advance(budget * 2);
         drop(holder);
         let client = Connection::client(&trust(&id).build().unwrap()).unwrap();
         ask(&mut TlsStream::new(waiting, client).unwrap());
@@ -691,12 +813,16 @@ fn a_connection_budget_that_ends_a_handshake_is_named() {
 fn shutdown_ends_handshakes_and_says_goodbye_to_idle_peers() {
     for kind in ALL {
         let id = identity();
-        let server = start(kind, Acceptor::new(id.clone()).unwrap(), BEYOND, 8);
+        let acceptor = Acceptor::new(id.clone()).unwrap();
+        let (server, _events, stats) = telling(kind, acceptor, BEYOND, 8);
         let mut partial = tcp(server.addr);
         partial.write_all(&[22, 3, 1, 1, 0, 1]).unwrap();
         let mut idle = connect(server.addr, trust(&id)).unwrap();
         ask(&mut idle);
         let mut fresh = connect(server.addr, trust(&id)).unwrap();
+        // One of them is idle, and the server is done with its answer.
+        support::until_open(&stats, 3, 1);
+        // real-time: nothing tells how far the others are. They end the same.
         thread::sleep(Duration::from_millis(50));
         let stopped = Instant::now();
         server.stop();

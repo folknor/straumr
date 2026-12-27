@@ -209,20 +209,12 @@ pub enum InternalFault {
     ServerNameLength,
     /// The engine selected a key exchange group it cannot use.
     UnsupportedGroup,
-    /// The server attempted a second HelloRetryRequest.
-    SecondRetry,
-    /// The server lost its outstanding HelloRetryRequest.
-    MissingRetry,
-    /// The server lost the cipher suite selected for retry.
-    MissingRetrySuite,
     /// Our ClientHello lacked extended_master_secret at TLS 1.2 handoff.
     MissingEmsOffer,
     /// The engine has no traffic secrets for KeyUpdate.
     MissingTrafficSecrets,
     /// The engine has no application read key for KeyUpdate.
     MissingApplicationEpoch,
-    /// The TLS 1.2 engine waits for the peer's Finished and has no key for it.
-    MissingStagedKey,
     /// The peer's point was read for one curve, and our key is on another.
     KeyExchangeCurve,
     /// The verifier of a signature scheme does not take the key that the scheme was found to fit.
@@ -240,8 +232,8 @@ pub enum InternalFault {
 /// A bound that ended a call or the connection, in [`Error::Limit`]. Most are this
 /// implementation's own, and what a peer did to reach one need not be forbidden by TLS. A few are
 /// what TLS lets a key or a connection have. A certificate list that was read and has too many or
-/// too large certificates is an [`Error::Certificate`]. One that is too long to be kept until it can be read
-/// is [`HandshakeReassembly`](Self::HandshakeReassembly).
+/// too large certificates is an [`Error::Certificate`]. A message that is too long to be read at all
+/// is [`CertificateMessage`](Self::CertificateMessage), the one bound that can be set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TlsLimit {
@@ -254,9 +246,15 @@ pub enum TlsLimit {
     VersionSelection,
     /// A list of more than 64 extensions. Maps to `decode_error`.
     Extensions,
-    /// More than 128 KiB of handshake messages would have to be kept at once until one is
-    /// complete. A long certificate chain can do that. Maps to `record_overflow`.
-    HandshakeReassembly,
+    /// The Certificate message of the peer says that it is longer than
+    /// [`ClientConfigBuilder::max_certificate_message`](super::ClientConfigBuilder::max_certificate_message)
+    /// or, at a server,
+    /// [`ClientAuth::max_certificate_message`](super::ClientAuth::max_certificate_message)
+    /// permits. A long chain with much stapled to it can be. Maps to `certificate_unknown`.
+    CertificateMessage,
+    /// Any other handshake message says that it is longer than 128 KiB, its header included. Maps
+    /// to `decode_error`.
+    HandshakeMessage,
     /// The body of the cookie extension of a HelloRetryRequest is longer than 8 KiB. Maps to
     /// `illegal_parameter`.
     RetryCookie,
@@ -297,8 +295,12 @@ impl TlsLimit {
     fn alert(self) -> AlertDescription {
         use AlertDescription as A;
         match self {
-            Self::ClientHello | Self::VersionSelection | Self::Extensions => A::DecodeError,
-            Self::HandshakeReassembly => A::RecordOverflow,
+            Self::ClientHello
+            | Self::VersionSelection
+            | Self::Extensions
+            | Self::HandshakeMessage => A::DecodeError,
+            // Nothing is wrong with the message, and nothing is known of the certificates.
+            Self::CertificateMessage => A::CertificateUnknown,
             Self::RetryCookie
             | Self::QuietMessages
             | Self::EmptyApplicationRecords
@@ -318,7 +320,8 @@ impl TlsLimit {
             Self::ClientHello => TlsFailureLimit::ClientHello,
             Self::VersionSelection => TlsFailureLimit::VersionSelection,
             Self::Extensions => TlsFailureLimit::Extensions,
-            Self::HandshakeReassembly => TlsFailureLimit::HandshakeReassembly,
+            Self::CertificateMessage => TlsFailureLimit::CertificateMessage,
+            Self::HandshakeMessage => TlsFailureLimit::HandshakeMessage,
             Self::RetryCookie => TlsFailureLimit::RetryCookie,
             Self::EarlyDataSkip => TlsFailureLimit::EarlyDataSkip,
             Self::EarlyDataSkipAfterRetry => TlsFailureLimit::EarlyDataSkipAfterRetry,
@@ -353,10 +356,13 @@ impl core::fmt::Display for TlsLimit {
                 "the peer sent a list of more than {} TLS extensions",
                 l::MAX_EXTENSIONS.max()
             ),
-            Self::HandshakeReassembly => write!(
+            Self::CertificateMessage => f.write_str(
+                "the peer's certificate message, with its chain, is longer than max_certificate_message permits",
+            ),
+            Self::HandshakeMessage => write!(
                 f,
-                "more than {} bytes of handshake messages, such as a certificate chain, would have to be kept at once",
-                l::MAX_HANDSHAKE_REASSEMBLY.max()
+                "the peer sent a handshake message longer than the {} bytes accepted here",
+                l::MAX_HANDSHAKE_MESSAGE.max()
             ),
             Self::RetryCookie => write!(
                 f,
@@ -436,15 +442,11 @@ impl core::fmt::Display for InternalFault {
             Self::AlpnListLength => "our ALPN list exceeds its wire length",
             Self::ServerNameLength => "our server name exceeds the SNI extension length",
             Self::UnsupportedGroup => "the engine selected a key exchange group it cannot use",
-            Self::SecondRetry => "the server attempted a second HelloRetryRequest",
-            Self::MissingRetry => "the server lost its outstanding HelloRetryRequest",
-            Self::MissingRetrySuite => "the server lost the cipher suite selected for retry",
             Self::MissingEmsOffer => {
                 "our ClientHello lacked extended_master_secret at TLS 1.2 handoff"
             }
             Self::MissingTrafficSecrets => "the engine has no traffic secrets for KeyUpdate",
             Self::MissingApplicationEpoch => "the engine has no application read key for KeyUpdate",
-            Self::MissingStagedKey => "the engine has no key for the peer's Finished",
             Self::KeyExchangeCurve => "our key and the peer's point were read for two curves",
             Self::SchemeWithoutVerifier => {
                 "the verifier of a signature scheme does not take a key that fits the scheme"
@@ -831,18 +833,13 @@ impl Error {
                 | InternalFault::AlpnNameLength
                 | InternalFault::AlpnListLength
                 | InternalFault::ServerNameLength
-                | InternalFault::UnsupportedGroup
-                | InternalFault::SecondRetry
-                | InternalFault::MissingRetry
-                | InternalFault::MissingRetrySuite => A::HandshakeFailure,
+                | InternalFault::UnsupportedGroup => A::HandshakeFailure,
                 InternalFault::MissingTrafficSecrets
                 | InternalFault::MissingEmsOffer
                 | InternalFault::KeyExchangeCurve
                 | InternalFault::SchemeWithoutVerifier
                 | InternalFault::UnreadExtension => A::IllegalParameter,
-                InternalFault::MissingApplicationEpoch | InternalFault::MissingStagedKey => {
-                    A::UnexpectedMessage
-                }
+                InternalFault::MissingApplicationEpoch => A::UnexpectedMessage,
                 InternalFault::MissingRecordSizeLimit => A::UnsupportedExtension,
                 InternalFault::RecordLength | InternalFault::RecordSeal(_) => A::RecordOverflow,
             },

@@ -422,7 +422,7 @@ impl Future for Attendant {
             return Poll::Ready(());
         };
         loop {
-            let now = self.alarm.cutoff().clock().now();
+            let now = straumr_time::now(self.alarm.cutoff().clock().as_ref());
             let end = match gate.duty(now, cx.waker()) {
                 Duty::Over => {
                     self.over = true;

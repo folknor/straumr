@@ -66,6 +66,10 @@ fn a_blocking_writer_that_fails_says_what_it_did_not_send() {
         // together with the opening message, and that is a request sent.
         in_flush.recv().unwrap();
         std::thread::spawn(move || {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "nothing tells that the caller waits for the session"
+            )]
             std::thread::sleep(Duration::from_millis(50));
             release.send(()).unwrap();
         });
@@ -288,14 +292,7 @@ fn an_end_between_two_calls_is_told_before_a_local_mistake() {
     })
     .unwrap();
     sftp.stat(remote("/a")).unwrap();
-    let begun = std::time::Instant::now();
-    while sftp.is_usable() {
-        assert!(
-            begun.elapsed() < straumr_test_support::patience(),
-            "never noticed"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    eventually("the end to be noticed", || !sftp.is_usable());
     let mut upload = || {
         sftp.upload_file(
             "/there/is/no/such/file",

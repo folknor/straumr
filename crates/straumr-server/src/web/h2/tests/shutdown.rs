@@ -239,3 +239,101 @@ fn h2_a_stop_after_eof_sends_the_reply_without_a_probe() {
         rest = &rest[len..];
     }
 }
+
+/// The time of the connection runs out while the client takes no goodbye. What it did wrong is
+/// told before that, once, and is what has ended the connection.
+#[test]
+fn h2_a_goodbye_that_nobody_takes_hides_no_failure() {
+    let mut app = App::default();
+    let endless = |_| std::future::pending::<Response>();
+    app.route(Method::GET, "/", BodyLimit(0), endless);
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    for listener in [true, false] {
+        let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
+        let mut link = Script {
+            kept: true,
+            reports: listener.then(Vec::new),
+            ..Script::default()
+        };
+        let mut client = ClientConn::new(crate::h2::conn::Config::default());
+        client.send_request(&parts(Method::GET), true).unwrap();
+        link.give(said(&mut client));
+        assert!(run(&mut conn, &mut link).is_pending());
+        link.give(BROKEN);
+        let before = link.stuck;
+        assert!(run(&mut conn, &mut link).is_pending());
+        assert!(link.reads.is_empty() && link.stuck > before);
+        assert!(conn.told && !conn.engine.output().is_empty());
+
+        link.over = Some(Cancelled::ConnectionDeadline);
+        let Poll::Ready(over) = run(&mut conn, &mut link) else {
+            panic!("its time is up");
+        };
+        assert!(over.excused && over.close.is_none());
+        let failed = match link.reports {
+            Some(mut reports) => {
+                assert!(over.result.is_ok());
+                assert_eq!(reports.len(), 1);
+                reports.remove(0)
+            }
+            None => over.result.unwrap_err(),
+        };
+        assert_eq!(failed.phase, Some(Phase::Handler));
+        assert!(matches!(
+            failed.cause,
+            FailureCause::Http2(Http2Error::Connection(_))
+        ));
+    }
+}
+
+/// The read was first, so it says how the connection has ended, whatever a write comes to after
+/// it.
+#[test]
+fn h2_what_was_read_comes_before_a_failed_write() {
+    let app = App::default();
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let policies = [OnDisconnect::Ignore, OnDisconnect::EndRequest];
+    for on_disconnect in policies {
+        let cfg = Config {
+            on_disconnect,
+            ..clocked()
+        };
+        let mut client = ClientConn::new(crate::h2::conn::Config::default());
+        client.send_request(&parts(Method::GET), true).unwrap();
+        let ask = said(&mut client);
+
+        // The reply waits for room.
+        let mut lost = conn(&app, cfg.clone(), &info, &threads, hand::now());
+        let mut link = Script {
+            kept: true,
+            ..Script::default()
+        };
+        link.give(&ask[..]);
+        assert!(run(&mut lost, &mut link).is_pending());
+        assert!(lost.reply_pending());
+        let reset = io::ErrorKind::ConnectionReset;
+        link.reads.push_back(Err(reset.into()));
+        link.room = Room::Broken;
+        let Poll::Ready(over) = run(&mut lost, &mut link) else {
+            panic!("the socket has failed");
+        };
+        let failed = over.result.unwrap_err();
+        assert_eq!(failed.phase, Some(Phase::Response));
+        let left = Cancelled::PeerDisconnected(reset);
+        assert_eq!(failed.cause, FailureCause::Cancelled(left));
+
+        // It has its reply, and has ended its input. Only the answer to a PING finds nobody.
+        let mut idle = conn(&app, cfg.clone(), &info, &threads, hand::now());
+        let mut link = Script::open();
+        link.give(&ask[..]);
+        assert!(run(&mut idle, &mut link).is_pending());
+        link.room = Room::None;
+        link.give(PING);
+        assert!(run(&mut idle, &mut link).is_pending());
+        assert!(!idle.engine.output().is_empty() && !idle.reply_pending());
+        link.give([]);
+        link.room = Room::Broken;
+        let over = run(&mut idle, &mut link);
+        assert!(matches!(over, Poll::Ready(Over { result: Ok(()), .. })));
+    }
+}

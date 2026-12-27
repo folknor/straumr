@@ -71,6 +71,15 @@ pub use verify::CertificatePolicy;
 pub(crate) use verify::supplied_path;
 pub(crate) use verify::{decode_peer, is_self_signed, platform_leaf, verification_time};
 
+/// The bound on the one certificate at `index` of a chain.
+pub(crate) fn check_certificate_size(index: usize, der: &[u8]) -> Result<(), Fault> {
+    if der.len() > VERIFY_LIMITS.certificate_bytes {
+        let reason = CertificateReason::Limit(PathLimit::CertificateBytes);
+        return Err(Fault::at(reason, index));
+    }
+    Ok(())
+}
+
 /// Bounds on the unordered peer pool, shared by both verifiers.
 pub(crate) fn check_chain_size(chain: &[alloc::vec::Vec<u8>]) -> Result<(), Fault> {
     let limit = |limit| Err(CertificateReason::Limit(limit).into());
@@ -80,12 +89,8 @@ pub(crate) fn check_chain_size(chain: &[alloc::vec::Vec<u8>]) -> Result<(), Faul
     if chain.len() > MAX_CERTIFICATE_ENTRIES {
         return limit(PathLimit::CertificateCount);
     }
-    if let Some(index) = chain
-        .iter()
-        .position(|cert| cert.len() > VERIFY_LIMITS.certificate_bytes)
-    {
-        let reason = CertificateReason::Limit(PathLimit::CertificateBytes);
-        return Err(Fault::at(reason, index));
+    for (index, certificate) in chain.iter().enumerate() {
+        check_certificate_size(index, certificate)?;
     }
     if chain.iter().map(alloc::vec::Vec::len).sum::<usize>() > VERIFY_LIMITS.chain_bytes {
         return limit(PathLimit::ChainBytes);

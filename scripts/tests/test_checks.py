@@ -3,9 +3,11 @@
 from contextlib import redirect_stdout
 from io import BytesIO, StringIO
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import MagicMock, Mock, mock_open, patch
 
@@ -179,6 +181,69 @@ class Checks(unittest.TestCase):
                 read_text=Mock(return_value=lanes if path == "brokkr.toml" else changed))
             with self.subTest(count=count):
                 self.assertEqual(len(list(required.check_probe(root))), count)
+
+    def test_waits_that_the_text_rules_find(self):
+        """Examples of what they mean. brokkr has another engine, and skips comments and strings itself."""
+        config = tomllib.loads((release.ROOT / "brokkr.toml").read_text(encoding="utf-8"))
+        rules = {rule["name"]: rule for rule in config["textlint"]}
+
+        def found(rule, text):
+            pattern = re.compile(rule["pattern"], re.MULTILINE)
+            if not rule.get("multiline"):
+                spans = [line for line in text.splitlines() if pattern.search(line)]
+            else:
+                spans = [text[text.rfind("\n", 0, match.end() - len(match[0].lstrip())) + 1:
+                              (text + "\n").find("\n", match.end())] for match in pattern.finditer(text)]
+            return sum(not any(re.search(form, line) for form in rule.get("except", []) for line in span.splitlines())
+                       for span in spans)
+
+        sleeps = [
+            ("thread::sleep(MS);", 1), ("tokio::time::sleep(second * 2).await;", 1), ("sleep(MS).await;", 1),
+            ("use std::thread::sleep;", 1), ("use tokio::time::{sleep as nap, timeout};", 1),
+            ("run(thread::sleep, MS);", 1), ("paused::pass(MS).await;", 0), ("clock.sleep_until(at)", 0),
+            ("assert_eq!(clock.sleeps(), 1);", 0),
+        ]
+        module = [
+            ('#![expect(\n    clippy::disallowed_methods,\n    reason = "x"\n)]\n', 1),
+            ("#[allow(clippy::unwrap_used, clippy::disallowed_methods)]\npub(crate) mod a;", 1),
+            ('#[expect(clippy::disallowed_methods, reason = "x")]\n#[path = "a.rs"]\nmod a;', 1),
+            ('#[expect(clippy::disallowed_methods, reason = "x")]\nthread::sleep(MS);\nmod a;', 0),
+            ("#[expect(dead_code)]\nmod a;", 0),
+        ]
+        waits = [
+            ("rx.recv_timeout(MS)", 1), ("rx.recv_timeout(Duration::from_secs(5)).unwrap()", 1),
+            ("tokio::time::timeout(second, work).await", 1), ("let x = timeout(second, work);", 1),
+            ("timeout(\n    Duration::from_millis(5),\n    work,\n)", 1), ("time::timeout_at(end, work)", 1),
+            ("thread::park_timeout(MS);", 1), ("timeout(limit(), work)", 1),
+            ("rx.recv_timeout(patience())", 0), ("rx.recv_timeout(straumr_test_support::patience())", 0),
+            ("timeout(patience() * 2, work)", 0), ("timeout(3 * patience(), work)", 0),
+            ("timeout(\n    patience(),\n    work,\n)", 0), ("rx.recv_timeout(support::PROMPT)", 0),
+            ("rx.recv_timeout(PATIENCE)", 0), ("thread::park_timeout(PATIENCE)", 0),
+            ("rx.recv_timeout(PATIENCE_OF_A_PEER)", 1),
+            ("paused::within(second, work).await", 0),
+            # Settings and errors.
+            ("request.timeout(second)", 0), ("Error::timeout(stage, end)", 0), ("fn timeout(limit: Duration) {}", 0),
+            # One line of an argument excuses the others.
+            ("timeout(\n    least(\n        patience(),\n        MS,\n    ),\n    work,\n)", 0),
+        ]
+        patience = [
+            ("const PATIENCE: Duration = MS;", 1), ("static mut PATIENCE: u32 = 1;", 1),
+            ("let PATIENCE = limit();", 1), ("use other::LIMIT as PATIENCE;", 1),
+            ("const LONG: Duration = Duration::from_secs(10);", 1),
+            ("const LONG: &[u8] = b\"x\";", 0), ("rx.recv_timeout(PATIENCE)", 0),
+        ]
+        prompt = [("pub const PROMPT: Duration = MS;", 1), ("use a::B as PROMPT;", 1), ("use support::PROMPT;", 0)]
+        for names, examples in [
+            (["tests-no-sleep", "unit-tests-no-sleep"], sleeps),
+            (["sftp-bans-have-no-module-wide-exception"], module),
+            (["tests-no-own-wait"], waits),
+            (["test-patience-owner"], patience),
+            (["test-prompt-owner"], prompt),
+        ]:
+            for name in names:
+                for text, count in examples:
+                    with self.subTest(rule=name, text=text):
+                        self.assertEqual(found(rules[name], text), count)
 
     def test_doctest_exit_and_timeout(self):
         with patch.object(sys, "argv", ["runner", "doc"]), \

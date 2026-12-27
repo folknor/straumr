@@ -346,6 +346,7 @@ mod tests {
             tx.send(()).unwrap();
         });
         rx.recv().unwrap();
+        // real-time: nothing tells that it waits for the lock.
         let waited = rx.recv_timeout(Duration::from_millis(100));
         assert_eq!(waited, Err(mpsc::RecvTimeoutError::Timeout));
         prepare(&path).unwrap();

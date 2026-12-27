@@ -52,6 +52,7 @@ fn ready_after(
     if let Some(wait) = wait {
         let mut device = far.try_clone().unwrap();
         thread::spawn(move || {
+            // real-time: the device takes so long.
             thread::sleep(wait);
             device.write_all(b"x")
         });

@@ -770,6 +770,7 @@ fn alone(test: &str, variables: &[(&str, &str)]) -> bool {
             child.kill().unwrap();
             break;
         }
+        // real-time: the pause between two looks at a process that is killed in the end.
         std::thread::sleep(Duration::from_millis(5));
     }
     let run = child.wait_with_output().unwrap();

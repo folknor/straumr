@@ -381,30 +381,30 @@ fn stub_keeps_alive_and_sends_continue_before_collection() {
 fn connection_deadline_bounds_scripted_delay() {
     use std::time::Duration;
     use straumr_server::blocking::Config;
+    use straumr_test_support::{HandClock, eventually};
+    let (clock, total) = (HandClock::new(), Duration::from_millis(100));
+    let mut config = Config::default();
+    config.transport.connection_timeout = total;
+    config.transport.clocks.monotonic = Some(clock.handle());
     let stub = Stub::start_with_config(
         vec![Rule::scripted(
             1,
             |_| true,
-            |_| {
+            move |_| {
                 Reply::new(Response::new(straumr_server::FinalStatus::NO_CONTENT))
-                    .head_delay(Duration::from_millis(300))
+                    .head_delay(total * 3)
             },
         )],
-        Config {
-            transport: straumr_server::TransportConfig {
-                connection_timeout: Duration::from_millis(100),
-                ..Default::default()
-            },
-            ..Config::default()
-        },
+        config,
     )
     .unwrap();
     let mut client = std::net::TcpStream::connect(stub.addr).unwrap();
     client
         .write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
         .unwrap();
+    eventually("the request", || stub.verified());
+    clock.advance(total);
     assert_eq!(client.read(&mut [0]).unwrap(), 0);
-    assert!(stub.verified());
 }
 
 #[test]

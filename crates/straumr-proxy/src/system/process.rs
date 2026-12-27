@@ -227,7 +227,7 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use straumr_http::SystemClock;
-    use straumr_test_support::HandClock;
+    use straumr_test_support::{HandClock, eventually};
 
     /// Real time does not end a helper that has begun. That of the caller does,
     /// also where the helper has closed its output.
@@ -243,12 +243,9 @@ mod tests {
                 format!("{closes}echo $$ > \"$1.new\"; mv \"$1.new\" \"$1\"; exec sleep 20");
             let clock = HandClock::new();
             let end = Cutoff::after(clock.handle(), long);
-            let begun = crate::testing::monotonic_now();
             let pid = thread::scope(|scope| {
                 let started = scope.spawn(|| {
-                    while !file.exists() && begun.elapsed() < long {
-                        thread::sleep(Duration::from_millis(1));
-                    }
+                    eventually("the helper to run", || file.exists());
                     clock.advance(long);
                     std::fs::read_to_string(&file).unwrap()
                 });
@@ -263,10 +260,7 @@ mod tests {
                 let args = ["-c", "kill -0 \"$1\" 2>/dev/null", "sh", pid.trim()];
                 run("sh", &args, long).unwrap().is_some()
             };
-            while there() {
-                assert!(begun.elapsed() < long, "{name}");
-                thread::sleep(Duration::from_millis(1));
-            }
+            eventually(&format!("the end of the {name} one"), || !there());
         }
     }
 

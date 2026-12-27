@@ -777,6 +777,16 @@ pub(crate) fn is_timeout(e: &io::Error) -> bool {
     )
 }
 
+/// Whether the stream says that the peer gave the reason, as a `TlsStream` does of an alert. That
+/// explains a failed write, and is told in its place.
+/// It is asked without naming its type, since anybody may bring one, whatever features this
+/// crate has. The payload itself has to say so. A cause below it can be about another connection.
+pub(crate) fn said_by_peer(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|payload| straumr_base::SaidByPeer::marks(payload))
+}
+
 /// What a client says of an answer that it could not verify. The peer is not to blame for a limit
 /// of this end or a call without a nonce.
 pub(crate) fn unverified(why: &ResponseRejected) -> &'static str {

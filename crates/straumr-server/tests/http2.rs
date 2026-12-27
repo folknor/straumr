@@ -24,14 +24,14 @@ use straumr_http_core::{
 };
 use straumr_server::{
     Admission, BodyError, BodyLimit, Cancelled, FailureCause, FinalStatus, HeadErrors, Http2Error,
-    ListenerEvent, Method, Phase, Response, UploadLimit,
+    ListenerEvent, Method, Phase, Response, ServerStats, UploadLimit,
     tls::{Acceptor, Identity},
     web::{
         App, Body, BodyFilter, Config, Http2, OnDisconnect, Refusal, Reply, Trailers, blocking,
         runtime,
     },
 };
-use straumr_test_support::{AskedClock, HandClock, Peer, patience};
+use straumr_test_support::{AskedClock, HandClock, Peer, eventually, patience};
 use straumr_tls::{
     TlsStream,
     tls::{ClientPolicy, Connection},
@@ -56,7 +56,7 @@ fn everywhere(test: impl Fn(At) + Sync) {
 }
 
 mod support;
-use support::{AnyStop, BEYOND, PROMPT, Running, Stream, until_over};
+use support::{AnyStop, BEYOND, Running, Stream, until_over};
 
 #[path = "http2/cancellation.rs"]
 mod cancellation;
@@ -74,6 +74,7 @@ struct Served {
     identity: Option<Identity>,
     events: Mutex<mpsc::Receiver<ListenerEvent>>,
     running: Running<AnyStop>,
+    stats: ServerStats,
 }
 
 struct Setup {
@@ -113,6 +114,7 @@ fn start_with((kind, tls): At, app: App, set: impl Fn(&mut Setup)) -> Served {
         admission,
         expect_expiry,
     } = setup;
+    let stats;
     let running = match kind {
         Kind::Threads => {
             let server = blocking::Server::new(app);
@@ -123,6 +125,7 @@ fn start_with((kind, tls): At, app: App, set: impl Fn(&mut Setup)) -> Served {
             .with_events(tx);
             (server.admission, server.config) = (admission, config);
             let stop = server.shutdown_handle();
+            stats = stop.stats();
             let stopped = Arc::new(OnceLock::<Instant>::new());
             let first = Arc::clone(&stopped);
             let serve = move || {
@@ -149,6 +152,7 @@ fn start_with((kind, tls): At, app: App, set: impl Fn(&mut Setup)) -> Served {
         Kind::Tokio => {
             let mut server = runtime::Server::new(app).with_events(tx);
             (server.admission, server.config) = (admission, config);
+            stats = server.stats();
             Running::on_runtime(addr, |stopped| async move {
                 let listener = support::on_tokio(listener);
                 match acceptor {
@@ -164,6 +168,7 @@ fn start_with((kind, tls): At, app: App, set: impl Fn(&mut Setup)) -> Served {
         identity,
         events: Mutex::new(events),
         running,
+        stats,
     }
 }
 
@@ -196,6 +201,11 @@ impl Served {
     fn event(&self) -> ListenerEvent {
         let events = self.events.lock().unwrap();
         support::next(&events)
+    }
+    /// Waits for the end of the only connection, which has been there. A stop before that can
+    /// hide what it would have told.
+    fn emptied(&self) {
+        support::until_open(&self.stats, 0, 0);
     }
     /// Stop, and return what the server has reported.
     fn finish(self) -> Vec<ListenerEvent> {
@@ -370,6 +380,14 @@ impl Client {
     fn wait(&mut self, stream: StreamId) -> &Got {
         self.until(|client| client.on(stream).over());
         self.on(stream)
+    }
+    /// Reads until the server asks for an answer, which it does not get yet: that it wants to
+    /// know what has arrived shows that it has heard the goodbye.
+    fn probed(&mut self) {
+        self.flush().unwrap();
+        while self.conn.output().is_empty() {
+            self.read_events().unwrap();
+        }
     }
     /// The end of the connection, however it comes.
     fn over(&mut self) {
@@ -556,11 +574,9 @@ impl Drop for Guard {
     }
 }
 fn reaches(count: &AtomicUsize, n: usize) {
-    let start = Instant::now();
-    while count.load(Ordering::SeqCst) < n {
-        assert!(start.elapsed() < patience(), "it goes on");
-        thread::sleep(Duration::from_millis(2));
-    }
+    eventually(&format!("{n} of them"), || {
+        count.load(Ordering::SeqCst) >= n
+    });
 }
 
 fn dropped_exactly(count: &AtomicUsize, n: usize) {

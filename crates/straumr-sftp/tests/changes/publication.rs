@@ -24,16 +24,17 @@ fn a_dropped_atomic_upload_outlives_the_next_one() {
     for (code, publication) in [(0, Publication::Published), (4, Publication::NotPublished)] {
         run(async {
             let asked = Arc::new(Notify::new());
-            let at_rename = Arc::clone(&asked);
+            let gate = Arc::new(Notify::new());
+            let (at_rename, go) = (Arc::clone(&asked), Arc::clone(&gate));
             let mut renames = 0;
             let mut sftp = scripted_async(EXTENSIONS, move |r| {
                 renames += u32::from(r.kind == EXTENDED);
                 let first = r.kind == EXTENDED && renames == 1;
-                let asked = Arc::clone(&asked);
+                let (asked, gate) = (Arc::clone(&asked), Arc::clone(&gate));
                 async move {
                     if first {
                         asked.notify_one();
-                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        gate.notified().await;
                         return Some(status(r.id, code));
                     }
                     Some(done(r.kind, r.id))
@@ -52,6 +53,7 @@ fn a_dropped_atomic_upload_outlives_the_next_one() {
                 .try_into()
                 .expect("one upload");
             assert_eq!(open.publication, Publication::Unknown);
+            go.notify_one();
             sftp.upload_atomic(remote("/b"), &b"x"[..], &options)
                 .await
                 .unwrap();

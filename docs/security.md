@@ -421,13 +421,22 @@ show a secret. It is no protection from code that runs in the same process.
   Pong that waits, unused masking keys, and the opening request with its fields. Of the server's answer,
   which can set a cookie, what a `ClientOpening` collects, as every dial and `connect` does, and the
   values of the fields in a `Refusal`.
-- **HTTP messages (`straumr-http-core`):** only on request, with `set_wipe` of `ServerConn` and
-  `ClientConn`, and with `wipe` of `OwnedRequestHead` and `HeaderList`. `straumr-server` and `straumr-http`
-  do not turn it on.
+- **Logins of the HTTP client (`straumr-http`):** what `basic` and `bearer` of a request allocate for
+  them, up to the value of the `Authorization` field, which goes with its last owner. This crate has
+  no other copy if the request ends before a connection has been made for it. Sending it copies the field
+  into buffers that are not wiped. `header` copies its value into ordinary memory, and `headers` takes the
+  values as they are.
 - **SFTP (`straumr-sftp`):** the text in a `Secret`.
 
 These stay as they are:
 
+- HTTP messages (`straumr-http-core`, `straumr-http`, `straumr-server`), with the credentials, cookies and
+  bodies in them: input and output buffers, the tables of HTTP/2, heads and header maps, their copies,
+  and what an upgrade hands over as already read. A buffer that is used for another peer still has the old
+  bytes behind the new ones, which the parser never reads. There is no switch, since messages are
+  copied and shared between the engines, the drivers and the application, and end at different times;
+- the login that `headers::basic` of `straumr-server` decodes and returns. The request has it as well;
+- the challenges and tokens that a proxy sends;
 - what the application has: the text given to `Proxy::parse`, the credentials it copied, and what a
   `LoginProvider` of its own allocated before it made a `LoginToken`;
 - the environment of the process, and the variables of `helper_environment`;

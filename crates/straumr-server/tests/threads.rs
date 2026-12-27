@@ -15,7 +15,7 @@ use straumr_server::{
         sse,
     },
 };
-use straumr_test_support::{Peer as Client, patience, read_head};
+use straumr_test_support::{HandClock, Peer as Client, eventually, patience, read_head};
 use straumr_ws::{
     AcceptPolicy, CloseCode, Connection, Endpoint, Message, Transport, blocking::WebSocket,
 };
@@ -201,14 +201,7 @@ fn a_socket_path_goes_with_its_listener_and_not_after_the_drain() {
     peer.write_all(&get("/")).unwrap();
     seen.recv_timeout(patience()).unwrap();
     server.stop.shutdown();
-    let start = Instant::now();
-    while path.exists() {
-        assert!(
-            start.elapsed() < patience(),
-            "the path outlives its listener"
-        );
-        thread::sleep(Duration::from_millis(5));
-    }
+    eventually("the path to go with its listener", || !path.exists());
     assert!(!server.join.is_finished(), "nothing was in progress");
     let next = Server::new(App::default()).bind_unix(&path).unwrap();
     finish.send(()).unwrap();
@@ -225,6 +218,8 @@ fn a_socket_path_goes_with_its_listener_and_not_after_the_drain() {
 fn shutdown_with_requests_in_flight() {
     let mut app = App::default();
     let (entered, seen) = mpsc::channel();
+    let (finish, finished) = mpsc::channel::<()>();
+    let finished = std::sync::Mutex::new(finished);
     app.blocking_route(
         straumr_server::Method::GET,
         "/slow",
@@ -232,7 +227,7 @@ fn shutdown_with_requests_in_flight() {
         move |req| {
             entered.send(()).unwrap();
             assert!(req.info.wait_stop(BEYOND));
-            thread::sleep(Duration::from_millis(50));
+            finished.lock().unwrap().recv_timeout(patience()).unwrap();
             Response::text(straumr_server::FinalStatus::OK, "finished")
         },
     );
@@ -269,7 +264,11 @@ fn shutdown_with_requests_in_flight() {
         assert_eq!(support::until_over(peer), b"");
     }
     upload.write_all(b"abc").unwrap();
-    for (peer, body) in [(&mut slow, "finished"), (&mut upload, "abc")] {
+    // The slow one goes on for longer than all the others.
+    for (peer, body) in [(&mut upload, "abc"), (&mut slow, "finished")] {
+        if body == "finished" {
+            finish.send(()).unwrap();
+        }
         let mut out = String::new();
         peer.read_to_string(&mut out).unwrap();
         assert!(
@@ -367,12 +366,14 @@ fn drain_ends_on_time() {
 fn slow_clients() {
     let mut app = App::default();
     let (tx, reads) = mpsc::channel();
+    let (entered, begun) = mpsc::channel();
     app.blocking_route(
         straumr_server::Method::POST,
         "/",
-        BodyLimit(100),
+        BodyLimit(1 << 20),
         move |req| {
-            let result = req.body.blocking().collect(BodyLimit(100));
+            entered.send(()).unwrap();
+            let result = req.body.blocking().collect(BodyLimit(1 << 20));
             tx.send(result.as_ref().err().map(BodyError::io_kind))
                 .unwrap();
             result.map(|data| Response::new(straumr_server::FinalStatus::OK).body(data))
@@ -389,29 +390,42 @@ fn slow_clients() {
     let mut server = Server::new(app).with_events(events);
     server.config.exchange.head_timeouts.head = SHORT;
     server.config.upload_timeout = SHORT;
-    server.config.transport.write_timeout = SHORT;
+    // The clock goes on while a 408 is written.
+    server.config.transport.write_timeout = BEYOND;
     server.config.transport.linger_timeout = SHORT;
+    let clock = HandClock::new();
+    server.config.transport.clocks.monotonic = Some(clock.handle());
     let server = Running::start(server);
 
-    // Drips do not extend the budget of a head or a body.
+    // Drips do not extend the budget of a head or a body. They never make a whole one, however
+    // late the server gets to look.
     for (first, rest) in [
         (&b"GET / HTTP/1.1\r\nX: "[..], b'x'),
         (
-            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 90\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1000000\r\n\r\n",
             b'y',
         ),
     ] {
-        let start = Instant::now();
+        let start = clock.time();
         let mut peer = server.connect();
         peer.write_all(first).unwrap();
+        if first.starts_with(b"POST") {
+            // The time for its head is over by then.
+            begun.recv_timeout(patience()).unwrap();
+        }
         let mut drip = peer.try_clone().unwrap();
+        let time = std::sync::Arc::clone(&clock);
         let drip = thread::spawn(move || {
-            while drip.write_all(&[rest]).is_ok() && start.elapsed() < patience() {
-                thread::sleep(Duration::from_millis(20));
+            let begun = Instant::now();
+            while drip.write_all(&[rest]).is_ok() && begun.elapsed() < patience() {
+                // They come over the whole of the budget, and go on for ever if each buys more.
+                // real-time: nothing tells the client that one has been read.
+                thread::sleep(Duration::from_millis(10));
+                time.advance(SHORT / 8);
             }
         });
         assert!(read_head(&mut peer).starts_with("HTTP/1.1 408"));
-        assert!(start.elapsed() >= SHORT && start.elapsed() < SHORT * 5);
+        assert!(clock.time() >= start + SHORT);
         drop(peer);
         drop(drip.join());
     }
@@ -419,18 +433,21 @@ fn slow_clients() {
 
     let mut peer = server.connect();
     peer.write_all(&get("/large")).unwrap();
-    let deadline = Instant::now() + patience();
-    loop {
-        let event = failures
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .unwrap();
-        if let ListenerEvent::Failure { phase, error, .. } = event
-            && phase == Phase::Response
-        {
-            assert_eq!(error.kind(), ErrorKind::TimedOut);
-            break;
-        }
-    }
+    assert!(read_head(&mut peer).starts_with("HTTP/1.1 200"));
+    let mut ended = None;
+    eventually("the end of a reply that nobody takes", || {
+        clock.advance(BEYOND / 8);
+        ended = failures.try_iter().find_map(|event| match event {
+            ListenerEvent::Failure {
+                phase: Phase::Response,
+                error,
+                ..
+            } => Some(error.kind()),
+            _ => None,
+        });
+        ended.is_some()
+    });
+    assert_eq!(ended, Some(ErrorKind::TimedOut));
     drop(peer);
     server.finish();
 }
@@ -457,25 +474,28 @@ fn idle_peers_make_room_and_busy_ones_do_not() {
     server.admission.max_connections = 1;
     server.admission.max_pending = 1;
     server.admission.admission_timeout = SHORT;
+    let clock = HandClock::new();
+    server.config.transport.clocks.monotonic = Some(clock.handle());
     let server = Running::start(server);
     let mut idle = server.connect();
     idle.write_all(&get("/")).unwrap();
     read_head(&mut idle);
-    thread::sleep(Duration::from_millis(30));
     let mut busy = server.connect();
     busy.write_all(&get("/hold")).unwrap();
     seen.recv_timeout(patience()).unwrap();
     assert_eq!(idle.read(&mut [0; 8]).unwrap_or(0), 0);
 
     // One may wait in vain, the next is turned away at once.
-    let start = Instant::now();
+    // The busy one may have waited for the end of its time as well. That was another moment.
+    clock.advance(SHORT / 2);
     let mut waiting = server.connect();
-    thread::sleep(Duration::from_millis(30));
+    eventually("the second to wait", || clock.waits(SHORT));
     let mut refused = server.connect();
     assert_eq!(refused.read(&mut [0; 8]).unwrap_or(0), 0);
-    assert!(start.elapsed() < SHORT);
+    // The other one goes with its time and not before, as it has the place to wait until then.
+    assert!(clock.waits(SHORT));
+    clock.advance(SHORT);
     assert_eq!(waiting.read(&mut [0; 8]).unwrap_or(0), 0);
-    assert!(start.elapsed() >= SHORT - Duration::from_millis(50));
     // The one with nothing to do has gone for the second.
     let evicted = support::next(&events);
     let ListenerEvent::Evicted { ids } = evicted else {
@@ -636,6 +656,8 @@ fn event_stream_ends_with_the_server() {
 fn a_body_does_not_outlive_its_handler() {
     let mut app = App::default();
     let (tx, reads): (_, Receiver<JoinHandle<io::Result<usize>>>) = mpsc::channel();
+    let (go, waits) = mpsc::channel::<()>();
+    let waits = std::sync::Mutex::new(waits);
     app.blocking_route(
         straumr_server::Method::POST,
         "/",
@@ -644,7 +666,7 @@ fn a_body_does_not_outlive_its_handler() {
             let mut body = req.body.blocking();
             tx.send(thread::spawn(move || body.read(&mut [0; 8])))
                 .unwrap();
-            thread::sleep(Duration::from_millis(50));
+            waits.lock().unwrap().recv_timeout(patience()).unwrap();
             Response::new(straumr_server::FinalStatus::FORBIDDEN)
         },
     );
@@ -653,8 +675,13 @@ fn a_body_does_not_outlive_its_handler() {
     let server = Running::start(server);
     let mut peer = server.connect();
     let start = Instant::now();
-    peer.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\n")
-        .unwrap();
+    peer.write_all(
+        b"POST / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n",
+    )
+    .unwrap();
+    // Somebody has begun to read, and waits for the peer.
+    assert!(read_head(&mut peer).starts_with("HTTP/1.1 100"));
+    go.send(()).unwrap();
     let reply = read_head(&mut peer);
     assert!(reply.starts_with("HTTP/1.1 403") && reply.contains("connection: close"));
     assert!(start.elapsed() < PROMPT);
@@ -962,11 +989,17 @@ fn connection_timeout_ends_the_wait_for_a_slot() {
     server.admission.max_connections = 1;
     server.admission.max_pending = 1;
     server.admission.admission_timeout = Duration::from_secs(3600);
+    let clock = HandClock::new();
+    server.config.transport.clocks.monotonic = Some(clock.handle());
     let server = Running::start(server);
     let mut busy = server.connect();
     busy.write_all(&get("/hold")).unwrap();
     seen.recv_timeout(patience()).unwrap();
+    // The end of the busy one is that of another moment.
+    clock.advance(SHORT / 2);
     let mut waiting = server.connect();
+    eventually("the second to wait", || clock.waits(SHORT));
+    clock.advance(SHORT);
     assert_eq!(waiting.read(&mut [0; 8]).unwrap(), 0);
     assert!(matches!(
         support::next(&events),
@@ -1010,6 +1043,8 @@ fn the_blocking_server_needs_no_worker_whatever_thread_it_is_on() {
             "200",
         ),
     ] {
+        // The answers are the same if the connection has yet to wait without a thread.
+        // real-time: nothing tells when it does.
         thread::sleep(Duration::from_millis(30));
         peer.write_all(request).unwrap();
         let reply = read_head(&mut peer);

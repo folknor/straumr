@@ -583,7 +583,7 @@ fn blocking_shutdown_counts_the_accepted_peer_waiting_for_admission() {
     else {
         panic!("{rejected:?}")
     };
-    assert_eq!(stop.rejected(), 2);
+    assert_eq!(stop.stats().rejected(), 2);
     assert!(matches!(
         received.try_recv().unwrap(),
         ListenerEvent::Rejected { id: queued, total: 2, .. } if queued < extra

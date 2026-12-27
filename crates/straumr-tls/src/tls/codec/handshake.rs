@@ -75,17 +75,10 @@ fn read_header(bytes: &[u8]) -> Option<(u8, usize, &[u8])> {
     Some((*kind, super::u24(*length), rest))
 }
 
-/// Total handshake length as soon as the four-byte header is available.
-/// The selector and both record layers must agree before buffering the body.
-pub(crate) fn handshake_len(bytes: &[u8]) -> Result<Option<usize>, Error> {
-    let Some((kind, body_len, _)) = read_header(bytes) else {
-        return Ok(None);
-    };
-    let len = HANDSHAKE_HEADER_LEN + body_len;
-    if kind == hs_type::CLIENT_HELLO {
-        crate::tls::limits::MAX_CLIENT_HELLO.check(len)?;
-    }
-    Ok(Some(len))
+/// The type of the message at the front of `bytes` and its length with the header, as soon as
+/// that is there. Whether so much is accepted is for the reassembly to say.
+pub(crate) fn handshake_header(bytes: &[u8]) -> Option<(u8, usize)> {
+    read_header(bytes).map(|(kind, body_len, _)| (kind, HANDSHAKE_HEADER_LEN + body_len))
 }
 
 /// The type and the body of the message at the front of `bytes`. The engines have it whole from
@@ -509,9 +502,10 @@ mod tests {
     fn header_length_includes_all_three_octets() {
         let header = [hs_type::CERTIFICATE, 1, 2, 3];
         for n in 0..header.len() {
-            assert_eq!(handshake_len(&header[..n]), Ok(None));
+            assert_eq!(handshake_header(&header[..n]), None);
         }
-        assert_eq!(handshake_len(&header), Ok(Some(4 + 0x010203)));
+        let whole = (hs_type::CERTIFICATE, 4 + 0x010203);
+        assert_eq!(handshake_header(&header), Some(whole));
         assert_eq!(
             read_handshake(&header),
             Err(ProtocolFault::CutMessage.into())

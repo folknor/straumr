@@ -2,10 +2,13 @@ use super::*;
 use crate::test_dates::validity;
 use crate::tls::codec::{with_len_u16, with_len_u24};
 
+use crate::tls::AlertDescription;
 use crate::tls::ContentType;
-use crate::tls::codec::{ClientHello, ExtensionType, read_record};
+use crate::tls::codec::{ClientHello, ExtensionType, read_handshake, read_record};
+use crate::tls::conn::engine::Phase;
 use crate::tls::conn::{host, loopback};
 use ExtensionRule::{Misplaced, Missing, Twice, Unasked};
+use straumr_crypto::ec::CurveId;
 
 fn extension(message: Message, ty: ExtensionType, rule: ExtensionRule) -> Error {
     Fault::Extension(message, ty, rule).into()
@@ -15,14 +18,83 @@ impl ClientConnection {
     fn receive_hello(&mut self, raw: &[u8]) -> Result<(), Error> {
         let (kind, body) = read_handshake(raw)?;
         assert_eq!((kind, raw.len()), (hs_type::SERVER_HELLO, 4 + body.len()));
-        self.on_server_hello(kind, body, raw)
+        self.handle_handshake_for_test(raw)
     }
 
     fn receive_ee(&mut self, raw: &[u8]) -> Result<(), Error> {
-        let (kind, body) = read_handshake(raw)?;
-        assert_eq!(raw.len(), 4 + body.len());
-        self.on_encrypted_extensions(kind, body, raw)
+        self.pass_hello(ClientState::EncryptedExtensions);
+        self.handle_handshake_for_test(raw)
     }
+
+    fn state_now(&self) -> &ClientState {
+        match &self.phase {
+            Phase::Handshaking(state) => state,
+            _ => panic!("not in a handshake"),
+        }
+    }
+
+    fn offered(&self) -> &Offered {
+        match self.state_now() {
+            ClientState::ServerHello(offered) => offered,
+            _ => panic!("the hello was answered"),
+        }
+    }
+
+    /// Goes on to `state` as if there had been a ServerHello and what follows it. The record
+    /// layer is left as it is.
+    fn pass_hello(&mut self, state: impl FnOnce(Box<Keyed>) -> ClientState) {
+        let Phase::Handshaking(now) = core::mem::replace(&mut self.phase, Phase::Ended) else {
+            panic!("not in a handshake");
+        };
+        let ClientState::ServerHello(offered) = *now else {
+            panic!("the hello was answered");
+        };
+        let Round::First(transcript) = offered.round else {
+            panic!("there was a retry");
+        };
+        let suite = lookup_suite(CipherSuite::AES_128_GCM_SHA256).unwrap();
+        let keyed = Keyed {
+            transcript: transcript.with_alg(suite.hash),
+            signing_seed: offered.signing_seed,
+            random: offered.random,
+            extensions: offered.extensions,
+            server: Box::new(ServerKeys {
+                schedule: KeySchedule::new(suite.id),
+                secret: TrafficSecret::aes128([0x55; 32]),
+            }),
+            client: Box::new(TrafficSecret::aes128(CLIENT_HANDSHAKE)),
+        };
+        self.phase = Phase::Handshaking(Box::new(state(Box::new(keyed))));
+    }
+
+    /// Goes on to where the server's `Certificate` or `CertificateRequest` is due.
+    fn await_certificate(&mut self) {
+        self.pass_hello(|keyed| ClientState::Certificate(keyed, CertificateAnswer::NotAsked));
+    }
+
+    /// What it will do about the server's `CertificateRequest`, if there was one.
+    fn answer(&self) -> Option<Option<SignatureScheme>> {
+        match self.state_now() {
+            ClientState::Certificate(_, CertificateAnswer::NotAsked) => None,
+            ClientState::Certificate(_, CertificateAnswer::Without) => Some(None),
+            ClientState::Certificate(_, CertificateAnswer::Under(scheme, _)) => Some(Some(*scheme)),
+            _ => panic!("no Certificate is due"),
+        }
+    }
+
+    /// What came in the server's `Certificate`.
+    fn shown(&self) -> &ServerCertificates {
+        match self.state_now() {
+            ClientState::CertificateVerify(_, _, certificates) => certificates,
+            _ => panic!("no CertificateVerify is due"),
+        }
+    }
+}
+
+fn message(kind: u8, body: &[u8]) -> Vec<u8> {
+    let mut raw = alloc::vec![kind];
+    with_len_u24(&mut raw, |raw| raw.extend_from_slice(body));
+    raw
 }
 
 #[test]
@@ -30,8 +102,11 @@ fn downgrade_moves_the_original_transcript_and_wire_offer_once() {
     let mut rng = crate::test_util::drbg(b"handoff", b"nonce");
     let config = ClientConfig::trusting(RootCertStore::new()).spanning();
     let mut client = ClientConnection::new(config, host("example.com"), &mut rng).unwrap();
-    assert!(client.take_downgrade().is_none());
-    let original = client.core.transcript.buffered_bytes().as_ptr();
+    assert!(client.take_handoff().is_none());
+    let Round::First(transcript) = &client.offered().round else {
+        panic!("there was no retry");
+    };
+    let original = transcript.buffered_bytes().as_ptr();
     let out = client.write_tls();
     let wire = read_record(&out).unwrap().unwrap().fragment;
     let (kind, body) = read_handshake(wire).unwrap();
@@ -46,10 +121,9 @@ fn downgrade_moves_the_original_transcript_and_wire_offer_once() {
         extensions: Vec::new(),
     }
     .encode();
-    let (kind, body) = read_handshake(&raw).unwrap();
-    client.on_server_hello(kind, body, &raw).unwrap();
-    let hello = client.take_downgrade().unwrap();
-    assert!(client.take_downgrade().is_none());
+    client.receive_hello(&raw).unwrap();
+    let hello = client.take_handoff().unwrap();
+    assert!(client.take_handoff().is_none());
     assert_eq!(hello.transcript.buffered_bytes().as_ptr(), original);
     assert_eq!(hello.transcript.buffered_bytes(), wire);
     assert_eq!(hello.random, ch.random);
@@ -101,7 +175,7 @@ fn tls12_suite_in_a_tls13_answer_is_the_peers_choice() {
         let config = ClientConfig::trusting(RootCertStore::new()).spanning();
         let mut client = ClientConnection::new(config, host("example.com"), &mut rng).unwrap();
         let cipher_suite = CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256;
-        assert!(client.offered_suites.contains(&cipher_suite));
+        assert!(client.offered().suites.contains(&cipher_suite));
         let raw = ServerHello {
             random,
             session_id: Vec::new(),
@@ -109,9 +183,8 @@ fn tls12_suite_in_a_tls13_answer_is_the_peers_choice() {
             extensions: alloc::vec![(ExtensionType::SUPPORTED_VERSIONS, alloc::vec![3, 4])],
         }
         .encode();
-        let (kind, body) = read_handshake(&raw).unwrap();
         assert_eq!(
-            client.on_server_hello(kind, body, &raw),
+            client.receive_hello(&raw),
             Err(Fault::SuiteOfTls12(message).into())
         );
     }
@@ -391,13 +464,12 @@ fn client_rejects_duplicate_ee_extension() {
 /// extensions vector; bytes after it are a malformed message.
 #[test]
 fn client_rejects_trailing_bytes_after_ee_extensions() {
-    let mut rng = crate::test_util::drbg(b"ee-trailing", b"nonce");
-    let mut client = ClientConnection::new(
-        ClientConfig::trusting(RootCertStore::new()),
-        host("h"),
-        &mut rng,
-    )
-    .unwrap();
+    let receive = |raw: &[u8]| {
+        let mut rng = crate::test_util::drbg(b"ee-trailing", b"nonce");
+        let config = ClientConfig::trusting(RootCertStore::new());
+        let mut client = ClientConnection::new(config, host("h"), &mut rng).unwrap();
+        client.receive_ee(raw)
+    };
     // EE body = extensions_len(2)=0 ‖ one stray byte.
     let body = [0u8, 0, 0xFF];
     let mut raw = alloc::vec![
@@ -408,13 +480,10 @@ fn client_rejects_trailing_bytes_after_ee_extensions() {
     ];
     raw.extend_from_slice(&body);
     let whole = Message::EncryptedExtensions.field(Field::Body);
-    assert_eq!(
-        client.receive_ee(&raw),
-        Err(whole.breaks(FormRule::Trailing))
-    );
+    assert_eq!(receive(&raw), Err(whole.breaks(FormRule::Trailing)));
     // Control: the same message without the stray byte parses.
     let raw_ok = alloc::vec![hs_type::ENCRYPTED_EXTENSIONS, 0x00, 0x00, 0x02, 0x00, 0x00];
-    client.receive_ee(&raw_ok).unwrap();
+    receive(&raw_ok).unwrap();
 }
 
 /// A client whose clock has no reading and with no configured
@@ -448,13 +517,15 @@ fn chain_verification_without_a_clock_fails_closed() {
         }
         let mut rng = crate::test_util::drbg(b"no-clock-13", b"nonce");
         let mut client = ClientConnection::new(config, loopback(), &mut rng).unwrap();
-        client.core.transcript.set_alg(HashAlg::Sha256);
-        client.cert_chain = crate::tls::CertChain::new(alloc::vec![der.clone()]);
-        client.state = State::WaitCertificateVerify;
-        let mut raw = alloc::vec![hs_type::CERTIFICATE_VERIFY, 0];
-        raw.extend_from_slice(&u16::try_from(body.len()).unwrap().to_be_bytes());
-        raw.extend_from_slice(body);
-        client.on_certificate_verify(hs_type::CERTIFICATE_VERIFY, body, &raw)
+        let certificates = Box::new(ServerCertificates {
+            chain: CertChain::new(alloc::vec![der.clone()]).unwrap(),
+            ocsp: Vec::new(),
+            crl: None,
+        });
+        client.pass_hello(|keyed| {
+            ClientState::CertificateVerify(keyed, CertificateAnswer::NotAsked, certificates)
+        });
+        client.handle_handshake_for_test(&message(hs_type::CERTIFICATE_VERIFY, body))
     };
     // CertificateVerify { ecdsa_secp256r1_sha256, 256 zero bytes }:
     // a scheme that cannot match the RSA leaf, so a chain that
@@ -586,11 +657,11 @@ fn a_stapled_crl_is_taken_from_an_x509_leaf_that_was_asked() {
         let config = ClientConfig::trusting(RootCertStore::new())
             .configure(|opts| opts.request_stapled_crl = asked);
         let mut client = ClientConnection::new(config, host("h"), &mut rng).unwrap();
-        client.state = State::WaitCertificate;
-        let body = certificate(2, at);
-        let result = client.on_certificate(hs_type::CERTIFICATE, &body, &body);
+        client.await_certificate();
+        let raw = message(hs_type::CERTIFICATE, &certificate(2, at));
+        let result = client.handle_handshake_for_test(&raw);
         assert_eq!(
-            result.map(|()| client.peer_stapled_crl()),
+            result.map(|()| client.shown().crl.as_deref()),
             expected,
             "{asked} {at:?}"
         );
@@ -690,11 +761,11 @@ fn every_extension_of_a_server_certificate_is_judged() {
         let config = ClientConfig::trusting(RootCertStore::new())
             .configure(|opts| opts.chain_status = crate::tls::config::ChainStatus::Unchecked);
         let mut client = ClientConnection::new(config, host("h"), &mut rng).unwrap();
-        client.state = State::WaitCertificate;
-        let body = certificate_body(entries);
-        let result = client.on_certificate(hs_type::CERTIFICATE, &body, &body);
+        client.await_certificate();
+        let raw = message(hs_type::CERTIFICATE, &certificate_body(entries));
+        let result = client.handle_handshake_for_test(&raw);
         assert_eq!(
-            result.map(|()| client.peer_ocsp_responses().to_vec()),
+            result.map(|()| client.shown().ocsp.clone()),
             expected
                 .clone()
                 .map(|staples| staples.iter().map(|s| s.map(|b| alloc::vec![b])).collect()),
@@ -805,7 +876,7 @@ fn client_honours_certificate_request_signature_algorithms() {
         let config = ClientConfig::trusting(RootCertStore::new())
             .configure(|opts| opts.identity = Some(alloc::sync::Arc::new(cc)));
         let mut c = ClientConnection::new(config, host("h"), &mut rng).unwrap();
-        c.state = State::WaitCertificate;
+        c.await_certificate();
         c
     };
 
@@ -815,41 +886,36 @@ fn client_honours_certificate_request_signature_algorithms() {
         SignatureScheme::ECDSA_SECP256R1_SHA256.codepoint(),
         SignatureScheme::ECDSA_SECP384R1_SHA384.codepoint(),
     ]));
-    client
-        .on_certificate(hs_type::CERTIFICATE_REQUEST, &raw[4..], &raw)
-        .unwrap();
-    assert_eq!(
-        client.certificate_answer,
-        CertificateAnswer::Under(SignatureScheme::ECDSA_SECP384R1_SHA384)
-    );
+    client.handle_handshake_for_test(&raw).unwrap();
+    let ours = Some(Some(SignatureScheme::ECDSA_SECP384R1_SHA384));
+    assert_eq!(client.answer(), ours);
 
     // Not offered: no usable scheme, so the Certificate will be empty.
     let mut client = client_with_p384(b"cr-unoffered");
     let raw = cr(Some(&[SignatureScheme::ECDSA_SECP256R1_SHA256.codepoint()]));
-    client
-        .on_certificate(hs_type::CERTIFICATE_REQUEST, &raw[4..], &raw)
-        .unwrap();
-    assert_eq!(client.certificate_answer, CertificateAnswer::Without);
+    client.handle_handshake_for_test(&raw).unwrap();
+    assert_eq!(client.answer(), Some(None));
 
     // Nor without a certificate, and there is one request at most all the same.
-    let mut rng = crate::test_util::drbg(b"cr-no-identity", b"nonce");
-    let config = ClientConfig::trusting(RootCertStore::new());
-    let mut client = ClientConnection::new(config, host("h"), &mut rng).unwrap();
-    client.state = State::WaitCertificate;
-    let early = |due| Err(Fault::OutOfTurn(Message::Finished, due).into());
-    assert_eq!(
-        client.on_certificate(hs_type::FINISHED, &[], &[]),
-        early(Due::CertificateOrRequest)
-    );
-    let mut request = || client.on_certificate(hs_type::CERTIFICATE_REQUEST, &raw[4..], &raw);
-    assert_eq!(request(), Ok(()));
-    let again = Fault::Repeated(Message::CertificateRequest);
-    assert_eq!(request(), Err(again.into()));
-    assert_eq!(
-        client.on_certificate(hs_type::FINISHED, &[], &[]),
-        early(Due::Certificate)
-    );
-    assert_eq!(client.certificate_answer, CertificateAnswer::Without);
+    let finished = [hs_type::FINISHED, 0, 0, 0];
+    let repeated = Fault::Repeated(Message::CertificateRequest);
+    let early = |due| Fault::OutOfTurn(Message::Finished, due);
+    for (asked, next, expected) in [
+        (false, &finished[..], early(Due::CertificateOrRequest)),
+        (true, &raw[..], repeated),
+        (true, &finished[..], early(Due::Certificate)),
+    ] {
+        let mut rng = crate::test_util::drbg(b"cr-no-identity", b"nonce");
+        let config = ClientConfig::trusting(RootCertStore::new());
+        let mut client = ClientConnection::new(config, host("h"), &mut rng).unwrap();
+        client.await_certificate();
+        if asked {
+            client.handle_handshake_for_test(&raw).unwrap();
+        }
+        assert_eq!(client.answer(), asked.then_some(None));
+        let refused = client.handle_handshake_for_test(next);
+        assert_eq!(refused, Err(expected.into()));
+    }
 
     // An external key picks its first scheme the server also offered.
     let mut rng = crate::test_util::drbg(b"cr-external", b"nonce");
@@ -867,21 +933,17 @@ fn client_honours_certificate_request_signature_algorithms() {
         &mut rng,
     )
     .unwrap();
-    client.state = State::WaitCertificate;
+    client.await_certificate();
     let raw = cr(Some(&[SignatureScheme::ECDSA_SECP384R1_SHA384.codepoint()]));
-    client
-        .on_certificate(hs_type::CERTIFICATE_REQUEST, &raw[4..], &raw)
-        .unwrap();
-    assert_eq!(
-        client.certificate_answer,
-        CertificateAnswer::Under(SignatureScheme::ECDSA_SECP384R1_SHA384)
-    );
+    client.handle_handshake_for_test(&raw).unwrap();
+    let ours = Some(Some(SignatureScheme::ECDSA_SECP384R1_SHA384));
+    assert_eq!(client.answer(), ours);
 
     // No signature_algorithms at all: missing_extension.
     let mut client = client_with_p384(b"cr-missing");
     let raw = cr(None);
     assert_eq!(
-        client.on_certificate(hs_type::CERTIFICATE_REQUEST, &raw[4..], &raw),
+        client.handle_handshake_for_test(&raw),
         Err(extension(
             Message::CertificateRequest,
             ExtensionType::SIGNATURE_ALGORITHMS,
@@ -1203,59 +1265,54 @@ fn awaiting_signature(seed: &[u8]) -> (ClientConnection, Direction) {
     )
     .unwrap();
     let _ = client.write_tls();
-    // Just enough handshake state for `finish_client_flight` to run.
-    client.core.transcript.set_alg(HashAlg::Sha256);
-    let suite = lookup_suite(CipherSuite::AES_128_GCM_SHA256).unwrap();
     let server_secret = TrafficSecret::aes128([0x55; 32]);
-    let core = &mut client.core;
-    core.set_write(TrafficSecret::aes128(CLIENT_HANDSHAKE).crypter());
-    core.install_handshake_read(Message::ServerHello, server_secret.crypter(), None)
+    let records = &mut client.records;
+    records.set_write(TrafficSecret::aes128(CLIENT_HANDSHAKE).crypter());
+    records
+        .install_handshake_read(Message::ServerHello, server_secret.crypter(), None)
         .unwrap();
-    let (sats, cats) = (
-        TrafficSecret::aes128(SERVER_APPLICATION),
-        TrafficSecret::aes128(CLIENT_APPLICATION),
-    );
-    core.install_application(
-        sats.crypter(),
-        None,
-        TrafficSecrets::before_our_finished(sats, cats),
-    )
-    .unwrap();
-    client.suite = Some(suite);
-    client.client_hs_secret = Some(Box::new(TrafficSecret::aes128(CLIENT_HANDSHAKE)));
-    client.exporter_secret = Some(Secret::from([0x66; 32]));
-    client.state = State::AwaitingCertVerifySignature;
-    client.pending_flight = Some(PendingClientFlight {
-        scheme,
-        content: alloc::vec![0x20; 64],
-        certificate: certificate_message(&[]),
+    let server = PeerFinished::for_test(VerifiedServer::for_test());
+    let read = Box::new(TrafficSecret::aes128(SERVER_APPLICATION));
+    records.install_application(&server, read, None).unwrap();
+    let identity = client.side.config.common.identity.clone().unwrap();
+    client.pass_hello(|keyed| {
+        ClientState::Signature(Box::new(UnsignedFlight {
+            unsigned: Unsigned {
+                scheme,
+                content: alloc::vec![0x20; 64],
+            },
+            certificate: certificate_message(&[]),
+            identity,
+            tail: Tail {
+                transcript: keyed.transcript,
+                handshake: keyed.client,
+                application: Box::new(TrafficSecret::aes128(CLIENT_APPLICATION)),
+                exporter: Box::new(Secret::from([0x66; 32])),
+                server,
+            },
+        }))
     });
     assert!(client.pending_signature().is_some());
     let server = Direction::new(TrafficSecret::aes128(SERVER_APPLICATION));
     (client, server)
 }
 
-/// A client parked in `AwaitingCertVerifySignature` (external mTLS
-/// signer) keeps the rest of its flight in `pending_flight`. A fatal error
+/// A client that waits for the signature of its `CertificateVerify` (external mTLS
+/// signer) keeps the rest of its flight. A fatal error
 /// or alert used to close the connection but leave that flight in place, so
 /// a later `provide_signature` emitted CertificateVerify + Finished,
 /// installed application keys and reported the handshake complete on a
 /// dead connection. It must refuse and emit nothing.
 #[test]
 fn provide_signature_after_failure_does_not_resurrect_connection() {
-    let check_dead = |client: &mut ClientConnection, expected| {
+    let check_dead = |client: &mut ClientConnection| {
         assert!(client.pending_signature().is_none());
         assert!(matches!(
             client.provide_signature(&[0x33; 64]),
             Err(Error::InappropriateState)
         ));
         assert!(!client.is_handshake_complete());
-        assert!(matches!(
-            client.state,
-            State::Closed(Closed {
-                completed: false, reason
-            }) if reason == expected
-        ));
+        assert!(matches!(client.phase, Phase::Ended));
         assert!(client.send_application_data(b"x").is_err());
         assert!(client.write_tls().is_empty(), "nothing may be emitted");
     };
@@ -1272,7 +1329,7 @@ fn provide_signature_after_failure_does_not_resurrect_connection() {
         client.read_tls(&server.seal(ContentType::Alert, &[2, alert.as_u8()]));
         let error = client.process_new_packets().unwrap_err();
         assert_eq!(error, Error::AlertReceived(alert));
-        check_dead(&mut client, CloseReason::PeerAlert(alert));
+        check_dead(&mut client);
         assert!(client.take_received_plaintext().is_empty());
         assert_eq!(client.peer_key_updates(), 1);
     }
@@ -1286,7 +1343,7 @@ fn provide_signature_after_failure_does_not_resurrect_connection() {
         Err(Fault::AfterFinished(Message::Finished).into())
     );
     let _ = client.write_tls(); // the fatal alert
-    check_dead(&mut client, CloseReason::Failed);
+    check_dead(&mut client);
 
     // Control: while genuinely suspended, the signature is accepted. No key is known for
     // this identity, so nobody asks whose it is.
@@ -1323,7 +1380,6 @@ fn a_server_goes_on_while_the_client_waits_for_a_signature() {
 
     let (mut client, mut server) = waiting();
     client.provide_signature(&[0x33; 64]).unwrap();
-    assert!(client.client_hs_secret.is_none());
     let mut wire = client.write_tls();
     let mut handshake = Direction::new(TrafficSecret::aes128(CLIENT_HANDSHAKE));
     for message in [11, 15, 20] {
@@ -1382,19 +1438,18 @@ fn a_server_goes_on_while_the_client_waits_for_a_signature() {
     // and answers nothing.
     let (mut client, mut server) = waiting();
     // As much as is kept for a reader. It must not hold up what follows.
-    client.core.io.app_in = vec![0; crate::tls::limits::MAX_PENDING_PLAINTEXT.max()];
+    client.records.io.app_in = vec![0; crate::tls::limits::MAX_PENDING_PLAINTEXT.max()];
     client.send_close_notify().unwrap();
     let mut wire = client.write_tls();
     let mut handshake = Direction::new(TrafficSecret::aes128(CLIENT_HANDSHAKE));
     let goodbye = (ContentType::Alert, vec![1, 0]);
     assert_eq!(handshake.open(&mut wire), goodbye);
-    assert!(client.exporter_secret.is_none() && client.client_hs_secret.is_none());
-    assert!(client.core.traffic().unwrap().write_secret().is_none());
+    assert!(matches!(client.phase, Phase::Cancelled(None)));
     client.read_tls(&server.seal(ContentType::Handshake, &[0, 1, 1]));
     server.step();
     client.read_tls(&server.seal(ContentType::ApplicationData, b"three"));
     client.process_new_packets().unwrap();
-    assert!(client.core.io.app_in.is_empty());
+    assert!(client.records.io.app_in.is_empty());
     client.read_tls(&server.seal(ContentType::Alert, &[1, 0]));
     let error = client.process_new_packets().unwrap_err();
     assert_eq!(error, Error::AlertReceived(AlertDescription::CloseNotify));
@@ -1410,15 +1465,6 @@ fn a_server_goes_on_while_the_client_waits_for_a_signature() {
 #[test]
 fn client_rejects_oversized_hrr_cookie() {
     use crate::tls::codec::{CipherSuite, HRR_RANDOM, ServerHello};
-
-    let mut rng = crate::test_util::drbg(b"hrr-big-cookie", b"nonce");
-    let mut client = ClientConnection::new(
-        ClientConfig::trusting(RootCertStore::new()),
-        host("example.com"),
-        &mut rng,
-    )
-    .unwrap();
-    let _ = client.write_tls();
 
     // An `opaque cookie<..>` of 65000 bytes, and one that would be malformed. The body of
     // the last is at the limit, so its form is what is wrong with it.
@@ -1443,6 +1489,9 @@ fn client_rejects_oversized_hrr_cookie() {
             ],
         };
         let raw = hrr.encode();
+        let mut rng = crate::test_util::drbg(b"hrr-big-cookie", b"nonce");
+        let config = ClientConfig::trusting(RootCertStore::new());
+        let mut client = ClientConnection::new(config, host("example.com"), &mut rng).unwrap();
         assert_eq!(client.receive_hello(&raw), Err(expected), "{len}");
     }
 
@@ -1488,15 +1537,9 @@ fn unasked_session_tickets_are_dropped() {
         }
         .encode()
     };
-    let mut rng = crate::test_util::drbg(b"nst-unasked", b"nonce");
-    let mut client = ClientConnection::new(
-        ClientConfig::trusting(RootCertStore::new()),
-        host("h"),
-        &mut rng,
-    )
-    .unwrap();
-    let _ = client.write_tls();
-    client.state = State::Connected;
+    let (mut client, mut server) = awaiting_signature(b"nst-unasked");
+    client.provide_signature(&[0x33; 64]).unwrap();
+    client.write_tls();
     for (len, lifetime) in [(1, 0), (64, 3600), (60_000, u32::MAX)] {
         client
             .handle_handshake_for_test(&ticket(len, lifetime))
@@ -1509,20 +1552,13 @@ fn unasked_session_tickets_are_dropped() {
             .breaks(FormRule::Empty))
     );
     // They are counted where the record layer delivers them.
-    let mut record = Vec::new();
-    crate::tls::codec::write_record(
-        &mut record,
-        crate::tls::ContentType::Handshake,
-        crate::tls::ProtocolVersion::TLSv1_2,
-        &ticket(64, 3600),
-    )
-    .unwrap();
+    let mut record = || server.seal(ContentType::Handshake, &ticket(64, 3600));
     let most = crate::tls::limits::MAX_QUIET_MESSAGES.max();
     for _ in 0..most {
-        client.read_tls(&record);
+        client.read_tls(&record());
         client.process_new_packets().unwrap();
     }
-    client.read_tls(&record);
+    client.read_tls(&record());
     let flood = client.process_new_packets().err();
     assert_eq!(
         flood,

@@ -1,6 +1,7 @@
 use super::*;
 use crate::{FinalStatus, Response};
-use futures_lite::{AsyncReadExt, future::or};
+use futures_lite::AsyncReadExt;
+use straumr_test_support::watched;
 
 /// The ends of a pipe that nobody runs a job for.
 fn bare(joins: Option<Owed>) -> (PipeWriter, Piped) {
@@ -80,10 +81,9 @@ fn small_pieces_gather_while_nobody_takes_them() {
             .unwrap();
     }
     // Nobody has taken it, so there is no room for the last one.
-    assert_eq!(
-        asked.recv_timeout(Duration::from_millis(20)),
-        Err(mpsc::RecvTimeoutError::Timeout)
-    );
+    // real-time: nothing tells that the worker waits for some.
+    let more = asked.recv_timeout(Duration::from_millis(20));
+    assert_eq!(more, Err(mpsc::RecvTimeoutError::Timeout));
     let mut out = vec![0; 2 * BLOCK];
     assert_eq!(block_on(reader.read(&mut out)).unwrap(), BLOCK);
 }
@@ -137,6 +137,7 @@ fn a_worker_that_waits_for_room_hears_that_its_reader_is_gone() {
             tx.send(writer.flush().map_err(|e| e.kind())).unwrap();
         });
         seen.recv().unwrap();
+        // real-time: two orders of a race, both of them right.
         std::thread::sleep(Duration::from_millis(pause));
         drop(reader);
         let ended = ended
@@ -181,21 +182,12 @@ fn a_pipe_keeps_every_byte_in_its_place() {
     for length in [None, Some(LENGTH as u64)] {
         let reply = Reply::reader(Response::new(FinalStatus::OK), length, Count(0));
         let mut reader = reply.into_reader().unwrap();
-        let mut out = Vec::new();
-        block_on(or(
-            async { reader.read_to_end(&mut out).await.map(drop) },
-            async {
-                // A body that hangs is one that failed.
-                let (tx, rx) = async_channel::bounded::<()>(1);
-                std::thread::spawn(move || {
-                    std::thread::sleep(2 * straumr_test_support::patience());
-                    drop(tx);
-                });
-                let _over = rx.recv().await;
-                Err(io::ErrorKind::TimedOut.into())
-            },
-        ))
-        .unwrap();
+        // It is a megabyte in small pieces, in a build that checks everything.
+        let out = watched(2 * straumr_test_support::patience(), move || {
+            let mut out = Vec::new();
+            block_on(reader.read_to_end(&mut out)).unwrap();
+            out
+        });
         assert_eq!(out.len(), LENGTH);
         assert!(
             out.iter()

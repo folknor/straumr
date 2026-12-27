@@ -35,6 +35,7 @@ pub fn bearer<'a>(h: &RequestHead<'a>) -> Option<&'a str> {
 }
 pub fn basic(h: &RequestHead<'_>) -> Option<(String, String)> {
     let token = credential(h, "basic")?;
+    // Not wiped: the head has the same login in Base64, and is not wiped either.
     let mut decoded = Vec::with_capacity(token.len().div_ceil(4) * 3);
     base64::decode(token.bytes(), |byte| decoded.push(byte)).ok()?;
     let decoded = String::from_utf8(decoded).ok()?;

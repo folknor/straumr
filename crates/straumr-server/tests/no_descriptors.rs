@@ -10,10 +10,13 @@ use std::{
     time::Duration,
 };
 use straumr_server::{
-    ListenerEvent, Streak, blocking,
+    ListenerEvent, ServerStats, Streak, blocking,
     web::{self, App, runtime},
 };
 use straumr_test_support::patience;
+
+mod support;
+use support::until_open;
 
 /// What is open stays open. A few are left to the count, which is all taken: a `poll` for more
 /// sockets than the limit is refused as such.
@@ -29,7 +32,12 @@ fn without_descriptors<T>(work: impl FnOnce() -> T) -> T {
     done
 }
 
-fn recovers(events: &Receiver<ListenerEvent>, addr: SocketAddr, number: usize) {
+fn recovers(
+    events: &Receiver<ListenerEvent>,
+    stats: &ServerStats,
+    addr: SocketAddr,
+    number: usize,
+) {
     let next = || events.recv_timeout(patience()).unwrap();
     assert!(matches!(next(), ListenerEvent::Listening { .. }));
     let socket = || {
@@ -47,6 +55,7 @@ fn recovers(events: &Receiver<ListenerEvent>, addr: SocketAddr, number: usize) {
                 "{failed:?}"
             );
             // It tries again and says no more of it.
+            // real-time: the pauses between are the system's, and nothing tells of a try.
             let more = events.recv_timeout(Duration::from_millis(100));
             assert!(more.is_err(), "{more:?}");
         });
@@ -60,10 +69,16 @@ fn recovers(events: &Receiver<ListenerEvent>, addr: SocketAddr, number: usize) {
             }
             other => panic!("{other:?}"),
         }
+        // It is told of before the peer has its place.
+        until_open(stats, 1, 0);
+        drop(peer);
+        until_open(stats, 0, 0);
     }
     // There is nothing to recover from.
-    socket().connect(&addr.into()).unwrap();
-    let more = events.recv_timeout(Duration::from_millis(100));
+    let peer = socket();
+    peer.connect(&addr.into()).unwrap();
+    until_open(stats, 1, 0);
+    let more = events.try_recv();
     assert!(more.is_err(), "{more:?}");
 }
 
@@ -83,7 +98,7 @@ fn a_server_says_that_it_accepts_again_and_nothing_if_it_never_did() {
     server.listener = 4;
     let stop = server.shutdown_handle();
     let serving = thread::spawn(move || server.serve().unwrap());
-    recovers(&events, addr, 4);
+    recovers(&events, &stop.stats(), addr, 4);
     stop.shutdown();
     serving.join().unwrap();
 
@@ -98,7 +113,8 @@ fn a_server_says_that_it_accepts_again_and_nothing_if_it_never_did() {
         let mut server = runtime::Server::new(App::default()).with_events(tx);
         server.listener = 5;
         let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-        let done = tokio::task::spawn_blocking(move || recovers(&events, addr, 5));
+        let stats = server.stats();
+        let done = tokio::task::spawn_blocking(move || recovers(&events, &stats, addr, 5));
         let done = async { done.await.unwrap() };
         server.tcp(listener, done).await.unwrap();
     });

@@ -77,11 +77,13 @@ fn the_drain_time_and_that_of_the_connection_end_it_all() {
     everywhere(|at| {
         for stops in [true, false] {
             let (app, begun, dropped) = endless();
+            let clock = HandClock::new();
             let server = start_with(at, app, |setup| {
                 if stops {
                     setup.expire_after(MOMENT);
                 } else {
                     setup.config.transport.connection_timeout = MOMENT;
+                    setup.config.transport.clocks.monotonic = Some(clock.handle());
                 }
             });
             let mut client = server.client();
@@ -89,6 +91,8 @@ fn the_drain_time_and_that_of_the_connection_end_it_all() {
             reaches(&begun, 1);
             if stops {
                 server.stop();
+            } else {
+                clock.advance(MOMENT);
             }
             client.over();
             reaches(&dropped, 1);
@@ -129,34 +133,40 @@ fn a_reply_that_the_drain_time_cuts_off_is_told_as_one() {
 #[test]
 fn an_idle_connection_makes_room_and_says_so() {
     everywhere(|at| {
+        let clock = HandClock::new();
         let server = start_with(at, app(), |setup| {
             setup.admission.max_connections = 1;
             setup.admission.admission_timeout = BEYOND;
+            setup.config.transport.clocks.monotonic = Some(clock.handle());
         });
         let mut old = server.client();
         let first = old.get("/");
         assert_eq!(old.wait(first).status, 200);
-        let mut new = server.client();
+        let next = Peer::connect(server.addr, patience());
+        old.dismissed();
+        drop(old);
+        let next = server.stream_on(next, &[b"h2", b"http/1.1"]);
+        let mut new = Client::new(next, conn::Config::default().auto_release(true));
         let second = new.get("/");
         assert_eq!(new.wait(second).status, 200);
-        old.dismissed();
         // One with a request does not.
         let call = new.post("/echo");
         new.send(call, b"a", false);
         new.until(|client| client.on(call).body.len() == 1);
-        let addr = server.addr;
-        let waiting = thread::spawn(move || {
-            let mut socket = Peer::connect(addr, patience());
-            // Whatever that is to the server, it is an answer or the end.
-            let _sent = socket.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
-            let _end = socket.read_to_end(&mut Vec::new());
-        });
-        thread::sleep(MOMENT);
-        assert!(!waiting.is_finished());
+        // The one that waited before did so at another moment.
+        clock.advance(MOMENT);
+        let next = Peer::connect(server.addr, patience());
+        // For its own time alone, and not until the other one could go.
+        eventually("the next one to wait", || clock.waits(BEYOND));
         new.send(call, b"b", true);
         assert_eq!(new.wait(call).body, b"ab");
         new.dismissed();
-        waiting.join().unwrap();
+        drop(new);
+        let next = server.stream_on(next, &[b"h2", b"http/1.1"]);
+        let mut last = Client::new(next, conn::Config::default().auto_release(true));
+        let third = last.get("/");
+        assert_eq!(last.wait(third).status, 200);
+        drop(last);
         server.finish();
     });
 }
@@ -165,21 +175,25 @@ fn an_idle_connection_makes_room_and_says_so() {
 fn a_quiet_client_is_dismissed_in_time() {
     everywhere(|at| {
         for asks in [false, true] {
+            let clock = HandClock::new();
             let server = start_with(at, app(), |setup| {
                 let timeouts = &mut setup.config.exchange.head_timeouts;
                 timeouts.idle = Some(if asks { MOMENT } else { BEYOND });
                 timeouts.head = if asks { BEYOND } else { MOMENT };
+                setup.config.transport.clocks.monotonic = Some(clock.handle());
             });
             let mut client = server.client();
             client.flush().unwrap();
+            // It speaks HTTP/2 by then, and has gone on to wait for a request.
+            client.until(|client| client.conn.settings_acked());
             if asks {
                 let first = client.get("/");
                 client.wait(first);
+                support::until_open(&server.stats, 1, 1);
             }
-            let start = Instant::now();
+            eventually("the wait for a request", || clock.waits(MOMENT));
+            clock.advance(MOMENT);
             client.dismissed();
-            let took = start.elapsed();
-            assert!(took > MOMENT / 2, "{at:?} {took:?}");
             let told = failures(&server.finish());
             assert_eq!(told, [(Phase::Head, FailureCause::Timeout)]);
         }
@@ -208,8 +222,10 @@ fn a_connection_that_waits_does_nothing() {
             setup.expire_after(MOMENT * 3);
         });
         let quiet = |what: &str| {
+            // real-time: what it does while time passes and nothing happens is the question.
             thread::sleep(MOMENT / 3);
             let before = ASKED.load(Ordering::Relaxed);
+            // real-time: as above.
             thread::sleep(MOMENT);
             let asked = ASKED.load(Ordering::Relaxed) - before;
             assert!(asked < 200, "{at:?} {what}: {asked}");
@@ -263,8 +279,10 @@ fn a_stop_leaves_a_connection_alone_that_takes_no_more() {
         reaches(&begun, 1);
         assert_eq!(dropped.load(Ordering::SeqCst), 0, "{at:?}");
         server.stop();
+        // real-time: as in the test above.
         thread::sleep(MOMENT / 3);
         let before = ASKED.load(Ordering::Relaxed);
+        // real-time: as above.
         thread::sleep(MOMENT);
         let asked = ASKED.load(Ordering::Relaxed) - before;
         assert!(asked < 200, "{at:?}: {asked}");
@@ -349,24 +367,31 @@ fn an_abort_is_told_of_those_with_a_request_alone() {
 fn the_time_of_a_connection_hides_no_goodbye() {
     everywhere(|at| {
         for says_so in [true, false] {
+            let clock = HandClock::new();
             let server = start_with(at, app(), |setup| {
                 setup.config.exchange.head_timeouts.idle = Some(MOMENT / 3);
                 setup.config.transport.linger_timeout = BEYOND;
                 setup.config.transport.connection_timeout = MOMENT * 3;
+                setup.config.transport.clocks.monotonic = Some(clock.handle());
             });
             let mut client = server.client();
             let get = client.get("/");
             client.wait(get);
+            support::until_open(&server.stats, 1, 1);
             if says_so {
                 client.conn.shutdown();
-                client.flush().unwrap();
+                client.probed();
+            }
+            clock.advance(MOMENT / 3);
+            if !says_so {
+                let late = (Phase::Head, FailureCause::Timeout);
+                assert_eq!(failures(&[server.event()]), [late], "{at:?}");
             }
             // It does not answer the PING.
+            clock.advance(MOMENT * 3);
             let _rest = until_over(&mut *client.io);
             let told = failures(&server.finish());
-            let late = (Phase::Head, FailureCause::Timeout);
-            let expected = if says_so { vec![] } else { vec![late] };
-            assert_eq!(told, expected, "{at:?}");
+            assert_eq!(told, [], "{at:?}");
         }
     });
 }
@@ -387,7 +412,7 @@ fn a_connection_that_has_failed_does_not_fail_again_as_it_closes() {
         client.io.flush().unwrap();
         let _rest = until_over(&mut *client.io);
         // The server waits for the client to go for so long, and gives up.
-        thread::sleep(MOMENT * 3);
+        server.emptied();
         let told = failures(&server.finish());
         let [(Phase::Head, FailureCause::Http2(Http2Error::Connection(_)))] = &told[..] else {
             panic!("{at:?} {told:?}");
@@ -396,13 +421,16 @@ fn a_connection_that_has_failed_does_not_fail_again_as_it_closes() {
     });
 }
 
-/// Nor does it hide what the client did wrong, while that takes no goodbye.
+/// Nor does it hide what the client did wrong, which is told before the client has taken any
+/// goodbye.
 #[test]
 fn the_time_of_a_connection_hides_no_broken_rule() {
     everywhere(|at| {
+        let clock = HandClock::new();
         let server = start_with(at, app(), |setup| {
             setup.config.transport.write_timeout = BEYOND;
             setup.config.transport.connection_timeout = MOMENT * 3;
+            setup.config.transport.clocks.monotonic = Some(clock.handle());
         });
         let wide = conn::Config::default()
             .try_stream_window(1 << 30)
@@ -413,18 +441,20 @@ fn the_time_of_a_connection_hides_no_broken_rule() {
         for _ in 0..32 {
             client.get("/large");
         }
-        thread::sleep(MOMENT / 3);
         // DATA on stream zero, and it reads nothing.
         client
             .io
             .write_all(&[0, 0, 1, 0, 0, 0, 0, 0, 0, 9])
             .unwrap();
         client.io.flush().unwrap();
-        thread::sleep(MOMENT * 4);
-        let told = failures(&server.finish());
+        let told = failures(&[server.event()]);
         let [(_, FailureCause::Http2(Http2Error::Connection(_)))] = told[..] else {
             panic!("{at:?} {told:?}");
         };
+        clock.advance(MOMENT * 3);
+        server.emptied();
+        let more = server.finish();
+        assert!(more.is_empty(), "{at:?} {more:?}");
     });
 }
 
@@ -438,8 +468,10 @@ fn whoever_drives_a_stream_hears_why_it_ended() {
         .build()
         .unwrap();
     let mut config = Config::default();
+    let clock = HandClock::new();
     config.http2.as_mut().unwrap().prior_knowledge = true;
     config.transport.connection_timeout = MOMENT * 2;
+    config.transport.clocks.monotonic = Some(clock.handle());
     config.transport.linger_timeout = Duration::ZERO;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -453,6 +485,8 @@ fn whoever_drives_a_stream_hears_why_it_ended() {
             .write_all(&[0, 0, 1, 0, 0, 0, 0, 0, 0, 9])
             .unwrap();
         client.over();
+        // Only the work is left by now.
+        clock.advance(MOMENT * 2);
         client.goaway
     });
     let (stream, _) = listener.accept().unwrap();
@@ -477,20 +511,27 @@ fn whoever_drives_a_stream_hears_why_it_ended() {
 #[test]
 fn a_client_that_says_goodbye_is_not_late() {
     everywhere(|at| {
+        let clock = HandClock::new();
         let server = start_with(at, app(), |setup| {
             setup.config.exchange.head_timeouts.idle = Some(MOMENT / 3);
+            setup.config.transport.linger_timeout = MOMENT;
             setup.config.transport.write_timeout = MOMENT * 2;
+            setup.config.transport.clocks.monotonic = Some(clock.handle());
         });
         let mut client = server.client();
         let get = client.get("/");
         client.wait(get);
+        support::until_open(&server.stats, 1, 1);
         client.conn.shutdown();
-        client.flush().unwrap();
-        // It does not answer the PING, and the server leaves without that.
-        let start = Instant::now();
+        client.probed();
+        // It does not answer the PING, and the server leaves without that. Its time for it may
+        // begin a little later.
+        eventually("the server to leave", || {
+            clock.advance(MOMENT);
+            server.stats.connections().open == 0
+        });
         let mut buf = [0; 1024];
         while client.io.read(&mut buf).unwrap() > 0 {}
-        assert!(start.elapsed() < PROMPT);
         let events = server.finish();
         assert!(events.is_empty(), "{at:?} {events:?}");
     });
@@ -502,6 +543,7 @@ fn a_tokio_server_that_is_done_has_no_handler_left() {
     struct Slow(Arc<AtomicUsize>);
     impl Drop for Slow {
         fn drop(&mut self) {
+            // real-time: a drop that takes its time, which the end of the server has to wait for.
             thread::sleep(MOMENT);
             self.0.fetch_add(1, Ordering::SeqCst);
         }

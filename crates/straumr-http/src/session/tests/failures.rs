@@ -105,10 +105,10 @@ fn a_failed_preface_waits_for_what_the_peer_said() {
                 assert!(p.turn());
                 let mut call = queued(first, Deadline::NEVER, Body::empty());
                 assert!(p.entry.reserve().is_none());
-                p.run();
+                p.search();
                 call.answer().err().unwrap()
             } else {
-                p.run();
+                p.search();
                 told_late(first)
             };
             assert!(p.done);
@@ -141,7 +141,7 @@ fn a_failure_behind_a_goaway_is_nobodys_reason() {
         script.breaks = Some(Vec::new());
         script.breaks_with = Some(TlsError::BadRecordMac);
     }
-    p.run();
+    p.search();
     assert!(p.done);
     let told = calls.map(|mut call| call.answer().err().unwrap());
     for error in told.into_iter().chain([told_late(late)]) {
@@ -163,7 +163,7 @@ fn every_end_has_the_last_goaway_before_it() {
         (
             vec![],
             Some(one(&[&SETTINGS, &goaway(1, 11)])),
-            0,
+            1,
             ErrorKind::Transport,
             11,
         ),
@@ -372,15 +372,15 @@ fn an_end_without_input_is_told_only_if_it_was_seen() {
             } else {
                 let refuses = matches!(write, TakesNothing);
                 p.script.0.lock().unwrap().refuses = refuses;
-                // The request goes out behind a read that found nothing, or fails to and the
-                // pump is about to look once more.
-                assert_eq!(p.turn(), refuses, "{case}");
+                // The request goes out behind a read that found nothing, or fails to, and the
+                // pump waits.
+                assert!(!p.turn() && !p.done, "{case}");
                 let mut script = p.script.0.lock().unwrap();
                 script.input.extend(parts);
                 script.fails = fails;
             }
             p.interrupt([interrupted, 0, 0, 0]);
-            p.run();
+            p.search();
             assert!(p.done, "{case}");
             assert!(call.answer().is_err(), "{case}");
             assert_eq!(evidence(&call).ended_without_input, expected, "{case}");
@@ -437,7 +437,7 @@ fn nobody_is_told_of_an_end_that_is_still_looked_for() {
     for left in [true, false] {
         let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
         p.script.0.lock().unwrap().breaks = Some(Vec::new());
-        assert!(p.turn());
+        assert!(!p.turn() && !p.done);
         assert!(p.script.0.lock().unwrap().broke);
         let progress = Arc::clone(&call.pipe.progress);
         p.push(b"");
@@ -455,7 +455,11 @@ fn nobody_is_told_of_an_end_that_is_still_looked_for() {
     let progress = first.progress();
     let mut p = pump_of(w);
     p.script.0.lock().unwrap().breaks = Some(vec![Vec::new()]);
-    p.put_off(3 * PUMP_STEPS_PER_POLL);
+    p.put_off(usize::MAX);
+    for _ in 0..PUMP_STEPS_PER_POLL {
+        assert!(p.turn());
+    }
+    p.script.0.lock().unwrap().now += LAST_ANSWER_TIME;
     p.run();
     assert!(p.done);
     assert!(!p.script.0.lock().unwrap().input.is_empty());

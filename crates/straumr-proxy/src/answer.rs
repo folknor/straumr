@@ -37,31 +37,30 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
     use straumr_http::{Cutoff, SystemClock};
-    use straumr_test_support::{HandClock, patience};
+    use straumr_test_support::{HandClock, eventually, patience, watched};
 
-    /// Real time neither ends a wait nor holds one up: the clock is moved
-    /// after a while, and its timers with it.
+    /// Real time neither ends a wait nor holds one up: the clock is moved a while after the
+    /// wait has begun, and its timers with it.
     #[test]
     fn only_the_given_clock_ends_the_wait_for_an_answer() {
         for budget in [Duration::from_millis(1), Duration::from_secs(3600)] {
-            let clock = HandClock::new();
-            let end = Cutoff::after(clock.handle(), budget);
-            let (asked, reply) = async_channel::bounded::<()>(1);
-            // Ends a wait that the clock did not, as a failure. Not joined.
-            std::thread::spawn(move || {
-                std::thread::sleep(patience());
-                let _missed = asked.try_send(());
-            });
-            let begun = monotonic_now();
-            let real = Duration::from_millis(50);
-            std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    std::thread::sleep(real);
-                    clock.advance(budget);
+            watched(patience(), move || {
+                let clock = HandClock::new();
+                let end = Cutoff::after(clock.handle(), budget);
+                let (_asked, reply) = async_channel::bounded::<()>(1);
+                let begun = monotonic_now();
+                let real = Duration::from_millis(50);
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        eventually("the wait", || clock.waits(budget));
+                        // real-time: this is what ends nothing.
+                        std::thread::sleep(real);
+                        clock.advance(budget);
+                    });
+                    assert_eq!(answer(&end, &reply), Err(NoAnswer::Expired));
+                    // Before the scope waits for the thread.
+                    assert!(begun.elapsed() >= real);
                 });
-                assert_eq!(answer(&end, &reply), Err(NoAnswer::Expired));
-                // Before the scope waits for the thread.
-                assert!(begun.elapsed() >= real);
             });
         }
     }
@@ -80,6 +79,7 @@ mod tests {
             let end = Cutoff::after(Arc::new(SystemClock), long);
             std::thread::scope(|scope| {
                 scope.spawn(move || {
+                    // real-time: nothing tells that the other thread waits.
                     std::thread::sleep(Duration::from_millis(20));
                     tx.try_send(1).unwrap();
                 });

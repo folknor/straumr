@@ -1,7 +1,7 @@
 //! Socket selection and setup for the shared Tokio admission loop.
 use super::{
-    AcceptBackoff, Duration, Failed, Handshake, Instant, Peer, Ready, Stream, TcpListener,
-    TcpStream, io,
+    Door, Duration, Failed, Handshake, Instant, Peer, Ready, Stream, TcpListener, TcpStream, Tokio,
+    io,
 };
 #[cfg(unix)]
 use super::{Local, UnixStream};
@@ -149,23 +149,16 @@ impl Accepted {
     }
 }
 
-/// Poll in rotation. This task is the sole acceptor, so no socket can sit
-/// outside the admission queue in a listener task or channel. Empty slots
-/// keep the indices of retired listeners. `now` is the time of the system, which is what a
-/// listener that has run out of something waits for.
+/// What the next of the listeners gives, by its index. This task is the sole acceptor, so no
+/// socket can sit outside the admission queue in a listener task or channel. `now` is that of
+/// the wait that this is a part of.
 pub(super) async fn next_accept<L: Listen>(
-    listeners: &[Option<(L, AcceptBackoff)>],
-    cursor: &mut usize,
+    door: &Door<L, L::Stream, Tokio>,
     now: Instant,
 ) -> (usize, io::Result<(L::Stream, Peer)>) {
     std::future::poll_fn(|cx| {
-        for _ in 0..listeners.len() {
-            let index = *cursor;
-            *cursor = (index + 1) % listeners.len();
-            if let Some((listener, retry)) = &listeners[index]
-                && retry.until(now).is_none()
-                && let Poll::Ready(result) = listener.poll(cx)
-            {
+        for (index, listener) in door.open(now) {
+            if let Poll::Ready(result) = listener.poll(cx) {
                 return Poll::Ready((index, result));
             }
         }

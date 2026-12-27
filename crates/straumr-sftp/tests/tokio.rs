@@ -1,9 +1,5 @@
 //! The Tokio driver, and futures dropped at every point.
 #![cfg(all(unix, feature = "tokio"))]
-#![expect(
-    clippy::disallowed_methods,
-    reason = "test peers and callers can stall independently of the session clock"
-)]
 
 mod common;
 
@@ -24,7 +20,7 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker, ready};
 use std::time::{Duration, Instant};
 
@@ -39,8 +35,15 @@ use straumr_sftp::{
     DownloadCheckpoint, DownloadOptions, Error, Leftover, Publication, SessionOptions, SshConfig,
     Timeout, UploadCheckpoint, UploadOptions,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
+use straumr_test_support::{eventually_async, paused};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::sync::Notify;
+
+/// Polls it once, whatever woke this task.
+async fn once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+    let mut future = Some(future);
+    std::future::poll_fn(|cx| Poll::Ready(future.take().unwrap().poll(cx))).await
+}
 
 fn run<T>(future: impl Future<Output = T>) -> T {
     tokio::runtime::Builder::new_current_thread()
@@ -175,34 +178,45 @@ fn chunks_are_sent_while_the_source_waits() {
     });
 }
 
+/// Notes that it was woken.
+struct Woken(AtomicBool);
+
+impl std::task::Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 #[test]
 fn a_later_waker_replaces_an_earlier_one() {
-    run(async {
-        let gate = Arc::new(Notify::new());
-        let go = Arc::clone(&gate);
+    paused::run(|| async {
+        let (asked, gate) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (at_request, go) = (Arc::clone(&asked), Arc::clone(&gate));
         let mut sftp = scripted(&[], move |r| {
-            let gate = Arc::clone(&gate);
+            let (asked, gate) = (Arc::clone(&asked), Arc::clone(&gate));
             async move {
+                asked.notify_one();
                 gate.notified().await;
                 Some(attrs(r.id, 1, 1))
             }
         })
         .await;
-        let mut stat = Box::pin(sftp.stat(common::remote("/")));
-        // Polled with a waker that does nothing, until everything is sent.
-        for _ in 0..10 {
-            let mut idle = Context::from_waker(Waker::noop());
-            assert!(stat.as_mut().poll(&mut idle).is_pending());
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        // The reply can come only after a poll with the real one.
-        let polled = std::future::poll_fn(|cx| Poll::Ready(stat.as_mut().poll(cx))).await;
-        assert!(polled.is_pending());
+        let mut stat = std::pin::pin!(sftp.stat(common::remote("/")));
+        let mut idle = Context::from_waker(Waker::noop());
+        assert!(stat.as_mut().poll(&mut idle).is_pending());
+        // The server has all of the request, and this has nothing left to write.
+        at_request.notified().await;
+        assert!(stat.as_mut().poll(&mut idle).is_pending());
+        let woken = Arc::new(Woken(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&woken));
+        let mut later = Context::from_waker(&waker);
+        assert!(stat.as_mut().poll(&mut later).is_pending());
+        paused::settle().await;
+        woken.0.store(false, Ordering::SeqCst);
         go.notify_one();
-        tokio::time::timeout(straumr_test_support::patience(), stat)
-            .await
-            .unwrap()
-            .unwrap();
+        paused::settle().await;
+        assert!(woken.0.load(Ordering::SeqCst), "the reply woke nobody");
+        assert!(stat.as_mut().poll(&mut later).is_ready());
     });
 }
 

@@ -10,8 +10,8 @@ Changed module paths, formatting, punctuation and crate references; the
 client side sits behind the `client` feature. Changed buffer compaction,
 polling during an early streamed response, the IP-literal and
 Transfer-Encoding grammars, combined request head limits, and the tests that
-cover them. The HTTP/1 protocol integration suites under tests/ were moved
-from straumr-http, updated to import this crate directly, and gated on the
+cover them. Removed the wiping of buffers and heads. The HTTP/1 protocol
+integration suites under tests/ were moved from straumr-http, updated to import this crate directly, and gated on the
 client feature. The moved suites retain the proptest replay inputs. They are
 in the repository and not in the published package.
 The unit tests in src/grammar/corpus.rs state the rules by themselves and hold
@@ -37,7 +37,8 @@ src/h2 including the frame, HPACK and connection tests. Adapted imports,
 formatting and punctuation, added client keepalive probes and ACK matching, and
 separated outbound HPACK storage from incoming continuation assembly.
 Extended control accounting, repeated settings handling, sensitive field
-encoding and client response validation. Added regression tests.
+encoding and client response validation. Removed the wiping of header
+lists. Added regression tests.
 
 rama | https://github.com/plabayo/rama
 Commit 37cda2388c71e8a69851e84309f453f3c923f37e

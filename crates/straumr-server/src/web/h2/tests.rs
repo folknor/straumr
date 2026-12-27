@@ -7,7 +7,7 @@ use super::*;
 use crate::clock::{hand, system};
 use crate::{BodyLimit, FinalStatus, Method, Response, h2::conn::ClientConn, web::body::Feed};
 use futures_lite::future::block_on;
-use std::time::Duration;
+use std::{collections::VecDeque, time::Duration};
 use straumr_http_core::{
     Authority, OriginForm,
     h2::{
@@ -166,6 +166,44 @@ fn a_window_opened_for_a_moment_does_not_renew_the_time() {
     ));
 }
 
+/// The window comes as the time for it is up, and with it the reply goes on. A client is not
+/// late with what has been read.
+#[test]
+fn a_window_that_comes_just_in_time_counts() {
+    let mut app = App::default();
+    app.route(Method::GET, "/", BodyLimit(0), |_| async {
+        Response::new(FinalStatus::OK).body(vec![7; 200_000])
+    });
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let cfg = clocked();
+    // Whichever turn it comes in.
+    for round in 0..ROUNDS {
+        let mut conn = conn(&app, cfg.clone(), &info, &threads, hand::now());
+        let mut link = Script::open();
+        let window = crate::h2::conn::Config::default()
+            .try_stream_window(65_535)
+            .unwrap();
+        let mut client = ClientConn::new(window);
+        let stream = client.send_request(&parts(Method::GET), true).unwrap();
+        link.give(said(&mut client));
+        assert!(run(&mut conn, &mut link).is_pending());
+        let before = link.wrote.len();
+        assert!((65_535..200_000).contains(&before));
+
+        later(cfg.transport.write_timeout);
+        let mut more = Vec::new();
+        let update = Frame::WindowUpdate {
+            stream,
+            increment: 65_535,
+        };
+        frame::encode(&update, 16_384, &mut more).unwrap();
+        link.give(more);
+        conn.round = round;
+        assert!(run(&mut conn, &mut link).is_pending(), "{round}");
+        assert!(link.wrote.len() >= before + 65_535);
+    }
+}
+
 /// The socket has no room, or every call on it is interrupted.
 struct Stuck<L>(L, bool);
 impl<L: Link> Stuck<L> {
@@ -256,6 +294,156 @@ impl<L: Link> Link for Quiet<L> {
         self.0.release()
     }
 }
+
+/// What a [`Script`] does with output.
+#[derive(Default)]
+enum Room {
+    #[default]
+    None,
+    All,
+    /// The peer is gone.
+    Broken,
+}
+/// A socket that does what the test says, and notes what the place of the connection hears. The
+/// default has lost the place to somebody else, has nothing to read and no room.
+#[derive(Default)]
+struct Script {
+    kept: bool,
+    told: Vec<&'static str>,
+    /// Since when it was idle, each time that it was told so.
+    idle: Vec<Instant>,
+    /// One for each read. Behind them there is nothing yet. An empty one is the end.
+    reads: VecDeque<io::Result<Vec<u8>>>,
+    room: Room,
+    wrote: Vec<u8>,
+    /// How many writes found no room.
+    stuck: usize,
+    over: Option<Cancelled>,
+    /// What was reported, if that is for the link to tell, as in a listener.
+    reports: Option<Vec<Failed>>,
+}
+impl Script {
+    /// It has its place, and room for everything.
+    fn open() -> Self {
+        Self {
+            kept: true,
+            room: Room::All,
+            ..Self::default()
+        }
+    }
+    fn give(&mut self, input: impl Into<Vec<u8>>) {
+        self.reads.push_back(Ok(input.into()));
+    }
+    fn room<T>(&mut self, all: T) -> Poll<io::Result<T>> {
+        match self.room {
+            Room::None => {
+                self.stuck += 1;
+                Poll::Pending
+            }
+            Room::All => Poll::Ready(Ok(all)),
+            Room::Broken => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+        }
+    }
+}
+impl crate::web::drive::Runs for Script {
+    type Inline = std::convert::Infallible;
+}
+impl Wire for Script {
+    type Handoff = std::convert::Infallible;
+    fn takes(&self, upgrade: crate::web::Upgrade) -> Result<Self::Handoff, crate::web::Upgrade> {
+        Err(upgrade)
+    }
+    fn cut(&self) -> Cut {
+        Cut::Dropped
+    }
+    async fn read(&mut self, _: &mut [u8], _: Deadline) -> io::Result<usize> {
+        Ok(0)
+    }
+    async fn write(&mut self, _: &[u8], _: Deadline) -> io::Result<()> {
+        Ok(())
+    }
+    async fn close(&mut self, _: Goodbye) -> Result<(), Failed> {
+        Ok(())
+    }
+    fn head(&mut self, head: bool) -> bool {
+        self.told.push(if head { "head" } else { "busy" });
+        self.kept
+    }
+    fn idle(&mut self, since: Instant) -> bool {
+        self.told.push("idle");
+        self.idle.push(since);
+        self.kept
+    }
+    fn resume(&mut self) {
+        self.told.push("resume");
+    }
+}
+impl Stay for Script {
+    fn alive(&self) -> Result<(), Cancelled> {
+        self.over.map_or(Ok(()), Err)
+    }
+    fn phase(&mut self, _: Phase) {}
+    fn poll_wait(&mut self, _: &mut Context<'_>, _: Deadline) -> Poll<()> {
+        Poll::Pending
+    }
+    fn poll_stop(&mut self, _: &mut Context<'_>) -> Poll<()> {
+        Poll::Pending
+    }
+}
+impl Link for Script {
+    type Wire = Self;
+    type Left = Self;
+    fn wire(&mut self) -> &mut Self {
+        self
+    }
+    fn poll_read(&mut self, _: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+        let Some(read) = self.reads.pop_front() else {
+            return Poll::Pending;
+        };
+        Poll::Ready(read.map(|input| {
+            buf[..input.len()].copy_from_slice(&input);
+            input.len()
+        }))
+    }
+    fn poll_write(&mut self, _: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        let wrote = self.room(data.len());
+        if let Poll::Ready(Ok(_)) = wrote {
+            self.wrote.extend_from_slice(data);
+        }
+        wrote
+    }
+    fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.room(())
+    }
+    fn poll_evicted(&mut self, _: &mut Context<'_>) -> Poll<()> {
+        Poll::Pending
+    }
+    fn report(&mut self, failed: Failed) -> Result<(), Failed> {
+        match &mut self.reports {
+            Some(reports) => {
+                reports.push(failed);
+                Ok(())
+            }
+            None => Err(failed),
+        }
+    }
+    fn release(self) -> Self {
+        self
+    }
+}
+/// As often as it goes on by itself.
+fn run(conn: &mut Conn<'_>, link: &mut Script) -> Poll<Over> {
+    conn.poll(link, &mut Context::from_waker(Waker::noop()), Conn::turn)
+}
+/// The bytes that the client has to say now.
+fn said(client: &mut ClientConn) -> Vec<u8> {
+    let wire = client.output().to_vec();
+    client.consume_output(usize::MAX);
+    wire
+}
+const PING: [u8; 17] = [0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+/// DATA on stream zero.
+const BROKEN: [u8; 10] = [0, 0, 1, 0, 0, 0, 0, 0, 0, 9];
 
 /// Writes are accepted into a transport buffer but have not reached the socket.
 struct Buffered<L>(L);

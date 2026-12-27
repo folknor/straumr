@@ -1,10 +1,10 @@
 //! Shared record buffers, receive budgets and handshake framing.
 use crate::tls::{
-    Due, Error, HandshakeMessage, ProtocolFault,
-    codec::{HANDSHAKE_HEADER_LEN, handshake_len, hs_type},
+    CertificateMessageLimit, Due, Error, HandshakeMessage, ProtocolFault,
+    codec::{HANDSHAKE_HEADER_LEN, handshake_header, hs_type},
     limits::{
-        MAX_EMPTY_RECORDS, MAX_HANDSHAKE_REASSEMBLY, MAX_PENDING_OUTPUT, MAX_PENDING_PLAINTEXT,
-        MAX_QUIET_MESSAGES,
+        MAX_CLIENT_HELLO, MAX_EMPTY_RECORDS, MAX_HANDSHAKE_MESSAGE, MAX_PENDING_OUTPUT,
+        MAX_PENDING_PLAINTEXT, MAX_QUIET_MESSAGES,
     },
 };
 use alloc::vec::Vec;
@@ -82,7 +82,7 @@ impl RecordBuffers {
     /// Even a partial record belongs to the current exchange for a transport
     /// that requires an empty connection before reuse.
     #[cfg(feature = "ureq")]
-    pub(super) fn input_drained(&self) -> bool {
+    pub(crate) fn input_drained(&self) -> bool {
         self.in_off == self.inbuf.len() && self.hs_pending.is_empty() && self.app_in.is_empty()
     }
 
@@ -111,15 +111,15 @@ impl RecordBuffers {
         core::mem::take(&mut self.outbuf)
     }
 
-    pub(super) fn write_tls_into(&mut self, out: &mut Vec<u8>) -> usize {
+    pub(crate) fn write_tls_into(&mut self, out: &mut Vec<u8>) -> usize {
         drain_into(&mut self.outbuf, out)
     }
 
-    pub(super) fn wants_write(&self) -> bool {
+    pub(crate) fn wants_write(&self) -> bool {
         !self.outbuf.is_empty()
     }
 
-    pub(super) fn pending_output(&self) -> usize {
+    pub(crate) fn pending_output(&self) -> usize {
         self.outbuf.len()
     }
 
@@ -147,7 +147,11 @@ impl RecordBuffers {
 
 /// Handshake-message bytes waiting, across records, for the rest of their
 /// message. Every engine reassembles through this one type, TLS 1.2 and
-/// TLS 1.3 alike, so the bound and the framing rule exist once.
+/// TLS 1.3 alike, so the bounds and the framing rule exist once.
+///
+/// A message is judged when it is asked for and not when its bytes come, so by the state that is
+/// going to handle it: the one in front of it in the same record can change that, and even the
+/// engine.
 ///
 /// It lives as long as the connection, and a message can be long, so it keeps no room for the
 /// next one: the last complete message takes the allocation with it, and an incomplete one
@@ -166,31 +170,14 @@ impl HandshakeReassembly {
         &self.bytes[self.start..]
     }
 
-    /// Appends handshake-message bytes, enforcing
-    /// [`MAX_HANDSHAKE_REASSEMBLY`]. A peer that streams a giant length-claim
-    /// or fragments without ever completing a message would otherwise grow
-    /// the buffer without bound (up to ~16 MiB per connection before
-    /// authentication).
+    /// Appends what one record has, and judges none of it.
     ///
-    /// Before another record is appended, all complete messages are [popped](Self::pop).
-    pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<(), Error> {
+    /// Before another record is appended, [`pop`](Self::pop) has to have found nothing more. So
+    /// whatever the peer sends, this holds at most one message whose length was accepted and is
+    /// not all there, and one record.
+    pub(crate) fn push(&mut self, bytes: &[u8]) {
         debug_assert_eq!(self.start, 0, "a complete message is waiting");
-        MAX_HANDSHAKE_REASSEMBLY.check_add(self.bytes.len(), bytes.len())?;
-        let before = self.bytes.len();
         self.bytes.extend_from_slice(bytes);
-        // A header may straddle records or follow another buffered message.
-        let mut rest = self.waiting();
-        loop {
-            match handshake_len(rest) {
-                Ok(Some(len)) if len < rest.len() => rest = &rest[len..],
-                Ok(_) => break,
-                Err(error) => {
-                    self.bytes.truncate(before);
-                    return Err(error);
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Appends as much of `bytes` as belongs to a ClientHello that is the first message, and
@@ -200,13 +187,16 @@ impl HandshakeReassembly {
     /// Only for a buffer that has at most the front of that message.
     pub(super) fn push_client_hello<'a>(&mut self, mut bytes: &'a [u8]) -> Result<&'a [u8], Error> {
         loop {
-            let end = match handshake_len(&self.bytes)? {
+            let end = match handshake_header(&self.bytes) {
                 None => HANDSHAKE_HEADER_LEN,
-                Some(_) if self.bytes[0] != hs_type::CLIENT_HELLO => {
-                    let got = HandshakeMessage::of(self.bytes[0]);
+                Some((hs_type::CLIENT_HELLO, total)) => {
+                    MAX_CLIENT_HELLO.check(total)?;
+                    total
+                }
+                Some((kind, _)) => {
+                    let got = HandshakeMessage::of(kind);
                     return Err(ProtocolFault::OutOfTurn(got, Due::ClientHello).into());
                 }
-                Some(total) => total,
             };
             debug_assert!(self.bytes.len() <= end, "more than the first message");
             let missing = end.saturating_sub(self.bytes.len()).min(bytes.len());
@@ -219,28 +209,48 @@ impl HandshakeReassembly {
         }
     }
 
-    /// The first handshake message (`4 + u24` length), if it is complete. A
-    /// length-claim beyond the cap is still read here, but it never
-    /// completes: [`push`](Self::push) refuses the bytes first.
+    /// The first handshake message (`4 + u24` length), if it is complete. Its length is not
+    /// judged: [`push_client_hello`](Self::push_client_hello) has done that.
     pub(super) fn first(&self) -> Option<&[u8]> {
-        // Every available header was validated when it was appended.
         let waiting = self.waiting();
-        waiting.get(..handshake_len(waiting).ok()??)
+        waiting.get(..handshake_header(waiting)?.1)
     }
 
-    /// Removes the [`first`](Self::first) message.
-    pub(crate) fn pop(&mut self) -> Option<Vec<u8>> {
-        let end = self.start + self.first()?.len();
+    /// Removes the first message, if it is complete. One that says it is longer than accepted is
+    /// refused as soon as its header is there.
+    ///
+    /// `certificate` is the limit for a Certificate message where one is due. Anywhere else it is
+    /// a message like any other, which the engine is going to refuse. The state can change while
+    /// a message is incomplete, so its header is judged each time.
+    pub(crate) fn pop(
+        &mut self,
+        certificate: Option<CertificateMessageLimit>,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let waiting = self.waiting();
+        let Some((kind, len)) = handshake_header(waiting) else {
+            return Ok(None);
+        };
+        let bound = match (kind, certificate) {
+            (hs_type::CLIENT_HELLO, _) => MAX_CLIENT_HELLO,
+            (hs_type::CERTIFICATE, Some(limit)) => limit.bound(),
+            _ => MAX_HANDSHAKE_MESSAGE,
+        };
+        bound.check(len)?;
+        if waiting.len() < len {
+            return Ok(None);
+        }
+        let end = self.start + len;
         let behind = &self.bytes[end..];
-        if matches!(handshake_len(behind), Ok(Some(next)) if next <= behind.len()) {
+        // Only whether it is all there. It is judged when it is asked for.
+        if handshake_header(behind).is_some_and(|(_, next)| next <= behind.len()) {
             let message = self.bytes[self.start..end].to_vec();
             self.start = end;
-            return Some(message);
+            return Ok(Some(message));
         }
         let behind = self.bytes.split_off(end);
         let mut message = core::mem::replace(&mut self.bytes, behind);
         message.drain(..core::mem::take(&mut self.start));
-        Some(message)
+        Ok(Some(message))
     }
 
     /// Whether part of a message is waiting. Records of another content
@@ -248,6 +258,11 @@ impl HandshakeReassembly {
     /// §5.1, RFC 5246 §6.2.1).
     pub(crate) fn is_empty(&self) -> bool {
         self.waiting().is_empty()
+    }
+
+    /// The type of the message that waits, complete or not.
+    pub(super) fn first_kind(&self) -> Option<u8> {
+        self.waiting().first().copied()
     }
 
     pub(crate) fn clear(&mut self) {
@@ -266,6 +281,10 @@ mod tests {
         let mut message = alloc::vec![hs_type::CERTIFICATE, high, mid, low];
         message.resize(len, fill);
         message
+    }
+
+    fn pop(buffer: &mut HandshakeReassembly) -> Option<Vec<u8>> {
+        buffer.pop(None).unwrap()
     }
 
     /// Whatever went through, what is kept is of the size of what waits.
@@ -287,21 +306,21 @@ mod tests {
 
                 let mut buffer = HandshakeReassembly::default();
                 for record in wire.chunks(16 * 1024) {
-                    buffer.push(record).unwrap();
+                    buffer.push(record);
                 }
                 for message in &expected {
                     assert_eq!(buffer.first(), Some(&message[..]));
                     assert!(!buffer.is_empty());
-                    assert_eq!(buffer.pop().as_ref(), Some(message));
+                    assert_eq!(pop(&mut buffer).as_ref(), Some(message));
                 }
-                assert_eq!(buffer.pop(), None);
+                assert_eq!(pop(&mut buffer), None);
                 assert_eq!(buffer.is_empty(), part == 0);
                 assert_eq!(buffer.waiting(), &next[..part]);
                 let kept = buffer.bytes.capacity();
                 assert!(kept < 2 * part.max(1), "{kept} for {part}, {between}");
 
-                buffer.push(&next[part..]).unwrap();
-                assert_eq!(buffer.pop().as_ref(), Some(&next));
+                buffer.push(&next[part..]);
+                assert_eq!(pop(&mut buffer).as_ref(), Some(&next));
                 assert_eq!(buffer.bytes.capacity(), 0);
             }
         }
@@ -310,65 +329,101 @@ mod tests {
     #[test]
     fn a_cleared_buffer_has_no_room() {
         let mut buffer = HandshakeReassembly::default();
-        buffer.push(&message(100_000, 1)[..99_999]).unwrap();
+        buffer.push(&message(100_000, 1)[..99_999]);
         buffer.clear();
         assert!(buffer.is_empty());
         assert_eq!(buffer.bytes.capacity(), 0);
         // Also between two messages.
         let two = [message(5, 1), message(5, 2)].concat();
-        buffer.push(&two).unwrap();
-        buffer.pop().unwrap();
+        buffer.push(&two);
+        pop(&mut buffer).unwrap();
         buffer.clear();
-        assert_eq!(buffer.pop(), None);
-        buffer.push(&two).unwrap();
-        assert_eq!(buffer.pop(), Some(message(5, 1)));
+        assert_eq!(pop(&mut buffer), None);
+        buffer.push(&two);
+        assert_eq!(pop(&mut buffer), Some(message(5, 1)));
     }
 
     /// The bytes behind a message are not moved for each message in front of them.
     #[test]
     fn messages_in_one_record_are_popped_in_place() {
         let mut buffer = HandshakeReassembly::default();
-        buffer.push(&message(4, 0).repeat(1000)).unwrap();
+        buffer.push(&message(4, 0).repeat(1000));
         let at = buffer.bytes.as_ptr();
         for left in (1..1000).rev() {
-            assert_eq!(buffer.pop(), Some(message(4, 0)));
+            assert_eq!(pop(&mut buffer), Some(message(4, 0)));
             assert_eq!(buffer.waiting().len(), 4 * left);
             let passed = 4 * (1000 - left);
             assert_eq!(buffer.waiting().as_ptr(), at.wrapping_add(passed));
         }
-        assert_eq!(buffer.pop(), Some(message(4, 0)));
+        assert_eq!(pop(&mut buffer), Some(message(4, 0)));
         assert_eq!(buffer.bytes.capacity(), 0);
     }
 
-    /// A record that is refused leaves what was there as it was, which can still be completed.
+    /// The header alone says whether a message is too long. Its bytes and those of the next one
+    /// do not count, and a header is judged wherever a record ends in it.
     #[test]
-    fn a_bad_header_behind_a_message_is_taken_back() {
-        let whole = message(300, 1);
-        let (front, last) = whole.split_at(200);
-        let mut buffer = HandshakeReassembly::default();
-        buffer.push(front).unwrap();
-        // A ClientHello that says it is as long as a length can say.
-        let bad = [last, &[hs_type::CLIENT_HELLO, 0xff, 0xff, 0xff]].concat();
-        let over = Err(Error::Limit(TlsLimit::ClientHello));
-        assert_eq!(buffer.push(&bad), over);
-        assert_eq!(buffer.waiting(), front);
-        buffer.push(last).unwrap();
-        assert_eq!(buffer.pop(), Some(whole));
+    fn a_message_is_judged_by_its_own_length() {
+        let limit = |bytes| Some(CertificateMessageLimit::new(bytes).unwrap());
+        let general = MAX_HANDSHAKE_MESSAGE.max();
+        let (certificate, status) = (hs_type::CERTIFICATE, hs_type::CERTIFICATE_STATUS);
+        for (kind, due, most, name) in [
+            (
+                hs_type::CLIENT_HELLO,
+                None,
+                MAX_CLIENT_HELLO.max(),
+                TlsLimit::ClientHello,
+            ),
+            (status, None, general, TlsLimit::HandshakeMessage),
+            (
+                status,
+                limit(4 * general),
+                general,
+                TlsLimit::HandshakeMessage,
+            ),
+            (certificate, None, general, TlsLimit::HandshakeMessage),
+            (certificate, limit(1024), 1024, TlsLimit::CertificateMessage),
+            (
+                certificate,
+                limit(4 * general),
+                4 * general,
+                TlsLimit::CertificateMessage,
+            ),
+        ] {
+            let mut whole = message(most, 7);
+            whole[0] = kind;
+            let mut over = message(most + 1, 7);
+            over[0] = kind;
+            for cut in 1..=4 {
+                let mut buffer = HandshakeReassembly::default();
+                // The next one begins in the same record, and is too long itself.
+                buffer.push(&whole[..cut]);
+                assert_eq!(buffer.pop(due), Ok(None));
+                buffer.push(&[&whole[cut..], &over[..cut]].concat());
+                assert_eq!(buffer.pop(due).unwrap().as_ref(), Some(&whole));
+                if cut < 4 {
+                    assert_eq!(buffer.pop(due), Ok(None));
+                    buffer.push(&over[cut..4]);
+                }
+                let refused = Err(Error::Limit(name));
+                assert_eq!(buffer.pop(due), refused, "{name:?} {cut}");
+                assert_eq!(buffer.pop(due), refused);
+            }
+        }
     }
 
-    /// The bound is on what waits, and a refusal keeps that.
+    /// One that was not due when its first bytes came can be by the time it is complete, and the
+    /// other way round.
     #[test]
-    fn what_was_popped_does_not_count_against_the_bound() {
+    fn what_is_due_can_change_within_a_message() {
+        let limit = Some(CertificateMessageLimit::new(1024).unwrap());
         let mut buffer = HandshakeReassembly::default();
-        let whole = message(MAX_HANDSHAKE_REASSEMBLY.max(), 7);
-        for _ in 0..2 {
-            let (front, last) = whole.split_at(whole.len() - 1);
-            buffer.push(front).unwrap();
-            let over = Err(Error::Limit(TlsLimit::HandshakeReassembly));
-            assert_eq!(buffer.push(&[7, 7]), over);
-            assert_eq!(buffer.first(), None);
-            buffer.push(last).unwrap();
-            assert_eq!(buffer.pop().as_ref(), Some(&whole));
-        }
+        buffer.push(&message(1025, 1)[..1000]);
+        assert_eq!(buffer.pop(None), Ok(None));
+        let over = Err(Error::Limit(TlsLimit::CertificateMessage));
+        assert_eq!(buffer.pop(limit), over);
+        // A complete one is no exception.
+        buffer.push(&[1; 25]);
+        assert_eq!(buffer.pop(limit), over);
+        assert_eq!(buffer.pop(None), Ok(Some(message(1025, 1))));
     }
 }

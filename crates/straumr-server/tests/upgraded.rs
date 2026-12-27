@@ -18,7 +18,7 @@ use straumr_server::{
         blocking::{Server, Stream},
     },
 };
-use straumr_test_support::patience;
+use straumr_test_support::{HandClock, eventually, patience};
 use straumr_ws::{
     AcceptPolicy, ClientHandshake, Connection, Deadline, Endpoint, Error, Keepalive, Message,
     NonZeroDuration, Transport, WsError,
@@ -26,7 +26,7 @@ use straumr_ws::{
 };
 
 mod support;
-use support::Running;
+use support::{BEYOND, Running};
 
 const SHORT: Duration = Duration::from_millis(50);
 /// More than the system keeps for a peer that takes nothing.
@@ -261,7 +261,7 @@ fn a_stop_is_told_wherever_a_session_reads() {
             });
             let mut client = server.connect();
             assert!(next(&told));
-            // It is most likely in its read by then, and hears the same if not.
+            // real-time: it is most likely in its read by then, and hears the same if not.
             thread::sleep(SHORT);
             server.running.stop();
             assert!(next(&told), "tls={tls} stuck={stuck}");
@@ -285,16 +285,25 @@ fn a_stop_is_told_wherever_a_session_reads() {
 fn the_time_of_the_connection_ends_a_read_whose_output_is_stuck() {
     use straumr_server::Cancelled;
     for tls in kinds() {
+        let clock = HandClock::new();
+        let (stuck, late) = mpsc::channel();
         let (ended, end) = mpsc::channel();
         let limit = |server: &mut Server| {
-            server.config.transport.connection_timeout = SHORT * 20;
+            server.config.transport.connection_timeout = BEYOND;
+            server.config.transport.clocks.monotonic = Some(clock.handle());
         };
         let server = Sessions::start_with(tls, limit, move |mut ws, _| {
             ws.get_mut().set_write_timeout(SHORT);
             assert!(ws.send_binary(&vec![7; FLOOD]).unwrap_err().is_timeout());
+            stuck.send(()).unwrap();
             ended.send(ws.read().unwrap_err()).unwrap();
         });
         let client = server.connect();
+        eventually("a write that ran out of time", || {
+            clock.advance(SHORT);
+            late.try_recv().is_ok()
+        });
+        clock.advance(BEYOND);
         let Error::Io(error) = next(&end) else {
             panic!("another end")
         };
@@ -496,6 +505,7 @@ fn a_stop_is_told_through_a_tls_of_the_session() {
     let ws = server.connect();
     let mut peer = TlsStream::new(ws.into_inner(), Connection::client(&client).unwrap()).unwrap();
     assert!(next(&told));
+    // real-time: as in the test above.
     thread::sleep(SHORT);
     server.running.stop();
     assert!(next(&told));

@@ -293,6 +293,7 @@ fn both_drivers_report_session_and_pipe_events() {
         runtime.block_on(async {
             let sftp = straumr_sftp::tokio::Sftp::from_command(stays(), SessionOptions::default());
             let close = sftp.await.unwrap().close();
+            // real-time: the process is waited for, and stays far longer than that.
             let given_up = tokio::time::timeout(std::time::Duration::from_millis(300), close);
             assert!(given_up.await.is_err());
         });

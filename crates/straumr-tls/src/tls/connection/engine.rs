@@ -1,10 +1,7 @@
 //! The one interface [`Connection`](super::Connection) drives every engine
-//! through: the four per-(version, role) engines in `conn/` and the two
+//! through: that of `conn/`, for each version and role, and the two
 //! version selectors that stand in for one until the peer's hello decides.
 //!
-//! Each version's own rules live in its impl, once: TLS 1.2 maps an empty
-//! exporter context to "no context". Only TLS 1.3 has external signing
-//! and key updates.
 //! The facade keeps what is not the engine's: whether there still is one
 //! (`session`), and the signing broker.
 
@@ -13,12 +10,9 @@ use crate::tls::SupportedCipherSuite;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use super::super::conn::{
-    ClientConnection, ClientConnection12, ServerConnection, ServerConnection12,
-};
+use super::super::conn::{Engine, Established, Observations, RecordLayer, Retry, Side};
 use super::super::error::{AlertDescription, Error};
 use super::super::version::ProtocolVersion;
-use super::ConfigRng;
 
 /// What an engine has negotiated so far. Each field follows its engine's own
 /// timing (a suite is known from the hello on, a group from the key
@@ -39,12 +33,6 @@ pub(super) struct EngineReport<'a> {
     /// By position in `peer_certificates`.
     pub(super) peer_ocsp_responses: &'a [Option<Vec<u8>>],
     pub(super) record_size_limit: bool,
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum Retry {
-    Sent,
-    Received(crate::tls::RetryRequest),
 }
 
 impl EngineReport<'_> {
@@ -93,8 +81,8 @@ pub(super) trait SessionEngine: Observed {
     /// Queues a fatal alert and closes.
     fn abort(&mut self, description: AlertDescription);
     fn is_handshaking(&self) -> bool;
-    /// RFC 8446 §7.5 / RFC 5705 keying material; an empty `context` is
-    /// "no context".
+    /// RFC 8446 §7.5 / RFC 5705 keying material. The latter tells no context from an empty one,
+    /// and an empty `context` is none there.
     fn exporter(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error>;
 
     /// The external `CertificateVerify` the engine is parked on: scheme and
@@ -129,52 +117,65 @@ pub(super) trait SessionEngine: Observed {
     fn resolve(self: Box<Self>) -> Box<dyn SessionEngine>;
 }
 
-/// The 1.2 exporter's "no context" for an empty one (RFC 5705 tells the
-/// two apart; RFC 8446 always carries a context).
-fn context12(context: &[u8]) -> Option<&[u8]> {
-    (!context.is_empty()).then_some(context)
-}
-
-impl Observed for ClientConnection {
+impl<S: Side> Observed for Engine<S>
+where
+    Self: Send,
+{
     fn write_into(&mut self, out: &mut Vec<u8>) -> usize {
-        self.write_tls_into(out)
+        self.records_mut().io_mut().write_tls_into(out)
     }
     fn take_received_into(&mut self, out: &mut Vec<u8>) -> usize {
-        ClientConnection::take_received_into(self, out)
+        Engine::take_received_into(self, out)
     }
     fn pending_output(&self) -> usize {
-        ClientConnection::pending_output(self)
+        self.records().io().pending_output()
     }
     fn wants_write(&self) -> bool {
-        ClientConnection::wants_write(self)
+        self.records().io().wants_write()
     }
     fn is_handshake_complete(&self) -> bool {
-        ClientConnection::is_handshake_complete(self)
+        Engine::is_handshake_complete(self)
     }
     fn sent_close_notify(&self) -> bool {
-        self.queued_close_notify()
+        self.records().sent_close_notify()
     }
     fn received_close_notify(&self) -> bool {
-        ClientConnection::received_close_notify(self)
+        self.records().received_close_notify()
     }
     fn negotiated(&self) -> EngineReport<'_> {
+        let Observations {
+            suite,
+            group,
+            alpn,
+            server_name: _,
+            retry,
+            peer_signature_scheme,
+        } = self.observed();
+        let established = self.established();
+        let updates = self.records().key_updates();
         EngineReport {
-            cipher_suite: self.negotiated_cipher_suite(),
-            group: ClientConnection::negotiated_group(self),
-            alpn: self.alpn_protocol(),
-            peer_certificates: self.peer_certificates(),
-            peer_signature_scheme: self.peer_signature_scheme(),
-            retry: self.retry_request().map(Retry::Received),
-            peer_key_updates: self.peer_key_updates(),
-            sent_key_updates: self.sent_key_updates(),
-            extended_master_secret: None,
-            peer_ocsp_responses: self.peer_ocsp_responses(),
-            record_size_limit: self.record_size_limit_negotiated(),
+            cipher_suite: *suite,
+            group: *group,
+            alpn: alpn.as_deref(),
+            peer_certificates: established.and_then(Established::peer_certificates),
+            peer_signature_scheme: *peer_signature_scheme,
+            retry: *retry,
+            peer_key_updates: updates.received,
+            sent_key_updates: updates.sent,
+            extended_master_secret: established.and_then(Established::extended_master_secret),
+            peer_ocsp_responses: established.map_or(&[], Established::peer_ocsp_responses),
+            record_size_limit: self.records().record_size_limit_negotiated(),
         }
+    }
+    fn peer_server_name(&self) -> Option<&str> {
+        self.observed().server_name.as_deref()
     }
 }
 
-impl SessionEngine for ClientConnection {
+impl<S: Side> SessionEngine for Engine<S>
+where
+    Self: Send + 'static,
+{
     fn resolve(self: Box<Self>) -> Box<dyn SessionEngine> {
         self
     }
@@ -188,256 +189,39 @@ impl SessionEngine for ClientConnection {
     }
     #[cfg(feature = "ureq")]
     fn client_input_drained(&self) -> bool {
-        self.input_drained()
+        S::IS_CLIENT && self.records().io().input_drained()
     }
     fn close_notify(&mut self) -> Result<(), Error> {
         self.send_close_notify()
     }
     fn abort(&mut self, description: AlertDescription) {
-        ClientConnection::abort(self, description);
+        Engine::abort(self, description);
     }
     fn is_handshaking(&self) -> bool {
-        ClientConnection::is_handshaking(self)
+        Engine::is_handshaking(self)
     }
     fn exporter(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error> {
         self.tls_exporter(label, context, out)
     }
     fn pending_signature(&self) -> Option<(SignatureScheme, Vec<u8>)> {
-        ClientConnection::pending_signature(self)
+        Engine::pending_signature(self)
     }
     fn provide_signature(&mut self, signature: &[u8]) -> Result<(), Error> {
-        ClientConnection::provide_signature(self, signature)
+        Engine::provide_signature(self, signature)
     }
     fn request_key_update(&mut self) -> Result<(), Error> {
-        ClientConnection::request_key_update(self)
-    }
-    #[cfg(test)]
-    fn holds_key_schedule(&self) -> bool {
-        ClientConnection::holds_key_schedule(self)
-    }
-}
-
-impl Observed for ServerConnection<ConfigRng> {
-    fn write_into(&mut self, out: &mut Vec<u8>) -> usize {
-        self.write_tls_into(out)
-    }
-    fn take_received_into(&mut self, out: &mut Vec<u8>) -> usize {
-        ServerConnection::take_received_into(self, out)
-    }
-    fn pending_output(&self) -> usize {
-        ServerConnection::pending_output(self)
-    }
-    fn wants_write(&self) -> bool {
-        ServerConnection::wants_write(self)
-    }
-    fn is_handshake_complete(&self) -> bool {
-        ServerConnection::is_handshake_complete(self)
-    }
-    fn sent_close_notify(&self) -> bool {
-        self.queued_close_notify()
-    }
-    fn received_close_notify(&self) -> bool {
-        ServerConnection::received_close_notify(self)
-    }
-    fn negotiated(&self) -> EngineReport<'_> {
-        EngineReport {
-            cipher_suite: self.negotiated_cipher_suite(),
-            group: ServerConnection::negotiated_group(self),
-            alpn: self.alpn_protocol(),
-            peer_certificates: self.peer_certificates(),
-            peer_signature_scheme: self.peer_signature_scheme(),
-            retry: self.hello_retry_request_sent().then_some(Retry::Sent),
-            peer_key_updates: self.peer_key_updates(),
-            sent_key_updates: self.sent_key_updates(),
-            extended_master_secret: None,
-            peer_ocsp_responses: &[],
-            record_size_limit: self.record_size_limit_negotiated(),
-        }
-    }
-    fn peer_server_name(&self) -> Option<&str> {
-        ServerConnection::peer_server_name(self)
-    }
-}
-
-impl SessionEngine for ServerConnection<ConfigRng> {
-    fn resolve(self: Box<Self>) -> Box<dyn SessionEngine> {
-        self
-    }
-
-    fn feed(&mut self, wire: &[u8]) -> Result<(), Error> {
-        self.read_tls(wire);
-        self.process_new_packets()
-    }
-    fn send(&mut self, app: &[u8]) -> Result<(), Error> {
-        self.send_application_data(app)
-    }
-    fn close_notify(&mut self) -> Result<(), Error> {
-        self.send_close_notify()
-    }
-    fn abort(&mut self, description: AlertDescription) {
-        ServerConnection::abort(self, description);
-    }
-    fn is_handshaking(&self) -> bool {
-        ServerConnection::is_handshaking(self)
-    }
-    fn exporter(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error> {
-        self.tls_exporter(label, context, out)
-    }
-    fn pending_signature(&self) -> Option<(SignatureScheme, Vec<u8>)> {
-        ServerConnection::pending_signature(self)
-    }
-    fn provide_signature(&mut self, signature: &[u8]) -> Result<(), Error> {
-        ServerConnection::provide_signature(self, signature)
-    }
-    fn request_key_update(&mut self) -> Result<(), Error> {
-        ServerConnection::request_key_update(self)
+        Engine::request_key_update(self)
     }
     #[cfg(test)]
     fn insist_on_key_update(&mut self) -> Result<(), Error> {
-        self.emit_key_update_for_test()
+        self.records_mut().insist_on_key_update()
     }
     #[cfg(test)]
     fn send_early(&mut self, data: &[u8]) -> Result<(), Error> {
-        self.emit_unfragmented_application_data_for_test(data);
-        Ok(())
+        self.records_mut().send_early(data)
     }
-}
-
-impl Observed for ClientConnection12 {
-    fn write_into(&mut self, out: &mut Vec<u8>) -> usize {
-        self.write_tls_into(out)
-    }
-    fn take_received_into(&mut self, out: &mut Vec<u8>) -> usize {
-        ClientConnection12::take_received_into(self, out)
-    }
-    fn pending_output(&self) -> usize {
-        ClientConnection12::pending_output(self)
-    }
-    fn wants_write(&self) -> bool {
-        ClientConnection12::wants_write(self)
-    }
-    fn is_handshake_complete(&self) -> bool {
-        ClientConnection12::is_handshake_complete(self)
-    }
-    fn sent_close_notify(&self) -> bool {
-        self.queued_close_notify()
-    }
-    fn received_close_notify(&self) -> bool {
-        ClientConnection12::received_close_notify(self)
-    }
-    fn negotiated(&self) -> EngineReport<'_> {
-        EngineReport {
-            cipher_suite: self.negotiated_cipher_suite(),
-            group: ClientConnection12::negotiated_group(self),
-            alpn: self.alpn_protocol(),
-            peer_certificates: self.peer_certificates(),
-            peer_signature_scheme: self.peer_signature_scheme(),
-            extended_master_secret: self.is_handshake_complete().then(|| self.ems_negotiated()),
-            peer_ocsp_responses: self.peer_ocsp_responses(),
-            retry: None,
-            peer_key_updates: 0,
-            sent_key_updates: 0,
-            record_size_limit: self.record_size_limit_negotiated(),
-        }
-    }
-}
-
-impl SessionEngine for ClientConnection12 {
-    fn resolve(self: Box<Self>) -> Box<dyn SessionEngine> {
-        self
-    }
-
-    fn feed(&mut self, wire: &[u8]) -> Result<(), Error> {
-        self.read_tls(wire);
-        self.process_new_packets()
-    }
-    fn send(&mut self, app: &[u8]) -> Result<(), Error> {
-        self.send_application_data(app)
-    }
-    #[cfg(feature = "ureq")]
-    fn client_input_drained(&self) -> bool {
-        self.input_drained()
-    }
-    fn close_notify(&mut self) -> Result<(), Error> {
-        self.send_close_notify();
-        self.check_write_error()
-    }
-    fn abort(&mut self, description: AlertDescription) {
-        ClientConnection12::abort(self, description);
-    }
-    fn is_handshaking(&self) -> bool {
-        ClientConnection12::is_handshaking(self)
-    }
-    fn exporter(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error> {
-        self.tls_exporter(label, context12(context), out)
-    }
-}
-
-impl Observed for ServerConnection12<ConfigRng> {
-    fn write_into(&mut self, out: &mut Vec<u8>) -> usize {
-        self.write_tls_into(out)
-    }
-    fn take_received_into(&mut self, out: &mut Vec<u8>) -> usize {
-        ServerConnection12::take_received_into(self, out)
-    }
-    fn pending_output(&self) -> usize {
-        ServerConnection12::pending_output(self)
-    }
-    fn wants_write(&self) -> bool {
-        ServerConnection12::wants_write(self)
-    }
-    fn is_handshake_complete(&self) -> bool {
-        ServerConnection12::is_handshake_complete(self)
-    }
-    fn sent_close_notify(&self) -> bool {
-        self.queued_close_notify()
-    }
-    fn received_close_notify(&self) -> bool {
-        ServerConnection12::received_close_notify(self)
-    }
-    fn negotiated(&self) -> EngineReport<'_> {
-        EngineReport {
-            cipher_suite: self.negotiated_cipher_suite(),
-            group: ServerConnection12::negotiated_group(self),
-            alpn: self.alpn_protocol(),
-            peer_certificates: self.peer_certificates(),
-            peer_signature_scheme: self.peer_signature_scheme(),
-            extended_master_secret: self.is_handshake_complete().then(|| self.ems_negotiated()),
-            peer_ocsp_responses: &[],
-            retry: None,
-            peer_key_updates: 0,
-            sent_key_updates: 0,
-            record_size_limit: self.record_size_limit_negotiated(),
-        }
-    }
-    fn peer_server_name(&self) -> Option<&str> {
-        ServerConnection12::peer_server_name(self)
-    }
-}
-
-impl SessionEngine for ServerConnection12<ConfigRng> {
-    fn resolve(self: Box<Self>) -> Box<dyn SessionEngine> {
-        self
-    }
-
-    fn feed(&mut self, wire: &[u8]) -> Result<(), Error> {
-        self.read_tls(wire);
-        self.process_new_packets()
-    }
-    fn send(&mut self, app: &[u8]) -> Result<(), Error> {
-        self.send_application_data(app)
-    }
-    fn close_notify(&mut self) -> Result<(), Error> {
-        self.send_close_notify();
-        self.check_write_error()
-    }
-    fn abort(&mut self, description: AlertDescription) {
-        ServerConnection12::abort(self, description);
-    }
-    fn is_handshaking(&self) -> bool {
-        ServerConnection12::is_handshaking(self)
-    }
-    fn exporter(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error> {
-        self.tls_exporter(label, context12(context), out)
+    #[cfg(test)]
+    fn holds_key_schedule(&self) -> bool {
+        Engine::holds_key_schedule(self)
     }
 }

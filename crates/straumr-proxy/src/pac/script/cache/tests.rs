@@ -570,9 +570,9 @@ fn a_shared_load_is_judged_by_the_time_of_who_began_it() {
         let entry = entry.unwrap();
         let before = Arc::strong_count(&entry);
         let second = ask(!first_whole);
-        while Arc::strong_count(&entry) == before {
-            thread::yield_now();
-        }
+        straumr_test_support::eventually("the second to ask", || {
+            Arc::strong_count(&entry) != before
+        });
         go.send(()).unwrap();
         let causes = [first, second].map(|asked| match asked.join().unwrap() {
             Error::PacLookup { cause, .. } => cause,

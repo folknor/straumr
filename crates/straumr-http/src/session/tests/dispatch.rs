@@ -89,7 +89,7 @@ fn a_request_given_up_before_it_began_learns_what_became_of_it() {
         // The pump still looks whether the peer has said something.
         ("both", Dispatch::MaybeSent, |p, _| {
             fail_a_write(p);
-            assert!(p.turn());
+            p.turn();
             assert!(p.script.0.lock().unwrap().broke && !p.done);
             drop_the_task(p);
         }),
@@ -205,7 +205,7 @@ fn a_failed_write_is_remembered_when_the_request_is_given_up() {
             script.writes = failed;
             script.breaks = failed.then(Vec::new);
         }
-        assert_eq!(p.turn(), failed);
+        assert!(!p.turn() && !p.done);
         assert_eq!(p.script.0.lock().unwrap().broke, failed);
         assert_eq!(call.place.stage(), Stage::Admitted);
         give_up(&mut call);

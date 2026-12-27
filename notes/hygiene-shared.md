@@ -100,17 +100,3 @@ Move: decide whether to end it. A load that somebody waits for would have to go 
 joins could begin it.
 
 Bench: N/A
-
-## SHR-059 - Basic credentials outside the proxy's sending side are in buffers that nobody wipes
-
-*Paths relative to `crates/`.*
-
-`Request::basic` in `straumr-http/src/request.rs` formats `user:password` into a `String` and encodes it into another.
-`basic` in `straumr-server/src/web/headers.rs` decodes into a `Vec` and returns `String`s. straumr-proxy decodes a token
-that it receives from a proxy into a plain `Vec` (`auth/challenge.rs`). `docs/security.md` ("What is wiped") promises the
-wiping for what straumr-proxy makes of a login and sends, so no promise is broken, and its list of what stays as it is
-names none of the three.
-
-Move: decide with the wiping of HTTP messages (HTTP-028). Either wipe these, or name them in that list.
-
-Bench: N/A

@@ -22,7 +22,7 @@ use std::{
 use straumr_base::panics::{Contained, discard, to_each, wake};
 use straumr_diagnostics::{HttpConnectionEnd, HttpFailure, HttpRetirement as Retirement};
 use straumr_http_core::h2::{conn::PeerGoAway, frame::StreamId};
-use straumr_time::{Asked, ask};
+use straumr_time::{Asked, LAST_ANSWER_TIME, ask_past_loss};
 
 mod home;
 mod http1;
@@ -97,6 +97,9 @@ struct Exchange<Upload> {
     expect: Expectation,
     head_end: Deadline,
     idle_end: Deadline,
+    /// Once the connection takes no more bytes: how long the answer is still waited for.
+    /// See [`Session::die`].
+    last_wait: Deadline,
     answered: bool,
     stopped: bool,
     /// The upload was not over when the connection stopped taking bytes, which
@@ -150,6 +153,7 @@ impl<Upload: Copy> Exchange<Upload> {
             expect,
             head_end,
             idle_end: Deadline::after(now, cfg.idle_timeout),
+            last_wait: Deadline::NEVER,
             answered: false,
             stopped: false,
             cut: false,
@@ -286,6 +290,16 @@ impl<Upload: Copy> Exchange<Upload> {
             // The session knows it.
             handshake: None,
         })
+    }
+    /// Something of its answer came. With `searching` the connection takes no more bytes. The
+    /// time to find the final head is fixed then, or a peer could put off the word of the
+    /// failure with interim responses or a few bytes. An answer that has begun has as long again
+    /// each time that it goes on.
+    fn heard(&mut self, now: Instant, idle: Duration, searching: bool) {
+        self.idle_end = Deadline::after(now, idle);
+        if searching && self.answered {
+            self.last_wait = Deadline::after(now, LAST_ANSWER_TIME);
+        }
     }
     /// How long the exchange may go on without progress.
     fn patience(&self) -> (Deadline, ErrorKind) {
@@ -475,10 +489,14 @@ struct Session<E: Engine> {
     offered: bool,
     /// Since requests cannot go out. It ends in [`Self::written`].
     backlog: Option<Backlog>,
-    /// Why the connection takes no more bytes. An answer can have arrived
-    /// before that: a server may refuse an upload and close. So what lies ready
-    /// is still read, and nothing is written any more.
+    /// Why the connection takes no more bytes. A server may refuse an upload with an answer
+    /// that is there already or still on its way. So the pump reads on, for
+    /// [`LAST_ANSWER_TIME`], and writes nothing any more.
     dead: Option<Error>,
+    /// Until when it does that if no request has begun, for the alert of a peer.
+    search_end: Deadline,
+    /// The last step of the pump did not read, since the caller has to do that first.
+    held: bool,
     /// The transport itself has failed, in either direction, so there is no more to
     /// be had from it. Unlike `dead` this stays.
     broken: bool,
@@ -505,6 +523,8 @@ impl<E: Engine> Session<E> {
             offered: false,
             backlog: None,
             dead: None,
+            search_end: Deadline::NEVER,
+            held: false,
             broken: false,
             silence_ruled_out: false,
             tls_peer: None,
@@ -530,11 +550,15 @@ impl<E: Engine> Session<E> {
         let wire = &self.wire;
         self.cap.update(wire.limit(), wire.goaway(), retire);
     }
-    /// Until when the next request can wait, if it cannot begin yet. The proxy that it waits
-    /// for can run code of others, so nothing is locked.
-    fn poll_waits(&mut self, cx: &mut Context<'_>) -> Option<Deadline> {
-        let end = self.cap.queued()?;
-        self.wire.poll_ready(cx).is_pending().then_some(end)
+    /// Whether the next request can begin, and until when it can wait if not. The proxy that it
+    /// waits for can run code of others, so nothing is locked, and a request can come right
+    /// behind this. The proxy was not asked for that one, which has to wait for the next step. It
+    /// has woken the pump for it.
+    fn poll_next(&mut self, cx: &mut Context<'_>) -> (bool, Deadline) {
+        match self.cap.queued() {
+            Some(end) if self.wire.poll_ready(cx).is_pending() => (false, end),
+            queued => (queued.is_some(), Deadline::NEVER),
+        }
     }
     /// Take one request from the queue. `ready`: it could begin. Returns whether anything was
     /// done.
@@ -620,7 +644,7 @@ impl<E: Engine> Session<E> {
             }
             // What is in the queue still goes out, also the HEADERS of a stream that
             // was reset here: that only appends to it.
-            if self.wire.output().is_empty() {
+            if self.wire.output().is_empty() || self.dead.is_some() {
                 self.unsent(&x.span);
             } else if x.span.open() {
                 self.departed.push(x.span);
@@ -654,7 +678,7 @@ impl<E: Engine> Session<E> {
                 && let Some(key) = self.wire.receiving()
                 && let Some(x) = self.active.get_mut(&key)
             {
-                x.idle_end = Deadline::after(now, self.cfg.idle_timeout);
+                x.heard(now, self.cfg.idle_timeout, self.dead.is_some());
                 x.job.pipe().progress.answering();
             }
             if n == bytes.len() {
@@ -690,7 +714,7 @@ impl<E: Engine> Session<E> {
             let Some(x) = self.active.get_mut(&key) else {
                 continue;
             };
-            x.idle_end = Deadline::after(now, self.cfg.idle_timeout);
+            x.heard(now, self.cfg.idle_timeout, self.dead.is_some());
             let head = match event {
                 ExchangeEvent::Interim(status) => {
                     if status == 100 {
@@ -705,6 +729,7 @@ impl<E: Engine> Session<E> {
                 } => {
                     let waits = self.wire.head_waits();
                     let mut head = x.head(E::PROTOCOL, status, headers, waits)?;
+                    x.heard(now, self.cfg.idle_timeout, self.dead.is_some());
                     head.handshake = self.handshake;
                     if x.stopped {
                         self.wire.stop_upload();
@@ -802,6 +827,10 @@ impl<E: Engine> Session<E> {
     /// may find them over while what the peer did lies in the socket. So this
     /// comes after the work that was ready, and judges as of `asked`, from
     /// before the socket was asked. What begins here begins `now`.
+    ///
+    /// After a failed write the time for the answer is up here too. What has failed then is the
+    /// write, whichever limit comes first. That time is the peer's: it does not run while
+    /// the pump cannot read because the caller does not.
     fn judge(&mut self, asked: Instant, now: Instant) -> Result<Verdict> {
         let queued = self.wire.output().len();
         // No ping can go out on a dead connection, and none be answered.
@@ -811,12 +840,23 @@ impl<E: Engine> Session<E> {
         };
         let mut failed = Vec::new();
         for (&key, x) in &self.active {
-            let (end, kind) = x.patience();
+            let (mut end, kind) = x.patience();
+            if !self.held {
+                end = end.min(x.last_wait);
+            }
             if end.passed(asked) {
                 failed.push((key, kind));
             } else {
                 next = next.min(end);
             }
+        }
+        if self.active.is_empty() {
+            if self.search_end.passed(asked)
+                && let Some(dead) = self.dead.take()
+            {
+                return Err(dead);
+            }
+            next = next.min(self.search_end);
         }
         let mut acted = !failed.is_empty();
         // Whoever waits for room is refused and can be sent elsewhere, and
@@ -846,7 +886,8 @@ impl<E: Engine> Session<E> {
             }
         }
         for (key, kind) in failed {
-            self.end(key, None, Err(Error::new(kind)));
+            let error = self.dead.clone().unwrap_or_else(|| Error::new(kind));
+            self.end(key, None, Err(error));
         }
         Ok(Verdict {
             next,
@@ -908,7 +949,7 @@ impl<E: Engine> Session<E> {
             }
             Poll::Ready(Ok(0)) => {
                 self.offered = false;
-                self.die(io::ErrorKind::WriteZero.into());
+                self.die(io::ErrorKind::WriteZero.into(), time());
                 Poll::Ready(Offer::Failed)
             }
             Poll::Ready(Ok(n)) => {
@@ -923,7 +964,27 @@ impl<E: Engine> Session<E> {
             }
             Poll::Ready(Err(e)) => {
                 self.wire.write_failed();
-                self.die(e);
+                self.die(e, time());
+                Poll::Ready(Offer::Failed)
+            }
+        }
+    }
+
+    /// Has the transport send what it took.
+    fn flush(
+        &mut self,
+        cx: &mut Context<'_>,
+        io: &mut Box<dyn Duplex>,
+        time: &dyn Fn() -> Instant,
+    ) -> Poll<Offer> {
+        match std::task::ready!(Pin::new(io).poll_flush(cx)) {
+            Ok(()) => Poll::Ready(Offer::Taken),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                discard(e);
+                Poll::Ready(Offer::Interrupted)
+            }
+            Err(e) => {
+                self.die(e, time());
                 Poll::Ready(Offer::Failed)
             }
         }
@@ -979,20 +1040,27 @@ impl<E: Engine> Session<E> {
     /// the peer's, and not with an end.
     ///
     /// Only a read says so. A failed write leaves it open whether something can still be read, and
-    /// so does a search for that which ends because nothing came in time. TLS repeats a failed write
-    /// to whoever reads, so over TLS a failure is no end either. That leaves the goodbye of the peer.
+    /// so does a search for an answer that ends because nothing came in time. TLS gives a failed write
+    /// as the error of a read that has reached the end, so over TLS a failure is no end either. That leaves the goodbye of the peer.
     fn input_ended(&self, reset: bool) {
         if !self.silence_ruled_out && !(reset && self.tls_peer.is_some()) {
             self.cap.ended_without_input();
         }
     }
 
-    fn die(&mut self, error: io::Error) {
+    /// Nothing more goes out. An answer is still waited for: a fixed time for its head, and as
+    /// long again whenever the rest of it goes on. That holds for every failed write alike.
+    /// Which of them leave the other direction open, nobody can tell from the error.
+    fn die(&mut self, error: io::Error, now: Instant) {
         self.broken = true;
         self.silence_ruled_out |= !is_reset(&error);
         for x in self.active.values_mut() {
             x.cut = x.uploading() && !x.stopped;
+            x.last_wait = Deadline::after(now, LAST_ANSWER_TIME);
         }
+        self.search_end = Deadline::after(now, LAST_ANSWER_TIME);
+        // Before anybody is told.
+        self.settle();
         let error = Error::broken(self.tls_peer, false, error);
         self.bin.keep(error.clone());
         self.cap
@@ -1033,6 +1101,18 @@ impl<E: Engine> Session<E> {
             return 0;
         }
         room.min(READ_BLOCK)
+    }
+
+    /// [`Self::read_room`] for this step. Whoever could not be read for has all of its time
+    /// again when that goes on.
+    fn room(&mut self, now: Instant) -> usize {
+        let room = self.read_room();
+        if std::mem::replace(&mut self.held, room == 0) && room > 0 && self.dead.is_some() {
+            for x in self.active.values_mut() {
+                x.last_wait = Deadline::after(now, LAST_ANSWER_TIME);
+            }
+        }
+        room
     }
 
     fn io_progress(&mut self, now: Instant) {
@@ -1090,7 +1170,8 @@ pub(super) fn spawn(
     };
     let forward = match transport.route {
         TransportRoute::Origin(Protocol::Http2) => {
-            let wire = http2::H2Engine::new(&cfg, slot.connection(), clock.now());
+            let wire =
+                http2::H2Engine::new(&cfg, slot.connection(), straumr_time::now(clock.as_ref()));
             return launch(slot, wire, laid, cfg, home, clock, single);
         }
         TransportRoute::Origin(Protocol::Http1) => None,
@@ -1194,9 +1275,6 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
     let mut alarm = Cutoff::after(Arc::clone(&clock), Duration::MAX).alarm();
     let mut buf = vec![0; READ_BLOCK];
     let mut flush = false;
-    let mut retried_read = false;
-    // Reads that said nothing since a write failed and nothing was read.
-    let mut cut_reads = 0;
     // Steps since the peer was judged. They count across polls, or a transport that puts
     // reads off, and so ends polls early, could put off every limit too.
     let mut unjudged = 0;
@@ -1211,7 +1289,7 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
             // each hold this step up, so whatever comes behind one of them
             // reads the time again. Or a request could go out that is too
             // late, or progress count from before it was made.
-            let begun = clock.now();
+            let begun = straumr_time::now(clock.as_ref());
             // Another step can lead to something, though this one need not have.
             let mut again = false;
             // The read was interrupted or put off. Nothing is known then: not that the wire is
@@ -1229,10 +1307,23 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
                 // Nobody waits for an answer, so nothing more is read, but a write can have failed.
                 return Poll::Ready(s.dead.take().map_or(Ok(()), Err));
             };
-            let room = s.read_room();
-            let read = (room > 0)
-                .then(|| ask(cx, |cx| Pin::new(&mut *io).poll_read(cx, &mut buf[..room])));
-            let now = clock.now();
+            let room = s.room(begun);
+            // TLS can find out in a read that it can send nothing any more. It goes on to give
+            // what comes, and the times here are what ends the wait for that.
+            let (read, lost) = (room > 0)
+                .then(|| ask_past_loss(cx, |cx| Pin::new(&mut *io).poll_read(cx, &mut buf[..room])))
+                .unzip();
+            let lost = lost.flatten();
+            let now = straumr_time::now(clock.as_ref());
+            // Before anything is done with what was read. That can end exchanges, which are told of
+            // this, and give the connection back.
+            if s.dead.is_none()
+                && let Some(loss) = lost
+            {
+                s.die(loss, now);
+                // Perhaps nobody waits for anything any more.
+                again = true;
+            }
             match read {
                 Some(Asked::Ready(Ok(0))) => {
                     s.input_ended(false);
@@ -1240,8 +1331,6 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
                 }
                 Some(Asked::Ready(Ok(n))) => {
                     s.silence_ruled_out = true;
-                    // What lies behind it can be put off like the first of it.
-                    (retried_read, cut_reads) = (false, 0);
                     if let Err(error) = s.received(&buf[..n], now) {
                         // What failed first is what the exchanges are told, and
                         // the other can be from a hook of a forward proxy.
@@ -1271,72 +1360,42 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
                         .filter(|dead| !error.is_peer_alert() || dead.tls().is_some());
                     return Poll::Ready(Err(first.unwrap_or(error)));
                 }
-                Some(Asked::Nothing) => {
-                    // A write error can arrive before the reactor reports
-                    // the peer's reply.
-                    // Once until something is read, so that this ends.
-                    if s.dead.is_some() && !retried_read {
-                        retried_read = true;
-                        #[cfg(feature = "tokio")]
-                        if std::pin::pin!(tokio::task::yield_now())
-                            .poll(cx)
-                            .is_pending()
-                        {
-                            return Poll::Pending;
-                        }
-                        cx.waker().wake_by_ref();
-                        return Poll::Pending;
-                    }
-                    if let Some(dead) = s.dead.take() {
-                        return Poll::Ready(Err(dead));
-                    }
-                    nothing = true;
-                }
+                // After a failed write too. The transport wakes the pump if an answer comes, and
+                // the alarm if none does.
+                Some(Asked::Nothing) => nothing = true,
                 // The caller has to read first, which wakes the pump.
                 None => {}
-            }
-            // The search for why a write failed has to end by itself. It ends too if the
-            // answer comes so slowly that TLS puts off this many reads for one record.
-            if unheard && s.dead.is_some() {
-                cut_reads += 1;
-                if cut_reads >= PUMP_STEPS_PER_POLL
-                    && let Some(dead) = s.dead.take()
-                {
-                    return Poll::Ready(Err(dead));
-                }
-                if put_off {
-                    return Poll::Pending;
-                }
             }
             // A caller can send again as soon as it has its answer, and more
             // than that answer may have arrived: a read takes no more than
             // there is room for. On a wire that is used in turns those bytes
             // would pass for the answer to the next request. So that begins
-            // only when a read has found nothing.
-            let clear = s.wire.exclusive().is_none() || nothing;
+            // only when a read has found nothing. Once a write has failed nothing begins, and
+            // who waits is told so.
+            let clear = s.wire.exclusive().is_none() || nothing || s.dead.is_some();
             // An upload that was refused dropped its reader, which is one of
             // the caller's too.
             let mut waits = Deadline::NEVER;
             if clear {
-                let until = s.poll_waits(cx);
-                again |= s.begin_next(clock.now(), until.is_none());
+                let ready;
                 // Its caller need not be there to see that it is too late.
-                waits = until.unwrap_or(waits);
+                (ready, waits) = s.poll_next(cx);
+                again |= s.begin_next(straumr_time::now(clock.as_ref()), ready);
             }
             if s.dead.is_none() {
                 // The answer can lie there that makes a body needless whose time to wait for
                 // a 100 is up. When the verdict is due it goes on all the same, or a transport that
                 // never says anything would hold back every upload.
                 if !unheard || due {
-                    again |= s.uploads(cx, &|| clock.now());
+                    again |= s.uploads(cx, &|| straumr_time::now(clock.as_ref()));
                 }
                 if !s.wire.output().is_empty() {
                     s.before_write()?;
                     // The caller's reader and the hook can take their time.
-                    if s.withdrawn(clock.now()) {
+                    if s.withdrawn(straumr_time::now(clock.as_ref())) {
                         continue;
                     }
-                    match s.write(cx, io, &|| clock.now()) {
+                    match s.write(cx, io, &|| straumr_time::now(clock.as_ref())) {
                         Poll::Ready(Offer::Failed) => continue,
                         Poll::Ready(Offer::Taken) => {
                             flush = true;
@@ -1347,20 +1406,14 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
                     }
                 }
                 if flush && s.wire.output().is_empty() {
-                    match Pin::new(&mut *io).poll_flush(cx) {
-                        Poll::Ready(Ok(())) => {
+                    match s.flush(cx, io, &|| straumr_time::now(clock.as_ref())) {
+                        Poll::Ready(Offer::Failed) => continue,
+                        Poll::Ready(Offer::Taken) => {
                             flush = false;
                             // The answer to it can be ready to read.
                             again = true;
                         }
-                        Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
-                            discard(e);
-                            again = true;
-                        }
-                        Poll::Ready(Err(e)) => {
-                            s.die(e);
-                            continue;
-                        }
+                        Poll::Ready(Offer::Interrupted) => again = true,
                         Poll::Pending => {}
                     }
                 }
@@ -1373,7 +1426,9 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
             // steps: others on the connection may always have more.
             if !again || due {
                 unjudged = 0;
-                let verdict = s.judge(begun, clock.now()).inspect_err(|_| fault = true)?;
+                let verdict = s
+                    .judge(begun, straumr_time::now(clock.as_ref()))
+                    .inspect_err(|_| fault = true)?;
                 if again || verdict.acted {
                     continue;
                 }
@@ -1501,7 +1556,7 @@ async fn farewell<E: Engine>(
                         Poll::Ready(Ok(0)) => return Poll::Ready(()),
                         Poll::Ready(Ok(n)) => {
                             // No request counts these bytes: all were answered.
-                            wire.consume(n, clock.now());
+                            wire.consume(n, straumr_time::now(clock.as_ref()));
                             Poll::Ready(Ok(()))
                         }
                         Poll::Ready(Err(e)) => Poll::Ready(Err(e)),

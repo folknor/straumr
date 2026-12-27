@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_base::{
-    RankedGuard, nothing_locked,
+    RankedGuard,
     panics::{let_go, wake_all, waker_of},
 };
 use straumr_http_core::h2::conn::ResponseHead;
@@ -227,8 +227,7 @@ impl Mail {
             self.stir();
             return false;
         }
-        nothing_locked();
-        let now = self.clock.now();
+        let now = straumr_time::now(self.clock.as_ref());
         let mut inner = self.inner.lock();
         // A wake at the deadline does not guarantee a poll before the
         // next delivery. Settle the wait before a block or EOF erases it. If there is none,
@@ -459,7 +458,7 @@ impl Mail {
 
     fn poll_data(&self, cx: &Context<'_>, out: &mut [u8]) -> Poll<Result<usize, BodyError>> {
         let waker = waker_of(cx);
-        let now = self.clock.now();
+        let now = straumr_time::now(self.clock.as_ref());
         let mut inner = self.inner.lock();
         if inner.unwanted {
             return Poll::Ready(Err(BodyError::Unavailable));

@@ -638,24 +638,6 @@ fn test_client_pipelined_steady_state_allocates_nothing() {
     );
 }
 
-/// Wiping consumed input costs a memset, never an allocation.
-#[test]
-fn test_server_wipe_steady_state_allocates_nothing() {
-    let mut conn = ServerConn::new();
-    conn.set_wipe(true);
-    let response = Response::new(straumr_http_core::FinalStatus::NO_CONTENT);
-    let mut out = Vec::with_capacity(4096);
-    for _ in 0..64 {
-        serve_one(&mut conn, BROWSER_GET, &response, &mut out);
-    }
-    let ((), m) = measure(|| {
-        for _ in 0..10_000 {
-            serve_one(&mut conn, BROWSER_GET, &response, &mut out);
-        }
-    });
-    assert_eq!(m.allocations, 0, "10,000 wiped requests allocated {m:?}");
-}
-
 /// A connection reset for a new peer keeps its allocations.
 #[test]
 fn test_server_reset_reuse_allocates_nothing() {

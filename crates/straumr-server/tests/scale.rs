@@ -1,4 +1,6 @@
 #![cfg(all(feature = "web", feature = "tokio", target_os = "linux"))]
+mod support;
+
 use std::time::Duration;
 use straumr_server::{
     BodyLimit, Response,
@@ -60,13 +62,11 @@ async fn scale_idle_tokio() {
         assert!(head(&mut s).await.starts_with("HTTP/1.1 204"));
         clients.push(s);
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let idle_threads = status("Threads:");
-    assert!(
-        idle_threads < threads + clients.len() / 10,
-        "{idle_threads} threads for {} idle peers",
-        clients.len()
-    );
+    straumr_test_support::eventually_async(
+        "the threads to go, for so many idle peers",
+        async || status("Threads:") < threads + clients.len() / 10,
+    )
+    .await;
     println!(
         "10000 idle, RSS KiB including loopback clients {start} -> {}",
         rss()
@@ -133,10 +133,12 @@ async fn scale_stream() {
     for i in 0..N / 65536 {
         s.write_all(&data).await.unwrap();
         if i % 32 == 31 {
+            // real-time: the pace of the transfer, whose memory is what is measured.
             tokio::time::sleep(Duration::from_millis(4)).await;
         }
         if i % 1024 == 1023 {
             samples.push(rss());
+            // real-time: as above.
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
     }
@@ -145,10 +147,12 @@ async fn scale_stream() {
         s.read_exact(&mut data).await.unwrap();
         assert!(data.iter().all(|b| *b == 17));
         if i % 32 == 31 {
+            // real-time: the pace of the transfer, whose memory is what is measured.
             tokio::time::sleep(Duration::from_millis(4)).await;
         }
         if i % 1024 == 1023 {
             samples.push(rss());
+            // real-time: as above.
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
     }
