@@ -2086,6 +2086,93 @@ async fn local_listener_removes_its_path_before_drain() {
     assert!(task.await.unwrap_err().is_cancelled());
 }
 
+/// Linux tells nobody who waits for room in a Unix socket that the peer has shut down
+/// reading, and no limit ends the wait here.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+async fn a_unix_client_that_reads_no_more_is_found_without_any_timeout() {
+    use straumr_server::{FailureCause, FinalStatus, ListenerEvent, Method, Phase};
+    const PLAIN: &[u8] = b"GET /large HTTP/1.1\r\nHost: a\r\n\r\n";
+    // With windows that never fill: of a stream by the settings, then of the connection.
+    const HTTP2: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\
+        \0\0\x06\x04\0\0\0\0\0\0\x04\x7f\xff\xff\xff\
+        \0\0\x04\x08\0\0\0\0\0\x7f\xff\0\0\
+        \0\0\x0d\x01\x05\0\0\0\x01\x82\x86\x04\x06/large\x41\x01a";
+    const LARGE: usize = 1 << 23;
+    let scratch = straumr_test_support::Scratch::new("no-room");
+    let upgrade = format!("{UPGRADE}\r\n");
+    for (request, phase, cause) in [
+        (PLAIN, Phase::Response, FailureCause::Transport),
+        (HTTP2, Phase::Response, FailureCause::Transport),
+        (
+            upgrade.as_bytes(),
+            Phase::Upgrade,
+            FailureCause::Application,
+        ),
+    ] {
+        for local in [false, true] {
+            let mut app = App::default();
+            app.route(Method::GET, "/large", BodyLimit(0), |_| async {
+                Response::new(FinalStatus::OK).body(vec![0; LARGE])
+            });
+            app.route(Method::GET, "/up", BodyLimit(0), |_| async {
+                Reply::takeover_tokio(demo(), |mut up| async move {
+                    up.stream.write_all(&vec![0; LARGE]).await
+                })
+            });
+            let (tx, events) = std::sync::mpsc::sync_channel(8);
+            let mut server = Server::new(app).with_events(tx);
+            server.config.http2.as_mut().unwrap().prior_knowledge = true;
+            server.config.transport.write_timeout = Duration::MAX;
+            server.config.transport.connection_timeout = None;
+            let path = scratch.path().join("s.sock");
+            let client = async {
+                let mut peer = tokio::net::UnixStream::connect(&path).await.unwrap();
+                peer.write_all(request).await.unwrap();
+                peer.read_exact(&mut [0; 9]).await.unwrap();
+                // By then the server waits for room.
+                sleep(SHORT).await;
+                socket2::SockRef::from(&peer)
+                    .shutdown(std::net::Shutdown::Read)
+                    .unwrap();
+                timeout(LONG, async {
+                    loop {
+                        if let Ok(event) = events.try_recv() {
+                            return event;
+                        }
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the server finds out")
+            };
+            let mut told = None;
+            let clients = async { told = Some(client.await) };
+            let served = if local {
+                let local = runtime::Local::bind(&path).unwrap();
+                local.serve(server, clients).await
+            } else {
+                let listener = tokio::net::UnixListener::bind(&path).unwrap();
+                let served = server.unix(listener, clients).await;
+                std::fs::remove_file(&path).unwrap();
+                served
+            };
+            served.unwrap();
+            let Some(ListenerEvent::Failure {
+                phase: at,
+                cause: why,
+                error,
+                ..
+            }) = told
+            else {
+                panic!("{told:?}")
+            };
+            assert_eq!((at, why), (phase, cause));
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        }
+    }
+}
+
 /// A permit, as a gateway has one for each connection that is to say who it is.
 struct Permit(std::sync::mpsc::Sender<&'static str>);
 impl Drop for Permit {
@@ -2125,7 +2212,7 @@ async fn a_route_says_who_takes_its_connection_on_every_listener() {
                         0 | 1 => stream.downcast::<TcpStream>().unwrap(),
                         2 => stream.downcast::<Hooked>().unwrap(),
                         #[cfg(unix)]
-                        _ => stream.downcast::<UnixStream>().unwrap(),
+                        _ => stream.downcast::<runtime::UnixStream>().unwrap(),
                         #[cfg(not(unix))]
                         _ => unreachable!("no such listener"),
                     };

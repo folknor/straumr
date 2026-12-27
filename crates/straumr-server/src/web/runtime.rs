@@ -887,7 +887,8 @@ fn own_clock(cfg: &mut Config) -> Arc<dyn Clock> {
     let clock = &mut cfg.transport.clocks.monotonic;
     Arc::clone(clock.get_or_insert_with(|| Arc::new(TokioClock::current())))
 }
-/// Drive one stream of your own.
+/// Drive one stream of your own. Give it a Unix socket as a `runtime::UnixStream`, which finds
+/// out if the client takes no more output and never will.
 ///
 /// If the application has answered with [`Reply::upgrade`](super::Reply::upgrade), the
 /// connection comes back once that is sent, with the state that the reply had.
@@ -1050,6 +1051,10 @@ use listener::{Accepted, Listen, Setup, next_accept};
 pub use listener::{Listener, Listeners};
 mod stream;
 pub use stream::Stream;
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+pub use unix::UnixStream;
 
 /// Serves an [`App`] on listeners. A reply made with
 /// [`Reply::takeover_tokio`](super::Reply::takeover_tokio) can take the connection over on
@@ -1142,7 +1147,7 @@ impl Server {
     /// reported as [`Application`](crate::FailureCause::Application), unless its
     /// payload is a [`Cancelled`] or it is directly that of a TLS stream of
     /// straumr-tls. That is taken for the stream it makes of this socket, so
-    /// wrap the error of any other.
+    /// wrap the error of any other. Return a Unix socket as a `runtime::UnixStream`.
     pub async fn tcp_with<S, H, F>(
         self,
         listeners: impl Into<Listeners<TcpListener>>,
@@ -1195,7 +1200,7 @@ impl Server {
         self.run(
             listeners.into(),
             shutdown,
-            |s: tokio::net::UnixStream, _| async { Ok(Ready::from(s)) },
+            |s: tokio::net::UnixStream, _| async { Ok(Ready::from(UnixStream::from(s))) },
         )
         .await
     }

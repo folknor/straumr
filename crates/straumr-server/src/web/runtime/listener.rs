@@ -111,7 +111,7 @@ impl Accepted {
                 });
             }
             #[cfg(unix)]
-            Self::Unix(stream) => Stream::new(stream),
+            Self::Unix(stream) => Stream::new(super::UnixStream::from(stream)),
         };
         Ok(Ready::from(stream))
     }

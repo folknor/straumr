@@ -26,8 +26,8 @@ impl Stream {
         }
     }
     /// The stream itself, if it is an `S`, for what only that can do: a `TcpStream`, a
-    /// `UnixStream`, a `tls::AsyncStream`, or what the hook has returned. Any other comes
-    /// back as it was.
+    /// `runtime::UnixStream` and not Tokio's, a `tls::AsyncStream`, or what the hook has
+    /// returned. Any other comes back as it was.
     pub fn downcast<S: 'static>(self) -> Result<Box<S>, Self> {
         let any: &dyn Any = &*self.0;
         if !any.is::<S>() {
