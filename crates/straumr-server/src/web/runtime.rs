@@ -339,27 +339,13 @@ async fn timed<T>(
     connected(total, now)?;
     left(d, now)?;
     // Retry inside the original wait.
-    let work = poll_fn(|cx| {
-        let polled = task(cx);
-        retried(cx, polled)
-    });
+    let work = poll_fn(|cx| straumr_time::poll_again(task(cx), cx));
     let result = within(clock, d, work).await;
     let now = clock.now();
     connected(total, now)?;
     let result = result.ok_or_else(expired)??;
     left(d, now)?;
     Ok(result)
-}
-/// Have an interrupted call made again at the next poll. Even a stream that is
-/// interrupted every time must yield to the timers and the stop signal.
-fn retried<T>(cx: &Context<'_>, polled: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
-    match polled {
-        Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        }
-        result => result,
-    }
 }
 /// The time a transport may take to become a stream of requests. Only one
 /// that shakes hands spends it, so a plain connection cannot run out of it.
@@ -759,7 +745,7 @@ fn unbudgeted<T>(
     poll: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,
 ) -> Poll<io::Result<T>> {
     let polled = std::pin::pin!(tokio::task::unconstrained(poll_fn(poll))).poll(cx);
-    retried(cx, polled)
+    straumr_time::poll_again(polled, cx)
 }
 impl<'p, S: AsyncRead + AsyncWrite + Unpin> h2::Link for Line<'_, 'p, S> {
     type Wire = Socket<'p, S>;
