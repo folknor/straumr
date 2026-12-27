@@ -91,8 +91,8 @@ pub enum CertificateReason {
     /// Windows or macOS had from elsewhere.
     P256Issuer,
     /// It has a critical extension that this crate does not know or cannot process where the
-    /// certificate stands, or `certificatePolicies` that are critical and have a qualifier
-    /// that it does not know. The certificate need not have a defect.
+    /// certificate stands, or one with something in it that it does not know, such as a
+    /// policy qualifier or an `otherName`. The certificate need not have a defect.
     UnsupportedCritical(UnsupportedExtension),
     /// The peer sent a certificate with the name of the issuer looked for, and
     /// that one cannot be used, for the reason given. The position is its own.
@@ -466,8 +466,8 @@ impl Fault {
 pub enum StoreError {
     /// The trust anchor is no certificate this crate can read.
     Certificate(crate::x509::Error),
-    /// The trust anchor has a critical extension that this crate does not know, or does not
-    /// process on a trust anchor.
+    /// The trust anchor has a critical extension that this crate does not know or does not
+    /// process on a trust anchor, or one with something in it that it does not know.
     UnsupportedCritical(UnsupportedExtension),
     /// The trust anchor asserts a key usage that its kind of key cannot have.
     ForbiddenKeyUsage(KeyUsageBit),

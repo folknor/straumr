@@ -11,6 +11,7 @@ extern crate alloc;
 // Keep the built-in test attribute unambiguous for source scanners.
 #[cfg_attr(test, macro_use(vec, format))]
 extern crate std;
+mod described;
 mod ident;
 mod known;
 #[doc(hidden)]

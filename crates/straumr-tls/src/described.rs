@@ -1,0 +1,30 @@
+//! The one way in which this crate writes down rules that somebody can break, and the places
+//! where they are broken.
+
+/// Enums whose variants are described by the text that is printed. A variant with fields has
+/// them in its text. Another attribute of a variant can only be more documentation.
+macro_rules! described {
+    ($(#[$attr:meta])* $name:ident {
+        $($(#[$note:meta])* $variant:ident = $text:literal,)*
+        $(;$($(#[$doc:meta])* $with:ident($($field:ident: $type:ty),+) = $format:literal,)+)?
+    }) => {
+        $(#[$attr])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[non_exhaustive]
+        pub enum $name {
+            $(#[doc = $text] $(#[$note])* $variant,)*
+            $($($(#[$doc])* $with($($type),+),)+)?
+        }
+
+        impl core::fmt::Display for $name {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                match self {
+                    $(Self::$variant => f.write_str($text),)*
+                    $($(Self::$with($($field),+) => write!(f, $format),)+)?
+                }
+            }
+        }
+    };
+}
+
+pub(crate) use described;

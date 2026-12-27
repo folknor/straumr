@@ -933,6 +933,19 @@ mod native {
             && n.bytes().all(|b| b.is_ascii_digit())
     }
 
+    /// Whether to take a file for one DER certificate and never look for PEM in it.
+    ///
+    /// The tag of a SEQUENCE is also the digit 0, with which the text before a PEM block can
+    /// begin. But no certificate goes without the tags of an INTEGER, an OBJECT IDENTIFIER and
+    /// a BIT STRING, which are control characters, and text has none but blanks and line
+    /// ends. So a DER file stays one if it is damaged or refused: PEM that is somewhere within
+    /// it must not become a root. A text that begins with a 0 and has a stray control
+    /// character is refused as a whole for that.
+    fn is_der(bytes: &[u8]) -> bool {
+        let binary = |b: &u8| b.is_ascii_control() && !b.is_ascii_whitespace();
+        bytes.first() == Some(&0x30) && bytes.iter().any(binary)
+    }
+
     /// Every PEM certificate in a file, or the file as one DER certificate.
     fn add_file(
         store: &mut RootCertStore,
@@ -961,7 +974,7 @@ mod native {
                 .clone()
         };
         // OpenSSL takes a DER file in a hashed directory too.
-        if bytes.first() == Some(&0x30) {
+        if is_der(bytes) {
             if let Err(e) = add(bytes.to_vec()) {
                 skip(None, SkipReason::Refused(e));
             }
@@ -1244,6 +1257,75 @@ mod native {
                 };
                 assert_eq!(matches!(skipped.reason, SkipReason::NoCertificate), text);
                 assert_eq!(matches!(skipped.reason, SkipReason::UnknownFormat), !text);
+            }
+        }
+
+        /// The tag of a SEQUENCE is the digit 0. A file of DER is never searched for PEM, not even
+        /// if it is refused, since what is within it is no root that anybody installed.
+        #[test]
+        fn text_can_begin_with_the_digit_0_and_der_is_never_text() {
+            use crate::x509::{CertSigner, Certificate, DistinguishedName, Extension};
+            use crate::x509::{Time, Validity};
+            let read = |bytes: &[u8]| {
+                let mut store = RootCertStore::new();
+                let mut report = NativeRoots::default();
+                let path = Path::new("bundle.pem");
+                add_file(&mut store, &mut HashMap::new(), &mut report, path, bytes);
+                assert_eq!(store.len(), report.loaded);
+                let skipped = report.skipped.into_iter().map(|s| (s.index, s.reason));
+                (report.loaded, skipped.collect::<Vec<_>>())
+            };
+            let good = pem();
+            // The last two are in Latin-1 and in Shift-JIS.
+            for before in [
+                &b"0 roots\n"[..],
+                b"0\r\n\t\n",
+                b"01 Root\n",
+                b"0\xe9\n",
+                b"0\x81\x46\n",
+            ] {
+                let (loaded, skipped) = read(&[before, good.as_bytes()].concat());
+                assert_eq!(loaded, 1, "{before:02x?}");
+                assert!(skipped.is_empty());
+                let (_, skipped) = read(before);
+                let [(None, reason)] = &skipped[..] else {
+                    panic!("{skipped:?}");
+                };
+                let text = core::str::from_utf8(before).is_ok();
+                assert_eq!(matches!(reason, SkipReason::NoCertificate), text);
+                assert_eq!(matches!(reason, SkipReason::UnknownFormat), !text);
+            }
+
+            // One with a whole block of PEM in it, and one that is refused besides.
+            let key = crate::test_util::p384_key(b"nested");
+            let nested = |critical| {
+                let comment = Extension {
+                    oid: straumr_crypto::oid!(1, 2, 3, 4).into(),
+                    critical,
+                    value: [b"\n", good.as_bytes()].concat(),
+                };
+                let valid = Validity::new(Time::from_unix(1), Time::from_unix(2));
+                let name = DistinguishedName::common_name("nested");
+                let signer = CertSigner::Ecdsa(&key);
+                Certificate::self_signed_with_extensions(&signer, &name, &valid, 1, &[comment])
+                    .unwrap()
+                    .to_der()
+                    .to_vec()
+            };
+            let sound = nested(false);
+            let (loaded, skipped) = read(&sound);
+            assert_eq!((loaded, skipped.len()), (1, 0));
+            let mut damaged = alloc::vec![nested(true), [&sound[..], b"\n"].concat()];
+            damaged.push(sound[..sound.len() - 1].to_vec());
+            // Of the outer length: indefinite, not the shortest, and a short one.
+            assert_eq!(sound[..2], [0x30, 0x82]);
+            for (length, rest) in [(&[0x80][..], 4), (&[0x84, 0, 0], 2), (&[2], 2)] {
+                damaged.push([&[0x30], length, &sound[rest..]].concat());
+            }
+            for file in damaged {
+                let (loaded, skipped) = read(&file);
+                assert_eq!(loaded, 0);
+                assert!(matches!(skipped[..], [(None, SkipReason::Refused(_))]));
             }
         }
 

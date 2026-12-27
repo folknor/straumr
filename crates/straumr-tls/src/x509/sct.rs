@@ -37,7 +37,6 @@ use straumr_crypto::algorithm_oid;
 
 use super::fault::SctField;
 use super::{Certificate, Error, Fault, ParseLimit, Time, oid};
-use crate::tls::codec::ReadCursor;
 use straumr_crypto::der::Reader;
 use straumr_crypto::ec::CurveId;
 use straumr_crypto::hash::{Digest, Sha256};
@@ -223,8 +222,8 @@ pub struct CheckedScts {
 /// [`MAX_SCTS`] entries, of whatever version. One of version 1 that cannot be read
 /// is [`Error::Malformed`], and so is the list.
 pub fn parse_sct_list(body: &[u8]) -> Result<Vec<ListedSct>, Error> {
-    let mut r = ReadCursor::new(body);
-    let mut entries = ReadCursor::new(r.vec_u16().map_err(short(SctField::List))?);
+    let mut r = Cursor(body);
+    let mut entries = Cursor(r.vec_u16(SctField::List)?);
     // The declared list length must consume the whole body exactly.
     if !r.is_empty() {
         return Err(Error::Malformed(Fault::SctListTrailing));
@@ -234,7 +233,7 @@ pub fn parse_sct_list(body: &[u8]) -> Result<Vec<ListedSct>, Error> {
         if out.len() == MAX_SCTS {
             return Err(Error::LimitExceeded(ParseLimit::Scts));
         }
-        let entry = entries.vec_u16().map_err(short(SctField::Entry))?;
+        let entry = entries.vec_u16(SctField::Entry)?;
         out.push(parse_listed_sct(entry)?);
     }
     if out.is_empty() {
@@ -243,10 +242,28 @@ pub fn parse_sct_list(body: &[u8]) -> Result<Vec<ListedSct>, Error> {
     Ok(out)
 }
 
-/// The cursor is that of TLS, and only its caller knows what was to be read. A read can fail
-/// for nothing but a lack of bytes.
-fn short(field: SctField) -> impl FnOnce(crate::tls::Error) -> Error {
-    move |_| Error::Malformed(Fault::SctShort(field))
+/// What is left to read. Every read is told what it reads, for the error if there are not
+/// enough bytes. An SCT has the encoding of TLS and is no part of a TLS message here.
+struct Cursor<'a>(&'a [u8]);
+
+impl<'a> Cursor<'a> {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn array<const N: usize>(&mut self, field: SctField) -> Result<[u8; N], Error> {
+        let taken = self.0.split_first_chunk();
+        let (taken, rest) = taken.ok_or(Error::Malformed(Fault::SctShort(field)))?;
+        self.0 = rest;
+        Ok(*taken)
+    }
+
+    /// Reads a `u16`-length-prefixed byte string.
+    fn vec_u16(&mut self, field: SctField) -> Result<&'a [u8], Error> {
+        let len = usize::from(u16::from_be_bytes(self.array(field)?));
+        let taken = self.0.split_off(..len);
+        taken.ok_or(Error::Malformed(Fault::SctShort(field)))
+    }
 }
 
 /// Strips the DER `OCTET STRING` wrapper from an embedded-SCT extension value
@@ -262,28 +279,26 @@ pub fn sct_list_from_extension(ext_value: &[u8]) -> Result<Vec<ListedSct>, Error
 
 /// Parses one `SerializedSCT` (RFC 6962 §3.2).
 fn parse_listed_sct(entry: &[u8]) -> Result<ListedSct, Error> {
-    let mut r = ReadCursor::new(entry);
-    let version = r.u8().map_err(short(SctField::Version))?;
+    let mut r = Cursor(entry);
+    let [version] = r.array(SctField::Version)?;
     if version != 0 {
         return Ok(ListedSct::Unsupported { version });
     }
-    let mut log_id = [0; 32];
-    log_id.copy_from_slice(r.take(32).map_err(short(SctField::LogId))?);
-    let mut timestamp = [0; 8];
-    timestamp.copy_from_slice(r.take(8).map_err(short(SctField::Timestamp))?);
-    let extensions = r.vec_u16().map_err(short(SctField::Extensions))?.to_vec();
+    let log_id = r.array(SctField::LogId)?;
+    let timestamp = u64::from_be_bytes(r.array(SctField::Timestamp)?);
+    let extensions = r.vec_u16(SctField::Extensions)?.to_vec();
     // digitally-signed: SignatureAndHashAlgorithm { hash, signature } then
     // opaque signature<0..2^16-1>.
-    let sig_hash = r.u8().map_err(short(SctField::HashAlgorithm))?;
-    let sig_alg = r.u8().map_err(short(SctField::SignatureAlgorithm))?;
-    let signature = r.vec_u16().map_err(short(SctField::Signature))?.to_vec();
+    let [sig_hash] = r.array(SctField::HashAlgorithm)?;
+    let [sig_alg] = r.array(SctField::SignatureAlgorithm)?;
+    let signature = r.vec_u16(SctField::Signature)?.to_vec();
     // RFC 6962 §3.2: nothing follows the signature inside one SerializedSCT.
     if !r.is_empty() {
         return Err(Error::Malformed(Fault::SctTrailing));
     }
     Ok(ListedSct::V1(Sct {
         log_id,
-        timestamp: u64::from_be_bytes(timestamp),
+        timestamp,
         extensions,
         sig_hash,
         sig_alg,

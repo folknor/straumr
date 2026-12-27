@@ -66,6 +66,9 @@ A load that skipped anything also reports how much to `straumr-diagnostics` (if 
 with `TlsInstalledRootsSkipped`, whichever function it was. What was skipped and why is
 in the report that `add_native_roots_reporting()` and `add_native_roots_from()` return.
 
+A file is PEM text with any number of certificates, or one certificate in DER. A DER file that is damaged or
+refused is not searched for PEM.
+
 Bundles must be regular files of at most 16 MiB. Each hashed file must be
 a regular file of at most 1 MiB. An empty variable restores the defaults of its
 source. A nonempty directory list containing only separators selects no
@@ -130,9 +133,10 @@ are enforced, on every platform (see
   extension that `straumr-tls` does not recognize on a trust anchor
   (`StoreError::UnsupportedCritical`). `certificatePolicies` and `policyMappings`
   are not recognized there, although a certificate that a peer sends may have them.
-  Where `straumr-tls` checks the critical extensions of such a certificate, `certificatePolicies` with
-  a qualifier other than the two of RFC 5280 count as unsupported
-  (`CertificateReason::UnsupportedCritical`).
+  Where `straumr-tls` checks the critical extensions of a certificate, one with something in it that
+  it does not know counts as unsupported too (`CertificateReason::UnsupportedCritical`):
+  `certificatePolicies` with a qualifier other than the two of RFC 5280, and a `subjectAltName` with an
+  `otherName`, `x400Address`, `ediPartyName` or `registeredID`, whatever other names it has.
   An ML-DSA root is also refused if its `keyUsage` asserts encryption or key
   agreement (`StoreError::ForbiddenKeyUsage`).
 - **Exact pins:** adding a non-issuing certificate to `RootCertStore` pins that

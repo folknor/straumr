@@ -1169,18 +1169,12 @@ mod ocsp_tests {
         let mut rng = crate::test_util::drbg(b"ocsp-nocheck", b"n");
         let responder_key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let root_name = DistinguishedName::common_name("Stapling Root");
-        let responder = |serial: u64, nocheck: bool| {
+        let responder_with = |serial: u64, more: &[Extension]| {
             let mut exts = vec![
                 extension::basic_constraints(false, None).unwrap(),
                 extension::extended_key_usage(&[crate::x509::oid::ID_KP_OCSP_SIGNING]).unwrap(),
             ];
-            if nocheck {
-                exts.push(Extension {
-                    oid: crate::x509::oid::ID_PKIX_OCSP_NOCHECK.into(),
-                    critical: false,
-                    value: vec![0x05, 0x00],
-                });
-            }
+            exts.extend_from_slice(more);
             Certificate::issue_with_extensions(
                 &CertSigner::Rsa(&p.root_key),
                 &root_name,
@@ -1191,6 +1185,11 @@ mod ocsp_tests {
                 &exts,
             )
             .unwrap()
+        };
+        let nocheck = Extension {
+            oid: crate::x509::oid::ID_PKIX_OCSP_NOCHECK.into(),
+            critical: false,
+            value: vec![0x05, 0x00],
         };
         let staple = |responder: Option<&Certificate>| {
             let b = OcspResponseBuilder::good(
@@ -1235,8 +1234,8 @@ mod ocsp_tests {
             check_with_crls(&p.store, crls, &[der(&p.leaf)], ocsp, &policy, &now())
         };
 
-        let checked = staple(Some(&responder(21, false)));
-        let exempt = staple(Some(&responder(21, true)));
+        let checked = staple(Some(&responder_with(21, &[])));
+        let exempt = staple(Some(&responder_with(21, &[nocheck])));
         let direct = staple(None);
         for ocsp in [&checked, &exempt, &direct] {
             run(&CrlStore::new(), ocsp).unwrap();
@@ -1258,6 +1257,38 @@ mod ocsp_tests {
         );
         run(&revokes_21, &exempt).unwrap();
         run(&revokes_21, &direct).unwrap();
+
+        // A critical extension with something in it that nobody here can process refuses the
+        // responder, whatever the CRLs say. One that is not critical is as good as none.
+        use crate::x509::oid::{ID_PKIX_OCSP_NOCHECK, SUBJECT_ALT_NAME};
+        let registered_id = straumr_crypto::der::encode_tlv(0x88, &[0x2b, 6, 1]);
+        let registered_id = straumr_crypto::der::encode_sequence(&registered_id);
+        for (id, value, understood) in [
+            (ID_PKIX_OCSP_NOCHECK, vec![5, 0], true),
+            (ID_PKIX_OCSP_NOCHECK, vec![0x30, 0], false),
+            (ID_PKIX_OCSP_NOCHECK, vec![], false),
+            (SUBJECT_ALT_NAME, registered_id, false),
+        ] {
+            for critical in [false, true] {
+                let odd = Extension {
+                    oid: id.into(),
+                    critical,
+                    value: value.clone(),
+                };
+                let ocsp = staple(Some(&responder_with(21, &[odd])));
+                if critical && !understood {
+                    let refusal = OcspCheckError::ResponderCriticalExtension(id.into());
+                    let refusal = Reason::OcspResponse(OcspRefusal::Check(refusal));
+                    for crls in [&CrlStore::new(), &clean, &revokes_21] {
+                        let expected = why_err(stapled(refusal.clone(), 0, 0));
+                        assert_eq!(why(run(crls, &ocsp)), expected);
+                    }
+                } else {
+                    run(&clean, &ocsp).unwrap();
+                    assert_eq!(run(&revokes_21, &ocsp).is_ok(), understood);
+                }
+            }
+        }
     }
 }
 

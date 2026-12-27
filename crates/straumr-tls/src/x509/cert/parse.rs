@@ -31,7 +31,7 @@ use checked::Frame;
 pub(crate) use checked::STRICT_READS;
 pub(super) use checked::check_tbs_for_signing;
 pub(crate) use checked::{
-    CaConstraints, CertFields, ParsedCert, Policies, PolicyLimits, SubjectAltNames,
+    CaConstraints, CertFields, ParsedCert, Policies, PolicyLimits, Processing, SubjectAltNames,
 };
 use inspection::IndexedExtensions;
 pub(super) use inspection::Inspection;
@@ -172,8 +172,9 @@ impl Certificate {
     ///
     /// That it can be read does not mean that this crate verifies such signatures, nor that
     /// [`subject_public_key`](Self::subject_public_key) admits an RSA key of that size.
-    /// One with a critical extension that this crate does not know is read, and so is one with
-    /// critical policies that have a qualifier it does not know. Path validation refuses both.
+    /// One with a critical extension that this crate does not know is read, and so is one that
+    /// has something in a critical extension that it does not know, such as a policy
+    /// qualifier or an `otherName`. Path validation refuses both.
     /// This does not establish trust, check dates against a clock or verify a signature.
     pub fn parse_der(der: &[u8]) -> Result<Self, Error> {
         Self::decode_checked(der)?;
@@ -572,7 +573,7 @@ impl Certificate {
     /// [`Error::LimitExceeded`] (it bounds RFC 5280 §6.1 policy-tree fan-out).
     pub fn certificate_policies(&self) -> Result<Option<Vec<PolicyOid>>, Error> {
         self.read_extension(oid::CERTIFICATE_POLICIES, |value| {
-            Ok(parse_certificate_policies(value)?.oids)
+            Ok(parse_certificate_policies(value)?.0)
         })
     }
 
@@ -753,22 +754,17 @@ pub(crate) fn certifies(
     }
 }
 
-/// What path validation needs of `certificatePolicies`.
-struct PolicyList {
-    oids: Vec<PolicyOid>,
-    /// See [`Policies::foreign_qualifier`].
-    foreign_qualifier: bool,
-}
-
+/// The policies of `certificatePolicies`, and whether all that is with them is known here.
+///
 /// The RFC defines two qualifiers, which ask nothing of path validation: a pointer to a
 /// practice statement and a notice to display. Another one need not be a fault of the
 /// certificate, so it is only framed and noted here. `CaRole::check_critical_extensions`
 /// refuses it where the extension is critical.
-fn parse_certificate_policies(value: &[u8]) -> Result<PolicyList, Error> {
+fn parse_certificate_policies(value: &[u8]) -> Result<(Vec<PolicyOid>, Processing), Error> {
     // id-qt-cps and id-qt-unotice.
     const QUALIFIERS: [Oid<'static>; 2] = [oid::CPS_URI, oid::USER_NOTICE];
     let mut oids = Vec::new();
-    let mut foreign_qualifier = false;
+    let mut processing = Processing::Understood;
     let mut seq = Reader::only_sequence(value)?;
     // RFC 5280 §4.2.1.4: `certificatePolicies ::= SEQUENCE SIZE
     // (1..MAX) OF PolicyInformation` - an empty list is malformed.
@@ -804,7 +800,7 @@ fn parse_certificate_policies(value: &[u8]) -> Result<PolicyList, Error> {
                 if QUALIFIERS.contains(&id) {
                     qualifier.read_element()?;
                 } else {
-                    foreign_qualifier = true;
+                    processing = Processing::Unsupported;
                     // Its type is up to the identifier, so any tag will do.
                     qualifier.read_unknown()?;
                 }
@@ -814,10 +810,7 @@ fn parse_certificate_policies(value: &[u8]) -> Result<PolicyList, Error> {
         pi.finish()?;
     }
 
-    Ok(PolicyList {
-        oids,
-        foreign_qualifier,
-    })
+    Ok((oids, processing))
 }
 
 fn parse_policy_mappings(value: &[u8]) -> Result<Vec<(PolicyOid, PolicyOid)>, Error> {
@@ -2181,8 +2174,8 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let b = PolicyOid::from_static(straumr_crypto::oid!(1, 2, 4));
         let policies = certificate_policies(&[&a, &b]).unwrap();
         assert_eq!(
-            parse_certificate_policies(&policies.value).unwrap().oids,
-            [a.clone(), b.clone()]
+            parse_certificate_policies(&policies.value).unwrap(),
+            (vec![a.clone(), b.clone()], Processing::Understood)
         );
         let mappings = policy_mappings(&[(&a, &b)]).unwrap();
         assert_eq!(parse_policy_mappings(&mappings.value).unwrap(), [(a, b)]);
@@ -2269,7 +2262,8 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         assert_eq!(fields.usage, ku);
         assert_eq!(fields.constraints.status, bc);
         assert_eq!(fields.constraints.eku, eku);
-        assert_eq!(fields.critical, cert.critical_extension_oids().unwrap());
+        let critical: Vec<_> = fields.critical.iter().map(|e| e.id).collect();
+        assert_eq!(critical, cert.critical_extension_oids().unwrap());
         assert!(fields.self_issued);
         crate::signature_registry::verify(
             &parsed.key,
@@ -2838,12 +2832,21 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
             assert_eq!(read.err(), Some(error), "{value:02x?}");
         }
         for (entries, noted) in [
-            (vec![foreign.clone(), encode_sequence(&any)], true),
-            (vec![encode_sequence(&any), foreign], true),
-            (vec![encode_sequence(&any), encode_sequence(&one)], false),
+            (
+                vec![foreign.clone(), encode_sequence(&any)],
+                Processing::Unsupported,
+            ),
+            (
+                vec![encode_sequence(&any), foreign],
+                Processing::Unsupported,
+            ),
+            (
+                vec![encode_sequence(&any), encode_sequence(&one)],
+                Processing::Understood,
+            ),
         ] {
-            let read = parse_certificate_policies(&list(&entries)).unwrap();
-            assert_eq!((read.oids.len(), read.foreign_qualifier), (2, noted));
+            let (oids, processing) = parse_certificate_policies(&list(&entries)).unwrap();
+            assert_eq!((oids.len(), processing), (2, noted));
         }
         let mapped = |from: &Vec<u8>, to: &Vec<u8>| list(&[list(&[from.clone(), to.clone()])]);
         for (value, fault) in [

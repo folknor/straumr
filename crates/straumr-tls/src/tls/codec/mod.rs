@@ -31,7 +31,7 @@ pub(crate) use record::{
     read_record, read_record_with, write_record,
 };
 
-use super::{ContentType, Error, FormRule, Place, ProtocolFault};
+use super::{ContentType, Error, FormRule, Place};
 use alloc::vec::Vec;
 
 /// Checks whether the first byte is a recognized TLS record content type.
@@ -128,40 +128,6 @@ impl<'a> Cursor<'a> {
 
 fn u24([high, mid, low]: [u8; 3]) -> usize {
     usize::from(high) << 16 | usize::from(mid) << 8 | usize::from(low)
-}
-
-/// A [`Cursor`] for the list of SCTs, which is no part of a TLS message where it is read and has
-/// errors of its own. Its reader knows what it was reading, and the one error here says only that
-/// the bytes ran out.
-pub(crate) struct ReadCursor<'a>(&'a [u8]);
-
-impl<'a> ReadCursor<'a> {
-    pub(crate) fn new(data: &'a [u8]) -> Self {
-        Self(data)
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
-        let (taken, rest) = self
-            .0
-            .split_at_checked(n)
-            .ok_or(ProtocolFault::CutMessage)?;
-        self.0 = rest;
-        Ok(taken)
-    }
-
-    pub(crate) fn u8(&mut self) -> Result<u8, Error> {
-        Ok(self.take(1)?[0])
-    }
-
-    pub(crate) fn vec_u16(&mut self) -> Result<&'a [u8], Error> {
-        let high = usize::from(self.u8()?);
-        let low = usize::from(self.u8()?);
-        self.take(high << 8 | low)
-    }
 }
 
 #[inline]

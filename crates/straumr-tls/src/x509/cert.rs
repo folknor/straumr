@@ -17,8 +17,8 @@ pub(super) use parse::parse_general_names;
 #[cfg(feature = "system-trust")]
 pub(crate) use parse::parse_key_usage;
 pub(crate) use parse::{
-    CaConstraints, CertFields, ParsedCert, Policies, PolicyLimits, SubjectAltNames, certifies,
-    dns_san_name,
+    CaConstraints, CertFields, ParsedCert, Policies, PolicyLimits, Processing, SubjectAltNames,
+    certifies, dns_san_name,
 };
 
 /// Owned certificate DER. Inspection is lazy so even an unsigned certificate

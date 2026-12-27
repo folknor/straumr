@@ -8,33 +8,8 @@
 //! a peer sent.
 
 use super::{Error, GeneralNameForm};
+use crate::described::described;
 use straumr_crypto::keys::PssRule;
-
-/// Enums whose variants are described by the text that is printed. A variant with fields has
-/// them in its text.
-macro_rules! described {
-    ($(#[$attr:meta])* $name:ident {
-        $($variant:ident = $text:literal,)*
-        $(;$($(#[$doc:meta])* $with:ident($($field:ident: $type:ty),+) = $format:literal,)+)?
-    }) => {
-        $(#[$attr])*
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        #[non_exhaustive]
-        pub enum $name {
-            $(#[doc = $text] $variant,)*
-            $($($(#[$doc])* $with($($type),+),)+)?
-        }
-
-        impl core::fmt::Display for $name {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                match self {
-                    $(Self::$variant => f.write_str($text),)*
-                    $($(Self::$with($($field),+) => write!(f, $format),)+)?
-                }
-            }
-        }
-    };
-}
 
 described! {
     /// The rule that a certificate, a request, a CRL, an OCSP response, a list of SCTs or a part

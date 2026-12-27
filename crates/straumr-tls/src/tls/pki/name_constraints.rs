@@ -3237,6 +3237,103 @@ mod tests {
         verify_nc_chain(&root, &int, &leaf).unwrap();
     }
 
+    // ---- forms that are not read, in a critical subjectAltName ---------------
+
+    /// RFC 5280 §4.2: whoever cannot process all of a critical extension refuses the
+    /// certificate. No reader does it for them, so each that goes on to trust one has to. The
+    /// DNS name matches, or the check of the name would hide that nobody did.
+    #[test]
+    fn a_critical_san_with_an_unread_form_is_refused_by_whoever_relies_on_it() {
+        use crate::tls::{ReferenceName, StoreError, config::NameCheck, pki::platform_leaf};
+        use crate::x509::{Extension, Fault as Broken, GeneralName::Dns};
+        let host = Dns("host.example".into()).to_der();
+        let cn = DistinguishedName::common_name("host.example");
+        let reference = ReferenceName::parse("host.example").unwrap();
+        let id = oid::SUBJECT_ALT_NAME;
+        let unsupported = || Reason::UnsupportedCritical(id.into());
+        let build = |root: Option<Extension>, int: Option<Extension>, leaf: &[Extension]| {
+            let name = DistinguishedName::common_name("nc-forms-int");
+            build_nc_chain(root, int, &name, &[], &cn, &[], leaf)
+        };
+        let registered_id = straumr_crypto::der::encode_tlv(0x88, &[0x2b, 6, 1]);
+        for unread in [other_name_tlv("user@corp"), registered_id] {
+            for entries in [
+                [host.clone(), unread.clone()],
+                [unread.clone(), host.clone()],
+            ] {
+                for critical in [false, true] {
+                    let odd = Extension {
+                        critical,
+                        ..raw_san(&entries)
+                    };
+                    let refused = critical.then(unsupported);
+
+                    let (root, int, leaf) = build(None, None, core::slice::from_ref(&odd));
+                    let read = Certificate::parse_der(leaf.to_der()).unwrap();
+                    assert_eq!(read.subject_alt_names().unwrap(), ["host.example"]);
+                    let verdict = verify_nc_chain(&root, &int, &leaf);
+                    let expected = refused.clone().map(|reason| Fault::at(reason, 0));
+                    assert_eq!(verdict.err().map(why_err), expected);
+                    for check in [NameCheck::Required, NameCheck::Exempt] {
+                        let verdict = platform_leaf(leaf.to_der(), &reference, check, false);
+                        let reason = verdict.err().map(|error| error.reason().clone());
+                        assert_eq!(reason, refused);
+                    }
+                    // A pin is refused as it is installed.
+                    let added = |cert: &Certificate| {
+                        let added = RootCertStore::new().add_der(cert.to_der().to_vec());
+                        added.err()
+                    };
+                    let anchor = critical.then(|| StoreError::UnsupportedCritical(id.into()));
+                    assert_eq!(added(&leaf), anchor);
+
+                    let good = raw_san(core::slice::from_ref(&host));
+                    let good = core::slice::from_ref(&good);
+                    let (root, int, leaf) = build(Some(odd.clone()), None, good);
+                    assert_eq!(added(&root), anchor);
+                    if !critical {
+                        verify_nc_chain(&root, &int, &leaf).unwrap();
+                    }
+                    let (root, int, leaf) = build(None, Some(odd), good);
+                    let expected = refused
+                        .map(|reason| Fault::at(Reason::RejectedIssuerCandidate(reason.into()), 1));
+                    let verdict = verify_nc_chain(&root, &int, &leaf);
+                    assert_eq!(verdict.err().map(why_err), expected);
+                }
+            }
+        }
+
+        // The first that cannot be processed is told, and what is wrong with an extension
+        // behind comes before either.
+        let odd = Extension {
+            critical: true,
+            ..raw_san(&[host, other_name_tlv("user@corp")])
+        };
+        let private = Extension {
+            oid: straumr_crypto::oid!(1, 2, 3, 5).into(),
+            critical: true,
+            value: alloc::vec![5, 0],
+        };
+        let empty = Extension {
+            oid: oid::CERTIFICATE_POLICIES.into(),
+            critical: false,
+            value: straumr_crypto::der::encode_sequence(&[]),
+        };
+        let first = Reason::UnsupportedCritical(private.oid.as_oid().into());
+        let broken = crate::x509::Error::Malformed(Broken::EmptyPolicies);
+        for (extensions, reason) in [
+            ([private.clone(), odd.clone()], first),
+            ([odd.clone(), private], unsupported()),
+            ([odd, empty], Reason::Malformed(Some(broken))),
+        ] {
+            let (root, int, leaf) = build(None, None, &extensions);
+            assert_eq!(
+                why(verify_nc_chain(&root, &int, &leaf)),
+                Fault::at(reason, 0)
+            );
+        }
+    }
+
     // ---- trust-anchor constraints ---------------------------------------------
 
     /// A root whose nameConstraints use the rfc822Name / directoryName /

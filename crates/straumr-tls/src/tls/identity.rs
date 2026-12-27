@@ -707,6 +707,34 @@ mod tests {
         }
     }
 
+    /// Peers can know a form of name that this crate does not, also in a critical extension.
+    #[test]
+    fn a_leaf_can_name_its_owner_in_a_form_that_is_not_read_here() {
+        use crate::x509::oid;
+        use straumr_crypto::der::{encode_context, encode_oid, encode_string, tag};
+        let key = p384_key(b"logon");
+        let other_name = [
+            encode_oid(straumr_crypto::oid!(1, 3, 6, 1, 4, 1, 311, 20, 2, 3)),
+            encode_context(0, &encode_string(tag::UTF8_STRING, "user@corp")),
+        ];
+        let names = Extension {
+            oid: oid::SUBJECT_ALT_NAME.into(),
+            critical: true,
+            value: encode_sequence(&encode_context(0, &other_name.concat())),
+        };
+        let leaf = Certificate::issue_with_extensions(
+            &CertSigner::Ecdsa(&p384_key(b"authority")),
+            &DistinguishedName::common_name("ca"),
+            &DistinguishedName::new(),
+            &AnyPublicKey::Ecdsa(key.public_key()),
+            &Validity::new(Time::from_unix(1), Time::from_unix(2)),
+            1,
+            &[names],
+        );
+        let chain = vec![leaf.unwrap().to_der().to_vec()];
+        assert_eq!(Identity::new(chain, SigningKey::Ecdsa(key)).err(), None);
+    }
+
     /// The size of an RSA key is for a policy to judge, on the leaf and above it.
     #[test]
     fn an_identity_can_have_a_small_key() {

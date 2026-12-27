@@ -35,7 +35,7 @@ pub(crate) struct CertFields<'a> {
     pub constraints: CaConstraints,
     pub policies: Policies,
     pub san: SubjectAltNames<'a>,
-    pub critical: Vec<Oid<'a>>,
+    pub critical: Vec<CriticalExtension<'a>>,
     pub ocsp_nocheck: bool,
 }
 
@@ -149,6 +149,22 @@ fn read_subject_key(spki: &[u8]) -> Result<AnyPublicKey, Error> {
     )?)
 }
 
+/// Whether this crate can do what an extension asks of whoever relies on the certificate.
+/// It is no fault of the certificate if not, and matters only where the extension is critical.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Processing {
+    Understood,
+    /// Nobody here knows the extension, or something in it.
+    Unsupported,
+}
+
+/// An extension that is marked critical. `CaRole::check_critical_extensions` judges it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CriticalExtension<'a> {
+    pub id: Oid<'a>,
+    pub processing: Processing,
+}
+
 /// The contents of the extensions this crate knows.
 #[derive(Default)]
 struct Contents<'a> {
@@ -159,7 +175,7 @@ struct Contents<'a> {
     names: Option<NameConstraints>,
     policies: Policies,
     san: SubjectAltNames<'a>,
-    critical: Vec<Oid<'a>>,
+    critical: Vec<CriticalExtension<'a>>,
     ocsp_nocheck: bool,
 }
 
@@ -180,9 +196,6 @@ pub(crate) struct PolicyLimits {
 #[derive(Debug, Default)]
 pub(crate) struct Policies {
     pub oids: Vec<PolicyOid>,
-    /// Whether there is a qualifier that RFC 5280 does not define. What it means is not
-    /// known here, which matters where the extension is critical.
-    pub foreign_qualifier: bool,
     pub mappings: Vec<(PolicyOid, PolicyOid)>,
     pub limits: PolicyLimits,
 }
@@ -205,11 +218,20 @@ impl core::fmt::Debug for SubjectAltNames<'_> {
 }
 
 impl<'a> SubjectAltNames<'a> {
-    fn decode(&mut self, der: &'a [u8], critical: bool) -> Result<(), Error> {
-        walk_general_names(der, |form, value| self.add(form, value, critical))
+    fn decode(&mut self, der: &'a [u8]) -> Result<Processing, Error> {
+        let mut all = Processing::Understood;
+        walk_general_names(der, |form, value| {
+            match self.add(form, value)? {
+                Processing::Understood => {}
+                Processing::Unsupported => all = Processing::Unsupported,
+            }
+            Ok(())
+        })?;
+        Ok(all)
     }
 
-    fn add(&mut self, form: Form, value: &'a [u8], critical: bool) -> Result<(), Error> {
+    /// An entry of a form that is not read here is framed and its form noted.
+    fn add(&mut self, form: Form, value: &'a [u8]) -> Result<Processing, Error> {
         self.count += 1;
         self.forms.insert(form);
         match form {
@@ -220,23 +242,20 @@ impl<'a> SubjectAltNames<'a> {
             Form::Directory => self.directory.push(directory_san_name(value)?),
             Form::RegisteredId | Form::Other | Form::X400 | Form::EdiParty => {
                 check_unread_name(form, value)?;
-                // Whoever cannot process a critical extension has to refuse it.
-                if critical {
-                    return Err(Error::UnsupportedName);
-                }
+                return Ok(Processing::Unsupported);
             }
         }
-        Ok(())
+        Ok(Processing::Understood)
     }
 
     /// Refuses, for whoever signs, a value with an entry that no strict reader
     /// takes, or with a directoryName that is blank. What only this crate cannot
-    /// read passes, because others can: a form it does not know in a critical
-    /// extension, or a directoryName with an attribute it does not support.
+    /// read passes, because others can: a form it does not know, or a directoryName
+    /// with an attribute it does not support.
     pub(in crate::x509) fn check_for_signing(der: &'a [u8]) -> Result<(), Error> {
         let mut names = Self::default();
         let checked = walk_general_names(der, |form, value| {
-            names.add(form, value, false)?;
+            names.add(form, value)?;
             if form == Form::Directory {
                 Name::from_checked_der(directory_san_name(value)?)
                     .check_for_signing(NameField::AltName)?;
@@ -269,33 +288,59 @@ impl<'a> CertFields<'a> {
 
 impl<'a> Contents<'a> {
     fn extension(&mut self, extension: ExtensionRef<'a>) -> Result<(), Error> {
-        let (critical, value) = (extension.critical, extension.value);
-        if critical {
-            self.critical.push(extension.id);
-        }
-        match extension.id {
-            oid::BASIC_CONSTRAINTS => self.status = Some(parse_ca_status(value)?),
-            oid::KEY_USAGE => self.usage = parse_key_usage(value)?,
-            oid::EXT_KEY_USAGE => self.eku = parse_extended_key_usages(value)?,
-            oid::NAME_CONSTRAINTS => self.names = Some(parse_name_constraints(value)?),
-            oid::CERTIFICATE_POLICIES => {
-                PolicyList {
-                    oids: self.policies.oids,
-                    foreign_qualifier: self.policies.foreign_qualifier,
-                } = parse_certificate_policies(value)?;
+        let value = extension.value;
+        // Each arm says whether all of it can be acted on, so that nothing is passed over
+        // in a critical one without a word.
+        let processing = match extension.id {
+            oid::BASIC_CONSTRAINTS => {
+                self.status = Some(parse_ca_status(value)?);
+                Processing::Understood
             }
-            oid::POLICY_MAPPINGS => self.policies.mappings = parse_policy_mappings(value)?,
+            oid::KEY_USAGE => {
+                self.usage = parse_key_usage(value)?;
+                Processing::Understood
+            }
+            oid::EXT_KEY_USAGE => {
+                self.eku = parse_extended_key_usages(value)?;
+                Processing::Understood
+            }
+            // A constraint on a form that cannot be matched is met too: path validation
+            // refuses every certificate below that has a name of that form.
+            oid::NAME_CONSTRAINTS => {
+                self.names = Some(parse_name_constraints(value)?);
+                Processing::Understood
+            }
+            oid::CERTIFICATE_POLICIES => {
+                let processing;
+                (self.policies.oids, processing) = parse_certificate_policies(value)?;
+                processing
+            }
+            oid::POLICY_MAPPINGS => {
+                self.policies.mappings = parse_policy_mappings(value)?;
+                Processing::Understood
+            }
             oid::POLICY_CONSTRAINTS => {
                 (self.policies.limits.explicit, self.policies.limits.mapping) =
                     parse_policy_constraints(value)?;
+                Processing::Understood
             }
             oid::INHIBIT_ANY_POLICY => {
                 self.policies.limits.any = Some(parse_inhibit_any_policy(value)?);
+                Processing::Understood
             }
-            oid::SUBJECT_ALT_NAME => self.san.decode(value, critical)?,
+            oid::SUBJECT_ALT_NAME => self.san.decode(value)?,
             // Only a DER NULL exempts a responder from CRL checks.
-            oid::ID_PKIX_OCSP_NOCHECK => self.ocsp_nocheck = value == [5, 0],
-            _ => {}
+            oid::ID_PKIX_OCSP_NOCHECK if value == [5, 0] => {
+                self.ocsp_nocheck = true;
+                Processing::Understood
+            }
+            _ => Processing::Unsupported,
+        };
+        if extension.critical {
+            self.critical.push(CriticalExtension {
+                id: extension.id,
+                processing,
+            });
         }
         Ok(())
     }
@@ -306,7 +351,7 @@ impl Certificate {
     pub(crate) fn sans(&self) -> Result<SubjectAltNames<'_>, Error> {
         let mut san = SubjectAltNames::default();
         if let Some(names) = self.checked_extensions()?.get(oid::SUBJECT_ALT_NAME) {
-            san.decode(names.value, names.critical)?;
+            san.decode(names.value)?;
         }
         Ok(san)
     }

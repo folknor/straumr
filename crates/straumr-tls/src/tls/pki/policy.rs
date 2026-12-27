@@ -681,7 +681,6 @@ mod tests {
         let upper = Policies {
             oids: vec![POLICY_A.clone()],
             mappings: vec![],
-            foreign_qualifier: false,
             limits: PolicyLimits {
                 explicit: Some(2),
                 mapping: Some(1),
@@ -691,13 +690,11 @@ mod tests {
         let mut rekey = Policies {
             oids: vec![PolicyOid::ANY],
             mappings: vec![],
-            foreign_qualifier: false,
             limits: PolicyLimits::default(),
         };
         let absent = Policies {
             oids: vec![],
             mappings: vec![],
-            foreign_qualifier: false,
             limits: PolicyLimits::default(),
         };
         let opts = PolicyOptions::none();
@@ -1070,7 +1067,6 @@ mod tests {
                 (POLICY_B.clone(), POLICY_C.clone()),
                 (POLICY_A.clone(), POLICY_C.clone()),
             ],
-            foreign_qualifier: false,
             limits: PolicyLimits::default(),
         };
         let state = |cap| PolicyState::new(&opts, PolicyLimits::default(), cap).unwrap();

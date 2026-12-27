@@ -112,9 +112,9 @@ pub enum Error {
     LimitExceeded(ParseLimit),
     /// There is a name that this crate does not read: one with an attribute whose
     /// value is of another type than it knows, or an `otherName`, `x400Address`,
-    /// `ediPartyName` or `registeredID` where it would have to be acted on, such
-    /// as in a critical `subjectAltName`. That says nothing about whether the rest
-    /// is sound either.
+    /// `ediPartyName` or `registeredID` in a list of names that is to be returned
+    /// whole, as [`CertificationRequest::requested_alt_names`] does. That says nothing
+    /// about whether the rest is sound either.
     UnsupportedName,
 }
 
@@ -266,18 +266,18 @@ impl cert::CaRole {
     }
 
     /// Refuses a critical extension that cannot be processed: one that nobody here knows, or
-    /// not in this role, or `certificatePolicies` with a qualifier that nobody here knows. RFC
-    /// 5280 §4.2 and §4.2.1.4 ask this of whoever relies on the certificate. It says nothing
-    /// against the certificate, so a strict reader lets it pass, and whoever goes on to trust
-    /// one has to come here.
+    /// not in this role, or one with something in it that nobody here knows, such as a policy
+    /// qualifier or an `otherName`. RFC 5280 §4.2 asks this of whoever relies on the
+    /// certificate. It says nothing against the certificate, so a strict reader lets it pass,
+    /// and whoever goes on to trust one has to come here.
     pub(crate) fn check_critical_extensions(
         self,
         cert: &cert::CertFields<'_>,
     ) -> Result<(), UnsupportedExtension> {
-        for &id in &cert.critical {
-            let foreign = id == oid::CERTIFICATE_POLICIES && cert.policies.foreign_qualifier;
-            if foreign || !self.recognizes_critical(id) {
-                return Err(id.into());
+        for extension in &cert.critical {
+            let understood = extension.processing == cert::Processing::Understood;
+            if !understood || !self.recognizes_critical(extension.id) {
+                return Err(extension.id.into());
             }
         }
         Ok(())

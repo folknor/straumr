@@ -806,8 +806,9 @@ mod tests {
         ]
         .map(|entry| (entry, Ok(())));
         let unread_value = (directory(&postal_address), Err(Error::UnsupportedName));
-        for (entry, plain) in unread.into_iter().chain([unread_value]) {
-            for (is_critical, expected) in [(false, plain), (true, Err(Error::UnsupportedName))] {
+        // Whether the extension is critical is for whoever relies on the certificate.
+        for (entry, expected) in unread.into_iter().chain([unread_value]) {
+            for is_critical in [false, true] {
                 let san = raw(is_critical, core::slice::from_ref(&entry));
                 assert!(issue(core::slice::from_ref(&san)).is_ok(), "{entry:02x?}");
                 assert_eq!(read(&san), expected, "{entry:02x?}");
@@ -1169,8 +1170,8 @@ mod tests {
         let host = GeneralName::Dns("host.example".into()).to_der();
         for (extension, readable) in [
             (san(false, &host), true),
-            // A `registeredID` that would have to be acted on.
-            (san(true, &[0x88, 3, 0x2b, 6, 1]), false),
+            // A `registeredID`, which only whoever relies on it has to know.
+            (san(true, &[0x88, 3, 0x2b, 6, 1]), true),
             (unreadable, false),
         ] {
             let sound = Order {
