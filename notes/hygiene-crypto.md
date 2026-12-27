@@ -179,37 +179,6 @@ ML-KEM uses the unit struct `KeyValidationError` for key validation.
 
 Bench: N/A
 
-## CRY-057 - Wiping is done by the type and again by hand
-
-*From `tls-pubkey`; paths relative to `crates/straumr-crypto/`, or its `src/`.*
-
-`BoxedUint` implements `Drop` and wipes itself. On top of that:
-
-- `rsa/private_op.rs` calls `.zeroize()` on `BoxedUint` locals in several places,
-  including `core::mem::swap` dances whose only purpose is to wipe the old value.
-- `BoxedRsaCrt`, `BoxedRsaOtherPrime`, `BoxedRsaPrivateKey`,
-  `BoxedEcdsaPrivateKey` and `BoxedEcdhPrivateKey` have `Drop` impls that wipe
-  fields which wipe themselves. For the two EC keys and the two CRT structs that is
-  all the impl does.
-
-The cost is not the second write. It is that the code reads as if forgetting a
-line were a leak, so each new local gets one, and the arithmetic is hard to see.
-`invertible_blinder`, `raw_private_full_width` and `derive_crt_boxed` in the
-same file rely on the drop and are correct.
-
-Where the type does not wipe, the hand-written calls do matter, and there the
-style varies too: `mlkem/indcpa.rs::pke_keygen` wipes `g_in`, `g` and `sigma32`
-at the end of the function, and an unwinding panic before that skips it. The
-rest of the file uses `Zeroizing`. `bignum/boxed_montgomery.rs` calls
-`zeroize_limbs` on plain `Vec<Limb>`, in several places, where `Zeroizing` or a
-scratch type would do it once. `BoxedMontModulus` itself holds `Vec<Limb>`.
-
-Rule to adopt: a secret is held in a type that wipes on drop. Then `.zeroize()` is
-needed only inside such types. Enforceable by a textlint on `\.zeroize\(\)` in
-`rsa/`, and by making `BoxedUint::zeroize` private to `bignum`.
-
-Bench: COVERED - `brokkr bench signature --key rsa2048,rsa4096`, kv.us_per_op, for the wipes in `private_op.rs` and `bignum/boxed_montgomery.rs`; `brokkr bench key-load --key rsa2048,ecdsa-p384` and `brokkr bench mlkem --op keygen`, wall, for the keys and `pke_keygen`.
-
 ## CRY-059 - What a signature does about faults and randomness depends on the algorithm
 
 *From `tls-pubkey`; paths relative to `crates/straumr-crypto/`, or its `src/`.*
@@ -223,26 +192,6 @@ that fault attacks are usually described for, so either a check in
 known trade-offs is due.
 
 Bench: COVERED - `brokkr bench signature --key ecdsa-p256,ecdsa-p384`, kv.us_per_op, before and after a check of each ECDSA signature or added randomness; `brokkr bench tls-negotiation --identity ecdsa-p256,ecdsa-p384`, kv.us_per_handshake, for a handshake. The RSA check is in `signature --key rsa2048`.
-
-## CRY-060 - The blinding cache is guarded by convention
-
-*From `tls-pubkey`; paths relative to `crates/straumr-crypto/`, or its `src/`.*
-
-`BlindingCache` (`rsa/private_op.rs`) keeps a try-lock in one atomic and the
-protected words in a `Vec<AtomicU32>` that anybody with `&self` can read or
-write. `load`, `store`, `gather` and `take_locked` need the lock and do not ask
-for it. `try_lock` returns a guard with no access to the data, so the guard and
-the data meet only because `take` calls both in the right order. All of it is
-private to the file and `take` holds the lock while it calls `take_locked`.
-
-`BlindingLock` could own the operations: move `load`, `store`, `gather` and
-`take_locked` onto it, and the safety is structural. The crate requires `std`
-(`lib.rs` says so), so `std::sync::Mutex::try_lock` around a plain
-`Vec<BoxedUint>` would do the same without splitting limbs into halves. The module
-doc presents "no `std::sync` lock" as a feature; the reason for it left with
-`no_std`. A poisoned mutex can count as busy.
-
-Bench: COVERED - `brokkr bench --rounds 3 --versus threads signature --key rsa2048 --threads 1,2,4,8`, kv.ops_per_second and kv.busy_per_op; one thread shows the plain cost of the lock and of the split limbs.
 
 ## CRY-067 - "Boxed" no longer distinguishes anything
 

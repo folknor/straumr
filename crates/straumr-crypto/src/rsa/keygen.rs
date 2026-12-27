@@ -94,7 +94,7 @@ pub(super) fn generate<R: RngCore + CryptoRng>(
     let q_bits = bits / 2;
     let mut too_close = alloc::vec![0u64; q_bits.div_ceil(64)];
     too_close[(q_bits - 100) / 64] = 1 << ((q_bits - 100) % 64);
-    let too_close = BoxedUint::from_limbs(too_close);
+    let too_close = BoxedUint::from_slice(&too_close);
     for _ in 0..PAIRS {
         let p = random_prime(rng, p_bits, &table).map_err(Error::Entropy)?;
         let q = random_prime(rng, q_bits, &table).map_err(Error::Entropy)?;
@@ -192,14 +192,7 @@ fn window_start(rng: &mut impl RngCore, bits: usize) -> Result<Zeroizing<Vec<u64
 /// out of the limbs, or into the bits of the last one that are not in use. That it
 /// did is public: the window is given up.
 fn offset(start: &[u64], delta: u64, bits: usize) -> Option<BoxedUint> {
-    let mut limbs = start.to_vec();
-    let mut carry = delta;
-    for limb in &mut limbs {
-        let (sum, over) = limb.overflowing_add(carry);
-        *limb = sum;
-        carry = u64::from(over);
-    }
-    let candidate = BoxedUint::from_limbs(limbs);
+    let (candidate, carry) = BoxedUint::from_slice(start).add_limb(delta);
     let beyond = candidate.shr_bits(bits);
     let fits = Choice::from(u8::from(carry == 0)) & beyond.ct_is_zero();
     fits.declassify().then_some(candidate)

@@ -7,7 +7,9 @@ use crate::rsa::fixtures::{
     MIN_RSA_KEYGEN_BITS, ThreePrime, crt_params, from_pkcs8_pem_encrypted, raw_input, raw_private,
     three_prime_components,
 };
-use crate::rsa::private_op::{derive_blinder_boxed, fresh_blinding_base, raw_private_crt_blinded};
+use crate::rsa::private_op::{
+    blinding_pair, derive_blinder_boxed, fresh_blinding_base, raw_private_crt_blinded,
+};
 use crate::rsa::{Mgf1Scheme, PssSalt, PssSpec, ShakeScheme};
 use crate::test_util::rsa_test_key_a;
 
@@ -338,7 +340,7 @@ fn rsa_contract_blinding_retries_non_units() {
                 .unwrap();
         let c = uint(2);
         let expected = key.public.mont.pow(&c, SecretExponent(&key.d));
-        let _guard = key.blind_cache.try_lock().unwrap();
+        let _guard = key.blind_cache.hold();
         for i in 0..32 {
             assert_eq!(
                 raw_private_checked_boxed(&key, &c, &[i; 16]).unwrap(),
@@ -781,7 +783,7 @@ fn blinding_seed_differs_across_keys() {
     let a = rsa_test_key_a();
     let b = crate::test_util::rsa_test_key_b();
     assert!(
-        a.blinding_seed != b.blinding_seed,
+        *a.blinding_seed != *b.blinding_seed,
         "distinct private keys must derive distinct blinding seeds"
     );
 }
@@ -1569,35 +1571,100 @@ fn legacy_floor_is_256_bits() {
 fn cached_blinding_through_refreshes() {
     use crate::rsa::private_op::REFRESH_INTERVAL;
     let key = gen_small_key(b"blinding-cache");
-    assert!(!key.blind_cache.allocated());
+    assert!(key.blind_cache.is_empty());
     let pk = key.public_key();
     let sig0 = key.sign_pkcs1v15::<Sha256>(b"cache").unwrap();
     pk.verify_pkcs1v15::<Sha256>(b"cache", &sig0).unwrap();
-    assert!(key.blind_cache.allocated());
     assert_eq!(key.blind_cache.uses_left(), REFRESH_INTERVAL - 1);
     for i in 0..2 * REFRESH_INTERVAL + 5 {
         let sig = key.sign_pkcs1v15::<Sha256>(b"cache").unwrap();
         assert_eq!(sig, sig0, "signature {i}");
+        // The first of each walk leaves one less than the interval, the last none.
+        let used = (i + 1) % REFRESH_INTERVAL;
+        assert_eq!(key.blind_cache.uses_left(), REFRESH_INTERVAL - 1 - used);
     }
     let left = key.blind_cache.uses_left();
-    assert!(left > 0 && left < REFRESH_INTERVAL);
 
-    let guard = key.blind_cache.try_lock().expect("cache available");
+    let guard = key.blind_cache.hold();
     assert_eq!(key.sign_pkcs1v15::<Sha256>(b"cache").unwrap(), sig0);
-    assert_eq!(key.blind_cache.uses_left(), left, "busy cache untouched");
     drop(guard);
+    assert_eq!(key.blind_cache.uses_left(), left, "busy cache untouched");
 
+    // A panic leaves no walk behind, not even the discarded one that was there, and
+    // the cache goes on.
     let clone = key.clone();
+    assert!(clone.blind_cache.is_empty());
+    assert_eq!(clone.sign_pkcs1v15::<Sha256>(b"cache").unwrap(), sig0);
+    clone.blind_cache.discard();
+    assert!(!clone.blind_cache.is_empty());
     let refresh = std::panic::catch_unwind(|| {
-        clone
-            .blind_cache
-            .take(&clone.public.mont, 0, || panic!("refresh"));
+        blinding_pair(&clone, 0, || panic!("refresh"));
     });
     assert!(refresh.is_err());
-    assert!(!clone.blind_cache.allocated());
-    assert!(clone.blind_cache.try_lock().is_some());
-    assert_eq!(clone.blind_cache.uses_left(), 0);
+    assert!(clone.blind_cache.is_empty());
     assert_eq!(clone.sign_pkcs1v15::<Sha256>(b"cache").unwrap(), sig0);
+    assert_eq!(clone.blind_cache.uses_left(), REFRESH_INTERVAL - 1);
+}
+
+/// A fault that is found while another operation makes a walk is about that walk too.
+#[test]
+fn a_discard_during_a_refresh_is_not_lost() {
+    let key = gen_small_key(b"blinding-discard");
+    let one = || (BoxedUint::from_u64(1), BoxedUint::from_u64(1));
+    blinding_pair(&key, 0, || {
+        key.blind_cache.discard();
+        Some(one())
+    })
+    .unwrap();
+    assert_eq!(key.blind_cache.uses_left(), 0);
+    let mut refreshed = 0;
+    for _ in 0..2 {
+        blinding_pair(&key, 0, || {
+            refreshed += 1;
+            Some(one())
+        })
+        .unwrap();
+    }
+    assert_eq!(refreshed, 1);
+}
+
+/// Each step squares the pair and multiplies in the power of the first one that the
+/// index names, whichever of the sixteen it is.
+#[test]
+fn each_index_picks_its_multiplier() {
+    let key = gen_small_key(b"blinding-walk");
+    let mont = &key.public.mont;
+    // Any two numbers will do.
+    let first = [
+        BoxedUint::from_u64(3),
+        key.public.n.sub(&BoxedUint::from_u64(5)),
+    ];
+    let begin = blinding_pair(&key, 7, || Some((first[0].clone(), first[1].clone()))).unwrap();
+    let mut expected = first.clone();
+    assert!([mont.demont(&begin.0), mont.demont(&begin.1)] == expected);
+    for t in (0..16).rev() {
+        let (a, b) = blinding_pair(&key, t, || panic!("not due")).unwrap();
+        for (value, base) in expected.iter_mut().zip(&first) {
+            // Not by `pow`, which can pick from the same kind of table.
+            let mut power = BoxedUint::from_u64(1);
+            for _ in 0..t {
+                power = mont.mul_mod(&power, base);
+            }
+            *value = mont.mul_mod(&mont.mul_mod(value, value), &power);
+        }
+        assert!([mont.demont(&a), mont.demont(&b)] == expected, "{t}");
+    }
+}
+
+/// What a key can do beside being a key: be shared, outlive a panic, wipe itself.
+#[test]
+fn private_keys_are_shared_and_wipe_themselves() {
+    use std::panic::{RefUnwindSafe, UnwindSafe};
+    fn holds<T: Send + Sync + Unpin + UnwindSafe + RefUnwindSafe + crate::ZeroizeOnDrop>() {}
+    holds::<BoxedUint>();
+    holds::<BoxedRsaPrivateKey>();
+    holds::<crate::ec::BoxedEcdsaPrivateKey>();
+    holds::<crate::ec::BoxedEcdhPrivateKey>();
 }
 
 /// Every pair the cache hands out is a valid blinding pair:
@@ -1612,12 +1679,10 @@ fn cached_blinding_pairs_are_consistent() {
     let mut prev: Option<BoxedUint> = None;
     for i in 0..REFRESH_INTERVAL as usize + 20 {
         let salt = [i as u8; 16];
-        let (a, b) = key
-            .blind_cache
-            .take(mont, i % 16, || {
-                fresh_blinding_base(&key, i as u32, &salt, &c)
-            })
-            .unwrap();
+        let (a, b) = blinding_pair(&key, i % 16, || {
+            fresh_blinding_base(&key, i as u32, &salt, &c)
+        })
+        .unwrap();
         let (a, b) = (mont.demont(&a), mont.demont(&b));
         let check = mont.mul_mod(&a, &mont.pow_public(&b, PublicExponent(&key.public.e)));
         assert!(

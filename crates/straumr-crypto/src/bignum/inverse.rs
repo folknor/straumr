@@ -19,8 +19,8 @@
 use super::LIMB_BITS;
 use super::boxed::{BoxedUint, adc_limbs, sbb_limbs};
 use super::boxed_montgomery::sub_mod_limbs;
+use super::limbs::Limbs;
 use crate::ct::{Choice, ConstantTimeEq};
-use crate::zeroize::Zeroizing;
 
 /// `dst ← src` when `choice`, else unchanged (constant time).
 fn cmov(dst: &mut [u64], src: &[u64], choice: Choice) {
@@ -84,13 +84,13 @@ fn inv_mod_odd_ct_boxed(a: &BoxedUint, m: &BoxedUint) -> (BoxedUint, Choice) {
     let n = m.limbs();
     let ml = m.as_limbs();
     let mut u = a.reduce(m).limbs_resized(n);
-    let mut v = ml.to_vec();
-    let mut big_a = alloc::vec![0u64; n];
+    let mut v = Limbs::copied(ml);
+    let mut big_a = Limbs::zeroed(n);
     big_a[0] = 1;
-    let mut big_c = alloc::vec![0u64; n];
-    let mut x = alloc::vec![0u64; n];
-    let mut t = alloc::vec![0u64; n];
-    let mut d = alloc::vec![0u64; n];
+    let mut big_c = Limbs::zeroed(n);
+    let mut x = Limbs::zeroed(n);
+    let mut t = Limbs::zeroed(n);
+    let mut d = Limbs::zeroed(n);
     for _ in 0..2 * m.bit_len() {
         let u_odd = Choice::from((u[0] & 1) as u8);
         let v_odd = Choice::from((v[0] & 1) as u8);
@@ -132,13 +132,8 @@ fn inv_mod_odd_ct_boxed(a: &BoxedUint, m: &BoxedUint) -> (BoxedUint, Choice) {
         cmov(&mut big_a, &x, su);
         cmov(&mut big_c, &x, !su);
     }
-    crate::zeroize::Zeroize::zeroize(d.as_mut_slice());
-    crate::zeroize::Zeroize::zeroize(x.as_mut_slice());
-    crate::zeroize::Zeroize::zeroize(t.as_mut_slice());
-    crate::zeroize::Zeroize::zeroize(u.as_mut_slice());
-    crate::zeroize::Zeroize::zeroize(big_a.as_mut_slice());
-    let is_one = BoxedUint::from_limbs(v).ct_eq(&BoxedUint::from_u64(1));
-    (BoxedUint::from_limbs(big_c), is_one)
+    let is_one = BoxedUint { limbs: v }.ct_eq(&BoxedUint::from_u64(1));
+    (BoxedUint { limbs: big_c }, is_one)
 }
 
 /// `e⁻¹ mod phi` for a public odd `e ≥ 3` and a secret `phi > e` of either parity,
@@ -151,32 +146,34 @@ pub(crate) fn inv_mod_ct_boxed(e: &BoxedUint, phi: &BoxedUint) -> (BoxedUint, Ch
     assert!(e.is_odd(), "inv_mod_ct_boxed: e must be odd");
     let w = phi.limbs();
     let t = phi.reduce(e);
-    let zero = alloc::vec![0u64; e.limbs()];
+    let zero = Limbs::zeroed(e.limbs());
     let neg_t = sub_mod_limbs(e.as_limbs(), &zero, &t.limbs_at(e.limbs()));
     // When there is no inverse `y` is garbage, and the arithmetic below runs on it
     // regardless (same work).
-    let (y, ok) = inv_mod_odd_ct_boxed(&BoxedUint::from_limbs(neg_t), e);
+    let (y, ok) = inv_mod_odd_ct_boxed(&BoxedUint { limbs: neg_t }, e);
     // e⁻¹ mod 2^(64·w) by Newton iteration on the public `e`.
     let e_low = e.limbs_resized(w);
     let mut inv = e_low.clone();
     let mut correct_bits = 3;
     while correct_bits < w * LIMB_BITS {
-        let e_inv = BoxedUint::from_limbs(e_low.clone())
-            .mul(&BoxedUint::from_limbs(inv.clone()))
-            .limbs_resized(w);
+        let e_inv = BoxedUint {
+            limbs: e_low.clone(),
+        }
+        .mul(&BoxedUint { limbs: inv.clone() })
+        .limbs_resized(w);
         let two_minus = BoxedUint::from_u64(2).limbs_resized(w);
         let (two_minus, _) = sbb_limbs(&two_minus, &e_inv, 0);
-        inv = BoxedUint::from_limbs(inv)
-            .mul(&BoxedUint::from_limbs(two_minus))
+        inv = BoxedUint { limbs: inv }
+            .mul(&BoxedUint { limbs: two_minus })
             .limbs_resized(w);
         correct_bits *= 2;
     }
-    let num = Zeroizing::new(phi.mul(&y).limbs_resized(w));
+    let num = phi.mul(&y).limbs_resized(w);
     let (num, _) = adc_limbs(&num, &BoxedUint::from_u64(1).limbs_resized(w), 0);
-    let d = BoxedUint::from_limbs(num)
-        .mul(&BoxedUint::from_limbs(inv))
+    let d = BoxedUint { limbs: num }
+        .mul(&BoxedUint { limbs: inv })
         .limbs_resized(w);
-    (BoxedUint::from_limbs(d), ok)
+    (BoxedUint { limbs: d }, ok)
 }
 
 #[cfg(test)]

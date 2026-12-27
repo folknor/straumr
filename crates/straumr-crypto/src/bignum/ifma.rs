@@ -53,11 +53,13 @@
 #![allow(clippy::needless_range_loop)]
 
 use super::boxed_montgomery::window;
+use super::limbs::Limbs;
 use super::montgomery::{inv_mod_2_64, mont_final_sub};
 use super::uint::Limb;
 use crate::cpu::{self, Avx512Ifma};
+use crate::zeroize::{Zeroize, Zeroizing};
+use alloc::boxed::Box;
 use alloc::vec;
-use alloc::vec::Vec;
 use core::arch::x86_64::*;
 
 /// Digit mask: 52 bits.
@@ -91,15 +93,14 @@ impl<const V: usize> Zv<V> {
     fn digits_mut(&mut self) -> &mut [u64] {
         self.0.as_flattened_mut()
     }
-
-    fn wipe(&mut self) {
-        crate::zeroize::Zeroize::zeroize(self.digits_mut());
-    }
 }
 
-fn wipe_all<const V: usize>(v: &mut [Zv<V>]) {
-    for z in v {
-        z.wipe();
+// It is `Copy` for the kernels, so it cannot wipe itself. They wipe the operands, the bases and
+// the accumulators that they keep on the stack, and not every temporary (see `cpu::wipe`). The
+// tables are on the heap, in a `Zeroizing`.
+impl<const V: usize> Zeroize for Zv<V> {
+    fn zeroize(&mut self) {
+        self.digits_mut().zeroize();
     }
 }
 
@@ -137,7 +138,7 @@ fn from_digits(dg: &[u64], out: &mut [Limb]) {
 
 /// The IFMA form of one odd modulus: its digits, `n' = −n⁻¹ mod 2^52`, and
 /// `R² mod n` for its `R = 2^(52·d)`. As secret as the modulus (an RSA
-/// prime), so wiped on drop.
+/// prime), so each of them wipes itself.
 #[derive(Clone)]
 pub(crate) struct IfmaModulus {
     /// The proof that the kernels can run.
@@ -147,22 +148,13 @@ pub(crate) struct IfmaModulus {
     /// ZMM registers per operand, `⌈d/8⌉`.
     v: usize,
     /// `n` as `8·v` digits.
-    n: Vec<u64>,
+    n: Limbs,
     /// `n` as 64-bit limbs (the final subtraction).
-    n_limbs: Vec<Limb>,
+    n_limbs: Limbs,
     /// `−n⁻¹ mod 2^52`.
-    k0: u64,
+    k0: Zeroizing<u64>,
     /// `R² mod n` as `8·v` digits.
-    rr: Vec<u64>,
-}
-
-impl Drop for IfmaModulus {
-    fn drop(&mut self) {
-        crate::zeroize::Zeroize::zeroize(&mut self.n);
-        crate::zeroize::Zeroize::zeroize(&mut self.n_limbs);
-        crate::zeroize::Zeroize::zeroize(&mut self.rr);
-        crate::zeroize::Zeroize::zeroize(&mut self.k0);
-    }
+    rr: Limbs,
 }
 
 impl IfmaModulus {
@@ -174,7 +166,7 @@ impl IfmaModulus {
         isa: Avx512Ifma,
         n: &[Limb],
         bits: usize,
-        pow2_mod_n: impl FnOnce(usize) -> Vec<Limb>,
+        pow2_mod_n: impl FnOnce(usize) -> Limbs,
     ) -> Option<Self> {
         // R = 2^(52·d) ≥ 4n: d·52 ≥ bits + 2. Also at least the limb
         // storage width, so any `l`-limb base converts without truncation
@@ -185,19 +177,18 @@ impl IfmaModulus {
         if v > MAX_V || v == 0 {
             return None;
         }
-        let mut nd = vec![0u64; 8 * v];
+        let mut nd = Limbs::zeroed(8 * v);
         to_digits(n, &mut nd[..d]);
-        let k0 = inv_mod_2_64(n[0]).wrapping_neg() & M52;
-        let mut rr_limbs = pow2_mod_n(2 * 52 * d);
-        let mut rr = vec![0u64; 8 * v];
+        let k0 = Zeroizing::new(inv_mod_2_64(n[0]).wrapping_neg() & M52);
+        let rr_limbs = pow2_mod_n(2 * 52 * d);
+        let mut rr = Limbs::zeroed(8 * v);
         to_digits(&rr_limbs, &mut rr[..d]);
-        crate::zeroize::Zeroize::zeroize(&mut rr_limbs);
         Some(IfmaModulus {
             isa,
             d,
             v,
             n: nd,
-            n_limbs: n.to_vec(),
+            n_limbs: Limbs::copied(n),
             k0,
             rr,
         })
@@ -443,10 +434,9 @@ fn zv_from<const V: usize>(digits: &[u64]) -> Zv<V> {
 /// subtracts `n` once if needed.
 fn finish<const V: usize>(m: &IfmaModulus, acc: &Zv<V>, out: &mut [Limb]) {
     let l = m.n_limbs.len();
-    let mut t = vec![0 as Limb; l];
+    let mut t = Limbs::zeroed(l);
     from_digits(&acc.digits()[..m.d], &mut t);
     mont_final_sub(&m.n_limbs, &t, 0, &mut out[..l]);
-    crate::zeroize::Zeroize::zeroize(&mut t);
 }
 
 #[target_feature(enable = "avx512f,avx512ifma")]
@@ -460,7 +450,7 @@ fn ladder_kernel<const V: usize, const K: usize>(
     // like everything made from the bases.
     let mut n: [Zv<V>; K] = core::array::from_fn(|k| zv_from(&ms[k].n));
     let mut rr: [Zv<V>; K] = core::array::from_fn(|k| zv_from(&ms[k].rr));
-    let k0: [u64; K] = core::array::from_fn(|k| ms[k].k0);
+    let k0: [u64; K] = core::array::from_fn(|k| *ms[k].k0);
     let mut one = Zv::<V>::ZERO;
     one.0[0][0] = 1;
     let ones = [&one; K];
@@ -477,11 +467,12 @@ fn ladder_kernel<const V: usize, const K: usize>(
         Job::Pow { bits, .. } => (false, 32usize, 5usize, bits),
         Job::Pow2 { bits, .. } => (true, 16, 2, bits),
     };
-    let mut tables: [Vec<Zv<V>>; K] = core::array::from_fn(|_| vec![Zv::<V>::ZERO; size]);
+    let mut tables: [Zeroizing<Box<[Zv<V>]>>; K] =
+        core::array::from_fn(|_| Zeroizing::new(vec![Zv::<V>::ZERO; size].into_boxed_slice()));
     for k in 0..K {
         tables[k][0] = one_m[k];
     }
-    wipe_all(&mut one_m);
+    one_m.zeroize();
     // Plain bases → Montgomery form (`base · R² · R⁻¹`).
     let mut plain: [[Zv<V>; 2]; K] = core::array::from_fn(|k| match jobs[k] {
         Job::Pow { base, .. } => [digits_of(base), Zv::ZERO],
@@ -494,7 +485,7 @@ fn ladder_kernel<const V: usize, const K: usize>(
     for k in 0..K {
         tables[k][1] = base_m[k];
     }
-    wipe_all(&mut base_m);
+    base_m.zeroize();
     if !joint {
         // table[i] = base^i.
         for i in 2..size {
@@ -515,7 +506,7 @@ fn ladder_kernel<const V: usize, const K: usize>(
         for k in 0..K {
             tables[k][4] = b_m[k];
         }
-        wipe_all(&mut b_m);
+        b_m.zeroize();
         for (dst, src) in [(8usize, 4usize), (12, 8)] {
             let r = mul(
                 core::array::from_fn(|k| &tables[k][src]),
@@ -541,9 +532,7 @@ fn ladder_kernel<const V: usize, const K: usize>(
             }
         }
     }
-    for p in &mut plain {
-        wipe_all(p);
-    }
+    plain.zeroize();
 
     let digit = |k: usize, w: usize| -> usize {
         match jobs[k] {
@@ -569,20 +558,17 @@ fn ladder_kernel<const V: usize, const K: usize>(
             core::array::from_fn(|k| &acc[k]),
             core::array::from_fn(|k| &sel[k]),
         );
-        wipe_all(&mut sel);
+        sel.zeroize();
     }
     // Out of the Montgomery domain: a·1·R⁻¹ ≤ n.
     let mut res = mul(core::array::from_fn(|k| &acc[k]), ones);
     for (k, out) in outs.into_iter().enumerate() {
         finish(ms[k], &res[k], out);
     }
-    wipe_all(&mut res);
-    wipe_all(&mut acc);
-    for t in &mut tables {
-        wipe_all(t);
-    }
-    wipe_all(&mut n);
-    wipe_all(&mut rr);
+    res.zeroize();
+    acc.zeroize();
+    n.zeroize();
+    rr.zeroize();
 }
 
 #[target_feature(enable = "avx512f,avx512ifma")]
@@ -592,7 +578,7 @@ fn pow_public_kernel<const V: usize>(m: &IfmaModulus, base: &[Limb], exp: u64, o
     let mut rr = zv_from::<V>(&m.rr);
     let mut one = Zv::<V>::ZERO;
     one.0[0][0] = 1;
-    let mul = |a: &Zv<V>, b: &Zv<V>| amm::<V, 1>([a], [b], &n, [m.k0], d)[0];
+    let mul = |a: &Zv<V>, b: &Zv<V>| amm::<V, 1>([a], [b], &n, [*m.k0], d)[0];
     let mut acc;
     if exp == 0 {
         acc = mul(&rr, &one);
@@ -600,7 +586,7 @@ fn pow_public_kernel<const V: usize>(m: &IfmaModulus, base: &[Limb], exp: u64, o
         let mut b = Zv::<V>::ZERO;
         to_digits(base, &mut b.digits_mut()[..d]);
         let mut base_m = mul(&b, &rr);
-        b.wipe();
+        b.zeroize();
         acc = base_m;
         let bits = 64 - exp.leading_zeros() as usize;
         for i in (0..bits - 1).rev() {
@@ -609,19 +595,20 @@ fn pow_public_kernel<const V: usize>(m: &IfmaModulus, base: &[Limb], exp: u64, o
                 acc = mul(&acc, &base_m);
             }
         }
-        base_m.wipe();
+        base_m.zeroize();
     }
     let mut res = mul(&acc, &one);
     finish(m, &res, out);
-    res.wipe();
-    acc.wipe();
-    wipe_all(&mut n);
-    rr.wipe();
+    res.zeroize();
+    acc.zeroize();
+    n.zeroize();
+    rr.zeroize();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
 
     use straumr_test_support::random::splitmix64;
 

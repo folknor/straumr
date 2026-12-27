@@ -26,10 +26,9 @@
 //! Every [`REFRESH_INTERVAL`] operations the pair is re-derived from scratch
 //! (a fresh HMAC-derived `x` and its Fermat inverse through the CRT).
 //!
-//! The state is guarded by a try-lock built from atomics (no `unsafe`, no
-//! `std::sync` lock): an operation that finds the cache busy - another thread is using
-//! the same key - takes the stateless path (fresh blinder, inverse folded
-//! into the exponentiation) instead of waiting.
+//! The state is in a lock that nobody waits for: an operation that finds the
+//! cache busy - another thread is using the same key - takes the stateless path
+//! (fresh blinder, inverse folded into the exponentiation) instead.
 #![allow(
     clippy::cast_possible_truncation,
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
@@ -40,9 +39,10 @@ use crate::bignum::{PublicExponent, SecretExponent};
 use crate::hash::HmacSha256;
 use crate::zeroize::Zeroizing;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
+use straumr_base::Lock;
 
-use crate::bignum::{BoxedMontModulus, BoxedUint};
+use crate::bignum::{BoxedMontModulus, BoxedUint, PowerTable};
 use crate::ct::{ConstantTimeEq, ConstantTimeLess};
 
 /// Domain label of the blinding-seed derivation.
@@ -52,14 +52,14 @@ const SEED_LABEL: &[u8] = b"straumr-rsa-blinding-seed-v1";
 /// big-endian at the full width of its limb storage. Sizing by `bit_len()` would make the hashed
 /// length depend on the leading zero bits of the private exponent. Each
 /// limb's byte image is wiped after hashing.
-pub(super) fn blinding_seed(d: &BoxedUint) -> [u8; 32] {
+pub(super) fn blinding_seed(d: &BoxedUint) -> Zeroizing<[u8; 32]> {
     use crate::hash::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(SEED_LABEL);
     for limb in d.as_limbs().iter().rev() {
         h.update(&Zeroizing::new(limb.to_be_bytes())[..]);
     }
-    h.finalize()
+    Zeroizing::new(h.finalize())
 }
 
 /// The salt mixed into one private operation's blinder, drawn from the
@@ -96,213 +96,139 @@ pub(super) fn ambient_salt() -> Zeroizing<[u8; 16]> {
 /// is updated by squaring and a per-operation multiplier.
 pub(super) const REFRESH_INTERVAL: u32 = 64;
 
-/// Size of the per-operation multiplier table (`t ∈ 0..TABLE`).
-const TABLE: usize = 16;
-
-/// Slots in [`BlindingCache::words`], each `limbs` 64-bit limbs.
-const SLOT_A: usize = 0;
-const SLOT_B: usize = 1;
-const fn slot_x(t: usize) -> usize {
-    2 + t
-}
-const fn slot_y(t: usize) -> usize {
-    2 + TABLE + t
-}
-const SLOTS: usize = 2 + 2 * TABLE;
-
 /// The cached blinding state of one key instance (see the module docs).
-///
-/// Values are stored in the Montgomery form of the key's modulus, as
-/// `AtomicU32` halves of each limb - atomics because the cache is mutated
-/// through `&self` from any thread (the try-lock orders the accesses), and
-/// 32-bit ones because 64-bit atomics do not exist on every target.
 pub(super) struct BlindingCache {
-    lock: AtomicBool,
-    /// Operations left before the next refresh; 0 means "empty".
-    uses_left: AtomicU32,
-    /// `SLOTS` values of `limbs` limbs: `A = rᵉ`, `B = r⁻¹`, then the
-    /// multiplier tables `Xₜ = x^(e·t)` and `Yₜ = x^(−t)`.
-    words: std::sync::OnceLock<Vec<AtomicU32>>,
-    limbs: usize,
+    /// A walk is taken out while it is worked on and only a whole one is put back, so
+    /// after a panic there is none, and the next operation begins another.
+    walk: Lock<Option<Walk>>,
+    /// The walk must not be continued. Beside the lock, so that whoever finds a
+    /// fault neither waits for the lock nor has its word overwritten by the one who
+    /// has it.
+    discarded: AtomicBool,
+}
+
+/// A blinding pair and what the next ones are made with, all in the Montgomery form
+/// of the key's modulus.
+struct Walk {
+    /// `A = rᵉ`.
+    a: BoxedUint,
+    /// `B = r⁻¹`.
+    b: BoxedUint,
+    /// The multipliers `Xₜ = x^(e·t)`.
+    x: PowerTable,
+    /// The multipliers `Yₜ = x^(−t)`.
+    y: PowerTable,
+    /// Pairs to come before the next refresh.
+    uses_left: u32,
+}
+
+impl Walk {
+    /// The walk that begins with the plain pair `(xᵉ, x⁻¹)`.
+    fn start(mont: &BoxedMontModulus, plain: (BoxedUint, BoxedUint)) -> Self {
+        let (a, b) = {
+            let (xe, xi) = plain;
+            (mont.to_mont(&xe), mont.to_mont(&xi))
+        };
+        Walk {
+            x: mont.powers(&a),
+            y: mont.powers(&b),
+            a,
+            b,
+            uses_left: REFRESH_INTERVAL - 1,
+        }
+    }
+
+    /// `A ← A²·Xₜ`, `B ← B²·Yₜ`: still a valid pair, since
+    /// `(r²·xᵗ)ᵉ = (rᵉ)²·x^(e·t)` and `(r²·xᵗ)⁻¹ = (r⁻¹)²·x^(−t)`.
+    fn advance(self, mont: &BoxedMontModulus, t: usize) -> Self {
+        Walk {
+            a: mont.mont_mul(&mont.mont_sqr(&self.a), &self.x.gather(t)),
+            b: mont.mont_mul(&mont.mont_sqr(&self.b), &self.y.gather(t)),
+            uses_left: self.uses_left - 1,
+            ..self
+        }
+    }
 }
 
 impl BlindingCache {
-    /// An empty cache for a modulus of `limbs` limbs.
-    pub(super) fn new(limbs: usize) -> Self {
+    pub(super) const fn new() -> Self {
         BlindingCache {
-            lock: AtomicBool::new(false),
-            uses_left: AtomicU32::new(0),
-            words: std::sync::OnceLock::new(),
-            limbs,
+            walk: Lock::new(None),
+            discarded: AtomicBool::new(false),
         }
     }
 
-    fn words(&self) -> &[AtomicU32] {
-        self.words.get_or_init(|| {
-            let len = SLOTS * self.limbs * 2;
-            let mut words = Vec::with_capacity(len);
-            words.resize_with(len, || AtomicU32::new(0));
-            words
-        })
-    }
-
-    fn load(&self, slot: usize) -> BoxedUint {
-        let base = slot * self.limbs * 2;
-        let w = &self.words()[base..base + self.limbs * 2];
-        let limbs = w
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|p| {
-                p[0].load(Ordering::Relaxed) as u64 | ((p[1].load(Ordering::Relaxed) as u64) << 32)
-            })
-            .collect();
-        BoxedUint::from_limbs(limbs)
-    }
-
-    fn store(&self, slot: usize, v: &BoxedUint) {
-        let base = slot * self.limbs * 2;
-        let w = &self.words()[base..base + self.limbs * 2];
-        let src = v.as_limbs();
-        for (j, p) in w.as_chunks::<2>().0.iter().enumerate() {
-            let x = src.get(j).copied().unwrap_or(0);
-            p[0].store(x as u32, Ordering::Relaxed);
-            p[1].store((x >> 32) as u32, Ordering::Relaxed);
-        }
-    }
-
-    /// Constant-time `table[t]` over the `TABLE` slots starting at
-    /// `first(0)`: every entry is read, the match kept by a mask.
-    fn gather(&self, first: fn(usize) -> usize, t: usize) -> BoxedUint {
-        let mut acc = alloc::vec![0u64; self.limbs];
-        for i in 0..TABLE {
-            let mask = crate::ct::limb_mask(i.ct_eq(&t));
-            let base = first(i) * self.limbs * 2;
-            let w = &self.words()[base..base + self.limbs * 2];
-            for (a, p) in acc.iter_mut().zip(w.as_chunks::<2>().0) {
-                let x = p[0].load(Ordering::Relaxed) as u64
-                    | ((p[1].load(Ordering::Relaxed) as u64) << 32);
-                *a |= x & mask;
-            }
-        }
-        BoxedUint::from_limbs(acc)
-    }
-
-    /// Takes one blinding pair `(rᵉ·R, r⁻¹·R) mod n` (Montgomery form of
-    /// `mont`), refreshing the cache with `refresh` when it is empty or due.
-    /// `t` is this operation's fresh multiplier index (`< 16`).
-    ///
-    /// Returns `None` when the cache is busy (another thread holds it) or
-    /// the refresh failed; the caller then takes the stateless path.
-    ///
-    /// `refresh` returns `(xᵉ, x⁻¹)` (plain values `< n`) for a freshly
-    /// derived `x`, or `None` when it could not invert one.
-    pub(super) fn take(
+    fn take(
         &self,
         mont: &BoxedMontModulus,
         t: usize,
         refresh: impl FnOnce() -> Option<(BoxedUint, BoxedUint)>,
     ) -> Option<(BoxedUint, BoxedUint)> {
-        if mont.limbs() != self.limbs {
+        let Some(mut slot) = self.walk.try_lock() else {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::RsaBlindingCacheBusy);
             return None;
-        }
-        let _guard = self.try_lock()?;
-        self.take_locked(mont, t, refresh)
-    }
-
-    /// Has the next operation derive a fresh pair. One that is at work in
-    /// another thread may still store its successor over this, which costs no
-    /// more than another check that fails.
-    fn discard(&self) {
-        self.uses_left.store(0, Ordering::Relaxed);
-    }
-
-    pub(super) fn try_lock(&self) -> Option<BlindingLock<'_>> {
-        self.lock
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .inspect_err(|_| {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::RsaBlindingCacheBusy);
-            })
-            .ok()?;
-        Some(BlindingLock { cache: self })
-    }
-
-    fn take_locked(
-        &self,
-        mont: &BoxedMontModulus,
-        t: usize,
-        refresh: impl FnOnce() -> Option<(BoxedUint, BoxedUint)>,
-    ) -> Option<(BoxedUint, BoxedUint)> {
-        let left = self.uses_left.load(Ordering::Relaxed);
-        if left == 0 {
-            let (mut xe, mut xi) = refresh()?;
-            // X₀ = Y₀ = 1, X₁ = xᵉ, Y₁ = x⁻¹, then powers.
-            let one = mont.to_mont(&BoxedUint::from_u64(1));
-            let x1 = mont.to_mont(&xe);
-            let y1 = mont.to_mont(&xi);
-            xe.zeroize();
-            xi.zeroize();
-            self.store(slot_x(0), &one);
-            self.store(slot_y(0), &one);
-            let (mut xp, mut yp) = (x1.clone(), y1.clone());
-            for i in 1..TABLE {
-                if i > 1 {
-                    xp = mont.mont_mul(&xp, &x1);
-                    yp = mont.mont_mul(&yp, &y1);
-                }
-                self.store(slot_x(i), &xp);
-                self.store(slot_y(i), &yp);
+        };
+        let old = slot.take();
+        // Before the work: a fault that is found meanwhile is about what this makes, too,
+        // and stays for the next one to see.
+        let discarded = self.discarded.swap(false, Ordering::Relaxed);
+        let walk = match old {
+            Some(walk) if !discarded && walk.uses_left > 0 => walk.advance(mont, t),
+            old => {
+                drop(old);
+                Walk::start(mont, refresh()?)
             }
-            xp.zeroize();
-            yp.zeroize();
-            self.store(SLOT_A, &x1);
-            self.store(SLOT_B, &y1);
-            self.uses_left
-                .store(REFRESH_INTERVAL - 1, Ordering::Relaxed);
-            return Some((x1, y1));
-        }
-        // A ← A²·Xₜ, B ← B²·Yₜ: still a valid pair, since
-        // (r²·xᵗ)ᵉ = (rᵉ)²·x^(e·t) and (r²·xᵗ)⁻¹ = (r⁻¹)²·x^(−t).
-        let mut a = self.load(SLOT_A);
-        let mut b = self.load(SLOT_B);
-        let mut xt = self.gather(slot_x, t);
-        let mut yt = self.gather(slot_y, t);
-        let mut a2 = mont.mont_sqr(&a);
-        let mut b2 = mont.mont_sqr(&b);
-        let na = mont.mont_mul(&a2, &xt);
-        let nb = mont.mont_mul(&b2, &yt);
-        for v in [&mut a, &mut b, &mut xt, &mut yt, &mut a2, &mut b2] {
-            v.zeroize();
-        }
-        // An unwind between stores must force a fresh pair on the next use.
-        self.uses_left.store(0, Ordering::Relaxed);
-        self.store(SLOT_A, &na);
-        self.store(SLOT_B, &nb);
-        self.uses_left.store(left - 1, Ordering::Relaxed);
-        Some((na, nb))
+        };
+        let pair = (walk.a.clone(), walk.b.clone());
+        *slot = Some(walk);
+        Some(pair)
+    }
+
+    /// Has the next operation that gets the cache derive a fresh pair.
+    pub(super) fn discard(&self) {
+        self.discarded.store(true, Ordering::Relaxed);
     }
 }
 
-pub(super) struct BlindingLock<'a> {
-    cache: &'a BlindingCache,
+/// Takes one blinding pair `(rᵉ·R, r⁻¹·R) mod n` (Montgomery form) from the cache of
+/// `key`, refreshing that with `refresh` when it is empty or due.
+/// `t` is this operation's fresh multiplier index (`< 16`), a secret.
+///
+/// Returns `None` when the cache is busy (another thread holds it) or
+/// the refresh failed; the caller then takes the stateless path.
+///
+/// `refresh` returns `(xᵉ, x⁻¹)` (plain values `< n`) for a freshly
+/// derived `x`, or `None` when it could not invert one.
+pub(super) fn blinding_pair(
+    key: &BoxedRsaPrivateKey,
+    t: usize,
+    refresh: impl FnOnce() -> Option<(BoxedUint, BoxedUint)>,
+) -> Option<(BoxedUint, BoxedUint)> {
+    key.blind_cache.take(&key.public.mont, t, refresh)
 }
 
-impl Drop for BlindingLock<'_> {
-    fn drop(&mut self) {
-        self.cache.lock.store(false, Ordering::Release);
+#[cfg(test)]
+impl BlindingCache {
+    /// Keeps the cache busy.
+    pub(super) fn hold(&self) -> impl Sized + '_ {
+        self.walk.try_lock().expect("nobody has the cache")
+    }
+
+    /// Whether there is no walk, not even a discarded one.
+    pub(super) fn is_empty(&self) -> bool {
+        self.walk.lock().is_none()
     }
 }
 
 #[cfg(any(test, straumr_probe))]
 impl BlindingCache {
-    #[cfg(test)]
-    pub(super) fn allocated(&self) -> bool {
-        self.words.get().is_some()
-    }
-
-    /// Operations left before the next refresh (0: empty).
+    /// Pairs to come before the next refresh. Waits for whoever has the cache.
     pub(super) fn uses_left(&self) -> u32 {
-        self.uses_left.load(Ordering::SeqCst)
+        let walk = self.walk.lock();
+        if self.discarded.load(Ordering::Relaxed) {
+            return 0;
+        }
+        walk.as_ref().map_or(0, |walk| walk.uses_left)
     }
 }
 
@@ -326,31 +252,18 @@ pub fn assert_fresh_blinding<R>(
     assert!(copies.iter().all(|copy| copy.blind_cache.uses_left() == 0));
 
     let made = copies.each_ref().map(&mut sign);
-    // The next pair of a walk is a function of the one that was used.
-    let next = copies.each_ref().map(|copy| {
+    let used = copies.each_ref().map(|copy| {
         assert_eq!(
             copy.blind_cache.uses_left(),
             REFRESH_INTERVAL - 1,
             "one signature by each copy"
         );
-        copy.blind_cache
-            .take(&copy.public.mont, 0, || None)
-            .expect("nobody else has the copy")
+        let walk = copy.blind_cache.walk.lock();
+        walk.as_ref().expect("the walk of that signature").a.clone()
     });
     // Not `assert_ne!`, which would print them.
-    assert!(next[0] != next[1], "both signatures were blinded alike");
+    assert!(used[0] != used[1], "both signatures were blinded alike");
     made
-}
-
-impl Drop for BlindingCache {
-    fn drop(&mut self) {
-        let Some(words) = self.words.get_mut() else {
-            return;
-        };
-        for w in words {
-            crate::zeroize::Zeroize::zeroize(w.get_mut());
-        }
-    }
 }
 
 /// `∏(rᵢ − 1) − 1` of the factors `p`, `q` and any more of a multi-prime key.
@@ -400,28 +313,6 @@ pub(super) struct BoxedRsaOtherPrime {
     mont: BoxedMontModulus,
 }
 
-impl Drop for BoxedRsaOtherPrime {
-    fn drop(&mut self) {
-        self.d.zeroize();
-        self.t.zeroize();
-        self.rm2.zeroize();
-        // `mont` holds `rᵢ` and is wiped by its own `Drop`.
-    }
-}
-
-impl Drop for BoxedRsaCrt {
-    fn drop(&mut self) {
-        self.dp.zeroize();
-        self.dq.zeroize();
-        self.qinv.zeroize();
-        self.pm2.zeroize();
-        self.qm2.zeroize();
-        // `mont_p` / `mont_q` hold `p` and `q` (plus their R² values) and are
-        // wiped by `BoxedMontModulus`'s own `Drop`, which runs right after
-        // this one; each `others` entry wipes itself.
-    }
-}
-
 impl core::fmt::Debug for BoxedRsaCrt {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         // Every field is secret key material - never print it.
@@ -451,24 +342,24 @@ pub(super) fn derive_crt_boxed(
     let mont_p = BoxedMontModulus::new(p);
     let mont_q = BoxedMontModulus::new(q);
     let qinv = mont_p.pow(&mont_p.reduce(q), SecretExponent(&pm2));
-    // RFC 8017 §3.2: tᵢ = (r₁ · r₂ ⋯ rᵢ₋₁)⁻¹ mod rᵢ, with r₁ = p, r₂ = q.
-    // `prod` is the running product of the preceding primes - secret
-    // (it factors `n`), so it is wiped once the last coefficient is out.
-    let mut prod = p.mul(q);
     let mut others = Vec::with_capacity(other_primes.len());
-    for r in other_primes {
-        let rm2 = r.sub(&two);
-        let mont = BoxedMontModulus::new(r);
-        let t = mont.pow(&mont.reduce(&prod), SecretExponent(&rm2));
-        others.push(BoxedRsaOtherPrime {
-            d: d.reduce(&r.sub(&one)),
-            t,
-            rm2,
-            mont,
-        });
-        prod = prod.mul(r);
+    {
+        // RFC 8017 §3.2: tᵢ = (r₁ · r₂ ⋯ rᵢ₋₁)⁻¹ mod rᵢ, with r₁ = p, r₂ = q.
+        // `prod` is the running product of the preceding primes.
+        let mut prod = p.mul(q);
+        for r in other_primes {
+            let rm2 = r.sub(&two);
+            let mont = BoxedMontModulus::new(r);
+            let t = mont.pow(&mont.reduce(&prod), SecretExponent(&rm2));
+            others.push(BoxedRsaOtherPrime {
+                d: d.reduce(&r.sub(&one)),
+                t,
+                rm2,
+                mont,
+            });
+            prod = prod.mul(r);
+        }
     }
-    prod.zeroize();
     alloc::boxed::Box::new(BoxedRsaCrt {
         dp,
         dq,
@@ -622,57 +513,28 @@ pub(super) fn raw_private_crt_blinded(
     c: &BoxedUint,
 ) -> Result<BoxedUint, super::Error> {
     let (mont, crt) = (&key.public.mont, &*key.crt);
-    let mut r = invertible_blinder(key, nonce, salt, c)?;
-    let mut r_e = mont.pow_public(&r, PublicExponent(&key.public.e));
-    let mut c_blind = mont.mul_mod(c, &r_e);
+    let r = invertible_blinder(key, nonce, salt, c)?;
+    let c_blind = mont.mul_mod(c, &mont.pow_public(&r, PublicExponent(&key.public.e)));
 
-    let mont_p = &crt.mont_p;
-    let mont_q = &crt.mont_q;
-
-    let half = |mp: &BoxedMontModulus, dx: &BoxedUint, xm2: &BoxedUint| {
-        let mut cx = mp.reduce(&c_blind);
-        let mut rx = mp.reduce(&r);
-        // cx^dx · rx^(x−2) in one joint ladder: the Fermat inverse of the
-        // blinder shares the unblinding exponentiation's squarings. Both
-        // exponents are below the prime, so its (public) width bounds them.
-        let mx = mp.pow2_bits(
-            &cx,
-            SecretExponent(dx),
-            &rx,
-            SecretExponent(xm2),
-            64 * mp.limbs(),
-        );
-        cx.zeroize();
-        rx.zeroize();
-        mx
-    };
-    // The two halves are independent: run them as one pair (in lock step on
-    // the IFMA backend).
-    let (mut m_p, mut m_q) = {
-        let mut cp = mont_p.reduce(&c_blind);
-        let mut rp = mont_p.reduce(&r);
-        let mut cq = mont_q.reduce(&c_blind);
-        let mut rq = mont_q.reduce(&r);
+    // cx^dx · rx^(x−2) in one joint ladder: the Fermat inverse of the blinder
+    // shares the unblinding exponentiation's squarings. Both exponents are below
+    // the prime, so its (public) width bounds them. The two halves are
+    // independent: run them as one pair (in lock step on the IFMA backend).
+    let (m_p, m_q) = {
+        let (mont_p, mont_q) = (&crt.mont_p, &crt.mont_q);
+        let (cp, rp) = (mont_p.reduce(&c_blind), mont_p.reduce(&r));
+        let (cq, rq) = (mont_q.reduce(&c_blind), mont_q.reduce(&r));
         let bits = 64 * mont_p.limbs().max(mont_q.limbs());
-        let out = BoxedMontModulus::pow2_bits_pair(
+        BoxedMontModulus::pow2_bits_pair(
             mont_p,
             (&cp, SecretExponent(&crt.dp), &rp, SecretExponent(&crt.pm2)),
             mont_q,
             (&cq, SecretExponent(&crt.dq), &rq, SecretExponent(&crt.qm2)),
             bits,
-        );
-        cp.zeroize();
-        rp.zeroize();
-        cq.zeroize();
-        rq.zeroize();
-        out
+        )
     };
-
     let mut m = garner(key, &m_p, &m_q);
-
-    r_e.zeroize();
-    m_p.zeroize();
-    m_q.zeroize();
+    drop((m_p, m_q));
 
     // Multi-prime continuation (RFC 8017 §5.1.2 step 2.b.v): `m` is so far
     // the residue mod `R = p·q`; each extra prime lifts it to mod `R·rᵢ`.
@@ -680,26 +542,19 @@ pub(super) fn raw_private_crt_blinded(
     if !crt.others.is_empty() {
         let mut big_r = key.p.mul(&key.q);
         for (op, r_i) in crt.others.iter().zip(key.other_primes.iter()) {
-            let mut m_i = half(&op.mont, &op.d, &op.rm2);
-            let mut m_mod_r = op.mont.reduce(&m);
-            let mut diff = op.mont.sub_residues(&m_i, &m_mod_r);
-            let mut h = op.mont.mul_mod(&diff, &op.t);
-            let mut lifted = m.add(&big_r.mul(&h));
-            core::mem::swap(&mut m, &mut lifted);
-            lifted.zeroize();
-            let mut next_r = big_r.mul(r_i);
-            core::mem::swap(&mut big_r, &mut next_r);
-            next_r.zeroize();
-            m_i.zeroize();
-            m_mod_r.zeroize();
-            diff.zeroize();
-            h.zeroize();
+            let m_i = op.mont.pow2_bits(
+                &op.mont.reduce(&c_blind),
+                SecretExponent(&op.d),
+                &op.mont.reduce(&r),
+                SecretExponent(&op.rm2),
+                64 * op.mont.limbs(),
+            );
+            let diff = op.mont.sub_residues(&m_i, &op.mont.reduce(&m));
+            let h = op.mont.mul_mod(&diff, &op.t);
+            m = m.add(&big_r.mul(&h));
+            big_r = big_r.mul(r_i);
         }
-        big_r.zeroize();
     }
-
-    r.zeroize();
-    c_blind.zeroize();
     Ok(m)
 }
 
@@ -710,16 +565,9 @@ pub(super) fn raw_private_crt_blinded(
 fn garner(key: &BoxedRsaPrivateKey, m_p: &BoxedUint, m_q: &BoxedUint) -> BoxedUint {
     let crt = &key.crt;
     let mont_p = &crt.mont_p;
-    let mut m_q_mod_p = mont_p.reduce(m_q);
-    let mut diff = mont_p.sub_residues(m_p, &m_q_mod_p);
-    let mut h = mont_p.mul_mod(&diff, &crt.qinv);
-    let mut qh = key.q.mul(&h);
-    let m = m_q.add(&qh);
-    m_q_mod_p.zeroize();
-    diff.zeroize();
-    h.zeroize();
-    qh.zeroize();
-    m
+    let diff = mont_p.sub_residues(m_p, &mont_p.reduce(m_q));
+    let h = mont_p.mul_mod(&diff, &crt.qinv);
+    m_q.add(&key.q.mul(&h))
 }
 
 /// The per-operation multiplier index `t ∈ 0..16` of the cached blinding
@@ -748,11 +596,11 @@ pub(super) fn fresh_blinding_base(
 ) -> Option<(BoxedUint, BoxedUint)> {
     let (mont, crt) = (&key.public.mont, &*key.crt);
     let (mont_p, mont_q) = (&crt.mont_p, &crt.mont_q);
-    let mut x = derive_blinder_boxed(mont, &key.blinding_seed, key.public.k, nonce, salt, c);
-    let mut xp = mont_p.reduce(&x);
-    let mut xq = mont_q.reduce(&x);
+    let x = derive_blinder_boxed(mont, &key.blinding_seed, key.public.k, nonce, salt, c);
+    let xp = mont_p.reduce(&x);
+    let xq = mont_q.reduce(&x);
     let bits = 64 * mont_p.limbs().max(mont_q.limbs());
-    let (mut ip, mut iq) = BoxedMontModulus::pow_bits_pair(
+    let (ip, iq) = BoxedMontModulus::pow_bits_pair(
         mont_p,
         &xp,
         SecretExponent(&crt.pm2),
@@ -761,22 +609,12 @@ pub(super) fn fresh_blinding_base(
         SecretExponent(&crt.qm2),
         bits,
     );
-    let mut xinv = garner(key, &ip, &iq);
-    let mut check = mont.mul_mod(&x, &xinv);
+    let xinv = garner(key, &ip, &iq);
+    let check = mont.mul_mod(&x, &xinv);
     // A non-invertible draw also fails this check on a consistent key.
     let ok = check.ct_eq(&BoxedUint::from_u64(1)).declassify();
     let xe = mont.pow_public(&x, PublicExponent(&key.public.e));
-    for v in [&mut x, &mut xp, &mut xq, &mut ip, &mut iq, &mut check] {
-        v.zeroize();
-    }
-    if ok {
-        Some((xe, xinv))
-    } else {
-        let mut xe = xe;
-        xe.zeroize();
-        xinv.zeroize();
-        None
-    }
+    ok.then_some((xe, xinv))
 }
 
 /// The two-prime CRT private op with a cached blinding pair
@@ -797,17 +635,15 @@ fn raw_private_crt_cached(
 ) -> Option<BoxedUint> {
     let (mont, crt) = (&key.public.mont, &*key.crt);
     let t = blind_walk_index(&key.blinding_seed, nonce, salt);
-    let (mut a, mut b) = key
-        .blind_cache
-        .take(mont, t, || fresh_blinding_base(key, nonce, salt, c))?;
+    let (a, b) = blinding_pair(key, t, || fresh_blinding_base(key, nonce, salt, c))?;
     // `a`, `b` are in Montgomery form, so one Montgomery multiply by a plain
     // value yields the plain product.
-    let mut cb = mont.mont_mul(c, &a);
+    let cb = mont.mont_mul(c, &a);
     let (mont_p, mont_q) = (&crt.mont_p, &crt.mont_q);
-    let mut cp = mont_p.reduce(&cb);
-    let mut cq = mont_q.reduce(&cb);
+    let cp = mont_p.reduce(&cb);
+    let cq = mont_q.reduce(&cb);
     let bits = 64 * mont_p.limbs().max(mont_q.limbs());
-    let (mut m_p, mut m_q) = BoxedMontModulus::pow_bits_pair(
+    let (m_p, m_q) = BoxedMontModulus::pow_bits_pair(
         mont_p,
         &cp,
         SecretExponent(&crt.dp),
@@ -816,14 +652,7 @@ fn raw_private_crt_cached(
         SecretExponent(&crt.dq),
         bits,
     );
-    let mut mr = garner(key, &m_p, &m_q);
-    let m = mont.mont_mul(&mr, &b);
-    for v in [
-        &mut a, &mut b, &mut cb, &mut cp, &mut cq, &mut m_p, &mut m_q, &mut mr,
-    ] {
-        v.zeroize();
-    }
-    Some(m)
+    Some(mont.mont_mul(&garner(key, &m_p, &m_q), &b))
 }
 
 /// The full-width (non-CRT) base-blinded private op, `c^d mod n`.

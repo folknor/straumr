@@ -210,7 +210,7 @@ pub(super) fn narrow<const L: usize>(v: &BoxedUint) -> Uint<L> {
 /// `v` as an `L`-limb `BoxedUint` - the width the heap arithmetic produced
 /// for this curve, so byte encoders and widths downstream see no change.
 pub(super) fn widen<const L: usize>(v: &Uint<L>) -> BoxedUint {
-    BoxedUint::from_limbs(v.as_limbs().to_vec())
+    BoxedUint::from_slice(v.as_limbs())
 }
 
 /// A projective point `(X : Y : Z)` over `L` limbs, coordinates in

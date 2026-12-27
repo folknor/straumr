@@ -17,10 +17,10 @@
 
 use super::Params;
 use super::poly::{self, N, POLYBYTES, Poly};
+use crate::Zeroizing;
 #[cfg(target_arch = "x86_64")]
 use crate::hash::keccak_x4::{self, KeccakXn, LANES, LANES8, MAX_RATE, Permute};
 use crate::hash::{ExtendableOutput, Shake128, XofReader, shake256};
-use crate::{Zeroize, Zeroizing};
 
 /// SHAKE128 rate, the matrix-XOF squeeze block (divisible by 3).
 const XOF_BLOCK: usize = Shake128::BLOCK_LEN;
@@ -216,23 +216,22 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
         assert_eq!(ek.len(), Self::ENCAPS_KEY_BYTES);
         assert_eq!(dk.len(), Self::PKE_SECRET_BYTES);
 
-        // (ρ, σ) ← G(d ‖ k).
-        let mut g_in = [0u8; 33];
-        g_in[..32].copy_from_slice(d);
-        g_in[32] = K as u8;
-        let mut g = crate::hash::sha3_512(&g_in);
-        let mut rho = [0u8; 32];
-        rho.copy_from_slice(&g[..32]);
+        // (ρ, σ) ← G(d ‖ k). The input is a copy of the seed `d`, which alone
+        // gives the whole key.
+        let mut se = Zeroizing::new([[Poly::zero(); K]; 2]);
+        let mut rho = {
+            let mut input = Zeroizing::new([0u8; 33]);
+            input[..32].copy_from_slice(d);
+            input[32] = K as u8;
+            let g = Zeroizing::new(crate::hash::sha3_512(&input[..]));
+            let (rho, sigma) = g.split_first_chunk::<32>().unwrap();
+            fill_noise(sigma.try_into().unwrap(), se.as_flattened_mut());
+            *rho
+        };
         // ρ is public: it is serialized into `ek` (FIPS 203 Algorithm 13), so
         // the rejection sampling of Â from it may branch on it.
         crate::ct::declassify_mut(&mut rho);
-        let mut sigma32 = [0u8; 32];
-        sigma32.copy_from_slice(&g[32..]);
-
         let a = gen_matrix::<K>(&rho, false);
-
-        let mut se = Zeroizing::new([[Poly::zero(); K]; 2]);
-        fill_noise(&sigma32, se.as_flattened_mut());
         let [s, e] = &mut *se;
         vec_ntt(s);
         vec_ntt(e);
@@ -256,13 +255,6 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
         for (p, dst) in s.iter().zip(dk.as_chunks_mut::<POLYBYTES>().0) {
             poly::encode(p, dst);
         }
-
-        // Wipe the transient secrets: the G input (a copy of the seed `d`, which
-        // alone reconstructs the whole key), the G output, and the noise seed σ.
-        // ρ is public (it is serialized into `ek`).
-        Zeroize::zeroize(&mut g_in);
-        Zeroize::zeroize(&mut g);
-        Zeroize::zeroize(&mut sigma32);
     }
 
     /// K-PKE.Encrypt (FIPS 203 Algorithm 14). Writes the ciphertext into `ct`.

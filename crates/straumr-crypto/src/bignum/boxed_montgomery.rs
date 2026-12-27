@@ -1,7 +1,7 @@
 //! Constant-time Montgomery modular arithmetic for [`BoxedUint`].
 //!
 //! What RSA runs on. The CIOS multiplication is that of
-//! [`MontModulus`](super::MontModulus), over `Vec<Limb>` scratch so the modulus
+//! [`MontModulus`](super::MontModulus), over scratch on the heap so the modulus
 //! width is chosen at runtime, and the fixed-window exponentiations are only here.
 #![allow(
     clippy::cast_possible_truncation,
@@ -20,27 +20,15 @@ type PowerProduct<'a> = (
 );
 
 use super::boxed::{BoxedUint, LimbsAt, adc_limbs, sbb_limbs, select_limbs};
+use super::limbs::Limbs;
 use super::montgomery::{inv_mod_2_64, mont_mul_kernel, mont_sqr_kernel};
 use super::uint::{Limb, adc, sbb};
 use crate::bignum::{PublicExponent, SecretExponent};
 use crate::ct::{Choice, ConstantTimeEq};
 use crate::zeroize::Zeroizing;
-use alloc::vec;
-use alloc::vec::Vec;
 
 #[cfg(target_arch = "x86_64")]
 use super::ifma::{self, IfmaModulus, Job};
-
-/// Best-effort wipe of a secret-dependent `Vec<Limb>` scratch buffer.
-///
-/// Mirrors [`BoxedUint::zeroize`](super::boxed::BoxedUint): the writes are
-/// unconditional (no data-dependent branch, so the constant-time property is
-/// preserved) and [`crate::zeroize::Zeroize`]'s volatile stores plus compiler
-/// fence keep LLVM from eliding them as dead stores.
-#[inline]
-fn zeroize_limbs(v: &mut [Limb]) {
-    crate::zeroize::Zeroize::zeroize(v);
-}
 
 /// `width` bits of `e` from bit `pos`, with bits at or above `bound` read
 /// as zero. Every index and shift is a public position.
@@ -62,11 +50,9 @@ pub(super) fn window(e: &[Limb], pos: usize, width: usize, bound: usize) -> usiz
 
 #[cfg(test)]
 /// `(a + b) mod n` for equal-length `a, b < n`.
-fn add_mod_limbs(n: &[Limb], a: &[Limb], b: &[Limb]) -> Vec<Limb> {
+fn add_mod_limbs(n: &[Limb], a: &[Limb], b: &[Limb]) -> Limbs {
     let (sum, carry) = adc_limbs(a, b, 0);
-    let sum = Zeroizing::new(sum);
     let (diff, borrow) = sbb_limbs(&sum, n, 0);
-    let diff = Zeroizing::new(diff);
     let subtract = carry | (borrow ^ 1);
     select_limbs(&diff, &sum, Choice::from(subtract as u8))
 }
@@ -93,24 +79,22 @@ fn add_mod_in_place(n: &[Limb], a: &mut [Limb], b: &[Limb], out: &mut [Limb]) {
 }
 
 /// `(a - b) mod n` for equal-length `a, b < n`.
-pub(super) fn sub_mod_limbs(n: &[Limb], a: &[Limb], b: &[Limb]) -> Vec<Limb> {
+pub(super) fn sub_mod_limbs(n: &[Limb], a: &[Limb], b: &[Limb]) -> Limbs {
     let (diff, borrow) = sbb_limbs(a, b, 0);
-    let diff = Zeroizing::new(diff);
     let (wrapped, _) = adc_limbs(&diff, n, 0);
-    let wrapped = Zeroizing::new(wrapped);
     select_limbs(&wrapped, &diff, Choice::from(borrow as u8))
 }
 
 /// Runtime-width Montgomery parameters for an odd modulus.
 ///
 /// The modulus is frequently a *secret*: the RSA CRT path builds one context
-/// per prime factor, so `n` here is `p` or `q`. Consequently this type wipes
-/// its buffers on drop and its `Debug` never prints them.
+/// per prime factor, so `n` here is `p` or `q`. Consequently every field that
+/// tells of it wipes itself, and `Debug` never prints them.
 #[derive(Clone)]
 pub(crate) struct BoxedMontModulus {
-    n: Vec<Limb>,
-    n_prime: Limb,
-    r2: Vec<Limb>,
+    n: Limbs,
+    n_prime: Zeroizing<Limb>,
+    r2: Limbs,
     limbs: usize,
     /// The AVX-512 IFMA form of the modulus, built when the CPU has IFMA
     /// (see `bignum::ifma`); the exponentiations use it whenever it is there.
@@ -128,18 +112,51 @@ impl core::fmt::Debug for BoxedMontModulus {
     }
 }
 
-// Best-effort wipe: `n` and `r2` are secret whenever the modulus is (the RSA
-// CRT contexts hold `p` and `q`), and `Vec<Limb>` returns its buffer to the
-// allocator with the limbs intact otherwise.
-impl Drop for BoxedMontModulus {
-    fn drop(&mut self) {
-        zeroize_limbs(&mut self.n);
-        zeroize_limbs(&mut self.r2);
-        crate::zeroize::Zeroize::zeroize(&mut self.n_prime);
-    }
+impl crate::zeroize::ZeroizeOnDrop for BoxedMontModulus {}
+
+/// Sixteen numbers as wide as a modulus, for a choice among them that is a secret.
+pub(crate) struct PowerTable {
+    entries: Limbs,
+    /// Limbs of each.
+    width: usize,
 }
 
-impl crate::zeroize::ZeroizeOnDrop for BoxedMontModulus {}
+impl PowerTable {
+    const LEN: usize = 16;
+
+    fn zeroed(width: usize) -> Self {
+        PowerTable {
+            entries: Limbs::zeroed(Self::LEN * width),
+            width,
+        }
+    }
+
+    /// Entry `i`, where `i` is **public**.
+    fn entry(&self, i: usize) -> &[Limb] {
+        &self.entries[i * self.width..(i + 1) * self.width]
+    }
+
+    /// Copies entry `i`, a secret, to `out`. Every entry is read and the match kept
+    /// by a mask. The index comparison goes through `ct_eq` (branch-free by
+    /// construction) rather than a `==` the compiler may lower to a branch on the
+    /// secret, with one opaque mask per entry OR-accumulated across its limbs.
+    fn gather_into(&self, i: usize, out: &mut [Limb]) {
+        out.fill(0);
+        for (j, entry) in self.entries.chunks_exact(self.width).enumerate() {
+            let mask = crate::ct::limb_mask(j.ct_eq(&i));
+            for (o, e) in out.iter_mut().zip(entry) {
+                *o |= e & mask;
+            }
+        }
+    }
+
+    /// Entry `i`, a secret, found by reading them all.
+    pub(crate) fn gather(&self, i: usize) -> BoxedUint {
+        let mut limbs = Limbs::zeroed(self.width);
+        self.gather_into(i, &mut limbs);
+        BoxedUint { limbs }
+    }
+}
 
 /// The kernel of the exponentiations modulo an RSA-2048 prime in this process, for the
 /// bench instruments: that of a modulus of this width, so what decides is
@@ -148,7 +165,7 @@ impl crate::zeroize::ZeroizeOnDrop for BoxedMontModulus {}
 pub(crate) fn bench_kernel() -> &'static str {
     #[cfg(target_arch = "x86_64")]
     {
-        let modulus = BoxedUint::from_limbs(vec![Limb::MAX; 1024 / 64]);
+        let modulus = BoxedUint::from_slice(&[Limb::MAX; 1024 / 64]);
         if BoxedMontModulus::new(&modulus).ifma.is_some() {
             return "avx512ifma";
         }
@@ -180,12 +197,12 @@ impl BoxedMontModulus {
             crate::ct::declassify(n[0] & 1 == 1),
             "Montgomery modulus must be odd"
         );
-        let n_prime = inv_mod_2_64(n[0]).wrapping_neg();
+        let n_prime = Zeroizing::new(inv_mod_2_64(n[0]).wrapping_neg());
 
         let mut m = BoxedMontModulus {
             n,
             n_prime,
-            r2: vec![0 as Limb; limbs],
+            r2: Limbs::zeroed(limbs),
             limbs,
             #[cfg(target_arch = "x86_64")]
             ifma: None,
@@ -198,10 +215,9 @@ impl BoxedMontModulus {
             let bits = 64 * limbs - top;
             m.ifma = IfmaModulus::new(isa, &m.n, bits, |e| {
                 // 2^e mod n through the portable Horner reduction.
-                let mut x = vec![0 as Limb; e / 64 + 1];
+                let mut x = Limbs::zeroed(e / 64 + 1);
                 x[e / 64] = 1 << (e % 64);
-                let r = m.reduce(&BoxedUint::from_limbs(x));
-                r.as_limbs().to_vec()
+                m.reduce(&BoxedUint { limbs: x }).limbs
             });
         }
         m
@@ -212,7 +228,7 @@ impl BoxedMontModulus {
     /// inspect the significant width of a secret base.
     fn power_base<'a>(&self, base: &'a BoxedUint) -> LimbsAt<'a> {
         if base.limbs() > self.limbs {
-            LimbsAt::Owned(self.reduce(base))
+            LimbsAt::Owned(self.reduce(base).limbs)
         } else {
             base.limbs_at(self.limbs)
         }
@@ -237,32 +253,28 @@ impl BoxedMontModulus {
     /// bit length of `n`, both public by the width convention documented at
     /// [`BoxedUint::significant_limbs`]. Every doubling and squaring is the
     /// masked-select arithmetic used everywhere else.
-    fn compute_r2(&self) -> Vec<Limb> {
+    fn compute_r2(&self) -> Limbs {
         let l = self.limbs;
         // The bit length of a modulus is public, an RSA prime's included (see
         // `BoxedUint::public_bit_len`); declassified, like the limb count, so
         // the doubling count may depend on it.
         let top = crate::ct::declassify(self.n[l - 1].leading_zeros()) as usize;
         let bits = 64 * l - top;
-        let mut x = vec![0 as Limb; l];
+        let mut x = Limbs::zeroed(l);
         if bits == 1 {
             // R² mod 1 = 0. Doubling requires a reduced starting value.
             return x;
         }
         x[(bits - 1) / 64] = 1 << ((bits - 1) % 64);
-        let mut tmp = vec![0 as Limb; 2 * l];
+        let mut tmp = Limbs::zeroed(2 * l);
         for _ in 0..(64 * l - bits + 1 + l) {
             self.double_in_place(&mut x, &mut tmp);
         }
-        let mut out = vec![0 as Limb; l];
+        let mut out = Limbs::zeroed(l);
         for _ in 0..6 {
             self.mont_sqr_to(&x, &mut tmp, &mut out);
             core::mem::swap(&mut x, &mut out);
         }
-        // The intermediates are powers of two mod `n` - functions of the
-        // (possibly secret) modulus - so scrub them like the CIOS scratch.
-        zeroize_limbs(&mut tmp);
-        zeroize_limbs(&mut out);
         x
     }
 
@@ -308,7 +320,7 @@ impl BoxedMontModulus {
     /// anything.
     #[inline]
     fn mont_mul_to(&self, a: &[Limb], b: &[Limb], t: &mut [Limb], out: &mut [Limb]) {
-        mont_mul_kernel(&self.n, self.n_prime, a, b, t, out);
+        mont_mul_kernel(&self.n, *self.n_prime, a, b, t, out);
     }
 
     /// Montgomery squaring of a `limbs`-wide value into `out`, with
@@ -321,44 +333,48 @@ impl BoxedMontModulus {
     /// step. `t` must not alias anything.
     #[inline]
     fn mont_sqr_to(&self, a: &[Limb], t: &mut [Limb], out: &mut [Limb]) {
-        mont_sqr_kernel(&self.n, self.n_prime, a, t, out);
+        mont_sqr_kernel(&self.n, *self.n_prime, a, t, out);
     }
 
     /// CIOS Montgomery multiplication of two `limbs`-wide values.
-    fn mont_mul_limbs(&self, a: &[Limb], b: &[Limb]) -> Vec<Limb> {
-        let mut t = vec![0 as Limb; self.limbs];
-        let mut out = vec![0 as Limb; self.limbs];
+    fn mont_mul_limbs(&self, a: &[Limb], b: &[Limb]) -> Limbs {
+        let mut t = Limbs::zeroed(self.limbs);
+        let mut out = Limbs::zeroed(self.limbs);
         self.mont_mul_to(a, b, &mut t, &mut out);
-        // Scrub the secret-dependent CIOS scratch before it drops.
-        zeroize_limbs(&mut t);
         out
     }
 
-    fn to_mont_limbs(&self, x: &[Limb]) -> Vec<Limb> {
+    fn to_mont_limbs(&self, x: &[Limb]) -> Limbs {
         self.mont_mul_limbs(x, &self.r2)
     }
 
-    fn demont_limbs(&self, x: &[Limb]) -> Vec<Limb> {
-        let mut one = vec![0 as Limb; self.limbs];
+    fn demont_limbs(&self, x: &[Limb]) -> Limbs {
+        let mut one = Limbs::zeroed(self.limbs);
         one[0] = 1;
         self.mont_mul_limbs(x, &one)
     }
 
     /// Converts a plain value `< n` into the Montgomery domain.
     pub(crate) fn to_mont(&self, x: &BoxedUint) -> BoxedUint {
-        BoxedUint::from_limbs(self.to_mont_limbs(&x.limbs_at(self.limbs)))
+        BoxedUint {
+            limbs: self.to_mont_limbs(&x.limbs_at(self.limbs)),
+        }
     }
 
     #[cfg(test)]
     /// Converts a Montgomery-domain value back to a plain value.
     pub(crate) fn demont(&self, x: &BoxedUint) -> BoxedUint {
-        BoxedUint::from_limbs(self.demont_limbs(&x.limbs_at(self.limbs)))
+        BoxedUint {
+            limbs: self.demont_limbs(&x.limbs_at(self.limbs)),
+        }
     }
 
     /// Montgomery-domain multiply: given `a, b` in Montgomery form, returns
     /// `a·b` in Montgomery form (a single CIOS reduction).
     pub(crate) fn mont_mul(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint {
-        BoxedUint::from_limbs(self.mont_mul_limbs(&a.limbs_at(self.limbs), &b.limbs_at(self.limbs)))
+        BoxedUint {
+            limbs: self.mont_mul_limbs(&a.limbs_at(self.limbs), &b.limbs_at(self.limbs)),
+        }
     }
 
     /// Reduces `x` (of any width) modulo `n` - the result is `limbs` wide.
@@ -380,10 +396,10 @@ impl BoxedMontModulus {
         let l = self.limbs;
         let xl = x.as_limbs();
         let chunks = xl.len().div_ceil(l);
-        let mut t = vec![0 as Limb; l];
-        let mut acc = vec![0 as Limb; l];
-        let mut c = vec![0 as Limb; l];
-        let mut cm = vec![0 as Limb; l];
+        let mut t = Limbs::zeroed(l);
+        let mut acc = Limbs::zeroed(l);
+        let mut c = Limbs::zeroed(l);
+        let mut cm = Limbs::zeroed(l);
         for i in (0..chunks).rev() {
             for (j, cj) in c.iter_mut().enumerate() {
                 *cj = xl.get(i * l + j).copied().unwrap_or(0);
@@ -401,29 +417,25 @@ impl BoxedMontModulus {
         cm.fill(0);
         cm[0] = 1;
         self.mont_mul_to(&acc, &cm, &mut t, &mut c);
-        zeroize_limbs(&mut t);
-        zeroize_limbs(&mut acc);
-        zeroize_limbs(&mut cm);
-        BoxedUint::from_limbs(c)
+        BoxedUint { limbs: c }
     }
 
     /// Montgomery-domain squaring: given `a` in Montgomery form, returns `a²`
     /// in Montgomery form - [`mont_mul`](Self::mont_mul)`(a, a)` with the
     /// dedicated squaring's roughly halved multiply count.
     pub(crate) fn mont_sqr(&self, a: &BoxedUint) -> BoxedUint {
-        let mut t = vec![0 as Limb; 2 * self.limbs];
-        let mut out = vec![0 as Limb; self.limbs];
+        let mut t = Limbs::zeroed(2 * self.limbs);
+        let mut out = Limbs::zeroed(self.limbs);
         self.mont_sqr_to(&a.limbs_at(self.limbs), &mut t, &mut out);
-        zeroize_limbs(&mut t);
-        BoxedUint::from_limbs(out)
+        BoxedUint { limbs: out }
     }
 
     /// Returns `(a * b) mod n` for `a, b < n`.
     pub(crate) fn mul_mod(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint {
-        // `t = a·b·R⁻¹` is as secret as the operands: wipe it on drop.
-        let t =
-            Zeroizing::new(self.mont_mul_limbs(&a.limbs_at(self.limbs), &b.limbs_at(self.limbs)));
-        BoxedUint::from_limbs(self.mont_mul_limbs(&t, &self.r2))
+        let t = self.mont_mul_limbs(&a.limbs_at(self.limbs), &b.limbs_at(self.limbs));
+        BoxedUint {
+            limbs: self.mont_mul_limbs(&t, &self.r2),
+        }
     }
 
     /// Computes `base^exp mod n` in constant time (fixed-window
@@ -474,36 +486,30 @@ impl BoxedMontModulus {
     ) -> BoxedUint {
         #[cfg(target_arch = "x86_64")]
         if let Some(im) = &self.ifma {
-            let mut out = vec![0; self.limbs];
+            let mut out = Limbs::zeroed(self.limbs);
             let job = Job::Pow {
                 base: &self.power_base(base),
                 exp: exp.as_limbs(),
                 bits,
             };
             ifma::run([im], [job], [&mut out]);
-            return BoxedUint::from_limbs(out);
+            return BoxedUint { limbs: out };
         }
         self.pow_bits_portable(base, exp, bits)
     }
 
-    /// The portable (64-bit-limb CIOS) body of [`pow_bits`](Self::pow_bits).
-    fn pow_bits_portable(&self, base: &BoxedUint, exp: &BoxedUint, bits: usize) -> BoxedUint {
+    /// The first sixteen powers of `base`, which is in Montgomery form and below `n`.
+    /// So are they, the first of them the one of that form.
+    pub(crate) fn powers(&self, base: &BoxedUint) -> PowerTable {
         let l = self.limbs;
-        // Flat 16-entry table, entry i at `table[i*l..(i+1)*l]`: base^i in
-        // Montgomery form (entry 0 is R mod n, the Montgomery 1).
-        let mut table = vec![0 as Limb; 16 * l];
-        let mut t = vec![0 as Limb; l];
-        let mut one = vec![0 as Limb; l];
+        let mut table = PowerTable::zeroed(l);
+        let mut t = Limbs::zeroed(l);
+        let mut one = Limbs::zeroed(l);
         one[0] = 1;
-        self.mont_mul_to(&one, &self.r2, &mut t, &mut table[..l]);
-        self.mont_mul_to(
-            &self.power_base(base),
-            &self.r2,
-            &mut t,
-            &mut table[l..2 * l],
-        );
-        for i in 2..16 {
-            let (done, rest) = table.split_at_mut(i * l);
+        self.mont_mul_to(&one, &self.r2, &mut t, &mut table.entries[..l]);
+        table.entries[l..2 * l].copy_from_slice(&base.limbs_at(l));
+        for i in 2..PowerTable::LEN {
+            let (done, rest) = table.entries.split_at_mut(i * l);
             self.mont_mul_to(
                 &done[(i - 1) * l..],
                 &done[l..2 * l],
@@ -511,12 +517,22 @@ impl BoxedMontModulus {
                 &mut rest[..l],
             );
         }
+        table
+    }
+
+    /// `base` of any width in Montgomery form.
+    fn power_base_to_mont(&self, base: &BoxedUint) -> BoxedUint {
+        BoxedUint {
+            limbs: self.to_mont_limbs(&self.power_base(base)),
+        }
+    }
+
+    /// The portable (64-bit-limb CIOS) body of [`pow_bits`](Self::pow_bits).
+    fn pow_bits_portable(&self, base: &BoxedUint, exp: &BoxedUint, bits: usize) -> BoxedUint {
+        let table = self.powers(&self.power_base_to_mont(base));
         let exp = exp.as_limbs();
         let windows = bits.div_ceil(4).max(1);
-        let result = self.window_ladder(&table, windows, 4, |w| window(exp, 4 * w, 4, bits));
-        zeroize_limbs(&mut table);
-        zeroize_limbs(&mut t);
-        result
+        self.window_ladder(&table, windows, 4, |w| window(exp, 4 * w, 4, bits))
     }
 
     /// Computes `a^x · b^y mod n` in constant time, for secret `x, y` below
@@ -540,7 +556,7 @@ impl BoxedMontModulus {
     ) -> BoxedUint {
         #[cfg(target_arch = "x86_64")]
         if let Some(im) = &self.ifma {
-            let mut out = vec![0; self.limbs];
+            let mut out = Limbs::zeroed(self.limbs);
             let job = Job::Pow2 {
                 a: &self.power_base(a),
                 x: x.as_limbs(),
@@ -549,7 +565,7 @@ impl BoxedMontModulus {
                 bits,
             };
             ifma::run([im], [job], [&mut out]);
-            return BoxedUint::from_limbs(out);
+            return BoxedUint { limbs: out };
         }
         self.pow2_bits_portable(a, x, b, y, bits)
     }
@@ -564,11 +580,11 @@ impl BoxedMontModulus {
         bits: usize,
     ) -> BoxedUint {
         let l = self.limbs;
-        // Flat table, entry i + 4j = a^i · b^j (Montgomery form) at
-        // `table[(i + 4j)*l..]`.
-        let mut table = vec![0 as Limb; 16 * l];
-        let mut t = vec![0 as Limb; l];
-        let mut one = vec![0 as Limb; l];
+        // Entry i + 4j = a^i · b^j, in Montgomery form.
+        let mut joint = PowerTable::zeroed(l);
+        let table = &mut joint.entries;
+        let mut t = Limbs::zeroed(l);
+        let mut one = Limbs::zeroed(l);
         one[0] = 1;
         self.mont_mul_to(&one, &self.r2, &mut t, &mut table[..l]);
         self.mont_mul_to(&self.power_base(a), &self.r2, &mut t, &mut table[l..2 * l]);
@@ -606,28 +622,21 @@ impl BoxedMontModulus {
         }
         let (x, y) = (x.as_limbs(), y.as_limbs());
         let windows = bits.div_ceil(2).max(1);
-        let result = self.window_ladder(&table, windows, 2, |w| {
+        self.window_ladder(&joint, windows, 2, |w| {
             window(x, 2 * w, 2, bits) | (window(y, 2 * w, 2, bits) << 2)
-        });
-        zeroize_limbs(&mut table);
-        zeroize_limbs(&mut t);
-        result
+        })
     }
 
     /// The shared fixed-window ladder: `windows` windows of `width` bits,
     /// most significant first, where `digit(w)` is the (secret) table index
-    /// of window `w`. `table` is flat, `limbs` limbs per entry. The
-    /// accumulator starts at the top window's entry (saving the squarings
-    /// of 1); each later window squares `width` times and multiplies by its
-    /// entry. Entries are gathered by a full masked scan of `table` - the
-    /// index comparison goes through `ct_eq` (branch-free by construction)
-    /// rather than a `==` the compiler may lower to a branch on the secret,
-    /// one opaque mask per entry OR-accumulated across its limbs - and
-    /// every multiply is unconditional, so the operation sequence depends
-    /// only on `windows` and `width`.
+    /// of window `w`. The accumulator starts at the top window's entry (saving
+    /// the squarings of 1); each later window squares `width` times and
+    /// multiplies by its entry. Entries are taken by the full masked scan of
+    /// [`PowerTable::gather_into`], and every multiply is unconditional, so the
+    /// operation sequence depends only on `windows` and `width`.
     fn window_ladder(
         &self,
-        table: &[Limb],
+        table: &PowerTable,
         windows: usize,
         width: usize,
         digit: impl Fn(usize) -> usize,
@@ -635,41 +644,26 @@ impl BoxedMontModulus {
         let l = self.limbs;
         // Reused scratch: accumulator `t` (sized 2·limbs for the squaring's
         // full product; `mont_mul_to` uses its low half), ping-pong output
-        // `nxt`, and the gather buffer `sel`. All hold base-derived secrets
-        // during the loop and are scrubbed at the end.
-        let mut t = vec![0 as Limb; 2 * l];
-        let mut nxt = vec![0 as Limb; l];
-        let mut sel = vec![0 as Limb; l];
-        let gather = |sel: &mut [Limb], idx: usize| {
-            sel.fill(0);
-            for (j, entry) in table.chunks_exact(l).enumerate() {
-                let mask = crate::ct::limb_mask(j.ct_eq(&idx));
-                for (s, e) in sel.iter_mut().zip(entry) {
-                    *s |= e & mask;
-                }
-            }
-        };
+        // `nxt`, and the gather buffer `sel`.
+        let mut t = Limbs::zeroed(2 * l);
+        let mut nxt = Limbs::zeroed(l);
+        let mut sel = Limbs::zeroed(l);
         let mut w = windows - 1;
-        let mut acc = vec![0 as Limb; l];
-        gather(&mut acc, digit(w));
+        let mut acc = Limbs::zeroed(l);
+        table.gather_into(digit(w), &mut acc);
         while w > 0 {
             w -= 1;
             for _ in 0..width {
                 self.mont_sqr_to(&acc, &mut t, &mut nxt);
                 core::mem::swap(&mut acc, &mut nxt);
             }
-            gather(&mut sel, digit(w));
+            table.gather_into(digit(w), &mut sel);
             self.mont_mul_to(&acc, &sel, &mut t, &mut nxt);
             core::mem::swap(&mut acc, &mut nxt);
         }
-        // Construct the result first (a fresh Vec from `demont_limbs`), then
-        // scrub the accumulator and scratch.
-        let result = BoxedUint::from_limbs(self.demont_limbs(&acc));
-        zeroize_limbs(&mut acc);
-        zeroize_limbs(&mut t);
-        zeroize_limbs(&mut nxt);
-        zeroize_limbs(&mut sel);
-        result
+        BoxedUint {
+            limbs: self.demont_limbs(&acc),
+        }
     }
 
     /// Computes `base^exp mod n` for a **public** exponent, sized to the
@@ -697,10 +691,10 @@ impl BoxedMontModulus {
         {
             let l = self.limbs;
             let b = self.power_base(base);
-            let mut out = vec![0 as Limb; l];
+            let mut out = Limbs::zeroed(l);
             let e = exp.as_limbs().first().copied().unwrap_or(0);
             ifma::pow_public_u64(im, &b, e, &mut out);
-            return BoxedUint::from_limbs(out);
+            return BoxedUint { limbs: out };
         }
         self.pow_public_portable(base, exp)
     }
@@ -711,37 +705,33 @@ impl BoxedMontModulus {
         let bits = exp.bit_len();
         if bits == 0 {
             // base^0 = 1.
-            let mut one = vec![0 as Limb; l];
+            let mut one = Limbs::zeroed(l);
             one[0] = 1;
-            return BoxedUint::from_limbs(self.demont_limbs(&self.to_mont_limbs(&one)));
+            return BoxedUint {
+                limbs: self.demont_limbs(&self.to_mont_limbs(&one)),
+            };
         }
         let exp = exp.as_limbs();
         let bit = |i: usize| (exp[i / 64] >> (i % 64)) & 1 == 1;
-        let mut base_m = self.to_mont_limbs(&self.power_base(base));
-        let mut t = vec![0 as Limb; 2 * l];
-        let mut nxt = vec![0 as Limb; l];
-        let mut table: Vec<Vec<Limb>> = Vec::new();
+        let base_m = self.power_base_to_mont(base);
+        let mut t = Limbs::zeroed(2 * l);
+        let mut nxt = Limbs::zeroed(l);
         let mut acc;
         if bits <= 64 {
-            acc = base_m.clone();
+            acc = base_m.limbs.clone();
             for i in (0..bits - 1).rev() {
                 self.mont_sqr_to(&acc, &mut t, &mut nxt);
                 core::mem::swap(&mut acc, &mut nxt);
                 if bit(i) {
-                    self.mont_mul_to(&acc, &base_m, &mut t, &mut nxt);
+                    self.mont_mul_to(&acc, &base_m.limbs, &mut t, &mut nxt);
                     core::mem::swap(&mut acc, &mut nxt);
                 }
             }
         } else {
-            // table[i] = base^i for i in 1..16 (index 0 is never read).
-            table.push(Vec::new());
-            table.push(base_m.clone());
-            for i in 2..16 {
-                table.push(self.mont_mul_limbs(&table[i - 1], &table[1]));
-            }
+            let table = self.powers(&base_m);
             let digit = |w: usize| ((exp[w / 16] >> (4 * (w % 16))) & 0xf) as usize;
             let mut w = (bits - 1) / 4;
-            acc = table[digit(w)].clone(); // the top window is nonzero
+            acc = Limbs::copied(table.entry(digit(w))); // the top window is nonzero
             while w > 0 {
                 w -= 1;
                 for _ in 0..4 {
@@ -750,22 +740,14 @@ impl BoxedMontModulus {
                 }
                 let d = digit(w);
                 if d != 0 {
-                    self.mont_mul_to(&acc, &table[d], &mut t, &mut nxt);
+                    self.mont_mul_to(&acc, table.entry(d), &mut t, &mut nxt);
                     core::mem::swap(&mut acc, &mut nxt);
                 }
             }
         }
-        // `acc` and the table still hold base-derived values even though the
-        // exponent is public.
-        let result = BoxedUint::from_limbs(self.demont_limbs(&acc));
-        zeroize_limbs(&mut base_m);
-        zeroize_limbs(&mut acc);
-        zeroize_limbs(&mut t);
-        zeroize_limbs(&mut nxt);
-        for entry in &mut table {
-            zeroize_limbs(entry);
+        BoxedUint {
+            limbs: self.demont_limbs(&acc),
         }
-        result
     }
 
     /// Two independent constant-time exponentiations, `base_a^exp_a mod a`
@@ -786,8 +768,8 @@ impl BoxedMontModulus {
         if let (Some(ia), Some(ib)) = (&ma.ifma, &mb.ifma)
             && ia.pairs_with(ib)
         {
-            let mut oa = vec![0 as Limb; ma.limbs];
-            let mut ob = vec![0 as Limb; mb.limbs];
+            let mut oa = Limbs::zeroed(ma.limbs);
+            let mut ob = Limbs::zeroed(mb.limbs);
             ifma::run(
                 [ia, ib],
                 [
@@ -804,7 +786,7 @@ impl BoxedMontModulus {
                 ],
                 [&mut oa, &mut ob],
             );
-            return (BoxedUint::from_limbs(oa), BoxedUint::from_limbs(ob));
+            return (BoxedUint { limbs: oa }, BoxedUint { limbs: ob });
         }
         (
             ma.pow_bits(base_a, SecretExponent(exp_a), bits),
@@ -826,8 +808,8 @@ impl BoxedMontModulus {
         if let (Some(ia), Some(ib)) = (&ma.ifma, &mb.ifma)
             && ia.pairs_with(ib)
         {
-            let mut oa = vec![0 as Limb; ma.limbs];
-            let mut ob = vec![0 as Limb; mb.limbs];
+            let mut oa = Limbs::zeroed(ma.limbs);
+            let mut ob = Limbs::zeroed(mb.limbs);
             ifma::run(
                 [ia, ib],
                 [
@@ -848,7 +830,7 @@ impl BoxedMontModulus {
                 ],
                 [&mut oa, &mut ob],
             );
-            return (BoxedUint::from_limbs(oa), BoxedUint::from_limbs(ob));
+            return (BoxedUint { limbs: oa }, BoxedUint { limbs: ob });
         }
         (
             ma.pow2_bits(a1, SecretExponent(x1), b1, SecretExponent(y1), bits),
@@ -859,21 +841,17 @@ impl BoxedMontModulus {
     #[cfg(test)]
     /// Returns `(a + b) mod n` for residues below `n`.
     pub(crate) fn add_mod(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint {
-        BoxedUint::from_limbs(add_mod_limbs(
-            &self.n,
-            &a.limbs_at(self.limbs),
-            &b.limbs_at(self.limbs),
-        ))
+        BoxedUint {
+            limbs: add_mod_limbs(&self.n, &a.limbs_at(self.limbs), &b.limbs_at(self.limbs)),
+        }
     }
 
     /// Returns `(a - b) mod n` for residues below `n`, as the CRT has them. One
     /// conditional addition of `n` suffices to correct a borrow.
     pub(crate) fn sub_residues(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint {
-        BoxedUint::from_limbs(sub_mod_limbs(
-            &self.n,
-            &a.limbs_at(self.limbs),
-            &b.limbs_at(self.limbs),
-        ))
+        BoxedUint {
+            limbs: sub_mod_limbs(&self.n, &a.limbs_at(self.limbs), &b.limbs_at(self.limbs)),
+        }
     }
 }
 
@@ -881,6 +859,8 @@ impl BoxedMontModulus {
 mod tests {
     use super::*;
     use crate::bignum::{MontModulus, Uint};
+    use alloc::vec;
+    use alloc::vec::Vec;
 
     /// The modulus is a secret whenever it is an RSA prime factor (the CRT
     /// path builds one context per prime), so `Debug` must not print the
@@ -904,7 +884,7 @@ mod tests {
         let one = BoxedUint::from_u64(1);
         let m = BoxedMontModulus::new(&one);
         let z = BoxedUint::zero(1);
-        assert_eq!(m.r2, [0]);
+        assert_eq!(*m.r2, [0]);
         assert_eq!(m.reduce(&one), z);
         assert_eq!(m.pow(&z, SecretExponent(&z)), z);
         assert_eq!(m.pow_public(&z, PublicExponent(&z)), z);
@@ -1139,9 +1119,9 @@ mod tests {
                 let mut out_mul = vec![0 as Limb; limbs];
                 let mut out_sqr = vec![0 as Limb; limbs];
                 for v in &values {
-                    let a = v.limbs_resized(limbs);
-                    m.mont_mul_to(&a, &a, &mut t_mul, &mut out_mul);
-                    m.mont_sqr_to(&a, &mut t_sqr, &mut out_sqr);
+                    let a = &v.limbs_resized(limbs)[..];
+                    m.mont_mul_to(a, a, &mut t_mul, &mut out_mul);
+                    m.mont_sqr_to(a, &mut t_sqr, &mut out_sqr);
                     assert_eq!(out_sqr, out_mul, "limbs={limbs} a={a:x?}");
                 }
             }
@@ -1150,8 +1130,8 @@ mod tests {
 
     /// The textbook `R²` computation `compute_r2` replaced: `2·64·limbs`
     /// modular doublings of 1.
-    fn r2_by_doubling(n: &[Limb]) -> Vec<Limb> {
-        let mut r2 = vec![0 as Limb; n.len()];
+    fn r2_by_doubling(n: &[Limb]) -> Limbs {
+        let mut r2 = Limbs::zeroed(n.len());
         r2[0] = 1;
         for _ in 0..2 * 64 * n.len() {
             r2 = add_mod_limbs(n, &r2, &r2);
@@ -1165,7 +1145,7 @@ mod tests {
         let check = |n: BoxedUint| {
             let m = BoxedMontModulus::new(&n);
             let expected = r2_by_doubling(&n.limbs_resized(m.limbs()));
-            assert_eq!(m.r2, expected, "n={:x?}", n.as_limbs());
+            assert_eq!(*m.r2, *expected, "n={:x?}", n.as_limbs());
         };
         // Small and boundary moduli, including padded storage (the context
         // strips leading zero limbs).

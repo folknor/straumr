@@ -35,7 +35,9 @@ pub(crate) fn inv_mod_boxed(a: &BoxedUint, m: &BoxedUint) -> Option<BoxedUint> {
         // limbs. Without this, `mul` widens by `m.limbs()` and `add` by one
         // limb on every step, so `s` grows linearly with the iteration count
         // and the whole loop goes quadratic: ~35 ms for a 1024-bit inverse.
-        s = BoxedUint::from_limbs(new_s.limbs_resized(m.limbs()));
+        s = BoxedUint {
+            limbs: new_s.limbs_resized(m.limbs()),
+        };
         s_neg = new_neg;
     }
 

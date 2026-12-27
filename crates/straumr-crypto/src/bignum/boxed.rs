@@ -1,6 +1,6 @@
 //! Runtime-sized unsigned big integers (heap-backed).
 //!
-//! [`BoxedUint`] stores its limbs in a [`Vec`], so its width is chosen at
+//! [`BoxedUint`] stores its limbs on the heap, so its width is chosen at
 //! runtime rather than in the type. This is used where a value's size is only
 //! known at parse time - most importantly RSA public keys read from a
 //! certificate, whose modulus size varies. The fixed-size [`Uint`](super::Uint)
@@ -10,6 +10,7 @@
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
 )]
 
+use super::limbs::Limbs;
 use super::mul::mac;
 use super::uint::{LIMB_BITS, Limb, adc, sbb};
 use crate::ct::{Choice, ConstantTimeEq, ConstantTimeGreater, ConstantTimeLess};
@@ -21,8 +22,8 @@ use alloc::vec::Vec;
 
 /// `a + b + carry` over equal-length limb slices, returning `(sum, carry_out)`.
 /// Shared with [`super::boxed_montgomery`].
-pub(crate) fn adc_limbs(a: &[Limb], b: &[Limb], carry_in: Limb) -> (Vec<Limb>, Limb) {
-    let mut out = vec![0 as Limb; a.len()];
+pub(super) fn adc_limbs(a: &[Limb], b: &[Limb], carry_in: Limb) -> (Limbs, Limb) {
+    let mut out = Limbs::zeroed(a.len());
     let mut c = carry_in;
     for i in 0..a.len() {
         let (s, co) = adc(a[i], b[i], c);
@@ -34,8 +35,8 @@ pub(crate) fn adc_limbs(a: &[Limb], b: &[Limb], carry_in: Limb) -> (Vec<Limb>, L
 
 /// `a - b - borrow` over equal-length limb slices, returning `(diff, borrow_out)`.
 /// Shared with [`super::boxed_montgomery`].
-pub(crate) fn sbb_limbs(a: &[Limb], b: &[Limb], borrow_in: Limb) -> (Vec<Limb>, Limb) {
-    let mut out = vec![0 as Limb; a.len()];
+pub(super) fn sbb_limbs(a: &[Limb], b: &[Limb], borrow_in: Limb) -> (Limbs, Limb) {
+    let mut out = Limbs::zeroed(a.len());
     let mut bo = borrow_in;
     for i in 0..a.len() {
         let (d, b) = sbb(a[i], b[i], bo);
@@ -47,8 +48,8 @@ pub(crate) fn sbb_limbs(a: &[Limb], b: &[Limb], borrow_in: Limb) -> (Vec<Limb>, 
 
 /// Selects `a` if `choice` is true, else `b`, limb-by-limb (constant time).
 /// Shared with [`super::boxed_montgomery`].
-pub(crate) fn select_limbs(a: &[Limb], b: &[Limb], choice: Choice) -> Vec<Limb> {
-    let mut out = vec![0 as Limb; a.len()];
+pub(super) fn select_limbs(a: &[Limb], b: &[Limb], choice: Choice) -> Limbs {
+    let mut out = Limbs::zeroed(a.len());
     crate::ct::select_limbs_into(a, b, choice, &mut out);
     out
 }
@@ -111,7 +112,7 @@ fn long_divide(
 /// the number of bytes they were made from.
 #[derive(Clone)]
 pub struct BoxedUint {
-    pub(super) limbs: Vec<Limb>,
+    pub(super) limbs: Limbs,
 }
 
 impl core::fmt::Debug for BoxedUint {
@@ -127,26 +128,43 @@ impl BoxedUint {
     /// The value zero, occupying `limbs` limbs.
     pub(crate) fn zero(limbs: usize) -> Self {
         BoxedUint {
-            limbs: vec![0; limbs.max(1)],
+            limbs: Limbs::zeroed(limbs.max(1)),
         }
     }
 
     /// Creates a `BoxedUint` from a single 64-bit value.
     pub(crate) fn from_u64(v: u64) -> Self {
-        BoxedUint { limbs: vec![v] }
+        BoxedUint {
+            limbs: Limbs::copied(&[v]),
+        }
     }
 
-    /// Builds a value directly from little-endian limbs.
-    pub(crate) fn from_limbs(limbs: Vec<Limb>) -> Self {
+    /// A copy of little-endian limbs. An empty slice is zero.
+    pub(crate) fn from_slice(limbs: &[Limb]) -> Self {
         BoxedUint {
-            limbs: if limbs.is_empty() { vec![0] } else { limbs },
+            limbs: if limbs.is_empty() {
+                Limbs::zeroed(1)
+            } else {
+                Limbs::copied(limbs)
+            },
         }
+    }
+
+    /// [`from_slice`](Self::from_slice) of a `Vec`, which nobody wipes. So this is for
+    /// tests.
+    #[cfg(test)]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "for the numbers that tests spell out"
+    )]
+    pub(crate) fn from_limbs(limbs: Vec<Limb>) -> Self {
+        Self::from_slice(&limbs)
     }
 
     /// Interprets `bytes` as a big-endian integer.
     pub fn from_be_bytes(bytes: &[u8]) -> Self {
         let nlimbs = bytes.len().div_ceil(8).max(1);
-        let mut limbs = vec![0 as Limb; nlimbs];
+        let mut limbs = Limbs::zeroed(nlimbs);
         let mut end = bytes.len();
         let mut i = 0;
         while end > 0 {
@@ -225,19 +243,6 @@ impl BoxedUint {
         &self.limbs
     }
 
-    /// Best-effort wipe of the limb storage, for use in `Drop` impls that
-    /// hold secret material (e.g. RSA private exponents and prime factors,
-    /// EC private scalars). Uses [`crate::zeroize::Zeroize`]: volatile stores
-    /// plus a compiler fence, so LLVM may not elide them as dead stores.
-    ///
-    /// The limbs are wiped in place and the `Vec` keeps its length, unlike
-    /// `Vec::zeroize` (which also empties it) - a `BoxedUint` must stay a
-    /// valid zero of the same width.
-    #[inline]
-    pub(crate) fn zeroize(&mut self) {
-        crate::zeroize::Zeroize::zeroize(self.limbs.as_mut_slice());
-    }
-
     /// The bit length (most-significant set bit + 1); zero for zero. Not constant
     /// time.
     pub fn bit_len(&self) -> usize {
@@ -262,7 +267,7 @@ impl BoxedUint {
     /// Makes the value public, see [`crate::ct::declassify_mut`].
     #[inline(always)]
     pub(crate) fn declassify(&mut self) {
-        crate::ct::declassify_mut(self.limbs.as_mut_slice());
+        crate::ct::declassify_mut(&mut self.limbs[..]);
     }
 
     /// Whether the value is odd.
@@ -312,13 +317,13 @@ impl BoxedUint {
         if self.limbs.len() >= n {
             LimbsAt::Borrowed(&self.limbs[..n])
         } else {
-            LimbsAt::Owned(Self::from_limbs(self.limbs_resized(n)))
+            LimbsAt::Owned(self.limbs_resized(n))
         }
     }
 
     /// Returns the limbs padded or truncated to exactly `n` limbs.
-    pub(super) fn limbs_resized(&self, n: usize) -> Vec<Limb> {
-        let mut v = vec![0 as Limb; n];
+    pub(super) fn limbs_resized(&self, n: usize) -> Limbs {
+        let mut v = Limbs::zeroed(n);
         let copy = self.limbs.len().min(n);
         v[..copy].copy_from_slice(&self.limbs[..copy]);
         v
@@ -328,8 +333,8 @@ impl BoxedUint {
     /// operand; an underflow wraps modulo `2^(64·limbs)`).
     pub(crate) fn sub(&self, other: &BoxedUint) -> BoxedUint {
         let n = self.limbs.len().max(other.limbs.len());
-        let (diff, _borrow) = sbb_limbs(&self.limbs_at(n), &other.limbs_at(n), 0);
-        BoxedUint::from_limbs(diff)
+        let (limbs, _borrow) = sbb_limbs(&self.limbs_at(n), &other.limbs_at(n), 0);
+        BoxedUint { limbs }
     }
 
     /// Returns `self >> shift` (logical right shift by `shift` bits).
@@ -337,7 +342,7 @@ impl BoxedUint {
         let limb_shift = shift / LIMB_BITS;
         let bit_shift = shift % LIMB_BITS;
         let n = self.limbs.len();
-        let mut out = vec![0 as Limb; n];
+        let mut out = Limbs::zeroed(n);
         for (i, slot) in out.iter_mut().enumerate() {
             let src = i + limb_shift;
             if src < n {
@@ -348,7 +353,7 @@ impl BoxedUint {
                 *slot = val;
             }
         }
-        BoxedUint::from_limbs(out)
+        BoxedUint { limbs: out }
     }
 
     /// Reduces `self` modulo `modulus` via constant-time bitwise long division.
@@ -374,42 +379,36 @@ impl BoxedUint {
         );
         let m = modulus.significant_limbs();
         let n = modulus.limbs_at(m);
-        let mut r = vec![0 as Limb; m];
-        let mut scratch = vec![0 as Limb; m];
+        let mut r = Limbs::zeroed(m);
+        let mut scratch = Limbs::zeroed(m);
         long_divide(&self.limbs, &n, &mut r, &mut scratch, |_, _, _| {});
-        crate::zeroize::Zeroize::zeroize(scratch.as_mut_slice());
-        BoxedUint::from_limbs(r)
+        BoxedUint { limbs: r }
     }
 
     /// Wrapping addition `self + other`, widened by one limb so no carry is
     /// lost.
     pub(crate) fn add(&self, other: &BoxedUint) -> BoxedUint {
         let n = self.limbs.len().max(other.limbs.len());
-        // The result is sized `n + 1` up front and the operands are read in
-        // place (no `limbs_resized` copies): a `Vec` that has to grow for
-        // the carry limb moves its contents and frees the old buffer
-        // unwiped, and the operands here can be secret (the RSA private-op
-        // result in `raw_private_crt_blinded`, for one). With the capacity
-        // fixed from the start, nothing secret is ever left behind on the
-        // heap by this method.
-        let mut sum: Vec<Limb> = Vec::with_capacity(n + 1);
-        let cap = sum.capacity();
-        debug_assert!(cap > n);
+        let mut sum = Limbs::zeroed(n + 1);
         let mut c: Limb = 0;
         for i in 0..n {
             let a = self.limbs.get(i).copied().unwrap_or(0);
             let b = other.limbs.get(i).copied().unwrap_or(0);
-            let (s, co) = adc(a, b, c);
-            sum.push(s);
-            c = co;
+            (sum[i], c) = adc(a, b, c);
         }
-        sum.push(c);
-        debug_assert_eq!(
-            sum.capacity(),
-            cap,
-            "BoxedUint::add: the carry push must not reallocate"
-        );
-        BoxedUint::from_limbs(sum)
+        sum[n] = c;
+        BoxedUint { limbs: sum }
+    }
+
+    /// `self + v` in as many limbs as `self` has, and what is carried out of them. Goes
+    /// through all of them whatever the values are.
+    pub(crate) fn add_limb(&self, v: Limb) -> (BoxedUint, Limb) {
+        let mut limbs = self.limbs.clone();
+        let mut carry = v;
+        for limb in limbs.iter_mut() {
+            (*limb, carry) = adc(*limb, carry, 0);
+        }
+        (BoxedUint { limbs }, carry)
     }
 
     /// Widening multiply `self * other` (schoolbook).
@@ -418,7 +417,7 @@ impl BoxedUint {
         MULTIPLICATIONS.set(MULTIPLICATIONS.get() + 1);
         let a = &self.limbs;
         let b = &other.limbs;
-        let mut out = vec![0 as Limb; a.len() + b.len()];
+        let mut out = Limbs::zeroed(a.len() + b.len());
         for (i, &ai) in a.iter().enumerate() {
             let mut carry: Limb = 0;
             for (j, &bj) in b.iter().enumerate() {
@@ -428,7 +427,7 @@ impl BoxedUint {
             }
             out[i + b.len()] = out[i + b.len()].wrapping_add(carry);
         }
-        BoxedUint::from_limbs(out)
+        BoxedUint { limbs: out }
     }
 
     /// Whether `self < other` (not constant time).
@@ -453,16 +452,15 @@ impl BoxedUint {
         );
         let m = divisor.significant_limbs();
         let d = divisor.limbs_at(m);
-        let mut q = vec![0 as Limb; self.limbs.len()];
-        let mut r = vec![0 as Limb; m];
-        let mut scratch = vec![0 as Limb; m];
+        let mut q = Limbs::zeroed(self.limbs.len());
+        let mut r = Limbs::zeroed(m);
+        let mut scratch = Limbs::zeroed(m);
         // Each quotient bit lands at its own (public) position, so it is
         // OR-ed in place rather than shifting the whole quotient per bit.
         long_divide(&self.limbs, &d, &mut r, &mut scratch, |i, bit, ge| {
             q[i] |= (ge.unwrap_u8() as Limb) << bit;
         });
-        crate::zeroize::Zeroize::zeroize(scratch.as_mut_slice());
-        (BoxedUint::from_limbs(q), BoxedUint::from_limbs(r))
+        (BoxedUint { limbs: q }, BoxedUint { limbs: r })
     }
 
     /// Constant-time select: returns `a` if `choice` is true, else `b` (operands
@@ -471,7 +469,9 @@ impl BoxedUint {
     /// that trait requires `Copy`, so this is an inherent method.
     pub(crate) fn conditional_select(a: &Self, b: &Self, choice: Choice) -> Self {
         let n = a.limbs.len().max(b.limbs.len());
-        BoxedUint::from_limbs(select_limbs(&a.limbs_at(n), &b.limbs_at(n), choice))
+        BoxedUint {
+            limbs: select_limbs(&a.limbs_at(n), &b.limbs_at(n), choice),
+        }
     }
 }
 
@@ -483,7 +483,7 @@ impl BoxedUint {
         let below = self.ct_lt(modulus);
         let result = Self::conditional_select(self, &self.sub(modulus), below);
         // The one selected is below the modulus, so it fits its width.
-        Self::from_limbs(result.as_limbs()[..modulus.limbs()].to_vec())
+        Self::from_slice(&result.as_limbs()[..modulus.limbs()])
     }
 }
 
@@ -529,7 +529,7 @@ impl Eq for BoxedUint {}
 /// Read-only limbs at a requested width; see [`BoxedUint::limbs_at`].
 pub(super) enum LimbsAt<'a> {
     Borrowed(&'a [Limb]),
-    Owned(BoxedUint),
+    Owned(Limbs),
 }
 
 impl core::ops::Deref for LimbsAt<'_> {
@@ -538,26 +538,18 @@ impl core::ops::Deref for LimbsAt<'_> {
     fn deref(&self) -> &[Limb] {
         match self {
             LimbsAt::Borrowed(l) => l,
-            LimbsAt::Owned(v) => v.as_limbs(),
+            LimbsAt::Owned(l) => l,
         }
     }
 }
 
-// Best-effort zeroize on drop: every BoxedUint may carry secret material
-// (RSA `d`/`p`/`q`, ECDSA/ECDH scalars, blinding intermediates, ...) and the
-// limb Vec is returned to the allocator otherwise unchanged. The volatile
-// stores in `crate::zeroize` cannot be eliminated as dead stores.
-impl Drop for BoxedUint {
-    fn drop(&mut self) {
-        self.zeroize();
-    }
-}
-
+// Its `Limbs` see to it.
 impl crate::zeroize::ZeroizeOnDrop for BoxedUint {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn byte_roundtrip_and_properties() {
@@ -578,20 +570,6 @@ mod tests {
     }
 
     #[test]
-    fn zeroize_clears_all_limbs() {
-        // `zeroize` is used by `Drop` impls on secret-holding wrappers
-        // (e.g. `BoxedEcdsaPrivateKey`) to wipe the scalar in place
-        // before the backing `Vec` is freed.
-        let mut u = BoxedUint::from_be_bytes(&[0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe]);
-        assert!(!u.is_zero());
-        u.zeroize();
-        assert!(u.is_zero());
-        for &limb in u.as_limbs() {
-            assert_eq!(limb, 0);
-        }
-    }
-
-    #[test]
     fn equality_ignores_leading_zero_limbs() {
         let a = BoxedUint::from_limbs(vec![5]);
         let b = BoxedUint::from_limbs(vec![5, 0, 0]);
@@ -599,23 +577,30 @@ mod tests {
         assert_ne!(a, BoxedUint::from_limbs(vec![6]));
     }
 
-    /// `add` widens by exactly one limb and keeps the carry; the result
-    /// buffer is allocated at its final size so the carry limb never forces
-    /// a reallocation (which would leave the summands' limbs on the heap
-    /// unwiped - see the comment in `add`).
+    /// `add` widens by exactly one limb and keeps the carry.
     #[test]
-    fn add_widens_without_reallocating() {
+    fn add_widens_by_one_limb() {
         let a = BoxedUint::from_limbs(vec![Limb::MAX, Limb::MAX]);
         let b = BoxedUint::from_limbs(vec![1]);
         let s = a.add(&b);
-        assert_eq!(s.limbs, vec![0, 0, 1]);
-        assert_eq!(s.limbs.capacity(), 3);
+        assert_eq!(*s.limbs, [0, 0, 1]);
         let t = b.add(&a);
         assert_eq!(t, s);
         // No carry out: the top limb is zero but still present.
         let u = BoxedUint::from_u64(2).add(&BoxedUint::from_u64(3));
-        assert_eq!(u.limbs, vec![5, 0]);
-        assert_eq!(u.limbs.capacity(), 2);
+        assert_eq!(*u.limbs, [5, 0]);
+    }
+
+    #[test]
+    fn add_limb_keeps_the_width() {
+        for (limbs, v, sum, carried) in [
+            ([Limb::MAX, 7], 1, [0, 8], 0),
+            ([Limb::MAX, Limb::MAX], 2, [1, 0], 1),
+            ([3, 0], 4, [7, 0], 0),
+        ] {
+            let (got, carry) = BoxedUint::from_slice(&limbs).add_limb(v);
+            assert_eq!((got.as_limbs(), carry), (&sum[..], carried));
+        }
     }
 
     #[test]
@@ -633,13 +618,13 @@ mod tests {
         }
     }
 
-    /// The pre-optimization bit-serial `divrem` (fresh `Vec`s per bit, no
+    /// The pre-optimization bit-serial `divrem` (fresh buffers per bit, no
     /// preloaded prefix), kept as the differential oracle.
     fn divrem_oracle(x: &BoxedUint, divisor: &BoxedUint) -> (BoxedUint, BoxedUint) {
         let m = divisor.significant_limbs();
         let d = divisor.limbs_resized(m);
-        let mut q = vec![0 as Limb; x.limbs.len()];
-        let mut r = vec![0 as Limb; m];
+        let mut q = Limbs::zeroed(x.limbs.len());
+        let mut r = Limbs::zeroed(m);
         for i in (0..x.limbs.len()).rev() {
             for bit in (0..LIMB_BITS).rev() {
                 let (mut shifted, carry) = adc_limbs(&r, &r, 0);
@@ -652,7 +637,7 @@ mod tests {
                 q = q_shifted;
             }
         }
-        (BoxedUint::from_limbs(q), BoxedUint::from_limbs(r))
+        (BoxedUint { limbs: q }, BoxedUint { limbs: r })
     }
 
     use straumr_test_support::random::splitmix64;

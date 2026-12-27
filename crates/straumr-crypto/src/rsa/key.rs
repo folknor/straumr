@@ -19,6 +19,7 @@ use super::{Error, Pkcs1Digest, RsaPolicy};
 use crate::bignum::{BoxedMontModulus, BoxedUint, PublicExponent};
 use crate::ct::{ConstantTimeEq, ConstantTimeLess};
 use crate::rng::{CryptoRng, RngCore};
+use crate::zeroize::Zeroizing;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 /// A runtime-sized RSA public key.
@@ -61,9 +62,10 @@ pub struct BoxedRsaPublicKey {
 /// the CRT, and `RsaFault` is reported to diagnostics. Signing returns
 /// [`Error::InvalidKey`] if that fails too.
 pub struct BoxedRsaPrivateKey {
+    /// HMAC-SHA256 key (derived from `d`) for per-call blinding values.
+    pub(super) blinding_seed: Zeroizing<[u8; 32]>,
     /// The public half, `n`, `e`, `k` and the Montgomery context of `n`,
-    /// which the private operations work in too. Assembled once, so
-    /// [`public_key`](Self::public_key) is a copy.
+    /// which the private operations work in too.
     pub(super) public: BoxedRsaPublicKey,
     pub(super) d: BoxedUint,
     pub(super) p: BoxedUint,
@@ -77,8 +79,6 @@ pub struct BoxedRsaPrivateKey {
     /// per-extra-prime `(dᵢ, tᵢ)` of a multi-prime key). Boxed so the
     /// extra `BoxedUint`s don't bloat every `AnyPrivateKey`.
     pub(super) crt: alloc::boxed::Box<BoxedRsaCrt>,
-    /// HMAC-SHA256 key (derived from `d`) for per-call blinding values.
-    pub(super) blinding_seed: [u8; 32],
     /// Per-key operation counter, mixed into every blinder so that repeating a
     /// ciphertext does not repeat the blinded computation. `AtomicU32` (not
     /// `u64`) because some 32-bit targets (e.g. 32-bit PowerPC and MIPS)
@@ -101,11 +101,11 @@ impl Clone for BoxedRsaPrivateKey {
             other_primes: self.other_primes.clone(),
             phi_n_minus_1: self.phi_n_minus_1.clone(),
             crt: self.crt.clone(),
-            blinding_seed: self.blinding_seed,
+            blinding_seed: self.blinding_seed.clone(),
             blind_counter: AtomicU32::new(self.blind_counter.load(Ordering::Relaxed)),
             // An empty blinding cache: the clone's blinders diverge from
             // the original's through each operation's salt.
-            blind_cache: BlindingCache::new(self.public.mont.limbs()),
+            blind_cache: BlindingCache::new(),
         }
     }
 }
@@ -122,24 +122,7 @@ impl core::fmt::Debug for BoxedRsaPrivateKey {
     }
 }
 
-impl Drop for BoxedRsaPrivateKey {
-    fn drop(&mut self) {
-        // Best-effort wipe of every secret-bearing field. `n`, `e`, `mont`,
-        // and `k` are public; `d`, `p`, `q`, `phi_n_minus_1`, and the
-        // HMAC-SHA256 blinding seed all leak information about the secret
-        // key and must be cleared. The volatile stores inside
-        // `BoxedUint::zeroize` keep LLVM from eliding the writes.
-        self.d.zeroize();
-        self.p.zeroize();
-        self.q.zeroize();
-        for r in &mut self.other_primes {
-            r.zeroize();
-        }
-        self.phi_n_minus_1.zeroize();
-        crate::zeroize::Zeroize::zeroize(&mut self.blinding_seed);
-    }
-}
-
+// Each field with a secret in it wipes itself.
 impl crate::zeroize::ZeroizeOnDrop for BoxedRsaPrivateKey {}
 
 /// Check sizes on the borrowed DER before allocating either bignum.
@@ -470,7 +453,6 @@ impl BoxedRsaPrivateKey {
             )
         };
         let public = BoxedRsaPublicKey::from_checked_components(n, e);
-        let blind_cache = BlindingCache::new(public.mont.limbs());
         Ok(BoxedRsaPrivateKey {
             blinding_seed: blinding_seed(&d),
             public,
@@ -481,7 +463,7 @@ impl BoxedRsaPrivateKey {
             phi_n_minus_1,
             crt,
             blind_counter: AtomicU32::new(0),
-            blind_cache,
+            blind_cache: BlindingCache::new(),
         })
     }
 

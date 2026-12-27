@@ -280,21 +280,9 @@ impl BoxedEcdsaSignature {
     }
 }
 
-impl Drop for BoxedEcdsaPrivateKey {
-    fn drop(&mut self) {
-        // Best-effort wipe of the scalar `d` before its heap-backing `Vec`
-        // is freed. Mirrors the manual-wipe convention used elsewhere in
-        // the crate (e.g. `cipher/poly1305.rs`, `cipher/aes/mod.rs`).
-        self.d.zeroize();
-    }
-}
+impl crate::ZeroizeOnDrop for BoxedEcdsaPrivateKey {}
 
-impl Drop for BoxedEcdhPrivateKey {
-    fn drop(&mut self) {
-        // Best-effort wipe of the ECDH scalar `d`. See `BoxedEcdsaPrivateKey`.
-        self.d.zeroize();
-    }
-}
+impl crate::ZeroizeOnDrop for BoxedEcdhPrivateKey {}
 
 /// DER `Ecdsa-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }` - the form used
 /// by TLS and X.509.
@@ -571,14 +559,13 @@ impl BoxedEcdsaPrivateKey {
     }
 }
 
-/// The same scalar on the same curve, for key agreement. The ECDSA key is
-/// dropped (and wiped) after its scalar is copied.
+/// The same scalar on the same curve, for key agreement.
 #[cfg(test)]
 impl From<BoxedEcdsaPrivateKey> for BoxedEcdhPrivateKey {
     fn from(key: BoxedEcdsaPrivateKey) -> Self {
         BoxedEcdhPrivateKey {
             curve: key.curve,
-            d: key.d.clone(),
+            d: key.d,
         }
     }
 }

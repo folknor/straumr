@@ -9,6 +9,7 @@ use crate::bignum::BoxedUint;
 use crate::cpu::levels::at_every_level;
 use crate::hash::Sha256;
 use crate::memcheck::{HiddenRng, all_hidden, check, hidden, released};
+use crate::zeroize::Zeroizing;
 use alloc::vec::Vec;
 
 fn rng() -> HiddenRng<impl crate::rng::RngCore + crate::rng::CryptoRng> {
@@ -16,9 +17,9 @@ fn rng() -> HiddenRng<impl crate::rng::RngCore + crate::rng::CryptoRng> {
 }
 
 fn secret(value: &BoxedUint) -> BoxedUint {
-    let mut limbs = value.as_limbs().to_vec();
+    let mut limbs = Zeroizing::new(value.as_limbs().to_vec());
     crate::memcheck::hide(&mut limbs[..]);
-    BoxedUint::from_limbs(limbs)
+    BoxedUint::from_slice(&limbs)
 }
 
 fn is_secret(value: &BoxedUint) -> bool {
@@ -50,7 +51,7 @@ fn assert_derived(key: &BoxedRsaPrivateKey) {
     for other in &crt.others {
         assert!(is_secret(&other.d) && is_secret(&other.t));
     }
-    assert!(all_hidden(&key.blinding_seed));
+    assert!(all_hidden(&key.blinding_seed[..]));
 }
 
 fn sign(key: &BoxedRsaPrivateKey) {
@@ -99,7 +100,7 @@ fn the_other_private_operations() {
             assert!(is_secret(
                 &raw_private_full_width(&key, 1, &salt, &c).unwrap()
             ));
-            let _busy = key.blind_cache.try_lock().unwrap();
+            let _busy = key.blind_cache.hold();
             let m = raw_private_checked_boxed(&key, &c, &salt).unwrap();
             assert!(is_secret(&m));
         });

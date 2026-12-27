@@ -20,6 +20,7 @@ mod boxed_montgomery;
 #[cfg(target_arch = "x86_64")]
 mod ifma;
 pub(crate) mod inverse;
+mod limbs;
 mod montgomery;
 mod mul;
 pub(crate) mod prime;
@@ -29,9 +30,9 @@ pub(crate) mod test_support;
 mod uint;
 
 pub use boxed::BoxedUint;
-pub(crate) use boxed_montgomery::BoxedMontModulus;
 #[cfg(straumr_bench)]
 pub(crate) use boxed_montgomery::bench_kernel as montgomery_bench_kernel;
+pub(crate) use boxed_montgomery::{BoxedMontModulus, PowerTable};
 pub(crate) use montgomery::{MontModulus, inv_mod_2_64};
 pub(crate) use mul::mac;
 pub(crate) use uint::{LIMB_BITS, Limb, Uint, adc, sbb};
