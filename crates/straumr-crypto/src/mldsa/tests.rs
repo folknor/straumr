@@ -282,19 +282,33 @@ fn rfc9881_encodings() {
     }
 }
 
+struct OneDraw(Option<[u8; 32]>);
+impl CryptoRng for OneDraw {}
+impl RngCore for OneDraw {
+    fn try_fill_bytes(&mut self, out: &mut [u8]) -> Result<(), RngError> {
+        out.copy_from_slice(&self.0.take().expect("exactly one draw"));
+        Ok(())
+    }
+}
+
+#[test]
+fn a_signature_takes_one_draw() {
+    for set in SETS {
+        let key = PrivateKey::from_seed(set, &[42; 32]);
+        for rnd in [[0; 32], [1; 32]] {
+            let mut rng = OneDraw(Some(rnd));
+            let sig = key.try_sign(&mut rng, b"Message").unwrap();
+            assert!(rng.0.is_none());
+            assert_eq!(key.public_key().verify(b"Message", &sig), Ok(()));
+        }
+    }
+}
+
 #[test]
 fn openssl() {
     let Some(openssl) = straumr_test_support::test_peer("openssl") else {
         return;
     };
-    struct OneDraw(Option<[u8; 32]>);
-    impl CryptoRng for OneDraw {}
-    impl RngCore for OneDraw {
-        fn try_fill_bytes(&mut self, out: &mut [u8]) -> Result<(), RngError> {
-            out.copy_from_slice(&self.0.take().expect("exactly one draw"));
-            Ok(())
-        }
-    }
     let dir = Scratch::new("mldsa");
     let run = |args: &[&str]| {
         let output = openssl

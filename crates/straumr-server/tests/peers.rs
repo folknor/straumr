@@ -53,29 +53,28 @@ fn app() -> App {
     );
     app
 }
+/// Serves one connection, and gives the URL that echoes.
+fn echo_once() -> (thread::JoinHandle<()>, String) {
+    let (listener, addr) = socket();
+    let server = thread::spawn(move || {
+        let stream = Socket::new(listener.accept().unwrap().0).unwrap();
+        serve_connection(
+            stream,
+            &app(),
+            config(),
+            ContextInfo::default(),
+            EventSink::default(),
+        )
+        .unwrap();
+    });
+    (server, format!("http://{addr}/echo"))
+}
 #[test]
-fn curl_node() {
+fn curl_posts() {
     let Some(curl) = straumr_test_support::test_peer("curl") else {
         return;
     };
-    let Some(node) = straumr_test_support::test_peer("node") else {
-        return;
-    };
-    let (listener, addr) = socket();
-    let server = thread::spawn(move || {
-        for _ in 0..2 {
-            let stream = Socket::new(listener.accept().unwrap().0).unwrap();
-            serve_connection(
-                stream,
-                &app(),
-                config(),
-                ContextInfo::default(),
-                EventSink::default(),
-            )
-            .unwrap();
-        }
-    });
-    let url = format!("http://{addr}/echo");
+    let (server, url) = echo_once();
     let curl = curl
         .command()
         .args([
@@ -96,6 +95,14 @@ fn curl_node() {
         .unwrap();
     assert!(curl.status.success(), "{curl:?}");
     assert_eq!(curl.stdout, b"abc");
+    server.join().unwrap();
+}
+#[test]
+fn node_posts() {
+    let Some(node) = straumr_test_support::test_peer("node") else {
+        return;
+    };
+    let (server, url) = echo_once();
     let node = node
         .command()
         .args([

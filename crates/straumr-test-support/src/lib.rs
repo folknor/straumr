@@ -22,7 +22,7 @@ pub use peer::{Peer, accept_until};
 pub use wait::{eventually, guarded, patience, watched};
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -63,7 +63,7 @@ fn find(tool: &str) -> Option<PathBuf> {
 
 #[track_caller]
 pub fn require_path(tool: &str) -> PathBuf {
-    find(tool).unwrap_or_else(|| panic!("required host program {tool} is missing"))
+    find(tool).unwrap_or_else(|| panic!("{}", missing(tool)))
 }
 
 /// The oldest OpenSSL that every test can use: docs/test-environment.md says why.
@@ -83,20 +83,32 @@ impl HostProgram {
     }
 }
 
-/// Cross-platform tests skip a missing program on Windows alone. A program
-/// that is present but unusable still fails the test on every platform.
+/// Cross-platform tests skip a missing program on Windows alone, see [`lacking`]. A
+/// program that is there and does not work fails the test on every platform.
 #[track_caller]
 pub fn test_peer(tool: &str) -> Option<HostProgram> {
-    let path = if cfg!(windows) {
-        let Some(path) = find(tool) else {
-            skipped(format_args!("host program {tool} is missing"));
-            return None;
-        };
-        path
-    } else {
-        require_path(tool)
+    let Some(path) = find(tool) else {
+        lacking(missing(tool));
+        return None;
     };
     Some(checked_program(tool, path))
+}
+
+/// For what a cross-platform test needs of the host and does not find: a program, or a
+/// feature that some builds of the program are without. On Windows this says so and
+/// returns, and the test goes on without it. Everywhere else it fails the test, since
+/// nextest can hide what a test that passed had skipped.
+#[track_caller]
+pub fn lacking(what: impl std::fmt::Display) {
+    if cfg!(windows) {
+        skipped(what);
+    } else {
+        panic!("{what}");
+    }
+}
+
+fn missing(tool: &str) -> String {
+    format!("required host program {tool} is missing")
 }
 
 /// For platform-specific tests and benchmarks that require the program.
@@ -117,10 +129,17 @@ fn checked_program(tool: &str, path: PathBuf) -> HostProgram {
 }
 
 fn refuse_openssl(path: &Path) -> Option<String> {
-    let said = match Command::new(path).arg("version").output() {
-        Ok(output) => String::from_utf8_lossy(&output.stdout).trim().to_owned(),
-        Err(error) => return Some(format!("{} does not run: {error}", path.display())),
-    };
+    match Command::new(path).arg("version").output() {
+        Ok(output) => refuse_openssl_version(path, &output),
+        Err(error) => Some(format!("{} does not run: {error}", path.display())),
+    }
+}
+
+fn refuse_openssl_version(path: &Path, output: &Output) -> Option<String> {
+    if !output.status.success() {
+        return Some(format!("{} version fails: {output:?}", path.display()));
+    }
+    let said = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     let new_enough = openssl_version(&said).is_some_and(|version| version >= OPENSSL);
     (!new_enough).then(|| {
         let (major, minor) = OPENSSL;
@@ -154,6 +173,27 @@ fn an_openssl_is_judged_by_its_version_line() {
         assert_eq!(openssl_version(said), version, "{said}");
     }
     assert!((3, 5) < OPENSSL && (3, 10) > OPENSSL && (4, 0) > OPENSSL);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_openssl_that_fails_is_refused_whatever_it_says() {
+    use std::os::unix::process::ExitStatusExt;
+    for (status, usable) in [(0, true), (1 << 8, false), (6, false)] {
+        let output = Output {
+            status: std::process::ExitStatus::from_raw(status),
+            stdout: b"OpenSSL 3.6.0 1 Oct 2025".to_vec(),
+            stderr: Vec::new(),
+        };
+        let refused = refuse_openssl_version(Path::new("openssl"), &output);
+        assert_eq!(refused.is_none(), usable, "{refused:?}");
+    }
+}
+
+#[test]
+#[cfg_attr(not(windows), should_panic(expected = "a feature is missing"))]
+fn what_the_host_lacks_is_optional_only_on_windows() {
+    lacking("a feature is missing");
 }
 
 #[test]

@@ -1,9 +1,6 @@
 //! A proxy must remove hop-by-hop fields before forwarding a message
-//! (RFC 9110 section 7.6.1).
-#![cfg_attr(
-    feature = "client",
-    doc = "[`Request::forward_from`](crate::Request::forward_from) applies this rule."
-)]
+//! (RFC 9110 section 7.6.1). With the `client` feature,
+//! `Request::forward_from` applies this rule.
 //!
 //! A head's `Connection` options are read once into a sorted list, and each
 //! field is then looked up in it. Reading the options again for every field
@@ -146,11 +143,8 @@ impl<'a> RequestHead<'a> {
     ///
     /// Framing (`content-length`), `host`, and `proxy-authorization` are
     /// end-to-end by this rule and are kept unless `Connection` lists them.
-    /// A proxy rebuilds or drops them before forwarding the request.
-    #[cfg_attr(
-        feature = "client",
-        doc = "[`Request::forward_from`](crate::Request::forward_from) handles these fields."
-    )]
+    /// A proxy rebuilds or drops them before forwarding the request. With the
+    /// `client` feature, `Request::forward_from` does that.
     ///
     /// # Examples
     ///

@@ -312,16 +312,20 @@ fn interop_curl_and_node() {
     };
     // A curl without nghttp2 (the one Windows ships, for one) refuses
     // `--http2-prior-knowledge`; its `Features:` line says so up front.
-    let version = curl.command().arg("--version").output().unwrap();
-    let curl_h2 = String::from_utf8_lossy(&version.stdout)
-        .lines()
-        .any(|line| line.starts_with("Features:") && line.split_whitespace().any(|f| f == "HTTP2"));
+    let version = curl.command().args(["-q", "--version"]).output().unwrap();
+    assert!(version.status.success(), "{version:?}");
+    let said = String::from_utf8_lossy(&version.stdout);
+    let features = said.lines().find_map(|line| line.strip_prefix("Features:"));
+    let features = features.unwrap_or_else(|| panic!("no features: {version:?}"));
+    let curl_h2 = features
+        .split_whitespace()
+        .any(|feature| feature == "HTTP2");
     for (protocol, option) in [
         (Protocol::Http1, "--http1.1"),
         (Protocol::Http2, "--http2-prior-knowledge"),
     ] {
         if protocol == Protocol::Http2 && !curl_h2 {
-            straumr_test_support::skipped("curl has no HTTP/2 support");
+            straumr_test_support::lacking("curl has no HTTP/2 support");
             continue;
         }
         let peer = Peer::new(&node, protocol);
@@ -397,7 +401,7 @@ lines.on("close",()=>process.exit(0))
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        writeln!(child.stdin.as_mut().unwrap(),"{}",serde_json::json!({"h2":protocol == Protocol::Http2, "key":key.to_pkcs8_pem(),"cert":cert.to_pem()})).unwrap();
+        writeln!(child.stdin.as_mut().unwrap(),"{}",serde_json::json!({"h2":protocol == Protocol::Http2, "key":key.to_pkcs8_pem().as_str(),"cert":cert.to_pem()})).unwrap();
         let mut port = String::new();
         BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut port)

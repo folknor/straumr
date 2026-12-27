@@ -1,7 +1,8 @@
 # Test environment
 
 The all-feature gate on Unix requires OpenSSL 3.6 or later, curl, Node.js,
-gzip, zstd, and OpenSSH's ssh, sshd, ssh-keygen and sftp-server. OpenSSL 3.6 is
+gzip, zstd, and OpenSSH's ssh, sshd, ssh-keygen and sftp-server. The curl has to speak
+HTTP/2, which its `Features:` line says. OpenSSL 3.6 is
 the first whose `s_server` staples for a whole chain (`-status_all`). The test support
 crate refuses an older one, or another project's `openssl`. Node.js has to
 be 22.15 or later: `crates/straumr-ws/tests/node.rs` runs its built-in `WebSocket`, which
@@ -17,15 +18,21 @@ server directories. The SFTP tests need an ssh that marks messages with its
 process ID for login failure classification. See the version requirements in
 [straumr-sftp](../crates/straumr-sftp/README.md). Use `straumr_test_support::test_peer` for cross-platform
 interop tests. A missing program fails even an individual test on Unix. On Windows
-the helper prints `SKIPPED` and returns `None`. Nextest can hide that output for
+the helper prints `SKIPPED` and returns `None`. A curl without HTTP/2, like the one that
+comes with Windows, is treated in the same way, by `straumr_test_support::lacking`: it fails
+the test on Unix, and on Windows the HTTP/2 part is skipped. A program that is there and does
+not work fails the test everywhere. A test that goes without a program keeps the checks that
+do not need it. Nextest can hide the output of
 passing tests. Windows CI checks the programs separately before testing.
 The proxy tests need `::1` as well as `127.0.0.1` on the
 loopback interface, and on Linux a TLS test needs `127.0.0.2`.
 
 Where trust comes from files, no test of the gate needs installed roots: those that take
-some `SystemTrust` run again in a process of their own, whose installed root is checked in.
-`straumr_test_support::on_test_machine` does that, and the trust is that of
-`crates/straumr-tls/tests/support/trust.rs`. On Windows and macOS they ask the system.
+some `SystemTrust` bring the roots. Most run again in a process of their own, whose installed
+root is checked in. `straumr_test_support::on_test_machine` does that, and the trust is that of
+`crates/straumr-tls/tests/support/trust.rs`. The unit tests of `straumr-tls` can also hand that
+root to the verifier without a process, and the test of the shared proxy connector has a process
+whose bundle it makes, installs and removes. On Windows and macOS the tests ask the system.
 `brokkr test -p straumr-tls native_bundle` loads the roots of a Linux host. The gate
 leaves it out.
 

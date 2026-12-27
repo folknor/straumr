@@ -1465,9 +1465,8 @@ fn node_forward_and_curl_through_local_routes() {
     let Some(node) = straumr_test_support::test_peer("node") else {
         return;
     };
-    let Some(curl) = straumr_test_support::test_peer("curl") else {
-        return;
-    };
+    // Our client goes the same ways without it.
+    let curl = straumr_test_support::test_peer("curl");
     let mut node = node
         .command()
         .args([
@@ -1516,6 +1515,9 @@ process.stdin.on('end',()=>process.exit(0))
         };
         let r = c.send(Request::get(&url).unwrap()).unwrap();
         assert_eq!(r.text().unwrap(), "/test?q=1");
+        let Some(curl) = &curl else {
+            continue;
+        };
         let mut curl = curl.command();
         curl.args(["-q", "-fsS", "--noproxy", "", "--proxy", &route]);
         if tunnel && route.starts_with("http:") {
@@ -1531,7 +1533,8 @@ process.stdin.on('end',()=>process.exit(0))
     }
     drop(node.stdin.take());
     assert!(node.wait().unwrap().success());
-    assert_eq!(log.lock().unwrap().len(), 4);
+    let clients = 1 + usize::from(curl.is_some());
+    assert_eq!(log.lock().unwrap().len(), 2 * clients);
 }
 
 /// A 407 to a forwarded request can be had as it came. The login is judged as

@@ -203,9 +203,7 @@ fn openssl_mldsa() {
 }
 
 fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case: Case) {
-    let Some(openssl) = straumr_test_support::test_peer("openssl") else {
-        return;
-    };
+    let openssl = straumr_test_support::test_peer("openssl");
     use straumr_tls::tls::{AlertDescription, ClientAuth, Error, NamedGroup, Negotiated};
     eprintln!("{suite} {group} {scheme} {case:?}");
     let (key, cert, pem, roots) = support::identity(kind);
@@ -327,6 +325,16 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
         if server && no_group && openssl_groups != group {
             continue;
         }
+        let conn = if server {
+            Connection::server(ours.as_ref().unwrap())
+        } else {
+            Connection::client(&client()).unwrap()
+        };
+        assert_eq!(conn.extended_master_secret(), None);
+        // What is above needs no peer.
+        let Some(openssl) = &openssl else {
+            continue;
+        };
         // Against s_client we listen; s_server binds a port of its own.
         let listen = server.then(|| {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -418,12 +426,6 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
             );
             std::thread::sleep(Duration::from_millis(10));
         };
-        let conn = if server {
-            Connection::server(ours.as_ref().unwrap())
-        } else {
-            Connection::client(&client()).unwrap()
-        };
-        assert_eq!(conn.extended_master_secret(), None);
         if let Case::BadShare(damage) = case {
             let mut socket = socket;
             let mut conn = conn;

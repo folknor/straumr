@@ -142,14 +142,15 @@ fn pki_ps256_and_thumbprints() {
 /// values included, which our own reader computes anew.
 #[test]
 fn pki_openssl_accepts_generated_rsa_keys() {
-    let Some(openssl) = straumr_test_support::test_peer("openssl") else {
-        return;
-    };
+    let openssl = straumr_test_support::test_peer("openssl");
     use straumr_crypto::rsa::BoxedRsaPrivateKey;
     let scratch = straumr_test_support::Scratch::new("rsa-keygen");
     for bits in [2048, 2049, 3072] {
         let key = BoxedRsaPrivateKey::try_generate(bits, &mut OsRng).unwrap();
         assert_eq!(key.modulus().bit_len(), bits);
+        let Some(openssl) = &openssl else {
+            continue;
+        };
         fs::write(scratch.path().join("key.pem"), key.to_pkcs8_pem()).unwrap();
         let output = openssl
             .command()
@@ -239,9 +240,7 @@ impl Graph {
 
 #[test]
 fn pki_openssl_differential() {
-    let Some(openssl) = straumr_test_support::test_peer("openssl") else {
-        return;
-    };
+    let openssl = straumr_test_support::test_peer("openssl");
     let g = Graph::new();
     let scratch = straumr_test_support::Scratch::new("verify");
     let dir = scratch.path();
@@ -309,6 +308,19 @@ fn pki_openssl_differential() {
             false,
         ),
     ] {
+        assert_eq!(
+            CertificatePolicy::new(g.roots())
+                .verify_server_chain(
+                    &[leaf.to_der().to_vec(), inter.to_der().to_vec()],
+                    &ReferenceName::parse(name).unwrap(),
+                    &time
+                )
+                .is_ok(),
+            expected
+        );
+        let Some(openssl) = &openssl else {
+            continue;
+        };
         fs::write(dir.join("issuer.pem"), inter.to_pem()).unwrap();
         fs::write(dir.join("leaf.pem"), leaf.to_pem()).unwrap();
         let output = openssl
@@ -336,16 +348,6 @@ fn pki_openssl_differential() {
             expected,
             "{}",
             String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(
-            CertificatePolicy::new(g.roots())
-                .verify_server_chain(
-                    &[leaf.to_der().to_vec(), inter.to_der().to_vec()],
-                    &ReferenceName::parse(name).unwrap(),
-                    &time
-                )
-                .is_ok(),
-            expected
         );
     }
 }
