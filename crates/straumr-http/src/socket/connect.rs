@@ -15,16 +15,19 @@ pub enum DialError {
     /// This side failed: a socket could not be made or set up, a local policy
     /// forbade the connection, or a resource ran out. That is also said when
     /// several sockets in a row got a local port that was taken for this
-    /// address, or connected to themselves.
+    /// address, or connected to themselves. A name lookup that failed while this
+    /// host was seen to be out of descriptors or memory is here too, whatever the
+    /// resolver said of the name.
     Local(io::Error),
     /// No address can be used from this host, such as an IPv6 address on a
     /// host without IPv6, or the network is down. It says nothing about the
     /// peer. Linux reports an exhausted range of local ports in the same way,
     /// and nothing tells the two apart.
     NoRoute(io::Error),
-    /// The name did not resolve, or the peer or the path to it failed. The
-    /// standard library reports a resolver that ran out of memory or could not
-    /// answer for now as any other failed lookup, so those are here too.
+    /// The name did not resolve, or the peer or the path to it failed. On Unix the
+    /// standard library reports a resolver that could not answer for now as any
+    /// other failed lookup, so that is here too, and so is a shortage on this host
+    /// that the C library left no trace of.
     Unreachable(io::Error),
     /// The system gave up waiting for an answer, from an address or from the
     /// resolver, or a resolver of the caller's ran out of its own time. Whether there is anybody is not known, where a refusal says

@@ -140,10 +140,55 @@ impl Route {
     ///
     /// What counts is the request that the last layer passes on, so a layer can decode the
     /// content for the handler. The head has to describe the new body then, with the codings
-    /// that are left, if any. The limit of the route holds for what the layer reads and again
+    /// that are left, if any, and [`OwnedRequestHead::set_headers`](crate::OwnedRequestHead::set_headers)
+    /// makes it do that. The limit of the route holds for what the layer reads and again
     /// for the new body, but not for what is made in between: the layer has to bound its
     /// output while it makes it. An app
     /// that is given the request with [`App::call`](super::App::call) goes by its own routes.
+    ///
+    /// ```
+    /// use straumr_server::{BodyError, BodyLimit, FinalStatus, Method, web::{App, Request}};
+    ///
+    /// // Stands for a decoder. It fails if there would be more than `limit`.
+    /// fn decode(coded: &[u8], limit: usize) -> std::io::Result<Vec<u8>> {
+    ///     # let _ = (coded, limit);
+    ///     # Ok(b"plain".to_vec())
+    /// }
+    /// const LIMIT: BodyLimit = BodyLimit(1024);
+    ///
+    /// let mut app = App::default();
+    /// app.blocking_route(Method::PUT, "/", LIMIT, |req| {
+    ///     assert_eq!(req.head.view().content_length(), Some(5));
+    ///     assert_eq!(req.body.blocking().collect(LIMIT)?, b"plain");
+    ///     Ok::<_, BodyError>(FinalStatus::CREATED)
+    /// })
+    /// .sync_layer(|req, next| {
+    ///     let decoded = |mut req: Request| -> std::io::Result<Request> {
+    ///         let coded = req.body.blocking().collect(LIMIT)?;
+    ///         let plain = decode(&coded, 1024)?;
+    ///         req.head.set_headers(&[
+    ///             ("content-encoding", None),
+    ///             ("transfer-encoding", None),
+    ///             ("content-length", Some(plain.len().to_string().as_bytes())),
+    ///         ])?;
+    ///         req.body = plain.into();
+    ///         Ok(req)
+    ///     };
+    ///     if req.head.view().header("content-encoding") != Some(&b"gzip"[..]) {
+    ///         return next.run(req);
+    ///     }
+    ///     match decoded(req) {
+    ///         Ok(req) => next.run(req),
+    ///         Err(error) => error.into(),
+    ///     }
+    /// });
+    /// let request = Request::build(Method::PUT, "/")
+    ///     .header("host", "localhost")
+    ///     .header("content-encoding", "gzip")
+    ///     .body(&b"\x1f\x8b"[..])?;
+    /// assert_eq!(app.call_blocking(request).response().status(), 201);
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     pub fn any_content_coding(&mut self) -> &mut Self {
         self.any_coding = true;
         self

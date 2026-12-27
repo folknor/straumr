@@ -2,7 +2,7 @@
 //! text. They are written out and read by the scanner of the wire, so its rules
 //! and limits hold for them too.
 
-use super::scanner::{HeadKind, LineScan, Scan};
+use super::scanner::{Field, HeadKind, LineScan, Scan};
 use crate::{Limits, Output, PeerError, fields::check_field_parts, headers::FieldBlock};
 
 struct Bounded {
@@ -49,13 +49,19 @@ pub(crate) fn build<'f>(
     out.put(b"\r\n");
 
     let bytes = out.bytes;
+    let (fields, start_line) = scan(&bytes, limits)?;
+    Ok((FieldBlock { bytes, fields }, start_line))
+}
+
+/// The fields of a head that was put together here, and the length of its start line.
+pub(crate) fn scan(bytes: &[u8], limits: &Limits) -> Result<(Vec<Field>, usize), PeerError> {
     let mut lines = LineScan::new();
     let mut fields = Vec::new();
     // Whole, it ends in the only empty line there is. Cut off, it is longer than a
     // head may be, and the scanner never waits for more behind that.
-    match lines.advance(&bytes, limits, HeadKind::Head, &mut fields)? {
+    match lines.advance(bytes, limits, HeadKind::Head, &mut fields)? {
         Scan::Done(len) if len == bytes.len() => {}
         scan => unreachable!("{scan:?} in a head of {}", bytes.len()),
     }
-    Ok((FieldBlock { bytes, fields }, lines.start_line()))
+    Ok((fields, lines.start_line()))
 }

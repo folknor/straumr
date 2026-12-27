@@ -18,8 +18,8 @@ std::thread_local! {
     static COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// ASCII case-insensitive order, for the sorted option list.
-fn cmp_ignore_case(a: &[u8], b: &[u8]) -> Ordering {
+/// ASCII case-insensitive order, for a sorted list of names.
+pub(crate) fn cmp_ignore_case(a: &[u8], b: &[u8]) -> Ordering {
     #[cfg(all(test, feature = "client"))]
     COMPARISONS.with(|count| count.set(count.get() + 1));
     a.iter()

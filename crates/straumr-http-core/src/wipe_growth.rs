@@ -137,6 +137,25 @@ fn test_owned_head_wipe_zeroes_its_bytes_and_spare_capacity() {
         assert!(blocks[1].iter().all(|&b| b == 0));
     }
 
+    // One whose fields were changed: nobody can reach what it was before, nor what
+    // was refused.
+    let mut slots = [FieldSpan::default(); 8];
+    let Ok(Parsed::Complete { head, .. }) = parse_request_head(&wire, &Limits::new(), &mut slots)
+    else {
+        panic!("no head")
+    };
+    let mut head = head.view().to_owned();
+    let secret = Some(MARKER);
+    let blocks = released(|| {
+        head.set_headers(&[("x", secret)]).unwrap();
+        head.set_headers(&[("x", secret), ("host", None)])
+            .unwrap_err();
+        head.set_headers(&[("x", None), ("authorization", None)])
+            .unwrap();
+    });
+    assert_eq!(blocks.len(), 3);
+    assert!(blocks.iter().flatten().all(|&b| b == 0));
+
     // A head rebuilt from reused vectors: the longer head copied first is
     // left in the spare capacity, which the wipe zeroes too.
     let reused = || {

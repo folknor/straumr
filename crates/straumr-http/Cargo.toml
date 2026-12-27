@@ -14,14 +14,14 @@ exclude = ["/tests"]
 all-features = true
 
 [features]
-high-level-client = ["dep:async-lock", "dep:futures-util", "dep:bytes", "dep:async-compression", "dep:mzstd", "dep:http", "dep:url", "dep:serde", "dep:serde_json", "dep:serde_urlencoded", "dep:base64"]
+high-level-client = ["dep:futures-util", "dep:bytes", "dep:async-compression", "dep:mzstd", "dep:http", "dep:url", "dep:serde", "dep:serde_json", "dep:serde_urlencoded", "dep:base64"]
 default = ["blocking", "high-level-client", "webpki-roots", "public-suffix"]
 public-suffix = ["straumr-tls/public-suffix"]
 webpki-roots = ["straumr-tls/webpki-roots"]
 native-roots = ["straumr-tls/native-roots"]
 system-trust = ["straumr-tls/system-trust"]
-blocking = ["dep:straumr-http-core", "dep:straumr-time", "dep:futures-lite", "dep:async-io", "dep:async-net", "dep:blocking", "dep:socket2", "dep:rustix"]
-tokio = ["dep:straumr-http-core", "dep:straumr-time", "straumr-time/tokio","dep:futures-lite", "dep:socket2", "dep:rustix", "dep:tokio", "dep:tokio-util", "straumr-tls/tokio"]
+blocking = ["dep:straumr-http-core", "dep:straumr-time", "dep:futures-lite", "dep:async-io", "dep:async-net", "dep:blocking", "dep:socket2", "dep:rustix", "dep:errno"]
+tokio = ["dep:straumr-http-core", "dep:straumr-time", "straumr-time/tokio","dep:futures-lite", "dep:socket2", "dep:rustix", "dep:errno", "dep:tokio", "dep:tokio-util", "straumr-tls/tokio"]
 
 [dependencies]
 straumr-base.workspace = true
@@ -31,7 +31,6 @@ straumr-time = { workspace = true, optional = true, features = ["socket"] }
 straumr-tls = { workspace = true, features = ["futures-io"] }
 straumr-http-core = { workspace = true, optional = true, features = ["client"] }
 async-io = { workspace = true, optional = true }
-async-lock = { workspace = true, optional = true }
 async-net = { workspace = true, optional = true }
 blocking = { workspace = true, optional = true }
 futures-lite = { workspace = true, optional = true }
@@ -50,6 +49,7 @@ serde_urlencoded = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
+errno = { workspace = true, optional = true }
 rustix = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -63,7 +63,7 @@ straumr-tls = { workspace = true, features = ["webpki-roots", "public-suffix"] }
 proptest = { workspace = true, features = ["std"] }
 
 [target.'cfg(unix)'.dev-dependencies]
-rustix = { workspace = true, features = ["net"] }
+rustix = { workspace = true, features = ["net", "process"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { workspace = true, features = ["Win32_Networking_WinSock"] }

@@ -121,11 +121,8 @@ impl DnsPool {
         };
         let (host, waits) = (host.to_owned(), waits.clone());
         let ask = move || {
-            use std::net::ToSocketAddrs;
             waits.on(Wait::Resolver);
-            (host.as_str(), port)
-                .to_socket_addrs()
-                .map(Iterator::collect)
+            ask_system(&host, port)
         };
         crate::offload::run(place, ask, |_| ())
             .await
@@ -133,6 +130,36 @@ impl DnsPool {
             .map_err(DialError::lookup)
     }
 }
+/// What the system says of a name, or what it was short of.
+///
+/// On Unix the standard library drops the code of a lookup that failed. The code would
+/// not do either: glibc says of a process that may open nothing more that the name does not
+/// exist, since it could not read its settings or ask anybody. What was refused is still in
+/// `errno` then, as it is after a failed allocation. POSIX gives that a meaning only for
+/// `EAI_SYSTEM`, so this is evidence and no promise. It is enough: a shortage that is taken
+/// for a missing name marks a proxy as down and sends the request another way, while a missing
+/// name that is taken for a shortage costs one request that no other route is tried.
+fn ask_system(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    use std::net::ToSocketAddrs;
+    // Whoever ran on this thread before can have left anything there.
+    #[cfg(unix)]
+    errno::set_errno(errno::Errno(0));
+    let found = (host, port).to_socket_addrs();
+    #[cfg(unix)]
+    let found = found.map_err(|said| short_of(said, io::Error::last_os_error()));
+    found.map(Iterator::collect)
+}
+
+/// The shortage, unless the error is one of the system already.
+#[cfg(unix)]
+fn short_of(said: io::Error, left: io::Error) -> io::Error {
+    if said.raw_os_error().is_none() && straumr_time::tcp::exhausted(&left) {
+        left
+    } else {
+        said
+    }
+}
+
 /// Alternate the address families, starting with that of the first.
 fn interleave(list: Vec<SocketAddr>) -> Vec<SocketAddr> {
     let v6 = list.first().is_some_and(SocketAddr::is_ipv6);
@@ -591,6 +618,30 @@ mod tests {
             cause.downcast_ref::<DialError>(),
             Some(DialError::Local(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_shortage_takes_the_place_of_what_the_resolver_said() {
+        use rustix::io::Errno;
+        let os = |code: Errno| io::Error::from_raw_os_error(code.raw_os_error());
+        let said = || io::Error::other("no such name");
+        for code in [Errno::MFILE, Errno::NFILE, Errno::NOBUFS, Errno::NOMEM] {
+            let error = short_of(said(), os(code));
+            assert_eq!(error.raw_os_error(), Some(code.raw_os_error()));
+            assert!(matches!(DialError::lookup(error), DialError::Local(_)));
+            // The error of the system itself is better evidence.
+            let error = short_of(os(Errno::TIMEDOUT), os(code));
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        }
+        // A lookup leaves these behind too, whatever comes of it.
+        for code in [Errno::NETUNREACH, Errno::NOENT, Errno::AGAIN] {
+            assert!(short_of(said(), os(code)).raw_os_error().is_none());
+        }
+        // Left by somebody else, and the resolver is not even asked for such a name.
+        errno::set_errno(errno::Errno(Errno::MFILE.raw_os_error()));
+        let error = ask_system("a\0b", 80).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]

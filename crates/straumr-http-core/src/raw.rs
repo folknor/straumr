@@ -15,6 +15,8 @@ use std::fmt;
 use crate::{
     FieldSpan, InvalidHead, Limits, ParseError, PeerError, RequestHead, Span, TargetForm,
     UsageError,
+    fields::validate_field,
+    forward::cmp_ignore_case,
     grammar::{check_field_value, is_host_value, is_ows, is_target_chars, is_token},
     memchr::find_byte,
     method::Kind,
@@ -23,6 +25,7 @@ use crate::{
         parts,
         scanner::{Field, HeadKind, LineScan, Scan, SliceSink},
     },
+    wire::{field_line_len, write_field},
 };
 
 /// The bytes of a head and the spans of its parts, all relative to
@@ -358,14 +361,14 @@ impl OwnedRequestHead {
     /// takes one path for another. It is percent-encoded as in a target, and
     /// everything else stays: the query, the authority of an absolute-form
     /// target, the version and the fields. The [`Limits`] that the head was read
-    /// under do not count here.
+    /// under do not count here, only [`Limits::ceilings`].
     ///
     /// # Errors
     ///
     /// [`UsageError::InvalidTarget`] for a path that does not start with a slash,
     /// or has a `?` or a byte that no target may have, and for a target that has
-    /// no path: `*` and that of `CONNECT`. [`UsageError::HeadersTooLarge`] for a
-    /// head of more than 4 GiB. The head stays as it was then.
+    /// no path: `*` and that of `CONNECT`. [`UsageError::InvalidRequest`] for a
+    /// request line over the ceiling. The head stays as it was then.
     ///
     /// # Examples
     ///
@@ -400,6 +403,12 @@ impl OwnedRequestHead {
         let old = find_byte(b'?', origin).unwrap_or(origin.len());
         let start = info.origin.start as usize;
         let end = start + old;
+        let ceilings = Limits::ceilings();
+        let line = info.start_line as usize - old + path.len() + b"\r\n".len();
+        if line > ceilings.max_start_line() {
+            return Err(UsageError::InvalidRequest(ceilings.over_start_line()));
+        }
+        // Only a head out of `from_parts` can be so long.
         if u32::try_from(bytes.len() - old + path.len()).is_err() {
             return Err(UsageError::HeadersTooLarge);
         }
@@ -424,6 +433,123 @@ impl OwnedRequestHead {
             shift(&mut field.name.end);
         }
         Ok(())
+    }
+
+    /// Takes fields away and puts others in their place, all at once or not at all.
+    /// First every field goes that has a name in `changes`, in any case. Then each
+    /// value that is given is added behind the fields that are left, in the order of
+    /// `changes`. So `None` takes a field away, `Some` replaces it, and a name with
+    /// two values leaves two fields. The request line and the lines of all other
+    /// fields stay as they were received.
+    ///
+    /// The result is the head that a client would have sent with these fields, read by
+    /// the code that reads one from the wire. What the head says of the body, the
+    /// connection and the host follows from them: without `content-length` and
+    /// `transfer-encoding` there is no body, whatever a connection has brought. Whoever
+    /// replaces a body changes both in the same call. The [`Limits`] that the head was
+    /// read under do not count here, only [`Limits::ceilings`].
+    ///
+    /// # Errors
+    ///
+    /// [`UsageError::InvalidHeaderName`], [`UsageError::InvalidHeaderValue`] or
+    /// [`UsageError::BareCr`] for a name or a value that no field can have.
+    /// [`UsageError::InvalidRequest`] if the parser refuses the result, such as
+    /// one of HTTP/1.1 without `host`, one of HTTP/1.0 with `transfer-encoding`, or one with
+    /// that and a `content-length`. The head stays as it was then.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_http_core::{BodyFraming, Limits, Method, OwnedRequestHead, UsageError};
+    ///
+    /// let fields = [
+    ///     ("host", &b"a"[..]),
+    ///     ("content-encoding", b"gzip"),
+    ///     ("transfer-encoding", b"chunked"),
+    /// ];
+    /// let mut head = OwnedRequestHead::build(&Method::POST, "/", fields, &Limits::new())?;
+    /// head.set_headers(&[
+    ///     ("content-encoding", None),
+    ///     ("transfer-encoding", None),
+    ///     ("content-length", Some(b"9")),
+    /// ])?;
+    /// assert_eq!(head.view().header("content-encoding"), None);
+    /// assert_eq!(head.view().framing(), BodyFraming::Length(9));
+    /// assert!(matches!(
+    ///     head.set_headers(&[("host", None)]),
+    ///     Err(UsageError::InvalidRequest(_))
+    /// ));
+    /// assert_eq!(head.view().host(), Some("a"));
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn set_headers(&mut self, changes: &[(&str, Option<&[u8]>)]) -> Result<(), UsageError> {
+        for &(name, value) in changes {
+            validate_field(name, value.unwrap_or_default())?;
+        }
+        // Both lists can be long, and a client can have a say in both.
+        let mut names: Vec<&[u8]> = changes.iter().map(|(name, _)| name.as_bytes()).collect();
+        names.sort_unstable_by(|a, b| cmp_ignore_case(a, b));
+        let old = &self.block.bytes;
+        let fields = &self.block.fields;
+        // The lines are back to back, up to the empty one.
+        let end = old.len() - b"\r\n".len();
+        let kept: Vec<&[u8]> = (fields.iter().enumerate())
+            .filter(|(_, field)| {
+                let name = field.name.get(old);
+                names
+                    .binary_search_by(|n| cmp_ignore_case(n, name))
+                    .is_err()
+            })
+            .map(|(at, field)| {
+                let next = fields.get(at + 1);
+                &old[field.name.start as usize..next.map_or(end, |next| next.name.start as usize)]
+            })
+            .collect();
+        let added = || {
+            changes
+                .iter()
+                .filter_map(|&(name, value)| Some((name, value?)))
+        };
+        if kept.len() == fields.len() && added().next().is_none() {
+            return Ok(());
+        }
+
+        let limits = Limits::ceilings();
+        let lines = kept.iter().map(|line| line.len());
+        let section = lines
+            .chain(added().map(|(name, value)| field_line_len(name.as_bytes(), value)))
+            .fold(b"\r\n".len(), usize::saturating_add);
+        if section > limits.max_header_bytes() {
+            return Err(UsageError::InvalidRequest(limits.over_header_bytes()));
+        }
+        let start = &old[..self.facts.info.start_line as usize + b"\r\n".len()];
+        // In one piece, so that no copy of a credential is left behind as it grows.
+        let mut bytes = Vec::with_capacity(start.len() + section);
+        bytes.extend_from_slice(start);
+        for line in kept {
+            bytes.extend_from_slice(line);
+        }
+        for (name, value) in added() {
+            write_field(&mut bytes, name, value);
+        }
+        bytes.extend_from_slice(b"\r\n");
+        let read = parts::scan(&bytes, &limits).and_then(|(fields, start_line)| {
+            let info = interpret_request(&bytes, start_line, &fields, &limits)?;
+            Ok((fields, info))
+        });
+        // Nobody can wipe later what is not kept, whichever that is.
+        match read {
+            Ok((fields, info)) => {
+                erase(std::mem::replace(&mut self.block.bytes, bytes));
+                self.block.fields = fields;
+                self.facts = HeadFacts { info };
+                Ok(())
+            }
+            Err(error) => {
+                erase(bytes);
+                Err(UsageError::InvalidRequest(error))
+            }
+        }
     }
 
     /// Rebuilds an owned head from copied parts ([`RequestHead::copy_into`]),
@@ -521,13 +647,17 @@ impl OwnedRequestHead {
     /// head.wipe();
     /// ```
     pub fn wipe(self) {
-        let mut bytes = self.block.bytes;
-        let capacity = bytes.capacity();
-        bytes.resize(capacity, 0);
-        crate::buffer::zero(&mut bytes);
-        #[cfg(all(test, feature = "client"))]
-        crate::wipe_growth::inspect(&bytes);
+        erase(self.block.bytes);
     }
+}
+
+/// Frees them with zeros in all of the allocation.
+fn erase(mut bytes: Vec<u8>) {
+    let capacity = bytes.capacity();
+    bytes.resize(capacity, 0);
+    crate::buffer::zero(&mut bytes);
+    #[cfg(all(test, feature = "client"))]
+    crate::wipe_growth::inspect(&bytes);
 }
 
 impl fmt::Debug for OwnedRequestHead {
@@ -1147,6 +1277,195 @@ mod tests {
                 assert_eq!(kept, head(method, target, version));
             }
         }
+    }
+
+    fn received(wire: &str) -> OwnedRequestHead {
+        let (bytes, fields, facts) = owned_parts(wire.as_bytes());
+        OwnedRequestHead::from_parts(bytes, fields, facts).unwrap()
+    }
+
+    /// It is the head that the wire would have given with the other fields, and the
+    /// lines that stay are the same to the byte.
+    #[test]
+    fn fields_are_replaced_and_nothing_else() {
+        type Changes = &'static [(&'static str, Option<&'static [u8]>)];
+        let cases: [(&str, Changes, &str); 11] = [
+            (
+                "X:1\r\nx:  2 \r\nY:\t3\t\r\n",
+                &[("x", None)],
+                "Y:\t3\t\r\n",
+            ),
+            (
+                "Y: 1\r\nX: 2\r\n",
+                &[("X", None), ("absent", None)],
+                "Y: 1\r\n",
+            ),
+            ("X: 1\r\n", &[("X", None)], ""),
+            ("", &[("x", Some(b"\xc3\xa6"))], "x: \u{e6}\r\n"),
+            // Taken away first, in whatever order they are named.
+            (
+                "a:1\r\nB: 2\r\nA: 3\r\nc:4\r\n",
+                &[
+                    ("A", Some(b"5")),
+                    ("b", Some(b"")),
+                    ("a", None),
+                    ("a", Some(b"6")),
+                ],
+                "c:4\r\nA: 5\r\nb: \r\na: 6\r\n",
+            ),
+            // The host is found wherever it is by then.
+            (
+                "X: 1\r\nHost:  h:80 \r\n",
+                &[("x", None)],
+                "Host:  h:80 \r\n",
+            ),
+            (
+                "Host: a\r\nX: 1\r\n",
+                &[("host", Some(b"b"))],
+                "X: 1\r\nhost: b\r\n",
+            ),
+            // What is said of the body and the connection goes by the fields.
+            (
+                "Host: a\r\nContent-Length: 3\r\nExpect: 100-continue\r\n",
+                &[("content-length", None)],
+                "Host: a\r\nExpect: 100-continue\r\n",
+            ),
+            (
+                "Host: a\r\nContent-Length: 3\r\n",
+                &[("content-length", Some(b"70000"))],
+                "Host: a\r\ncontent-length: 70000\r\n",
+            ),
+            (
+                "Host: a\r\nConnection: close, upgrade\r\nUpgrade: x\r\n",
+                &[("connection", Some(b"upgrade"))],
+                "Host: a\r\nUpgrade: x\r\nconnection: upgrade\r\n",
+            ),
+            (
+                "Host: a\r\nConnection: keep-alive\r\nUpgrade: x\r\n",
+                &[("connection", None), ("upgrade", None)],
+                "Host: a\r\n",
+            ),
+        ];
+        for start in [
+            "POST /a?b HTTP/1.0",
+            "POST http://x/a HTTP/1.1",
+            "GET / HTTP/1.1",
+        ] {
+            for (before, changes, after) in cases {
+                // Only HTTP/1.0 goes without one.
+                let host = if start.ends_with("1.1") && !before.contains("Host") {
+                    "Host: z\r\n"
+                } else {
+                    ""
+                };
+                let head = |fields: &str| received(&format!("{start}\r\n{host}{fields}\r\n"));
+                let mut changed = head(before);
+                changed.set_headers(changes).unwrap();
+                assert_eq!(changed, head(after), "{start} {before:?}");
+                assert_eq!(changed.block.bytes.capacity(), changed.block.bytes.len());
+                let (bytes, fields, facts) = changed.into_parts();
+                assert!(OwnedRequestHead::from_parts(bytes, fields, facts).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn fields_that_no_head_can_have_change_nothing() {
+        let chunked = Some(&b"chunked"[..]);
+        let refused = UsageError::InvalidRequest;
+        type Changes<'a> = &'a [(&'a str, Option<&'a [u8]>)];
+        let cases: [(&str, Changes<'_>, UsageError); 11] = [
+            (
+                "1.1",
+                &[("x", None), ("host", None)],
+                refused(PeerError::MissingHost),
+            ),
+            (
+                "1.1",
+                &[("host", Some(b"a")), ("Host", Some(b"a"))],
+                refused(PeerError::InvalidHost),
+            ),
+            (
+                "1.1",
+                &[("host", Some(b"a b"))],
+                refused(PeerError::InvalidHost),
+            ),
+            (
+                "1.1",
+                &[("x", None), ("transfer-encoding", chunked)],
+                refused(PeerError::ConflictingFraming),
+            ),
+            // The whole of it is refused, and the length is still there.
+            (
+                "1.0",
+                &[("content-length", None), ("transfer-encoding", chunked)],
+                refused(PeerError::TransferEncodingInHttp10),
+            ),
+            ("1.1", &[("x", Some(b"1\r\ny: 2"))], UsageError::BareCr),
+            ("1.1", &[("x", Some(b" 1"))], UsageError::InvalidHeaderValue),
+            (
+                "1.1",
+                &[("x", Some(b"1\n"))],
+                UsageError::InvalidHeaderValue,
+            ),
+            (
+                "1.1",
+                &[("x: 1\r\ny", Some(b"2"))],
+                UsageError::InvalidHeaderName,
+            ),
+            // Also where there is nothing to take away.
+            (
+                "1.1",
+                &[("absent", None), ("", None)],
+                UsageError::InvalidHeaderName,
+            ),
+            ("1.1", &[("a b", None)], UsageError::InvalidHeaderName),
+        ];
+        for (version, changes, error) in cases {
+            let head = received(&format!(
+                "POST / HTTP/{version}\r\nHost: h\r\nX:  1\r\nContent-Length: 3\r\n\r\n"
+            ));
+            let mut kept = head.clone();
+            assert_eq!(kept.set_headers(changes), Err(error), "{changes:?}");
+            assert_eq!(kept, head);
+        }
+        let mut connect = received("CONNECT a:1 HTTP/1.1\r\nHost: a:1\r\n\r\n");
+        let body = connect.set_headers(&[("content-length", Some(b"1"))]);
+        assert_eq!(body, Err(refused(PeerError::ConnectBody)));
+    }
+
+    /// The ceilings hold for both, so that no change is refused for an earlier one.
+    #[test]
+    fn a_changed_head_stays_within_the_ceilings() {
+        let ceilings = Limits::ceilings();
+        let over = |error| Err(UsageError::InvalidRequest(error));
+        let mut head = received("GET / HTTP/1.0\r\n\r\n");
+
+        let rest = "GET / HTTP/1.0\r\n".len();
+        let path = format!("/{}", "p".repeat(ceilings.max_start_line() - rest));
+        assert_eq!(
+            head.set_path(&format!("{path}p")),
+            over(ceilings.over_start_line())
+        );
+        head.set_path(&path).unwrap();
+        head.set_headers(&[("x", Some(b"1"))]).unwrap();
+        head.set_headers(&[("x", None)]).unwrap();
+        assert_eq!(head.view().path(), path);
+        head.set_path("/").unwrap();
+
+        let value = vec![b'v'; ceilings.max_header_bytes() - "x: \r\n\r\n".len()];
+        head.set_headers(&[("x", Some(&value))]).unwrap();
+        let all = head.clone();
+        let more = head.set_headers(&[("y", Some(b""))]);
+        assert_eq!(more, over(ceilings.over_header_bytes()));
+        assert_eq!(head, all);
+
+        let mut many = vec![("X", Some(&b""[..])); ceilings.max_headers()];
+        head.set_headers(&many).unwrap();
+        assert_eq!(head.view().headers().len(), many.len());
+        many.push(("x", None));
+        many.push(("X", Some(b"")));
+        assert_eq!(head.set_headers(&many), over(ceilings.over_headers()));
     }
 
     /// For each byte, wherever it is: a part stays within its place, or the

@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 use straumr_server::{
-    BodyError, BodyLimit, FinalStatus, Format, Limits, Method, OwnedRequestHead, Response,
+    BodyError, BodyLimit, FinalStatus, Format, Method, Response, Version,
     web::{App, Concurrency, Config, Reply, Request, SyncNext},
 };
 
@@ -150,14 +150,6 @@ fn the_coding_is_the_last_thing_to_be_judged() {
 /// For the handler. What it gets is judged as it is then, and held to the same limit.
 #[test]
 fn a_layer_can_decode() {
-    fn without_coding(head: &OwnedRequestHead, left: Option<&str>) -> OwnedRequestHead {
-        let view = head.view();
-        let fields = view
-            .headers()
-            .filter(|(name, _)| !name.eq_ignore_ascii_case("content-encoding"))
-            .chain(left.map(|left| ("content-encoding", left.as_bytes())));
-        OwnedRequestHead::build(&view.method(), view.target(), fields, &Limits::new()).unwrap()
-    }
     for (left, size, code) in [
         (None, 8, 200),
         (None, 9, 413),
@@ -174,7 +166,13 @@ fn a_layer_can_decode() {
             FinalStatus::OK
         })
         .sync_layer(move |mut req, next| {
-            req.head = without_coding(&req.head, left);
+            let length = size.to_string();
+            let changes = [
+                ("content-encoding", left.map(str::as_bytes)),
+                ("transfer-encoding", None),
+                ("content-length", Some(length.as_bytes())),
+            ];
+            req.head.set_headers(&changes).unwrap();
             req.body = vec![b'x'; size].into();
             next.run(req)
         });
@@ -182,6 +180,28 @@ fn a_layer_can_decode() {
         assert_eq!(status(&reply), code, "{left:?} {size}");
         assert_eq!(is_refused(&reply), code == 415);
     }
+    // A request without a host is one of HTTP/1.0, and stays that.
+    let mut app = App::default();
+    app.blocking_route(Method::POST, "/", LIMIT, |req| {
+        let head = req.head.view();
+        assert_eq!((head.version(), head.host()), (Version::Http10, None));
+        assert_eq!(head.content_length(), Some(5));
+        echo(req)
+    })
+    .sync_layer(|mut req, next| {
+        let changes = [
+            ("content-encoding", None),
+            ("content-length", Some(&b"5"[..])),
+        ];
+        req.head.set_headers(&changes).unwrap();
+        req.body = b"plain".to_vec().into();
+        next.run(req)
+    });
+    let wire = b"POST / HTTP/1.0\r\nContent-Encoding: gzip\r\nContent-Length: 3\r\n\r\nabc";
+    let out = block_on(app.exchange(wire, Config::default())).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.starts_with("HTTP/1.1 200 "), "{out}");
+    assert!(out.ends_with("\r\n\r\nplain"), "{out}");
     // One that only reads the body has not decoded it, and it was not empty.
     let mut app = App::default();
     app.route(Method::POST, "/", LIMIT, |_| async { FinalStatus::OK })

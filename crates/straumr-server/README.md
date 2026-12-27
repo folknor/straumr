@@ -131,7 +131,8 @@ fn main() -> io::Result<()> {
 - **Uploads in a content coding:** The server decodes no request. Content that is
   compressed, or in any other `content-encoding` than `identity`, is answered with 415 and
   `accept-encoding: identity` in place of the handler, behind all layers. A layer can
-  decode it before that, if it bounds what comes out and passes on a head that fits. For a
+  decode it before that, if it bounds what comes out and passes on a head that fits, with
+  `OwnedRequestHead::set_headers`. For a
   handler that wants the bytes as they are, such as that of an object store, register the
   route with `.any_content_coding()`. `Request::json` and its kin refuse them there too.
 - **Listeners:** Add as many listeners as needed with `tcp`, `tls`, `unix`, and
