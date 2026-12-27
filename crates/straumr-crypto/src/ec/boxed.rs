@@ -1451,14 +1451,11 @@ x2dqVh/sT12MnE=\n\
         // PKCS#8: 30 81 93 02 01 vv - the version byte is at offset 5.
         let p8 = sk.to_pkcs8_der();
         assert_eq!(p8[3..6], [0x02, 0x01, 0x00]);
-        // v2 (OneAsymmetricKey) goes with a public key in the PKCS#8 structure. The one
-        // within the SEC1 structure is not it.
+        // v2 (OneAsymmetricKey) without a public key in the PKCS#8 structure is the same key.
         let mut v2 = p8.clone();
         v2[5] = 1;
-        assert_eq!(
-            BoxedEcdsaPrivateKey::from_pkcs8_der(&v2).err(),
-            Some(Error::Der(crate::der::Error::Truncated))
-        );
+        let read = BoxedEcdsaPrivateKey::from_pkcs8_der(&v2).unwrap();
+        assert_eq!(read.to_pkcs8_der(), p8);
         let with_public = |version, point: &[u8]| {
             let mut body = p8[3..].to_vec();
             body[2] = version;

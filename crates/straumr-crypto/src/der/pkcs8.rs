@@ -2,8 +2,13 @@
 //!
 //! Every key type here is read from the same envelope, by the same rules:
 //!
-//! * The version is 1 (v2) if there is a `publicKey`, and 0 (v1) if there is none (RFC 5958
-//!   §2, RFC 8410 appendix A). Any other pairing is malformed.
+//! * RFC 5958 §2 gives version 0 (v1) to a structure without a `publicKey` and version 1 (v2)
+//!   to one with it, and that is how keys are written here. A `publicKey` in v1 is malformed.
+//! * A v2 structure without a `publicKey` breaks that rule too, and is read all the same.
+//!   Some software wrote RSA, EC and X25519 keys like that, the PHP library
+//!   `spomky-labs/pki-framework` for one, and OpenSSL reads them. There is in it exactly what a
+//!   v1 structure would have, so it is the same key, and nothing in the file goes unread. The
+//!   price is that a `publicKey` which somebody dropped on the way is not missed.
 //! * The `publicKey` has the IMPLICIT tag of RFC 5958, and the reader of the key compares it
 //!   with that of the private key.
 //! * Attributes may be there. Their framing and order are checked, and nothing else. What
@@ -50,9 +55,13 @@ impl<'a> PrivateKeyInfo<'a> {
                 attribute.finish()?;
             }
         }
-        let public_key = v2
-            .then(|| seq.read_implicit_bits(tag::context_primitive(1)))
-            .transpose()?;
+        // Some software writes v2 without a publicKey (see the module). Only the end of the
+        // structure says that there is none: a field that cannot be read is an error.
+        let public_key = if v2 && !seq.is_empty() {
+            Some(seq.read_implicit_bits(tag::context_primitive(1))?)
+        } else {
+            None
+        };
         seq.finish()?;
         Ok(Self {
             algorithm,

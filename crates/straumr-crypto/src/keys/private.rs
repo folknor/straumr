@@ -566,7 +566,7 @@ x2dqVh/sT12MnE=\n\
         ));
     }
 
-    /// RFC 5958 §2: only v1 (0) and v2 (1) exist, and v2 has a public key. A
+    /// RFC 5958 §2: only v1 (0) and v2 (1) exist, and v1 has no public key. A
     /// structure that is broken in this respect is refused before the
     /// algorithm is even looked at; a sound one trips on the bogus OID.
     #[test]
@@ -581,12 +581,12 @@ x2dqVh/sT12MnE=\n\
             AnyPrivateKey::from_pkcs8_der(&der, Pkcs8ReadOptions::new()).err()
         };
         let public = [0x81, 0x01, 0x00];
-        for (v, public) in [(0, &[][..]), (1, &public)] {
+        for (v, public) in [(0, &[][..]), (1, &public), (1, &[])] {
             assert_eq!(read(v, public), Some(PrivateKeyError::UnsupportedAlgorithm));
         }
         for (v, public, cause) in [
             (0, &public[..], crate::der::Error::TrailingData),
-            (1, &[], crate::der::Error::Truncated),
+            (1, &public[..1], crate::der::Error::Truncated),
             (2, &public, crate::der::Error::Malformed),
             (0x7f, &[], crate::der::Error::Malformed),
         ] {

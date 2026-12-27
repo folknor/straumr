@@ -230,7 +230,12 @@ fn one_envelope_for_every_type_of_key() {
         for attributes in [&[][..], &[0xa0, 0], &usage] {
             for (version, tail, expected) in [
                 (V1, &[][..], Key),
-                (V2, &[], Envelope(Error::Truncated)),
+                // Against RFC 5958 §2, and the same key as in version 1.
+                (V2, &[], Key),
+                // The field is there, if not all of it.
+                (V2, &[0x81], Envelope(Error::Truncated)),
+                (V2, &[0x81, 1], Envelope(Error::Truncated)),
+                (V2, &[5, 0], missing(5)),
                 (V1, &public, Envelope(Error::TrailingData)),
                 (V2, &public, Key),
                 (V1, &explicit, Envelope(Error::TrailingData)),
@@ -261,6 +266,14 @@ fn one_envelope_for_every_type_of_key() {
             (V2, &[&public[..], &public].concat(), Error::TrailingData),
             (V2, &[&public[..], &usage].concat(), Error::TrailingData),
             (V1, &twice, Error::TrailingData),
+            (
+                V2,
+                &twice,
+                Error::UnexpectedTag {
+                    expected: 0x81,
+                    found: 0xa0,
+                },
+            ),
             (V1, &valueless, Error::Malformed),
         ] {
             sample.check(&sample.wrapped(version, &[tail]), Envelope(expected));
@@ -351,6 +364,10 @@ fn a_key_of_another_type_is_called_that() {
     );
     everywhere(
         &|sample, algorithm| sample.under(algorithm, V2, &[]),
+        &Kind::unexpected,
+    );
+    everywhere(
+        &|sample, algorithm| sample.under(algorithm, V2, &[&[0x81]]),
         &|reader| reader.encoding(Error::Truncated),
     );
     everywhere(
@@ -424,7 +441,8 @@ fn encryption_hides_only_a_broken_envelope() {
             };
             for (tail, expected) in [
                 (&[&usage[..], &public][..], Ok(sample.written.clone())),
-                (&[&usage], Err(undecrypted)),
+                (&[&usage], Ok(sample.written.clone())),
+                (&[&usage, &[0x81]], Err(undecrypted)),
                 (&[&foreign], Err(kind.not_its_own())),
             ] {
                 let plain = sample.wrapped(V2, tail);
