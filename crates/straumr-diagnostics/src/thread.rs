@@ -1,5 +1,5 @@
 //! How the family starts its threads: named alike, and with one event for a thread
-//! that the system refuses. It is here since every crate with threads depends on this
+//! that the system refuses, but for the one that would tell of it. It is here since every crate with threads depends on this
 //! one, which has the event.
 use std::{fmt::Write, io, thread};
 
@@ -46,6 +46,22 @@ impl NamedThread {
         self,
         run: impl FnOnce() -> T + Send + 'static,
     ) -> io::Result<thread::JoinHandle<T>> {
+        self.spawn_untold(run)
+            .inspect_err(|error| self.report_refusal(error))
+    }
+
+    pub(crate) fn report_refusal(self, error: &io::Error) {
+        crate::report!(crate::Event::ThreadStartFailed {
+            name: self.name,
+            kind: error.kind(),
+        });
+    }
+
+    /// The same without a report, for who holds a lock.
+    pub(crate) fn spawn_untold<T: Send + 'static>(
+        self,
+        run: impl FnOnce() -> T + Send + 'static,
+    ) -> io::Result<thread::JoinHandle<T>> {
         let mut name = format!("{PREFIX}{}", self.name);
         if let Some(id) = self.id {
             let _infallible = write!(name, "-{id}");
@@ -54,12 +70,7 @@ impl NamedThread {
         if let Some(bytes) = self.stack {
             builder = builder.stack_size(bytes);
         }
-        builder.spawn(run).inspect_err(|error| {
-            crate::report!(crate::Event::ThreadStartFailed {
-                name: self.name,
-                kind: error.kind(),
-            });
-        })
+        builder.spawn(run)
     }
 }
 

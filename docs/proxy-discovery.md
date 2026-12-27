@@ -210,7 +210,10 @@ its place after the caller gives up.
   no such place.
 - Helper programs, KDE settings, WPAD host files, local PAC files and macOS
   settings have separate pools of 64 readers each where supported. A full
-  pool returns `ReaderCapacity` for that operation. On macOS the limit of
+  pool returns `ReaderCapacity` for that operation. A helper program that does not end when
+  it is killed keeps its place for as long as it can be waited for, and no lookup waits
+  for that. The events
+  `ProcessStopFailed` and `ProcessOutlivesKill` of `straumr-diagnostics` tell of it. On macOS the limit of
   256 concurrent CFNetwork evaluations is separate (`CfNetworkCapacity`).
 - Boa has 64 script workers with 16 MiB of stack each (`WorkerCapacity`) and
   16 DNS workers. A DNS shortage raises an exception the script can catch.

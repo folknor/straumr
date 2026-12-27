@@ -27,7 +27,8 @@ pub use change::{DroppedChange, DroppedChanges, Mutation, Outcome};
 pub use driver::blocking::Sftp;
 pub use error::{
     Capability, Change, Error, Failure, InternalFault, InvalidConfig, IoCause, Limit, LocalOp, Op,
-    PathFault, PipeFailure, PipeOp, RequiredBy, Result, Setting, SettingFault, Timeout, Violation,
+    PathFault, PipeFailure, PipeOp, RequiredBy, Result, Setting, SettingFault, StopFailure, StopOp,
+    Timeout, Violation,
 };
 pub use login::LoginMarks;
 pub use model::{Attrs, FileType, Handle, Limits, Mode, OpenOptions, Owner, StatVfs, Times};

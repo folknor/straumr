@@ -17,7 +17,11 @@ use std::{
 
 use super::HelperEnvironment;
 use straumr_crypto::Zeroizing;
-use straumr_diagnostics::{Event, ProxyHelperQuery, report};
+use straumr_diagnostics::{
+    Event, ProcessOwner, ProxyHelperQuery,
+    process::{Reaper, is_gone},
+    report,
+};
 use straumr_http::Cutoff;
 
 static READERS: async_lock::Semaphore = async_lock::Semaphore::new(helper::READERS);
@@ -40,14 +44,25 @@ impl Wake for Supervisor {
     }
 }
 
-/// A program that is ended and reaped with its owner, if it is not over by
-/// then. What of that fails nobody can do anything about.
-struct Running(Child);
+/// A program that is ended with its owner, if it is not over by then. Nobody waits for that
+/// here: the place that it takes stays taken until it has been reaped, or cannot be asked
+/// after any more. Empty if the program is not ours any more.
+struct Running {
+    child: Option<Child>,
+    slot: Arc<async_lock::SemaphoreGuard<'static>>,
+    reaper: Reaper,
+}
 impl Drop for Running {
     fn drop(&mut self) {
-        // Neither does anything to a program that was reaped.
-        drop(self.0.kill());
-        drop(self.0.wait());
+        if let Some(child) = self.child.take() {
+            // To let go of a place wakes nobody and runs nobody's code: all take one at once
+            // or not at all.
+            let slot = Box::new(Arc::clone(&self.slot));
+            // It tells what fails, and the lookup has its answer without that.
+            let _stopped = self
+                .reaper
+                .stop(child, Some(slot), ProcessOwner::ProxyHelper);
+        }
     }
 }
 
@@ -140,20 +155,26 @@ fn supervise(
     slot: async_lock::SemaphoreGuard<'static>,
     end: &Cutoff,
 ) -> Output {
-    // Held until the program is over and its output is read, which can take
-    // longer. The program goes before this does, however this ends.
+    // Held until the program is over and its output is read. Either can take longer than
+    // this does.
     let slot = Arc::new(slot);
-    let mut child = match command.spawn() {
-        Ok(child) => Running(child),
+    let reaper = straumr_diagnostics::process::reaper().map_err(Failure::WorkerStart)?;
+    let child = match command.spawn() {
+        Ok(child) => child,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(Failure::Spawn(error)),
     };
-    let stdout = child.0.stdout.take().ok_or(Failure::MissingOutput)?;
-    let reading = Arc::clone(&slot);
+    let mut running = Running {
+        child: Some(child),
+        slot: Arc::clone(&slot),
+        reaper,
+    };
+    let output = running.child.as_mut().and_then(|child| child.stdout.take());
+    let stdout = output.ok_or(Failure::MissingOutput)?;
     // A grandchild can hold the pipe open past the kill. If the start of the
     // program took all the time, this does not begin.
     let until = end.clone();
-    let out = read_output(end, reading, move || {
+    let out = read_output(end, slot, move || {
         read_within(stdout, helper::OUTPUT, &until)
     })
     .map_err(|why| unanswered(why, Failure::ReadOutput(None)))?
@@ -162,22 +183,30 @@ fn supervise(
         Unread::TooLong => Failure::OutputLimit,
         Unread::Failed(error) => Failure::ReadOutput(Some(error)),
     })?;
-    // Child::wait needs exclusive access to the handle needed for kill.
-    // Signalling a numeric PID from another thread risks killing a reused PID
-    // after wait reaps the child. Keep both operations on this thread. Back
-    // off for a helper that closed stdout early, and wake on the caller's
-    // alarm even when the next exit check would come much later.
+    // Whoever waits for the program is also the one to kill it, so that it is not reaped
+    // by one thread while another is about to signal its number. Back off for a helper
+    // that closed stdout early, and wake on the caller's alarm even when the next exit
+    // check would come much later.
     let mut alarm = end.alarm();
     let wake = Waker::from(Arc::new(Supervisor(thread::current())));
     let mut context = Context::from_waker(&wake);
     let mut pauses = straumr_time::Backoff::new(helper::FIRST_POLL, helper::MAX_POLL);
     loop {
-        match child.0.try_wait() {
+        let Some(child) = &mut running.child else {
+            return Err(Failure::Stopped);
+        };
+        match child.try_wait() {
             Ok(Some(status)) => return Ok(Some((out, status))),
             // It can close its output and stay.
             Ok(None) if alarm.poll(&mut context).is_ready() => return Err(Failure::Deadline),
             Ok(None) => thread::park_timeout(pauses.pause()),
-            Err(error) => return Err(Failure::Wait(error)),
+            Err(error) => {
+                if is_gone(&error) {
+                    // Its number can belong to another program by now.
+                    running.child = None;
+                }
+                return Err(Failure::Wait(error));
+            }
         }
     }
 }
@@ -217,7 +246,7 @@ mod tests {
                 ));
                 started.join().unwrap()
             });
-            // Killed and reaped, by the thread that was left behind.
+            // Killed by the thread that was left behind, and reaped.
             let there = || {
                 let args = ["-c", "kill -0 \"$1\" 2>/dev/null", "sh", pid.trim()];
                 run("sh", &args, long).unwrap().is_some()
@@ -383,7 +412,7 @@ mod tests {
             &["20"],
             Duration::from_millis(50)
         )));
-        let closed = ["-c", "exec >&-; sleep 20"];
+        let closed = ["-c", "exec >&-; exec sleep 20"];
         assert!(is_deadline(run("sh", &closed, Duration::from_millis(50))));
         assert!(start.elapsed() < long);
     }

@@ -93,7 +93,9 @@ impl fmt::Display for Op {
     }
 }
 
-pub use straumr_diagnostics::{SftpPipeOp as PipeOp, SftpTimeout as Timeout};
+pub use straumr_diagnostics::{
+    ProcessStopOp as StopOp, SftpPipeOp as PipeOp, SftpTimeout as Timeout,
+};
 
 /// An operation on the local source or sink of a transfer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -565,7 +567,17 @@ pub struct Failure {
     /// The first transport I/O failure, when one was observed.
     pub io: Option<PipeFailure>,
     /// The first error stopping or reaping the process, if observed.
-    pub cleanup: Option<PipeFailure>,
+    pub cleanup: Option<StopFailure>,
+}
+
+/// A step in ending the process that failed.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct StopFailure {
+    /// The step.
+    pub operation: StopOp,
+    /// What the system said.
+    pub source: IoCause,
 }
 
 /// An operation on a pipe or the process that failed.
@@ -613,15 +625,20 @@ impl Failure {
 
     /// The first I/O error, as the cause of the error that holds this.
     fn cause(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        let failure = self.io.as_ref().or(self.cleanup.as_ref())?;
-        Some(&*failure.source)
+        let io = self.io.as_ref().map(|failure| &failure.source);
+        let source = io.or(self.cleanup.as_ref().map(|failure| &failure.source))?;
+        Some(&**source)
     }
 }
 
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut detail = false;
-        for error in [&self.io, &self.cleanup].into_iter().flatten() {
+        if let Some(error) = &self.io {
+            write!(f, "{} failed", error.operation)?;
+            detail = true;
+        }
+        if let Some(error) = &self.cleanup {
             if detail {
                 f.write_str(", ")?;
             }

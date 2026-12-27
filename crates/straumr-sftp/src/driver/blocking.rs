@@ -26,11 +26,12 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 use straumr_base::{Lock, Signal};
 
+use straumr_diagnostics::process::Reaper;
 use straumr_time::{Clock, Deadline, SystemClock, Timer};
 
 use crate::api::shared_methods;
 use crate::client::Client;
-use crate::error::{Error, Failure, PipeFailure, PipeOp, Res, Result};
+use crate::error::{Error, Failure, PipeFailure, PipeOp, Res, Result, StopFailure};
 use crate::limits::{RECEIVE_BUFFER, SEND_BUFFER};
 use crate::local::{BlockingFile, open_blocking_upload};
 use crate::login::Login;
@@ -45,7 +46,7 @@ use crate::types::{
 // Names of a `NamedThread`. The sftp-idle bench counts the threads for stderr.
 const READ_THREAD: &str = "read";
 const WRITE_THREAD: &str = "write";
-const PROCESS_THREAD: &str = "stderr";
+const STDERR_THREAD: &str = "stderr";
 const INTERRUPT_THREAD: &str = "intr";
 
 /// What the threads and the caller share. No I/O happens under the lock.
@@ -405,19 +406,10 @@ type Stderr = ChildPipe<std::process::ChildStderr>;
 #[cfg(windows)]
 type Stderr = crate::windows_pipe::ProcessStderr;
 
-/// What the thread that looks after a process is given. Both can be left out, and
-/// then it ends when nothing can come any more.
-enum Chore {
-    /// Comes first.
-    Collect(Stderr),
-    /// Wait for a process that had not ended yet when the session did.
-    Reap(Child),
-}
-
 struct Process {
     child: Child,
     stderr: Arc<Lock<ProcessFailure>>,
-    keeper: SyncSender<Chore>,
+    reaper: Reaper,
 }
 
 impl Process {
@@ -469,33 +461,10 @@ impl Pipes {
         ))
     }
 
-    /// Start the thread that looks after a process, before there is one.
-    fn start_keeper(&self, tail: &Arc<Lock<ProcessFailure>>) -> Result<SyncSender<Chore>> {
-        let mut collector = Some((Arc::clone(&self.shared), Arc::clone(tail)));
-        // Room for all it is ever given, so nobody waits to give it.
-        let (keeper, chores) = mpsc::sync_channel(2);
-        spawn(PROCESS_THREAD, move || {
-            for chore in chores {
-                // Whatever comes first, no process that cannot be killed keeps
-                // the session's buffers.
-                let collector = collector.take();
-                match chore {
-                    Chore::Collect(stderr) => {
-                        if let Some((shared, tail)) = collector {
-                            shared.collect(stderr, &tail);
-                        }
-                    }
-                    Chore::Reap(mut child) => {
-                        drop(collector);
-                        if let Err(error) = child.wait() {
-                            crate::process::report_reap_failure(error);
-                        }
-                        return;
-                    }
-                }
-            }
-        })?;
-        Ok(keeper)
+    /// Start the thread that collects standard error, and return where it expects that.
+    fn start_collector(&self, tail: &Arc<Lock<ProcessFailure>>) -> Result<SyncSender<Stderr>> {
+        let (shared, tail) = (Arc::clone(&self.shared), Arc::clone(tail));
+        worker(STDERR_THREAD, move |stderr| shared.collect(stderr, &tail))
     }
 
     /// Whether nothing more can come that anybody waits for.
@@ -609,7 +578,7 @@ impl Pipes {
         }
     }
 
-    fn stop(&mut self) -> Option<PipeFailure> {
+    fn stop(&mut self) -> Option<StopFailure> {
         self.disarm();
         self.shared.lock().stop = true;
         // Behind the flag, which is what those it wakes look at.
@@ -623,14 +592,12 @@ impl Pipes {
         let Process {
             child,
             stderr,
-            keeper,
+            reaper,
         } = self.process.take()?;
         if crate::process::retire(&stderr) {
             return None;
         }
-        crate::process::stop(child, look, Child::kill, |child| {
-            give(&keeper, Chore::Reap(child));
-        })
+        crate::process::stop(reaper, child)
     }
 }
 
@@ -781,15 +748,6 @@ fn give<T>(worker: &SyncSender<T>, given: T) {
     drop(worker.send(given));
 }
 
-/// Whether the process has ended, as `stop` asks.
-fn look(child: &mut Child) -> io::Result<Option<std::process::ExitStatus>> {
-    #[cfg(test)]
-    if faults::is_slow() {
-        return Ok(None);
-    }
-    child.try_wait()
-}
-
 fn spawn(name: &'static str, body: impl FnOnce() + Send + 'static) -> Result<()> {
     #[cfg(test)]
     let refused = faults::refuses(name);
@@ -926,7 +884,8 @@ impl Sftp {
         let collects = stderr.is_none();
         let tail = Arc::new(Lock::new(ProcessFailure::new(collects, login)));
         let mut pipes = Pipes::new(clock);
-        let keeper = pipes.start_keeper(&tail)?;
+        let reaper = crate::process::reaper()?;
+        let collector = collects.then(|| pipes.start_collector(&tail)).transpose()?;
         let (reader, writer) = pipes.start_io()?;
         crate::process::prepare_process(&mut command, stderr);
         let child = command
@@ -939,7 +898,7 @@ impl Sftp {
             .insert(Process {
                 child,
                 stderr: Arc::clone(&tail),
-                keeper,
+                reaper,
             })
             .child;
         let (stdin, stdout, stderr) =
@@ -979,10 +938,8 @@ impl Sftp {
             let stderr = std::os::windows::io::OwnedHandle::from(stderr);
             crate::windows_pipe::ProcessStderr(File::from(stderr))
         });
-        if let Some(stderr) = stderr
-            && let Some(process) = &pipes.process
-        {
-            give(&process.keeper, Chore::Collect(stderr));
+        if let (Some(collector), Some(stderr)) = (collector, stderr) {
+            give(&collector, stderr);
         }
         give(&reader, stdout);
         give(&writer, stdin);
@@ -1100,7 +1057,6 @@ mod faults {
         /// The thread that cannot be started. Empty for any.
         static REFUSED: Cell<Option<&'static str>> = const { Cell::new(None) };
         static ASKED: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
-        static SLOW: Cell<bool> = const { Cell::new(false) };
     }
 
     pub(super) fn refuse(name: &'static str) {
@@ -1117,16 +1073,6 @@ mod faults {
         REFUSED
             .get()
             .is_some_and(|refused| refused.is_empty() || refused == name)
-    }
-
-    /// No process is seen to end as the session does.
-    #[cfg(unix)]
-    pub(super) fn slow() {
-        SLOW.set(true);
-    }
-
-    pub(super) fn is_slow() -> bool {
-        SLOW.get()
     }
 }
 
@@ -1357,7 +1303,7 @@ mod tests {
 
     fn reaped_without_another_thread() {
         let scratch = straumr_test_support::Scratch::new("sftp-reap");
-        for name in [PROCESS_THREAD, READ_THREAD, WRITE_THREAD] {
+        for name in [STDERR_THREAD, READ_THREAD, WRITE_THREAD] {
             faults::refuse(name);
             // This program is missing, which nobody finds out.
             let result =
@@ -1369,12 +1315,11 @@ mod tests {
         }
         faults::refuse("none");
 
-        faults::slow();
         // Collected, left to a file, and stopped before the pipe was handed over.
         for (piped, given) in [(true, true), (false, false), (true, false)] {
             let tail = Arc::new(Lock::new(ProcessFailure::new(piped, None)));
             let mut pipes = Pipes::new(Arc::new(SystemClock));
-            let keeper = pipes.start_keeper(&tail).unwrap();
+            let collector = piped.then(|| pipes.start_collector(&tail).unwrap());
             let file = (!piped).then(|| File::create(scratch.path().join("log")).unwrap());
             let mut command = straumr_test_support::require_peer("sleep");
             command.arg("30");
@@ -1385,15 +1330,15 @@ mod tests {
             pipes.wake = Some(writer);
             // Open until the process is reaped, as a descendant can hold it.
             let (stderr, _held) = io::pipe().unwrap();
-            if given {
+            if let Some(collector) = collector.filter(|_| given) {
                 let stderr = std::os::fd::OwnedFd::from(stderr).into();
                 let stderr = ChildPipe::new(stderr, &Arc::new(wake)).unwrap();
-                give(&keeper, Chore::Collect(stderr));
+                give(&collector, stderr);
             }
             pipes.process = Some(Process {
                 child,
                 stderr: tail,
-                keeper,
+                reaper: crate::process::reaper().unwrap(),
             });
             faults::asked();
             assert!(pipes.stop().is_none());

@@ -2,8 +2,8 @@
 
 use std::sync::Mutex;
 use straumr_diagnostics::{
-    Event, LOG_TARGET, Level, ProxyHelperQuery as Query, ProxyPacShortage as Shortage, SftpPipeOp,
-    TlsVerifierLimit, emit, enabled, enabled_for, gather,
+    Event, LOG_TARGET, Level, ProcessOwner, ProcessStopOp, ProxyHelperQuery as Query,
+    ProxyPacShortage as Shortage, SftpPipeOp, TlsVerifierLimit, emit, enabled, enabled_for, gather,
 };
 
 // Keep the process-wide logger separate from tests that install an observer.
@@ -44,7 +44,28 @@ fn each_event_level_can_enable_diagnostics() {
         (log::Level::Debug, pipe(SftpPipeOp::ReadOutput)),
         (log::Level::Debug, pipe(SftpPipeOp::WriteInput)),
         (log::Level::Warn, pipe(SftpPipeOp::ReadStderr)),
-        (log::Level::Warn, pipe(SftpPipeOp::Kill)),
+        (log::Level::Warn, pipe(SftpPipeOp::Wait)),
+        (
+            log::Level::Warn,
+            Event::ProcessOutlivesKill {
+                owner: ProcessOwner::ProxyHelper,
+                count: 1,
+            },
+        ),
+        (
+            log::Level::Warn,
+            Event::ProcessStopFailed {
+                owner: ProcessOwner::SftpSession,
+                op: ProcessStopOp::Kill,
+                kind: std::io::ErrorKind::PermissionDenied,
+            },
+        ),
+        (
+            log::Level::Debug,
+            Event::SftpShutdownTimedOut {
+                timeout: std::time::Duration::from_secs(5),
+            },
+        ),
         (log::Level::Warn, failed(Query::GnomeSettings, 8)),
         (log::Level::Warn, failed(Query::NetworkManagerLease, 1)),
         (log::Level::Debug, failed(Query::NetworkManagerLease, 8)),

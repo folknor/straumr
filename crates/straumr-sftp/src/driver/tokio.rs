@@ -33,7 +33,7 @@ use straumr_time::{Alarm, Clock, Cutoff, Deadline};
 
 use crate::api::shared_methods;
 use crate::client::Client;
-use crate::error::{Failure, PipeFailure, PipeOp, Result};
+use crate::error::{Failure, PipeFailure, PipeOp, Result, StopFailure};
 use crate::local::{TokioFile, open_tokio_upload};
 use crate::login::Login;
 use crate::process::ProcessFailure;
@@ -350,7 +350,7 @@ impl Pipes {
         self.is_broken() && !self.finished && !session.awaits_reply()
     }
 
-    fn stop(&mut self) -> Option<PipeFailure> {
+    fn stop(&mut self) -> Option<StopFailure> {
         self.timer.disarm();
         self.read = None;
         self.write = None;
@@ -530,6 +530,8 @@ impl Sftp {
         default_program: bool,
     ) -> Result<Self> {
         let collects = stderr.is_none();
+        // Before the process, as in the blocking driver.
+        let reaper = crate::process::reaper()?;
         crate::process::prepare_process(&mut command, stderr);
         #[cfg(windows)]
         let stderr = if collects {
@@ -544,7 +546,7 @@ impl Sftp {
             None
         };
         // From here `child` owns the process: an error or a panic below kills it.
-        let (child, stdio) = child::Child::spawn(command)
+        let (child, stdio) = child::Child::spawn(reaper, command)
             .map_err(|source| crate::process::spawn_error(source, default_program))?;
         #[cfg(test)]
         child::faults::started();
@@ -567,7 +569,7 @@ impl Sftp {
             )));
         }
         let mut state = ProcessFailure::new(collects, login);
-        state.started(Some(child.id()));
+        state.started(Some(stdio.pid));
         let tail = Arc::new(Lock::new(state));
         let stderr_task =
             stderr.map(|stderr| ::tokio::spawn(stderr::collect(stderr, Arc::clone(&tail))));

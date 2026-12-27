@@ -1,12 +1,14 @@
 //! Shared process failure and stderr collection.
 
 use std::io;
-use std::process::ExitStatus;
+use std::process::{Child, ExitStatus};
 use std::time::Duration;
 use straumr_base::Lock;
+use straumr_diagnostics::ProcessOwner;
+use straumr_diagnostics::process::{Reaper, is_gone};
 
 use crate::ForeignText;
-use crate::error::{Failure, PipeFailure, PipeOp};
+use crate::error::{Failure, PipeFailure, PipeOp, StopFailure};
 use crate::limits::{REAP_BACKOFF_INITIAL, REAP_BACKOFF_MAX, STDERR_TAIL};
 use crate::login::{Login, Verdict};
 
@@ -132,7 +134,7 @@ pub(crate) fn observe(
 }
 
 /// From now on the process belongs to whoever cleans it up. Whether there is nothing to
-/// do for that, since a look has found that it is [gone](is_gone), which whoever looked tells.
+/// do for that, since a look has found that it [is gone](is_gone), which whoever looked tells.
 pub(crate) fn retire(state: &Lock<ProcessFailure>) -> bool {
     let mut state = state.lock();
     state.retired = true;
@@ -140,21 +142,6 @@ pub(crate) fn retire(state: &Lock<ProcessFailure>) -> bool {
         .wait_error
         .as_ref()
         .is_some_and(|failure| is_gone(&failure.source))
-}
-
-/// Whether a failed wait says that there is no such child any more: somebody else has
-/// reaped it, or the application ignores `SIGCHLD`. Its number can belong to another
-/// process by now, which must not be killed.
-fn is_gone(error: &io::Error) -> bool {
-    #[cfg(unix)]
-    {
-        error.raw_os_error() == Some(rustix::io::Errno::CHILD.raw_os_error())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = error;
-        false
-    }
 }
 
 impl ProcessFailure {
@@ -267,51 +254,25 @@ impl Backoff {
     }
 }
 
-/// Kill the process unless it has ended. If it is still there after that, `reap` gets it,
-/// to wait for its end. Returns the first cleanup error.
-///
-/// One that is [gone](is_gone) is neither killed nor handed over.
-///
-/// The observer is somebody else's code. By the time it is called, and may panic, the
-/// child is reaped, gone or handed to `reap`.
-pub(crate) fn stop<C>(
-    mut child: C,
-    mut try_wait: impl FnMut(&mut C) -> io::Result<Option<ExitStatus>>,
-    kill: impl FnOnce(&mut C) -> io::Result<()>,
-    reap: impl FnOnce(C),
-) -> Option<PipeFailure> {
-    let before = match try_wait(&mut child) {
-        Ok(Some(_)) => return None,
-        Ok(None) => None,
-        Err(error) if is_gone(&error) => return Some(PipeFailure::new(PipeOp::Reap, error)),
-        Err(error) => Some(error),
-    };
-    let refused = kill(&mut child).err();
-    let after = match try_wait(&mut child) {
-        Ok(Some(_)) => None,
-        Err(error) if is_gone(&error) => Some(error),
-        result => {
-            reap(child);
-            result.err()
-        }
-    };
-    straumr_diagnostics::report!(straumr_diagnostics::Event::SftpProcessStopRequested);
-    // Report every failure, even though the caller gets only the first.
-    let mut failure = None;
-    for (op, error) in [
-        (PipeOp::Reap, before),
-        (PipeOp::Kill, refused),
-        (PipeOp::Reap, after),
-    ] {
-        if let Some(error) = error {
-            failure.get_or_insert(PipeFailure::new(op, error));
-        }
-    }
-    failure
+/// There is a thread that waits for the end of a process that was killed. Asked before one is
+/// started, so that ending a session needs no thread.
+pub(crate) fn reaper() -> crate::Result<Reaper> {
+    straumr_diagnostics::process::reaper().map_err(|source| crate::Error::WorkerSpawn {
+        name: "reaper",
+        source: source.into(),
+    })
 }
 
-pub(crate) fn report_reap_failure(error: io::Error) {
-    PipeFailure::new(PipeOp::Reap, error);
+/// Kill the process unless it has ended, and have it reaped. Returns the first error.
+pub(crate) fn stop(reaper: Reaper, child: Child) -> Option<StopFailure> {
+    let stopped = reaper.stop(child, None, ProcessOwner::SftpSession);
+    if stopped.killed {
+        straumr_diagnostics::report!(straumr_diagnostics::Event::SftpProcessStopRequested);
+    }
+    stopped.failure.map(|(operation, error)| StopFailure {
+        operation,
+        source: error.into(),
+    })
 }
 
 pub(crate) fn pipe_stdio(command: &mut std::process::Command) {
@@ -346,7 +307,7 @@ pub(crate) fn pipes_error(source: std::io::Error) -> crate::Error {
 #[cfg(test)]
 pub(crate) mod told {
     use std::cell::{Cell, RefCell};
-    use straumr_diagnostics::Event;
+    use straumr_diagnostics::{Event, ProcessStopOp};
 
     use super::PipeOp;
 
@@ -372,13 +333,17 @@ pub(crate) mod told {
         EVENTS.take()
     }
 
-    /// The operations that failed, as [`events`].
-    pub(crate) fn ops() -> Vec<PipeOp> {
-        let failed = |event| match event {
-            Event::SftpPipeFailed { op, .. } => Some(op),
-            _ => None,
-        };
-        events().into_iter().filter_map(failed).collect()
+    /// The operations on the pipes and those on the process that failed, as [`events`].
+    pub(crate) fn ops() -> (Vec<PipeOp>, Vec<ProcessStopOp>) {
+        let mut ops = (Vec::new(), Vec::new());
+        for event in events() {
+            match event {
+                Event::SftpPipeFailed { op, .. } => ops.0.push(op),
+                Event::ProcessStopFailed { op, .. } => ops.1.push(op),
+                _ => {}
+            }
+        }
+        ops
     }
 }
 
@@ -471,15 +436,12 @@ mod tests {
     }
 
     #[test]
-    fn process_events_run_unlocked_and_after_handing_off_the_child() {
+    fn process_events_run_unlocked() {
         thread_local! {
             static STATE: Lock<ProcessFailure> = Lock::new(ProcessFailure::default());
-            static REAPED: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
-            static HANDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         }
         told::listen(|| {
             STATE.with(|state| assert!(state.try_lock().is_some()));
-            REAPED.with_borrow_mut(|reaped| reaped.push(HANDED.get()));
         });
         STATE.with(|state| {
             assert!(record(state, &[], Err(io::ErrorKind::InvalidData.into())));
@@ -487,24 +449,10 @@ mod tests {
             // It is known by now, and neither asked for nor told again.
             assert!(observe(state, || unreachable!()).has_ended());
         });
-        let failure = stop(
-            (),
-            |()| Err(io::ErrorKind::InvalidInput.into()),
-            |()| Err(io::ErrorKind::PermissionDenied.into()),
-            |()| HANDED.set(true),
-        );
-        assert_eq!(failure.unwrap().operation, PipeOp::Reap);
         assert_eq!(
             told::ops(),
-            [
-                PipeOp::ReadStderr,
-                PipeOp::Wait,
-                PipeOp::Reap,
-                PipeOp::Kill,
-                PipeOp::Reap
-            ]
+            (vec![PipeOp::ReadStderr, PipeOp::Wait], vec![])
         );
-        assert_eq!(REAPED.take(), [false, false, true, true, true]);
     }
 
     #[test]
@@ -517,39 +465,12 @@ mod tests {
     /// Its number can be that of another process.
     #[cfg(unix)]
     #[test]
-    fn a_process_that_somebody_else_has_reaped_is_not_killed() {
+    fn a_process_that_somebody_else_has_reaped_is_left_alone() {
         told::listen(|| {});
         let gone = || Err(rustix::io::Errno::CHILD.into());
-        let failure = stop((), |()| gone(), |()| unreachable!(), |()| unreachable!());
-        assert_eq!(failure.unwrap().operation, PipeOp::Reap);
-        assert_eq!(told::ops(), [PipeOp::Reap]);
-
-        // Between the two looks.
-        let mut looks = 0;
-        let look = |(): &mut ()| {
-            looks += 1;
-            if looks == 1 { Ok(None) } else { gone() }
-        };
-        let failure = stop((), look, |()| Ok(()), |()| unreachable!());
-        assert_eq!(failure.unwrap().operation, PipeOp::Reap);
-        assert_eq!(told::ops(), [PipeOp::Reap]);
-
         let state = Lock::new(ProcessFailure::default());
         assert!(observe(&state, gone).has_ended());
         assert!(retire(&state));
-        assert_eq!(told::ops(), [PipeOp::Wait]);
-    }
-
-    #[test]
-    fn cleanup_retains_kill_error_and_requests_deferred_reap() {
-        let mut reaped = false;
-        let failure = stop(
-            (),
-            |()| Ok(None),
-            |()| Err(io::ErrorKind::PermissionDenied.into()),
-            |()| reaped = true,
-        );
-        assert!(reaped);
-        assert_eq!(failure.unwrap().operation, PipeOp::Kill);
+        assert_eq!(told::ops(), (vec![PipeOp::Wait], vec![]));
     }
 }

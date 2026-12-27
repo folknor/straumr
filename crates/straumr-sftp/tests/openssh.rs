@@ -595,12 +595,15 @@ fn a_hanging_connection_is_given_up_on_time() {
     let world = World::new();
     let config = world.config(world.key("key", None));
     let fake = world.script("hang", "exec sleep 30");
+    // It ends when ssh does. What only sleeps would be left behind.
+    let silent = world.script("silent", "while read -r line; do :; done");
+    let silent = format!("'{}'", silent.to_str().unwrap().replace('\'', "'\\''"));
     // A hang of ssh itself, and one of the network below it.
     for config in [
         config.clone().program(fake),
         SshConfig::new(HOST)
             .program(straumr_test_support::require_path("ssh"))
-            .option("ProxyCommand", "sleep 30"),
+            .option("ProxyCommand", silent),
     ] {
         let options = SessionOptions {
             connect_timeout: straumr_sftp::SessionTimeout::new(Duration::from_millis(500)).unwrap(),

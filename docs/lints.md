@@ -82,8 +82,13 @@ local file but the one in `local::open_regular`, since opening a named pipe can 
 ever. In `straumr-sftp` the process environment is read at SSH preparation.
 The working directory is read there for relative paths and separately when
 binding a local transfer path. The crate also bans `std::thread::sleep` and
-`tokio::time::sleep` for session waits. The orphan reaper runs independently of every
-session and runtime, so it can sleep between checks of a killed process.
+`tokio::time::sleep` for session waits.
+
+Processes are killed in `straumr_diagnostics::process` alone. The text rule
+`process-kill-owner` finds the plain calls of `kill` elsewhere. A process that somebody
+else has reaped must not be killed, since its number can belong to another one, and one
+that a kill does not end has to be waited for and told of. One thread does that for every crate, whatever becomes of the session, the
+lookup or the runtime that the process was started for.
 
 ## Clocks
 

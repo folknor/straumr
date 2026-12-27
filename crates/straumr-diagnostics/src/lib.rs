@@ -14,6 +14,8 @@
 #![forbid(unsafe_code)]
 
 mod gather;
+#[doc(hidden)]
+pub mod process;
 mod thread;
 #[doc(hidden)]
 pub use gather::{carry, gather};
@@ -82,12 +84,8 @@ pub enum SftpPipeOp {
     ShutdownInput,
     /// Reading process stderr.
     ReadStderr,
-    /// Waiting for the SFTP process.
+    /// Looking whether the SFTP process has ended, while the session lives.
     Wait,
-    /// Killing the SFTP process.
-    Kill,
-    /// Reaping the SFTP process.
-    Reap,
 }
 
 impl std::fmt::Display for SftpPipeOp {
@@ -99,8 +97,35 @@ impl std::fmt::Display for SftpPipeOp {
             Self::ShutdownInput => "shutting down SFTP input",
             Self::ReadStderr => "reading process stderr",
             Self::Wait => "waiting for the SFTP process",
-            Self::Kill => "killing the SFTP process",
-            Self::Reap => "reaping the SFTP process",
+        })
+    }
+}
+
+/// What a process was started for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProcessOwner {
+    /// An SFTP session, which mostly speaks through `ssh`.
+    SftpSession,
+    /// Reading proxy settings, by a program such as `gsettings`.
+    ProxyHelper,
+}
+
+/// A step in ending a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProcessStopOp {
+    /// Killing it.
+    Kill,
+    /// Finding out that it has ended.
+    Reap,
+}
+
+impl std::fmt::Display for ProcessStopOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Kill => "killing the process",
+            Self::Reap => "reaping the process",
         })
     }
 }
@@ -198,6 +223,26 @@ pub enum Event {
     HttpReplay {
         /// How the first attempt failed.
         failure: HttpFailure,
+    },
+    /// A process was told to end five seconds ago and is still there, as when it hangs in a file
+    /// system whose server is away. Told once for each, and it is still waited for.
+    ///
+    /// This comes from a thread for what is found out about killed processes, as some
+    /// [`ProcessStopFailed`](Self::ProcessStopFailed) do. At most 256 reports wait for it. One
+    /// more, and the oldest is left out.
+    ProcessOutlivesKill {
+        owner: ProcessOwner,
+        /// So many are waited for that were seen to outlive their kill, of every owner and this one
+        /// included. No event says that one of them has ended after all.
+        count: usize,
+    },
+    /// Ending a process failed. After a refused kill it can go on for as long as it likes. After
+    /// a failed `Reap` nobody may know what became of it. One that fails long after the kill is
+    /// reported as [`ProcessOutlivesKill`](Self::ProcessOutlivesKill) is.
+    ProcessStopFailed {
+        owner: ProcessOwner,
+        op: ProcessStopOp,
+        kind: std::io::ErrorKind,
     },
     /// A proxy that had been marked down has answered, if only with a connection or a refusal,
     /// and goes behind no other one for that any more. Once for each answer that ends it,
@@ -430,8 +475,9 @@ pub enum Event {
         op: SftpPipeOp,
         kind: std::io::ErrorKind,
     },
-    /// Closing a session took longer than it may, and its process was killed if it
-    /// had one. Every request had its answer by then.
+    /// Closing a session was not finished in the time that it may take, and the session has ended
+    /// all the same. Every request had its answer by then. A process that still runs is told to
+    /// end.
     SftpShutdownTimedOut {
         timeout: std::time::Duration,
     },
@@ -802,6 +848,8 @@ impl Event {
                 ..
             }
             | Self::EntropyUnavailable
+            | Self::ProcessOutlivesKill { .. }
+            | Self::ProcessStopFailed { .. }
             | Self::ProxyBypassEntrySkipped { .. }
             | Self::ProxyDiscoveryUnavailable
             | Self::ProxyHelperFailed { .. }
@@ -819,7 +867,6 @@ impl Event {
             | Self::SftpCloseRefused
             | Self::SftpHostKeyAccepted
             | Self::SftpPipeFailed { .. }
-            | Self::SftpShutdownTimedOut { .. }
             | Self::SftpUploadTemporaryRetained { .. }
             | Self::ThreadStartFailed { .. }
             | Self::TlsBundledRootsSkipped { .. }
@@ -866,6 +913,9 @@ impl Event {
             | Self::SftpStarted { .. }
             | Self::SftpEnded { .. }
             | Self::SftpProcessStopRequested
+            // The peer or the way to it was slow, and nothing is lost. A process that does not end has events
+            // of its own.
+            | Self::SftpShutdownTimedOut { .. }
             | Self::TlsCertificateRejected { .. }
             | Self::TlsCrlSkipped { .. }
             | Self::TlsDetailOmitted { .. }
@@ -1263,12 +1313,33 @@ pub fn emit(event: Event) {
 mod tests {
     use super::*;
 
+    /// There is one observer for the whole process. This is it for as long as the guard lives.
+    #[cfg(feature = "observer")]
+    pub(crate) fn observe(observer: fn(Event)) -> impl Drop {
+        use straumr_base::Lock;
+        static TURN: Lock<()> = Lock::new(());
+        static OBSERVER: Lock<fn(Event)> = Lock::new(|_| {});
+        struct Turn(#[expect(dead_code, reason = "held")] std::sync::MutexGuard<'static, ()>);
+        impl Drop for Turn {
+            fn drop(&mut self) {
+                *OBSERVER.lock() = |_| {};
+            }
+        }
+        let turn = TURN.lock();
+        *OBSERVER.lock() = observer;
+        let _already = set_observer(|event| {
+            let observer = *OBSERVER.lock();
+            observer(event);
+        });
+        Turn(turn)
+    }
+
     #[cfg(feature = "observer")]
     #[test]
     fn observer_receives_structured_events() {
         use std::sync::Mutex;
         static SEEN: Mutex<Option<Event>> = Mutex::new(None);
-        set_observer(|event| *SEEN.lock().unwrap() = Some(event)).unwrap();
+        let _observer = observe(|event| *SEEN.lock().unwrap() = Some(event));
         let event = Event::TlsBundledRootsSkipped { count: 3 };
         report!(event);
         assert_eq!(*SEEN.lock().unwrap(), Some(event));

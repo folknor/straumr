@@ -531,9 +531,10 @@ fn a_refused_download_leaves_the_local_file_alone() {
 
 #[test]
 fn processes_that_hang_fail_or_talk_are_handled() {
+    let scratch = Scratch::new();
     let start = |script: &str, connect: u64| {
         let mut command = straumr_test_support::require_peer("sh");
-        command.args(["-c", script]);
+        command.args(["-c", script, "sh"]).arg(scratch.path(""));
         let options = SessionOptions {
             connect_timeout: straumr_sftp::SessionTimeout::new(Duration::from_millis(connect))
                 .unwrap(),
@@ -548,9 +549,13 @@ fn processes_that_hang_fail_or_talk_are_handled() {
         start("exec sleep 30", 200),
         Error::TimedOut { .. }
     ));
-    // A child that outlives the killed process and holds its pipes.
+    // A child that outlives the killed process and holds its pipes, for as long as this test
+    // has its directory.
     assert!(matches!(
-        start("sleep 4 & wait", 200),
+        start(
+            "(n=0; while [ -e \"$1\" ] && [ $n -lt 400 ]; do sleep 0.02; n=$((n+1)); done) & wait",
+            200
+        ),
         Error::TimedOut { .. }
     ));
     match start("echo went wrong >&2; exit 7", 5000) {

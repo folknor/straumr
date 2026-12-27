@@ -14,12 +14,16 @@ exclude = ["/tests"]
 all-features = true
 
 [features]
-observer = ["dep:straumr-base"]
+observer = []
 log = ["observer", "dep:log"]
 
 [dependencies]
-straumr-base = { workspace = true, optional = true }
+straumr-base.workspace = true
 log = { workspace = true, optional = true }
+
+# Only for the number of an error.
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
 
 [lints]
 workspace = true
