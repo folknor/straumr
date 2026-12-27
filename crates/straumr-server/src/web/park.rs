@@ -265,6 +265,7 @@ impl Rung {
     fn wait(&self, timeout: Duration) {
         let _rung = self
             .1
+            // real-time: it is a pause after the system or the clock has failed. A timer rings this too.
             .wait_timeout_while(self.lock(), timeout, |rung| !*rung);
     }
 }

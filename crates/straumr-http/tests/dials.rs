@@ -15,7 +15,7 @@ use straumr_http::{
     Client, Config, Connect, ConnectStage, Connector, Error, ErrorKind, ProtocolPolicy, Request,
     Resolve, Resolver, Target, socket::DialError,
 };
-use straumr_test_support::{ClosedPort, patience};
+use straumr_test_support::{ClosedPort, join_woken, patience, woken_within};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -106,7 +106,7 @@ async fn a_failure_that_two_share() {
         config.connector = Arc::<Fails>::clone(&connector);
         config.protocol = ProtocolPolicy::Http2PriorKnowledgeOnHttp;
     });
-    let (one, two, ()) = tokio::join!(
+    let (one, two, ()) = join_woken!(
         client.send(get("http://a.test/1")),
         client.send(get("http://a.test/2")),
         async { connector.go.add_permits(1) },
@@ -167,7 +167,7 @@ async fn an_origin_that_makes_room() {
             peer.write_all(reply).await.unwrap();
             peer
         };
-        let (response, peer) = tokio::join!(client.send(get(&url)), server);
+        let (response, peer) = join_woken!(client.send(get(&url)), server);
         assert!(response.unwrap().bytes().await.unwrap().is_empty());
         let mut events = told();
         let is_opened = |event: &Event| matches!(event, Event::HttpConnectionOpened { .. });
@@ -189,7 +189,7 @@ async fn an_origin_that_makes_room() {
                     events.extend(told());
                 }
             };
-            tokio::time::timeout(patience(), both).await.unwrap();
+            woken_within(patience(), both).await.unwrap();
             let retired = Event::HttpConnectionRetired {
                 connection: first,
                 protocol: HttpProtocol::Http1,

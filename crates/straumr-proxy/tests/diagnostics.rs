@@ -2,7 +2,7 @@
 #![cfg(feature = "http-connector")]
 mod support;
 use std::{
-    io::Write,
+    io::{Read, Write},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -14,6 +14,7 @@ use straumr_diagnostics::{
 };
 use straumr_http::{BlockingClient, Config, Request};
 use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver, Route, Target};
+use straumr_test_support::{Peer, patience};
 use support::{head_so_far, serve};
 
 // The observer stands for an application logger, which may make a synchronous lookup from an
@@ -224,7 +225,9 @@ fn failures_before_and_after_route_attempts() {
         stage: Some(HttpDialStage::Tls),
         cause: HttpFailure::TlsSetup,
     });
-    let origin = serve(|_| {});
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || ends_behind_the_hello(&listener));
     let c = client(HttpConnector::new(ProxyConnector::new(Resolver::direct())));
     assert!(
         c.send(Request::get(&format!("https://{origin}/")).unwrap())
@@ -249,6 +252,8 @@ fn failures_before_and_after_route_attempts() {
         },
     ];
     assert_eq!(all(), told);
+    drop(c);
+    server.join().unwrap();
     // What the dialler said gets through the connector's own error too.
     let gone = straumr_test_support::ClosedPort::new().address();
     let proxy = Proxy::parse(&format!("http://{gone}")).unwrap();
@@ -299,6 +304,22 @@ fn failures_before_and_after_route_attempts() {
         assert_eq!(routes.refusal_count(), usize::from(rejected));
         assert_eq!(routes.clone().clear_refusal(&p), rejected);
         assert_eq!(routes.refusal_count(), 0);
+    }
+}
+
+/// It reads all that comes, since the system answers with a reset if anything is left. The client
+/// would find that in place of the end, if it was slow enough.
+fn ends_behind_the_hello(listener: &std::net::TcpListener) {
+    let mut peer = Peer::accept_within(listener, patience());
+    let mut start = [0; 5];
+    peer.read_exact(&mut start).unwrap();
+    assert_eq!(start[..2], [22, 3], "no handshake");
+    let length = usize::from(u16::from_be_bytes([start[3], start[4]]));
+    peer.read_exact(&mut vec![0; length]).unwrap();
+    peer.shutdown(std::net::Shutdown::Write).unwrap();
+    // However the client goes, but it has to.
+    if let Err(error) = std::io::copy(&mut peer, &mut std::io::sink()) {
+        assert_ne!(error.kind(), std::io::ErrorKind::WouldBlock, "it stays");
     }
 }
 

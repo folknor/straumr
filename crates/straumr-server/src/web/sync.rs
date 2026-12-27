@@ -360,6 +360,7 @@ impl Threads {
             // real-time: see `rest`.
             let next = match until.step(Instant::now()) {
                 None => jobs.recv().map_err(Into::into),
+                // real-time: as above.
                 Some(step) => jobs.recv_timeout(step),
             };
             match next {

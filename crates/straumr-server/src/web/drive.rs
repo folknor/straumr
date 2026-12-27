@@ -30,14 +30,14 @@ use std::{
     io,
     panic::{AssertUnwindSafe, resume_unwind},
     pin::Pin,
-    task::{self, Poll, Waker},
+    task::{self, Poll},
     thread,
 };
 use std::{
     num::NonZeroUsize,
     time::{Duration, Instant},
 };
-use straumr_time::Timer;
+use straumr_time::Sleeper;
 
 /// What a client that leaves before it has its answer takes along.
 ///
@@ -447,11 +447,11 @@ impl<S> Socket<S> {
                 }
             })
         };
-        let signal = crate::stop::Signal::here();
-        let waker = Waker::from(Arc::clone(&signal));
-        let mut timer = Timer::new(Arc::clone(&clock), waker.clone());
+        let mut sleeper = Sleeper::alone(Arc::clone(&clock));
+        let waker = sleeper.waker();
         let mut cx = task::Context::from_waker(&waker);
         loop {
+            sleeper.begin();
             // The end of the connection comes before a silence, on both sides of the poll.
             self.io.end()?;
             match quiet.poll(&mut cx, buf) {
@@ -470,12 +470,8 @@ impl<S> Socket<S> {
             };
             if !more {
                 let end = self.io.end()?.min(until);
-                // The mark comes last. A clock in between may have used up its unpark.
-                if let Some(left) = timer.wait(end).left(Some(self.glance_at()))
-                    && !signal.take()
-                {
-                    thread::park_timeout(left);
-                }
+                // Whose time is up is found above.
+                let _late = sleeper.sleep(end, Some(self.glance_at()), |()| true);
             }
         }
     }
@@ -594,14 +590,14 @@ impl<S: Stream> Wire for &mut Socket<S> {
         mut owes: impl FnMut(&task::Context<'_>) -> Option<u64>,
         work: impl Future<Output = T>,
     ) -> Result<T, Failed> {
-        let signal = crate::stop::Signal::here();
-        let waker = Waker::from(Arc::clone(&signal));
-        let mut timer = Timer::new(Arc::clone(self.io.clock()), waker.clone());
+        let mut sleeper = Sleeper::alone(Arc::clone(self.io.clock()));
+        let waker = sleeper.waker();
         let mut cx = task::Context::from_waker(&waker);
         let mut work = std::pin::pin!(work);
         let ends = self.on_disconnect == OnDisconnect::EndRequest;
         let left = |io: &Conn| io.rest().map_err(Failed::from);
         loop {
+            sleeper.begin();
             left(&self.io)?;
             if let Poll::Ready(done) = work.as_mut().poll(&mut cx) {
                 return Ok(done);
@@ -610,11 +606,7 @@ impl<S: Stream> Wire for &mut Socket<S> {
             if !more {
                 let look = ends.then(|| self.glance_at());
                 // As in `pull`.
-                if let Some(left) = timer.wait(self.io.end()?).left(look)
-                    && !signal.take()
-                {
-                    thread::park_timeout(left);
-                }
+                let _late = sleeper.sleep(self.io.end()?, look, |()| true);
             }
         }
     }

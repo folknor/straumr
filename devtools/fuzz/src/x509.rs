@@ -93,13 +93,16 @@ pub const TARGETS: &[Target] = &[
     },
 ];
 
-/// Three times in four, replaces the signature in `der`: data, algorithm, signature, and
-/// what may come after it, by which `key` chooses. What the data and the algorithm are is no
-/// matter here.
+/// Three times in four, [`sign`].
 fn sign_again(der: &mut Vec<u8>, rng: &mut Rng, key: impl Fn(&[u8]) -> &'static EcdsaPrivateKey) {
-    if rng.below(4) == 0 {
-        return;
+    if rng.below(4) != 0 {
+        sign(der, key);
     }
+}
+
+/// Replaces the signature in `der`: data, algorithm, signature, and what may come after it, by
+/// which `key` chooses. What the data and the algorithm are is no matter here.
+pub fn sign(der: &mut Vec<u8>, key: impl Fn(&[u8]) -> &'static EcdsaPrivateKey) {
     let parts = || {
         let mut fields = Reader::only_sequence(der).ok()?;
         let (data, algorithm) = (fields.read_element().ok()?, fields.read_element().ok()?);
@@ -147,6 +150,12 @@ fn certificates() -> Vec<Seed> {
             &["read", "verified", "anchor"],
         ),
         Seed::new("small key", all.small.to_der(), &["read", "anchor"]),
+        // It can be read, and nobody may rely on it.
+        Seed::new(
+            "critical names of forms that are not read",
+            all.unread.to_der(),
+            &["read", "verified"],
+        ),
     ]
 }
 

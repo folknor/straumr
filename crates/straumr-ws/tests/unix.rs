@@ -92,7 +92,8 @@ async fn a_send_ends_if_the_peer_of_a_unix_socket_reads_no_more() {
             }
             ended
         };
-        let ended = tokio::time::timeout(straumr_test_support::patience(), ended).await;
+        let ended =
+            straumr_test_support::woken_within(straumr_test_support::patience(), ended).await;
         let error = ended.expect("nobody noticed").unwrap_err();
         assert!(
             matches!(&error, Error::Io(e) if e.kind() == io::ErrorKind::BrokenPipe),

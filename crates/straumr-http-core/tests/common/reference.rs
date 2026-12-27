@@ -2,7 +2,8 @@
 //! from the RFC 9112 / RFC 9110 ABNF with no incremental state and its own
 //! character classes, and the obsolete line folding a lenient client undoes.
 //! The property tests (`tests/prop_reference.rs`) and the `field_section`,
-//! `obs_fold`, `reference_diff` and `chunk_line` fuzz targets (`devtools/fuzz`)
+//! `obs_fold`, `reference_diff` and `chunk_line` fuzz targets and those for
+//! single heads (`devtools/fuzz`)
 //! all use this one file, so they test one contract; it must follow the crate
 //! when the crate's rules change. Nothing here may call the crate's own parsing
 //! code: what the crate reads is observed next to it, in
@@ -205,7 +206,7 @@ fn host_present(authority: &[u8]) -> bool {
     !authority.is_empty() && authority[0] != b':'
 }
 
-fn target_ok(method: &[u8], target: &[u8]) -> bool {
+pub fn target_ok(method: &[u8], target: &[u8]) -> bool {
     match target {
         [] => false,
         [b'*'] => method == b"OPTIONS",
@@ -585,7 +586,7 @@ fn exchange(input: &[u8], pos: &mut usize, seen: &mut Vec<Seen>) -> Result<(), S
     }
     // What the start line says is judged with the head complete.
     let fields = counted_section(input, pos)?;
-    let head = judge(start, fields, begin..*pos).ok_or(Stop::Refused)?;
+    let head = judge(start, fields, begin..*pos, MAX_BODY as u64).ok_or(Stop::Refused)?;
 
     let connect = start.starts_with(b"CONNECT ");
     let protocol = head.protocol;
@@ -620,8 +621,115 @@ struct Judged {
     protocol: Option<Vec<u8>>,
 }
 
+/// The request head that `input` is, from its request line to its empty line, or `None` if
+/// it is refused. Its number of fields has no budget here.
+pub fn request_head(input: &[u8], max_body: u64) -> Option<Seen> {
+    let mut pos = 0;
+    let start = line(input, &mut pos).ok()?;
+    let section = &input[pos..];
+    match field_section(section) {
+        Section::Complete { fields, len } if len == section.len() && !start.contains(&b'\r') => {
+            let fields = name_values(section, &fields);
+            Some(judge(start, fields, 0..input.len(), max_body)?.seen)
+        }
+        _ => None,
+    }
+}
+
+/// How the body of a response is delimited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResponseBody {
+    None,
+    Chunked,
+    Length(u64),
+    UntilClose,
+}
+
+/// What a client makes of an HTTP/1.1 response by its status and fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResponseVerdict {
+    Refused,
+    Read {
+        body: ResponseBody,
+        then: Then,
+    },
+    /// It has a `Transfer-Encoding` other than `chunked` alone, which is not modelled.
+    Unknown,
+}
+
+/// What becomes of the connection after a response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Then {
+    KeepAlive,
+    Close,
+    Upgrade,
+    Tunnel,
+}
+
+/// Judges the answer to a request with `method` (RFC 9112 section 6.3). Framing fields that
+/// are wrong are refused also where they have no effect, as after `HEAD`.
+pub fn response_verdict(
+    method: &[u8],
+    status: u16,
+    fields: &[NameValue],
+    max_body: u64,
+) -> ResponseVerdict {
+    let connect = method == b"CONNECT";
+    // Whatever a tunnel says of its body is ignored (RFC 9110 section 9.3.6).
+    if connect && status / 100 == 2 {
+        return ResponseVerdict::Read {
+            body: ResponseBody::None,
+            then: Then::Tunnel,
+        };
+    }
+    let lengths = named(fields, b"content-length");
+    let length = match lengths[..] {
+        [] => None,
+        [one] if !one.is_empty() && one.iter().all(u8::is_ascii_digit) => {
+            match std::str::from_utf8(one).ok().and_then(|n| n.parse().ok()) {
+                Some(n) => Some(n),
+                None => return ResponseVerdict::Refused,
+            }
+        }
+        _ => return ResponseVerdict::Refused,
+    };
+    let codings = named(fields, b"transfer-encoding");
+    let interim_or_empty = status / 100 == 1 || status == 204;
+    if !codings.is_empty() && (length.is_some() || interim_or_empty) {
+        return ResponseVerdict::Refused;
+    }
+    let chunked = match codings[..] {
+        [] => false,
+        [one] if one.eq_ignore_ascii_case(b"chunked") => true,
+        _ => return ResponseVerdict::Unknown,
+    };
+    let body = match length {
+        _ if interim_or_empty || status == 304 || method == b"HEAD" => ResponseBody::None,
+        _ if chunked => ResponseBody::Chunked,
+        None => ResponseBody::UntilClose,
+        Some(n) if n > max_body => return ResponseVerdict::Refused,
+        Some(0) => ResponseBody::None,
+        Some(n) => ResponseBody::Length(n),
+    };
+    let closes = |name: &[u8]| {
+        let mut options = named(fields, name).into_iter().flat_map(list);
+        options.any(|option| option.eq_ignore_ascii_case(b"close"))
+    };
+    let close = closes(b"connection")
+        || (connect && closes(b"proxy-connection"))
+        || body == ResponseBody::UntilClose;
+    ResponseVerdict::Read {
+        body,
+        then: match status {
+            101 => Then::Upgrade,
+            _ if close => Then::Close,
+            _ => Then::KeepAlive,
+        },
+    }
+}
+
 /// Judges a complete head by its start line and fields: `None` refuses it.
-fn judge(start: &[u8], fields: Vec<NameValue>, at: Range<usize>) -> Option<Judged> {
+fn judge(start: &[u8], fields: Vec<NameValue>, at: Range<usize>, max_body: u64) -> Option<Judged> {
     let parts: Vec<&[u8]> = start.split(|&b| b == b' ').collect();
     let [method, target, version] = parts.as_slice() else {
         return None;
@@ -651,7 +759,7 @@ fn judge(start: &[u8], fields: Vec<NameValue>, at: Range<usize>) -> Option<Judge
     match framing {
         Framing::Chunked if !http11 => return None,
         // The head already declares too much.
-        Framing::Length(n) if n > MAX_BODY as u64 => return None,
+        Framing::Length(n) if n > max_body => return None,
         _ => {}
     }
 

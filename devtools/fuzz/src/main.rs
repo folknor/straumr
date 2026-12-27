@@ -5,17 +5,31 @@
 //! cover follows rama's `fuzz/fuzz_targets` (MIT OR Apache-2.0), mapped onto
 //! straumr's; DER and X.509 have no rama target and are designed here. Every target must
 //! not panic on any input, and most check a property besides. The HTTP/1.1
-//! ones are in [`http1`], the encoder's in [`gzip`], those for certificates and what is signed
-//! like one in [`x509`] and for keys in [`keys`]. `readers.rs` has the list of the public
-//! readers of DER and of SCTs, with what shows that a target gets something into each.
+//! ones are in [`http1`], those for heads that no connection reads in [`heads`], the encoder's in [`gzip`], that for the bodies of the HTTP client in [`bodies`], those for certificates and what is signed
+//! like one in [`x509`], for paths of certificates in [`path`] and for keys in [`keys`]. `readers.rs` has the list of the public
+//! readers of DER and of SCTs, with what shows that a target gets something into each. The four
+//! handshakes of TLS are in [`tls_handshake`], and the stream over them in [`tls_stream`].
 
+mod accept_encoding;
+mod basic;
+mod bodies;
+mod challenge;
+mod date;
+mod fields;
 mod fixtures;
 mod gzip;
+mod heads;
 mod http1;
 mod keys;
+mod path;
 mod pq;
 #[cfg(test)]
 mod readers;
+mod server;
+mod tls_handshake;
+mod tls_peers;
+mod tls_stream;
+mod tls_wire;
 mod tree;
 mod x509;
 
@@ -652,10 +666,20 @@ fn targets() -> Vec<Target> {
     [
         TARGETS,
         x509::TARGETS,
+        path::TARGETS,
         keys::TARGETS,
         http1::TARGETS,
+        heads::TARGETS,
         pq::TARGETS,
+        tls_stream::TARGETS,
+        tls_handshake::TARGETS,
         gzip::TARGETS,
+        server::TARGETS,
+        bodies::TARGETS,
+        date::TARGETS,
+        challenge::TARGETS,
+        basic::TARGETS,
+        accept_encoding::TARGETS,
     ]
     .concat()
 }

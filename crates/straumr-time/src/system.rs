@@ -43,6 +43,7 @@ impl Clock for SystemClock {
     }
 
     fn sleep_until(&self, at: Instant) -> Sleep {
+        // real-time: this is the clock.
         Box::pin(SystemSleep::on(&TIMERS, at))
     }
 
@@ -190,6 +191,7 @@ impl Timers {
             state = match state.due.first_key_value() {
                 Some(((at, _), _)) => {
                     let left = wait_step(at.saturating_duration_since(now));
+                    // real-time: as above.
                     self.changed.wait_timeout(state, left).0
                 }
                 None => self.changed.wait(state),
@@ -235,6 +237,7 @@ impl Future for SystemSleep {
         if !KEEPER.get() && (kept || timers.start(now)) {
             return Poll::Pending;
         }
+        // real-time: as above.
         thread::sleep(left.min(STEP));
         cx.waker().wake_by_ref();
         Poll::Pending

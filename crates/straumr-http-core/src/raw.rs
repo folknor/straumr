@@ -314,8 +314,10 @@ impl OwnedRequestHead {
     ///
     /// # Errors
     ///
-    /// Every error [`parse_request_head`] has for such a head. Which one is
-    /// not specified if there is more than one thing wrong with it.
+    /// That of [`parse_request_head`] for the same head as text, if the target and
+    /// every field are ones that can be written out. Otherwise one that says what is
+    /// wrong with a part, or that the head is over a limit. Which one is not specified
+    /// then if there is more than one thing wrong with it.
     ///
     /// # Examples
     ///
@@ -361,7 +363,8 @@ impl OwnedRequestHead {
     /// takes one path for another. It is percent-encoded as in a target, and
     /// everything else stays: the query, the authority of an absolute-form
     /// target, the version and the fields. The [`Limits`] that the head was read
-    /// under do not count here, only [`Limits::ceilings`].
+    /// under do not count here, only [`Limits::ceilings`]. The path that the head has
+    /// already changes nothing, also where a target has none and it is read as a slash.
     ///
     /// # Errors
     ///

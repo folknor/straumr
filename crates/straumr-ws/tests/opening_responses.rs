@@ -419,7 +419,7 @@ async fn test_tokio_opening_survives_the_steps_of_its_wait() {
         client.write_all(&request[40..]).await.unwrap();
         client
     };
-    let (accepted, _client) = tokio::join!(accept, send);
+    let (accepted, _client) = straumr_test_support::join_woken!(accept, send);
     accepted.unwrap();
     assert!(!deadline.expired());
 }
@@ -740,7 +740,8 @@ async fn failed_opening_write_waits_a_second_for_the_answer() {
             std::future::pending::<()>().await;
         };
         let error = tokio::select! {
-            opened = opening => opened.unwrap_err(),
+            // By its own wakes, and not by those of the answer.
+            opened = straumr_test_support::when_woken(opening) => opened.unwrap_err(),
             () = answer => unreachable!(),
         };
         assert_eq!(start.elapsed(), took);
@@ -767,14 +768,15 @@ async fn a_loss_beside_a_read_is_a_failed_write() {
     };
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-    struct Lost(&'static [u8]);
+    struct Lost(&'static [u8], ErrorKind);
     impl AsyncRead for Lost {
         fn poll_read(
             mut self: Pin<&mut Self>,
             _: &mut Context<'_>,
             buf: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
-            straumr_time::say_loss(|| ErrorKind::ConnectionReset.into());
+            let kind = self.1;
+            straumr_time::say_loss(|| kind.into());
             if self.0.is_empty() {
                 return Poll::Pending;
             }
@@ -799,21 +801,27 @@ async fn a_loss_beside_a_read_is_a_failed_write() {
     }
     let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
     let second = straumr_time::LAST_ANSWER_TIME;
-    for (reply, wait) in [
-        (REFUSAL, std::time::Duration::ZERO),
+    let (reset, aborted) = (ErrorKind::ConnectionReset, ErrorKind::ConnectionAborted);
+    for (reply, wait, says, told) in [
+        (REFUSAL, std::time::Duration::ZERO, reset, reset),
         // Nothing can be sent on it.
-        (SWITCH, std::time::Duration::ZERO),
-        (INTERIM, second),
-        (b"", second),
+        (SWITCH, std::time::Duration::ZERO, reset, reset),
+        (INTERIM, second, reset, reset),
+        (b"", second, reset, reset),
+        // What the stream calls a timeout is its end, and not that of the time for the opening.
+        (b"", second, ErrorKind::TimedOut, aborted),
+        (b"", second, ErrorKind::WouldBlock, aborted),
     ] {
         let start = tokio::time::Instant::now();
-        let opened = straumr_ws::tokio::connect_with(Lost(reply), "a.example", "/", &handshake);
+        let opened =
+            straumr_ws::tokio::connect_with(Lost(reply, says), "a.example", "/", &handshake);
         let error = opened.await.unwrap_err();
         assert_eq!(start.elapsed(), wait);
         if reply == REFUSAL {
             assert_refused(error);
         } else {
-            assert!(matches!(error, Error::Io(e) if e.kind() == ErrorKind::ConnectionReset));
+            assert!(!error.is_timeout());
+            assert!(matches!(error, Error::Io(e) if e.kind() == told));
         }
     }
 }

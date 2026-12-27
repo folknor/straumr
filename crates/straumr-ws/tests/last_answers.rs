@@ -1,5 +1,5 @@
-//! What a WebSocket still hears of a peer that reads no more, over sockets whose two directions
-//! end apart. The peer says why only a while after a write has failed, or it says nothing.
+//! What a WebSocket still hears of a peer that nothing can be sent to any more, over sockets whose
+//! two directions end apart. The peer says why only a while after a write has failed, or it says nothing.
 #![cfg(unix)]
 
 use std::{
@@ -24,10 +24,10 @@ const CLOSE: &[u8] = &[0x88, 2, 0x03, 0xF0];
 /// Well within the time that there is, and long after the write.
 const LATER: Duration = Duration::from_millis(200);
 
-/// How long the peer keeps its socket after that.
-const HOLDS: Duration = Duration::from_secs(4);
+/// A wait of [`LAST_ANSWER_TIME`] may take less than this, which leaves room for a busy machine.
+const OVER: Duration = Duration::from_secs(4);
 
-/// How this end finds out that nobody reads what it sends.
+/// How this end finds out that it can send nothing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Finds {
     Writing,
@@ -39,27 +39,29 @@ fn went(error: &Error) -> bool {
     matches!(error, Error::Io(e) if e.kind() == ErrorKind::BrokenPipe)
 }
 
-/// The failure was told when the time was up, and not because the peer has closed.
+/// The failure was told when the time was up.
 fn in_time(start: Instant) {
     let took = start.elapsed();
-    assert!((LAST_ANSWER_TIME..HOLDS).contains(&took), "{took:?}");
+    assert!((LAST_ANSWER_TIME..OVER).contains(&took), "{took:?}");
 }
 
-/// Says it after a while, and keeps the socket.
-fn say(mut far: impl Write + Send + 'static, what: &'static [u8]) -> thread::JoinHandle<()> {
+/// Says it after a while. The thread returns the socket, so whoever judges first and joins it
+/// then, without a panic there, knows that nothing ended because the peer has closed.
+fn say<W: Write + Send + 'static>(mut far: W, what: &'static [u8]) -> thread::JoinHandle<W> {
     thread::spawn(move || {
         // real-time: the other end waits by the time of the system.
         thread::sleep(LATER);
         far.write_all(what).unwrap();
         far.flush().unwrap();
-        // real-time: longer than the other end waits, which must not end with this one's end.
-        thread::sleep(HOLDS);
+        far
     })
 }
 
-/// The peer reads no more from here on.
-fn deaf(socket: &UnixStream) {
-    socket.shutdown(Shutdown::Read).unwrap();
+/// Every write of this end fails from here on, and what the peer says still comes. On Linux the
+/// same comes of a peer that shuts its reading down. On macOS that tells the writer nothing, and
+/// what it sends is dropped.
+fn mute(near: &TimedSocket<UnixStream>) {
+    near.shutdown(Shutdown::Write).unwrap();
 }
 
 fn pair() -> (TimedSocket<UnixStream>, UnixStream) {
@@ -105,10 +107,10 @@ fn a_blocking_receive_hears_a_late_close() {
     for answers in [true, false] {
         let said = if answers { CLOSE } else { b"" };
         let (near, far) = pair();
-        deaf(&far);
+        mute(&near);
         let far = say(far, said);
         judge(near, Finds::Writing, answers);
-        far.join().unwrap();
+        drop(far.join().unwrap());
     }
 }
 
@@ -118,14 +120,14 @@ fn a_blocking_receive_hears_a_late_close_through_tls() {
         for answers in [true, false] {
             let said = if answers { CLOSE } else { b"" };
             let (near, mut far) = secured();
-            deaf(far.get_ref());
+            mute(near.get_ref());
             if finds == Finds::Reading {
                 far.request_key_update().unwrap();
                 far.flush().unwrap();
             }
             let far = say(far, said);
             judge(near, finds, answers);
-            far.join().unwrap();
+            drop(far.join().unwrap());
         }
     }
 }
@@ -136,7 +138,7 @@ fn a_blocking_receive_hears_a_late_close_through_tls() {
 fn nobody_else_waits_for_an_answer() {
     for bounded in [true, false] {
         let (near, far) = pair();
-        deaf(&far);
+        mute(&near);
         let connection = Connection::try_client().unwrap();
         let mut ws = WebSocket::from_upgraded(near, &[], connection);
         if bounded {
@@ -162,7 +164,7 @@ fn a_blocking_opening_hears_a_late_refusal() {
     const REFUSAL: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\n\r\n";
     for answers in [true, false] {
         let (near, far) = pair();
-        deaf(&far);
+        mute(&near);
         let far = say(far, if answers { REFUSAL } else { b"" });
         let start = Instant::now();
         let error = watched(patience(), move || {
@@ -178,6 +180,6 @@ fn a_blocking_opening_hears_a_late_refusal() {
             assert!(went(&error), "{error:?}");
             in_time(start);
         }
-        far.join().unwrap();
+        drop(far.join().unwrap());
     }
 }

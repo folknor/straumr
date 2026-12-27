@@ -492,7 +492,7 @@ fn tokio_starttls_and_truncation() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        tokio::time::timeout(patience(), async {
+        straumr_test_support::woken_within(patience(), async {
             for version in [TLSv1_2, TLSv1_3] {
                 for clean in [false, true] {
                     let (key, cert, _, roots) = support::identity("p384");
@@ -608,7 +608,9 @@ fn tokio_blocking_verifiers_on_both_ends_do_not_wait_for_each_other() {
                 let client = TlsStream::new_async(b, Connection::client(&client).unwrap()).await;
                 (peer.await.unwrap(), client)
             };
-            let (server, client) = tokio::time::timeout(patience(), ends).await.unwrap();
+            let (server, client) = straumr_test_support::woken_within(patience(), ends)
+                .await
+                .unwrap();
             let served = server.unwrap();
             assert!(served.connection().peer_certificates().is_some());
             client.unwrap();
@@ -672,13 +674,13 @@ fn tokio_a_verifiers_panic_ends_the_handshake_that_asked_it() {
             // The other end is there until the first one has ended.
             let peer = tokio::spawn(TlsStream::new_async(io.1, conn));
             let asked = tokio::spawn(TlsStream::new_async(io.0, asked));
-            let ended = tokio::time::timeout(patience(), asked)
+            let ended = straumr_test_support::woken_within(patience(), asked)
                 .await
                 .expect("the handshake waits for ever");
             let panic = ended.expect_err("it went on").into_panic();
             let asked_on = panic.downcast_ref::<thread::ThreadId>().unwrap();
             assert_eq!(*asked_on != thread::current().id(), blocks);
-            let peer = tokio::time::timeout(patience(), peer).await;
+            let peer = straumr_test_support::woken_within(patience(), peer).await;
             drop(peer.unwrap().unwrap());
         });
     }
@@ -747,7 +749,7 @@ fn tokio_blocking_verifier_leaves_the_executor_alone() {
                 waits.await.unwrap();
                 tx.send(()).unwrap();
             });
-            tokio::time::timeout(patience(), TlsStream::new_async(b, client))
+            straumr_test_support::woken_within(patience(), TlsStream::new_async(b, client))
                 .await
                 .unwrap()
                 .unwrap();
@@ -769,7 +771,7 @@ fn tokio_protocol_error_sends_the_alert() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        tokio::time::timeout(patience(), async {
+        straumr_test_support::woken_within(patience(), async {
             for version in [TLSv1_2, TLSv1_3] {
                 let (key, cert, _, roots) = support::identity("p384");
                 let server = ServerConfig::builder(
@@ -894,7 +896,7 @@ fn drivers_end_at_close_notify_when_the_peer_is_gone() {
             .build()
             .unwrap();
         runtime.block_on(async {
-            tokio::time::timeout(patience(), async {
+            straumr_test_support::woken_within(patience(), async {
                 for version in [TLSv1_2, TLSv1_3] {
                     let (key, cert, _, roots) = support::identity("p384");
                     let server = ServerConfig::builder(
@@ -1066,7 +1068,7 @@ fn tokio_counts_accepted_bytes_when_the_flush_fails() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        tokio::time::timeout(patience(), async {
+        straumr_test_support::woken_within(patience(), async {
             let (key, cert, _, roots) = support::identity("p384");
             let server = ServerConfig::builder(
                 ServerPolicy::public(),

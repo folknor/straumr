@@ -105,8 +105,17 @@ lookup or the runtime that the process was started for.
 Code that is given a clock goes by it alone: one read of the system's beside it, and a test
 that moves the time by hand waits for ever. The text rule `real-clock-read` finds `Instant::now`,
 `SystemTime::now` and `elapsed()` outside tests. A read that has to be the system's, as beside a wait
-that the system does itself, says why in a comment `// real-time:` on the line above. The rule
-`clock-owner` keeps the clocks themselves in `straumr-time`: `SystemClock`, whose one timer thread
+that the system does itself, says why in a comment `// real-time:` on the line above.
+
+`real-clock-wait` asks the same of a wait with a limit: a sleep, Tokio's `timeout` and `interval`, a timer of
+async-io, and a limited wait for a channel, a condition variable or a descriptor. A thread that waits by the clock
+it was given has a `Sleeper` of `straumr-time`, which needs no comment. It is woken by a change under a lock, by its waker, or by
+the clock. If it also has to look now and then, as at a process, that is a cap by the system's time,
+and to read that takes a reason. What cannot be woken, such as a poll of a socket, waits in short steps and
+says so. The rule goes by names. It sees neither a wait behind a function of ours, such as
+`straumr_time::sockets::wait`, which says what its callers owe, nor a time that is handed to the system as a setting.
+
+The rule `clock-owner` keeps the clocks themselves in `straumr-time`: `SystemClock`, whose one timer thread
 serves the whole process, and `TokioClock`.
 
 A test moves `HandClock` of `straumr-test-support` by hand. `test-clock-owner` finds any other clock in a
@@ -124,12 +133,20 @@ The first three panic where the time runs. Tokio's own `sleep` and `timeout` in 
 ones. Measure with Tokio's `Instant` there: the system's does not go along when the time is moved.
 
 Tokio's `timeout` polls the work once more when the time is up. Work that was ready and that nobody woke passes
-then, so such a limit shows no wake that is lost. `within` does not do that: the work is polled `when_woken`,
-which `straumr-test-support` also has by itself for any other runtime. The branches of a `join!` share a waker, so each
-whose wakes are the point needs a `when_woken` of its own.
+then, so such a limit shows no wake that is lost. `within` does not do that, and nor does `woken_within`, which is
+the guard against a hang where the time of the runtime runs: both poll the work `when_woken`, which `straumr-test-support` also has by
+itself for any other runtime. `tests-no-bare-timeout` finds Tokio's own, whatever its time, and lets it pass with a
+`// real-time:` comment.
+
+The branches of Tokio's `join!` share a waker, so that whatever wakes one end of a connection polls the other
+end too. `join_woken!` polls each by its own wakes, and `tests-no-bare-join` finds the other one. A comment
+`// shared wakes:` on the line above says why one branch may poll its neighbour. No rule sees the same in a
+`select!`, in an `or` of two futures, or in a loop that polls: where a wake is the point there, the branch is put into
+`when_woken` by hand. Work that goes from one of these to the next is put into it before its first poll, since a new
+`when_woken` polls once without having been woken.
 
 `tests-no-sleep` and `unit-tests-no-sleep` find every sleep in the integration and the unit tests, and in the
-crates that are only for tests. `tests-no-own-wait` finds a `recv_timeout`, a `park_timeout` or a `timeout` that has
+crates that are only for tests. `tests-no-own-wait` finds a `recv_timeout`, a `park_timeout` or a `woken_within` that has
 a time of its own, which is a sleep under another name. What nothing tells of, as that the system has handed on bytes
 or that a thread waits at a socket, says so in a comment `// real-time:` on the line above. On a slow
 machine such a test should rather prove less than fail. The comment is no leave to choose another guard against hanging.
@@ -146,7 +163,7 @@ A test that only waits so as not to hang waits for `patience()`, which
 beside it, is a number of its own, under a name that says what it is: were it to follow the variable, a
 slow machine would test something else. `test-patience-owner` knows such waits by the names they had
 before. The crates that `straumr-test-support` itself needs have a `PATIENCE` of their own, which
-`tests-no-own-wait` lets pass and whose definition says `// own patience:`. The tests of the server also have `PROMPT`, and
+these rules let pass and whose definition says `// own patience:`. The tests of the server also have `PROMPT`, and
 `test-prompt-owner` keeps that name to them.
 
 ## Times that can be off
@@ -186,7 +203,7 @@ In every crate a lock is a `Ranked`, of a class that the crate's `src/locks.rs` 
 builds with debug assertions, which the tests are, a lock that is taken out of order ends the
 process with a message on standard error that names the locks. So does a lock that is taken with one
 of another crate held, for which there is no permission, and a wait on a `Signal` with any lock held
-but its own.
+but its own. A `Signal` belongs to the first lock that anybody waits with.
 
 The same happens to code of others where a check stands before it. A new place that calls such code
 asks `straumr_base::nothing_locked()` first, unless one of these does so already:

@@ -82,7 +82,8 @@ impl TrustAnchor {
         self.constraints.names.iter().chain(&self.imposed)
     }
 
-    /// Whether it may issue certificates. If not, it is trusted as itself alone.
+    /// Whether it may issue certificates. If not, it is trusted as itself alone. If so, it is
+    /// trusted as itself too where it is self-issued.
     pub(crate) fn issues(&self) -> bool {
         self.constraints
             .status
@@ -147,6 +148,16 @@ impl RootCertStore {
     /// Per RFC 5937 §2, each field of `policyConstraints` and the
     /// `inhibitAnyPolicy` extension take effect immediately when present,
     /// independently of criticality and the encoded skip count.
+    ///
+    /// What the certificate is trusted for depends on whether it may issue others. A v3
+    /// certificate may if it is a CA and its key usage, if there is one, has `keyCertSign`. One of
+    /// version 1 or 2, which cannot say, may too.
+    ///
+    /// - If it may not, it is a pin: it is trusted as itself, for a peer that presents exactly
+    ///   this certificate, and for nothing it signed.
+    /// - If it may and is self-issued (its subject is its issuer), it is an issuer and a pin.
+    /// - If it may and has another issuer, as intermediates commonly have, it is an issuer only. It gives
+    ///   no trust to a peer that presents it as its own certificate.
     ///
     /// A `nameConstraints` extension on the root is retained and enforced
     /// over every chain that anchors at it (RFC 5280 §6.1.4), exactly as an

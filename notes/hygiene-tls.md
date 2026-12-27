@@ -76,3 +76,28 @@ Bench: N/A
 Move: `CrlStore::add_all_pem`, with a report like that of the roots.
 
 Bench: N/A
+
+## TLS-131 - A handshake that fails in the read that completed it gives no data
+
+*Paths relative to `crates/straumr-tls/src/`. From reading; the fuzz target `tls_stream` accepts it.*
+
+`TlsStream::new`, `new_async` and `new_futures` give the engine all that one read of the transport brought. If that is
+the last flight of the peer, a record of application data and then a bad record or a fatal alert, `feed` fails and so
+does the constructor: there is no stream, and the data is not given. If the read ends behind the last flight, the
+constructor succeeds, a read gives the data and the next one the failure. It takes a peer that sends data and at once a
+fatal alert behind its handshake, or somebody who injects a record there, and the connection is dead either way. An
+ordinary client or server has no reason to do that (judged, not surveyed). A refused client certificate is not such a
+case: a TLS 1.3 client has read the last flight of the server before the server can have judged the certificate, so no
+data goes with that refusal.
+
+What is written holds: `TlsStream` says that a constructor that fails leaves no stream, and `reference/error-model.md`
+that data authenticated before a failure comes first, of a stream. The rustdoc of the constructors does not say that
+such data goes with them.
+
+Two views. A constructor has one answer, and this is right. Or: whether a request that would have been acted on arrives
+depends on the size of a read, and a handshake should leave what follows its end undecoded for the open stream, which is
+a change of the engine or of `Connection::feed`.
+
+Move: say it at the constructors, or make that change.
+
+Bench: N/A

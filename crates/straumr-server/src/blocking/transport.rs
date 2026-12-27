@@ -205,14 +205,14 @@ impl Conn {
             return Ok(());
         };
         let until = Deadline::after(self.now(), delay);
-        let mut sleeper = listener::Sleeper::new(slot.stop(), self.clock());
+        let mut sleeper = slot.stop().sleeper(self.clock());
         loop {
             sleeper.begin();
             let (_, end) = self.until(deadline)?;
             if slot.stopping() || until.passed(self.now()) {
                 return Ok(());
             }
-            let _late = sleeper.until_stop(until.min(end));
+            let _late = sleeper.sleep(until.min(end), None, |state| !state.stopped());
         }
     }
 

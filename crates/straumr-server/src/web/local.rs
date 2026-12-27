@@ -61,6 +61,7 @@ impl PathLock {
                 // else may have a new file under it by now.
                 Ok(()) if is_named(&file, &name) => return Ok(Self { name, _file: file }),
                 Ok(()) => {}
+                // real-time: as above.
                 Err(TryLockError::WouldBlock) => thread::sleep(PATH_LOCK_PAUSE),
                 Err(TryLockError::Error(error)) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(TryLockError::Error(error)) => {

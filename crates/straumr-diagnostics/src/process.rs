@@ -325,6 +325,7 @@ impl<P: Process + Send + 'static> Desk<P> {
                 if left.is_zero() {
                     break;
                 }
+                // real-time: as above.
                 arrivals = self.arrival.wait_timeout(arrivals, left).0;
             }
             waiting.append(&mut arrivals.new);

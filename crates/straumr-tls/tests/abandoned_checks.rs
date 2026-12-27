@@ -118,7 +118,7 @@ impl Ends {
             stream.read_exact(&mut [0]).await.map(drop)
         };
         let both = async { [client.await, server.await.unwrap()] };
-        tokio::time::timeout(patience(), both)
+        straumr_test_support::woken_within(patience(), both)
             .await
             .expect("they wait for ever")
     }

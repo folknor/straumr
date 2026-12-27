@@ -4,7 +4,10 @@
 use std::sync::LazyLock;
 
 use straumr_crypto::{
-    der::{OidBuf, pem_decode},
+    der::{
+        OidBuf, encode_context, encode_oid, encode_sequence, encode_string, encode_tlv, pem_decode,
+        tag,
+    },
     ec::{CurveId, EcdsaPrivateKey},
     keys::{AnyPrivateKey, AnyPublicKey, PrivateKeyReadOptions},
     rsa::{RsaPolicy, RsaPrivateKey},
@@ -109,6 +112,8 @@ pub struct Certificates {
     /// Known by its `subjectAltName` alone.
     pub nameless: Certificate,
     pub responder: Certificate,
+    /// With [`unread_names`].
+    pub unread: Certificate,
     pub small: Certificate,
 }
 
@@ -225,9 +230,29 @@ pub static CERTIFICATES: LazyLock<Certificates> = LazyLock::new(|| {
         authority,
         nameless,
         responder,
+        unread: issue(&name("fuzz.example"), &keys.leaf, 6, &[unread_names()]),
         small: Certificate::from_pem(SMALL_CERTIFICATE).unwrap(),
     }
 });
+
+/// A `subjectAltName` with a host and one name of each form that is not read, critical.
+pub fn unread_names() -> Extension {
+    let text = encode_string(tag::UTF8_STRING, "a");
+    let kind = encode_oid(OidBuf::from_arcs(&[2, 999, 4]).unwrap().as_oid());
+    let names = [
+        encode_tlv(tag::context_primitive(2), b"fuzz.example"),
+        // An otherName, an x400Address, an ediPartyName and a registeredID.
+        encode_context(0, &[kind.clone(), encode_context(0, &text)].concat()),
+        encode_context(3, &encode_sequence(&[])),
+        encode_context(5, &encode_context(1, &text)),
+        encode_tlv(tag::context_primitive(8), &kind[2..]),
+    ];
+    Extension {
+        oid: OidBuf::from_static(oid::SUBJECT_ALT_NAME),
+        critical: true,
+        value: encode_sequence(&names.concat()),
+    }
+}
 
 /// The one log of certificate transparency that is trusted here.
 pub static LOG: LazyLock<CtLog> =

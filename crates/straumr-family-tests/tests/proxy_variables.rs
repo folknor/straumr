@@ -2,14 +2,9 @@
 //! under the connector of straumr-tls. Each environment gets a process of its own, since
 //! ureq takes no other than that of the process.
 
-use std::{
-    io::{BufRead, BufReader, Write},
-    net::TcpListener,
-    process::Command,
-    thread,
-    time::Duration,
-};
+use std::{io::Write, net::TcpListener, process::Command, thread};
 use straumr_proxy::{Resolver, Route, SettingsSource, Target};
+use straumr_test_support::{Peer, patience, read_head};
 use straumr_tls::{
     TlsConnector,
     tls::{ClientConfig, ClientPolicy, RootCertStore, Trust},
@@ -140,7 +135,9 @@ fn the_guide_says_what_each_reader_makes_of_the_variables() {
     }
 }
 
-/// Asks for a page through an agent of the connector, with a proxy that refuses every tunnel.
+/// Asks for a page of each scheme through an agent of the connector, with a proxy that refuses
+/// everything. ureq forwards a plain request, whose refusal is the answer to it, and asks for a
+/// tunnel to a server that speaks TLS.
 fn asks_the_proxy_of_the_environment(test: &str, name: &str, others: &[(&str, &str)]) {
     if std::env::var_os(CASE).is_some() {
         let trust = Trust::roots(RootCertStore::mozilla()).unwrap();
@@ -148,10 +145,12 @@ fn asks_the_proxy_of_the_environment(test: &str, name: &str, others: &[(&str, &s
             .build()
             .unwrap();
         let config = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(10)))
+            .timeout_global(Some(patience()))
             .build();
         let agent = TlsConnector::new(&tls).unwrap().agent(config);
         let error = agent.get("http://origin.test/").call().unwrap_err();
+        assert!(matches!(error, ureq::Error::StatusCode(403)), "{error:?}");
+        let error = agent.get("https://origin.test/").call().unwrap_err();
         assert!(
             matches!(error, ureq::Error::ConnectProxyFailed(_)),
             "{error:?}"
@@ -161,23 +160,26 @@ fn asks_the_proxy_of_the_environment(test: &str, name: &str, others: &[(&str, &s
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let proxy = thread::spawn(move || {
-        let mut client = BufReader::new(listener.accept().unwrap().0);
-        let mut request = String::new();
-        client.read_line(&mut request).unwrap();
-        let mut line = request.clone();
-        while !line.trim().is_empty() {
-            line.clear();
-            client.read_line(&mut line).unwrap();
-        }
-        let refusal = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
-        client.get_mut().write_all(refusal).unwrap();
-        request
+        [(); 2].map(|()| {
+            let mut client = Peer::accept_within(&listener, patience());
+            let head = read_head(&mut client);
+            let refusal =
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            client.write_all(refusal).unwrap();
+            head.lines().next().unwrap().to_owned()
+        })
     });
     let mut variables = vec![(name, url.as_str())];
     variables.extend(others);
     // It fails here if the proxy was not asked, and nobody waits for the thread then.
     run_again(test, "agent", &variables);
-    assert_eq!(proxy.join().unwrap(), "CONNECT origin.test:80 HTTP/1.1\r\n");
+    assert_eq!(
+        proxy.join().unwrap(),
+        [
+            "GET http://origin.test/ HTTP/1.1",
+            "CONNECT origin.test:443 HTTP/1.1"
+        ]
+    );
 }
 
 /// The agent goes by the configuration of ureq, whoever chose the proxy in it.

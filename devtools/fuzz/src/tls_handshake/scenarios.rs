@@ -1,0 +1,319 @@
+//! The conversations there are, by the engine that is the subject of them.
+
+use std::sync::OnceLock;
+
+use straumr_tls::tls::{ProtocolVersion, SupportedCipherSuite as Suites};
+
+use super::Recording;
+use crate::tls_peers::Setup;
+
+const V12: &[ProtocolVersion] = &[ProtocolVersion::TLSv1_2];
+const V13: &[ProtocolVersion] = &[ProtocolVersion::TLSv1_3];
+const BOTH: &[ProtocolVersion] = &[ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2];
+
+/// The raised limit of a Certificate message in some scenarios.
+const RAISED: usize = 512 * 1024;
+
+pub(super) struct Scenario {
+    pub(super) name: &'static str,
+    pub(super) setup: Setup,
+    /// Its honest peer has shown all that the subject insists on.
+    pub(super) completes: bool,
+    /// What the seed of the honest conversation reaches.
+    pub(super) reaches: &'static [&'static str],
+}
+
+/// The scenarios of one engine, which is that of the client or that of the server.
+pub(super) struct Engine {
+    pub(super) client: bool,
+    pub(super) tls13: bool,
+    pub(super) scenarios: &'static [Scenario],
+    pub(super) recordings: &'static [OnceLock<Recording>; 8],
+}
+
+/// For the scenarios of each of the [`ENGINES`].
+pub(super) static RECORDINGS: [[OnceLock<Recording>; 8]; 4] =
+    [const { [const { OnceLock::new() }; 8] }; 4];
+
+pub(super) static CLIENT13: Engine = Engine {
+    client: true,
+    tls13: true,
+    recordings: &RECORDINGS[0],
+    scenarios: &[
+        Scenario {
+            name: "honest",
+            setup: Setup::of(V13),
+            completes: true,
+            reaches: &["complete", "data", "key update"],
+        },
+        Scenario {
+            name: "with a certificate of the client",
+            setup: Setup {
+                client_auth: Some(true),
+                client_shows: true,
+                ..Setup::of(V13)
+            },
+            completes: true,
+            reaches: &["complete", "data", "key update", "mutual"],
+        },
+        Scenario {
+            name: "without the certificate that is asked for",
+            setup: Setup {
+                client_auth: Some(false),
+                ..Setup::of(V13)
+            },
+            completes: true,
+            reaches: &["complete", "data", "key update"],
+        },
+        Scenario {
+            name: "after a retry",
+            setup: Setup {
+                retry: true,
+                ..Setup::of(V13)
+            },
+            completes: true,
+            reaches: &["complete", "data", "key update", "retry"],
+        },
+        Scenario {
+            name: "with a signer of its own",
+            setup: Setup {
+                client_auth: Some(true),
+                client_shows: true,
+                client_signs_elsewhere: true,
+                suites: Some(&[Suites::Aes256GcmSha384]),
+                ..Setup::of(V13)
+            },
+            completes: true,
+            reaches: &["complete", "data", "key update", "mutual", "signer"],
+        },
+        Scenario {
+            name: "of both versions",
+            setup: Setup {
+                client_versions: BOTH,
+                suites: Some(&[Suites::ChaCha20Poly1305Sha256]),
+                ..Setup::of(V13)
+            },
+            completes: true,
+            reaches: &["complete", "data", "key update"],
+        },
+        Scenario {
+            name: "with other limits",
+            setup: Setup {
+                record_size_limit: Some(512),
+                certificate_message: Some(RAISED),
+                ..Setup::of(V13)
+            },
+            completes: true,
+            reaches: &["complete", "data", "key update"],
+        },
+    ],
+};
+
+pub(super) static SERVER13: Engine = Engine {
+    client: false,
+    tls13: true,
+    recordings: &RECORDINGS[1],
+    scenarios: &[
+        Scenario {
+            name: "honest",
+            setup: Setup::of(V13),
+            completes: true,
+            reaches: &["complete", "data", "key update"],
+        },
+        Scenario {
+            name: "with a certificate of the client",
+            setup: Setup {
+                client_auth: Some(true),
+                client_shows: true,
+                ..Setup::of(V13)
+            },
+            completes: true,
+            reaches: &["complete", "data", "key update", "mutual"],
+        },
+        Scenario {
+            name: "without the certificate that is asked for",
+            setup: Setup {
+                client_auth: Some(false),
+                ..Setup::of(V13)
+            },
+            completes: true,
+            reaches: &["complete", "data", "key update"],
+        },
+        Scenario {
+            name: "after a retry",
+            setup: Setup {
+                retry: true,
+                ..Setup::of(V13)
+            },
+            completes: true,
+            reaches: &["complete", "data", "key update", "retry"],
+        },
+        Scenario {
+            name: "without the certificate that is required",
+            setup: Setup {
+                client_auth: Some(true),
+                ..Setup::of(V13)
+            },
+            completes: false,
+            reaches: &["no certificate"],
+        },
+        Scenario {
+            name: "with a signer of its own",
+            setup: Setup {
+                server_signs_elsewhere: true,
+                suites: Some(&[Suites::Aes256GcmSha384]),
+                ..Setup::of(V13)
+            },
+            completes: true,
+            reaches: &["complete", "data", "key update", "signer"],
+        },
+        Scenario {
+            name: "of both versions",
+            setup: Setup {
+                server_versions: BOTH,
+                client_auth: Some(true),
+                client_shows: true,
+                suites: Some(&[
+                    Suites::ChaCha20Poly1305Sha256,
+                    Suites::EcdheEcdsaChaCha20Poly1305Sha256,
+                ]),
+                ..Setup::of(V13)
+            },
+            completes: true,
+            reaches: &["complete", "data", "key update", "mutual"],
+        },
+        Scenario {
+            name: "with other limits",
+            setup: Setup {
+                client_auth: Some(true),
+                client_shows: true,
+                record_size_limit: Some(512),
+                certificate_message: Some(RAISED),
+                ..Setup::of(V13)
+            },
+            completes: true,
+            reaches: &["complete", "data", "key update", "mutual"],
+        },
+    ],
+};
+
+pub(super) static CLIENT12: Engine = Engine {
+    client: true,
+    tls13: false,
+    recordings: &RECORDINGS[2],
+    scenarios: &[
+        Scenario {
+            name: "honest",
+            setup: Setup::of(V12),
+            completes: true,
+            reaches: &["complete", "data"],
+        },
+        Scenario {
+            name: "with a certificate of the client",
+            setup: Setup {
+                client_auth: Some(true),
+                client_shows: true,
+                suites: Some(&[Suites::EcdheEcdsaChaCha20Poly1305Sha256]),
+                ..Setup::of(V12)
+            },
+            completes: true,
+            reaches: &["complete", "data", "mutual"],
+        },
+        Scenario {
+            name: "without the certificate that is asked for",
+            setup: Setup {
+                client_auth: Some(false),
+                ..Setup::of(V12)
+            },
+            completes: true,
+            reaches: &["complete", "data"],
+        },
+        Scenario {
+            name: "of both versions",
+            setup: Setup {
+                client_versions: BOTH,
+                suites: Some(&[Suites::EcdheEcdsaAes256GcmSha384]),
+                ..Setup::of(V12)
+            },
+            completes: true,
+            reaches: &["complete", "data"],
+        },
+        Scenario {
+            name: "with other limits",
+            setup: Setup {
+                record_size_limit: Some(512),
+                certificate_message: Some(RAISED),
+                ..Setup::of(V12)
+            },
+            completes: true,
+            reaches: &["complete", "data"],
+        },
+    ],
+};
+
+pub(super) static SERVER12: Engine = Engine {
+    client: false,
+    tls13: false,
+    recordings: &RECORDINGS[3],
+    scenarios: &[
+        Scenario {
+            name: "honest",
+            setup: Setup::of(V12),
+            completes: true,
+            reaches: &["complete", "data"],
+        },
+        Scenario {
+            name: "with a certificate of the client",
+            setup: Setup {
+                client_auth: Some(true),
+                client_shows: true,
+                suites: Some(&[Suites::EcdheEcdsaChaCha20Poly1305Sha256]),
+                ..Setup::of(V12)
+            },
+            completes: true,
+            reaches: &["complete", "data", "mutual"],
+        },
+        Scenario {
+            name: "without the certificate that is asked for",
+            setup: Setup {
+                client_auth: Some(false),
+                ..Setup::of(V12)
+            },
+            completes: true,
+            reaches: &["complete", "data"],
+        },
+        Scenario {
+            name: "without the certificate that is required",
+            setup: Setup {
+                client_auth: Some(true),
+                ..Setup::of(V12)
+            },
+            completes: false,
+            reaches: &["no certificate"],
+        },
+        Scenario {
+            name: "of both versions",
+            setup: Setup {
+                server_versions: BOTH,
+                suites: Some(&[Suites::Aes256GcmSha384, Suites::EcdheEcdsaAes256GcmSha384]),
+                ..Setup::of(V12)
+            },
+            completes: true,
+            reaches: &["complete", "data"],
+        },
+        Scenario {
+            name: "with other limits",
+            setup: Setup {
+                client_auth: Some(true),
+                client_shows: true,
+                record_size_limit: Some(512),
+                certificate_message: Some(RAISED),
+                ..Setup::of(V12)
+            },
+            completes: true,
+            reaches: &["complete", "data", "mutual"],
+        },
+    ],
+};
+
+pub(super) static ENGINES: [&Engine; 4] = [&CLIENT13, &SERVER13, &CLIENT12, &SERVER12];

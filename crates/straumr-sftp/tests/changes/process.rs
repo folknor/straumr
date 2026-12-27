@@ -1,5 +1,5 @@
 use super::*;
-use straumr_test_support::eventually_async;
+use straumr_test_support::{eventually_async, when_woken};
 
 /// What a process had said by the end of the time is in the error, for both
 /// drivers, and nothing more is waited for.
@@ -62,7 +62,8 @@ fn last_words_that_nobody_waits_for_are_kept() {
             .await;
         };
         tokio::select! {
-            result = stat(&mut sftp) => panic!("{result:?}"),
+            // By its own wakes, and not whenever the other one looks.
+            result = when_woken(stat(&mut sftp)) => panic!("{result:?}"),
             () = waited_for => {}
         }
         let result = stat(&mut sftp).await;

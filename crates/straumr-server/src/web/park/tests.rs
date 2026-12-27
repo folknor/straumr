@@ -1,12 +1,11 @@
 use super::*;
-use crate::blocking::endpoint::fill;
 use crate::clock::system;
 use std::{
     io::Write,
     net::{TcpListener, TcpStream},
     thread,
 };
-use straumr_test_support::{AskedClock, HandClock, Peer, eventually, patience};
+use straumr_test_support::{AskedClock, HandClock, Peer, eventually, fill, patience};
 
 fn tcp(socket: &Endpoint) -> &TcpStream {
     match socket {

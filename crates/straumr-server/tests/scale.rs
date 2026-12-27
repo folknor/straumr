@@ -83,7 +83,7 @@ async fn scale_idle_tokio() {
         .await
         .unwrap();
     assert!(
-        tokio::time::timeout(straumr_test_support::patience(), head(&mut extra))
+        straumr_test_support::woken_within(straumr_test_support::patience(), head(&mut extra))
             .await
             .unwrap()
             .starts_with("HTTP/1.1 204")

@@ -109,8 +109,12 @@ pub enum CertificateReason {
     Purpose,
     /// It is the peer's own certificate and has an extension for CAs only.
     CaExtensionOnLeaf,
-    /// It leads to a trust anchor that only vouches for itself, or it is a CA
-    /// and may stand for a peer only if it is itself a trust anchor.
+    /// It leads to a trust anchor that only vouches for itself, or it is the peer's own
+    /// certificate, a CA, and not trusted as itself. A CA is trusted as itself if exactly that
+    /// certificate is a trust anchor and either it is self-issued or its key usage lacks
+    /// `keyCertSign`. Any other CA in a store is there as an issuer only, so adding the
+    /// certificate does not help then (see
+    /// [`RootCertStore::add_der`](crate::tls::RootCertStore::add_der)).
     ExactAnchorRequired,
     /// The path is longer than an issuer in it allows. The position is that
     /// of the certificate that was one too many.
@@ -232,7 +236,7 @@ impl core::fmt::Display for CertificateReason {
             Self::ForbiddenKeyUsage(_) => "the certificate asserts a forbidden key usage",
             Self::Purpose => "the certificate is not meant for this use",
             Self::CaExtensionOnLeaf => "the peer's own certificate has an extension for CAs",
-            Self::ExactAnchorRequired => "the certificate would have to be trusted as itself",
+            Self::ExactAnchorRequired => "the certificate is not trusted as itself",
             Self::PathLen => "the path is longer than an issuer allows",
             Self::NameConstraint(_) => "a name is outside what the issuer may certify",
             Self::Policy => "the path is valid for no certificate policy",

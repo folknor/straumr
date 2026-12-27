@@ -1,4 +1,5 @@
 use super::*;
+use straumr_test_support::{WhenWoken, patience, when_woken, woken_within};
 
 #[test]
 fn local_files_resume_and_preserve_unopened_destination() {
@@ -89,13 +90,13 @@ async fn on_hand(clock: &Arc<HandClock>) -> Sftp {
 
 /// Poll `future` until it waits for something local that it got to after `ready`
 /// said so. Only that wait is as long as the deadline: one for the server ends
-/// with the idle timeout.
+/// with the idle timeout. It is polled by its own wakes alone, also by whoever gets it back.
 async fn stuck<F: Future>(
     clock: &HandClock,
     future: F,
     mut ready: impl FnMut() -> bool,
-) -> Pin<Box<F>> {
-    let mut future = Box::pin(future);
+) -> Pin<Box<WhenWoken<F>>> {
+    let mut future = Box::pin(when_woken(future));
     eventually_async("the local wait", async || {
         let ready = ready();
         assert!(once(future.as_mut()).await.is_pending(), "not stuck");
@@ -108,13 +109,15 @@ async fn stuck<F: Future>(
 /// Drop the call, or let its deadline pass.
 async fn give_up<T: std::fmt::Debug>(
     clock: &HandClock,
-    call: Pin<Box<impl Future<Output = straumr_sftp::Result<T>>>>,
+    call: Pin<Box<WhenWoken<impl Future<Output = straumr_sftp::Result<T>>>>>,
     late: bool,
 ) {
     if late {
         clock.advance(HOUR);
         assert!(matches!(
-            call.await,
+            woken_within(patience(), call)
+                .await
+                .expect("woken by the clock"),
             Err(Error::TimedOut {
                 limit: Timeout::Deadline,
                 ..
@@ -250,7 +253,7 @@ fn a_step_without_a_thread_is_not_waited_for() {
         let download = sftp.download_file(&remote, &path, &options, &mut checkpoint);
         drop(stuck(&clock, download, || true).await);
         go.send(()).unwrap();
-        let ended = tokio::time::timeout(straumr_test_support::patience(), blocking).await;
+        let ended = woken_within(patience(), blocking).await;
         assert_eq!(ended.expect("a deadlock").unwrap(), 7);
     });
     drain(&runtime);

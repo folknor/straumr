@@ -1,0 +1,684 @@
+//! The openings of both drivers and of the dialer over a transport that is put off, interrupted,
+//! without room, fails for good and says a loss beside a read. The outcome, its time and what becomes
+//! of the stream have to follow from the bytes and from what the driver has heard, whatever way it
+//! was cut.
+
+use std::{future::poll_fn, io, pin::Pin, sync::Arc};
+
+use straumr_fuzz_engine::{
+    Marks, Seed,
+    wire::{Found, Way},
+};
+use straumr_ws::{
+    AcceptPolicy, ClientHandshake, ClientOpening, Clock, Connection, Cutoff, Deadline, DialError,
+    Error, HeadReadError, Keepalive, Message, blocking, tokio as ws,
+};
+
+use crate::{
+    drivers,
+    line::{
+        Blocking, Call, Came, FAULTS, Faults, Input, Last, Line, Parts, Said, Story, Virtual,
+        drive, loss_of, ms, read_of, told,
+    },
+};
+
+/// `straumr_time::LAST_ANSWER_TIME`, and the longest goodbye behind a refusal.
+const SECOND: u64 = 1_000;
+const HOST: &str = "peer.invalid";
+/// The budget of one poll, for the request, the answer and the last answer.
+const TURNS: usize = 3 * 64 + 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Connect,
+    Dial,
+    BlockingDial,
+    /// Over a stream that keeps to no time.
+    Over,
+    Accept,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Out {
+    Opened,
+    /// By the peer, with this status.
+    Refused(u16),
+    /// The answer breaks the rules.
+    Response,
+    /// The request does, and was answered.
+    Request,
+    Failed(io::ErrorKind),
+    Alert,
+    Timeout,
+}
+
+fn failed(kind: io::ErrorKind) -> Out {
+    match kind {
+        io::ErrorKind::TimedOut => Out::Timeout,
+        kind => Out::Failed(kind),
+    }
+}
+
+/// The stream error of an opening, whatever is around it.
+fn broken(error: &(dyn std::error::Error + 'static)) -> Out {
+    use straumr_http::straumr_tls::tls::Error as Tls;
+    let mut next = Some(error);
+    let mut kind = None;
+    while let Some(error) = next {
+        if error.is::<Tls>() {
+            return Out::Alert;
+        }
+        if let Some(error) = error.downcast_ref::<io::Error>() {
+            if Tls::of(error).is_some() {
+                return Out::Alert;
+            }
+            kind.get_or_insert(error.kind());
+        }
+        next = error.source();
+    }
+    Out::Failed(kind.expect("a cause"))
+}
+
+fn opened<T>(result: Result<T, Error>) -> Result<T, Out> {
+    result.map_err(|error| match &error {
+        Error::Refused(refusal) => Out::Refused(refusal.status().as_u16()),
+        Error::Response(_) => Out::Response,
+        Error::Request(_) => Out::Request,
+        error if error.is_timeout() => Out::Timeout,
+        Error::Io(io) => broken(&**io),
+        error => panic!("{error:?}"),
+    })
+}
+
+fn dialled<T>(result: Result<T, DialError>) -> Result<T, Out> {
+    result.map_err(|error| match &error {
+        DialError::Refused(refusal) => Out::Refused(refusal.status().as_u16()),
+        DialError::Response(_) => Out::Response,
+        DialError::Timeout { .. } => Out::Timeout,
+        DialError::Io(error) => broken(error),
+        error => panic!("{error:?}"),
+    })
+}
+
+fn keepalive() -> Keepalive {
+    Keepalive::new().with_idle_timeout(ms(30_000))
+}
+
+fn handshake() -> ClientHandshake {
+    ClientHandshake::with_nonce([0; 16]).with_keepalive(keepalive())
+}
+
+fn policy() -> AcceptPolicy {
+    AcceptPolicy::new().with_keepalive(keepalive())
+}
+
+/// What the bytes say, one after the other: with how many of them it is settled, how, what has to
+/// go out, and the connection if there is one.
+struct Reference {
+    settled: Option<(usize, Out)>,
+    output: Vec<u8>,
+    connection: Option<Connection>,
+}
+
+fn reference(accepts: bool, bytes: &[u8]) -> Reference {
+    if accepts {
+        let mut acceptor = straumr_ws::Acceptor::with_policy(policy());
+        for n in 1..=bytes.len() {
+            match acceptor.accept(&bytes[..n]) {
+                Ok(None) => {}
+                Ok(Some(accepted)) => {
+                    return Reference {
+                        settled: Some((n, Out::Opened)),
+                        output: accepted.response,
+                        connection: Some(accepted.connection),
+                    };
+                }
+                Err(HeadReadError::BufferShrank) => unreachable!("it only grows"),
+                Err(HeadReadError::Rejected(refused)) => {
+                    let mut output = Vec::new();
+                    refused.write_response(&mut output);
+                    return Reference {
+                        settled: Some((n, Out::Request)),
+                        output,
+                        connection: None,
+                    };
+                }
+            }
+        }
+        return Reference {
+            settled: None,
+            output: Vec::new(),
+            connection: None,
+        };
+    }
+    let mut opening = ClientOpening::new(handshake(), HOST, "/").unwrap();
+    let output = opening.request().to_vec();
+    for (at, byte) in bytes.iter().enumerate() {
+        let (out, connection) = match opening.feed(&[*byte]) {
+            Ok(None) => continue,
+            Ok(Some(opened)) => (Out::Opened, Some(opened.connection)),
+            Err(error) => (opened::<()>(Err(error)).unwrap_err(), None),
+        };
+        return Reference {
+            settled: Some((at + 1, out)),
+            output,
+            connection,
+        };
+    }
+    Reference {
+        settled: None,
+        output,
+        connection: None,
+    }
+}
+
+/// A connection behind an opening, to be read to its end.
+trait Behind {
+    async fn next(&mut self) -> Option<Result<Message, Error>>;
+}
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Behind for ws::WebSocket<S> {
+    async fn next(&mut self) -> Option<Result<Message, Error>> {
+        self.recv().await
+    }
+}
+impl<S: io::Read + io::Write> Behind for blocking::WebSocket<S> {
+    async fn next(&mut self) -> Option<Result<Message, Error>> {
+        match self.read() {
+            Err(Error::Closed) => None,
+            read => Some(read),
+        }
+    }
+}
+
+/// What was there when the opening had come to its result.
+struct Done {
+    out: Out,
+    at: u64,
+    calls: Vec<Call>,
+    output: Vec<u8>,
+    messages: Vec<Message>,
+}
+
+async fn done<B: Behind>(line: &Line, result: Result<B, Out>) -> Done {
+    let mut done = Done {
+        out: Out::Opened,
+        at: line.now(),
+        calls: line.calls(),
+        output: line.output(),
+        messages: Vec::new(),
+    };
+    match result {
+        Err(out) => done.out = out,
+        Ok(mut behind) => {
+            while let Some(next) = behind.next().await {
+                match next {
+                    Ok(message) => done.messages.push(message),
+                    // A stream that keeps to no time says so for ever.
+                    Err(error) if error.is_timeout() => break,
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+    done
+}
+
+struct Case {
+    mode: Mode,
+    faults: Faults,
+    parts: Parts,
+    /// The end of all.
+    deadline: u64,
+    done: Done,
+}
+
+impl Case {
+    /// The end of the last call that took the output through, or nothing.
+    fn sent(&self, len: usize) -> Option<usize> {
+        self.done.calls.iter().position(|call| {
+            call.way == Way::Flush && call.came == Came::Done && call.output >= len
+        })
+    }
+
+    fn check(mut self, marks: &mut Marks) {
+        let bytes = self.parts.bytes();
+        let mut found = reference(self.mode == Mode::Accept, &bytes);
+        self.no_output_behind_a_loss();
+        assert!(found.output.starts_with(&self.done.output));
+        if self.mode == Mode::Accept {
+            self.accepted(&found, marks);
+        } else {
+            self.connected(&found, marks);
+        }
+        if self.done.out == Out::Opened {
+            marks.reached("opened");
+            let (n, _) = found.settled.unwrap();
+            let conn = found.connection.as_mut().unwrap();
+            let behind = messages(conn, &bytes[n..]);
+            let got = std::mem::take(&mut self.done.messages);
+            assert!(behind.starts_with(&got), "{got:?} of {behind:?}");
+            if self.faults.last == Last::Eof
+                && self.faults.breaks.is_none()
+                && self.faults.full.is_none()
+                && self.faults.exact()
+                && self.parts.last() + self.faults.last_after < 30_000
+            {
+                assert_eq!(got, behind, "bytes behind the head");
+                if !got.is_empty() {
+                    marks.reached("bytes behind");
+                }
+            }
+        }
+    }
+
+    fn no_output_behind_a_loss(&self) {
+        let calls = &self.done.calls;
+        let Some(loss) = loss_of(calls) else { return };
+        for call in &calls[loss + 1..] {
+            assert_eq!(call.way, Way::Read, "output behind a loss");
+        }
+    }
+
+    /// The failure that ends the input, with the number of its call.
+    fn end(&self) -> Option<(usize, Out)> {
+        let calls = &self.done.calls;
+        let at = calls.iter().position(|call| {
+            call.way == Way::Read && matches!(call.came, Came::Bytes(0) | Came::Failed(_))
+        })?;
+        Some((
+            at,
+            match self.faults.last {
+                Last::Alert => Out::Alert,
+                Last::Eof => Out::Failed(io::ErrorKind::UnexpectedEof),
+                Last::Fails(kind) => Out::Failed(kind),
+                Last::Silence => unreachable!("nothing ends the input"),
+            },
+        ))
+    }
+
+    /// When the input can settle anything: the outcome and the time of the bytes that do.
+    fn arrives(&self, found: &Reference) -> Option<u64> {
+        let end = self.parts.last() + self.faults.last_after;
+        match found.settled {
+            Some((n, _)) => Some(self.parts.arrival(n)),
+            None => (self.faults.last != Last::Silence).then_some(end),
+        }
+    }
+
+    fn at_the_time(&self, out: Out, at: u64) {
+        assert_eq!(self.done.out, out);
+        if self.faults.exact() {
+            assert_eq!(self.done.at, at, "{out:?} at the wrong time");
+        } else {
+            let most = at + self.faults.cost();
+            assert!((at..=most).contains(&self.done.at), "{} {at}", self.done.at);
+        }
+    }
+
+    fn connected(&self, found: &Reference, marks: &mut Marks) {
+        let calls = &self.done.calls;
+        let loss = loss_of(calls);
+        let kind = self.faults.breaks.map(|breaks| breaks.kind);
+        // The dialer tells the failure of its stream as it was, under a name of its own.
+        let says = self
+            .faults
+            .breaks
+            .is_some_and(|b| b.found == Found::Reading);
+        let lost = kind.map(|kind| match self.mode {
+            Mode::Over => failed(kind),
+            Mode::Connect => Out::Failed(told(kind)),
+            _ if says => Out::Failed(told(kind)),
+            _ => Out::Failed(kind),
+        });
+        let sent = self.sent(found.output.len());
+        self.closes(sent, loss);
+        if self.mode == Mode::Over
+            && let Some(at) = loss
+        {
+            // To look for an answer could take for ever.
+            assert!(calls.iter().all(|call| call.way != Way::Read));
+            self.at_the_time(lost.unwrap(), calls[at].at);
+            return marks.reached("lost at once");
+        }
+        // Nothing can be settled before the request is out, or known to be lost.
+        let open = [sent, loss].into_iter().flatten().min();
+        let open = open.map(|at| calls[at].at);
+        let until = match (loss, self.mode) {
+            (_, Mode::Over) => u64::MAX,
+            (Some(at), _) => self.deadline.min(calls[at].at + SECOND),
+            _ => self.deadline,
+        };
+        let settled = found
+            .settled
+            .and_then(|(n, out)| Some((read_of(calls, n)?, out)));
+        let settled = settled.or_else(|| self.end());
+        let there = open.and_then(|open| Some(self.arrives(found)?.max(open)));
+        if self.faults.exact() {
+            let expected = there.is_some_and(|there| there < until);
+            assert_eq!(settled.is_some(), expected, "{there:?} of {until}");
+        }
+        let Some((at, out)) = settled else {
+            if self.mode == Mode::Over {
+                // The stream itself has given up.
+                assert_eq!(self.done.out, Out::Timeout);
+            } else if loss.is_some() && until < self.deadline {
+                self.at_the_time(lost.unwrap(), until);
+                marks.reached("answer time");
+            } else {
+                // If both times end together, either of the two is the truth.
+                let out = lost.filter(|lost| loss.is_some() && *lost == self.done.out);
+                self.at_the_time(out.unwrap_or(Out::Timeout), self.deadline);
+                marks.reached("timeout");
+            }
+            return;
+        };
+        let when = calls[at].at;
+        if self.faults.exact() {
+            assert_eq!(Some(when), there, "input that was not read in time");
+        }
+        // What the peer says of it explains a failed write, and nothing else does.
+        let explains = matches!(out, Out::Refused(_) | Out::Alert);
+        let heard = loss.is_some_and(|loss| loss <= at);
+        if heard {
+            self.at_the_time(if explains { out } else { lost.unwrap() }, when);
+            marks.reached(if explains { "explained" } else { "loss stays" });
+        } else {
+            self.at_the_time(out, when);
+            if out != Out::Opened {
+                marks.reached("not opened");
+            }
+        }
+    }
+
+    /// A dialer closes a stream that is of no use, but only if that can send nothing that is left
+    /// and nothing has failed. Whoever brings his own stream keeps it.
+    fn closes(&self, sent: Option<usize>, loss: Option<usize>) {
+        let calls = &self.done.calls;
+        let closes = calls.iter().filter(|call| call.way == Way::Close).count();
+        let broken = calls
+            .iter()
+            .any(|call| call.way != Way::Close && matches!(call.came, Came::Failed(_)));
+        let dials = matches!(self.mode, Mode::Dial | Mode::BlockingDial);
+        let owed =
+            dials && self.done.out != Out::Opened && sent.is_some() && loss.is_none() && !broken;
+        assert_eq!(closes, usize::from(owed), "closes of {:?}", self.done.out);
+    }
+
+    fn accepted(&self, found: &Reference, marks: &mut Marks) {
+        let calls = &self.done.calls;
+        let settled = found
+            .settled
+            .and_then(|(n, out)| Some((read_of(calls, n)?, out)));
+        if self.faults.exact() {
+            let expected = self.arrives(found).is_some_and(|at| at < self.deadline);
+            let ended = settled.is_some() || self.end().is_some();
+            assert_eq!(ended, expected);
+        }
+        let Some((_, out)) = settled else {
+            assert!(self.done.output.is_empty(), "an answer to nothing");
+            match self.end() {
+                Some((at, out)) => self.at_the_time(out, calls[at].at),
+                None => self.at_the_time(Out::Timeout, self.deadline),
+            }
+            return marks.reached("no request");
+        };
+        let sent = self.sent(found.output.len());
+        let closes = calls
+            .iter()
+            .filter(|call| {
+                call.way == Way::Close && matches!(call.came, Came::Done | Came::Failed(_))
+            })
+            .count();
+        let failure = calls
+            .iter()
+            .position(|call| matches!(call.way, Way::Write | Way::Flush) && call.loss);
+        if out == Out::Opened {
+            assert_eq!(closes, 0);
+            match (sent, failure) {
+                (Some(at), _) => self.at_the_time(Out::Opened, calls[at].at),
+                (_, Some(at)) => {
+                    let kind = self.faults.breaks.unwrap().kind;
+                    self.at_the_time(failed(told(kind)), calls[at].at);
+                }
+                _ => self.at_the_time(Out::Timeout, self.deadline),
+            }
+            return;
+        }
+        // Whatever becomes of its answer, the refusal is what is told.
+        assert_eq!(self.done.out, Out::Request);
+        let Some(sent) = sent else {
+            assert_eq!(
+                closes, 0,
+                "a close behind a failed write can send what is left"
+            );
+            assert!(
+                calls
+                    .iter()
+                    .rfind(|call| call.way == Way::Read)
+                    .is_none_or(|last| {
+                        failure.is_none_or(|failure| last.at <= calls[failure].at)
+                    })
+            );
+            if self.faults.exact() {
+                let at = failure.map_or(self.deadline, |at| calls[at].at);
+                assert_eq!(self.done.at, at);
+            }
+            return marks.reached("refusal lost");
+        };
+        let until = self.deadline.min(calls[sent].at + SECOND);
+        assert!(self.done.at <= until + self.faults.cost());
+        if self.faults.exact() {
+            assert_eq!(closes, 1, "the output ends once");
+            // Whatever still comes is read, until the peer ends it too.
+            let over = self.end().map_or(until, |(at, _)| calls[at].at);
+            assert_eq!(self.done.at, over);
+            marks.reached("goodbye");
+        }
+    }
+}
+
+/// All that `conn` finds in `bytes` and in what it has.
+fn messages(conn: &mut Connection, bytes: &[u8]) -> Vec<Message> {
+    let mut messages = Vec::new();
+    conn.feed_all(bytes);
+    while let Ok(event) = conn.poll() {
+        match event.to_message() {
+            Some(message) => messages.push(message),
+            None => break,
+        }
+    }
+    messages
+}
+
+pub fn openings(data: &[u8], marks: &mut Marks) {
+    let mut input = Input(data);
+    let mode = match input.byte() % 5 {
+        0 => Mode::Connect,
+        1 => Mode::Dial,
+        2 => Mode::BlockingDial,
+        3 => Mode::Over,
+        _ => Mode::Accept,
+    };
+    let deadline = if input.byte() & 1 == 0 { 10_000 } else { 700 };
+    let mut faults = Faults::read(&mut input);
+    let parts = Parts::read(&mut input);
+    let clock = Virtual::new(mode == Mode::BlockingDial);
+    let line = faults.line(true, &parts, Arc::<Virtual>::clone(&clock));
+    let _story = Story(&line);
+    let known = (mode, deadline, faults.clone(), parts.clone());
+    let _known = Said(&known);
+    let shared = || Arc::<Virtual>::clone(&clock);
+    let cutoff = Cutoff::after(shared(), ms(deadline));
+    let result = match mode {
+        Mode::BlockingDial | Mode::Over => futures_lite::future::block_on(async {
+            if mode == Mode::Over {
+                let stream = Blocking(line.clone());
+                let end = Deadline::NEVER;
+                let over = blocking::connect_over(stream, HOST, "/", &handshake(), end);
+                return done(&line, opened(over).map(|(ws, _)| ws)).await;
+            }
+            let dialer = drivers::dialer(line.clone(), false, shared()).with_timeout(ms(deadline));
+            let dial = dialled(blocking::dial(drivers::URL, &handshake(), &dialer));
+            let socket = dial.map(|(mut ws, _)| {
+                ws.get_mut().set_write_timeout(Some(ms(10_000)));
+                ws
+            });
+            done(&line, socket).await
+        }),
+        _ => {
+            let work = async {
+                match mode {
+                    Mode::Connect => {
+                        let stream = line.clone();
+                        let work =
+                            ws::connect_until(stream, HOST, "/", &handshake(), &cutoff).await;
+                        done(&line, opened(work).map(|(ws, _)| ws)).await
+                    }
+                    Mode::Accept => {
+                        let work = ws::accept_until(line.clone(), &policy(), &cutoff).await;
+                        done(&line, opened(work).map(|(ws, _)| ws)).await
+                    }
+                    _ => {
+                        let clock: Arc<dyn Clock> = shared();
+                        let dialer = drivers::dialer(line.clone(), false, clock);
+                        let dialer = dialer.with_timeout(ms(deadline));
+                        let work = ws::dial(drivers::URL, &handshake(), &dialer).await;
+                        done(&line, dialled(work).map(|(ws, _)| ws)).await
+                    }
+                }
+            };
+            let mut result = None;
+            let task: Pin<Box<dyn Future<Output = ()> + '_>> = Box::pin(async {
+                let mut work = std::pin::pin!(work);
+                let work = poll_fn(|cx| {
+                    let before = line.count();
+                    let polled = work.as_mut().poll(cx);
+                    assert!(
+                        line.count() - before <= 2 * TURNS,
+                        "a poll that hardly ends"
+                    );
+                    polled
+                });
+                result = Some(work.await);
+            });
+            drive(&clock, &mut [task], |_, _| {});
+            result.unwrap()
+        }
+    };
+    let case = Case {
+        mode,
+        faults,
+        parts,
+        deadline,
+        done: result,
+    };
+    case.check(marks);
+}
+
+const SWITCH: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+    Connection: Upgrade\r\nSec-WebSocket-Accept: ICX+Yqv66kxgM0FcWaLWlFLwTAI=\r\n\r\n\x81\x01a";
+const REFUSAL: &[u8] = b"HTTP/1.1 503 Not now\r\nContent-Length: 0\r\n\r\n";
+const EARLY: &[u8] = b"HTTP/1.1 103 Early Hints\r\n\r\n";
+const WRONG: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\n\r\n";
+const REQUEST: &[u8] =
+    b"GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+    Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\nSec-WebSocket-Version: 13\r\n\r\n\
+    \x81\x81\0\0\0\0a";
+const BAD_REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+
+fn seed(mode: u8, short: u8, faults: [u8; FAULTS], parts: &[(u8, &[u8])]) -> Vec<u8> {
+    let mut seed = vec![mode, short];
+    seed.extend(faults);
+    let answers = [0x10, 0x20, 0x30, 0xFF, 0x70];
+    seed.push(u8::try_from(answers.len()).unwrap());
+    seed.extend(answers);
+    seed.push(u8::try_from(parts.len()).unwrap());
+    for (after, bytes) in parts {
+        seed.extend([*after, u8::try_from(bytes.len()).unwrap()]);
+    }
+    seed.extend(parts.iter().flat_map(|(_, bytes)| *bytes));
+    seed
+}
+
+pub fn seeds() -> Vec<Seed> {
+    let mut seeds = Vec::new();
+    let mut add = |name, input, marks| seeds.push(Seed::new(name, input, marks));
+    let eof = [0, 0, 0, 0, 1, 9, 0, 0, 0, 0];
+    let silent = [0; FAULTS];
+    let cut = [2, 0, 0, 0, 1, 90, 0, 0, 0, 0];
+    let says = [3, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let alert = [2, 0, 0, 0, 5, 20, 0, 0, 0, 0];
+    add(
+        "connect",
+        seed(0, 0, eof, &[(9, EARLY), (9, SWITCH)]),
+        &["opened", "bytes behind"][..],
+    );
+    add(
+        "dial",
+        seed(1, 0, eof, &[(9, SWITCH)]),
+        &["opened", "bytes behind"],
+    );
+    add(
+        "blocking dial",
+        seed(2, 0, eof, &[(9, SWITCH)]),
+        &["opened", "bytes behind"],
+    );
+    add(
+        "over",
+        seed(3, 0, eof, &[(9, SWITCH)]),
+        &["opened", "bytes behind"],
+    );
+    add(
+        "accept",
+        seed(4, 0, eof, &[(9, REQUEST)]),
+        &["opened", "bytes behind"],
+    );
+    for (mode, name) in ["connect", "dial", "blocking dial"].into_iter().enumerate() {
+        let mode = u8::try_from(mode).unwrap();
+        let refusal = &[(20, EARLY), (70, REFUSAL)];
+        add(name, seed(mode, 0, cut, refusal), &["explained"]);
+        add(name, seed(mode, 0, says, refusal), &["explained"]);
+        add(name, seed(mode, 0, alert, &[(20, EARLY)]), &["explained"]);
+        add(name, seed(mode, 0, cut, &[(20, SWITCH)]), &["loss stays"]);
+        add(
+            name,
+            seed(mode, 0, says, &[(90, EARLY), (20, REFUSAL)]),
+            &["answer time"],
+        );
+        add(name, seed(mode, 1, says, &[(90, EARLY)]), &["timeout"]);
+        add(name, seed(mode, 1, silent, &[(60, EARLY)]), &["timeout"]);
+        add(
+            name,
+            seed(mode, 0, silent, &[(60, REFUSAL)]),
+            &["not opened"],
+        );
+        add(name, seed(mode, 0, silent, &[(60, WRONG)]), &["not opened"]);
+    }
+    add("over", seed(3, 0, cut, &[(0, REFUSAL)]), &["lost at once"]);
+    add(
+        "no room",
+        seed(1, 0, [3, 9, 9, 200, 0, 0, 0, 0, 0, 0], &[(0, REFUSAL)]),
+        &["explained"],
+    );
+    add(
+        "held off",
+        seed(1, 0, [3, 9, 0, 0, 0, 0, 1, 0, 9, 9], &[(0, REFUSAL)]),
+        &["explained"],
+    );
+    add(
+        "refused",
+        seed(4, 0, silent, &[(9, BAD_REQUEST), (50, REQUEST)]),
+        &["goodbye"],
+    );
+    add(
+        "refusal lost",
+        seed(4, 0, cut, &[(9, BAD_REQUEST)]),
+        &["refusal lost"],
+    );
+    add(
+        "no request",
+        seed(4, 1, silent, &[(9, &REQUEST[..20])]),
+        &["no request"],
+    );
+    seeds
+}

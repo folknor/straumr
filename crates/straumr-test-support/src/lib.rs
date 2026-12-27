@@ -11,6 +11,7 @@ pub mod freed;
 
 mod clock;
 mod dates;
+mod full;
 mod head;
 mod hex;
 mod machine;
@@ -25,6 +26,7 @@ mod wait;
 mod woken;
 pub use clock::{AskedClock, HandClock, SkewedClock};
 pub use dates::{EXPIRED, VALID_FROM, VALID_UNTIL, recent_validity};
+pub use full::{arrived, fill};
 pub use head::{head_so_far, read_head};
 pub use hex::{from_hex, from_hex_vec};
 pub use machine::{is_test_machine, on_test_machine};
@@ -32,9 +34,15 @@ pub use net::ClosedPort;
 pub use observed::{observe, observed};
 pub use peer::{Peer, accept_until};
 pub use server::Server;
+/// For [`join_woken!`] alone.
+#[cfg(feature = "tokio")]
+#[doc(hidden)]
+pub use tokio::join as __join;
 #[cfg(feature = "tokio")]
 pub use wait::eventually_async;
 pub use wait::{eventually, guarded, patience, watched};
+#[cfg(feature = "tokio")]
+pub use woken::woken_within;
 pub use woken::{WhenWoken, when_woken};
 
 use std::path::{Path, PathBuf};

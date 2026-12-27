@@ -190,11 +190,14 @@ fn agent() -> Result<Agent, ConfigError> {
 
 The agent uses the HTTP, HTTPS or SOCKS proxy of its `ureq` configuration. By
 default `ureq` looks for one in the environment. Set `.proxy(None)` if you never want one.
+An HTTP or HTTPS proxy is asked to forward a request for an `http` URL, so its refusal is an
+ordinary response. For `https` URLs it is asked for a tunnel, and for `http` URLs too if you build
+the proxy with `force_tunnel(true)` of `ureq::ProxyBuilder`.
 
 `ureq` reads the proxy variables by a rule of its own, which is not that of `straumr-proxy`.
 It uses `HTTP_PROXY` under CGI too, where whoever sends a request can choose it with a `Proxy`
-header, and if it can read none of the values it goes to the server directly. Where that matters,
-give the configuration a proxy that you made yourself.
+header, and it passes over a value that it cannot read, so it can go to the server directly.
+Where that matters, give the configuration a proxy that you made yourself.
 [Proxy discovery](https://github.com/folknor/straumr/blob/main/docs/proxy-discovery.md#ureq-reads-the-variables-by-its-own-rule)
 compares the two.
 

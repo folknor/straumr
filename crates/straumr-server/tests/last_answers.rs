@@ -15,13 +15,15 @@ use straumr_tls::{
 };
 use straumr_ws::{CloseCode, Connection, Error, Message, blocking::WebSocket};
 
-/// How long the peer keeps its socket after its last word.
-const HOLDS: Duration = Duration::from_secs(4);
+/// A wait of [`LAST_ANSWER_TIME`] may take less than this, which leaves room for a busy machine.
+const OVER: Duration = Duration::from_secs(4);
 
-/// The server's end cannot send any more, and the client is in a thread of its own.
+/// The server's end cannot send any more, and the client is in a thread of its own. That returns
+/// its stream, so whoever judges before dropping it, and finds no panic there, knows that nothing
+/// ended because the client has closed.
 fn pair(
-    client: impl FnOnce(TlsStream<TcpStream>) + Send + 'static,
-) -> (Stream, thread::JoinHandle<()>) {
+    client: impl FnOnce(&mut TlsStream<TcpStream>) + Send + 'static,
+) -> (Stream, thread::JoinHandle<TlsStream<TcpStream>>) {
     let acceptor = Acceptor::new(Identity::self_signed(&["localhost"]).unwrap()).unwrap();
     let trust = Trust::dangerously_accept_invalid_certificates();
     let config = ClientConfig::builder(ClientPolicy::public(), trust)
@@ -31,7 +33,11 @@ fn pair(
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let session = Session::client(&config).unwrap();
-    let peer = thread::spawn(move || client(TlsStream::new(socket, session).unwrap()));
+    let peer = thread::spawn(move || {
+        let mut tls = TlsStream::new(socket, session).unwrap();
+        client(&mut tls);
+        tls
+    });
     let near = acceptor.accept(listener.accept().unwrap().0, patience());
     let near = near.unwrap();
     near.socket().shutdown(Shutdown::Write).unwrap();
@@ -41,17 +47,15 @@ fn pair(
 /// The answer to the peer fails in the very read that has data to give.
 #[test]
 fn a_loss_is_told_beside_the_data_that_came_with_it() {
-    let (sent, all) = std::sync::mpsc::channel();
     let (go, gone) = std::sync::mpsc::channel();
-    let (mut near, peer) = pair(move |mut tls| {
+    let (mut near, peer) = pair(move |tls| {
         gone.recv().unwrap();
         tls.request_key_update().unwrap();
         tls.write_all(b"data").unwrap();
         tls.flush().unwrap();
-        sent.send(tls).unwrap();
     });
     go.send(()).unwrap();
-    let _open = all.recv().unwrap();
+    let _open = peer.join().unwrap();
     // The system can hold the second record back until the first is acknowledged. Either has 22
     // bytes around what it says, and a KeyUpdate has five.
     let both = (5 + 22) + (4 + 22);
@@ -62,7 +66,6 @@ fn a_loss_is_told_beside_the_data_that_came_with_it() {
     let (read, lost) = read_until_loss(|| near.read(&mut out));
     assert_eq!((read.unwrap(), &out[..4]), (4, &b"data"[..]));
     assert_eq!(lost.unwrap().kind(), ErrorKind::BrokenPipe);
-    peer.join().unwrap();
 }
 
 /// TLS has to answer the peer in the middle of a read, or a write has failed before. The peer says
@@ -71,7 +74,7 @@ fn a_loss_is_told_beside_the_data_that_came_with_it() {
 fn an_upgraded_stream_hears_a_late_close_after_a_loss() {
     for (reading, answers) in [(true, true), (true, false), (false, true), (false, false)] {
         let (go, gone) = std::sync::mpsc::channel();
-        let (near, peer) = pair(move |mut tls| {
+        let (near, peer) = pair(move |tls| {
             gone.recv().unwrap();
             if reading {
                 tls.request_key_update().unwrap();
@@ -83,8 +86,6 @@ fn an_upgraded_stream_hears_a_late_close_after_a_loss() {
                 tls.write_all(&[0x88, 2, 0x03, 0xF0]).unwrap();
                 tls.flush().unwrap();
             }
-            // real-time: longer than the other end waits, which must not end with this one's end.
-            thread::sleep(HOLDS);
         });
         let connection = Connection::try_client().unwrap();
         let mut ws = WebSocket::from_upgraded(near, &[], connection).with_bounded_reads();
@@ -105,10 +106,10 @@ fn an_upgraded_stream_hears_a_late_close_after_a_loss() {
             assert!(went(ws.read().unwrap_err()));
             let took = start.elapsed();
             assert!(
-                took < HOLDS && (answers || took >= LAST_ANSWER_TIME),
+                took < OVER && (answers || took >= LAST_ANSWER_TIME),
                 "{took:?}"
             );
         });
-        peer.join().unwrap();
+        drop(peer.join().unwrap());
     }
 }

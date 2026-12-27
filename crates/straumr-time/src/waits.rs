@@ -335,6 +335,7 @@ pub trait Watch {
     /// Lets time pass after repeated immediate wakeups without progress. It may take less than
     /// `length`, for a transport that has something else to look at.
     fn pause(&self, length: Duration) {
+        // real-time: as `now`.
         thread::sleep(length);
     }
 

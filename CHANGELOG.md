@@ -6,6 +6,19 @@ breaking: raise the requirements on all straumr crates together.
 
 ## Unreleased
 
+- **straumr-server**: `files::embedded` sends a compressed variant to a client without `Accept-Encoding` if there is no
+  plain one, gzip before br and zstd. It answered 406. For such a client `web::coding::ranked` gives all codings now, identity
+  first. It gave identity alone, so whoever looks for a coding in the list, and does not take the first that there
+  is, now finds it. `Reply::compress`, `App::compress` and `Directory` send the plain form as before, and an empty field still
+  accepts nothing else.
+- **straumr-http**: A gzip body in which a match reaches back before the first byte of its member is refused, as RFC 1951
+  asks. The client gave zeros for it. Its gzip decoder is `zlib-rs` now, which no feature of another crate can replace, and
+  `flate2` is no longer a dependency.
+- **straumr-http-core**: A date with a year of two digits is in the past if it is more than 50 years ahead to the second,
+  as RFC 9110 asks. `HttpDate::parse_unix_seconds` and `RetryAfter::parse` went by the year alone, so a date later in the
+  fiftieth year was taken for one in the century to come, or refused for its weekday.
+- **straumr-proxy**: In the `qop` of a Digest challenge only spaces and tabs count as white space, as in all of HTTP. Other
+  white space of Unicode around `auth` was passed over.
 - **straumr-server**: `ServerStats` has the numbers of a server, the same for every kind, and `connections()` of it
   says how many connections are open and how many of those are idle. The Tokio server could say neither.
   **Breaking changes**: `ShutdownHandle::stats()` gives it in place of `server`, `active`, `rejected`, `refused` and
@@ -20,6 +33,14 @@ breaking: raise the requirements on all straumr crates together.
   event says so. It blamed the application.
 - **straumr-diagnostics**: `NamedThread::spawn_with` hands a value to a new thread, and gives it back with the error if
   there is none.
+- **straumr-tls**: The text of `CertificateReason::ExactAnchorRequired` no longer advises to trust the certificate as itself.
+  That did not help with a CA certificate that may issue others and was itself issued by another CA, which a
+  `RootCertStore` takes as an issuer only. No certificate is judged otherwise than before, and `RootCertStore::add_der` says which ones are pins.
+- **straumr-ws**: On Windows `shutdown`, `shutdown_with` and the Tokio `finish` no longer fail behind both Closes if
+  the system says that the connection was aborted, which is how it can put it that the peer has left with a reset.
+- **straumr-time**, **straumr-server** and **straumr-http**: On Windows a write to a socket whose output was shut down
+  before is a `BrokenPipe`, as on every other system. With older versions of Rust, 1.95 among them, its kind said nothing,
+  and the server could take a connection that it had ended itself for one that had failed.
 - **straumr-http-core**: **Breaking changes**: `ServerConn::set_wipe`, `ClientConn::set_wipe`,
   `OwnedRequestHead::wipe` and `HeaderList::wipe` are gone, and `OwnedRequestHead::set_headers` no longer
   wipes the head that it replaces or one that it refuses. Only the engines of HTTP/1.1 could wipe their input
@@ -531,7 +552,9 @@ breaking: raise the requirements on all straumr crates together.
   which still exports it, and one timer thread serves all of its sleeps in the process, also the
   pauses of a TLS signer. `WallClock` is new, for the time by the calendar. `SystemClock` is one, and
   `unix()` gives the time since 1970 or `None`. `Clock::keeps_system_time`, `Timer` and `TimerWait` are new, for a
-  driver that blocks a thread.
+  driver that blocks a thread. So is `Sleeper`, a thread's sleep until it is woken, something
+  changes or a time comes by any clock. `Watched` is the trait for what can change, and `Alone` stands
+  for nothing that does: only a wake or the time ends that sleep.
   - **straumr-server**: **Breaking changes**: `Clocks` holds an `Option<Arc<dyn Clock>>` and an
     `Arc<dyn WallClock>` in place of two functions, so a clock can have state and wakes whoever waits
     by it. `Clocks`, `TransportConfig` and the `Config` of `blocking` and `web` are `Clone` and no longer `Copy`.
@@ -1397,9 +1420,12 @@ breaking: raise the requirements on all straumr crates together.
   costs none. If the system refuses a thread, that is `VerifierUnavailable` too, and in each case
   the driver tries to tell the peer `internal_error`.
 - **straumr-tls**: `TlsConnector::agent` now honours ureq's proxy configuration,
-  including proxies from the environment, with CONNECT and SOCKS support. ureq reads the
+  including proxies from the environment, over HTTP, HTTPS and SOCKS proxies. ureq reads the
   variables by a rule of its own, which `docs/proxy-discovery.md` compares with that of
-  **straumr-proxy**.
+  **straumr-proxy**. The `ureq` feature needs ureq 3.6.1, which forwards a request for an `http`
+  URL through an HTTP or HTTPS proxy where earlier versions asked for a tunnel. The
+  proxy's refusal is an ordinary response then. A proxy built with `force_tunnel(true)`
+  tunnels every request that goes through it.
 - **straumr-server** and **straumr-time**: On macOS, a peer closing before socket
   options are set no longer causes setup to fail in the servers, the stub's reset
   path or the constructors of `Socket` and `TimedSocket`.

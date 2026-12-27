@@ -16,6 +16,7 @@ use straumr_crypto::{
     hash::{Digest, Sha256, legacy::Md5},
     rng::EntropySource,
 };
+use straumr_http_core::grammar::trim_ows;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hash {
@@ -89,9 +90,11 @@ impl Session {
                 continue;
             }
             // Only `auth`: RFC 2069's form without qop has no client nonce.
-            let auth = c
-                .param("qop")
-                .is_some_and(|q| q.split(',').any(|t| t.trim().eq_ignore_ascii_case("auth")));
+            let auth = c.param("qop").is_some_and(|q| {
+                q.as_bytes()
+                    .split(|&b| b == b',')
+                    .any(|t| trim_ows(t).eq_ignore_ascii_case(b"auth"))
+            });
             let algorithm = c.param("algorithm").unwrap_or("MD5").to_ascii_uppercase();
             let (hash, sess) = match algorithm.as_str() {
                 "MD5" => (Hash::Md5, false),
@@ -459,6 +462,8 @@ mod tests {
             b"Digest realm=\"r\", nonce=\"n\", qop=auth, algorithm=SHA-512-256",
             b"Digest realm=\"r\", qop=auth",
             b"Digest realm=\"r\", nonce=\"n, qop=auth",
+            // Only a space and a tab are white space in HTTP.
+            "Digest realm=\"r\", nonce=\"n\", qop=\"auth\u{a0}\"".as_bytes(),
             b"Basic realm=\"r\"",
         ] {
             assert!(

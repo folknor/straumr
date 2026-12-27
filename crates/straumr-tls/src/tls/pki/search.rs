@@ -797,8 +797,8 @@ impl Verifier<'_> {
             child.index == leaf.index && a.cert_sha256 == leaf.fingerprint
         };
 
-        // Prefer a direct issuer, then an exact non-issuing pin (which
-        // may itself have an external issuer), then longer paths.
+        // Prefer a direct issuer, then an exact pin that somebody else issued,
+        // then longer paths.
         let direct = roots
             .anchors_with_subject(leaf.cert.issuer)
             .filter_map(|a| {
@@ -810,6 +810,13 @@ impl Verifier<'_> {
                 };
                 Some((leaf, a, route?))
             });
+        // What is self-issued has the name of its issuer, so `direct` finds its pin,
+        // also if it may issue: a server's own self-signed certificate often says CA.
+        // One that may issue and that somebody else issued is in the store as an
+        // authority, as an intermediate is, and is no pin. Whoever trusts it to certify
+        // peers has not said that it is one. The two are not the same grant: an
+        // `IssuerPolicy` can deny a key the first and never the second, and a server
+        // that takes the authority of its clients would let that authority in as a client.
         let pins = roots
             .anchors_with_subject(leaf.cert.subject)
             .filter(|a| !leaf.cert.self_issued && !a.issues() && exact(leaf, a))
@@ -992,7 +999,9 @@ impl Verifier<'_> {
     /// out, since the other verifier may have accepted the path for that very certificate.
     ///
     /// `path` goes from the leaf up to `anchor`, whose certificate is the last one, and no
-    /// certificate is on it twice. The leaf alone is a pin. The staples are those of the
+    /// certificate is on it twice. The leaf alone is a pin, and whether it can be one is for the
+    /// caller to know: the extra roots of `SystemTrust` are all self-issued, and any
+    /// of those can (see `search_anchors`). The staples are those of the
     /// chain that was `sent`, which starts with the same leaf, and a fault is laid to a
     /// certificate by its place there. One that the system had from elsewhere has none.
     #[cfg(feature = "system-trust")]

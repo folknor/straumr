@@ -222,7 +222,7 @@ fn works_tokio(url: &str, dialer: &Dialer) {
             recv.recv().await.unwrap().unwrap(),
             Message::text("/ws?v=1")
         );
-        let (sent, got) = tokio::join!(send.send(large.as_str()), recv.recv());
+        let (sent, got) = straumr_test_support::join_woken!(send.send(large.as_str()), recv.recv());
         sent.unwrap();
         assert_eq!(got.unwrap().unwrap(), Message::text(large.as_str()));
         recv.finish().await.unwrap();

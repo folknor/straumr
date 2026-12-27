@@ -47,6 +47,7 @@ impl Sys {
     pub fn wait(&self, keys: &mut Vec<u64>, timeout: Duration) -> io::Result<()> {
         let mut events = Vec::with_capacity(crate::tuning::web::READY_EVENTS);
         let timeout = timespec(timeout);
+        // real-time: on a clock of another time, the timer rings the bell.
         match epoll::wait(&self.epoll, spare_capacity(&mut events), Some(&timeout)) {
             Ok(_) => {}
             Err(e) => return Err(e.into()),

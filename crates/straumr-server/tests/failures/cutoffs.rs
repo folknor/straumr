@@ -356,7 +356,7 @@ fn an_upload_that_is_cut_off_names_what_was_waited_for() {
                 let serving = tokio::spawn(server.tcp_with(listener, stopped, accept));
                 let mut until = async |mark| {
                     let come = async { while seen.recv().await.unwrap() != mark {} };
-                    let come = tokio::time::timeout(patience(), come).await;
+                    let come = straumr_test_support::woken_within(patience(), come).await;
                     come.unwrap_or_else(|_| panic!("{at}: no {mark:?}"));
                 };
                 peer.write_all(head(path, field).as_bytes()).unwrap();

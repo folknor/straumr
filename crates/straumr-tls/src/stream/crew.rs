@@ -82,6 +82,7 @@ impl Crew {
             contain(job);
             let thread = hand.thread;
             self.idle().push(hand);
+            // real-time: the threads are those of the process, and no connection's clock is theirs.
             next = match queue.recv_timeout(self.patience) {
                 Ok(next) => Some(next),
                 Err(_) if self.retire(thread) => None,
@@ -315,6 +316,7 @@ impl Reserved {
 /// dropped or cancelled handshake frees the thread and its copy of the descriptor within one
 /// (scheduling aside). That is why no limit counts these.
 pub(super) async fn wait_ready(readiness: Readiness, slice: Duration) -> io::Result<()> {
+    // real-time: after each slice it looks whether anybody still waits.
     in_slices(move || readiness.wait_timeout(slice)).await
 }
 

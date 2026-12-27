@@ -66,7 +66,7 @@ use std::{
 #[cfg(test)]
 use straumr_base::nothing_locked;
 use straumr_base::{RankedGuard, Signal, panics::let_go};
-use straumr_time::{Clock, sockets::Vain};
+use straumr_time::{Clock, Sleeper, Watched, sockets::Vain};
 
 pub(crate) struct Outbox {
     socket: Endpoint,
@@ -79,11 +79,11 @@ pub(crate) struct Outbox {
     clock: Arc<dyn Clock>,
     limit: usize,
     state: OutboxLock<State>,
-    /// The queue is empty, or never will be.
+    /// The queue is empty, or never will be, or nothing more is taken.
     settled: Signal,
 }
 
-struct State {
+pub(crate) struct State {
     queue: VecDeque<u8>,
     pumping: bool,
     /// The thread the session is being called on.
@@ -112,6 +112,16 @@ struct State {
     failed: Option<Failure>,
     /// The connection, waiting for the end of the queue.
     after: Option<Job>,
+}
+
+impl Watched for Outbox {
+    type State = State;
+    fn lock(&self) -> RankedGuard<'_, State> {
+        self.state.lock()
+    }
+    fn changed(&self) -> &Signal {
+        &self.settled
+    }
 }
 
 /// What became of an offer to the socket.
@@ -379,6 +389,7 @@ impl Outbox {
                 continue;
             }
             if vain.failed() {
+                // real-time: it is about a thread that would spin.
                 thread::sleep(PACE.min(left));
                 continue;
             }
@@ -400,6 +411,8 @@ impl Outbox {
     /// for the queue, until `end` at most, and leaves the write to the caller.
     pub fn push(self: &Arc<Self>, data: &[u8], end: Deadline) -> io::Result<Option<usize>> {
         let mut now = self.now();
+        // Before the state, which is let go of first.
+        let mut sleeper: Option<Sleeper<Arc<Self>>> = None;
         let mut state = loop {
             let state = self.lock();
             state.usable()?;
@@ -418,7 +431,15 @@ impl Outbox {
             if !state.pumping {
                 return Ok(None);
             }
-            drop(self.settled.wait_timeout(state, left.min(SAMPLE)));
+            drop(state);
+            let sleeper = sleeper
+                .get_or_insert_with(|| Sleeper::new(Arc::clone(self), Arc::clone(&self.clock)));
+            // real-time: a stop can cut the time short, and tells nobody here.
+            let look = Instant::now() + SAMPLE;
+            let _late = sleeper.sleep(Deadline::after(now, left), Some(look), |state| {
+                state.pumping && !state.fin && !state.over && state.failed.is_none()
+            });
+            sleeper.begin();
             now = self.now();
         };
         let mut sent = 0;
@@ -468,6 +489,8 @@ impl Outbox {
         let mut state = self.lock();
         state.usable()?;
         state.fin = true;
+        // Whoever waits for the queue may write no more.
+        self.settled.notify_all();
         if !state.pumping && !state.shut {
             self.socket.shutdown(Shutdown::Write)?;
             state.shut = true;

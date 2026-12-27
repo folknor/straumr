@@ -140,7 +140,11 @@ are enforced, on every platform (see
   An ML-DSA root is also refused if its `keyUsage` asserts encryption or key
   agreement (`StoreError::ForbiddenKeyUsage`).
 - **Exact pins:** adding a non-issuing certificate to `RootCertStore` pins that
-  exact certificate. A pin on a CA-issued leaf bypasses issuer discovery and
+  exact certificate. A self-issued one that may issue, such as a server's self-signed certificate
+  that says CA, is a pin and an issuer. One that may issue and has another issuer, as
+  intermediates commonly have, is an issuer only: a peer that presents it as its own certificate gets no
+  trust from that. If it says CA, no other anchor helps either, and the peer needs a different
+  certificate. Certificates of version 1 and 2 count as ones that may issue. A pin on a CA-issued leaf bypasses issuer discovery and
   CRLs, while still checking the leaf's validity dates, usage, and SAN. Put pins
   in their own `RootCertStore`: a pin beside ordinary roots adds a path rather
   than restricting the server to the pin (and interacts with OCSP stapling; see

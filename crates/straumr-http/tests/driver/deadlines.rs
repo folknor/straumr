@@ -162,7 +162,7 @@ fn tokio_timeouts_can_be_off_or_huge() {
                 let response = client.send(again).await.unwrap();
                 assert_eq!(response.bytes().await.unwrap(), b"again");
                 drop(client);
-                tokio::time::timeout(patience(), async {
+                straumr_test_support::woken_within(patience(), async {
                     while !peer.is_finished() {
                         tokio::task::yield_now().await;
                     }

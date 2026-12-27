@@ -6,7 +6,7 @@
 //! [`pass`] and [`within`] panic where the time runs. A plain sleep or timeout of Tokio in a
 //! test is therefore a real one, and says why.
 
-use crate::{WhenWoken, patience, watched, when_woken};
+use crate::{WhenWoken, patience, watched, woken_within};
 use std::time::Duration;
 use tokio::time::{Instant, Sleep, Timeout};
 
@@ -42,14 +42,14 @@ pub fn settle() -> Sleep {
     pass(Duration::from_millis(1))
 }
 
-/// Gives the work so much time. It is polled [`when_woken`], and not once more because the time is
+/// Gives the work so much time. It is polled [`when_woken`](crate::when_woken), and not once more because the time is
 /// up. So if it had to wait at first, this shows that something woke it. Work that was woken by then and is ready counts as in
 /// time.
 #[track_caller]
 pub fn within<F: Future>(limit: Duration, work: F) -> Timeout<WhenWoken<F>> {
     stands_still();
     // real-time: none of it.
-    tokio::time::timeout(limit, when_woken(work))
+    woken_within(limit, work)
 }
 
 /// Tokio has no question for this. `advance` would answer it, and give the other tasks a turn.
@@ -150,6 +150,7 @@ mod tests {
                     pass(HOUR / 8).await;
                 }
             };
+            // shared wakes: the neighbour is to poll the limit.
             let (late, ()) = tokio::join!(within(HOUR, work), neighbour);
             assert!(late.is_err());
         });

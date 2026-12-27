@@ -1110,17 +1110,15 @@ message = "put the expectation on the statement or the function, with its reason
 
 # A wait with a time of its own shows on a slow machine that nothing has happened yet, or fails
 # although all is well. What has to happen is waited for with patience(), or in the server with PROMPT if
-# something else would bring it about later. A method `timeout` is a setting, and `Error::timeout` an error.
-# The pattern ends with the first argument, so that no other one excuses it. An exception holds for each line
+# something else would bring it about later. The pattern ends with the first argument, so that no other one excuses it. An exception holds for each line
 # of the match: where the argument is an expression over several lines, one of them can excuse the rest.
 [[textlint]]
 name = "tests-no-own-wait"
-pattern = '(?:\b(?:recv_timeout|park_timeout|time::timeout(?:_at)?)|(?:^|[^.:\w])timeout(?:_at)?)\s*\(\s*[^\s,)][^,)]*[,)]'
+pattern = '\b(?:recv_timeout|park_timeout|woken_within)\s*\(\s*[^\s,)][^,)]*[,)]'
 except = [
-    '\b(?:recv_timeout|park_timeout|timeout)\((?:\d+ \* )?(?:\w+::)*(?:patience\(\)|PROMPT)(?: \* \d+)?[,)]',
-    '\b(?:recv_timeout|park_timeout|timeout)\(PATIENCE[,)]',
+    '\b(?:recv_timeout|park_timeout|woken_within)\((?:\d+ \* )?(?:\w+::)*(?:patience\(\)|PROMPT)(?: \* \d+)?[,)]',
+    '\b(?:recv_timeout|park_timeout)\(PATIENCE[,)]',
     '^\s*(?:\w+::)*(?:patience\(\)|PROMPT),$',
-    '\bfn timeout\(',
 ]
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs", "crates/*/tests/**/*.rs"]
@@ -1131,13 +1129,41 @@ allow_marker = "// real-time:"
 allow_marker_above = 1
 message = "wait for patience(), take straumr_test_support::paused, or say why with // real-time: on the line above"
 
+# Tokio's timeout polls the work once more as the time runs out, so the test passes, only late, though
+# nobody woke the work. That holds for every limit, a patience too. A method `timeout` is a setting, and
+# `Error::timeout` an error. PATIENCE is that of the crates that straumr-test-support is built on.
+[[textlint]]
+name = "tests-no-bare-timeout"
+pattern = '(?:\btime::timeout(?:_at)?|(?:^|[^.:\w])timeout(?:_at)?)\s*\(\s*[^\s,)][^,)]*[,)]'
+except = ['\btimeout\(PATIENCE[,)]', '\bfn timeout\(']
+require_live_paths = true
+paths = ["crates/*/src/**/*.rs", "crates/*/tests/**/*.rs"]
+region = "code"
+multiline = true
+test_code = "only"
+allow_marker = "// real-time:"
+allow_marker_above = 1
+message = "take woken_within of straumr_test_support, which does not hide a lost wake, or say why with // real-time: on the line above"
+
+# In Tokio's join! a wake of one branch polls all of them, so one end hides that nobody wakes the other.
+[[textlint]]
+name = "tests-no-bare-join"
+pattern = '\b(?:try_)?join!'
+require_live_paths = true
+paths = ["crates/*/src/**/*.rs", "crates/*/tests/**/*.rs"]
+region = "code"
+test_code = "only"
+allow_marker = "// shared wakes:"
+allow_marker_above = 1
+message = "take join_woken! of straumr_test_support, or say with // shared wakes: on the line above why one branch may poll the other"
+
 # Clock callbacks belong behind the lock check. The other now methods belong to
 # drivers, transports, the server's Clocks, retry policies and Boa. The unix
 # methods below read a TLS timestamp or add a listener.
 [[textlint]]
 name = "checked-clock"
 pattern = '(?:\.\s*|\b(?:Wall)?Clock\s*::\s*)(?:now|unix|keeps_system_time|sleep_until)\b\s*\('
-except = ['\b(?:self|clocks|hall|io|link|outbox|stop(?:\(\))?|wire|conn|timer|transport|watch|steps|again|monotonic|0|1)\.now\(', '\b(?:time|self)\.unix\(', '\bSystemClock\.(?:now|sleep_until)\(']
+except = ['\b(?:self|clocks|hall|io|link|outbox|stop(?:\(\))?|wire|conn|timer|transport|watch|sleeper|steps|again|monotonic|0|1)\.now\(', '\b(?:time|self)\.unix\(', '\bSystemClock\.(?:now|sleep_until)\(']
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs"]
 exclude = ["crates/straumr-time/src/clock.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**"]
@@ -1161,6 +1187,35 @@ test_code = "skip"
 allow_marker = "// real-time:"
 allow_marker_above = 1
 message = "ask the clock that was injected, or say with // real-time: on the line above why it has to be the system's"
+
+# The same for a wait with a limit. One by the clock that was injected is a Sleeper, a Cutoff or an
+# Alarm of straumr_time and needs no reason: a cap by the system's time in one is a read, which the rule
+# above finds. A sleep or timeout is called by its path, so an import of one is found as well, and nobody takes a
+# method or function of ours for it. Whoever calls `sockets::wait` waits in steps, as that says.
+[[textlint]]
+name = "real-clock-wait"
+pattern = '''(?x)
+    \b(?:thread|time)\s*::\s*(?:\{[^};]*?\b)?(?:sleep|sleep_ms|sleep_until|park_timeout|park_timeout_ms|timeout|timeout_at|interval|interval_at)\b
+  | \bTimer\s*::\s*(?:after|at|interval|interval_at)\b
+  | \bSystemClock\s*\.\s*sleep_until\b
+  | \bSystemSleep\s*::\s*(?:on|until)\b
+  | (?:\.|::)\s*(?:recv_timeout|recv_deadline|wait_timeout(?:_ms|_while)?)\s*\(
+  | (?:^|[^.\w])poll\s*\(\s*&mut\b[^,;]*,\s*[^&N\s)]
+  | \bevent\s*::\s*(?:\{[^};]*?\b)?poll\s+as\b
+  | \bepoll\s*::\s*p?wait\b
+  | \bkevent\s*\([^;]*?\bSome\b
+  | \bCFRunLoopRunInMode\s*\(\s*k
+'''
+# A time that is off is no limit, and a definition waits for nobody.
+except = ['\bwait_timeout\(Duration::MAX\)', '\bfn poll\(']
+require_live_paths = true
+paths = ["crates/*/src/**/*.rs"]
+region = "code"
+multiline = true
+test_code = "skip"
+allow_marker = "// real-time:"
+allow_marker_above = 1
+message = "wait by the clock that was injected, with a Sleeper of straumr_time, or say with // real-time: on the line above why it has to be the system's"
 
 # A setting that is a time is off with `Duration::MAX`. With an `Option` around it `None` would be a
 # second way to say so. Where `None` means something else, a comment on the line above says what.

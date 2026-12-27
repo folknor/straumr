@@ -196,7 +196,7 @@ async fn gateway_upload_sizes() {
         peer.read_to_string(&mut replies).await.unwrap();
         assert_eq!(replies.matches("HTTP/1.1 204").count(), 2, "{replies}");
     };
-    let (result, ()) = tokio::join!(
+    let (result, ()) = straumr_test_support::join_woken!(
         runtime::serve_connection(
             s,
             &app,

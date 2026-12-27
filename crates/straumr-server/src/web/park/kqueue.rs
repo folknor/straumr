@@ -88,6 +88,7 @@ impl Sys {
                 &self.kqueue,
                 &[],
                 spare_capacity(&mut events),
+                // real-time: on a clock of another time, the timer rings the bell.
                 Some(timeout),
             )
         };

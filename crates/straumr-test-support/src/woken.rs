@@ -8,6 +8,8 @@ use std::{
     },
     task::{Context, Poll, Wake, Waker},
 };
+#[cfg(feature = "tokio")]
+use {std::time::Duration, tokio::time::Timeout};
 
 /// Polls the work once, and after that only when its own waker was called. Whatever else polls
 /// this, such as a time limit around it as it ends or another branch of a `join!`, does not reach
@@ -23,6 +25,29 @@ pub fn when_woken<F: Future>(work: F) -> WhenWoken<F> {
             task: Mutex::new(None),
         }),
     }
+}
+
+/// Gives the work so much time of its runtime, as the guard against a hang where that runs. It is Tokio's `timeout`
+/// with the work polled [`when_woken`]: Tokio's own polls it once more as the time runs out, and
+/// what had become ready without a wake would pass, only late. For time that stands still there
+/// is [`paused::within`](crate::paused::within).
+#[cfg(feature = "tokio")]
+#[track_caller]
+pub fn woken_within<F: Future>(limit: Duration, work: F) -> Timeout<WhenWoken<F>> {
+    // real-time: it is a guard against hanging, and the caller says how long.
+    tokio::time::timeout(limit, when_woken(work))
+}
+
+/// Tokio's `join!` with each branch polled [`when_woken`]. In Tokio's own a wake of one branch polls
+/// all of them, so that one end of a connection can hide that nobody wakes the other. It is no
+/// guard against a hang. Work that was polled before has to be `when_woken` from its first
+/// poll on, or the first one in here finds what it was not woken for.
+#[cfg(feature = "tokio")]
+#[macro_export]
+macro_rules! join_woken {
+    ($($work:expr),+ $(,)?) => {
+        $crate::__join!($($crate::when_woken($work)),+)
+    };
 }
 
 pub struct WhenWoken<F> {
@@ -174,6 +199,55 @@ mod tests {
         drop(work);
         assert_eq!(Arc::strong_count(&count), 1);
         kept.wake();
+    }
+
+    /// Whoever is polled `turns` times is ready then, and says so to nobody.
+    #[cfg(feature = "tokio")]
+    fn mute(turns: usize) -> impl Future<Output = ()> {
+        let mut polls = 0;
+        poll_fn(move |_| {
+            polls += 1;
+            if polls > turns {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn a_guard_in_real_time_does_not_stand_in_for_a_wake() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            const MOMENT: Duration = Duration::from_millis(5);
+            // real-time: this limit is what is under test, and it ends.
+            assert!(tokio::time::timeout(MOMENT, mute(1)).await.is_ok());
+            // real-time: as above.
+            assert!(woken_within(MOMENT, mute(1)).await.is_err());
+            let guarded = woken_within(crate::patience(), tokio::task::yield_now());
+            assert!(guarded.await.is_ok());
+        });
+    }
+
+    /// The neighbour is woken again and again, and polls nobody but itself.
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn a_branch_does_not_poll_its_neighbour() {
+        crate::paused::run(|| async {
+            let busy = || async {
+                for _ in 0..5 {
+                    tokio::task::yield_now().await;
+                }
+            };
+            let isolated = async { join_woken!(mute(2), busy()) };
+            let late = crate::paused::within(Duration::from_secs(1), isolated).await;
+            assert!(late.is_err());
+            assert_eq!(join_woken!(async { 1 }, async { 2 }), (1, 2));
+        });
     }
 
     /// The wake can come at any moment of the poll or after it.

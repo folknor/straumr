@@ -488,10 +488,11 @@ mod tests {
             straumr_tls::TlsStream::new(socket, Connection::server(&server)).map(|_| ())
         });
         let client = futures_lite::future::block_on(futures_lite::future::or(
-            async {
+            // By its own wakes, and not by those of the other one.
+            straumr_test_support::when_woken(async {
                 let io = dial(address).await;
                 policy.connect(io, "127.0.0.1", offer).await
-            },
+            }),
             async {
                 also.await;
                 futures_lite::future::pending().await

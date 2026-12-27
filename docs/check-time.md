@@ -37,7 +37,9 @@ or a slow test in a library's unit tests.
 - **A test stays far below the limit.** brokkr ends a test after 20 seconds on
   every host, however old, so one that computes should take about 5 on a
   current one. Split it into tests that each do a share, or make it cheaper.
-  Tests that wait for a timer take about as long everywhere.
+  Tests that wait for a timer take about as long everywhere. A peer that has to
+  outlast such a wait keeps its socket until the test has judged, not for a time
+  of its own, which the test would have to sit out.
 - **The test binaries run concurrently.** `parallel = { budget = "cores" }`
   on the sweep. Without it cargo runs the binaries one after another, and the
   test phase is the sum of every binary's slowest tail. The budget follows the

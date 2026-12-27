@@ -212,19 +212,30 @@ class Checks(unittest.TestCase):
         ]
         waits = [
             ("rx.recv_timeout(MS)", 1), ("rx.recv_timeout(Duration::from_secs(5)).unwrap()", 1),
-            ("tokio::time::timeout(second, work).await", 1), ("let x = timeout(second, work);", 1),
-            ("timeout(\n    Duration::from_millis(5),\n    work,\n)", 1), ("time::timeout_at(end, work)", 1),
-            ("thread::park_timeout(MS);", 1), ("timeout(limit(), work)", 1),
+            ("woken_within(second, work).await", 1), ("let x = straumr_test_support::woken_within(second, work);", 1),
+            ("woken_within(\n    Duration::from_millis(5),\n    work,\n)", 1),
+            ("thread::park_timeout(MS);", 1), ("woken_within(limit(), work)", 1),
             ("rx.recv_timeout(patience())", 0), ("rx.recv_timeout(straumr_test_support::patience())", 0),
-            ("timeout(patience() * 2, work)", 0), ("timeout(3 * patience(), work)", 0),
-            ("timeout(\n    patience(),\n    work,\n)", 0), ("rx.recv_timeout(support::PROMPT)", 0),
+            ("woken_within(patience() * 2, work)", 0), ("woken_within(3 * patience(), work)", 0),
+            ("woken_within(\n    patience(),\n    work,\n)", 0), ("rx.recv_timeout(support::PROMPT)", 0),
             ("rx.recv_timeout(PATIENCE)", 0), ("thread::park_timeout(PATIENCE)", 0),
             ("rx.recv_timeout(PATIENCE_OF_A_PEER)", 1),
             ("paused::within(second, work).await", 0),
+            # One line of an argument excuses the others.
+            ("woken_within(\n    least(\n        patience(),\n        MS,\n    ),\n    work,\n)", 0),
+        ]
+        timeouts = [
+            ("tokio::time::timeout(second, work).await", 1), ("let x = timeout(second, work);", 1),
+            ("timeout(\n    Duration::from_millis(5),\n    work,\n)", 1), ("time::timeout_at(end, work)", 1),
+            ("timeout(patience(), work)", 1), ("timeout(\n    patience(),\n    work,\n)", 1),
+            ("tokio::time::timeout(support::PROMPT, work)", 1),
+            ("timeout(PATIENCE, work)", 0), ("woken_within(patience(), work)", 0),
             # Settings and errors.
             ("request.timeout(second)", 0), ("Error::timeout(stage, end)", 0), ("fn timeout(limit: Duration) {}", 0),
-            # One line of an argument excuses the others.
-            ("timeout(\n    least(\n        patience(),\n        MS,\n    ),\n    work,\n)", 0),
+        ]
+        joins = [
+            ("tokio::join!(a, b)", 1), ("let (a, b) = join!(a, b);", 1), ("tokio::try_join!(a, b)", 1),
+            ("join_woken!(a, b)", 0), ("task.join().unwrap()", 0),
         ]
         patience = [
             ("const PATIENCE: Duration = MS;", 1), ("static mut PATIENCE: u32 = 1;", 1),
@@ -233,10 +244,39 @@ class Checks(unittest.TestCase):
             ("const LONG: &[u8] = b\"x\";", 0), ("rx.recv_timeout(PATIENCE)", 0),
         ]
         prompt = [("pub const PROMPT: Duration = MS;", 1), ("use a::B as PROMPT;", 1), ("use support::PROMPT;", 0)]
+        real = [
+            ("thread::sleep(MS);", 1), ("std::thread::park_timeout(left);", 1), ("run(thread::sleep, MS);", 1),
+            ("::tokio::time::sleep(next).await;", 1), ("tokio::time::sleep_until(at.into())", 1),
+            ("tokio::time::timeout(second, work).await", 1), ("time::interval(second)", 1),
+            ("use std::thread::{self, sleep};", 1), ("use tokio::{\n    time::{\n        Instant,\n        timeout as limit,\n    },\n};", 1),
+            ("async_io::Timer::interval_at(begin, MS)", 1), ("Timer::after(MS).await;", 1),
+            ("SystemClock.sleep_until(at).await;", 1), ("SystemClock\n    .sleep_until(at)", 1),
+            ("SystemSleep::until(at)", 1), ("SystemSleep::on(&TIMERS, at)", 1),
+            ("rx.recv_timeout(step)", 1), ("signal.wait_timeout(state, left)", 1),
+            ("signal\n    .wait_timeout_while(state, left, |rung| !*rung)", 1), ("Condvar::wait_timeout(&c, g, left)", 1),
+            ("match poll(&mut fds, Some(&limit)) {", 1), ("poll(&mut [], Some(&timespec(length))).ok();", 1),
+            ("Ok(poll(&mut fds, timespec.as_ref())? > 0)", 1), ("poll(\n    &mut fds,\n    limit,\n)", 1),
+            ("use rustix::event::poll as wait;", 1), ("use rustix::event::{PollFd, poll as wait};", 1),
+            ("epoll::wait(&self.epoll, events, Some(&timeout))", 1),
+            ("kqueue::kevent(\n    &self.kqueue,\n    &[],\n    events,\n    Some(timeout),\n)", 1),
+            ("CFRunLoopRunInMode(kCFRunLoopDefaultMode, slice, 1)", 1),
+            # By a clock that was given, without a limit, or of our own.
+            ("sleeper.sleep(end, None, |()| true)", 0), ("straumr_time::sleep_until(clock, at)", 0),
+            ("clock.sleep_until(at)", 0), ("Timer::new(clock, waker)", 0), ("timer.wait(end).left(None)", 0),
+            ("poll(&mut fds, None)", 0), ("rx.recv()", 0), ("readiness.wait_timeout(Duration::MAX)", 0),
+            ("kqueue::kevent(&self.kqueue, &change, &mut none, None)?;", 0), ("work.poll(&mut cx, buf)", 0),
+            ("fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {", 0), ("pub fn wait_timeout(&self, limit: Duration)", 0),
+            ("fn CFRunLoopRunInMode(mode: Ref, seconds: f64, once: u8) -> i32;", 0),
+            ("request.timeout(second)", 0), ("return Err(timeout());", 0), ("use tokio::time::Sleep;", 0),
+            ("use straumr_time::sockets::{timespec, wait};", 0),
+        ]
         for names, examples in [
+            (["real-clock-wait"], real),
             (["tests-no-sleep", "unit-tests-no-sleep"], sleeps),
             (["sftp-bans-have-no-module-wide-exception"], module),
             (["tests-no-own-wait"], waits),
+            (["tests-no-bare-timeout"], timeouts),
+            (["tests-no-bare-join"], joins),
             (["test-patience-owner"], patience),
             (["test-prompt-owner"], prompt),
         ]:
@@ -266,7 +306,7 @@ class Checks(unittest.TestCase):
     def test_fuzz_sources(self):
         for directory, inside, outside in [
             ("devtools/fuzz", {"crates/straumr-tls", "crates/straumr-base", "crates/straumr-http-core"},
-             {"crates/straumr-ws", "crates/straumr-test-support", "devtools/fuzz-ws"}),
+             {"crates/straumr-ws", "crates/straumr-sftp", "devtools/fuzz-ws"}),
             ("devtools/fuzz-ws", {"crates/straumr-ws", "crates/straumr-http", "devtools/fuzz/engine"},
              {"crates/straumr-sftp", "devtools/fuzz"}),
         ]:

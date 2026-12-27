@@ -71,6 +71,7 @@ impl AsyncWrite for Socket {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         each!(self, cx, s => Pin::new(s).poll_write(cx, buf))
+            .map_err(straumr_time::sockets::write_failed)
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         each!(self, cx, s => Pin::new(s).poll_flush(cx))

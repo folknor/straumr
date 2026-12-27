@@ -151,7 +151,7 @@ pub enum LocalKind {
     /// Something in this crate that cannot happen did. A bug here, which no
     /// waiting repairs.
     Invariant,
-    /// The zstd decoder could not allocate memory.
+    /// The decoder of a body could not allocate memory.
     DecoderAllocation,
 }
 
@@ -1032,7 +1032,7 @@ impl fmt::Display for ErrorKind {
             Self::Local(LocalKind::Task) => "the task that drives the connection is gone",
             Self::Local(LocalKind::Socket) => "this host could not set up a connection",
             Self::Local(LocalKind::DecoderAllocation) => {
-                "the zstd decoder could not allocate memory"
+                "the decoder of the body could not allocate memory"
             }
             Self::Local(LocalKind::Invariant) => "the HTTP client broke an invariant of its own",
             Self::TlsSetup => "the TLS policy cannot be used",

@@ -1,0 +1,1079 @@
+//! Both drivers over a transport that is put off, interrupted, without room, fails for good and
+//! says a loss beside a read, on a clock that moves. What they deliver and tell, and when, has to
+//! be what a bare [`Connection`] finds in the same bytes and what `docs/timeouts-and-errors.md`
+//! promises of the end.
+
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    future::poll_fn,
+    io,
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
+};
+
+use straumr_fuzz_engine::{Marks, Seed, wire::Way};
+use straumr_ws::{
+    CloseCode, Connection, Error, Keepalive, Message, WsError, blocking,
+    frame::{FrameHeader, Opcode, apply_mask},
+    tokio as ws,
+};
+
+use crate::{
+    line::{
+        Call, Came, FAULTS, Faults, Input, Last, Line, Parts, Said, Story, Virtual, drive, loss_of,
+        ms, read_of, told,
+    },
+    masks,
+};
+
+const IDLE: u64 = 30_000;
+const CLOSE: u64 = 5_000;
+/// `straumr_time::LAST_ANSWER_TIME`.
+const ANSWER: u64 = 1_000;
+/// The dialled stream's own.
+const READ_TIMEOUT: u64 = 700;
+/// Longer than any stretch without room.
+const WRITE_TIMEOUT: u64 = 10_000;
+/// One poll of one operation of the asynchronous driver makes no more calls: its budget, and the
+/// flush behind a shutdown that says that the stream is shut already.
+const TURN: usize = 64 + 1;
+/// Fewer looks than this do not use up the search for a late Close.
+const SEARCH: usize = 1_000;
+
+fn keepalive() -> Keepalive {
+    Keepalive::new()
+        .with_idle_timeout(ms(IDLE))
+        .with_close_timeout(ms(CLOSE))
+        .with_message_timeout(Duration::MAX)
+}
+
+/// How something ended, without what cannot be compared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Why {
+    Io(io::ErrorKind),
+    Alert,
+    Protocol(WsError),
+    Closed,
+}
+
+fn why(error: &Error) -> Why {
+    match error {
+        Error::Protocol(error) => Why::Protocol(*error),
+        Error::Closed => Why::Closed,
+        error if error.tls().is_some() => Why::Alert,
+        Error::Io(error) => Why::Io(error.kind()),
+        error => panic!("{error:?}"),
+    }
+}
+
+/// What an application did, in its order, with the number of the first call behind its start and
+/// behind its end.
+#[derive(Debug)]
+struct Did {
+    what: What,
+    from: usize,
+    to: usize,
+    start: u64,
+    end: u64,
+    /// How much was flushed when it was done.
+    flushed: usize,
+}
+
+#[derive(Debug, PartialEq)]
+enum What {
+    Got(Message),
+    /// The first is the end of the connection.
+    Ended(Option<Why>),
+    /// The read timeout of the stream.
+    Nothing,
+    Sent(Result<(), Why>),
+    Closed(Result<(), Why>),
+    Finished(Result<(), Why>),
+}
+
+/// The application's own record.
+struct Log<'a> {
+    line: &'a Line,
+    did: RefCell<Vec<Did>>,
+    /// The receive that is under way.
+    receives: RefCell<Option<(usize, u64)>>,
+    /// A sender has woken the receiver over a loss.
+    woke: Cell<bool>,
+}
+
+impl Log<'_> {
+    fn add(&self, (from, start): (usize, u64), what: What) {
+        self.did.borrow_mut().push(Did {
+            what,
+            from,
+            to: self.line.count(),
+            start,
+            end: self.line.now(),
+            flushed: self.line.flushed(),
+        });
+    }
+    fn begin(&self) -> (usize, u64) {
+        (self.line.count(), self.line.now())
+    }
+}
+
+/// What the application does.
+#[derive(Clone, Copy)]
+struct Plan {
+    server: bool,
+    sends: usize,
+    echo: bool,
+    /// It closes behind the first message, or before it if there is nothing to wait for.
+    closes: bool,
+    /// It only ends the connection, behind what it sends.
+    finishes: bool,
+    split: bool,
+    timeout: bool,
+}
+
+impl Plan {
+    fn read(input: &mut Input<'_>, dialled: bool) -> Self {
+        let byte = input.byte();
+        let bit = |n: u8| byte & 1 << n != 0;
+        Self {
+            server: bit(0) && !dialled,
+            sends: usize::from(byte >> 1 & 3).min(2),
+            echo: bit(3),
+            closes: bit(4),
+            finishes: bit(5),
+            split: bit(6) && !dialled && !bit(5),
+            timeout: bit(7) && dialled,
+        }
+    }
+
+    fn connection(self) -> Connection {
+        let connection = if self.server {
+            Connection::server()
+        } else {
+            masks::client([0; 32])
+        };
+        connection.with_keepalive(keepalive())
+    }
+}
+
+fn message(n: usize) -> Message {
+    Message::Binary(vec![u8::try_from(n % 256).unwrap(); 5 + n % 7])
+}
+
+/// The driver under test, for an application that does one thing after the other.
+trait Socket {
+    async fn receive(&mut self) -> Result<Option<Message>, Error>;
+    async fn send(&mut self, message: Message) -> Result<(), Error>;
+    async fn close(&mut self) -> Result<(), Error>;
+    async fn finish(&mut self) -> Result<(), Error>;
+}
+
+/// Each poll of one operation makes no more calls than its budget.
+async fn counted<T>(line: &Line, work: impl Future<Output = T>) -> T {
+    let mut work = std::pin::pin!(work);
+    poll_fn(|cx| {
+        let before = line.count();
+        let done = work.as_mut().poll(cx);
+        assert!(line.count() - before <= TURN, "a poll that hardly ends");
+        done
+    })
+    .await
+}
+
+struct Polled<'a>(ws::WebSocket<Line>, &'a Line);
+impl Socket for Polled<'_> {
+    async fn receive(&mut self) -> Result<Option<Message>, Error> {
+        counted(self.1, self.0.recv()).await.transpose()
+    }
+    async fn send(&mut self, message: Message) -> Result<(), Error> {
+        counted(self.1, self.0.feed(message)).await?;
+        counted(self.1, self.0.flush()).await
+    }
+    async fn close(&mut self) -> Result<(), Error> {
+        counted(self.1, self.0.close(CloseCode::NORMAL, "")).await
+    }
+    async fn finish(&mut self) -> Result<(), Error> {
+        counted(self.1, self.0.finish()).await
+    }
+}
+
+struct Dialled(blocking::WebSocket<blocking::Stream>);
+impl Socket for Dialled {
+    async fn receive(&mut self) -> Result<Option<Message>, Error> {
+        match self.0.read() {
+            Err(Error::Closed) => Ok(None),
+            read => read.map(Some),
+        }
+    }
+    async fn send(&mut self, message: Message) -> Result<(), Error> {
+        self.0.send(&message)
+    }
+    async fn close(&mut self) -> Result<(), Error> {
+        self.0.close(CloseCode::NORMAL, "")
+    }
+    async fn finish(&mut self) -> Result<(), Error> {
+        self.0.shutdown()
+    }
+}
+
+async fn sends(log: &Log<'_>, socket: &mut impl Socket, n: usize) {
+    let begun = log.begin();
+    let sent = socket.send(message(n)).await;
+    log.add(begun, What::Sent(sent.map_err(|e| why(&e))));
+}
+
+/// Until the end was told and nothing more comes. Gives the messages.
+async fn receives(log: &Log<'_>, socket: &mut impl Socket) -> Option<Message> {
+    loop {
+        let begun = log.begin();
+        *log.receives.borrow_mut() = Some(begun);
+        let received = socket.receive().await;
+        *log.receives.borrow_mut() = None;
+        let what = match received {
+            Ok(Some(message)) => {
+                log.add(begun, What::Got(message.clone()));
+                return Some(message);
+            }
+            Ok(None) => What::Ended(None),
+            Err(e) if e.is_timeout() => What::Nothing,
+            Err(e) => What::Ended(Some(why(&e))),
+        };
+        let (again, over) = (what == What::Nothing, what == What::Ended(None));
+        log.add(begun, what);
+        if over {
+            return None;
+        }
+        assert!(again || log.did.borrow().len() < 10_000, "no end");
+    }
+}
+
+async fn closes(log: &Log<'_>, socket: &mut impl Socket) {
+    let begun = log.begin();
+    let closed = socket.close().await;
+    log.add(begun, What::Closed(closed.map_err(|e| why(&e))));
+}
+
+async fn application(log: &Log<'_>, mut socket: impl Socket, plan: Plan, waits: bool) {
+    for n in 0..plan.sends {
+        sends(log, &mut socket, n).await;
+    }
+    if !plan.finishes {
+        let mut closing = plan.closes;
+        if closing && !waits {
+            closing = false;
+            closes(log, &mut socket).await;
+        }
+        let mut n = plan.sends;
+        while let Some(got) = receives(log, &mut socket).await {
+            if std::mem::take(&mut closing) {
+                closes(log, &mut socket).await;
+            } else if plan.echo && got.is_data() {
+                sends(log, &mut socket, n).await;
+                n += 1;
+            }
+        }
+    }
+    for _ in 0..2 {
+        let begun = log.begin();
+        let mut finished = socket.finish().await;
+        // The stream has a timeout of its own, and says so.
+        while matches!(&finished, Err(e) if e.is_timeout()) {
+            finished = socket.finish().await;
+        }
+        log.add(begun, What::Finished(finished.map_err(|e| why(&e))));
+    }
+}
+
+/// A receiver and a sender in a task each. Whichever finds out first that the output is lost has
+/// to wake the other one.
+fn halves(log: &Log<'_>, socket: ws::WebSocket<Line>, plan: Plan, clock: &Virtual) {
+    struct Half<'a>(ws::RecvHalf<Line>, &'a Line);
+    impl Socket for Half<'_> {
+        async fn receive(&mut self) -> Result<Option<Message>, Error> {
+            counted(self.1, self.0.recv()).await.transpose()
+        }
+        async fn send(&mut self, _: Message) -> Result<(), Error> {
+            unreachable!()
+        }
+        async fn close(&mut self) -> Result<(), Error> {
+            unreachable!()
+        }
+        async fn finish(&mut self) -> Result<(), Error> {
+            counted(self.1, self.0.finish()).await
+        }
+    }
+    let (receiver, mut sender) = socket.split();
+    let receiving = Plan {
+        sends: 0,
+        echo: false,
+        closes: false,
+        ..plan
+    };
+    let sending = async {
+        for n in 0..plan.sends {
+            let begun = log.begin();
+            let sent = async {
+                counted(log.line, sender.feed(message(n))).await?;
+                counted(log.line, sender.flush()).await
+            };
+            let sent = sent.await;
+            log.add(begun, What::Sent(sent.map_err(|e| why(&e))));
+        }
+        if plan.closes {
+            let begun = log.begin();
+            let closed = counted(log.line, sender.close(CloseCode::NORMAL, "")).await;
+            log.add(begun, What::Closed(closed.map_err(|e| why(&e))));
+        }
+    };
+    let mut known = 0;
+    drive(
+        clock,
+        &mut [
+            Box::pin(application(log, Half(receiver, log.line), receiving, true)),
+            Box::pin(sending),
+        ],
+        |task, flags| {
+            let calls = log.line.calls();
+            let news = loss_of(&calls[known..]).is_some() && loss_of(&calls[..known]).is_none();
+            known = calls.len();
+            // Before anything else can wake it.
+            if news && task == 1 && log.receives.borrow().is_some() {
+                assert!(flags[0].is_set(), "the receiver does not hear of the loss");
+                log.woke.set(true);
+            }
+        },
+    );
+}
+
+/// What a bare connection finds, and with how many bytes.
+struct Found {
+    messages: VecDeque<(usize, Message)>,
+    fault: Option<(usize, WsError)>,
+}
+
+fn reference(plan: Plan, input: &[u8]) -> Found {
+    let mut conn = plan.connection();
+    let mut messages = VecDeque::new();
+    for (at, byte) in input.iter().enumerate() {
+        conn.feed_all(&[*byte]);
+        loop {
+            match conn.poll() {
+                Ok(event) => match event.to_message() {
+                    Some(message) => messages.push_back((at + 1, message)),
+                    None => break,
+                },
+                Err(e) => {
+                    return Found {
+                        messages,
+                        fault: Some((at + 1, e)),
+                    };
+                }
+            }
+        }
+        if matches!(messages.back(), Some((_, Message::Close(_)))) {
+            break;
+        }
+    }
+    Found {
+        messages,
+        fault: None,
+    }
+}
+
+/// The frames that went out, with their ends, and whether there is a part of one behind them.
+fn frames(mut bytes: &[u8]) -> (Vec<(Opcode, Vec<u8>, usize)>, bool) {
+    let mut all = Vec::new();
+    let mut at = 0;
+    while let Some((header, n)) = FrameHeader::decode(bytes).expect("legal frames") {
+        let end = n + usize::try_from(header.payload_len).unwrap();
+        let Some(payload) = bytes.get(n..end) else {
+            break;
+        };
+        let mut payload = payload.to_vec();
+        if let Some(key) = header.mask {
+            apply_mask(&mut payload, key, 0);
+        }
+        at += end;
+        all.push((header.opcode, payload, at));
+        bytes = &bytes[end..];
+    }
+    (all, !bytes.is_empty())
+}
+
+/// All that is known behind a run.
+struct Case {
+    plan: Plan,
+    parts: Parts,
+    last: Last,
+    /// When it is over behind the parts.
+    last_at: u64,
+    exact: bool,
+    cost: u64,
+    full: bool,
+    lossy: bool,
+    did: Vec<Did>,
+    calls: Vec<Call>,
+    output: Vec<u8>,
+    loss: Option<usize>,
+    /// What the driver tells of it.
+    lost: Why,
+}
+
+impl Case {
+    /// When the application began to close.
+    fn closing(&self) -> Option<u64> {
+        let mut did = self.did.iter();
+        did.find(|did| matches!(did.what, What::Closed(_)))
+            .map(|did| did.start)
+    }
+
+    /// The same, or when the driver knew that the output was lost.
+    fn ending(&self) -> Option<u64> {
+        let loss = self.loss.map(|at| self.calls[at].at);
+        self.closing().into_iter().chain(loss).min()
+    }
+
+    /// From when on the last words are waited for: the first time that a receive that knows of the
+    /// loss needs more input. A receive that is under way needs it at once.
+    fn asked(&self) -> Option<u64> {
+        let loss = self.loss?;
+        let receives = self.did.iter().filter(|did| {
+            did.to > loss && matches!(did.what, What::Got(_) | What::Ended(_) | What::Nothing)
+        });
+        for did in receives {
+            let from = did.from.max(loss + 1);
+            let read = |call: &Call| call.way == Way::Read;
+            let reads = self.calls[from.min(did.to)..did.to]
+                .iter()
+                .find(|c| read(c));
+            let own = &self.calls[loss];
+            let nothing = did.from <= loss && read(own) && !matches!(own.came, Came::Bytes(_));
+            let at = if nothing {
+                Some(own.at)
+            } else {
+                reads.map(|c| c.at)
+            };
+            if let Some(at) = at {
+                if self.exact {
+                    let known = own.at.max(did.start);
+                    assert_eq!(at, known, "a receive slept over the loss");
+                }
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    fn check(&self, marks: &mut Marks) {
+        let _did = Said(&self.did);
+        self.output_is_whole(marks);
+        self.nothing_follows_a_loss();
+        let found = reference(self.plan, &self.parts.bytes());
+        let got: Vec<&Did> = self
+            .did
+            .iter()
+            .filter(|d| matches!(d.what, What::Got(_)))
+            .collect();
+        let close = self.ending().map(|at| at + CLOSE);
+        // Past the time to close only the Close itself is looked for.
+        let mut owed = found.messages.iter();
+        let mut undelivered = Vec::new();
+        for did in &got {
+            let What::Got(message) = &did.what else {
+                unreachable!()
+            };
+            loop {
+                let next = owed.next().expect("a message that nobody sent");
+                if next.1 == *message {
+                    break;
+                }
+                assert!(matches!(message, Message::Close(_)), "{next:?} is missing");
+                undelivered.push(next);
+            }
+            if did.end > did.start {
+                marks.reached("waited");
+            }
+        }
+        undelivered.extend(owed);
+        if self.plan.finishes {
+            return self.finished(None, &found, marks);
+        }
+        let end = got.len();
+        let ends: Vec<&Did> = self
+            .did
+            .iter()
+            .filter(|d| matches!(d.what, What::Ended(_)))
+            .collect();
+        assert_eq!(ends.last().unwrap().what, What::Ended(None));
+        assert!(ends.len() <= 2, "an end is told once");
+        let told = match &ends[0].what {
+            What::Ended(why) => *why,
+            _ => unreachable!(),
+        };
+        // The receive that brought the end, or the Close.
+        let closed = got
+            .last()
+            .filter(|d| matches!(d.what, What::Got(Message::Close(_))));
+        let last = closed.copied().unwrap_or(ends[0]);
+        self.nothing_is_left_out(&undelivered, last, close);
+        self.read_timeouts(marks);
+        if let Some(closed) = closed {
+            assert!(got[..end - 1].iter().all(|d| d.end <= closed.end));
+            self.behind_a_close(closed, ends[0], told);
+            marks.reached("close");
+        } else {
+            self.terminal(ends[0], told, &found, marks);
+        }
+        self.finished(Some(told), &found, marks);
+        self.pings(&got, ends[0], marks);
+    }
+
+    /// What had come while somebody received, and before the time was up, was given.
+    fn nothing_is_left_out(&self, left: &[&(usize, Message)], last: &Did, close: Option<u64>) {
+        if !self.exact {
+            return;
+        }
+        let close = close.unwrap_or(u64::MAX);
+        for (n, message) in left {
+            let there = self.parts.arrival(*n);
+            if there > last.end {
+                continue;
+            }
+            let since = there.max(last.start);
+            if let Message::Close(_) = message {
+                let late = self.calls[last.from..last.to]
+                    .iter()
+                    .filter(|c| c.at >= close);
+                assert!(
+                    late.count() >= SEARCH || since > close.max(last.start),
+                    "{message:?}"
+                );
+            } else {
+                assert!(
+                    since >= close,
+                    "{message:?} at {there} was not given by {}",
+                    last.end
+                );
+            }
+        }
+    }
+
+    fn known_before(&self, call: usize) -> bool {
+        self.loss.is_some_and(|loss| loss <= call)
+    }
+
+    /// The end of a connection without a Close of the peer.
+    fn terminal(&self, end: &Did, told_as: Option<Why>, found: &Found, marks: &mut Marks) {
+        let told_as = told_as.expect("an end without a Close has a reason");
+        let calls = &self.calls[..end.to];
+        let fault = found
+            .fault
+            .and_then(|(n, e)| Some((read_of(calls, n)?, Why::Protocol(e), false)));
+        let last = calls.iter().position(|call| {
+            call.way == Way::Read && matches!(call.came, Came::Bytes(0) | Came::Failed(_))
+        });
+        let last = last.map(|at| match self.last {
+            Last::Eof => (at, Why::Protocol(WsError::UnexpectedEof), false),
+            Last::Alert => (at, Why::Alert, true),
+            Last::Fails(kind) => (at, Why::Io(told(kind)), false),
+            Last::Silence => unreachable!("nothing ends the input"),
+        });
+        let close = self.ending().map(|at| at + CLOSE);
+        if let Some((at, own, explains)) = fault.or(last) {
+            // It is settled as it is parsed, which can take until the receive that returns it.
+            let settled = at.max(end.from);
+            let when = self
+                .calls
+                .get(settled)
+                .map_or(end.start, |c| c.at)
+                .max(end.start);
+            let lost = self.known_before(at) || self.loss.is_some_and(|loss| loss < end.from);
+            let expected = if lost && !explains { self.lost } else { own };
+            if close.is_some_and(|close| when >= close) {
+                let late = Why::Protocol(WsError::CloseTimeout);
+                assert!([own, self.lost, late].contains(&told_as), "{told_as:?}");
+            } else {
+                assert_eq!(
+                    told_as, expected,
+                    "{own:?} at call {at}, loss {:?}",
+                    self.loss
+                );
+                if lost {
+                    marks.reached(if explains { "alert" } else { "loss first" });
+                }
+            }
+            return;
+        }
+        let heard = calls
+            .iter()
+            .rfind(|c| c.way == Way::Read && matches!(c.came, Came::Bytes(_)));
+        let idle = heard.map_or(0, |c| c.at) + IDLE;
+        let closing = self.closing().map(|at| at + CLOSE);
+        let own = match closing {
+            Some(close) if close <= idle => (Why::Protocol(WsError::CloseTimeout), close),
+            _ => (Why::Protocol(WsError::IdleTimeout), idle),
+        };
+        // A loss that is only found by the last words behind that changes nothing.
+        let lost = self.loss.map(|at| self.calls[at].at);
+        let settled = lost.is_none_or(|lost| lost > own.1 || lost == own.1 && told_as == own.0);
+        let (expected, at) = if settled {
+            own
+        } else {
+            // Nobody is held to being heard from once the output is lost.
+            let answer = self.asked().map(|at| at + ANSWER);
+            (self.lost, answer.into_iter().chain(close).min().unwrap())
+        };
+        assert_eq!(told_as, expected);
+        if self.exact {
+            assert_eq!(end.end, at.max(end.start), "{expected:?} at the wrong time");
+        } else {
+            // A search is over after so many looks, and a yield is no silence.
+            let most = at.max(end.start) + self.cost;
+            assert!((at..=most).contains(&end.end), "{at} {} {most}", end.end);
+        }
+        if !settled && close.is_none_or(|close| at < close) {
+            marks.reached("answer time");
+        }
+    }
+
+    /// Behind the Close of the peer there is only the failure to answer it.
+    fn behind_a_close(&self, closed: &Did, next: &Did, told_as: Option<Why>) {
+        let shut = self.calls[..closed.to]
+            .iter()
+            .find_map(|c| match (c.way, c.came) {
+                (Way::Close, Came::Failed(kind)) => Some(kind),
+                _ => None,
+            });
+        let late = self.ending().map_or(closed.start, |at| at.min(closed.end)) + CLOSE;
+        if self.known_before(closed.to.saturating_sub(1)) {
+            assert_eq!(
+                told_as,
+                Some(self.lost),
+                "nobody hears that the Close was not answered"
+            );
+        } else if let Some(kind) = shut {
+            use io::ErrorKind::{BrokenPipe, ConnectionReset, NotConnected};
+            let gone = matches!(kind, BrokenPipe | ConnectionReset | NotConnected);
+            assert_eq!(told_as, (!gone).then_some(Why::Io(told(kind))));
+        } else if next.end < late {
+            assert_eq!(told_as, None);
+        }
+    }
+
+    /// The read timeout of a dialled stream holds, also if a loss is told of in the middle of it.
+    fn read_timeouts(&self, marks: &mut Marks) {
+        if !self.exact || self.full {
+            return;
+        }
+        for did in self.did.iter().filter(|did| did.what == What::Nothing) {
+            let heard = self.calls[did.from..did.to]
+                .iter()
+                .rfind(|c| c.way == Way::Read && matches!(c.came, Came::Bytes(_)));
+            let since = heard.map_or(did.start, |c| c.at);
+            assert_eq!(did.end, since + READ_TIMEOUT, "a timeout that starts over");
+            if self
+                .loss
+                .is_some_and(|loss| (did.from..did.to).contains(&loss))
+            {
+                marks.reached("timeout kept");
+            }
+        }
+    }
+
+    fn finished(&self, told_as: Option<Option<Why>>, found: &Found, marks: &mut Marks) {
+        let mut finishes = self
+            .did
+            .iter()
+            .filter(|d| matches!(d.what, What::Finished(_)));
+        let (first, second) = (finishes.next().unwrap(), finishes.next().unwrap());
+        let What::Finished(result) = &first.what else {
+            unreachable!()
+        };
+        let begun = self.ending().map_or(first.start, |at| at.min(first.start));
+        if self.exact {
+            // A loss that is found on the way starts nothing over.
+            assert!(
+                first.end <= first.start.max(begun + CLOSE),
+                "a goodbye that is too long"
+            );
+        }
+        assert_ne!(second.what, What::Finished(Err(self.lost)), "told twice");
+        if told_as.is_none() {
+            // Nobody else could be told.
+            if self.loss.is_some_and(|loss| loss < first.from) {
+                assert_eq!(*result, Err(self.lost));
+                if self.exact {
+                    assert_eq!(first.end, first.start, "nobody hears an answer");
+                }
+                marks.reached("finished");
+            } else if self.loss.is_none()
+                && self.exact
+                && !self.full
+                && found.fault.is_none()
+                && matches!(found.messages.back(), Some((_, Message::Close(_))))
+                && self.last == Last::Eof
+                && self.last_at < first.start + CLOSE
+            {
+                assert_eq!(*result, Ok(()));
+            }
+        }
+        // With both Closes through, a peer that has gone is no failure, and a timeout is one.
+        let through = told_as == Some(None) && self.loss.is_none() && self.exact && !self.full;
+        let late = self.last_at >= begun + CLOSE || self.last_at < first.start;
+        if let Last::Fails(kind) = self.last
+            && through
+            && !late
+        {
+            let gone = kind != io::ErrorKind::ConnectionAborted;
+            let shut = self
+                .calls
+                .iter()
+                .any(|c| c.way == Way::Close && matches!(c.came, Came::Failed(_)));
+            if !shut {
+                let expected = if gone { Ok(()) } else { Err(Why::Io(kind)) };
+                assert_eq!(*result, expected);
+                marks.reached("departed");
+            }
+        }
+    }
+
+    fn nothing_follows_a_loss(&self) {
+        let Some(loss) = self.loss else { return };
+        let mut shut_already = false;
+        for call in &self.calls[loss + 1..] {
+            match call.way {
+                Way::Read => {}
+                Way::Write => panic!("written to after a loss"),
+                Way::Flush => assert!(shut_already, "flushed after a loss"),
+                Way::Close => {
+                    assert_eq!(call.flushed, call.output, "that would send what is left");
+                    shut_already = call.came == Came::Failed(io::ErrorKind::NotConnected);
+                }
+            }
+        }
+    }
+
+    /// What went out is what was sent, once and in order, and a send that said so is through.
+    fn output_is_whole(&self, marks: &mut Marks) {
+        let (frames, cut) = frames(&self.output);
+        let failed = |did: &Did| match did.what {
+            What::Ended(why) => why.is_some(),
+            What::Finished(result) => result.is_err(),
+            _ => false,
+        };
+        let open = |did: &Did| did.end < CLOSE && !failed(did);
+        let open = self.loss.is_none() && self.did.iter().all(open);
+        assert!(!cut || !open, "a part of a frame");
+        let mut data = frames.iter().filter(|(opcode, ..)| opcode.is_data());
+        let mut sent = 0;
+        let loss = self.loss;
+        for did in &self.did {
+            let What::Sent(result) = &did.what else {
+                continue;
+            };
+            let frame = data.next();
+            if let Some((_, payload, _)) = frame {
+                assert_eq!(Message::Binary(payload.clone()), message(sent));
+            }
+            if let Ok(()) = result {
+                let end = frame.expect("a send that is not there").2;
+                assert!(end <= did.flushed, "a send that was not flushed");
+            } else if loss.is_some_and(|loss| loss < did.to) {
+                assert_eq!(*result, Err(self.lost));
+                marks.reached("send failed");
+                let loss = self.calls[loss.unwrap()].at;
+                if self.exact {
+                    assert_eq!(did.end, loss.max(did.start), "a sender slept over the loss");
+                }
+            } else {
+                // The peer or this end has closed.
+                let closed = self.did.iter().any(|d| {
+                    matches!(
+                        d.what,
+                        What::Got(Message::Close(_)) | What::Ended(_) | What::Closed(_)
+                    )
+                });
+                assert!(closed || self.plan.split, "{result:?}");
+            }
+            sent += 1;
+        }
+        assert!(data.next().is_none(), "a message that nobody sent");
+        let closes = frames
+            .iter()
+            .filter(|(opcode, ..)| *opcode == Opcode::Close);
+        assert!(closes.count() <= 1, "more than one Close");
+    }
+
+    /// A lone Ping is answered while the receiver waits, and so is a Close, with its own code.
+    fn pings(&self, got: &[&Did], end: &Did, marks: &mut Marks) {
+        let closed = self.did.iter().any(|d| matches!(d.what, What::Closed(_)));
+        if self.lossy || self.full || closed || !self.exact {
+            return;
+        }
+        let (frames, _) = frames(&self.output);
+        let sent = |opcode, payload: &[u8]| frames.iter().any(|f| f.0 == opcode && f.1 == payload);
+        for (at, did) in got.iter().enumerate() {
+            let next = got.get(at + 1).copied().unwrap_or(end);
+            match &did.what {
+                What::Got(Message::Ping(payload)) if next.end > did.end => {
+                    assert!(
+                        sent(Opcode::Pong, payload.as_ref()),
+                        "a Ping without an answer"
+                    );
+                    marks.reached("pong");
+                }
+                What::Got(Message::Close(frame)) => {
+                    let code = frame.as_ref().map(|f| f.code.as_u16().to_be_bytes());
+                    let code = code.as_ref().map_or(&[][..], |code| &code[..]);
+                    let echo = frames.iter().find(|f| f.0 == Opcode::Close);
+                    assert!(
+                        echo.is_some_and(|f| f.1.starts_with(code)),
+                        "no answer to a Close"
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn run(data: &[u8], marks: &mut Marks, dialled: bool) {
+    let mut input = Input(data);
+    let plan = Plan::read(&mut input, dialled);
+    let mut faults = Faults::read(&mut input);
+    let parts = Parts::read(&mut input);
+    let clock = Virtual::new(dialled);
+    let time = Arc::<Virtual>::clone(&clock);
+    let line = faults.line(true, &parts, time);
+    let _story = Story(&line);
+    let log = Log {
+        line: &line,
+        did: RefCell::default(),
+        receives: RefCell::default(),
+        woke: Cell::default(),
+    };
+    let waits = !reference(plan, &parts.bytes()).messages.is_empty();
+    if dialled {
+        let clock = Arc::<Virtual>::clone(&clock);
+        let mut socket = crate::drivers::open(line.clone(), clock, keepalive());
+        let stream = socket.get_mut();
+        stream.set_write_timeout(Some(ms(WRITE_TIMEOUT)));
+        stream.set_read_timeout(plan.timeout.then_some(ms(READ_TIMEOUT)));
+        futures_lite::future::block_on(application(&log, Dialled(socket), plan, waits));
+    } else {
+        let clock_of = Arc::<Virtual>::clone(&clock);
+        let conn = plan.connection();
+        let socket = ws::WebSocket::from_upgraded_with_clock(line.clone(), &[], conn, clock_of);
+        if plan.split {
+            halves(&log, socket, plan, &clock);
+        } else {
+            let task: Pin<Box<dyn Future<Output = ()>>> =
+                Box::pin(application(&log, Polled(socket, &line), plan, waits));
+            drive(&clock, &mut [task], |_, _| {});
+        }
+    }
+    if log.woke.get() {
+        marks.reached("woken");
+    }
+    let calls = line.calls();
+    let loss = loss_of(&calls);
+    let kind = faults.breaks.map_or(io::ErrorKind::Other, |b| b.kind);
+    let last_at = parts.last() + faults.last_after;
+    let case = Case {
+        plan,
+        last: faults.last,
+        last_at,
+        exact: faults.exact(),
+        cost: faults.cost(),
+        full: faults.full.is_some(),
+        lossy: faults.breaks.is_some(),
+        did: log.did.into_inner(),
+        output: line.output(),
+        lost: Why::Io(told(kind)),
+        parts,
+        calls,
+        loss,
+    };
+    case.check(marks);
+}
+
+pub fn async_driver(data: &[u8], marks: &mut Marks) {
+    run(data, marks, false);
+}
+
+pub fn blocking_driver(data: &[u8], marks: &mut Marks) {
+    run(data, marks, true);
+}
+
+/// `plan`, the faults in the order of [`Faults::read`], and the parts with the times before them.
+fn seed(plan: u8, faults: [u8; FAULTS], answers: &[u8], parts: &[(u8, &[u8])]) -> Vec<u8> {
+    let mut seed = vec![plan];
+    seed.extend(faults);
+    seed.push(u8::try_from(answers.len()).unwrap());
+    seed.extend(answers);
+    seed.push(u8::try_from(parts.len()).unwrap());
+    for (after, bytes) in parts {
+        seed.extend([*after, u8::try_from(bytes.len()).unwrap()]);
+    }
+    seed.extend(parts.iter().flat_map(|(_, bytes)| *bytes));
+    seed
+}
+
+const TEXT: &[u8] = b"\x81\x01a";
+const PING: &[u8] = b"\x89\x01b";
+const BYE: &[u8] = b"\x88\x02\x03\xe8";
+const HALVES: u8 = 0x44;
+const ALL_KINDS: &[u8] = &[0x10, 0x20, 0x30, 0x40, 0xFF];
+
+type Marked = &'static [&'static str];
+
+/// Each with the marks of the asynchronous driver and of the blocking one.
+fn cases() -> Vec<(&'static str, Vec<u8>, Marked, Marked)> {
+    let of = |name, plan, faults, parts: &[(u8, &[u8])], polled: Marked, blocking: Marked| {
+        // Held off, the receiver would write in place of the sender.
+        let answers = if plan == HALVES { &[] } else { ALL_KINDS };
+        (name, seed(plan, faults, answers, parts), polled, blocking)
+    };
+    vec![
+        of(
+            "whole",
+            0x04,
+            [0, 0, 0, 0, 1, 5, 0, 0, 0, 0],
+            &[(0, TEXT), (9, PING), (9, BYE)],
+            &["close", "pong", "waited"],
+            &["close", "pong", "waited"],
+        ),
+        of(
+            "a write fails",
+            0x04,
+            [1, 8, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[(20, TEXT), (90, TEXT)],
+            &["answer time", "send failed", "waited"],
+            &["answer time", "send failed", "waited"],
+        ),
+        of(
+            "a flush fails",
+            0x04,
+            [2, 8, 0, 0, 1, 50, 0, 0, 0, 0],
+            &[(20, BYE)],
+            &["close", "send failed", "waited"],
+            &["close", "send failed", "waited"],
+        ),
+        of(
+            "a read says it",
+            0x02,
+            [3, 7, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[(20, TEXT), (50, TEXT)],
+            &["answer time", "waited"],
+            &["answer time", "waited"],
+        ),
+        of(
+            "an alert explains it",
+            0x02,
+            [3, 7, 0, 0, 5, 20, 0, 0, 0, 0],
+            &[(20, TEXT)],
+            &["alert", "waited"],
+            &["alert", "waited"],
+        ),
+        of(
+            "the end behind a loss",
+            0x02,
+            [3, 7, 0, 0, 1, 20, 0, 0, 0, 0],
+            &[(20, TEXT)],
+            &["loss first", "waited"],
+            &["loss first", "waited"],
+        ),
+        of(
+            "only a finish",
+            0x24,
+            [1, 8, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[],
+            &["finished", "send failed"],
+            &["finished", "send failed"],
+        ),
+        of(
+            "a peer that goes",
+            0x10,
+            [0, 0, 0, 0, 2, 20, 0, 0, 0, 0],
+            &[(0, TEXT), (9, BYE)],
+            &["close", "departed", "waited"],
+            &["close", "departed", "waited"],
+        ),
+        of(
+            "a peer that breaks off",
+            0x10,
+            [0, 0, 0, 0, 3, 20, 0, 0, 0, 0],
+            &[(0, TEXT), (9, BYE)],
+            &["close", "departed", "waited"],
+            &["close", "departed", "waited"],
+        ),
+        of(
+            "no room",
+            0x04,
+            [3, 8, 8, 200, 0, 0, 0, 0, 0, 0],
+            &[(20, TEXT)],
+            &["answer time"],
+            &["answer time"],
+        ),
+        of(
+            "held off",
+            0x02,
+            [3, 7, 0, 0, 0, 0, 1, 1, 9, 9],
+            &[(20, TEXT), (50, TEXT)],
+            &["answer time", "waited"],
+            &["answer time", "waited"],
+        ),
+        of(
+            "a read timeout",
+            0x82,
+            [3, 7, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[(100, TEXT), (150, TEXT)],
+            &["answer time", "waited"],
+            &["answer time", "timeout kept", "waited"],
+        ),
+        of(
+            "echoes",
+            0x08,
+            [1, 9, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[(20, TEXT), (50, TEXT)],
+            &["answer time", "send failed", "waited"],
+            &["answer time", "send failed", "waited"],
+        ),
+        of(
+            "halves",
+            HALVES,
+            [1, 8, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[(20, TEXT), (90, TEXT)],
+            &["answer time", "send failed", "waited", "woken"],
+            &["answer time", "send failed", "waited"],
+        ),
+        of(
+            "halves without room",
+            HALVES,
+            [3, 8, 8, 200, 0, 0, 0, 0, 0, 0],
+            &[(20, TEXT), (90, TEXT)],
+            &["answer time", "send failed", "waited"],
+            &["answer time"],
+        ),
+        of(
+            "silence",
+            0x00,
+            [0; FAULTS],
+            &[(20, TEXT)],
+            &["waited"],
+            &["waited"],
+        ),
+    ]
+}
+
+pub fn polled_seeds() -> Vec<Seed> {
+    let of = |(name, input, marks, _)| Seed::new(name, input, marks);
+    cases().into_iter().map(of).collect()
+}
+
+pub fn blocking_seeds() -> Vec<Seed> {
+    let of = |(name, input, _, marks)| Seed::new(name, input, marks);
+    cases().into_iter().map(of).collect()
+}

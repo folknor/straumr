@@ -6,4 +6,6 @@
 straumr_base::lock_classes! {
     /// The sleeps of the system's clock.
     Timers: TimersLock under [];
+    /// Nothing. Whoever is woken by its waker alone sleeps on it, and wakers can come from anywhere.
+    Alone: AloneLock under [];
 }

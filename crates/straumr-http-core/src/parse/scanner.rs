@@ -552,10 +552,11 @@ impl LineScan {
 /// are skipped, as every server here does (RFC 9112 section 2.2); before a
 /// response they are an error.
 ///
-/// Scanning ends once. A head refused for its syntax or size stays refused.
-/// A complete head stays complete: calling again reads the same head, as the
-/// message and for the request method that call names, and never what follows
-/// it.
+/// Scanning ends once. A head refused for its lines or their size stays refused,
+/// also if the next buffer is a shorter one. A complete head stays complete: calling
+/// again reads the same head, as the message and for the request method that call
+/// names, and never what follows it. So what a complete head says can refuse one call
+/// and not the next, and so can an empty line before a response.
 ///
 /// `max_bytes` is what is left of a budget for the head, so it can be any
 /// number, and none is refused as such. Less than what has been scanned already

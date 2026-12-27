@@ -146,8 +146,11 @@ fn a_read_that_finds_the_end_answers_it() {
 }
 
 fn wire(reading_head: bool) -> (TcpStream, Wire) {
+    wire_to(reading_head, |address| TcpStream::connect(address).unwrap())
+}
+fn wire_to<P>(reading_head: bool, connect: impl FnOnce(std::net::SocketAddr) -> P) -> (P, Wire) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let peer = connect(listener.local_addr().unwrap());
     let socket = blocking::Socket::new(listener.accept().unwrap().0).unwrap();
     let socket = Arc::new(socket.release());
     // Woken as a TLS connection is.
@@ -202,15 +205,29 @@ fn only_the_wires_own_wait_expires_the_handshake() {
 /// Its reset has come before the shutdown. What could not be written is no such end.
 #[test]
 fn a_peer_that_is_gone_leaves_nothing_to_shut() {
-    let (peer, mut wire) = wire(false);
-    assert_eq!(wire.write(b"unread").unwrap(), 6);
-    while peer.peek(&mut [0]).unwrap() == 0 {}
+    use straumr_test_support::{Peer, eventually, patience};
+    let (peer, mut wire) = wire_to(false, |address| Peer::connect_to_reset(address, patience()));
     drop(peer);
-    // By then the system says so, to whoever asks the socket itself.
-    straumr_test_support::eventually("the reset", || {
-        wire.socket.shutdown(std::net::Shutdown::Write).is_err()
+    eventually("the reset", || match wire.socket.peek(&mut [0]) {
+        Err(error) if error.kind() == ErrorKind::WouldBlock => false,
+        said => {
+            assert_eq!(said.unwrap_err().kind(), ErrorKind::ConnectionReset);
+            true
+        }
     });
-    wire.shut().unwrap();
+    #[cfg(unix)]
+    {
+        let refused = wire.socket.shutdown(std::net::Shutdown::Write).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::NotConnected);
+        wire.shut().unwrap();
+    }
+    // Windows may say nothing of it, or what has become of the connection, which its callers
+    // take for a client that has left.
+    #[cfg(not(unix))]
+    if let Err(error) = wire.shut() {
+        let gone = [ErrorKind::ConnectionReset, ErrorKind::ConnectionAborted];
+        assert!(gone.contains(&error.kind()), "{error:?}");
+    }
     assert!(wire.write(b"x").is_err());
 }
 
@@ -340,18 +357,30 @@ fn a_look_does_not_wait_for_a_client_that_takes_nothing() {
         )
         .unwrap();
         let mut peer = connecting.join().unwrap();
-        // Its system may still take some of that for a moment.
-        endpoint::fill(&stream.socket);
         let ends = version == ProtocolVersion::TLSv1_2;
         if ends {
             peer.close().unwrap();
         } else {
             peer.request_key_update().unwrap();
+            peer.flush().unwrap();
         }
+        // Only then: what the peer sends can bring this side room.
+        straumr_test_support::arrived("a record", &stream.socket, |data| match data {
+            [_, _, _, high, low, rest @ ..] => {
+                rest.len() >= usize::from(u16::from_be_bytes([*high, *low]))
+            }
+            _ => false,
+        });
+        straumr_test_support::fill(&stream.socket);
         peer.get_ref().set_nonblocking(true).unwrap();
         let start = Instant::now();
         let mut buf = [0; 9];
-        while !stream.tls.output_owed() {
+        // The end has to be told, whatever is owed by then.
+        while ends || !stream.tls.output_owed() {
+            let seen = stream.tls.connection();
+            // One that was heard is answered, and the answer has no room.
+            let updates = (seen.peer_key_updates(), seen.sent_key_updates());
+            assert_eq!(updates, (0, 0), "{version:?}: not owed");
             assert!(start.elapsed() < LOOK_TIME / 2, "{version:?}: not heard");
             let read = stream.try_read(&mut buf, LOOK_TIME, &mut { crate::tuning::PROBE_READS });
             if ends && read.as_ref().is_ok_and(Option::is_some) {
@@ -363,9 +392,12 @@ fn a_look_does_not_wait_for_a_client_that_takes_nothing() {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(start.elapsed() < LOOK_TIME / 2, "it waits");
+        assert!(stream.tls.output_owed(), "{version:?}: there is no room");
         if ends {
             continue;
         }
+        let seen = stream.tls.connection();
+        assert_eq!((seen.peer_key_updates(), seen.sent_key_updates()), (1, 1));
         assert!(stream.offer().unwrap(), "there is no room");
         // It has not failed either then.
         while stream.offer().unwrap() {
@@ -502,7 +534,7 @@ fn a_record_not_sent_in_time_fails_the_outbox() {
     );
     wire.outbox = Some(Arc::clone(&outbox));
     // Full before the time begins. The peer's system may go on taking some.
-    endpoint::fill(&wire.socket);
+    straumr_test_support::fill(&wire.socket);
     // No call of a session goes on, so it waits for the socket itself.
     wire.write_end = soon();
     let error = wire.write(b"x").unwrap_err();

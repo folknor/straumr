@@ -34,7 +34,7 @@ use std::{
 
 use common::{client_frame, close_payload, raw, server_frame};
 use futures_util::{SinkExt, StreamExt, stream};
-use straumr_test_support::{patience, paused, watched, when_woken};
+use straumr_test_support::{join_woken, patience, paused, watched};
 use straumr_time::{Clock, Sleep};
 use straumr_ws::frame::ControlPayload;
 use straumr_ws::{

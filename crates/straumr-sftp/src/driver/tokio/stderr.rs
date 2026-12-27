@@ -85,6 +85,7 @@ mod polled {
                         clippy::disallowed_methods,
                         reason = "Windows pipe readiness follows runtime time independently of session limits."
                     )]
+                    // real-time: how often to ask goes by the runtime, and no clock of a session tells of input.
                     let pause = ::tokio::time::sleep(this.backoff.next());
                     this.pause = Some(Box::pin(pause));
                     continue;

@@ -17,7 +17,7 @@ async fn test_async_close_is_held_until_the_echo_is_written() {
         stream.set(|s| s.stuck_write = false);
     };
     let receive = async { (ws.recv().await, start.elapsed()) };
-    let ((message, at), ()) = tokio::join!(receive, free);
+    let ((message, at), ()) = join_woken!(receive, free);
     assert_eq!(message.unwrap().unwrap(), normal());
     assert_eq!(at, Duration::from_secs(2));
     assert_eq!(stream.output(), [0x88, 2, 0x03, 0xE8]);
@@ -290,7 +290,7 @@ async fn a_receive_waits_a_second_for_the_peers_close() {
             assert!(once(pin!(ws.recv())).await.is_pending());
             (ws.recv().await, start.elapsed())
         };
-        let ((received, took), ()) = tokio::join!(receive, peer);
+        let ((received, took), ()) = join_woken!(receive, peer);
         if found {
             assert_eq!(received.unwrap().unwrap(), normal());
             assert_eq!(took, at);

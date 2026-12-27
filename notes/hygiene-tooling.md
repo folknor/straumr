@@ -112,9 +112,9 @@ panic on an odd length, or a verdict that differs.
 
 2048f24c made the strict reader of certificates accept a critical `subjectAltName` with an `otherName`, `x400Address`,
 `ediPartyName` or `registeredID`, which it refused, and gave the reader of SCT lists (`x509/sct.rs`) a cursor of its
-own. What is refused of an SCT list, and in which order, is meant to be as before. `x509` and `sct` reach them. The
-seeds of `x509` have no name of those forms, so a seed with a critical one would help. No target runs path validation,
-which refuses such a certificate now.
+own. What is refused of an SCT list, and in which order, is meant to be as before. `x509` and `sct` reach them, and
+`x509` has a seed with a critical name of each of those forms. That path validation refuses such a certificate is
+checked by the target `path` (TOOL-057).
 
 f51331c0 gave the reader of private keys two errors in place of `PrivateKeyError::Malformed`
 (`keys/private.rs` of straumr-crypto), with what is accepted meant to be as before. `private_keys` reaches it.
@@ -200,15 +200,15 @@ one seed is the RFC 8448 hello, and it checks that a complete hello stays comple
 error, not what name was read.
 
 The commit also changed how a client that offers TLS 1.2 and 1.3 judges an alert before the server has chosen
-(`InboundAlertPolicy::Unversioned`, set by `ConnectionCore::new_client` in `tls/conn/record13.rs`). No target reaches
-that: none gives a client of both versions bytes of its own choosing. Only the tests cover it. `client_hello` reaches the
-same rule where a server applies it to alerts ahead of the hello, which did not change in what it accepts.
+(`InboundAlertPolicy::Unversioned`, set by `ConnectionCore::new_client` in `tls/conn/record13.rs`). The targets
+`tls13_client` and `tls12_client` reach that, each with a seed for it (TOOL-059 has their command). `client_hello`
+reaches the same rule where a server applies it to alerts ahead of the hello, which did not change in what it accepts.
 
 de7bce45 rewrote the checks of the limits on what a peer sends. Three of them are on the way of the peeker, and the
 target reaches them: the length of a ClientHello, the number of extensions in a list (`parse_extensions` in
 `tls/codec/handshake.rs`) and the number of messages ahead of a hello (`ReceiveBudget` in `tls/conn/records.rs`). What
-is accepted, what is refused first and the alert are meant to be as before. No target reaches the limits that only a
-connection has: the lengths of the other handshake messages, the bytes kept while the version is undecided
+is accepted, what is refused first and the alert are meant to be as before. The limits that only a connection has are
+for the targets of TOOL-059: the lengths of the other handshake messages, the bytes kept while the version is undecided
 (`ClientSelector` in `tls/connection/select.rs`) and the cookie of a HelloRetryRequest (`tls/conn/client.rs`).
 
 The work that made the limit of the Certificate message a setting moved the check of the length of a ClientHello from
@@ -219,8 +219,8 @@ accepted and the alert meant to be as before. `client_hello` reaches it.
 an error names the rule. It rewrote the refusals of the message codecs and of both engines with it; what is refused,
 what is refused first and the alerts are meant to be as before. `client_hello` reaches the hello. The two
 `p384_mlkem1024` targets run whole handshakes but mutate only the key share, and `sct` reaches the separate
-cursor of the list of SCTs in `x509/sct.rs`. No target gives a client or a server bytes of its own choosing for the other
-messages, the server's among them; TOOL-059 is that target.
+cursor of the list of SCTs in `x509/sct.rs`. The targets of TOOL-059 give a client and a server bytes of their own
+choosing for the other messages.
 
 The work that put secrets and codepoints into types changed the codecs again: identifiers are made from what is read
 through `from_wire` (`tls/codec/primitives.rs`), and the length prefixes are written without a conversion that could
@@ -242,22 +242,17 @@ answer to our PING among its words and a seed whose window grows, so it can reac
 could.
 
 `HeadBuffer` is gone: a head made from parts is written out and read by the scanner of the wire (`parse/parts.rs`).
-`ServerHandshake::from_request` of straumr-ws goes that way, and the target `handshake_key` of `devtools/fuzz-ws` runs
-it, but varies one value only. No target reaches `OwnedResponseHead::build`, which `ClientHandshake::verify` uses, or
-varies the names, the start line or the limits of `OwnedRequestHead::build`. Only tests cover those.
-
-339b7275 added `OwnedRequestHead::set_headers` (`raw.rs`), which changes the fields of a head and reads it again through
-the scanner of the wire (`scan` in `parse/parts.rs`), and no target reaches it. What to look for: the result of a change
-is equal to what `parse_request_head` makes of the same lines written out, or both refuse, and a refused change leaves the
-head as it was. The target would take a head and a list of names with and without values. It needs a new arm in
-`devtools/fuzz/src/main.rs` first, best together with the names, start lines and limits of `OwnedRequestHead::build`.
+339b7275 added `OwnedRequestHead::set_headers` (`raw.rs`), which changes the fields of a head and reads it again.
+`built_head` and `changed_head` (`devtools/fuzz/src/heads.rs`) are the targets for these. The first builds a request and
+a response from any parts under any small limits. The second changes the fields and the path of one head again and again.
+Both compare with the parser and with the reference of the tests of straumr-http-core. They have had only short runs in
+debug mode, which are no pass.
 
 The work that made the fields of a message the only record of its upgrade also put all events of an HTTP/2 step into one
 queue (`h2/conn/mod.rs`), `ResetsSpent` among them. `h2_client` and `h2_server` reach it. What to look for: an event of a
 step that comes after one that its frame queued, or that is lost.
 
-From `devtools/fuzz`: `python3 run_all.py 10 - h2_client h2_server`, and once it is written
-`python3 run_all.py 10 - NAME_OF_THE_NEW_TARGET`.
+From `devtools/fuzz`: `python3 run_all.py 10 - built_head changed_head h2_client h2_server`
 
 From `devtools/fuzz-ws`: `python3 run_all.py 60 1 handshake_key`
 
@@ -272,8 +267,9 @@ judged in another order against the slots of the caller of `parse_request_head`;
 limits of HTTP/1.1 by another path. The proxy's reading of an answer to `CONNECT` (`handshake/connect.rs`) and the
 judging of a head's errors in `straumr-ws/src/head.rs` changed with it.
 
-No target gives `UpgradeHeadScan` a shorter buffer on its next call: `server_head` only lets it grow. A target that
-grows and shrinks the buffer and compares with a fresh scanner would have to be written.
+`upgrade_scan` (`devtools/fuzz/src/heads.rs`) gives one `UpgradeHeadScan` buffers that grow, shrink and are replaced, with
+any budget, as requests and as responses, and compares it with a model of its documentation and with a new scanner. It
+has had only short runs in debug mode, which are no pass.
 
 71ea23e3 changed what the HPACK decoder keeps of a field that its list has no room for (`h2/hpack/`): a Huffman-coded
 name up to ten bytes in place of seven, and the lengths of a lost `:authority` and `:protocol` beside that of a `:path`,
@@ -289,134 +285,128 @@ The check of a WebSocket opening key (`is_opening_key` in `straumr-ws/src/keys.r
 `handshake_key` reach it.
 
 From `devtools/fuzz`:
-`python3 run_all.py 10 - field_section obs_fold reference_diff chunk_line http1_server http1_client h2_client h2_server hpack proxy_reply`
+`python3 run_all.py 10 - upgrade_scan field_section obs_fold reference_diff chunk_line http1_server http1_client h2_client h2_server hpack proxy_reply`
 
 From `devtools/fuzz-ws`: `python3 run_all.py 60 1 server_head client_head handshake_key`
 
 Bench: N/A
 
-## TOOL-056 - No fuzz target reads HTTP dates, proxy challenges, Basic credentials or `Accept-Encoding`
+## TOOL-056 - Run the fuzz targets for dates, proxy challenges, Basic credentials and `Accept-Encoding`
 
-All four read what a peer sends, all four were changed by the work on Base64, the calendar and the web layer, and only
-unit tests cover them. What is accepted is meant to be as before.
+`http_date`, `proxy_challenge`, `basic` and `accept_encoding` in `devtools/fuzz` hold these readers to a second reading of
+the same text. They have had runs of 20 seconds in debug mode only, which are not in the log. The long run is left, for the
+user to start.
 
-- `HttpDate::parse` (`crates/straumr-http-core/src/date.rs`) takes its days from `straumr_base::calendar` now.
-- The token of a `Proxy-Authenticate` challenge (`crates/straumr-proxy/src/auth/challenge.rs`) is read by
-  `straumr_base::base64`. A token is taken only in an NTLM or Negotiate exchange, which takes a login provider, and
-  `proxy_reply` configures a user and password in a URL alone.
-- `basic` in `crates/straumr-server/src/web/headers.rs` reads the same way.
-- The weights of `Accept-Encoding` (`crates/straumr-server/src/web/coding.rs`) are computed in another form.
-
-The targets have to be written first: arms in `devtools/fuzz/src/main.rs` for the date and the challenge, and for the
-two of the server, which no target there reaches.
-
-From `devtools/fuzz`, once they are written: `python3 run_all.py 10 - NAMES_OF_THE_NEW_TARGETS`
+From `devtools/fuzz`: `python3 run_all.py 10 - http_date proxy_challenge basic accept_encoding`
 
 Bench: N/A
 
-## TOOL-057 - No fuzz target runs path validation over changed certificates
+## TOOL-057 - Fuzz path validation over changed certificates
 
-A target has to be written first; then a run for the user to start.
+A run for the user to start; agents do not. The target `path` of `devtools/fuzz` is there (`src/path.rs`) and has only
+had short runs in debug mode. It changes the certificates of a chain, with policies, mappings, their limits and name
+constraints among their extensions, signs them again, and gives the chain to `CertificatePolicy::verify_server_path`.
+It compares the verdict in both directions with a second judgement written from RFC 5280 (`src/path/reference.rs`): a
+chain that is accepted without a path that holds is a finding, and so is one that is refused although a path holds. A
+short input can also stand for a path of up to eleven certificates, to find work that multiplies from one certificate
+to the next.
 
-The targets of `devtools/fuzz` mutate certificates for the readers, for the verification of single signatures, for
-`RootCertStore` and for `Identity::new` (`x509`, `mldsa_der`), and the two `p384_mlkem1024` targets run handshakes with a
-fixed chain and mutate only the key shares. None calls path validation on a mutated chain. 3706d654 rewrote how it
-processes certificate policies (`crates/straumr-tls/src/tls/pki/policy.rs`), which unit tests compare with the tree of
-RFC 5280.
+3706d654, which rewrote how certificate policies are processed (`crates/straumr-tls/src/tls/pki/policy.rs`), has not had
+a long run.
 
-The target to write: a chain of a root, an intermediate and a leaf from the fixtures, with certificate policies, policy
-mappings, policy constraints, inhibit anyPolicy and name constraints among its extensions; one certificate is mutated and
-signed again, as `sign_again` in `x509.rs` does, and `CertificatePolicy::verify_server_path` judges the chain. It should
-find panics and runs that take far longer than the size of the chain accounts for.
-
-From `devtools/fuzz`, once it is written: `python3 run_all.py 10 - NAME_OF_THE_NEW_TARGET`
+From `devtools/fuzz`: `python3 run_all.py 100 - path`
 
 Bench: N/A
 
-## TOOL-059 - No fuzz target gives the four TLS handshakes messages of its own choosing
+## TOOL-059 - The fuzz targets of the four TLS handshakes have yet to have their long run
 
-*Paths relative to `crates/straumr-tls/src/tls/`.*
+*Paths relative to `devtools/fuzz`.*
 
-A target has to be written first; then a run for the user to start.
+The targets `tls13_client`, `tls13_server`, `tls12_client` and `tls12_server` (`src/tls_handshake.rs`,
+`src/tls_handshake/`, `src/tls_wire.rs`) give one engine each the messages of a peer that departs from the protocol.
+They have only had runs of 20 seconds or less in debug mode, which are no pass. What is left is the run for the user to
+start, from `devtools/fuzz`:
 
-All four engines run in one drain (`conn/engine.rs`) over rewritten states, and only tests cover what they do with a
-peer that does not keep to the protocol:
+    python3 run_all.py 100 - tls13_client tls13_server tls12_client tls12_server
 
-- the states of both roles and both versions, with what completes a connection (`conn/completion.rs`) and who the peer
-  is (`conn/peer.rs`);
-- the record layers, the one of TLS 1.2 with its explicit read epochs (`conn/record12.rs`);
-- the length of a handshake message, which is judged where it is asked for, by the state that will handle it, and no
-  longer where bytes are appended (`HandshakeReassembly::pop` in `conn/records.rs`);
-- the limit of 128 KiB for each certificate, which `CertificateList::decode` (`codec/certificate.rs`) checks.
-
-The target should drive both roles and both versions, and a client that offers both, with a real peer of ours in the same
-process, and change, drop, repeat, reorder and cut records, and insert handshake messages. Records under a key have to
-be sealed again for a change to get past the AEAD; the secrets for that are in the key log. It should demand: no panic,
-no completion without the certificate of the peer where one is required, the same outcome for a flight whole and cut
-anywhere, and nothing but an alert sent after a failure.
-
-From `devtools/fuzz`, once it is written: `python3 run_all.py 10 - NAME_OF_THE_NEW_TARGET`
+They do not reach what no configuration of theirs has: RSA and ML-DSA certificates, the hybrid groups, stapled OCSP
+answers, and KeyUpdates and data that the subject itself starts. The secrets come from the key log, so a schedule that
+is wrong and consistent with itself is for the vectors and the OpenSSL peers.
 
 Bench: N/A
 
-## TOOL-060 - No fuzz target runs the TLS stream over a transport that misbehaves
-
-*Paths relative to `crates/straumr-tls/src/`.*
-
-A target has to be written first; then a run for the user to start.
-
-The rules of the stream are written once, in `stream/drive.rs`, for the blocking and the asynchronous driver
-(`stream/blocking.rs`, `stream/asynchronous.rs`): what ends which direction, when the peer is told, and in which order
-data, failure and end are given. A stream also says a loss of output beside a read for a caller that listens
-(`straumr_time::read_past_loss` and `ask_past_loss`), and a blocking one ends a read with `news_of_loss` for a caller of
-`read_until_loss`, to be read again. An asynchronous handshake counts its steps anew in each poll (`Turn` in
-`stream/asynchronous.rs`). All of that was rewritten, and no target reaches a `TlsStream`. TOOL-053 tells of the earlier
-changes to its handling of interrupted and put-off reads, and TOOL-059 of the engine below it.
-
-The target should run a stream of each driver against a peer of ours in the same process over a scripted transport,
-whose reads, writes and flushes take part of the bytes, block or are pending, are put off, are interrupted, fail or end.
-It should demand: no panic, a bounded number of calls in one poll, data that was authenticated before a failure given
-before it, nothing given after the end, and the same data and outcome however the peer is cut.
-
-From `devtools/fuzz`, once it is written: `python3 run_all.py 10 - NAME_OF_THE_NEW_TARGET`
-
-Bench: N/A
-
-## TOOL-062 - No fuzz target runs a connection of straumr-server
-
-*Paths relative to `crates/straumr-server/src/web/`.*
-
-A target has to be written first; then a run for the user to start.
-
-The targets `http1_server` and `h2_server` of `devtools/fuzz` run the engines of `straumr-http-core`. What the server
-does over them reads a client too, and only tests cover it. A turn of an HTTP/2 connection (`Conn::turn` in `h2.rs`)
-reads, parses, answers, writes and then judges: the time for a head, whether the connection is idle, and what becomes
-of the end of the input or a failed read behind the write. That order was rewritten.
-
-The target should give `serve_connection` of the Tokio driver (`runtime.rs`) a scripted stream whose client bytes,
-HTTP/1.1 and HTTP/2, come from the input, cut into reads anywhere, between reads that are pending or are interrupted,
-with writes that take a part, fail or end. It should demand: no panic, an end of every connection, and the same requests
-at the application and the same responses however the bytes are cut. `devtools/fuzz` depends on `straumr-server`
-already, without its feature `tokio`. `App::exchange` takes no runtime and speaks HTTP/2 too, but has all of the input
-at once. The blocking `serve_connection` of `drive.rs` refuses HTTP/2. What a connection tells its place in a listener
-(`idle`, `resume`) is reached by none of these.
-
-From `devtools/fuzz`, once it is written: `python3 run_all.py 10 - NAME_OF_THE_NEW_TARGET`
-
-Bench: N/A
-
-## TOOL-063 - A wait on the system's time outside tests needs no reason
+## TOOL-060 - The fuzz target of the TLS stream has yet to have its long run
 
 *Paths relative to the repository.*
 
-The text rule `real-clock-read` in `brokkr.toml` finds a read of the system's time outside tests and asks for a comment
-`// real-time:`. Nothing finds a wait on the system's time there: `thread::sleep`, `thread::park_timeout`, Tokio's
-`sleep` and `timeout`. There are such places in the sources of several crates, found by reading and not judged one by
-one. A test that moves a clock by hand waits through each of them in real time.
+A run for the user to start; agents do not. The target `tls_stream` (`devtools/fuzz/src/tls_stream.rs`) runs a `TlsStream`
+of `crates/straumr-tls`, blocking, over Tokio and over futures-io, in TLS 1.2 and 1.3 and as client and server. The
+transport is scripted, with a live peer behind it. It has had nothing but runs of 20 seconds in debug mode. Of 25 faults that were put into
+the stream on purpose it found 24, before the last changes to how it judges.
 
-Move: a rule for these waits like the one for the reads, and a reason at each place that keeps the system's time, or
-the injected clock in its stead. Open: whether it also takes Tokio's `interval` and waits on condition variables with a
-limit; how it tells the server's own `self.sleep` from the system's; whether waits for a socket to become ready count;
-and whether it leaves out the crates that are only for tests.
+It does not reach:
+
+- TLS over TLS;
+- the wait for a signer, and verifiers that block, which go by the real clock and by threads;
+- the limit on bytes without data, for which an input is too short;
+- what a blocking handshake does about a refusal, unless the input asks for that: otherwise the transport of the target
+  makes the call again itself.
+
+It accepts one difference by how the peer is cut: if something is wrong behind the last flight of the peer and comes in the same
+read, the handshake fails, and data between the two is not given.
+
+From `devtools/fuzz`: `python3 run_all.py 100 - tls_stream`
+
+Bench: N/A
+
+## TOOL-062 - The fuzz target of a connection of straumr-server has yet to have its long run
+
+*Paths relative to the repository.*
+
+The target `server_connection` of `devtools/fuzz` (`src/server.rs` and `src/server/`) runs `serve_connection` of the
+Tokio driver over a scripted wire, with HTTP/1.1 and HTTP/2. It has only had runs of 20 seconds or less in debug mode,
+which are no pass. What is left is the run for the user to start, from `devtools/fuzz`:
+
+    python3 run_all.py 100 - server_connection
+
+It does not reach four things, each of which only tests cover: that a connection loses its place to another peer, the
+tasks that a listener gives the requests of HTTP/2, `connection_timeout`, and the branches of `Conn::read` and
+`Conn::write` in `crates/straumr-server/src/web/h2.rs` for an operation that was interrupted, which the driver never
+passes on to them.
+
+Bench: N/A
+
+## TOOL-066 - Fuzz the client's decoding of a compressed body
+
+*Paths relative to the repository.*
+
+A run for the user to start; agents do not. The target `bodies` of `devtools/fuzz` is there (`src/bodies.rs`) and has
+only had short runs in debug mode, which are no pass. A `Client` gets a `gzip`, `br` or `zstd` body over a scripted
+connection, whole and cut up, and the result is compared with a second reading by an own inflater
+(`src/bodies/inflate.rs`), mbrotli and ruzstd. The input is kept in `artifacts/bodies` if the two disagree. The RFC of
+the coding then says which one is wrong.
+
+Two departures from the formats are decided, and the target knows them:
+
+- The client refuses a DEFLATE block that describes 31 or 32 distance codes, as zlib does. RFC 1951 (3.2.7) allows it.
+- `mzstd` takes literals whose Huffman streams do not end where RFC 8878 (4.2.2) has them end, as the C decoder of the
+  zstd project does. The target compares nothing from such a block on, and says at the end of a run how often that was,
+  as "not compared".
+
+From `devtools/fuzz`: `python3 run_all.py 100 - bodies`
+
+Bench: N/A
+
+## TOOL-067 - The WebSocket tests of a late answer can pass without one having come late
+
+*Paths relative to the repository. From reading, not run.*
+
+In `crates/straumr-ws/tests/last_answers.rs` the peer's thread (`say`) sleeps a fixed time from its own start, not from
+the write that fails, before it says anything. If the thread of the test is not scheduled for that long, the answer is
+there before the write fails, and the case passes without having shown that a late one is heard. The test cannot fail
+through this.
+
+Move: release the peer after the failure, as `crates/straumr-server/tests/last_answers.rs` does, in the cases that write
+first. A failure that is found in a read or in the opening needs a stream that tells of its first failed write.
 
 Bench: N/A

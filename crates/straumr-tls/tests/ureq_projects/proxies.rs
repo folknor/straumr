@@ -128,15 +128,113 @@ fn ureq_goes_through_a_proxy_over_tls() {
     let response = client.get("https://localhost/tunnel").call().unwrap();
     assert_eq!(response.status(), 200);
     task.join().unwrap();
-    let port = url.rsplit_once(':').unwrap().1.parse().unwrap();
     let group = NamedGroup::X25519MlKem768;
     assert_eq!(
         *seen.lock().unwrap(),
         [
-            ("127.0.0.1".to_owned(), port, group, false),
+            ("127.0.0.1".to_owned(), port(&url), group, false),
             ("localhost".to_owned(), 443, group, false)
         ]
     );
+}
+
+/// The TLS of a forwarded request is that with the proxy, and serves whatever server is next.
+#[test]
+fn ureq_forwards_plain_requests_over_the_tls_of_the_proxy() {
+    for make in [agent as Make, own_agent] {
+        let (url, roots, _, task) = peer(|listener, cfg| {
+            let mut proxy = secure(accept(listener), cfg).unwrap();
+            for (origin, body) in [("one.test", "one"), ("two.test:8080", "two")] {
+                let head = read_head(&mut proxy);
+                let line = format!("GET http://{origin}/{body} HTTP/1.1\r\n");
+                assert!(head.starts_with(&line), "{head}");
+                assert_eq!(header(&head, "host"), origin);
+                write!(proxy, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n{body}").unwrap();
+            }
+            proxy.close().unwrap();
+        });
+        let (tls, seen) = observed(trusting(roots));
+        let client = make(config().proxy(Some(proxy("https", &url))).build(), tls);
+        for (url, body) in [
+            ("http://one.test/one", "one"),
+            ("http://two.test:8080/two", "two"),
+        ] {
+            let mut response = client.get(url).call().unwrap();
+            assert_eq!(response.body_mut().read_to_string().unwrap(), body);
+        }
+        task.join().unwrap();
+        let group = NamedGroup::X25519MlKem768;
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [("localhost".to_owned(), port(&url), group, false)]
+        );
+    }
+}
+
+/// It could read the request and make up the answer.
+#[test]
+fn ureq_forwards_nothing_to_a_proxy_that_is_not_trusted() {
+    let (url, _, _, task) = peer(reject_peer);
+    let (tls, seen) = observed(trusting_a_stranger());
+    let client = tls.agent(config().proxy(Some(proxy("https", &url))).build());
+    let error = client.get("http://origin.test/").call().unwrap_err();
+    task.join().unwrap();
+    let refusal = tls_error(&error).and_then(TlsError::certificate);
+    assert_eq!(
+        refusal.expect("a refusal").reason(),
+        &straumr_tls::tls::CertificateReason::SelfSigned
+    );
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+/// There is no TLS with a server that speaks none, though that with the proxy is there.
+#[test]
+fn ureq_tunnels_a_plain_request_where_it_is_told_to() {
+    let (url, roots, _, task) = peer(|listener, cfg| {
+        let mut proxy = secure(accept(listener), cfg).unwrap();
+        assert!(read_head(&mut proxy).starts_with("CONNECT origin.test:80 HTTP/1.1\r\n"));
+        proxy.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+        serve_tunnel(proxy);
+    });
+    let proxy = ureq::Proxy::builder(ureq::ProxyProtocol::Https)
+        .host("localhost")
+        .port(port(&url))
+        .force_tunnel(true)
+        .build()
+        .unwrap();
+    let (tls, seen) = observed(trusting(roots));
+    let client = tls.agent(config().proxy(Some(proxy)).build());
+    let mut response = client.get("http://origin.test/tunnel").call().unwrap();
+    assert_eq!(response.body_mut().read_to_string().unwrap(), "ok");
+    task.join().unwrap();
+    let group = NamedGroup::X25519MlKem768;
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [("localhost".to_owned(), port(&url), group, false)]
+    );
+}
+
+/// The agent's resolver finds the address for it.
+#[test]
+fn ureq_names_the_address_to_a_proxy_that_is_to_look_up_nothing() {
+    let (url, roots, _, task) = peer(|listener, _| {
+        let mut socket = accept(listener);
+        let head = read_head(&mut socket);
+        assert!(head.starts_with("CONNECT 127.0.0.1:8443 HTTP/1.1\r\n"));
+        assert_eq!(header(&head, "host"), "127.0.0.1:8443");
+        socket.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").unwrap();
+    });
+    let proxy = ureq::Proxy::builder(ureq::ProxyProtocol::Http)
+        .host("127.0.0.1")
+        .port(port(&url))
+        .resolve_target(true)
+        .build()
+        .unwrap();
+    let family = config().ip_family(ureq::config::IpFamily::Ipv4Only);
+    let client = trusting(roots).agent(family.proxy(Some(proxy)).build());
+    let error = client.get("https://localhost:8443/").call().unwrap_err();
+    task.join().unwrap();
+    assert!(matches!(error, Error::ConnectProxyFailed(_)), "{error:?}");
 }
 
 /// The request of a SOCKS5 client as far as its answer: the kind of the address, the address
@@ -221,6 +319,15 @@ fn ureq_goes_past_the_proxy_where_it_is_told_to() {
         let client = trusting(roots).agent(config().proxy(Some(proxy)).build());
         assert_eq!(client.get(&url).call().unwrap().status(), 200);
         task.join().unwrap();
+        // And with the request as a server gets it, not a proxy.
+        let (url, _, _, task) = peer(|listener, _| {
+            let mut socket = accept(listener);
+            assert!(read_head(&mut socket).starts_with("GET / HTTP/1.1\r\n"));
+            socket.write_all(OK).unwrap();
+        });
+        let url = url.replace("https:", "http:");
+        assert_eq!(client.get(&url).call().unwrap().status(), 200);
+        task.join().unwrap();
         assert_unvisited(&unused);
     }
 }
@@ -247,16 +354,21 @@ fn ureq_asks_no_proxy_for_a_host_that_cannot_be_verified() {
 fn ureq_tells_that_the_proxy_could_not_be_reached() {
     let closed = ClosedPort::new();
     let address = closed.address();
+    // Who goes past the proxy has no refused connection.
+    let (unused, target) = unvisited();
     for scheme in ["http", "https", "socks5", "socks5h"] {
         let proxy = proxy(scheme, &format!("http://{address}"));
         let client = trusting_a_stranger().agent(config().proxy(Some(proxy)).build());
-        let error = client.get("https://localhost/").call().unwrap_err();
-        assert!(
-            matches!(UreqFailure::of(&error), Some(UreqFailure::Connection(e))
-                if e.kind() == io::ErrorKind::ConnectionRefused && e.raw_os_error().is_some()),
-            "{scheme}: {error:?}"
-        );
+        for url in [format!("https://{target}/"), format!("http://{target}/")] {
+            let error = client.get(&url).call().unwrap_err();
+            assert!(
+                matches!(UreqFailure::of(&error), Some(UreqFailure::Connection(e))
+                    if e.kind() == io::ErrorKind::ConnectionRefused && e.raw_os_error().is_some()),
+                "{scheme} {url}: {error:?}"
+            );
+        }
     }
+    assert_unvisited(&unused);
 }
 
 /// What the proxy says is not the connection's failure, and neither is its silence.
@@ -302,6 +414,55 @@ fn ureq_tells_what_a_proxy_answers_from_a_failure_of_the_connection() {
     }
 }
 
+/// The proxy stands for the server then, so its refusal is a status and its silence no answer.
+#[test]
+fn ureq_tells_what_becomes_of_a_forwarded_request() {
+    const REFUSAL: &[u8] =
+        b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n";
+    let ask = |scheme, as_error, serve: fn(&TcpListener, &ServerConfig)| {
+        let (url, roots, _, task) = peer(serve);
+        let config = config().http_status_as_error(as_error);
+        let client = trusting(roots).agent(config.proxy(Some(proxy(scheme, &url))).build());
+        let result = client.get("http://origin.test/").call();
+        task.join().unwrap();
+        result
+    };
+    fn read_forwarded(stream: &mut impl Read) {
+        let head = read_head(stream);
+        assert!(head.starts_with("GET http://origin.test/ HTTP/1.1\r\n"));
+    }
+    let refuses = |listener: &TcpListener, _: &ServerConfig| {
+        let mut socket = accept(listener);
+        read_forwarded(&mut socket);
+        socket.write_all(REFUSAL).unwrap();
+    };
+    assert_eq!(ask("http", false, refuses).unwrap().status(), 407);
+    let error = ask("http", true, refuses).unwrap_err();
+    assert!(matches!(error, Error::StatusCode(407)), "{error:?}");
+    assert!(UreqFailure::of(&error).is_none());
+
+    let error = ask("http", false, |listener, _| {
+        read_forwarded(&mut accept(listener));
+    });
+    let closed = ask("https", false, |listener, cfg| {
+        let mut proxy = secure(accept(listener), cfg).unwrap();
+        read_forwarded(&mut proxy);
+        proxy.close().unwrap();
+    });
+    for error in [error, closed].map(Result::unwrap_err) {
+        assert!(
+            matches!(UreqFailure::of(&error), Some(UreqFailure::Io(e))
+                if e.kind() == io::ErrorKind::UnexpectedEof),
+            "{error:?}"
+        );
+    }
+    let cut = ask("https", false, |listener, cfg| {
+        read_forwarded(&mut secure(accept(listener), cfg).unwrap());
+    });
+    let cut = cut.unwrap_err();
+    assert!(was_cut(&cut), "{cut:?}");
+}
+
 /// The handshake with the server has what the proxy left of the time to connect.
 #[test]
 fn ureq_has_one_limit_for_the_proxy_and_the_server_behind_it() {
@@ -319,6 +480,9 @@ fn ureq_has_one_limit_for_the_proxy_and_the_server_behind_it() {
         assert_eq!(hello[..2], [22, 3]);
         while matches!(socket.read(&mut [0; 4096]), Ok(1..)) {}
     });
+    // By its address: a name can have several, and ureq shares the time out among them. Windows
+    // tries one that refuses for longer than there is.
+    let url = url.replace("localhost", "127.0.0.1");
     let limited = config().timeout_connect(Some(CONNECT_TIME));
     let client = trusting(roots).agent(limited.proxy(Some(proxy("http", &url))).build());
     let start = Instant::now();

@@ -12,7 +12,7 @@ use straumr_server::{
     tls::{Acceptor, Identity},
     web::{self, App, Reply},
 };
-use straumr_test_support::{Peer, patience};
+use straumr_test_support::{Peer, patience, woken_within};
 use straumr_tls::{
     TlsConnector, TlsStream,
     tls::{self, Connection, RootCertStore},
@@ -249,7 +249,6 @@ mod asynchronous {
     use tokio::{
         net::{TcpListener, TcpStream},
         task::JoinHandle,
-        time::timeout,
     };
 
     async fn origin(protocol: Protocol) -> (SocketAddr, RootCertStore, JoinHandle<()>) {
@@ -262,7 +261,7 @@ mod asynchronous {
             http1
         };
         let task = tokio::spawn(async move {
-            timeout(patience(), async {
+            woken_within(patience(), async {
                 let socket = listener.accept().await.unwrap().0;
                 let (stream, tls) = acceptor.accept_http2(socket).await.unwrap();
                 let info = web::ContextInfo {
@@ -350,7 +349,7 @@ mod asynchronous {
     #[tokio::test]
     async fn family_websocket_tls() {
         let (address, roots, server) = origin(Protocol::Http1).await;
-        timeout(patience(), async {
+        woken_within(patience(), async {
             let socket = TcpStream::connect(address).await.unwrap();
             let stream =
                 TlsStream::new_async(socket, Connection::client(&client_tls(roots)).unwrap())
@@ -370,7 +369,7 @@ mod asynchronous {
 
     #[tokio::test]
     async fn family_https_listener_with_websocket_route() {
-        timeout(patience(), async {
+        woken_within(patience(), async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let (acceptor, roots) = identity();
@@ -794,7 +793,7 @@ fn connect_refusals_reach_the_client_with_the_proxy_cause() {
 }
 
 /// Many at once over the one connection that a pool needs, on the server
-/// without a runtime.
+/// without a runtime. It stops while the client is still there to answer it.
 #[test]
 fn family_http2_without_a_runtime() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -828,7 +827,10 @@ fn family_http2_without_a_runtime() {
         for asked in asked.collect::<Vec<_>>() {
             asked.await.unwrap();
         }
+        // A client that nobody polls would keep the server until its `write_timeout`.
+        stop.shutdown();
+        let left = tokio::task::spawn_blocking(move || task.join().unwrap());
+        assert_eq!(left.await.unwrap(), 0);
+        drop(client);
     });
-    stop.shutdown();
-    assert_eq!(task.join().unwrap(), 0);
 }

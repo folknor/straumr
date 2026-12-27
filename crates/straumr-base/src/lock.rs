@@ -1,11 +1,14 @@
 #[cfg(debug_assertions)]
-use std::any::TypeId;
+use std::{
+    any::TypeId,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use std::{
     fmt,
     marker::PhantomData,
     ops::{Deref, DerefMut},
     sync::{Condvar, Mutex, MutexGuard, PoisonError, TryLockError, WaitTimeoutResult},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// A mutex that does not pass on that somebody panicked with it.
@@ -129,6 +132,8 @@ macro_rules! lock_classes {
 /// stop one: a test would go on and pass. Without them this is a [`Lock`] and nothing else.
 pub struct Ranked<T, R: Rank> {
     lock: Lock<T>,
+    #[cfg(debug_assertions)]
+    identity: Identity,
     rank: PhantomData<fn() -> R>,
 }
 
@@ -140,8 +145,14 @@ impl<T, R: Rank> Ranked<T, R> {
 
     pub const fn new(value: T) -> Self {
         let () = Self::ORDERED;
+        Self::of(Lock::new(value))
+    }
+
+    const fn of(lock: Lock<T>) -> Self {
         Self {
-            lock: Lock::new(value),
+            lock,
+            #[cfg(debug_assertions)]
+            identity: Identity::new(),
             rank: PhantomData,
         }
     }
@@ -155,6 +166,8 @@ impl<T, R: Rank> Ranked<T, R> {
         order::check::<R>();
         RankedGuard {
             guard: self.lock.lock(),
+            #[cfg(debug_assertions)]
+            identity: &self.identity,
             entered: Entered::new::<R>(),
         }
     }
@@ -166,6 +179,8 @@ impl<T, R: Rank> Ranked<T, R> {
         order::check::<R>();
         Some(RankedGuard {
             guard: self.lock.try_lock()?,
+            #[cfg(debug_assertions)]
+            identity: &self.identity,
             entered: Entered::new::<R>(),
         })
     }
@@ -181,7 +196,17 @@ impl<T: Default, R: Rank> Default for Ranked<T, R> {
 pub struct RankedGuard<'a, T> {
     // Before the entry: the lock is free by the time that it counts as free.
     guard: MutexGuard<'a, T>,
+    #[cfg(debug_assertions)]
+    identity: &'a Identity,
     entered: Entered,
+}
+
+impl<'a, T> RankedGuard<'a, T> {
+    /// Give the lock to `wait`, which gives it back.
+    fn lend<R>(self, wait: impl FnOnce(MutexGuard<'a, T>) -> (MutexGuard<'a, T>, R)) -> (Self, R) {
+        let (guard, result) = wait(self.guard);
+        (Self { guard, ..self }, result)
+    }
 }
 
 impl<T> Deref for RankedGuard<'_, T> {
@@ -204,6 +229,36 @@ impl<T> DerefMut for RankedGuard<'_, T> {
 #[track_caller]
 pub fn nothing_locked() {
     order::nothing();
+}
+
+/// Which lock it is, wherever it is moved to. Another one in its place has another number. Zero
+/// until somebody asks.
+#[cfg(debug_assertions)]
+#[derive(Debug, Default)]
+struct Identity(AtomicU64);
+
+#[cfg(debug_assertions)]
+impl Identity {
+    const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    /// What it is, and `number` from now on if it was nothing. Only the one value counts, and
+    /// nothing is told with it.
+    fn settle(&self, number: u64) -> u64 {
+        let settled = self
+            .0
+            .compare_exchange(0, number, Ordering::Relaxed, Ordering::Relaxed);
+        settled.map_or_else(|other| other, |_| number)
+    }
+
+    fn number(&self) -> u64 {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        match self.0.load(Ordering::Relaxed) {
+            0 => self.settle(LAST.fetch_add(1, Ordering::Relaxed) + 1),
+            number => number,
+        }
+    }
 }
 
 /// That a lock is held, until this is dropped, in whatever order.
@@ -326,28 +381,57 @@ mod order {
 }
 
 /// The condition variable for a [`Ranked`]. That one is all that the thread may hold as it waits.
+///
+/// It belongs to the first lock that anybody waits with, for as long as it is there. On macOS, among
+/// others, the standard library panics at a wait with a second one. With debug assertions that
+/// ends the process on every system, as a wrong order does.
 #[derive(Debug, Default)]
-pub struct Signal(Condvar);
+pub struct Signal {
+    condvar: Condvar,
+    /// That of its lock, once somebody has waited.
+    #[cfg(debug_assertions)]
+    of: Identity,
+}
 
 impl Signal {
     pub const fn new() -> Self {
-        Self(Condvar::new())
+        Self {
+            condvar: Condvar::new(),
+            #[cfg(debug_assertions)]
+            of: Identity::new(),
+        }
+    }
+
+    /// Before every wait, also one that ends at once.
+    #[track_caller]
+    fn check<T>(&self, held: &RankedGuard<'_, T>) {
+        held.entered.alone();
+        #[cfg(debug_assertions)]
+        {
+            let number = held.identity.number();
+            if self.of.settle(number) != number {
+                order::HELD
+                    .with(|held| order::violated("a wait on the signal of another lock", held));
+            }
+        }
     }
 
     pub fn notify_one(&self) {
-        self.0.notify_one();
+        self.condvar.notify_one();
     }
 
     pub fn notify_all(&self) {
-        self.0.notify_all();
+        self.condvar.notify_all();
     }
 
     #[track_caller]
     pub fn wait<'a, T>(&self, held: RankedGuard<'a, T>) -> RankedGuard<'a, T> {
-        let RankedGuard { guard, entered } = held;
-        entered.alone();
-        let guard = self.0.wait(guard).unwrap_or_else(PoisonError::into_inner);
-        RankedGuard { guard, entered }
+        self.check(&held);
+        let wait = |guard| {
+            let waited = self.condvar.wait(guard);
+            (waited.unwrap_or_else(PoisonError::into_inner), ())
+        };
+        held.lend(wait).0
     }
 
     #[track_caller]
@@ -356,28 +440,39 @@ impl Signal {
         held: RankedGuard<'a, T>,
         timeout: Duration,
     ) -> (RankedGuard<'a, T>, WaitTimeoutResult) {
-        let RankedGuard { guard, entered } = held;
-        entered.alone();
-        let waited = self.0.wait_timeout(guard, timeout);
-        let (guard, over) = waited.unwrap_or_else(PoisonError::into_inner);
-        (RankedGuard { guard, entered }, over)
+        self.check(&held);
+        held.lend(|guard| {
+            // real-time: whoever calls this has the reason.
+            let waited = self.condvar.wait_timeout(guard, timeout);
+            waited.unwrap_or_else(PoisonError::into_inner)
+        })
     }
 
-    /// Wait while `condition` holds, for `timeout` at most. It is asked with the lock held.
+    /// Wait while `condition` holds, for `timeout` at most. It is asked with the lock held. True if
+    /// it still holds, and the time is up.
+    ///
+    /// The method of the same name in the standard library comes back from the first wake if the
+    /// lock is poisoned, whatever the condition says.
     #[track_caller]
     pub fn wait_timeout_while<'a, T>(
         &self,
-        held: RankedGuard<'a, T>,
+        mut held: RankedGuard<'a, T>,
         timeout: Duration,
-        condition: impl FnMut(&mut T) -> bool,
-    ) -> (RankedGuard<'a, T>, WaitTimeoutResult) {
-        let RankedGuard { guard, entered } = held;
-        entered.alone();
-        let (guard, over) = self
-            .0
-            .wait_timeout_while(guard, timeout, condition)
-            .unwrap_or_else(PoisonError::into_inner);
-        (RankedGuard { guard, entered }, over)
+        mut condition: impl FnMut(&mut T) -> bool,
+    ) -> (RankedGuard<'a, T>, bool) {
+        self.check(&held);
+        // real-time: as above.
+        let start = Instant::now();
+        while condition(&mut held) {
+            // real-time: as above.
+            let left = timeout.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return (held, true);
+            }
+            // real-time: as above.
+            held = self.wait_timeout(held, left).0;
+        }
+        (held, false)
     }
 }
 
@@ -398,11 +493,6 @@ mod tests {
         .unwrap_err();
         assert!(lock.0.is_poisoned());
         lock
-    }
-
-    fn ranked(lock: Lock<u8>) -> OuterLock<u8> {
-        let rank = PhantomData;
-        Ranked { lock, rank }
     }
 
     #[test]
@@ -486,7 +576,7 @@ mod tests {
 
     /// What must not be done, each with what the message says of it.
     #[cfg(debug_assertions)]
-    const VIOLATIONS: [(&str, &str, fn()); 12] = [
+    const VIOLATIONS: [(&str, &str, fn()); 13] = [
         ("Outer of straumr-base", "Inner", || {
             let _inner = INNER.lock();
             drop(OUTER.lock());
@@ -515,6 +605,13 @@ mod tests {
         ("a wait", "Outer, Inner", || {
             let _outer = OUTER.lock();
             drop(Signal::new().wait_timeout(INNER.lock(), Duration::ZERO));
+        }),
+        // Also if they are of one class, and one after the other in the same place.
+        ("a wait on the signal of another lock", "Outer", || {
+            let signal = Signal::new();
+            for lock in [1, 2].map(OuterLock::new) {
+                drop(signal.wait_timeout(lock.lock(), Duration::ZERO));
+            }
         }),
         ("code of others", "Stranger", || {
             let _stranger = STRANGER.lock();
@@ -583,17 +680,38 @@ mod tests {
 
     #[test]
     fn a_wait_ends_as_well_after_a_panic() {
-        let signal = Signal::new();
-        for lock in [Lock::new(2), poisoned()].map(ranked) {
+        for lock in [Lock::new(2), poisoned()].map(OuterLock::of) {
+            let signal = Signal::new();
             let (value, over) = signal.wait_timeout(lock.lock(), Duration::ZERO);
             assert_eq!(*value, 2);
             assert!(over.timed_out());
             let (value, over) =
                 signal.wait_timeout_while(value, Duration::from_secs(60), |value| *value == 0);
             assert_eq!(*value, 2);
-            assert!(!over.timed_out());
+            assert!(!over);
+            // A wake does not end it while the condition holds. Nobody else gets the lock but in a wait.
+            let short = Duration::from_millis(100);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let mut value = lock.lock();
+                    *value = 3;
+                    signal.notify_all();
+                });
+                let mut value = value;
+                while *value != 3 {
+                    let start = Instant::now();
+                    let waited = signal.wait_timeout_while(value, short, |_| true);
+                    assert!(waited.1 && start.elapsed() >= short);
+                    value = waited.0;
+                }
+            });
+            // Both are the same ones wherever they are.
+            let moved = Box::new((signal, lock));
+            let (value, _) = moved.0.wait_timeout(moved.1.lock(), Duration::ZERO);
+            assert_eq!(*value, 3);
         }
-        let lock = ranked(poisoned());
+        let signal = Signal::new();
+        let lock = OuterLock::of(poisoned());
         std::thread::scope(|scope| {
             let mut value = lock.lock();
             scope.spawn(|| {

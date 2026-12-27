@@ -161,6 +161,8 @@ on invalid settings.
 - **Compression**: Automatic decoding (`Config::decode`, default `true`) handles
   complete responses with a single supported coding (`gzip`, `br`, `zstd`).
   The zstd decoder accepts windows up to 16 MiB and has no external dictionary.
+  Like the C decoder of the zstd project, it accepts some Huffman-coded literals
+  whose streams do not end exactly where RFC 8878 (4.2.2) requires.
   `HEAD`, `205`, partial responses, range requests, and stacked or unknown
   codings are passed through unchanged.
 - **Redirects and schemes**: Redirects default to `Redirect::Manual`.

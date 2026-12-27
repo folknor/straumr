@@ -6,116 +6,55 @@
 use std::{
     io::{self, Read, Write},
     pin::{Pin, pin},
+    sync::Arc,
     task::{Context, Poll, Waker},
+    time::Duration,
 };
 
-use straumr_fuzz_engine::{Marks, Seed};
+use futures_lite::{AsyncRead, AsyncWrite};
+use straumr_fuzz_engine::{
+    Marks, Seed,
+    wire::{End as Over, Wire},
+};
 use straumr_ws::{
-    Connection, Error, Message, WsError, blocking,
+    Clock, Connection, Error, Keepalive, Message, WsError, blocking,
     frame::{FrameHeader, Opcode},
     tokio as ws,
 };
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-#[derive(Clone)]
-struct Stream {
-    /// One byte for each call, round and round.
-    answers: Vec<u8>,
-    next: usize,
-    refused: [u8; 3],
-    input: Vec<u8>,
-    at: usize,
-    output: Vec<u8>,
-}
+use crate::line::{Line, Virtual};
 
-impl Stream {
-    /// `call` is which of the stream's operations asks. Each refuses at most
-    /// three times in a row, or nothing ever ends.
-    fn answer(&mut self, call: usize, size: usize) -> io::Result<usize> {
-        let byte = self.answers[self.next % self.answers.len()];
-        self.next += 1;
-        let kind = match byte {
-            0..=39 => io::ErrorKind::WouldBlock,
-            40..=59 => io::ErrorKind::Interrupted,
-            60..=159 => {
-                self.refused[call] = 0;
-                return Ok(size.min(1 + usize::from(byte % 16)));
-            }
-            _ => {
-                self.refused[call] = 0;
-                return Ok(size);
-            }
-        };
-        self.refused[call] = (self.refused[call] + 1) % 4;
-        if self.refused[call] == 0 {
-            return Ok(size);
+/// For the blocking driver, which hears of "not now" as an error and asks again.
+struct Direct(Line);
+
+impl Direct {
+    fn now<T>(
+        &mut self,
+        poll: impl FnOnce(Pin<&mut Line>, &mut Context<'_>) -> Poll<io::Result<T>>,
+    ) -> io::Result<T> {
+        match poll(
+            Pin::new(&mut self.0),
+            &mut Context::from_waker(Waker::noop()),
+        ) {
+            Poll::Ready(done) => done,
+            Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
         }
-        Err(kind.into())
     }
 }
 
-impl Read for Stream {
+impl Read for Direct {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.answer(0, buf.len().min(self.input.len() - self.at))?;
-        buf[..n].copy_from_slice(&self.input[self.at..self.at + n]);
-        self.at += n;
-        Ok(n)
+        self.now(|line, cx| line.poll_read(cx, buf))
     }
 }
 
-impl Write for Stream {
+impl Write for Direct {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let n = self.answer(1, bytes.len())?;
-        self.output.extend_from_slice(&bytes[..n]);
-        Ok(n)
+        self.now(|line, cx| line.poll_write(cx, bytes))
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.answer(2, 0).map(drop)
-    }
-}
-
-fn poll<T>(cx: &Context<'_>, result: io::Result<T>) -> Poll<io::Result<T>> {
-    match result {
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        }
-        result => Poll::Ready(result),
-    }
-}
-
-impl AsyncRead for Stream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let mut piece = [0; 512];
-        let size = buf.remaining().min(piece.len());
-        let result = self.read(&mut piece[..size]);
-        poll(cx, result.map(|n| buf.put_slice(&piece[..n])))
-    }
-}
-
-impl AsyncWrite for Stream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bytes: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let result = self.write(bytes);
-        poll(cx, result)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let result = self.flush();
-        poll(cx, result)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let result = self.flush();
-        poll(cx, result)
+        self.now(AsyncWrite::poll_flush)
     }
 }
 
@@ -156,17 +95,14 @@ fn frames(mut bytes: &[u8]) -> Frames {
     all
 }
 
-fn stream(data: &[u8]) -> Option<Stream> {
+/// The answers of the stream, and what comes over it at once.
+fn stream(data: &[u8]) -> Option<(Line, &[u8])> {
     let (&count, rest) = data.split_first()?;
     let (answers, input) = rest.split_at_checked(usize::from(count % 32) + 1)?;
-    Some(Stream {
-        answers: answers.to_vec(),
-        next: 0,
-        refused: [0; 3],
-        input: input.to_vec(),
-        at: 0,
-        output: Vec::new(),
-    })
+    let mut wire = Wire::new(answers);
+    wire.push(Duration::ZERO, input);
+    wire.end(Duration::ZERO, Over::Eof);
+    Some((Line::new(wire, Virtual::new(false), Duration::ZERO), input))
 }
 
 fn check(input: &[u8], messages: &[Message], end: End, output: &[u8], marks: &mut Marks) {
@@ -187,10 +123,12 @@ pub fn seeds() -> Vec<Seed> {
 }
 
 pub fn blocking(data: &[u8], marks: &mut Marks) {
-    let Some(stream) = stream(data) else { return };
-    dialled(stream.clone());
-    let input = stream.input.clone();
-    let mut ws = blocking::WebSocket::from_upgraded(stream, &[], Connection::server());
+    let Some((line, input)) = stream(data) else {
+        return;
+    };
+    dialled(stream(data).unwrap().0);
+    let direct = Direct(line.clone());
+    let mut ws = blocking::WebSocket::from_upgraded(direct, &[], Connection::server());
     let mut messages = Vec::new();
     let mut end = None;
     for _ in 0..200_000 {
@@ -199,7 +137,7 @@ pub fn blocking(data: &[u8], marks: &mut Marks) {
             Err(e) if e.is_timeout() => {}
             Err(Error::Closed) => {
                 drop(ws.flush());
-                return check(&input, &messages, end, &ws.into_inner().output, marks);
+                return check(input, &messages, end, &line.output(), marks);
             }
             Err(Error::Protocol(e)) => assert_eq!(end.replace(e), None),
             Err(e) => panic!("{e}"),
@@ -216,11 +154,12 @@ pub fn async_driver(data: &[u8], marks: &mut Marks) {
             .build()
             .unwrap();
     }
-    let Some(stream) = stream(data) else { return };
-    let input = stream.input.clone();
+    let Some((line, input)) = stream(data) else {
+        return;
+    };
     RUNTIME.with(|runtime| {
         let _guard = runtime.enter();
-        let mut ws = ws::WebSocket::from_upgraded(stream, &[], Connection::server());
+        let mut ws = ws::WebSocket::from_upgraded(line.clone(), &[], Connection::server());
         let mut cx = Context::from_waker(Waker::noop());
         let mut messages = Vec::new();
         let mut end = None;
@@ -232,7 +171,7 @@ pub fn async_driver(data: &[u8], marks: &mut Marks) {
                 Poll::Ready(Some(Err(Error::Protocol(e)))) => assert_eq!(end.replace(e), None),
                 Poll::Ready(Some(Err(e))) => panic!("{e}"),
                 Poll::Ready(None) => {
-                    return check(&input, &messages, end, &ws.into_inner().output, marks);
+                    return check(input, &messages, end, &line.output(), marks);
                 }
             }
         }
@@ -240,26 +179,31 @@ pub fn async_driver(data: &[u8], marks: &mut Marks) {
     });
 }
 
-/// Route through the real dialer without DNS or a socket. For the driver
-/// target the connector also takes the opening and supplies the fuzz stream.
+/// Route through the real dialer without DNS or a socket.
 struct Local {
     host: String,
-    stream: Option<Stream>,
+    line: Option<Line>,
+    /// The connector takes the opening, and only what comes behind goes over the line.
+    opens: bool,
 }
 
 impl straumr_ws::Connector for Local {
     fn connect(&self, target: straumr_http::Target) -> straumr_http::Connect<'_> {
         assert!(target.origin.dial_host().eq_ignore_ascii_case(&self.host));
-        let peer = Peer {
-            request: Vec::new(),
-            reply: io::Cursor::new(Vec::new()),
-            stream: self.stream.clone(),
-        };
+        let line = self.line.clone();
         Box::pin(async move {
-            Ok(straumr_http::Transport::origin(
-                peer,
-                target.preferred_protocol,
-            ))
+            let protocol = target.preferred_protocol;
+            Ok(match line {
+                Some(line) if !self.opens => straumr_http::Transport::origin(line, protocol),
+                line => straumr_http::Transport::origin(
+                    Peer {
+                        request: Vec::new(),
+                        reply: io::Cursor::new(Vec::new()),
+                        line,
+                    },
+                    protocol,
+                ),
+            })
         })
     }
 }
@@ -267,73 +211,94 @@ impl straumr_ws::Connector for Local {
 struct Peer {
     request: Vec<u8>,
     reply: io::Cursor<Vec<u8>>,
-    stream: Option<Stream>,
+    line: Option<Line>,
 }
 
-impl futures_lite::AsyncRead for Peer {
+impl Peer {
+    /// The line, once the opening is through.
+    fn line(&mut self) -> Option<Pin<&mut Line>> {
+        let reply = self.reply.get_ref();
+        let through = !reply.is_empty() && self.reply.position() == reply.len() as u64;
+        self.line.as_mut().filter(|_| through).map(Pin::new)
+    }
+}
+
+impl AsyncRead for Peer {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
-        if self.reply.position() < self.reply.get_ref().len() as u64 {
-            return Poll::Ready(self.reply.read(buf));
-        }
-        match &mut self.stream {
-            Some(stream) => poll(cx, stream.read(buf)),
-            None => Poll::Ready(Ok(0)),
+        match self.line() {
+            Some(line) => line.poll_read(cx, buf),
+            None => Poll::Ready(self.reply.read(buf)),
         }
     }
 }
 
-impl futures_lite::AsyncWrite for Peer {
+impl AsyncWrite for Peer {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.reply.get_ref().is_empty() {
-            self.request.extend_from_slice(bytes);
-            if let Ok(Some(accepted)) = straumr_ws::accept(&self.request) {
-                self.reply = io::Cursor::new(accepted.response);
-            }
-            return Poll::Ready(Ok(bytes.len()));
+        if let Some(line) = self.line() {
+            return line.poll_write(cx, bytes);
         }
-        match &mut self.stream {
-            Some(stream) => poll(cx, stream.write(bytes)),
-            None => Poll::Ready(Ok(bytes.len())),
+        self.request.extend_from_slice(bytes);
+        if let Ok(Some(accepted)) = straumr_ws::accept(&self.request) {
+            self.reply = io::Cursor::new(accepted.response);
         }
+        Poll::Ready(Ok(bytes.len()))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &mut self.stream {
-            Some(stream) => poll(cx, stream.flush()),
-            None => Poll::Ready(Ok(())),
-        }
+        self.line()
+            .map_or(Poll::Ready(Ok(())), |line| line.poll_flush(cx))
     }
 
-    fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.line()
+            .map_or(Poll::Ready(Ok(())), |line| line.poll_close(cx))
     }
 }
 
-fn local(host: &str, stream: Option<Stream>) -> straumr_ws::Dialer {
+fn local(host: &str, line: Option<Line>, opens: bool) -> straumr_ws::Dialer {
     straumr_ws::Dialer::new()
         .with_entropy(straumr_ws::straumr_crypto::rng::entropy_source(|bytes| {
             bytes.fill(0);
             Ok(())
         }))
-        .with_connector(std::sync::Arc::new(Local {
+        .with_connector(Arc::new(Local {
             host: host.to_owned(),
-            stream,
+            line,
+            opens,
         }))
+}
+
+/// To [`URL`], with a nonce and masks of zeros.
+pub fn dialer(line: Line, opens: bool, clock: Arc<dyn Clock>) -> straumr_ws::Dialer {
+    local("peer.invalid", Some(line), opens).with_clock(clock)
+}
+
+pub const URL: &str = "ws://peer.invalid/";
+
+/// A connection of the blocking dialer. The first call of `line` comes behind the opening.
+pub fn open(
+    line: Line,
+    clock: Arc<dyn Clock>,
+    keepalive: Keepalive,
+) -> blocking::WebSocket<blocking::Stream> {
+    let handshake = straumr_ws::ClientHandshake::template().with_keepalive(keepalive);
+    let opened = blocking::dial(URL, &handshake, &dialer(line, true, clock));
+    opened.unwrap().0
 }
 
 pub fn route(url: &str) {
     // With `dial` enabled, parsing already builds the connector origin.
     // Even a name like `xn--a` must fail here, never first at dial time.
     let parsed = straumr_ws::WsUrl::parse(url).unwrap();
-    let dialer = local(parsed.host(), None);
+    let dialer = local(parsed.host(), None, true);
     let result = blocking::dial(url, &straumr_ws::ClientHandshake::template(), &dialer);
     if let Err(straumr_ws::DialError::Url(error)) = result {
         panic!("{url} parsed before: {error}");
@@ -357,17 +322,11 @@ pub fn refused(url: &str) {
     );
 }
 
-fn dialled(stream: Stream) {
-    let (mut ws, _) = blocking::dial(
-        "ws://peer.invalid/",
-        &straumr_ws::ClientHandshake::template(),
-        &local("peer.invalid", Some(stream)),
-    )
-    .unwrap();
-    ws.get_mut()
-        .set_read_timeout(Some(std::time::Duration::ZERO));
-    ws.get_mut()
-        .set_write_timeout(Some(std::time::Duration::ZERO));
+fn dialled(line: Line) {
+    let clock = Virtual::new(false);
+    let mut ws = open(line, clock, Keepalive::new());
+    ws.get_mut().set_read_timeout(Some(Duration::ZERO));
+    ws.get_mut().set_write_timeout(Some(Duration::ZERO));
     for _ in 0..128 {
         match ws.read() {
             Ok(_) => {}

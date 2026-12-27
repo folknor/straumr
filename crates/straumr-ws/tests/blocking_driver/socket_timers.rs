@@ -141,22 +141,16 @@ fn test_blocking_write_timeout_ends_a_send() {
 /// The Pong of a read finds no room, nor does anything else.
 #[test]
 fn test_blocking_write_timeout_covers_what_a_read_sends() {
-    let (mut near, mut far) = unlimited();
-    // The system can find more room a little later, so each write waits for some.
-    near.set_write_timeout(Some(TICK));
-    for block in [&[0; 1 << 16][..], &[0]] {
-        let full = loop {
-            if let Err(error) = near.write(block) {
-                break error;
-            }
-        };
-        assert_eq!(full.kind(), io::ErrorKind::WouldBlock);
-    }
-    near.set_write_timeout(None);
-    far.write_all(&client_frame(9, true, &[1; 100])).unwrap();
+    let (near, mut far) = unlimited();
+    let ping = client_frame(9, true, &[1; 100]);
+    far.write_all(&ping).unwrap();
+    // Only then: what the peer sends can bring this side room.
+    straumr_test_support::arrived("the Ping", near.get_ref(), |data| data == ping);
+    straumr_test_support::fill(near.get_ref());
     guarded(near, |near| {
         let conn = Connection::server().with_write_timeout(TICK * 2);
         let mut ws = WebSocket::from_upgraded(near, &[], conn);
+        let begun = Instant::now();
         let error = loop {
             match ws.read() {
                 Ok(message) => assert!(matches!(message, Message::Ping(_))),
@@ -165,7 +159,15 @@ fn test_blocking_write_timeout_covers_what_a_read_sends() {
         };
         assert!(
             matches!(error, Error::Protocol(WsError::WriteTimeout)),
-            "{error:?}"
+            "{error:?}, {:?}",
+            ws.connection().stats()
+        );
+        assert!(begun.elapsed() >= TICK * 2);
+        let stats = ws.connection().stats();
+        assert_eq!(
+            (stats.pings_in, stats.bytes_out),
+            (1, 0),
+            "the Pong found room"
         );
     });
 }

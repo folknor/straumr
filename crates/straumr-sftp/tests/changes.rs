@@ -58,7 +58,7 @@ fn run<T>(future: impl Future<Output = T>) -> T {
         .build()
         .unwrap()
         .block_on(async {
-            tokio::time::timeout(straumr_test_support::patience(), future)
+            straumr_test_support::woken_within(straumr_test_support::patience(), future)
                 .await
                 .expect("the test hangs")
         })

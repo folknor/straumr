@@ -3,7 +3,6 @@ use crate::StopSource;
 use {
     crate::clock::{hand, system},
     straumr_test_support::AskedClock,
-    tokio::time::timeout,
 };
 
 /// Every field is named, so that a new one does not compile until somebody has decided whether
@@ -258,11 +257,11 @@ async fn a_reply_that_waits_for_its_end_is_not_over() {
         let waits_for_its_end = async {
             tokio::select! {
                 biased;
-                _ = serving => panic!("it is over"),
+                _ = straumr_test_support::when_woken(serving) => panic!("it is over"),
                 () = ends.notified() => {}
             }
         };
-        timeout(straumr_test_support::patience(), waits_for_its_end)
+        straumr_test_support::woken_within(straumr_test_support::patience(), waits_for_its_end)
             .await
             .unwrap();
         assert_eq!(phase, expected);
@@ -340,10 +339,11 @@ async fn a_source_that_is_gone_is_no_stop() {
             peer.read_to_end(&mut response).await.unwrap();
             response
         };
-        let both = async { tokio::join!(served, client) };
-        let (served, response) = timeout(straumr_test_support::patience(), both)
-            .await
-            .expect("it goes on");
+        let both = async { straumr_test_support::join_woken!(served, client) };
+        let (served, response) =
+            straumr_test_support::woken_within(straumr_test_support::patience(), both)
+                .await
+                .expect("it goes on");
         assert!(served.unwrap().is_none());
         if stop {
             assert!(response.is_empty());
@@ -411,7 +411,7 @@ async fn web_driver_cancelling_the_listener_signals_its_workers() {
     peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
         .await
         .unwrap();
-    let info = timeout(straumr_test_support::patience(), rx.recv())
+    let info = straumr_test_support::woken_within(straumr_test_support::patience(), rx.recv())
         .await
         .unwrap()
         .unwrap();
@@ -737,7 +737,7 @@ async fn an_interruption_is_no_error_to_http2() {
         assert_eq!(read.unwrap(), 1);
     };
     // Whoever is interrupted is polled again without anybody else's doing.
-    timeout(straumr_test_support::patience(), calls)
+    straumr_test_support::woken_within(straumr_test_support::patience(), calls)
         .await
         .unwrap();
 }
@@ -831,7 +831,7 @@ async fn a_server_says_that_it_has_drained_once_it_has_ended_everything() {
                 tokio::task::yield_now().await;
             }
         };
-        timeout(straumr_test_support::patience(), run)
+        straumr_test_support::woken_within(straumr_test_support::patience(), run)
             .await
             .unwrap();
         drop(serving);
@@ -845,7 +845,7 @@ async fn a_server_says_that_it_has_drained_once_it_has_ended_everything() {
                 }
             }
         };
-        timeout(straumr_test_support::patience(), rest)
+        straumr_test_support::woken_within(straumr_test_support::patience(), rest)
             .await
             .unwrap();
         let told: Vec<_> = told
@@ -942,14 +942,14 @@ async fn what_the_application_gave_a_server_is_dropped_in_time() {
             let _bomb = &bomb;
             async { Ok::<_, io::Error>(socket) }
         }));
-        timeout(straumr_test_support::patience(), is_ready)
+        straumr_test_support::woken_within(straumr_test_support::patience(), is_ready)
             .await
             .unwrap()
             .unwrap();
         if cancelled {
             serving.abort();
         }
-        let ended = timeout(straumr_test_support::patience(), serving);
+        let ended = straumr_test_support::woken_within(straumr_test_support::patience(), serving);
         assert!(ended.await.unwrap().is_err());
         assert!(seen.load(Ordering::Relaxed) && hook_saw.load(Ordering::Relaxed));
         let told: Vec<_> = events.try_iter().collect();

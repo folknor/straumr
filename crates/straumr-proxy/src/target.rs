@@ -153,7 +153,8 @@ impl Target {
         };
         self.shown_as(scheme, transport.default_port())
     }
-    /// Whether a PAC script sees more of the URL than its origin.
+    /// Whether the engine of a PAC script is given more of the URL than its origin. CFNetwork shows
+    /// the script no more than that all the same.
     #[cfg(any(
         test,
         windows,

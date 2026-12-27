@@ -398,6 +398,7 @@ async fn wait_for_signer(
         None => {
             // real-time: the signer is a device, and this is how often to ask it.
             let next = SystemClock.now() + backoff.pause();
+            // real-time: as above.
             SystemClock.sleep_until(next).await;
             Ok(())
         }

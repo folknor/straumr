@@ -101,10 +101,10 @@ fn a_listener_that_sleeps_hears_that_the_drain_time_has_ended() {
     let listener = stop.clone();
     let (tx, told) = mpsc::channel();
     let _listens = std::thread::spawn(move || {
-        let mut sleeper = Sleeper::new(&listener, listener.0.clock());
+        let mut sleeper = listener.sleeper(listener.0.clock());
         let first = std::cell::Cell::new(true);
         // The lock is free again only once it sleeps.
-        sleeper.sleep(Deadline::NEVER, None, |_| {
+        let _late = sleeper.sleep(Deadline::NEVER, None, |_| {
             if first.take() {
                 tx.send(None).unwrap();
                 return true;

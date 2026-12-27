@@ -528,41 +528,6 @@ fn wake_pair() -> io::Result<(std::net::TcpStream, std::net::TcpStream)> {
     Ok((reader, writer))
 }
 
-/// Fill a socket whose peer reads nothing, until its system takes no more
-/// either, not even one byte: macOS refuses a large write while there is still
-/// room for a small one.
-#[cfg(all(test, feature = "web"))]
-pub(crate) fn fill(mut socket: &TcpStream) {
-    use std::{io::Write, time::Instant};
-    let full = |error: &io::Error| error.kind() == io::ErrorKind::WouldBlock;
-    let start = Instant::now();
-    let mut quiet = start;
-    loop {
-        assert!(
-            start.elapsed() < straumr_test_support::patience(),
-            "it never fills"
-        );
-        let written = match socket.write(&[0; 1 << 16]) {
-            Err(error) if full(&error) => socket.write(&[0]),
-            result => result,
-        };
-        match written {
-            // Only a refusal ends it, however late that comes.
-            Err(error) if full(&error) => {
-                if quiet.elapsed() >= SAMPLE * 3 {
-                    return;
-                }
-                // real-time: the system hands on bytes by its own, and has to refuse for a while.
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            result => {
-                assert!(result.unwrap() > 0);
-                quiet = Instant::now();
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

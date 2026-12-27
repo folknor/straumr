@@ -103,6 +103,10 @@ fn peer(
     (url, roots, der, task)
 }
 
+fn port(url: &str) -> u16 {
+    url.rsplit_once(':').unwrap().1.parse().unwrap()
+}
+
 fn header<'a>(head: &'a str, name: &str) -> &'a str {
     head.lines()
         .filter_map(|line| line.split_once(':'))
@@ -896,10 +900,9 @@ fn ureq_reports_a_retry_on_another_port() {
     let response = agent(config().build(), tls).get(&url).call().unwrap();
     assert_eq!(response.status(), 200);
     task.join().unwrap();
-    let port = url.rsplit_once(':').unwrap().1.parse().unwrap();
     assert_eq!(
         *seen.lock().unwrap(),
-        [("localhost".to_owned(), port, NamedGroup::X25519, true)]
+        [("localhost".to_owned(), port(&url), NamedGroup::X25519, true)]
     );
 }
 

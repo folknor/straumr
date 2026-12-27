@@ -181,11 +181,11 @@ fn a_body_given_up_elsewhere_is_no_longer_waited_for() {
                     let read = futures_lite::AsyncReadExt::read(&mut body, &mut buf);
                     // By then a thread waits at the socket for it. The answer is the same if not.
                     // real-time: nothing tells when one does.
-                    assert!(timeout(SHORT, read).await.is_err());
+                    assert!(tokio::time::timeout(SHORT, read).await.is_err());
                     drop(body);
                     // Past the time for an upload, which a thread would spend at the socket.
                     // real-time: nothing tells that none does.
-                    sleep(SHORT * 6).await;
+                    tokio::time::sleep(SHORT * 6).await;
                 });
                 async {
                     task.await.unwrap();
@@ -347,13 +347,13 @@ async fn an_upload_ends_with_the_app_it_was_given_to_on_tokio() {
         done.map(drop)
     });
     let mut out = [0; 17];
-    timeout(patience(), peer.read_exact(&mut out))
+    woken_within(patience(), peer.read_exact(&mut out))
         .await
         .expect("nobody wakes the reader")
         .unwrap();
     assert_eq!(&out, b"HTTP/1.1 200 OK\r\n");
     drop(peer);
-    timeout(patience(), serving)
+    woken_within(patience(), serving)
         .await
         .unwrap()
         .unwrap()

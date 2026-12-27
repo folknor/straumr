@@ -120,6 +120,7 @@ impl<S: Read + Write> TlsStream<S> {
             let signer = match signer {
                 SignerWait::Descriptor(readiness) => readiness.wait(),
                 SignerWait::Pause(length) => {
+                    // real-time: the signer is a device, and this is how often to ask it.
                     std::thread::sleep(*length);
                     Ok(())
                 }

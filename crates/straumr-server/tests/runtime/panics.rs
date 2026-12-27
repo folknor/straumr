@@ -177,11 +177,11 @@ async fn a_panic_whose_payload_panics_ends_only_its_connection() {
         peer.write_all(request).await.unwrap();
         let mut out = Vec::new();
         // Closed with nothing said, or reset.
-        let read = timeout(patience(), peer.read_to_end(&mut out))
+        let read = woken_within(patience(), peer.read_to_end(&mut out))
             .await
             .unwrap();
         assert!(read.is_err() || out.is_empty() || request == SWITCH);
-        timeout(patience(), async {
+        woken_within(patience(), async {
             while TASKS.load(SeqCst) < tasks {
                 tokio::task::yield_now().await;
             }
@@ -192,7 +192,11 @@ async fn a_panic_whose_payload_panics_ends_only_its_connection() {
     }
     assert!(panics(LISTENER).len() >= before + 2);
     stop.send(()).unwrap();
-    timeout(patience(), task).await.unwrap().unwrap().unwrap();
+    woken_within(patience(), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 /// The connection ends while a worker runs a body, one that should be empty or
@@ -237,7 +241,10 @@ async fn late_panic(listener: usize, len: Option<u64>) {
                 .await;
         done.map(drop)
     });
-    timeout(patience(), running.recv()).await.unwrap().unwrap();
+    woken_within(patience(), running.recv())
+        .await
+        .unwrap()
+        .unwrap();
     serving.abort();
     assert!(serving.await.unwrap_err().is_cancelled());
     assert_eq!(panics(listener), []);
@@ -264,7 +271,7 @@ async fn handler_panic_reports_connection_identity() {
     let mut conn = TcpStream::connect(addr).await.unwrap();
     conn.write_all(GET).await.unwrap();
     let mut response = Vec::new();
-    timeout(support::PROMPT, conn.read_to_end(&mut response))
+    woken_within(support::PROMPT, conn.read_to_end(&mut response))
         .await
         .unwrap()
         .unwrap();

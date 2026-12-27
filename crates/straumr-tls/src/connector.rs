@@ -114,14 +114,20 @@ impl TlsConnector {
     ///
     /// ureq looks for a proxy in the environment, and with its `win-system-proxy` in the
     /// settings of Windows, unless the configuration is built with one or with `proxy(None)`
-    /// for none. HTTP and HTTPS proxies are asked for a tunnel with
-    /// `CONNECT`, also for an `http` URL, and SOCKS proxies work too. TLS to an HTTPS proxy
-    /// is that of this connector, and so has to satisfy the same [`ClientConfig`].
+    /// for none. SOCKS proxies work too. TLS to an HTTPS proxy is that of this connector, and so
+    /// has to satisfy the same [`ClientConfig`].
+    ///
+    /// An HTTP or HTTPS proxy is asked for a tunnel with `CONNECT` for an `https` URL. A request
+    /// for an `http` URL is forwarded: the proxy gets it with the full URL, and a refusal such as
+    /// 403 or 407 is an ordinary response, of which ureq makes `ureq::Error::StatusCode` unless
+    /// told otherwise. For a tunnel there as well, give the configuration a proxy that was built
+    /// with `force_tunnel(true)` of `ureq::ProxyBuilder`.
     ///
     /// ureq reads the variables by a rule of its own, and nothing here changes that. It uses
     /// `HTTP_PROXY` under CGI too, where whoever sends a request can choose it with a `Proxy`
-    /// header, and if it can read none of the values it goes to the server directly. Where that
-    /// matters, give the configuration a proxy that you made yourself, or `proxy(None)`.
+    /// header, and it passes over a value that it cannot read, so it can go to the server
+    /// directly. Where that matters, give the configuration a proxy that you made yourself, or
+    /// `proxy(None)`.
     /// [Proxy discovery](https://github.com/folknor/straumr/blob/main/docs/proxy-discovery.md#ureq-reads-the-variables-by-its-own-rule)
     /// compares this rule with that of straumr-proxy.
     ///

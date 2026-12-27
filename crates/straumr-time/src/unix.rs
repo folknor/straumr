@@ -245,15 +245,17 @@ mod tests {
         let (mut near, n) = timeout(PATIENCE, write).await.unwrap().unwrap();
         assert!(n > 0);
         sent += n;
-        let rest = vec![3; 1 << 20];
-        let write = async {
-            near.write_all(&rest).await.unwrap();
+        const REST: usize = 1 << 20;
+        // In a task of its own, or the reader's wakes would poll it too.
+        let write = tokio::spawn(async move {
+            near.write_all(&vec![3; REST]).await.unwrap();
             near.shutdown().await.unwrap();
-        };
+        });
         let mut all = Vec::new();
-        let both = async { tokio::join!(write, far.read_to_end(&mut all)).1 };
-        timeout(PATIENCE, both).await.unwrap().unwrap();
-        assert_eq!(first + all.len(), sent + rest.len());
+        let read = timeout(PATIENCE, far.read_to_end(&mut all)).await;
+        read.expect("nobody wakes the write").unwrap();
+        write.await.unwrap();
+        assert_eq!(first + all.len(), sent + REST);
         let (old, new) = all.split_at(sent - n - first);
         assert!(old.iter().all(|b| *b == 1));
         assert_eq!(new[..n], b"ab"[..n]);

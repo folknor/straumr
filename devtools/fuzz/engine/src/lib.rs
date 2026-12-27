@@ -27,6 +27,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod wire;
+
 /// Maximum byte length produced by mutation.
 pub const MAX_INPUT: usize = 4096;
 /// A target taking longer than this fails the run.

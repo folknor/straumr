@@ -15,7 +15,7 @@ async fn rejects_undeliverable_handoffs_before_switching() {
     let mut peer = TcpStream::connect(addr).await.unwrap();
     peer.write_all(SWITCH).await.unwrap();
     let mut out = Vec::new();
-    timeout(support::PROMPT, peer.read_to_end(&mut out))
+    woken_within(support::PROMPT, peer.read_to_end(&mut out))
         .await
         .unwrap()
         .unwrap();
@@ -179,7 +179,7 @@ async fn a_route_says_who_takes_its_connection_on_every_listener() {
         let wire = format!("{}\r\nab", UPGRADE.replace("/up", &format!("/{name}")));
         peer.write_all(wire.as_bytes()).await.unwrap();
         let mut out = String::new();
-        let read = timeout(patience(), peer.read_to_string(&mut out)).await;
+        let read = woken_within(patience(), peer.read_to_string(&mut out)).await;
         read.unwrap().unwrap();
         assert!(out.starts_with("HTTP/1.1 101 "), "{out}");
         assert!(out.ends_with(&format!("\r\n\r\n{name}")), "{out}");
@@ -290,11 +290,11 @@ async fn what_a_takeover_holds_is_dropped_if_it_never_comes_about() {
         let mut peer = TcpStream::connect(addr).await.unwrap();
         peer.write_all(wire.as_bytes()).await.unwrap();
         let mut head = [0; 12];
-        let read = timeout(patience(), peer.read_exact(&mut head)).await;
+        let read = woken_within(patience(), peer.read_exact(&mut head)).await;
         read.unwrap().unwrap();
         assert_eq!(head, status.as_bytes(), "{case}");
         if case == "cut off" {
-            timeout(patience(), async {
+            woken_within(patience(), async {
                 while told.try_recv() != Ok("called") {
                     tokio::task::yield_now().await;
                 }
@@ -303,7 +303,7 @@ async fn what_a_takeover_holds_is_dropped_if_it_never_comes_about() {
             .unwrap();
         }
         stop.send(()).unwrap();
-        timeout(patience(), serving)
+        woken_within(patience(), serving)
             .await
             .unwrap()
             .unwrap()

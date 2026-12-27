@@ -439,7 +439,7 @@ fn only_a_script_makes_the_route_depend_on_the_path() {
     ] {
         let ask = |url| resolver.path_dependent(&url::Url::parse(url).unwrap());
         let script = script && Engine::AVAILABLE;
-        // A script is shown the path of these two.
+        // An engine is given the path of these two.
         assert_eq!(ask("HTTP://far.x/a"), script, "{case}");
         assert_eq!(ask("ws://far.x/a"), script, "{case}");
         for url in ["http://near.x/a", "http://localhost/a", "http://[::1]/a"] {

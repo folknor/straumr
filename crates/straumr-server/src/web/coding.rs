@@ -15,29 +15,71 @@ fn quality(s: &str) -> Option<u16> {
 }
 use straumr_http_core::ContentCoding;
 
+/// The order for a client that has no `Accept-Encoding`. It accepts any coding (RFC 9110 section
+/// 12.5.3), but it may not know that, so the plain form comes first, and then the
+/// coding that the most clients can read.
+const UNASKED: [ContentCoding; ContentCoding::ALL.len()] = [
+    ContentCoding::Identity,
+    ContentCoding::Gzip,
+    ContentCoding::Br,
+    ContentCoding::Zstd,
+];
+
 /// What a request accepts, kept without its head.
 #[derive(Clone, Copy)]
-pub(super) struct Preferences([u16; ContentCoding::ALL.len()]);
+pub(super) enum Preferences {
+    /// It has no such field. An empty one is something else: it asks for no coding.
+    Unasked,
+    Weights([u16; ContentCoding::ALL.len()]),
+}
 impl Preferences {
     pub fn of(h: &RequestHead<'_>) -> Self {
-        Self(weights(h))
+        // The list has no empty elements, so it does not tell an empty field from none.
+        if h.header_all("accept-encoding").next().is_none() {
+            return Self::Unasked;
+        }
+        Self::Weights(weights(h))
     }
     #[cfg(feature = "compression")]
     pub fn accept(self, coding: ContentCoding) -> bool {
-        self.0[coding as usize] != 0
+        match self {
+            Self::Unasked => true,
+            Self::Weights(weights) => weights[coding as usize] != 0,
+        }
     }
     pub fn ranked(self) -> impl Iterator<Item = ContentCoding> {
-        let mut choices = ContentCoding::ALL.map(|c| (self.0[c as usize], c));
-        choices.sort_by_key(|(q, _)| std::cmp::Reverse(*q));
-        choices
-            .into_iter()
-            .filter_map(|(q, c)| (q != 0).then_some(c))
+        let choices = match self {
+            Self::Unasked => UNASKED.map(Some),
+            Self::Weights(weights) => {
+                let mut choices = ContentCoding::ALL.map(|c| (weights[c as usize], c));
+                choices.sort_by_key(|(q, _)| std::cmp::Reverse(*q));
+                choices.map(|(q, c)| (q != 0).then_some(c))
+            }
+        };
+        choices.into_iter().flatten()
     }
 }
 
-/// Equal weights favor zstd, br, gzip, then identity.
-/// Walk acceptable choices in preference order so disk variants can
-/// be checked lazily, including their freshness.
+/// The codings that a client accepts, the one to send first. Take the first that you have, and
+/// identity is one of those whenever you have the plain form. That a coding is in the list
+/// does not say that the client wants it, or that it can read it.
+///
+/// Equal weights favor zstd, br, gzip, then identity. A request without `Accept-Encoding`
+/// accepts everything, and gets identity, gzip, br, zstd: what is stored only compressed is
+/// sent as it is, and all else plain. An empty field accepts identity alone.
+///
+/// ```
+/// use straumr_http_core::ContentCoding;
+/// use straumr_server::web::coding::ranked;
+/// # use straumr_http_core::{ServerConn, ServerEvent};
+/// # let mut conn = ServerConn::new();
+/// # conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+/// # let Ok(ServerEvent::Request(head)) = conn.poll() else { panic!("a request") };
+/// // The request has no such field, and this is there as gzip and br only.
+/// let stored = [ContentCoding::Br, ContentCoding::Gzip];
+/// let sent = ranked(&head).find(|coding| stored.contains(coding));
+/// assert_eq!(sent, Some(ContentCoding::Gzip));
+/// ```
 pub fn ranked(h: &RequestHead<'_>) -> impl Iterator<Item = ContentCoding> + use<> {
     Preferences::of(h).ranked()
 }

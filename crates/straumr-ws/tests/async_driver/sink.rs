@@ -10,7 +10,7 @@ async fn test_async_cancelled_send_is_sent_once() {
         assert!(once(send.as_mut()).await.is_pending());
     }
     let mut got = vec![0; 102];
-    let (flushed, read) = tokio::join!(ws.flush(), peer.read_exact(&mut got));
+    let (flushed, read) = join_woken!(ws.flush(), peer.read_exact(&mut got));
     flushed.unwrap();
     let _ = read.unwrap();
     assert_eq!(got, server_frame(0x1, true, &[b'y'; 100]));
@@ -28,7 +28,7 @@ async fn test_async_cancelled_feed_queues_nothing() {
         assert!(once(pin!(ws.feed(never))).await.is_pending());
     }
     let mut all = vec![0; 70_010];
-    let (flushed, _) = tokio::join!(ws.flush(), peer.read_exact(&mut all));
+    let (flushed, _) = join_woken!(ws.flush(), peer.read_exact(&mut all));
     flushed.unwrap();
     assert_eq!(ws.connection().buffered_output(), 0);
     assert_eq!(ws.connection().stats().messages_out, 1);

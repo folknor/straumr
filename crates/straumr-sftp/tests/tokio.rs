@@ -173,7 +173,8 @@ fn chunks_are_sent_while_the_source_waits() {
         })
         .await;
         let upload = sftp.upload(common::remote("/a"), InStep(arrived, 5));
-        let sent = tokio::time::timeout(straumr_test_support::patience(), upload).await;
+        let sent =
+            straumr_test_support::woken_within(straumr_test_support::patience(), upload).await;
         assert_eq!(sent.unwrap().unwrap(), 5 * 32 * 1024);
     });
 }
@@ -231,7 +232,8 @@ fn a_lost_connection_ends_an_upload_that_waits_for_its_source() {
         // One chunk and a bit, then silence. The server hangs up on the chunk.
         writer.write_all(&pattern(40_000)).await.unwrap();
         let upload = sftp.upload(common::remote("/a"), source);
-        let result = tokio::time::timeout(straumr_test_support::patience(), upload).await;
+        let result =
+            straumr_test_support::woken_within(straumr_test_support::patience(), upload).await;
         assert!(matches!(result.unwrap(), Err(Error::Closed(_))));
     });
 }

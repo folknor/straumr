@@ -158,6 +158,7 @@ async fn settled<T>(mut ask: impl FnMut() -> Option<T>) -> T {
             clippy::disallowed_methods,
             reason = "Child exit polling follows runtime time even with a custom session clock."
         )]
+        // real-time: how often to ask goes by the runtime, and no clock of a session tells of the end.
         let mut pause = pin!(::tokio::time::sleep(backoff.next()));
         poll_fn(|cx| {
             #[cfg(unix)]

@@ -202,13 +202,18 @@ program that uses both can get two answers:
 
 - It keeps one proxy for every target, whatever the scheme: the first that it can read of
   `ALL_PROXY`, `HTTPS_PROXY` and `HTTP_PROXY`.
-- A value that it cannot read is skipped. If no other variable has a proxy, the
-  request goes to the server directly.
+- A value that it cannot read is skipped, as if it were not set. If no other variable has a
+  proxy, the request can go to the server directly.
 - `HTTP_PROXY` counts under CGI too, where the client that sent the request chooses it with a
   `Proxy` header.
 - Loopback targets go through the proxy as well, unless `NO_PROXY` names them.
-- `NO_PROXY` is split at commas only, and spaces stay part of an entry. A name matches exactly, a
-  leading `.` or `*.` covers subdomains only, and there are no ports or address ranges.
+- `NO_PROXY` is split at commas only, and spaces around an entry do not count. A name matches
+  that host alone, a leading `.` or `*.` covers subdomains only, and there are no ports or address
+  ranges.
+
+They also ask different things of an HTTP or HTTPS proxy. `ureq` forwards requests for `http`
+URLs, unless the proxy was built with `force_tunnel(true)`, and `HttpConnector` of
+`straumr-proxy` [asks for a tunnel](#tunnels-http-forwarding-and-failover) unless it is told to forward.
 
 In a program that can run under CGI, or where a request must not go around the proxy, do not leave
 the choice to `ureq`: give its configuration a proxy that you made yourself, or `.proxy(None)`
@@ -235,7 +240,8 @@ built with `win-system-proxy`.
 | `ALL_PROXY=http://one.test:8080`, `NO_PROXY=.example.com` | `https://example.com` | direct | `http://one.test:8080` |
 | `ALL_PROXY=http://one.test:8080`, `NO_PROXY=example.com:443` | `https://example.com` | direct | `http://one.test:8080` |
 | `ALL_PROXY=http://one.test:8080`, `NO_PROXY=10.0.0.0/8` | `https://10.1.2.3` | direct | `http://one.test:8080` |
-| `ALL_PROXY=http://one.test:8080`, `NO_PROXY=other.test, example.com` | `https://example.com` | direct | `http://one.test:8080` |
+| `ALL_PROXY=http://one.test:8080`, `NO_PROXY=other.test, example.com` | `https://example.com` | direct | direct |
+| `ALL_PROXY=http://one.test:8080`, `NO_PROXY=other.test example.com` | `https://example.com` | direct | `http://one.test:8080` |
 | `ALL_PROXY=http://one.test:8080`, `NO_PROXY=other.test` | `https://example.com` | `http://one.test:8080` | `http://one.test:8080` |
 | `ALL_PROXY=socks://one.test:1080` | `https://example.com` | `socks4://one.test:1080` | `socks5://one.test:1080` |
 
@@ -502,7 +508,8 @@ networks.
 
 Scripts never receive userinfo, query strings, or fragments. For secure schemes
 (`https`, `wss`) and non-web schemes, scripts receive only the origin
-(`scheme://host[:port]/`); plain `http` and `ws` include the path.
+(`scheme://host[:port]/`); plain `http` and `ws` include the path. On macOS CFNetwork leaves the path
+out there too, so a script sees no more than the origin of any URL and cannot choose by path.
 
 `FindProxyForURL` returns a semicolon-separated list of `DIRECT`, `PROXY`,
 `HTTP`, `HTTPS`, `SOCKS` / `SOCKS4` (`socks4`), and `SOCKS5` (`socks5h`)
@@ -801,8 +808,9 @@ under its refresh policy; an open one keeps the route it was opened on, also
 after the system settings change.
 
 A connection can be reused for any path of its origin, unless a PAC script could
-tell the paths apart. Only plain `http://` URLs show a script their path. Their
-connections are reused only for the same path if the resolver:
+tell the paths apart. Only for plain `http://` URLs is an engine given the path. Their
+connections are reused only for the same path, also on macOS, where CFNetwork does not show it to the
+script, if the resolver:
 
 - was made with `Resolver::pac_url` or `Resolver::pac_script`, or
 - follows the system, and the target is not bypassed by `NO_PROXY` or as

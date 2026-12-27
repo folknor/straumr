@@ -101,6 +101,9 @@ pub struct Asset {
     pub encoding: ContentCoding,
     pub etag: &'static str,
 }
+/// Serves the variant that the client likes best, by [`ranked`]. If it accepts none
+/// of them, that is a 406. A client that sends no `Accept-Encoding` gets the identity variant,
+/// or if there is none a compressed one, with gzip before br and zstd.
 pub fn embedded(h: &RequestHead<'_>, mime: &str, variants: &[Asset]) -> Reply {
     if let Some(reply) = method_refusal(h) {
         return reply;

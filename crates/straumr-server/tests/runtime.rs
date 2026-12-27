@@ -17,13 +17,12 @@ use straumr_server::{
     },
 };
 use straumr_test_support::{
-    HandClock, Peer as Client, eventually_async, patience, paused, read_head,
+    HandClock, Peer as Client, eventually_async, patience, paused, read_head, woken_within,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::oneshot,
-    time::{sleep, timeout},
 };
 fn fails() -> Response {
     panic!("test handler panic")
@@ -151,10 +150,13 @@ async fn shutdown_during_upload_and_upgrade() {
         peer.read_exact(&mut prefix).await.unwrap();
         assert_eq!(&prefix, if ws { b"HTTP/1.1 101" } else { b"HTTP/1.1 100" });
         if ws {
-            timeout(patience(), running.recv()).await.unwrap().unwrap();
+            woken_within(patience(), running.recv())
+                .await
+                .unwrap()
+                .unwrap();
         }
         stop.send(()).unwrap();
-        timeout(support::PROMPT, task)
+        woken_within(support::PROMPT, task)
             .await
             .unwrap()
             .unwrap()
@@ -202,7 +204,7 @@ async fn idle_and_handshake_do_not_block_drain() {
     peer.read_exact(&mut prefix).await.unwrap();
     assert_eq!(&prefix, b"HTTP/1.1 200");
     stop.send(()).unwrap();
-    timeout(support::PROMPT, task)
+    woken_within(support::PROMPT, task)
         .await
         .unwrap()
         .unwrap()
@@ -235,9 +237,9 @@ async fn a_stopped_server_closes_its_listeners_before_it_drains() {
     let task = tokio::spawn(Server::new(app).tcp(listener, async { rx.await.unwrap() }));
     let mut busy = TcpStream::connect(addr).await.unwrap();
     busy.write_all(GET).await.unwrap();
-    timeout(patience(), entered.notified()).await.unwrap();
+    woken_within(patience(), entered.notified()).await.unwrap();
     stop.send(()).unwrap();
-    timeout(patience(), async {
+    woken_within(patience(), async {
         while TcpStream::connect(addr).await.is_ok() {
             tokio::task::yield_now().await;
         }
@@ -247,7 +249,7 @@ async fn a_stopped_server_closes_its_listeners_before_it_drains() {
     assert!(!task.is_finished());
     release.notify_one();
     let mut out = String::new();
-    timeout(patience(), busy.read_to_string(&mut out))
+    woken_within(patience(), busy.read_to_string(&mut out))
         .await
         .unwrap()
         .unwrap();
@@ -281,7 +283,7 @@ async fn the_accept_hook_spends_the_handshake_budget() {
                 std::future::ready(Err::<TcpStream, _>(std::io::ErrorKind::Other.into()))
             },
         );
-        timeout(patience(), serving).await.unwrap().unwrap();
+        woken_within(patience(), serving).await.unwrap().unwrap();
         assert_eq!(called.load(Ordering::SeqCst), calls);
     }
 }
@@ -604,12 +606,12 @@ async fn admission_waiters_expire_together_and_idle_slots_are_reused() {
     }
     // For this one there is no room to wait, and nobody's time is up.
     let mut overflow = TcpStream::connect(addr).await.unwrap();
-    let over = timeout(patience(), overflow.read(&mut prefix)).await;
+    let over = woken_within(patience(), overflow.read(&mut prefix)).await;
     assert_eq!(over.unwrap().unwrap(), 0);
     assert_eq!(stats.rejected(), 1);
     clock.advance(QUEUE);
     for mut s in waiting {
-        let over = timeout(patience(), s.read(&mut prefix)).await;
+        let over = woken_within(patience(), s.read(&mut prefix)).await;
         assert_eq!(over.unwrap().unwrap(), 0);
     }
     assert_eq!(stats.rejected(), 5);
@@ -618,7 +620,7 @@ async fn admission_waiters_expire_together_and_idle_slots_are_reused() {
     // The first has the place still, and is idle once its reply has ended.
     eventually_async("the next to wait", async || clock.waits(QUEUE)).await;
     release.notify_one();
-    timeout(patience(), next.read_exact(&mut prefix))
+    woken_within(patience(), next.read_exact(&mut prefix))
         .await
         .unwrap()
         .unwrap();
@@ -710,7 +712,7 @@ async fn zero_linger_still_finishes_the_response() {
         },
         ..Config::default()
     };
-    timeout(
+    woken_within(
         support::PROMPT,
         runtime::serve_connection(
             stream,
@@ -795,7 +797,7 @@ async fn listeners_share_admission_ids_and_idle_eviction() {
     let mut response = Vec::new();
     while !response.ends_with(b";") {
         assert_ne!(
-            timeout(patience(), idle.read_buf(&mut response))
+            woken_within(patience(), idle.read_buf(&mut response))
                 .await
                 .unwrap()
                 .unwrap(),
@@ -808,7 +810,7 @@ async fn listeners_share_admission_ids_and_idle_eviction() {
         .await
         .unwrap();
     let mut out = String::new();
-    timeout(patience(), next.read_to_string(&mut out))
+    woken_within(patience(), next.read_to_string(&mut out))
         .await
         .unwrap()
         .unwrap();
@@ -819,7 +821,7 @@ async fn listeners_share_admission_ids_and_idle_eviction() {
     };
     let before = id(&String::from_utf8(response).unwrap(), "8-");
     assert!(before != 0 && before < id(&out, "9-"), "{out}");
-    let over = timeout(patience(), idle.read(&mut [0])).await;
+    let over = woken_within(patience(), idle.read(&mut [0])).await;
     assert_eq!(over.unwrap().unwrap(), 0);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
@@ -928,7 +930,7 @@ async fn mixed_listeners_share_slots_and_shutdown() {
     active.read_exact(&mut prefix).await.unwrap();
     assert_eq!(&prefix, b"HTTP/1.1 204");
     let mut rejected = TcpStream::connect(addr).await.unwrap();
-    let over = timeout(patience(), rejected.read(&mut prefix)).await;
+    let over = woken_within(patience(), rejected.read(&mut prefix)).await;
     assert_eq!(over.unwrap().unwrap(), 0);
     assert_eq!(stats.rejected(), 1);
     stop.send(()).unwrap();
@@ -963,7 +965,7 @@ async fn total_deadline_preempts_the_first_read() {
     let (s, _peer) = tokio::io::duplex(256);
     let mut cfg = Config::default();
     cfg.transport.connection_timeout = Duration::ZERO;
-    let result = timeout(
+    let result = woken_within(
         support::PROMPT,
         runtime::serve_connection(
             s,
@@ -1089,7 +1091,7 @@ async fn an_evicted_peer_makes_room_whether_or_not_it_takes_the_goodbye() {
                 .await
                 .unwrap();
             let mut status = [0; 12];
-            tokio::time::timeout(support::PROMPT, peer.read_exact(&mut status))
+            woken_within(support::PROMPT, peer.read_exact(&mut status))
                 .await
                 .expect("the place is taken")
                 .unwrap();
@@ -1122,7 +1124,7 @@ async fn cancelling_the_listener_reports_queued_rejections() {
     let _queued = TcpStream::connect(addr).await.unwrap();
     let _overflow = TcpStream::connect(addr).await.unwrap();
     // The overflow rejection proves that the queue is full.
-    timeout(patience(), async {
+    woken_within(patience(), async {
         while stats.rejected() == 0 {
             tokio::task::yield_now().await;
         }
@@ -1163,9 +1165,9 @@ async fn local_listener_removes_its_path_before_drain() {
     let task = tokio::spawn(local.serve(Server::new(app), async { shutdown.await.unwrap() }));
     let mut peer = tokio::net::UnixStream::connect(&path).await.unwrap();
     peer.write_all(GET).await.unwrap();
-    let signal = timeout(patience(), rx.recv()).await.unwrap().unwrap();
+    let signal = woken_within(patience(), rx.recv()).await.unwrap().unwrap();
     stop.send(()).unwrap();
-    timeout(patience(), signal.stopped()).await.unwrap();
+    woken_within(patience(), signal.stopped()).await.unwrap();
     assert!(!task.is_finished());
     assert!(!path.try_exists().unwrap());
     task.abort();
@@ -1218,7 +1220,7 @@ async fn a_unix_client_that_reads_no_more_is_found_without_any_timeout() {
                 peer.read_exact(&mut [0; 9]).await.unwrap();
                 // By then the server waits for room.
                 // real-time: it is the system that has none, and nothing tells when.
-                sleep(SHORT).await;
+                tokio::time::sleep(SHORT).await;
                 socket2::SockRef::from(&peer)
                     .shutdown(std::net::Shutdown::Read)
                     .unwrap();

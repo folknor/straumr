@@ -56,16 +56,18 @@ impl HttpDate {
     pub const MAX_SECONDS: u64 = 253_402_300_799;
 
     /// Parses IMF-fixdate, RFC 850 or asctime into seconds after the Unix epoch.
-    /// RFC 850 years resolve to the latest matching year at most 50 years
-    /// ahead of `now` (Unix seconds), per RFC 9110 section 5.6.7. Without the time now, such
-    /// a year says no century, and the value is no date.
+    /// RFC 850 years resolve to the latest matching year in which the date is at most
+    /// 50 years ahead of `now` (Unix seconds), to the second, per RFC 9110 section 5.6.7.
+    /// Without the time now, such a year says no century, and the value is no date.
     #[must_use]
     pub fn parse_unix_seconds(value: &str, now: impl Into<Option<u64>>) -> Option<u64> {
         Self::parse_date(trim_ows(value.as_bytes()), now.into())
     }
 
     fn parse_date(value: &[u8], now: Option<u64>) -> Option<u64> {
-        let (weekday, day, month, year, time) = match value {
+        // Set if the year has two digits.
+        let mut clock = None;
+        let (weekday, day, month, mut year, time) = match value {
             [
                 _,
                 _,
@@ -122,16 +124,12 @@ impl HttpDate {
                     else {
                         return None;
                     };
-                    let short = decimal(&[*y1, *y2])?;
-                    let days = i64::try_from(now?.min(Self::MAX_SECONDS) / 86400).ok()?;
-                    let (current, _, _) = calendar::date(days);
-                    let latest = current + 50;
-                    let year = latest - (latest - short).rem_euclid(100);
+                    clock = Some(i64::try_from(now?.min(Self::MAX_SECONDS)).ok()?);
                     (
                         weekday.as_slice(),
                         [*d1, *d2],
                         [*m1, *m2, *m3],
-                        year,
+                        decimal(&[*y1, *y2])?,
                         time.strip_suffix(b" GMT")?,
                     )
                 } else {
@@ -176,6 +174,16 @@ impl HttpDate {
         let day = u8::try_from(decimal(&day)?).ok()?;
         let month_index = MONTHS.iter().position(|m| **m == month)?;
         let month = u8::try_from(month_index + 1).ok()?;
+        let second_of_day = hour * 3600 + minute * 60 + second;
+        if let Some(now) = clock {
+            let (this_year, this_month, today) = calendar::date(now / 86400);
+            let latest = this_year + 50;
+            year = latest - (latest - year).rem_euclid(100);
+            // Later in that very year than it is now is more than 50 years ahead.
+            if year == latest && (month, day, second_of_day) > (this_month, today, now % 86400) {
+                year -= 100;
+            }
+        }
         // The time of day goes to 23:59:60, a leap second. Unix time has no
         // number of its own for that, and it reads as the next midnight.
         let leap = (hour, minute, second) == (23, 59, 60);
@@ -186,7 +194,7 @@ impl HttpDate {
         if WEEKDAYS[usize::from(weekday_from_days(days) - 1)] != weekday {
             return None;
         }
-        u64::try_from(days * 86400 + hour * 3600 + minute * 60 + second).ok()
+        u64::try_from(days * 86400 + second_of_day).ok()
     }
 
     /// Formats `secs` seconds after the Unix epoch. Times after the year
@@ -383,6 +391,23 @@ mod tests {
             RetryAfter::parse("Wednesday, 01-Jan-70 00:00:00 GMT", 1_577_836_800),
             Some(RetryAfter::UnixSeconds(3_155_760_000))
         );
+    }
+
+    /// The limit of 50 years is one to the second, and not to the year.
+    #[test]
+    fn a_date_later_in_the_fiftieth_year_is_in_the_past() {
+        // 2020-03-01T12:00:00Z.
+        let now = 1_583_064_000;
+        for (date, seconds) in [
+            ("Saturday, 01-Mar-70 12:00:00 GMT", Some(3_160_900_800)),
+            ("Sunday, 01-Mar-70 12:00:01 GMT", Some(5_140_801)),
+            ("Saturday, 01-Mar-70 12:00:01 GMT", None),
+            ("Monday, 02-Mar-70 00:00:00 GMT", Some(5_184_000)),
+            ("Friday, 28-Feb-70 23:59:60 GMT", Some(3_160_857_600)),
+            ("Thursday, 31-Dec-70 23:59:60 GMT", Some(31_536_000)),
+        ] {
+            assert_eq!(HttpDate::parse_unix_seconds(date, now), seconds, "{date}");
+        }
     }
 
     #[test]

@@ -15,7 +15,9 @@ use straumr_server::{
     Response,
     web::{self, App, Config, ContextInfo, OnDisconnect, Reply, Request, runtime},
 };
-use straumr_test_support::{HandClock, Peer, patience, paused, read_head};
+use straumr_test_support::{
+    HandClock, Peer, join_woken, patience, paused, read_head, woken_within,
+};
 use support::{AnyStop, BEYOND, Running};
 use tokio::{
     io::AsyncWriteExt as _,
@@ -249,7 +251,7 @@ fn wait(dropped: &mut mpsc::UnboundedReceiver<()>, what: &str) {
         .build()
         .unwrap();
     runtime
-        .block_on(async { tokio::time::timeout(patience(), dropped.recv()).await })
+        .block_on(async { woken_within(patience(), dropped.recv()).await })
         .unwrap_or_else(|_| panic!("{what}: it is still there"));
 }
 
@@ -850,7 +852,7 @@ async fn upgraded_with_what_was_read_ahead() {
         paused::settle().await;
         go.send(()).unwrap();
     };
-    let (served, ()) = tokio::join!(served, client);
+    let (served, ()) = join_woken!(served, client);
     let (up, _) = served.unwrap().unwrap();
     assert_eq!(up.leftover, b"abcd");
 }
@@ -1056,7 +1058,7 @@ async fn leaves_tls_and_reads_no_answer() {
         peer.shutdown().await.unwrap();
         peer
     };
-    let both = async { tokio::join!(serving, leaving) };
+    let both = async { join_woken!(serving, leaving) };
     let (served, _peer) = both.await;
     let left = Cancelled::PeerDisconnected(ErrorKind::ConnectionAborted);
     assert_eq!(served.err().unwrap().cause, FailureCause::Cancelled(left));

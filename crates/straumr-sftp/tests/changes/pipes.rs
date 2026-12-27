@@ -1,4 +1,5 @@
 use super::*;
+use straumr_test_support::when_woken;
 
 /// Takes nothing, ever, and says when it is asked.
 struct Full(Arc<Notify>);
@@ -168,8 +169,10 @@ fn nothing_waits_for_a_source_whose_data_cannot_be_sent() {
         let options = UploadOptions::default();
         let mut checkpoint = UploadCheckpoint::default();
         let begun = tokio::time::Instant::now();
+        // By its own wakes, and not by those of the server.
+        let upload = sftp.upload_with(remote("/a"), Stuck(1), &options, &mut checkpoint);
         tokio::select! {
-            result = sftp.upload_with(remote("/a"), Stuck(1), &options, &mut checkpoint) => {
+            result = when_woken(upload) => {
                 assert!(matches!(result, Err(Error::Closed(_))), "{result:?}");
             }
             () = answer => {}
@@ -329,8 +332,9 @@ fn a_mute_connection_is_not_kept_for_a_sink() {
             }
             gone.notified().await;
         };
+        let download = when_woken(sftp.download(remote("/a"), Full(Arc::default())));
         tokio::select! {
-            result = sftp.download(remote("/a"), Full(Arc::default())) => panic!("{result:?}"),
+            result = download => panic!("{result:?}"),
             () = serve => {}
         }
         let result = stat(&mut sftp).await;
@@ -392,7 +396,8 @@ fn interrupted_writes_flushes_and_shutdowns_are_retried() {
             receive.await.unwrap();
             peer.write_all(&common::version(&[])).await.unwrap();
         };
-        let (_, result) = tokio::join!(answer, Sftp::from_io(read, writer, quick()));
+        let (_, result) =
+            straumr_test_support::join_woken!(answer, Sftp::from_io(read, writer, quick()));
         result.unwrap().close().await.unwrap();
         assert_eq!(*attempts.lock().unwrap(), [2, 2, 2]);
     });

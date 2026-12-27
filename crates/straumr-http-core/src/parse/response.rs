@@ -393,8 +393,8 @@ impl OwnedResponseHead {
     ///
     /// # Errors
     ///
-    /// Every error [`parse_response_head`] has for such a head. Which one is
-    /// not specified if there is more than one thing wrong with it.
+    /// As for [`OwnedRequestHead::build`](crate::OwnedRequestHead::build), with those
+    /// of [`parse_response_head`].
     ///
     /// # Examples
     ///

@@ -136,10 +136,12 @@ where
 /// may get it twice, is for the caller to know.
 ///
 /// With a proxy each of these can be about the way to the proxy as well. What an HTTP or HTTPS
-/// proxy answers has an error of ureq's own, and there is `None` for it here. A refusal is
-/// `ureq::Error::ConnectProxyFailed`, and so is an HTTP proxy that closes the connection
-/// before it has answered. A SOCKS proxy that refuses, or closes the connection before it has
-/// answered, is [`Io`](Self::Io).
+/// proxy answers when it is asked for a tunnel has an error of ureq's own, and there is `None`
+/// for it here. A refusal is `ureq::Error::ConnectProxyFailed`, and so is an HTTP proxy that
+/// ends the connection without an answer. To a request that is forwarded, as those for
+/// `http` URLs are by default, the proxy answers as a server does: its refusal is a status, and a
+/// connection that ends before the answer is judged like that of a server. A SOCKS proxy that
+/// refuses, or closes the connection before it has answered, is [`Io`](Self::Io).
 ///
 /// # What it cannot tell
 ///
@@ -190,15 +192,16 @@ pub enum UreqFailure<'a> {
     /// reads text can find a body that is no UTF-8. With a connector chain made by hand it is
     /// also what the lookup and TCP say, and a transport of others under this TLS can fail
     /// with something that only it understands. ureq itself gives `UnexpectedEof` for an answer
-    /// that is not complete though the server closed TLS as it should, which its decompression
-    /// can turn into an error of its own, and `NotConnected` for an agent that was shut down.
-    /// What a SOCKS proxy refuses is here with only a text of ureq's to say why.
+    /// that ends too early though the server closed TLS as it should, and for one that does so
+    /// without TLS. Its decompression can turn that into an error of its own. For an agent that
+    /// was shut down it gives `NotConnected`. What a SOCKS proxy refuses is here with only a text
+    /// of ureq's to say why.
     Io(&'a io::Error),
 }
 
 impl<'a> UreqFailure<'a> {
     /// What failed, or `None` for what only ureq has a name for: a status, a broken rule of
-    /// HTTP, a limit on sizes, a refusal by an HTTP proxy, a chain that gave no connection.
+    /// HTTP, a limit on sizes, a tunnel that an HTTP proxy refused, a chain that gave no connection.
     ///
     /// ```
     /// # use straumr_tls::UreqFailure;

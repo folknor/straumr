@@ -406,6 +406,7 @@ impl Clock for TokioClock {
 
     fn sleep_until(&self, at: Instant) -> Sleep {
         let _entered = self.runtime.enter();
+        // real-time: Tokio's, as above.
         Box::pin(tokio::time::sleep_until(at.into()))
     }
 }

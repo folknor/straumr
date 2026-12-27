@@ -320,7 +320,8 @@ has no room for, see [Timeouts and errors](timeouts-and-errors.md#requests-witho
 - **Fuzzing:** pure-Rust coverage-guided fuzzers live in `devtools/fuzz` (DER,
   X.509, CSRs, CRLs, OCSP, SCT lists, public and private keys, encrypted keys,
   PEM, TLS ClientHello, ML-DSA, P-384+ML-KEM-1024
-  shares, HTTP/1.1, HPACK, HTTP/2, proxy replies/URLs/bypass, and the gzip
+  shares, HTTP/1.1, HPACK, HTTP/2, a whole server connection, proxy
+  replies/URLs/bypass, the bodies that the HTTP client decodes, and the gzip
   encoder of replies, whose output `zlib-rs` has to decode) and
   `devtools/fuzz-ws` (WebSocket framing, handshakes, drivers, and differential
   fuzzing against `tungstenite`). They are run by hand before a release, for what

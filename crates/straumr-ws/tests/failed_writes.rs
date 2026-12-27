@@ -179,7 +179,7 @@ mod polled {
         let near = TlsStream::new_async(near, Connection::client(&client).unwrap());
         let far = TlsStream::new_async(far, Connection::server(&strict));
         // The alert is there before anything breaks.
-        let (near, far) = tokio::join!(near, far);
+        let (near, far) = straumr_test_support::join_woken!(near, far);
         assert_eq!(
             TlsError::of(&far.unwrap_err()),
             Some(&TlsError::CertificateRequired)

@@ -12,7 +12,7 @@ use straumr_fuzz_engine::{Marks, Seed, Target};
 use straumr_http_core::{BodyLimit, ChunkStep, ChunkedDecoder, Limits, PeerError, Request};
 
 #[path = "../../../crates/straumr-http-core/tests/common/mod.rs"]
-mod common;
+pub mod common;
 
 /// What a target reads of its input: less than any default byte budget, which
 /// the reference does not model. The engine's own inputs are no longer; a file to

@@ -34,9 +34,7 @@ async fn test_async_split_both_ways_through_a_small_pipe() {
     let (a, b) = duplex(7);
     let (ar, aw) = client(a).split();
     let (br, bw) = server(b).split();
-    // Each by its own wakes, or one would be polled with the other.
-    let (a, b) = (when_woken(run(ar, aw)), when_woken(run(br, bw)));
-    let both = async { tokio::join!(a, b) };
+    let both = async { join_woken!(run(ar, aw), run(br, bw)) };
     let (a, b) = paused::within(Duration::from_secs(10), both)
         .await
         .expect("a wakeup was lost");

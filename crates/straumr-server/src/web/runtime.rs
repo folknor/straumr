@@ -1243,7 +1243,7 @@ impl Server {
                         _ = tasks.join_next(&self.events), if !tasks.is_empty() => continue,
                         _ = poll_fn(|cx| alarm.poll(cx)) => continue,
                         () = hall.driver.changed.notified() => continue,
-                        // Not the runtime's: that may be paused.
+                        // real-time: for the system's sake, and the time of the runtime may be paused.
                         () = async { SystemClock.sleep_until(retry.unwrap_or(wait.now)).await }, if retry.is_some() => continue,
                         (index, result) = next_accept(&door, wait.now) => {
                             match door.accepted(index, result) {

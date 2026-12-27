@@ -194,7 +194,7 @@ async fn last_words_inline() {
     })
     .await;
     fs::write(&marker, "").unwrap();
-    let result = tokio::time::timeout(straumr_test_support::patience(), result).await;
+    let result = straumr_test_support::woken_within(straumr_test_support::patience(), result).await;
     match result.expect("woken by the end of stderr").unwrap() {
         Err(Error::Closed(failure)) => {
             assert_eq!(

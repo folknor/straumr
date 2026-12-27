@@ -22,12 +22,12 @@ use std::pin::pin;
 use std::process::{Child, Command};
 use std::sync::Arc;
 use std::sync::mpsc::{self, SyncSender};
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 use straumr_base::{RankedGuard, Signal};
 
 use straumr_diagnostics::process::Reaper;
-use straumr_time::{Clock, Deadline, SystemClock, Timer};
+use straumr_time::{Clock, Deadline, Sleeper, SystemClock, Watched};
 
 use crate::api::shared_methods;
 use crate::client::Client;
@@ -70,8 +70,8 @@ struct State {
     writer_gone: bool,
     /// Drop everything.
     stop: bool,
-    /// Something changed for the caller since it last looked, or its clock
-    /// woke it. Only the caller clears this.
+    /// Something changed for the caller since it last looked. Only the caller
+    /// clears this.
     news: bool,
 }
 
@@ -83,14 +83,15 @@ struct Shared {
     changed: Signal,
 }
 
-/// How the clock of a session wakes the caller.
-impl Wake for Shared {
-    fn wake(self: Arc<Self>) {
-        self.tell(|_| {});
+impl Watched for Shared {
+    type State = State;
+
+    fn lock(&self) -> RankedGuard<'_, State> {
+        self.state.lock()
     }
 
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.tell(|_| {});
+    fn changed(&self) -> &Signal {
+        &self.changed
     }
 }
 
@@ -101,15 +102,6 @@ impl Shared {
 
     fn wait<'a>(&self, guard: RankedGuard<'a, State>) -> RankedGuard<'a, State> {
         self.changed.wait(guard)
-    }
-
-    /// Wait for a change, or for `limit`.
-    fn wait_for<'a>(
-        &self,
-        guard: RankedGuard<'a, State>,
-        limit: Duration,
-    ) -> RankedGuard<'a, State> {
-        self.changed.wait_timeout(guard, limit).0
     }
 
     /// Change something that the caller waits for. What the caller itself does
@@ -309,7 +301,8 @@ impl Shared {
                 if state.stop {
                     return;
                 }
-                drop(self.wait_for(state, backoff.next()));
+                // real-time: the pipe tells nobody that it has something.
+                drop(self.changed.wait_timeout(state, backoff.next()));
                 continue;
             }
             backoff = crate::process::Backoff::default();
@@ -427,8 +420,8 @@ impl Process {
 }
 
 struct Pipes {
-    /// On the clock of the session. It wakes `shared`.
-    timer: Timer,
+    /// The caller, who waits for `shared` or on the clock of the session.
+    sleeper: Sleeper<Arc<Shared>>,
     shared: Arc<Shared>,
     process: Option<Process>,
     /// Tells the thread that has the caller's interrupt to call it.
@@ -449,7 +442,7 @@ impl Pipes {
             ..Shared::default()
         });
         Self {
-            timer: Timer::new(clock, Waker::from(Arc::clone(&shared))),
+            sleeper: Sleeper::new(Arc::clone(&shared), clock),
             shared,
             process: None,
             interrupt: None,
@@ -489,19 +482,12 @@ impl Pipes {
     /// time is over. Whether `deadline` has passed is for the caller to ask.
     ///
     /// The caller clears `news` and looks at the state under one lock, so
-    /// whatever changes after that look ends this wait.
+    /// whatever changes after that look ends this wait. Before anything else it has
+    /// the sleeper begin, so a wake of the clock does as well.
     fn wait(&mut self, deadline: Deadline, cap: Option<Duration>) {
         // real-time: a pause between two looks at a process, which knows no other.
         let cap = cap.map(|cap| Instant::now() + cap);
-        // Not under the lock: it can wake us before it returns, and the
-        // clock can hold a lock of its own while it wakes.
-        let end = self.timer.wait(deadline);
-        let mut state = self.shared.lock();
-        while !state.news
-            && let Some(left) = end.left(cap).filter(|left| !left.is_zero())
-        {
-            state = self.shared.wait_for(state, left);
-        }
+        let _late = self.sleeper.sleep(deadline, cap, |state| !state.news);
     }
 
     fn step(
@@ -510,6 +496,7 @@ impl Pipes {
         deadline: Deadline,
     ) -> std::result::Result<(), StepError> {
         loop {
+            self.sleeper.begin();
             if deadline.passed(self.now()) {
                 return Err(StepError::Deadline);
             }
@@ -544,6 +531,7 @@ impl Pipes {
         deadline: Deadline,
     ) -> std::result::Result<bool, TransportEnd> {
         loop {
+            self.sleeper.begin();
             let late = deadline.passed(self.now());
             let mut state = self.shared.lock();
             state.news = false;
@@ -577,6 +565,7 @@ impl Pipes {
     ) -> bool {
         let mut backoff = crate::process::Backoff::default();
         loop {
+            self.sleeper.begin();
             self.shared.lock().news = false;
             if self.process.as_mut().is_none_or(&mut done) {
                 return true;
@@ -623,11 +612,11 @@ impl Transport for Pipes {
     }
 
     fn now(&self) -> Instant {
-        self.timer.now()
+        self.sleeper.now()
     }
 
     fn disarm(&mut self) {
-        self.timer.disarm();
+        self.sleeper.disarm();
     }
 
     fn poll_step(

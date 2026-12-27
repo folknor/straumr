@@ -1,8 +1,22 @@
 use super::*;
 #[cfg(feature = "tls")]
 use crate::clock::system;
-use crate::stop::Signal;
 use straumr_test_support::HandClock;
+
+/// Whether somebody was woken.
+#[derive(Default)]
+struct Flag(AtomicBool);
+impl Flag {
+    /// Since the last time this was asked.
+    fn take(&self) -> bool {
+        self.0.swap(false, Ordering::AcqRel)
+    }
+}
+impl std::task::Wake for Flag {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+}
 
 /// Every field is named, so that a new one does not compile until somebody has decided whether
 /// `docs/timeouts-and-errors.md` lists it. A test of the family compares the numbers there.
@@ -429,7 +443,7 @@ fn a_socket_that_only_says_it_has_room_is_given_time() {
 #[test]
 fn the_application_comes_first_after_a_read_for_its_body() {
     let lent = lent();
-    let signal = Signal::here();
+    let signal = Arc::<Flag>::default();
     let waker = Waker::from(Arc::clone(&signal));
     let cx = Context::from_waker(&waker);
     let look = |turn| lent.look(&cx, turn).map_err(|failed| failed.error).unwrap();
@@ -456,7 +470,7 @@ fn the_application_comes_first_after_a_read_for_its_body() {
 #[test]
 fn a_look_waits_for_nobody() {
     let lent = lent();
-    let signal = Signal::here();
+    let signal = Arc::<Flag>::default();
     let waker = Waker::from(Arc::clone(&signal));
     let cx = Context::from_waker(&waker);
     let reading = lent.borrow();

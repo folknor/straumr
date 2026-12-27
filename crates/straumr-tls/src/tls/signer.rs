@@ -273,6 +273,7 @@ impl Readiness {
                     .transpose()
                     // A wait of a day at most fits.
                     .map_err(std::io::Error::other)?;
+                // real-time: as above.
                 Ok(poll(&mut fds, timespec.as_ref())? > 0)
             })
         }

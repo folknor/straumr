@@ -44,7 +44,7 @@ fn the_deadline_wakes_an_upload_that_waits_for_its_source() {
         let (source, _writer) = tokio::io::duplex(10);
         sftp.set_deadline(Duration::from_millis(100));
         let path = dir.remote("f");
-        let (sftp, result) = in_a_task(async move {
+        let (sftp, result) = is_woken(async move {
             let result = sftp.upload(path, source).await;
             (sftp, result)
         })
@@ -160,13 +160,11 @@ async fn mute(options: SessionOptions) -> Sftp {
     .await
 }
 
-/// Run an operation as a task of its own. A time limit around the operation
-/// itself would poll it once more when it ends, and hide a wake that was lost.
-async fn in_a_task<T: Send + 'static>(operation: impl Future<Output = T> + Send + 'static) -> T {
-    tokio::time::timeout(straumr_test_support::patience(), tokio::spawn(operation))
+/// Whatever the operation has to wait for, the clock wakes it at the end.
+async fn is_woken<T>(operation: impl Future<Output = T>) -> T {
+    straumr_test_support::woken_within(straumr_test_support::patience(), operation)
         .await
         .expect("woken by the clock")
-        .unwrap()
 }
 
 #[test]
@@ -179,7 +177,7 @@ fn a_moved_clock_wakes_an_upload_that_waits_for_its_source() {
         let (source, _writer) = tokio::io::duplex(10);
         // Everything before the source waits no longer than the idle timeout.
         clock.run_out(hour, || true);
-        let error = in_a_task(async move { sftp.upload(common::remote("/a"), source).await })
+        let error = is_woken(async move { sftp.upload(common::remote("/a"), source).await })
             .await
             .unwrap_err();
         assert!(
@@ -205,7 +203,7 @@ fn a_moved_clock_wakes_every_wait_for_the_server() {
         let (client, _server) = tokio::io::duplex(100);
         let (read, write) = tokio::io::split(client);
         let options = on(&clock);
-        let error = in_a_task(async move { Sftp::from_io(read, write, options).await })
+        let error = is_woken(async move { Sftp::from_io(read, write, options).await })
             .await
             .unwrap_err();
         assert!(
@@ -222,7 +220,7 @@ fn a_moved_clock_wakes_every_wait_for_the_server() {
         let clock = HandClock::new();
         let mut sftp = mute(on(&clock)).await;
         clock.run_out(5 * second, || true);
-        let error = in_a_task(async move { sftp.stat(common::remote("/a")).await })
+        let error = is_woken(async move { sftp.stat(common::remote("/a")).await })
             .await
             .unwrap_err();
         assert!(
@@ -244,7 +242,7 @@ fn a_moved_clock_wakes_every_wait_for_the_server() {
         let begun = clock.time();
         let input_ended = marker.clone();
         clock.run_out(5 * second, move || input_ended.exists());
-        in_a_task(sftp.close()).await.unwrap();
+        is_woken(sftp.close()).await.unwrap();
         assert!(marker.exists());
         assert_eq!(clock.time() - begun, 5 * second);
 
@@ -253,7 +251,7 @@ fn a_moved_clock_wakes_every_wait_for_the_server() {
         let mut sftp = Sftp::from_command(command, on(&clock)).await.unwrap();
         let begun = clock.time();
         clock.run_out(2 * second, || true);
-        let error = in_a_task(async move { sftp.stat(common::remote("/a")).await })
+        let error = is_woken(async move { sftp.stat(common::remote("/a")).await })
             .await
             .unwrap_err();
         assert!(matches!(error, Error::Closed(_)), "{error}");
@@ -266,7 +264,7 @@ fn a_moved_clock_wakes_every_wait_for_the_server() {
         clock.run_out(2 * second, || true);
         let command = common::shell(common::NEVER_SPEAKS, &marker);
         let options = on(&clock);
-        let error = in_a_task(async move { Sftp::from_command(command, options).await })
+        let error = is_woken(async move { Sftp::from_command(command, options).await })
             .await
             .unwrap_err();
         assert!(
@@ -447,7 +445,8 @@ fn a_dropped_operation_leaves_no_sleep_and_its_time_is_spent() {
         let clock = HandClock::new();
         let mut sftp = mute(on(&clock)).await;
         assert_eq!(clock.sleeps(), 0, "the connection is made");
-        let mut stat = Box::pin(sftp.stat(common::remote("/a")));
+        let stat = straumr_test_support::when_woken(sftp.stat(common::remote("/a")));
+        let mut stat = Box::pin(stat);
         eventually_async("a sleep", async || {
             assert!(once(stat.as_mut()).await.is_pending());
             clock.sleeps() != 0

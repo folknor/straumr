@@ -3,6 +3,10 @@
 //! The targets up to the differential one are ws-net's, adapted.
 
 mod drivers;
+mod line;
+mod losses;
+mod openings;
+mod pump;
 
 #[path = "../../../crates/straumr-ws/tests/common/masks.rs"]
 mod masks;
@@ -611,6 +615,34 @@ const TARGETS: &[Target] = &[
         run: drivers::async_driver,
         words: FRAME_WORDS,
         seeds: drivers::seeds,
+        mutate: None,
+    },
+    Target {
+        name: "openings",
+        run: openings::openings,
+        words: HEAD_WORDS,
+        seeds: openings::seeds,
+        mutate: None,
+    },
+    Target {
+        name: "http_pump",
+        run: pump::pump,
+        words: &[],
+        seeds: pump::seeds,
+        mutate: None,
+    },
+    Target {
+        name: "blocking_losses",
+        run: losses::blocking_driver,
+        words: FRAME_WORDS,
+        seeds: losses::blocking_seeds,
+        mutate: None,
+    },
+    Target {
+        name: "async_losses",
+        run: losses::async_driver,
+        words: FRAME_WORDS,
+        seeds: losses::polled_seeds,
         mutate: None,
     },
 ];

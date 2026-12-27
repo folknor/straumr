@@ -71,7 +71,7 @@ async fn test_async_refusals_reach_both_ends() {
         .unwrap()
         .with_origin("https://evil.example")
         .unwrap();
-    let (s, c) = tokio::join!(ws::accept(a), ws::connect_with(b, "a.example", "/", &hs));
+    let (s, c) = join_woken!(ws::accept(a), ws::connect_with(b, "a.example", "/", &hs));
     assert!(matches!(
         s.unwrap_err(),
         Error::Request(RequestRefusal::Policy(straumr_ws::PolicyRefusal::Origin))
@@ -89,7 +89,7 @@ async fn test_async_refusals_reach_both_ends() {
             .await
             .unwrap();
     };
-    let ((), c) = tokio::join!(refuse, ws::connect(b, "a.example", "/"));
+    let ((), c) = join_woken!(refuse, ws::connect(b, "a.example", "/"));
     assert!(matches!(
         c.unwrap_err(),
         Error::Refused(ref reply) if reply.status() == 401
@@ -109,12 +109,12 @@ async fn test_async_handshake_bytewise() {
             .await
             .unwrap();
     });
-    let (s, c) = tokio::join!(ws::accept(server), ws::connect(inner, "a.example", "/"));
+    let (s, c) = join_woken!(ws::accept(server), ws::connect(inner, "a.example", "/"));
     let (mut s, mut c) = (s.unwrap(), c.unwrap());
-    let (sent, got) = tokio::join!(c.send("hello"), next(&mut s));
+    let (sent, got) = join_woken!(c.send("hello"), next(&mut s));
     sent.unwrap();
     assert_eq!(got, Message::text("hello"));
-    let (a, b) = tokio::join!(c.finish(), s.finish());
+    let (a, b) = join_woken!(c.finish(), s.finish());
     a.unwrap();
     b.unwrap();
     drop((s, c));
@@ -137,7 +137,7 @@ async fn test_async_client_limits_hold_from_the_first_byte() {
         response.extend(server_frame(0x1, true, &[b'x'; 201]));
         peer.write_all(&response).await.unwrap();
     };
-    let (connected, ()) = tokio::join!(ws::connect_with(stream, "a", "/", &hs), answer);
+    let (connected, ()) = join_woken!(ws::connect_with(stream, "a", "/", &hs), answer);
     let (mut ws, _) = connected.unwrap();
     assert_eq!(next(&mut ws).await, Message::text("first"));
     // The unset frame limit follows the message limit and is checked first.

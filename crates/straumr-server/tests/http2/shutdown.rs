@@ -537,6 +537,41 @@ fn a_client_that_says_goodbye_is_not_late() {
     });
 }
 
+/// A client that has had its reply and answers nothing is waited for at a stop until it has had
+/// `linger_timeout` from then, and `write_timeout` from the end of the reply.
+#[test]
+fn a_stop_waits_only_so_long_for_a_client_that_does_not_answer() {
+    everywhere(|at| {
+        // The moments from the reply to the stop, and from there to the end. The server can keep a
+        // timer that is too early for its end. That of a write, of the reply or of the goodbye,
+        // is over by the stop here, or no earlier than the end.
+        for (stops, linger, write, left) in [(2, 1, 5, 3), (5, 4, 4, 4)] {
+            let clock = HandClock::new();
+            let server = start_with(at, app(), |setup| {
+                setup.config.exchange.head_timeouts.idle = Some(BEYOND);
+                // An idle connection would wait for that as well.
+                setup.config.idle_buffer_timeout = Duration::MAX;
+                setup.config.transport.linger_timeout = MOMENT * linger;
+                setup.config.transport.write_timeout = MOMENT * write;
+                setup.config.transport.clocks.monotonic = Some(clock.handle());
+            });
+            let mut client = server.client();
+            let get = client.get("/");
+            client.wait(get);
+            // Its idle time has begun by then.
+            support::until_open(&server.stats, 1, 1);
+            clock.advance(MOMENT * stops);
+            server.stop();
+            client.probed();
+            eventually("the wait for the answer", || clock.waits(MOMENT * left));
+            clock.advance(MOMENT * left);
+            let _rest = until_over(&mut *client.io);
+            let events = server.finish();
+            assert!(events.is_empty(), "{at:?} {events:?}");
+        }
+    });
+}
+
 /// Whoever waits for the server can take away what the handlers use.
 #[test]
 fn a_tokio_server_that_is_done_has_no_handler_left() {

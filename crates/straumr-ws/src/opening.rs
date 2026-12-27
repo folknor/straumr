@@ -9,7 +9,8 @@ use std::{
 };
 
 use straumr_time::{
-    Asked, Cutoff, LAST_ANSWER_TIME, ask, is_news_of_loss, put_off, read_past_loss, read_until_loss,
+    Asked, Cutoff, LAST_ANSWER_TIME, ask, is_news_of_loss, over, put_off, read_past_loss,
+    read_until_loss,
 };
 
 use crate::{
@@ -141,6 +142,8 @@ async fn receive<T>(
                 Listen::UntilLoss => read_until_loss(read),
                 Listen::PastLoss => (read_past_loss(read).0, None),
             };
+            // What the stream calls a timeout is its end, and not that of the time for the opening.
+            let loss = loss.map(over);
             if loss.is_some() {
                 io.lost();
             }

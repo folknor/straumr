@@ -14,7 +14,7 @@ tokio = ["dep:tokio"]
 straumr-diagnostics = { workspace = true, features = ["observer"] }
 straumr-time = { workspace = true, features = ["socket"] }
 socket2.workspace = true
-tokio = { workspace = true, optional = true, features = ["rt", "test-util", "time"] }
+tokio = { workspace = true, optional = true, features = ["macros", "rt", "test-util", "time"] }
 
 [lints]
 workspace = true

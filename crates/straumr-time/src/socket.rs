@@ -2,7 +2,7 @@
 use crate::sockets::{SAMPLE, timespec};
 use crate::{
     Deadline, SystemClock, TransportWaits, Until, Watch, Way, over,
-    sockets::{ATTEMPTS, PACE, READABLE, STEP, Vain, first, no_linger, wait},
+    sockets::{ATTEMPTS, PACE, READABLE, STEP, Vain, first, no_linger, wait, write_failed},
 };
 use rustix::event::PollFlags;
 #[cfg(unix)]
@@ -58,7 +58,7 @@ macro_rules! family {
                 Read::read(&mut &*self, buf)
             }
             fn write(&self, data: &[u8]) -> io::Result<usize> {
-                Write::write(&mut &*self, data)
+                Write::write(&mut &*self, data).map_err(write_failed)
             }
             fn shutdown(&self, how: Shutdown) -> io::Result<()> {
                 self.shutdown(how)
@@ -423,8 +423,10 @@ impl<T, S: Socket, F: FnMut(&S) -> io::Result<T>> Steps<T> for OnSocket<'_, S, F
     fn pause(&mut self, length: Duration) {
         // A sleep of the standard library goes on after a signal.
         #[cfg(unix)]
+        // real-time: so does `now`.
         poll(&mut [], Some(&timespec(length))).ok();
         #[cfg(not(unix))]
+        // real-time: so does `now`.
         std::thread::sleep(length);
     }
 }

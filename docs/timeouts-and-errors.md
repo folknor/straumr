@@ -439,12 +439,14 @@ the `WallClock` of the TLS configuration (`clock` of its builders, and
 acceptor, so give both the same one.
 
 Some waits go by the system's clock whatever is configured, since they are about the
-system: a pause before another try for a thread, a descriptor or a socket, the pauses between
-questions to a signer, the end of an idle worker thread, and the looks at a Unix socket that
+system: a pause before another try for a thread, a descriptor or a socket, or for the lock of a socket
+path that another process has, the pauses between questions to a signer and between looks at a
+process, the end of an idle worker thread, and the looks at a Unix socket that
 has no room, since Linux does not tell a writer that there will never be any. A `web::Concurrency` limit can be
-shared by several servers, so its timeout does as well. A thread that waits for a socket
-cannot be woken by a clock, so on one that does not keep the system's time the blocking
-servers look up now and then: every `read_slice` in a read, and at least every tenth of a second in a write.
+shared by several servers, so its timeout does as well. A thread that waits for a socket,
+or for the channel of an application, cannot be woken by a clock, so on one that does not keep the system's time the blocking
+servers look up now and then: every `read_slice` in a read or for a channel, every `disconnect_poll_interval` for a channel
+if they watch for a client that leaves, and at least every tenth of a second in a write.
 
 A server asks its clocks from any thread and in the middle of its work, so they must
 not panic, wait for anything, or use a connection or a request's body. They may call

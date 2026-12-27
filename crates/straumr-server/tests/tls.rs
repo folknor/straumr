@@ -1019,7 +1019,7 @@ async fn a_driver_without_http2_refuses_a_client_that_has_chosen_it() {
     let offer = trust(&id).alpn(vec![b"h2".to_vec()]).build().unwrap();
     let (near, far) = tokio::io::duplex(1 << 16);
     let client = TlsStream::new_async(near, Connection::client(&offer).unwrap());
-    let (client, accepted) = tokio::join!(client, acceptor.accept_http2(far));
+    let (client, accepted) = straumr_test_support::join_woken!(client, acceptor.accept_http2(far));
     let (_client, (stream, tls)) = (client.unwrap(), accepted.unwrap());
     let info = ContextInfo {
         tls: Some(tls),

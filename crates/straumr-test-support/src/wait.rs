@@ -33,6 +33,7 @@ pub fn watched<T: Send + 'static>(limit: Duration, work: impl FnOnce() -> T + Se
         let _sent = done.send(catch_unwind(AssertUnwindSafe(work)));
     });
     let result = wait
+        // real-time: it is a guard against hanging.
         .recv_timeout(limit)
         .unwrap_or_else(|error| panic!("waiting for test worker ({limit:?}): {error}"));
     worker.join().unwrap();
@@ -82,6 +83,7 @@ pub fn guarded(interrupt: impl FnOnce() + Send + 'static, work: impl FnOnce()) {
     let limit = patience();
     let (done, end) = mpsc::channel::<()>();
     let guard = thread::spawn(move || {
+        // real-time: it is a guard against hanging.
         if end.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout) {
             interrupt();
             panic!("test exceeded {limit:?}");

@@ -110,6 +110,7 @@ impl<'a> Context<'a> {
                     Err(TryRecvError::Empty) => Wait::Expired,
                 });
             }
+            // real-time: neither a stop nor a clock ends a wait for the channel, so this looks now and then.
             let outcome = rx.recv_timeout(wait.min(left).min(self.wait_slice()));
             self.live()?;
             match outcome {

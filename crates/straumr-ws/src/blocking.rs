@@ -448,6 +448,7 @@ impl<S: Read + Write> WebSocket<S> {
         let mut at = Duration::from_millis(timer.as_u64());
         if early && close {
             // Nothing is written past this one, so it is not put off.
+            // real-time: the stream has a faster clock, and this one may stand still.
             std::thread::sleep(PACE);
         } else if early {
             at = at.max(now.saturating_add(PACE));
@@ -899,7 +900,8 @@ impl<S: Read + Write> WebSocket<S> {
     /// As [`shutdown`](Self::shutdown). So a peer that has left is no error behind a complete closing
     /// handshake, and the kinds [`ConnectionReset`](io::ErrorKind::ConnectionReset),
     /// [`BrokenPipe`](io::ErrorKind::BrokenPipe) and [`NotConnected`](io::ErrorKind::NotConnected)
-    /// of `end_output` are taken for that then.
+    /// of `end_output` are taken for that then, and so is a
+    /// [`ConnectionAborted`](io::ErrorKind::ConnectionAborted) that has a code of the system.
     ///
     /// # Examples
     ///

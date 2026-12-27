@@ -14,17 +14,16 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicU8, Ordering},
     },
-    task::{Context, Poll, Wake, Waker},
-    thread,
+    task::{Context, Poll, Waker},
     time::Duration,
 };
 use straumr_base::{
     nothing_locked,
     panics::{discard, wake_all},
 };
-use straumr_time::Timer;
+use straumr_time::Sleeper;
 
 const LIVE: u8 = 0;
 const STOPPED: u8 = 1;
@@ -195,22 +194,18 @@ impl StopToken {
     /// `web::ContextInfo::wait_stop` does with the clocks of its server.
     pub fn wait(&self, timeout: Duration, clocks: &Clocks) -> bool {
         let end = Deadline::after(clocks.now(), timeout);
-        let signal = Signal::here();
-        let waker = Waker::from(Arc::clone(&signal));
-        let mut timer = Timer::new(Arc::clone(clocks.clock()), waker.clone());
+        let mut sleeper = Sleeper::alone(Arc::clone(clocks.clock()));
+        let waker = sleeper.waker();
         let mut stopped = self.stopped();
         let mut cx = Context::from_waker(&waker);
         loop {
+            sleeper.begin();
             if Pin::new(&mut stopped).poll(&mut cx).is_ready() {
                 return true;
             }
-            let Some(left) = timer.wait(end).left(None) else {
+            if !sleeper.sleep(end, None, |()| true) {
                 // The clock may have caused it.
                 return self.stopping();
-            };
-            // The mark comes last. A clock in between may have used up its unpark.
-            if !signal.take() {
-                thread::park_timeout(left);
             }
         }
     }
@@ -288,37 +283,14 @@ impl fmt::Debug for Stopped {
     }
 }
 
-/// Wakes a thread that parks. Others can use up its unpark, so it leaves a mark as well.
-pub(crate) struct Signal {
-    thread: thread::Thread,
-    woken: AtomicBool,
-}
-impl Signal {
-    pub fn here() -> Arc<Self> {
-        Arc::new(Self {
-            thread: thread::current(),
-            woken: AtomicBool::new(false),
-        })
-    }
-    /// Whether it was woken since the last time this was asked.
-    pub fn take(&self) -> bool {
-        self.woken.swap(false, Ordering::AcqRel)
-    }
-}
-impl Wake for Signal {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.woken.store(true, Ordering::Release);
-        self.thread.unpark();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, atomic::AtomicUsize, mpsc};
+    use std::{
+        sync::{Mutex, atomic::AtomicUsize, mpsc},
+        task::Wake,
+        thread,
+    };
     use straumr_test_support::{AskedClock, HandClock, patience, watched};
 
     const BEYOND: Duration = Duration::from_secs(3600);

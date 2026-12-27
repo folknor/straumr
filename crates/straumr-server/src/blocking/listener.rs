@@ -23,7 +23,7 @@ use std::sync::{
 };
 use std::task::Wake;
 use straumr_base::{RankedGuard, Signal};
-use straumr_time::{Clock, Timer};
+use straumr_time::{Clock, Timer, Watched};
 
 pub(crate) use crate::admission::Origin;
 
@@ -240,7 +240,7 @@ impl ShutdownHandle {
 
     fn wait_on(&self, clock: &Arc<dyn Clock>, timeout: Duration) -> usize {
         let deadline = Deadline::after(straumr_time::now(clock.as_ref()), timeout);
-        let mut sleeper = Sleeper::new(self, clock);
+        let mut sleeper = self.sleeper(clock);
         loop {
             sleeper.begin();
             let count = self.left();
@@ -250,9 +250,15 @@ impl ShutdownHandle {
         }
     }
 
+    /// For a thread that sleeps until something happens to the registry, or a time comes on
+    /// `clock`.
+    pub(crate) fn sleeper(&self, clock: &Arc<dyn Clock>) -> Sleeper {
+        Sleeper::new(Connections(self.clone()), Arc::clone(clock))
+    }
+
     /// Wait for the connections after a stop, until they have ended or are cut off.
     fn drained(&self, term: &Term<Blocking>) -> Completion {
-        let mut sleeper = Sleeper::new(self, self.0.clock());
+        let mut sleeper = self.sleeper(self.0.clock());
         loop {
             sleeper.begin();
             match term.drain(self.now()) {
@@ -270,76 +276,25 @@ impl ShutdownHandle {
 
     /// Sleep until a stop, until `end`, or until `cap` by the time of the system.
     fn pause(&self, end: Deadline, cap: Instant) {
-        let mut sleeper = Sleeper::new(self, self.0.clock());
+        let mut sleeper = self.sleeper(self.0.clock());
         sleeper.begin();
         let _late = sleeper.sleep(end, Some(cap), |state| !state.stopped());
     }
 }
 
-/// A thread that sleeps until something happens to the registry, a time comes, or its waker is
-/// woken. Each has a mark of its own, so none takes the wake of another.
-pub(crate) struct Sleeper<'a> {
-    stop: &'a ShutdownHandle,
-    woken: Arc<Woken>,
-    timer: Timer,
-}
-struct Woken {
-    stop: ShutdownHandle,
-    mark: AtomicBool,
-}
-impl Wake for Woken {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
+/// See [`ShutdownHandle::sleeper`].
+pub(crate) type Sleeper = straumr_time::Sleeper<Connections>;
+
+/// The registry, for who sleeps until it changes. It is not the handle's that this can be done,
+/// which is public.
+pub(crate) struct Connections(ShutdownHandle);
+impl Watched for Connections {
+    type State = Registry<Entry>;
+    fn lock(&self) -> RankedGuard<'_, Registry<Entry>> {
+        self.0.lock()
     }
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.mark.store(true, Ordering::Release);
-        // A thread that has just looked holds the lock until it sleeps.
-        drop(self.stop.lock());
-        self.stop.0.driver.changed.notify_all();
-    }
-}
-impl<'a> Sleeper<'a> {
-    pub fn new(stop: &'a ShutdownHandle, clock: &Arc<dyn Clock>) -> Self {
-        let woken = Arc::new(Woken {
-            stop: stop.clone(),
-            mark: AtomicBool::new(false),
-        });
-        let timer = Timer::new(Arc::clone(clock), Arc::clone(&woken).into());
-        Self { stop, woken, timer }
-    }
-    /// Before a look at whatever may end the sleep. A wake from here on counts.
-    pub fn begin(&self) {
-        self.woken.mark.store(false, Ordering::Release);
-    }
-    /// Sleep for as long as `stays` holds, until `end` on the clock or until `cap` by the time
-    /// of the system. It can end early. False if the time is up. No clock is asked, and no
-    /// sleep of one touched, with the registry locked.
-    fn sleep(
-        &mut self,
-        end: Deadline,
-        cap: Option<Instant>,
-        stays: impl Fn(&Registry<Entry>) -> bool,
-    ) -> bool {
-        let wait = self.timer.wait(end);
-        let state = self.stop.lock();
-        // Asked behind the lock, which may have taken its time.
-        let Some(left) = wait.left(cap) else {
-            return false;
-        };
-        let _wait = self
-            .stop
-            .0
-            .driver
-            .changed
-            .wait_timeout_while(state, left, |state| {
-                !self.woken.mark.load(Ordering::Acquire) && stays(state)
-            });
-        true
-    }
-    /// The same until the server stops.
-    #[cfg(feature = "stub")]
-    pub fn until_stop(&mut self, end: Deadline) -> bool {
-        self.sleep(end, None, |state| !state.stopped())
+    fn changed(&self) -> &Signal {
+        &self.0.0.driver.changed
     }
 }
 
@@ -874,6 +829,7 @@ where
                 continue;
             };
             let limit = super::endpoint::timespec(timeout);
+            // real-time: on a clock of another time, the timer rings the bell.
             match poll(&mut fds, Some(&limit)) {
                 Ok(_) => {
                     let waited = Streak::Wait(WaitsFor::Listeners);

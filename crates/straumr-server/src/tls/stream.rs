@@ -17,7 +17,10 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use straumr_time::{BoundedIo, Clock, TransportWaits, sockets::at_once};
+use straumr_time::{
+    BoundedIo, Clock, TransportWaits,
+    sockets::{at_once, write_failed},
+};
 use straumr_tls::{Awaited, SignerWait, TlsStream, tls::Connection};
 
 /// One TLS operation can take many socket operations, and a read can write.
@@ -103,6 +106,12 @@ impl Wire {
         }
     }
 
+    /// One write to the socket, of what goes into one.
+    fn send(&self, buf: &[u8]) -> io::Result<usize> {
+        let sent = (&*self.socket).write(endpoint::first(buf));
+        sent.map_err(write_failed)
+    }
+
     /// What a stop leaves the connection. Nothing goes on after that.
     fn remaining(&self) -> io::Result<Duration> {
         match &self.slot {
@@ -148,9 +157,10 @@ impl Wire {
         }
         // Winsock refuses to wait for nothing.
         if fds.is_empty() {
-            // real-time: it is a look at the clock now and then.
+            // real-time: it is the pause that the signer asks for, or a part of it.
             std::thread::sleep(step);
         } else {
+            // real-time: neither a stop nor a clock ends this, so the step is short.
             match poll(&mut fds, Some(&endpoint::timespec(step))) {
                 Ok(_) => {}
                 // Nothing is known then, and a stop or the end of the time still counts.
@@ -274,7 +284,7 @@ impl Write for Wire {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.restless {
             self.remaining()?;
-            return at_once(|| (&*self.socket).write(endpoint::first(buf)));
+            return at_once(|| self.send(buf));
         }
         // Whole, whether or not there is room. What fails here ends the stream.
         #[cfg(feature = "web")]
@@ -293,7 +303,7 @@ impl Write for Wire {
             None,
             self.step(),
             Self::given_up,
-            || (&*self.socket).write(endpoint::first(buf)),
+            || self.send(buf),
         );
         // The TLS stream keeps this to itself if it has taken the plaintext,
         // and may never be called again.

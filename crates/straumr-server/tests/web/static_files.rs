@@ -45,6 +45,71 @@ fn validators_before_ranges() {
     }
     assert_eq!(get("Accept-Encoding: *;q=0\r\n").status(), 406);
 }
+
+/// What is there only compressed goes to a client that does not say what it accepts, and to none
+/// that says something else.
+#[cfg(feature = "files")]
+#[test]
+fn a_compressed_asset_is_sent_to_a_client_without_accept_encoding() {
+    use files::*;
+    use straumr_http_core::ContentCoding::{self, *};
+    let asset = |encoding: ContentCoding| {
+        let (data, etag): (&[u8], _) = match encoding {
+            Zstd => (b"zstd", "\"z\""),
+            Br => (b"br", "\"b\""),
+            Gzip => (b"gzip", "\"g\""),
+            Identity => (b"plain", "\"i\""),
+        };
+        Asset {
+            data,
+            encoding,
+            etag,
+        }
+    };
+    let get = |fields: &str, stored: &[ContentCoding]| {
+        let variants: Vec<_> = stored.iter().copied().map(asset).collect();
+        embedded(&head(fields).view(), "text/plain", &variants)
+            .response()
+            .clone()
+    };
+    for (stored, sent) in [
+        (&[Zstd, Br, Gzip][..], "gzip"),
+        (&[Gzip, Br, Zstd], "gzip"),
+        (&[Zstd, Br], "br"),
+        (&[Zstd], "zstd"),
+        (&[Zstd, Br, Gzip, Identity], ""),
+    ] {
+        let r = get("", stored);
+        assert_eq!(r.status(), 200);
+        let coding = r.header_value("content-encoding").unwrap_or_default();
+        assert_eq!(coding, sent.as_bytes());
+        assert_eq!(r.header_value("vary"), Some(&b"Accept-Encoding"[..]));
+    }
+    for (offer, status) in [
+        ("", 406),
+        (",", 406),
+        ("br", 406),
+        ("identity", 406),
+        ("gzip;q=0", 406),
+        ("*", 200),
+        ("*;q=0, gzip", 200),
+    ] {
+        let r = get(&format!("Accept-Encoding: {offer}\r\n"), &[Gzip]);
+        assert_eq!(r.status(), status, "{offer}");
+    }
+
+    // The length and the tag are those of what is sent.
+    let part = get("Range: bytes=1-9\r\n", &[Gzip]);
+    assert_eq!(part.status(), 206);
+    assert_eq!(part.body_bytes(), Some(&b"zip"[..]));
+    assert_eq!(
+        part.header_value("content-range"),
+        Some(&b"bytes 1-3/4"[..])
+    );
+    assert_eq!(part.header_value("etag"), Some(&b"\"g\""[..]));
+    assert_eq!(get("If-None-Match: \"g\"\r\n", &[Gzip]).status(), 304);
+}
+
 /// Only dates with a year of two digits depend on it.
 #[cfg(all(feature = "files", any(unix, windows)))]
 const NOW: Option<std::time::SystemTime> = Some(std::time::SystemTime::UNIX_EPOCH);
@@ -119,6 +184,7 @@ fn disk_variants_and_traversal() {
     block_on(reply.into_reader().unwrap().read_to_end(&mut out)).unwrap();
     assert_eq!(out, b"ro");
     let original = serve("");
+    assert_eq!(original.response().header_value("content-encoding"), None);
     let date =
         std::str::from_utf8(original.response().header_value("last-modified").unwrap()).unwrap();
     assert_eq!(

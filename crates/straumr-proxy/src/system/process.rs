@@ -11,8 +11,7 @@ use std::{
     io,
     process::{Child, Command, ExitStatus, Stdio},
     sync::Arc,
-    task::{Context, Wake, Waker},
-    thread,
+    time::Instant,
 };
 
 use super::HelperEnvironment;
@@ -33,14 +32,6 @@ impl SettingsHelper {
             Self::Gsettings => "gsettings",
             Self::Nmcli => "nmcli",
         }
-    }
-}
-
-/// A cutoff on the injected clock can expire while the thread is parked.
-struct Supervisor(thread::Thread);
-impl Wake for Supervisor {
-    fn wake(self: Arc<Self>) {
-        self.0.unpark();
     }
 }
 
@@ -193,21 +184,25 @@ fn supervise(
     })?;
     // Whoever waits for the program is also the one to kill it, so that it is not reaped
     // by one thread while another is about to signal its number. Back off for a helper
-    // that closed stdout early, and wake on the caller's alarm even when the next exit
+    // that closed stdout early, and wake on the caller's clock even when the next exit
     // check would come much later.
-    let mut alarm = end.alarm();
-    let wake = Waker::from(Arc::new(Supervisor(thread::current())));
-    let mut context = Context::from_waker(&wake);
+    let mut sleeper = straumr_time::Sleeper::alone(Arc::clone(end.clock()));
     let mut pauses = straumr_time::Backoff::new(helper::FIRST_POLL, helper::MAX_POLL);
     loop {
+        sleeper.begin();
         let Some(child) = &mut running.child else {
             return Err(Failure::Worker(WorkerFailure::Stopped));
         };
         match child.try_wait() {
             Ok(Some(status)) => return Ok(Some((out, status))),
             // It can close its output and stay.
-            Ok(None) if alarm.poll(&mut context).is_ready() => return Err(Failure::Deadline),
-            Ok(None) => thread::park_timeout(pauses.pause()),
+            Ok(None) => {
+                // real-time: nothing tells of the end of a process, which knows no other.
+                let look = Instant::now() + pauses.pause();
+                if !sleeper.sleep(end.end(), Some(look), |()| true) {
+                    return Err(Failure::Deadline);
+                }
+            }
             Err(error) => {
                 if !is_gone(&error) {
                     return Err(Failure::Wait(error));
@@ -225,7 +220,7 @@ fn supervise(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use std::{thread, time::Duration};
     use straumr_http::SystemClock;
     use straumr_test_support::{HandClock, eventually};
 

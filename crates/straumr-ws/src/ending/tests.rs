@@ -949,10 +949,45 @@ fn a_client_says_goodbye_behind_the_server_and_not_into_a_reset() {
     assert!(matches!(d.end(NOW, &mut t), Ok(Err(Error::Io(_)))));
 }
 
+/// What the system says if it has aborted a connection. On Windows that can be a reset by the peer.
+fn aborted() -> io::Error {
+    let code = if cfg!(windows) {
+        10053
+    } else if cfg!(target_os = "linux") {
+        103
+    } else {
+        53
+    };
+    let error = io::Error::from_raw_os_error(code);
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+    error
+}
+
+/// As a reset, in the read behind both Closes, and in the goodbye behind an end without one.
+#[test]
+fn a_connection_that_the_system_has_aborted_is_a_peer_that_has_left() {
+    let (mut d, mut t) = waiting_client();
+    d.read(NOW, &mut t, false, ReadFeedback::Failed(aborted()));
+    d.end(NOW, &mut t).unwrap().unwrap();
+
+    let (mut d, mut t) = waiting_client();
+    let cut = ReadFeedback::Failed(io::ErrorKind::UnexpectedEof.into());
+    d.read(NOW, &mut t, false, cut);
+    assert!(matches!(d.end(NOW, &mut t), Err(Request::Shutdown)));
+    t.shutdown = Some(Poll::Ready(Err(aborted())));
+    d.end(NOW, &mut t).unwrap().unwrap();
+}
+
 /// The peer has broken the protocol, and the reset can have cost it the Close that says so.
 #[test]
 fn a_reset_is_told_unless_both_closes_are_through() {
-    for in_goodbye in [false, true] {
+    let reset = || io::ErrorKind::ConnectionReset.into();
+    for (in_goodbye, says) in [
+        (false, reset as fn() -> io::Error),
+        (true, reset),
+        (false, aborted),
+        (true, aborted),
+    ] {
         let mut d = Driver::new(Connection::server(), &[0x81, 0]);
         let t = &mut Attempts::blocking();
         assert!(matches!(receive(&mut d, NOW, t), Err(Request::Write)));
@@ -965,12 +1000,11 @@ fn a_reset_is_told_unless_both_closes_are_through() {
         ));
         assert!(matches!(d.end(NOW, t), Err(Request::Shutdown)));
         if in_goodbye {
-            t.shutdown = refused(io::ErrorKind::ConnectionReset);
+            t.shutdown = Some(Poll::Ready(Err(says())));
         } else {
             t.shutdown = Some(Poll::Ready(Ok(())));
             assert!(matches!(d.end(NOW, t), Err(Request::Read { .. })));
-            let reset = ReadFeedback::Failed(io::ErrorKind::ConnectionReset.into());
-            d.read(NOW, t, false, reset);
+            d.read(NOW, t, false, ReadFeedback::Failed(says()));
         }
         assert!(matches!(d.end(NOW, t), Ok(Err(Error::Io(_)))));
         d.end(NOW, t).unwrap().unwrap();

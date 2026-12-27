@@ -422,7 +422,7 @@ async fn test_async_keepalive_pings_then_gives_up() {
         assert!(matches!(next(&mut ws).await, Message::Pong(_)));
         ws.recv().await
     };
-    let (error, ()) = tokio::join!(gone, watch);
+    let (error, ()) = join_woken!(gone, watch);
     assert!(matches!(
         error,
         Some(Err(Error::Protocol(WsError::IdleTimeout)))
@@ -491,7 +491,7 @@ async fn test_async_trickled_frames_time_out() {
                 paused::pass(Duration::from_secs(every)).await;
             }
         };
-        let (error, ()) = tokio::join!(
+        let (error, ()) = join_woken!(
             async {
                 let e = ws.recv().await.unwrap().unwrap_err();
                 let at = start.elapsed();
@@ -554,7 +554,7 @@ async fn test_async_write_timeout_ends_a_send() {
     let conn = Connection::server().with_write_timeout(WRITE);
     let mut ws = WebSocket::from_upgraded(near, &[], conn);
     let begun = tokio::time::Instant::now();
-    let (sent, _far) = tokio::join!(ws.send("0123456789"), async {
+    let (sent, _far) = join_woken!(ws.send("0123456789"), async {
         paused::pass(WRITE / 2).await;
         far.read_exact(&mut [0; 4]).await.unwrap();
         far
@@ -611,7 +611,7 @@ async fn test_async_write_timeout_covers_what_a_receive_writes() {
         assert!(matches!(recv.recv().await, Some(Ok(Message::Ping(_)))));
         recv.recv().await
     };
-    let (end, sent) = tokio::join!(receiver, send.send("behind it"));
+    let (end, sent) = join_woken!(receiver, send.send("behind it"));
     assert!(is_write_timeout(&end.unwrap()) && is_write_timeout(&sent));
     assert!(begun.elapsed() >= WRITE && begun.elapsed() < WRITE * 5 / 4);
 }
@@ -641,8 +641,7 @@ async fn test_async_keepalive_can_be_changed_while_a_receive_waits() {
         paused::pass(second * 10).await;
         send.set_keepalive(idle(5));
     };
-    // By its own wakes, or the setter's times would have it look too.
-    let (end, ()) = tokio::join!(when_woken(recv.recv()), setter);
+    let (end, ()) = join_woken!(recv.recv(), setter);
     assert!(matches!(
         end,
         Some(Err(Error::Protocol(WsError::IdleTimeout)))

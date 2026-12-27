@@ -287,6 +287,135 @@ fn external_leaf_pin_and_ca_leaf_require_the_exact_fingerprint() {
     }
 }
 
+/// Which certificates of a store are trusted as themselves and which may issue. One that
+/// may issue and has another issuer is no pin, whatever version it has. An ordinary path
+/// to that issuer is another matter, and only a certificate that says CA has none.
+#[test]
+fn an_issuing_certificate_of_another_issuer_is_no_pin() {
+    use crate::x509::{
+        CertSigner,
+        cert::{build_tbs_raw, legacy_extensions},
+        extension::*,
+    };
+    use straumr_crypto::der::{Reader, encode_bit_string, encode_sequence};
+
+    let (above, own) = (rsa_test_key_a(), rsa_test_key_b());
+    let (above, own) = (CertSigner::Rsa(&above), CertSigner::Rsa(&own));
+    let [root, subject, below] = ["root", "subject", "below"].map(DistinguishedName::common_name);
+    let v3 = |issuer: Option<&DistinguishedName>, signer: &CertSigner<'_>, ca, usage| {
+        Certificate::issue_with_extensions(
+            signer,
+            issuer.unwrap_or(&subject),
+            &subject,
+            &own.public_key(),
+            &validity(),
+            2,
+            &[
+                basic_constraints(ca, None).unwrap(),
+                key_usage(usage).unwrap(),
+            ],
+        )
+        .unwrap()
+        .to_der()
+        .to_vec()
+    };
+    // The body of a v3 certificate without its version and its extensions.
+    let v1 = |issuer: &DistinguishedName, signer: &CertSigner<'_>| {
+        let algorithm = signer.algorithm_identifier();
+        let tbs = build_tbs_raw(
+            2,
+            &issuer.to_der(),
+            &subject.to_der(),
+            &validity(),
+            &own.public_key().to_spki_der(),
+            &algorithm,
+            &legacy_extensions(false, &[]),
+        )
+        .unwrap();
+        let mut fields = Reader::new(&tbs).read_sequence().unwrap();
+        let _version = fields.read_element().unwrap();
+        let body: alloc::vec::Vec<u8> = (0..6)
+            .flat_map(|_| fields.read_element().unwrap().to_vec())
+            .collect();
+        let tbs = encode_sequence(&body);
+        let signature = encode_bit_string(&signer.sign(&tbs).unwrap());
+        let der = encode_sequence(&[tbs, algorithm, signature].concat());
+        assert_eq!(Certificate::from_der(der.clone()).unwrap().version(), Ok(1));
+        der
+    };
+    let root_der = Certificate::self_signed_general(&above, &root, &validity(), 1, true, &[])
+        .unwrap()
+        .to_der()
+        .to_vec();
+    let child = Certificate::issue_with_extensions(
+        &own,
+        &subject,
+        &below,
+        &above.public_key(),
+        &validity(),
+        3,
+        &[basic_constraints(false, None).unwrap()],
+    )
+    .unwrap()
+    .to_der()
+    .to_vec();
+
+    let signs = KeyUsageBits::DIGITAL_SIGNATURE;
+    let issues = signs | KeyUsageBits::KEY_CERT_SIGN;
+    // Self-issued, or by the root. `alone` and `beside` are the refusals with the certificate
+    // alone in the store, and with the root there too.
+    let not_itself = || Some(Fault::at(Reason::ExactAnchorRequired, 0));
+    let unknown = || Some(Fault::at(Reason::UnknownIssuer, 0));
+    let by_root = Some(&root);
+    for (what, der, may_issue, alone, beside) in [
+        ("own CA", v3(None, &own, true, issues), true, None, None),
+        ("own v1", v1(&subject, &own), true, None, None),
+        (
+            "own CA that may not sign",
+            v3(None, &own, true, signs),
+            false,
+            None,
+            None,
+        ),
+        ("own pin", v3(None, &own, false, signs), false, None, None),
+        (
+            "CA",
+            v3(by_root, &above, true, issues),
+            true,
+            unknown(),
+            not_itself(),
+        ),
+        // Below the root it is a peer like any other.
+        ("v1", v1(&root, &above), true, unknown(), None),
+        (
+            "CA that may not sign",
+            v3(by_root, &above, true, signs),
+            false,
+            None,
+            None,
+        ),
+        ("pin", v3(by_root, &above, false, signs), false, None, None),
+    ] {
+        let mut roots = RootCertStore::new();
+        roots.add_der(der.clone()).unwrap();
+        let mut both = roots.clone();
+        both.add_der(root_der.clone()).unwrap();
+        for purpose in [ChainPurpose::Server, ChainPurpose::Client] {
+            let ask = |roots: &RootCertStore, sent: &[u8]| {
+                Verifier::new(roots, &CrlStore::new(), &now(), &policy(), purpose)
+                    .verify(&[sent.to_vec()])
+                    .err()
+                    .map(why_err)
+            };
+            assert_eq!(ask(&roots, &der), alone, "{what}");
+            assert_eq!(ask(&both, &der), beside, "{what}");
+            for roots in [&roots, &both] {
+                assert_eq!(ask(roots, &child).is_none(), may_issue, "{what}");
+            }
+        }
+    }
+}
+
 #[test]
 fn rejects_untrusted_and_empty() {
     let ca_key = rsa_test_key_a();

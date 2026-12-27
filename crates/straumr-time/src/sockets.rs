@@ -36,6 +36,45 @@ pub fn first(data: &[u8]) -> &[u8] {
     data.chunks(MOST).next().unwrap_or(data)
 }
 
+/// The error of a write to a socket, with the kind that it has elsewhere. If the output of the
+/// socket was shut down before, Winsock says so with a code of its own, which the standard library
+/// takes for [`BrokenPipe`](io::ErrorKind::BrokenPipe) only in newer versions of Rust. In
+/// older ones the kind says nothing, and whoever goes by it takes an end that this side
+/// made for a failure. That error becomes the payload of one with the right kind.
+///
+/// It is for writes alone. A read says the same of the other direction, and that is its end.
+#[must_use]
+pub fn write_failed(error: io::Error) -> io::Error {
+    let shut = cfg!(windows) && error.raw_os_error() == Some(Errno::SHUTDOWN.raw_os_error());
+    if shut && error.kind() != io::ErrorKind::BrokenPipe {
+        io::Error::new(io::ErrorKind::BrokenPipe, error)
+    } else {
+        error
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_write_behind_the_end_of_the_output_is_a_broken_pipe() {
+    use std::{
+        io::Write,
+        net::{Shutdown, TcpListener, TcpStream},
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut near = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let _far = listener.accept().unwrap();
+    near.shutdown(Shutdown::Write).unwrap();
+    let error = write_failed(near.write(b"x").unwrap_err());
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    // One that has the right kind, or is about anything else, stays what it is.
+    #[cfg(unix)]
+    assert_eq!(error.raw_os_error(), Some(Errno::PIPE.raw_os_error()));
+    for code in [Errno::CONNRESET, Errno::CONNABORTED] {
+        let error = write_failed(code.into());
+        assert_eq!(error.raw_os_error(), Some(code.raw_os_error()));
+    }
+}
+
 /// How often an attempt that was cut short is made again where only the caller sees to the time.
 pub(crate) const ATTEMPTS: usize = 64;
 
@@ -108,7 +147,8 @@ pub fn room_step<S: Socket>(_: &S) -> Duration {
 /// False means that nothing was seen, and it can come back early with that: after a step
 /// of [`room_step`] if room is among the flags, and where nothing can wait for room, after
 /// a pause of [`PACE`]. So whoever calls this tries the socket again in either case, and
-/// has the end of its time itself. An error or a hangup of the socket counts as ready: the
+/// has the end of its time itself. No clock ends this, so whoever goes by one that may not keep the
+/// system's time gives a short `limit`, such as [`SAMPLE`], and asks it again. An error or a hangup of the socket counts as ready: the
 /// next attempt says which. The errors are those of `poll`, an interruption included.
 pub fn wait<S: Socket>(socket: &S, flags: PollFlags, limit: Duration) -> io::Result<bool> {
     let step = if flags.contains(PollFlags::OUT) {
@@ -119,6 +159,7 @@ pub fn wait<S: Socket>(socket: &S, flags: PollFlags, limit: Duration) -> io::Res
     let mut fds = [PollFd::new(socket, flags)];
     // real-time: the system does the waiting.
     let start = Instant::now();
+    // real-time: as above.
     let ready = poll(&mut fds, Some(&timespec(limit.min(step))))? != 0;
     if ready && flags == PollFlags::OUT && no_room_yet(fds[0].revents()) {
         // real-time: as above.

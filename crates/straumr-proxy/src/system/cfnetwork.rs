@@ -315,9 +315,9 @@ unsafe fn run(
         if remaining.is_zero() {
             break;
         }
-        // The time can be that of a clock that does not end the wait.
         let slice = remaining.min(straumr_time::SAMPLE);
         // SAFETY: this runs the loop of this thread, in a constant mode.
+        // real-time: no other clock ends this wait, so there is a look at it in between.
         let ended = unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, slice.as_secs_f64(), 1) };
         // The source went away. Without this an answer that never comes would
         // be waited for in a busy loop.
@@ -627,17 +627,52 @@ mod tests {
         Source::Text(script.into())
     }
 
-    /// It sees what a script at a location sees.
+    /// CFNetwork takes the path from every URL, also from one without TLS, for which it is given
+    /// here. A script given as text sees what one at a location does. The proxy that the script
+    /// names is what it has seen, in hexadecimal. Every case is asked before any is judged, so a
+    /// failure says all that this macOS shows.
     #[test]
-    fn a_text_script_is_asked() {
-        let script = text_script(
-            "function FindProxyForURL(url, host) {
-                return url == 'http://a.example/p' || url == 'https://a.example:143/'
-                    ? 'PROXY pac.example:3128' : 'PROXY other.example:1'; }",
-        );
-        for target in ["ws://a.example/p", "imap://a.example:143/"] {
-            names_the_proxy(ask_source(&script, target, BUDGET));
+    fn a_script_sees_the_origin_alone() {
+        const SHOWS: &str = "function hex(text) {
+                var out = 'x';
+                for (var i = 0; i < text.length; i++) out += text.charCodeAt(i).toString(16);
+                return out;
+            }
+            function FindProxyForURL(url, host) {
+                return 'PROXY ' + hex(url) + '.' + hex(host) + '.example:1'; }";
+        let server = serving("200 OK", SHOWS);
+        let sources = [
+            ("text", text_script(SHOWS)),
+            ("location", Source::Location(location(&server))),
+        ];
+        let hex = |text: &str| -> String { text.bytes().map(|b| format!("{b:x}")).collect() };
+        let budget = || Cutoff::after(std::sync::Arc::new(SystemClock), BUDGET);
+        let mut wrong = Vec::new();
+        for (target, url) in [
+            ("http://a.example/p", "http://a.example/"),
+            ("ws://a.example/p", "http://a.example/"),
+            ("http://a.example:8080/p", "http://a.example:8080/"),
+            ("https://a.example/p", "https://a.example/"),
+            ("wss://a.example:8443/p", "https://a.example:8443/"),
+            ("imap://a.example:143/", "https://a.example:143/"),
+        ] {
+            let proxy = format!("http://x{}.x{}.example:1", hex(url), hex("a.example"));
+            let proxy = Route::Proxy(Proxy::parse(&proxy).unwrap());
+            for (kind, source) in &sources {
+                let answer = evaluate(source, &Target::parse(target).unwrap(), &budget());
+                let told = match &answer {
+                    Ok(Pac::Routes(routes)) => format!("{routes:?}"),
+                    Ok(_) => "no way to the script".into(),
+                    Err(error) => format!("{error:?}"),
+                };
+                if !matches!(&answer, Ok(Pac::Routes(routes)) if *routes == [proxy.clone()]) {
+                    wrong.push(format!(
+                        "{kind}, {target}: {told}, and not {proxy:?} for {url}"
+                    ));
+                }
+            }
         }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

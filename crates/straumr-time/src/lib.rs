@@ -8,6 +8,7 @@ mod clock;
 mod locks;
 mod loss;
 mod over;
+mod sleeper;
 #[cfg(feature = "socket")]
 mod socket;
 #[cfg(feature = "socket")]
@@ -37,6 +38,7 @@ pub use loss::{
 #[doc(hidden)]
 pub use over::known;
 pub use over::{ended_by, lasting, over, poll_again, poll_stream};
+pub use sleeper::{Alone, Sleeper, Watched};
 #[cfg(feature = "socket")]
 pub use socket::{Socket, TimedSocket};
 pub use system::SystemClock;

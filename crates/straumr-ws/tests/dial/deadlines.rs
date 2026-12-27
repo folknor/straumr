@@ -5,7 +5,7 @@ use std::{
     task::{Context, Poll},
 };
 use straumr_http::{Clock, Sleep};
-use straumr_test_support::HandClock;
+use straumr_test_support::{HandClock, when_woken, woken_within};
 use straumr_ws::Keepalive;
 
 /// The time there is to dial, on a clock that is moved once the dial waits.
@@ -160,15 +160,12 @@ fn test_the_clock_of_the_dialer_runs_the_open_connection() {
     });
     let url = format!("ws://{server}/ws?v=1");
     let request = request().with_keepalive(Keepalive::new().with_idle_timeout(HOUR));
-    let leap = || {
-        Arc::new(Leap {
-            now: Mutex::new(Instant::now()),
-            leaping: AtomicBool::new(false),
-        })
-    };
     let begun = Instant::now();
 
-    let clock = leap();
+    let clock = Arc::new(Leap {
+        now: Mutex::new(Instant::now()),
+        leaping: AtomicBool::new(false),
+    });
     let dialer = Dialer::new().with_clock(Arc::<Leap>::clone(&clock));
     let (mut ws, _) = blocking::dial(&url, &request, &dialer).unwrap();
     assert_eq!(ws.read().unwrap(), Message::text("/ws?v=1"));
@@ -192,14 +189,27 @@ fn test_the_clock_of_the_dialer_runs_the_open_connection() {
     );
 
     runtime().block_on(async {
-        let clock = leap();
-        let dialer = Dialer::new().with_clock(Arc::<Leap>::clone(&clock));
+        let clock = HandClock::new();
+        let dialer = Dialer::new().with_clock(clock.handle());
         let (mut ws, _) = ws::dial(&url, &request, &dialer).await.unwrap();
         let first = ws.recv().await.transpose().unwrap();
         assert_eq!(first, Some(Message::text("/ws?v=1")));
-        clock.leaping.store(true, Ordering::SeqCst);
-        let end = tokio::time::timeout(patience(), ws.recv()).await;
-        let end = end.expect("the clock was dropped");
+        // It waits, and the end of its time has to wake it.
+        let mut receive = when_woken(ws.recv());
+        let polled = std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut receive).poll(cx)));
+        assert!(polled.await.is_pending());
+        let [end] = clock.pending()[..] else {
+            panic!("{:?}", clock.pending());
+        };
+        let left = end - clock.time();
+        // As above, in whole milliseconds.
+        assert!(
+            left <= HOUR && left + Duration::from_millis(1) > HOUR,
+            "{left:?}"
+        );
+        clock.advance(left);
+        let end = woken_within(patience(), receive).await;
+        let end = end.expect("the end of the time woke nobody");
         assert!(
             matches!(end, Some(Err(Error::Protocol(WsError::IdleTimeout)))),
             "tokio {end:?}"

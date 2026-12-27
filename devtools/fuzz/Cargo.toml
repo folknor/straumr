@@ -15,11 +15,22 @@ license.workspace = true
 [dependencies]
 straumr-fuzz-engine.workspace = true
 straumr-crypto.workspace = true
-straumr-tls.workspace = true
+straumr-tls = { workspace = true, features = ["futures-io", "tokio"] }
+straumr-time.workspace = true
+futures-io.workspace = true
 straumr-http-core = { workspace = true, features = ["client"] }
 straumr-proxy.workspace = true
-straumr-server = { workspace = true, features = ["compression"] }
+straumr-server = { workspace = true, features = ["compression", "tokio"] }
+straumr-test-support.workspace = true
 zlib-rs.workspace = true
+straumr-http = { workspace = true, features = ["tokio", "high-level-client"] }
+tokio = { workspace = true, features = ["rt"] }
+futures-lite.workspace = true
+crc32fast.workspace = true
+mzstd = { workspace = true, features = ["std", "compression"] }
+mbrotli.workspace = true
+ruzstd.workspace = true
+base64.workspace = true
 
 [lints]
 workspace = true

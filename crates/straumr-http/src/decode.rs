@@ -1,6 +1,6 @@
 use super::*;
 use crate::body::Reader;
-use async_compression::futures::bufread::{BrotliDecoder, GzipDecoder};
+use async_compression::futures::bufread::BrotliDecoder;
 use futures_lite::{AsyncBufRead, AsyncRead, io::BufReader};
 use mzstd::{DecodeLimits, DecodeOperation, DecoderConfig, DecoderStatus, Decompressor};
 use std::{
@@ -9,6 +9,8 @@ use std::{
 };
 
 use straumr_http_core::ContentCoding;
+
+mod gzip;
 
 // Every non-identity coding has a decoder in the exhaustive match below.
 pub(crate) static ACCEPTED_CODINGS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
@@ -133,11 +135,7 @@ const ZSTD_WINDOW_LOG: u8 = 24;
 
 fn decoder(coding: ContentCoding, input: BufReader<Reader>) -> Result<Reader> {
     let decoded: Reader = match coding {
-        ContentCoding::Gzip => {
-            let mut gzip = GzipDecoder::new(input);
-            gzip.multiple_members(true);
-            Box::new(gzip)
-        }
+        ContentCoding::Gzip => Box::new(gzip::Gzip::new(input)),
         ContentCoding::Br => Box::new(Brotli(BrotliDecoder::new(input))),
         ContentCoding::Zstd => {
             let limits = DecodeLimits::default()
@@ -290,6 +288,11 @@ fn zstd_error(error: &mzstd::DecodeError) -> io::Error {
     }
 }
 
+/// mzstd takes some coded literals whose streams do not end where RFC 8878 (4.2.2) has them end.
+/// It does so on purpose, to give what the C decoder of the zstd project gives for them on 64-bit
+/// little-endian machines, and has no setting for it. That stays: a client that refused them would
+/// only fail where others do not. The window, the limits, the size and the checksum of a frame hold for
+/// them as well.
 struct Zstd {
     input: BufReader<Reader>,
     session: mzstd::DecoderSessionOwned,
@@ -521,6 +524,136 @@ mod tests {
                 assert_eq!(read(coding, &stream[..n], false), broken, "{coding} {n}");
                 assert_eq!(read(coding, &stream[..n], true), truncated, "{coding} {n}");
             }
+        }
+    }
+    const EMPTY_GZIP: &[u8] = b"\x1f\x8b\x08\0\0\0\0\0\0\x03\x03\0\0\0\0\0\0\0\0\0";
+    fn gunzip(bytes: &[u8], size: usize) -> (Vec<u8>, std::result::Result<(), DecodeError>) {
+        let source = Steps {
+            bytes: Vec::from(bytes).into_iter(),
+            waited: false,
+            cut: false,
+        };
+        let mut body = reader(&mut map(&["gzip"]), Box::new(source), connection());
+        let (mut out, mut buf) = (Vec::new(), vec![0; size]);
+        loop {
+            match block_on(body.read(&mut buf)) {
+                Ok(0) => return (out, Ok(())),
+                Ok(n) => out.extend(&buf[..n]),
+                Err(error) => {
+                    let error = Error::from_body(error);
+                    let reason = std::error::Error::source(&error).unwrap();
+                    return (out, Err(*reason.downcast_ref().unwrap()));
+                }
+            }
+        }
+    }
+    const CORRUPT: std::result::Result<(), DecodeError> =
+        Err(DecodeError::Corrupt(ContentCoding::Gzip));
+    /// A match of three bytes at a distance of one, where nothing is before it. The checksum is
+    /// that of three zeros.
+    #[test]
+    fn a_match_before_the_first_byte_of_a_member_is_refused() {
+        let member = b"\x1f\x8b\x08\0\0\0\0\0\0\xff\x03\x02\0\x12\xd9\x41\xff\x03\0\0\0";
+        assert_eq!(gunzip(member, 64), (vec![], CORRUPT));
+        // What a member before it left is not its own.
+        let stored =
+            b"\x1f\x8b\x08\0\0\0\0\0\0\xff\x01\x03\0\xfc\xff\0\0\0\x12\xd9\x41\xff\x03\0\0\0";
+        assert_eq!(gunzip(stored, 64), (vec![0; 3], Ok(())));
+        let both = [&stored[..], member].concat();
+        assert_eq!(gunzip(&both, 64), (vec![0; 3], CORRUPT));
+    }
+    #[test]
+    fn the_envelope_of_a_member_is_checked() {
+        // Every field that a header can have, and "abc" in a stored block.
+        let header = b"\x1f\x8b\x08\x1f\x01\x02\x03\x04\0\xff\x02\0xyname\0text\0";
+        let sum = crc32fast::hash(header).to_le_bytes();
+        let data = [
+            &b"\x01\x03\0\xfc\xffabc"[..],
+            &crc32fast::hash(b"abc").to_le_bytes(),
+            b"\x03\0\0\0",
+        ]
+        .concat();
+        let member = [&header[..], &sum[..2], &data].concat();
+        for size in [1, 2, 3, 64] {
+            let several = [&member[..], EMPTY_GZIP, &member].concat();
+            assert_eq!(gunzip(&several, size), (b"abcabc".to_vec(), Ok(())));
+            // The sum of the header, that of the data, and its length.
+            for at in [header.len(), header.len() + 1]
+                .into_iter()
+                .chain(member.len() - 8..member.len())
+            {
+                let mut wrong = member.clone();
+                wrong[at] ^= 1;
+                assert_eq!(gunzip(&wrong, size).1, CORRUPT, "{at}");
+            }
+        }
+        for (at, byte) in [
+            (0, 0x1e),
+            (1, 0x8a),
+            (2, 7),
+            (3, 0x20),
+            (3, 0x40),
+            (3, 0x80),
+        ] {
+            let mut wrong = EMPTY_GZIP.to_vec();
+            wrong[at] = byte;
+            assert_eq!(gunzip(&wrong, 64), (vec![], CORRUPT), "{at}");
+        }
+        assert_eq!(gunzip(&EMPTY_GZIP.repeat(500), 64), (vec![], Ok(())));
+    }
+    /// Bytes that came before a failure are handed over, and then the failure is.
+    #[test]
+    fn a_failure_waits_for_the_bytes_before_it() {
+        // Two literals and a match that reaches too far back, in the fixed code.
+        let mut bits = vec![1u8, 1, 0];
+        let mut code =
+            |code: u32, len: u32| bits.extend((0..len).rev().map(|n| (code >> n & 1) as u8));
+        code(0x30 + 97, 8);
+        code(0x30 + 98, 8);
+        code(1, 7);
+        code(2, 5);
+        bits.resize(bits.len().next_multiple_of(8) + 80, 0);
+        let packed = bits
+            .chunks(8)
+            .map(|byte| byte.iter().rev().fold(0, |all, bit| all << 1 | bit));
+        let member: Vec<u8> = EMPTY_GZIP[..10].iter().copied().chain(packed).collect();
+        for size in [1, 2, 64] {
+            let source: Reader = Box::new(Cursor::new(member.clone()));
+            let mut body = reader(&mut map(&["gzip"]), source, connection());
+            let mut out = Vec::new();
+            let mut buf = vec![0; size];
+            let failed = loop {
+                match block_on(body.read(&mut buf)) {
+                    Ok(n) => {
+                        assert_ne!(n, 0);
+                        out.extend(&buf[..n]);
+                    }
+                    Err(error) => break Error::from_body(error).kind(),
+                }
+            };
+            assert_eq!(
+                (&out[..], failed),
+                (&b"ab"[..], ErrorKind::Decode),
+                "{size}"
+            );
+        }
+    }
+    proptest! {
+        /// Long matches, so there is output without input, and output that fills the buffer.
+        #[test]
+        fn gzip_gives_all_of_it(plain in prop::collection::vec((any::<u8>(), 1usize..900), 0..12), size in 1usize..700) {
+            let plain: Vec<u8> = plain.into_iter().flat_map(|(byte, n)| std::iter::repeat_n(byte, n)).collect();
+            let mut deflate = zlib_rs::Deflate::new(6, false, 15);
+            let mut packed = vec![0; plain.len() + 100];
+            deflate.compress(&plain, &mut packed, zlib_rs::DeflateFlush::Finish).unwrap();
+            packed.truncate(usize::try_from(deflate.total_out()).unwrap());
+            let member = [
+                &EMPTY_GZIP[..10],
+                &packed,
+                &crc32fast::hash(&plain).to_le_bytes(),
+                &u32::try_from(plain.len()).unwrap().to_le_bytes(),
+            ].concat();
+            prop_assert_eq!(gunzip(&member, size), (plain, Ok(())));
         }
     }
     proptest! {

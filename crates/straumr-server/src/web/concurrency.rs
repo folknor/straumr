@@ -152,6 +152,7 @@ impl Shared {
                     return;
                 };
                 let left = first.end.step(now).unwrap_or(MAX_WAIT);
+                // real-time: as in `expire`.
                 let woken = self.empty.wait_timeout(line, left);
                 line = woken.0;
             }

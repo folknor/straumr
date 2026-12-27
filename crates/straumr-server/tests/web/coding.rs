@@ -378,6 +378,45 @@ fn coding_aliases_exclusions_and_ties_agree() {
     }
 }
 
+/// Without the field anything is acceptable (RFC 9110 section 12.5.3), and an empty one asks for
+/// the plain form.
+#[cfg(any(feature = "files", feature = "compression"))]
+#[test]
+fn no_field_and_an_empty_one_are_not_the_same() {
+    use straumr_http_core::ContentCoding::*;
+    use straumr_server::web::coding::ranked;
+    let of = |fields: &str| -> Vec<_> { ranked(&head(fields).view()).collect() };
+    assert_eq!(of(""), [Identity, Gzip, Br, Zstd]);
+    for empty in ["\r\n", " , ,\r\n", "\r\nAccept-Encoding:\r\n"] {
+        assert_eq!(of(&format!("Accept-Encoding:{empty}")), [Identity]);
+    }
+    let late = "Accept-Encoding:\r\nAccept-Encoding: gzip\r\n";
+    assert_eq!(of(late), [Gzip, Identity]);
+    assert_eq!(of("Accept-Encoding: *\r\n"), [Zstd, Br, Gzip, Identity]);
+}
+
+#[cfg(feature = "compression")]
+#[test]
+fn compression_waits_for_a_client_that_asks() {
+    use straumr_server::{FinalStatus, Method, web::Compression};
+    let text = "original ".repeat(100);
+    let plain = |reply: &Reply| {
+        assert_eq!(reply.response().header_value("content-encoding"), None);
+        assert_eq!(reply.response().body_bytes(), Some(text.as_bytes()));
+    };
+    let reply = Reply::from(Response::text(FinalStatus::OK, &text));
+    plain(&reply.compress(&head("").view()));
+
+    let mut app = App::default();
+    app.compress(Compression::default());
+    let page = text.clone();
+    app.blocking_route(Method::GET, "/path", BodyLimit(0), move |_| {
+        Response::text(FinalStatus::OK, &page)
+    });
+    let request = Request::build(Method::GET, "/path").header("host", "a");
+    plain(&app.call_blocking(request.body("").unwrap()));
+}
+
 #[cfg(feature = "compression")]
 #[test]
 fn web_contract_compression_respects_representation_metadata() {

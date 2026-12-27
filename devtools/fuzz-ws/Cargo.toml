@@ -17,6 +17,7 @@ futures-lite.workspace = true
 straumr-http.workspace = true
 straumr-http-core.workspace = true
 straumr-fuzz-engine.workspace = true
+straumr-time.workspace = true
 straumr-ws = { workspace = true, features = ["dial", "tokio"] }
 tokio = { workspace = true, features = ["rt", "time", "test-util"] }
 tungstenite.workspace = true

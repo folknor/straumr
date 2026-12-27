@@ -88,13 +88,13 @@ impl straumr_http::Connector for Connector {
                 ..Room::default()
             });
             let near = Near(near, Arc::clone(&room));
-            let (near, far) = tokio::join!(
+            let (near, far) = straumr_test_support::join_woken!(
                 policy.connect(near, "localhost", &[]),
                 TlsStream::new_async(far, server())
             );
             let (near, far) = (near.unwrap(), far.unwrap());
             let near: Box<dyn straumr_http::Duplex> = if self.proxied {
-                let (near, far) = tokio::join!(
+                let (near, far) = straumr_test_support::join_woken!(
                     policy.connect(near, "localhost", &[]),
                     TlsStream::new_async(far, server())
                 );

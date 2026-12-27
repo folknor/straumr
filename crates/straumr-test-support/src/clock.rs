@@ -31,6 +31,7 @@ impl<F: Fn() + Send + Sync> Clock for AskedClock<F> {
     }
 
     fn sleep_until(&self, at: Instant) -> Sleep {
+        // real-time: it is the time of the system.
         SystemClock.sleep_until(at)
     }
 
@@ -68,6 +69,7 @@ impl<F: Fn() -> Duration + Send + Sync + 'static> Clock for SkewedClock<F> {
                 if left.is_zero() {
                     return;
                 }
+                // real-time: the pause between two looks at the skew.
                 SystemClock
                     .sleep_until(Instant::now() + left.min(LOOK))
                     .await;

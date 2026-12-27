@@ -38,7 +38,9 @@ use straumr_server::{
     stub::{self, Rule, Stub},
     web::{self, App, ContextInfo, Reply, runtime},
 };
-use straumr_test_support::{HandClock, Peer, SkewedClock, eventually, patience};
+use straumr_test_support::{
+    HandClock, Peer, SkewedClock, eventually, join_woken, patience, woken_within,
+};
 
 /// Of every phase that a row does not limit itself. None of them is to run out.
 const UNUSED_BUDGET: Duration = Duration::from_secs(10);
@@ -1493,10 +1495,9 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
                         served.await.map(|up| up.map(|(up, _)| up.leftover))
                     }
                 };
-                let (out, result) =
-                    tokio::time::timeout(patience(), async { tokio::join!(client, server) })
-                        .await
-                        .unwrap();
+                let (out, result) = woken_within(patience(), async { join_woken!(client, server) })
+                    .await
+                    .unwrap();
                 let (result, leftover) = split(result);
                 (result, leftover, out)
             });

@@ -36,9 +36,9 @@ that are fed timestamps from a single known clock.
 
 `SystemClock` is the time of the operating system. One thread of the process keeps the
 time for all its sleeps, and starts with the first. `Clock` is also implemented by drivers
-and by applications that want custom or virtual time. A thread that waits on something of
-its own bounds that with a `Timer`, which arms a sleep only on another clock than the
-system's. `Cutoff::cap` returns the earlier cutoff and a `CutoffSource` telling
+and by applications that want custom or virtual time. A thread that sleeps until something
+changes, it is woken or a time comes has a `Sleeper`. One that waits in a poll of the system's bounds that with
+a `Timer`. Both arm a sleep only on another clock than the system's. `Cutoff::cap` returns the earlier cutoff and a `CutoffSource` telling
 which of the two it is. A tie goes to `CutoffSource::Added`.
 
 `WallClock` tells the time by the calendar, for certificates and dates. `SystemClock` is

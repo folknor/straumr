@@ -90,6 +90,7 @@ impl Sys {
                 fds.push(socket.poll_fd(flags));
             }
             let limit = timespec(timeout);
+            // real-time: on a clock of another time, the timer rings the bell.
             match poll(&mut fds, Some(&limit)) {
                 Ok(_) => {}
                 Err(e) => return Err(e.into()),

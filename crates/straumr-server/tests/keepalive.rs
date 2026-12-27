@@ -99,7 +99,8 @@ async fn an_accepted_socket_has_the_keepalive_asked_for() {
                 ended = serving => panic!("{ended:?}"),
             }
         };
-        let accepting = tokio::time::timeout(straumr_test_support::patience(), accepting);
+        let accepting =
+            straumr_test_support::woken_within(straumr_test_support::patience(), accepting);
         let socket = accepting.await.expect("nothing accepted");
         let on = socket2::SockRef::from(&socket).keepalive().unwrap();
         assert_eq!(on.then(|| idle(&socket)), expected, "{asked:?}");

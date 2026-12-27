@@ -299,12 +299,18 @@ impl Driver {
     /// Whether `error` says only that the peer has left, when there was nothing more to tell it.
     /// A peer that drops its socket once it has our Close answers our goodbye with a reset, and
     /// whether that comes before the goodbye, behind it or not at all is a race. It never said
-    /// that anything had arrived. A `ConnectionAborted` is not taken for that: a timeout that has
+    /// that anything had arrived. Windows can say of such a reset that the connection was aborted.
+    /// Without a code of the system a `ConnectionAborted` is not taken for that: a timeout that has
     /// ended a stream is one, and so is a server's own end of a connection.
     fn departed(&self, error: &io::Error) -> bool {
-        use io::ErrorKind::{BrokenPipe, ConnectionReset, NotConnected, UnexpectedEof};
+        use io::ErrorKind::{
+            BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected, UnexpectedEof,
+        };
         match error.kind() {
             BrokenPipe | ConnectionReset | NotConnected => self.gone || self.handshake_done(),
+            ConnectionAborted if error.raw_os_error().is_some() => {
+                self.gone || self.handshake_done()
+            }
             // A TLS stream repeats the end it found to whoever closes it.
             UnexpectedEof => self.gone,
             _ => false,

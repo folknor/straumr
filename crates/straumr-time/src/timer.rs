@@ -8,8 +8,8 @@ use std::{
 };
 use straumr_base::nothing_locked;
 
-/// Bounds the wait of a thread on a condition variable, a poll of the system's or the like by
-/// a [`Clock`].
+/// Bounds the wait of a thread in a poll of the system's or the like by a [`Clock`]. A thread
+/// that waits on a condition variable, or for a waker alone, has a [`Sleeper`](crate::Sleeper).
 ///
 /// A clock that [keeps the system's time](Clock::keeps_system_time) costs no timer: the thread
 /// waits with a timeout. For any other one a sleep is armed whose waker has to end the wait.
@@ -84,11 +84,13 @@ impl Timer {
     /// again.
     pub fn wait(&mut self, end: Deadline) -> TimerWait {
         nothing_locked();
+        if end == Deadline::NEVER {
+            // No clock is asked for that.
+            self.disarm();
+            return TimerWait::Signalled;
+        }
         let clock = self.alarm.cutoff().clock();
         if crate::keeps_system_time(clock.as_ref()) {
-            if end == Deadline::NEVER {
-                return TimerWait::Signalled;
-            }
             let now = crate::now(clock.as_ref());
             if end.passed(now) {
                 return TimerWait::Expired;

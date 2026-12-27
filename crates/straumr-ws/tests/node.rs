@@ -6,6 +6,8 @@ use std::{
     time::Instant,
 };
 
+#[cfg(feature = "tokio")]
+use straumr_test_support::woken_within;
 use straumr_test_support::{Peer, accept_until, patience, test_peer};
 
 fn client() -> Option<(Child, TcpStream)> {
@@ -51,7 +53,7 @@ async fn tokio_echo() {
     };
     stream.set_nonblocking(true).unwrap();
     let stream = tokio::net::TcpStream::from_std(stream).unwrap();
-    tokio::time::timeout(patience(), async {
+    woken_within(patience(), async {
         let mut ws = straumr_ws::tokio::accept(stream).await.unwrap();
         while let Some(message) = ws.recv().await {
             let message = message.unwrap();

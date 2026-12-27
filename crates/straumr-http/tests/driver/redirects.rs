@@ -389,6 +389,7 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
 #[cfg(feature = "tokio")]
 #[test]
 fn tokio_a_shared_dial_failure_says_of_each_request_what_is_its_own() {
+    use straumr_test_support::{join_woken, when_woken};
     #[derive(Default)]
     struct Gate {
         dials: AtomicUsize,
@@ -429,17 +430,18 @@ fn tokio_a_shared_dial_failure_says_of_each_request_what_is_its_own() {
                 redirects: Redirect::Follow(std::num::NonZeroUsize::MIN),
                 ..setup()
             });
-            let post = c.send(Request::new(Method::POST, &url).unwrap());
-            let mut post = std::pin::pin!(post);
+            // Each by its own wakes from the start, or the one would hear of the failure as the
+            // other is woken.
+            let mut post = when_woken(c.send(Request::new(Method::POST, &url).unwrap()));
             tokio::select! {
                 _ = &mut post => panic!("no dial for the redirect"),
                 () = gate.dialing.notified() => {}
             }
             let waiter = c.send(Request::get("http://other.invalid/").unwrap());
-            let mut waiter = std::pin::pin!(waiter);
+            let mut waiter = when_woken(waiter);
             assert!(futures_lite::future::poll_once(&mut waiter).await.is_none());
             gate.open.notify_one();
-            let (post, waiter) = tokio::join!(post, waiter);
+            let (post, waiter) = join_woken!(post, waiter);
             let (post, waiter) = (post.err().unwrap(), waiter.err().unwrap());
             assert_eq!(gate.dials.load(Ordering::SeqCst), 1);
             assert_eq!(

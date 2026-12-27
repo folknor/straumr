@@ -161,7 +161,9 @@ fn main() -> io::Result<()> {
   `cache-control: no-transform`, an `etag` or a `content-encoding` stays as it
   is. Say `no-transform` on live streams, and on pages that have a secret beside
   something reflected from the request. For another encoder there are
-  `Reply::filter_body` and `web::coding::ranked`.
+  `Reply::filter_body` and `web::coding::ranked`. A client that sends no
+  `accept-encoding` gets the plain form, and only what `files::embedded` has in no
+  plain form is sent to it compressed.
 
 ### Routes of a module, and layers for some of them
 
