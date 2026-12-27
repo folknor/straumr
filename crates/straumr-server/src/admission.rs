@@ -265,6 +265,18 @@ impl<W> Places<W> {
     /// requests, longest first, and only then a peer that is late with a head.
     /// The other result is when there will be another to choose, if that is
     /// not enough. Ask again then, or when an [`Entered`] says so.
+    ///
+    /// An eviction never counts for a peer that came after it was decided. Nobody
+    /// here knows when that place will be free, so whoever came later would wait for
+    /// a connection that is slow to leave while another one could go. To hand a mark
+    /// on, for some time or a number of times, only makes that rarer.
+    ///
+    /// The price is that more can go than were needed in the end, for connections do
+    /// not leave in the order they were told to, and peers give up. If all places
+    /// were taken and nobody closes by itself, evictions less admissions are the free
+    /// places and those of whoever is still leaving. Once everybody who waited has a
+    /// place that is at most all but one, for which a queue of two is enough. None of
+    /// it is lost: those places are for the next to come, for whom nobody has to go.
     pub fn evict(
         &mut self,
         demand: Option<Demand>,
@@ -510,6 +522,85 @@ mod tests {
         assert!(places.enter(4, Stage::Idle(late)).wake);
         assert_eq!(places.evict(waiting(1, 2), 4, late).0, [4]);
         assert_eq!(places.evict(waiting(1, 2), 4, late).0, [0; 0]);
+    }
+
+    /// Connection 2 leaves before 1, so its place goes to the first peer. The second
+    /// does not wait for 1, and what that leaves in the end is for the third.
+    #[test]
+    fn a_place_that_comes_late_is_for_the_next_peer() {
+        let now = Instant::now();
+        let late = now + STEP * 2;
+        // Whoever has to go besides may be idle or late with a head.
+        for idle in [true, false] {
+            let mut places = places(now, 3);
+            for id in 1..=if idle { 3 } else { 2 } {
+                assert!(places.enter(id, Stage::Idle(now)).kept);
+            }
+            assert_eq!(places.evict(waiting(0, 0), 3, late).0, [1]);
+            assert_eq!(places.evict(waiting(0, 1), 3, late).0, [2]);
+            assert!(places.remove(2).is_some());
+            places.admit(4, late, ());
+            assert_eq!(places.evict(waiting(1, 1), 3, late).0, [3]);
+            assert!(places.remove(3).is_some());
+            places.admit(5, late, ());
+
+            assert!(places.remove(1).is_some());
+            assert!(places.enter(4, Stage::Idle(late)).kept);
+            let third = places.evict(waiting(2, 2), 3, late);
+            assert_eq!(third, (vec![], Deadline::NEVER));
+        }
+    }
+
+    /// With never more than two in the queue, all places but one can be free in the
+    /// end. If those who waited have given up, all can.
+    #[test]
+    fn places_that_come_late_add_up() {
+        let now = Instant::now();
+        let limit = 4;
+        let idle = |places: &mut Places<()>, id: u64| {
+            let since = now + Duration::from_secs(id);
+            assert!(places.enter(id, Stage::Idle(since)).kept);
+        };
+        let full = || {
+            let mut places = places(now, limit as u64);
+            for id in 1..=limit as u64 {
+                idle(&mut places, id);
+            }
+            places
+        };
+        let at = now + STEP * 99;
+        let one = |places: &mut Places<()>, first, last| {
+            let gone = places.evict(waiting(first, last), limit, at).0;
+            assert_eq!(gone.len(), 1);
+            gone[0]
+        };
+
+        let mut places = full();
+        let mut slow = vec![one(&mut places, 0, 0)];
+        for peer in 1..limit as u64 {
+            let quick = one(&mut places, peer - 1, peer);
+            assert!(places.remove(quick).is_some());
+            let id = limit as u64 + peer;
+            places.admit(id, now, ());
+            idle(&mut places, id);
+            slow.push(one(&mut places, peer, peer));
+        }
+        // The last of them is quick as well.
+        assert!(places.remove(slow.pop().unwrap()).is_some());
+        places.admit(99, now, ());
+        for id in slow {
+            assert!(places.remove(id).is_some());
+        }
+        assert_eq!(places.free(limit), limit - 1);
+
+        let mut places = full();
+        let all = places.evict(waiting(0, 3), limit, at).0;
+        assert_eq!(all.len(), limit);
+        assert_eq!(places.evict(None, limit, at).0, [0; 0]);
+        for id in all {
+            assert!(places.remove(id).is_some());
+        }
+        assert_eq!(places.free(limit), limit);
     }
 
     #[test]

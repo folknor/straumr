@@ -277,6 +277,13 @@ pub struct Admission {
     /// Without a queue ([`max_pending`](Self::max_pending) or
     /// [`admission_timeout`](Self::admission_timeout) of zero) nobody waits,
     /// and so nobody makes room. `Duration::MAX` lets only idle connections go.
+    /// Free places count first. A connection that was told to go counts for at
+    /// most one peer, and only for one that waited by then, since it may take
+    /// its time to leave. If connections leave in another order, close by
+    /// themselves or outlast somebody's wait, more of them may have gone than
+    /// were needed in the end, late ones among them. Their places are for
+    /// those that come next, for whom nobody has to go.
+    ///
     pub head_grace: Duration,
     /// Backoff after a recoverable accept failure, by the time of the system.
     pub accept_retry: Duration,
