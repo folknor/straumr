@@ -173,11 +173,12 @@ impl Engine {
         auto_logon: bool,
         #[cfg(feature = "pac")] clock: std::sync::Arc<dyn straumr_http::Clock>,
         #[cfg(feature = "pac")] tuning: crate::PacTuning,
+        #[cfg(feature = "pac")] tls: crate::TlsPolicy,
         helpers: &HelperEnvironment,
     ) -> Self {
         let _ = (timeout, auto_logon, helpers);
         #[cfg(all(feature = "pac", target_os = "macos"))]
-        let _ = (clock, tuning);
+        let _ = (clock, tuning, tls);
         Self {
             #[cfg(windows)]
             session: std::sync::OnceLock::new(),
@@ -186,7 +187,7 @@ impl Engine {
             #[cfg(windows)]
             auto_logon,
             #[cfg(all(feature = "pac", not(target_os = "macos")))]
-            scripts: script::cache::Cache::new(clock, tuning, helpers.clone()),
+            scripts: script::cache::Cache::new(clock, tuning, helpers.clone(), tls),
         }
     }
     #[cfg(all(test, feature = "pac", not(any(windows, target_os = "macos"))))]

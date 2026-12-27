@@ -73,10 +73,17 @@ fn ask(script: &PacScript) -> Answered {
     let (answer, events) = gather(|| block_on(script.worker.enter()).ask(&target, &budget));
     Answered { answer, events }
 }
-fn told(answered: &Answered) -> std::result::Result<&str, ScriptFailure> {
+/// The answer, or how the failure is called: it can hold an error, which nothing compares.
+fn told(answered: &Answered) -> std::result::Result<&str, &'static str> {
     match &answered.answer {
         Ok(answer) => Ok(answer),
-        Err(Error::Script(why)) => Err(*why),
+        Err(Error::Script(why)) => Err(match why {
+            ScriptFailure::Limit => "Limit",
+            ScriptFailure::Threw { .. } => "Threw",
+            ScriptFailure::NotText => "NotText",
+            ScriptFailure::ExecutionLimit => "ExecutionLimit",
+            other => panic!("{other:?}"),
+        }),
         Err(other) => panic!("{other:?}"),
     }
 }
@@ -391,11 +398,13 @@ fn a_script_that_does_not_load_with_the_answer_has_no_routes() {
     );
     assert_eq!(told(&ask(&script)), Ok("DIRECT"));
     slow.answers.send(Ok(vec![OFFICE])).unwrap();
-    eventually("the answer", || told(&ask(&script)) != Ok("DIRECT"));
+    eventually("the answer", || {
+        !matches!(ask(&script).answer.as_deref(), Ok("DIRECT"))
+    });
     for _ in 0..2 {
         assert!(matches!(
-            told(&ask(&script)),
-            Err(ScriptFailure::DoesNotLoad { at: Some(at) }) if at.line == 2
+            ask(&script).answer,
+            Err(Error::Script(ScriptFailure::DoesNotLoad { at: Some(at) })) if at.line == 2
         ));
     }
 }
@@ -431,8 +440,7 @@ fn a_refusal_is_told_from_an_exception_of_the_script() -> Result<()> {
     let runtime = quick(|_| Ok(Vec::new()));
     // More names than a call may ask for.
     let refused = "for (var i = 0; i < 33; i++) dnsResolve('n' + i);";
-    let limit = Err(ScriptFailure::Limit);
-    let threw = Err(ScriptFailure::Threw { at: None });
+    let (limit, threw) = (Err("Limit"), Err("Threw"));
     for (body, expected) in [
         (refused.to_owned(), limit),
         (
@@ -462,21 +470,17 @@ fn a_refusal_is_told_from_an_exception_of_the_script() -> Result<()> {
         ),
         (
             format!("try {{ {refused} }} catch (e) {{}} return 1;"),
-            Err(ScriptFailure::NotText),
+            Err("NotText"),
         ),
         (
             format!("try {{ {refused} }} catch (e) {{}} while (true) {{}}"),
-            Err(ScriptFailure::ExecutionLimit),
+            Err("ExecutionLimit"),
         ),
     ] {
         let text = format!("var kept; function FindProxyForURL() {{ {body} }}");
         let script = PacScript::load_inline(&text, LONG, runtime.clone())?;
         let answered = ask(&script);
-        let told = told(&answered).map_err(|why| match why {
-            ScriptFailure::Threw { .. } => ScriptFailure::Threw { at: None },
-            why => why,
-        });
-        assert_eq!(told, expected, "{body}");
+        assert_eq!(told(&answered), expected, "{body}");
         assert_eq!(causes(&answered), [(false, Shortage::WorkLimit)], "{body}");
     }
     // Kept from the call before, it is a thing of the script's like any other.
@@ -487,7 +491,7 @@ fn a_refusal_is_told_from_an_exception_of_the_script() -> Result<()> {
     let script = PacScript::load_inline(&text, LONG, runtime)?;
     assert_eq!(told(&ask(&script)), Ok(""));
     let answered = ask(&script);
-    assert!(matches!(told(&answered), Err(ScriptFailure::Threw { .. })));
+    assert_eq!(told(&answered), Err("Threw"));
     assert_eq!(causes(&answered), []);
     Ok(())
 }
@@ -750,7 +754,7 @@ fn a_script_without_a_place_is_refused_until_one_is_free() {
     // No lookup while there is no place for it, and one that is known needs none.
     let place = ONE.lookups.try_acquire().unwrap();
     let answered = ask(&script);
-    assert_eq!(told(&answered), Err(ScriptFailure::Limit));
+    assert_eq!(told(&answered), Err("Limit"));
     assert_eq!(causes(&answered), [(false, Shortage::NameCapacity)]);
     drop(place);
     assert_eq!(told(&ask(&script)), Ok("192.0.2.7"));

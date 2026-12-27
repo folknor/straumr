@@ -1,5 +1,4 @@
 use super::super::*;
-use super::fetch::search;
 use super::*;
 use crate::{FileFailure, PacFetchFailure as Fetch, pac::wpad::Candidate};
 use futures_lite::future::{block_on, poll_once};
@@ -103,9 +102,68 @@ fn discovery_clock_is_called_outside_the_script_cache_lock() {
         Arc::<Checking>::clone(&clock),
         crate::PacTuning::default(),
         HelperEnvironment::default(),
+        TlsPolicy::default(),
     ));
     clock.0.set(Arc::downgrade(&cache)).unwrap();
     let _entry = cache.entry(&Source::Detect).unwrap();
+}
+
+/// It can be of a TLS policy of the application, and ask for a script as it goes.
+#[test]
+fn a_foreign_error_is_dropped_without_the_lock() {
+    use std::sync::{OnceLock, Weak, mpsc};
+    struct Foreign(Arc<OnceLock<Weak<Cache>>>, mpsc::Sender<bool>);
+    impl std::fmt::Display for Foreign {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("foreign")
+        }
+    }
+    impl std::error::Error for Foreign {}
+    impl std::fmt::Debug for Foreign {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Foreign")
+        }
+    }
+    impl Drop for Foreign {
+        fn drop(&mut self) {
+            let cache = self.0.get().and_then(Weak::upgrade).unwrap();
+            let free = cache.entries.try_lock().is_some();
+            self.1.send(free).unwrap();
+        }
+    }
+    let clock = straumr_test_support::HandClock::new();
+    let cache = Arc::new(cache(clock.handle()));
+    let place = Arc::new(OnceLock::new());
+    place.set(Arc::downgrade(&cache)).unwrap();
+    let (told, dropped) = mpsc::channel();
+    let failure = || {
+        let foreign = Foreign(Arc::clone(&place), told.clone());
+        let error = std::io::Error::other(foreign);
+        Loaded::failed(Cause::Discovery(crate::WpadFailure::Hostname(error)))
+    };
+    let fill = |source: &Source, loaded| {
+        let entry = cache.entry(source).unwrap();
+        let mut time = Allowance::new(clock.handle(), LONG);
+        let load = move |_: &Cutoff| Judged {
+            candidate: None,
+            loaded,
+        };
+        block_on(entry.join(&Runner::Caller, &mut time, load));
+    };
+    // By its age.
+    fill(&Source::Detect, failure());
+    assert!(dropped.try_recv().is_err());
+    clock.advance(crate::PacTuning::default().failure_ttl);
+    let other = |i: usize| Source::Location(format!("http://{i}.test/"));
+    drop(cache.entry(&other(0)).unwrap());
+    assert_eq!(dropped.try_recv(), Ok(true));
+    // For want of room.
+    fill(&Source::Detect, failure());
+    clock.advance(Duration::from_millis(1));
+    for i in 0..limits::CACHED_SCRIPTS {
+        fill(&other(i), Loaded::Absent);
+    }
+    assert_eq!(dropped.try_recv(), Ok(true));
 }
 
 #[test]
@@ -525,13 +583,22 @@ fn shown(why: &Cause) -> String {
     }
 }
 fn load_from(source: &Source, budget: &Cutoff, runtime: &Runtime) -> Loaded {
-    load_source(source, budget, runtime, &HelperEnvironment::default()).loaded
+    let (helpers, tls) = (HelperEnvironment::default(), TlsPolicy::default());
+    load_source(source, budget, runtime, &helpers, &tls).loaded
+}
+fn search(
+    candidates: impl IntoIterator<Item = crate::pac::wpad::Found>,
+    budget: &Cutoff,
+    runtime: &Runtime,
+) -> Judged {
+    fetch::search(candidates, budget, runtime, &TlsPolicy::default())
 }
 fn cache(clock: Arc<dyn straumr_http::Clock>) -> Cache {
     Cache::new(
         clock,
         crate::PacTuning::default(),
         HelperEnvironment::default(),
+        TlsPolicy::default(),
     )
 }
 fn lease(url: String) -> Candidate {
@@ -768,6 +835,7 @@ fn a_failure_in_a_hurry_is_not_kept() {
     let lease = |why| Cause::Discovery(WpadFailure::Lease(why));
     let file = |why| Cause::Fetch(Fetch::File(why));
     let io = || Io::from(Kind::PermissionDenied);
+    let short = || Io::from(Kind::OutOfMemory);
     for (why, says) in [
         (lease(Program::Deadline), Says::Time),
         (domain(FileFailure::Deadline), Says::Time),
@@ -782,7 +850,28 @@ fn a_failure_in_a_hurry_is_not_kept() {
         (file(FileFailure::WorkerStart(io())), Says::Here),
         (file(FileFailure::Stopped), Says::Here),
         (Cause::Evaluate(ScriptFailure::WorkerCapacity), Says::Here),
-        (Cause::Evaluate(ScriptFailure::WorkerStart), Says::Here),
+        (
+            Cause::Evaluate(ScriptFailure::WorkerStart(io())),
+            Says::Here,
+        ),
+        // Nor does a host that is out of something, or a TLS policy that cannot be used.
+        (file(FileFailure::Open(short())), Says::Here),
+        (domain(FileFailure::Read(short())), Says::Here),
+        (lease(Program::Spawn(short())), Says::Here),
+        (lease(Program::ReadOutput(Some(short()))), Says::Here),
+        (lease(Program::ReadOutput(None)), Says::Here),
+        (http(straumr_http::ErrorKind::TlsSetup), Says::Here),
+        (
+            http(straumr_http::ErrorKind::Local(
+                straumr_http::LocalKind::Socket,
+            )),
+            Says::Here,
+        ),
+        (
+            http(straumr_http::ErrorKind::OriginCertificate),
+            Says::Source,
+        ),
+        (lease(Program::ReadOutput(Some(io()))), Says::Source),
         (Cause::Evaluate(ScriptFailure::Limit), Says::Here),
         // What is no matter of time is kept in any case.
         (
@@ -1315,7 +1404,7 @@ fn a_loop_at_load_hits_a_cacheable_execution_limit() {
     let Err(why) = load("while (true) {}") else {
         panic!("loop loaded");
     };
-    assert_eq!(why, ScriptFailure::ExecutionLimit);
+    assert!(matches!(why, ScriptFailure::ExecutionLimit), "{why:?}");
     assert_eq!(Cause::Evaluate(why).says(), Says::Source);
 }
 

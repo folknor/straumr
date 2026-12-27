@@ -69,10 +69,14 @@ impl HttpConnector {
     pub fn shared() -> Self {
         Self::new(ProxyConnector::shared())
     }
-    /// Use the proxy settings of this machine and make no TLS connection, whichever roots are
-    /// compiled in: [`TlsPolicy::disabled`]. Plain `http://` and `ws://` work, unless they go
-    /// through an `https://` proxy. Whatever needs TLS fails before it is dialled. It shares
-    /// its memory with [`Self::shared`].
+    /// Use the proxy settings of this machine and make no TLS connection to an origin or a
+    /// proxy, whichever roots are compiled in: [`TlsPolicy::disabled`]. Plain `http://` and
+    /// `ws://` work, unless they go through an `https://` proxy. Whatever needs TLS fails
+    /// before it is dialled. It shares its memory with [`Self::shared`].
+    ///
+    /// The proxy settings can name a PAC script at an `https://` location. That is fetched as
+    /// for [`Self::shared`], with the roots that are compiled in, or by Windows and macOS. If
+    /// TLS with its server fails, so does every request that would have asked it.
     pub fn shared_without_roots() -> Self {
         Self::new(ProxyConnector::shared().with_tls(TlsPolicy::disabled()))
     }

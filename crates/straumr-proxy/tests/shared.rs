@@ -113,6 +113,72 @@ fn a_refused_password_is_sent_once_by_the_whole_process() {
     all_know();
 }
 
+/// The desktop names a script on a server that only this machine trusts. Each connector fetches
+/// it by its own trust, and every call finds what the first one got.
+#[cfg(all(
+    feature = "system-trust",
+    feature = "pac",
+    not(any(windows, target_os = "macos"))
+))]
+#[test]
+fn the_trust_of_the_machine_is_for_its_script_too() {
+    const TEST: &str = "the_trust_of_the_machine_is_for_its_script_too";
+    if !is_application(TEST) {
+        use std::io::Write;
+        let scratch = straumr_test_support::Scratch::new("shared-script");
+        let home = scratch.path().to_str().unwrap();
+        let (config, cert) = certified(&[b"http/1.1"]);
+        let roots = scratch.path().join("roots.pem");
+        std::fs::write(&roots, cert.to_pem()).unwrap();
+        let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&fetches);
+        let server = serve(move |s| {
+            let server = straumr_tls::tls::Connection::server(&config);
+            if let Ok(mut s) = straumr_proxy::TlsStream::new(s, server) {
+                head(&mut s);
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = "function FindProxyForURL() { return 'PROXY office:1'; }";
+                let length = body.len();
+                let sent = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n{body}"
+                );
+                drop(sent.and_then(|()| s.close()));
+            }
+        });
+        let script = format!("https://localhost:{}/proxy.pac", server.port());
+        let settings = format!("[Proxy Settings]\nProxyType=2\nProxy Config Script={script}\n");
+        std::fs::write(scratch.path().join("kioslaverc"), settings).unwrap();
+        run_application(
+            TEST,
+            &[
+                ("XDG_CURRENT_DESKTOP", "KDE"),
+                ("XDG_CONFIG_HOME", home),
+                ("XDG_CONFIG_DIRS", home),
+                ("SSL_CERT_FILE", roots.to_str().unwrap()),
+                ("SSL_CERT_DIR", ":"),
+            ],
+        );
+        assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 1);
+        return;
+    }
+    let target = Target::parse("https://origin.test/").unwrap();
+    let first = ProxyConnector::shared_system().unwrap(); // machine trust
+    // It has read them. The default policy could too, with the feature `native-roots`, and
+    // does not find them any more.
+    std::fs::remove_file(std::env::var_os("SSL_CERT_FILE").unwrap()).unwrap();
+    let later = ProxyConnector::shared_system().unwrap(); // machine trust
+    for connector in [first, later] {
+        let without = ProxyConnector::shared().resolver().lookup(&target);
+        assert!(without.is_err(), "{without:?}");
+        let routes = connector.resolver().lookup(&target).unwrap();
+        assert!(
+            matches!(&routes[..], [straumr_proxy::Route::Proxy(p)] if p.host() == "office"),
+            "{routes:?}"
+        );
+    }
+}
+
 /// The roots are missing at first. What works without them, and what with them, once for the
 /// origin's TLS and once for the proxy's.
 #[cfg(all(feature = "system-trust", not(any(windows, target_os = "macos"))))]

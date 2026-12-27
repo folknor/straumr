@@ -638,8 +638,10 @@ impl ProxyConnector {
         SHARED.clone()
     }
 
-    /// The same as [`Self::shared`], with the trust of this machine for proxies and origins
-    /// alike, see [`Trust::system`](straumr_tls::tls::Trust::system).
+    /// The same as [`Self::shared`], with the trust of this machine for proxies, origins and
+    /// the servers of PAC scripts alike, see [`Trust::system`](straumr_tls::tls::Trust::system).
+    /// It has the settings in common with that one, and the scripts that this crate fetches for
+    /// itself.
     ///
     /// Where the trust is a bundle of roots, this reads it, and fails if there is none. The
     /// first bundle that could be read is kept for the process. After a failure the next call
@@ -655,19 +657,32 @@ impl ProxyConnector {
     /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// With the `pac` feature, `with_pac_tls` does the same for the servers of scripts.
     #[cfg(feature = "system-trust")]
     pub fn shared_system() -> io::Result<Self> {
-        static TRUST: OnceLock<TlsPolicy> = OnceLock::new();
+        /// The resolver too, or every call would begin without the scripts.
+        static TRUST: OnceLock<(TlsPolicy, Resolver)> = OnceLock::new();
         // First, so that the environment is that of the first call even if this fails.
         let shared = Self::shared();
-        let trust = if let Some(trust) = TRUST.get() {
+        let (trust, resolver) = if let Some(trust) = TRUST.get() {
             trust
         } else {
             // Nobody waits for this. If several read it, all use what the first one got.
             let read = straumr_tls::SystemTrust::new()?; // machine trust
-            TRUST.get_or_init(|| TlsPolicy::with_trust(straumr_tls::tls::Trust::system(&read)))
+            TRUST.get_or_init(|| {
+                let trust = TlsPolicy::with_trust(straumr_tls::tls::Trust::system(&read));
+                #[cfg(feature = "pac")]
+                let resolver = shared.resolver.trusting(trust.clone());
+                #[cfg(not(feature = "pac"))]
+                let resolver = shared.resolver.clone();
+                (trust, resolver)
+            })
         };
-        Ok(shared.with_tls(trust.clone()))
+        Ok(Self {
+            resolver: resolver.clone(),
+            ..shared.with_tls(trust.clone())
+        })
     }
 
     /// One with a memory of its own. Make it once, and hand out clones: see
@@ -785,7 +800,8 @@ impl ProxyConnector {
     }
 
     /// How TLS peers are authenticated, `https://` proxies and the origins of HTTPS requests
-    /// alike.
+    /// alike. The servers of PAC scripts are a matter of the resolver, which can be shared by
+    /// connectors that trust differently.
     pub fn with_tls(self, policy: TlsPolicy) -> Self {
         self.with_proxy_tls(policy.clone()).with_origin_tls(policy)
     }
@@ -799,6 +815,14 @@ impl ProxyConnector {
     pub fn with_origin_tls(mut self, policy: TlsPolicy) -> Self {
         self.overrides.origin_tls = true;
         self.origin_tls = policy;
+        self
+    }
+    /// How the servers of PAC scripts are authenticated: [`Resolver::with_pac_tls`] for the
+    /// resolver of this connector, which keeps what it knows of logins and of proxies that are
+    /// down. [`Self::with_tls`] says nothing about them.
+    #[cfg(feature = "pac")]
+    pub fn with_pac_tls(mut self, policy: TlsPolicy) -> Self {
+        self.resolver = self.resolver.with_pac_tls(policy);
         self
     }
     /// Negotiate and NTLM logins.

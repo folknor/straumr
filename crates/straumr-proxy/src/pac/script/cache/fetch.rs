@@ -2,7 +2,7 @@
 use super::super::ENTRY_POINT;
 use super::{Cause, Judged, Loaded, Runtime, ScriptFailure, limits, load_text, own_error, ran_out};
 use crate::{
-    Error, FileFailure, PacFetchFailure, PacUnreachable, WpadCandidate,
+    Error, FileFailure, PacFetchFailure, PacUnreachable, TlsPolicy, WpadCandidate,
     aside::{aside, bounded::read_within},
     pac::wpad::{self, Candidate},
 };
@@ -23,8 +23,8 @@ static FILE_READS: async_lock::Semaphore = async_lock::Semaphore::new(limits::fe
 
 /// Somebody said that the script is there: the settings, the application or
 /// the lease of this network.
-pub(super) fn load_named(url: &str, budget: &Cutoff, runtime: &Runtime) -> Loaded {
-    match fetch(url, budget) {
+pub(super) fn load_named(url: &str, budget: &Cutoff, runtime: &Runtime, tls: &TlsPolicy) -> Loaded {
+    match fetch(url, budget, tls) {
         Ok(document) => load_text(&decode(document.bytes), budget, runtime),
         Err(failure) => failure.into(),
     }
@@ -40,6 +40,7 @@ pub(super) fn search(
     candidates: impl IntoIterator<Item = wpad::Found>,
     budget: &Cutoff,
     runtime: &Runtime,
+    tls: &TlsPolicy,
 ) -> Judged {
     for found in candidates {
         let (candidate, loaded) = match found {
@@ -49,8 +50,8 @@ pub(super) fn search(
                     WpadCandidate::Lease { .. } if !wpad::fetchable(&url) => {
                         Loaded::failed(Cause::Fetch(PacFetchFailure::Location))
                     }
-                    WpadCandidate::Lease { .. } => load_named(&url, budget, runtime),
-                    WpadCandidate::Guess { .. } => load_guessed(&url, budget, runtime),
+                    WpadCandidate::Lease { .. } => load_named(&url, budget, runtime, tls),
+                    WpadCandidate::Guess { .. } => load_guessed(&url, budget, runtime, tls),
                 };
                 (Some(at), loaded)
             }
@@ -74,9 +75,9 @@ pub(super) fn search(
 /// nothing to do with one. `Absent` if it says so, or gives something
 /// else, also at the end of a redirect: a host that takes every name sends
 /// everybody to its front page.
-fn load_guessed(url: &str, budget: &Cutoff, runtime: &Runtime) -> Loaded {
+fn load_guessed(url: &str, budget: &Cutoff, runtime: &Runtime, tls: &TlsPolicy) -> Loaded {
     use straumr_http::StatusCode;
-    let document = match fetch(url, budget) {
+    let document = match fetch(url, budget, tls) {
         Ok(document) => document,
         // Every other status says no, not now or not to you, and not that
         // there is nothing.
@@ -184,6 +185,8 @@ struct Heard {
     io: Box<dyn straumr_http::Duplex>,
     line: Line,
 }
+/// It has no `check`. A policy that cannot be used would keep a script from being fetched over
+/// plain HTTP, which needs none. Over TLS it fails before the dial.
 impl straumr_http::Connector for Listening {
     fn connect(&self, target: straumr_http::Target) -> straumr_http::Connect<'_> {
         let (connect, line) = (self.connector.connect(target), self.line.clone());
@@ -270,11 +273,16 @@ fn read_file(path: std::path::PathBuf, budget: &Cutoff) -> Result<Vec<u8>, FileF
     Ok(std::mem::take(&mut *bytes))
 }
 
-/// Fetch directly, without proxy credentials.
-fn fetch(location: &str, budget: &Cutoff) -> Result<Document, FetchFailure> {
+/// Fetch directly, without proxy credentials. `tls` is for every server on the way.
+///
+/// The application cannot fetch in place of this. Whether a script is out of reach, absent or
+/// broken decides if traffic may go past it, and that is judged here from what the connections
+/// did. A script that it has got itself it can give as text.
+fn fetch(location: &str, budget: &Cutoff, tls: &TlsPolicy) -> Result<Document, FetchFailure> {
     use FetchFailure::Failed;
     use straumr_http::{
-        BlockingClient, Config, ErrorKind, LimitKind, Redirect, Request, http::header,
+        BlockingClient, Config, ErrorKind, LimitKind, ProtocolPolicy, Redirect, Replay, Request,
+        SchemePolicy, http::header,
     };
     if budget.expired() {
         return Err(Failed(PacFetchFailure::Deadline));
@@ -290,11 +298,16 @@ fn fetch(location: &str, budget: &Cutoff) -> Result<Document, FetchFailure> {
             declared: false,
         });
     }
-    let connector =
-        crate::ProxyConnector::new(crate::Resolver::direct()).with_timeout(Duration::MAX);
+    let connector = crate::ProxyConnector::new(crate::Resolver::direct())
+        .with_timeout(Duration::MAX)
+        .with_origin_tls(tls.clone());
     let line = Line::default();
+    let usual = Config::default();
     // Give send_within the original cutoff and the client the same clock Arc.
     // Restarting the time left would add any delay before the request starts.
+    //
+    // Every field is named, so that a new one, such as another time limit, does not
+    // compile until somebody has decided about it here.
     let client = BlockingClient::new(Config {
         connector: Arc::new(Listening {
             connector: crate::http::HttpConnector::new(connector),
@@ -306,10 +319,27 @@ fn fetch(location: &str, budget: &Cutoff) -> Result<Document, FetchFailure> {
         head_timeout: Duration::MAX,
         idle_timeout: Duration::MAX,
         total_timeout: Duration::MAX,
+        ping_interval: None,
+        ping_timeout: Duration::MAX,
+        // These two end no request that could go on: one lets a body begin, and the other
+        // finds out that the host of the server is gone.
+        continue_timeout: usual.continue_timeout,
+        tcp_keepalive: usual.tcp_keepalive,
         redirects: Redirect::Follow(std::num::NonZeroUsize::new(limits::fetch::REDIRECTS).unwrap()),
         body_limit: limits::SCRIPT_BYTES as u64,
         idle_pool: None,
-        ..Config::default()
+        protocol: ProtocolPolicy::Http1,
+        replay: Replay::Never,
+        scheme_policy: SchemePolicy::Any,
+        decode: true,
+        // HTTP asks for none, and whoever answers a search learns nothing from it.
+        user_agent: None,
+        // The names go to the system's resolver.
+        resolver: None,
+        addresses: usual.addresses,
+        limits: usual.limits,
+        max_connections_per_host: usual.max_connections_per_host,
+        wire_limit: usual.wire_limit,
     });
     let request = Request::get(location).map_err(|_| Failed(PacFetchFailure::Location))?;
     let response = client

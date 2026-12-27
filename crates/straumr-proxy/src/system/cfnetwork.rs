@@ -468,7 +468,7 @@ fn execute(source: &Source, target: &Target, budget: &straumr_http::Cutoff) -> R
         Err(Unanswered::Capacity) => Err(failed(NativePacFailure::CfNetworkCapacity)),
         Err(Unanswered::Expired) => Ok(Outcome::Expired),
         Err(Unanswered::Gone) => Err(failed(NativePacFailure::CfNetworkPanicked)),
-        Err(Unanswered::Start(_error)) => Err(failed(NativePacFailure::CfNetworkThread)),
+        Err(Unanswered::Start(error)) => Err(failed(NativePacFailure::CfNetworkThread(error))),
     }
 }
 

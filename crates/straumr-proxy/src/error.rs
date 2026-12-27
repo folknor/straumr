@@ -1,6 +1,8 @@
 use std::{fmt, io, sync::Arc};
 use straumr_http::{SafeDebug, SocksReply, TlsPeer, socket::DialError};
 use straumr_http_core::{InvalidLimit, PeerError, UsageError};
+#[cfg(any(unix, windows, feature = "pac"))]
+use straumr_time::tcp::exhausted;
 
 /// Why a lookup or a connection failed. A message never quotes a URL, a
 /// credential, a script or anything a proxy sent. A source is the error of
@@ -385,7 +387,9 @@ impl std::error::Error for PacFailureCause {
             Self::Discovery(WpadFailure::Lease(why)) => why.source(),
             Self::Discovery(WpadFailure::Domain { cause, .. })
             | Self::Fetch(PacFetchFailure::File(cause)) => cause.source(),
-            Self::Unreachable(_) | Self::Fetch(_) | Self::Evaluate(_) | Self::Native(_) => None,
+            Self::Evaluate(why) => why.source(),
+            Self::Native(why) | Self::Unreachable(PacUnreachable::Native(why)) => why.source(),
+            Self::Fetch(_) => None,
         }
     }
 }
@@ -399,7 +403,7 @@ pub(crate) enum Says {
     /// That there was too little time. A lookup that had spent a part of its own
     /// elsewhere says nothing by that.
     Time,
-    /// Something of this process alone.
+    /// Something of this process or this host alone, such as that it is out of descriptors.
     Here,
 }
 #[cfg(any(unix, windows, feature = "pac"))]
@@ -573,7 +577,6 @@ reasons! {
 }
 
 /// Why the PAC script engine gave no usable answer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ScriptFailure {
     TooLong,
@@ -586,7 +589,8 @@ pub enum ScriptFailure {
     NoAnswer,
     LoadTimeout,
     WorkerCapacity,
-    WorkerStart,
+    /// The system refused the thread for the script.
+    WorkerStart(io::Error),
     /// The script went over a host function limit, or this host could not do what a
     /// function was asked for, such as looking up a name. While it is loaded any
     /// failure after that counts as one, since whether the script works is not known.
@@ -612,6 +616,39 @@ pub enum ScriptFailure {
     /// The answer names nothing usable. Also returned by `parse_pac_result`.
     UnusableAnswer,
 }
+impl ScriptFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::WorkerStart(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+impl fmt::Debug for ScriptFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::WorkerStart(e) => {
+                return f.debug_tuple("WorkerStart").field(&SafeDebug(e)).finish();
+            }
+            Self::DoesNotLoad { at } => {
+                return f.debug_struct("DoesNotLoad").field("at", at).finish();
+            }
+            Self::Threw { at } => return f.debug_struct("Threw").field("at", at).finish(),
+            Self::TooLong => "TooLong",
+            Self::BudgetSpent => "BudgetSpent",
+            Self::Quarantined => "Quarantined",
+            Self::NoAnswer => "NoAnswer",
+            Self::LoadTimeout => "LoadTimeout",
+            Self::WorkerCapacity => "WorkerCapacity",
+            Self::Limit => "Limit",
+            Self::ExecutionLimit => "ExecutionLimit",
+            Self::Engine => "Engine",
+            Self::NotText => "NotText",
+            Self::CacheCapacity => "CacheCapacity",
+            Self::UnusableAnswer => "UnusableAnswer",
+        })
+    }
+}
 impl fmt::Display for ScriptFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (text, at) = match self {
@@ -621,7 +658,7 @@ impl fmt::Display for ScriptFailure {
             Self::NoAnswer => ("the script takes too long", None),
             Self::LoadTimeout => ("the script takes too long to load", None),
             Self::WorkerCapacity => ("script worker capacity exhausted", None),
-            Self::WorkerStart => ("the thread for the script could not be started", None),
+            Self::WorkerStart(_) => ("the thread for the script could not be started", None),
             Self::Limit => ("the script ran into a limit of this host", None),
             Self::ExecutionLimit => ("the script exceeded an engine execution limit", None),
             Self::Engine => ("the script engine failed", None),
@@ -772,7 +809,6 @@ impl fmt::Display for PacFetchFailure {
 }
 
 /// Why the system PAC engine failed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum NativePacFailure {
     /// WinHTTP reported this error code.
@@ -795,8 +831,42 @@ pub enum NativePacFailure {
     /// Too many other evaluations are not over yet. This one was not begun.
     CfNetworkCapacity,
     /// The system refused the thread that asks CFNetwork.
-    CfNetworkThread,
+    CfNetworkThread(io::Error),
     CfNetworkPanicked,
+}
+impl NativePacFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::CfNetworkThread(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+impl fmt::Debug for NativePacFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::WinHttp(code) => return f.debug_tuple("WinHttp").field(code).finish(),
+            Self::WinHttpStart(code) => return f.debug_tuple("WinHttpStart").field(code).finish(),
+            Self::CfNetwork { domain, code } => {
+                return f
+                    .debug_struct("CfNetwork")
+                    .field("domain", domain)
+                    .field("code", code)
+                    .finish();
+            }
+            Self::CfNetworkThread(e) => {
+                let mut shown = f.debug_tuple("CfNetworkThread");
+                return shown.field(&SafeDebug(e)).finish();
+            }
+            Self::WinHttpWait => "WinHttpWait",
+            Self::WinHttpCallbackLost => "WinHttpCallbackLost",
+            Self::NoCfNetworkAnswer => "NoCfNetworkAnswer",
+            Self::CfNetworkWait => "CfNetworkWait",
+            Self::ScriptLocation => "ScriptLocation",
+            Self::CfNetworkCapacity => "CfNetworkCapacity",
+            Self::CfNetworkPanicked => "CfNetworkPanicked",
+        })
+    }
 }
 
 /// Whose error code CFNetwork reported.
@@ -827,7 +897,7 @@ impl fmt::Display for NativePacFailure {
             Self::CfNetworkCapacity => {
                 f.write_str("too many other CFNetwork evaluations are not over")
             }
-            Self::CfNetworkThread => f.write_str("no thread for the CFNetwork evaluation"),
+            Self::CfNetworkThread(_) => f.write_str("no thread for the CFNetwork evaluation"),
             Self::CfNetworkPanicked => f.write_str("CFNetwork evaluation thread panicked"),
         }
     }
@@ -897,11 +967,16 @@ impl SettingsProgramFailure {
     #[cfg(any(unix, windows, feature = "pac"))]
     pub(crate) fn says(&self) -> Says {
         match self {
-            Self::ReaderCapacity | Self::WorkerStart(_) | Self::Stopped => Says::Here,
+            // The thread that read the output is gone, which says nothing of the program.
+            Self::ReaderCapacity
+            | Self::WorkerStart(_)
+            | Self::Stopped
+            | Self::ReadOutput(None) => Says::Here,
+            Self::Spawn(e) | Self::ReadOutput(Some(e)) if exhausted(e) => Says::Here,
             Self::Deadline => Says::Time,
             Self::Spawn(_)
             | Self::MissingOutput
-            | Self::ReadOutput(_)
+            | Self::ReadOutput(Some(_))
             | Self::Wait(_)
             // It is a matter of the application, which mostly does the same to the next one.
             | Self::Reaped(_)
@@ -1040,6 +1115,7 @@ impl FileFailure {
     pub(crate) fn says(&self) -> Says {
         match self {
             Self::ReaderCapacity | Self::WorkerStart(_) | Self::Stopped => Says::Here,
+            Self::Open(e) | Self::Read(e) if exhausted(e) => Says::Here,
             Self::Deadline => Says::Time,
             Self::Open(_) | Self::Read(_) | Self::TooLong | Self::InvalidUtf8 => Says::Source,
         }
@@ -1261,6 +1337,7 @@ impl std::error::Error for Error {
             Self::SettingsProgram { cause, .. } => cause.source(),
             Self::KdeSettings(cause) => cause.source(),
             Self::MacOsSettings(MacOsSettingsFailure::WorkerStart(error)) => Some(error),
+            Self::Script(why) => why.source(),
             Self::Dial { source, .. } => Some(source),
             Self::Io(e)
             | Self::NotReady(e)
@@ -1285,7 +1362,6 @@ impl std::error::Error for Error {
             | Self::Misuse(_)
             | Self::Internal(_)
             | Self::Closed
-            | Self::Script(_)
             | Self::MissingEngine => None,
         }
     }
@@ -1464,6 +1540,13 @@ mod tests {
             lookup(PacFailureCause::Fetch(PacFetchFailure::File(
                 FileFailure::WorkerStart(foreign()),
             ))),
+            Error::Script(ScriptFailure::WorkerStart(foreign())),
+            lookup(PacFailureCause::Evaluate(ScriptFailure::WorkerStart(
+                foreign(),
+            ))),
+            lookup(PacFailureCause::Native(NativePacFailure::CfNetworkThread(
+                foreign(),
+            ))),
         ] {
             let shown = format!("{error:?} {error:#?} {error}");
             assert!(!shown.contains(MARKER), "{shown}");
@@ -1479,6 +1562,31 @@ mod tests {
         assert!(format!("{known:?}").contains("BadRecordMac"));
         let unowned = Error::Io(io::Error::other(straumr_tls::tls::Error::BadRecordMac));
         assert_eq!(unowned.tls(), None);
+    }
+
+    /// What the system said of a thread that it refused is at the end of the chain.
+    #[test]
+    fn a_refused_thread_keeps_its_cause() {
+        let refused = || io::Error::other("no thread");
+        let native = || NativePacFailure::CfNetworkThread(refused());
+        for error in [
+            Error::Script(ScriptFailure::WorkerStart(refused())),
+            lookup(PacFailureCause::Evaluate(ScriptFailure::WorkerStart(
+                refused(),
+            ))),
+            lookup(PacFailureCause::Native(native())),
+            lookup(PacFailureCause::Unreachable(PacUnreachable::Native(
+                native(),
+            ))),
+        ] {
+            let mut last: &(dyn std::error::Error + 'static) = &error;
+            while let Some(source) = last.source() {
+                last = source;
+            }
+            let system = last.downcast_ref::<io::Error>();
+            let said = system.map(ToString::to_string);
+            assert_eq!(said.as_deref(), Some("no thread"), "{error:?}");
+        }
     }
 
     /// Whoever prints the chain reads nothing twice.
@@ -1509,6 +1617,10 @@ mod tests {
                 ),
             ))),
             Error::Io(io::ErrorKind::BrokenPipe.into()),
+            Error::Script(ScriptFailure::WorkerStart(io::ErrorKind::WouldBlock.into())),
+            lookup(PacFailureCause::Native(NativePacFailure::CfNetworkThread(
+                io::ErrorKind::WouldBlock.into(),
+            ))),
         ] {
             let mut link: &dyn std::error::Error = &error;
             while let Some(source) = link.source() {

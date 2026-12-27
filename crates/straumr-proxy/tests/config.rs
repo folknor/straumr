@@ -216,6 +216,60 @@ fn a_helper_environment_matters_only_where_helpers_run() {
     }
 }
 
+/// Of use where this crate can come to ask a web server, and nowhere else.
+#[cfg(feature = "pac")]
+#[test]
+fn trust_for_scripts_matters_only_where_they_are_fetched() {
+    let native = cfg!(any(windows, target_os = "macos"));
+    let given = |change: &dyn Fn(&mut SystemSettings)| {
+        let mut s = SystemSettings::new(Origin::Application);
+        change(&mut s);
+        let environment = [] as [(&str, &str); 0];
+        let builder = Resolver::builder().environment(environment);
+        builder.settings(s).build()
+    };
+    let named = |url: &str| {
+        let url = url.to_owned();
+        given(&move |s| s.pac = Some(PacSource::Location(url.clone())))
+    };
+    let reader = SettingsSource::reader(|_| Ok(None));
+    let live = Resolver::builder().environment([] as [(&str, &str); 0]);
+    for (case, resolver, fetches) in [
+        ("https", Resolver::pac_url("HTTPS://w.test/p"), true),
+        // It can redirect.
+        ("http", Resolver::pac_url("http://w.test/p"), true),
+        ("file", Resolver::pac_url("FILE:///w/p"), false),
+        ("text", Resolver::pac_script(""), false),
+        ("direct", Resolver::direct(), false),
+        ("named", named("https://w.test/p"), true),
+        ("named file", named("file:///w/p"), false),
+        ("search", given(&|s| s.auto_detect = true), true),
+        ("manual", given(&|_| ()), false),
+        ("live", live.settings(reader).build(), true),
+    ] {
+        let ignored = |r: &Resolver| r.validate().contains(&Ignored("pac_tls"));
+        assert!(!ignored(&resolver), "{case}");
+        let resolver = resolver.with_pac_tls(straumr_proxy::TlsPolicy::disabled());
+        assert_eq!(ignored(&resolver), native || !fetches, "{case}");
+    }
+}
+
+/// What a script knows is not lost over a policy that nothing asks.
+#[cfg(all(feature = "pac", not(target_os = "macos")))]
+#[test]
+fn a_script_that_is_not_fetched_goes_on() {
+    let text = "var n = 0; function FindProxyForURL() { return 'PROXY p:' + ++n; }";
+    let target = Target::parse("http://a.test/").unwrap();
+    let port = |r: &Resolver| match &r.lookup(&target).unwrap()[..] {
+        [straumr_proxy::Route::Proxy(p)] => p.port(),
+        other => panic!("{other:?}"),
+    };
+    let one = Resolver::pac_script(text);
+    assert_eq!(port(&one), 1);
+    let other = one.with_pac_tls(straumr_proxy::TlsPolicy::disabled());
+    assert_eq!(port(&other), 2);
+}
+
 #[cfg(feature = "pac")]
 #[test]
 fn portable_tuning_depends_on_platform_and_source() {

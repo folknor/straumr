@@ -763,6 +763,95 @@ mod pac {
             assert_eq!(error.tls().unwrap().0, straumr_proxy::TlsPeer::PacServer);
         }
     }
+    /// The policy is for the server that was named and for the one that a redirect names. What
+    /// the connector says of origins is not asked.
+    #[test]
+    fn a_script_from_a_server_that_the_application_trusts() {
+        use std::sync::atomic::AtomicUsize;
+        let target = Target::parse("https://a.x/").unwrap();
+        let (config, policy) = identity(&[b"http/1.1"]);
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&fetches);
+        let server = serve(move |s| {
+            let server = straumr_tls::tls::Connection::server(&config);
+            if let Ok(mut s) = straumr_proxy::TlsStream::new(s, server) {
+                head(&mut s);
+                count.fetch_add(1, SeqCst);
+                let reply = ok("function FindProxyForURL() { return 'PROXY secure:1'; }");
+                drop(s.write_all(reply.as_bytes()));
+                drop(s.close());
+            }
+        });
+        let secure = format!("https://localhost:{}/proxy.pac", server.port());
+        let sent = script_server(format!(
+            "HTTP/1.1 302 Found\r\nLocation: {secure}\r\nContent-Length: 0\r\n\r\n"
+        ));
+        let picks = |resolver: &Resolver| {
+            let routes = resolver.lookup(&target).unwrap();
+            assert!(matches!(&routes[..], [Route::Proxy(p)] if p.host() == "secure"));
+        };
+        for url in [&secure, &sent] {
+            for plain in [Resolver::pac_url(url), system(url, PacFailure::NextSource)] {
+                assert!(plain.lookup(&target).is_err());
+                let before = fetches.load(SeqCst);
+                let trusting = plain.with_pac_tls(policy.clone());
+                assert!(trusting.validate().is_empty(), "{:?}", trusting.validate());
+                // Once for all that share it, and never for the other one.
+                picks(&trusting);
+                picks(&trusting.clone());
+                assert_eq!(fetches.load(SeqCst), before + 1);
+                assert!(plain.lookup(&target).is_err());
+            }
+        }
+        let connector = ProxyConnector::new(Resolver::pac_url(&secure));
+        let origins = connector.clone().with_tls(policy.clone());
+        assert!(origins.resolver().lookup(&target).is_err());
+        picks(connector.with_pac_tls(policy).resolver());
+    }
+    /// A failure on this side is not remembered: the next lookup asks the policy again.
+    #[test]
+    fn a_policy_that_fails_is_asked_again() {
+        use std::sync::atomic::AtomicUsize;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        let policy = straumr_proxy::TlsPolicy::custom(move |name, _| {
+            assert_eq!(name, "localhost");
+            count.fetch_add(1, SeqCst);
+            Err(std::io::ErrorKind::NotFound.into())
+        });
+        let target = Target::parse("https://a.x/").unwrap();
+        let resolver = Resolver::pac_url("https://localhost:1/proxy.pac").with_pac_tls(policy);
+        for asked in 1..=2 {
+            let error = resolver.lookup(&target).unwrap_err();
+            assert_eq!(fetched(&error).kind(), straumr_http::ErrorKind::TlsSetup);
+            assert_eq!(calls.load(SeqCst), asked);
+        }
+    }
+    /// Resolvers that trust differently read the settings once, and go on sharing them when
+    /// they are read again.
+    #[test]
+    fn settings_are_shared_whoever_is_trusted() {
+        use std::sync::atomic::AtomicUsize;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&reads);
+        let clock = straumr_test_support::HandClock::new();
+        let one = Resolver::builder()
+            .environment([("", ""); 0])
+            .clock(clock.handle())
+            .settings(straumr_proxy::SettingsSource::reader(move |_| {
+                count.fetch_add(1, SeqCst);
+                Ok(None)
+            }))
+            .build();
+        let other = one.with_pac_tls(straumr_proxy::TlsPolicy::disabled());
+        for expected in 1..=3 {
+            for resolver in [&other, &one] {
+                assert!(resolver.settings().unwrap().is_none());
+                assert_eq!(reads.load(SeqCst), expected);
+            }
+            clock.advance(Duration::from_secs(60));
+        }
+    }
     /// The lease that a search begins with is asked for in the environment that was
     /// pinned, also where the settings are the application's own.
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -778,7 +867,7 @@ mod pac {
         .unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let target = Target::parse("https://a.x/").unwrap();
-        let ask = |leased: &str| {
+        let resolver = |leased: &str| {
             let mut s = SystemSettings::new(Origin::Application);
             s.auto_detect = true;
             Resolver::builder()
@@ -791,13 +880,24 @@ mod pac {
                 .unwrap()
                 .lookup_timeout(Duration::from_secs(10))
                 .build()
-                .lookup(&target)
         };
+        let ask = |leased: &str| resolver(leased).lookup(&target);
         let leased = script_server(ok(
             "function FindProxyForURL() { return 'PROXY leased:1'; }",
         ));
         let routes = ask(&leased).unwrap();
         assert!(matches!(&routes[..], [Route::Proxy(p)] if p.host() == "leased"));
+        // The trust for scripts is that for a leased one too.
+        let (secure, _, policy) = https_origin();
+        let secure = format!("https://localhost:{}/proxy.pac", secure.port());
+        let kind = |resolver: Resolver| match resolver.lookup(&target).unwrap_err() {
+            Error::PacLookup { cause, .. } => cause.http().map(straumr_http::Error::kind),
+            other => panic!("{other:?}"),
+        };
+        let refused = Some(straumr_http::ErrorKind::OriginCertificate);
+        assert_eq!(kind(resolver(&secure)), refused);
+        // The server is let in now, and what it has is no script.
+        assert_eq!(kind(resolver(&secure).with_pac_tls(policy)), None);
         let error = ask("file:///etc/hosts").unwrap_err();
         assert!(matches!(
             error,

@@ -56,8 +56,9 @@ On a `shared` connector `clear_refusals()` is for the whole process. Through an
 
 `shared_system()` fails on a machine whose trust is a bundle of roots, if none is
 installed. A program that can do without TLS goes on with
-`HttpConnector::shared_without_roots()`, which makes no TLS connection, whichever roots are
-compiled in. One to an `https` proxy or origin fails before it is dialled.
+`HttpConnector::shared_without_roots()`, which makes no TLS connection to a proxy or an origin,
+whichever roots are compiled in. One to an `https` proxy or origin fails before it is dialled. A
+PAC script at an `https` location is still fetched as for `shared()`.
 
 ### Tunnels and forwarding
 
@@ -169,6 +170,10 @@ Boa bounds execution time and loop iterations, but not memory, and scripts run
 in-process. With WPAD auto-discovery enabled, the script URL may come from DHCP
 or unauthenticated `http://wpad.<domain>/wpad.dat`. Leave `pac` or discovery
 disabled on untrusted networks.
+
+Boa's scripts are fetched here. `Resolver::with_pac_tls(policy)` says whom to trust for one at an
+`https` location, such as a server with a certificate of a private authority. What is set for
+proxies and origins does not apply to it.
 
 When a system PAC script is unreachable, resolution falls back to manual proxies
 and then direct by default; set `PacFailure::Error` to forbid fallback. Script

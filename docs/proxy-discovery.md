@@ -49,7 +49,8 @@ resolver with `Resolver::explicit(&ProxyConfig)`, `Resolver::pac_url`,
 `Resolver::builder()` to supply a custom environment (`environment`), disable
 system reads (`settings(SettingsSource::Disabled)`), supply fixed settings or a reader, control settings caching (`refresh`, default 60 seconds;
 `settings_failure_ttl`, default 30 seconds, though a local shortage of readers or
-threads is tried again at once), change PAC fallback
+threads, or of descriptors or memory for opening and reading a file or starting a helper, is
+tried again at once), change PAC fallback
 (`pac_failure`), or add default credentials (`login`).
 
 ### Checking startup settings
@@ -443,8 +444,8 @@ entry would put `DIRECT` first.
 
 A failure of the script or its source is remembered for `PacTuning::failure_ttl`. One that
 says nothing about them is not, and the next lookup tries again at once: no free reader or
-worker, a thread that could not start, a deadline that other work had already used part
-of, or a host function shortage during loading (`ScriptFailure::Limit`). Boa's
+worker, a thread that could not start, a host that is out of descriptors or memory, a TLS policy
+that cannot be used, a deadline that other work had already used part of, or a host function shortage during loading (`ScriptFailure::Limit`). Boa's
 execution limits, such as the loop count, produce `ScriptFailure::ExecutionLimit`. One
 during loading is remembered for the failure TTL.
 
@@ -469,7 +470,9 @@ say `DIRECT` if not. So while DNS is slow or broken, traffic can go past the pro
   to remember this one, and all names are forgotten with the thread of the script: when it did not load, was
   set aside, or is not kept any longer (`PacTuning::script_ttl`). For some names a system says so each time, such as those of a
   zone whose name servers are broken. A failure for want of something on this host, such
-  as too many open files, is not remembered at all.
+  as too many open files, is not remembered at all. On Unix the resolver itself often says of such
+  a lookup only that there is no such name. It counts as one of these if this host was seen to be
+  out of descriptors or memory during it.
 - A script whose top level was told so is loaded again, without another fetch, before the
   next question once it is known that the name does exist, when a name that the resolver could not say
   anything about is to be asked for again, or if this host could not look
@@ -505,6 +508,29 @@ nearest domain. Its `cause` has the stage and the evidence:
 error of the request has no `origin()`. All lookups that share a failed load, or meet it while
 it is remembered, get the same cause.
 
+### Whom scripts are fetched from
+
+Where Boa runs the scripts, `Resolver::with_pac_tls(policy)` says how their HTTPS servers are
+authenticated, for a script server with a certificate of a private authority for one. It works on
+every resolver, also that of `Resolver::pac_url`. `ProxyConnector::with_pac_tls(policy)` does the
+same for the resolver of a connector, which keeps what it knows of logins and proxies.
+`shared_system()` fetches scripts by the trust of the machine.
+
+- The policy is for every HTTPS server that a script is asked of: that of the location in the
+  settings or of the application, one that a DHCP lease names, and wherever a redirect leads. Any
+  of them can ask for a client identity. A `TlsPolicy::custom` is told the name of the server and
+  the protocols to offer, and not how the server was found.
+- The new resolver has the settings in common with the old one. If it can come to fetch a script
+  over HTTP it begins without any, so make it once. Otherwise it goes on with the scripts that
+  are there.
+- A policy that cannot be used, such as one whose roots do not load, fails the lookup with an HTTP
+  error of the kind `TlsSetup` in its cause. That is not remembered. Plain `http://` scripts do
+  not need the policy.
+- Roots that have been loaded are kept by the policy, however often a script is fetched again.
+- On Windows and macOS, and for a resolver that never fetches a script, `validate()` gives
+  `ConfigIssue::Ignored("pac_tls")` for a policy that you gave. It says nothing about that of
+  `shared_system()`.
+
 ### How the engines differ
 
 - **Target schemes**: WinHTTP and CFNetwork only accept web URLs. `ws` is shown
@@ -539,9 +565,12 @@ it is remembered, get the same cause.
   WinHTTP and CFNetwork do not distinguish an unreachable destination from an
   unreachable PAC server.
 - **Fetching and TLS**: Boa fetches `http://`, `https://`, and `file://`
-  scripts directly (up to 1 MiB, without proxy credentials). HTTPS PAC fetches
-  use the compiled-in root sets; `with_proxy_tls` and `with_origin_tls` do not
-  apply (see [TLS trust](tls-trust.md)).
+  scripts directly (up to 1 MiB, without proxy credentials). It sends no
+  `User-Agent`. HTTPS servers of scripts are authenticated by the default
+  `TlsPolicy`, which trusts the root sets that the build has, or by the one given to
+  `Resolver::with_pac_tls`. `with_tls`, `with_proxy_tls` and `with_origin_tls` do not
+  apply. See [whom scripts are fetched from](#whom-scripts-are-fetched-from).
+  WinHTTP and CFNetwork trust what the machine trusts.
 - **Windows auto-logon**: `ResolverBuilder::pac_auto_logon(true)` allows
   WinHTTP to authenticate as the current Windows user when fetching a PAC
   script (off by default, because whoever answers discovery can prompt for a
@@ -649,12 +678,15 @@ nothing, and sends a wrong password every time.
   They share the caches of the resolver too, a failed read of the system's settings
   included. The first call reads the environment, and later changes to it are not seen.
 - `shared_system()` on either, with the `system-trust` feature, is that connector with
-  the trust of the machine for proxies and origins. It returns the error of
+  the trust of the machine for proxies, origins and the servers of
+  [PAC scripts](#whom-scripts-are-fetched-from). It returns the error of
   `SystemTrust::new()`, and the next call tries again. Where the trust is an installed
   bundle, the first one that could be read is kept. To read it again, pass a new policy
-  to `ProxyConnector::shared().with_tls(policy)`.
-- `HttpConnector::shared_without_roots()` is that connector without TLS, for a
-  program that goes on with plain `http://` when there are no certificates.
+  to `ProxyConnector::shared().with_tls(policy)`, and with the `pac` feature to
+  `with_pac_tls(policy)` as well.
+- `HttpConnector::shared_without_roots()` is that connector without TLS to proxies and
+  origins, for a program that goes on with plain `http://` when there are no certificates. A PAC
+  script at an `https://` location is still fetched as for `shared()`.
 - `ProxyConnector::new(resolver)` has a memory of its own, which its clones share.
   `with_network` begins a new memory on the same resolver.
 

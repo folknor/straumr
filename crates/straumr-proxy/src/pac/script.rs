@@ -385,8 +385,8 @@ fn start(text: Arc<str>, budget: &Cutoff, runtime: Runtime) -> Result<Sender<Que
             RUNTIME.set(runtime);
             work(&text, worker_budget, &ready_tx, &rx);
         });
-    if started.is_err() {
-        return failed(ScriptFailure::WorkerStart);
+    if let Err(error) = started {
+        return failed(ScriptFailure::WorkerStart(error));
     }
     let loaded = receive(budget, &ready).unwrap_or_else(|why| {
         Err(Error::Script(match why {

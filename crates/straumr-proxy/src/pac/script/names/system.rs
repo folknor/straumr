@@ -49,10 +49,16 @@ mod unix {
     use super::{Found, IpAddr, Unresolved};
     use std::{
         ffi::{CString, c_int},
-        mem, ptr,
+        io, mem, ptr,
     };
 
     /// As the standard library asks, whose order of the addresses this keeps.
+    ///
+    /// glibc says of a process that may open nothing more that the name does not exist, since
+    /// it could not read its settings or ask anybody. What was refused is still in `errno`
+    /// then. POSIX gives that a meaning only for `EAI_SYSTEM`, so this is evidence and no
+    /// promise. A missing name is kept, and a script that was loaded with it goes on with it.
+    /// Taken for a shortage by mistake, it is only asked for again.
     pub(in crate::pac::script) fn lookup(name: &str) -> Found {
         // No name has a zero byte.
         let Ok(name) = CString::new(name) else {
@@ -63,11 +69,14 @@ mod unix {
         // Each address once, and not for each type of socket.
         hints.ai_socktype = libc::SOCK_STREAM;
         let mut first = ptr::null_mut();
+        errno::set_errno(errno::Errno(0));
         // SAFETY: the name ends with a zero byte, the hints have no pointers, and all of
         // them live until this returns.
         let code = unsafe { libc::getaddrinfo(name.as_ptr(), ptr::null(), &hints, &mut first) };
+        // Before any other call, which could leave a code of its own.
+        let left = io::Error::last_os_error();
         if code != 0 {
-            return Err(of_code(code));
+            return Err(of_failure(code, &left));
         }
         let list = List(first);
         let mut found = Vec::new();
@@ -118,9 +127,18 @@ mod unix {
         }
     }
 
+    /// Whatever the code is, a shortage of this host goes before it.
+    pub(super) fn of_failure(code: c_int, left: &io::Error) -> Unresolved {
+        if straumr_time::tcp::exhausted(left) {
+            Unresolved::Local
+        } else {
+            of_code(code)
+        }
+    }
+
     /// Only what says that there is no name counts as that. For a code that nobody here knows
     /// the name is asked for again.
-    pub(super) fn of_code(code: c_int) -> Unresolved {
+    fn of_code(code: c_int) -> Unresolved {
         match code {
             libc::EAI_NONAME => Unresolved::Missing,
             // Not every system has a code for a name without an address.
@@ -174,10 +192,21 @@ mod tests {
             (libc::EAI_SYSTEM, Local),
             (i32::MAX, ForNow),
         ] {
-            assert_eq!(unix::of_code(code), expected, "{code}");
+            // Lookups leave the first four behind, whatever comes of them.
+            for left in [0, libc::ENOENT, libc::EAGAIN, libc::ENETUNREACH] {
+                let left = io::Error::from_raw_os_error(left);
+                assert_eq!(unix::of_failure(code, &left), expected, "{code} {left}");
+            }
+            for left in [libc::EMFILE, libc::ENFILE, libc::ENOMEM] {
+                let left = io::Error::from_raw_os_error(left);
+                assert_eq!(unix::of_failure(code, &left), Local, "{code} {left}");
+            }
         }
         #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-        assert_eq!(unix::of_code(libc::EAI_NODATA), Missing);
+        {
+            let nothing = io::Error::from_raw_os_error(0);
+            assert_eq!(unix::of_failure(libc::EAI_NODATA, &nothing), Missing);
+        }
         for (error, expected) in [
             (io::Error::from_raw_os_error(11001), Missing),
             // No name server answered.

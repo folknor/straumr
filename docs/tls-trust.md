@@ -104,7 +104,8 @@ fn config() -> Result<ClientConfig, Box<dyn std::error::Error>> {
 
 In `straumr-http`, `straumr-proxy`, and `straumr-ws` (with `dial`), pass the
 same `Trust` to `TlsPolicy::with_trust(trust)`. In `straumr-proxy`,
-`shared_system()` on either connector does that for proxies and origins, see
+`shared_system()` on either connector does that for proxies, origins and the servers of PAC
+scripts, see
 [one connector for the program](proxy-discovery.md#one-connector-for-the-program).
 
 `SystemTrust::with_extra_roots` adds private CAs or self-signed leaves on top of
@@ -244,6 +245,10 @@ remains `(MIT OR Apache-2.0) AND MPL-2.0`.
   with `with_tls`, or separately with `with_proxy_tls` and `with_origin_tls`. Making an HTTP client checks the
   settings of the second, and those of the first if the resolver was given an
   `https://` proxy. One that the system or a script names is not known by then.
+  None of these is for the HTTPS server of a PAC script. Where this crate fetches the script
+  itself, that is `TlsPolicy::default()` too, unless `Resolver::with_pac_tls` or
+  `ProxyConnector::with_pac_tls` gives another one. See
+  [whom scripts are fetched from](proxy-discovery.md#whom-scripts-are-fetched-from).
 - **`straumr-ws`:** without roots enabled on `straumr-tls` (and without
   `Dialer::with_tls`), `wss://` fails before dialling with
   `DialError::TlsSetup`.

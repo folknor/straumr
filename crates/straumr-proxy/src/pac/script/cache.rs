@@ -4,7 +4,7 @@ mod fetch;
 
 use super::{PacScript, Runtime};
 use crate::{
-    Error, PacFailureCause as Cause, Result, ScriptFailure, Target, WpadCandidate,
+    Error, PacFailureCause as Cause, Result, ScriptFailure, Target, TlsPolicy, WpadCandidate,
     error::Says,
     pac::{Pac, Source, parse_pac_result},
     system::HelperEnvironment,
@@ -45,9 +45,19 @@ impl Cause {
             }
             Self::Fetch(Fetch::Deadline) | Self::Evaluate(ScriptFailure::LoadTimeout) => Says::Time,
             Self::Fetch(Fetch::Http(error)) if ran_out(error) => Says::Time,
+            // A TLS policy that cannot be used, or a host that lacks something. The server
+            // of the script has no part in either.
+            Self::Fetch(Fetch::Http(error))
+                if matches!(
+                    error.kind(),
+                    straumr_http::ErrorKind::TlsSetup | straumr_http::ErrorKind::Local(_)
+                ) =>
+            {
+                Says::Here
+            }
             Self::Evaluate(
                 ScriptFailure::WorkerCapacity
-                | ScriptFailure::WorkerStart
+                | ScriptFailure::WorkerStart(_)
                 | ScriptFailure::Limit
                 | ScriptFailure::BudgetSpent
                 | ScriptFailure::CacheCapacity,
@@ -117,12 +127,15 @@ pub(in crate::pac) struct Cache {
     failure_ttl: Duration,
     /// For the lease that a search begins with.
     helpers: HelperEnvironment,
+    /// For every script that is fetched. Its clones share the roots once they are loaded.
+    tls: TlsPolicy,
 }
 impl Cache {
     pub fn new(
         clock: Arc<dyn straumr_http::Clock>,
         tuning: crate::PacTuning,
         helpers: HelperEnvironment,
+        tls: TlsPolicy,
     ) -> Self {
         let crate::PacTuning {
             script,
@@ -139,17 +152,21 @@ impl Cache {
             script_ttl,
             failure_ttl,
             helpers,
+            tls,
         }
     }
 
     fn entry(&self, source: &Source) -> Result<CachedScript> {
         // The application supplies the clock and can re-enter the resolver.
         let now = self.runtime.clock.now();
+        // What goes is dropped after the lock: a failure can have the error of a TLS policy of
+        // the application, which can do anything then, such as ask for this script.
+        let mut gone = Vec::new();
         let mut cache = self.entries.lock();
         cache.retain(|_, entry| {
             // Asked first: a load can end, and let go, in between.
             let held = Arc::get_mut(entry).is_none();
-            match entry.done() {
+            let stays = match entry.done() {
                 Some((at, judged)) => {
                     now.saturating_duration_since(at)
                         < match judged.loaded {
@@ -160,7 +177,11 @@ impl Cache {
                 }
                 // Every caller gave up before the script was asked for.
                 None => held,
+            };
+            if !stays {
+                gone.push(Arc::clone(entry));
             }
+            stays
         });
         if let Some(entry) = cache.get(source) {
             return Ok(Arc::clone(entry));
@@ -177,7 +198,7 @@ impl Cache {
                         crate::ScriptFailure::CacheCapacity,
                     ))
                 })?;
-            cache.remove(&oldest);
+            gone.extend(cache.remove(&oldest));
         }
         let entry = CachedScript::default();
         cache.insert(source.clone(), Arc::clone(&entry));
@@ -218,10 +239,11 @@ impl Cache {
         }
         let (named, runtime, helpers) =
             (source.clone(), self.runtime.clone(), self.helpers.clone());
+        let tls = self.tls.clone();
         // Of whoever has the load run, also for those who join with more time.
         let whole = time.is_whole();
         let load = move |budget: &Cutoff| {
-            let judged = load_source(&named, budget, &runtime, &helpers);
+            let judged = load_source(&named, budget, &runtime, &helpers, &tls);
             Judged {
                 loaded: judged.loaded.on(whole),
                 ..judged
@@ -253,19 +275,20 @@ fn load_source(
     budget: &Cutoff,
     runtime: &Runtime,
     helpers: &HelperEnvironment,
+    tls: &TlsPolicy,
 ) -> Judged {
     let loaded = match source {
         Source::Text(text) => load_text(text, budget, runtime),
         #[cfg(any(test, not(any(windows, target_os = "macos"))))]
-        Source::Location(url) => fetch::load_named(url, budget, runtime),
+        Source::Location(url) => fetch::load_named(url, budget, runtime, tls),
         #[cfg(any(test, not(any(windows, target_os = "macos"))))]
         Source::Detect => {
             let candidates = crate::pac::wpad::discover(budget, helpers);
-            return fetch::search(candidates, budget, runtime);
+            return fetch::search(candidates, budget, runtime, tls);
         }
         #[cfg(all(not(test), windows))]
         Source::Location(_) | Source::Detect => {
-            let _ = helpers;
+            let _ = (helpers, tls);
             unreachable!("native PAC handles remote sources")
         }
     };

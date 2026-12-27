@@ -88,6 +88,8 @@ impl fmt::Debug for Resolver {
                 }
             }
         }
+        #[cfg(feature = "pac")]
+        d.field("custom_pac_tls", &self.0.pac_tls);
         d.field("options", options)
             .field("issues", &self.validate())
             .finish()
@@ -163,6 +165,26 @@ fn settings(s: &SystemSettings, issues: &mut Vec<ConfigIssue>) {
         || matches!(s.pac, Some(PacSource::Text(_))) && !cfg!(target_os = "macos") && !PORTABLE
     {
         issues.push(ConfigIssue::MissingPacEngine);
+    }
+}
+
+impl Selection {
+    /// Whether this crate can come to ask a web server for a script. The engines of Windows
+    /// and macOS do that themselves. Settings that are read again can name one any time.
+    #[cfg(feature = "pac")]
+    pub(super) fn fetches_scripts(&self) -> bool {
+        let web = |url: &str| {
+            url::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+        };
+        let asked = match &self.kind {
+            Kind::Fixed(_) | Kind::Table(_) | Kind::Pac(Source::Text(_)) => false,
+            Kind::Pac(Source::Location(url)) => web(url),
+            Kind::Pac(Source::Detect) => true,
+            Kind::System(system) => system.given().is_none_or(|s| {
+                s.auto_detect || matches!(&s.pac, Some(PacSource::Location(url)) if web(url))
+            }),
+        };
+        asked && !NATIVE
     }
 }
 
@@ -254,6 +276,10 @@ impl Resolver {
         }
         if lookup && o.lookup_timeout().is_zero() {
             issues.push(ZeroTimeout("lookup_timeout"));
+        }
+        #[cfg(feature = "pac")]
+        if self.0.pac_tls && !self.0.fetches_scripts() {
+            issues.push(Ignored("pac_tls"));
         }
         #[cfg(feature = "pac")]
         if let Some(tuning) = &o.pac_tuning {

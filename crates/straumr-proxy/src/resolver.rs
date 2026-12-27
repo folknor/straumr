@@ -196,12 +196,29 @@ pub use inspection::ConfigIssue;
 use news::News;
 
 struct Inner {
+    selection: Arc<Selection>,
+    /// With the scripts that were fetched, which hold for one TLS policy alone.
+    engine: Arc<Engine>,
+    /// The application has said whom to trust for them.
+    #[cfg(feature = "pac")]
+    pac_tls: bool,
+}
+impl std::ops::Deref for Inner {
+    type Target = Selection;
+
+    fn deref(&self) -> &Selection {
+        &self.selection
+    }
+}
+
+/// All that does not depend on how a script is fetched. Resolvers that differ in nothing else
+/// have it in common, the settings that were read and the places for lookups included.
+struct Selection {
     /// Of the caches, which outlive every lookup and are filled on the
     /// blocking pool.
     clock: Arc<dyn straumr_http::Clock>,
     options: Options,
     kind: Kind,
-    engine: Arc<Engine>,
     pool: Runner,
 }
 
@@ -275,6 +292,61 @@ impl Resolver {
     /// of [`Self::pac_url`]. Every other system needs the `pac` feature.
     pub fn pac_script(text: &str) -> Self {
         Self::plain(Kind::Pac(Source::Text(text.into())))
+    }
+
+    /// Authenticate the servers of PAC scripts by this policy. Without it they are, as
+    /// [`TlsPolicy::default`](crate::TlsPolicy) has it, by the roots that are compiled in,
+    /// whatever a [`ProxyConnector`](crate::ProxyConnector) says of proxies and origins:
+    ///
+    /// ```
+    /// use straumr_proxy::{ProxyConnector, Resolver, TlsPolicy};
+    /// # fn corporate() -> TlsPolicy { TlsPolicy::default() }
+    /// let resolver = Resolver::pac_url("https://pac.corp.example/proxy.pac")
+    ///     .with_pac_tls(corporate());
+    /// let proxies = ProxyConnector::new(resolver).with_tls(corporate());
+    /// # let _ = proxies;
+    /// ```
+    ///
+    /// It is for every HTTPS server that a script is asked of: that of the location that was
+    /// named, one that the network names for a search, and wherever a redirect leads. Any of
+    /// them can ask for a client identity. A policy made with
+    /// [`TlsPolicy::custom`](crate::TlsPolicy::custom) is told the name of the server and the
+    /// protocols to offer, and nothing of how the server was found. What its own errors say is
+    /// passed on.
+    ///
+    /// The result has the settings in common with this resolver, also those that were read
+    /// already. If it can come to fetch a script it begins without any, so make it once.
+    ///
+    /// Windows and macOS fetch scripts themselves and trust what the machine trusts.
+    /// [`Self::validate`] tells where the policy is not used.
+    #[cfg(feature = "pac")]
+    pub fn with_pac_tls(&self, policy: crate::TlsPolicy) -> Self {
+        self.fetching_by(policy, true)
+    }
+
+    /// The same, where the application did not ask for it by name, so that it is not told that
+    /// this is of no use.
+    #[cfg(all(feature = "pac", feature = "system-trust"))]
+    pub(crate) fn trusting(&self, policy: crate::TlsPolicy) -> Self {
+        self.fetching_by(policy, self.0.pac_tls)
+    }
+
+    /// Where no script is ever fetched the engine stays, with what it knows of those that it
+    /// runs.
+    #[cfg(feature = "pac")]
+    fn fetching_by(&self, policy: crate::TlsPolicy, pac_tls: bool) -> Self {
+        let selection = Arc::clone(&self.0.selection);
+        let engine = if selection.fetches_scripts() {
+            let clock = Arc::clone(&selection.clock);
+            Arc::new(selection.options.engine(clock, policy))
+        } else {
+            Arc::clone(&self.0.engine)
+        };
+        Self(Arc::new(Inner {
+            selection,
+            engine,
+            pac_tls,
+        }))
     }
 
     /// The routes to try for a target, in order and never empty.
@@ -594,21 +666,40 @@ impl Options {
     fn build(self, kind: Kind) -> Resolver {
         let system = || straumr_http::Driver::Blocking.clock();
         let clock = self.clock.clone().unwrap_or_else(system);
+        let engine = self.engine(
+            #[cfg(feature = "pac")]
+            Arc::clone(&clock),
+            #[cfg(feature = "pac")]
+            crate::TlsPolicy::default(),
+        );
         Resolver(Arc::new(Inner {
-            kind,
-            pool: Runner::pool(),
-            engine: Arc::new(Engine::new(
-                self.lookup_timeout(),
-                self.auto_logon.unwrap_or_default(),
-                #[cfg(feature = "pac")]
-                Arc::clone(&clock),
-                #[cfg(feature = "pac")]
-                self.pac_tuning.clone().unwrap_or_default(),
-                &self.helpers,
-            )),
-            clock,
-            options: self,
+            engine: Arc::new(engine),
+            #[cfg(feature = "pac")]
+            pac_tls: false,
+            selection: Arc::new(Selection {
+                kind,
+                pool: Runner::pool(),
+                clock,
+                options: self,
+            }),
         }))
+    }
+    fn engine(
+        &self,
+        #[cfg(feature = "pac")] clock: Arc<dyn straumr_http::Clock>,
+        #[cfg(feature = "pac")] tls: crate::TlsPolicy,
+    ) -> Engine {
+        Engine::new(
+            self.lookup_timeout(),
+            self.auto_logon.unwrap_or_default(),
+            #[cfg(feature = "pac")]
+            clock,
+            #[cfg(feature = "pac")]
+            self.pac_tuning.clone().unwrap_or_default(),
+            #[cfg(feature = "pac")]
+            tls,
+            &self.helpers,
+        )
     }
 }
 
