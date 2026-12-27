@@ -1,6 +1,7 @@
 use super::*;
 use crate::{blocking::listener::Fate, clock::system};
 use std::net::TcpListener;
+use straumr_test_support::Connection as Ends;
 
 const DRAIN: Duration = Duration::from_secs(60);
 
@@ -24,6 +25,12 @@ impl Write for Tap {
 
 /// As an application gets it, and its client.
 fn accepted(version: straumr_tls::tls::ProtocolVersion) -> (Stream, TlsStream<Tap>) {
+    accepted_over(Ends::tcp(), version)
+}
+fn accepted_over(
+    ends: Ends,
+    version: straumr_tls::tls::ProtocolVersion,
+) -> (Stream, TlsStream<Tap>) {
     use straumr_tls::tls::{ClientConfig, ClientPolicy, RootCertStore, Trust};
     let identity = crate::tls::Identity::self_signed(&["localhost"]).unwrap();
     let mut roots = RootCertStore::new();
@@ -34,25 +41,25 @@ fn accepted(version: straumr_tls::tls::ProtocolVersion) -> (Stream, TlsStream<Ta
         .build()
         .unwrap();
     let acceptor = crate::tls::Acceptor::new(identity).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
+    let Ends { near, far, .. } = ends;
     let connecting = std::thread::spawn(move || {
-        let tap = Tap(TcpStream::connect(addr).unwrap(), Vec::new());
+        let tap = Tap(far, Vec::new());
         TlsStream::new(tap, Connection::client(&client).unwrap()).unwrap()
     });
-    let socket = listener.accept().unwrap().0;
-    let stream = acceptor.accept(socket, DRAIN).unwrap();
+    let stream = acceptor.accept(near, DRAIN).unwrap();
     (stream, connecting.join().unwrap())
 }
 
-/// The client takes nothing until the server has tried to close more than once.
+/// The client takes nothing until the server has tried to close more than once. Over TCP there
+/// can be room for the goodbye by then, and the rest has to hold all the same.
 #[test]
 fn a_goodbye_without_room_is_said_once_behind_all_that_was_taken() {
     use straumr_test_support::{patience, watched};
-    watched(patience() * 2, || {
-        let (mut stream, mut client) = accepted(straumr_tls::tls::ProtocolVersion::TLSv1_3);
-        // The system of the client may take more for a moment.
-        stream.set_write_timeout(endpoint::SAMPLE * 3);
+    let said_once = |ends: Ends| {
+        let held = ends.held;
+        let version = straumr_tls::tls::ProtocolVersion::TLSv1_3;
+        let (mut stream, mut client) = accepted_over(ends, version);
+        stream.set_write_timeout(Duration::ZERO);
         let mut sent = 0;
         let full = loop {
             match stream.write(&[7; 1 << 14]) {
@@ -61,9 +68,14 @@ fn a_goodbye_without_room_is_said_once_behind_all_that_was_taken() {
             }
         };
         assert_eq!(full.kind(), ErrorKind::WouldBlock);
+        let mut closed = false;
         for timeout in [Duration::ZERO, Duration::from_millis(20), Duration::ZERO] {
             stream.set_write_timeout(timeout);
-            assert_eq!(stream.close().unwrap_err().kind(), ErrorKind::WouldBlock);
+            match stream.close() {
+                Ok(()) => closed = true,
+                Err(error) => assert!(!closed && error.kind() == ErrorKind::WouldBlock),
+            }
+            assert!(!(held && closed), "there is room");
         }
         assert!(stream.write(b"late").is_err());
         stream.set_write_timeout(Duration::MAX);
@@ -86,7 +98,8 @@ fn a_goodbye_without_room_is_said_once_behind_all_that_was_taken() {
             rest = &tail[len..];
         }
         assert_eq!(goodbyes, 1);
-    });
+    };
+    watched(patience() * 2, move || Ends::each().for_each(said_once));
 }
 
 /// Something that is no socket stands in for one that fails.
@@ -322,14 +335,17 @@ fn a_stop_ends_the_wait_for_output_unless_that_is_the_goodbye() {
 
 /// A look at the client waits for no room, whatever there is to answer. The
 /// end comes at once, and an answer that a client still wants goes out once
-/// there is room.
+/// there is room. Over TCP it may have gone out before.
 #[cfg(feature = "web")]
 #[test]
 fn a_look_does_not_wait_for_a_client_that_takes_nothing() {
     use straumr_tls::tls::{ClientConfig, ClientPolicy, ProtocolVersion, RootCertStore, Trust};
     /// What each look is given, and is not to wait for.
     const LOOK_TIME: Duration = Duration::from_secs(10);
-    for version in [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3] {
+    let versions = [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3];
+    let cases = versions.map(|version| Ends::each().map(move |ends| (version, ends)));
+    for (version, Ends { near, far, held }) in cases.into_iter().flatten() {
+        let at = format!("{version:?} held={held}");
         let identity = crate::tls::Identity::self_signed(&["localhost"]).unwrap();
         let mut roots = RootCertStore::new();
         roots.add_pem(&identity.certificate_pem()).unwrap();
@@ -341,13 +357,10 @@ fn a_look_does_not_wait_for_a_client_that_takes_nothing() {
         .build()
         .unwrap();
         let acceptor = crate::tls::Acceptor::new(identity).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
         let connecting = std::thread::spawn(move || {
-            let tcp = TcpStream::connect(addr).unwrap();
-            TlsStream::new(tcp, Connection::client(&client).unwrap()).unwrap()
+            TlsStream::new(far, Connection::client(&client).unwrap()).unwrap()
         });
-        let socket = blocking::Socket::new(listener.accept().unwrap().0).unwrap();
+        let socket = blocking::Socket::new(near).unwrap();
         let mut stream = Channel::accept(
             acceptor.connection(false),
             Arc::new(socket.release()),
@@ -364,7 +377,7 @@ fn a_look_does_not_wait_for_a_client_that_takes_nothing() {
             peer.request_key_update().unwrap();
             peer.flush().unwrap();
         }
-        // Only then: what the peer sends can bring this side room.
+        // There is something to answer once the look begins.
         straumr_test_support::arrived("a record", &stream.socket, |data| match data {
             [_, _, _, high, low, rest @ ..] => {
                 rest.len() >= usize::from(u16::from_be_bytes([*high, *low]))
@@ -375,13 +388,9 @@ fn a_look_does_not_wait_for_a_client_that_takes_nothing() {
         peer.get_ref().set_nonblocking(true).unwrap();
         let start = Instant::now();
         let mut buf = [0; 9];
-        // The end has to be told, whatever is owed by then.
-        while ends || !stream.tls.output_owed() {
-            let seen = stream.tls.connection();
-            // One that was heard is answered, and the answer has no room.
-            let updates = (seen.peer_key_updates(), seen.sent_key_updates());
-            assert_eq!(updates, (0, 0), "{version:?}: not owed");
-            assert!(start.elapsed() < LOOK_TIME / 2, "{version:?}: not heard");
+        // Until it has heard the end or the update, whatever became of the answer.
+        while ends || stream.tls.connection().peer_key_updates() == 0 {
+            assert!(start.elapsed() < LOOK_TIME / 2, "{at}: not heard");
             let read = stream.try_read(&mut buf, LOOK_TIME, &mut { crate::tuning::PROBE_READS });
             if ends && read.as_ref().is_ok_and(Option::is_some) {
                 assert_eq!(read.unwrap(), Some(0));
@@ -392,13 +401,13 @@ fn a_look_does_not_wait_for_a_client_that_takes_nothing() {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(start.elapsed() < LOOK_TIME / 2, "it waits");
-        assert!(stream.tls.output_owed(), "{version:?}: there is no room");
+        assert!(stream.tls.output_owed() || !held, "{at}: there is no room");
         if ends {
             continue;
         }
         let seen = stream.tls.connection();
         assert_eq!((seen.peer_key_updates(), seen.sent_key_updates()), (1, 1));
-        assert!(stream.offer().unwrap(), "there is no room");
+        assert!(stream.offer().unwrap() || !held, "{at}: there is no room");
         // It has not failed either then.
         while stream.offer().unwrap() {
             assert!(start.elapsed() < LOOK_TIME, "it never goes out");
@@ -533,13 +542,18 @@ fn a_record_not_sent_in_time_fails_the_outbox() {
         (1, DRAIN),
     );
     wire.outbox = Some(Arc::clone(&outbox));
-    // Full before the time begins. The peer's system may go on taking some.
-    straumr_test_support::fill(&wire.socket);
-    // No call of a session goes on, so it waits for the socket itself.
-    wire.write_end = soon();
-    let error = wire.write(b"x").unwrap_err();
+    // No call of a session goes on, so it waits for the socket itself. Each write has its own
+    // time, or that of one could be over before it gets there.
+    let error = loop {
+        wire.write_end = soon();
+        if let Err(error) = wire.write(&[0; 1 << 16]) {
+            break error;
+        }
+    };
     assert_eq!(error.kind(), ErrorKind::TimedOut);
-    assert!(!crate::time::is_expired(&error), "found by the outbox");
+    let failure = error.get_ref().unwrap().downcast_ref();
+    let crate::web::outbox::Failure(cause) = failure.unwrap();
+    assert!(wire_timeout(cause), "found by the outbox: {cause:?}");
     assert_eq!(outbox.check().unwrap_err().kind(), ErrorKind::TimedOut);
     drop(watcher);
 }

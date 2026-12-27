@@ -139,13 +139,13 @@ fn test_blocking_write_timeout_ends_a_send() {
 }
 
 /// The Pong of a read finds no room, nor does anything else.
+#[cfg(unix)]
 #[test]
 fn test_blocking_write_timeout_covers_what_a_read_sends() {
-    let (near, mut far) = unlimited();
-    let ping = client_frame(9, true, &[1; 100]);
-    far.write_all(&ping).unwrap();
-    // Only then: what the peer sends can bring this side room.
-    straumr_test_support::arrived("the Ping", near.get_ref(), |data| data == ping);
+    let straumr_test_support::Connection { near, mut far, .. } =
+        straumr_test_support::Connection::held();
+    let near = TimedSocket::new(near).unwrap();
+    far.write_all(&client_frame(9, true, &[1; 100])).unwrap();
     straumr_test_support::fill(near.get_ref());
     guarded(near, |near| {
         let conn = Connection::server().with_write_timeout(TICK * 2);

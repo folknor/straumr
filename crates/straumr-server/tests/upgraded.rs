@@ -1,8 +1,6 @@
 //! What a session does with a stream it has taken over from the blocking server, above all a
 //! WebSocket with timers of its own. No timeout is set on the stream unless a test says so.
 #![cfg(feature = "web")]
-#[cfg(feature = "tls")]
-use std::time::Instant;
 use std::{
     io::{ErrorKind, Read, Write},
     net::TcpListener,
@@ -31,8 +29,21 @@ mod support;
 use support::{BEYOND, Running};
 
 const SHORT: Duration = Duration::from_millis(50);
-/// More than the system keeps for a peer that takes nothing.
-const FLOOD: usize = 16 << 20;
+const BLOCK: usize = 1 << 18;
+
+/// Sends messages until one of them ends in an error, to a peer that reads nothing. The system
+/// takes some of them, however many. How many there are with the last one, which is not out yet
+/// and which nobody has to send again.
+fn flood(ws: &mut WebSocket<impl Read + Write>) -> (usize, Error) {
+    let block = vec![7; BLOCK];
+    let mut sent = 1;
+    loop {
+        match ws.send_binary(&block) {
+            Ok(()) => sent += 1,
+            Err(error) => return (sent, error),
+        }
+    }
+}
 
 /// A server whose sessions tell when they are done.
 struct Sessions {
@@ -196,19 +207,18 @@ fn a_session_goes_on_with_output_that_was_cut() {
         let (cut, was_cut) = mpsc::channel();
         let server = Sessions::start(tls, move |mut ws, _| {
             ws.get_mut().set_write_timeout(SHORT);
-            let error = ws.send_binary(&vec![7; FLOOD]).unwrap_err();
+            let (sent, error) = flood(&mut ws);
             assert!(error.is_timeout() && ws.connection().is_open(), "{error:?}");
-            cut.send(()).unwrap();
+            cut.send(sent).unwrap();
             assert_eq!(ws.read().unwrap(), Message::text("all of it"));
+            ws.get_mut().set_write_timeout(Duration::MAX);
             ws.send_text("so it is").unwrap();
             ws.shutdown_with(Stream::close).unwrap();
         });
         let mut client = server.connect();
-        next(&was_cut);
-        let Message::Binary(got) = client.read().unwrap() else {
-            panic!("another message")
-        };
-        assert!(got.len() == FLOOD && got.iter().all(|b| *b == 7));
+        for _ in 0..next(&was_cut) {
+            assert_eq!(client.read().unwrap(), Message::Binary(vec![7; BLOCK]));
+        }
         client.send_text("all of it").unwrap();
         assert_eq!(client.read().unwrap(), Message::text("so it is"));
         assert!(client.read().unwrap().is_close());
@@ -228,13 +238,10 @@ fn a_write_timeout_of_the_connection_ends_a_send() {
             let mut ws =
                 WebSocket::from_upgraded(ws.into_inner(), &[], conn.with_write_timeout(SHORT));
             ws.get_mut().set_write_timeout(Duration::MAX);
-            ended.send(ws.send_binary(&vec![7; FLOOD])).unwrap();
+            ended.send(flood(&mut ws).1).unwrap();
         });
         let client = server.connect();
-        assert!(matches!(
-            next(&end),
-            Err(Error::Protocol(WsError::WriteTimeout))
-        ));
+        assert!(matches!(next(&end), Error::Protocol(WsError::WriteTimeout)));
         drop(client);
         server.finish();
     }
@@ -247,16 +254,23 @@ fn a_stop_is_told_wherever_a_session_reads() {
     for tls in kinds() {
         for stuck in [false, true] {
             let (tell, told) = mpsc::channel();
+            let (says, said) = mpsc::channel();
             let server = Sessions::start(tls, move |mut ws, _| {
+                let mut sent = 0;
                 if stuck {
                     ws.get_mut().set_write_timeout(SHORT);
-                    assert!(ws.send_binary(&vec![7; FLOOD]).unwrap_err().is_timeout());
+                    let (all, error) = flood(&mut ws);
+                    assert!(error.is_timeout());
+                    sent = all;
                 }
+                says.send(sent).unwrap();
                 tell.send(true).unwrap();
                 let Err(Error::Io(error)) = ws.read() else {
                     panic!("no word of the stop")
                 };
                 tell.send(straumr_time::is_recalled(&error)).unwrap();
+                // The client takes what is left, in its own time.
+                ws.get_mut().set_write_timeout(Duration::MAX);
                 assert_eq!(ws.read().unwrap(), Message::text("one more"));
                 ws.shutdown_with(Stream::close).unwrap();
                 tell.send(true).unwrap();
@@ -268,7 +282,7 @@ fn a_stop_is_told_wherever_a_session_reads() {
             server.running.stop();
             assert!(next(&told), "tls={tls} stuck={stuck}");
             client.send_text("one more").unwrap();
-            if stuck {
+            for _ in 0..next(&said) {
                 assert!(client.read().unwrap().is_data());
             }
             assert!(client.read().unwrap().is_close());
@@ -296,7 +310,7 @@ fn the_time_of_the_connection_ends_a_read_whose_output_is_stuck() {
         };
         let server = Sessions::start_with(tls, limit, move |mut ws, _| {
             ws.get_mut().set_write_timeout(SHORT);
-            assert!(ws.send_binary(&vec![7; FLOOD]).unwrap_err().is_timeout());
+            assert!(flood(&mut ws).1.is_timeout());
             stuck.send(()).unwrap();
             ended.send(ws.read().unwrap_err()).unwrap();
         });
@@ -347,144 +361,11 @@ fn a_client_that_leaves_behind_the_close_is_no_failure() {
     }
 }
 
-/// What came of a goodbye for which there was no room.
-#[cfg(feature = "tls")]
-struct Goodbye {
-    /// What the stream itself said of its end.
-    closed: Result<(), ErrorKind>,
-    told: Result<(), Error>,
-}
-
-#[cfg(feature = "tls")]
-const CLOSE_TIME: Duration = Duration::from_secs(2);
-
-#[cfg(feature = "tls")]
-std::thread_local! {
-    /// How often a goodbye that this thread says has asked for the time, while it does.
-    static ASKED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-}
-
-/// Once a goodbye has asked for the time so often that it has to be waiting, all of
-/// [`CLOSE_TIME`] is over at once.
-#[cfg(feature = "tls")]
-fn impatient() -> Arc<HandClock> {
-    const TURNS: usize = 20;
-    HandClock::asked(|clock| {
-        let Some(asked) = ASKED.get() else { return };
-        ASKED.set(Some(asked + 1));
-        if asked == TURNS {
-            clock.advance(CLOSE_TIME);
-        }
-    })
-}
-
-/// Writes until the system has refused to take any more for a whole second.
-#[cfg(feature = "tls")]
-fn fill(stream: &mut impl Write) {
-    const QUIET: Duration = Duration::from_secs(1);
-    let start = Instant::now();
-    let mut taken = start;
-    while taken.elapsed() < QUIET {
-        // Whoever waits for the session has all of it.
-        assert!(start.elapsed() < patience() / 2, "it never fills");
-        match stream.write(&[7; 1 << 14]) {
-            Ok(n) => {
-                assert!(n > 0);
-                taken = Instant::now();
-            }
-            Err(error) => {
-                assert_eq!(error.kind(), ErrorKind::WouldBlock);
-                // real-time: the system hands on bytes by its own.
-                thread::sleep(Duration::from_millis(1));
-            }
-        }
-    }
-}
-
-/// The client has sent its Close and takes nothing, so not even the `close_notify` gets out. No
-/// timeout of the stream ends the wait for that. The stream goes by `clock`.
-#[cfg(feature = "tls")]
-fn ends_without_room<S: Read + Write>(
-    stream: S,
-    leftover: &[u8],
-    clock: &Arc<HandClock>,
-    set_write_timeout: fn(&mut S, Duration),
-    close: fn(&mut S) -> std::io::Result<()>,
-) -> Goodbye {
-    let conn = Connection::server();
-    let mut ws = WebSocket::from_upgraded_with_clock(stream, leftover, conn, clock.handle());
-    ws.set_keepalive(Keepalive::new().with_close_timeout(CLOSE_TIME));
-    let mut closed = None;
-    let told = ws.shutdown_with(|stream| {
-        assert!(closed.is_none(), "it was tried again");
-        set_write_timeout(stream, Duration::ZERO);
-        fill(stream);
-        set_write_timeout(stream, Duration::MAX);
-        ASKED.set(Some(0));
-        let result = close(stream);
-        ASKED.set(None);
-        closed = Some(result.as_ref().map_err(std::io::Error::kind).copied());
-        if result.is_ok() {
-            // Nor does the client end the stream, and nobody else would move the time.
-            clock.advance(CLOSE_TIME);
-        }
-        result
-    });
-    Goodbye {
-        closed: closed.expect("it says goodbye"),
-        told,
-    }
-}
-
-/// The system of the client can still find room for a goodbye after it has refused for long, as that
-/// of Windows does. Then the goodbye has to be there, and the test is made again. `attempt`
-/// gives what the client can still read.
-#[cfg(feature = "tls")]
-fn until_there_is_no_room<R: Read>(attempt: impl Fn() -> (Goodbye, R)) {
-    for _ in 0..5 {
-        let (goodbye, mut client) = attempt();
-        match (goodbye.closed, goodbye.told) {
-            (Err(ErrorKind::WouldBlock), Err(Error::Protocol(WsError::CloseTimeout))) => return,
-            // Only a `close_notify` makes that the end.
-            (Ok(()), Ok(())) => {
-                std::io::copy(&mut client, &mut std::io::sink()).unwrap();
-            }
-            (closed, told) => panic!("{closed:?}, {told:?}"),
-        }
-    }
-    panic!("there was room each time");
-}
-
-#[cfg(feature = "tls")]
-#[test]
-fn the_close_timeout_ends_a_goodbye_without_room() {
-    until_there_is_no_room(|| {
-        let clock = impatient();
-        let (ended, end) = mpsc::channel();
-        let its = Arc::clone(&clock);
-        let limit = |server: &mut Server| {
-            server.config.transport.clocks.monotonic = Some(clock.handle());
-        };
-        let server = Sessions::start_with(true, limit, move |ws, _| {
-            let stream = ws.into_inner();
-            let goodbye =
-                ends_without_room(stream, &[], &its, Stream::set_write_timeout, Stream::close);
-            ended.send(goodbye).unwrap();
-        });
-        let mut client = server.connect();
-        client.close(straumr_ws::CloseCode::NORMAL, "").unwrap();
-        let goodbye = next(&end);
-        server.finish();
-        // The bytes behind the Close are no WebSocket's.
-        (goodbye, client.into_inner())
-    });
-}
-
 /// The stream of `tls::Acceptor::accept`, without any server around it.
 #[cfg(feature = "tls")]
 #[test]
 fn a_websocket_over_an_accepted_tls_stream_keeps_its_timers() {
-    use straumr_server::tls::{Acceptor, Identity, Stream};
+    use straumr_server::tls::{Acceptor, Identity};
     use straumr_tls::{TlsStream, tls::Connection as Tls};
     let identity = Identity::self_signed(&["localhost"]).unwrap();
     let config = trusting(&identity);
@@ -510,7 +391,7 @@ fn a_websocket_over_an_accepted_tls_stream_keeps_its_timers() {
                 _ => {
                     let conn = conn.with_write_timeout(SHORT);
                     let mut ws = WebSocket::from_upgraded(stream, &[], conn);
-                    ws.send_binary(&vec![7; FLOOD])
+                    Err(flood(&mut ws).1)
                 }
             };
             ended.send(told).unwrap();
@@ -531,27 +412,6 @@ fn a_websocket_over_an_accepted_tls_stream_keeps_its_timers() {
         drop(client);
         session.join().unwrap();
     }
-    until_there_is_no_room(|| {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (ended, end) = mpsc::channel();
-        let acceptor = acceptor.clone();
-        let session = thread::spawn(move || {
-            let clock = impatient();
-            let socket = listener.accept().unwrap().0;
-            let accepted = acceptor.accept_with_clock(socket, patience(), clock.handle());
-            // The client's Close.
-            let close = [0x88, 0x80, 0, 0, 0, 0];
-            let set = Stream::set_write_timeout;
-            let goodbye = ends_without_room(accepted.unwrap(), &close, &clock, set, Stream::close);
-            ended.send(goodbye).unwrap();
-        });
-        let socket = straumr_test_support::Peer::connect(addr, patience()).into_timed();
-        let client = TlsStream::new(socket, Tls::client(&config).unwrap()).unwrap();
-        let goodbye = next(&end);
-        session.join().unwrap();
-        (goodbye, client)
-    });
 }
 
 /// Zero is a look that does not wait, and it takes what is there.

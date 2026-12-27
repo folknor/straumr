@@ -207,6 +207,12 @@ struct BothWays {
     outer: Deadline,
 }
 
+impl BothWays {
+    fn step(&self, end: Deadline) -> Duration {
+        self.left(end.min(self.outer)).min(self.slice).min(SAMPLE)
+    }
+}
+
 impl Watch for BothWays {
     fn now(&self) -> Instant {
         straumr_time::now(self.clock.as_ref())
@@ -218,8 +224,7 @@ impl Watch for BothWays {
         thread::sleep(length.min(most));
     }
     fn wait(&self, end: Deadline) -> io::Result<bool> {
-        let step = self.left(end.min(self.outer)).min(self.slice).min(SAMPLE);
-        match self.socket.wait(input(true), step) {
+        match self.socket.wait(input(true), self.step(end)) {
             // For want of memory, as above.
             Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(true),
             waited => waited,
@@ -374,26 +379,48 @@ mod tests {
     /// Whoever waits in an exchange has no longer than the connection either.
     #[test]
     fn an_exchange_waits_for_no_more_than_the_connection_has() {
-        let (tcp, _peer) = tcp_pair();
-        // Until the system of the peer has no room either.
-        straumr_test_support::fill(&tcp);
-        let socket = Endpoint::Tcp(tcp, Security::Plain);
-        let short = Duration::from_millis(5);
-        // Best of a few, since any one of them may be held up.
-        let quickest = (0..5).map(|_| {
-            let start = Instant::now();
+        let (socket, _peer) = pair();
+        let clock = HandClock::new();
+        let short = SAMPLE / 4;
+        let after = |time| Deadline::after(clock.time(), time);
+        for (end, outer, slice, step) in [
+            (short, HOUR, HOUR, short),
+            (HOUR, short, HOUR, short),
+            (HOUR, HOUR, short, short),
+            (HOUR, HOUR, HOUR, SAMPLE),
+            (Duration::MAX, Duration::MAX, HOUR, SAMPLE),
+            (Duration::MAX, short, HOUR, short),
+            (HOUR, Duration::ZERO, HOUR, Duration::ZERO),
+        ] {
             let watch = BothWays {
                 socket: socket.clone(),
-                clock: system(),
-                slice: HOUR,
-                outer: Deadline::after(start, short),
+                clock: clock.handle(),
+                slice,
+                outer: after(outer),
             };
-            watch.wait(Deadline::NEVER).unwrap();
-            let took = start.elapsed();
-            assert!(took >= short, "there is room");
-            took
-        });
-        assert!(quickest.min().unwrap() < SAMPLE / 2);
+            assert_eq!(watch.step(after(end)), step, "{end:?} {outer:?} {slice:?}");
+        }
+    }
+
+    /// Without input and without room it waits at the socket for as long as that.
+    #[cfg(unix)]
+    #[test]
+    fn an_exchange_waits_at_the_socket() {
+        let straumr_test_support::Connection {
+            near, far: _far, ..
+        } = straumr_test_support::Connection::held();
+        near.set_nonblocking(true).unwrap();
+        straumr_test_support::fill(&near);
+        let short = Duration::from_millis(5);
+        let start = Instant::now();
+        let watch = BothWays {
+            socket: Endpoint::Tcp(Arc::new(near), Security::Plain),
+            clock: system(),
+            slice: HOUR,
+            outer: Deadline::after(start, short),
+        };
+        assert!(!watch.wait(Deadline::NEVER).unwrap(), "there is room");
+        assert!(start.elapsed() >= short);
     }
 
     /// Linux tells nobody who waits for room in a Unix socket that there will never be any.

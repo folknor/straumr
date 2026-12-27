@@ -1,0 +1,232 @@
+//! A WebSocket whose client has sent its Close and takes nothing. If there is no room for the
+//! goodbye of its stream, no timeout of the stream ends the wait for that. The close timeout of the
+//! WebSocket does.
+use super::*;
+use crate::tls::{Acceptor, Identity};
+use std::cell::Cell;
+use straumr_test_support::{Connection as Ends, patience, watched};
+use straumr_tls::{
+    TlsStream,
+    tls::{ClientConfig, ClientPolicy, Connection as Tls, RootCertStore, Trust},
+};
+use straumr_ws::{Connection, Error, Keepalive, WsError, blocking::WebSocket};
+
+const CLOSE_TIME: Duration = Duration::from_secs(2);
+/// The client's Close.
+const CLOSE: [u8; 6] = [0x88, 0x80, 0, 0, 0, 0];
+
+struct Goodbye {
+    /// What the stream itself said of its end.
+    closed: Result<(), ErrorKind>,
+    told: Result<(), Error>,
+}
+impl Goodbye {
+    /// `close` ends the stream, with the time of `clock`.
+    fn say<S: Read + Write>(
+        stream: S,
+        clock: &Arc<HandClock>,
+        close: impl Fn(&mut S) -> io::Result<()>,
+    ) -> Self {
+        let mut ws = WebSocket::from_upgraded_with_clock(
+            stream,
+            &CLOSE,
+            Connection::server(),
+            clock.handle(),
+        );
+        ws.set_keepalive(Keepalive::new().with_close_timeout(CLOSE_TIME));
+        let mut closed = None;
+        let told = ws.shutdown_with(|stream| {
+            assert!(closed.is_none(), "it was tried again");
+            let result = close(stream);
+            closed = Some(result.as_ref().map_err(io::Error::kind).copied());
+            if result.is_ok() {
+                // Nor does the client end the stream, and nobody else would move the time.
+                clock.advance(CLOSE_TIME);
+            }
+            result
+        });
+        Self {
+            closed: closed.expect("it says goodbye"),
+            told,
+        }
+    }
+
+    /// Whether it had no room, and the close timeout has ended it. Otherwise it is out.
+    #[track_caller]
+    fn was_stuck(self) -> bool {
+        match (self.closed, self.told) {
+            (Err(ErrorKind::WouldBlock), Err(Error::Protocol(WsError::CloseTimeout))) => true,
+            (Ok(()), Ok(())) => false,
+            (closed, told) => panic!("{closed:?}, {told:?}"),
+        }
+    }
+}
+
+/// It is input that this one waits for: a client that says nothing is quiet on every system for as
+/// long as a test wants, and one that reads nothing may still find room. The wait is the same.
+struct Stuck {
+    socket: endpoint::Endpoint,
+    waits: TransportWaits,
+    clock: Arc<HandClock>,
+    tries: Cell<usize>,
+}
+impl Stuck {
+    const TRIES: usize = 3;
+
+    fn close(&self) -> io::Result<()> {
+        let clock = self.clock.handle();
+        let call = Taken {
+            waits: &self.waits,
+            socket: self.socket.clone(),
+            slice: crate::clock::look(&*clock),
+            clock,
+        };
+        let attempt = || {
+            self.tries.set(self.tries.get() + 1);
+            if self.tries.get() == Self::TRIES {
+                self.clock.advance(CLOSE_TIME);
+            }
+            Ok(Attempt::Later(endpoint::READABLE))
+        };
+        call.write(Duration::MAX, || Ok(Deadline::NEVER), attempt)
+    }
+}
+impl Read for Stuck {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        panic!("the Close is there already")
+    }
+}
+impl Write for Stuck {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn the_close_timeout_ends_the_wait_of_a_stream() {
+    watched(patience(), || {
+        let Ends { near, far, .. } = Ends::tcp();
+        near.set_nonblocking(true).unwrap();
+        let clock = HandClock::new();
+        let stream = Stuck {
+            socket: endpoint::Endpoint::Tcp(Arc::new(near), Security::Plain),
+            waits: TransportWaits::default(),
+            clock: Arc::clone(&clock),
+            tries: Cell::new(0),
+        };
+        let goodbye = Goodbye::say(stream, &clock, |stream| {
+            let closed = stream.close();
+            // Behind the end there may be one more.
+            assert!((Stuck::TRIES..=Stuck::TRIES + 1).contains(&stream.tries.get()));
+            closed
+        });
+        assert!(goodbye.was_stuck());
+        drop(far);
+    });
+}
+
+std::thread_local! {
+    /// How often a goodbye that this thread says has asked for the time, while it does.
+    static ASKED: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// Once a goodbye has asked for the time so often that it has to be waiting, all of
+/// [`CLOSE_TIME`] is over at once.
+fn impatient() -> Arc<HandClock> {
+    const TURNS: usize = 20;
+    HandClock::asked(|clock| {
+        let Some(asked) = ASKED.get() else { return };
+        ASKED.set(Some(asked + 1));
+        if asked == TURNS {
+            clock.advance(CLOSE_TIME);
+        }
+    })
+}
+
+/// Over TCP there can be room for the goodbye after all, and then it has to be there.
+fn without_room<S: Read + Write>(
+    accept: fn(&Acceptor, std::net::TcpStream, &Arc<HandClock>) -> S,
+    set_write_timeout: fn(&mut S, Duration),
+    close: fn(&mut S) -> io::Result<()>,
+) {
+    let identity = Identity::self_signed(&["localhost"]).unwrap();
+    let mut roots = RootCertStore::new();
+    roots.add_pem(&identity.certificate_pem()).unwrap();
+    let client = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
+        .server_name("localhost")
+        .build()
+        .unwrap();
+    let acceptor = Acceptor::new(identity).unwrap();
+    for Ends { near, far, held } in Ends::each() {
+        let client = Tls::client(&client).unwrap();
+        let connecting = thread::spawn(move || TlsStream::new(far, client).unwrap());
+        let clock = impatient();
+        let stream = accept(&acceptor, near, &clock);
+        let mut client = connecting.join().unwrap();
+        let goodbye = Goodbye::say(stream, &clock, |stream| {
+            set_write_timeout(stream, Duration::ZERO);
+            let full = io::copy(&mut io::repeat(7), stream).unwrap_err();
+            assert_eq!(full.kind(), ErrorKind::WouldBlock);
+            set_write_timeout(stream, Duration::MAX);
+            ASKED.set(Some(0));
+            let closed = close(stream);
+            ASKED.set(None);
+            closed
+        });
+        if !goodbye.was_stuck() {
+            assert!(!held, "there is room");
+            // Only a `close_notify` makes that the end.
+            io::copy(&mut client, &mut io::sink()).unwrap();
+        }
+    }
+}
+
+/// The stream of `tls::Acceptor::accept`, without any server around it.
+#[test]
+fn the_close_timeout_ends_a_goodbye_without_room() {
+    use crate::tls::Stream;
+    watched(patience() * 2, || {
+        without_room(
+            |acceptor, socket, clock| {
+                let accepted = acceptor.accept_with_clock(socket, patience(), clock.handle());
+                accepted.unwrap()
+            },
+            Stream::set_write_timeout,
+            Stream::close,
+        );
+    });
+}
+
+/// That of a session which has taken over from the server.
+#[test]
+fn the_close_timeout_ends_a_goodbye_of_a_session_without_room() {
+    watched(patience() * 2, || {
+        without_room(
+            |acceptor, socket, clock| {
+                socket.set_nonblocking(true).unwrap();
+                let security = Security::Tls(acceptor.clone());
+                let socket = endpoint::Endpoint::Tcp(Arc::new(socket), security);
+                let slot = Arc::new(Slot::register(socket, false));
+                let mut config = Config::default();
+                config.transport.clocks.monotonic = Some(clock.handle());
+                let admission = crate::Admission::default();
+                let link = Socket::open(&slot, admission, clock.time(), &config);
+                let link = link.map_err(|failed| failed.error).unwrap();
+                Stream {
+                    read_slice: link.io.read_slice(),
+                    link,
+                    read: Duration::MAX,
+                    write: Duration::MAX,
+                    told: false,
+                    waits: TransportWaits::default(),
+                    outbox: None,
+                }
+            },
+            Stream::set_write_timeout,
+            Stream::close,
+        );
+    });
+}

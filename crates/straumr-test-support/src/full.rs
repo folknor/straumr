@@ -1,27 +1,77 @@
 //! Sockets without room.
+//!
+//! All that a TCP stack promises is that it takes no more at some time from whoever writes to a
+//! peer that reads nothing. Whether it has room again a moment later is its own affair: it hands on
+//! what it has, asks the peer again, and lets its buffers grow. How long it has refused before says
+//! nothing about that. So a test may write until there is no room, but over TCP it may not claim
+//! that the next byte finds none either. For that there is [`Connection::held`].
 
 use crate::{eventually, patience};
 use std::{
     io::{ErrorKind, Write},
-    net::TcpStream,
-    thread,
-    time::{Duration, Instant},
+    net::{TcpListener, TcpStream},
+    time::Instant,
 };
 
-/// How long the system has to refuse a byte. It hands on what it has by its own, and finds room for
-/// more by that although the peer reads nothing.
-const QUIET: Duration = Duration::from_millis(300);
+/// The two ends of a connection, for a test of what happens without room. Both are blocking.
+#[derive(Debug)]
+pub struct Connection {
+    pub near: TcpStream,
+    pub far: TcpStream,
+    /// Whether an end that has refused a byte takes none before the other end reads. If not, room
+    /// can turn up at any time, and a test has to accept that.
+    pub held: bool,
+}
 
-/// Fill a non-blocking socket whose peer reads nothing, until its system takes no more either, not
-/// even one byte: macOS refuses a large write while there is still room for a small one.
+impl Connection {
+    /// Over loopback.
+    pub fn tcp() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let near = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        Self {
+            near,
+            far: listener.accept().unwrap().0,
+            held: false,
+        }
+    }
+
+    /// A pair of Unix sockets in the type of TCP sockets, for code that takes nothing else. There
+    /// is no network in between that could take anything: on Linux and macOS what was written
+    /// counts against its writer until the other end reads it, so whoever finds no room finds none
+    /// until then. A test here shows it for the system it runs on.
+    ///
+    /// They have no addresses and no options of TCP. The code under test takes them for TCP, and so
+    /// it does not look now and then for an end that Linux tells nobody of who waits for room in a
+    /// Unix socket. A test of that needs a real one.
+    #[cfg(unix)]
+    pub fn held() -> Self {
+        let (near, far) = std::os::unix::net::UnixStream::pair().unwrap();
+        let [near, far] = [near, far].map(|end| std::os::fd::OwnedFd::from(end).into());
+        Self {
+            near,
+            far,
+            held: true,
+        }
+    }
+
+    /// One of each kind that this system has.
+    pub fn each() -> impl Iterator<Item = Self> {
+        let kinds = [
+            Self::tcp,
+            #[cfg(unix)]
+            Self::held,
+        ];
+        kinds.into_iter().map(|connect| connect())
+    }
+}
+
+/// Fill a non-blocking socket whose peer reads nothing, until its system refuses even one byte: macOS
+/// refuses a large write while there is still room for a small one.
 ///
-/// Room can turn up again if the peer sends something: its system acknowledges with that what it
-/// has taken, and may offer more. A test in which the peer sends waits until that has
-/// [`arrived`], and fills the socket then.
+/// Only on a [held](Connection::held) connection does that say anything about the next write.
 #[track_caller]
 pub fn fill(mut socket: &TcpStream) {
     let start = Instant::now();
-    let mut quiet = start;
     loop {
         assert!(start.elapsed() < patience(), "it never fills");
         let written = match socket.write(&[0; 1 << 16]) {
@@ -29,18 +79,8 @@ pub fn fill(mut socket: &TcpStream) {
             result => result,
         };
         match written {
-            // Only a refusal ends it, however late that comes.
-            Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                if quiet.elapsed() >= QUIET {
-                    return;
-                }
-                // real-time: nothing tells when the system has room.
-                thread::sleep(Duration::from_millis(1));
-            }
-            result => {
-                assert!(result.unwrap() > 0);
-                quiet = Instant::now();
-            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => return,
+            result => assert!(result.unwrap() > 0),
         }
     }
 }
@@ -58,17 +98,45 @@ pub fn arrived(what: &str, socket: &TcpStream, all: impl Fn(&[u8]) -> bool) {
 }
 
 #[test]
-fn a_full_socket_takes_no_byte_and_keeps_its_input() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let near = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let mut far = listener.accept().unwrap().0;
+fn a_full_socket_keeps_its_input() {
+    for Connection {
+        near,
+        mut far,
+        held,
+    } in Connection::each()
+    {
+        near.set_nonblocking(true).unwrap();
+        far.write_all(b"input").unwrap();
+        arrived("the input", &near, |data| data == b"input");
+        fill(&near);
+        arrived(&format!("the same again, held={held}"), &near, |data| {
+            data == b"input"
+        });
+    }
+}
+
+/// What the other tests take for granted of it.
+#[cfg(unix)]
+#[test]
+fn a_held_connection_stays_full_until_the_other_end_reads() {
+    use std::{io::Read, net::Shutdown};
+    let Connection { near, mut far, .. } = Connection::held();
     near.set_nonblocking(true).unwrap();
-    far.write_all(b"input").unwrap();
-    arrived("the input", &near, |data| data == b"input");
     fill(&near);
-    assert_eq!(
-        (&near).write(&[0]).unwrap_err().kind(),
-        ErrorKind::WouldBlock
-    );
-    arrived("the same again", &near, |data| data == b"input");
+    let full = |size| {
+        let refused = (&near).write(&vec![0; size]).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::WouldBlock);
+    };
+    let all_full = || [1, 100, 1 << 16].into_iter().for_each(full);
+    all_full();
+    // Nor does it matter what comes the other way, and that this ends.
+    far.write_all(b"input").unwrap();
+    (&near).read_exact(&mut [0; 5]).unwrap();
+    all_full();
+    far.shutdown(Shutdown::Write).unwrap();
+    assert_eq!((&near).read(&mut [0]).unwrap(), 0);
+    all_full();
+    far.set_nonblocking(true).unwrap();
+    while far.read(&mut [0; 1 << 16]).is_ok() {}
+    assert_eq!((&near).write(b"x").unwrap(), 1);
 }

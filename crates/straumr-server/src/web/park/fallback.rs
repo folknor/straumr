@@ -8,6 +8,24 @@ use straumr_time::sockets::{PACE, READABLE, no_room_yet, timespec};
 
 type Watched = (Endpoint, Interest);
 
+/// What a poll has said to one registration.
+#[derive(Debug, PartialEq, Eq)]
+enum Told {
+    Nothing,
+    /// The end of the input, which it did not wait for. It would be told so at once every time.
+    OtherEnd,
+    Ready,
+}
+fn told(interest: Interest, events: PollFlags) -> Told {
+    if events.is_empty() {
+        Told::Nothing
+    } else if !interest.input() && no_room_yet(events) {
+        Told::OtherEnd
+    } else {
+        Told::Ready
+    }
+}
+
 #[derive(Default)]
 struct Set {
     sockets: HashMap<u64, Watched>,
@@ -101,11 +119,10 @@ impl Sys {
             }
             let mut waiting = Vec::new();
             for (fd, (key, (_, interest))) in fds[1..].iter().zip(watched()) {
-                let events = fd.revents();
-                if !interest.input() && no_room_yet(events) {
-                    waiting.push(*key);
-                } else if !events.is_empty() {
-                    keys.push(*key);
+                match told(*interest, fd.revents()) {
+                    Told::Nothing => {}
+                    Told::OtherEnd => waiting.push(*key),
+                    Told::Ready => keys.push(*key),
                 }
             }
             if waiting.is_empty() || !held.is_empty() || rung || keys.len() > before {
@@ -115,6 +132,36 @@ impl Sys {
             held.extend(waiting);
             // real-time: as above.
             timeout = timeout.saturating_sub(start.elapsed()).min(PACE);
+        }
+    }
+}
+
+/// Over TCP nothing else shows it for sure: room can turn up while a test looks.
+#[cfg(test)]
+#[test]
+fn whoever_waits_for_room_alone_is_not_told_of_the_end_of_the_input() {
+    let both = |input, room| Interest::Duplex { input, room };
+    let end = PollFlags::HUP;
+    // Elsewhere that is the end of both sides.
+    let alone = if cfg!(windows) {
+        Told::OtherEnd
+    } else {
+        Told::Ready
+    };
+    for interest in [Interest::Room, Interest::Later, both(false, true)] {
+        assert_eq!(told(interest, end), alone, "{interest:?}");
+    }
+    for interest in [Interest::Input, both(true, true), both(true, false)] {
+        assert_eq!(told(interest, end), Told::Ready, "{interest:?}");
+    }
+    for interest in [Interest::Room, Interest::Input, both(true, true)] {
+        assert_eq!(told(interest, PollFlags::empty()), Told::Nothing);
+        for events in [PollFlags::OUT, PollFlags::OUT | end, PollFlags::ERR | end] {
+            assert_eq!(
+                told(interest, events),
+                Told::Ready,
+                "{interest:?} {events:?}"
+            );
         }
     }
 }

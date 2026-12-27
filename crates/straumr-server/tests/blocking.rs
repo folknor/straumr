@@ -1003,7 +1003,9 @@ fn a_write_ends_by_a_clock_that_is_moved_by_hand() {
         config.transport.connection_timeout = Duration::MAX;
         config.transport.clocks.monotonic = Some(clock.handle());
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        // A small window that stays so, or there may be room for it all.
+        let address = listener.local_addr().unwrap();
+        let mut peer = Peer::connect_with_buffer(address, 1 << 16, patience());
         peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
             .unwrap();
         let socket = Socket::new(listener.accept().unwrap().0).unwrap();

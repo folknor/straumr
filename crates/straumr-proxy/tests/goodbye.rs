@@ -200,42 +200,6 @@ fn whoever_has_a_tunnel_announces_its_end() {
     }
 }
 
-/// The goodbye goes behind all that was written, and is not cut off by the end of the socket.
-#[test]
-fn a_blocking_close_without_room_goes_on_later() {
-    for version in VERSIONS {
-        let clock = HandClock::new();
-        let (go, reads) = mpsc::channel();
-        let watching = Watching::new(
-            version,
-            [Box::new(move |s| {
-                asked(s);
-                s.write_all(OPEN).unwrap();
-                reads.recv_timeout(patience()).unwrap();
-            })],
-        );
-        let c = watching.through(&clock);
-        let mut tunnel = c.connect_blocking(&origin()).unwrap();
-        tunnel.set_write_timeout(Some(Duration::ZERO));
-        let full = loop {
-            if let Err(error) = tunnel.write(&[0; 1 << 14]) {
-                break error;
-            }
-        };
-        assert_eq!(full.kind(), io::ErrorKind::WouldBlock);
-        for _ in 0..2 {
-            let error = tunnel.close().unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-            let late = tunnel.write(b"x").unwrap_err();
-            assert_ne!(late.kind(), io::ErrorKind::WouldBlock);
-        }
-        go.send(()).unwrap();
-        tunnel.set_write_timeout(Some(patience()));
-        tunnel.close().unwrap();
-        assert!(watching.announced());
-    }
-}
-
 /// There is only the end of the connection to say it with, in one direction.
 #[test]
 fn a_tunnel_without_tls_is_closed_for_writing() {

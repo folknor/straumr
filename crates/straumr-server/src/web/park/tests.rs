@@ -1,11 +1,7 @@
 use super::*;
 use crate::clock::system;
-use std::{
-    io::Write,
-    net::{TcpListener, TcpStream},
-    thread,
-};
-use straumr_test_support::{AskedClock, HandClock, Peer, eventually, fill, patience};
+use std::{io::Write, net::TcpStream, thread};
+use straumr_test_support::{AskedClock, Connection, HandClock, Peer, eventually, fill, patience};
 
 fn tcp(socket: &Endpoint) -> &TcpStream {
     match socket {
@@ -22,13 +18,14 @@ fn until(end: Instant) -> Times {
     }
 }
 fn pair() -> (Peer, Endpoint) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let client = Peer::connect(listener.local_addr().unwrap(), patience());
-    let (server, _) = listener.accept().unwrap();
-    server.set_nonblocking(true).unwrap();
+    ends(Connection::tcp())
+}
+fn ends(connection: Connection) -> (Peer, Endpoint) {
+    let Connection { near, far, .. } = connection;
+    near.set_nonblocking(true).unwrap();
     (
-        client,
-        Endpoint::Tcp(Arc::new(server), crate::blocking::endpoint::Security::Plain),
+        Peer::new(far, patience()),
+        Endpoint::Tcp(Arc::new(near), crate::blocking::endpoint::Security::Plain),
     )
 }
 
@@ -36,71 +33,80 @@ macro_rules! backend {
     ($name:ident, $sys:ty) => {
         #[test]
         fn $name() {
-            let sys = <$sys>::new().unwrap();
-            let (mut client, socket) = pair();
-            let (_quiet, other) = pair();
-            sys.add(&socket, 7, Interest::Input).unwrap();
-            sys.add(&other, 8, Interest::Input).unwrap();
-            let mut keys = Vec::new();
-            // Rings and quiet sockets are not reported.
-            sys.ring();
-            sys.wait(&mut keys, Duration::from_millis(20)).unwrap();
-            sys.wait(&mut keys, Duration::from_millis(20)).unwrap();
-            assert!(keys.is_empty(), "{keys:?}");
-            client.write_all(b"x").unwrap();
-            let end = Instant::now() + patience();
-            while keys.is_empty() && Instant::now() < end {
-                sys.wait(&mut keys, Duration::from_secs(1)).unwrap();
-            }
-            assert_eq!(keys, [7]);
-            // Deleted, it stays quiet though its input is unread.
-            sys.delete(&socket, 7, Interest::Input);
-            keys.clear();
-            sys.wait(&mut keys, Duration::from_millis(20)).unwrap();
-            assert!(keys.is_empty(), "{keys:?}");
-            // Added again, it is reported again.
-            sys.add(&socket, 9, Interest::Input).unwrap();
-            while keys.is_empty() && Instant::now() < end {
-                sys.wait(&mut keys, Duration::from_secs(1)).unwrap();
-            }
-            assert_eq!(keys, [9]);
-            sys.delete(&socket, 9, Interest::Input);
-            keys.clear();
-            // A full socket is not reported for its unread input, nor for
-            // the end of it.
-            client.shutdown(std::net::Shutdown::Write).unwrap();
-            fill(tcp(&socket));
-            let end = Instant::now() + patience();
-            sys.add(&socket, 10, Interest::Room).unwrap();
-            sys.ring();
-            for _ in 0..2 {
+            for connection in Connection::each() {
+                let held = connection.held;
+                let sys = <$sys>::new().unwrap();
+                let (mut client, socket) = ends(connection);
+                let (_quiet, other) = pair();
+                sys.add(&socket, 7, Interest::Input).unwrap();
+                sys.add(&other, 8, Interest::Input).unwrap();
+                let mut keys = Vec::new();
+                // Rings and quiet sockets are not reported.
+                sys.ring();
                 sys.wait(&mut keys, Duration::from_millis(20)).unwrap();
-            }
-            assert!(keys.is_empty(), "{keys:?}");
-            let reading = thread::spawn(move || {
-                std::io::copy(&mut client, &mut std::io::sink()).unwrap();
-            });
-            while keys.is_empty() && Instant::now() < end {
-                sys.wait(&mut keys, Duration::from_secs(1)).unwrap();
-            }
-            assert_eq!(keys, [10]);
-            sys.delete(&socket, 10, Interest::Room);
-            // Whichever comes first of the two, and nothing once deleted.
-            for (input, room) in [(true, true), (false, true), (true, false)] {
-                let both = Interest::Duplex { input, room };
-                keys.clear();
-                sys.add(&socket, 11, both).unwrap();
+                sys.wait(&mut keys, Duration::from_millis(20)).unwrap();
+                assert!(keys.is_empty(), "{keys:?}");
+                client.write_all(b"x").unwrap();
+                let end = Instant::now() + patience();
                 while keys.is_empty() && Instant::now() < end {
                     sys.wait(&mut keys, Duration::from_secs(1)).unwrap();
                 }
-                assert!(keys.contains(&11) && keys.iter().all(|key| *key == 11));
-                sys.delete(&socket, 11, both);
+                assert_eq!(keys, [7]);
+                // Deleted, it stays quiet though its input is unread.
+                sys.delete(&socket, 7, Interest::Input);
+                keys.clear();
+                sys.wait(&mut keys, Duration::from_millis(20)).unwrap();
+                assert!(keys.is_empty(), "{keys:?}");
+                // Added again, it is reported again.
+                sys.add(&socket, 9, Interest::Input).unwrap();
+                while keys.is_empty() && Instant::now() < end {
+                    sys.wait(&mut keys, Duration::from_secs(1)).unwrap();
+                }
+                assert_eq!(keys, [9]);
+                sys.delete(&socket, 9, Interest::Input);
+                keys.clear();
+                // A full socket is not reported for its unread input, nor for
+                // the end of it.
+                client.shutdown(std::net::Shutdown::Write).unwrap();
+                fill(tcp(&socket));
+                let end = Instant::now() + patience();
+                sys.add(&socket, 10, Interest::Room).unwrap();
+                sys.ring();
+                for _ in 0..2 {
+                    sys.wait(&mut keys, Duration::from_millis(20)).unwrap();
+                }
+                // Over TCP there can be room again by now. That is told, and once more after this.
+                if !keys.is_empty() {
+                    assert!(!held && keys.iter().all(|key| *key == 10), "{keys:?}");
+                    keys.clear();
+                    sys.delete(&socket, 10, Interest::Room);
+                    sys.add(&socket, 10, Interest::Room).unwrap();
+                }
+                let reading = thread::spawn(move || {
+                    std::io::copy(&mut client, &mut std::io::sink()).unwrap();
+                });
+                while keys.is_empty() && Instant::now() < end {
+                    sys.wait(&mut keys, Duration::from_secs(1)).unwrap();
+                }
+                assert_eq!(keys, [10]);
+                sys.delete(&socket, 10, Interest::Room);
+                // Whichever comes first of the two, and nothing once deleted.
+                for (input, room) in [(true, true), (false, true), (true, false)] {
+                    let both = Interest::Duplex { input, room };
+                    keys.clear();
+                    sys.add(&socket, 11, both).unwrap();
+                    while keys.is_empty() && Instant::now() < end {
+                        sys.wait(&mut keys, Duration::from_secs(1)).unwrap();
+                    }
+                    assert!(keys.contains(&11) && keys.iter().all(|key| *key == 11));
+                    sys.delete(&socket, 11, both);
+                }
+                keys.clear();
+                sys.wait(&mut keys, Duration::from_millis(20)).unwrap();
+                assert!(keys.is_empty(), "{keys:?}");
+                socket.shutdown(std::net::Shutdown::Write).unwrap();
+                reading.join().unwrap();
             }
-            keys.clear();
-            sys.wait(&mut keys, Duration::from_millis(20)).unwrap();
-            assert!(keys.is_empty(), "{keys:?}");
-            socket.shutdown(std::net::Shutdown::Write).unwrap();
-            reading.join().unwrap();
         }
     };
 }
@@ -137,8 +143,14 @@ fn whoever_is_hurried_runs_on_a_thread_of_the_server() {
     let (poller, watcher) =
         Poller::start(system(), Threads::default(), Duration::from_secs(60)).unwrap();
     let (tx, rx) = mpsc::channel();
-    for interest in [Interest::Input, Interest::Room, Interest::Later] {
-        let (_peer, socket) = pair();
+    // If TCP finds room, it is not the hurry that has it run. The rest holds then too.
+    let full = Connection::each().map(|connection| (Interest::Room, connection));
+    for (interest, connection) in [Interest::Input, Interest::Later]
+        .map(|interest| (interest, Connection::tcp()))
+        .into_iter()
+        .chain(full)
+    {
+        let (_peer, socket) = ends(connection);
         if interest == Interest::Room {
             fill(tcp(&socket));
         }

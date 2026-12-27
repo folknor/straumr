@@ -183,8 +183,10 @@ fn a_parked_session_over_tls_passes_on_why_its_output_failed() {
             let mut stream = up.stream;
             stream.set_write_timeout(Duration::from_millis(100));
             Ok(move |_: Event| -> io::Result<Next> {
-                // It can fail in here already, before TLS is asked.
-                drop(stream.write_all(&vec![7; 16 << 20]));
+                // It is no more than the server keeps for the peer. It fails here, before TLS is
+                // asked, or later.
+                let block = vec![7; 1 << 16];
+                while stream.write_all(&block).is_ok() {}
                 let mut failed = None;
                 eventually("the end of the time that the peer has", || {
                     failed = stream.flush().err();

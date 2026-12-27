@@ -318,11 +318,35 @@ fn test_blocking_recall_is_returned_and_is_no_silence() {
     ws.shutdown_with(|_| panic!("it has ended")).unwrap();
 }
 
+/// This WebSocket has sent nothing before, so it is the Pong of a read that finds no room, and
+/// whose time runs out.
+#[test]
+fn test_blocking_write_timeout_begins_with_the_pong_of_a_read() {
+    let second = Duration::from_secs(1);
+    let (ws, wire) = stuck(FOREVER);
+    let conn = Connection::server().with_write_timeout(second * 3);
+    let clock = wire.now.handle();
+    let mut ws = WebSocket::from_upgraded_with_clock(ws.into_inner(), &[], conn, clock);
+    let ping = client_frame(9, true, b"1");
+    wire.input.borrow_mut().push_back(ping);
+    let start = wire.now.time();
+    assert!(matches!(ws.read(), Ok(Message::Ping(_))));
+    let error = ws.read().unwrap_err();
+    assert!(
+        matches!(error, Error::Protocol(WsError::WriteTimeout)),
+        "{error:?}"
+    );
+    assert!(wire.now.time() - start >= second * 3);
+    let stats = ws.connection().stats();
+    assert_eq!((stats.pings_in, stats.bytes_out), (1, 0));
+}
+
 /// A stream in between that makes no promises for its output gives a bare `WouldBlock`, and its
 /// reads can be interrupted all the same.
 #[test]
 fn test_blocking_timers_run_behind_a_write_without_a_mark() {
-    struct Bare(TimedSocket);
+    /// It takes only so much. How much a socket takes is known to nobody.
+    struct Bare(TimedSocket, usize);
     impl Read for Bare {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             self.0.read(buf)
@@ -330,9 +354,12 @@ fn test_blocking_timers_run_behind_a_write_without_a_mark() {
     }
     impl Write for Bare {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0
-                .write(bytes)
-                .map_err(|error| io::Error::from(error.kind()))
+            if self.1 == 0 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let sent = self.0.write(&bytes[..bytes.len().min(self.1)])?;
+            self.1 -= sent;
+            Ok(sent)
         }
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
@@ -340,15 +367,14 @@ fn test_blocking_timers_run_behind_a_write_without_a_mark() {
     }
     let short = Duration::from_millis(50);
     for idle in [true, false] {
-        let (mut socket, _peer) = unlimited();
-        socket.set_write_timeout(Some(short));
+        let (socket, _peer) = unlimited();
         let conn = if idle {
             Connection::server().with_keepalive(Keepalive::new().with_idle_timeout(short * 4))
         } else {
             Connection::server().with_write_timeout(short * 4)
         };
-        let mut ws = WebSocket::from_upgraded(Bare(socket), &[], conn);
-        assert!(ws.send_binary(&vec![7; 16 << 20]).unwrap_err().is_timeout());
+        let mut ws = WebSocket::from_upgraded(Bare(socket, 3), &[], conn);
+        assert!(ws.send_text("stuck!").unwrap_err().is_timeout());
         let ended = ws.read();
         let expected = if idle {
             matches!(ended, Err(Error::Protocol(WsError::IdleTimeout)))

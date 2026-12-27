@@ -3,6 +3,9 @@ use super::*;
 use crate::clock::system;
 use straumr_test_support::HandClock;
 
+#[cfg(feature = "tls")]
+mod goodbye;
+
 /// Whether somebody was woken.
 #[derive(Default)]
 struct Flag(AtomicBool);
@@ -220,7 +223,9 @@ struct Heard {
 fn admitted() -> (Arc<Slot>, Heard, straumr_test_support::Peer) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let peer = straumr_test_support::Peer::connect(addr, straumr_test_support::patience());
+    // A small window that stays so, or there may be room for all that somebody sends.
+    let limit = straumr_test_support::patience();
+    let peer = straumr_test_support::Peer::connect_with_buffer(addr, 1 << 16, limit);
     let (socket, _) = listener.accept().unwrap();
     socket.set_nonblocking(true).unwrap();
     let socket = endpoint::Endpoint::Tcp(Arc::new(socket), Security::Plain);
