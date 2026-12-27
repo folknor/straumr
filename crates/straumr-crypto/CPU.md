@@ -106,9 +106,13 @@ marks where they should. That does not establish that every secret reached every
 operation that should have used it.
 
 A pass means that Memcheck reported nothing on the paths that these inputs took in this
-optimized build of the unit tests, with the CPU features there were. By default those
-end at `haswell`, and levels that choose the same kernels share a run. The tests measure
-no time. Memcheck does not report a conditional move or an instruction that takes longer
+optimized build of the unit tests. By default the tests select kernels up to
+`haswell` at run time. Levels that choose the same kernels share a run. This limit
+does not restrict the instructions the compiler emits for the test binary. Build with
+`RUSTFLAGS=-Ctarget-cpu=x86-64` so a native build setting cannot introduce instructions
+that Valgrind cannot execute.
+
+The tests measure no time. Memcheck does not report a conditional move or an instruction that takes longer
 for some operands only because these are marked, and it cannot tell whether a value was
 rightly declared public. A pass says nothing about other builds, the wider and the Arm
 kernels, what `straumr-tls` does with secrets, or reading keys from DER.

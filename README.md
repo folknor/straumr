@@ -99,8 +99,9 @@ before dialing unless you supply roots or a verifier in code. `straumr-http`,
 and `public-suffix` by default; `straumr-ws` enables only `public-suffix`.
 Alternatively, enable `native-roots` for installed Unix CA bundles (outside
 Unix, only `SSL_CERT_FILE` / `SSL_CERT_DIR`), or `system-trust` to opt into OS
-verification on Windows and macOS via `SystemTrust` /
-`TlsPolicy::with_system_trust`. Using `default-features = false` also drops
+verification on Windows and macOS. For a `SystemTrust` value named `trust`, use
+`TlsPolicy::with_trust(Trust::system(&trust))`.
+Using `default-features = false` also drops
 `public-suffix` (which blocks wildcards over multi-label public suffixes such as
 `*.co.uk`). See [docs/tls-trust.md](docs/tls-trust.md).
 

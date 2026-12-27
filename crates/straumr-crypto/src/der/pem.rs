@@ -101,8 +101,8 @@ pub fn base64_decode(s: &str) -> Result<Vec<u8>, Error> {
     if padding > 2 {
         return Err(Error::Pem);
     }
-    // Strict trailing-bit check: the remaining `bits` (always 4 if padding == 1
-    // or 2, and 0 if padding == 0) must be zero in `acc`.
+    // One '=' leaves two low bits in `acc`, two leave four, and no padding
+    // leaves none. All remaining bits must be zero.
     if bits > 0 {
         let mask = (1u32 << bits) - 1;
         if acc & mask != 0 {
