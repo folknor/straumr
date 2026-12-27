@@ -2331,18 +2331,140 @@ mod tests {
 
     #[test]
     fn find_response_for_serial_magnitude() {
-        // Build a leaf whose serial INTEGER body carries a leading 0x00
-        // (sign-protection pad) and verify the lookup matches against the
-        // magnitude alone - mirrors the CRL comparison semantics.
+        // What a row says of a certificate is found by the magnitude of the serial, in full.
+        // A responder can have rows for certificates that nobody here would read.
         let (issuer, leaf, issuer_key) = issuer_and_leaf();
         let signer = CertSigner::Rsa(&issuer_key);
-        let resp = OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
-            .unwrap()
-            .sign(&signer)
-            .unwrap();
-        // The lookup uses the leaf's own serial - round-trips by construction.
-        let single = resp.find_response_for(&leaf, &issuer).unwrap().unwrap();
-        assert_eq!(single.status, OcspCertStatus::Good);
+        let from = Time::utc(2026, 1, 1, 0, 0, 0);
+        let issuer_name = leaf.issuer_der().unwrap();
+        let bits = issuer.subject_public_key_bits().unwrap();
+        let revoked = OcspCertStatus::Revoked {
+            revocation_time: from,
+            reason: None,
+        };
+        // A row with this INTEGER body for the serial.
+        let row = |body: &[u8], status: &OcspCertStatus| {
+            let id = [
+                algorithm_identifier(algorithm_oid::ID_SHA1, true),
+                encode_octet_string(&sha1(issuer_name)),
+                encode_octet_string(&sha1(bits)),
+                encode_tlv(tag::INTEGER, body),
+            ];
+            let time = from.to_generalized_time().unwrap();
+            let status = match status {
+                OcspCertStatus::Good => encode_tlv(tag::context_primitive(0), &[]),
+                _ => encode_tlv(tag::context(1), &time),
+            };
+            encode_sequence(&[encode_sequence(&id.concat()), status, time].concat())
+        };
+        let respond = |rows: &[Vec<u8>]| {
+            let data = [
+                encode_context(2, &encode_octet_string(&sha1(bits))),
+                from.to_generalized_time().unwrap(),
+                encode_sequence(&rows.concat()),
+            ];
+            let tbs = encode_sequence(&data.concat());
+            let signature = signer.sign(&tbs).unwrap();
+            let prepared = PreparedOcsp {
+                tbs,
+                algid: signer.algorithm_identifier(),
+                certs: Vec::new(),
+            };
+            OcspResponse::from_der(prepared.assemble(&signature))
+        };
+        let good = OcspCertStatus::Good;
+        let malformed = Error::Der(straumr_crypto::der::Error::Malformed);
+        for body in [&[][..], &[0x80], &[0xff, 0x7f], &[0, 0x7f], &[0, 0]] {
+            let refused = respond(&[row(body, &good)]).err();
+            assert_eq!(refused, Some(OcspError::Invalid(malformed)), "{body:02x?}");
+        }
+        // Zero, a sign pad that is needed, and one octet more than a certificate can have.
+        for body in [&[0][..], &[0, 0x80], &[0x7f; 21]] {
+            let response = respond(&[row(body, &good)]).unwrap();
+            let found = |magnitude: &[u8]| {
+                let serial = SerialNumber::from_magnitude(magnitude);
+                response.rows_about(&serial, issuer_name, bits).count()
+            };
+            assert_eq!(found(body), 1, "{body:02x?}");
+            assert_eq!(found(&[&[1], body].concat()), 0, "{body:02x?}");
+            if let [_, end @ ..] = body
+                && body[0] != 0
+            {
+                assert_eq!(found(end), 0);
+            }
+        }
+
+        // The widest serial of a certificate, beside one that ends in the same 20 octets.
+        let own = [0x80; 20];
+        let algorithm = signer.algorithm_identifier();
+        let subject = DistinguishedName::common_name("wide serial").to_der();
+        let tbs = crate::x509::cert::build_tbs_raw(
+            SerialNumber::from_magnitude(&own),
+            issuer_name,
+            &subject,
+            &validity(),
+            leaf.spki_der().unwrap(),
+            &algorithm,
+            &[],
+        )
+        .unwrap();
+        let signature = encode_bit_string(&signer.sign(&tbs).unwrap());
+        let leaf = encode_sequence(&[tbs, algorithm, signature].concat());
+        let leaf = Certificate::parse_der(&leaf).unwrap();
+        let mine = |status| row(&[&[0][..], &own].concat(), status);
+        let wider = |status| row(&[&[1][..], &own].concat(), status);
+        for (own, other) in [(&good, &revoked), (&revoked, &good)] {
+            for rows in [[mine(own), wider(other)], [wider(other), mine(own)]] {
+                let response = respond(&rows).unwrap();
+                assert_eq!(response.responses().len(), 2);
+                let found = response.find_response_for(&leaf, &issuer).unwrap();
+                assert_eq!(&found.unwrap().status, own);
+                let status = response.check_for_cert(&leaf, &issuer, &from);
+                assert_eq!(status.as_ref(), Ok(own));
+            }
+        }
+    }
+
+    /// The age of a response is counted in seconds since 1970, and to the end of them.
+    #[test]
+    fn a_response_is_judged_in_unix_time() {
+        let (issuer, leaf, key) = issuer_and_leaf();
+        let signer = CertSigner::Rsa(&key);
+        let policy = SignaturePolicy::modern();
+        let ancient = Time::utc(1969, 12, 31, 23, 59, 59);
+        let at = |seconds| Time::from_unix(seconds);
+        let respond = |this_update, next_update| {
+            let mut builder = OcspResponseBuilder::good(&leaf, &issuer, at(1), None).unwrap();
+            // The builder would refuse these. A responder need not be one of ours.
+            builder.this_update = this_update;
+            builder.next_update = next_update;
+            let response = builder.sign(&signer).unwrap();
+            OcspResponse::from_der(response.to_der().to_vec()).unwrap()
+        };
+        let good = Ok(OcspCertStatus::Good);
+        let invalid = Err(OcspCheckError::InvalidTime);
+        for (this_update, next_update, now, expected) in [
+            (at(1), Some(at(3)), at(2), &good),
+            (ancient, None, at(2), &invalid),
+            (ancient, Some(at(3)), at(2), &invalid),
+            (at(1), Some(ancient), at(2), &invalid),
+            (at(1), Some(at(3)), ancient, &invalid),
+        ] {
+            let status = respond(this_update, next_update).check_for_cert(&leaf, &issuer, &now);
+            assert_eq!(status, *expected);
+        }
+
+        // One second of age more than there is until the last second that a clock can say.
+        let (response, last) = (respond(at(1), None), at(u64::MAX));
+        for (max_age, expected) in [
+            (u64::MAX, good.clone()),
+            (u64::MAX - 1, good),
+            (u64::MAX - 2, Err(OcspCheckError::MaxAgeExceeded)),
+        ] {
+            let options = OcspCheckOptions::new(&policy, &last).with_max_age(max_age);
+            let status = response.check_for_cert_with_options(&leaf, &issuer, &options);
+            assert_eq!(status, expected, "{max_age}");
+        }
     }
 
     /// A `CertID` holds the name the certificate gives its issuer. The issuer's

@@ -99,6 +99,7 @@ mod tests {
     use crate::test_util::rsa_test_key_a;
     use crate::tls::pki::name_constraints::cn_is_plausible_dns_name;
     use crate::tls::pki::test_support::*;
+    use crate::tls::refusal::expect::{Reason, why_err};
     use crate::x509::{Certificate, DistinguishedName};
     #[test]
     fn hostname_san_and_cn() {
@@ -167,7 +168,11 @@ mod tests {
         assert!(verify_hostname(&cert, "login.bank.example").is_err());
         // The iPAddress SAN still works for the IP-literal reference identifier.
         verify_hostname(&cert, "203.0.113.5").unwrap();
-        assert!(verify_hostname(&cert, "203.0.113.6").is_err());
+        // The same address as a mapped one is of another family.
+        for other in ["203.0.113.6", "::ffff:203.0.113.5"] {
+            let refused = why_err(verify_hostname(&cert, other).unwrap_err());
+            assert_eq!(refused, Fault::at(Reason::NameMismatch, 0), "{other}");
+        }
 
         // Same for an rfc822Name-only SAN: present ⇒ CN ignored.
         let email_exts = [

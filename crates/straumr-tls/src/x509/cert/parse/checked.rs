@@ -5,6 +5,12 @@ use crate::x509::extension::ExtensionRef;
 use crate::x509::read_subject;
 use straumr_crypto::keys::AnyPublicKey;
 
+#[cfg(test)]
+std::thread_local! {
+    /// How many certificates this thread has read strictly.
+    pub(crate) static STRICT_READS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 #[derive(Debug)]
 pub(crate) struct ParsedCert<'a> {
     pub key: AnyPublicKey,
@@ -243,6 +249,12 @@ impl<'a> CertFields<'a> {
         read_subject_key(self.spki)
     }
 
+    /// [`Certificate::verify_signature_with`] without reading the certificate again. That the
+    /// two algorithms are the same, and that there is a signature, is settled by now.
+    pub(crate) fn verify_signature_with(&self, issuer: &AnyPublicKey) -> Result<(), Error> {
+        crate::signature_registry::verify(issuer, &self.algorithm, self.tbs, self.signature)
+    }
+
     pub(crate) fn into_certificate(self) -> Certificate {
         Certificate::owned(self.der.to_vec())
     }
@@ -297,6 +309,8 @@ impl Certificate {
 
     /// Everything but the subject's key, which can fail for other reasons.
     pub(crate) fn decode_fields(der: &[u8]) -> Result<CertFields<'_>, Error> {
+        #[cfg(test)]
+        STRICT_READS.set(STRICT_READS.get() + 1);
         let mut contents = Contents::default();
         let (frame, signed) = Frame::read(der)?;
         for extension in frame.extensions.iter() {

@@ -25,6 +25,8 @@ use straumr_crypto::keys::SubjectPublicKeyInfo;
 mod checked;
 mod inspection;
 use checked::Frame;
+#[cfg(test)]
+pub(crate) use checked::STRICT_READS;
 pub(super) use checked::check_tbs_for_signing;
 pub(crate) use checked::{
     CaConstraints, CertFields, ParsedCert, Policies, PolicyLimits, SubjectAltNames,
@@ -303,24 +305,11 @@ impl Certificate {
         &self,
         key: &straumr_crypto::keys::AnyPublicKey,
     ) -> Result<bool, Error> {
-        use straumr_crypto::keys::AnyPublicKey;
         // A pure comparison against a key the caller already holds, so the
         // small-RSA floor of the default parser protects nothing here.
         let certified =
             self.subject_public_key_with_rsa_policy(&straumr_crypto::rsa::RsaPolicy::LEGACY)?;
-        let same_encoding = || certified.to_spki_der() == key.to_spki_der();
-        Ok(match (&certified, key) {
-            (AnyPublicKey::Rsa(a) | AnyPublicKey::RsaPss(a, _), AnyPublicKey::Rsa(b))
-            | (AnyPublicKey::Rsa(a), AnyPublicKey::RsaPss(b, _)) => {
-                a.to_pkcs1_der() == b.to_pkcs1_der()
-            }
-            // Two restrictions are compared as well, and so is everything else.
-            (AnyPublicKey::RsaPss(..), AnyPublicKey::RsaPss(..))
-            | (AnyPublicKey::Ecdsa(_) | AnyPublicKey::X25519(_) | AnyPublicKey::MlDsa(_), _)
-            | (_, AnyPublicKey::Ecdsa(_) | AnyPublicKey::X25519(_) | AnyPublicKey::MlDsa(_)) => {
-                same_encoding()
-            }
-        })
+        Ok(certifies(&certified, key))
     }
 
     /// The DER `SubjectPublicKeyInfo` exactly as encoded in the certificate
@@ -724,6 +713,27 @@ impl Certificate {
             })?;
         }
         Ok(())
+    }
+}
+
+/// Whether a certificate for the key `certified` is one for `key`, by the rules of
+/// [`Certificate::subject_public_key_matches`].
+pub(crate) fn certifies(
+    certified: &straumr_crypto::keys::AnyPublicKey,
+    key: &straumr_crypto::keys::AnyPublicKey,
+) -> bool {
+    use straumr_crypto::keys::AnyPublicKey;
+    match (certified, key) {
+        (AnyPublicKey::Rsa(a) | AnyPublicKey::RsaPss(a, _), AnyPublicKey::Rsa(b))
+        | (AnyPublicKey::Rsa(a), AnyPublicKey::RsaPss(b, _)) => {
+            a.to_pkcs1_der() == b.to_pkcs1_der()
+        }
+        // Two restrictions are compared as well, and so is everything else.
+        (AnyPublicKey::RsaPss(..), AnyPublicKey::RsaPss(..))
+        | (AnyPublicKey::Ecdsa(_) | AnyPublicKey::X25519(_) | AnyPublicKey::MlDsa(_), _)
+        | (_, AnyPublicKey::Ecdsa(_) | AnyPublicKey::X25519(_) | AnyPublicKey::MlDsa(_)) => {
+            certified.to_spki_der() == key.to_spki_der()
+        }
     }
 }
 
@@ -2606,6 +2616,28 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         assert!(name_constraints::parse_name_constraints(&body).is_err());
     }
 
+    /// Address and mask are of one width. A mask that is one octet longer than an address
+    /// would be a good one without that rule, so nothing else refuses it.
+    #[test]
+    fn an_ip_subtree_has_a_mask_as_wide_as_the_address() {
+        let read = |value: &[u8]| {
+            let mut out = NameSubtrees::default();
+            let body = subtree_of(&straumr_crypto::der::encode_tlv(0x87, value), &[]);
+            name_constraints::parse_subtrees(&body, &mut out).map(|()| out.ip)
+        };
+        let v4 = [192, 0, 2, 0, 0xff, 0xff, 0xff, 0];
+        let network = IpSubtree::new([192, 0, 2, 0].into(), 24).unwrap();
+        assert_eq!(read(&v4), Ok(vec![network]));
+        assert_eq!(read(&[&v4[..], &[0]].concat()), Err(Error::Malformed));
+        assert_eq!(read(&v4[..7]), Err(Error::Malformed));
+
+        let v6 = [[0x20; 16], [0; 16]].concat();
+        let network = IpSubtree::new([0x20; 16].into(), 0).unwrap();
+        assert_eq!(read(&v6), Ok(vec![network]));
+        assert_eq!(read(&[&v6[..], &[0]].concat()), Err(Error::Malformed));
+        assert_eq!(read(&v6[..31]), Err(Error::Malformed));
+    }
+
     #[test]
     fn name_constraints_rejects_empty_sequence() {
         use straumr_crypto::der::encode_sequence;
@@ -2679,33 +2711,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     /// returns the resulting [`Certificate`]. Used by the v1/v2-extensions
     /// regression tests below.
     fn forge_cert_with_version_and_exts(version: u8, exts: &[Extension]) -> Certificate {
-        use straumr_crypto::der::{
-            encode_bit_string, encode_context, encode_integer, encode_sequence,
-        };
-
-        let key = rsa_test_key_a();
-        let name = DistinguishedName::common_name("forged");
-        let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
-        let spki = AnyPublicKey::Rsa(key.public_key().clone()).to_spki_der();
-        let mut body = alloc::vec::Vec::new();
-        // version [0] EXPLICIT INTEGER. Only emit when caller asks for a non-default
-        // version; a missing version tag means v1 per RFC 5280.
-        body.extend_from_slice(&encode_context(0, &encode_integer(&[version])));
-        body.extend_from_slice(&encode_integer(&1u64.to_be_bytes()));
-        body.extend_from_slice(&algid);
-        body.extend_from_slice(&name.to_der());
-        body.extend_from_slice(&validity().to_der().unwrap());
-        body.extend_from_slice(&name.to_der());
-        body.extend_from_slice(&spki);
-        // Bypass the legitimate v3-only builder: encode the `[3] extensions`
-        // block directly so the cert can carry extensions regardless of the
-        // version field. This is the exact non-conformant shape the parser
-        // must reject.
-        body.extend_from_slice(&extension::encode_extensions_field(exts));
-        let tbs = encode_sequence(&body);
-        let sig = key.sign_pkcs1v15::<Sha256>(&tbs).unwrap();
-        let der = encode_sequence(&[tbs, algid, encode_bit_string(&sig)].concat());
-        Certificate::owned(der)
+        forge_cert_with_splices(version, &[], exts, &[])
     }
 
     // X509-1: RFC 5280 §4.1.2.1 forbids the `[3] extensions` field on v1
@@ -2745,11 +2751,21 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         assert_eq!(bc, CaStatus::Ca { path_len: None });
     }
 
-    /// Forges a signed v3 certificate whose TBSCertificate carries `before`
+    fn forge_v3_cert_with_splices(before: &[u8], exts: &[Extension], after: &[u8]) -> Certificate {
+        forge_cert_with_splices(2, before, exts, after)
+    }
+
+    /// Forges a signed certificate whose TBSCertificate carries `before`
     /// spliced in after the SPKI (where the optional unique IDs live), then
     /// the `[3] extensions` block (omitted when `exts` is empty), then
-    /// `after`.
-    fn forge_v3_cert_with_splices(before: &[u8], exts: &[Extension], after: &[u8]) -> Certificate {
+    /// `after`, whether or not a certificate of that version can. `version` is the number on
+    /// the wire, and 0 is not written, since it is the default.
+    fn forge_cert_with_splices(
+        version: u8,
+        before: &[u8],
+        exts: &[Extension],
+        after: &[u8],
+    ) -> Certificate {
         use straumr_crypto::der::{
             encode_bit_string, encode_context, encode_integer, encode_sequence,
         };
@@ -2759,7 +2775,9 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
         let spki = AnyPublicKey::Rsa(key.public_key().clone()).to_spki_der();
         let mut body = alloc::vec::Vec::new();
-        body.extend_from_slice(&encode_context(0, &encode_integer(&[2])));
+        if version != 0 {
+            body.extend_from_slice(&encode_context(0, &encode_integer(&[version])));
+        }
         body.extend_from_slice(&encode_integer(&1u64.to_be_bytes()));
         body.extend_from_slice(&algid);
         body.extend_from_slice(&name.to_der());
@@ -2852,6 +2870,42 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
             &forge_v3_cert_with_splices(&swapped, &exts, &[]),
             "subjectUniqueID before issuerUniqueID",
         );
+        let repeated = [&uids[..], &[0x82, 0x02, 0x00, 0xBB]].concat();
+        assert_malformed(
+            &forge_v3_cert_with_splices(&repeated, &exts, &[]),
+            "repeated subjectUniqueID",
+        );
+    }
+
+    /// Either unique ID can be there from v2 on, and is a BIT STRING as DER has it.
+    #[test]
+    fn a_unique_id_is_a_bit_string_of_v2_or_later() {
+        for version in 0..=2 {
+            let read = |ids: &[u8]| {
+                let cert = forge_cert_with_splices(version, ids, &[], &[]);
+                let strict = Certificate::decode_checked(cert.to_der()).map(drop);
+                assert_eq!(cert.check_well_formed(), strict, "{ids:02x?}");
+                assert_eq!(cert.extensions().map(drop), strict, "{ids:02x?}");
+                strict
+            };
+            assert_eq!(read(&[]), Ok(()));
+            for tag in [0x81, 0x82] {
+                // Empty, whole octets, and three bits of an octet that are not used.
+                for good in [&[0][..], &[0, 0xaa], &[3, 0xa0]] {
+                    let expected = if version == 0 {
+                        Err(Error::Malformed)
+                    } else {
+                        Ok(())
+                    };
+                    let id = straumr_crypto::der::encode_tlv(tag, good);
+                    assert_eq!(read(&id), expected, "v{} {id:02x?}", version + 1);
+                }
+                for bad in [&[][..], &[1], &[3, 0xa1], &[8, 0]] {
+                    let id = straumr_crypto::der::encode_tlv(tag, bad);
+                    assert_eq!(read(&id), Err(Error::Malformed), "{id:02x?}");
+                }
+            }
+        }
     }
 
     // X509-2: RFC 5280 §4.1.2.2 - serial magnitude must fit in 20 octets.
@@ -3006,6 +3060,152 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
             assert_eq!(cloned.extensions(), result);
             assert_eq!(other, cert);
         }
+    }
+
+    /// Whatever was looked at before, and in whichever order, a certificate is refused for its
+    /// first fault by the order of the strict reader. An inspection goes as far as what it
+    /// needs is sound, and that it got somewhere says nothing for the certificate.
+    #[test]
+    fn inspection_does_not_change_what_is_refused_first() {
+        use crate::tls::{RootCertStore, StoreError};
+        use straumr_crypto::der::{Error as DerError, encode_null, encode_string, encode_tlv};
+        use straumr_crypto::mldsa;
+
+        const SERIAL: usize = 0;
+        const MISMATCH: usize = 1;
+        const ISSUER: usize = 2;
+        const DATE: usize = 3;
+        const SUBJECT: usize = 4;
+        const PARAMETERS: usize = 5;
+        const KEY: usize = 6;
+        // In the order in which they are found. No two neighbours have the same error.
+        let faults = [
+            Error::Der(DerError::Malformed),
+            Error::Malformed,
+            Error::UnsupportedName,
+            Error::Malformed,
+            Error::UnsupportedName,
+            Error::UnsupportedAlgorithm,
+            Error::MlDsa(mldsa::Error::InvalidKey),
+        ];
+
+        let key = rsa_test_key_a();
+        let build = |has: &dyn Fn(usize) -> bool| {
+            let name = DistinguishedName::common_name("faults").to_der();
+            let foreign = [encode_oid(straumr_crypto::oid!(1, 2, 3, 6)), encode_null()];
+            let foreign = encode_tlv(tag::SET, &encode_sequence(&foreign.concat()));
+            let foreign = encode_sequence(&foreign);
+            let name = |bad| if bad { foreign.clone() } else { name.clone() };
+            let dates = if has(DATE) {
+                let first = encode_string(tag::UTC_TIME, "240101000000Z");
+                let last = encode_string(tag::UTC_TIME, "341301000000Z");
+                encode_sequence(&[first, last].concat())
+            } else {
+                validity().to_der().unwrap()
+            };
+            let algorithm = if has(PARAMETERS) {
+                encode_sequence(&encode_oid(algorithm_oid::ID_RSASSA_PSS))
+            } else {
+                algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true)
+            };
+            let inner = if has(MISMATCH) {
+                algorithm_identifier(algorithm_oid::SHA384_WITH_RSA, true)
+            } else {
+                algorithm.clone()
+            };
+            let spki = if has(KEY) {
+                let id = algorithm_identifier(mldsa::ParameterSet::MlDsa44.oid(), false);
+                encode_sequence(&[id, encode_bit_string(&[1])].concat())
+            } else {
+                AnyPublicKey::Rsa(key.public_key().clone()).to_spki_der()
+            };
+            let tbs = [
+                encode_tlv(tag::INTEGER, if has(SERIAL) { &[0x80] } else { &[1] }),
+                inner,
+                name(has(ISSUER)),
+                dates,
+                name(has(SUBJECT)),
+                spki,
+            ];
+            let tbs = encode_sequence(&tbs.concat());
+            let signature = encode_bit_string(&key.sign_pkcs1v15::<Sha256>(&tbs).unwrap());
+            encode_sequence(&[tbs, algorithm, signature].concat())
+        };
+
+        type Look = fn(&Certificate) -> Result<(), Error>;
+        const LOOKS: [Look; 7] = [
+            |cert| cert.serial_number().map(drop),
+            |cert| cert.issuer().map(drop),
+            |cert| cert.validity().map(drop),
+            |cert| cert.subject().map(drop),
+            |cert| cert.spki_der().map(drop),
+            |cert| cert.signature_algorithm().map(drop),
+            |cert| cert.signature_algorithm_oid().map(drop),
+        ];
+        // What each fault hides, by the place in `LOOKS`.
+        let hidden: [&[usize]; 7] = [&[0], &[], &[1, 2, 3, 4], &[2, 3, 4], &[3, 4], &[5], &[]];
+
+        let judge = |present: &[usize]| {
+            let der = build(&|fault| present.contains(&fault));
+            let first = present.iter().min().copied();
+            let refusal = first.map(|fault| faults[fault]);
+            // Structure alone has nothing to say of the last two.
+            let framing = refusal.filter(|_| first < Some(PARAMETERS));
+            let cert = || Certificate::from_der(der.clone()).unwrap();
+            let (forwards, backwards, untouched) = (cert(), cert(), cert());
+            let there = LOOKS.map(|look| look(&forwards));
+            let mut back = LOOKS;
+            back.reverse();
+            let mut back = back.map(|look| look(&backwards));
+            back.reverse();
+            assert_eq!(there, back, "{present:?}");
+            for (at, found) in there.into_iter().enumerate() {
+                let hides = |&&fault: &&usize| hidden[fault].contains(&at);
+                let reason = present.iter().filter(hides).min();
+                assert_eq!(found.err(), reason.map(|&fault| faults[fault]), "{at}");
+            }
+            for cert in [&forwards, &backwards, &untouched] {
+                assert_eq!(cert.check_well_formed().err(), framing, "{present:?}");
+                let strict = Certificate::parse_der(cert.to_der()).err();
+                assert_eq!(strict, refusal, "{present:?}");
+                let mut roots = RootCertStore::new();
+                let trusted = roots.add_der(cert.to_der().to_vec()).err();
+                assert_eq!(trusted, refusal.map(StoreError::Certificate));
+                assert_eq!(roots.is_empty(), refusal.is_some());
+            }
+        };
+        judge(&[]);
+        for fault in SERIAL..=KEY {
+            judge(&[fault]);
+            for later in fault + 1..=KEY {
+                judge(&[fault, later]);
+            }
+        }
+
+        // A signature is checked over a certificate that no strict reader takes. What says
+        // under which algorithm it is counts first, then the policy, then the signature.
+        let own = AnyPublicKey::Rsa(key.public_key().clone());
+        let other = AnyPublicKey::Rsa(rsa_test_key_b().public_key().clone());
+        let modern = crate::signature_registry::SignaturePolicy::modern();
+        let nothing = crate::signature_registry::SignaturePolicy::empty();
+        let verify = |present: &[usize], by: &AnyPublicKey, policy| {
+            let cert = Certificate::from_der(build(&|fault| present.contains(&fault))).unwrap();
+            let inspected = cert.serial_number();
+            assert_eq!(inspected.is_err(), present.contains(&SERIAL));
+            cert.verify_signature_with_policy(by, policy)
+        };
+        for fault in [SERIAL, ISSUER, DATE, SUBJECT, KEY] {
+            assert_eq!(verify(&[fault], &own, &modern), Ok(()));
+        }
+        for policy in [&modern, &nothing] {
+            let both = [MISMATCH, PARAMETERS];
+            assert_eq!(verify(&both, &other, policy), Err(Error::Malformed));
+            let refused = Err(Error::UnsupportedAlgorithm);
+            assert_eq!(verify(&[PARAMETERS], &other, policy), refused);
+        }
+        let refused = Err(Error::DisallowedAlgorithm);
+        assert_eq!(verify(&[], &other, &nothing), refused);
+        assert!(matches!(verify(&[], &other, &modern), Err(Error::Rsa(_))));
     }
 
     // X509-3: RFC 5280 §4.2 - at most one occurrence of any extension OID.

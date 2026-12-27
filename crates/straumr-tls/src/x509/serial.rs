@@ -159,4 +159,20 @@ mod tests {
         assert!(SerialNumber::read(&mut Reader::new(&[2, 1, 0x80])).is_err());
         assert!(SerialNumber::read(&mut Reader::new(&[2, 2, 0, 0x7f])).is_err());
     }
+
+    /// Of any width, by the first octet that differs and not by a later one.
+    #[test]
+    fn crl_numbers_are_ordered_and_counted_on() {
+        for width in [2, 20, 24] {
+            let number = |first: u8, rest: u8| {
+                let mut bytes = alloc::vec![rest; width];
+                bytes[0] = first;
+                CrlNumber::from_magnitude(&bytes)
+            };
+            assert!(number(1, 0xff) < number(2, 0));
+            assert!(number(2, 0) < number(2, 1));
+            assert_eq!(number(1, 0xff).successor(), number(2, 0));
+            assert_eq!(number(2, 0xff).successor().magnitude().len(), width);
+        }
+    }
 }

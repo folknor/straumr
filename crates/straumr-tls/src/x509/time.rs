@@ -657,5 +657,40 @@ mod tests {
             assert!(t.to_der_choice().is_err());
             assert!(t.to_generalized_time().is_err());
         }
+        // A clock can say it all the same, and then a year has more than four digits.
+        let last = Time::from_unix(Time::LAST_UTC_SECOND);
+        assert_eq!(last.to_string(), "99991231235959Z");
+        let next = Time::from_unix(Time::LAST_UTC_SECOND + 1);
+        assert_eq!(next.to_string(), "100000101000000Z");
+    }
+
+    /// Both ends count, before 1970 as after it.
+    #[test]
+    fn a_certificate_is_valid_across_the_epoch() {
+        use crate::x509::{CertSigner, Certificate, DistinguishedName};
+        let key = crate::test_util::p384_key(b"epoch");
+        let before = |second| Time::utc(1969, 12, 31, 23, 59, second);
+        let cert = Certificate::self_signed_general(
+            &CertSigner::Ecdsa(&key),
+            &DistinguishedName::common_name("epoch"),
+            &Validity::new(before(50), Time::from_unix(10)),
+            1,
+            false,
+            &[],
+        )
+        .unwrap();
+        let read = Certificate::decode_checked(cert.to_der()).unwrap();
+        for validity in [read.fields.validity, cert.validity().unwrap()] {
+            for (now, valid) in [
+                (before(49), false),
+                (before(50), true),
+                (before(59), true),
+                (Time::from_unix(0), true),
+                (Time::from_unix(10), true),
+                (Time::from_unix(11), false),
+            ] {
+                assert_eq!(validity.accepts(&now), valid, "{now}");
+            }
+        }
     }
 }

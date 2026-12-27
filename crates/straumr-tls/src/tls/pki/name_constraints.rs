@@ -952,6 +952,29 @@ mod tests {
         assert!(exact.contains([1; 16].into()));
         assert!(!exact.contains([0; 16].into()));
         assert!(IpSubtree::new([0; 4].into(), 33).is_err());
+        assert!(IpSubtree::new([1; 16].into(), 129).is_err());
+
+        // What is behind the prefix is kept, and is no matter. This one ends inside an octet.
+        let base = core::net::IpAddr::from([192, 0, 2, 0b1010_0101]);
+        let network = IpSubtree::new(base, 27).unwrap();
+        assert_eq!((network.address(), network.prefix_len()), (base, 27));
+        for (last, within) in [
+            (0b1010_0000, true),
+            (0b1011_0101, true),
+            (0b1011_1111, true),
+            (0b1000_0101, false),
+            (0b1100_0000, false),
+        ] {
+            assert_eq!(network.contains([192, 0, 2, last].into()), within);
+        }
+
+        let v4 = core::net::Ipv4Addr::new(10, 0, 0, 1);
+        let mapped = core::net::IpAddr::from(v4.to_ipv6_mapped());
+        let network = IpSubtree::new(mapped, 128).unwrap();
+        assert_eq!(network.address(), mapped);
+        assert!(network.contains(mapped));
+        assert!(!network.contains(v4.into()));
+        assert!(!IpSubtree::new(v4.into(), 0).unwrap().contains(mapped));
     }
 
     /// Builds a 2-CA chain (root → intermediate → leaf) with the intermediate

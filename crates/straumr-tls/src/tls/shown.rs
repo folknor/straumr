@@ -3,8 +3,8 @@
 
 use super::codec::SignatureScheme;
 use crate::signature_registry::SignaturePolicy;
-use crate::x509::cert::CaRole;
-use crate::x509::{Certificate, SignatureAlgorithmIdentifier, SignatureParams};
+use crate::x509::cert::{CaRole, ParsedCert};
+use crate::x509::{Certificate, Error, SignatureAlgorithmIdentifier, SignatureParams};
 use alloc::vec::Vec;
 use straumr_crypto::der::OidBuf;
 use straumr_crypto::keys::AnyPublicKey;
@@ -33,24 +33,30 @@ impl Link {
     }
 }
 
+/// Reads each certificate of a chain of our own strictly, and keeps why one cannot be read.
+/// Whoever makes an identity does this once and takes everything from it.
+pub(crate) fn read_chain(chain: &[Vec<u8>]) -> Vec<Result<ParsedCert<'_>, Error>> {
+    chain
+        .iter()
+        .map(|der| Certificate::decode_checked(der))
+        .collect()
+}
+
 pub(crate) struct ShownChain(Vec<Option<Link>>);
 
 impl ShownChain {
-    pub(crate) fn of(chain: &[Vec<u8>]) -> Self {
-        let certs = chain.iter();
-        let certs = certs.map(|der| Some((der, Certificate::decode_checked(der).ok()?)));
-        let certs: Vec<_> = certs.collect();
+    /// What [`read_chain`] made of the chain, with every certificate in its place.
+    pub(crate) fn of(certs: &[Result<ParsedCert<'_>, Error>]) -> Self {
         let link = |at: usize| {
-            let (der, cert) = certs[at].as_ref()?;
-            let whole = Certificate::parse_der(der).ok()?;
+            let cert = certs[at].as_ref().ok()?;
+            let fields = &cert.fields;
             let signed = |by: &usize| {
-                certs[*by].as_ref().is_some_and(|(_, issuer)| {
-                    issuer.fields.subject == cert.fields.issuer
-                        && whole.verify_signature_with(&issuer.key).is_ok()
+                certs[*by].as_ref().is_ok_and(|issuer| {
+                    issuer.fields.subject == fields.issuer
+                        && fields.verify_signature_with(&issuer.key).is_ok()
                 })
             };
             let signers: Vec<usize> = (0..certs.len()).filter(signed).collect();
-            let fields = &cert.fields;
             let issues = |role| fields.constraints.status.permits(fields.usage, role);
             Some(Link {
                 algorithm_oid: fields.algorithm.oid().into(),
@@ -137,9 +143,7 @@ mod tests {
     use crate::tls::{ServerPolicy, SigningKey};
     use crate::x509::cert::{build_tbs_raw, legacy_extensions};
     use crate::x509::extension::{basic_constraints, key_usage};
-    use crate::x509::{
-        CertSigner, DistinguishedName, Error, Extension, KeyUsageBits, Time, Validity,
-    };
+    use crate::x509::{CertSigner, DistinguishedName, Extension, KeyUsageBits, Time, Validity};
     use alloc::vec;
     use straumr_crypto::algorithm_oid;
     use straumr_crypto::der::{

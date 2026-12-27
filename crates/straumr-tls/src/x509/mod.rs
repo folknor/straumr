@@ -297,17 +297,41 @@ mod error_tests {
 
     #[test]
     fn a_refused_mldsa_key_is_not_called_a_signature() {
+        use super::cert::build_tbs_raw;
+        use super::{Certificate, DistinguishedName, Time, Validity};
         use alloc::string::ToString;
         use straumr_crypto::der::{algorithm_identifier, encode_bit_string, encode_sequence};
-        use straumr_crypto::{keys::AnyPublicKey, mldsa};
-        let algorithm = algorithm_identifier(mldsa::ParameterSet::MlDsa65.oid(), false);
-        let spki = encode_sequence(&[algorithm, encode_bit_string(&[7; 5])].concat());
-        let error = Error::from(AnyPublicKey::from_spki_der(&spki).unwrap_err());
-        assert_eq!(error, Error::MlDsa(mldsa::Error::InvalidKey));
-        assert_eq!(
-            error.to_string(),
-            "an ML-DSA key or signature cannot be used"
-        );
+        use straumr_crypto::{algorithm_oid, mldsa};
+        let set = mldsa::ParameterSet::MlDsa65;
+        let name = DistinguishedName::common_name("short key").to_der();
+        let algorithm = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
+        let with_key_of = |length| {
+            let key = encode_bit_string(&alloc::vec![7; length]);
+            let spki = encode_sequence(&[algorithm_identifier(set.oid(), false), key].concat());
+            let validity = Validity::new(Time::from_unix(1), Time::from_unix(2));
+            let tbs = build_tbs_raw(1, &name, &name, &validity, &spki, &algorithm, &[]).unwrap();
+            let signature = encode_bit_string(&[1]);
+            let der = encode_sequence(&[tbs, algorithm.clone(), signature].concat());
+            Certificate::from_der(der).unwrap()
+        };
+        let whole = with_key_of(set.public_key_len());
+        whole.subject_public_key().unwrap();
+        Certificate::decode_checked(whole.to_der()).unwrap();
+
+        let short = with_key_of(set.public_key_len() - 1);
+        assert_eq!(short.check_well_formed(), Ok(()));
+        for error in [
+            short.subject_public_key().err().unwrap(),
+            Certificate::decode_checked(short.to_der()).err().unwrap(),
+        ] {
+            assert_eq!(error, Error::MlDsa(mldsa::Error::InvalidKey));
+            assert_eq!(
+                error.to_string(),
+                "an ML-DSA key or signature cannot be used"
+            );
+            let source = core::error::Error::source(&error).unwrap();
+            assert_eq!(source.downcast_ref(), Some(&mldsa::Error::InvalidKey));
+        }
     }
 }
 

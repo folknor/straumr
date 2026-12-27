@@ -30,7 +30,7 @@ use super::{
     CrlStore, IssuerPolicy, Judgement,
     search::{ChainPurpose, CheckTime, Verifier},
 };
-use crate::signature_registry::{self, SignaturePolicy, Use};
+use crate::signature_registry::{SignaturePolicy, Use};
 use crate::tls::config::NameCheck;
 use crate::tls::conn::peer::{Trust, verify_client};
 use crate::tls::{CertificateError, Error, ReferenceName};
@@ -73,7 +73,7 @@ pub(crate) fn verification_time(
 /// Verifies the signature on `cert` under `issuer_key`, gating on `policy`.
 ///
 /// Both take the entry that the certificate's `signatureAlgorithm` resolves to
-/// under the issuer key ([`signature_registry::resolve`]). Policy refusal and a
+/// under the issuer key ([`resolve`](crate::signature_registry::resolve())). Policy refusal and a
 /// failed signature have distinct verdicts, and so do an algorithm and an issuer
 /// key that the policy refuses.
 pub(super) fn verify_cert_against_issuer(
@@ -84,7 +84,7 @@ pub(super) fn verify_cert_against_issuer(
     policy
         .check_chain_signature(issuer_key, &cert.algorithm)
         .map_err(SignatureFault::Refused)?;
-    signature_registry::verify(issuer_key, &cert.algorithm, cert.tbs, cert.signature)
+    cert.verify_signature_with(issuer_key)
         .map_err(|_| SignatureFault::Invalid)
 }
 
@@ -416,6 +416,66 @@ mod tests {
             response.verify_signature_with_policy(&other, &SignaturePolicy::private()),
             Err(OcspCheckError::SignaturePolicy)
         );
+    }
+
+    /// A root that is installed may have the serial number zero, and a peer's certificate may
+    /// not, which is found before anybody asks what the policy thinks of its key.
+    #[test]
+    fn a_serial_of_zero_is_for_anchors_only() {
+        use crate::x509::cert::{build_tbs_raw, legacy_extensions};
+        use straumr_crypto::der::{algorithm_identifier, encode_bit_string, encode_sequence};
+        use straumr_crypto::hash::Sha256;
+        let key = rsa_test_key_a();
+        let name = DistinguishedName::common_name("zero root");
+        let algorithm = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
+        let leaf = Certificate::issue(
+            &key,
+            &name,
+            &DistinguishedName::common_name("leaf.example"),
+            rsa_test_key_b().public_key(),
+            &validity(),
+            2,
+            false,
+        )
+        .unwrap();
+        for (serial, own, small_key) in [
+            (
+                0u64,
+                Some(Fault::at(Reason::InvalidSerial, 0)),
+                Reason::InvalidSerial,
+            ),
+            (1, None, Reason::DisallowedKey),
+        ] {
+            let tbs = build_tbs_raw(
+                serial,
+                &name.to_der(),
+                &name.to_der(),
+                &validity(),
+                &AnyPublicKey::Rsa(key.public_key().clone()).to_spki_der(),
+                &algorithm,
+                &legacy_extensions(true, &[]),
+            )
+            .unwrap();
+            let signature = encode_bit_string(&key.sign_pkcs1v15::<Sha256>(&tbs).unwrap());
+            let root = encode_sequence(&[tbs, algorithm.clone(), signature].concat());
+            let parsed = Certificate::decode_checked(&root).unwrap();
+            assert_eq!(parsed.fields.serial, serial.into());
+
+            let mut store = RootCertStore::new();
+            store.add_der(root.clone()).unwrap();
+            assert_eq!(store.len(), 1);
+            let verify = |policy: &SignaturePolicy, der: &[u8]| {
+                let (crls, time) = (CrlStore::new(), CheckTime::Skip);
+                Verifier::new(&store, &crls, time, policy, ChainPurpose::Server)
+                    .verify(&[der.to_vec()])
+                    .err()
+                    .map(why_err)
+            };
+            assert_eq!(verify(&policy(), leaf.to_der()), None);
+            assert_eq!(verify(&policy(), &root), own);
+            let refused = Some(Fault::at(small_key, 0));
+            assert_eq!(verify(&policy().with_min_rsa_bits(4096), &root), refused);
+        }
     }
 
     #[test]

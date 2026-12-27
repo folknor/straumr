@@ -1363,6 +1363,133 @@ mod tests {
         .unwrap();
     }
 
+    /// A list without a number that can be read vouches for nothing, and says so. One with a
+    /// number wider than anybody may issue counts in full.
+    #[test]
+    fn a_crl_counts_by_its_number() {
+        use crate::observed::observed;
+        use crate::tls::pki::CrlStore;
+        use crate::x509::{CertSigner, CertificateRevocationList, CrlNumber, Error, Extension};
+        use alloc::vec::Vec;
+        use straumr_crypto::der::{
+            self, encode_bit_string, encode_context, encode_integer, encode_sequence, encode_tlv,
+            tag,
+        };
+        use straumr_diagnostics::{CrlRejection, Event};
+        let ca_key = rsa_test_key_a();
+        let signer = CertSigner::Rsa(&ca_key);
+        let ca_name = DistinguishedName::common_name("CRL Test CA");
+        let root = Certificate::self_signed(&ca_key, &ca_name, &validity(), 1, true).unwrap();
+        let leaf = |serial: u64| {
+            let name = DistinguishedName::common_name("leaf.example");
+            let key = rsa_test_key_b();
+            Certificate::issue(
+                &ca_key,
+                &ca_name,
+                &name,
+                key.public_key(),
+                &validity(),
+                serial,
+                false,
+            )
+            .unwrap()
+            .to_der()
+            .to_vec()
+        };
+        let (listed, unlisted) = ([leaf(42)], [leaf(43)]);
+        let mut store = RootCertStore::new();
+        store.add_der(root.to_der().to_vec()).unwrap();
+        let now = Time::utc(2026, 1, 1, 0, 0, 0);
+        // It lists 42, and is signed as it is, whatever its number.
+        let list = |number: Option<&[u8]>, spoiled: bool| {
+            let algorithm = signer.algorithm_identifier();
+            let date = |year| Time::utc(year, 1, 1, 0, 0, 0).to_der_choice().unwrap();
+            let entry = encode_sequence(&[encode_integer(&[42]), date(2026)].concat());
+            let mut tbs = [
+                encode_integer(&[1]),
+                algorithm.clone(),
+                ca_name.to_der(),
+                date(2026),
+                date(2030),
+                encode_sequence(&entry),
+            ]
+            .concat();
+            if let Some(number) = number {
+                let extension = Extension {
+                    oid: oid::CRL_NUMBER.into(),
+                    critical: false,
+                    value: number.to_vec(),
+                };
+                tbs.extend(encode_context(0, &encode_sequence(&extension.to_der())));
+            }
+            let tbs = encode_sequence(&tbs);
+            let mut signature = signer.sign(&tbs).unwrap();
+            signature[9] ^= u8::from(spoiled);
+            let der = encode_sequence(&[tbs, algorithm, encode_bit_string(&signature)].concat());
+            CertificateRevocationList::from_der(der).unwrap()
+        };
+        let verify = |crl: &CertificateRevocationList, chain: &[Vec<u8>]| {
+            let mut crls = CrlStore::new();
+            crls.add(crl.clone());
+            let (policy, time) = (policy(), CheckTime::At(&now));
+            let search = Verifier::new(&store, &crls, time, &policy, ChainPurpose::Server);
+            let (verdict, events) = observed(|| search.verify(chain).err().map(why_err));
+            let skipped = events.into_iter().filter_map(|event| match event {
+                Event::TlsCrlSkipped { cause, .. } => Some(cause),
+                _ => None,
+            });
+            (verdict, skipped.collect::<Vec<_>>())
+        };
+        let unknown = || Some(Fault::at(Reason::RevocationUndetermined, 0));
+
+        // 21 octets of magnitude, and 22 with the sign pad.
+        let mut wide = [0xab; 21];
+        wide[20] = 1;
+        let number = encode_integer(&wide);
+        let good = list(Some(&number), false);
+        assert_eq!(
+            good.crl_number(),
+            Ok(Some(&CrlNumber::from_magnitude(&wide)))
+        );
+        assert_eq!(good.crl_number().unwrap().unwrap().magnitude(), wide);
+        assert_eq!(verify(&good, &unlisted), (None, vec![]));
+        let revoked = Some(Fault::at(Reason::Revoked, 0));
+        assert_eq!(verify(&good, &listed), (revoked, vec![]));
+        let forged = list(Some(&number), true);
+        let skipped = vec![CrlRejection::InvalidSignature];
+        assert_eq!(verify(&forged, &unlisted), (unknown(), skipped));
+
+        let integer = |body: &[u8]| encode_tlv(tag::INTEGER, body);
+        let octets = encode_tlv(tag::OCTET_STRING, &[1]);
+        let malformed = der::Error::Malformed;
+        for (number, error) in [
+            (None, None),
+            (Some(integer(&[0x80])), Some(malformed)),
+            (Some(integer(&[0, 0x7f])), Some(malformed)),
+            (Some(integer(&[])), Some(malformed)),
+            (
+                Some([integer(&[1]), vec![5, 0]].concat()),
+                Some(der::Error::TrailingData),
+            ),
+            (
+                Some(octets),
+                Some(der::Error::UnexpectedTag {
+                    expected: tag::INTEGER,
+                    found: tag::OCTET_STRING,
+                }),
+            ),
+        ] {
+            let crl = list(number.as_deref(), false);
+            let expected = error.map_or(Ok(None), |error| Err(Error::Der(error)));
+            assert_eq!(crl.crl_number(), expected);
+            // Not even what it does list is taken from it.
+            for chain in [&unlisted, &listed] {
+                let skipped = vec![CrlRejection::MissingOrInvalidNumber];
+                assert_eq!(verify(&crl, chain), (unknown(), skipped), "{number:02x?}");
+            }
+        }
+    }
+
     /// A CRL counts for the certificates of its issuer however it spells that
     /// name (RFC 5280 §7.1), and has to be signed by it all the same.
     #[test]

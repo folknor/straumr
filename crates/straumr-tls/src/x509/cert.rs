@@ -11,11 +11,14 @@ pub use build::PreparedCertificate;
 #[cfg(test)]
 pub(crate) use build::{build_tbs_raw, legacy_extensions};
 pub(super) use build::{check_extensions, names_from_strings};
+#[cfg(test)]
+pub(crate) use parse::STRICT_READS;
 pub(super) use parse::parse_general_names;
 #[cfg(feature = "system-trust")]
 pub(crate) use parse::parse_key_usage;
 pub(crate) use parse::{
-    CaConstraints, CertFields, ParsedCert, Policies, PolicyLimits, SubjectAltNames, dns_san_name,
+    CaConstraints, CertFields, ParsedCert, Policies, PolicyLimits, SubjectAltNames, certifies,
+    dns_san_name,
 };
 
 /// Owned certificate DER. Inspection is lazy so even an unsigned certificate

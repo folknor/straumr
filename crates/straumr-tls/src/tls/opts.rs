@@ -209,7 +209,8 @@ impl EngineIdentity {
         Self {
             schemes12: key.schemes(ProtocolVersion::TLSv1_2, Some(form)),
             schemes13: key.schemes(ProtocolVersion::TLSv1_3, Some(form)),
-            needed: super::shown::ShownChain::of(chain.as_slice()).schemes(),
+            needed: super::shown::ShownChain::of(&super::shown::read_chain(chain.as_slice()))
+                .schemes(),
             leaf: None,
             chain,
             key,

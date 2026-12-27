@@ -1271,6 +1271,20 @@ mod tests {
         assert!(crl.contains_serial(&SerialNumber::from_magnitude(&[])));
     }
 
+    /// A serial number is the shortest INTEGER for it and not negative, however wide.
+    #[test]
+    fn a_received_serial_is_minimal_and_unsigned() {
+        let read = |body: &[u8]| CertificateRevocationList::from_der(wire_crl(&[body]));
+        let malformed = Error::Der(straumr_crypto::der::Error::Malformed);
+        for body in [&[][..], &[0x80], &[0xff, 0x7f], &[0, 0x7f], &[0, 0]] {
+            assert_eq!(read(body), Err(CrlError::Invalid(malformed)), "{body:02x?}");
+        }
+        for body in [&[0][..], &[0x7f], &[0, 0x80], &[0x7f; 40]] {
+            let serial = SerialNumber::from_magnitude(body);
+            assert!(read(body).unwrap().contains_serial(&serial), "{body:02x?}");
+        }
+    }
+
     /// The same serial in two rows apart, as received: refused when made.
     #[test]
     fn a_received_serial_listed_twice_is_refused() {

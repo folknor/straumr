@@ -3,10 +3,11 @@
 use super::codec::SignatureScheme;
 use super::config::ConfigError;
 use super::crypto::SigKind;
-use super::shown::ShownChain;
+use super::shown::{ShownChain, read_chain};
 use super::signer::HandshakeSigner;
 use super::{CertChain, CrlStore, ProtocolVersion};
 use crate::signature_registry::{SignaturePolicy, Use, find_by_tls_scheme};
+use crate::x509::cert::{ParsedCert, certifies};
 use crate::x509::{Certificate, KeyUsageBit, OcspResponse};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -191,13 +192,24 @@ impl Identity {
         let chain = CertChain::new(chain).ok_or(ConfigError::IdentityChainEmpty)?;
         let unreadable = |index| move |cause| ConfigError::IdentityCertificate { index, cause };
         let mut chain_in_tls12 = true;
-        let shown = ShownChain::of(chain.as_slice());
-        for (index, der) in chain.as_slice().iter().enumerate() {
+        // The one strict reading. What it refuses above the leaf is no fault by itself, so
+        // each certificate is also asked for just what is judged of it here.
+        let mut read = read_chain(chain.as_slice());
+        let shown = ShownChain::of(&read);
+        for (index, (der, strict)) in chain.as_slice().iter().zip(&read).enumerate() {
             let certificate = Certificate::from_der(der.clone()).map_err(unreadable(index))?;
-            match certificate.subject_public_key() {
-                Ok(key @ AnyPublicKey::MlDsa(_)) => {
+            // The two readers differ over the size of RSA keys, which is no matter here.
+            let tolerated;
+            let key = if let Ok(strict) = strict {
+                Some(&strict.key)
+            } else {
+                tolerated = certificate.subject_public_key().ok();
+                tolerated.as_ref()
+            };
+            match key {
+                Some(key @ AnyPublicKey::MlDsa(_)) => {
                     let usage = certificate.key_usage().map_err(unreadable(index))?;
-                    if usage.forbidden_for(&key).is_some() {
+                    if usage.forbidden_for(key).is_some() {
                         return Err(ConfigError::IdentityCertificate {
                             index,
                             cause: crate::x509::Error::Malformed,
@@ -206,13 +218,13 @@ impl Identity {
                 }
                 // Nothing is forbidden to these by their kind, and what the peer makes of an
                 // issuer that cannot be read here is its own business.
-                Ok(
+                Some(
                     AnyPublicKey::Rsa(_)
                     | AnyPublicKey::RsaPss(..)
                     | AnyPublicKey::Ecdsa(_)
                     | AnyPublicKey::X25519(_),
                 )
-                | Err(_) => {}
+                | None => {}
             }
             chain_in_tls12 &= chain_member_in_tls12(&certificate).unwrap_or(false);
             let broken = certificate.signed_with_broken_hash();
@@ -220,19 +232,12 @@ impl Identity {
                 return Err(ConfigError::IdentityWeakSignature { index });
             }
         }
-        let certificate = Certificate::parse_der(chain.leaf()).map_err(unreadable(0))?;
-        let usage = certificate.key_usage().map_err(unreadable(0))?;
-        if !usage.permits(KeyUsageBit::DigitalSignature) {
+        // There is a leaf. The others have been judged before it, whatever is wrong with it.
+        let ParsedCert { key: leaf, fields } = read.swap_remove(0).map_err(unreadable(0))?;
+        if !fields.usage.permits(KeyUsageBit::DigitalSignature) {
             return Err(ConfigError::IdentityKeyUsage);
         }
-        let leaf = certificate
-            .subject_public_key_with_rsa_policy(&straumr_crypto::rsa::RsaPolicy::LEGACY)
-            .map_err(unreadable(0))?;
-        if let Some(public) = public
-            && !certificate
-                .subject_public_key_matches(public)
-                .map_err(unreadable(0))?
-        {
+        if public.is_some_and(|public| !certifies(&leaf, public)) {
             return Err(ConfigError::IdentityKeyMismatch);
         }
         Ok(Self {
@@ -347,7 +352,7 @@ impl Identity {
     #[cfg(test)]
     pub(crate) fn unchecked(chain: Vec<Vec<u8>>, key: SigningKey) -> Self {
         Self {
-            shown: Arc::new(ShownChain::of(&chain)),
+            shown: Arc::new(ShownChain::of(&read_chain(&chain))),
             chain_in_tls12: true,
             chain: CertChain::new(chain).unwrap(),
             leaf: key.public_key().unwrap(),
@@ -367,7 +372,7 @@ impl Identity {
     ) -> Self {
         let leaf = crate::test_util::p384_key(b"hostile").public_key();
         Self {
-            shown: Arc::new(ShownChain::of(&chain)),
+            shown: Arc::new(ShownChain::of(&read_chain(&chain))),
             chain_in_tls12: true,
             chain: CertChain::new(chain).unwrap(),
             key: SigningKey::External {
@@ -498,9 +503,11 @@ mod tests {
     use super::*;
     use crate::test_util::p384_key;
     use crate::tls::{Error, LocalSigner, SignOp};
-    use crate::x509::{CertSigner, DistinguishedName, Time, Validity};
+    use crate::x509::cert::build_tbs_raw;
+    use crate::x509::{CertSigner, DistinguishedName, Extension, Time, Validity};
     use ProtocolVersion::{TLSv1_2, TLSv1_3};
     use alloc::vec;
+    use straumr_crypto::der::{algorithm_identifier, encode_bit_string, encode_sequence};
     use straumr_crypto::ec::CurveId;
     use straumr_crypto::rng::EntropySource;
 
@@ -582,6 +589,139 @@ mod tests {
             of(vec![leaf, vec![0x30, 0]], &right),
             Some(ConfigError::IdentityCertificate { index: 1, .. })
         ));
+    }
+
+    /// A certificate under `algorithm` in both places with these parts, by nobody in
+    /// particular.
+    fn assembled(
+        spki: &[u8],
+        extensions: &[Extension],
+        algorithm: &[u8],
+        sign: impl Fn(&[u8]) -> Vec<u8>,
+    ) -> Vec<u8> {
+        let validity = Validity::new(Time::from_unix(1), Time::from_unix(2));
+        let name = DistinguishedName::common_name("assembled").to_der();
+        let tbs = build_tbs_raw(1, &name, &name, &validity, spki, algorithm, extensions).unwrap();
+        let signature = encode_bit_string(&sign(&tbs));
+        encode_sequence(&[tbs, algorithm.to_vec(), signature].concat())
+    }
+
+    /// An extension that no strict reader takes, if `id` is one that it reads.
+    fn unreadable(id: straumr_crypto::der::Oid<'_>) -> Extension {
+        Extension {
+            oid: id.into(),
+            critical: false,
+            value: vec![5, 0],
+        }
+    }
+
+    #[test]
+    fn each_certificate_of_an_identity_is_read_strictly_once() {
+        use crate::x509::cert::STRICT_READS;
+        let key = p384_key(b"counted");
+        let leaf = leaf_of(&CertSigner::Ecdsa(&key));
+        let others = [b"one", b"two"].map(|seed| leaf_of(&CertSigner::Ecdsa(&p384_key(seed))));
+        let device: Arc<dyn HandshakeSigner> =
+            Arc::new(LocalSigner::new(SigningKey::Ecdsa(key.clone())));
+        for above in [&[][..], &others] {
+            let chain = [core::slice::from_ref(&leaf), above].concat();
+            let before = STRICT_READS.get();
+            Identity::new(chain.clone(), SigningKey::Ecdsa(key.clone())).unwrap();
+            assert_eq!(STRICT_READS.get() - before, chain.len());
+            let before = STRICT_READS.get();
+            Identity::with_signer(chain.clone(), Arc::clone(&device)).unwrap();
+            assert_eq!(STRICT_READS.get() - before, chain.len());
+        }
+    }
+
+    /// The certificates are judged in their order by what is asked of each, and only then the
+    /// leaf by all that it says. What only a strict reader minds is no fault above the leaf.
+    #[test]
+    fn a_leaf_that_cannot_be_read_is_told_after_the_rest() {
+        use crate::x509::{KeyUsageBits as Ku, extension, oid};
+        use straumr_crypto::algorithm_oid;
+        use straumr_crypto::hash::Sha1;
+        use straumr_crypto::mldsa::ParameterSet;
+        let key = p384_key(b"order");
+        let good = leaf_of(&CertSigner::Ecdsa(&key));
+        let of = |chain: &[&Vec<u8>]| {
+            let chain = chain.iter().map(|&der| der.clone()).collect();
+            Identity::new(chain, SigningKey::Ecdsa(key.clone()))
+        };
+        let fault = |index, cause| Some(ConfigError::IdentityCertificate { index, cause });
+        let ecdsa = algorithm_identifier(algorithm_oid::ECDSA_WITH_SHA384, false);
+        let nothing = |_: &[u8]| vec![1];
+
+        let spki = AnyPublicKey::Ecdsa(key.public_key()).to_spki_der();
+        let odd = assembled(&spki, &[unreadable(oid::EXT_KEY_USAGE)], &ecdsa, nothing);
+        let cause = Certificate::parse_der(&odd).unwrap_err();
+        assert_eq!(of(&[&good, &odd]).err(), None);
+        assert_eq!(of(&[&odd]).err(), fault(0, cause));
+        assert_eq!(of(&[&odd, &good]).err(), fault(0, cause));
+        let junk = vec![0x30, 0];
+        let later = of(&[&odd, &junk]).err();
+        assert!(matches!(
+            later,
+            Some(ConfigError::IdentityCertificate { index: 1, .. })
+        ));
+
+        // The usage of an ML-DSA key counts, whatever else is wrong, if there is such a key.
+        let set = ParameterSet::MlDsa44;
+        let mldsa = |length: usize, usage| {
+            let algorithm = algorithm_identifier(set.oid(), false);
+            let spki = [algorithm, encode_bit_string(&vec![7; length])].concat();
+            let extensions = [
+                extension::key_usage(usage).unwrap(),
+                unreadable(oid::EXT_KEY_USAGE),
+            ];
+            assembled(&encode_sequence(&spki), &extensions, &ecdsa, nothing)
+        };
+        let whole = set.public_key_len();
+        for (length, usage, expected) in [
+            (whole, Ku::DIGITAL_SIGNATURE, None),
+            (
+                whole,
+                Ku::KEY_AGREEMENT,
+                fault(1, crate::x509::Error::Malformed),
+            ),
+            (whole - 1, Ku::KEY_AGREEMENT, None),
+        ] {
+            let identity = of(&[&good, &mldsa(length, usage)]);
+            assert_eq!(identity.as_ref().err(), expected.as_ref());
+            if let Ok(identity) = identity {
+                let policy = SignaturePolicy::modern();
+                assert_eq!(identity.schemes(TLSv1_2, &policy), []);
+            }
+        }
+
+        // Only one that can be read is known to have signed itself.
+        let rsa = crate::test_util::rsa_test_key_a();
+        let spki = AnyPublicKey::Rsa(rsa.public_key().clone()).to_spki_der();
+        let sha1 = algorithm_identifier(algorithm_oid::SHA1_WITH_RSA, true);
+        let weak = Some(ConfigError::IdentityWeakSignature { index: 1 });
+        for (extensions, expected) in [(vec![], None), (vec![unreadable(oid::EXT_KEY_USAGE)], weak)]
+        {
+            let sign = |tbs: &[u8]| rsa.sign_pkcs1v15::<Sha1>(tbs).unwrap();
+            let root = assembled(&spki, &extensions, &sha1, sign);
+            assert_eq!(of(&[&good, &root]).err(), expected);
+        }
+    }
+
+    /// The size of an RSA key is for a policy to judge, on the leaf and above it.
+    #[test]
+    fn an_identity_can_have_a_small_key() {
+        let small = include_str!("../../testdata/rsa512_selfsigned_cert.pem");
+        let small = Certificate::from_pem(small).unwrap();
+        let spki = small.spki_der().unwrap().to_vec();
+        let small = small.to_der().to_vec();
+        let device = |spki| Arc::new(Device(Some(spki)));
+        Identity::with_signer(vec![small.clone()], device(spki.clone())).unwrap();
+        let key = p384_key(b"above");
+        let leaf = leaf_of(&CertSigner::Ecdsa(&key));
+        let chain = vec![leaf.clone(), small];
+        Identity::new(chain, SigningKey::Ecdsa(key)).unwrap();
+        let other = Identity::with_signer(vec![leaf], device(spki)).err();
+        assert_eq!(other, Some(ConfigError::IdentityKeyMismatch));
     }
 
     /// A device that cannot read its public key back.
