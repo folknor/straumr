@@ -484,10 +484,10 @@ message = "keep limbs in Limbs, which wipes itself on drop and cannot grow"
 
 # A private key in PEM goes through the secret pair, whose buffers are wiped. The types cannot
 # say so where a key only passes through, and the plain pair would compile there. No `region`:
-# under "code" the label is not seen.
+# under "code" a label that is written out is not seen.
 [[textlint]]
 name = "private-key-pem-is-secret"
-pattern = '\bpem_(?:en|de)code\s*\([^;{}]*?\bPRIVATE KEY"'
+pattern = '\bpem_(?:en|de)code\s*\([^;{}]*?(?:\bPRIVATE KEY"|PrivateKey\b)'
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs"]
 multiline = true
@@ -498,7 +498,7 @@ message = "use pem_encode_secret or pem_decode_secret, or the PEM writer of the 
 # what is under that label can be a key in the open.
 [[textlint]]
 name = "private-key-readers-decode-secrets"
-pattern = '\b(?:pem|base64)_decode\b'
+pattern = '\b(?:pem|base64)_decode\b|\.decode(?:_as)?\('
 require_live_paths = true
 paths = ["crates/straumr-crypto/src/keys/private.rs", "crates/straumr-crypto/src/der/pkcs8.rs", "crates/straumr-crypto/src/der/pkcs8/**/*.rs"]
 region = "code"
@@ -1056,6 +1056,28 @@ message = "use straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED"
 
 # What both versions of HTTP and the WebSocket handshake recognize is spelled
 # once in the core. Tests write the bytes out, since they check the constant too.
+# Readers that look for the blocks of a PEM text themselves come to see different ones: a
+# certificate behind a comment sign, or one key where there are two.
+[[textlint]]
+name = "pem-boundary-owner"
+pattern = '-----(?:BEGIN|END)\b'
+require_live_paths = true
+paths = ["crates/*/src/**/*.rs"]
+exclude = ["crates/straumr-crypto/src/der/pem/blocks.rs"]
+region = "string"
+test_code = "skip"
+message = "find blocks with straumr_crypto::der::pem_blocks, and write them with pem_encode"
+
+[[textlint]]
+name = "pem-label-owner"
+pattern = '\b(?:(?:TRUSTED )?CERTIFICATE(?: REQUEST)?|X509 CRL|OCSP RESPONSE|(?:\w+ )?(?:PRIVATE|PUBLIC) KEY|EC PARAMETERS)\b'
+require_live_paths = true
+paths = ["crates/*/src/**/*.rs"]
+exclude = ["crates/straumr-crypto/src/der/pem.rs"]
+region = "string"
+test_code = "skip"
+message = "use a straumr_crypto::der::PemLabel"
+
 [[textlint]]
 name = "http2-preface-owner"
 pattern = 'PRI \* HTTP/2'
@@ -1088,6 +1110,17 @@ paths = ["crates/straumr-http-core/src/**/*.rs", "crates/straumr-ws/src/**/*.rs"
 exclude = ["crates/straumr-http-core/src/wire.rs"]
 test_code = "skip"
 message = "use write_request_line, write_field or write_field_parts of crate::wire in the core, and upgrade_get, upgrade_field or upgrade_tokens of straumr_http_core::wire elsewhere"
+
+# One byte budget for a whole head takes several limits, and a copy forgets one.
+[[textlint]]
+name = "http1-head-budget-owner"
+pattern = '\btry_with_max_field_line\b'
+require_live_paths = true
+paths = ["crates/*/src/**/*.rs"]
+exclude = ["crates/straumr-http-core/src/limits.rs"]
+region = "code"
+test_code = "skip"
+message = "use straumr_http_core::Limits::for_head"
 
 # A 503 for want of a worker or a place has to say so to the listener and to layers.
 # `Reply::refused` keeps the reason, and `Reply::late` is about time.

@@ -23,34 +23,6 @@ square brackets is a question of the hunt's brief.
 
 ---
 
-## HTTP-004 - "A budget for a whole head" is worked out twice
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-Two places set start line, header bytes, field line and field count one by one
-to let one byte budget govern the head:
-
-| Site | How the count is bounded | What happens out of range |
-|---|---|---|
-| `UpgradeHeadScan::scan_lines` | `max_bytes.min(65_536)` | parser budget clamped to 24..=16 MiB, whole head to 24..=32 MiB |
-| `straumr-proxy/src/handshake.rs` `Limits::new` | 65,536 | `Error::InvalidLimit` |
-
-The proxy pins `max_chunk_line`, `max_chunk_extension_bytes`, `max_trailer_bytes`
-and `max_trailer_fields` back to their defaults because these follow the head budgets
-until set. `straumr-http/src/client.rs` does not: raising
-`ClientLimits::h1_response_head_bytes` to 16 MiB raises the trailer section, the
-chunk extensions and the sum of the interim heads with it. `session/http1.rs`
-documents this.
-
-Move: `Limits::for_head(bytes)`, infallible or with one error, which sets the four
-together and leaves the body's budgets alone. Reconsider the "follows" defaults
-too: a chunk line that takes its limit from the start line has no reason beyond
-history.
-Enforce: a textlint for `try_with_max_field_line` outside `limits.rs` would catch a
-third copy. A type for "head budget" is stronger.
-
-Bench: N/A
-
 ## HTTP-010 - No place answers what the tunables of the HTTP core are
 
 *From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -100,75 +72,6 @@ tells of it, and the web server tells its listener. The client retires the
 connection with `HttpRetirement::Failure` and no `HttpFailure`, although its other
 requests can still end well. A reason of its own in `straumr-diagnostics` would say
 what happened.
-
-Bench: N/A
-
-## HTTP-015 - `PeerError` puts several events under one kind
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-The error model's first rule is one event per kind. Here:
-
-- `HeadersTooLarge`: the header section, the trailer section, the sum of the
-  interim heads, the whole head, and in `UpgradeHeadScan` a `max_bytes` of zero, a
-  buffer that shrank, and limits that could not be built. The message is always
-  "header section exceeds the configured byte limit".
-- `TooManyHeaders`: header fields, trailer fields, and a caller's slice that was too
-  short (`SliceSink`), which is no fault of the peer.
-
-Several settings are behind the first, and the operator is told of one.
-`straumr-http/src/session/http1.rs` can only map it to `ResponseHeadBytes`, also
-when it was `max_interim_bytes`, although `LimitKind::InterimResponses` exists there
-and is used for the count.
-
-None of the limit errors has the limit or how far it was passed.
-`FrameError::TooLarge { len, max }` does.
-
-Move: `Limit { which: LimitKind, max: usize }`. `LimitKind` exists in `limits.rs`,
-names every budget, has a `Display` with the setting's name, and is used only for
-wrong settings today. The status follows from it.
-Enforce: the type.
-
-Bench: N/A
-
-## HTTP-020 - Out of range means three things, and one engine is only promised valid limits
-
-*From `http-core`; paths relative to `crates/straumr-http-core/src/`.*
-*Out of range means three things.*
-
-- `Limits::try_with_*` refuses, with the range in the error.
-- `h2::conn::Config` clamps in silence: six setters. `max_header_block`,
-  `max_continuations` and `max_concurrent_streams` accept zero, which can rule
-  out nonempty blocks, continuations or new streams.
-- `UpgradeHeadScan` clamps its parser budget to 24 bytes through 16 MiB and
-  its whole-head budget to 24 bytes through 32 MiB.
-
-`straumr-http` checks the window sizes itself before it hands them over.
-`straumr-server` does not, so `Http2::default().stream_window(1000)`
-serves with 65,535 (visible through `Http2::limits(Limits::new())`), while the HTTP/1.1 limits beside it in the
-same configuration would have been refused.
-
-Move: `try_` setters for `Config` with `InvalidLimit`, the error that exists.
-`InvalidLimit.supplied` and its range are `usize`, which fits.
-Enforce: the signature. A clamp in a setter could be caught by a textlint for
-`clamp(` in `Config`.
-
-*From `http-client`; paths relative to `crates/straumr-http/src/`.*
-*`Settings` proves the HTTP/1.1 limits and only promises the HTTP/2 ones.*
-
-`Settings` exists so that "starting HTTP/1.1 on a connection that has been made finds no limit it cannot
-use". `H1Engine::new` takes `&Settings`. `H2Engine::new` takes a plain `&Config` and works out its
-`conn::Config` for every connection again, with `u32::try_from(cfg.limits.h2_streams)
-.expect("validated h2_streams")`. Nothing in the signature says that it was validated, and the tests in
-`session/http2.rs` do build engines from a `Config` that was not.
-
-The windows have the same split: `Config::derive` refuses what is outside `65_535..=MAX_WINDOW`, and the
-core clamps the same range silently (`h2/conn/mod.rs`, `stream_window` and `connection_window`).
-
-Repair: `Settings` holds both `h1::Limits` and `h2::conn::Config`, derived once. Make `h2_streams` a
-`NonZeroU32`, which removes a check, an `expect` and a paragraph of rustdoc.
-
-Enforce: by the types.
 
 Bench: N/A
 
@@ -513,18 +416,31 @@ Enforcement: `brokkr.toml` has the precedent, `tls-engine-no-expect-set`, which 
 
 Bench: N/A
 
-## HTTP-162 - A panic of the caller's own code can still reach others in straumr-http
+## HTTP-167 - A layer of the web server cannot take a field out of a request head
 
-*Paths relative to `crates/straumr-http/src/`. From reading this crate and its dependencies, not reproduced.*
+*Paths relative to `crates/`. From reading, not run.*
 
-- The answer to a request goes through a channel of `async-channel`, in which the waker of the caller is registered
-  (`Reservation::start` in `session.rs`). `try_send`, and the drop of the last sender, wake it from the task of the
-  connection, where nothing contains a panic. On HTTP/2 that ends the connection for its other requests. `contain`
-  around `try_send` is no answer, since `event-listener` wakes between two steps of its own count. Either the waker
-  is wrapped where it is registered, or the head is delivered as the body is, under a `Lock` with an `AtomicWaker`.
-- The error that a blocking reader returned to a read that nobody waits for any more is dropped by `async-task`
-  within its `abort_on_panic`, so one whose drop panics ends the process.
+`OwnedRequestHead` (`straumr-http-core/src/raw.rs`) has `set_path` and nothing else that changes it. A layer that decodes
+a compressed upload has to pass on a head without `content-encoding`, or the route refuses the decoded body with 415.
+All it can do is to make a new head with `OwnedRequestHead::build` from the fields it keeps. That always makes an
+HTTP/1.1 head, needs a `host` and works the framing out again, so a valid HTTP/1.0 request without `host` cannot be
+passed on, and the old `content-length` stays unless the layer drops it too.
 
-It takes a waker or an error type of the application's that panics.
+Move: a method that removes the fields of one name in place, and keeps version and framing.
+
+Bench: N/A
+
+## HTTP-168 - A lookup that found no memory counts as a name that does not resolve
+
+*Paths relative to `crates/straumr-http/src/`. From reading, not run.*
+
+On Unix the standard library turns every error of `getaddrinfo` but `EAI_SYSTEM` into an `io::Error` without a code,
+`EAI_MEMORY` too, and `DialError::lookup` in `socket/connect.rs` makes `Unreachable` of it. A failure of this host should
+be `Local`, which ends the search for a route and marks no proxy as down. As it is, the next route is tried, which can be
+a direct one, and the proxy is marked down. The rustdoc of `DialError::Unreachable` says so, also for `EAI_AGAIN`.
+
+straumr-proxy has a lookup for its PAC engine that keeps the code (`pac/script/names/system.rs`). `DnsPool::lookup` could
+use such a lookup, but straumr-http forbids unsafe code, and telling `EAI_AGAIN` apart there would change when a route is
+given up and what WPAD passes over.
 
 Bench: N/A

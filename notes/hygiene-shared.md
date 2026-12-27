@@ -114,6 +114,15 @@ Move: that number in the other events and as an accessor on `Sftp` and in the er
 session. The process ID beside it for the process events.
 Enforce: by the type. A tuple `SftpSession(u64)` that each variant has to take.
 
+*Two causes that are told as something coarser, in `straumr-diagnostics`.*
+
+- A PAC lookup about which no name server could say anything is `ProxyPacShortage::NameLookup`, the same as a lookup that
+  failed for a reason of this host. It is reported in `resolve` of `straumr-proxy/src/pac/script/names.rs`.
+- A helper whose exit status is lost, because the application reaped it (`SettingsProgramFailure::Reaped`), is
+  `ProxySettingsFailure::Io` in the event: `of_program` in `straumr-proxy/src/resolver/news.rs`.
+
+Each wants a variant of its own.
+
 Bench: N/A
 
 ## SHR-006 - No event says which TLS failure ended a connection
@@ -173,17 +182,6 @@ locks. I did not check that every site does.
 
 Move: a thread-scoped observer for tests (`with_observer(|e| ..., || work)`),
 behind the `observer` feature, and an `Arc<dyn Fn(Event)>` for the global one.
-
-Bench: N/A
-
-## SHR-017 - One copy of the wake after an interrupted read is left
-
-*Paths relative to `crates/`.*
-
-`retried` in `straumr-server/src/web/runtime.rs` turns an `Interrupted` of a polled stream into a wake and `Pending`
-by hand. `straumr_time::poll_again` is the same rule.
-
-Move: call `poll_again` there.
 
 Bench: N/A
 
@@ -258,10 +256,9 @@ effort through `black_box` in `straumr-http-core/src/buffer.rs` (`zero`),
 `h2/hpack/mod.rs`, `straumr-ws/src/conn/memory.rs` (`wipe_vec`), `conn/send.rs`,
 `keys.rs`. The last group explains itself: these crates forbid `unsafe`. But ws has
 straumr-crypto in every build and could use its volatile version from safe code for
-the mask keys. `MaskGen::release` shows what a second copy costs: it fills the pool
-with zeros and drops it without the `black_box` that `wipe`, ten lines above, uses for
-the same buffer, so nothing keeps the compiler from removing those stores. The
-same is true of the `pool.fill(0)` after a failed refill, though that one lives on.
+the mask keys. The `pool.fill(0)` after a failed refill in `MaskGen::next_key` shows
+what a second copy costs: it has no `black_box`, which `wipe` uses for the same buffer,
+so nothing keeps the compiler from removing those stores.
 
 Move: ws uses `straumr_crypto::Zeroizing`, and so can straumr-sftp, which depends on
 straumr-crypto. Nothing keeps the copies in step.
@@ -271,9 +268,9 @@ Enforceable: textlint on `write_volatile` and `black_box` outside the owners.
 *Other crates wipe in their own ways.*
 
 `straumr-ws` has `black_box` wipes in `keys.rs`, `conn/memory.rs` and `conn/send.rs`,
-although it depends on `straumr-crypto`, whose `Zeroizing` is public. In
-`MaskGen::release` the bytes are filled with zeros and freed with no barrier at
-all, and on a failed refill filled with none, while `wipe` and `from_source` have one.
+although it depends on `straumr-crypto`, whose `Zeroizing` is public. After a failed
+refill `MaskGen::next_key` fills the pool with zeros with no barrier at all, while
+`wipe` and `from_source` have one.
 `straumr-http-core` has two forms (`buffer.rs`, `h2/hpack/mod.rs`), and
 `straumr-sftp` its own volatile loop with its own `unsafe` (`ssh.rs`). straumr-http-core
 does not depend on the cryptography, which is the reason for its copies.
@@ -288,9 +285,8 @@ owner.
 *Base64 and wiping are the crate's own again.*
 
 - Six wipes of its own: `MaskGen::from_source`, `wipe`, `release` and `next_key` in `keys.rs`, `wipe_vec` in
-  `conn/memory.rs`, `Drop for DeferredPong` in `conn/send.rs`. They differ: `release` and the failed refill in
-  `next_key` fill with zeros and have no `black_box`, and `release` frees the memory in the next line, which
-  is the textbook store that an optimizer removes.
+  `conn/memory.rs`, `Drop for DeferredPong` in `conn/send.rs`. They differ: the failed refill in `next_key` fills
+  with zeros and has no `black_box`.
 
 The rustdoc of `Connection::wipe` gives the reason: "a guaranteed wipe needs volatile writes, which need
 `unsafe`, which this crate forbids". straumr-crypto exports `Zeroize` and `Zeroizing` with volatile writes, for a `Vec` with
@@ -314,90 +310,6 @@ for each spelling of the prompt. The wipe does not reach those copies or
 the child's environment. Say so in `docs/security.md`.
 
 Bench: PARTLY - `brokkr bench ws-messages --transport memory --size 1048576 --flow recv,send` (wall) for the message buffers, and `brokkr bench ws-messages --transport memory --flow send --side client --size 16 --send queued --depth 64` for the mask keys. The wipes of straumr-http-core are off by default and no bench turns them on, no bench uses the `Secret` of straumr-sftp, and whether a wipe really happens is for a test. See straumr#152.
-
-## SHR-028 - PEM is split into blocks at many places, by different rules
-
-*From `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-*A sound block with another label is reported as malformed.*
-
-In `straumr-crypto/src/der/pem.rs`, `pem_decode` gives `der::Error::Pem` for a missing marker, an unexpected
-label and invalid Base64 alike. A PKCS#8 private key handed to the SEC1 reader is therefore called
-malformed PEM. Have the shared reader distinguish a complete block of another kind from broken framing
-or Base64, and test both directions with SEC1 and PKCS#8 files. Keep the refusal in each typed reader.
-
-*Labels of PEM, and five scanners for its markers.*
-
-`"PRIVATE KEY"` is spelled in `straumr-crypto/src/ec/boxed.rs`, `straumr-crypto/src/ec/x25519.rs`, `straumr-crypto/src/rsa/codec.rs`, `straumr-crypto/src/keys/private.rs` (with the full header line again beside it),
-and `straumr-server/src/tls.rs`; `"ENCRYPTED PRIVATE KEY"` in `pbes2.rs` and `straumr-crypto/src/keys/private.rs`; `"EC PRIVATE KEY"`, `"RSA PRIVATE KEY"`
-and `"CERTIFICATE"` in both crates.
-
-Worse is the finding of blocks, since `pem_decode` handles one block of one label:
-
-- `der::pem_decode`: the marker anywhere, also in the middle of a line; a second one of the same label is an error;
-- `AnyPrivateKey::from_pkcs8_pem`: `contains` of two full headers;
-- `straumr-crypto/src/jose.rs::from_pem`: the text has to *start* with the RSA header, so a comment before a PKCS#1 key makes it look for PKCS#8;
-- `roots.rs::add_file`: only a header at the start of a line, "a marker embedded in a broken header or a comment cannot start a
-  new trust anchor";
-- `straumr-server::tls::Identity::from_pem`: splits the chain at `END` lines and the key at `-----BEGIN `.
-
-The rule that `roots.rs` thought through for trust anchors does not hold for certificates of an identity or for keys. And
-"whatever private key is in this PEM" (PKCS#8, SEC1, PKCS#1) exists only in straumr-server, although `AnyPrivateKey` calls itself
-the way to "load whatever key is in this file". Move: a sans-IO `pem::blocks(&str)` iterator of `(Label, Result<body>)` with the
-rule of `roots.rs`, an `enum Label`, and `AnyPrivateKey::from_pem`. Enforce: yes, a text rule for `-----BEGIN` outside
-`straumr-crypto/src/der/pem.rs`, tests skipped, over `crates/*/src`.
-
-*From `tls-trust`; paths relative to `crates/straumr-tls/src/`.*
-*PEM is split in `roots.rs`, beside the decoder.*
-
-`native::add_file` has its own `BEGIN` and `END`, its own rule for where a block may start, and
-then calls `der::pem_decode` for one block. `RootCertStore::add_pem` and `CrlStore::add_pem`
-take exactly one block and refuse a document with two.
-
-So nobody can load a bundle of private CAs from a string. The natural call,
-`add_pem(bundle)`, fails with "the trust anchor is not a usable certificate", caused by a bare
-PEM error. The tolerant reader exists and is out of reach unless the bundle is a file.
-
-The `tls-x509` reading lists the scanners of markers. From this side the wish is
-a public `add_pem_bundle(&str) -> report`, on the one iterator over blocks that `add_file` would
-use as well.
-
-Enforce: a textlint on `-----BEGIN ` outside `straumr-crypto/src/der/pem.rs`.
-
-*From `tls-pubkey`; paths relative to `crates/straumr-tls/`, or its `src/`.*
-*PEM labels are literals at every use.*
-
-`"PRIVATE KEY"` is spelled in `straumr-crypto/src/rsa/codec.rs`, `straumr-crypto/src/ec/boxed.rs`,
-`straumr-crypto/src/ec/x25519.rs` and `straumr-crypto/src/keys/private.rs`. The RSA and EC codecs
-also repeat `"RSA PRIVATE KEY"` and `"EC PRIVATE KEY"` respectively.
-`"ENCRYPTED PRIVATE KEY"` is a constant in `straumr-crypto/src/der/pkcs8/pbes2.rs` and a literal in
-`straumr-crypto/src/keys/private.rs`. Some labels are constants already (`PUBLIC_LABEL` in
-`straumr-crypto/src/rsa/codec.rs`, `SPKI_LABEL` in `straumr-crypto/src/keys/public.rs`).
-
-The rule for recognising a document has already diverged:
-
-- `Ps256Signer::from_pem` (`jose.rs`) decides with
-  `trim_start().starts_with("-----BEGIN RSA PRIVATE KEY-----")`.
-- `AnyPrivateKey::from_pkcs8_pem` uses `contains`.
-- `pem_decode` uses `find`, so it allows text before the first boundary.
-
-A PKCS#1 file with a comment above the key therefore loads through
-`BoxedRsaPrivateKey::from_pkcs1_pem` and fails through `Ps256Signer::from_pem`,
-which takes it for PKCS#8 and reports a bare PEM error.
-
-An enum `PemLabel` taken by `pem_encode` and `pem_decode`, and one `pem_kind(text)`
-in `der`, would fix both. Enforceable by the signature, or by a text rule on
-`"[A-Z ]*PRIVATE KEY"` outside `straumr-crypto/src/der/pem.rs`.
-
-*From `server-core`; paths relative to `crates/straumr-server/`, or its `src/`.*
-*The PEM grammar of a chain is parsed here.*
-
-`Identity::from_pem` splits on
-`-----END CERTIFICATE-----` and selects key labels itself, since `pem_decode` in
-`straumr-crypto` takes one block. `RootCertStore::add_pem` of `straumr-tls` takes one certificate as well, so
-whoever has a bundle of roots has to write the same split again. An iterator over blocks belongs
-in `der/pem.rs`, for both.
-
-Bench: PARTLY - `brokkr bench roots-load --source pem,directory` (wall) has the splitter of `roots.rs`, so it shows what one shared iterator costs. Misses `Identity::from_pem` and the PEM forms of keys; key-load takes DER.
 
 ## SHR-032 - Names in `straumr-time` that collide, and hidden API that nothing compares
 
@@ -541,24 +453,6 @@ output of rustdoc.
 
 Bench: N/A
 
-## SHR-041 - A detached thread ends the process if its panic payload panics when dropped
-
-*Paths relative to `crates/`. From reading, not run.*
-
-Nobody joins a thread whose handle is let go, so the standard library drops what it returned or panicked with, and
-aborts if that drop panics. It concerns each caller of `NamedThread::spawn` that keeps no handle: the threads `conn`
-of `straumr-server/src/blocking/listener.rs`, under which handlers of the application run, `http` in
-`straumr-http/src/session/home.rs`, `aside` and `pac` of straumr-proxy, `orphans` and the drivers of straumr-sftp.
-The Tokio driver of the server and whatever catches a panic itself are right. It takes a panic whose payload is the
-application's own and panics when dropped.
-
-Move: `NamedThread::spawn_detached` for work that returns nothing, which runs it within
-`straumr_base::panics::contain`, and `spawn` only for threads that are joined. `thread-start-owner` in `brokkr.toml`
-has one owner already. straumr-diagnostics does not depend on straumr-base today. The test has to be a process of its
-own, whose survival is what it asserts.
-
-Bench: N/A
-
 ## SHR-042 - Test comments point to unrelated tickets and unexplained review numbers
 
 - In `straumr-tls/src/tls/`, `conn/tests/alerts.rs` cites "Issue #30" twice and `tests/options.rs`
@@ -595,16 +489,85 @@ Move: one rule in all of these places, which says what may be called and from wh
 
 Bench: N/A
 
-## SHR-047 - A write to a bare Unix socket can wait for ever, in the client and for WebSockets
+## SHR-049 - An interrupted read of an upload source is retried by SFTP and fails an HTTP request
 
-*Paths relative to `crates/`. The client and the other runtime from reading, not run.*
+*Paths relative to `crates/`. From reading, not reproduced.*
 
-Linux tells nobody who waits for room on a Unix socket that the write side was shut down, or that the peer has shut
-down reading and keeps the socket. The server's Tokio listeners are served over `web::runtime::UnixStream`
-(`straumr-server/src/web/runtime/unix.rs`), which looks again. `connect_unix` in `straumr-http/src/socket/connect.rs`
-returns the bare socket of Tokio or async-io, and a Tokio `WebSocket` of straumr-ws over a bare Unix socket that the
-caller passes waits the same way. A timeout ends such a wait, where one is set.
+A source of an upload that says `ErrorKind::Interrupted` is treated in two ways. In straumr-http (`Session::uploads` and
+`poll_upload` in `straumr-http/src/session.rs`) it fails the request as `ErrorKind::RequestBody`, for a `Body::reader` as
+for the items of `Body::chunks`. In straumr-sftp the asynchronous upload reads its local source again. The convention of
+`std::io::Read` is that an interrupted read can be made again, so a caller who wraps such a source in an `AsyncRead`
+loses the request. It takes a reader of the caller's that passes `Interrupted` on, which the files and sockets of Tokio
+and async-io do not do.
 
-Move: the type that looks again lives below all three, say in straumr-time, and each of them uses it.
+Move: only `Body::reader` could be made to repeat. A stream of chunks must not be asked again: many have ended after
+their first error, and the body would then be cut short and pass for whole.
+
+Bench: N/A
+
+## SHR-050 - Over our own TLS the HTTP/1.1 client can take a yield for a clear wire
+
+*Paths relative to `crates/`. From reading, not reproduced.*
+
+`look` in `straumr-tls/src/stream/asynchronous.rs` gives `Pending` with a wake after many interrupted reads in one poll,
+and `pump` in `straumr-http/src/session.rs` admits the next request of a reused connection on any `Pending`. A response
+that nobody asked for and that lay behind those interruptions then passes for the answer to that request. Directly over a
+transport this is settled, since the pump sees the `Interrupted` itself. `reference/error-model.md` says that only what
+the stream directly below says is known there.
+
+It takes a transport of the caller's under the TLS that is interrupted that often in a row, and a peer that sends a
+response too many. The sockets of this family never say `Interrupted` there but turn it into such a yield themselves with
+the first one, so one signal at the wrong moment may do for them.
+
+Move: `Poll` cannot tell a yield from an empty socket, so the two drivers need a way of their own, such as a question to
+`TlsStream` whether its last read really found nothing.
+
+Bench: N/A
+
+## SHR-051 - Nobody hears that a certificate ages unless a server's Acceptor serves it
+
+*Paths relative to `crates/`.*
+
+`ServerIdentityAges` is told by `tls::Acceptor` of straumr-server alone. Nothing tells of the certificate that a client
+shows (`ClientConfigBuilder::identity` of straumr-tls, used by the HTTP, proxy and WebSocket clients), or of a server
+built on `straumr_tls::tls::ServerConfig` without that acceptor. Once such a certificate has expired every peer refuses
+it, and this side has only an alert. `tls::Identity::new` reads the leaf strictly and throws its validity away.
+
+Move: the identity keeps the validity, with a public `validity()`. An event has to settle when it is due (a client's
+certificate may never be asked for), and what clones of one identity under different clocks share. The stages and the
+arithmetic are in `straumr-server/src/tls/aging.rs`.
+
+Bench: N/A
+
+## SHR-052 - The rule that an intermediate breaks is told nowhere if another path succeeds
+
+*Paths relative to `crates/`. From reading, not run.*
+
+`TlsCertificateRejected` of straumr-diagnostics has only the bare class `CertificateRejection::Malformed`
+(`straumr-tls/src/tls/pki/search.rs` and `judgement.rs` send it). If the handshake fails, the returned error can hold the
+rule, but only for the candidate that was kept as the reason. So an operator whose server sends a damaged intermediate
+beside a good one learns that something is malformed and not what.
+
+Move: straumr-diagnostics cannot name a type of straumr-tls, so the event needs a `&'static str` or a type of its own.
+
+Bench: N/A
+
+## SHR-053 - Three doc pages link to items behind a feature, which the lint document says not to do
+
+*Paths relative to `crates/`.*
+
+`docs/lints.md`, "The documentation", says that an item behind a feature that the page itself does not need is named as
+code, without a link. Three places have such a link in a `cfg_attr(.., doc = ..)` instead:
+
+- `straumr-server/src/web/drive.rs`, on `OnDisconnect`: a paragraph that is there only with `tls` and `tokio`.
+- `straumr-tls/src/stream.rs`, on `TlsStream`: a sentence about `end_before_answer` that is there only with `tokio` or
+  `futures-io`.
+- `straumr-server/src/web/h2.rs`: a link to `tcp_with` with `tokio`, and the bare name without it.
+
+No link is broken in any build, so rustdoc passes. A build without the feature leaves out the first two texts and says
+nothing of them.
+
+Move: decide first. Either these three name the item as code, or the rule allows a conditional link where the guidance is
+for users of that feature alone.
 
 Bench: N/A

@@ -56,7 +56,7 @@ Move: add `load_us` to the list.
 
 Bench: N/A
 
-## TOOL-049 - Fuzz the readers of keys, requests, certificates, CRLs and OCSP responses since cc06230e
+## TOOL-049 - Fuzz the readers of keys, requests, certificates, CRLs, OCSP responses and SCTs since cc06230e
 
 A run for the user to start; agents do not. cc06230e changed parsers of `straumr-crypto` and `straumr-tls`, and only
 the seeds and saved inputs have been replayed against them. A value of an unknown type can now have a tag number of 31
@@ -72,7 +72,17 @@ usage and match with the private key are now taken. What is refused is meant to 
 reaches it with certificates it has mutated, and checks that an accepted leaf is for its key; only the seeds and saved
 inputs have been replayed against it. `x509`, `crl` and `ocsp` run no changed parser for this commit.
 
-From `devtools/fuzz`: `python3 run_all.py 10 - der keys private_keys pbes2 x509 csr crl ocsp mldsa_der`
+1935ce0e rewrote the refusals of the readers of certificates, requests, CRLs, OCSP responses and lists of SCTs from
+one unit error to a rule each. The grammar and the order of the checks are meant to be as before. What a run would add
+to the tests and the replayed seeds is a panic in a conversion that cannot fail only by argument (the digits of a time,
+the unused bits of a keyUsage, the ones of a mask) or in the `unreachable!` of `check_unread_name` in
+`x509/cert/parse.rs`.
+
+ae51d953 gave Base64 and PEM decoding in `straumr-crypto/src/der/pem.rs` a plain and a secret entry over one decoder and
+one search for the boundaries, and added `mldsa::PrivateKey::from_pkcs8_pem`. `pem`, `private_keys` and `pbes2` reach
+them, and `private_keys` now calls the new reader and reads back the PEM that `AnyPrivateKey` writes.
+
+From `devtools/fuzz`: `python3 run_all.py 10 - der pem keys private_keys pbes2 x509 csr crl ocsp sct mldsa_der`
 
 Bench: N/A
 
@@ -96,6 +106,13 @@ how they keep their timers and what a failed send wakes, and only the seeds and 
 against them. The commit that let `tls::Stream` of `straumr-server` take part in those timers then changed in `ending.rs`,
 for both drivers, which failures count once both Closes are through. The targets `blocking_driver` and `async_driver` of
 `devtools/fuzz-ws` run them.
+
+4f5a59dc changed the blocking waits of these drivers again (`Waits::until`, `Until::bar`) and what an interrupted call
+does, which the same two targets reach. It also gave the asynchronous driver of `straumr-tls` and the session pump of
+`straumr-http` new control flow for interrupted calls: how often a call is made again in one poll, and what a read
+concludes after that. No target gives those two a transport that is interrupted, so only the tests cover them. A target
+for them needs `Interrupted` among the answers of the scripted transport of an asynchronous `TlsStream`, and has to be
+written before there is anything to run.
 
 From `devtools/fuzz-ws`: `python3 run_all.py 60 1 blocking_driver async_driver`
 
@@ -124,5 +141,26 @@ the version is undecided (`ClientSelector` in `tls/connection/select.rs`) and th
 (`tls/conn/client.rs`).
 
 From `devtools/fuzz`: `python3 run_all.py 10 - client_hello`
+
+Bench: N/A
+
+## TOOL-054 - Fuzz the frames of HTTP/2 and the heads made from parts since ef8f5ccc
+
+A run for the user to start; agents do not. Only the seeds and saved inputs have been replayed against what ef8f5ccc
+changed.
+
+`poll` and `poll_at` of `crates/straumr-http-core/src/h2/conn/mod.rs` are one function now, and both `h2_client` and
+`h2_server` of `devtools/fuzz` read frames through it. `h2_client` got a clock that moves, a small stream window, the
+answer to our PING among its words and a seed whose window grows, so it can reach the growth of a window, which it never
+could.
+
+`HeadBuffer` is gone: a head made from parts is written out and read by the scanner of the wire (`parse/parts.rs`).
+`ServerHandshake::from_request` of straumr-ws goes that way, and the target `handshake_key` of `devtools/fuzz-ws` runs
+it, but varies one value only. No target reaches `OwnedResponseHead::build`, which `ClientHandshake::verify` uses, or
+varies the names, the start line or the limits of `OwnedRequestHead::build`. Only tests cover those.
+
+From `devtools/fuzz`: `python3 run_all.py 10 - h2_client h2_server`
+
+From `devtools/fuzz-ws`: `python3 run_all.py 60 1 handshake_key`
 
 Bench: N/A

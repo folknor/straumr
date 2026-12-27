@@ -106,6 +106,17 @@ a record first. A write returns what TLS has taken, whatever becomes of the rest
 output is such a call too, and says one `close_notify` however often it is made. What a single wait
 takes on each system is written once for both, in the hidden module `straumr_time::sockets`.
 
+Linux tells nobody who waits for room in a Unix socket that there will never be any, because the
+peer has shut down reading or the write side was shut down. So whatever holds a Unix socket keeps
+this: as long as a write waits for room, another attempt at the socket itself is on its way, with
+the bytes that the caller has at that attempt, even if the system never reports room. That is
+for the socket's own type and not for the drivers above it, which cannot reach past a runtime
+that remembers what the system told it last. `TimedSocket` and the blocking servers do it in their waits. Of
+those that are polled, `straumr_time::UnixStream` sends past Tokio, and
+`straumr_http::socket::AsyncIoUnixStream` comes back to a write that asks the system each time.
+Both take the pace from `straumr_time::sockets::Look`. A task that Tokio has put off waits
+for its turn and not for room, and Tokio wakes it.
+
 A stream that sends before it reads, as a blocking `TlsStream` does, may find no room. It must
 not wait for input then, since the peer may wait for the rest, and a timeout from its read would
 say that nothing had come although nobody had looked. So the `WouldBlock` of a write to a
@@ -254,15 +265,37 @@ Positions are evidence from one attempted path. A verifier that could not check 
 alert alone does not tell the two apart: a refusal that chose a closure alert is sent as
 `internal_error` too, and stays a refusal.
 
+What a peer did against TLS is `Error::Protocol`, and its `ProtocolFault` is the rule that it broke, with the
+message and the field where the rule holds for several. The alert goes by the rule, in one
+exhaustive match, so nothing is refused without a reason and no rule has two alerts. A reason claims only what the
+check has established: a list that is not the same as before was changed, whatever the change was. If several rules are broken,
+the order of the checks decides which one is told, and that order is part of the behaviour, since the
+alert depends on it. The reader of a message gets the place from its caller and puts it into the error once.
+What no peer can bring about, because an earlier check rules it out, is an `InternalFault`. Versions that do not meet break no rule for the
+most part, and are `UnsupportedVersion` with a `VersionFault`.
+
 What is wrong with an X.509 structure is `x509::Error::Malformed`, and its `Fault` names the field
 and the rule. Whoever reads the field names it, and nobody renames it on the way, so a question about one field of a
 certificate can fail over another that is read before it. `x509::Error::Der` has a failure of the DER reader. Rules
 of DER that the reader of a structure checks itself, such as a default that is spelled out, are a `Fault`. What this
 crate only does not read has variants of its own.
 
+Text that should be PEM fails with a `PemError` of straumr-crypto, whoever reads it. A sound block of
+another kind is nobody's damage, and `OtherLabel` has its label only if it is one that the crate knows, since any other
+is a text of the input. `der::Error::Pem` passes that error on and is no layer of its own. All readers go by the same
+blocks, those of `der::pem_blocks`: a damaged boundary never lets a block be read, and is told to
+every reader that it concerns, so that none takes one key where there may be two or a chain that
+lacks a certificate.
+
 ## Limits and time
 
 `Limit` and `PoolFull` name the limit that was reached, after its setting where it has one.
+In straumr-http-core that is an `OverLimit`, for both versions of HTTP. It is made by the limits
+that were in effect, and has the setting (`LimitKind`), its number and the status of a refusal. Its text
+for the peer has neither the setting nor the number. `PeerError` and `Rejection` pass it on, and the
+server keeps it apart from `Malformed`. What the caller did is no limit of
+the peer's: a slice with too few places for the fields is `ParseError::FewSlots`. A setting that is out of
+range is refused with an `InvalidLimit` and never changed in silence.
 A few are fixed, and a server can lower the number of streams.
 In straumr-tls it is `tls::Error::Limit`, and `TlsLimit` names the bound. What a peer did to reach one of ours need not be
 forbidden, so it is never called a malformed message. A full output queue has a variant of its own, since

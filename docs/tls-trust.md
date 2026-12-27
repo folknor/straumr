@@ -26,7 +26,7 @@ A `certificate_verifier` runs after built-in checks and can only refuse more.
 | Bundled Mozilla roots (`RootCertStore::mozilla()`) | `webpki-roots` | All | Compiled in from `webpki-root-certs`. Consistent across machines; ignores local enterprise CAs and OS distrust lists. |
 | Installed OS files (`RootCertStore::native()`) | `native-roots` (or `system-trust`) | Unix; elsewhere only via env vars | Reads the first readable Unix CA bundle and `c_rehash`-named hashed directories, plus `SSL_CERT_FILE` / `SSL_CERT_DIR`. Does not read the Windows certificate store or macOS keychains. |
 | OS verifier (`SystemTrust::new()`) | `system-trust` | All | Uses CryptoAPI on Windows, Security.framework on macOS, and the built-in verifier over the installed root bundle elsewhere. |
-| Private CAs and pins (`RootCertStore::new()`) | None | All | Starts empty. Add DER/PEM roots or exact leaf pins with `add_der` / `add_pem`, and optional distrust entries with `distrust_spki_sha256` / `distrust_cert_sha256`. |
+| Private CAs and pins (`RootCertStore::new()`) | None | All | Starts empty. Add DER/PEM roots or exact leaf pins with `add_der` / `add_pem`, or all in one PEM text with `add_all_pem`, and optional distrust entries with `distrust_spki_sha256` / `distrust_cert_sha256`. |
 
 ### `webpki-roots`
 
@@ -39,7 +39,7 @@ the skipped count on the first call to `mozilla()`.
 Mozilla trusts some roots only for certain names, such as that of the Turkish government for
 names below `.tr`. The certificate does not say so, and `straumr-tls` applies that limit when
 it loads the root from a bundle, whether compiled in or installed. A root that you add yourself
-with `add_der` or `add_pem` is trusted as its certificate says, even if a bundle has it too.
+with `add_der`, `add_pem` or `add_all_pem` is trusted as its certificate says, even if a bundle has it too.
 
 ### `native-roots`
 
@@ -120,7 +120,9 @@ are enforced, on every platform (see
 ### Private roots, pins, and client authentication
 
 - **Private CAs:** start from `RootCertStore::new()` (or extend `mozilla()` /
-  `native()?`) and call `add_der` or `add_pem`. An issuing v3 anchor must carry
+  `native()?`) and call `add_der` or `add_pem`, which take one certificate, or
+  `add_all_pem` for every certificate in a PEM text. The last leaves out what
+  cannot be an anchor, says what and why, and fails if nothing is left. An issuing v3 anchor must carry
   CA basic constraints and, if `keyUsage` is present, `keyCertSign`. An issuing
   anchor's own validity dates are not checked.
 - **Refused roots:** a root, pins included, is refused if it has a critical
@@ -299,7 +301,7 @@ algorithm rules.
 `nameConstraints` extensions are enforced on both in-chain intermediates and
 trust anchors in `RootCertStore`, and on an extra root of `SystemTrust` where it
 provides the trust. A root whose `nameConstraints` cannot be
-parsed is rejected by `add_der` / `add_pem`.
+parsed is rejected by `add_der` / `add_pem` and left out by `add_all_pem`.
 
 - **Supported forms:** `dNSName`, `iPAddress`, `rfc822Name` (falling back to
   subject `emailAddress` when no `rfc822Name` SAN is present; requires an ASCII

@@ -195,28 +195,6 @@ compile-time relations become a `validate` at `build`, plus the assertions on th
 
 Bench: N/A
 
-## TLS-069 - Whoever reads the error learns the kind of fault and nothing else
-
-*From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`Decode`, `IllegalParameter`, `UnexpectedMessage` and `HandshakeFailure` carry nothing, and cover
-nearly all refusals of the engines. "TLS illegal parameter" can be any of dozens of checks: the
-sentinel, a session id, an unoffered suite or a second share. The code knows exactly which, usually with an RFC section in the comment above the `return`,
-and drops it. No diagnostic event tells it either. A handshake that fails over one of these
-between two parties leaves its operator with a debugger or a capture.
-
-`NothingInCommon`, `OfferRefused` and `Certificate` show that the crate can do better, and they are
-where it matters most. This is the rest.
-
-Move: `struct ProtocolFault { alert, message: HandshakeKind, rule: Rule }` with a fieldless enum of
-rules. It is small, `Copy`, says which field broke which rule as error-model rule 6 wants, and quotes
-nothing of the peer. The four variants become one. Tests that pin `Err(IllegalParameter)` today, and
-would pass if another check fired first, would pin the rule.
-
-Enforceable: by the type, since an error without a rule could not be made.
-
-Bench: N/A
-
 ## TLS-075 - The state of a handshake is spread over options that the state enum implies
 
 *From `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
@@ -290,7 +268,7 @@ The rules in `brokkr.toml` depend on spelling and on which paths they cover.
 | `tls-codepoint-owner` | The table in `codec/primitives.rs` used by `SupportedCipherSuite::offer_name` | The rule omits the codec and looks for numeric constructor arguments. |
 | `tls-engine-no-expect-set` | The length checks in `crypto/schedule.rs` | The rule checks only `conn/` and requires the word "set". |
 
-Where a type can do it (finding TLS-069), it is the better tool, since none of these
+Where a type can do it, as `ProtocolFault` does for the reason of a refusal, it is the better tool, since none of these
 patterns could be written so that the next variation is caught.
 
 Bench: N/A
@@ -426,5 +404,16 @@ Bench: N/A
   search is in `search.rs`.
 
 Move: say what the code does in both.
+
+Bench: N/A
+
+## TLS-122 - The reader of public keys does not say which rule a key breaks
+
+`PublicKeyError::Malformed` of straumr-crypto (`keys/public.rs`) is a unit variant and stands for several rules: in
+RSASSA-PSS parameters a salt length that spells its default out and a trailer field other than 1, and in an X25519 key
+the wrong length. So `x509::Fault` of straumr-tls can only say `PublicKey` or `PssParameters`, while every other
+malformed X.509 structure is told by its exact rule. Any peer or file with such a key meets it.
+
+Move: a closed enum of rules in the variant, as `x509::Fault` is, which straumr-tls hands on.
 
 Bench: N/A

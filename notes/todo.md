@@ -171,9 +171,6 @@ code of their own, which is not listed here.
   later route is tried only if the proxy never sent a byte, and `docs/proxy-discovery.md` says so ("Failover between
   routes"), so this changes the contract.
   Bench: PARTLY - `brokkr bench proxy-down --silence reply` is the plain case.
-- **A sweep for a target without 64-bit atomics**, run by hand. `crates/straumr-http-core/src/body.rs` has a counter
-  under `cfg(not(target_has_atomic = "64"))` that no sweep in `brokkr.toml` and no CI run compiles.
-  Bench: N/A
 - **A setting for the time that revocation may take on a system's own verifier.** On Windows it is five seconds,
   `REVOCATION_MILLIS` in `crates/straumr-tls/src/system/`, for `CertGetCertificateChain`, which cannot be interrupted.
   A caller with a shorter handshake limit cannot lower it, and one behind a slow proxy cannot raise it. macOS has no

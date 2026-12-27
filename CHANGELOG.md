@@ -6,6 +6,31 @@ breaking: raise the requirements on all straumr crates together.
 
 ## Unreleased
 
+- **straumr-http-core**: A limit that a peer went over says which and how much it allows.
+  **Breaking changes** for error matching: `PeerError::OverLimit` with an `OverLimit` (`limit`, `max`,
+  `status`, `message`) replaces `StartLineTooLong`, `HeadersTooLarge`, `TooManyHeaders`, `FieldLineTooLong`,
+  `ChunkLineTooLong`, `ChunkExtensionsTooLarge`, `BodyTooLarge` and `TooManyInterim`. `HeadersTooLarge`
+  stood for a head, its fields, trailers and informational heads alike. `PeerError::limit` gives the
+  `LimitKind`. `h2::conn::Rejection::OverLimit` holds an `OverLimit` too, also in place of `HeadersTooLarge` and
+  `TooManyInterim`. `parse_request_head` and `parse_response_head` return a `ParseError`, which tells
+  a slice with too few places (`FewSlots`) from a fault of the peer.
+- **straumr-http-core**: **Breaking changes**: the setters of `h2::conn::Config` that have a range begin with `try_` and
+  return an `InvalidLimit`, where they changed the value in silence, such as `try_stream_window` and
+  `try_max_header_list_size`. No setting can be so low any more that no request or no answer could ever
+  pass. `InvalidLimit` has a `Setting` and numbers in `u64`, and `Setting::bounds` has the ranges.
+- **straumr-http-core**: `Limits::for_head` makes the limits for one byte budget over a whole head.
+  **Breaking changes**: `max_head_bytes` holds for the head of a response as well. The limits on trailers, chunk
+  framing and informational heads that are not set go down with that of the head, and no longer up with
+  it. `UpgradeHeadScan` starts over if the buffer is shorter than before, and a budget of any size is taken as it is.
+- **straumr-server**: **Breaking changes**: the setters of `Http2` that have a range begin with `try_` and return an
+  `InvalidLimit`. `BodyError::OverLimit` and `FailureCause::OverLimit` are for a client that went over
+  one of the `Limits`, which was `Malformed`. The process-wide diagnostics count it as `ServerCause::Limit`.
+- **straumr-http**: **Breaking changes**: `ClientLimits::h2_streams` is a `u32`, and a
+  `h2_response_header_list_size` over 16 MiB is refused where it was lowered in silence.
+- **straumr-proxy**: A head budget below 16 KiB also lowers the limits on the trailers and chunk
+  framing of a `407`.
+- **straumr-ws**: A head with too many fields is told with the setting and its number.
+
 - **straumr-tls**: A server, `peek_client_hello` and `ClientHelloPeeker` refuse a `server_name` with an
   empty host name, an entry that is cut off or two names of one type. They took the first name and
   did not read on, and an empty one was `Some("")`.
@@ -24,9 +49,16 @@ breaking: raise the requirements on all straumr crates together.
   `QuietLimit`, `PlaintextBufferFull` and `TooManyRecords`. It is also what a ClientHello, a list of
   extensions, what a client reads before it knows the version, a retry cookie, handshake messages such as a long certificate chain, or skipped early
   data past a limit give now, which were `Decode`, `IllegalParameter`, `RecordOverflow`,
-  `BadRecordMac` or `UnexpectedMessage`. `RecordOverflow` is only a record of the peer that is too long.
+  `BadRecordMac` or `UnexpectedMessage`.
   One of our own that cannot be built is `Error::Internal`, which the ureq connector treats as a local
   failure. Wire alerts are unchanged.
+
+- **straumr-tls**: A peer that breaks a rule of TLS is told apart by that rule, such as "the key share of the
+  ServerHello is for a group without a share in the last ClientHello". **Breaking change** for error matching: `Error::Protocol` holds a
+  `ProtocolFault` and replaces `Decode`, `IllegalParameter`, `UnexpectedMessage`, `HandshakeFailure`, `RecordOverflow`,
+  `PeerMisbehaved`, `MissingExtension` and `UnsupportedExtension`. `ProtocolFault::alert` has the alert that they stood
+  for. `Error::UnsupportedVersion` holds a `VersionFault`, which says why there is no version to speak.
+  `tls::ExtensionType` is public. What is refused, and which alert is sent, is unchanged.
 
 - **straumr-tls**: A malformed certificate, request, CRL, OCSP response or list of SCTs is told by the rule
   that it breaks. **Breaking change** for error matching: `x509::Error::Malformed` holds an `x509::Fault`,
@@ -157,6 +189,25 @@ breaking: raise the requirements on all straumr crates together.
   `AnyPrivateKey` (`to_pkcs8_pem`, `to_pkcs8_der_encrypted`, `to_pkcs8_pem_encrypted`),
   `mldsa::PrivateKey::from_pkcs8_pem`, and in `der` `pem_encode_secret`, `pem_decode_secret` and
   `base64_decode_secret` for secrets in formats of your own.
+- **straumr-crypto**, **straumr-tls** and **straumr-server**: One reader finds the blocks of a PEM text for
+  all that read one, `der::pem_blocks`. A block begins at the start of a line, which can be
+  indented, or right behind another one, as in files joined without a line end. **Breaking changes**: a
+  block behind a comment sign or other text in its line is not read any more, and where a second
+  key or certificate may be hidden by a damaged boundary the text is refused. `der::Error::Pem` holds a
+  `der::PemError`, which tells a sound block of another kind (`OtherLabel`, with its label if that is known), more than one,
+  a damaged boundary, headers and bad Base64 apart, where all were a "malformed PEM document". The labels are in
+  `der::PemLabel`, and `pem_encode` panics for one that could not be read again.
+- **straumr-crypto**: `AnyPrivateKey::from_pem` reads whatever private key is in a PEM text, also SEC 1 and
+  PKCS#1. **Breaking changes**: it replaces `from_pkcs8_pem`, and `Pkcs8ReadOptions` is now
+  `PrivateKeyReadOptions`. `Ps256Signer::from_pem` finds a PKCS#1 key behind a comment too, and refuses a text with two
+  private keys.
+- **straumr-tls**: `RootCertStore::add_all_pem` adds every certificate of a PEM text, such as the CAs of an
+  organisation, and reports what it left out and why. **Breaking change**: `SkipReason::Pem` with a `PemError`
+  replaces `UnterminatedPem`, `UnsupportedLabel` and `MalformedPem`. A certificate request in a file of
+  roots is passed over like a key.
+- **straumr-server**: `tls::Identity::from_pem` refuses a chain with a certificate that it would have
+  left out, such as a `TRUSTED CERTIFICATE`. Its error has a `PemError` as the source for the
+  PEM of a certificate.
 - **straumr-tls**: Certificates, requests, CRLs and OCSP responses can be signed with a random source
   of your own. Prepare them for `CertSigner::algorithm` and sign with `CertSigner::sign_with_rng`.
   `Certificate::prepare_general` and `prepare_from_csr` prepare what `issue_general` and
@@ -216,6 +267,14 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-http**, **straumr-server**, **straumr-ws** and **straumr-tls**: A panic of your code that they stop, as in
   the destructor of a body's reader or in a waker, no longer ends the process or a connection of
   others if what it was thrown with panics as well when it is dropped.
+- **straumr-http**: A panic of the application's in a request stays with that request. A body's reader
+  that panics fails it with `ErrorKind::RequestBody`, where the connection ended for all others on it too. A
+  waker that panics ends no connection, whether its task waits for the head of a response, a place on a
+  connection or somebody else's dial. What a `Body::reader` returns or panics with once nobody waits for
+  it, and an `Interrupted` of a connector, can panic when it is dropped.
+- **All crates**: A thread of ours that nobody waits for no longer ends the process if it
+  panicked with something that panics when it is dropped, as a handler on the blocking server can.
+  **Breaking change** in **straumr-diagnostics**: `NamedThread::spawn` returns a `ThreadHandle`.
 - **straumr-http**: After a panic with the pool of a client locked, later requests of that client no
   longer all fail. The connection whose own task has panicked is over, as before.
 - **straumr-ws**: A client reads response heads of 64 KiB in an opening, in place of 16 KiB, so a
@@ -888,6 +947,13 @@ breaking: raise the requirements on all straumr crates together.
   socket that you give to `runtime::serve_connection`. **Breaking change**: on the Unix
   listeners of `web::runtime`, `Stream::downcast` finds that type and not Tokio's `UnixStream`,
   which `into_inner` gives.
+- **straumr-time**, **straumr-http** and **straumr-ws**: The same goes for the connector
+  `straumr_http::Unix`, on both drivers and under `straumr_ws` as well. An upload to a server that has
+  shut down reading without an answer fails as `ErrorKind::Transport`, where it waited until a
+  timeout. For a WebSocket,
+  TLS or a connector over a Unix socket of your own, put that first into `straumr_time::UnixStream` on
+  Tokio, with the features `socket` and `tokio`, or into `straumr_http::socket::AsyncIoUnixStream` on
+  async-io. The first is also `straumr_ws::tokio::UnixStream` and `web::runtime::UnixStream`.
 - **straumr-http**: `IdlePool::max_per_host` closes the excess as soon as connections
   become idle, except while a request waits that could use one, and a connection past
   `IdlePool::timeout` is never used again. An HTTP/2 connection whose server takes no
@@ -1021,8 +1087,7 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-http-core** and **straumr-http**: A TRACE is refused if it has any field whose
   name says that it carries credentials, such as `x-api-key`, or one marked sensitive. It
   was `authorization`, `proxy-authorization` and `cookie` alone. **Breaking change**:
-  `fields::trace_credential` also takes whether the field is marked sensitive. Added
-  `LimitKind::bounds`.
+  `fields::trace_credential` also takes whether the field is marked sensitive.
 - **straumr-http**: `ClientLimits::request_fields` defaults to 1024 in place of 2048, which
   `request_field_bytes` never let a request reach. A zstd window over 16 MiB is
   `LimitKind::DecoderWindow` and content that needs a dictionary is
@@ -1120,7 +1185,7 @@ breaking: raise the requirements on all straumr crates together.
   where a wrong length failed only when building or signing.
 - **straumr-tls**: Alerts follow the RFCs more closely. A TLS 1.2 server that picks a suite
   that was not offered, a ServerHello with compression and a record of another version after
-  the negotiation are `IllegalParameter`, and an empty ALPN name is `Decode`. A server ignores
+  the negotiation are `illegal_parameter`, and an empty ALPN name is `decode_error`. A server ignores
   a `status_request` of a type it does not know, which ended the handshake. An ECDSA signature
   with a number too long for its curve is `ec::Error::Verification` and not `Malformed`.
 - **straumr-tls**: Every complete handshake message counts towards the limit of messages
@@ -1165,7 +1230,7 @@ breaking: raise the requirements on all straumr crates together.
   `primes` are not all of them, and `x509::oid` has the identifiers of CRLs.
 - **straumr-tls**: A ClientHello may take 64 KiB with its handshake header, for every server
   and for `peek_client_hello` and `ClientHelloPeeker`. One that declares more is refused with
-  `Error::Decode` as soon as its header is there. A server for one version took more, and
+  `decode_error` as soon as its header is there. A server for one version took more, and
   the peekers asked for more without end. Neither record headers nor what follows a complete
   hello count. A server keeps no records of a hello that is not complete, also one for both
   versions. The buffer that you peek into can approach 407 KiB before there is an answer, since a
@@ -1259,8 +1324,7 @@ breaking: raise the requirements on all straumr crates together.
   `BoxedRsaPrivateKey::from_pkcs8_der_encrypted_with_policy`, for RSA keys outside the
   default limits.
 - **straumr-http-core**: `h2::conn::Config` has a getter for every setting, such as
-  `get_max_header_block`, which gives the value in effect. `max_header_list_size` is capped
-  at 16 MiB, the most that the parser behind it takes. `Debug` of `Authority`,
+  `get_max_header_block`, which gives the value in effect. `Debug` of `Authority`,
   `OwnedAuthority`, `HostPort`, `Host` and `Origin` shows no host.
 - **straumr-http**: A `TlsPolicy` whose configured roots could not be loaded tries again with
   the next connection. It kept the first error for good. **Breaking change**: the feature

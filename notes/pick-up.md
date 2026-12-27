@@ -53,12 +53,10 @@ have been reviewed, and 60abfb9, the one reader of certificates, CRLs and OCSP r
 
 Scouted, so an implementer can start from the report. Those in one line belong together:
 
-1. TLS-069: the rest of the TLS error work. The design is in `TLS-069-design.md`.
-2. SHR-024, EDGE-022 (with SHR-043): which secrets are wiped, and what the documentation promises.
-3. SHR-028: the reading of PEM. Of its report the part on CRY-088 is done.
-4. CRY-033: the registry of signature algorithms.
+1. SHR-024, EDGE-022 (with SHR-043): which secrets are wiped, and what the documentation promises.
+2. CRY-033: the registry of signature algorithms.
 
-Not scouted, and picked as the next ones worth it: HTTP-004, SHR-005, SHR-006, TOOL-046.
+Not scouted, and picked as the next ones worth it: SHR-005, SHR-006, TOOL-046.
 
 A small one that can go along with anything near it: TOOL-048.
 

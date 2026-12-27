@@ -59,8 +59,10 @@ Bench: NONE - needs Windows and macOS, and a root on which the two parsers disag
 of its list locked (`with_inner` around `notify` in its `intrusive.rs`, 5.4.2), and `register`
 drops a replaced waker there. An executor that polls right inside `wake` locks up even if the
 poll gets its message, since dropping the listener takes that lock. A waker that panics there
-also leaves the count of notified listeners wrong. Tasks of a caller wait on such an event in: straumr-http, for the head of a response
-(`session.rs`) and the gate of a dial (`client/pool.rs`); straumr-server, for a synchronous handler under `App::call` and for
+also leaves the count of notified listeners wrong, but not one that is wrapped by `quietly` or `QuietWaker` of
+`straumr_base::panics`. A payload of such a panic that owns a listener of the same event locks up all the same as
+it is dropped. Tasks of a caller wait on such an event in: straumr-http, for the gate of a dial
+(`client/pool.rs`), wrapped; straumr-server, for a synchronous handler under `App::call` and for
 `Reply::into_reader` (`web/sync.rs`), and for the `Body` of a request that was moved to another
 executor (`web/body.rs`, `web/blocking.rs`); straumr-proxy, for logins and shared lookups (`logins.rs`,
 `work.rs`). Tokio's scheduler and `block_on` never poll inside `wake`, so it takes another
@@ -71,7 +73,7 @@ its list before any wake, also where a listener that is dropped passes its notif
 require that version in the manifests of straumr-http, straumr-server and straumr-proxy, for
 `Cargo.lock` binds nobody else. From reading.
 
-Bench: PARTLY - `brokkr bench http-callers --driver tokio,tokio-current --protocol h1,h2 --idle 64` (wall) for the head of a response, and `brokkr bench server-reply --driver tokio,tokio-multi --handler sync` (server_cpu_us_per_request) for synchronous handlers: what a new version costs. The lock-up needs an executor that polls inside `wake`, which no bench has.
+Bench: PARTLY - `brokkr bench server-reply --driver tokio,tokio-multi --handler sync` (server_cpu_us_per_request) for synchronous handlers: what a new version costs. The lock-up needs an executor that polls inside `wake`, which no bench has.
 
 ## STR-800 - The wake for the async-io reactor on Windows can go one day
 
