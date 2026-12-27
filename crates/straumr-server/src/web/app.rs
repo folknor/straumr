@@ -3,8 +3,16 @@ use super::{
     routes::{Chain, Handler, Layers},
     sync,
 };
-use crate::{BodyLimit, OwnedRequestHead, Response, UsageError, router::is_path};
-use std::{borrow::Cow, future::Future, pin::Pin, sync::Arc};
+use crate::{
+    BodyError, BodyLimit, OwnedRequestHead, Response, UsageError, exchange::UploadState,
+    router::is_path,
+};
+use std::{
+    borrow::Cow,
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Weak},
+};
 use straumr_http_core::TargetForm;
 
 pub(super) type Task<T> = Pin<Box<dyn Future<Output = T> + Send>>;
@@ -16,14 +24,49 @@ enum Miss {
     Path,
 }
 impl Miss {
-    fn reply(&self) -> Reply {
+    fn reply(self) -> Reply {
         match self {
-            Self::Answer(response) => (**response).clone().into(),
+            Self::Answer(response) => (*response).into(),
             Self::Path => {
                 let told = "App::rewrite_path has made a path that no request can have";
                 std::io::Error::new(std::io::ErrorKind::InvalidInput, told).into()
             }
         }
+    }
+}
+/// What is behind the last layer.
+enum Endpoint {
+    Route {
+        handler: Handler,
+        any_coding: bool,
+    },
+    Miss(Miss),
+    /// The first body over the limit puts this in the place of the route, for good. So
+    /// whatever a layer passes on after that, neither the handler nor the check of the
+    /// content coding sees it.
+    TooLarge(Weak<UploadState>),
+}
+impl Endpoint {
+    /// The coding is judged here and not where the route is found, by the request as the
+    /// layers have left it: one of them can have decoded the body, and those that ask who
+    /// the client is come first. Nothing was read for it, and no place or worker taken.
+    fn call(self, req: Request, leave: sync::Leave, offload: &sync::Offload) -> Task<Reply> {
+        let reply = match self {
+            Self::Route {
+                handler,
+                any_coding,
+            } => {
+                let taken = any_coding || req.body.is_empty() || !super::is_coded(&req.head.view());
+                if taken {
+                    return handler(req, leave, offload);
+                }
+                BodyError::UnsupportedCoding.into()
+            }
+            Self::Miss(miss) => miss.reply(),
+            Self::TooLarge(upload) => Reply::too_large(upload),
+        };
+        drop(req);
+        Box::pin(async move { reply })
     }
 }
 /// The remainder of the middleware chain: the layers of the app, those of each set
@@ -34,7 +77,7 @@ impl Miss {
 /// the last of the app has run, and what one of a set or the route has until this is gone.
 pub struct Next {
     layers: Chain,
-    handler: Handler,
+    endpoint: Endpoint,
     /// Of the route that was found, for every body on its way there.
     limit: Option<BodyLimit>,
     /// Where the rest of the chain may block. It belongs to the chain and not
@@ -70,11 +113,7 @@ impl Next {
             // upload we refused, and whatever they pass on instead, the
             // handler is out of reach.
             req.body.refuse();
-            let refused = Arc::downgrade(&upload);
-            self.handler = Arc::new(move |_, _, _: &sync::Offload| {
-                let refused = std::sync::Weak::clone(&refused);
-                Box::pin(async move { Reply::too_large(refused) })
-            });
+            self.endpoint = Endpoint::TooLarge(Arc::downgrade(&upload));
         }
         // A layer may have chosen other threads, or replaced the request with
         // one that has none.
@@ -88,7 +127,7 @@ impl Next {
                 (layer(req, self), offload)
             }
             None => {
-                let task = (self.handler)(req, self.leave, &self.offload);
+                let task = self.endpoint.call(req, self.leave, &self.offload);
                 (task, self.offload)
             }
         };
@@ -143,11 +182,14 @@ impl App {
     /// first one registered runs first, which is the outermost.
     ///
     /// The layers of the app also see the requests that no route gets: those with an
-    /// unknown path (404), without a route for their method (405), with a
-    /// `content-encoding` (415) or an unknown expectation (417). So this is the place for a
-    /// log, for metrics, or for a check that is to come before all of these answers. For
-    /// some of the routes alone there are [`Routes::layer`] and [`Route::layer`], which
-    /// see none of them.
+    /// unknown path (404), without a route for their method (405) or with an unknown
+    /// expectation (417). So this is the place for a log, for metrics, or for a check that is
+    /// to come before all of these answers. For some of the routes alone there are
+    /// [`Routes::layer`] and [`Route::layer`], which see none of them.
+    ///
+    /// Two answers stand in for the handler of a route, so the layers of that see them as
+    /// well: the 413 to a body over its [limit](Self::route), and the 415 to content in a
+    /// coding, see [`Route::any_content_coding`].
     ///
     /// What the server answers without the app meets no layer. If a log or a metric is to
     /// be complete, take these from the [`ListenerEvent`](crate::ListenerEvent)s:
@@ -270,8 +312,8 @@ impl App {
     /// a request gets. The one that this returns takes layers of its own.
     ///
     /// Neither the handler nor a layer on the way to it gets more than `limit`
-    /// decoded bytes of a body. That holds for one that a layer has put in the
-    /// place of the client's as well. It counts from the first byte, so what a
+    /// bytes of a body, not counting its chunked framing. That holds for one that a
+    /// layer has put in the place of the client's as well. It counts from the first byte, so what a
     /// layer or another app has read counts too. One that is known to be longer is
     /// taken away before the next layer runs, and a 413 stands in for the handler.
     /// The layers see that, and may answer otherwise.
@@ -280,6 +322,9 @@ impl App {
     /// in a request made for that, takes its limits along, so the narrowest of
     /// all its routes applies. Bytes that were read and put into a new
     /// [`Body`](super::Body) are a new one.
+    ///
+    /// Content in a coding, such as gzip, is answered with 415 in place of the handler,
+    /// unless the route has [`Route::any_content_coding`].
     ///
     /// A body knows the length that it came with. The `content-length` that a
     /// handler finds in the head may be that of another one, after a layer or in a
@@ -393,25 +438,20 @@ impl App {
                 Err(task) => task.await,
             };
         }
-        let (handler, limit, layers): (Handler, _, _) =
-            match refusal.map_or_else(|| self.dispatch(&mut req), Err) {
-                Ok((handler, limit, layers)) => (handler, Some(limit), Some(layers)),
-                Err(miss) => {
-                    // A nested call may still carry the outer route's captures.
-                    req.params = Params::default();
-                    // Logging and request taps also see misses. No layer may
-                    // demand an upload we refused at its head.
-                    req.body.refuse();
-                    let miss = move |_, _, _: &sync::Offload| -> Task<Reply> {
-                        let reply = miss.reply();
-                        Box::pin(async move { reply })
-                    };
-                    (Arc::new(miss), None, None)
-                }
-            };
+        let (endpoint, limit, layers) = match refusal.map_or_else(|| self.dispatch(&mut req), Err) {
+            Ok((endpoint, limit, layers)) => (endpoint, Some(limit), Some(layers)),
+            Err(miss) => {
+                // A nested call may still carry the outer route's captures.
+                req.params = Params::default();
+                // Logging and request taps also see misses. No layer may
+                // demand an upload we refused at its head.
+                req.body.refuse();
+                (Endpoint::Miss(miss), None, None)
+            }
+        };
         let next = Next {
             layers: Chain::new(self.routes.layers.clone(), layers),
-            handler,
+            endpoint,
             limit,
             leave,
             #[cfg(feature = "tokio")]
@@ -444,21 +484,21 @@ impl App {
         }
         reply
     }
-    fn dispatch(&self, req: &mut Request) -> Result<(Handler, BodyLimit, Layers), Miss> {
+    fn dispatch(&self, req: &mut Request) -> Result<(Endpoint, BodyLimit, Layers), Miss> {
         let head = req.head.view();
-        let answer = |response| Miss::Answer(Box::new(response));
-        if head.header("content-encoding").is_some() {
-            return Err(answer(Response::new(
-                crate::FinalStatus::UNSUPPORTED_MEDIA_TYPE,
-            )));
-        }
-        let matched = self.routes.table.resolve(&head).map_err(answer)?;
+        let matched = self.routes.table.resolve(&head);
+        let matched = matched.map_err(|response| Miss::Answer(Box::new(response)))?;
         let Route {
             limit,
             layers,
             handler,
+            any_coding,
         } = matched.value;
         req.params = Params::from_captures(matched.params);
-        Ok((Arc::clone(handler), *limit, layers.clone()))
+        let endpoint = Endpoint::Route {
+            handler: Arc::clone(handler),
+            any_coding: *any_coding,
+        };
+        Ok((endpoint, *limit, layers.clone()))
     }
 }

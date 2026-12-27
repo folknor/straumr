@@ -88,6 +88,7 @@ pub struct Route {
     pub(super) limit: BodyLimit,
     pub(super) layers: Layers,
     pub(super) handler: Handler,
+    pub(super) any_coding: bool,
 }
 impl Route {
     pub(super) fn new(limit: BodyLimit, handler: Handler) -> Self {
@@ -95,7 +96,57 @@ impl Route {
             limit,
             layers: Layers::default(),
             handler,
+            any_coding: false,
         }
+    }
+    /// Let the handler have content in any coding, such as gzip, for one that stores the
+    /// bytes or passes them on as they are, or decodes them itself. The `content-encoding`
+    /// of the head says what they are.
+    ///
+    /// Without this it never sees such content, and need not look at that header. The server
+    /// decodes nothing, so a [`BodyError::UnsupportedCoding`](crate::BodyError::UnsupportedCoding)
+    /// stands in for the handler, a 415 with `accept-encoding: identity`. The coding
+    /// `identity` means none, and a body that is known to be empty from the start is taken
+    /// in any. One of unknown length is not, and neither is one that a layer has read.
+    ///
+    /// With this, `Request::json`, `Request::form`, `Request::multipart` and the like still
+    /// refuse such content, since they would take the encoded bytes for the content.
+    ///
+    /// ```
+    /// use straumr_server::{BodyError, BodyLimit, FinalStatus, Method, web::{App, Request}};
+    ///
+    /// let mut app = App::default();
+    /// let store = |req: Request| {
+    ///     let _codings: Vec<_> = req
+    ///         .head
+    ///         .view()
+    ///         .header_list("content-encoding")
+    ///         .map(<[u8]>::to_vec)
+    ///         .collect();
+    ///     let _bytes = req.body.blocking().collect(BodyLimit(1024))?;
+    ///     Ok::<_, BodyError>(FinalStatus::CREATED)
+    /// };
+    /// app.blocking_route(Method::PUT, "/plain", BodyLimit(1024), store);
+    /// app.blocking_route(Method::PUT, "/any", BodyLimit(1024), store).any_content_coding();
+    /// for (path, status) in [("/plain", 415), ("/any", 201)] {
+    ///     let request = Request::build(Method::PUT, path)
+    ///         .header("host", "localhost")
+    ///         .header("content-encoding", "gzip")
+    ///         .body(&b"\x1f\x8b"[..])?;
+    ///     assert_eq!(app.call_blocking(request).response().status(), status);
+    /// }
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    ///
+    /// What counts is the request that the last layer passes on, so a layer can decode the
+    /// content for the handler. The head has to describe the new body then, with the codings
+    /// that are left, if any. The limit of the route holds for what the layer reads and again
+    /// for the new body, but not for what is made in between: the layer has to bound its
+    /// output while it makes it. An app
+    /// that is given the request with [`App::call`](super::App::call) goes by its own routes.
+    pub fn any_content_coding(&mut self) -> &mut Self {
+        self.any_coding = true;
+        self
     }
     /// Add a layer around this route alone, see [`App::layer`](super::App::layer).
     pub fn layer<F>(

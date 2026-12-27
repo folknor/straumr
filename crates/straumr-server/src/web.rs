@@ -165,6 +165,12 @@ fn query<T: serde::de::DeserializeOwned>(
     serde_urlencoded::from_str(head.view().query().unwrap_or(""))
         .map_err(|_| crate::ContentError::other(crate::Format::Query))
 }
+/// Whether the content that this head describes is in a coding, known here or not. `identity`
+/// is none, and neither is an empty field.
+fn is_coded(head: &crate::RequestHead<'_>) -> bool {
+    head.header_list("content-encoding")
+        .any(|coding| !coding.eq_ignore_ascii_case(b"identity"))
+}
 impl std::fmt::Debug for Request {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Request")
@@ -225,7 +231,11 @@ impl Request {
     /// [`BodyError::UnsupportedType`](crate::BodyError::UnsupportedType), a 415, and the
     /// body stays as it was. These types are none of those that a page can have a browser
     /// send to another origin without a preflight, as `text/plain` and the types of forms
-    /// are. For senders that get the type wrong there is [`Body::json_any_type`].
+    /// are. For senders that get the type wrong there is
+    /// [`json_any_type`](Self::json_any_type). Content in a coding, such as gzip, is a
+    /// [`BodyError::UnsupportedCoding`](crate::BodyError::UnsupportedCoding), and the body stays
+    /// as it was as well. This looks at the coding also if the body is empty, which a route
+    /// takes without [`Route::any_content_coding`].
     ///
     /// Content that is no JSON, or none for a `T`, is a
     /// [`BodyError::Content`](crate::BodyError::Content), which says [which of the
@@ -233,7 +243,8 @@ impl Request {
     /// fails or is cancelled, and [`body`](Self::body) then says that it is
     /// [`Unavailable`](crate::BodyError::Unavailable). The rest of the request stays. So
     /// a layer can pass on what it has read in [`values`](Self::values), and only its own
-    /// cap has bounded that.
+    /// cap has bounded that. What the parser said may quote the client. To see it, parse what
+    /// [`Body::collect`] gives.
     ///
     /// ```
     /// use straumr_server::{BodyError, BodyLimit, FinalStatus, Method, web::{App, Request}};
@@ -258,7 +269,7 @@ impl Request {
         cap: crate::BodyLimit,
     ) -> Result<T, crate::BodyError> {
         let body = self.declared(crate::Format::Json)?;
-        body.json_any_type(cap).await
+        Ok(crate::ContentError::read_json(&body.collect(cap).await?)?)
     }
     /// [`json`](Self::json) for a synchronous handler.
     #[cfg(feature = "json")]
@@ -266,8 +277,28 @@ impl Request {
         &mut self,
         cap: crate::BodyLimit,
     ) -> Result<T, crate::BodyError> {
-        let body = self.declared(crate::Format::Json)?;
-        body.blocking().json_any_type(cap)
+        let body = self.declared(crate::Format::Json)?.blocking();
+        Ok(crate::ContentError::read_json(&body.collect(cap)?)?)
+    }
+    /// [`json`](Self::json) whatever the request says of its type, for senders that are known
+    /// to leave it out or to call it `text/plain`. A page can have a browser send such
+    /// a request to another origin without a preflight.
+    #[cfg(feature = "json")]
+    pub async fn json_any_type<T: serde::de::DeserializeOwned>(
+        &mut self,
+        cap: crate::BodyLimit,
+    ) -> Result<T, crate::BodyError> {
+        let body = self.of_any_type()?;
+        Ok(crate::ContentError::read_json(&body.collect(cap).await?)?)
+    }
+    /// [`json_any_type`](Self::json_any_type) for a synchronous handler.
+    #[cfg(feature = "json")]
+    pub fn json_any_type_blocking<T: serde::de::DeserializeOwned>(
+        &mut self,
+        cap: crate::BodyLimit,
+    ) -> Result<T, crate::BodyError> {
+        let body = self.of_any_type()?.blocking();
+        Ok(crate::ContentError::read_json(&body.collect(cap)?)?)
     }
     /// Read the body as a form in the encoding of a query, up to the limit of the route
     /// and this cap.
@@ -277,7 +308,10 @@ impl Request {
     /// [`BodyError::UnsupportedType`](crate::BodyError::UnsupportedType), a 415, and the
     /// body stays as it was. The type says nothing of where the form comes from: it is one
     /// of those that a page can have a browser send to another origin without a preflight.
-    /// For senders that get the type wrong there is [`Body::form_any_type`].
+    /// For senders that get the type wrong there is [`form_any_type`](Self::form_any_type).
+    /// Content in a coding, such as gzip, is a
+    /// [`BodyError::UnsupportedCoding`](crate::BodyError::UnsupportedCoding), and the body
+    /// stays as it was as well, also if it is empty.
     ///
     /// A form that is none for a `T` is a
     /// [`BodyError::Content`](crate::BodyError::Content). This takes the body, also if it
@@ -289,7 +323,7 @@ impl Request {
         cap: crate::BodyLimit,
     ) -> Result<T, crate::BodyError> {
         let body = self.declared(crate::Format::Form)?;
-        body.form_any_type(cap).await
+        Ok(crate::ContentError::read_form(&body.collect(cap).await?)?)
     }
     /// [`form`](Self::form) for a synchronous handler.
     #[cfg(feature = "form")]
@@ -297,13 +331,38 @@ impl Request {
         &mut self,
         cap: crate::BodyLimit,
     ) -> Result<T, crate::BodyError> {
-        let body = self.declared(crate::Format::Form)?;
-        body.blocking().form_any_type(cap)
+        let body = self.declared(crate::Format::Form)?.blocking();
+        Ok(crate::ContentError::read_form(&body.collect(cap)?)?)
+    }
+    /// [`form`](Self::form) whatever the request says of its type.
+    #[cfg(feature = "form")]
+    pub async fn form_any_type<T: serde::de::DeserializeOwned>(
+        &mut self,
+        cap: crate::BodyLimit,
+    ) -> Result<T, crate::BodyError> {
+        let body = self.of_any_type()?;
+        Ok(crate::ContentError::read_form(&body.collect(cap).await?)?)
+    }
+    /// [`form_any_type`](Self::form_any_type) for a synchronous handler.
+    #[cfg(feature = "form")]
+    pub fn form_any_type_blocking<T: serde::de::DeserializeOwned>(
+        &mut self,
+        cap: crate::BodyLimit,
+    ) -> Result<T, crate::BodyError> {
+        let body = self.of_any_type()?.blocking();
+        Ok(crate::ContentError::read_form(&body.collect(cap)?)?)
     }
     /// The body, if the head says that it has this format.
     #[cfg(any(feature = "json", feature = "form"))]
     fn declared(&mut self, format: crate::Format) -> Result<Body, crate::BodyError> {
         media::declared(&self.head.view(), format)?;
+        Ok(self.body.take())
+    }
+    /// The body, if it is in no coding. A [`Body`] cannot say that of itself, so whatever
+    /// takes one for content is a method here.
+    #[cfg(any(feature = "json", feature = "form"))]
+    fn of_any_type(&mut self) -> Result<Body, crate::BodyError> {
+        media::uncoded(&self.head.view())?;
         Ok(self.body.take())
     }
 }

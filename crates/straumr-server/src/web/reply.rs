@@ -487,8 +487,8 @@ impl From<crate::RefusalStatus> for Reply {
 impl From<io::Error> for Reply {
     fn from(error: io::Error) -> Self {
         if let Some(body) = BodyError::of(&error) {
-            let status = body.status();
-            return Self::failed(status, error);
+            let response = unreadable(body);
+            return Self::failed(response, error);
         }
         let payload = error.get_ref();
         if let Some(none) = payload.and_then(|e| e.downcast_ref::<NoWorker>()) {
@@ -497,13 +497,24 @@ impl From<io::Error> for Reply {
         if let Some(none) = payload.and_then(|e| e.downcast_ref::<NoPlace>()) {
             return none.clone().into();
         }
-        Self::failed(crate::FinalStatus::INTERNAL_SERVER_ERROR, error)
+        let response = Response::new(crate::FinalStatus::INTERNAL_SERVER_ERROR);
+        Self::failed(response, error)
     }
 }
-/// Its [`status`](BodyError::status), with the error in [`Reply::error`].
+/// The answer to a body that a handler could not use. RFC 9110 section 12.5.3 has the header
+/// on a 415 for the coding, and on no other, so that the client can tell them apart.
+fn unreadable(error: &BodyError) -> Response {
+    let response = Response::new(error.status());
+    if matches!(error, BodyError::UnsupportedCoding) {
+        return response.header("accept-encoding", "identity");
+    }
+    response
+}
+/// Its [`status`](BodyError::status), with the error in [`Reply::error`]. A
+/// [`BodyError::UnsupportedCoding`] has `accept-encoding: identity` as well.
 impl From<BodyError> for Reply {
     fn from(error: BodyError) -> Self {
-        Self::failed(error.status(), error.into())
+        Self::failed(unreadable(&error), error.into())
     }
 }
 /// As a [`BodyError::Content`], also for a query or a path.
@@ -591,8 +602,8 @@ impl Reply {
     pub(super) fn some_trouble(&mut self) -> Option<&mut Trouble> {
         self.beside.as_mut().map(|beside| &mut beside.trouble)
     }
-    fn failed(status: crate::FinalStatus, error: io::Error) -> Self {
-        let mut reply = Self::from(Response::new(status));
+    fn failed(response: Response, error: io::Error) -> Self {
+        let mut reply = Self::from(response);
         reply.trouble().error = Some(error);
         reply
     }

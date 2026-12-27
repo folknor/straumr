@@ -32,6 +32,10 @@ pub enum BodyError {
     /// that of something else than the handler asked for. Nothing was read for that, so the
     /// handler can still ask for another format.
     UnsupportedType(Format),
+    /// The `content-encoding` of the request names a coding, such as gzip. This server decodes
+    /// none, so whoever took the bytes for the content would get it wrong. Nothing was read for
+    /// that. See `web::Route::any_content_coding`.
+    UnsupportedCoding,
     /// It is not what the handler asked for. JSON and forms are judged once
     /// all of it is there, and a multipart form as it comes. The error says whether it was
     /// [malformed](ContentError::is_malformed). A query or a path that is not what the
@@ -130,6 +134,10 @@ impl ContentError {
             }
         })
     }
+    #[cfg(feature = "form")]
+    pub(crate) fn read_form<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T, Self> {
+        serde_urlencoded::from_bytes(data).map_err(|_| Self::other(Format::Form))
+    }
     pub fn format(&self) -> Format {
         self.format
     }
@@ -197,7 +205,9 @@ impl BodyError {
             Self::Timeout(_) => FinalStatus::REQUEST_TIMEOUT,
             Self::TooLarge => FinalStatus::CONTENT_TOO_LARGE,
             Self::Malformed(error) => error.status(),
-            Self::UnsupportedType(_) => FinalStatus::UNSUPPORTED_MEDIA_TYPE,
+            Self::UnsupportedType(_) | Self::UnsupportedCoding => {
+                FinalStatus::UNSUPPORTED_MEDIA_TYPE
+            }
             Self::Content(_) | Self::Io(_) => FinalStatus::BAD_REQUEST,
             Self::NoThread(_) => NO_CAPACITY,
             Self::Unavailable | Self::Invariant => FinalStatus::INTERNAL_SERVER_ERROR,
@@ -209,9 +219,11 @@ impl BodyError {
     pub fn io_kind(&self) -> io::ErrorKind {
         match self {
             Self::Timeout(_) => io::ErrorKind::TimedOut,
-            Self::TooLarge | Self::Malformed(_) | Self::UnsupportedType(_) | Self::Content(_) => {
-                io::ErrorKind::InvalidData
-            }
+            Self::TooLarge
+            | Self::Malformed(_)
+            | Self::UnsupportedType(_)
+            | Self::UnsupportedCoding
+            | Self::Content(_) => io::ErrorKind::InvalidData,
             Self::Io(error) => lasting(error.kind()),
             Self::Unavailable => io::ErrorKind::UnexpectedEof,
             Self::NoThread(_) | Self::Invariant => io::ErrorKind::Other,
@@ -223,7 +235,9 @@ impl BodyError {
             Self::Timeout(_) => FailureCause::Timeout,
             Self::TooLarge => FailureCause::Limit,
             Self::Malformed(error) => FailureCause::Malformed(*error),
-            Self::UnsupportedType(_) | Self::Content(_) => FailureCause::Content,
+            Self::UnsupportedType(_) | Self::UnsupportedCoding | Self::Content(_) => {
+                FailureCause::Content
+            }
             Self::Io(error) => FailureCause::wire(error),
             Self::Unavailable => FailureCause::Application,
             Self::NoThread(_) | Self::Invariant => FailureCause::Internal,
@@ -248,6 +262,7 @@ impl fmt::Debug for BodyError {
             Self::UnsupportedType(format) => {
                 f.debug_tuple("UnsupportedType").field(format).finish()
             }
+            Self::UnsupportedCoding => f.write_str("UnsupportedCoding"),
             Self::Content(error) => f.debug_tuple("Content").field(error).finish(),
             Self::Io(error) => f.debug_tuple("Io").field(&shown(error)).finish(),
             Self::Unavailable => f.write_str("Unavailable"),
@@ -266,6 +281,9 @@ impl fmt::Display for BodyError {
             Self::UnsupportedType(_) => {
                 "the request does not declare its body as the type that the application takes"
             }
+            Self::UnsupportedCoding => {
+                "the request body is in a content coding, which the application does not take"
+            }
             Self::Content(_) => "the request does not have the content that the application takes",
             Self::Io(_) => "the request body was cut off before its end",
             Self::Unavailable => "the request body is not available any more",
@@ -283,6 +301,7 @@ impl Error for BodyError {
             Self::Timeout(_)
             | Self::TooLarge
             | Self::UnsupportedType(_)
+            | Self::UnsupportedCoding
             | Self::Unavailable
             | Self::Invariant => None,
         }

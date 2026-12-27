@@ -361,6 +361,11 @@ impl Body {
     pub(super) fn enter(&mut self, limit: BodyLimit) -> Result<(), TooLarge> {
         self.budget.restrict(limit, self.length)
     }
+    /// Whether there never was any content. One that was read is not empty, and neither is
+    /// one of unknown length, which may turn out to be.
+    pub(super) fn is_empty(&self) -> bool {
+        self.length == Some(0)
+    }
     /// Take the body away from whoever holds it, as if they had dropped it.
     pub(super) fn refuse(&mut self) {
         self.stop_waiting();
@@ -405,34 +410,6 @@ impl Body {
             data.extend_from_slice(&buf[..n]);
         }
     }
-    /// Read JSON whatever the request says of its type, for senders that are known
-    /// to leave it out or to call it `text/plain`. A page can have a browser send such
-    /// a request to another origin without a preflight.
-    /// [`Request::json`](super::Request::json) looks at the type.
-    ///
-    /// Content that is no JSON, or none for a `T`, is a
-    /// [`BodyError::Content`], which says [which of the
-    /// two](crate::ContentError::is_malformed). The connection stays, since all of it was read.
-    /// What the parser said may quote the client. To see it, parse what
-    /// [`collect`](Self::collect) gives.
-    #[cfg(feature = "json")]
-    pub async fn json_any_type<T: serde::de::DeserializeOwned>(
-        self,
-        cap: BodyLimit,
-    ) -> Result<T, BodyError> {
-        Ok(crate::ContentError::read_json(&self.collect(cap).await?)?)
-    }
-    /// Read a form in the encoding of a query, whatever the request says of its type.
-    /// [`Request::form`](super::Request::form) looks at that. Any other content is a
-    /// [`BodyError::Content`].
-    #[cfg(feature = "form")]
-    pub async fn form_any_type<T: serde::de::DeserializeOwned>(
-        self,
-        cap: BodyLimit,
-    ) -> Result<T, BodyError> {
-        serde_urlencoded::from_bytes(&self.collect(cap).await?)
-            .map_err(|_| crate::ContentError::other(crate::Format::Form).into())
-    }
 }
 
 /// A [`Body`] for synchronous code, from [`Body::blocking`].
@@ -446,22 +423,6 @@ impl BlockingBody {
     /// The whole body, up to the route limit and this cap.
     pub fn collect(self, cap: BodyLimit) -> Result<Vec<u8>, BodyError> {
         block_on(self.0.collect(cap))
-    }
-    /// See [`Body::json_any_type`].
-    #[cfg(feature = "json")]
-    pub fn json_any_type<T: serde::de::DeserializeOwned>(
-        self,
-        cap: BodyLimit,
-    ) -> Result<T, BodyError> {
-        block_on(self.0.json_any_type(cap))
-    }
-    /// See [`Body::form_any_type`].
-    #[cfg(feature = "form")]
-    pub fn form_any_type<T: serde::de::DeserializeOwned>(
-        self,
-        cap: BodyLimit,
-    ) -> Result<T, BodyError> {
-        block_on(self.0.form_any_type(cap))
     }
 }
 

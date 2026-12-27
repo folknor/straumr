@@ -343,11 +343,10 @@ fn a_body_is_read_as_what_the_head_says() {
 
         let mut req = request("text/plain");
         assert!(unsupported(json(&mut req).unwrap_err(), Format::Json));
-        let body = req.body;
         let fields = if blocking {
-            body.blocking().json_any_type::<Fields>(ALL)
+            req.json_any_type_blocking::<Fields>(ALL)
         } else {
-            block_on(body.json_any_type::<Fields>(ALL))
+            block_on(req.json_any_type::<Fields>(ALL))
         };
         assert_eq!(fields.unwrap()["x"], "3");
     }

@@ -125,9 +125,15 @@ fn main() -> io::Result<()> {
   a form: a small field is read whole with `Part::text` or `Part::collect` under a cap of
   its own, a large one piece by piece with `Part::data`, and one that is dropped is
   passed over. Synchronous handlers have the same with `_blocking` behind the name. For
-  senders that get the type wrong there are `Body::json_any_type` and
-  `Body::form_any_type`. `ContentError::is_malformed` tells content that breaks its format,
+  senders that get the type wrong there are `Request::json_any_type` and
+  `Request::form_any_type`. `ContentError::is_malformed` tells content that breaks its format,
   such as a missing brace, from content that is something else than was asked for.
+- **Uploads in a content coding:** The server decodes no request. Content that is
+  compressed, or in any other `content-encoding` than `identity`, is answered with 415 and
+  `accept-encoding: identity` in place of the handler, behind all layers. A layer can
+  decode it before that, if it bounds what comes out and passes on a head that fits. For a
+  handler that wants the bytes as they are, such as that of an object store, register the
+  route with `.any_content_coding()`. `Request::json` and its kin refuse them there too.
 - **Listeners:** Add as many listeners as needed with `tcp`, `tls`, `unix`, and
   `bind_unix`. They share admission and shutdown (`shutdown()` drains within
   `drain_timeout`; `abort()` stops immediately). `request.info.listener`

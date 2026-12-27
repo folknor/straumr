@@ -220,9 +220,10 @@ impl Request {
     ///
     /// The request has to declare it as `multipart/form-data`. Otherwise this is a
     /// [`BodyError::UnsupportedType`], a 415. Without a boundary that can be used it is a
-    /// [`BodyError::Content`]. Either way the body stays as it was. The type says nothing
-    /// of where the form comes from: it is one of those that a page can have a browser
-    /// send to another origin without a preflight.
+    /// [`BodyError::Content`], and in a coding, such as gzip, a
+    /// [`BodyError::UnsupportedCoding`], also if it is empty. In each case the body stays as
+    /// it was. The type says nothing of where the form comes from: it is one of those that a
+    /// page can have a browser send to another origin without a preflight.
     pub fn multipart(&mut self, limits: Limits) -> Result<Multipart, BodyError> {
         let marker = {
             let head = self.head.view();

@@ -1,16 +1,26 @@
 //! What a request says its body is.
-use super::headers::unique;
+use super::{headers::unique, is_coded};
 use crate::{BodyError, Format, RequestHead};
 use straumr_http_core::grammar::is_token;
+
+/// Nobody may take content in a coding for what it is before that.
+pub(super) fn uncoded(head: &RequestHead<'_>) -> Result<(), BodyError> {
+    if is_coded(head) {
+        return Err(BodyError::UnsupportedCoding);
+    }
+    Ok(())
+}
 
 /// The parameters of the `content-type`, if that names a type which `format` is read
 /// from. Anything else is a [`BodyError::UnsupportedType`]: another type, none, more
 /// than one field, or a field that is malformed anywhere or no UTF-8. Nobody then guesses which
-/// part of it was meant, as in `application/json; charset=utf-8, text/plain`.
+/// part of it was meant, as in `application/json; charset=utf-8, text/plain`. Content in a
+/// coding is refused for that first.
 pub(super) fn declared<'a>(
     head: &RequestHead<'a>,
     format: Format,
 ) -> Result<Vec<(&'a str, String)>, BodyError> {
+    uncoded(head)?;
     let field = unique(head, "content-type").ok().flatten();
     let parsed = field.and_then(|field| {
         let (essence, rest) = field.split_at(field.find(';').unwrap_or(field.len()));
