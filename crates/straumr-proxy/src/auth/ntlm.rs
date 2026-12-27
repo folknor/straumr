@@ -1,7 +1,7 @@
 //! NTLMv2 in Rust, for every platform, from the proxy's credentials. Never
 //! NTLMv1 or LM: a challenge that cannot be answered with v2 is refused.
 use crate::{
-    Credentials, Proxy,
+    Credentials, LoginToken, Proxy,
     auth::{Exchange, LoginError as Error, LoginPolicy, LoginProvider, LoginScheme, Proof},
 };
 use straumr_crypto::{
@@ -114,7 +114,19 @@ const AV_FLAGS: u16 = 6;
 const AV_TIMESTAMP: u16 = 7;
 
 fn utf16(text: &str) -> Zeroizing<Vec<u8>> {
-    Zeroizing::new(text.encode_utf16().flat_map(u16::to_le_bytes).collect())
+    utf16_of(text.len(), text.chars())
+}
+
+/// `len`: at least as many bytes as these take in UTF-8. No character takes more units
+/// than bytes, so the buffer never grows, which would leave a copy behind.
+fn utf16_of(len: usize, chars: impl Iterator<Item = char>) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(len * 2));
+    for c in chars {
+        for unit in c.encode_utf16(&mut [0; 2]) {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+    }
+    out
 }
 
 /// What the client keeps between its two messages.
@@ -148,11 +160,11 @@ impl Client {
         }
         let user = text(&login.user)?;
         let (domain, user) = crate::auth::windows_account(user);
-        let password = Zeroizing::new(text(&login.password)?.to_owned());
+        let password = text(&login.password)?;
         Ok(Self {
             entropy,
             clock,
-            key: Zeroizing::new(ntowf_v2(user, domain, &password)),
+            key: Zeroizing::new(ntowf_v2(user, domain, password)),
             user: utf16(user),
             domain: utf16(domain),
             negotiate: negotiate(),
@@ -169,12 +181,12 @@ impl Exchange for Client {
             Proof::None
         }
     }
-    fn step(&mut self, token: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
+    fn step(&mut self, token: Option<&[u8]>) -> Result<Option<LoginToken>> {
         if self.done {
             return Ok(None);
         }
         let Some(challenge) = token else {
-            return Ok(Some(self.negotiate.clone()));
+            return Ok(Some(self.negotiate.clone().into()));
         };
         let mut client = [0u8; 8];
         self.entropy
@@ -190,21 +202,20 @@ impl Exchange for Client {
 
 /// Windows maps one UTF-16 unit to one. A letter whose uppercase is longer, such as
 /// the German sharp s, stays as it is, or the proxy would compute another key.
-fn uppercase(user: &str) -> String {
-    let one = |c: char| {
-        let mut upper = c.to_uppercase();
-        match (upper.next(), upper.next()) {
-            (Some(u), None) if c.len_utf16() == 1 && u.len_utf16() == 1 => u,
-            _ => c,
-        }
-    };
-    user.chars().map(one).collect()
+fn uppercase(c: char) -> char {
+    let mut upper = c.to_uppercase();
+    match (upper.next(), upper.next()) {
+        (Some(u), None) if c.len_utf16() == 1 && u.len_utf16() == 1 => u,
+        _ => c,
+    }
 }
 
 /// NTOWFv2, MS-NLMP section 3.3.2.
 fn ntowf_v2(user: &str, domain: &str, password: &str) -> [u8; 16] {
     let nt = Zeroizing::new(Md4::digest(&utf16(password)));
-    let who = utf16(&format!("{}{domain}", uppercase(user)));
+    // One unit stays one, so the length of the user holds for the uppercase as well.
+    let account = user.chars().map(uppercase).chain(domain.chars());
+    let who = utf16_of(user.len() + domain.len(), account);
     hmac_md5(&*nt, &[&who])
 }
 
@@ -331,7 +342,7 @@ fn pairs(info: &[u8]) -> Result<Vec<(u16, &[u8])>> {
 }
 
 /// The AUTHENTICATE message, MS-NLMP sections 2.2.1.3 and 3.1.5.1.2.
-fn authenticate(c: &Client, challenge: &[u8], client: [u8; 8], now: u64) -> Result<Vec<u8>> {
+fn authenticate(c: &Client, challenge: &[u8], client: [u8; 8], now: u64) -> Result<LoginToken> {
     let p = parse_challenge(challenge)?;
     let mut pairs = pairs(p.info)?;
     let stamp = pairs
@@ -380,39 +391,44 @@ fn authenticate(c: &Client, challenge: &[u8], client: [u8; 8], now: u64) -> Resu
     blob.extend_from_slice(&[0; 4]);
     blob.extend_from_slice(&info);
     blob.extend_from_slice(&[0; 4]);
-    let proof = hmac_md5(&*c.key, &[&p.server, &blob]);
-    let mut nt = proof.to_vec();
-    nt.extend_from_slice(&blob);
-    let lm = if mic {
-        vec![0; 24]
-    } else {
+    let proof = Zeroizing::new(hmac_md5(&*c.key, &[&p.server, &blob]));
+    let mut lm = Zeroizing::new([0; 24]);
+    if !mic {
         // LMv2, which is NTLMv2's own. Never the LM hash.
-        let mut lm = hmac_md5(&*c.key, &[&p.server, &client]).to_vec();
-        lm.extend_from_slice(&client);
-        lm
-    };
-    let session = Zeroizing::new(hmac_md5(&*c.key, &[&proof]));
+        let code = Zeroizing::new(hmac_md5(&*c.key, &[&p.server, &client]));
+        lm[..16].copy_from_slice(&*code);
+        lm[16..].copy_from_slice(&client);
+    }
+    let session = Zeroizing::new(hmac_md5(&*c.key, &[&*proof]));
 
     let flags = p.flags & FLAGS;
-    let payload: [&[u8]; 5] = [&c.domain, &c.user, &[], &lm, &nt];
+    // Each in the pieces that it is made of, so that the message is the only copy.
+    let payload: [[&[u8]; 2]; 5] = [
+        [&c.domain, &[]],
+        [&c.user, &[]],
+        [&[]; 2],
+        [&*lm, &[]],
+        [&*proof, &blob],
+    ];
+    let lengths = payload.map(|parts| parts.map(<[u8]>::len).iter().sum::<usize>());
     let header = 88;
-    let total = header + payload.iter().map(|p| p.len()).sum::<usize>();
+    let total = header + lengths.iter().sum::<usize>();
     if total > usize::from(u16::MAX) {
         return Err(Error::Protocol(crate::ProxyViolation::Ntlm(
             crate::NtlmViolation::Challenge,
         )));
     }
-    let mut m = SIGNATURE.to_vec();
+    let mut m = Zeroizing::new(Vec::with_capacity(total));
+    m.extend_from_slice(SIGNATURE);
     m.extend_from_slice(&3u32.to_le_bytes());
     let mut offsets = [0usize; 5];
     let mut at = header;
-    for (o, p) in offsets.iter_mut().zip(payload) {
+    for (o, len) in offsets.iter_mut().zip(lengths) {
         *o = at;
-        at += p.len();
+        at += len;
     }
     let field = |m: &mut Vec<u8>, i: usize| {
-        let len =
-            u16::try_from(payload[i].len()).expect("NTLM payload is bounded by the checked total");
+        let len = u16::try_from(lengths[i]).expect("NTLM payload is bounded by the checked total");
         m.extend_from_slice(&len.to_le_bytes());
         m.extend_from_slice(&len.to_le_bytes());
         m.extend_from_slice(
@@ -439,14 +455,15 @@ fn authenticate(c: &Client, challenge: &[u8], client: [u8; 8], now: u64) -> Resu
         &OS_VERSION
     });
     m.extend_from_slice(&[0; 16]);
-    for p in payload {
-        m.extend_from_slice(p);
+    for part in payload.as_flattened() {
+        m.extend_from_slice(part);
     }
+    debug_assert_eq!(m.len(), total);
     if mic {
-        let code = hmac_md5(&*session, &[&c.negotiate, challenge, &m]);
-        m[72..88].copy_from_slice(&code);
+        let code = Zeroizing::new(hmac_md5(&*session, &[&c.negotiate, challenge, &m]));
+        m[72..88].copy_from_slice(&*code);
     }
-    Ok(m)
+    Ok(m.into())
 }
 
 #[cfg(test)]
@@ -518,7 +535,7 @@ mod tests {
         assert_eq!(&m[lm_off..lm_off + 24], &[0; 24]);
         assert_ne!(&m[72..88], &[0; 16]);
         // The MIC covers all three messages with its own place zeroed.
-        let mut zeroed = m.clone();
+        let mut zeroed = m.to_vec();
         zeroed[72..88].fill(0);
         let nt_off = u32::from_le_bytes(m[24..28].try_into().unwrap()) as usize;
         let proof = &m[nt_off..nt_off + 16];
@@ -601,7 +618,7 @@ mod tests {
             ("wei\u{df}", "WEI\u{df}"),
             ("\u{10428}x", "\u{10428}X"),
         ] {
-            assert_eq!(uppercase(user), upper);
+            assert_eq!(user.chars().map(uppercase).collect::<String>(), upper);
         }
         let key = ntowf_v2("wei\u{df}", "Domain", "Password");
         let nt = Md4::digest(&utf16("Password"));

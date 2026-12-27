@@ -4,11 +4,12 @@ use crate::{
     Error, HttpViolation, Invariant, Limits, Proxy, ProxyViolation, Result, Target,
     auth::{Attempt, Challenges, LoginVerdict, News, Next, Nonces, Plan, Seen, Selected},
     handshake::Phase,
+    secret::SecretBuf,
     tuning::HANDSHAKE_READ_SIZE,
 };
 use std::sync::Arc;
 use straumr_crypto::rng::EntropySource;
-use straumr_http_core::{ClientConn, ClientEvent, PeerError, Request};
+use straumr_http_core::{ClientConn, ClientEvent, PeerError};
 
 pub(super) struct Connect {
     proxy: Proxy,
@@ -46,7 +47,7 @@ enum Due {
 /// The answer waits for ResponseEnd. The length is only a read-size hint:
 /// ClientConn alone decides whether the reply is complete and reusable.
 struct Retry {
-    answer: Vec<u8>,
+    answer: http::HeaderValue,
     remaining: Option<u64>,
 }
 
@@ -93,7 +94,7 @@ impl Connect {
             due: None,
             retry: None,
         };
-        let bytes = this.request(authorization.as_ref().map(http::HeaderValue::as_bytes))?;
+        let bytes = this.request(authorization.as_ref())?;
         Ok((this, Phase::send(bytes)))
     }
 
@@ -102,19 +103,28 @@ impl Connect {
         self.nonces = nonces;
     }
 
-    fn request(&mut self, authorization: Option<&[u8]>) -> Result<Vec<u8>> {
-        let mut request = Request::connect(self.authority.view());
-        if let Some(value) = authorization {
-            request = request.header(PROXY_AUTHORIZATION, value);
-        }
-        for (name, value) in &self.proxy.connect_headers {
-            request = request.header(name.as_str(), value.as_bytes());
-        }
-        let mut out = Vec::new();
+    fn request(&mut self, authorization: Option<&http::HeaderValue>) -> Result<SecretBuf> {
+        let own = self.proxy.connect_headers.iter();
+        let fields: Vec<_> = authorization
+            .map(|value| (PROXY_AUTHORIZATION, value.as_bytes()))
+            .into_iter()
+            .chain(own.map(|(name, value)| (name.as_str(), value.as_bytes())))
+            .collect();
+        let mut out = SecretBuf::default();
         self.conn
-            .send_request(&request, &mut out)
+            .send_connect(self.authority.view(), &fields, &mut out)
             .map_err(Error::InvalidConnect)?;
         Ok(out)
+    }
+
+    pub fn carries_secret(&self) -> bool {
+        self.login.carries_secret() || !self.proxy.connect_headers.is_empty()
+    }
+
+    /// No request is made any more.
+    pub fn abandon(&mut self) {
+        self.due = None;
+        self.retry = None;
     }
 
     pub fn needed(&self) -> usize {
@@ -222,7 +232,7 @@ impl Connect {
     /// Basic does not go out to a proxy that has asked another request for Digest
     /// since this one was made. If nothing of it was sent, this is the same request
     /// with an answer to that challenge.
-    pub fn before_write(&mut self, untouched: bool) -> Result<Option<Vec<u8>>> {
+    pub fn before_write(&mut self, untouched: bool) -> Result<Option<SecretBuf>> {
         if !matches!(self.login, Attempt::Basic) || !self.nonces.wants_digest() {
             return Ok(None);
         }

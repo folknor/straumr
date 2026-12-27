@@ -66,7 +66,7 @@ compiler's check, and on building for the baseline.
 | hash/keccak_x4 | AVX2 or AVX-512F. The interleaved permutation borrows exactly 25 × 4 or 25 × 8 words. Absorption checks the rate and leaves room for padding. |
 | bignum/ifma, ec/curve25519/ifma | IFMA requires Foundation. Curve25519 also needs VL. Montgomery batches check matching digit widths. Vector transfers copy fixed arrays of eight or four u64 lanes respectively. |
 | ct/barrier | x86-64 and AArch64 use empty assembly to constrain register optimization. Other targets and constant functions in `bignum::montgomery` use `core::hint::black_box` as a best-effort barrier. |
-| zeroize | Exclusive slices provide the extent. Volatile byte stores reach word alignment, whole words stay within the slice, then a byte tail. Spare storage uses MaybeUninit. String erasure leaves valid UTF-8. |
+| zeroize | No unsafe code. The volatile stores are in `straumr_base::wipe`: exclusive slices provide the extent, byte stores reach word alignment, whole words stay within the slice, then a byte tail. Spare storage uses MaybeUninit. String erasure leaves valid UTF-8. |
 
 ## Secret-dependent work
 

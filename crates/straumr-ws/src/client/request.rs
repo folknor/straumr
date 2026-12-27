@@ -6,7 +6,7 @@ use straumr_crypto::rng::{EntropySource, OsRng};
 
 use crate::{
     AcceptKey, ConfigError, Connection, InvalidLimit, Keepalive, Limits, WsError, accept_key,
-    conn::settings::ConnectionSettings,
+    conn::{memory::WipedVec, settings::ConnectionSettings},
     grammar::{self, Subprotocol, check_extra},
     keys::{encode_base64, opening_nonce},
 };
@@ -54,13 +54,7 @@ struct ClientOrigin(String);
 #[derive(Clone, PartialEq, Eq)]
 struct ExtraHeader {
     name: String,
-    value: Vec<u8>,
-}
-
-impl Drop for ExtraHeader {
-    fn drop(&mut self) {
-        crate::conn::memory::wipe_vec(&mut self.value);
-    }
+    value: WipedVec,
 }
 
 impl ClientHandshake {
@@ -332,7 +326,7 @@ impl ClientHandshake {
         // budget: caller
         self.headers.push(ExtraHeader {
             name: name.to_owned(),
-            value: value.to_vec(),
+            value: value.to_vec().into(),
         });
         Ok(self)
     }

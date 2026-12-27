@@ -408,6 +408,7 @@ fn gather<const V: usize>(table: &[Zv<V>], idx: usize) -> Zv<V> {
     // Opaque to the optimiser: it cannot see that every lane holds the same
     // value, so the per-entry compare stays a per-lane vector mask instead
     // of collapsing into a scalar `idx == e` branch.
+    // opaque: a mask, and not a wipe.
     let iv = core::hint::black_box(_mm512_set1_epi64(idx as i64));
     let mut acc = [zero; V];
     for (e, ent) in table.iter().enumerate() {

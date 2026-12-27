@@ -10,8 +10,10 @@ use crate::{
     aside::{Unanswered, aside},
     pac::{Pac, Source},
     proxy::Vocabulary,
+    secret::SecretText,
 };
 use std::{ffi::c_void, ptr};
+use straumr_crypto::Zeroizing;
 
 type Ref = *const c_void;
 const UTF8: u32 = 0x0800_0100;
@@ -143,11 +145,12 @@ fn url(text: &str) -> Option<Owned> {
     // SAFETY: the string is live and a null base is allowed.
     Owned::new(unsafe { CFURLCreateWithString(ptr::null(), string.0, ptr::null()) })
 }
-/// The text of a string or a URL. None for anything else.
+/// The text of a string or a URL. None for anything else. It can be a setting with a
+/// login, so what is read is wiped, also where it cannot be used.
 ///
 /// # Safety
 /// `value` is null or a live Core Foundation object.
-unsafe fn text(value: Ref) -> Option<String> {
+unsafe fn text(value: Ref) -> Option<SecretText> {
     if value.is_null() {
         return None;
     }
@@ -168,7 +171,7 @@ unsafe fn text(value: Ref) -> Option<String> {
         let length = CFStringGetLength(string);
         (length, CFStringGetMaximumSizeForEncoding(length, UTF8))
     };
-    let mut buf = Vec::new();
+    let mut buf = Zeroizing::new(Vec::new());
     let capacity = usize::try_from(size).ok()?;
     buf.try_reserve_exact(capacity).ok()?;
     buf.resize(capacity, 0u8);
@@ -184,9 +187,11 @@ unsafe fn text(value: Ref) -> Option<String> {
     buf.truncate(usize::try_from(used).ok()?);
     // A location or an error domain is all of its text or none: a part of it
     // could be another one.
-    (converted == length && !buf.contains(&0))
-        .then(|| String::from_utf8(buf).ok())
-        .flatten()
+    if converted != length || buf.contains(&0) || std::str::from_utf8(&buf).is_err() {
+        return None;
+    }
+    let text = String::from_utf8(std::mem::take(&mut *buf)).expect("checked right before");
+    Some(text.into())
 }
 
 /// Decode the usable prefix while the array is live.
@@ -260,7 +265,8 @@ extern "C" fn answered(info: *mut c_void, list: Ref, error: Ref) {
     *answer = Some(unsafe {
         if !error.is_null() {
             Outcome::Failed {
-                domain: text(CFErrorGetDomain(error)).unwrap_or_default(),
+                domain: text(CFErrorGetDomain(error))
+                    .map_or_else(String::new, |text| text.to_string()),
                 code: CFErrorGetCode(error),
             }
         } else if list.is_null() {
@@ -366,7 +372,7 @@ unsafe fn decode(dictionary: &Owned) -> Result<Settings> {
         CFDictionaryGetKeysAndValues(dictionary.0, keys.as_mut_ptr(), values.as_mut_ptr());
         keys.into_iter()
             .zip(values)
-            .map(|(key, entry)| Ok((text(key).ok_or_else(unreadable)?, value(entry))))
+            .map(|(key, entry)| Ok((text(key).ok_or_else(unreadable)?.to_string(), value(entry))))
             .collect()
     }
 }

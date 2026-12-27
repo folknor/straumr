@@ -2,13 +2,25 @@
 //! no caller can accidentally reallocate a buffer with live bytes.
 
 use crate::{WsError, tuning::AHEAD_FACTOR};
-use core::{
-    hint::black_box,
-    ops::{Deref, DerefMut},
-};
+use core::ops::{Deref, DerefMut};
+use straumr_crypto::Zeroizing;
 
-#[derive(Default)]
-pub(crate) struct WipedVec(Vec<u8>);
+#[derive(Clone, Default)]
+pub(crate) struct WipedVec(Zeroizing<Vec<u8>>);
+
+impl From<Vec<u8>> for WipedVec {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+}
+
+/// For the handshakes, which can be compared. Neither side is a stranger's guess.
+impl PartialEq for WipedVec {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+impl Eq for WipedVec {}
 
 impl Deref for WipedVec {
     type Target = [u8];
@@ -19,12 +31,6 @@ impl Deref for WipedVec {
 impl DerefMut for WipedVec {
     fn deref_mut(&mut self) -> &mut [u8] {
         &mut self.0
-    }
-}
-
-impl Drop for WipedVec {
-    fn drop(&mut self) {
-        wipe_vec(&mut self.0);
     }
 }
 
@@ -53,11 +59,11 @@ impl WipedVec {
 
     /// Install a fresh allocation, wiping the old one on replacement.
     pub(super) fn replace(&mut self, fresh: Vec<u8>) {
-        *self = Self(fresh);
+        *self = fresh.into();
     }
 
     pub(crate) fn move_to(&mut self, fresh: Vec<u8>) {
-        let mut next = Self(fresh);
+        let mut next = Self::from(fresh);
         // budget: capacity: the caller supplies room for all live bytes
         next.extend_from_slice(self);
         *self = next;
@@ -71,11 +77,11 @@ impl WipedVec {
 
     /// Transfer ownership to a delivered message or to the text buffer.
     pub(super) fn take(&mut self) -> Vec<u8> {
-        core::mem::take(&mut self.0)
+        core::mem::take(&mut *self.0)
     }
 
     pub(super) fn swap(&mut self, into: &mut Vec<u8>) {
-        core::mem::swap(&mut self.0, into);
+        core::mem::swap(&mut *self.0, into);
     }
 
     pub(super) fn grow(
@@ -92,8 +98,16 @@ impl WipedVec {
 }
 
 /// Like WipedVec, preserving the UTF-8 invariant during reassembly.
-#[derive(Default)]
-pub(super) struct WipedText(String);
+#[derive(Clone, Default)]
+pub(crate) struct WipedText(Zeroizing<String>);
+
+/// As for `WipedVec`.
+impl PartialEq for WipedText {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+impl Eq for WipedText {}
 
 impl Deref for WipedText {
     type Target = str;
@@ -102,24 +116,24 @@ impl Deref for WipedText {
     }
 }
 
-impl Drop for WipedText {
-    fn drop(&mut self) {
-        wipe_vec(&mut self.take().into_bytes());
-    }
-}
-
 impl WipedText {
+    pub(crate) fn with_room(capacity: usize) -> Self {
+        // budget: caller
+        Self(Zeroizing::new(String::with_capacity(capacity)))
+    }
+
     pub(super) fn capacity(&self) -> usize {
         self.0.capacity()
     }
 
     pub(super) fn take(&mut self) -> String {
-        core::mem::take(&mut self.0)
+        core::mem::take(&mut *self.0)
     }
 
     pub(super) fn reuse(&mut self, mut bytes: Vec<u8>) {
         bytes.clear();
-        *self = Self(String::from_utf8(bytes).expect("empty buffer"));
+        let text = String::from_utf8(bytes).expect("empty buffer");
+        *self = Self(Zeroizing::new(text));
     }
 
     pub(super) fn reclaim_into(&mut self, msg: &mut WipedVec) {
@@ -131,7 +145,7 @@ impl WipedText {
         }
     }
 
-    pub(super) fn push_str(&mut self, text: &str) {
+    pub(crate) fn push_str(&mut self, text: &str) {
         assert!(text.len() <= self.capacity() - self.len());
         // budget: capacity: checked above
         self.0.push_str(text);
@@ -153,20 +167,6 @@ impl WipedText {
         }
         Ok(())
     }
-}
-
-/// Zeroes all of `v`'s allocation, spare capacity included (bytes a
-/// compaction or a `clear` left behind), then empties it.
-pub(crate) fn wipe_vec(v: &mut Vec<u8>) {
-    // Both writes compile to `memset`: this runs on every free of a buffer
-    // that held message bytes, so a byte loop would cost as much as the
-    // message's copy.
-    v.fill(0);
-    let cap = v.capacity();
-    // budget: capacity: zeroes the spare capacity, never grows
-    v.resize(cap, 0);
-    let _ = black_box(&mut *v);
-    v.clear();
 }
 
 /// What a frame still claims after the bytes being added: `ahead` more

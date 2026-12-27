@@ -1,10 +1,9 @@
-use crate::{Error, Proxy, Result};
+use crate::{Error, Proxy, Result, secret::SecretBuf};
 
 impl Proxy {
     /// The `Proxy-Authorization: Basic` value of these credentials, for a
     /// client that sends absolute-form requests to the proxy itself.
     pub fn basic_authorization(&self) -> Result<Option<http::HeaderValue>> {
-        use base64::{Engine, engine::general_purpose::STANDARD};
         let Some(c) = &self.credentials else {
             return Ok(None);
         };
@@ -22,14 +21,14 @@ impl Proxy {
         pair.extend_from_slice(&c.user);
         pair.push(b':');
         pair.extend_from_slice(&c.password);
-        let mut value = http::HeaderValue::from_str(&format!(
-            "{} {}",
-            super::BASIC,
-            STANDARD.encode(pair.as_slice())
-        ))
-        .map_err(|_| Error::Invalid(crate::InvalidInput::BasicCredentials))?;
-        value.set_sensitive(true);
-        Ok(Some(value))
+        let mut value = SecretBuf::default();
+        value.push(super::BASIC.as_bytes());
+        value.push(b" ");
+        value.push_base64(&pair);
+        value
+            .into_header()
+            .map(Some)
+            .map_err(|_| Error::Invalid(crate::InvalidInput::BasicCredentials))
     }
     /// Basic to send before any challenge. A login Basic cannot express is
     /// held back, since the challenge may still offer Digest or NTLM.

@@ -1,6 +1,6 @@
 [package]
 name = "straumr-base"
-description = "What every crate of the straumr networking stack does with errors, panics and locks"
+description = "What every crate of the straumr networking stack does with errors, panics, locks and wiping memory"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

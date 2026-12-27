@@ -157,7 +157,7 @@ fn client_config(roots: RootCertStore, proxy: Option<SocketAddr>) -> http::Confi
     let policy = TlsPolicy::with_trust(tls::Trust::roots(roots).unwrap());
     let connector: Arc<dyn http::Connector> = if let Some(address) = proxy {
         let resolver = Resolver::explicit(&ProxyConfig {
-            all: format!("http://{address}"),
+            all: format!("http://{address}").into(),
             ..ProxyConfig::default()
         })
         .unwrap();

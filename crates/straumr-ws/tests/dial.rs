@@ -168,7 +168,7 @@ fn proxy() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
 
 fn through(proxy: SocketAddr, origin: TlsPolicy) -> Dialer {
     let resolver = Resolver::explicit(&ProxyConfig {
-        all: format!("http://{proxy}"),
+        all: format!("http://{proxy}").into(),
         ..Default::default()
     })
     .unwrap();

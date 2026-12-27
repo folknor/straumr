@@ -1,15 +1,16 @@
 use crate::{Error, Proxy, Result, Route, Scheme, proxy::ProxyAddress};
 use std::fmt;
 
-/// A user name and password as raw bytes. Debug shows neither.
+/// A user name and password as raw bytes. Debug shows neither. Both are overwritten
+/// with zeros when this is dropped, but not the copies that others made.
 #[derive(Clone)]
 pub struct Credentials {
-    pub(crate) user: Vec<u8>,
+    pub(crate) user: straumr_crypto::Zeroizing<Vec<u8>>,
     pub(crate) password: straumr_crypto::Zeroizing<Vec<u8>>,
 }
 impl PartialEq for Credentials {
     fn eq(&self, other: &Self) -> bool {
-        self.user == other.user && *self.password == *other.password
+        *self.user == *other.user && *self.password == *other.password
     }
 }
 impl Eq for Credentials {}
@@ -17,7 +18,7 @@ impl Credentials {
     /// A Windows account is written `DOMAIN\user` or `user@REALM`.
     pub fn new(user: impl Into<Vec<u8>>, password: impl Into<Vec<u8>>) -> Self {
         Self {
-            user: user.into(),
+            user: straumr_crypto::Zeroizing::new(user.into()),
             password: straumr_crypto::Zeroizing::new(password.into()),
         }
     }

@@ -3,12 +3,16 @@
 //! A session is one nonce from the proxy. It is kept with the login so that
 //! later requests and tunnels answer without a 407 first, counting up `nc`.
 use super::Challenges;
-use crate::{Credentials, Error, Result};
-use std::sync::{
-    Arc, OnceLock,
-    atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+use crate::{Credentials, Error, Result, secret::SecretBuf};
+use std::{
+    fmt,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+    },
 };
 use straumr_crypto::{
+    Zeroizing,
     hash::{Digest, Sha256, legacy::Md5},
     rng::EntropySource,
 };
@@ -19,13 +23,15 @@ enum Hash {
     Sha256,
 }
 impl Hash {
-    fn hex(self, parts: &[&[u8]]) -> String {
-        fn run<D: Digest>(parts: &[&[u8]]) -> String {
+    /// Of a password or of a key that logs in as well as one, so the result is wiped.
+    fn hex(self, parts: &[&[u8]]) -> Zeroizing<String> {
+        fn run<D: Digest>(parts: &[&[u8]]) -> Zeroizing<String> {
             let mut d = D::new();
             for p in parts {
                 d.update(p);
             }
-            crate::util::hex(d.finalize().as_ref())
+            let digest = Zeroizing::new(d.finalize());
+            Zeroizing::new(crate::util::hex((*digest).as_ref()))
         }
         match self {
             Self::Md5 => run::<Md5>(parts),
@@ -226,61 +232,73 @@ impl Session {
             b":auth:",
             ha2.as_bytes(),
         ]);
-        let quote = |s: &str| {
-            let mut q = String::with_capacity(s.len() + 2);
-            q.push('"');
-            for c in s.chars() {
-                if matches!(c, '"' | '\\') {
-                    q.push('\\');
-                }
-                q.push(c);
-            }
-            q.push('"');
-            q
-        };
-        let user = if self.userhash {
-            format!("username={}", quote(&h(&[&login.user, b":", realm])))
-        } else {
-            match std::str::from_utf8(&login.user) {
-                Ok(u) if u.bytes().all(|b| (0x20..0x7f).contains(&b)) => {
-                    format!("username={}", quote(u))
-                }
-                // RFC 7616 section 3.4.4, through RFC 8187.
-                Ok(u) => format!(
-                    "username*=UTF-8''{}",
-                    percent_encoding::utf8_percent_encode(u, ATTR_CHAR)
-                ),
-                Err(_) => return Err(Error::Invalid(crate::InvalidInput::DigestCredentials)),
-            }
-        };
         let algorithm = match (self.hash, self.sess) {
             (Hash::Md5, false) => "MD5",
             (Hash::Md5, true) => "MD5-sess",
             (Hash::Sha256, false) => "SHA-256",
             (Hash::Sha256, true) => "SHA-256-sess",
         };
-        let mut value = format!(
-            "{} {user}, realm={}, uri={}, algorithm={algorithm}, nonce={}, nc={nc}, \
+        let mut value = SecretBuf::with_capacity(512);
+        self.write_user(&mut value, login)?;
+        write!(
+            value,
+            ", realm={}, uri={}, algorithm={algorithm}, nonce={}, nc={nc}, \
              cnonce={}, qop=auth, response={}",
-            super::DIGEST,
-            quote(&self.realm),
-            quote(uri),
-            quote(&self.nonce),
-            quote(cnonce),
-            quote(&response),
+            Quoted(&self.realm),
+            Quoted(uri),
+            Quoted(&self.nonce),
+            Quoted(cnonce),
+            Quoted(&response),
         );
         if let Some(opaque) = &self.opaque {
-            value.push_str(&format!(", opaque={}", quote(opaque)));
+            write!(value, ", opaque={}", Quoted(opaque));
         }
         if self.userhash {
-            value.push_str(", userhash=true");
+            value.push(b", userhash=true");
         }
         // `pick` let through only challenge values a header can carry, and
         // everything else here is hex or escaped, so only the URI can fail.
-        let mut value = http::HeaderValue::from_str(&value)
-            .map_err(|_| Error::Invalid(crate::InvalidInput::RequestUri))?;
-        value.set_sensitive(true);
-        Ok(value)
+        let bad_uri = Error::Invalid(crate::InvalidInput::RequestUri);
+        if !uri.is_ascii() {
+            return Err(bad_uri);
+        }
+        value.into_header().map_err(|_| bad_uri)
+    }
+    /// The scheme and the name of the user, in one of its three forms.
+    fn write_user(&self, value: &mut SecretBuf, login: &Credentials) -> Result<()> {
+        let scheme = super::DIGEST;
+        if self.userhash {
+            let hashed = self.hash.hex(&[&login.user, b":", self.realm.as_bytes()]);
+            write!(value, "{scheme} username={}", Quoted(&hashed));
+            return Ok(());
+        }
+        let user = std::str::from_utf8(&login.user)
+            .map_err(|_| Error::Invalid(crate::InvalidInput::DigestCredentials))?;
+        if user.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+            write!(value, "{scheme} username={}", Quoted(user));
+        } else {
+            // RFC 7616 section 3.4.4, through RFC 8187.
+            let escaped = percent_encoding::utf8_percent_encode(user, ATTR_CHAR);
+            write!(value, "{scheme} username*=UTF-8''{escaped}");
+        }
+        Ok(())
+    }
+}
+
+/// A quoted-string. It goes straight to where it is written, since it can be the name of
+/// the user or the proof of the password.
+struct Quoted<'a>(&'a str);
+impl fmt::Display for Quoted<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use fmt::Write;
+        f.write_char('"')?;
+        for c in self.0.chars() {
+            if matches!(c, '"' | '\\') {
+                f.write_char('\\')?;
+            }
+            f.write_char(c)?;
+        }
+        f.write_char('"')
     }
 }
 
@@ -371,7 +389,7 @@ mod tests {
         let v = s.answer(&login, "GET", "/doe.json", 1, "x").unwrap();
         assert_eq!(
             field(&v, "username"),
-            Hash::Sha256.hex(&["J\u{e4}s\u{f8}n Doe:api@example.org".as_bytes()])
+            *Hash::Sha256.hex(&["J\u{e4}s\u{f8}n Doe:api@example.org".as_bytes()])
         );
         // Without userhash the name goes in RFC 8187 form.
         let plain = Session {
@@ -393,9 +411,9 @@ mod tests {
         let login = Credentials::new("u", "p");
         let ha1 = Hash::Md5.hex(&[Hash::Md5.hex(&[b"u:r:p"]).as_bytes(), b":n:c"]);
         let ha2 = Hash::Md5.hex(&[b"CONNECT:h:443"]);
-        let expected = Hash::Md5.hex(&[format!("{ha1}:n:0000000a:c:auth:{ha2}").as_bytes()]);
+        let expected = Hash::Md5.hex(&[format!("{}:n:0000000a:c:auth:{}", *ha1, *ha2).as_bytes()]);
         let v = s.answer(&login, "CONNECT", "h:443", 10, "c").unwrap();
-        assert_eq!(field(&v, "response"), expected);
+        assert_eq!(field(&v, "response"), *expected);
         s.authorization(&login, "GET", "/", &straumr_crypto::rng::OsRng)
             .unwrap();
         let v = s

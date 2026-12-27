@@ -11,6 +11,7 @@ use crate::{
     frame::{ControlPayload, FrameHeader, MAX_HEADER_LEN, Opcode, apply_mask},
     tuning::{INPUT_MIN, MOVE_MIN},
 };
+use straumr_crypto::Zeroize;
 
 /// A data frame whose payload is being read.
 #[derive(Clone, Copy, Debug)]
@@ -333,6 +334,12 @@ impl Reader {
 struct Utf8Stream {
     carry: [u8; 4],
     len: u8,
+}
+
+impl Drop for Utf8Stream {
+    fn drop(&mut self) {
+        self.carry.zeroize();
+    }
 }
 
 impl Utf8Stream {

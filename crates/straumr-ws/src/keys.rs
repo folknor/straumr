@@ -9,6 +9,7 @@
 use std::{fmt, sync::Arc, vec::Vec};
 
 use straumr_crypto::{
+    Zeroize, Zeroizing,
     hash::{Digest, Sha1},
     rng::{EntropySource, RngError},
 };
@@ -136,26 +137,16 @@ pub(crate) fn opening_nonce(source: &dyn EntropySource) -> Result<[u8; 16], WsEr
 }
 
 pub(crate) struct MaskGen {
-    pool: Vec<u8>,
+    pool: Zeroizing<Vec<u8>>,
     used: usize,
     source: Arc<dyn EntropySource>,
-}
-
-impl Drop for MaskGen {
-    fn drop(&mut self) {
-        self.wipe();
-    }
 }
 
 impl MaskGen {
     pub(crate) fn from_source(source: Arc<dyn EntropySource>) -> Result<Self, WsError> {
         // budget: fixed: `OS_BATCH`
-        let mut pool = std::vec![0u8; OS_BATCH];
-        if let Err(error) = fill_entropy(&*source, &mut pool) {
-            pool.fill(0);
-            let _wiped = core::hint::black_box(&mut pool);
-            return Err(WsError::RandomUnavailable(error));
-        }
+        let mut pool = Zeroizing::new(std::vec![0u8; OS_BATCH]);
+        fill_entropy(&*source, &mut pool).map_err(WsError::RandomUnavailable)?;
         Ok(Self {
             pool,
             used: 0,
@@ -163,17 +154,15 @@ impl MaskGen {
         })
     }
 
-    /// Overwrites unused keys before teardown.
+    /// Overwrites unused keys before teardown. The next draw refills.
     pub(crate) fn wipe(&mut self) {
-        self.pool.fill(0);
-        self.used = self.pool.len();
-        let _wiped = core::hint::black_box(&mut self.pool);
+        self.pool.zeroize();
+        self.used = 0;
     }
 
     /// Frees the batch, forcing a refill on the next draw.
     pub(crate) fn release(&mut self) {
-        self.wipe();
-        drop(core::mem::take(&mut self.pool));
+        self.pool = Zeroizing::default();
         self.used = 0;
     }
 
@@ -190,17 +179,17 @@ impl MaskGen {
                 // budget: fixed: `OS_BATCH`
                 pool.resize(OS_BATCH, 0);
             }
-            *used = pool.len();
+            *used = 0;
             if let Err(error) = fill_entropy(&**source, pool) {
-                pool.fill(0);
+                // An empty batch, so that the next draw fills it again.
+                pool.zeroize();
                 return Err(error);
             }
-            *used = 0;
         }
         let k = take4(pool, *used);
         // Each key is used once: clear it from the batch.
         if let Some(spent) = pool.get_mut(*used..*used + 4) {
-            spent.fill(0);
+            spent.zeroize();
         }
         *used += 4;
         Ok(k)
@@ -236,6 +225,35 @@ mod tests {
         assert!(g.next_key().is_ok());
         g.wipe();
     }
+
+    /// A batch that is used up and cannot be filled again gives no key, however
+    /// often it is asked, and then only keys of the next good batch.
+    #[test]
+    fn failed_refills_of_a_used_batch_give_no_key() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        let calls = AtomicU8::new(0);
+        let mut masks = MaskGen::from_source(entropy_source(move |bytes| {
+            let call = calls.fetch_add(1, Ordering::Relaxed);
+            bytes.fill(call + 1);
+            if (1..=2).contains(&call) {
+                Err(RngError::Os(7))
+            } else {
+                Ok(())
+            }
+        }))
+        .unwrap();
+        for _ in 0..OS_BATCH / 4 {
+            assert_eq!(masks.next_key(), Ok([1; 4]));
+        }
+        assert_eq!(masks.next_key(), Err(RngError::Os(7)));
+        assert_eq!(masks.next_key(), Err(RngError::Os(7)));
+        assert_eq!(masks.next_key(), Ok([4; 4]));
+        // A wiped batch gives none of its keys either.
+        masks.wipe();
+        assert_eq!(masks.next_key(), Ok([5; 4]));
+    }
+
     #[test]
     fn failed_refill_after_release_discards_partial_output() {
         use std::sync::atomic::{AtomicU8, Ordering};

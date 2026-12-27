@@ -11,11 +11,12 @@ mod policy;
 mod sspi;
 mod verdict;
 
-use crate::{InvalidInput, Proxy, ProxyViolation, UnsupportedFeature};
+use crate::{
+    InvalidInput, LoginToken, Proxy, ProxyViolation, UnsupportedFeature, secret::SecretBuf,
+};
 use std::{fmt, sync::Arc};
 
 pub(crate) use attempt::{Attempt, Plan};
-use base64::{Engine, engine::general_purpose::STANDARD};
 pub(crate) use challenge::Challenges;
 pub(crate) use credentials::ConfiguredLogins;
 pub use credentials::Credentials;
@@ -45,8 +46,12 @@ impl LoginScheme {
             Self::Ntlm => "NTLM",
         }
     }
-    pub(crate) fn header(self, token: &[u8]) -> Vec<u8> {
-        format!("{} {}", self.name(), STANDARD.encode(token)).into_bytes()
+    pub(crate) fn header(self, token: &[u8]) -> http::HeaderValue {
+        let mut value = SecretBuf::default();
+        value.push(self.name().as_bytes());
+        value.push(b" ");
+        value.push_base64(token);
+        value.into_header().expect("Base64 fits in a field")
     }
 }
 /// Why a [`LoginProvider`] has no answer for a proxy.
@@ -162,7 +167,7 @@ impl From<LoginError> for crate::Error {
 pub trait Exchange: Send {
     /// Take the proxy's token, or none at the start, and return what to send.
     /// An error for the token that comes with a 2xx keeps the tunnel shut.
-    fn step(&mut self, token: Option<&[u8]>) -> Result<Option<Vec<u8>>, LoginError>;
+    fn step(&mut self, token: Option<&[u8]>) -> Result<Option<LoginToken>, LoginError>;
 
     /// What the tokens given out so far prove of the user.
     fn proof(&self) -> Proof;

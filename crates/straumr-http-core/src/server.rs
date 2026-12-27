@@ -1274,9 +1274,8 @@ impl ServerConn {
     /// compaction and the old block left by growth are zeroed, and the whole
     /// buffer is zeroed on
     /// [`reset`](Self::reset), [`into_buffer`](Self::into_buffer), and drop,
-    /// so credentials do not linger in memory between requests. Costs a
-    /// `memset` of each request's bytes (about 11 ns per KiB, measured). Off
-    /// by default.
+    /// so credentials do not linger in memory between requests. Costs
+    /// another pass over each request's bytes. Off by default.
     ///
     /// # Examples
     ///

@@ -172,12 +172,7 @@ type KdeEnvironment = BTreeMap<String, Zeroizing<Vec<u8>>>;
 fn kde_variables(vars: crate::resolver::EnvironmentSnapshot) -> KdeEnvironment {
     vars.into_vars()
         .into_iter()
-        .filter_map(|(key, value)| {
-            Some((
-                key.into_string().ok()?,
-                Zeroizing::new(value.into_encoded_bytes()),
-            ))
-        })
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value)))
         .collect()
 }
 
@@ -348,20 +343,20 @@ pub(crate) struct DesktopEnvironment {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 impl DesktopEnvironment {
-    pub(crate) fn from_vars(vars: Vec<(std::ffi::OsString, std::ffi::OsString)>) -> Self {
-        let vars = crate::resolver::EnvironmentSnapshot::new(vars, false);
-        Self::from_snapshot(vars)
+    pub(crate) fn from_vars(
+        vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    ) -> Self {
+        use crate::resolver::{EnvironmentSnapshot, hold_variables};
+        let vars = hold_variables(vars.into_iter());
+        Self::from_snapshot(EnvironmentSnapshot::new(vars, false))
     }
 
     pub(crate) fn from_snapshot(vars: crate::resolver::EnvironmentSnapshot) -> Self {
-        use std::{
-            ffi::{OsStr, OsString},
-            path::PathBuf,
-        };
+        use std::{ffi::OsStr, path::PathBuf};
         let get = |key| vars.get(key);
         let shared = get("XDG_CONFIG_DIRS")
             .filter(|dirs| !dirs.is_empty())
-            .map_or(OsStr::new("/etc/xdg"), OsString::as_os_str);
+            .unwrap_or(OsStr::new("/etc/xdg"));
         // The variable has the most important one first.
         let mut config_dirs: Vec<_> = std::env::split_paths(shared)
             .filter(|dir| dir.is_absolute())
@@ -865,14 +860,17 @@ mod tests {
     #[test]
     fn discovery_kde_looks_up_the_merged_names_once() {
         let mut vars = kde_variables(crate::resolver::EnvironmentSnapshot::new(
-            vec![
-                ("REQUEST_METHOD".into(), "".into()),
-                ("HTTP_PROXY".into(), "header".into()),
-                ("HTTP_SKIP".into(), "*".into()),
-                ("EMPTY".into(), "  ".into()),
-                ("Office".into(), " https://u:p@p.example ".into()),
-                ("ONLY".into(), "inside.example".into()),
-            ],
+            crate::resolver::hold_variables(
+                [
+                    ("REQUEST_METHOD".into(), "".into()),
+                    ("HTTP_PROXY".into(), "header".into()),
+                    ("HTTP_SKIP".into(), "*".into()),
+                    ("EMPTY".into(), "  ".into()),
+                    ("Office".into(), " https://u:p@p.example ".into()),
+                    ("ONLY".into(), "inside.example".into()),
+                ]
+                .into_iter(),
+            ),
             false,
         ));
         vars.insert("INVALID".into(), Zeroizing::new(vec![0xff]));

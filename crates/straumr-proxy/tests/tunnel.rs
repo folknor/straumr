@@ -1308,7 +1308,7 @@ fn a_login_is_judged_only_by_answers_to_a_proof() {
 /// credentials unjudged as well.
 #[test]
 fn an_exchange_without_an_answer_refuses_only_what_was_sent() {
-    use straumr_proxy::{Exchange, LoginError, LoginProvider, LoginScheme, Proof};
+    use straumr_proxy::{Exchange, LoginError, LoginProvider, LoginScheme, LoginToken, Proof};
     #[derive(Clone, Copy)]
     struct Mute(Proof);
     impl LoginProvider for Mute {
@@ -1323,8 +1323,8 @@ fn an_exchange_without_an_answer_refuses_only_what_was_sent() {
         }
     }
     impl Exchange for Mute {
-        fn step(&mut self, token: Option<&[u8]>) -> Result<Option<Vec<u8>>, LoginError> {
-            Ok(token.is_none().then(|| b"token".to_vec()))
+        fn step(&mut self, token: Option<&[u8]>) -> Result<Option<LoginToken>, LoginError> {
+            Ok(token.is_none().then(|| b"token".to_vec().into()))
         }
         fn proof(&self) -> Proof {
             self.0
@@ -1356,7 +1356,7 @@ fn an_exchange_without_an_answer_refuses_only_what_was_sent() {
 /// refusal. If the proxy wants the password after all, both hold.
 #[test]
 fn a_login_as_somebody_else_leaves_the_password_alone() {
-    use straumr_proxy::{Exchange, LoginError, LoginProvider, LoginScheme, Proof};
+    use straumr_proxy::{Exchange, LoginError, LoginProvider, LoginScheme, LoginToken, Proof};
     struct Other;
     impl LoginProvider for Other {
         fn wants(&self, _: &Proxy) -> bool {
@@ -1370,8 +1370,8 @@ fn a_login_as_somebody_else_leaves_the_password_alone() {
         }
     }
     impl Exchange for Other {
-        fn step(&mut self, _: Option<&[u8]>) -> Result<Option<Vec<u8>>, LoginError> {
-            Ok(Some(b"token".to_vec()))
+        fn step(&mut self, _: Option<&[u8]>) -> Result<Option<LoginToken>, LoginError> {
+            Ok(Some(b"token".to_vec().into()))
         }
         fn proof(&self) -> Proof {
             Proof::Complete
@@ -1566,7 +1566,7 @@ fn a_provider_does_not_make_the_nonces_forgotten() {
 /// that it was made with, and only a denial is.
 #[test]
 fn a_provider_that_fails_here_is_not_a_proxy_that_refuses() {
-    use straumr_proxy::{Exchange, LoginError, LoginProvider, LoginScheme, Proof};
+    use straumr_proxy::{Exchange, LoginError, LoginProvider, LoginScheme, LoginToken, Proof};
     #[derive(Clone, Copy, PartialEq, Debug)]
     enum Fails {
         Start,
@@ -1607,11 +1607,11 @@ fn a_provider_that_fails_here_is_not_a_proxy_that_refuses() {
         }
     }
     impl Exchange for Local {
-        fn step(&mut self, token: Option<&[u8]>) -> Result<Option<Vec<u8>>, LoginError> {
+        fn step(&mut self, token: Option<&[u8]>) -> Result<Option<LoginToken>, LoginError> {
             if self.at == Fails::First || token.is_some() {
                 return Err(self.failure());
             }
-            Ok(Some(b"token".to_vec()))
+            Ok(Some(b"token".to_vec().into()))
         }
         fn proof(&self) -> Proof {
             if self.at == Fails::Done {

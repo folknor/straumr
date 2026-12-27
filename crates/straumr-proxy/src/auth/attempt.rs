@@ -162,7 +162,7 @@ impl Attempt {
         authority: &str,
         nonces: &Nonces,
         entropy: &dyn EntropySource,
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> Result<Option<http::HeaderValue>> {
         match (plan, &mut *self) {
             (Plan::Start(scheme), Self::Anonymous(Some(selected))) => {
                 let exchange = selected.provider.start(scheme, proxy)?;
@@ -193,7 +193,7 @@ impl Attempt {
                 let answer = answer.ok_or(Error::Internal(crate::Invariant::LoginPlan))?;
                 let value = Self::digest(proxy, &answer, authority, entropy)?;
                 *self = Self::Digest(answer);
-                Ok(Some(value.as_bytes().to_vec()))
+                Ok(Some(value))
             }
             // Once the proxy has asked for Digest, Basic never goes out instead.
             (Plan::Basic, _) => {
@@ -202,7 +202,7 @@ impl Attempt {
                     .basic_authorization()?
                     .ok_or(Error::AuthenticationRequired)?;
                 *self = Self::Basic;
-                Ok(Some(value.as_bytes().to_vec()))
+                Ok(Some(value))
             }
             (Plan::Start(_) | Plan::Step(_), _) => {
                 Err(Error::Internal(crate::Invariant::LoginPlan))

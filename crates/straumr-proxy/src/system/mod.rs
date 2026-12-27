@@ -175,7 +175,7 @@ impl SystemSettings {
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {
-            let vars = posix::DesktopEnvironment::from_vars(std::env::vars_os().collect());
+            let vars = posix::DesktopEnvironment::from_vars(std::env::vars_os());
             posix::read(end, &vars, &HelperEnvironment::default())
         }
         #[cfg(not(any(windows, unix)))]

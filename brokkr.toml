@@ -461,6 +461,21 @@ test_code = "skip"
 allow_marker = "// measured: per-block wipe"
 message = "wipe with crate::zeroize or cpu::wipe, and take a mask through crate::ct::barrier"
 
+# Memory is wiped in one way. The files left out are the owner, the wipe of vector registers, the
+# barrier for masks, the test with Valgrind, and the wipe of ChaCha20 blocks, which
+# crypto-wipe-owner knows by its marker.
+[[textlint]]
+name = "wipe-owner"
+pattern = '\b(?:write_volatile|write_bytes|black_box)\s*\('
+require_live_paths = true
+paths = ["crates/*/src/**/*.rs"]
+exclude = ["crates/straumr-base/src/wipe.rs", "crates/straumr-crypto/src/cpu.rs", "crates/straumr-crypto/src/ct/barrier.rs", "crates/straumr-crypto/src/memcheck.rs", "crates/straumr-crypto/src/cipher/chacha20.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**"]
+region = "code"
+test_code = "skip"
+allow_marker = "// opaque:"
+allow_marker_above = 1
+message = "wipe with straumr_crypto::Zeroizing or straumr_base::wipe, or say with // opaque: on the line above what else it is for"
+
 # A secret here is in a type that wipes itself on drop: `BoxedUint`, `Limbs` or `Zeroizing`.
 # A wipe by hand reads as if to forget one were a leak, and a panic skips it. The kernels in
 # bignum/ifma.rs go by the contract of `cpu::wipe`.

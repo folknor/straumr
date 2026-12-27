@@ -5,8 +5,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 use straumr_proxy::{
-    Error, Exchange, Handshake, Limits, LoginError, LoginProvider, LoginScheme, Progress, Proof,
-    Proxy, Result, Socks4Reply, SocksReply, Step, Target, drive,
+    Error, Exchange, Handshake, Limits, LoginError, LoginProvider, LoginScheme, LoginToken,
+    Progress, Proof, Proxy, Result, Socks4Reply, SocksReply, Step, Target, drive,
 };
 
 /// Hands out canned bytes in pieces of at most `piece`.
@@ -376,8 +376,8 @@ impl Exchange for Tokens {
     fn proof(&self) -> Proof {
         Proof::Partial
     }
-    fn step(&mut self, _: Option<&[u8]>) -> std::result::Result<Option<Vec<u8>>, LoginError> {
-        Ok(Some(b"t".to_vec()))
+    fn step(&mut self, _: Option<&[u8]>) -> std::result::Result<Option<LoginToken>, LoginError> {
+        Ok(Some(b"t".to_vec().into()))
     }
 }
 #[test]
@@ -450,10 +450,13 @@ impl Exchange for NtlmClient {
         clippy::unwrap_in_result,
         reason = "Poisoning the fake authentication transcript indicates a test failure"
     )]
-    fn step(&mut self, token: Option<&[u8]>) -> std::result::Result<Option<Vec<u8>>, LoginError> {
+    fn step(
+        &mut self,
+        token: Option<&[u8]>,
+    ) -> std::result::Result<Option<LoginToken>, LoginError> {
         self.0.0.lock().unwrap().push(token.map(Into::into));
         self.1 += 1;
-        Ok((self.1 < 3).then(|| format!("type{}", self.1 * 2 - 1).into_bytes()))
+        Ok((self.1 < 3).then(|| format!("type{}", self.1 * 2 - 1).into_bytes().into()))
     }
 }
 fn ntlm(proxy: &str) -> (Handshake, Arc<Ntlm>) {
@@ -800,6 +803,22 @@ fn socks_never_consults_the_http_provider_and_only_the_login_is_secret() {
         ) -> std::result::Result<Box<dyn Exchange>, LoginError> {
             panic!("HTTP exchange started for SOCKS")
         }
+    }
+    // What a field of the caller's own holds, nobody here knows.
+    for (field, secret) in [(None, false), (Some("X-Token"), true)] {
+        let mut proxy = Proxy::parse("http://p").unwrap();
+        if let Some(name) = field {
+            proxy = proxy.with_header(name, "v").unwrap();
+        }
+        let target = Target::parse("https://o.x").unwrap();
+        let mut handshake = Handshake::new(&proxy, &target).unwrap();
+        assert_eq!(handshake.holds_secret(), secret);
+        let Step::Send(bytes) = handshake.step() else {
+            panic!("the request comes first")
+        };
+        let len = bytes.len();
+        handshake.sent(len);
+        assert!(!handshake.holds_secret());
     }
     for url in ["socks4a://p", "socks5h://u:p@p"] {
         let mut handshake = Handshake::with(

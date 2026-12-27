@@ -7,16 +7,19 @@ use crate::{
     ResponseHead, TargetForm, UsageError,
     body::{BodyLength, BodyToken, Decoder, Encoder, Step, TrailerMode},
     buffer::Buffer,
-    fields::check_trailers,
-    grammar::{is_upgrade_protocol, protocol_matches},
+    fields::{check_request_field, check_trailers, is_continue},
+    grammar::{is_upgrade_protocol, list_elements, protocol_matches},
     memchr::find_byte,
     method::Kind,
     out::{OutBody, request::Continue},
     parse::{
-        interpret::{ResponseInfo, interpret_response},
+        interpret::{ResponseInfo, check_target, interpret_response},
         scanner::{HeadKind, HeadScanner, Scan, drop_forbidden_trailers},
     },
-    wire::{push_framing, push_last_chunk_with_trailers},
+    wire::{
+        field_line_len, push_framing, push_last_chunk_with_trailers, request_line_len, write_field,
+        write_request_line,
+    },
 };
 
 /// The validated protocols offered by the outstanding request.
@@ -551,7 +554,7 @@ fn write_request(
             crate::InvalidState::NotPipelinable,
         ));
     }
-    crate::wire::write_request_line(
+    write_request_line(
         out,
         request.method().as_str().as_bytes(),
         request.target().as_bytes(),
@@ -796,6 +799,87 @@ impl ClientConn {
             Admission::Pipeline => self.queue.push_back(plan),
         }
         Ok(token)
+    }
+
+    /// Writes a `CONNECT` for `authority` with these fields after `Host`, and
+    /// starts waiting for its response. It writes the bytes and has the errors
+    /// that [`send_request`](Self::send_request) has for
+    /// [`Request::connect`] with the same fields, but goes straight to `out`:
+    /// there is no [`Request`] with a copy of a proxy login in between. `out`
+    /// is told the whole length before the first byte, so that one which
+    /// follows it does not grow with half a login inside. Nothing is written
+    /// on an error.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`send_request`](Self::send_request) for a request without a
+    /// body.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_http_core::{Authority, ClientConn, ClientEvent};
+    ///
+    /// let mut conn = ClientConn::new();
+    /// let mut out = Vec::new();
+    /// let host = Authority::parse("example.com:443").unwrap();
+    /// conn.send_connect(host, &[("Proxy-Authorization", b"Basic dTpw")], &mut out)?;
+    /// assert_eq!(
+    ///     out,
+    ///     b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\
+    ///       Proxy-Authorization: Basic dTpw\r\n\r\n"
+    /// );
+    /// let _ = conn.feed(b"HTTP/1.1 200 OK\r\n\r\n");
+    /// assert!(matches!(conn.poll()?, ClientEvent::Response(_)));
+    /// assert!(conn.is_upgraded());
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn send_connect(
+        &mut self,
+        authority: crate::Authority<'_>,
+        fields: &[(&str, &[u8])],
+        out: &mut impl crate::Output,
+    ) -> Result<(), UsageError> {
+        const METHOD: &[u8] = b"CONNECT";
+        let target = authority.as_str().as_bytes();
+        check_target(Kind::Connect, target).map_err(|_| UsageError::InvalidTarget)?;
+        let host = ("Host", target);
+        let (mut has_host, mut expects) = (false, false);
+        let mut len = 0usize;
+        for &(name, value) in std::iter::once(&host).chain(fields) {
+            has_host |= check_request_field(name, value, has_host)?;
+            len = len
+                .checked_add(field_line_len(name.as_bytes(), value))
+                .filter(|&len| len <= u32::MAX as usize)
+                .ok_or(UsageError::HeadersTooLarge)?;
+            expects |= name.eq_ignore_ascii_case("expect") && list_elements(value).any(is_continue);
+        }
+        let admission = self.admission()?;
+        if expects {
+            return Err(UsageError::InvalidState(
+                crate::InvalidState::ContinueNeedsBody,
+            ));
+        }
+        if matches!(admission, Admission::Pipeline) {
+            return Err(UsageError::InvalidState(
+                crate::InvalidState::NotPipelinable,
+            ));
+        }
+        out.reserve(request_line_len(METHOD.len(), target.len()) + len + b"\r\n".len());
+        write_request_line(out, METHOD, target);
+        for &(name, value) in std::iter::once(&host).chain(fields) {
+            write_field(out, name, value);
+        }
+        out.put(b"\r\n");
+        self.start_response(RequestPlan {
+            method: Kind::Connect,
+            proxy: true,
+            persistence: Persistence::KeepAlive,
+            offer: UpgradeOffer::default(),
+            // An empty body: there is nothing to stream.
+            upload: ReqWrite::Sent,
+        });
+        Ok(())
     }
 
     fn start_response(&mut self, plan: RequestPlan) {
@@ -1444,7 +1528,7 @@ impl ClientConn {
     /// compaction and growth are zeroed, and the whole buffer is zeroed on
     /// [`reset`](Self::reset), [`into_buffer`](Self::into_buffer), and drop,
     /// so `set-cookie` values and tokens in bodies do not linger in memory.
-    /// Costs a `memset` of each response's bytes. Off by default; the same
+    /// Costs another pass over each response's bytes. Off by default; the same
     /// as [`ServerConn::set_wipe`](crate::ServerConn::set_wipe).
     ///
     /// # Examples
@@ -1658,6 +1742,119 @@ mod tests {
                 Err(UsageError::InvalidState(_))
             ));
             assert!(out.is_empty());
+        }
+    }
+
+    /// The direct way to write a CONNECT and the one through a [`Request`]
+    /// give the same bytes, the same error of several, and the same
+    /// connection afterwards.
+    #[test]
+    fn a_connect_without_a_request_is_the_same_connect() {
+        type Fields<'a> = &'a [(&'a str, &'a [u8])];
+        const CASES: &[(&str, Fields<'static>)] = &[
+            ("a.example:443", &[]),
+            ("[::1]:8443", &[("Proxy-Authorization", b"Basic dTpw")]),
+            ("a:1", &[("x-a", b"1"), ("x-a", b""), ("x-b", b"\xff")]),
+            ("a:1", &[("Expect", b"something-else")]),
+            ("a.example", &[]),
+            ("a:", &[("x\n", b"")]),
+            ("a:1", &[("host", b"b:1")]),
+            ("a:1", &[("host", b"not a host"), ("x\n", b"")]),
+            ("a:1", &[("x y", b"1"), ("host", b"b")]),
+            ("a:1", &[("x", b"a\r\nb"), ("x y", b"1")]),
+            ("a:1", &[("x", b" padded")]),
+            ("a:1", &[("content-length", b"0")]),
+            ("a:1", &[("connection", b"close")]),
+            ("a:1", &[("expect", b"100-continue"), ("x y", b"")]),
+            ("a:1", &[("Expect", b"other, 100-Continue"), ("x", b"1")]),
+        ];
+        let limits = Limits::new().try_with_pipeline_depth(2).unwrap();
+        let states: [fn(&mut ClientConn); 6] = [
+            |_| {},
+            |conn| assert_eq!(conn.feed(b"junk"), 4),
+            ClientConn::feed_eof,
+            |conn| {
+                conn.send_request(&get(), &mut Vec::new()).unwrap();
+            },
+            |conn| {
+                conn.send_request(&get(), &mut Vec::new()).unwrap();
+                conn.send_request(&get(), &mut Vec::new()).unwrap();
+            },
+            |conn| {
+                conn.send_request(&get().close(), &mut Vec::new()).unwrap();
+            },
+        ];
+        for (index, prepare) in states.iter().enumerate() {
+            for &(authority, fields) in CASES {
+                let Some(authority) = crate::Authority::parse(authority) else {
+                    panic!("{authority}")
+                };
+                let mut conns = [
+                    ClientConn::with_limits(limits),
+                    ClientConn::with_limits(limits),
+                ];
+                conns.iter_mut().for_each(prepare);
+                let [direct, built] = &mut conns;
+                let mut outs = [b"before".to_vec(), b"before".to_vec()];
+                let request = fields
+                    .iter()
+                    .fold(Request::connect(authority), |request, (name, value)| {
+                        request.header(name, value)
+                    });
+                let results = [
+                    direct.send_connect(authority, fields, &mut outs[0]),
+                    built.send_request(&request, &mut outs[1]).map(|token| {
+                        // What the direct call does by itself.
+                        if let Some(token) = token {
+                            built.end_body(token, &mut Vec::new()).unwrap();
+                        }
+                    }),
+                ];
+                let case = format!("state {index}, {fields:?}");
+                assert_eq!(results[0], results[1], "{case}");
+                assert_eq!(outs[0], outs[1], "{case}");
+                if results[0].is_err() {
+                    assert_eq!(outs[0], b"before", "{case}");
+                    continue;
+                }
+                for (answer, upgraded, reusable) in [
+                    (
+                        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi",
+                        true,
+                        false,
+                    ),
+                    ("HTTP/1.1 407 No\r\nContent-Length: 0\r\n\r\n", false, true),
+                    (
+                        "HTTP/1.1 407 No\r\nProxy-Connection: close\r\nContent-Length: 0\r\n\r\n",
+                        false,
+                        false,
+                    ),
+                ] {
+                    for request in [true, false] {
+                        let mut conn = ClientConn::with_limits(limits);
+                        let mut out = Vec::new();
+                        if request {
+                            let connect = Request::connect(authority);
+                            let token = conn.send_request(&connect, &mut out).unwrap();
+                            if let Some(token) = token {
+                                conn.end_body(token, &mut out).unwrap();
+                            }
+                        } else {
+                            conn.send_connect(authority, &[], &mut out).unwrap();
+                        }
+                        assert!(!conn.can_send());
+                        assert_eq!(conn.feed(answer.as_bytes()), answer.len());
+                        assert!(matches!(conn.poll(), Ok(ClientEvent::Response(_))));
+                        assert_eq!(conn.is_upgraded(), upgraded, "{answer}");
+                        if upgraded {
+                            assert_eq!(conn.remaining_input(), b"hi");
+                        } else {
+                            assert!(matches!(conn.poll(), Ok(ClientEvent::ResponseEnd)));
+                        }
+                        assert_eq!(conn.is_reusable(), reusable, "{answer}");
+                    }
+                }
+            }
         }
     }
 

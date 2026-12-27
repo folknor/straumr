@@ -3,7 +3,8 @@
 //!
 //! This module mirrors the API of the `zeroize` crate (minus its derive macro)
 //! so that users of this crate need not pull in a second dependency to wipe
-//! key material. The crate's own secret-holding types are wiped through it.
+//! key material. The crate's own secret-holding types are wiped through it. The stores
+//! themselves are in `straumr_base::wipe`, which crates without cryptography use too.
 //!
 //! # Contract
 //!
@@ -25,6 +26,8 @@
 //! [`SecretBytes`] or [`SecretPem`], which cannot be changed.
 //!
 use alloc::{boxed::Box, string::String, vec::Vec};
+use core::sync::atomic::{Ordering, compiler_fence};
+use straumr_base::wipe;
 
 /// Types whose contents can be overwritten with zeros.
 ///
@@ -67,32 +70,25 @@ pub trait ZeroizeOnDrop {}
 /// Implemented for every primitive integer, `bool`, `char`, `f32` and `f64`.
 /// This marker is private to the crate. Its slice hook lets primitives
 /// and fixed-width integers share the blanket implementation while each
-/// supplies the layout proof for its own raw-byte wipe.
+/// is wiped a machine word at a time.
 pub trait DefaultIsZeroes: Copy + Default {
-    /// Store a valid default per element unless the implementation proves
-    /// the stronger contract of `volatile::zero_bytes_of`.
+    /// Stores a valid default for each element. The primitives and what is made of
+    /// them wipe whole slices of `straumr_base::wipe::Plain` instead.
     #[doc(hidden)]
     #[inline]
     fn zeroize_slice_impl(slice: &mut [Self]) {
         for z in slice.iter_mut() {
-            volatile::write_unfenced(z, Self::default());
+            wipe::store(z, Self::default());
         }
-        volatile::fence();
     }
 }
 
 macro_rules! impl_default_is_zeroes {
     ($($t:ty),+ $(,)?) => {$(
         impl DefaultIsZeroes for $t {
-            // Scoped opt-in, as the crate's `unsafe_code = "deny"` policy
-            // requires: the only `unsafe` is the call below.
-            #[allow(unsafe_code)]
             #[inline]
             fn zeroize_slice_impl(slice: &mut [Self]) {
-                // SAFETY: `$t` is a primitive (integer, `bool`, `char`, `f32`
-                // or `f64`) whose all-zero bit pattern is both a valid value
-                // and its `Default`: `0`, `false`, `'\0'`, `0.0`.
-                unsafe { volatile::zero_bytes_of(slice) }
+                wipe::slice(slice);
             }
         }
     )+};
@@ -105,7 +101,7 @@ impl_default_is_zeroes!(
 impl<Z: DefaultIsZeroes> Zeroize for Z {
     #[inline]
     fn zeroize(&mut self) {
-        volatile::write(self, Z::default());
+        wipe::store(self, Z::default());
     }
 
     #[inline]
@@ -139,7 +135,7 @@ impl<Z: Zeroize> Zeroize for Option<Z> {
         // is set through a normal store, and the barrier below keeps the inner
         // wipe from being reordered past it.
         *self = None;
-        volatile::fence();
+        compiler_fence(Ordering::SeqCst);
     }
 }
 
@@ -157,7 +153,7 @@ impl<Z: Zeroize> Zeroize for Vec<Z> {
         self.as_mut_slice().zeroize();
         self.clear();
         // After clear the entire allocation is spare. MaybeUninit accepts zeros.
-        volatile::zero_spare(self.spare_capacity_mut());
+        wipe::spare(self.spare_capacity_mut());
     }
 }
 
@@ -165,7 +161,7 @@ impl Zeroize for String {
     /// Wipes the whole capacity of the backing buffer and empties the string.
     #[inline]
     fn zeroize(&mut self) {
-        volatile::zeroize_string(self);
+        wipe::string(self);
     }
 }
 
@@ -188,7 +184,7 @@ impl Zeroize for Box<str> {
     /// stays well-formed at the same length).
     #[inline]
     fn zeroize(&mut self) {
-        volatile::zeroize_box_str(self);
+        wipe::text(self);
     }
 }
 
@@ -432,142 +428,6 @@ impl core::fmt::Debug for SecretPem {
     }
 }
 
-/// The volatile stores behind every [`Zeroize`] impl.
-///
-/// The primitive impls above establish the zero bit pattern is valid.
-/// This module handles the raw stores and the container storage borrows.
-pub(crate) mod volatile {
-    #![allow(unsafe_code)]
-
-    use core::sync::atomic::{Ordering, compiler_fence};
-
-    /// Stops the compiler from moving or eliding the preceding stores.
-    #[inline(always)]
-    pub(super) fn fence() {
-        compiler_fence(Ordering::SeqCst);
-    }
-
-    /// Volatile-stores `value` into `dst`.
-    #[inline]
-    pub(super) fn write<T: Copy>(dst: &mut T, value: T) {
-        // SAFETY: `dst` is a live `&mut T`, hence non-null, properly aligned
-        // and pointing at an initialised `T` we hold exclusively; storing a
-        // `T` through it is what `*dst = value` does, and `T: Copy` means no
-        // destructor is skipped by not dropping the old value.
-        unsafe { core::ptr::write_volatile(dst, value) };
-        fence();
-    }
-
-    /// Volatile-stores `value` into `dst` **without** a trailing fence.
-    ///
-    /// For wiping many values in a row: volatile stores are never reordered
-    /// among themselves, so one fence after the last one is enough to keep the
-    /// whole run in place.
-    #[inline]
-    pub(super) fn write_unfenced<T: Copy>(dst: &mut T, value: T) {
-        // SAFETY: as in `write`; only the fence is deferred to the caller.
-        unsafe { core::ptr::write_volatile(dst, value) };
-    }
-
-    /// Volatile-stores zero over every byte of `slice`, a machine word at a
-    /// time where alignment allows, then fences once.
-    ///
-    /// A volatile store is never merged or vectorized, so wiping an `[u8]`
-    /// element-wise costs one store instruction per byte; going through
-    /// `usize` cuts that by a factor of `size_of::<usize>()` while keeping
-    /// every store volatile.
-    ///
-    /// # Safety
-    ///
-    /// The all-zero bit pattern must be a valid value of `T` - true for plain
-    /// integers, `bool`, `char`, `f32`/`f64` and `#[repr(C)]` aggregates of
-    /// them, but not for a type with a niche (a `NonZero*`, a reference, or an
-    /// enum without a zero discriminant), where it would be undefined
-    /// behaviour.
-    #[inline]
-    pub(crate) unsafe fn zero_bytes_of<T>(slice: &mut [T]) {
-        const W: usize = core::mem::size_of::<usize>();
-
-        let len = core::mem::size_of_val(slice);
-        let ptr = slice.as_mut_ptr().cast::<u8>();
-        let mut i = 0usize;
-
-        // Head: single bytes until the cursor is `usize`-aligned. When `T` is
-        // already word-aligned the condition is a compile-time constant, so
-        // this whole prologue folds away.
-        let misalign = if core::mem::align_of::<T>() >= W {
-            0
-        } else {
-            (ptr as usize) % W
-        };
-        if misalign != 0 {
-            let head = core::cmp::min(W - misalign, len);
-            while i < head {
-                // SAFETY: `i < len`, and `slice` is a live exclusive borrow of
-                // `len` contiguous bytes from `ptr`, so `ptr.add(i)` is in
-                // bounds and trivially aligned for `u8`. Writing a zero byte
-                // is valid for `T` by the caller's contract.
-                unsafe { core::ptr::write_volatile(ptr.add(i), 0u8) };
-                i += 1;
-            }
-        }
-
-        // Middle: one machine word per store.
-        while i + W <= len {
-            // SAFETY: `i + W <= len` keeps the whole word in bounds, and `i`
-            // is now a multiple of `W` away from a `W`-aligned address, so the
-            // `*mut usize` is properly aligned.
-            unsafe { core::ptr::write_volatile(ptr.add(i).cast::<usize>(), 0usize) };
-            i += W;
-        }
-
-        // Tail: the remaining bytes.
-        while i < len {
-            // SAFETY: as in the head loop.
-            unsafe { core::ptr::write_volatile(ptr.add(i), 0u8) };
-            i += 1;
-        }
-
-        fence();
-    }
-
-    /// Volatile-stores zero over storage that may never have been initialised.
-    /// Nothing is read from it.
-    #[inline]
-    pub(super) fn zero_spare<T>(slice: &mut [core::mem::MaybeUninit<T>]) {
-        // SAFETY: `MaybeUninit` accepts every bit pattern.
-        unsafe { zero_bytes_of(slice) };
-    }
-
-    /// Wipes a `String` through its byte vector.
-    #[inline]
-    pub(super) fn zeroize_string(s: &mut alloc::string::String) {
-        // SAFETY: `Vec<u8>::zeroize` leaves the vector empty, and the empty
-        // byte sequence is valid UTF-8, so the `String` invariant holds once
-        // the borrow ends.
-        super::Zeroize::zeroize(unsafe { s.as_mut_vec() });
-    }
-
-    /// Wipes a `Box<str>` in place, keeping its length.
-    #[inline]
-    pub(super) fn zeroize_box_str(s: &mut alloc::boxed::Box<str>) {
-        // SAFETY: every byte becomes `0`, and a run of NUL bytes is valid
-        // UTF-8, so the `str` invariant holds once the borrow ends.
-        super::Zeroize::zeroize(unsafe { s.as_bytes_mut() });
-    }
-
-    /// Test helper: marks the entire capacity of `v` as live, so a test can
-    /// inspect the bytes that `zero_spare` wrote into the spare capacity.
-    #[cfg(test)]
-    pub(super) fn expose_capacity(v: &mut alloc::vec::Vec<u8>) {
-        let cap = v.capacity();
-        // SAFETY: the caller has just zeroized `v`, which initialised every
-        // byte of its capacity with a volatile store; every `u8` bit pattern
-        // is valid, so all `cap` elements are initialised.
-        unsafe { v.set_len(cap) };
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -612,41 +472,6 @@ mod tests {
         empty.zeroize();
     }
 
-    /// The word-at-a-time path splits a slice into an unaligned head, a run of
-    /// machine words and a tail, so walk every combination of start offset and
-    /// length around the word size and check that exactly the requested range
-    /// is wiped and nothing either side of it is touched.
-    #[test]
-    fn wordwise_wipe_covers_every_alignment_and_length() {
-        const PAD: usize = 8;
-        for start in 0..16usize {
-            for len in 0..40usize {
-                let mut buf = [0xA5u8; PAD + 16 + 40 + PAD];
-                let from = PAD + start;
-                buf[from..from + len].zeroize();
-
-                assert!(
-                    buf[from..from + len].iter().all(|&b| b == 0),
-                    "start {start} len {len}: range not fully wiped"
-                );
-                assert!(
-                    buf[..from].iter().all(|&b| b == 0xA5)
-                        && buf[from + len..].iter().all(|&b| b == 0xA5),
-                    "start {start} len {len}: wiped outside the range"
-                );
-            }
-        }
-
-        // Same, for a wider element type: the tail path runs when the byte
-        // length is not a whole number of machine words.
-        for len in 0..10usize {
-            let mut buf = [0xDEAD_BEEFu32; 12];
-            buf[1..1 + len].zeroize();
-            assert!(buf[1..1 + len].iter().all(|&w| w == 0));
-            assert!(buf[1 + len..].iter().all(|&w| w == 0xDEAD_BEEF));
-        }
-    }
-
     #[test]
     fn option_becomes_none() {
         let mut some = Some([0xAAu8; 8]);
@@ -659,6 +484,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(unsafe_code)]
     fn vec_wipes_whole_capacity() {
         let mut v: Vec<u8> = Vec::with_capacity(64);
         let cap = v.capacity();
@@ -667,8 +493,8 @@ mod tests {
         v.zeroize();
         assert!(v.is_empty());
         assert_eq!(v.capacity(), cap);
-        volatile::expose_capacity(&mut v);
-        assert_eq!(v.len(), cap);
+        // SAFETY: `zeroize` has just written every byte of the capacity.
+        unsafe { v.set_len(cap) };
         assert!(v.iter().all(|&b| b == 0));
 
         let mut words = alloc::vec![0xDEAD_BEEFu32; 10];

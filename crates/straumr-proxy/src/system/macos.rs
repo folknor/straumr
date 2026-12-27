@@ -1,17 +1,17 @@
 //! The proxy settings of macOS System Configuration, whose dictionary
 //! `cfnetwork` copies and turns into plain values.
 use super::{Origin, PacSource, SystemSettings};
-use crate::target::RouteSlot;
 use crate::{Bypass, Dialect, proxy::Vocabulary};
+use crate::{secret::SecretText, target::RouteSlot};
 use std::collections::BTreeMap;
 
 /// What a key of the settings holds. No Debug: a value can hold a login.
 #[cfg_attr(test, derive(Clone))]
 pub(super) enum Value {
     Number(i64),
-    Text(String),
+    Text(SecretText),
     /// The texts of an array.
-    List(Vec<String>),
+    List(Vec<SecretText>),
     /// Something else, such as the settings of each interface, or a value that
     /// cannot be read.
     Other,
@@ -37,16 +37,16 @@ impl Settings {
     /// None without the key, and None in it for a value that is no text.
     pub(super) fn text(&self, key: &str) -> Option<Option<&str>> {
         self.0.get(key).map(|value| match value {
-            Value::Text(text) => Some(text.as_str()),
+            Value::Text(text) => Some(&**text),
             _ => None,
         })
     }
     /// A host or a port as it would be written. Empty for anything else.
-    fn written(&self, key: &str) -> String {
+    fn written(&self, key: &str) -> SecretText {
         match self.0.get(key) {
-            Some(Value::Number(n)) => n.to_string(),
+            Some(Value::Number(n)) => n.to_string().into(),
             Some(Value::Text(text)) => text.clone(),
-            _ => String::new(),
+            _ => SecretText::default(),
         }
     }
 
@@ -87,9 +87,7 @@ pub(super) fn settings(values: &Settings) -> Option<SystemSettings> {
             .then(|| (written("Proxy"), written("Port")));
         s.set_at(
             key,
-            endpoint
-                .as_ref()
-                .map(|(host, port)| (host.as_str(), port.as_str())),
+            endpoint.as_ref().map(|(host, port)| (&**host, &**port)),
             Vocabulary::MacOs,
         );
     }
@@ -130,7 +128,7 @@ pub(super) fn settings(values: &Settings) -> Option<SystemSettings> {
     s.bypass = Bypass::from_entries(
         exceptions
             .iter()
-            .map(String::as_str)
+            .map(|entry| &**entry)
             .chain(values.on("ExcludeSimpleHostnames").then_some("<local>")),
         Dialect::MacOs,
     );

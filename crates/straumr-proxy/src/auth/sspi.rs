@@ -2,10 +2,11 @@
 #![allow(unsafe_code)]
 use crate::system::wide;
 use crate::{
-    Credentials, Proxy,
+    Credentials, LoginToken, Proxy,
     auth::{Exchange, LoginError as Error, LoginPolicy, LoginProvider, LoginScheme, Proof},
 };
 use std::{fmt, ptr};
+use straumr_crypto::Zeroizing;
 use windows_sys::Win32::{
     Foundation::{SEC_E_LOGON_DENIED, SEC_E_OK, SEC_I_CONTINUE_NEEDED},
     Security::{Authentication::Identity::*, Credentials::SecHandle},
@@ -105,21 +106,21 @@ unsafe impl Send for Client {}
 
 impl Client {
     fn new(scheme: LoginScheme, host: &str, login: Option<&Credentials>) -> Result<Self> {
-        let units = |bytes: &[u8]| -> Result<Vec<u16>> {
-            let text = std::str::from_utf8(bytes)
-                .map_err(|_| Error::Invalid(crate::InvalidInput::WindowsCredentials))?;
-            Ok(text.encode_utf16().collect())
+        let text = |bytes| {
+            std::str::from_utf8(bytes)
+                .map_err(|_| Error::Invalid(crate::InvalidInput::WindowsCredentials))
+        };
+        // No character takes more units than bytes, so the buffer never grows, which
+        // would leave a copy behind.
+        let units = |text: &str| {
+            let mut units = Zeroizing::new(Vec::with_capacity(text.len()));
+            units.extend(text.encode_utf16());
+            units
         };
         let mut parts = login
             .map(|c| {
-                let user = std::str::from_utf8(&c.user)
-                    .map_err(|_| Error::Invalid(crate::InvalidInput::WindowsCredentials))?;
-                let (domain, user) = crate::auth::windows_account(user);
-                Ok::<_, Error>((
-                    user.encode_utf16().collect::<Vec<_>>(),
-                    domain.encode_utf16().collect::<Vec<_>>(),
-                    straumr_crypto::Zeroizing::new(units(&c.password)?),
-                ))
+                let (domain, user) = crate::auth::windows_account(text(&c.user)?);
+                Ok::<_, Error>((units(user), units(domain), units(text(&c.password)?)))
             })
             .transpose()?;
         let length = |len| {
@@ -176,7 +177,7 @@ impl Exchange for Client {
     fn proof(&self) -> Proof {
         self.proof
     }
-    fn step(&mut self, token: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
+    fn step(&mut self, token: Option<&[u8]>) -> Result<Option<LoginToken>> {
         if self.done {
             return Ok(None);
         }
@@ -234,7 +235,7 @@ impl Exchange for Client {
                     output.pvBuffer.cast::<u8>(),
                     output.cbBuffer as usize,
                 );
-                reply = (!bytes.is_empty()).then(|| bytes.to_vec());
+                reply = (!bytes.is_empty()).then(|| LoginToken::from(bytes.to_vec()));
                 FreeContextBuffer(output.pvBuffer);
             }
         }

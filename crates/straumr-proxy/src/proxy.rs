@@ -2,6 +2,7 @@
 use crate::{
     Credentials, Error, Result, Target,
     host::{bare, parse_host, parse_port, split_port},
+    secret::SecretBuf,
     target::RouteSlot,
 };
 use std::{fmt, str::FromStr};
@@ -195,6 +196,11 @@ impl Proxy {
     /// proxies, as curl does, and refused for SOCKS, where it names a socket.
     /// An `@` in it is refused too: that is a login with a `/`, `?` or `#` that
     /// is not percent-encoded, and its user would be taken for the proxy.
+    ///
+    /// The login is copied out of `text` and wiped with the proxy. What `text` is a part
+    /// of stays the caller's to wipe.
+    // Borrowed, and not a type of our own that is wiped: that would only add a copy, as the
+    // caller has the text already, in a type that this could not reach.
     pub fn parse(text: &str) -> Result<Self> {
         Self::parse_endpoint(text, Scheme::Http, Vocabulary::ProxyUrl, None)
     }
@@ -250,7 +256,12 @@ impl Proxy {
         let mut proxy = Self::new(scheme, host, port)?;
         if let Some(login) = login.filter(|s| !s.is_empty()) {
             let (user, password) = login.split_once(':').unwrap_or((login, ""));
-            let decode = |s: &str| -> Vec<u8> { percent_encoding::percent_decode_str(s).collect() };
+            // Decoding only shortens, so the buffer never grows, which would leave a copy.
+            let decode = |s: &str| {
+                let mut bytes = Vec::with_capacity(s.len());
+                bytes.extend(percent_encoding::percent_decode_str(s));
+                bytes
+            };
             proxy = proxy.with_credentials(Credentials::new(decode(user), decode(password)))?;
         }
         Ok(proxy)
@@ -280,9 +291,11 @@ impl Proxy {
         if role.is_some_and(|r| r != ReservedHeader::ProxyCredential) {
             return Err(Error::InvalidConnect(UsageError::ReservedHeader));
         }
-        let mut value = http::HeaderValue::from_bytes(value)
+        let mut copy = SecretBuf::with_capacity(value.len());
+        copy.push(value);
+        let value = copy
+            .into_header()
             .map_err(|_| Error::InvalidConnect(UsageError::InvalidHeaderValue))?;
-        value.set_sensitive(true);
         if role == Some(ReservedHeader::ProxyCredential) {
             if self.authorization.is_some() {
                 return Err(Error::Invalid(

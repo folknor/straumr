@@ -8,42 +8,58 @@ use super::{
 use crate::{
     Error, Proxy, Result, Route, Scheme, Target,
     pac::{Pac, Source},
+    secret::SecretText,
 };
 use std::{collections::HashMap, ffi::c_void, ptr, sync::MutexGuard, time::Duration};
 use straumr_base::Lock;
+use straumr_crypto::Zeroize;
 use windows_sys::Win32::{
     Foundation::{GetLastError, GlobalFree},
     Networking::WinHttp::*,
 };
 
-/// Copy a string that stays with its owner.
+/// How many units a string has before its NUL.
 ///
 /// # Safety
-/// `p` is null or points at a NUL-terminated string.
-unsafe fn copy(p: *const u16) -> Option<String> {
-    if p.is_null() {
-        return None;
-    }
+/// `p` points at a NUL-terminated string.
+unsafe fn units(p: *const u16) -> usize {
     let mut n = 0;
     // SAFETY: the string is readable up to its NUL.
     while unsafe { *p.add(n) } != 0 {
         n += 1;
     }
-    // SAFETY: these units were just read.
-    Some(String::from_utf16_lossy(unsafe {
-        std::slice::from_raw_parts(p, n)
-    }))
+    n
 }
-/// Copy and free a string that WinHTTP allocated.
+/// Copy a string that stays with its owner. It can have a login in it.
+///
+/// # Safety
+/// `p` is null or points at a NUL-terminated string.
+unsafe fn copy(p: *const u16) -> Option<SecretText> {
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: the string is readable up to its NUL.
+    let units = unsafe { std::slice::from_raw_parts(p, units(p)) };
+    // A unit takes at most three bytes, so the text never grows, which would leave a copy.
+    let mut text = String::with_capacity(units.len() * 3);
+    let chars = char::decode_utf16(units.iter().copied());
+    text.extend(chars.map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)));
+    Some(text.into())
+}
+/// Copy, wipe and free a string that WinHTTP allocated.
 ///
 /// # Safety
 /// As for `copy`, and a non-null `p` is a `GlobalAlloc` block the caller owns.
-unsafe fn take(p: *mut u16) -> Option<String> {
+unsafe fn take(p: *mut u16) -> Option<SecretText> {
     // SAFETY: as the caller promises.
     let text = unsafe { copy(p) };
     if !p.is_null() {
-        // SAFETY: the caller owns the block and gives it up here.
-        unsafe { GlobalFree(p.cast()) };
+        // SAFETY: the caller owns the block and gives it up here. Its string is
+        // writable up to its NUL, and nothing else refers to it.
+        unsafe {
+            std::slice::from_raw_parts_mut(p, units(p)).zeroize();
+            GlobalFree(p.cast());
+        }
     }
     text
 }

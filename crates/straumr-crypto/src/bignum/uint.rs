@@ -8,7 +8,7 @@ use crate::ct::{
     Choice, ConditionallySelectable, ConstantTimeEq, ConstantTimeGreater, ConstantTimeLess,
 };
 
-use crate::zeroize::{DefaultIsZeroes, volatile};
+use crate::zeroize::DefaultIsZeroes;
 
 /// A single limb of a [`Uint`].
 pub(crate) type Limb = u64;
@@ -44,13 +44,11 @@ impl<const LIMBS: usize> core::fmt::Debug for Uint<LIMBS> {
 /// private keys, ECDSA nonces) are `Uint`s, and their `Drop` impls want a
 /// volatile wipe rather than a plain assignment.
 impl<const LIMBS: usize> DefaultIsZeroes for Uint<LIMBS> {
-    #[allow(unsafe_code)]
     #[inline]
     fn zeroize_slice_impl(slice: &mut [Self]) {
-        // SAFETY: `Uint<LIMBS>` is a `#[repr(transparent)]` wrapper over
-        // `[Limb; LIMBS]`, i.e. plain integers, so the all-zero bit pattern is
-        // a valid value and is its `Default` (the zero integer).
-        unsafe { volatile::zero_bytes_of(slice) }
+        for uint in slice {
+            straumr_base::wipe::slice(&mut uint.limbs);
+        }
     }
 }
 

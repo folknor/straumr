@@ -4,6 +4,7 @@ use crate::{
     SystemSettings, Target,
     auth::ConfiguredLogins,
     pac::{Engine, Pac, Source},
+    secret::SecretText,
     system::HelperEnvironment,
     target::RouteSlot,
     work::{Allowance, Flight, Runner},
@@ -11,6 +12,7 @@ use crate::{
 use futures_lite::future::block_on;
 use std::{ffi::OsString, fmt, sync::Arc, time::Duration};
 use straumr_base::Lock;
+use straumr_crypto::Zeroizing;
 use straumr_diagnostics::ProxyBypassList;
 use straumr_http::Cutoff;
 
@@ -50,14 +52,17 @@ impl fmt::Display for ProxyVariable {
 /// have the syntax of `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and
 /// `NO_PROXY`. With every field empty all connections are direct. Loopback
 /// is not special here: list it in `no_proxy` to keep it direct.
+///
+/// The three that can have a login are wiped when this is dropped. `no_proxy` is not, and
+/// [`Resolver::skipped_bypass_entries`] shows parts of it, so it is no place for a secret.
 #[derive(Clone, Default)]
 pub struct ProxyConfig {
     /// For http and ws.
-    pub http: String,
+    pub http: SecretText,
     /// For https and wss.
-    pub https: String,
+    pub https: SecretText,
     /// For every scheme without its own proxy.
-    pub all: String,
+    pub all: SecretText,
     pub no_proxy: String,
 }
 /// A malformed endpoint in a named field of [`ProxyConfig`].
@@ -654,7 +659,7 @@ impl SettingsSource {
 
 #[must_use]
 pub struct ResolverBuilder {
-    environment: Option<Vec<(OsString, OsString)>>,
+    environment: Option<Variables>,
     source: SettingsSource,
     options: Options,
 }
@@ -671,15 +676,13 @@ impl ResolverBuilder {
 
     /// Use these variables for proxy discovery and desktop selection. The helper
     /// programs of the system never get them: see [`Self::helper_environment`].
+    /// The values are wiped when they are no longer needed, from here on.
     pub fn environment<K: Into<OsString>, V: Into<OsString>>(
         mut self,
         vars: impl IntoIterator<Item = (K, V)>,
     ) -> Self {
-        self.environment = Some(
-            vars.into_iter()
-                .map(|(k, v)| (k.into(), v.into()))
-                .collect(),
-        );
+        let vars = vars.into_iter().map(|(k, v)| (k.into(), v.into()));
+        self.environment = Some(hold_variables(vars));
         self
     }
     /// Runs the helper programs of the system with these variables and none of the
@@ -785,7 +788,7 @@ impl ResolverBuilder {
     pub fn build(self) -> Resolver {
         let vars = self
             .environment
-            .unwrap_or_else(|| std::env::vars_os().collect());
+            .unwrap_or_else(|| hold_variables(std::env::vars_os()));
         let vars = EnvironmentSnapshot::new(vars, cfg!(windows));
         let table = environment(&vars, cfg!(windows));
         table.bypass.report_skipped(ProxyBypassList::Environment);
@@ -835,12 +838,22 @@ fn parse_proxy_setting(value: &str) -> Result<ProxySlot> {
     }
 }
 
+/// The value of any of them can be a secret, a login of a proxy or something that has
+/// nothing to do with proxies. So each is held as its encoded bytes, which are wiped, also
+/// where it is left out right after.
+pub(crate) type Variables = Vec<(OsString, Zeroizing<Vec<u8>>)>;
+
+pub(crate) fn hold_variables(vars: impl Iterator<Item = (OsString, OsString)>) -> Variables {
+    vars.map(|(key, value)| (key, Zeroizing::new(value.into_encoded_bytes())))
+        .collect()
+}
+
 /// Resolve duplicates and remove request headers before any desktop or proxy
 /// lookup. An empty first value still shadows later copies of the same name.
-pub(crate) struct EnvironmentSnapshot(Vec<(OsString, OsString)>);
+pub(crate) struct EnvironmentSnapshot(Variables);
 
 impl EnvironmentSnapshot {
-    pub(crate) fn new(mut vars: Vec<(OsString, OsString)>, ignore_case: bool) -> Self {
+    pub(crate) fn new(mut vars: Variables, ignore_case: bool) -> Self {
         let canonical = |name: &str| {
             if ignore_case {
                 name.to_ascii_uppercase()
@@ -864,21 +877,23 @@ impl EnvironmentSnapshot {
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
-    pub(crate) fn get(&self, name: &str) -> Option<&OsString> {
-        self.0.iter().find(|(key, _)| key == name).map(|(_, v)| v)
+    pub(crate) fn get(&self, name: &str) -> Option<&std::ffi::OsStr> {
+        use std::os::unix::ffi::OsStrExt;
+        let (_, value) = self.0.iter().find(|(key, _)| key == name)?;
+        Some(std::ffi::OsStr::from_bytes(value))
     }
 
     #[cfg(any(test, all(unix, not(target_os = "macos"))))]
-    pub(crate) fn into_vars(self) -> Vec<(OsString, OsString)> {
+    pub(crate) fn into_vars(self) -> Variables {
         self.0
     }
 
-    fn proxy(&self, name: &str, ignore_case: bool) -> Option<&(OsString, OsString)> {
+    fn proxy(&self, name: &str, ignore_case: bool) -> Option<&(OsString, Zeroizing<Vec<u8>>)> {
         let find = |name: &str| {
             self.0.iter().find(|(key, value)| {
                 key.to_str()
                     .is_some_and(|k| k == name || ignore_case && k.eq_ignore_ascii_case(name))
-                    && value.to_str().is_none_or(|v| !v.trim().is_empty())
+                    && !std::str::from_utf8(value).is_ok_and(|v| v.trim().is_empty())
             })
         };
         find(name).or_else(|| find(&name.to_ascii_lowercase()))
@@ -890,8 +905,8 @@ fn environment(vars: &EnvironmentSnapshot, ignore_case: bool) -> Table {
     let mut table = Table::default();
     for slot in SLOTS {
         if let Some((key, value)) = get(variable(slot)) {
-            let proxy = value
-                .to_str()
+            let proxy = std::str::from_utf8(value)
+                .ok()
                 .and_then(|value| parse_proxy_setting(value).ok())
                 .unwrap_or(ProxySlot::Unreadable);
             if matches!(proxy, ProxySlot::Unreadable) {
@@ -901,7 +916,7 @@ fn environment(vars: &EnvironmentSnapshot, ignore_case: bool) -> Table {
             table.proxies.set(slot, proxy);
         }
     }
-    let list = get("NO_PROXY").map(|(_, v)| v.to_string_lossy());
+    let list = get("NO_PROXY").map(|(_, v)| String::from_utf8_lossy(v));
     table.bypass = Bypass::parse(&list.unwrap_or_default(), Dialect::NoProxy);
     table
 }
@@ -944,7 +959,8 @@ mod tests {
     }
 
     fn environment(vars: &[(OsString, OsString)], ignore_case: bool) -> Table {
-        let snapshot = EnvironmentSnapshot::new(vars.to_vec(), ignore_case);
+        let vars = hold_variables(vars.iter().cloned());
+        let snapshot = EnvironmentSnapshot::new(vars, ignore_case);
         super::environment(&snapshot, ignore_case)
     }
 

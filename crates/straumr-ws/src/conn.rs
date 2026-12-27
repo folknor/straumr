@@ -420,16 +420,15 @@ impl Connection {
     }
 
     /// Overwrites with zeros every buffered byte (input, reassembly,
-    /// output, a pending Pong) and the masking keys, then fails the
+    /// output, a pending Pong) and this side's unused masking keys, then fails the
     /// connection ([`State::Closed`], nothing more sent): for ejecting a
     /// connection whose messages may carry secrets. Buffers the connection
     /// freed or regrew earlier were zeroed first, so no earlier copy is
     /// left behind.
     ///
-    /// The writes go through [`core::hint::black_box`] so they are not
-    /// removed as dead stores. Rust documents `black_box` as best effort,
-    /// so this is a strong hint, not a guarantee; a guaranteed wipe needs
-    /// volatile writes, which need `unsafe`, which this crate forbids.
+    /// The writes are volatile, so the compiler cannot leave them out. It does not reach
+    /// what left the connection: messages that were delivered as values, bytes lent to
+    /// the caller and copied there, and what the transport, TLS or the system still hold.
     ///
     /// # Examples
     ///

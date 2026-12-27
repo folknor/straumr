@@ -22,6 +22,7 @@ mod pac;
 mod proxy;
 mod resolver;
 mod route;
+mod secret;
 pub(crate) use straumr_http::socket;
 mod system;
 mod target;
@@ -63,6 +64,7 @@ pub use crate::resolver::{
     SettingsSource,
 };
 pub use crate::route::{ConnectError, FailedRoute, RouteTaken};
+pub use crate::secret::{LoginToken, SecretText};
 pub use crate::system::{Origin, PacSource, SystemSettings};
 pub use crate::target::{Target, TargetScheme};
 pub use crate::tls::{TlsPeer, TlsPolicy, TlsStream};

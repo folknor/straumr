@@ -908,7 +908,7 @@ fn forward_absolute_form_and_redirect_isolation() {
         .unwrap();
     });
     let resolver = Resolver::explicit(&ProxyConfig {
-        all: format!("http://u:p@{proxy}"),
+        all: format!("http://u:p@{proxy}").into(),
         no_proxy: "127.0.0.1".into(),
         ..Default::default()
     })

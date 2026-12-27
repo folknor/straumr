@@ -13,6 +13,7 @@ use crate::{
     tuning::OUT_COMPACT,
 };
 use core::{fmt, num::NonZeroUsize};
+use straumr_crypto::Zeroize;
 
 /// The largest control frame: 2 header bytes, a 4-byte mask for a client, 125
 /// bytes of payload.
@@ -72,9 +73,8 @@ struct DeferredPong {
 
 impl Drop for DeferredPong {
     fn drop(&mut self) {
-        self.payload.fill(0);
-        self.mask = None;
-        let _ = core::hint::black_box(self);
+        self.mask.zeroize();
+        self.payload.zeroize();
     }
 }
 

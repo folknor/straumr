@@ -5,6 +5,7 @@ mod socks;
 use crate::{
     Error, Proxy, Result, Scheme, Target,
     auth::{LoginProvider, LoginVerdict, Nonces},
+    secret::SecretBuf,
     tuning::{HANDSHAKE_BYTES, HEAD_BYTES, LOGIN_REQUESTS},
 };
 use std::{fmt, num::NonZeroUsize, sync::Arc};
@@ -120,8 +121,9 @@ enum Protocol {
 }
 
 enum Phase {
+    /// The bytes are wiped as soon as the last of them is taken.
     Send {
-        bytes: Vec<u8>,
+        bytes: SecretBuf,
         offset: usize,
     },
     Flush,
@@ -130,13 +132,13 @@ enum Phase {
         /// The proxy has said all it has to, so no budget for its replies matters.
         last: bool,
     },
-    Reconnect(Vec<u8>),
+    Reconnect(SecretBuf),
     Open,
     Failed,
 }
 
 impl Phase {
-    fn send(bytes: Vec<u8>) -> Self {
+    fn send(bytes: SecretBuf) -> Self {
         Self::Send { bytes, offset: 0 }
     }
 }
@@ -256,6 +258,11 @@ impl Handshake {
     /// The stream is broken, and no other one takes its place.
     pub(crate) fn fail(&mut self) {
         self.phase = Phase::Failed;
+        // An answer that was made and never goes out. What the login has learned stays,
+        // since it is still to be asked for.
+        if let Protocol::Connect(connect) = &mut self.protocol {
+            connect.abandon();
+        }
     }
 
     /// An error is final. Do not start another request when the current
@@ -274,7 +281,7 @@ impl Handshake {
             Ok(())
         });
         if result.is_err() {
-            self.phase = Phase::Failed;
+            self.fail();
         }
         result
     }
@@ -298,7 +305,7 @@ impl Handshake {
 
     /// The proxy closed the connection.
     pub fn eof(&mut self) -> Error {
-        self.phase = Phase::Failed;
+        self.fail();
         Error::Closed
     }
 
@@ -308,11 +315,11 @@ impl Handshake {
         }
     }
 
-    /// The bytes to send next hold a secret.
+    /// The bytes to send next hold a secret. Fields of your own count as one.
     pub fn holds_secret(&self) -> bool {
         matches!(self.phase, Phase::Send { .. })
             && match &self.protocol {
-                Protocol::Connect(h) => h.login.carries_secret(),
+                Protocol::Connect(h) => h.carries_secret(),
                 Protocol::Socks4(h) => h.carries_user,
                 Protocol::Socks5(h) => h.login(),
             }

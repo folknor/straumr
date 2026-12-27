@@ -1,36 +1,37 @@
 //! Windows Internet Options, as text.
 use super::{Origin, PacSource, SystemSettings};
-use crate::{Bypass, Dialect, Proxy, ProxySlot, Scheme, proxy::Vocabulary};
+use crate::{Bypass, Dialect, Proxy, ProxySlot, Scheme, SecretText, proxy::Vocabulary};
 
 // No Debug: any of these can hold a login.
 #[derive(Default)]
 pub(crate) struct InternetOptions {
     pub auto_detect: bool,
-    pub pac_url: Option<String>,
-    pub proxy: Option<String>,
-    pub bypass: Option<String>,
+    pub pac_url: Option<SecretText>,
+    pub proxy: Option<SecretText>,
+    pub bypass: Option<SecretText>,
 }
 
 /// The protocols that Internet Options has a field for, or had.
 const PROTOCOLS: [&str; 5] = ["http", "https", "socks", "ftp", "gopher"];
 
-fn entries(list: &str) -> impl Iterator<Item = (String, &str)> {
+/// Each server with its protocol, which is empty for one that is for all.
+fn entries(list: &str) -> impl Iterator<Item = (&'static str, &str)> {
     list.split(|c: char| c == ';' || c.is_ascii_whitespace())
         .filter(|e| !e.is_empty())
-        .map(|e| {
+        .filter_map(|e| {
             if let Some((name, server)) = e.split_once('=') {
-                let name = name.to_ascii_lowercase();
+                if let Some(&known) = PROTOCOLS.iter().find(|p| p.eq_ignore_ascii_case(name)) {
+                    return Some((known, server));
+                }
                 // An entry for a protocol nobody knows is passed over. With a
                 // login in it, it can as well be `us=er:password@proxy`, and
                 // then the traffic would go past the proxy.
-                if PROTOCOLS.contains(&name.as_str())
-                    || crate::target::valid_scheme(&name) && !server.contains('@')
-                {
-                    return (name, server);
+                if crate::target::valid_scheme(name) && !server.contains('@') {
+                    return None;
                 }
             }
             // The `=` is one of a login, or the entry cannot be read.
-            (String::new(), e)
+            Some(("", e))
         })
 }
 
@@ -49,7 +50,7 @@ pub(crate) fn settings(options: &InternetOptions) -> SystemSettings {
     for (key, server) in entries(options.proxy.as_deref().unwrap_or_default()) {
         // WinINet uses bare servers for protocols with no specific entry.
         // They share the fallback list with SOCKS but speak HTTP by default.
-        let (slot, default) = match key.as_str() {
+        let (slot, default) = match key {
             "" => (&mut s.proxies.fallback, Scheme::Http),
             "http" => (&mut s.proxies.http, Scheme::Http),
             "https" => (&mut s.proxies.https, Scheme::Http),

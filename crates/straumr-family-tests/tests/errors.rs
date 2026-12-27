@@ -171,7 +171,7 @@ fn through(
     forward: bool,
 ) -> (&'static str, Arc<dyn straumr_http::Connector>) {
     let resolver = Resolver::explicit(&ProxyConfig {
-        all: format!("http://{proxy}"),
+        all: format!("http://{proxy}").into(),
         ..ProxyConfig::default()
     })
     .unwrap();

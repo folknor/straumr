@@ -68,13 +68,11 @@ straumr-crypto, CPU instructions and constant time:
   nothing.
   Bench: PARTLY - `brokkr bench ct-eq --len 16,48,47` and `brokkr bench signature --key ecdsa-p256` (wall) for the time it costs. Whether a branch comes out of a mask is not a matter of time. See straumr#191.
 
-straumr-crypto, wiping secrets:
+straumr-base, wiping secrets:
 
-- [ ] `src/zeroize.rs`: volatile writes, spare capacity of vectors, strings as bytes.
+- [ ] `straumr-base/src/wipe.rs`: volatile writes, spare capacity of vectors, strings as bytes.
+  The `zeroize` crate would move it into a dependency.
   Bench: PARTLY - `brokkr bench tls-bulk --suite tls13-chacha20 --record-bytes 200,16384` and `brokkr bench key-agreement --group x25519` (wall). The wipes of vectors and strings are not told apart in any bench. See straumr#181.
-- [ ] `src/bignum/uint.rs`: calls the same for its limbs. The `zeroize` crate would
-  move both into a dependency.
-  Bench: COVERED - `brokkr bench signature --key ecdsa-p256,ecdsa-p384` and `brokkr bench key-agreement --group p256,p384`, the wall or kv.us_per_op.
 
 straumr-tls, calls into the operating system:
 
@@ -113,9 +111,6 @@ straumr-server:
 
 straumr-sftp:
 
-- [ ] `src/ssh.rs`: wipes a `Secret` when it is dropped. The code in straumr-crypto, which
-  straumr-sftp depends on, does the same.
-  Bench: N/A
 - [ ] `src/windows_pipe.rs`: `PeekNamedPipe`, to read what `ssh` says without waiting.
   Overlapped I/O (straumr#33) may replace it, with unsafe code of its own.
   Bench: NONE - needs Windows, where sftp-idle and sftp-transfer over a process would do.
@@ -127,7 +122,7 @@ Tests and tools, which are not in the published packages except for the first:
 - [ ] Allocators that count or inspect allocations: `straumr-test-support/src/counting.rs`
   for `tests/alloc.rs` in straumr-tls,
   straumr-http-core and straumr-sftp, `tests/web_alloc.rs` in straumr-server, and
-  `tests/{connections,memory,read_into,soak}.rs` in straumr-ws. Its `tests/wipe.rs` has its own. The trait
+  `tests/{connections,memory,read_into,soak}.rs` in straumr-ws. `src/freed.rs` looks at what is freed, for `tests/wipe.rs` in straumr-ws and straumr-proxy, and reads it with assembly. The trait
   `GlobalAlloc` is unsafe, so there is no other way to write one.
   Bench: N/A
 - [ ] `tests/keepalive.rs` in straumr-http and straumr-server: a call into Windows, to

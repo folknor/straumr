@@ -1,7 +1,8 @@
 # straumr-base
 
-What every crate of the straumr networking stack does with errors, panics and locks, with no
-`unsafe` code and no dependencies. It opens nothing, reports nothing and starts nothing.
+What every crate of the straumr networking stack does with errors, panics and locks, and how
+it wipes memory, with no dependencies. `unsafe` code is in the wiping alone. The crate opens
+nothing, reports nothing and starts nothing.
 
 An application needs this crate itself for one thing only: to give the errors of a TLS of its own
 the mark that is described below. `WithCauses` is at the root of every straumr crate with errors.
@@ -38,6 +39,8 @@ release:
   that would not outlive its panic.
 - `Lock` and `Signal` are a mutex and a condition variable that a panic elsewhere does not turn
   into a panic here.
+- `wipe` overwrites memory with zeros by stores that the compiler cannot leave out.
+  `straumr-crypto` has the types for secrets on top of it.
 
 ## License
 

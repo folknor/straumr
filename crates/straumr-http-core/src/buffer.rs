@@ -61,11 +61,9 @@ impl Drop for Buffer {
     }
 }
 
-/// Overwrites `bytes` with zeros in a way the optimizer keeps: the slice is
-/// passed to `black_box` afterwards, so the stores cannot be removed as dead.
+/// Overwrites `bytes` with zeros by stores that the compiler cannot leave out.
 pub(crate) fn zero(bytes: &mut [u8]) {
-    bytes.fill(0);
-    let _ = std::hint::black_box(bytes);
+    straumr_base::wipe::slice(bytes);
 }
 
 impl Buffer {

@@ -1,5 +1,5 @@
 #![doc = include_str!("../README.md")]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod causes;
 mod lock;
@@ -7,6 +7,8 @@ mod lock;
 pub mod panics;
 mod peer;
 mod shown;
+#[doc(hidden)]
+pub mod wipe;
 
 pub use causes::WithCauses;
 #[doc(hidden)]

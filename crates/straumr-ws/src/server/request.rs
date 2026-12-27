@@ -7,6 +7,7 @@ use straumr_http_core::{
 use crate::{
     AcceptKey, AcceptPolicy, Connection, HeadReadError, HeadReader, InvalidLimit, RequestRefusal,
     accept_key,
+    conn::memory::WipedText,
     grammar::{self, HostPort, Listed, is_token},
     head::{self, is_visible},
     keys::is_opening_key,
@@ -48,19 +49,13 @@ use crate::{
 #[derive(Clone, PartialEq, Eq)]
 pub struct ServerHandshake {
     accept: AcceptKey,
-    buf: String,
+    buf: WipedText,
     target: Range<usize>,
     host: Range<usize>,
     endpoint: straumr_http_core::grammar::StoredHostPort,
     origin: Option<Range<usize>>,
     /// The offered names, each with a comma after it, which no token holds.
     protocols: Range<usize>,
-}
-
-impl Drop for ServerHandshake {
-    fn drop(&mut self) {
-        crate::conn::memory::wipe_vec(&mut core::mem::take(&mut self.buf).into_bytes());
-    }
 }
 
 /// Shows how long the target is and how many subprotocols were offered. Either
@@ -272,7 +267,7 @@ impl ServerHandshake {
             + protocols.iter().map(|p| p.len()).sum::<usize>();
         // It is a part of a head that whoever read it has held to a limit already.
         // budget: max_head: one allocation for all the retained text and a comma per protocol.
-        let mut buf = String::with_capacity(len + protocol_count);
+        let mut buf = WipedText::with_room(len + protocol_count);
         let mut push = |bytes: &[u8]| -> Result<Range<usize>, RequestRefusal> {
             let start = buf.len();
             let text = core::str::from_utf8(bytes).map_err(|_| RequestRefusal::MalformedHead)?;

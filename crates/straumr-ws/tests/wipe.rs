@@ -4,51 +4,21 @@
 //! a reassembly buffer doubling, `release_memory`), so [`wipe`] could not
 //! reach those copies. Now every such buffer is zeroed first.
 //!
-//! A global allocator scans every block freed while the test runs for a
-//! marker. `realloc` is not overridden, so a reallocation is an allocation,
-//! a copy, and a scanned free of the old block. One test only: the scan is
-//! global to this binary.
+//! `freed::search` looks at every block that is freed while the test runs. One test
+//! only: it sees the whole binary.
 //!
 //! [`wipe`]: straumr_ws::Connection::wipe
 
 mod common;
 
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-};
-
 use common::client_frame;
+use straumr_test_support::freed::{Freed, search};
 use straumr_ws::{Connection, Event};
 
 const MARKER: &[u8] = b"SECRET-SESSION-TOKEN-7f3a";
 
-static ARMED: AtomicBool = AtomicBool::new(false);
-static FOUND: AtomicUsize = AtomicUsize::new(0);
-
-struct Scan;
-
-// SAFETY: every call forwards to `System` with the same arguments; the
-// scan only reads the block being freed, which is valid for
-// `layout.size()` bytes until it is handed back.
-unsafe impl GlobalAlloc for Scan {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        if ARMED.load(Ordering::SeqCst) && layout.size() >= MARKER.len() {
-            let block = unsafe { std::slice::from_raw_parts(ptr, layout.size()) };
-            if block.windows(MARKER.len()).any(|w| w == MARKER) {
-                FOUND.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
-
 #[global_allocator]
-static ALLOCATOR: Scan = Scan;
+static ALLOCATOR: Freed = Freed;
 
 /// `len` bytes of letters (compressible about twice, not more) with the
 /// marker in the middle.
@@ -100,57 +70,51 @@ fn test_freed_buffers_hold_no_message_bytes() {
     let single = client_frame(0x1, true, small.as_bytes());
 
     let target = format!("/{small}");
-    ARMED.store(true, Ordering::SeqCst);
+    let found = search(vec![MARKER.to_vec()], || {
+        {
+            use straumr_ws::{ClientHandshake, ClientOpening, ServerHandshake};
 
-    {
-        use straumr_ws::{ClientHandshake, ClientOpening, ServerHandshake};
+            let handshake = ClientHandshake::with_nonce([0; 16])
+                .with_header("authorization", small.as_bytes())
+                .unwrap();
+            let opening = ClientOpening::new(handshake.clone(), "example.org", &target).unwrap();
+            let (parsed, _) = ServerHandshake::from_head(opening.request())
+                .unwrap()
+                .unwrap();
+            drop(parsed.clone());
+        }
+        let mut conn = Connection::server();
+        // A message over `retain` in three fragments: the reassembly buffer
+        // doubles as it arrives, then is freed by the next poll.
+        assert_eq!(receive(&mut conn, &fragmented), big.len());
+        assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
+        // A send over `retain`: the output buffer doubles as the frame is
+        // written, then is freed once the output is.
+        conn.send_text(&big).unwrap();
+        let n = conn.output().len();
+        conn.advance_output(n);
+        // A small message kept for reuse, then `release_memory`.
+        assert_eq!(receive(&mut conn, &single), small.len());
+        conn.send_text(&small).unwrap();
+        let n = conn.output().len();
+        conn.advance_output(n);
+        conn.release_memory();
+        // The current buffers, at the end.
+        assert_eq!(receive(&mut conn, &single), small.len());
+        conn.wipe();
+        drop(conn);
 
-        let handshake = ClientHandshake::with_nonce([0; 16])
-            .with_header("authorization", small.as_bytes())
-            .unwrap();
-        let opening = ClientOpening::new(handshake.clone(), "example.org", &target).unwrap();
-        let (parsed, _) = ServerHandshake::from_head(opening.request())
-            .unwrap()
-            .unwrap();
-        drop(parsed.clone());
-    }
-    let mut conn = Connection::server();
-    // A message over `retain` in three fragments: the reassembly buffer
-    // doubles as it arrives, then is freed by the next poll.
-    assert_eq!(receive(&mut conn, &fragmented), big.len());
-    assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
-    // A send over `retain`: the output buffer doubles as the frame is
-    // written, then is freed once the output is.
-    conn.send_text(&big).unwrap();
-    let n = conn.output().len();
-    conn.advance_output(n);
-    // A small message kept for reuse, then `release_memory`.
-    assert_eq!(receive(&mut conn, &single), small.len());
-    conn.send_text(&small).unwrap();
-    let n = conn.output().len();
-    conn.advance_output(n);
-    conn.release_memory();
-    // The current buffers, at the end.
-    assert_eq!(receive(&mut conn, &single), small.len());
-    conn.wipe();
-    drop(conn);
-
-    // Dropping a live connection also wipes the input, pending output,
-    // and a reassembled message, even without an explicit wipe.
-    let mut live = Connection::server();
-    live.feed_all(&fragmented);
-    assert!(matches!(live.poll(), Ok(Event::Text(text)) if text == big));
-    live.send_text(&small).unwrap();
-    drop(live);
-    let mut live = Connection::server();
-    live.feed_all(&single);
-    assert!(matches!(live.poll(), Ok(Event::Text(_))));
-    drop(live);
-
-    ARMED.store(false, Ordering::SeqCst);
-    assert_eq!(
-        FOUND.load(Ordering::SeqCst),
-        0,
-        "blocks freed with the marker"
-    );
+        // Dropping a live connection also wipes the input, pending output,
+        // and a reassembled message, even without an explicit wipe.
+        let mut live = Connection::server();
+        live.feed_all(&fragmented);
+        assert!(matches!(live.poll(), Ok(Event::Text(text)) if text == big));
+        live.send_text(&small).unwrap();
+        drop(live);
+        let mut live = Connection::server();
+        live.feed_all(&single);
+        assert!(matches!(live.poll(), Ok(Event::Text(_))));
+        drop(live);
+    });
+    assert_eq!(found, None, "a block was freed with the marker");
 }

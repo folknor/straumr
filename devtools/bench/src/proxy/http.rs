@@ -52,7 +52,7 @@ fn resolver(kind: &str, route: &str, port: u16) -> Result<Resolver, Failure> {
             None => Route::Direct,
         }]),
         "explicit" => Resolver::explicit(&ProxyConfig {
-            http: url.unwrap_or_default(),
+            http: url.unwrap_or_default().into(),
             ..ProxyConfig::default()
         })
         .map_err(|e| e.to_string())?,

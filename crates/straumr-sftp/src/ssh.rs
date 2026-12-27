@@ -11,18 +11,22 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use straumr_crypto::Zeroizing;
+
 use crate::SessionTimeout;
 use crate::error::{Error, RequiredBy, Result, Setting, SettingFault};
 use crate::login::{Login, log_verbose};
 
-/// A password or a passphrase. Its `Debug` output hides the value.
+/// A password or a passphrase. Its `Debug` output hides the value, and dropping it overwrites
+/// the value with zeros. That does not reach the copies in the environment that each `ssh` is
+/// started with: `ssh` asks this program for the answer, which finds it there.
 #[derive(Clone)]
-pub struct Secret(String);
+pub struct Secret(Zeroizing<String>);
 
 impl Secret {
     /// Wrap a secret.
     pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
+        Self(Zeroizing::new(value.into()))
     }
 
     /// OpenSSH readpass.c ssh_askpass reads one line of at most 1023 bytes and drops the rest without
@@ -42,27 +46,9 @@ impl Secret {
     }
 }
 
-impl Drop for Secret {
-    #[allow(unsafe_code, reason = "wipe the owned allocation with volatile stores")]
-    fn drop(&mut self) {
-        // SAFETY: this is the exclusively borrowed backing allocation of
-        // the secret. Zero is valid UTF-8 and the initialized length is unchanged.
-        unsafe {
-            let bytes = self.0.as_mut_vec();
-            for byte in &mut *bytes {
-                std::ptr::write_volatile(byte, 0);
-            }
-            for byte in bytes.spare_capacity_mut() {
-                std::ptr::write_volatile(byte.as_mut_ptr(), 0);
-            }
-        }
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
 impl From<String> for Secret {
     fn from(value: String) -> Self {
-        Self(value)
+        Self::new(value)
     }
 }
 
@@ -293,7 +279,7 @@ impl SshCommand {
             .env("SSH_ASKPASS", self.template.askpass);
         if let Some((prompts, secret)) = self.template.answers {
             for prompt in prompts {
-                command.env(prompt, &secret.0);
+                command.env(prompt, secret.0.as_str());
             }
         }
         crate::process::pipe_stdio(&mut command);

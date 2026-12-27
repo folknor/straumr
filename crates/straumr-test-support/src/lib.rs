@@ -1,11 +1,13 @@
 //! Host dependencies, filesystem isolation, connected peers, closed ports, a
-//! clock moved by hand, hang guards, allocation counts, hex and streams of
-//! numbers for workspace tests.
+//! clock moved by hand, hang guards, allocation counts, a look at what is freed,
+//! hex and streams of numbers for workspace tests.
 #![deny(unsafe_code)]
 
 #[allow(unsafe_code)]
 mod counting;
 pub use counting::{Counting, Heap, Measured, allocations, live_bytes, measure};
+#[allow(unsafe_code)]
+pub mod freed;
 
 mod clock;
 mod hex;

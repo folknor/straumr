@@ -3,7 +3,7 @@ use crate::{
     ResponseRejected, WsError, head,
 };
 use std::sync::Arc;
-use straumr_crypto::rng::EntropySource;
+use straumr_crypto::{Zeroizing, rng::EntropySource};
 use straumr_http_core::{Method, Parsed};
 
 impl HeadReader<ResponseRejected> {
@@ -93,7 +93,7 @@ impl HeadReader<ResponseRejected> {
 /// ```
 pub struct ClientOpening {
     handshake: ClientHandshake,
-    request: Vec<u8>,
+    request: Zeroizing<Vec<u8>>,
     connection: Option<Connection>,
     response: ResponseBuffer,
 }
@@ -115,12 +115,6 @@ impl core::fmt::Debug for Opened<'_> {
             .field("protocol_bytes", &self.protocol.as_deref().map(str::len))
             .field("leftover_bytes", &self.leftover.len())
             .finish_non_exhaustive()
-    }
-}
-
-impl Drop for ClientOpening {
-    fn drop(&mut self) {
-        crate::conn::memory::wipe_vec(&mut self.request);
     }
 }
 
@@ -159,11 +153,9 @@ impl ClientOpening {
         target: &str,
         connect: impl FnOnce(&ClientHandshake) -> Result<Connection, WsError>,
     ) -> Result<Self, Error> {
-        let mut request = Vec::new();
+        let mut request = Zeroizing::default();
         handshake.write_request(authority, target, &mut request)?;
-        let connection = Some(connect(&handshake).inspect_err(|_| {
-            crate::conn::memory::wipe_vec(&mut request);
-        })?);
+        let connection = Some(connect(&handshake)?);
         Ok(Self {
             handshake,
             request,

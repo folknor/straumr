@@ -4,6 +4,7 @@ use crate::{
     auth::{LoginVerdict, News},
     handshake::Phase,
     host::bare,
+    secret::SecretBuf,
 };
 use std::net::IpAddr;
 use straumr_http::SocksReply;
@@ -15,24 +16,25 @@ pub(super) struct Socks4 {
 }
 impl Socks4 {
     pub fn new(proxy: &Proxy, target: &Target) -> Result<(Self, Phase)> {
-        let mut out = vec![4, 1];
-        out.extend_from_slice(&target.port.to_be_bytes());
+        let mut out = SecretBuf::default();
+        out.push(&[4, 1]);
+        out.push(&target.port.to_be_bytes());
         let name = match (target.ip(), &target.host) {
             // In 4a the marker is never a literal destination. Send even
             // a numeric host in that range in the trailing name field.
             (Some(IpAddr::V4(v4)), _)
                 if proxy.scheme == Scheme::Socks4a && matches!(v4.octets(), [0, 0, 0, 1..=255]) =>
             {
-                out.extend_from_slice(&[0, 0, 0, 1]);
+                out.push(&[0, 0, 0, 1]);
                 Some(v4.to_string())
             }
             (Some(IpAddr::V4(v4)), _) => {
-                out.extend_from_slice(&v4.octets());
+                out.push(&v4.octets());
                 None
             }
             (None, Host::Domain(name)) if proxy.scheme == Scheme::Socks4a => {
                 // 0.0.0.x with x set announces a name after the user.
-                out.extend_from_slice(&[0, 0, 0, 1]);
+                out.push(&[0, 0, 0, 1]);
                 Some(name.clone())
             }
             (None, _) => return Err(Error::Invalid(crate::InvalidInput::UnresolvedSocks4Target)),
@@ -44,12 +46,12 @@ impl Socks4 {
         };
         // Proxy::with_credentials refused a NUL in the user and a password.
         if let Some(c) = &proxy.credentials {
-            out.extend_from_slice(&c.user);
+            out.push(&c.user);
         }
-        out.push(0);
+        out.push(&[0]);
         if let Some(name) = name {
-            out.extend_from_slice(name.as_bytes());
-            out.push(0);
+            out.push(name.as_bytes());
+            out.push(&[0]);
         }
 
         let carries_user = proxy
@@ -89,7 +91,7 @@ impl Socks4 {
 
 pub(super) struct Socks5 {
     state: State,
-    request: Vec<u8>,
+    request: SecretBuf,
     buf: Vec<u8>,
     pub news: News,
 }
@@ -105,17 +107,19 @@ impl Socks5 {
             return Err(Error::Invalid(crate::InvalidInput::UnresolvedSocks5Target));
         }
         let methods = if proxy.has_credentials() {
-            vec![5, 2, 0, 2]
+            &[5, 2, 0, 2][..]
         } else {
-            vec![5, 1, 0]
+            &[5, 1, 0]
         };
+        let mut out = SecretBuf::default();
+        out.push(methods);
         let this = Self {
             state: State::Method(proxy.credentials.clone()),
             request: Self::request(target),
             buf: Vec::new(),
             news: News::none(),
         };
-        Ok((this, Phase::send(methods)))
+        Ok((this, Phase::send(out)))
     }
 
     pub fn login(&self) -> bool {
@@ -126,28 +130,29 @@ impl Socks5 {
         matches!(self.state, State::Reply)
     }
 
-    fn request(target: &Target) -> Vec<u8> {
-        let mut out = vec![5, 1, 0];
+    fn request(target: &Target) -> SecretBuf {
+        let mut out = SecretBuf::default();
+        out.push(&[5, 1, 0]);
         match (target.ip(), &target.host) {
             (Some(IpAddr::V4(v4)), _) => {
-                out.push(1);
-                out.extend_from_slice(&v4.octets());
+                out.push(&[1]);
+                out.push(&v4.octets());
             }
             (Some(IpAddr::V6(v6)), _) => {
-                out.push(4);
-                out.extend_from_slice(&v6.octets());
+                out.push(&[4]);
+                out.push(&v6.octets());
             }
             (None, host) => {
                 // A Target holds at most 255 bytes of name.
                 let name = bare(host);
-                out.extend_from_slice(&[
+                out.push(&[
                     3,
                     u8::try_from(name.len()).expect("SOCKS target names are at most 255 bytes"),
                 ]);
-                out.extend_from_slice(name.as_bytes());
+                out.push(name.as_bytes());
             }
         }
-        out.extend_from_slice(&target.port.to_be_bytes());
+        out.push(&target.port.to_be_bytes());
 
         out
     }
@@ -192,13 +197,11 @@ impl Socks5 {
                         u8::try_from(field.len())
                             .expect("SOCKS 5 login fields are at most 255 bytes")
                     };
-                    let login = [
-                        &[1, len(&c.user)],
-                        c.user.as_slice(),
-                        &[len(&c.password)],
-                        &c.password,
-                    ]
-                    .concat();
+                    let mut login = SecretBuf::with_capacity(3 + c.user.len() + c.password.len());
+                    login.push(&[1, len(&c.user)]);
+                    login.push(&c.user);
+                    login.push(&[len(&c.password)]);
+                    login.push(&c.password);
 
                     self.state = State::Login;
                     Phase::send(login)
