@@ -2,8 +2,8 @@
 //! far as the end of the first ClientHello.
 use super::records::{HandshakeReassembly, ReceiveBudget, RecordBuffers};
 use crate::tls::codec::{
-    InboundAlertPolicy, MAX_PLAINTEXT_FRAGMENT, ReadCursor, offer::DecodedHello, read_handshake,
-    read_record_with_max,
+    AlertAction, InboundAlertPolicy, MAX_PLAINTEXT_FRAGMENT, ReadCursor, offer::DecodedHello,
+    read_handshake, read_record_with_max,
 };
 use crate::tls::{Alert, ContentType, Error};
 use alloc::vec::Vec;
@@ -62,8 +62,10 @@ impl Opening {
                 // Inside of a handshake message no other record may come (RFC 8446 §5.1).
                 ContentType::Alert if self.hello.is_empty() => {
                     let alert = Alert::decode(record.fragment)?;
-                    if let Some(description) = InboundAlertPolicy::ends_unversioned(alert) {
-                        return Err(Error::AlertReceived(description));
+                    if InboundAlertPolicy::Unversioned.classify(alert, false)
+                        != AlertAction::Continue
+                    {
+                        return Err(Error::AlertReceived(alert.description));
                     }
                     self.budget.control()?;
                 }

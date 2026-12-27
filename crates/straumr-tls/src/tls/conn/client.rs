@@ -15,8 +15,8 @@ use crate::tls::SupportedCipherSuite;
 use crate::tls::codec::extension as ext;
 use crate::tls::codec::{
     CertificateFormat, CertificateList, CertificateVerify, CipherSuite, ClientHello,
-    EncryptedExtensions, ExtensionType, Finished, NamedGroup, Random, ReadCursor, ServerHello,
-    SignatureScheme, hs_type, read_handshake, validate_new_session_ticket,
+    EncryptedExtensions, ExtensionType, Finished, InboundAlertPolicy, NamedGroup, Random,
+    ReadCursor, ServerHello, SignatureScheme, hs_type, read_handshake, validate_new_session_ticket,
 };
 use crate::tls::crypto::{
     KeySchedule, Secret, SuiteParams, Transcript, certificate_verify_content, finished_verify_data,
@@ -1375,6 +1375,16 @@ impl Engine13 for ClientConnection {
 
     fn close(&mut self, reason: CloseReason) {
         ClientConnection::close(self, reason);
+    }
+
+    /// As long as the server can still choose TLS 1.2, an alert that would end that
+    /// ends this. A HelloRetryRequest commits the server to TLS 1.3 as a ServerHello does.
+    fn alert_policy(&self) -> InboundAlertPolicy {
+        if self.offer_tls12 && self.suite.is_none() && self.hrr.is_none() {
+            InboundAlertPolicy::Unversioned
+        } else {
+            InboundAlertPolicy::Tls13
+        }
     }
 
     /// The ServerHello selected TLS 1.2: the rest of the server's flight

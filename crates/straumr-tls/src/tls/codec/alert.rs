@@ -6,6 +6,10 @@ use crate::tls::{Alert, AlertDescription, AlertLevel, Error};
 pub(crate) enum InboundAlertPolicy {
     Tls12,
     Tls13,
+    /// Before a version is chosen, by a server without a hello and by a client that offers
+    /// both. There are two rules and nothing to tell which holds, so it goes on only where
+    /// both do.
+    Unversioned,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -57,6 +61,16 @@ impl Alert {
 
 impl InboundAlertPolicy {
     pub(crate) fn classify(self, alert: Alert, handshake_completed: bool) -> AlertAction {
+        if self == Self::Unversioned {
+            let goes_on = |version: Self| {
+                version.classify(alert, handshake_completed) == AlertAction::Continue
+            };
+            return if goes_on(Self::Tls12) && goes_on(Self::Tls13) {
+                AlertAction::Continue
+            } else {
+                AlertAction::Fatal(alert.description)
+            };
+        }
         // TLS 1.2 fatal alerts always abort. In TLS 1.3 the description
         // alone determines severity once the wire fields have decoded.
         if self == Self::Tls12 && alert.level == AlertLevel::Fatal {
@@ -70,15 +84,6 @@ impl InboundAlertPolicy {
             AlertDescription::CloseNotify if handshake_completed => AlertAction::Close,
             other => AlertAction::Fatal(other),
         }
-    }
-
-    /// What an alert ahead of the first ClientHello means to a server that has yet to
-    /// choose a version: the alert, if it ends the connection. There are two rules and
-    /// nothing to tell which holds, so it goes on only where both do.
-    pub(crate) fn ends_unversioned(alert: Alert) -> Option<AlertDescription> {
-        let goes_on =
-            |version: Self| matches!(version.classify(alert, false), AlertAction::Continue);
-        (!(goes_on(Self::Tls12) && goes_on(Self::Tls13))).then_some(alert.description)
     }
 }
 
@@ -108,9 +113,12 @@ mod tests {
         for code in 0..=255 {
             let desc = crate::tls::AlertDescription::from_u8(code);
             for alert in [Alert::warning(desc), Alert::fatal(desc)] {
-                let ends = super::InboundAlertPolicy::ends_unversioned(alert);
-                let goes_on = alert == Alert::warning(UserCanceled);
-                assert_eq!(ends, (!goes_on).then_some(desc), "{alert:?}");
+                let expected = if alert == Alert::warning(UserCanceled) {
+                    Continue
+                } else {
+                    Fatal(desc)
+                };
+                assert_eq!(Unversioned.classify(alert, false), expected, "{alert:?}");
             }
         }
     }

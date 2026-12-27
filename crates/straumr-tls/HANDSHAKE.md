@@ -20,7 +20,8 @@ thread `TlsStream::new_awaiting` does better: the caller waits for both, with a 
 is one. Either driver stops listening once the session has taken in 512 KiB, since a TLS 1.3 server
 may send data by then that nobody can read yet. An end behind that is not heard.
 A close_notify during the handshake counts as giving up, although it ends one direction alone. A
-`user_canceled` by itself does not.
+`user_canceled` by itself does not, unless it comes at the fatal level while TLS 1.2 is spoken or
+can still be chosen.
 
 Use `AsyncWriteExt::flush` before waiting for a response and
 `AsyncWriteExt::shutdown` for orderly closure. The blocking equivalents
@@ -178,7 +179,7 @@ that offers no ALPN is served.
 
 A server that has nothing in common with a client returns `Error::NothingInCommon`, with
 what is missing: the group, the suite, the signature scheme, or any key exchange beside a
-pre-shared key. The client only hears `handshake_failure`. If a fatal alert comes before
+pre-shared key. The client only hears `handshake_failure`. If an alert ends the handshake before
 the server's hello, the client returns `Error::OfferRefused`, with the alert, the offer and
 what the server had asked for in a retry. `Error::peer_alert` has the alert of the peer in
 either case, before the hello or after it.
@@ -188,6 +189,11 @@ no key to use by then, and a TLS 1.3 server understands that until it opens
 the first record under the client's handshake key. The reason in such an alert is not authenticated: anybody on the path can end
 the handshake with one of his choice. A client that has sent early data may send its alert
 under the key for that, which no server here has. It is skipped with the early data.
+
+The versions differ about which alerts end a connection. In TLS 1.2 every fatal one does, and the
+description decides about a warning. In TLS 1.3 the description alone decides. While both are possible neither rule is assumed, and only a `user_canceled` at the
+warning level is passed over. That holds for a server of both versions before the client's hello, and for a
+client that offered both until a ServerHello or a HelloRetryRequest settles the version.
 
 ### Private authentication
 
@@ -358,7 +364,8 @@ examples and the code responsible for each rule.
 | What a profile forbids is refused as a leaf, an issuer, a responder, a signature and a group, for each role and version, from peers that ignore the offer | `policy.rs`, `conn/peer.rs`, `pki/`, `crypto/sign.rs`, all engines | `a_client_takes_only_the_leaves_of_its_profile`, `a_server_takes_only_the_leaves_of_its_profile`, `the_issuers_of_a_server_have_keys_of_the_profile`, `the_issuers_of_a_client_have_keys_of_the_profile`, `an_ocsp_responder_has_a_key_of_the_profile`, `a_crl_is_signed_with_what_the_policy_permits`, `a_handshake_signature_is_one_that_was_offered`, `a_client_that_has_only_rsa_left_is_as_strict_with_it`, `every_engine_holds_the_signature_to_its_own_policy`, `a_client_that_checks_no_chain_still_checks_the_signature`, `a_key_exchange_has_a_group_of_the_profile`, `a_server_cannot_choose_another_group` |
 | The exact offer of a client and the exact terms of a server, by profile | `policy.rs`, `plan.rs` | `the_exact_offer_of_each_profile`, `the_exact_terms_of_each_server_profile`, `a_profile_takes_more_certificates_than_it_can_name`, `an_impossible_narrowing_builds_nothing` |
 | Versions follow the range, the suites and the groups, and no peer lowers them | `config.rs`, `connection/mod.rs`, `connection/select.rs` | `suites_decide_the_versions_of_both_roles`, `auto_client_aborts_on_downgrade_sentinel` |
-| Choosing the version keeps the checks of the opening records, hands the count of alerts and the bytes of the handshake to the engine, and replays no records | `conn/opening.rs`, `connection/select.rs`, `peek.rs` | `what_is_no_hello_gets_one_alert`, `what_is_behind_the_hello_is_judged_last`, `the_major_version_of_an_early_record_is_judged_by_the_version_chosen`, `alerts_ahead_of_the_hello_count_for_the_engine`, `test_an_endless_hello_is_kept_without_its_records` |
+| A server that chooses the version keeps the checks of the opening records, hands the count of alerts and the bytes of the handshake to the engine, and replays no records | `conn/opening.rs`, `connection/select.rs`, `peek.rs` | `what_is_no_hello_gets_one_alert`, `what_is_behind_the_hello_is_judged_last`, `the_major_version_of_an_early_record_is_judged_by_the_version_chosen`, `alerts_ahead_of_the_hello_count_for_the_engine`, `test_an_endless_hello_is_kept_without_its_records` |
+| A client that offered both versions passes over an alert only where both would, until the server has chosen | `codec/alert.rs`, `conn/client.rs`, `conn/common.rs` | `a_client_judges_alerts_by_both_versions_until_one_is_chosen` |
 | [Where a server's extensions may appear](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.2), and that they answer the last ClientHello | `codec/extension.rs`, `conn/client.rs`, `conn/peer.rs` | `every_extension_of_a_server_certificate_is_judged`, `requests_and_tickets_refuse_only_misplaced_extensions`, `client_rejects_unsolicited_extensions` |
 | [Key updates](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.7.3): who is silent answers once, one request at a time, and the limit of a sender | `conn/record13.rs` | `a_silent_endpoint_answers_once_and_again_before_its_data`, `a_request_waits_for_the_one_before_it`, `there_is_a_last_key_update` |
 | An offer that says only what is accepted, and a request that names the keys that can answer | `plan.rs`, all engines | `every_choice_of_a_server_is_acceptable`, `tls12_offers_ecdsa_only_if_every_answer_is_acceptable`, `what_tls12_cannot_have_is_still_offered_in_tls13`, `a_request_names_the_kinds_of_keys_that_can_answer`, `a_client_sends_no_chain_that_the_server_cannot_take` |

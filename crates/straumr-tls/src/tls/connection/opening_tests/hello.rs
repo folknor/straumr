@@ -209,27 +209,44 @@ fn version_membership() {
     }
 }
 
-/// RFC 6066 §3. The routing parser returns the first host verbatim
-/// (even empty) and stops inside the list, but checks outer exhaustion.
+/// RFC 6066 §3. A host name has at least one byte, and no type comes twice, also one
+/// that is not known. The list is read to its end, whatever its first entry is. The
+/// peeker and both engines agree.
 #[test]
-fn first_host() {
+fn server_names() {
+    const HOST: &[u8] = &[0, 0, 1, b'a'];
+    const OTHER: &[u8] = &[9, 0, 0];
     for &v in BOTH {
-        for (body, host) in [
-            (vec![0, 3, 0, 0, 0], ""),
-            (vec![0, 5, 0, 0, 1, b'a', 1], "a"),
+        for (entries, expected) in [
+            (&[HOST][..], Ok(Some("a"))),
+            (&[OTHER], Ok(None)),
+            (&[OTHER, HOST, &[8, 0, 1, 7]], Ok(Some("a"))),
+            (&[&[0, 0, 0]], Err(DECODE)),
+            (&[HOST, &[1]], Err(DECODE)),
+            (&[HOST, &[0, 0, 2, b'b']], Err(DECODE)),
+            // It is no name at all before it is one too many.
+            (&[HOST, &[0, 0, 0]], Err(DECODE)),
+            (&[HOST, HOST], Err(ILLEGAL)),
+            (&[HOST, &[0, 0, 1, b'b']], Err(ILLEGAL)),
+            (&[HOST, OTHER, OTHER], Err(ILLEGAL)),
         ] {
+            let list = entries.concat();
+            let mut body = u16::try_from(list.len()).unwrap().to_be_bytes().to_vec();
+            body.extend(list);
             let mut ch = hello(v);
             set(&mut ch, (Ty::SERVER_NAME, body));
             let input = wire(&ch);
-            assert_eq!(
-                peek_client_hello(&input)
-                    .unwrap()
-                    .unwrap()
-                    .server_name
-                    .as_deref(),
-                Some(host)
-            );
-            assert_eq!(accepts(v, &input).peer_server_name(), Some(host));
+            let peeked = peek_client_hello(&input).map(|info| info.unwrap().server_name);
+            match expected {
+                Ok(host) => {
+                    assert_eq!(peeked.unwrap().as_deref(), host);
+                    assert_eq!(accepts(v, &input).peer_server_name(), host);
+                }
+                Err(failure) => {
+                    assert_eq!(peeked, Err(failure.0.clone()));
+                    refusal(server(&[v]), &input, failure);
+                }
+            }
         }
     }
 }

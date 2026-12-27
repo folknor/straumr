@@ -856,9 +856,10 @@ impl ConnectionCore {
     pub(super) fn receive_alert(
         &mut self,
         alert: Alert,
+        policy: InboundAlertPolicy,
         handshake_completed: bool,
     ) -> Result<bool, Error> {
-        match InboundAlertPolicy::Tls13.classify(alert, handshake_completed) {
+        match policy.classify(alert, handshake_completed) {
             AlertAction::Continue => {
                 if let Err(error) = self.io.budget.control() {
                     self.send_alert(error.alert());

@@ -1,6 +1,6 @@
 //! Handshake dispatch, SNI, ALPN and terminal states.
 use super::record13::{ConnectionCore, Incoming};
-use crate::tls::codec::extension as ext;
+use crate::tls::codec::{InboundAlertPolicy, extension as ext};
 use crate::tls::{AlertDescription, Error, ProtocolVersion};
 use alloc::vec::Vec;
 
@@ -80,6 +80,11 @@ pub(super) trait Engine13 {
     /// Parks the engine in its closed state for good, dropping any
     /// suspended flight.
     fn close(&mut self, reason: CloseReason);
+    /// By which rule an alert is judged. Asked for each one, since a hello before it in the
+    /// same read can have settled the version.
+    fn alert_policy(&self) -> InboundAlertPolicy {
+        InboundAlertPolicy::Tls13
+    }
     /// Stop draining after the message just handled: the client's
     /// ServerHello selected TLS 1.2 and the rest of the flight belongs to a
     /// TLS 1.2 engine.
@@ -140,7 +145,8 @@ pub(super) fn drive13<E: Engine13>(engine: &mut E) -> Result<(), Error> {
             }
         };
         let completed = engine.handshake_completed();
-        match engine.core().receive_alert(alert, completed) {
+        let policy = engine.alert_policy();
+        match engine.core().receive_alert(alert, policy, completed) {
             Ok(false) => {}
             Ok(true) => {
                 if engine.core().sent_close_notify() {

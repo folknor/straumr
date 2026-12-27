@@ -50,6 +50,63 @@ fn alert(body: [u8; 2]) -> Vec<u8> {
     record(ContentType::Alert, &body)
 }
 
+/// A client that offers both versions goes on after an alert only where both would, until
+/// the server commits itself. A retry does that as well, also in the same read.
+#[test]
+fn a_client_judges_alerts_by_both_versions_until_one_is_chosen() {
+    const FATAL: [u8; 2] = [2, 90];
+    let refused = |error: Error| {
+        let Error::OfferRefused(refusal) = error else {
+            panic!("{error:?}")
+        };
+        (refusal.alert(), refusal.after_retry().is_some())
+    };
+    for (versions, body, goes_on) in [
+        (BOTH, CANCELED, true),
+        (BOTH, FATAL, false),
+        (BOTH, [1, 100], false),
+        (&[TLSv1_3][..], FATAL, true),
+        (&[TLSv1_2], FATAL, false),
+    ] {
+        let mut client = client(versions);
+        client.pop();
+        match client.feed(&alert(body)) {
+            Ok(_) => assert!(goes_on, "{versions:?} {body:?}"),
+            Err(error) => {
+                assert!(!goes_on, "{versions:?} {body:?}");
+                assert_eq!(refused(error), (A::from_u8(body[1]), false));
+                assert!(client.pop().is_empty());
+            }
+        }
+    }
+
+    // What was passed over is passed over again by the engine of TLS 1.2.
+    let mut old = client(BOTH);
+    let mut server = server(&[TLSv1_2]);
+    server.feed(&old.pop()).unwrap();
+    old.feed(&[alert(CANCELED), server.pop()].concat()).unwrap();
+    drive_pair(&mut old, &mut server);
+    assert!(old.is_handshake_complete() && server.is_handshake_complete());
+
+    for whole in [true, false] {
+        let policy = ClientPolicy::public().versions(BOTH).first_shares(&[]);
+        let trust = Trust::dangerously_accept_invalid_certificates();
+        let config = ClientConfig::builder(policy, trust).server_name("opening.example");
+        let mut client = Connection::client(&config.build().unwrap()).unwrap();
+        let mut server = self::server(&[TLSv1_3]);
+        server.feed(&client.pop()).unwrap();
+        let mut wire = server.pop();
+        let retry = wire.len();
+        wire.extend(alert(FATAL));
+        for part in wire.chunks(if whole { wire.len() } else { retry }) {
+            client.feed(part).unwrap();
+        }
+        assert!(client.hello_retry_request_used());
+        let error = client.feed(&alert([2, 40])).unwrap_err();
+        assert_eq!(refused(error), (A::HandshakeFailure, true));
+    }
+}
+
 /// The bodies of the plaintext alerts queued, of which there may be nothing else.
 fn answers(conn: &mut Connection) -> Vec<[u8; 2]> {
     let out = conn.pop();

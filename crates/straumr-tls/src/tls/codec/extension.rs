@@ -483,13 +483,18 @@ pub(crate) fn try_server_name(host: &str) -> Result<RawExtension, Error> {
     Ok(server_name(host))
 }
 
-/// Parses an incoming `server_name` (SNI) extension and returns the first
-/// `host_name` entry as a UTF-8 string. RFC 6066 §3 defines the list as
+/// Parses an incoming `server_name` (SNI) extension and returns its `host_name`
+/// as a UTF-8 string. RFC 6066 §3 defines the list as
 /// `ServerName ServerNameList<1..2^16-1>` with name_type 0 = host_name (no
 /// other types are currently defined). Non-UTF-8 host names are rejected
-/// per the implicit ASCII restriction.
+/// per the implicit ASCII restriction. Whether it is a valid DNS name is not
+/// judged.
 ///
-/// An empty list is a decode error. Unknown name types are skipped.
+/// The whole list is read. An empty list, an empty host name or an entry that
+/// is cut off is a decode error. "The ServerNameList MUST NOT contain more than
+/// one name of the same name_type", so a type that comes again is
+/// `illegal_parameter`, known or not. Unknown types are otherwise skipped, which
+/// the 16-bit length that all types begin with allows.
 /// Returns `Ok(None)` when the list contains only unknown types.
 pub(crate) fn parse_server_name(body: &[u8]) -> Result<Option<alloc::string::String>, Error> {
     let mut outer = ReadCursor::new(body);
@@ -501,19 +506,28 @@ pub(crate) fn parse_server_name(body: &[u8]) -> Result<Option<alloc::string::Str
         return Err(Error::Decode);
     }
     let mut c = ReadCursor::new(list);
+    let mut seen = [false; 256];
+    let mut host = None;
     while !c.is_empty() {
         let name_type = c.u8()?;
         let name = c.vec_u16()?;
+        // The form of an entry comes before what it says beside the others.
+        if name_type == 0 && name.is_empty() {
+            return Err(Error::Decode);
+        }
+        if core::mem::replace(&mut seen[usize::from(name_type)], true) {
+            return Err(Error::IllegalParameter);
+        }
         if name_type == 0 {
             // host_name. RFC 6066 §3 says trailing-dot and IP literals are
             // invalid here - leave that policy to higher layers; we only
             // confirm the bytes form a valid UTF-8 string.
             let s = core::str::from_utf8(name).map_err(|_| Error::Decode)?;
-            return Ok(Some(s.into()));
+            host = Some(s.into());
         }
         // Unknown name_type - skip per RFC 6066 §3.
     }
-    Ok(None)
+    Ok(host)
 }
 
 /// `key_share` for a ClientHello: a list of offered group/public-key entries.
