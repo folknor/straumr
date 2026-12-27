@@ -13,9 +13,9 @@
 //! }
 //! ```
 //!
-//! See the module-level encrypt/decrypt entry points; the per-key-type
-//! helpers (`to_pkcs8_*_encrypted` / `from_pkcs8_*_encrypted`) layered on
-//! top live next to each key.
+//! [`encrypt`] and [`decrypt`] and their variants go by octets. Every type of
+//! private key has `to_pkcs8_der_encrypted` and `to_pkcs8_pem_encrypted` on top
+//! of them, and [`AnyPrivateKey`](crate::keys::AnyPrivateKey) reads what they write.
 //!
 //! # CBC envelopes and padding oracles
 //!
@@ -39,12 +39,12 @@ use alloc::vec::Vec;
 use crate::cipher::{AeadTag, Aes256, Cbc, Gcm, Nonce96};
 use crate::der::{
     AlgorithmIdentifier, Reader, algorithm_identifier, algorithm_identifier_with, encode_integer,
-    encode_octet_string, encode_sequence, pem_decode, pem_encode,
+    encode_octet_string, encode_sequence, pem_decode_secret, pem_encode,
 };
 use crate::hash::{Sha256, Sha512};
 use crate::kdf::pbkdf2;
 use crate::rng::{CryptoRng, RngCore, RngError};
-use crate::zeroize::Zeroizing;
+use crate::zeroize::{SecretBytes, Zeroizing};
 
 /// PBKDF2 pseudorandom function and iteration count for the outer envelope.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -342,8 +342,9 @@ pub fn encrypt(
 }
 
 /// Decrypts the encrypted-PKCS#8 envelope with `password` under
-/// [`Pbes2Limits::DEFAULT`]. Returns the inner unencrypted PKCS#8 DER bytes.
-pub fn decrypt(encrypted_pkcs8_der: &[u8], password: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
+/// [`Pbes2Limits::DEFAULT`]. Returns what was encrypted. Whether that is a
+/// private key is for its reader to say.
+pub fn decrypt(encrypted_pkcs8_der: &[u8], password: &[u8]) -> Result<SecretBytes, Error> {
     decrypt_with_limits(encrypted_pkcs8_der, password, &Pbes2Limits::DEFAULT)
 }
 
@@ -355,7 +356,7 @@ pub fn decrypt_with_limits(
     encrypted_pkcs8_der: &[u8],
     password: &[u8],
     limits: &Pbes2Limits,
-) -> Result<Zeroizing<Vec<u8>>, Error> {
+) -> Result<SecretBytes, Error> {
     // ---- EncryptedPrivateKeyInfo ----
     let mut outer = Reader::only_sequence(encrypted_pkcs8_der)?;
     let scheme = AlgorithmIdentifier::read(&mut outer)?;
@@ -398,7 +399,7 @@ pub fn decrypt_with_limits(
             drop(key);
             gcm.try_decrypt(nonce, &[], &mut buf, &tag)
                 .map_err(|_| Error::Decryption)?;
-            Ok(buf)
+            Ok(SecretBytes::new(buf))
         }
         CipherParams::Aes256Cbc { iv } => {
             if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
@@ -414,7 +415,7 @@ pub fn decrypt_with_limits(
             let len = crate::ct::pkcs7_unpad(&buf).ok_or(Error::Decryption)?;
             crate::zeroize::Zeroize::zeroize(&mut buf[len..]);
             buf.truncate(len);
-            Ok(buf)
+            Ok(SecretBytes::new(buf))
         }
     }
 }
@@ -430,7 +431,7 @@ pub(crate) fn decrypt_private_key(
     encrypted_pkcs8_der: &[u8],
     password: &[u8],
     limits: &Pbes2Limits,
-) -> Result<Zeroizing<Vec<u8>>, Error> {
+) -> Result<SecretBytes, Error> {
     let plain = decrypt_with_limits(encrypted_pkcs8_der, password, limits)?;
     super::PrivateKeyInfo::parse(&plain).map_err(|_| Error::Decryption)?;
     Ok(plain)
@@ -451,8 +452,9 @@ pub fn encrypt_pem(
 }
 
 /// PEM-wrapped variant of [`decrypt`].
-pub fn decrypt_pem(pem: &str, password: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
-    let der = pem_decode(pem, PEM_LABEL)?;
+pub fn decrypt_pem(pem: &str, password: &[u8]) -> Result<SecretBytes, Error> {
+    // It can be a key in the open under the wrong label.
+    let der = pem_decode_secret(pem, PEM_LABEL)?;
     decrypt(&der, password)
 }
 

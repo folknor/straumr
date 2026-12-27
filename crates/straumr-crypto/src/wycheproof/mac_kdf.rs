@@ -260,7 +260,7 @@ fn pbes2_pkcs8_check(prf_oid: crate::der::Oid<'_>, case: &Fields) {
     let blob = encode_sequence(&[algid, encode_octet_string(&case.hex("ct"))].concat());
     assert_eq!(
         pbes2::decrypt(&blob, &case.hex("password")).as_deref(),
-        Ok(&case.hex("msg")),
+        Ok(&case.hex("msg")[..]),
         "tcId {}: pbes2::decrypt",
         case.tc_id()
     );

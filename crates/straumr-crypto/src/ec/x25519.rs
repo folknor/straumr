@@ -243,17 +243,17 @@ impl X25519PrivateKey {
         Ok(key)
     }
 
-    /// Creates a private key from raw scalar bytes (clamped on use).
-    pub fn from_bytes(scalar: [u8; 32]) -> Self {
-        X25519PrivateKey { scalar }
+    /// Creates a private key from raw scalar bytes (clamped on use). What they are read from
+    /// stays with the caller, who wipes it.
+    pub fn from_bytes(scalar: &[u8; 32]) -> Self {
+        X25519PrivateKey { scalar: *scalar }
     }
 
     /// The raw 32-byte scalar, as supplied to [`from_bytes`](Self::from_bytes)
-    /// or generated (clamping is applied on use, not stored). This is secret
-    /// key material: the caller owns the returned array and is responsible for
-    /// wiping it after use.
-    pub fn to_bytes(&self) -> [u8; 32] {
-        self.scalar
+    /// or generated (clamping is applied on use, not stored). It is the secret itself, and
+    /// `Debug` or a copy of the array is not guarded.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.scalar
     }
 
     /// The public key `X25519(scalar, 9)` to send to the peer.
@@ -306,19 +306,17 @@ impl X25519PublicKey {
     }
 }
 
+crate::der::pkcs8::pkcs8_writers!(X25519PrivateKey);
+
 /// PKCS#8 v1 (RFC 8410) private-key serialization: the `id-X25519` OID and the
 /// raw 32-byte scalar.
 impl X25519PrivateKey {
     /// Encodes the key as a PKCS#8 `OneAsymmetricKey` DER structure.
-    pub fn to_pkcs8_der(&self) -> alloc::vec::Vec<u8> {
-        crate::der::pkcs8::encode_curve_private_key(algorithm_oid::ID_X25519, &self.scalar)
-    }
-
-    /// Encodes the key as a PKCS#8 PEM document (`-----BEGIN PRIVATE KEY-----`).
-    pub fn to_pkcs8_pem(&self) -> alloc::string::String {
-        // The plaintext DER is wiped once it has been armoured.
-        let der = crate::zeroize::Zeroizing::new(self.to_pkcs8_der());
-        crate::der::pem_encode("PRIVATE KEY", &der)
+    pub fn to_pkcs8_der(&self) -> crate::SecretBytes {
+        // RFC 8410 §7 wraps the scalar in an OCTET STRING of its own.
+        let key = Zeroizing::der_tlv(crate::der::tag::OCTET_STRING, &self.scalar);
+        let algorithm = crate::der::algorithm_identifier(algorithm_oid::ID_X25519, false);
+        crate::der::pkcs8::encode(&algorithm, &key)
     }
 
     /// Parses a PKCS#8 `OneAsymmetricKey` DER structure (see
@@ -342,7 +340,7 @@ impl X25519PrivateKey {
             return Err(X25519Error::InvalidKey);
         };
         inner.finish()?;
-        let key = Self::from_bytes(*scalar);
+        let key = Self::from_bytes(scalar);
         if info
             .public_key
             .is_some_and(|bits| bits != key.public_key().as_bytes())
@@ -354,9 +352,7 @@ impl X25519PrivateKey {
 
     /// Parses a PKCS#8 PEM private key, as [`from_pkcs8_der`](Self::from_pkcs8_der).
     pub fn from_pkcs8_pem(pem: &str) -> Result<Self, X25519Error> {
-        // The decoded plaintext DER is wiped once the key has been read.
-        let der = crate::zeroize::Zeroizing::new(crate::der::pem_decode(pem, "PRIVATE KEY")?);
-        Self::from_pkcs8_der(&der)
+        Self::from_pkcs8_der(&crate::der::pem_decode_secret(pem, "PRIVATE KEY")?)
     }
 }
 
@@ -423,11 +419,11 @@ mod tests {
                    -----END PRIVATE KEY-----\n";
         let sk = X25519PrivateKey::from_pkcs8_pem(pem).expect("parse openssl x25519");
         assert_eq!(
-            sk.to_bytes(),
+            *sk.as_bytes(),
             hex32("10dbbc3b9575afd7d5467783ae6d12c9beabe17a6463b0002594aa048a704940")
         );
         assert_eq!(
-            sk.to_pkcs8_der(),
+            *sk.to_pkcs8_der(),
             straumr_test_support::from_hex_vec(
                 "302e020100300506032b656e0422042010dbbc3b9575afd7d5467783ae6d12c9beabe17a6463b0002594aa048a704940"
             )
@@ -437,18 +433,20 @@ mod tests {
     #[test]
     fn pkcs8_round_trip() {
         let scalar = hex32("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
-        let sk = X25519PrivateKey::from_bytes(scalar);
+        let sk = X25519PrivateKey::from_bytes(&scalar);
         let pem = sk.to_pkcs8_pem();
         assert!(pem.contains("BEGIN PRIVATE KEY"));
         let sk2 = X25519PrivateKey::from_pkcs8_pem(&pem).expect("parse pkcs8");
-        assert_eq!(sk2.to_bytes(), scalar);
+        assert_eq!(*sk2.as_bytes(), scalar);
         assert_eq!(sk2.public_key(), sk.public_key());
     }
 
     #[test]
     fn pkcs8_rejects_trailing_garbage() {
         let scalar = hex32("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
-        let mut der = X25519PrivateKey::from_bytes(scalar).to_pkcs8_der();
+        let mut der = X25519PrivateKey::from_bytes(&scalar)
+            .to_pkcs8_der()
+            .to_vec();
         der.push(0xff);
         der.push(0x00);
         assert!(X25519PrivateKey::from_pkcs8_der(&der).is_err());
@@ -458,7 +456,7 @@ mod tests {
     fn pkcs8_v2_with_public_key_parses() {
         use crate::der::{encode_integer, encode_octet_string, encode_oid, encode_sequence};
         let scalar = hex32("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
-        let sk = X25519PrivateKey::from_bytes(scalar);
+        let sk = X25519PrivateKey::from_bytes(&scalar);
         let pub_enc = sk.public_key();
 
         // PKCS#8 v2 (RFC 5958) with the OPTIONAL `[1]` publicKey present as a
@@ -474,7 +472,7 @@ mod tests {
         let der = encode_sequence(&[version, algid, privkey, pubkey_field].concat());
 
         let parsed = X25519PrivateKey::from_pkcs8_der(&der).expect("v2 parse");
-        assert_eq!(parsed.to_bytes(), scalar);
+        assert_eq!(*parsed.as_bytes(), scalar);
         assert_eq!(parsed.public_key(), pub_enc);
 
         // An embedded public key that is not the scalar's is rejected.
@@ -501,10 +499,10 @@ mod tests {
     #[test]
     fn private_key_bytes_round_trip() {
         let scalar = hex32("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
-        let sk = X25519PrivateKey::from_bytes(scalar);
-        assert_eq!(sk.to_bytes(), scalar, "to_bytes mirrors from_bytes");
+        let sk = X25519PrivateKey::from_bytes(&scalar);
+        assert_eq!(*sk.as_bytes(), scalar, "as_bytes mirrors from_bytes");
         // The reconstructed key derives the same public key.
-        let sk2 = X25519PrivateKey::from_bytes(sk.to_bytes());
+        let sk2 = X25519PrivateKey::from_bytes(sk.as_bytes());
         assert_eq!(sk2.public_key(), sk.public_key());
     }
 
@@ -514,7 +512,7 @@ mod tests {
         let scalar = hex32("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4");
         let u = hex32("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c");
         let out = x25519(
-            &X25519PrivateKey::from_bytes(scalar),
+            &X25519PrivateKey::from_bytes(&scalar),
             &X25519PublicKey::from_bytes(u),
         );
         assert_eq!(
@@ -530,7 +528,7 @@ mod tests {
         let u = hex32("e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493");
         assert_eq!(
             x25519(
-                &X25519PrivateKey::from_bytes(scalar),
+                &X25519PrivateKey::from_bytes(&scalar),
                 &X25519PublicKey::from_bytes(u)
             ),
             hex32("95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957")
@@ -546,7 +544,7 @@ mod tests {
         let mut k = BASE_POINT;
         let mut u = BASE_POINT;
         let out = x25519(
-            &X25519PrivateKey::from_bytes(k),
+            &X25519PrivateKey::from_bytes(&k),
             &X25519PublicKey::from_bytes(u),
         );
         assert_eq!(
@@ -557,7 +555,7 @@ mod tests {
         k = out;
         for _ in 1..1000 {
             let out = x25519(
-                &X25519PrivateKey::from_bytes(k),
+                &X25519PrivateKey::from_bytes(&k),
                 &X25519PublicKey::from_bytes(u),
             );
             u = k;
@@ -576,7 +574,7 @@ mod tests {
         let mut u = BASE_POINT;
         for _ in 0..1_000_000 {
             let out = x25519(
-                &X25519PrivateKey::from_bytes(k),
+                &X25519PrivateKey::from_bytes(&k),
                 &X25519PublicKey::from_bytes(u),
             );
             u = k;
@@ -591,10 +589,10 @@ mod tests {
     #[test]
     fn rfc7748_diffie_hellman() {
         // RFC 7748 §6.1.
-        let a = X25519PrivateKey::from_bytes(hex32(
+        let a = X25519PrivateKey::from_bytes(&hex32(
             "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
         ));
-        let b = X25519PrivateKey::from_bytes(hex32(
+        let b = X25519PrivateKey::from_bytes(&hex32(
             "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb",
         ));
 
@@ -634,7 +632,7 @@ mod tests {
             assert_eq!(
                 x25519_base(&k),
                 x25519(
-                    &X25519PrivateKey::from_bytes(k),
+                    &X25519PrivateKey::from_bytes(&k),
                     &X25519PublicKey::from_bytes(BASE_POINT)
                 ),
                 "k = {k:02x?}"
@@ -677,7 +675,7 @@ mod tests {
             hex32("eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
         ];
 
-        let sk = X25519PrivateKey::from_bytes(hex32(
+        let sk = X25519PrivateKey::from_bytes(&hex32(
             "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
         ));
         for (i, bad) in small_order.iter().enumerate() {

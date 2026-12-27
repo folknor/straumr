@@ -246,7 +246,7 @@ fn xdh_case<const N: usize>(
 fn x25519() {
     let ran = run_at_every_level("x25519", xdh_strict, |_, case| {
         xdh_case(case, case.hex_array("public"), |pk| {
-            let sk = X25519PrivateKey::from_bytes(case.hex_array("private")?);
+            let sk = X25519PrivateKey::from_bytes(&case.hex_array("private")?);
             sk.diffie_hellman(&crate::ec::x25519::X25519PublicKey::from_bytes(*pk))
                 .ok()
         })

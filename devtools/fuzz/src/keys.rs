@@ -115,7 +115,7 @@ fn public_seeds() -> Vec<Seed> {
         ),
         (
             "X25519",
-            AnyPublicKey::X25519(X25519PrivateKey::from_bytes([42; 32]).public_key()),
+            AnyPublicKey::X25519(X25519PrivateKey::from_bytes(&[42; 32]).public_key()),
             &["x25519", "default"],
         ),
         (
@@ -218,36 +218,37 @@ pub fn public_keys(data: &[u8], marks: &mut Marks) {
 fn private_seeds() -> Vec<Seed> {
     let keys = &*KEYS;
     vec![
-        Seed::new("P-256", keys.leaf.to_pkcs8_der(), &["ec"]),
+        Seed::new("P-256", keys.leaf.to_pkcs8_der().to_vec(), &["ec"]),
         Seed::new(
             "X25519",
-            X25519PrivateKey::from_bytes([42; 32]).to_pkcs8_der(),
+            X25519PrivateKey::from_bytes(&[42; 32])
+                .to_pkcs8_der()
+                .to_vec(),
             &["x25519"],
         ),
         Seed::new("ML-DSA-44", mldsa_key().to_pkcs8_der().to_vec(), &["mldsa"]),
-        Seed::new("RSA-512", keys.rsa512.to_pkcs8_der(), &["rsa"]),
+        Seed::new("RSA-512", keys.rsa512.to_pkcs8_der().to_vec(), &["rsa"]),
         Seed::new(
             "RSA-2048",
-            keys.rsa2048.to_pkcs8_der(),
+            keys.rsa2048.to_pkcs8_der().to_vec(),
             &["rsa", "rsa default", "jose"],
         ),
-        Seed::new("SEC 1", keys.leaf.to_sec1_der(), &["sec1"]),
-        Seed::new("PKCS#1 RSA-512", keys.rsa512.to_pkcs1_der(), &["pkcs1"]),
+        Seed::new("SEC 1", keys.leaf.to_sec1_der().to_vec(), &["sec1"]),
+        Seed::new(
+            "PKCS#1 RSA-512",
+            keys.rsa512.to_pkcs1_der().to_vec(),
+            &["pkcs1"],
+        ),
         Seed::new(
             "PKCS#1 RSA-2048",
-            keys.rsa2048.to_pkcs1_der(),
+            keys.rsa2048.to_pkcs1_der().to_vec(),
             &["pkcs1", "pkcs1 default", "jose"],
         ),
     ]
 }
 
 fn pkcs8(key: &AnyPrivateKey) -> Vec<u8> {
-    match key {
-        AnyPrivateKey::Rsa(key) => key.to_pkcs8_der(),
-        AnyPrivateKey::Ecdsa(key) => key.to_pkcs8_der(),
-        AnyPrivateKey::X25519(key) => key.to_pkcs8_der(),
-        AnyPrivateKey::MlDsa(key) => key.to_pkcs8_der().to_vec(),
-    }
+    key.to_pkcs8_der().to_vec()
 }
 
 /// Without a password.
@@ -279,11 +280,14 @@ fn private_keys(data: &[u8], marks: &mut Marks) {
     );
 
     if let Some(any) = any {
-        let der = pkcs8(&any);
-        assert_eq!(any_key(&der).as_ref(), Some(&der));
+        let der = any.to_pkcs8_der();
+        assert_eq!(any_key(&der).as_deref(), Some(&der[..]));
+        let pem = any.to_pkcs8_pem();
+        let again = AnyPrivateKey::from_pkcs8_pem(&pem, options.clone()).unwrap();
+        assert!(*again.to_pkcs8_der() == *der);
         let pem = pem_encode("PRIVATE KEY", data);
         let again = AnyPrivateKey::from_pkcs8_pem(&pem, options).unwrap();
-        assert_eq!(pkcs8(&again), der);
+        assert!(*again.to_pkcs8_der() == *der);
         let (typed, again, mark) = match any {
             AnyPrivateKey::Rsa(_) => (
                 rsa.unwrap().to_pkcs8_der(),
@@ -306,19 +310,22 @@ fn private_keys(data: &[u8], marks: &mut Marks) {
                     .to_pkcs8_der(),
                 "x25519",
             ),
-            // It has no PEM of its own.
-            AnyPrivateKey::MlDsa(_) => {
-                (mldsa.unwrap().to_pkcs8_der().to_vec(), der.clone(), "mldsa")
-            }
+            AnyPrivateKey::MlDsa(_) => (
+                mldsa.unwrap().to_pkcs8_der(),
+                mldsa::PrivateKey::from_pkcs8_pem(&pem)
+                    .unwrap()
+                    .to_pkcs8_der(),
+                "mldsa",
+            ),
         };
-        assert!(typed == der && again == der);
+        assert!(*typed == *der && *again == *der);
         marks.reached(mark);
 
         let default = BoxedRsaPrivateKey::from_pkcs8_der(data);
         let again = BoxedRsaPrivateKey::from_pkcs8_pem(&pem);
         assert_eq!(default.is_ok(), again.is_ok());
         if let (Ok(key), Ok(again)) = (default, again) {
-            assert!(key.to_pkcs8_der() == der && again.to_pkcs8_der() == der);
+            assert!(*key.to_pkcs8_der() == *der && *again.to_pkcs8_der() == *der);
             marks.reached("rsa default");
         }
         signer(Ps256Signer::from_pkcs8_der(data).ok(), &pem, marks);
@@ -327,7 +334,7 @@ fn private_keys(data: &[u8], marks: &mut Marks) {
     if let Ok(key) = BoxedEcdsaPrivateKey::from_sec1_der(data) {
         let der = key.to_sec1_der();
         let again = BoxedEcdsaPrivateKey::from_sec1_pem(&key.to_sec1_pem());
-        assert_eq!(again.unwrap().to_sec1_der(), der);
+        assert_eq!(*again.unwrap().to_sec1_der(), *der);
         marks.reached("sec1");
     }
 
@@ -336,12 +343,12 @@ fn private_keys(data: &[u8], marks: &mut Marks) {
         let der = key.to_pkcs1_der();
         let pem = key.to_pkcs1_pem();
         let again = BoxedRsaPrivateKey::from_pkcs1_pem_with_policy(&pem, ANY_SIZE);
-        assert_eq!(again.unwrap().to_pkcs1_der(), der);
+        assert_eq!(*again.unwrap().to_pkcs1_der(), *der);
         marks.reached("pkcs1");
         let again = BoxedRsaPrivateKey::from_pkcs1_pem(&pem);
         assert_eq!(default.is_ok(), again.is_ok());
         if let (Ok(key), Ok(again)) = (default, again) {
-            assert!(key.to_pkcs1_der() == der && again.to_pkcs1_der() == der);
+            assert!(*key.to_pkcs1_der() == *der && *again.to_pkcs1_der() == *der);
             marks.reached("pkcs1 default");
         }
         let pkcs8 = key.to_pkcs8_der();
@@ -395,19 +402,19 @@ static KNOWN: LazyLock<Vec<Known>> = LazyLock::new(|| {
     let mut known = vec![
         own(
             "P-256, a single iteration",
-            keys.leaf.to_pkcs8_der(),
+            keys.leaf.to_pkcs8_der().to_vec(),
             1,
             &["opened", "key", "known"],
         ),
         own(
             "RSA-512",
-            keys.rsa512.to_pkcs8_der(),
+            keys.rsa512.to_pkcs8_der().to_vec(),
             1000,
             &["opened", "key", "known", "default", "rsa"],
         ),
         own(
             "RSA-2048",
-            keys.rsa2048.to_pkcs8_der(),
+            keys.rsa2048.to_pkcs8_der().to_vec(),
             1000,
             &["opened", "key", "known", "default", "rsa", "rsa default"],
         ),
@@ -480,7 +487,7 @@ fn encrypted_keys(data: &[u8], marks: &mut Marks) {
         BoxedEcdsaPrivateKey::from_pkcs8_der(&plain).is_ok()
     );
     if let Ok(ec) = ec {
-        assert_eq!(Some(ec.to_pkcs8_der()), expected);
+        assert_eq!(Some(ec.to_pkcs8_der().to_vec()), expected);
         marks.reached("ec");
     }
     let rsa =
@@ -492,7 +499,7 @@ fn encrypted_keys(data: &[u8], marks: &mut Marks) {
     assert_eq!(default.is_some(), open.is_ok());
     for (key, mark) in [(rsa, "rsa"), (default, "rsa default")] {
         if let Some(key) = key {
-            assert_eq!(Some(key.to_pkcs8_der()), expected);
+            assert_eq!(Some(key.to_pkcs8_der().to_vec()), expected);
             marks.reached(mark);
         }
     }

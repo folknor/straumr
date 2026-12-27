@@ -654,7 +654,7 @@ mod tests {
         for key in [&sec1, &pkcs8] {
             Identity::from_pem(&cert, key).unwrap();
         }
-        for keys in [format!("{sec1}{pkcs8}"), format!("{pkcs8}{sec1}")] {
+        for keys in [[&*sec1, &*pkcs8].concat(), [&*pkcs8, &*sec1].concat()] {
             let error = Identity::from_pem(&cert, &keys).err().unwrap();
             assert_eq!(
                 IdentityError::of(&error).unwrap().field(),
@@ -706,7 +706,7 @@ mod tests {
         let acceptor = Acceptor::with_config(&config).unwrap();
         let (leaf, key) =
             Certificate::loopback_mldsa(ParameterSet::MlDsa87, &validity, &[]).unwrap();
-        let pem = straumr_crypto::der::pem_encode("PRIVATE KEY", &key.to_pkcs8_der());
+        let pem = key.to_pkcs8_pem();
         acceptor
             .set_identity(Identity::from_pem(&leaf.to_pem(), &pem).unwrap())
             .unwrap();

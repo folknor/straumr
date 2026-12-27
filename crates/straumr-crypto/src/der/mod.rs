@@ -13,7 +13,10 @@ pub use writer::encode_unsigned;
 
 pub use algorithm::{AlgorithmIdentifier, algorithm_identifier, algorithm_identifier_with};
 pub use oid::{InvalidOidArcs, Oid, OidBuf};
-pub use pem::{base64_decode, base64_encode, pem_decode, pem_encode};
+pub use pem::{
+    base64_decode, base64_decode_secret, base64_encode, pem_decode, pem_decode_secret, pem_encode,
+    pem_encode_secret,
+};
 pub use writer::{
     encode_bit_string, encode_boolean, encode_context, encode_enumerated, encode_integer,
     encode_null, encode_octet_string, encode_oid, encode_sequence, encode_string, encode_tlv,

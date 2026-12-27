@@ -4,9 +4,9 @@ use super::{BoxedRsaPrivateKey, BoxedRsaPublicKey, RsaPolicy};
 use crate::bignum::BoxedUint;
 use alloc::vec::Vec;
 
-use crate::Zeroizing;
 use crate::algorithm_oid::RSA_ENCRYPTION;
-use crate::der::{pem_decode, pem_encode};
+use crate::der::{pem_decode, pem_decode_secret, pem_encode, pem_encode_secret};
+use crate::{SecretBytes, SecretPem, Zeroizing};
 use alloc::string::String;
 const PUBLIC_LABEL: &str = "RSA PUBLIC KEY";
 
@@ -59,6 +59,8 @@ impl BoxedRsaPublicKey {
         Self::from_pkcs1_der_with_policy(&pem_decode(pem, PUBLIC_LABEL)?, policy)
     }
 }
+
+crate::der::pkcs8::pkcs8_writers!(BoxedRsaPrivateKey);
 
 /// PKCS#1 DER/PEM for runtime-sized private keys.
 impl BoxedRsaPrivateKey {
@@ -164,25 +166,19 @@ impl BoxedRsaPrivateKey {
 
     /// Decodes a PKCS#1 PEM private key (`-----BEGIN RSA PRIVATE KEY-----`).
     pub fn from_pkcs1_pem(pem: &str) -> Result<Self, super::Error> {
-        Self::from_pkcs1_der(&Zeroizing::new(crate::der::pem_decode(
-            pem,
-            "RSA PRIVATE KEY",
-        )?))
+        Self::from_pkcs1_der(&pem_decode_secret(pem, "RSA PRIVATE KEY")?)
     }
 
     /// [`from_pkcs1_pem`](Self::from_pkcs1_pem) under `policy`.
     pub fn from_pkcs1_pem_with_policy(pem: &str, policy: &RsaPolicy) -> Result<Self, super::Error> {
-        Self::from_pkcs1_der_with_policy(
-            &Zeroizing::new(crate::der::pem_decode(pem, "RSA PRIVATE KEY")?),
-            policy,
-        )
+        Self::from_pkcs1_der_with_policy(&pem_decode_secret(pem, "RSA PRIVATE KEY")?, policy)
     }
 
     /// Encodes the key as a PKCS#1 `RSAPrivateKey` DER structure with the CRT
     /// parameters `dP`, `dQ`, `qInv`: `version = 0` for a two-prime key,
     /// `version = 1` with `otherPrimeInfos` (`prime`, `exponent`,
     /// `coefficient` per extra prime) for a multi-prime one.
-    pub fn to_pkcs1_der(&self) -> Vec<u8> {
+    pub fn to_pkcs1_der(&self) -> SecretBytes {
         use crate::der::{encode_integer, tag};
         let crt = &self.crt;
         // Every intermediate holding secret bytes (the big-endian limbs, the
@@ -190,9 +186,9 @@ impl BoxedRsaPrivateKey {
         // size and wiped on drop; only the returned encoding outlives this
         // call. (`BoxedUint` temporaries wipe themselves.)
         let int = |v: &BoxedUint| {
-            Zeroizing::der_integer(&Zeroizing::new(
-                v.to_be_bytes(v.bit_len().div_ceil(8).max(1)),
-            ))
+            let mut octets = Zeroizing::new(alloc::vec![0; v.bit_len().div_ceil(8).max(1)]);
+            v.write_be_bytes(&mut octets);
+            Zeroizing::der_integer(&octets)
         };
         let multi = !self.other_primes.is_empty();
         let mut parts: Vec<Zeroizing<Vec<u8>>> = alloc::vec![
@@ -220,12 +216,15 @@ impl BoxedRsaPrivateKey {
             ));
         }
         let refs: Vec<&[u8]> = parts.iter().map(|v| v.as_slice()).collect();
-        Zeroizing::der_tlv(tag::SEQUENCE, &Zeroizing::der_concat(&refs)).into_plain()
+        SecretBytes::new(Zeroizing::der_tlv(
+            tag::SEQUENCE,
+            &Zeroizing::der_concat(&refs),
+        ))
     }
 
     /// Encodes the key as a PKCS#1 PEM document.
-    pub fn to_pkcs1_pem(&self) -> alloc::string::String {
-        crate::der::pem_encode("RSA PRIVATE KEY", &Zeroizing::new(self.to_pkcs1_der()))
+    pub fn to_pkcs1_pem(&self) -> SecretPem {
+        pem_encode_secret("RSA PRIVATE KEY", &self.to_pkcs1_der())
     }
 
     /// Encodes the key as an unencrypted PKCS#8 `PrivateKeyInfo` DER
@@ -240,20 +239,9 @@ impl BoxedRsaPrivateKey {
     /// ```
     ///
     /// Use [Self::to_pkcs8_der_encrypted] for password-based encryption.
-    pub fn to_pkcs8_der(&self) -> Vec<u8> {
-        use crate::der::{algorithm_identifier, encode_integer, tag};
-        let algid = algorithm_identifier(RSA_ENCRYPTION, true);
-        let pkcs1 = Zeroizing::new(self.to_pkcs1_der());
-        let key = Zeroizing::der_tlv(tag::OCTET_STRING, &pkcs1);
-        let body = Zeroizing::der_concat(&[&encode_integer(&[0]), &algid, &key]);
-        Zeroizing::der_tlv(tag::SEQUENCE, &body).into_plain()
-    }
-
-    /// Encodes the key as a PKCS#8 PEM document
-    /// (`-----BEGIN PRIVATE KEY-----`, RFC 7468). Distinct from the legacy
-    /// `RSA PRIVATE KEY` label which carries a bare PKCS#1 body.
-    pub fn to_pkcs8_pem(&self) -> alloc::string::String {
-        crate::der::pem_encode("PRIVATE KEY", &Zeroizing::new(self.to_pkcs8_der()))
+    pub fn to_pkcs8_der(&self) -> SecretBytes {
+        let algorithm = crate::der::algorithm_identifier(RSA_ENCRYPTION, true);
+        crate::der::pkcs8::encode(&algorithm, &self.to_pkcs1_der())
     }
 
     /// Parses an unencrypted PKCS#8 `PrivateKeyInfo` DER structure (see
@@ -306,48 +294,12 @@ impl BoxedRsaPrivateKey {
     /// accepted here - use [`from_pkcs1_pem`](Self::from_pkcs1_pem) for
     /// that form.
     pub fn from_pkcs8_pem(pem: &str) -> Result<Self, super::Error> {
-        Self::from_pkcs8_der(&Zeroizing::new(crate::der::pem_decode(pem, "PRIVATE KEY")?))
+        Self::from_pkcs8_der(&pem_decode_secret(pem, "PRIVATE KEY")?)
     }
 
     /// [`from_pkcs8_pem`](Self::from_pkcs8_pem) under `policy`.
     pub fn from_pkcs8_pem_with_policy(pem: &str, policy: &RsaPolicy) -> Result<Self, super::Error> {
-        Self::from_pkcs8_der_with_policy(
-            &Zeroizing::new(crate::der::pem_decode(pem, "PRIVATE KEY")?),
-            policy,
-        )
-    }
-
-    /// Encrypts the PKCS#8 encoding under PBES2 (RFC 5958 §3 + RFC 8018
-    /// §6.2) with caller-supplied parameters, returning the DER-encoded
-    /// `EncryptedPrivateKeyInfo`. Errors as [`crate::der::pkcs8::pbes2::encrypt`].
-    pub fn to_pkcs8_der_encrypted(
-        &self,
-        password: &[u8],
-        params: &crate::der::pkcs8::pbes2::Pbes2Params,
-        rng: &mut (impl crate::rng::RngCore + crate::rng::CryptoRng),
-    ) -> Result<Vec<u8>, crate::der::pkcs8::pbes2::Error> {
-        crate::der::pkcs8::pbes2::encrypt(
-            &Zeroizing::new(self.to_pkcs8_der()),
-            password,
-            params,
-            rng,
-        )
-    }
-
-    /// PEM-wrapped variant of [`Self::to_pkcs8_der_encrypted`]
-    /// (`-----BEGIN ENCRYPTED PRIVATE KEY-----`, RFC 7468 §11).
-    pub fn to_pkcs8_pem_encrypted(
-        &self,
-        password: &[u8],
-        params: &crate::der::pkcs8::pbes2::Pbes2Params,
-        rng: &mut (impl crate::rng::RngCore + crate::rng::CryptoRng),
-    ) -> Result<alloc::string::String, crate::der::pkcs8::pbes2::Error> {
-        crate::der::pkcs8::pbes2::encrypt_pem(
-            &Zeroizing::new(self.to_pkcs8_der()),
-            password,
-            params,
-            rng,
-        )
+        Self::from_pkcs8_der_with_policy(&pem_decode_secret(pem, "PRIVATE KEY")?, policy)
     }
 
     /// Parses an `EncryptedPrivateKeyInfo` DER and decrypts it back to a

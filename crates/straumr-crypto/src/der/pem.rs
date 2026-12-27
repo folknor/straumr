@@ -1,7 +1,7 @@
 //! Base64 and PEM encoding (RFC 4648 / RFC 7468).
 
 use super::Error;
-use crate::zeroize::Zeroizing;
+use crate::zeroize::{SecretBytes, SecretPem, Zeroizing};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -65,9 +65,21 @@ fn decode_char(c: u8) -> Option<u8> {
 /// padding) is rejected, so two parsers reading the same PEM document
 /// agree on byte boundaries.
 ///
-/// The bytes can be a private key. The buffer is as large as they can become
-/// and is wiped unless it is returned, so nothing of them stays behind.
+/// What is returned is an ordinary buffer. For a secret there is
+/// [`base64_decode_secret`].
 pub fn base64_decode(s: &str) -> Result<Vec<u8>, Error> {
+    Ok(core::mem::take(&mut *decode(s)?))
+}
+
+/// [`base64_decode`] for a secret, by the same rules. It leaves no copy behind,
+/// also if it fails.
+pub fn base64_decode_secret(s: &str) -> Result<SecretBytes, Error> {
+    decode(s).map(SecretBytes::new)
+}
+
+/// The buffer is as large as the bytes can become, so it never grows. It is
+/// guarded for everybody: what fails here can be a private key all the same.
+fn decode(s: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
     let mut out = Zeroizing::new(Vec::with_capacity(s.len().div_ceil(4) * 3));
     let mut acc = 0u32;
     let mut bits = 0u32;
@@ -109,33 +121,47 @@ pub fn base64_decode(s: &str) -> Result<Vec<u8>, Error> {
             return Err(Error::Pem);
         }
     }
-    Ok(out.into_plain())
+    Ok(out)
 }
 
 /// Wraps DER `der` bytes in a PEM document with the given `label`, e.g.
-/// `pem_encode("PRIVATE KEY", &der)`.
-///
-/// It writes into the document alone, which is allocated once at its size. So
-/// the caller holds the only copy of a private key that is encoded here.
+/// `pem_encode("CERTIFICATE", &der)`. For a secret there is
+/// [`pem_encode_secret`], and the keys have writers of their own.
 pub fn pem_encode(label: &str, der: &[u8]) -> String {
-    /// What makes a line of 64 characters.
-    const LINE: usize = 48;
+    let mut out = String::with_capacity(document_len(label, der));
+    push_document(&mut out, label, der);
+    out
+}
+
+/// [`pem_encode`] for a secret, such as a private key in a format of your own.
+/// The document that is returned is the only copy it makes.
+pub fn pem_encode_secret(label: &str, der: &[u8]) -> SecretPem {
+    let mut out = Zeroizing::new(String::with_capacity(document_len(label, der)));
+    push_document(&mut out, label, der);
+    SecretPem::new(out)
+}
+
+/// What makes a line of 64 characters.
+const LINE: usize = 48;
+
+fn document_len(label: &str, der: &[u8]) -> usize {
     /// The two boundaries with their line ends and without the label.
     const BOUNDARIES: usize = "-----BEGIN -----\n-----END -----\n".len();
-    let mut out = String::with_capacity(
-        BOUNDARIES + 2 * label.len() + encoded_len(der.len()) + der.len().div_ceil(LINE),
-    );
+    BOUNDARIES + 2 * label.len() + encoded_len(der.len()) + der.len().div_ceil(LINE)
+}
+
+/// Writes exactly [`document_len`] bytes into `out` and nothing anywhere else.
+fn push_document(out: &mut String, label: &str, der: &[u8]) {
     out.push_str("-----BEGIN ");
     out.push_str(label);
     out.push_str("-----\n");
     for line in der.chunks(LINE) {
-        push_base64(&mut out, line);
+        push_base64(out, line);
         out.push('\n');
     }
     out.push_str("-----END ");
     out.push_str(label);
     out.push_str("-----\n");
-    out
 }
 
 /// Decodes a PEM document, verifying the `expected_label`, and returns the
@@ -143,7 +169,22 @@ pub fn pem_encode(label: &str, der: &[u8]) -> String {
 /// <expected_label>` marker (so CA bundles with multiple entries of the same
 /// label can't silently be truncated to the first) and validates the trailer
 /// matches the leader.
+///
+/// What is returned is an ordinary buffer. For a secret there is
+/// [`pem_decode_secret`].
 pub fn pem_decode(pem: &str, expected_label: &str) -> Result<Vec<u8>, Error> {
+    base64_decode(pem_body(pem, expected_label)?)
+}
+
+/// [`pem_decode`] for a secret, by the same rules. It leaves no copy behind, also
+/// if it fails. A label says what somebody called the document, so take this also
+/// for `ENCRYPTED PRIVATE KEY`: there can be a key in the open under it.
+pub fn pem_decode_secret(pem: &str, expected_label: &str) -> Result<SecretBytes, Error> {
+    base64_decode_secret(pem_body(pem, expected_label)?)
+}
+
+/// What is between the boundaries.
+fn pem_body<'a>(pem: &'a str, expected_label: &str) -> Result<&'a str, Error> {
     let begin = {
         let mut s = String::from("-----BEGIN ");
         s.push_str(expected_label);
@@ -164,7 +205,7 @@ pub fn pem_decode(pem: &str, expected_label: &str) -> Result<Vec<u8>, Error> {
         return Err(Error::Pem);
     }
     let stop = pem[start..].find(&end).ok_or(Error::Pem)? + start;
-    base64_decode(&pem[start..stop])
+    Ok(&pem[start..stop])
 }
 
 #[cfg(test)]
@@ -184,12 +225,14 @@ mod tests {
         ] {
             assert_eq!(base64_encode(input), expected);
             assert_eq!(base64_decode(expected).unwrap(), input);
+            assert_eq!(&base64_decode_secret(expected).unwrap()[..], input);
         }
     }
 
     #[test]
     fn base64_rejects_invalid() {
         assert_eq!(base64_decode("****"), Err(Error::Pem));
+        assert_eq!(base64_decode_secret("****").err(), Some(Error::Pem));
     }
 
     #[test]
@@ -201,6 +244,15 @@ mod tests {
         assert_eq!(pem_decode(&pem, "TEST KEY").unwrap(), der);
         // Wrong label is rejected.
         assert_eq!(pem_decode(&pem, "OTHER").unwrap_err(), Error::Pem);
+
+        // The same for a secret.
+        assert_eq!(pem_encode_secret("TEST KEY", &der).as_str(), pem);
+        assert_eq!(pem_decode_secret(&pem, "TEST KEY").unwrap()[..], der);
+        let twice = [&pem[..], &pem].concat();
+        for (pem, label) in [(&pem, "OTHER"), (&twice, "TEST KEY")] {
+            assert_eq!(pem_decode_secret(pem, label).err(), Some(Error::Pem));
+            assert_eq!(pem_decode(pem, label), Err(Error::Pem));
+        }
     }
 
     /// A buffer that grows leaves its old contents to the allocator, and they

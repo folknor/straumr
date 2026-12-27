@@ -127,18 +127,19 @@ macro_rules! keys {
             }
 
             /// Checks the embedded public key and its digest (§§7.2 and 7.3).
-            /// This does not establish that the two keys form a pair.
+            /// This does not establish that the two keys form a pair. What the key is read
+            /// from stays with the caller, who wipes it.
             pub fn from_bytes_validated(
-                bytes: [u8; Self::BYTES],
+                bytes: &[u8; Self::BYTES],
             ) -> Result<Self, KeyValidationError> {
-                let key = Self(Zeroizing::new(bytes));
-                $set::check_dk(&key.0[..])?;
-                Ok(key)
+                $set::check_dk(bytes)?;
+                Ok(Self(Zeroizing::new(*bytes)))
             }
 
-            /// Copies the expanded encoding. The caller owns erasure of this copy.
-            pub fn to_bytes(&self) -> [u8; Self::BYTES] {
-                *self.0
+            /// The expanded encoding. It is the secret itself, and `Debug` or a copy of the
+            /// array is not guarded.
+            pub fn as_bytes(&self) -> &[u8; Self::BYTES] {
+                &self.0
             }
         }
 

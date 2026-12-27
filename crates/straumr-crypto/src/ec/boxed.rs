@@ -15,7 +15,7 @@ use crate::bignum::BoxedUint;
 use crate::ct::ConstantTimeLess;
 use crate::hash::Digest;
 use crate::rng::{CryptoRng, RngCore, RngError};
-use crate::zeroize::Zeroizing;
+use crate::zeroize::{SecretBytes, SecretPem, Zeroizing};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -62,6 +62,13 @@ fn in_range(v: &BoxedUint, n: &BoxedUint) -> bool {
 fn derive_public_key(curve: CurveId, d: &BoxedUint) -> BoxedEcPublicKey {
     let (x, y) = with_curve!(curve, |c| ecdsa::public_key(c, d));
     BoxedEcPublicKey { curve, x, y }
+}
+
+/// The scalar, big-endian and as wide as the order.
+fn scalar_octets(curve: CurveId, d: &BoxedUint) -> SecretBytes {
+    let mut octets = Zeroizing::new(vec![0; curve.order_len()]);
+    d.write_be_bytes(&mut octets);
+    SecretBytes::new(octets)
 }
 
 /// The `AlgorithmIdentifier` of a key on `curve`, public or private.
@@ -182,10 +189,9 @@ impl BoxedEcdsaPrivateKey {
     /// order width ([`CurveId::order_len`] bytes, e.g. 32 for P-256, 66
     /// for P-521), left-padded with zeros - the `privateKey` octets of a
     /// SEC1 `ECPrivateKey` and the input [`from_bytes`](Self::from_bytes)
-    /// takes back. Returned in a [`Zeroizing`] buffer that wipes itself on
-    /// drop.
-    pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
-        Zeroizing::new(self.d.to_be_bytes(self.curve.order_len()))
+    /// takes back.
+    pub fn to_bytes(&self) -> SecretBytes {
+        scalar_octets(self.curve, &self.d)
     }
 
     /// The named curve this key belongs to.
@@ -371,36 +377,26 @@ fn check_public_point(key: &BoxedEcdsaPrivateKey, bits: &[u8]) -> Result<(), Err
     }
 }
 
+crate::der::pkcs8::pkcs8_writers!(BoxedEcdsaPrivateKey);
+
 /// SEC1 `ECPrivateKey` DER/PEM (`EC PRIVATE KEY`), the format OpenSSL emits for
 /// EC keys.
 impl BoxedEcdsaPrivateKey {
     /// Encodes a SEC1 `ECPrivateKey` with the named-curve OID and public key.
-    pub fn to_sec1_der(&self) -> Vec<u8> {
-        use crate::der::{
-            encode_bit_string, encode_context, encode_integer, encode_octet_string, encode_sequence,
-        };
-        // Every buffer that holds `d` is wiped on drop, and `body` is sized
-        // up front so no growth leaves an unwiped copy behind.
-        let d = Zeroizing::new(self.d.to_be_bytes(self.curve.order_len()));
-        let priv_oct = Zeroizing::new(encode_octet_string(&d));
-        let version = encode_integer(&[1]);
+    pub fn to_sec1_der(&self) -> SecretBytes {
+        use crate::der::{encode_bit_string, encode_context, encode_integer, tag};
+        let scalar = Zeroizing::der_tlv(tag::OCTET_STRING, &self.to_bytes());
         // parameters [0] EXPLICIT ECParameters.
         let params = encode_context(0, &self.curve.to_ec_parameters_der());
         // publicKey [1] EXPLICIT BIT STRING (uncompressed SEC1 point).
         let pubkey = encode_context(1, &encode_bit_string(&self.public_key().to_sec1()));
-        let mut body = Zeroizing::new(Vec::with_capacity(
-            version.len() + priv_oct.len() + params.len() + pubkey.len(),
-        ));
-        for part in [&version[..], &priv_oct[..], &params[..], &pubkey[..]] {
-            body.extend_from_slice(part);
-        }
-        encode_sequence(&body)
+        let body = Zeroizing::der_concat(&[&encode_integer(&[1]), &scalar, &params, &pubkey]);
+        SecretBytes::new(Zeroizing::der_tlv(tag::SEQUENCE, &body))
     }
 
     /// Encodes the key as a SEC1 PEM document (`-----BEGIN EC PRIVATE KEY-----`).
-    pub fn to_sec1_pem(&self) -> alloc::string::String {
-        let der = Zeroizing::new(self.to_sec1_der());
-        crate::der::pem_encode("EC PRIVATE KEY", &der)
+    pub fn to_sec1_pem(&self) -> SecretPem {
+        crate::der::pem_encode_secret("EC PRIVATE KEY", &self.to_sec1_der())
     }
 
     /// Parses a SEC1 `ECPrivateKey` DER structure. The parameters are a
@@ -451,35 +447,15 @@ impl BoxedEcdsaPrivateKey {
 
     /// Parses a SEC1 PEM EC private key.
     pub fn from_sec1_pem(pem: &str) -> Result<Self, Error> {
-        let der = Zeroizing::new(crate::der::pem_decode(pem, "EC PRIVATE KEY")?);
+        let der = crate::der::pem_decode_secret(pem, "EC PRIVATE KEY")?;
         Self::from_sec1_der(&der)
     }
 
     /// Encodes the key as an unencrypted PKCS#8 `PrivateKeyInfo` (RFC 5958):
     /// `id-ecPublicKey` + the curve parameters, wrapping the SEC1
     /// `ECPrivateKey` ([`Self::to_sec1_der`]) in the `privateKey` OCTET STRING.
-    pub fn to_pkcs8_der(&self) -> Vec<u8> {
-        use crate::der::{encode_integer, encode_octet_string, encode_sequence};
-        let algid = key_algorithm(self.curve);
-        // The SEC1 encoding and its OCTET STRING wrapping hold `d`: wipe
-        // both on drop, and size `body` up front so no growth leaves a copy.
-        let sec1 = Zeroizing::new(self.to_sec1_der());
-        let inner = Zeroizing::new(encode_octet_string(&sec1));
-        let version = encode_integer(&[0]);
-        let mut body = Zeroizing::new(Vec::with_capacity(
-            version.len() + algid.len() + inner.len(),
-        ));
-        for part in [&version[..], &algid[..], &inner[..]] {
-            body.extend_from_slice(part);
-        }
-        encode_sequence(&body)
-    }
-
-    /// Encodes the key as an unencrypted PKCS#8 PEM document
-    /// (`-----BEGIN PRIVATE KEY-----`).
-    pub fn to_pkcs8_pem(&self) -> alloc::string::String {
-        let der = Zeroizing::new(self.to_pkcs8_der());
-        crate::der::pem_encode("PRIVATE KEY", &der)
+    pub fn to_pkcs8_der(&self) -> SecretBytes {
+        crate::der::pkcs8::encode(&key_algorithm(self.curve), &self.to_sec1_der())
     }
 
     /// Parses an unencrypted PKCS#8 `PrivateKeyInfo` (see
@@ -519,33 +495,8 @@ impl BoxedEcdsaPrivateKey {
     /// Parses an unencrypted PKCS#8 PEM private key
     /// (`-----BEGIN PRIVATE KEY-----`).
     pub fn from_pkcs8_pem(pem: &str) -> Result<Self, Error> {
-        let der = Zeroizing::new(crate::der::pem_decode(pem, "PRIVATE KEY")?);
+        let der = crate::der::pem_decode_secret(pem, "PRIVATE KEY")?;
         Self::from_pkcs8_der(&der)
-    }
-
-    /// Encrypts the PKCS#8 encoding under PBES2 (RFC 5958 §3 + RFC 8018 §6.2)
-    /// with caller-supplied parameters, returning the DER `EncryptedPrivateKeyInfo`.
-    /// Errors as [`crate::der::pkcs8::pbes2::encrypt`].
-    pub fn to_pkcs8_der_encrypted(
-        &self,
-        password: &[u8],
-        params: &crate::der::pkcs8::pbes2::Pbes2Params,
-        rng: &mut (impl crate::rng::RngCore + crate::rng::CryptoRng),
-    ) -> Result<Vec<u8>, crate::der::pkcs8::pbes2::Error> {
-        let der = Zeroizing::new(self.to_pkcs8_der());
-        crate::der::pkcs8::pbes2::encrypt(&der, password, params, rng)
-    }
-
-    /// PEM-wrapped variant of [`Self::to_pkcs8_der_encrypted`]
-    /// (`-----BEGIN ENCRYPTED PRIVATE KEY-----`).
-    pub fn to_pkcs8_pem_encrypted(
-        &self,
-        password: &[u8],
-        params: &crate::der::pkcs8::pbes2::Pbes2Params,
-        rng: &mut (impl crate::rng::RngCore + crate::rng::CryptoRng),
-    ) -> Result<alloc::string::String, crate::der::pkcs8::pbes2::Error> {
-        let der = Zeroizing::new(self.to_pkcs8_der());
-        crate::der::pkcs8::pbes2::encrypt_pem(&der, password, params, rng)
     }
 
     /// Parses an `EncryptedPrivateKeyInfo` DER (PBES2) and decrypts it back to a
@@ -563,7 +514,7 @@ impl BoxedEcdsaPrivateKey {
     #[cfg(test)]
     /// PEM-wrapped variant of [`Self::from_pkcs8_der_encrypted`].
     pub fn from_pkcs8_pem_encrypted(pem: &str, password: &[u8]) -> Result<Self, Error> {
-        let der = crate::der::pem_decode(pem, "ENCRYPTED PRIVATE KEY")?;
+        let der = crate::der::pem_decode_secret(pem, "ENCRYPTED PRIVATE KEY")?;
         Self::from_pkcs8_der_encrypted(&der, password)
     }
 }
@@ -636,11 +587,11 @@ impl BoxedEcdhPrivateKey {
     }
 
     /// The secret scalar `d`, big-endian, [`CurveId::order_len`] bytes
-    /// wide (zero-padded), in a [`Zeroizing`] buffer - the inverse of
+    /// wide (zero-padded) - the inverse of
     /// [`from_bytes`](Self::from_bytes). See
     /// [`BoxedEcdsaPrivateKey::to_bytes`].
-    pub(crate) fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
-        Zeroizing::new(self.d.to_be_bytes(self.curve.order_len()))
+    pub(crate) fn to_bytes(&self) -> SecretBytes {
+        scalar_octets(self.curve, &self.d)
     }
 }
 
@@ -898,8 +849,8 @@ mod tests {
                 d[len - 1] = 3;
                 for parsed in parse(&d, &public(3)) {
                     let key = parsed.unwrap();
-                    assert_eq!(*key.to_bytes(), full, "{curve:?} {len}");
-                    assert_eq!(key.to_sec1_der(), expected.to_sec1_der());
+                    assert_eq!(key.to_bytes()[..], full, "{curve:?} {len}");
+                    assert_eq!(*key.to_sec1_der(), *expected.to_sec1_der());
                 }
                 for parsed in parse(&d, &public(5)) {
                     assert_eq!(parsed.err(), Some(Error::InvalidKey), "{curve:?} {len}");
@@ -1375,9 +1326,9 @@ x2dqVh/sT12MnE=\n\
         // RFC 6979 A.2.5 P-256 key.
         let d = from_hex("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721");
         let sk = BoxedEcdsaPrivateKey::from_bytes(CurveId::P256, &d).unwrap();
-        assert_eq!(&**sk.to_bytes(), &d[..]);
+        assert_eq!(sk.to_bytes()[..], d);
         let ek = BoxedEcdhPrivateKey::from(sk.clone());
-        assert_eq!(&**ek.to_bytes(), &d[..]);
+        assert_eq!(ek.to_bytes()[..], d);
 
         // A small scalar comes back zero-padded to the full order width.
         for (curve, width) in [
@@ -1435,7 +1386,7 @@ x2dqVh/sT12MnE=\n\
         let sec1 = sk.to_sec1_der();
         assert_eq!(sec1[2..5], [0x02, 0x01, 0x01]);
         for v in [0u8, 2, 0x7f] {
-            let mut bad = sec1.clone();
+            let mut bad = sec1.to_vec();
             bad[4] = v;
             assert_eq!(
                 BoxedEcdsaPrivateKey::from_sec1_der(&bad).err(),
@@ -1448,10 +1399,10 @@ x2dqVh/sT12MnE=\n\
         let p8 = sk.to_pkcs8_der();
         assert_eq!(p8[3..6], [0x02, 0x01, 0x00]);
         // v2 (OneAsymmetricKey) without a public key in the PKCS#8 structure is the same key.
-        let mut v2 = p8.clone();
+        let mut v2 = p8.to_vec();
         v2[5] = 1;
         let read = BoxedEcdsaPrivateKey::from_pkcs8_der(&v2).unwrap();
-        assert_eq!(read.to_pkcs8_der(), p8);
+        assert_eq!(*read.to_pkcs8_der(), *p8);
         let with_public = |version, point: &[u8]| {
             let mut body = p8[3..].to_vec();
             body[2] = version;
@@ -1469,7 +1420,7 @@ x2dqVh/sT12MnE=\n\
             Some(Error::InvalidKey)
         );
         for v in [2u8, 0x7f] {
-            let mut bad = p8.clone();
+            let mut bad = p8.to_vec();
             bad[5] = v;
             assert_eq!(
                 BoxedEcdsaPrivateKey::from_pkcs8_der(&bad).err(),
@@ -1481,7 +1432,7 @@ x2dqVh/sT12MnE=\n\
         // STRING (... 04 79 30 77 02 01 vv).
         let at = p8.len() - sec1.len() + 4;
         assert_eq!(p8[at - 2..=at], [0x02, 0x01, 0x01]);
-        let mut bad = p8.clone();
+        let mut bad = p8.to_vec();
         bad[at] = 0;
         assert_eq!(
             BoxedEcdsaPrivateKey::from_pkcs8_der(&bad).err(),
@@ -1541,8 +1492,8 @@ x2dqVh/sT12MnE=\n\
         ]
         .concat();
         let sk = BoxedEcdsaPrivateKey::from_bytes(CurveId::P256, &d).unwrap();
-        assert_eq!(sk.to_sec1_der(), from_hex(&sec1_256));
-        assert_eq!(sk.to_pkcs8_der(), from_hex(&p8_256));
+        assert_eq!(*sk.to_sec1_der(), from_hex(&sec1_256));
+        assert_eq!(*sk.to_pkcs8_der(), from_hex(&p8_256));
 
         // P-521: the scalar is left-padded to the 66-byte order width.
         let sec1_521 = [
@@ -1563,8 +1514,8 @@ x2dqVh/sT12MnE=\n\
         ]
         .concat();
         let sk = BoxedEcdsaPrivateKey::from_bytes(CurveId::P521, &d).unwrap();
-        assert_eq!(sk.to_sec1_der(), from_hex(&sec1_521));
-        assert_eq!(sk.to_pkcs8_der(), from_hex(&p8_521));
+        assert_eq!(*sk.to_sec1_der(), from_hex(&sec1_521));
+        assert_eq!(*sk.to_pkcs8_der(), from_hex(&p8_521));
         // The PEM bodies are the same bytes.
         assert_eq!(
             crate::der::pem_decode(&sk.to_sec1_pem(), "EC PRIVATE KEY").unwrap(),

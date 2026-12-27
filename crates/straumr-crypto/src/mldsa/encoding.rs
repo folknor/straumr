@@ -90,21 +90,16 @@ impl PublicKey {
     }
 }
 
+crate::der::pkcs8::pkcs8_writers!(PrivateKey);
+
 impl PrivateKey {
     /// RFC 9881 seed form when possible, expanded form otherwise.
-    pub fn to_pkcs8_der(&self) -> Zeroizing<Vec<u8>> {
-        type Secret = Zeroizing<Vec<u8>>;
+    pub fn to_pkcs8_der(&self) -> crate::SecretBytes {
         let inner = match self.seed() {
-            Some(seed) => Secret::der_tlv(tag::context_primitive(0), seed),
-            None => Secret::der_tlv(tag::OCTET_STRING, self.expanded_bytes()),
+            Some(seed) => Zeroizing::der_tlv(tag::context_primitive(0), seed),
+            None => Zeroizing::der_tlv(tag::OCTET_STRING, self.expanded_bytes()),
         };
-        let wrapped = Secret::der_tlv(tag::OCTET_STRING, &inner);
-        let body = Secret::der_concat(&[
-            &der::encode_integer(&[0]),
-            &self.parameter_set().algorithm(),
-            &wrapped,
-        ]);
-        Secret::der_tlv(tag::SEQUENCE, &body)
+        der::pkcs8::encode(&self.parameter_set().algorithm(), &inner)
     }
 
     /// Imports the seed, the expanded key or both from the PKCS#8 structure of
@@ -113,6 +108,12 @@ impl PrivateKey {
     /// the private one has to be its own. See [Self::from_expanded_bytes].
     pub fn from_pkcs8_der(bytes: &[u8]) -> Result<Self, Error> {
         Self::from_pkcs8_info(&PrivateKeyInfo::parse(bytes)?)
+    }
+
+    /// Imports a PKCS#8 PEM document (`-----BEGIN PRIVATE KEY-----`), as
+    /// [`from_pkcs8_der`](Self::from_pkcs8_der).
+    pub fn from_pkcs8_pem(pem: &str) -> Result<Self, Error> {
+        Self::from_pkcs8_der(&der::pem_decode_secret(pem, "PRIVATE KEY")?)
     }
 
     pub(crate) fn from_pkcs8_info(info: &PrivateKeyInfo<'_>) -> Result<Self, Error> {

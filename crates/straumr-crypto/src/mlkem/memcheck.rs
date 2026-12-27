@@ -14,12 +14,12 @@ macro_rules! round_trip {
     ($set:ident, $dk:ident, $ct:ident) => {{
         let (dk, ek) = $dk::from_seeds(&secret(1), &secret(2));
         assert_eq!(hidden(&ek.to_bytes()), 0);
-        let mut encoded = dk.to_bytes();
+        let mut encoded = *dk.as_bytes();
         // ŝ and z. What is between them is the encapsulation key and its hash.
         assert!(all_hidden(&encoded[..$set::PKE_SECRET_BYTES]));
         assert_eq!(hidden(&encoded), $set::PKE_SECRET_BYTES + 32);
         // Reading such a key again gives nothing away either.
-        let read = $dk::from_bytes_validated(encoded).unwrap();
+        let read = $dk::from_bytes_validated(&encoded).unwrap();
         reveal(&mut encoded);
 
         let (ct, shared) = ek.encapsulate_deterministic(&secret(3));

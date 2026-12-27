@@ -480,7 +480,9 @@ impl BoxedRsaPrivateKey {
         &self.public.n
     }
 
-    /// The private exponent `d`.
+    /// The private exponent `d`. It is the secret itself: `to_be_bytes` would copy it into an
+    /// ordinary buffer, so write it into a [`Zeroizing`](crate::Zeroizing) one with
+    /// `write_be_bytes`.
     pub fn private_exponent(&self) -> &BoxedUint {
         &self.d
     }
@@ -497,6 +499,7 @@ impl BoxedRsaPrivateKey {
 
     /// The first two factors `(p, q)`.
     /// When [`Self::num_primes`] exceeds two, this pair alone cannot reconstruct the key.
+    /// Both are as secret as [`Self::private_exponent`].
     pub fn primes(&self) -> (&BoxedUint, &BoxedUint) {
         (&self.p, &self.q)
     }

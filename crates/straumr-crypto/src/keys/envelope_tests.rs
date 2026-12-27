@@ -11,9 +11,14 @@ use crate::der::{
     encode_octet_string, encode_oid, encode_sequence, encode_tlv, tag,
 };
 use crate::ec::{self, BoxedEcdsaPrivateKey, CurveId, X25519PrivateKey, x25519::X25519Error};
+use crate::hash::Sha256;
 use crate::mldsa::{self, ParameterSet};
+use crate::mlkem::{KeyValidationError, MlKem768DecapsKey, MlKem1024DecapsKey};
+use crate::rng::HmacDrbg;
 use crate::rsa::{self, BoxedRsaPrivateKey};
 use crate::test_util::{drbg, rsa_test_key_a, rsa_test_key_b};
+use crate::{SecretBytes, SecretPem};
+use alloc::string::String;
 use alloc::vec::Vec;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,16 +55,15 @@ struct Sample {
 impl Kind {
     /// By the reader for this type alone. Gives the key as it is written here.
     fn read(self, der: &[u8]) -> Result<Vec<u8>, PrivateKeyError> {
-        Ok(match self {
+        let written = match self {
             Self::Rsa => BoxedRsaPrivateKey::from_pkcs8_der(der)?.to_pkcs8_der(),
             Self::Ec => BoxedEcdsaPrivateKey::from_pkcs8_der(der)
                 .map_err(PrivateKeyError::Ec)?
                 .to_pkcs8_der(),
             Self::X25519 => X25519PrivateKey::from_pkcs8_der(der)?.to_pkcs8_der(),
-            Self::MlDsa => mldsa::PrivateKey::from_pkcs8_der(der)?
-                .to_pkcs8_der()
-                .to_vec(),
-        })
+            Self::MlDsa => mldsa::PrivateKey::from_pkcs8_der(der)?.to_pkcs8_der(),
+        };
+        Ok(written.to_vec())
     }
 
     /// How that reader says that there is a fault in the encoding.
@@ -154,31 +158,27 @@ impl Sample {
 
 fn read_any(der: &[u8]) -> Result<Vec<u8>, PrivateKeyError> {
     let options = Pkcs8ReadOptions::new().password(b"p");
-    Ok(match AnyPrivateKey::from_pkcs8_der(der, options)? {
-        AnyPrivateKey::Rsa(key) => key.to_pkcs8_der(),
-        AnyPrivateKey::Ecdsa(key) => key.to_pkcs8_der(),
-        AnyPrivateKey::X25519(key) => key.to_pkcs8_der(),
-        AnyPrivateKey::MlDsa(key) => key.to_pkcs8_der().to_vec(),
-    })
+    let key = AnyPrivateKey::from_pkcs8_der(der, options)?;
+    Ok(key.to_pkcs8_der().to_vec())
 }
 
 fn samples() -> [Sample; 4] {
     let rsa = [rsa_test_key_a(), rsa_test_key_b()];
     let ec = [7, 8].map(|d| BoxedEcdsaPrivateKey::from_bytes(CurveId::P256, &[d]).unwrap());
-    let x25519 = [7, 8].map(|d| X25519PrivateKey::from_bytes([d; 32]));
+    let x25519 = [7, 8].map(|d| X25519PrivateKey::from_bytes(&[d; 32]));
     let mldsa = [7, 8].map(|d| mldsa::PrivateKey::from_seed(ParameterSet::MlDsa44, &[d; 32]));
     let [public, foreign] = rsa.each_ref().map(|key| key.public_key().to_pkcs1_der());
-    let written = rsa[0].to_pkcs8_der();
+    let written = rsa[0].to_pkcs8_der().to_vec();
     let oid = algorithm_oid::RSA_ENCRYPTION;
     let rsa = Sample::new(Kind::Rsa, oid, written, public, foreign);
     let [public, foreign] = ec.each_ref().map(|key| key.public_key().to_sec1());
-    let written = ec[0].to_pkcs8_der();
+    let written = ec[0].to_pkcs8_der().to_vec();
     let oid = algorithm_oid::EC_PUBLIC_KEY;
     let ec = Sample::new(Kind::Ec, oid, written, public, foreign);
     let [public, foreign] = x25519
         .each_ref()
         .map(|key| key.public_key().as_bytes().to_vec());
-    let written = x25519[0].to_pkcs8_der();
+    let written = x25519[0].to_pkcs8_der().to_vec();
     let oid = algorithm_oid::ID_X25519;
     let x25519 = Sample::new(Kind::X25519, oid, written, public, foreign);
     let [public, foreign] = mldsa
@@ -450,13 +450,13 @@ fn encryption_hides_only_a_broken_envelope() {
                 assert_eq!(read_any(&sealed), expected, "{kind:?} {cipher:?}");
                 let typed = match kind {
                     Kind::Rsa => BoxedRsaPrivateKey::from_pkcs8_der_encrypted(&sealed, b"p")
-                        .map(|key| key.to_pkcs8_der())
+                        .map(|key| key.to_pkcs8_der().to_vec())
                         .map_err(|error| match error {
                             rsa::Error::Decryption(cause) => PrivateKeyError::Decryption(cause),
                             cause => cause.into(),
                         }),
                     Kind::Ec => BoxedEcdsaPrivateKey::from_pkcs8_der_encrypted(&sealed, b"p")
-                        .map(|key| key.to_pkcs8_der())
+                        .map(|key| key.to_pkcs8_der().to_vec())
                         .map_err(|error| match error {
                             ec::Error::Decryption(cause) => PrivateKeyError::Decryption(cause),
                             cause => PrivateKeyError::Ec(cause),
@@ -467,4 +467,114 @@ fn encryption_hides_only_a_broken_envelope() {
             }
         }
     }
+}
+
+/// Each type writes what `AnyPrivateKey` does, and that reads all of it.
+#[test]
+fn every_type_of_key_is_written_in_every_form() {
+    let params = Pbes2Params {
+        kdf: KdfChoice::Pbkdf2HmacSha256 {
+            iterations: Pbes2Params::MIN_ITERATIONS,
+        },
+        cipher: CipherChoice::Aes256Gcm,
+        salt_len: 16,
+    };
+    macro_rules! check {
+        ($key:expr, $any:path) => {{
+            let key = $key;
+            let any = $any(key.clone());
+            let (der, pem) = (key.to_pkcs8_der(), key.to_pkcs8_pem());
+            assert_eq!(*any.to_pkcs8_der(), *der);
+            assert_eq!(*any.to_pkcs8_pem(), *pem);
+            let rng = || drbg(b"every form", b"nonce");
+            let sealed = key
+                .to_pkcs8_der_encrypted(b"p", &params, &mut rng())
+                .unwrap();
+            assert_eq!(
+                any.to_pkcs8_der_encrypted(b"p", &params, &mut rng())
+                    .as_ref(),
+                Ok(&sealed)
+            );
+            let sealed_pem = key
+                .to_pkcs8_pem_encrypted(b"p", &params, &mut rng())
+                .unwrap();
+            assert_eq!(
+                any.to_pkcs8_pem_encrypted(b"p", &params, &mut rng())
+                    .as_ref(),
+                Ok(&sealed_pem)
+            );
+
+            assert_eq!(*pbes2::decrypt(&sealed, b"p").unwrap(), *der);
+            assert_eq!(*pbes2::decrypt_pem(&sealed_pem, b"p").unwrap(), *der);
+            let options = || Pkcs8ReadOptions::new().password(b"p");
+            for read in [
+                AnyPrivateKey::from_pkcs8_der(&der, options()),
+                AnyPrivateKey::from_pkcs8_pem(&pem, options()),
+                AnyPrivateKey::from_pkcs8_der(&sealed, options()),
+                AnyPrivateKey::from_pkcs8_pem(&sealed_pem, options()),
+            ] {
+                assert_eq!(*read.unwrap().to_pkcs8_der(), *der);
+            }
+        }};
+    }
+    check!(rsa_test_key_a(), AnyPrivateKey::Rsa);
+    for &curve in CurveId::ALL {
+        let key = BoxedEcdsaPrivateKey::from_bytes(curve, &[7]).unwrap();
+        check!(key, AnyPrivateKey::Ecdsa);
+    }
+    check!(
+        X25519PrivateKey::from_bytes(&[7; 32]),
+        AnyPrivateKey::X25519
+    );
+    let set = ParameterSet::MlDsa44;
+    let seeded = mldsa::PrivateKey::from_seed(set, &[7; 32]);
+    let expanded = mldsa::PrivateKey::from_expanded_bytes(set, seeded.expanded_bytes()).unwrap();
+    assert!(expanded.seed().is_none());
+    for key in [seeded, expanded] {
+        let read = mldsa::PrivateKey::from_pkcs8_pem(&key.to_pkcs8_pem()).unwrap();
+        assert_eq!(*read.to_pkcs8_der(), *key.to_pkcs8_der());
+        check!(key, AnyPrivateKey::MlDsa);
+    }
+}
+
+/// Whoever gets a private key in the open gets it in a buffer that wipes itself, or on loan. What
+/// is encrypted or public is an ordinary buffer.
+#[test]
+fn a_private_key_leaves_only_in_a_guarded_buffer() {
+    type Rng = HmacDrbg<Sha256>;
+    type Sealed<T> = Result<T, pbes2::Error>;
+    macro_rules! check {
+        ($($key:ty),+) => {$(
+            let _: fn(&$key) -> SecretBytes = <$key>::to_pkcs8_der;
+            let _: fn(&$key) -> SecretPem = <$key>::to_pkcs8_pem;
+            let _: fn(&$key, &[u8], &Pbes2Params, &mut Rng) -> Sealed<Vec<u8>> =
+                <$key>::to_pkcs8_der_encrypted;
+            let _: fn(&$key, &[u8], &Pbes2Params, &mut Rng) -> Sealed<String> =
+                <$key>::to_pkcs8_pem_encrypted;
+        )+};
+    }
+    check!(
+        BoxedRsaPrivateKey,
+        BoxedEcdsaPrivateKey,
+        X25519PrivateKey,
+        mldsa::PrivateKey,
+        AnyPrivateKey
+    );
+    let _: fn(&BoxedRsaPrivateKey) -> SecretBytes = BoxedRsaPrivateKey::to_pkcs1_der;
+    let _: fn(&BoxedRsaPrivateKey) -> SecretPem = BoxedRsaPrivateKey::to_pkcs1_pem;
+    let _: fn(&BoxedEcdsaPrivateKey) -> SecretBytes = BoxedEcdsaPrivateKey::to_sec1_der;
+    let _: fn(&BoxedEcdsaPrivateKey) -> SecretPem = BoxedEcdsaPrivateKey::to_sec1_pem;
+    let _: fn(&BoxedEcdsaPrivateKey) -> SecretBytes = BoxedEcdsaPrivateKey::to_bytes;
+    let _: fn(&X25519PrivateKey) -> &[u8; 32] = X25519PrivateKey::as_bytes;
+    let _: fn(&[u8; 32]) -> X25519PrivateKey = X25519PrivateKey::from_bytes;
+    macro_rules! lent {
+        ($($key:ty),+) => {$(
+            let _: fn(&$key) -> &[u8; <$key>::BYTES] = <$key>::as_bytes;
+            let _: fn(&[u8; <$key>::BYTES]) -> Result<$key, KeyValidationError> =
+                <$key>::from_bytes_validated;
+        )+};
+    }
+    lent!(MlKem768DecapsKey, MlKem1024DecapsKey);
+    let _: fn(&[u8], &[u8]) -> Sealed<SecretBytes> = pbes2::decrypt;
+    let _: fn(&str, &[u8]) -> Sealed<SecretBytes> = pbes2::decrypt_pem;
 }

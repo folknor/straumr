@@ -20,6 +20,10 @@
 //! hygiene that shrinks the window in which secrets linger, not as a guarantee
 //! against an attacker who can read process memory.
 //!
+//! [`Zeroizing`] lends its value to be changed, and a `Vec` or `String` in it that grows leaves
+//! its old buffer behind. So a private key that is written or read here comes out as
+//! [`SecretBytes`] or [`SecretPem`], which cannot be changed.
+//!
 use alloc::{boxed::Box, string::String, vec::Vec};
 
 /// Types whose contents can be overwritten with zeros.
@@ -305,6 +309,126 @@ impl<Z: Zeroize> core::fmt::Debug for Zeroizing<Z> {
     /// Always prints `Zeroizing([REDACTED])`, never the contents.
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("Zeroizing([REDACTED])")
+    }
+}
+
+/// Secret octets that cannot be changed: a private key as it is exported, or what was read from
+/// PEM, Base64 or an encrypted file. That they are a key, or even DER, is not implied.
+///
+/// The buffer is wiped on drop. It is only lent for reading, so nothing makes it grow and
+/// leave its old contents behind, and it cannot be moved into an ordinary container. A copy that
+/// you make of what is lent, as with `to_vec`, is yours to wipe. A [`Clone`] is wiped like
+/// the original.
+///
+/// It can be given to whatever reads bytes, such as `std::fs::write`. There is no `==`, as for
+/// [`Zeroizing`], and `Debug` shows nothing of the contents.
+///
+/// ```compile_fail,E0596
+/// fn append(mut key: straumr_crypto::SecretBytes) {
+///     key.reverse();
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// fn append(mut key: straumr_crypto::SecretBytes) {
+///     key.push(0);
+/// }
+/// ```
+#[derive(Clone)]
+pub struct SecretBytes(Zeroizing<Vec<u8>>);
+
+impl SecretBytes {
+    /// Takes a buffer that has been guarded since before the secret was in it.
+    #[inline]
+    pub(crate) const fn new(bytes: Zeroizing<Vec<u8>>) -> Self {
+        Self(bytes)
+    }
+}
+
+impl core::ops::Deref for SecretBytes {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl AsRef<[u8]> for SecretBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
+impl ZeroizeOnDrop for SecretBytes {}
+
+impl core::fmt::Debug for SecretBytes {
+    /// Always prints `SecretBytes([REDACTED])`, never the contents.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("SecretBytes([REDACTED])")
+    }
+}
+
+/// A PEM document with a secret in it, such as a private key. It is to text what
+/// [`SecretBytes`] is to octets, with the same promises.
+///
+/// ```no_run
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let key = straumr_crypto::ec::X25519PrivateKey::from_bytes(&[7; 32]);
+/// std::fs::write("key.pem", key.to_pkcs8_pem())?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// ```compile_fail,E0596
+/// fn change(mut key: straumr_crypto::SecretPem) {
+///     key.make_ascii_lowercase();
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// fn append(mut key: straumr_crypto::SecretPem) {
+///     key.push('\n');
+/// }
+/// ```
+#[derive(Clone)]
+pub struct SecretPem(Zeroizing<String>);
+
+impl SecretPem {
+    /// Takes a buffer that has been guarded since before the secret was in it.
+    #[inline]
+    pub(crate) const fn new(pem: Zeroizing<String>) -> Self {
+        Self(pem)
+    }
+
+    /// The document, for whatever does not take a reference to this type.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl core::ops::Deref for SecretPem {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<[u8]> for SecretPem {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl ZeroizeOnDrop for SecretPem {}
+
+impl core::fmt::Debug for SecretPem {
+    /// Always prints `SecretPem([REDACTED])`, never the contents.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("SecretPem([REDACTED])")
     }
 }
 
@@ -642,6 +766,20 @@ mod tests {
         write!(out, "{z:?}").unwrap();
         assert_eq!(out.as_str(), "Zeroizing([REDACTED])");
         assert!(!out.as_str().contains("170"));
+    }
+
+    #[test]
+    fn exported_secrets_are_lent_and_redacted() {
+        fn check<T: Clone + ZeroizeOnDrop + AsRef<[u8]> + core::fmt::Debug>(secret: &T) -> String {
+            assert_eq!(secret.clone().as_ref(), b"abc");
+            alloc::format!("{secret:?}")
+        }
+        let bytes = SecretBytes::new(Zeroizing::new(b"abc".to_vec()));
+        let pem = SecretPem::new(Zeroizing::new("abc".into()));
+        assert_eq!(check(&bytes), "SecretBytes([REDACTED])");
+        assert_eq!(check(&pem), "SecretPem([REDACTED])");
+        let (bytes, pem): (&[u8], &str) = (&bytes, &pem);
+        assert_eq!((bytes, pem), (&b"abc"[..], "abc"));
     }
 
     /// A tiny fixed-capacity `fmt::Write` sink, so the redaction test checks

@@ -148,13 +148,6 @@ impl crate::zeroize::Zeroizing<Vec<u8>> {
         }
         out
     }
-
-    /// Moves the encoding out of its wrapper for a caller that takes
-    /// ownership of it (the wrapper is left holding an empty vector, so
-    /// nothing is copied and nothing is left behind).
-    pub(crate) fn into_plain(mut self) -> Vec<u8> {
-        core::mem::take(&mut *self)
-    }
 }
 
 /// Encodes a nonnegative ENUMERATED value in one content octet.

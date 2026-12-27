@@ -16,9 +16,13 @@
 //!   key is written again.
 //!
 //! An encrypted key is in the envelope of [`pbes2`].
+//!
+//! A key is written as [`SecretBytes`] or [`SecretPem`](crate::SecretPem), which wipe
+//! themselves, whatever its type.
 pub mod pbes2;
 
-use super::{AlgorithmIdentifier, Error, Oid, Reader, tag};
+use super::{AlgorithmIdentifier, Error, Reader, encode_integer, tag};
+use crate::zeroize::{SecretBytes, Zeroizing};
 
 /// What is in the envelope. The octets of the private key stay in the caller's buffer until
 /// the reader for the algorithm imports them.
@@ -71,30 +75,57 @@ impl<'a> PrivateKeyInfo<'a> {
     }
 }
 
-/// Encodes an RFC 8410 §7 PKCS#8 v1 `OneAsymmetricKey` for the algorithm
-/// `oid` (which takes no parameters) around the raw private key `secret`.
+/// Writes version 1 of the structure, without attributes and without the public key.
 ///
-/// Every intermediate that holds `secret` - the `CurvePrivateKey` OCTET
-/// STRING, the `privateKey` OCTET STRING wrapping it, and the concatenated
-/// body - is wiped on drop, and the body is allocated at its final size so
-/// no growth leaves an unwiped copy behind; only the returned encoding
-/// outlives the call.
-pub(crate) fn encode_curve_private_key(oid: Oid<'_>, secret: &[u8]) -> alloc::vec::Vec<u8> {
-    use crate::der::{algorithm_identifier, encode_integer, encode_octet_string, encode_sequence};
-    use crate::zeroize::Zeroizing;
-    let version = encode_integer(&[0]);
-    let algid = algorithm_identifier(oid, false);
-    // privateKey is an OCTET STRING wrapping the CurvePrivateKey OCTET STRING.
-    let curve_key = Zeroizing::new(encode_octet_string(secret));
-    let privkey = Zeroizing::new(encode_octet_string(&curve_key));
-    let mut body = Zeroizing::new(alloc::vec::Vec::with_capacity(
-        version.len() + algid.len() + privkey.len(),
-    ));
-    for part in [&version[..], &algid[..], &privkey[..]] {
-        body.extend_from_slice(part);
-    }
-    encode_sequence(&body)
+/// `algorithm` is a whole encoded `AlgorithmIdentifier`, and `private_key` is what goes into the
+/// `privateKey` OCTET STRING, in the format that this algorithm has for it.
+///
+/// Every buffer with the key in it is allocated once, at its size, and wiped.
+pub(crate) fn encode(algorithm: &[u8], private_key: &[u8]) -> SecretBytes {
+    let key = Zeroizing::der_tlv(tag::OCTET_STRING, private_key);
+    let body = Zeroizing::der_concat(&[&encode_integer(&[0]), algorithm, &key]);
+    SecretBytes::new(Zeroizing::der_tlv(tag::SEQUENCE, &body))
 }
+
+/// Gives a type with a `to_pkcs8_der` the other forms of the same export.
+macro_rules! pkcs8_writers {
+    ($key:ty) => {
+        impl $key {
+            /// Encodes the key as an unencrypted PKCS#8 PEM document
+            /// (`-----BEGIN PRIVATE KEY-----`, RFC 7468), with
+            /// [`to_pkcs8_der`](Self::to_pkcs8_der) in it.
+            pub fn to_pkcs8_pem(&self) -> $crate::SecretPem {
+                $crate::der::pem_encode_secret("PRIVATE KEY", &self.to_pkcs8_der())
+            }
+
+            /// Encrypts [`to_pkcs8_der`](Self::to_pkcs8_der) under PBES2 (RFC 5958 §3 and
+            /// RFC 8018 §6.2) with these parameters, and returns the DER of the
+            /// `EncryptedPrivateKeyInfo`. Errors as
+            /// [`pbes2::encrypt`]($crate::der::pkcs8::pbes2::encrypt). It is read with
+            /// [`AnyPrivateKey`]($crate::keys::AnyPrivateKey).
+            pub fn to_pkcs8_der_encrypted(
+                &self,
+                password: &[u8],
+                params: &$crate::der::pkcs8::pbes2::Pbes2Params,
+                rng: &mut (impl $crate::rng::RngCore + $crate::rng::CryptoRng),
+            ) -> Result<alloc::vec::Vec<u8>, $crate::der::pkcs8::pbes2::Error> {
+                $crate::der::pkcs8::pbes2::encrypt(&self.to_pkcs8_der(), password, params, rng)
+            }
+
+            /// [`to_pkcs8_der_encrypted`](Self::to_pkcs8_der_encrypted) as a PEM document
+            /// (`-----BEGIN ENCRYPTED PRIVATE KEY-----`, RFC 7468 §11).
+            pub fn to_pkcs8_pem_encrypted(
+                &self,
+                password: &[u8],
+                params: &$crate::der::pkcs8::pbes2::Pbes2Params,
+                rng: &mut (impl $crate::rng::RngCore + $crate::rng::CryptoRng),
+            ) -> Result<alloc::string::String, $crate::der::pkcs8::pbes2::Error> {
+                $crate::der::pkcs8::pbes2::encrypt_pem(&self.to_pkcs8_der(), password, params, rng)
+            }
+        }
+    };
+}
+pub(crate) use pkcs8_writers;
 
 #[cfg(test)]
 mod tests {

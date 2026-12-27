@@ -561,7 +561,7 @@ macro_rules! mlkem_set {
                 "keygen" => {
                     for i in 0..count {
                         let (dk, ek) = $key::from_seeds(&seed(1, i), &[2; 32]);
-                        fold ^= black_box(&dk).to_bytes()[0] ^ black_box(ek).to_bytes()[0];
+                        fold ^= black_box(&dk).as_bytes()[0] ^ black_box(ek).to_bytes()[0];
                     }
                 }
                 "encapsulate" => {

@@ -428,7 +428,7 @@ fn rsa_private_key_pkcs8_der_roundtrip() {
     let parsed = BoxedRsaPrivateKey::from_pkcs8_der(&der).unwrap();
     // PKCS#1 export is byte-deterministic for a given key, so the
     // round-tripped key re-serializes to the same PKCS#1 bytes.
-    assert_eq!(parsed.to_pkcs1_der(), sk.to_pkcs1_der());
+    assert_eq!(*parsed.to_pkcs1_der(), *sk.to_pkcs1_der());
 
     // Functional: the round-tripped key still signs.
     let sig = parsed.sign_pkcs1v15::<Sha256>(b"via pkcs8").unwrap();
@@ -444,7 +444,7 @@ fn rsa_private_key_pkcs8_pem_roundtrip() {
     assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----\n"));
     assert!(pem.trim_end().ends_with("-----END PRIVATE KEY-----"));
     let parsed = BoxedRsaPrivateKey::from_pkcs8_pem(&pem).unwrap();
-    assert_eq!(parsed.to_pkcs1_der(), sk.to_pkcs1_der());
+    assert_eq!(*parsed.to_pkcs1_der(), *sk.to_pkcs1_der());
 }
 
 /// Full encrypted-PKCS#8 round trip on a real RSA key: encrypt to PEM
@@ -473,7 +473,7 @@ fn rsa_encrypted_pkcs8_pem_roundtrip() {
     let parsed = from_pkcs8_pem_encrypted(&pem, b"swordfish").unwrap();
     // PKCS#1 export is byte-deterministic, so the re-serialized keys
     // must match exactly.
-    assert_eq!(parsed.to_pkcs1_der(), sk.to_pkcs1_der());
+    assert_eq!(*parsed.to_pkcs1_der(), *sk.to_pkcs1_der());
 
     assert!(matches!(
         from_pkcs8_pem_encrypted(&pem, b"wrong"),
@@ -506,7 +506,7 @@ fn rsa_encrypted_pkcs8_der_roundtrip_cbc() {
         .to_pkcs8_der_encrypted(b"pass", &params, &mut rng)
         .unwrap();
     let parsed = BoxedRsaPrivateKey::from_pkcs8_der_encrypted(&der, b"pass").unwrap();
-    assert_eq!(parsed.to_pkcs1_der(), sk.to_pkcs1_der());
+    assert_eq!(*parsed.to_pkcs1_der(), *sk.to_pkcs1_der());
     use crate::der::pkcs8::pbes2;
     assert_eq!(
         BoxedRsaPrivateKey::from_pkcs8_der_encrypted(&der, b"wrong").err(),
@@ -967,13 +967,13 @@ fn three_prime_pkcs1_and_pkcs8_roundtrip() {
     let one = BoxedUint::from_u64(1);
     let d3 = c.d.reduce(&c.r.sub(&one));
     let t3 = inv_mod_boxed(&c.p.mul(&c.q), &c.r).unwrap();
-    assert_eq!(der, pkcs1_blob(1, &c, &c.d, &[(&c.r, &d3, &t3)], false));
+    assert_eq!(*der, pkcs1_blob(1, &c, &c.d, &[(&c.r, &d3, &t3)], false));
 
     let parsed = BoxedRsaPrivateKey::from_pkcs1_der(&der).unwrap();
     assert_eq!(parsed.num_primes(), 3);
     assert_eq!(parsed.crt.others.len(), 1);
     assert_eq!(parsed.other_primes, vec![c.r.clone()]);
-    assert_eq!(parsed.to_pkcs1_der(), der);
+    assert_eq!(*parsed.to_pkcs1_der(), *der);
     assert_eq!(
         parsed.sign_pkcs1v15::<Sha256>(b"via der").unwrap(),
         key.sign_pkcs1v15::<Sha256>(b"via der").unwrap()
@@ -982,11 +982,11 @@ fn three_prime_pkcs1_and_pkcs8_roundtrip() {
     let pkcs8 = key.to_pkcs8_der();
     let parsed = BoxedRsaPrivateKey::from_pkcs8_der(&pkcs8).unwrap();
     assert_eq!(parsed.num_primes(), 3);
-    assert_eq!(parsed.to_pkcs8_der(), pkcs8);
+    assert_eq!(*parsed.to_pkcs8_der(), *pkcs8);
     let parsed = BoxedRsaPrivateKey::from_pkcs8_pem(&key.to_pkcs8_pem()).unwrap();
-    assert_eq!(parsed.to_pkcs1_der(), der);
+    assert_eq!(*parsed.to_pkcs1_der(), *der);
     let parsed = BoxedRsaPrivateKey::from_pkcs1_pem(&key.to_pkcs1_pem()).unwrap();
-    assert_eq!(parsed.to_pkcs1_der(), der);
+    assert_eq!(*parsed.to_pkcs1_der(), *der);
 
     // A two-prime key still serializes as version 0 without the field.
     let two = gen_small_key(b"rsa-two-prime-still-v0");
@@ -1013,7 +1013,7 @@ fn three_prime_pkcs1_der_rejections() {
     // still parses to a correct key.
     let garbage = pkcs1_blob(1, &c, &c.d, &[(&c.r, &two, &two)], false);
     let k = BoxedRsaPrivateKey::from_pkcs1_der(&garbage).unwrap();
-    assert_eq!(k.to_pkcs1_der(), good);
+    assert_eq!(*k.to_pkcs1_der(), good);
 
     let cases: [(&str, Vec<u8>); 6] = [
         (
@@ -1468,8 +1468,8 @@ fn insecure_parsers_accept_512_bit_openssl_key() {
     assert_eq!(pk.modulus().bit_len(), 512);
     assert!(bool::from(sk8.modulus().ct_eq(pk.modulus())));
     assert!(bool::from(sk1.modulus().ct_eq(pk.modulus())));
-    assert_eq!(sk1.to_pkcs1_pem(), RSA512_PKCS1);
-    assert_eq!(sk8.to_pkcs8_pem(), RSA512_PKCS8);
+    assert_eq!(&*sk1.to_pkcs1_pem(), RSA512_PKCS1);
+    assert_eq!(&*sk8.to_pkcs8_pem(), RSA512_PKCS8);
 
     pk.verify_pkcs1v15::<Sha256>(b"hello", &ossl_sig).unwrap();
     assert_eq!(sk8.sign_pkcs1v15::<Sha256>(b"hello").unwrap(), ossl_sig);

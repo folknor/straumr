@@ -56,6 +56,7 @@
 use crate::common::{Args, Failure, Markers, Outcome, Report};
 use std::fmt::Debug;
 use std::path::Path;
+use straumr_crypto::SecretBytes;
 use straumr_crypto::ec::{BoxedEcdsaPrivateKey, CurveId};
 use straumr_crypto::hash::Sha256;
 use straumr_crypto::keys::AnyPublicKey;
@@ -171,11 +172,11 @@ impl Key {
         self.signer().public_key()
     }
 
-    fn pkcs8(&self) -> Vec<u8> {
+    fn pkcs8(&self) -> SecretBytes {
         match self {
             Self::Ecdsa(k) => k.to_pkcs8_der(),
             Self::Rsa(k) => k.to_pkcs8_der(),
-            Self::MlDsa(k) => k.to_pkcs8_der().to_vec(),
+            Self::MlDsa(k) => k.to_pkcs8_der(),
         }
     }
 

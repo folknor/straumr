@@ -32,7 +32,9 @@ what is tested and what is not.
 | `bignum` | The type of the numbers in an RSA key, without arithmetic |
 
 At the root are `Zeroizing` and the traits behind it, which wipe a value when it
-is dropped, and `Choice`, a truth value that is not branched on.
+is dropped, and `Choice`, a truth value that is not branched on. An exported
+private key is a `SecretBytes` or a `SecretPem`. Both wipe themselves too, and can
+be read and written to a file but not changed.
 
 ## Sealing a message
 

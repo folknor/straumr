@@ -49,7 +49,7 @@ macro_rules! kem_set {
                 ek.to_bytes().to_vec()
             }
             fn dk_bytes(dk: &Self::Dk) -> Vec<u8> {
-                dk.to_bytes().to_vec()
+                dk.as_bytes().to_vec()
             }
             fn ct_bytes(ct: &Self::Ct) -> Vec<u8> {
                 ct.to_bytes().to_vec()

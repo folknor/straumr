@@ -8,11 +8,12 @@
 //! front. What the structure around the key may look like is the same for every
 //! type, see [`der::pkcs8`](crate::der::pkcs8). Encrypted keys (PBES2
 //! `EncryptedPrivateKeyInfo`) are decrypted transparently when a password is
-//! supplied via [`Pkcs8ReadOptions`].
+//! supplied via [`Pkcs8ReadOptions`]. [`AnyPrivateKey::to_pkcs8_der`] and its
+//! kin write whatever key it is.
 
 use crate::algorithm_oid;
 use crate::der::{
-    Reader, pem_decode,
+    Reader, pem_decode_secret,
     pkcs8::{
         PrivateKeyInfo,
         pbes2::{self, Pbes2Limits},
@@ -21,8 +22,7 @@ use crate::der::{
 };
 use crate::ec::{BoxedEcdsaPrivateKey, X25519PrivateKey};
 use crate::rsa::BoxedRsaPrivateKey;
-use crate::zeroize::Zeroizing;
-use alloc::vec::Vec;
+use crate::zeroize::SecretBytes;
 
 /// Why a private key cannot be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,9 +211,7 @@ impl AnyPrivateKey {
     }
 
     fn load(der: &[u8], encrypted: bool, opts: &Pkcs8ReadOptions) -> Result<Self, PrivateKeyError> {
-        // The decrypted PrivateKeyInfo is secret: keep it in a wiped buffer
-        // for the per-type parser and let nothing of it outlive this call.
-        let decrypted: Zeroizing<Vec<u8>>;
+        let decrypted;
         let plain: &[u8] = if encrypted {
             let password = opts.password.ok_or(PrivateKeyError::PasswordRequired)?;
             decrypted = decrypt_pkcs8(der, password, &opts.limits)?;
@@ -265,11 +263,26 @@ impl AnyPrivateKey {
             (false, true) => ("ENCRYPTED PRIVATE KEY", true),
             _ => return Err(crate::der::Error::Pem.into()),
         };
-        let der = Zeroizing::new(pem_decode(pem, label)?);
+        let der = pem_decode_secret(pem, label)?;
         if is_encrypted_pkcs8(&der)? != encrypted {
             return Err(PrivateKeyError::Malformed);
         }
         Self::load(&der, encrypted, &opts)
+    }
+}
+
+crate::der::pkcs8::pkcs8_writers!(AnyPrivateKey);
+
+impl AnyPrivateKey {
+    /// Encodes the key as an unencrypted PKCS#8 DER structure, as the type of key does that
+    /// is in it.
+    pub fn to_pkcs8_der(&self) -> SecretBytes {
+        match self {
+            Self::Rsa(key) => key.to_pkcs8_der(),
+            Self::Ecdsa(key) => key.to_pkcs8_der(),
+            Self::X25519(key) => key.to_pkcs8_der(),
+            Self::MlDsa(key) => key.to_pkcs8_der(),
+        }
     }
 }
 
@@ -290,7 +303,7 @@ fn decrypt_pkcs8(
     der: &[u8],
     password: &[u8],
     limits: &Pbes2Limits,
-) -> Result<Zeroizing<Vec<u8>>, PrivateKeyError> {
+) -> Result<SecretBytes, PrivateKeyError> {
     pbes2::decrypt_private_key(der, password, limits).map_err(|error| match error {
         pbes2::Error::UnsupportedAlgorithm => PrivateKeyError::UnsupportedAlgorithm,
         cause => PrivateKeyError::Decryption(cause),
@@ -303,6 +316,7 @@ mod tests {
     use crate::ec::CurveId;
     use crate::hash::Sha256;
     use crate::rng::HmacDrbg;
+    use alloc::vec::Vec;
 
     fn rng(seed: &[u8]) -> HmacDrbg<Sha256> {
         crate::test_util::drbg(seed, b"nonce")
@@ -330,14 +344,14 @@ mod tests {
     #[test]
     fn pkcs8_pem_uses_the_encapsulation_label() {
         use crate::der::pem_encode;
-        let key = X25519PrivateKey::from_bytes([42; 32]);
-        let plain = pem_encode("PRIVATE KEY", &key.to_pkcs8_der());
+        let key = X25519PrivateKey::from_bytes(&[42; 32]);
+        let plain = key.to_pkcs8_pem();
         let parse = |s: &str| AnyPrivateKey::from_pkcs8_pem(s, Pkcs8ReadOptions::new());
         let commented = ["Convert to ENCRYPTED PRIVATE KEY after import.\n", &plain].concat();
         assert!(matches!(parse(&commented), Ok(AnyPrivateKey::X25519(_))));
         let mislabeled = pem_encode("ENCRYPTED PRIVATE KEY", &key.to_pkcs8_der());
         assert!(parse(&mislabeled).is_err());
-        assert!(parse(&[plain, mislabeled].concat()).is_err());
+        assert!(parse(&[&plain, &mislabeled[..]].concat()).is_err());
     }
 
     #[test]
@@ -504,7 +518,7 @@ x2dqVh/sT12MnE=\n\
         // with 2048 iterations, and CBC.
         const DEFAULT: &str = include_str!("../../testdata/p256_pkcs8_openssl_default.pem");
         let opts = || Pkcs8ReadOptions::new().password(b"swordfish");
-        let der = pem_decode(DEFAULT, "ENCRYPTED PRIVATE KEY").unwrap();
+        let der = pem_decode_secret(DEFAULT, "ENCRYPTED PRIVATE KEY").unwrap();
         let c = AnyPrivateKey::from_pkcs8_pem(DEFAULT, opts()).unwrap();
         let d = AnyPrivateKey::from_pkcs8_der(&der, opts()).unwrap();
         let point = |key: &AnyPrivateKey| match key {
@@ -558,8 +572,10 @@ x2dqVh/sT12MnE=\n\
             Err(PrivateKeyError::UnsupportedAlgorithm)
         ));
         // A well-formed Ed25519 key is one of them.
-        let ed25519 =
-            crate::der::pkcs8::encode_curve_private_key(algorithm_oid::ID_ED25519, &[7; 32]);
+        let ed25519 = crate::der::pkcs8::encode(
+            &crate::der::algorithm_identifier(algorithm_oid::ID_ED25519, false),
+            &crate::der::encode_octet_string(&[7; 32]),
+        );
         assert!(matches!(
             AnyPrivateKey::from_pkcs8_der(&ed25519, Pkcs8ReadOptions::new()),
             Err(PrivateKeyError::UnsupportedAlgorithm)

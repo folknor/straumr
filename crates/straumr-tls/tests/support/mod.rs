@@ -61,12 +61,9 @@ pub fn identity(kind: &str) -> (SigningKey, Certificate, String, RootCertStore) 
                 ]
                 .concat(),
             );
-            (signer, pem_encode("PRIVATE KEY", &der))
+            (signer, pem_encode_secret("PRIVATE KEY", &der))
         }
-        SigningKey::MlDsa(k) => (
-            CertSigner::MlDsa(k),
-            straumr_crypto::der::pem_encode("PRIVATE KEY", &k.to_pkcs8_der()),
-        ),
+        SigningKey::MlDsa(k) => (CertSigner::MlDsa(k), k.to_pkcs8_pem()),
         SigningKey::Rsa(k) => (CertSigner::Rsa(k), k.to_pkcs8_pem()),
         SigningKey::Ecdsa(k) => (CertSigner::Ecdsa(k), k.to_pkcs8_pem()),
         _ => panic!(),
@@ -85,5 +82,5 @@ pub fn identity(kind: &str) -> (SigningKey, Certificate, String, RootCertStore) 
     .unwrap();
     let mut roots = RootCertStore::new();
     roots.add_der(cert.to_der().to_vec()).unwrap();
-    (key, cert, pem, roots)
+    (key, cert, pem.to_string(), roots)
 }

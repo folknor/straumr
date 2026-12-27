@@ -50,7 +50,7 @@ compile_error!("the probe counts inside the kernels that a benchmark measures");
 pub mod rng;
 pub mod rsa;
 mod zeroize;
-pub use zeroize::{SharedSecret, Zeroize, ZeroizeOnDrop, Zeroizing};
+pub use zeroize::{SecretBytes, SecretPem, SharedSecret, Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Compiles the examples of the README.
 #[cfg(doctest)]

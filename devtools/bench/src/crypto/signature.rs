@@ -433,7 +433,7 @@ pub(super) fn agreement(args: &mut Args, report: &mut Report, markers: &Markers)
     // A peer whose secret is known, so that both ends can be compared.
     let (peer, theirs): (Vec<u8>, Agree) = match curve {
         None => {
-            let key = X25519PrivateKey::from_bytes(seed(5, 0));
+            let key = X25519PrivateKey::from_bytes(&seed(5, 0));
             let share = key.public_key().to_bytes().to_vec();
             let secret = move |other: &[u8]| {
                 let other = other.try_into().map_err(|_| "not 32 bytes".to_owned())?;

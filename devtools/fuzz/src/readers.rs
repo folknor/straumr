@@ -90,6 +90,7 @@ const READERS: &[(&str, Evidence)] = &[
         Mark("private_keys", "x25519"),
     ),
     ("PrivateKey::from_pkcs8_der", Mark("private_keys", "mldsa")),
+    ("PrivateKey::from_pkcs8_pem", Mark("private_keys", "mldsa")),
     (
         "BoxedRsaPrivateKey::from_pkcs8_der",
         Mark("private_keys", "rsa default"),

@@ -26,7 +26,7 @@ macro_rules! acvp_mlkem_tests {
                 let dk_exp = unhex(it.next().unwrap());
                 let (dk, ek) = <$dk_ty>::from_seeds(&d, &z);
                 assert_eq!(ek.to_bytes()[..], ek_exp[..], "ek");
-                assert_eq!(dk.to_bytes()[..], dk_exp[..], "dk");
+                assert_eq!(dk.as_bytes()[..], dk_exp[..], "dk");
                 assert!(it.next().is_none());
             }
         }
@@ -60,7 +60,7 @@ macro_rules! acvp_mlkem_tests {
                 let dk_bytes = unhex(it.next().unwrap());
                 let ct_bytes = unhex(it.next().unwrap());
                 let k_exp = unhex(it.next().unwrap());
-                let dk = <$dk_ty>::from_bytes_validated(dk_bytes.try_into().unwrap()).unwrap();
+                let dk = <$dk_ty>::from_bytes_validated(&dk_bytes.try_into().unwrap()).unwrap();
                 let k = dk.decapsulate(&<$ct_ty>::from_bytes(ct_bytes.try_into().unwrap()));
                 assert_eq!(k[..], k_exp[..], "shared secret");
                 assert!(it.next().is_none());
@@ -124,7 +124,11 @@ macro_rules! acvp_mlkem_keycheck_tests {
                     Some("0") => false,
                     _ => panic!("bad verdict"),
                 };
-                assert_eq!(<$dk_ty>::from_bytes_validated(dk).is_ok(), want, "dk check");
+                assert_eq!(
+                    <$dk_ty>::from_bytes_validated(&dk).is_ok(),
+                    want,
+                    "dk check"
+                );
                 seen.1 += 1;
                 assert!(it.next().is_none());
             }
@@ -241,14 +245,14 @@ fn openssl_interop_768_unchanged_after_refactor() {
 fn decaps_key_from_bytes_validated_catches_corruption() {
     let mut rng = crate::test_util::drbg(b"validated", b"nonce");
     let (dk, _) = MlKem768DecapsKey::try_generate(&mut rng).unwrap();
-    let good = dk.to_bytes();
-    assert!(MlKem768DecapsKey::from_bytes_validated(good).is_ok());
+    let good = *dk.as_bytes();
+    assert!(MlKem768DecapsKey::from_bytes_validated(&good).is_ok());
     let mut bad = good;
     // Flip a byte inside the H(ek) digest field. Offset:
     // pke_dk = 384 * 3 = 1152, ek_size = 1184, H starts at 2336,
     // 32 bytes long.
     bad[2338] ^= 1;
-    assert!(MlKem768DecapsKey::from_bytes_validated(bad).is_err());
+    assert!(MlKem768DecapsKey::from_bytes_validated(&bad).is_err());
 }
 
 /// FIPS 203 §7.2 applied to the embedded encapsulation key: a
@@ -261,7 +265,7 @@ fn decaps_key_from_bytes_validated_checks_embedded_ek_modulus() {
     let mut rng = crate::test_util::drbg(b"dk-modulus", b"nonce");
 
     let (dk, _) = MlKem768DecapsKey::try_generate(&mut rng).unwrap();
-    let mut bad = dk.to_bytes();
+    let mut bad = *dk.as_bytes();
     let pke_dk = MlKem768::PKE_SECRET_BYTES;
     // Force the first 12-bit coefficient of the embedded ek to
     // 0xFFF = 4095 ≥ q = 3329, then fix up the stored H(ek) so
@@ -274,11 +278,11 @@ fn decaps_key_from_bytes_validated_checks_embedded_ek_modulus() {
     let h = h.finalize();
     bad[hash_start..hash_start + 32].copy_from_slice(h.as_ref());
     assert!(
-        MlKem768DecapsKey::from_bytes_validated(bad).is_err(),
+        MlKem768DecapsKey::from_bytes_validated(&bad).is_err(),
         "off-modulus embedded ek must be rejected"
     );
     // Sanity: the untouched key still validates.
-    assert!(MlKem768DecapsKey::from_bytes_validated(dk.to_bytes()).is_ok());
+    assert!(MlKem768DecapsKey::from_bytes_validated(dk.as_bytes()).is_ok());
 }
 
 #[test]
@@ -292,9 +296,9 @@ fn mlkem1024_checked_imports() {
     let mut rng = crate::test_util::drbg(b"mlkem-1024", b"nonce");
     let (dk, ek) = Dk::try_generate(&mut rng).unwrap();
     let (ct, shared) = ek.try_encapsulate(&mut rng).unwrap();
-    let mut bytes = dk.to_bytes();
+    let mut bytes = *dk.as_bytes();
     bytes[3167] ^= 1; // z affects rejection only.
-    let changed = Dk::from_bytes_validated(bytes).unwrap();
+    let changed = Dk::from_bytes_validated(&bytes).unwrap();
     assert_eq!(changed.encapsulation_key(), ek);
     assert_eq!(changed.decapsulate(&ct)[..], shared[..]);
     let mut bad = ct.to_bytes();
@@ -302,7 +306,7 @@ fn mlkem1024_checked_imports() {
     let bad = MlKem1024Ciphertext::from_bytes(bad);
     assert_ne!(dk.decapsulate(&bad)[..], changed.decapsulate(&bad)[..]);
     bytes[3104] ^= 1;
-    assert!(Dk::from_bytes_validated(bytes).is_err());
+    assert!(Dk::from_bytes_validated(&bytes).is_err());
 
     // Exercise every position with a reproducible mixture of canonical and
     // noncanonical coefficients. Recompute H so only the modulus check can fail.
@@ -334,7 +338,7 @@ fn mlkem1024_checked_imports() {
         dk[1536..3104].copy_from_slice(&ek);
         dk[3104..3136].copy_from_slice(&crate::hash::sha3_256(&ek));
         let public = Ek::from_bytes_validated(ek);
-        let private = Dk::from_bytes_validated(dk);
+        let private = Dk::from_bytes_validated(&dk);
         assert_eq!(public.is_ok(), valid);
         assert_eq!(private.is_ok(), valid);
         if valid {
