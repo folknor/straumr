@@ -884,6 +884,13 @@ fn connect_limits_apply_to_whole_heads_and_interim_sequences() {
                 panic!("{error:?}");
             };
             assert_eq!((over.limit(), over.max()), (kind, max as u64));
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "the response to CONNECT exceeded {} ({max})",
+                    kind.setting()
+                )
+            );
             assert_eq!(handshake.step(), Step::Failed);
         } else {
             assert_eq!(result.unwrap(), Progress::Open);

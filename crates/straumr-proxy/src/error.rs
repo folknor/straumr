@@ -496,7 +496,7 @@ impl fmt::Display for UnsupportedFeature {
     }
 }
 
-/// What the proxy sent that breaks its protocol.
+/// What the proxy sent that breaks its protocol or exceeds a handshake limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ProxyViolation {
@@ -512,6 +512,12 @@ impl fmt::Display for ProxyViolation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ReplyTooLong => f.write_str("reply too long"),
+            Self::HttpResponse(PeerError::OverLimit(over)) => write!(
+                f,
+                "the response to CONNECT exceeded {} ({})",
+                over.limit().setting(),
+                over.max()
+            ),
             // The rule it broke is the `source()` of the error.
             Self::HttpResponse(_) => f.write_str("not an HTTP response to CONNECT"),
             Self::Http(why) => why.fmt(f),
@@ -1210,6 +1216,9 @@ impl fmt::Display for Error {
                 write!(f, "the proxy refused the tunnel with HTTP {status}")
             }
             Self::Socks(reply) => write!(f, "the proxy refused the tunnel ({reply})"),
+            Self::Protocol(what @ ProxyViolation::HttpResponse(PeerError::OverLimit(_))) => {
+                what.fmt(f)
+            }
             Self::Protocol(what) => write!(f, "proxy protocol error: {what}"),
             Self::Misuse(what) => write!(f, "proxy handshake misuse: {what}"),
             Self::Internal(Invariant::EmptyPlan) => f.write_str("proxy connector bug: empty plan"),
