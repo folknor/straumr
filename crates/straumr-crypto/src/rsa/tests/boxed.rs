@@ -473,8 +473,12 @@ fn rsa_encrypted_pkcs8_pem_roundtrip() {
     // must match exactly.
     assert_eq!(parsed.to_pkcs1_der(), sk.to_pkcs1_der());
 
-    // Wrong password is rejected.
-    assert!(from_pkcs8_pem_encrypted(&pem, b"wrong").is_err());
+    assert!(matches!(
+        from_pkcs8_pem_encrypted(&pem, b"wrong"),
+        Err(Error::Decryption(
+            crate::der::pkcs8::pbes2::Error::Decryption
+        ))
+    ));
 
     // Functional: the round-tripped key still signs and verifies.
     let sig = parsed

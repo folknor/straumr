@@ -460,6 +460,18 @@ impl Drop for Owing {
 }
 
 #[test]
+fn dropped_events_counts_each_send_after_receiver_drop() {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let sink = EventSink::new(tx);
+    drop(rx);
+    assert_eq!(sink.dropped_events(), 0);
+    for id in 1..=2 {
+        sink.emit(ListenerEvent::LingerLimit { id });
+        assert_eq!(sink.dropped_events(), id);
+    }
+}
+
+#[test]
 fn fatal_accept_keeps_listener_and_kind() {
     use straumr_diagnostics::{Event, Level};
     let event = ListenerEvent::AcceptFailed {

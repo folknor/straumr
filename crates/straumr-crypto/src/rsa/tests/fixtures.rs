@@ -140,8 +140,7 @@ pub(super) fn from_pkcs8_pem_encrypted(
     pem: &str,
     password: &[u8],
 ) -> Result<BoxedRsaPrivateKey, Error> {
-    let inner = crate::der::pkcs8::pbes2::decrypt_pem(pem, password)
-        .map_err(|_| crate::der::Error::Malformed)?;
+    let inner = crate::der::pkcs8::pbes2::decrypt_pem(pem, password).map_err(Error::Decryption)?;
     BoxedRsaPrivateKey::from_pkcs8_der(&inner)
 }
 
