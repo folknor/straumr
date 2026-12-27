@@ -282,7 +282,7 @@ pub(crate) fn glob(pattern: &str, text: &str) -> bool {
 /// What a glob may spend. One unit is a byte of text a search may cover or
 /// a byte of pattern compared. Work is charged before it runs. `expired` is
 /// asked whenever the units charged since it was last asked reach
-/// [`Meter::POLL`], refunds not counted, and once more before an answer if
+/// [`crate::tuning::GLOB_POLL`], refunds not counted, and once more before an answer if
 /// any were charged: a deadline ends a match still within its units, and a
 /// match that finished after the deadline does not answer. Between asks one
 /// search window runs, at most `max(64 KiB, 2 x segment)` bytes.
@@ -293,7 +293,6 @@ pub(crate) struct Meter<'a, F> {
     unasked: u64,
 }
 impl<'a, F: Fn() -> bool> Meter<'a, F> {
-    const POLL: u64 = 1 << 16;
     pub(crate) fn new(steps: &'a mut u64, expired: F) -> Self {
         Self {
             steps,
@@ -306,7 +305,7 @@ impl<'a, F: Fn() -> bool> Meter<'a, F> {
         let units = u64::try_from(units).ok()?;
         *self.steps = self.steps.checked_sub(units)?;
         self.unasked = self.unasked.saturating_add(units);
-        if self.unasked >= Self::POLL {
+        if self.unasked >= crate::tuning::GLOB_POLL {
             self.ask()?;
         }
         Some(())
@@ -444,11 +443,10 @@ fn find_literal(
     segment: &str,
     meter: &mut Meter<'_, impl Fn() -> bool>,
 ) -> Option<Option<usize>> {
-    const FIRST: usize = 1 << 8;
-    const WIDEST: usize = 1 << 16;
+    use crate::tuning::{GLOB_FIRST, GLOB_WIDEST};
     let length = segment.len();
-    let widest = WIDEST.max(2 * length);
-    let mut width = FIRST.max(2 * length);
+    let widest = GLOB_WIDEST.max(2 * length);
+    let mut width = GLOB_FIRST.max(2 * length);
     loop {
         if end - at < length {
             return Some(None);

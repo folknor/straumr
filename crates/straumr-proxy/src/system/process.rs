@@ -80,9 +80,10 @@ fn command(environment: &HelperEnvironment, name: &str, args: &[&str], end: &Cut
     // After the environment, whoever gave it.
     command
         .args(args)
-        // In the plain C locale GLib prints a `?` for every letter outside
-        // ASCII. A password would be another one, and a `?` in a bypass list
-        // is a wildcard. A system without this locale gives that one.
+        // GLib reads CHARSET even if C.UTF-8 is unavailable or the caller
+        // supplied a different encoding. Substitution with '?' can change
+        // a password or introduce a wildcard in a bypass rule.
+        .env("CHARSET", "UTF-8")
         .env("LC_ALL", "C.UTF-8")
         // It would still choose a translation.
         .env_remove("LANGUAGE")
@@ -202,7 +203,7 @@ mod tests {
                 format!("{closes}echo $$ > \"$1.new\"; mv \"$1.new\" \"$1\"; exec sleep 20");
             let clock = Arc::new(crate::testing::Manual::new());
             let end = Cutoff::after(Arc::<crate::testing::Manual>::clone(&clock), long);
-            let begun = crate::tuning::monotonic_now();
+            let begun = crate::testing::monotonic_now();
             let pid = thread::scope(|scope| {
                 let started = scope.spawn(|| {
                     while !file.exists() && begun.elapsed() < long {
@@ -250,7 +251,7 @@ mod tests {
             }
         }
         let clock = Arc::new(Frozen {
-            at: crate::tuning::monotonic_now(),
+            at: crate::testing::monotonic_now(),
             reads: AtomicUsize::new(0),
         });
         let end = Cutoff::after(Arc::<Frozen>::clone(&clock), Duration::from_secs(10));
@@ -303,7 +304,7 @@ mod tests {
             }
             let program = dir.join("straumr-helper");
             let script = format!(
-                "#!/bin/sh\necho {says} \"$MARK\" \"$HOME\" \"$LC_ALL\" \"$LANGUAGE\" \"$PATH\"\n"
+                "#!/bin/sh\necho {says} \"$MARK\" \"$HOME\" \"$LC_ALL\" \"$CHARSET\" \"$LANGUAGE\" \"$PATH\"\n"
             );
             std::fs::write(&program, script).unwrap();
             use std::os::unix::fs::PermissionsExt;
@@ -317,6 +318,7 @@ mod tests {
                 [
                     ("MARK", "mark"),
                     ("LC_ALL", "C"),
+                    ("CHARSET", "ASCII"),
                     ("LANGUAGE", "de"),
                     ("PATH", path),
                 ]
@@ -341,7 +343,7 @@ mod tests {
         ] {
             let seen = path.replace(":.:", ":");
             // `HOME` is not there, so nothing stands for it.
-            let expected = expected.map(|says| format!("{says} mark  C.UTF-8  {seen}"));
+            let expected = expected.map(|says| format!("{says} mark  C.UTF-8 UTF-8  {seen}"));
             assert_eq!(ask(&path), expected);
         }
         // A program that this process would find.
@@ -357,11 +359,11 @@ mod tests {
     fn programs_are_bounded() {
         let long = Duration::from_secs(10);
         assert_eq!(
-            run("sh", &["-c", "echo $LC_ALL"], long)
+            run("sh", &["-c", "echo $LC_ALL $CHARSET"], long)
                 .unwrap()
                 .as_ref()
                 .map(|s| s.as_str()),
-            Some("C.UTF-8\n")
+            Some("C.UTF-8 UTF-8\n")
         );
         for unbounded in [Duration::MAX, Duration::MAX - Duration::from_nanos(1)] {
             let out = run("sh", &["-c", "echo x"], unbounded).unwrap();
@@ -390,7 +392,7 @@ mod tests {
             run("sh", &["-c", "printf '\\377'"], long),
             Err(Failure::InvalidUtf8)
         ));
-        let start = crate::tuning::monotonic_now();
+        let start = crate::testing::monotonic_now();
         let is_deadline = |result| matches!(result, Err(Failure::Deadline));
         assert!(is_deadline(run(
             "sleep",

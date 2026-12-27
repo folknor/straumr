@@ -1,6 +1,6 @@
 //! Calls to the system that nothing interrupts, such as reading a file whose
 //! server is gone.
-use crate::tuning::{NoAnswer, answer};
+use crate::answer::{NoAnswer, answer};
 use std::io;
 use straumr_http::Cutoff;
 
@@ -222,7 +222,7 @@ mod tests {
         let full = aside::<()>(&live, &PLACES, |_| panic!("no free place"));
         assert!(matches!(full, Err(Unanswered::Capacity)));
         drop(release);
-        let begun = crate::tuning::monotonic_now();
+        let begun = crate::testing::monotonic_now();
         while slot().is_none() {
             assert!(begun.elapsed() < LONG);
             thread::sleep(Duration::from_millis(1));
@@ -255,7 +255,7 @@ mod tests {
         // The first reading makes the cutoff, the second one is before the thread.
         for in_time in [1, 2] {
             let clock = Arc::new(Late {
-                start: crate::tuning::monotonic_now(),
+                start: crate::testing::monotonic_now(),
                 readings: Mutex::default(),
                 in_time,
             });

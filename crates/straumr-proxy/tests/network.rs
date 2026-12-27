@@ -1173,24 +1173,61 @@ fn a_tunnel_is_one_also_where_others_forward() {
 #[test]
 fn a_turn_with_a_login_comes_before_the_wait_for_the_proxy() {
     use Does::*;
+    for ms in [499, 500] {
+        let mut two = Two::new(&["http://u:p@a.test", HTTP[1]], Silent, Open);
+        two.connector = two.connector.with_timeout(Duration::from_secs(2));
+        let target = origin();
+        {
+            let mut first = Box::pin(two.connector.connect(&target));
+            assert!(block_on(poll_once(&mut first)).is_none());
+            two.clock.advance(Duration::from_millis(ms));
+            let mut second = Box::pin(two.connector.connect(&target));
+            assert!(block_on(poll_once(&mut second)).is_none());
+            assert_eq!(two.fake.dialled(), ["a.test:80"]);
+            two.clock.advance(Duration::from_millis(1000 - ms));
+            assert!(block_on(poll_once(&mut first)).unwrap().is_ok());
+            assert_eq!(two.fake.dialled(), ["b.test:80"]);
+            assert!(block_on(poll_once(&mut second)).is_none());
+            assert_eq!(two.fake.dialled(), ["a.test:80"]);
+            two.clock.advance(Duration::from_millis(ms));
+            assert!(block_on(poll_once(&mut second)).unwrap().is_ok());
+            assert_eq!(two.fake.dialled(), ["b.test:80"]);
+        }
+        // Only 1000 + ms of silence, both in the one-second class.
+        two.now(Open, Open);
+        if ms == 499 {
+            assert_eq!(two.asked("o", &[]), "a");
+            continue;
+        }
+        assert_eq!(two.asked("o", &[]), "b");
+        // The next class still asks A. Its answer clears the shorter mark.
+        let short = two.connector.clone();
+        two.connector = short.clone().with_timeout(Duration::from_millis(2500));
+        assert_eq!(two.asked("o", &[]), "a");
+        two.connector = short;
+        assert_eq!(two.asked("o", &[]), "a");
+    }
+}
+
+#[test]
+fn a_turn_spent_entirely_waiting_for_a_login_keeps_the_remaining_time() {
+    use Does::*;
     let mut two = Two::new(&["http://u:p@a.test", HTTP[1]], Silent, Open);
     two.connector = two.connector.with_timeout(Duration::from_secs(2));
     let target = origin();
-    let mut first = Box::pin(two.connector.connect(&target));
-    assert!(block_on(poll_once(&mut first)).is_none());
-    two.clock.advance(Duration::from_millis(500));
-    let mut second = Box::pin(two.connector.connect(&target));
-    assert!(block_on(poll_once(&mut second)).is_none());
+    let mut owner = Box::pin(two.connector.connect(&target));
+    let mut waiting = Box::pin(two.connector.connect(&target));
+    assert!(block_on(poll_once(&mut owner)).is_none());
+    assert!(block_on(poll_once(&mut waiting)).is_none());
+    two.clock.advance(Duration::from_secs(1));
+    assert!(block_on(poll_once(&mut waiting)).is_none());
     assert_eq!(two.fake.dialled(), ["a.test:80"]);
-    two.clock.advance(Duration::from_millis(500));
-    assert!(block_on(poll_once(&mut first)).unwrap().is_ok());
-    assert_eq!(two.fake.dialled(), ["b.test:80"]);
-    assert!(block_on(poll_once(&mut second)).is_none());
+    drop(owner);
+    two.now(OpenLater(999), Open);
+    assert!(block_on(poll_once(&mut waiting)).is_none());
+    two.clock.advance(Duration::from_millis(999));
+    assert!(block_on(poll_once(&mut waiting)).unwrap().is_ok());
     assert_eq!(two.fake.dialled(), ["a.test:80"]);
-    two.clock.advance(Duration::from_millis(500));
-    assert!(block_on(poll_once(&mut second)).unwrap().is_ok());
-    assert_eq!(two.fake.dialled(), ["b.test:80"]);
-    assert_eq!(two.asked("o", &[]), "b");
 }
 
 /// Then it can be the origin that is silent, or there was no time to answer in, or the

@@ -38,6 +38,7 @@ impl Cause {
     fn says(&self) -> Says {
         use crate::{PacFetchFailure as Fetch, WpadFailure as Discovery};
         match self {
+            Self::Discovery(Discovery::Hostname(_)) => Says::Source,
             Self::Discovery(Discovery::Lease(why)) => why.says(),
             Self::Discovery(Discovery::Domain { cause, .. }) | Self::Fetch(Fetch::File(cause)) => {
                 cause.says()

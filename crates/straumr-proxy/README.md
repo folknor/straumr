@@ -82,6 +82,12 @@ stream.set_read_timeout(Some(std::time::Duration::from_secs(60)));
 # }
 ```
 
+`ProxyConnector::with_limits` takes `Limits::new(head_bytes, total_bytes, login_requests)`.
+The defaults allow 16 KiB per CONNECT response head, 128 KiB read across one
+tunnel handshake including reconnections, and six CONNECT requests including
+the first. Use `with_socks_addresses` to change how many origin addresses a
+locally resolving SOCKS 5 tunnel can try (four by default).
+
 ## Features
 
 | Feature | Default | What it enables |

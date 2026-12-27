@@ -31,7 +31,8 @@ use std::{
 };
 
 use crate::ScriptFailure;
-use crate::tuning::{NoAnswer, answer, pac as limits};
+use crate::answer::{NoAnswer, answer};
+use crate::tuning::pac as limits;
 use names::{NAMES, Names, resolve};
 use straumr_diagnostics::{Event, ProxyPacShortage as Shortage, report};
 use straumr_http::Cutoff;
@@ -926,8 +927,9 @@ fn js_number(group: &str) -> Option<f64> {
     }
     group.parse().ok()
 }
-/// The source address of the default route. Connecting a UDP socket only
-/// asks the routing table and sends nothing.
+/// Ask which source address the system would use for a documentation
+/// address. A specific route can override the default. No packet is sent.
+/// Only myIpAddress substitutes loopback when no address is available.
 fn own_address(v6: bool) -> Option<IpAddr> {
     let (bind, peer) = if v6 {
         ("[::]:0", "[2001:db8::1]:9")

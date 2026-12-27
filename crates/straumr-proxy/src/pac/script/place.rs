@@ -1,16 +1,13 @@
 //! Where in a script something went wrong, as two numbers. The engine has the frames of an
 //! exception only as text, next to what was thrown.
 use super::{Code, Context, JsError, JsString, JsValue};
-use crate::ScriptPosition;
+use crate::{ScriptPosition, tuning::pac::THROWN_TEXT};
 use boa_engine::parser::{self, lexer};
 use std::path::Path;
 
 /// The name of the script among the sources of the engine. Its own functions, the
 /// prelude's and those of `eval` have none or another one.
 const SCRIPT: &str = "pac";
-
-/// A thrown text longer than this is not rendered to get at what follows it.
-const THROWN_TEXT: usize = 64 << 10;
 
 pub(super) fn source(text: &str) -> Code<'_, parser::source::UTF8Input<&[u8]>> {
     Code::from_bytes(text).with_path(Path::new(SCRIPT))

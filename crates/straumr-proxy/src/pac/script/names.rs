@@ -2,8 +2,8 @@
 //! lookups, which have one each: the system's resolver has no time limit.
 use super::{BUDGET, DNS_LOOKUPS, RUNTIME, Refused, Runtime, fell_short, limits, spend};
 use crate::{
+    answer::NoAnswer,
     aside::{Unanswered, Underway, begin},
-    tuning::NoAnswer,
 };
 use std::{
     cell::RefCell,

@@ -1122,14 +1122,14 @@ mod tests {
     fn gnome_settings() {
         let s = gnome(
             "org.gnome.system.proxy mode 'manual'
-org.gnome.system.proxy ignore-hosts ['localhost', '*.internal', '10.0.0.0/8', '::1']
+org.gnome.system.proxy ignore-hosts ['localhost', 'pc?.office', 'blå.office', '*.internal', '10.0.0.0/8', '::1']
 org.gnome.system.proxy autoconfig-url 'http://stale/p.pac'
 org.gnome.system.proxy use-same-proxy true
 org.gnome.system.proxy.http host 'proxy.corp'
 org.gnome.system.proxy.http port 3128
 org.gnome.system.proxy.http use-authentication true
 org.gnome.system.proxy.http authentication-user 'al\\'ice'
-org.gnome.system.proxy.http authentication-password 's3cret'
+org.gnome.system.proxy.http authentication-password 'sø?ret'
 org.gnome.system.proxy.https host 'proxy.corp'
 org.gnome.system.proxy.https port 3129
 org.gnome.system.proxy.socks host ''
@@ -1142,12 +1142,15 @@ org.gnome.system.proxy.socks port 0
         assert_eq!(http.to_string(), "http://proxy.corp:3128");
         assert_eq!(
             http.credentials,
-            Some(crate::Credentials::new("al'ice", "s3cret"))
+            Some(crate::Credentials::new("al'ice", "sø?ret"))
         );
-        assert!(!format!("{s:?}").contains("s3cret"));
+        assert!(!format!("{s:?}").contains("sø?ret"));
         assert_eq!(s.proxies.https.expect_proxy().port(), 3129);
         assert_eq!(s.proxies.fallback, s.proxies.http);
         assert!(direct(&s, "http://a.internal/") && direct(&s, "http://10.9.9.9/"));
+        assert!(direct(&s, "http://blå.office/"));
+        assert!(direct(&s, "http://pc1.office/"));
+        assert!(!direct(&s, "http://pc12.office/"));
         assert!(!direct(&s, "http://a.x/"));
 
         // A password the endpoint cannot carry is not dropped: the entry

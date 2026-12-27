@@ -47,7 +47,6 @@ pub fn parse_pac_result(text: &str) -> Result<Vec<Route>> {
 }
 /// None stands for an entry that cannot be used.
 pub(crate) fn collect(entries: impl IntoIterator<Item = Option<Route>>) -> Result<Vec<Route>> {
-    const MAX_ROUTES: usize = 32;
     const UNUSABLE: Error = Error::Script(crate::ScriptFailure::UnusableAnswer);
     let mut skipped = false;
     let mut routes = Vec::new();
@@ -57,7 +56,7 @@ pub(crate) fn collect(entries: impl IntoIterator<Item = Option<Route>>) -> Resul
             Some(Route::Direct) if skipped && routes.is_empty() => return Err(UNUSABLE),
             Some(route) => {
                 routes.push(route);
-                if routes.len() == MAX_ROUTES {
+                if routes.len() == crate::tuning::PAC_ROUTES {
                     break;
                 }
             }
@@ -81,7 +80,7 @@ fn parse_entry(entry: &str) -> Option<Route> {
     // something the script did not plainly name. The length only spares the
     // parser what cannot be a host: whether DNS can have the name it decides.
     let allowed = |c: char| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']');
-    if place.len() > 300 || !place.chars().all(allowed) {
+    if place.len() > crate::tuning::PAC_PLACE_BYTES || !place.chars().all(allowed) {
         return None;
     }
     Proxy::parse(&format!("{}://{place}", scheme.as_str()))

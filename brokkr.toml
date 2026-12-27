@@ -1084,6 +1084,18 @@ region = "code"
 test_code = "skip"
 message = "declare the limit in crates/straumr-sftp/src/limits.rs"
 
+# The exceptions name NTLM flags, WinHTTP errors and the CFString encoding.
+[[textlint]]
+name = "proxy-tuning-owner"
+pattern = '^\s*(?:pub(?:\([a-z]+\))? )?const [A-Z_][A-Z_0-9]*: (?:usize|u32|u64|Duration)\b'
+require_live_paths = true
+paths = ["crates/straumr-proxy/src/**/*.rs"]
+exclude = ["crates/straumr-proxy/src/tuning.rs", "crates/straumr-proxy/src/testing.rs", "crates/straumr-proxy/src/**/tests.rs"]
+region = "code"
+test_code = "skip"
+except = ['\bconst (?:UNICODE|REQUEST_TARGET|NTLM|ALWAYS_SIGN|EXTENDED_SESSION_SECURITY|TARGET_INFO|VERSION|KEY_128|KEY_56|FLAGS|ERROR_FILE_NOT_FOUND|ERROR_IO_PENDING|UTF8): u32\b']
+message = "declare proxy bounds and defaults in crates/straumr-proxy/src/tuning.rs"
+
 # This goes by the form: a constant that is not public and is a bare number or time was
 # chosen by us. What the protocol fixes is public or derived, and so are the defaults.
 [[textlint]]

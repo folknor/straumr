@@ -63,7 +63,7 @@ fn dns_releases_the_cache_before_calling_the_clock() {
     impl straumr_http::Clock for Checking {
         fn now(&self) -> Instant {
             NAMES.with(|names| assert!(names.try_borrow_mut().is_ok()));
-            crate::tuning::monotonic_now()
+            crate::testing::monotonic_now()
         }
         fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
             Box::pin(std::future::pending())
@@ -94,7 +94,7 @@ fn discovery_clock_is_called_outside_the_script_cache_lock() {
             if let Some(cache) = self.0.get().and_then(std::sync::Weak::upgrade) {
                 assert!(cache.entries.try_lock().is_some());
             }
-            crate::tuning::monotonic_now()
+            crate::testing::monotonic_now()
         }
         fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
             Box::pin(std::future::pending())
@@ -200,7 +200,7 @@ fn an_abandoned_caller_leaves_the_queue_behind_a_synchronous_one() {
                 entered.send(()).unwrap();
                 release.recv().unwrap();
             }
-            crate::tuning::monotonic_now()
+            crate::testing::monotonic_now()
         }
         fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
             Box::pin(std::future::pending())
@@ -435,7 +435,7 @@ fn a_fetch_held_up_past_its_end_is_out_of_time() {
     let address = server.address();
     let load = |path: &str, at| {
         let clock = Arc::new(Held {
-            start: crate::tuning::monotonic_now(),
+            start: crate::testing::monotonic_now(),
             reads: Mutex::default(),
             at,
         });
@@ -752,7 +752,7 @@ fn a_failure_in_a_hurry_is_not_kept() {
         }
     }
     let server = answering(vec![("/script".into(), plain("200 OK", "", PAC))]);
-    let clock = Arc::new(Manual(Mutex::new(crate::tuning::monotonic_now())));
+    let clock = Arc::new(Manual(Mutex::new(crate::testing::monotonic_now())));
     let cache = cache(Arc::<Manual>::clone(&clock));
     let target = Target::parse("https://example.test/").unwrap();
     let source = Source::Location(format!("http://{}/script", server.address()));
@@ -801,6 +801,7 @@ fn a_failure_in_a_hurry_is_not_kept() {
         ),
         (http(straumr_http::ErrorKind::Truncated), Says::Source),
         (lease(Program::Spawn(io())), Says::Source),
+        (Cause::Discovery(WpadFailure::Hostname(io())), Says::Source),
         (domain(FileFailure::Open(io())), Says::Source),
     ] {
         assert_eq!(why.says(), says, "{why:?}");
@@ -1081,7 +1082,7 @@ fn time_that_ends_after_the_last_candidate_changes_nothing() {
         }
     }
     let server = answering(vec![("/404".into(), plain("404 X", "", ""))]);
-    let clock = Arc::new(Manual(Mutex::new(crate::tuning::monotonic_now())));
+    let clock = Arc::new(Manual(Mutex::new(crate::testing::monotonic_now())));
     let runtime = Runtime {
         clock: Arc::<Manual>::clone(&clock),
         ..Runtime::default()
@@ -1105,7 +1106,7 @@ fn runaway_scripts_are_left_behind() {
     let target = Target::parse("http://a.x/").unwrap();
     let text = "function FindProxyForURL(u, h) { while (true) {} }";
     let script = PacScript::new(text, Duration::from_millis(200)).unwrap();
-    let start = crate::tuning::monotonic_now();
+    let start = crate::testing::monotonic_now();
     assert!(script.find_proxy(&target).is_err());
     // The second call does not start another thread.
     assert!(script.find_proxy(&target).is_err());
@@ -1158,7 +1159,7 @@ fn script_limits_can_be_off_or_huge() {
 }
 #[test]
 fn discovery_full_dns_cache_still_resolves_new_names() {
-    let now = crate::tuning::monotonic_now();
+    let now = crate::testing::monotonic_now();
     arm(
         Cutoff::after(Arc::new(straumr_http::SystemClock), LONG),
         false,
@@ -1186,7 +1187,7 @@ fn host_function_budget() {
         resolve("192.0.2.1").unwrap(),
         [IpAddr::from([192, 0, 2, 1])]
     );
-    let now = crate::tuning::monotonic_now();
+    let now = crate::testing::monotonic_now();
     NAMES.with_borrow_mut(|names| names.know("cached.x", now, Vec::new()));
     assert!(resolve("cached.x").unwrap().is_empty());
     // A spent budget throws before asking the resolver.
@@ -1245,7 +1246,7 @@ fn a_pathological_glob_throws_promptly() {
     // A literal segment is a linear search: the exact answer, at once.
     let body = "var t = 'a'.repeat(7000000), p = '*' + 'a'.repeat(900000) + 'b*';
         return shExpMatch(t, p) ? 'PROXY a:1' : 'DIRECT';";
-    let start = crate::tuning::monotonic_now();
+    let start = crate::testing::monotonic_now();
     assert_eq!(run(body, "http://a.x/").unwrap(), "DIRECT");
     // One with `?` is hours of work unbounded. Running out is an error,
     // never false, so padding a URL cannot turn a rule off.

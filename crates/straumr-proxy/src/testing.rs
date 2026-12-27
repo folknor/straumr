@@ -10,6 +10,10 @@ use std::{
 };
 use straumr_test_support::Peer;
 
+pub(crate) fn monotonic_now() -> std::time::Instant {
+    straumr_http::Clock::now(&straumr_http::SystemClock)
+}
+
 const LIMIT: Duration = Duration::from_secs(10);
 
 /// Serves one connection after another until it is dropped, which also waits
@@ -78,7 +82,7 @@ pub(crate) struct Manual {
 impl Manual {
     pub(crate) fn new() -> Self {
         Self {
-            now: std::sync::Mutex::new(crate::tuning::monotonic_now()),
+            now: std::sync::Mutex::new(crate::testing::monotonic_now()),
             passed: async_channel::bounded(1),
         }
     }

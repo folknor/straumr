@@ -469,7 +469,7 @@ mod tests {
         impl straumr_http::Clock for Ending {
             fn now(&self) -> Instant {
                 drop(self.0.lock().unwrap().take());
-                crate::tuning::monotonic_now()
+                crate::testing::monotonic_now()
             }
             fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
                 Box::pin(std::future::pending())

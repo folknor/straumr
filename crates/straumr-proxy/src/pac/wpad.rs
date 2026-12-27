@@ -117,41 +117,46 @@ fn leases(
     Ok(output.map_or_else(Vec::new, |out| leased(&out)))
 }
 
-// These files are the portable backend's hostname sources. If the local
-// hostname lacks a domain, the first name on the last `search` or `domain` line
-// supplies it, since the last such line replaces the others (resolv.conf(5)). One
-// that names nothing is passed over.
-//
-// `read` gives None for a file that is not there.
+fn failed(file: HostFile) -> impl FnOnce(FileFailure) -> WpadFailure {
+    move |cause| WpadFailure::Domain {
+        file: Some(file),
+        cause,
+    }
+}
+
+// Only absence allows fallback. A failure reading the kernel file
+// cannot be remedied by a possibly stale configured host name.
 fn fqdn(
     read: impl Fn(HostFile) -> Result<Option<Vec<u8>>, FileFailure>,
 ) -> Result<Option<String>, WpadFailure> {
-    let failed = |file| {
-        move |cause| WpadFailure::Domain {
-            file: Some(file),
-            cause,
-        }
-    };
-    let read = |file| read(file).map_err(failed(file));
-    // Decode only the fields we use. A comment may hold arbitrary
-    // bytes, but an unreadable search domain is a failed discovery.
-    fn text(bytes: &[u8]) -> Result<&str, FileFailure> {
-        std::str::from_utf8(bytes).map_err(|_| FileFailure::InvalidUtf8)
-    }
+    let hostname = |file| read(file).map_err(failed(file));
     let mut source = HostFile::KernelHostname;
-    let mut name = read(source)?;
+    let mut name = hostname(source)?;
     if name.is_none() {
         source = HostFile::EtcHostname;
-        name = read(source)?;
+        name = hostname(source)?;
     }
     let Some(name) = name else {
         return Ok(None);
     };
-    let name = text(&name).map_err(failed(source))?.trim();
+    let name = std::str::from_utf8(&name)
+        .map_err(|_| failed(source)(FileFailure::InvalidUtf8))?
+        .trim();
+    qualify(name, || read(HostFile::ResolvConf))
+}
+
+// Only the first name on the last nonempty search or domain line counts.
+// Decode that field alone, since comments can contain arbitrary bytes.
+fn qualify(
+    name: &str,
+    resolv: impl FnOnce() -> Result<Option<Vec<u8>>, FileFailure>,
+) -> Result<Option<String>, WpadFailure> {
     if name.contains('.') {
         return Ok(Some(name.into()));
     }
-    let resolv = read(HostFile::ResolvConf)?.unwrap_or_default();
+    let resolv = resolv()
+        .map_err(failed(HostFile::ResolvConf))?
+        .unwrap_or_default();
     let mut domain = None;
     for line in resolv.split(|b| *b == b'\n') {
         let mut words = line
@@ -162,9 +167,9 @@ fn fqdn(
         }
     }
     let domain = domain
-        .map(text)
+        .map(std::str::from_utf8)
         .transpose()
-        .map_err(failed(HostFile::ResolvConf))?;
+        .map_err(|_| failed(HostFile::ResolvConf)(FileFailure::InvalidUtf8))?;
     Ok(domain.map(|domain| format!("{name}.{domain}")))
 }
 fn opened<T>(file: io::Result<T>) -> Result<Option<T>, FileFailure> {
@@ -174,11 +179,89 @@ fn opened<T>(file: io::Result<T>) -> Result<Option<T>, FileFailure> {
         Err(e) => Err(FileFailure::Open(e)),
     }
 }
-/// The name of this host from its files, on a thread that may be left behind.
+// The BSDs need neither procfs nor a hostname file. Use the fallible
+// system call so a failed query cannot look like an absent domain.
+#[cfg(any(
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+#[allow(unsafe_code)]
+fn system_name(bytes: &mut [u8]) -> io::Result<()> {
+    use std::ffi::{c_char, c_int};
+    unsafe extern "C" {
+        fn gethostname(name: *mut c_char, len: usize) -> c_int;
+    }
+    // SAFETY: the system writes at most the supplied length into this
+    // exclusively borrowed slice and retains no pointer.
+    if unsafe { gethostname(bytes.as_mut_ptr().cast(), bytes.len()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn host_name(end: &straumr_http::Cutoff) -> Result<Option<String>, WpadFailure> {
+    #[cfg(any(
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    let query = Some(system_name as fn(&mut [u8]) -> io::Result<()>);
+    #[cfg(not(any(
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    let query = None;
+    read_name(end, query, &HOST_READS)
+}
+
+type Query = fn(&mut [u8]) -> io::Result<()>;
+
+fn read_name(
+    end: &straumr_http::Cutoff,
+    query: Option<Query>,
+    places: &'static async_lock::Semaphore,
+) -> Result<Option<String>, WpadFailure> {
+    let deadline = || WpadFailure::Domain {
+        file: None,
+        cause: FileFailure::Deadline,
+    };
+    let name = if let Some(query) = query {
+        if end.expired() {
+            return Err(deadline());
+        }
+        // Leave room beyond the longest DNS name and reject even an
+        // apparently terminated result if it might have been truncated.
+        let mut bytes = [0xff; 1024];
+        let result = query(&mut bytes);
+        if end.expired() {
+            return Err(deadline());
+        }
+        result.map_err(WpadFailure::Hostname)?;
+        let invalid = || WpadFailure::Hostname(io::ErrorKind::InvalidData.into());
+        let n = bytes
+            .iter()
+            .position(|b| *b == 0)
+            .filter(|n| *n < bytes.len() - 1)
+            .ok_or_else(invalid)?;
+        let name = std::str::from_utf8(&bytes[..n]).map_err(|_| invalid())?;
+        if name.is_empty() {
+            return Ok(None);
+        }
+        if name.contains('.') {
+            return Ok(Some(name.into()));
+        }
+        Some(name.to_owned())
+    } else {
+        None
+    };
     let until = end.clone();
-    aside(end, &HOST_READS, move |_slot| {
-        fqdn(|file| {
+    aside(end, places, move |_slot| {
+        let read = |file: HostFile| {
             if until.expired() {
                 return Err(FileFailure::Deadline);
             }
@@ -188,7 +271,11 @@ fn host_name(end: &straumr_http::Cutoff) -> Result<Option<String>, WpadFailure> 
             };
             let mut bytes = read_within(file, files::BYTES, &until)?;
             Ok(Some(std::mem::take(&mut *bytes)))
-        })
+        };
+        match name {
+            Some(name) => qualify(&name, || read(HostFile::ResolvConf)),
+            None => fqdn(read),
+        }
     })
     .unwrap_or_else(|why| {
         Err(WpadFailure::Domain {
@@ -366,6 +453,73 @@ mod tests {
                 "{files:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_system_name_needs_a_reader_only_for_the_search_domain() {
+        static FULL: async_lock::Semaphore = async_lock::Semaphore::new(0);
+        let clock = std::sync::Arc::new(straumr_http::SystemClock);
+        let end = straumr_http::Cutoff::after(
+            std::sync::Arc::<straumr_http::SystemClock>::clone(&clock),
+            std::time::Duration::MAX,
+        );
+        let ask = |query| read_name(&end, Some(query), &FULL);
+        let dotted = |buf: &mut [u8]| {
+            buf[..12].copy_from_slice(b"pc.a.b.test\0");
+            Ok(())
+        };
+        assert_eq!(ask(dotted).unwrap().as_deref(), Some("pc.a.b.test"));
+        assert!(
+            ask(|b| {
+                b[0] = 0;
+                Ok(())
+            })
+            .unwrap()
+            .is_none()
+        );
+        assert!(matches!(
+            ask(|b| {
+                b[..3].copy_from_slice(b"pc\0");
+                Ok(())
+            }),
+            Err(WpadFailure::Domain {
+                cause: FileFailure::ReaderCapacity,
+                ..
+            })
+        ));
+        assert_eq!(
+            qualify("pc", || Ok(Some(b"search a.b.test".to_vec())))
+                .unwrap()
+                .as_deref(),
+            Some("pc.a.b.test")
+        );
+        for query in [
+            (|_: &mut [u8]| Ok(())) as Query,
+            |b| {
+                *b.last_mut().unwrap() = 0;
+                Ok(())
+            },
+            |b| {
+                b[..4].copy_from_slice(b"\xff.x\0");
+                Ok(())
+            },
+            |_| Err(io::ErrorKind::PermissionDenied.into()),
+        ] {
+            let cause = crate::PacFailureCause::Discovery(ask(query).unwrap_err());
+            assert!(matches!(
+                cause,
+                crate::PacFailureCause::Discovery(WpadFailure::Hostname(_))
+            ));
+            assert!(std::error::Error::source(&cause).unwrap().is::<io::Error>());
+        }
+        let none = straumr_http::Cutoff::after(clock, std::time::Duration::ZERO);
+        assert!(matches!(
+            read_name(&none, Some(|_| panic!()), &FULL),
+            Err(WpadFailure::Domain {
+                cause: FileFailure::Deadline,
+                ..
+            })
+        ));
     }
 
     #[test]

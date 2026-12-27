@@ -178,13 +178,38 @@ Credentials in a proxy URL are percent-decoded. In a username or password:
 - In Windows Internet Options proxy lists, `;` and whitespace end an entry and
   must also be percent-encoded inside credentials.
 
+## Fixed capacities
+
+These limits apply across resolvers in a process. A worker can still hold
+its place after the caller gives up.
+
+- Asynchronous lookups wait for admission to pooled work, with 16 places per
+  process and 4 per resolver. Waiting uses the connection deadline but leaves
+  the lookup allowance intact. Synchronous work on the calling thread takes
+  no such place.
+- Helper programs, KDE settings, WPAD host files, local PAC files and macOS
+  settings have separate pools of 64 readers each where supported. A full
+  pool returns `ReaderCapacity` for that operation. On macOS the limit of
+  256 concurrent CFNetwork evaluations is separate (`CfNetworkCapacity`).
+- Boa has 64 script workers with 16 MiB of stack each (`WorkerCapacity`) and
+  16 DNS workers. A DNS shortage raises an exception the script can catch.
+  The `NameCapacity` diagnostic can also mean that the script's own name
+  cache has no room.
+
+The [login limit](#logins) applies to connectors sharing login memory.
+
 ## System settings
 
 Desktop helper programs (`gsettings`, `nmcli`) inherit the application's
 environment, `PATH` and the desktop session included, as it is each time one starts.
-`LC_ALL` is always `C.UTF-8` and `LANGUAGE` is removed. Without a `PATH` the system
-looks where it does for any program. Two settings of the resolver bear on this, and
-neither affects the other:
+Every launch sets `LC_ALL=C.UTF-8` and `CHARSET=UTF-8` and removes `LANGUAGE`.
+The explicit encoding asks GLib to print UTF-8 even when the locale is missing.
+Use trusted programs and directories. The executable is found anew on each
+launch, and a helper that substitutes `?` for a character can change a password
+or introduce a wildcard in a bypass rule. That output is valid UTF-8.
+Without a `PATH` the system looks where it does for any program.
+
+Two independent settings control the environment.
 
 - `ResolverBuilder::environment` controls proxy variables and desktop selection
   (`XDG_CURRENT_DESKTOP`, `XDG_CONFIG_DIRS`, `XDG_CONFIG_HOME`, `HOME`), and never
@@ -192,7 +217,7 @@ neither affects the other:
 - `ResolverBuilder::helper_environment` replaces what helpers inherit, for settings reads
   and for the DHCP lease of [WPAD](#wpad). A resolver that outlives a desktop session
   then keeps asking the one it was made in. They get the given variables, with
-  the same `LC_ALL` and without `LANGUAGE`, and nothing else of the application, so include what the programs need, such as `DBUS_SESSION_BUS_ADDRESS` and
+  the same `LC_ALL` and `CHARSET` and without `LANGUAGE`, and nothing else of the application, so include what the programs need, such as `DBUS_SESSION_BUS_ADDRESS` and
   `XDG_RUNTIME_DIR`. Programs are looked for in the absolute directories of the given
   `PATH`, which are also all that they get of it. An environment without one is refused,
   since a program that is not found counts as a desktop that is not in use. The
@@ -479,7 +504,10 @@ it is remembered, get the same cause.
   login; enabling it also disables WinHTTP's PAC cache).
 - **Host functions in Boa**: DNS helpers (`dnsResolve`, `isResolvable`, and
   their `Ex` variants) use the system resolver; `myIpAddress` queries the local
-  routing table via a UDP socket without sending packets; `shExpMatch` treats
+  routing table for a route to `192.0.2.1` via a UDP socket without sending
+  packets and returns `127.0.0.1` if no source address is available.
+  `myIpAddressEx` also checks `2001:db8::1` and returns only available
+  addresses, IPv6 first. `shExpMatch` treats
   only `*` and `?` as wildcards rather than compiling a regular expression.
 
 ## WPAD
@@ -497,9 +525,13 @@ it is remembered, get the same cause.
   2. Searches `http://wpad.<domain>/wpad.dat` from the host's nearest parent
      domain upward, stopping before any public suffix (using the ICANN Public
      Suffix List when `public-suffix` is enabled, or stopping below three
-     labels without it). The host's FQDN comes from `/proc/sys/kernel/hostname`
-     or `/etc/hostname`, supplemented by the first name on the last `search` or `domain` line in
-     `/etc/resolv.conf` if the hostname has no dot. Discovery ignores `LOCALDOMAIN`.
+     labels without it). FreeBSD, NetBSD, OpenBSD and DragonFly BSD use
+     `gethostname`. An empty name gives no guesses. A failed call, truncated
+     name or invalid UTF-8 fails discovery with `WpadFailure::Hostname`.
+     Other systems read `/proc/sys/kernel/hostname`, trying `/etc/hostname`
+     only when the first file is absent. A name without a dot takes its
+     domain from the first name on the last `search` or `domain` line with a
+     name in `/etc/resolv.conf`. Discovery ignores `LOCALDOMAIN`.
      Each file is capped at
      1 MiB; unreadable, oversized, or timed-out files fail discovery.
 
@@ -534,6 +566,14 @@ discovery in the machine's settings or set `SystemSettings::auto_detect` to
 
 `ProxyConnector::connect`, `connect_tokio`, and `connect_blocking` open a
 tunnel (`CONNECT` or SOCKS) and never speak TLS to the origin.
+
+`ProxyConnector::with_limits` takes `Limits::new(head_bytes, total_bytes, login_requests)`.
+Each tunnel handshake can read 128 KiB by default, including reconnections.
+A new handshake for another SOCKS address gets a fresh budget. For CONNECT,
+each response head gets 16 KiB by default and the initial request counts
+toward the default six requests. Raising the head budget leaves the HTTP
+field count ceiling and the chunk and trailer limits on 407 bodies in place.
+These limits do not apply to forwarded HTTP responses.
 
 `HttpConnector` (for `straumr-http`) defaults to `CONNECT` even for plain
 `http://`. Call `HttpConnector::new(proxies).forward_http()` to send
@@ -677,9 +717,14 @@ parts, and nothing begins beside a silent route.
     by itself, with `DialError::Silent`, marks the proxy down at once.
   - Shorter waits add up to 1.5 seconds, if they came one after the other and the proxy
     has not answered since. Two routes under a connect timeout of 2 seconds have a second
-    each, so a dead proxy is waited for twice if the other one opens at once. The sum is kept apart for requests with about
-    the same time for each route, and holds for those with less, so that a proxy that is too
-    slow for one client is not passed over for another with clearly more time. The next wait
+    each if lookup took no time. The sum belongs to a budget class and also
+    counts for smaller classes. The connector divides the time left just after
+    lookup by the original route count, once. The time actually available can
+    differ. An early failure can leave more for a later route. Waiting half a
+    second for a login can leave only half a second before another route wins.
+    Only that last half second of silence adds to the sum, still in the
+    one-second class. A request with the full second available can therefore
+    pass over the proxy too. An answer clears the mark across classes. The next wait
     has to come within 300 seconds. Once they have come to 1.5 seconds, a single one is
     enough to mark the proxy down again.
 - **A proxy that connects and never answers for a target** is not marked down. It

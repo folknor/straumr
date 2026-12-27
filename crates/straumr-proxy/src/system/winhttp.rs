@@ -60,6 +60,8 @@ pub(super) fn read() -> Result<Option<SystemSettings>> {
     if unsafe { WinHttpGetIEProxyConfigForCurrentUser(&mut config) } == 0 {
         // SAFETY: reads the error the call above left on this thread.
         return match unsafe { GetLastError() } {
+            // The current account may lack settings. Service accounts that
+            // do have them go through the same query as any other account.
             ERROR_FILE_NOT_FOUND => Ok(None),
             code => Err(Error::WinHttpSettings(code)),
         };
@@ -243,17 +245,17 @@ impl Session {
         let code = unsafe { WinHttpGetProxyForUrlEx(resolver.0, asked.as_ptr(), &options, id) };
         const ERROR_IO_PENDING: u32 = 997;
         let answer = match code {
-            0 | ERROR_IO_PENDING => crate::tuning::answer(budget, &rx),
+            0 | ERROR_IO_PENDING => crate::answer::answer(budget, &rx),
             code => Ok(code),
         };
         if let Some(senders) = waiting().senders.as_mut() {
             senders.remove(&id);
         }
         match answer {
-            Err(crate::tuning::NoAnswer::Expired) => {
+            Err(crate::answer::NoAnswer::Expired) => {
                 return Err(source.native_failure(crate::NativePacFailure::WinHttpWait));
             }
-            Err(crate::tuning::NoAnswer::Gone) => {
+            Err(crate::answer::NoAnswer::Gone) => {
                 return Err(source.native_failure(crate::NativePacFailure::WinHttpCallbackLost));
             }
             Ok(0) => {}

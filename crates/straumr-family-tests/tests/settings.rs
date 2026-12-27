@@ -554,6 +554,7 @@ fn guide_proxy() {
         "down_ttl: crate::tuning::DOWN_TTL,",
         "login_backoff: crate::tuning::LOGIN_BACKOFF,",
         "socks_addresses: crate::tuning::SOCKS_ADDRESSES,",
+        "limits: Limits::default(),",
     ] {
         contains_once(CONNECTOR, binding);
     }
@@ -573,6 +574,7 @@ fn guide_proxy() {
     let lookup = seconds("LOOKUP_TIMEOUT", 3);
     let refresh = seconds("SETTINGS_REFRESH", 60);
     let failure = seconds("SETTINGS_FAILURE_TTL", 30);
+    let limits = straumr_proxy::Limits::default();
     let pac = PacTuning::default();
     let script = &pac.script;
     macro_rules! pac_fields {
@@ -588,6 +590,16 @@ fn guide_proxy() {
                 (method!(ProxyConnector::with_timeout), time(timeout)),
                 (method!(ProxyConnector::with_down_ttl), time(down)),
                 (method!(ProxyConnector::with_login_backoff), time(backoff)),
+                (
+                    method!(ProxyConnector::with_limits),
+                    format!(
+                        "{} bytes per head, {} bytes total, {} requests",
+                        limits.head_bytes(),
+                        limits.total_bytes(),
+                        limits.login_requests()
+                    ),
+                ),
+                (method!(ProxyConnector::with_socks_addresses), "4".into()),
                 (
                     method!(ProxyConnector::with_keepalive),
                     optional(Some(DEFAULT_TCP_KEEPALIVE)),
@@ -674,7 +686,6 @@ fn guide_proxy() {
 
 #[test]
 fn guide_proxy_limits() {
-    let _ = straumr_proxy::ProxyConnector::with_socks_addresses;
     for definition in [
         "const BYTES: usize = 1 << 20;",
         "const SCRIPT_BYTES: usize = 1 << 20;",
@@ -684,6 +695,13 @@ fn guide_proxy_limits() {
         "const DOWN_CAPACITY: usize = 1024;",
         "const FAIR_WAIT: Duration = Duration::from_millis(1500);",
         "const SOCKS_ADDRESSES: usize = 4;",
+        "const LOOKUP_CAPACITY: usize = 16;",
+        "const LOOKUP_PLACES: usize = 4;",
+        "const BLOCKING_READERS: usize = 64;",
+        "const CF_EVALUATIONS: usize = 256;",
+        "const SCRIPT_WORKERS: usize = 64;",
+        "const DNS_WORKERS: usize = 16;",
+        "const SCRIPT_STACK: usize = 16 << 20;",
         "const LOGIN_CAPACITY: usize = 1024;",
         "const LOGIN_SWEEP: usize = 64;",
     ] {
@@ -705,9 +723,14 @@ fn guide_proxy_limits() {
     contains_once(logins, "login.doubts = login.doubts.saturating_add(1);");
     contains_once(
         logins,
-        ".min(Duration::from_secs(1 << login.doubts.min(63)))",
+        "let wait = crate::tuning::login_delay(login.doubts, self.max_backoff);",
     );
     for claim in [
+        "16 places per process and 4 per resolver",
+        "separate pools of 64 readers each",
+        "256 concurrent CFNetwork evaluations",
+        "64 script workers with 16 MiB of stack each",
+        "16 DNS workers",
         "All `kioslaverc` files combined are capped at 1 MiB",
         "scripts directly (up to 1 MiB, without proxy credentials)",
         "Each file is capped at 1 MiB",

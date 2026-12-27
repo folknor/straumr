@@ -39,7 +39,8 @@ pub(crate) struct DownList {
 #[derive(Clone, Copy)]
 pub(crate) struct Reader {
     pub ttl: Duration,
-    /// The part of the time that each route of the request gets.
+    /// Time left after lookup divided by the original route count. Local waits
+    /// and changes to later turns affect the evidence, never this class.
     pub share: Duration,
 }
 

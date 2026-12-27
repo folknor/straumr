@@ -5,12 +5,11 @@ mod socks;
 use crate::{
     Error, Proxy, Result, Scheme, Target,
     auth::{LoginProvider, LoginVerdict, Nonces},
+    tuning::{HANDSHAKE_BYTES, HEAD_BYTES, LOGIN_REQUESTS},
 };
 use std::{fmt, num::NonZeroUsize, sync::Arc};
 use straumr_crypto::rng::EntropySource;
 use straumr_http_core::{LimitKind, Limits as HttpLimits};
-
-pub(crate) const HANDSHAKE_READ_SIZE: usize = 4096;
 
 /// What the driver has to do next. `Debug` shows no bytes, since they can hold a
 /// password.
@@ -112,7 +111,7 @@ impl Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Self::new(16 << 10, 128 << 10, 6).expect("valid default proxy limits")
+        Self::new(HEAD_BYTES, HANDSHAKE_BYTES, LOGIN_REQUESTS).expect("valid default proxy limits")
     }
 }
 

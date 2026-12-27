@@ -687,7 +687,7 @@ impl ResolverBuilder {
     /// `XDG_RUNTIME_DIR` among them. `std::env::vars_os()` pins everything there is
     /// now, the application's secrets included: they are kept as long as the resolver.
     /// The first of several with one name counts. `LC_ALL` is
-    /// `C.UTF-8` and `LANGUAGE` is left out whatever is given, since the output has to
+    /// `C.UTF-8`, `CHARSET` is `UTF-8` and `LANGUAGE` is left out whatever is given, since the output has to
     /// be readable.
     ///
     /// The programs are looked for in the absolute directories of its `PATH`, which
@@ -1165,7 +1165,7 @@ mod tests {
                 Box::pin(std::future::pending())
             }
         }
-        let clock = Arc::new(Clock(Mutex::new(crate::tuning::monotonic_now())));
+        let clock = Arc::new(Clock(Mutex::new(crate::testing::monotonic_now())));
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = Arc::clone(&calls);
         let (ready, wait) = std::sync::mpsc::sync_channel(0);

@@ -3,7 +3,8 @@
 use crate::{
     Error, HttpViolation, Invariant, Limits, Proxy, ProxyViolation, Result, Target,
     auth::{Attempt, Challenges, LoginVerdict, News, Next, Nonces, Plan, Seen, Selected},
-    handshake::{HANDSHAKE_READ_SIZE, Phase},
+    handshake::Phase,
+    tuning::HANDSHAKE_READ_SIZE,
 };
 use std::sync::Arc;
 use straumr_crypto::rng::EntropySource;

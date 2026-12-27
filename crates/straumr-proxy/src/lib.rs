@@ -1,6 +1,8 @@
 #![doc = include_str!("../README.md")]
 #![deny(unsafe_code)]
 
+#[cfg(any(unix, windows, feature = "pac"))]
+mod answer;
 #[cfg(any(unix, feature = "pac"))]
 mod aside;
 mod auth;

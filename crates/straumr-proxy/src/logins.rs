@@ -332,11 +332,7 @@ impl Drop for Permit {
                 return;
             }
             login.doubts = login.doubts.saturating_add(1);
-            // Always finite, whatever the maximum: a login is slowed, never
-            // shut out for good.
-            let wait = self
-                .max_backoff
-                .min(Duration::from_secs(1 << login.doubts.min(63)));
+            let wait = crate::tuning::login_delay(login.doubts, self.max_backoff);
             login.not_before = Some(Cutoff::after(Arc::clone(&self.clock), wait));
             drop(login);
             self.pass_turn();
@@ -652,7 +648,7 @@ mod tests {
                 Box::pin(std::future::pending())
             }
         }
-        let clock = Arc::new(Manual(Mutex::new(crate::tuning::monotonic_now())));
+        let clock = Arc::new(Manual(Mutex::new(crate::testing::monotonic_now())));
         let logins = Logins::new(Arc::<Manual>::clone(&clock));
         let proxy = Proxy::parse("http://u:p@p:1").unwrap();
         block_on(async {

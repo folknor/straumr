@@ -381,6 +381,7 @@ impl std::error::Error for PacFailureCause {
             #[cfg(feature = "pac")]
             Self::Unreachable(PacUnreachable::Http(error))
             | Self::Fetch(PacFetchFailure::Http(error)) => Some(error),
+            Self::Discovery(WpadFailure::Hostname(error)) => Some(error),
             Self::Discovery(WpadFailure::Lease(why)) => why.source(),
             Self::Discovery(WpadFailure::Domain { cause, .. })
             | Self::Fetch(PacFetchFailure::File(cause)) => cause.source(),
@@ -650,9 +651,10 @@ impl fmt::Display for ScriptPosition {
 }
 
 /// Why discovery could not find out where this network has its PAC script.
-#[derive(Debug)]
 #[non_exhaustive]
 pub enum WpadFailure {
+    /// The system could not supply a complete UTF-8 host name.
+    Hostname(io::Error),
     /// `nmcli` did not give the DHCP lease.
     Lease(SettingsProgramFailure),
     /// The domain of this host is not known.
@@ -662,9 +664,23 @@ pub enum WpadFailure {
         cause: FileFailure,
     },
 }
+impl fmt::Debug for WpadFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Hostname(e) => f.debug_tuple("Hostname").field(&SafeDebug(e)).finish(),
+            Self::Lease(why) => f.debug_tuple("Lease").field(why).finish(),
+            Self::Domain { file, cause } => f
+                .debug_struct("Domain")
+                .field("file", file)
+                .field("cause", cause)
+                .finish(),
+        }
+    }
+}
 impl fmt::Display for WpadFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Hostname(_) => f.write_str("the system host name cannot be read"),
             Self::Lease(why) => write!(
                 f,
                 "the DHCP lease cannot be read ({}: {why})",
@@ -1391,6 +1407,7 @@ mod tests {
         const MARKER: &str = "hunter2";
         let foreign = || io::Error::other(MARKER);
         for error in [
+            lookup(PacFailureCause::Discovery(WpadFailure::Hostname(foreign()))),
             Error::ProxyTlsSetup(foreign()),
             Error::OriginTlsSetup(foreign()),
             Error::OriginTls(foreign()),

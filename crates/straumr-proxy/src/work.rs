@@ -308,7 +308,7 @@ mod tests {
     struct Manual(Mutex<Instant>);
     impl Manual {
         fn new() -> Arc<Self> {
-            Arc::new(Self(Mutex::new(crate::tuning::monotonic_now())))
+            Arc::new(Self(Mutex::new(crate::testing::monotonic_now())))
         }
         fn pass(&self, seconds: u64) {
             *self.0.lock().unwrap() += Duration::from_secs(seconds);

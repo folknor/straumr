@@ -748,13 +748,16 @@ impl ProxyConnector {
         self.keepalive = keepalive;
         self
     }
+    /// Limits for each tunnel handshake, including any reconnections.
+    /// See [`Limits::new`]. Forwarded HTTP responses use the client's limits.
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
         self
     }
     /// How long a proxy that did not answer is moved behind other proxies. One that is
     /// silent counts as that after 1.5 seconds, whoever's limit ended the wait. Shorter
-    /// waits add up to that, for requests with as little time.
+    /// waits add up to that for similar or smaller budgets per route, measured
+    /// just after route lookup, before any wait for a login.
     ///
     /// An `http`, `socks4` or `socks4a` proxy that was connected is there and is not moved
     /// for being silent then. If another proxy opens a tunnel to the same target in less time,
@@ -2184,7 +2187,7 @@ mod tests {
                 Box::pin(std::future::pending())
             }
         }
-        let clock = Arc::new(Still(crate::tuning::monotonic_now()));
+        let clock = Arc::new(Still(crate::testing::monotonic_now()));
         let second = Duration::from_secs(1);
         for (own, outer, limit) in [
             (second, second * 2, TimeLimit::Connector),
@@ -2249,7 +2252,7 @@ mod tests {
             (&[&begin], &[&next, &peer], false, false),
         ] as [(&[Do<'_>], &[Do<'_>], bool, bool); 14]
         {
-            let start = crate::tuning::monotonic_now();
+            let start = crate::testing::monotonic_now();
             let clock = Arc::new(Manual(std::sync::Mutex::new(start)));
             let second = Duration::from_secs(1);
             let attempt = attempt_until(Cutoff::after(Arc::<Manual>::clone(&clock), second));
@@ -2424,7 +2427,7 @@ mod tests {
             let mut c =
                 ProxyConnector::new(Resolver::routes(routes)).with_timeout(Duration::from_secs(10));
             c.clock = Some(Arc::new(Jump {
-                start: crate::tuning::monotonic_now(),
+                start: crate::testing::monotonic_now(),
                 reads: Mutex::default(),
                 at,
             }));
