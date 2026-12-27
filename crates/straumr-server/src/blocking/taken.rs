@@ -222,11 +222,16 @@ mod tests {
     const HOUR: Duration = Duration::from_secs(3600);
 
     fn pair() -> (Endpoint, TcpStream) {
+        let (socket, peer) = tcp_pair();
+        (Endpoint::Tcp(socket, Security::Plain), peer)
+    }
+    /// The same, before the server's end is made an endpoint.
+    fn tcp_pair() -> (Arc<TcpStream>, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let socket = listener.accept().unwrap().0;
         socket.set_nonblocking(true).unwrap();
-        (Endpoint::Tcp(Arc::new(socket), Security::Plain), peer)
+        (Arc::new(socket), peer)
     }
     fn over() -> io::Error {
         Cancelled::ConnectionDeadline.into()
@@ -270,12 +275,10 @@ mod tests {
     /// Whoever waits in an exchange has no longer than the connection either.
     #[test]
     fn an_exchange_waits_for_no_more_than_the_connection_has() {
-        let (socket, _peer) = pair();
-        let Endpoint::Tcp(tcp, _) = &socket else {
-            unreachable!("made above")
-        };
+        let (tcp, _peer) = tcp_pair();
         // Until the system of the peer has no room either.
-        crate::blocking::endpoint::fill(tcp);
+        crate::blocking::endpoint::fill(&tcp);
+        let socket = Endpoint::Tcp(tcp, Security::Plain);
         let short = Duration::from_millis(5);
         // Best of a few, since any one of them may be held up.
         let quickest = (0..5).map(|_| {

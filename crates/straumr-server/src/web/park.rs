@@ -787,7 +787,6 @@ fn web_diagnostics_reach_the_observer() {
     })
     .expect("only observer in the unit test binary");
     let kind = io::ErrorKind::WouldBlock;
-    let error = io::Error::from(kind);
     let poller = Poller::idle(crate::clock::system(), Threads::default(), Duration::ZERO).unwrap();
     let events = poller.events();
     events.emit(ListenerEvent::PollRegistrationFailed {
@@ -813,6 +812,7 @@ fn web_diagnostics_reach_the_observer() {
     ];
     #[cfg(unix)]
     let expected = {
+        let error = io::Error::from(kind);
         let scratch = straumr_test_support::Scratch::new("unlocked");
         // It cannot be opened as a file.
         let lock = scratch.path().join(".s.sock.straumr-lock");
