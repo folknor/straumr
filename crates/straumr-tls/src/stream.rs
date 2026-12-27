@@ -15,10 +15,6 @@ pub use failure::{failure_cause, transport_error};
 mod signing;
 pub use signing::{Awaited, SignerPause, SignerWait};
 
-pub(crate) fn invalid(e: Error) -> io::Error {
-    io::Error::new(ErrorKind::InvalidData, e)
-}
-
 /// The driver's share of the quiet-peer bounds; see `tls::limits` for why
 /// it counts bytes and how it relates to the engine's own counts.
 use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
@@ -55,9 +51,14 @@ use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 /// could wait, and the peer for what it will never get. A transport that says
 /// [`TimedOut`](ErrorKind::TimedOut) to a write is over as well, and this is
 /// then [`ConnectionAborted`](ErrorKind::ConnectionAborted) with the original
-/// as its source. A [`BrokenPipe`](ErrorKind::BrokenPipe) after a close, and an
-/// `InvalidData` for a write that the session refuses, such as one past the
-/// last record of its keys, are answers to that call alone and took nothing.
+/// as its source. A [`BrokenPipe`](ErrorKind::BrokenPipe) after a close, and the TLS
+/// error of a write or a key update that the session refuses, such as one past the
+/// last record of its keys, are answers to that call alone and took nothing. But a stream that
+/// has failed repeats that failure to the same calls, so neither the kind nor the TLS
+/// error by itself says that the stream goes on.
+///
+/// The kind of a TLS error is that of [`tls::Error::into_io`](crate::tls::Error::into_io), which
+/// keeps what this side could not do apart from what did not work out with the peer.
 ///
 /// A blocking read that can be made again gives `WouldBlock` or `TimedOut`, whichever
 /// the transport said. An asynchronous one waits instead, so a timeout of its
@@ -240,8 +241,8 @@ impl<S> TlsStream<S> {
 
     /// TLS itself failed: a step that stopped half way leaves nothing sound to
     /// resume, in either direction.
-    fn fail(&mut self, kind: ErrorKind, error: Error) -> io::Error {
-        let failure = Failure::Own(kind, error);
+    fn fail(&mut self, error: Error) -> io::Error {
+        let failure = Failure::Own(error);
         self.end_output(failure.clone());
         self.end_input(failure);
         self.input.check().expect_err("latched above")
@@ -330,11 +331,11 @@ impl<S> TlsStream<S> {
         self.quiet += n;
         MAX_QUIET
             .check(self.quiet)
-            .map_err(|error| self.fail(ErrorKind::InvalidData, error))
+            .map_err(|error| self.fail(error))
     }
     fn feed(&mut self, input: &[u8]) -> io::Result<()> {
         if input.is_empty() {
-            return Err(self.fail(ErrorKind::UnexpectedEof, Error::Truncated));
+            return Err(self.fail(Error::Truncated));
         }
         self.hear(input.len())?;
         self.fed(|conn| conn.feed(input))
@@ -346,7 +347,7 @@ impl<S> TlsStream<S> {
                 self.forget_if_over();
                 Ok(())
             }
-            Err(error) => Err(self.fail(ErrorKind::InvalidData, error)),
+            Err(error) => Err(self.fail(error)),
         }
     }
     /// Input that is not charged to the quiet limit.
@@ -413,7 +414,7 @@ impl<S> TlsStream<S> {
         self.input.check()?;
         self.output.check()?;
         if self.output_owed() {
-            return Err(io::Error::other(Error::OutputQueued));
+            return Err(Error::OutputQueued.into_io());
         }
         self.plain.drain(..self.offset);
         Ok((self.io, self.conn, self.plain))
@@ -492,7 +493,7 @@ impl<S> TlsStream<S> {
             return Ok(false);
         }
         if let Err(error) = self.conn.close() {
-            self.end_output(Failure::Own(ErrorKind::InvalidData, error));
+            self.end_output(Failure::Own(error));
             self.output.check()?;
         }
         self.goodbye = Goodbye::Said;
@@ -652,7 +653,7 @@ impl<S: Read + Write> TlsStream<S> {
         if Self::tells_unsigned(&error) {
             self.tell_peer();
         }
-        invalid(error)
+        error.into_io()
     }
     /// Sends what the engine queued about a failure, once. It goes behind any
     /// unsent suffix, so the peer never sees a record cut short. The failure
@@ -668,13 +669,14 @@ impl<S: Read + Write> TlsStream<S> {
     }
     /// Ask the peer for new keys and change our own. Taken like a write: a
     /// [`WouldBlock`](ErrorKind::WouldBlock) means that earlier output is in
-    /// the way and nothing was asked. Once this returns, one update is on its
-    /// way, and a failure to send it is reported by the next write or flush.
+    /// the way and nothing was asked. Once this succeeds, one update is on its
+    /// way, and a failure to send it is reported by the next write or flush. In TLS 1.2 there
+    /// is none, and it fails with [`InappropriateState`](Error::InappropriateState).
     pub fn request_key_update(&mut self) -> io::Result<()> {
         self.unless_it_panics(|s| {
             s.writable()?;
             s.push()?;
-            s.conn.request_key_update().map_err(invalid)?;
+            s.conn.request_key_update().map_err(Error::into_io)?;
             drop(s.push());
             Ok(())
         })
@@ -869,7 +871,7 @@ impl<S: Read + Write> Write for TlsStream<S> {
             s.push()?;
             let n = buf.len().min(DRIVER_WRITE_CHUNK);
             if n > 0 {
-                s.conn.send(&buf[..n]).map_err(invalid)?;
+                s.conn.send(&buf[..n]).map_err(Error::into_io)?;
                 drop(s.push());
             }
             Ok(n)

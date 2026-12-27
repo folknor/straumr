@@ -422,9 +422,14 @@ impl Transport {
 impl Target {
     /// Has `connector` open a connection, and gives up at the deadline whatever the
     /// connector does about that. A stream that comes too late is a timeout as well.
+    ///
+    /// The diagnostics hear of a connection with an
+    /// [`origin_handshake`](Transport::origin_handshake) here, so a connector around another one
+    /// does not call this: see [`Connector`].
     pub async fn connect(self, connector: &dyn Connector) -> Result<Transport> {
         use futures_lite::future::{or, poll_once};
         let deadline = self.deadline.clone();
+        let connection = self.context.connection();
         let mut work = connector.connect(self);
         let ended = async { Some((&mut work).await) };
         let expired = async {
@@ -439,7 +444,15 @@ impl Target {
         };
         match result {
             Some(Err(error)) => Err(error.connector_failure()),
-            Some(Ok(transport)) if !deadline.expired() => Ok(transport),
+            Some(Ok(transport)) if !deadline.expired() => {
+                if let Some(info) = &transport.origin_handshake {
+                    straumr_diagnostics::report!(straumr_diagnostics::Event::HttpTlsEstablished {
+                        connection,
+                        handshake: info.diagnostic(),
+                    });
+                }
+                Ok(transport)
+            }
             _ => Err(Error::timeout(ConnectStage::Connector, deadline.end())),
         }
     }

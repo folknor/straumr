@@ -1,12 +1,13 @@
 //! What failed under ureq, said by whoever saw it and carried past ureq to the caller.
 use crate::{
     stream::transport_error,
-    tls::{ClientFault, ConfigError, Error},
+    tls::{ConfigError, Error},
 };
 use alloc::boxed::Box;
 use core::fmt;
 use std::io;
 use straumr_base::Shown;
+use straumr_diagnostics::TlsFailureClass;
 
 /// The payload of every `ureq::Error::Other` that comes from this module.
 ///
@@ -58,10 +59,10 @@ impl Failure {
             Self::Lookup(error) => UreqFailure::Lookup(Some(error)),
             Self::Dial(error) => UreqFailure::Connection(error),
             Self::Stream(error) => match Error::of(error) {
-                Some(tls) => match tls.client_fault() {
-                    ClientFault::Connection => UreqFailure::Connection(error),
-                    ClientFault::Peer => UreqFailure::Peer(tls),
-                    ClientFault::Local => UreqFailure::Local(tls),
+                Some(tls) => match tls.diagnostic().class() {
+                    TlsFailureClass::Truncated => UreqFailure::Connection(error),
+                    TlsFailureClass::Peer => UreqFailure::Peer(tls),
+                    TlsFailureClass::Local => UreqFailure::Local(tls),
                 },
                 None => below(transport_error(error).unwrap_or(error)),
             },
@@ -299,14 +300,14 @@ mod tests {
             ),
             (Error::Limit(TlsLimit::WriteKeyRecords), false),
         ] {
-            let stream = Failure::Stream(crate::stream::invalid(error.clone()));
+            let stream = Failure::Stream(error.clone().into_io());
             told(stream.into(), |failure| match failure {
                 Some(UreqFailure::Peer(found)) if peer => assert_eq!(*found, error),
                 Some(UreqFailure::Local(found)) if !peer => assert_eq!(*found, error),
                 other => panic!("{error:?}: {other:?}"),
             });
         }
-        let end = || io::Error::new(ErrorKind::UnexpectedEof, Error::Truncated);
+        let end = || Error::Truncated.into_io();
         told(Failure::Stream(end()).into(), |failure| {
             let Some(UreqFailure::Connection(found)) = failure else {
                 panic!("{failure:?}");
@@ -336,7 +337,7 @@ mod tests {
         let wrapped = io::Error::other(ureq::Error::Io(foreign));
         assert!(matches!(below(&wrapped), UreqFailure::Io(_)));
         // The layer below was a connector of ours, and knows.
-        let mac = || crate::stream::invalid(Error::BadRecordMac);
+        let mac = || Error::BadRecordMac.into_io();
         assert_eq!(
             kind(Failure::Stream(mac()).into()).unwrap_err(),
             "Peer(BadRecordMac)"
@@ -355,7 +356,7 @@ mod tests {
     #[test]
     fn what_is_not_ours_is_not_judged() {
         for error in [
-            crate::stream::invalid(Error::BadRecordMac),
+            Error::BadRecordMac.into_io(),
             io::Error::new(ErrorKind::InvalidInput, ConfigError::InvalidServerName),
             ErrorKind::ConnectionReset.into(),
         ] {
@@ -392,7 +393,7 @@ mod tests {
         }
         // One that only passes a TLS error on is no link of its own.
         let tls = Error::Entropy(straumr_crypto::rng::RngError::Unavailable);
-        let failure = Failure::Stream(crate::stream::invalid(tls.clone()));
+        let failure = Failure::Stream(tls.clone().into_io());
         assert_eq!(failure.to_string(), tls.to_string());
         assert_eq!(
             failure.source().unwrap().to_string(),

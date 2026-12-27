@@ -82,7 +82,7 @@ pub fn failure_cause(error: &io::Error) -> straumr_diagnostics::TlsCause {
 #[derive(Clone)]
 pub(super) enum Failure {
     /// Of TLS itself.
-    Own(ErrorKind, Error),
+    Own(Error),
     /// Of the operating system, which its code says in full.
     System(i32),
     /// Anything else the transport said, under the kind it is reported with.
@@ -115,7 +115,7 @@ impl Failure {
     /// One and the same, however often it is asked for.
     pub(super) fn error(&self) -> io::Error {
         match self {
-            Self::Own(kind, error) => io::Error::new(*kind, error.clone()),
+            Self::Own(error) => error.clone().into_io(),
             Self::System(code) => io::Error::from_raw_os_error(*code),
             Self::Below(kind, error) => io::Error::new(*kind, TransportError(Arc::clone(error))),
             Self::Panicked => io::Error::other(Panicked),
@@ -302,7 +302,7 @@ mod tests {
     /// TLS over TLS, as to an origin through an https proxy.
     #[test]
     fn an_error_of_tls_below_is_not_taken_for_our_own() {
-        let below = || io::Error::new(ErrorKind::InvalidData, Error::BadRecordMac);
+        let below = || Error::BadRecordMac.into_io();
         assert_eq!(Error::of(&below()), Some(&Error::BadRecordMac));
         for error in [
             Failure::input(below()).error(),
@@ -315,7 +315,7 @@ mod tests {
             assert_eq!(Error::of(said), Some(&Error::BadRecordMac));
         }
         const QUIET: Error = Error::Limit(crate::tls::TlsLimit::QuietBytes);
-        let own = Failure::Own(ErrorKind::InvalidData, QUIET).error();
+        let own = Failure::Own(QUIET).error();
         assert_eq!(Error::of(&own), Some(&QUIET));
         assert!(transport_error(&own).is_none());
     }

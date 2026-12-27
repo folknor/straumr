@@ -48,5 +48,9 @@ fn no_first_shares_cost_a_retry_and_nothing_else() {
     for side in [&client, &server] {
         let info = side.handshake_info().unwrap();
         assert_eq!((info.group, info.retried), (NamedGroup::Secp256r1, true));
+        // The numbers are those of the wire.
+        let told = info.diagnostic();
+        assert_eq!((told.version, told.group, told.retried), (0x0304, 23, true));
+        assert_eq!(told.cipher_suite, info.cipher_suite.codepoint());
     }
 }

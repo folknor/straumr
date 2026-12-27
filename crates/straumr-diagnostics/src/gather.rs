@@ -135,7 +135,7 @@ mod held {
 mod tests {
     use super::*;
     use crate::Event::{
-        self, EntropyUnavailable as One, RsaBlindingCacheBusy as Two, TlsServerSelected12 as Three,
+        self, EntropyUnavailable as One, ProxyPacFallback as Three, RsaBlindingCacheBusy as Two,
     };
     use std::{
         panic::{AssertUnwindSafe, catch_unwind},

@@ -511,7 +511,7 @@ fn ends_unsigned(handshake: Handshake, blocks: bool) {
             pipe.flushes = VecDeque::from([ErrorKind::Interrupted]);
             let pipe = Lent(Rc::new(RefCell::new(pipe)));
             let error = handshake(pipe.clone(), conn).unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.kind(), ErrorKind::Other);
             match (fault, Error::of(&error).unwrap()) {
                 (Fault::Refuses, Error::SignerFailed(_))
                 | (Fault::Wrong, Error::OwnSignatureInvalid)
@@ -707,7 +707,7 @@ fn a_signer_that_nobody_can_wait_for_has_failed() {
         let sent = stream.get_ref().room;
         let error = stream.signer_lost(ErrorKind::WouldBlock.into());
         let error = stream.unsigned(error);
-        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(error.kind(), ErrorKind::Other);
         let error = Error::of(&error).unwrap();
         assert!(matches!(error, Error::SignerFailed(_)));
         let cause = error.source().unwrap().downcast_ref::<io::Error>();
@@ -731,6 +731,7 @@ fn a_tls_failure_is_repeated_with_its_cause() {
             ErrorKind::InvalidData,
             Error::Certificate(crate::tls::CertificateReason::Purpose.into()),
         ),
+        (ErrorKind::Other, Error::NoVerificationTime),
     ] {
         let mut stream = open(TLS13);
         let first = match cause {

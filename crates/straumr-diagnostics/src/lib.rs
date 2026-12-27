@@ -24,7 +24,10 @@ pub use gather::{carry, gather};
 pub use subject::EventSubject;
 #[doc(hidden)]
 pub use thread::{NamedThread, ThreadHandle};
-pub use tls::{CertificateFault, TlsCause, TlsFailure, TlsFailureLimit, TlsMismatch};
+pub use tls::{
+    CertificateFault, TlsCause, TlsFailure, TlsFailureClass, TlsFailureLimit, TlsHandshake,
+    TlsMismatch,
+};
 
 /// Whether this build includes event dispatch, for drivers that defer reports.
 #[doc(hidden)]
@@ -264,6 +267,16 @@ pub enum Event {
         connection: u64,
         /// How the first attempt failed.
         failure: HttpFailure,
+    },
+    /// A dial for the HTTP client or a WebSocket got a connection in time on which TLS with the
+    /// origin is set up, directly or through a proxy. Once for each dial, and not again when the
+    /// connection is used again. It need not come to a request: what is done with the connection
+    /// after that can still fail, or nobody may want it any more.
+    ///
+    /// TLS with a proxy on the way has no such event, nor has one that failed.
+    HttpTlsEstablished {
+        connection: u64,
+        handshake: TlsHandshake,
     },
     /// A process was told to end five seconds ago and is still there, as when it hangs in a file
     /// system whose server is away. Told once for each, and it is still waited for.
@@ -697,7 +710,6 @@ pub enum Event {
         /// The entry of that chain whose stapled OCSP response led to this.
         ocsp_index: Option<usize>,
     },
-    TlsServerSelected12,
     /// Windows or macOS trusts a server by itself, and a try to learn from this stapled OCSP
     /// response whether a certificate of the path is revoked came to nothing. The system has it
     /// too, and what it makes of it decides. The built-in verification would refuse a server for
@@ -1180,6 +1192,7 @@ impl Event {
             | Self::HttpPingTimeout { .. }
             | Self::HttpRedirect { .. }
             | Self::HttpReplay { .. }
+            | Self::HttpTlsEstablished { .. }
             | Self::ProxyAnsweredAgain { .. }
             | Self::ProxyDiscoveryEngineMissing
             | Self::ProxyFailedOver { .. }
@@ -1216,7 +1229,6 @@ impl Event {
             | Self::TlsDetailOmitted { .. }
             | Self::TlsPathRejected { .. }
             | Self::TlsPeerRefused { .. }
-            | Self::TlsServerSelected12
             | Self::TlsStapleSkipped { .. }
             | Self::TlsSystemVerdict { .. }
             | Self::WsCloseTimeout { .. }

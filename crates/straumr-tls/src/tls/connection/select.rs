@@ -316,7 +316,6 @@ impl SessionEngine for ClientSelector {
             return Err(error);
         }
         if let Some(hello) = c.take_downgrade() {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::TlsServerSelected12);
             // Server selected TLS 1.2: build a 1.2 engine adopting our sent
             // ClientHello, then replay the full buffered server flight into
             // it. It is installed even if the replay fails, with its alert.

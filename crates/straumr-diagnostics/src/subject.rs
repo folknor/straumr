@@ -1,6 +1,7 @@
 //! What an event is about, so that those about the same thing can be put together.
 use crate::{
     Event, ProcessOwner, ProxyOriginTlsFailure, ProxyRouteFailure, ServerCause, ServerConnection,
+    TlsHandshake,
 };
 
 /// What an [`Event`] is about, by its number. Each kind counts for itself, and a number says
@@ -36,6 +37,7 @@ impl Event {
             | Self::HttpPingTimeout { connection }
             | Self::HttpRedirect { connection, .. }
             | Self::HttpReplay { connection, .. }
+            | Self::HttpTlsEstablished { connection, .. }
             | Self::ServerRequestTimeout { id: connection, .. }
             | Self::WsCloseTimeout { connection }
             | Self::WsFailed { connection, .. }
@@ -132,12 +134,19 @@ impl Event {
             | Self::TlsInstalledRootsSkipped { .. }
             | Self::TlsKeyLogEnabled { .. }
             | Self::TlsKeyLogFailed { .. }
-            | Self::TlsServerSelected12
             | Self::TlsVerifierLimitReached { .. } => return None,
         };
         let (Connection(number) | SftpSession(number) | Judgement(number) | Server(number)) =
             subject;
         if number == 0 { None } else { Some(subject) }
+    }
+
+    /// What the TLS handshake settled that this tells of, whoever ran it.
+    pub const fn handshake(self) -> Option<TlsHandshake> {
+        match self {
+            Self::HttpTlsEstablished { handshake, .. } => Some(handshake),
+            _ => None,
+        }
     }
 
     /// The judgement of a certificate that this is a detail or the end of, or that made the

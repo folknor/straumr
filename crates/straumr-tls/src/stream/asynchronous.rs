@@ -387,7 +387,7 @@ impl<S> TlsStream<S> {
             Poll::Ready(())
         })
         .await;
-        invalid(error)
+        error.into_io()
     }
 
     /// Sends what is there, and reads once that is out or cannot leave yet: on a small
@@ -721,7 +721,7 @@ impl<S> TlsStream<S> {
             ready!(s.drain::<W>(cx, Side::Writer, &mut again))?;
             let n = buf.len().min(DRIVER_WRITE_CHUNK);
             if n != 0 {
-                s.conn.send(&buf[..n]).map_err(invalid)?;
+                s.conn.send(&buf[..n]).map_err(Error::into_io)?;
                 drop(s.drain::<W>(cx, Side::Writer, &mut again));
             }
             Poll::Ready(Ok(n))

@@ -129,6 +129,19 @@ pub struct HandshakeInfo {
     pub peer_signature_scheme: Option<SignatureScheme>,
 }
 
+impl HandshakeInfo {
+    /// This in the numbers of the diagnostics. Nothing here tells of a handshake: whoever runs the
+    /// connection does, and says with it which connection that was.
+    pub fn diagnostic(&self) -> straumr_diagnostics::TlsHandshake {
+        straumr_diagnostics::TlsHandshake {
+            version: self.version.as_u16(),
+            cipher_suite: self.cipher_suite.codepoint(),
+            group: self.group.codepoint(),
+            retried: self.retried,
+        }
+    }
+}
+
 /// A unified TLS connection (client or server, any supported
 /// version).
 ///
@@ -257,7 +270,9 @@ impl Connection {
     /// whose it did not get. That of a server goes out before.
     ///
     /// A blocking handshake with automatic signing. On a TLS failure, try
-    /// to deliver any queued alert and preserve the original error.
+    /// to deliver any queued alert and preserve the original error. The errors of `sock` and of the
+    /// signer's descriptor go out as they are: if one of them can be a TLS error of its own, wrap it, or
+    /// [`Error::of`] takes it for one of this connection.
     ///
     /// ```
     /// use std::io::{self, ErrorKind, Read, Write};
@@ -275,7 +290,7 @@ impl Connection {
     ///             Ok(Step::WantRead) => {
     ///                 let n = sock.read(&mut buf)?;
     ///                 if n == 0 {
-    ///                     return Err(io::Error::new(ErrorKind::UnexpectedEof, Error::Truncated));
+    ///                     return Err(Error::Truncated.into_io());
     ///                 }
     ///                 if let Err(error) = conn.feed(&buf[..n]) {
     ///                     break error;
@@ -286,13 +301,13 @@ impl Connection {
     ///             Ok(Step::Complete) => return Ok(()),
     ///             Ok(_) => return Err(ErrorKind::Unsupported.into()),
     ///             Err(Error::ManualSignatureRequired) => {
-    ///                 return Err(io::Error::other(Error::ManualSignatureRequired));
+    ///                 return Err(Error::ManualSignatureRequired.into_io());
     ///             }
     ///             Err(error) => break error,
     ///         }
     ///     };
     ///     let _ = sock.write_all(&conn.pop()).and_then(|_| sock.flush());
-    ///     Err(io::Error::other(failure))
+    ///     Err(failure.into_io())
     /// }
     /// # use straumr_tls::tls::{ClientConfig, ClientPolicy, Trust};
     /// # let trust = Trust::dangerously_accept_invalid_certificates();

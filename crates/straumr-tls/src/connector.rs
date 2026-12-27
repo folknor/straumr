@@ -2,8 +2,8 @@
 use crate::tls::trust::{NameCheck, ServerAuth};
 use crate::{
     TlsStream,
-    stream::{invalid, transport_error},
-    tls::{ClientConfig, ConfigError, Connection, HandshakeInfo, ReferenceName},
+    stream::transport_error,
+    tls::{self, ClientConfig, ConfigError, Connection, HandshakeInfo, ReferenceName},
 };
 use alloc::{boxed::Box, sync::Arc, vec};
 use std::{
@@ -235,7 +235,8 @@ impl<T: Transport> Connector<T> for TlsConnector {
         let name = reference_name(d.uri)?;
         let cfg = self.config.with_server_name(name.clone());
         // The host is the caller's to add to an error.
-        let conn = Connection::client(&cfg).map_err(|error| Failure::Stream(invalid(error)))?;
+        let conn = Connection::client(&cfg).map_err(tls::Error::into_io);
+        let conn = conn.map_err(Failure::Stream)?;
         let mut adapter = Wire(TransportAdapter::new(
             t.boxed(),
             std::sync::Arc::<

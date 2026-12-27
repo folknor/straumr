@@ -428,6 +428,10 @@ HTTP request (`origin()`), other attempts and routes (`lost_attempts()`,
     a `TlsStream` error; `straumr_tls::transport_error(&io_err)` unwraps a
     transport failure beneath TLS (for example, proxy TLS beneath origin TLS).
     `peer_alert()` on the TLS error gives the alert, if one of the peer ended the connection.
+    The kind of the `io::Error` is `UnexpectedEof` if the connection was cut, `InvalidData` if it did not work
+    out with this peer, and `Other` if this side could not do its part: a signer that failed, no randomness, no
+    time, or a verifier that could not check. `tls::Error::into_io` makes the same of an error of
+    your own `Connection`.
     Code that does not depend on `straumr-tls` can ask the payload with
     `straumr_base::SaidByPeer::marks`.
   - `straumr-proxy`: `ConnectError` carries the terminal `error`, `route`
@@ -712,7 +716,8 @@ TLS has the same words everywhere. `ServerFailed` has a `ServerCause::Tls`, and 
 `OriginTls`, `ProxyTls` or `PacTls`, with a `TlsFailure`: an alert of the peer, a refused certificate,
 nothing in common, a broken rule and so on. `straumr-tls` itself reports no failure as such, since only
 who runs the connection knows which one it was. `tls::Error::diagnostic()` gives the same for an
-error of your own connection. A failure of this side, such as a signer that did not answer, makes
+error of your own connection. `TlsFailure::class()` says of either what it is evidence of: that it did
+not work out with the peer, that this side could not do its part, or that the connection was cut. A failure of this side, such as a signer that did not answer, makes
 the event a warning, and one of its key or of the TLS engine an error.
 
 An SFTP driver reports `SftpStarted` when the session is ready for use and `SftpEnded` once
@@ -791,6 +796,13 @@ Some events say what no error does:
   said one, and the `cause`. It comes once, however many requests waited for that dial. Each of the others has a
   `HttpDialFailureReused`, with the same number. A dial that is given up, as when the time of its only
   request is over, can end without an event.
+- `HttpTlsEstablished`: a dial of the client or of a WebSocket got a connection in time on which TLS with the
+  origin is set up, also through a proxy. `handshake` has the version, the cipher suite and the group in the
+  numbers of TLS, and whether there was a HelloRetryRequest. So these say who still has TLS 1.2 only. It
+  comes once for each such dial, and not for a connection that is used again. The connection can still come to
+  nothing after that. TLS with a proxy and that of `straumr-server` have no event of this kind. For a connection
+  of your own, `HandshakeInfo::diagnostic()` gives the same numbers, and with ureq
+  `TlsConnector::on_handshake` says more.
 - `HttpOriginEvicted`: the pool had as many origins as `limits.origins` permits and forgot one. It has the
   count of `connections` that were there for it, and each that was open is also retired as
   `EvictedForOriginLimit`.

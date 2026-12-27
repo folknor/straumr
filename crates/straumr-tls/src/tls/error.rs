@@ -1,5 +1,5 @@
 //! TLS errors and alerts.
-use straumr_diagnostics::{TlsFailure, TlsFailureLimit};
+use straumr_diagnostics::{TlsFailure, TlsFailureClass, TlsFailureLimit};
 
 /// The wire severity of a TLS alert. TLS 1.3 infers severity from the description.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -330,29 +330,6 @@ impl TlsLimit {
             Self::WriteKeyRecords => TlsFailureLimit::WriteKeyRecords,
             Self::ReadKeyRecords => TlsFailureLimit::ReadKeyRecords,
             Self::SentKeyUpdates => TlsFailureLimit::SentKeyUpdates,
-        }
-    }
-
-    /// By who has to do something else. The bound is ours in any case.
-    #[cfg(feature = "ureq")]
-    fn client_fault(self) -> ClientFault {
-        match self {
-            Self::ClientHello
-            | Self::VersionSelection
-            | Self::Extensions
-            | Self::HandshakeReassembly
-            | Self::RetryCookie
-            | Self::EarlyDataSkip
-            | Self::EarlyDataSkipAfterRetry
-            | Self::QuietMessages
-            | Self::EmptyApplicationRecords
-            | Self::ConsecutiveKeyUpdates
-            | Self::QuietBytes => ClientFault::Peer,
-            // Nobody collected it here, and keys can be used up in either direction.
-            Self::UnreadPlaintext
-            | Self::WriteKeyRecords
-            | Self::ReadKeyRecords
-            | Self::SentKeyUpdates => ClientFault::Local,
         }
     }
 }
@@ -724,17 +701,6 @@ impl From<super::pki::Fault> for Error {
     }
 }
 
-/// See [`Error::client_fault`].
-#[cfg(feature = "ureq")]
-pub(crate) enum ClientFault {
-    /// The connection ended under TLS.
-    Connection,
-    /// The server's TLS, or what this side's policy says of it.
-    Peer,
-    /// This side could not go on.
-    Local,
-}
-
 impl Error {
     /// The alert that the peer ended the connection with, whether it had read more
     /// than the first hello ([`AlertReceived`](Self::AlertReceived)) or not
@@ -761,6 +727,30 @@ impl Error {
     /// hand it the error as the stream returned it.
     pub fn of(error: &std::io::Error) -> Option<&Self> {
         error.get_ref()?.downcast_ref()
+    }
+
+    /// This as an I/O error, with this as its payload. The kind goes by the
+    /// [class](TlsFailure::class) of the failure:
+    ///
+    /// - [`UnexpectedEof`](std::io::ErrorKind::UnexpectedEof) for [`Truncated`](Self::Truncated)
+    ///   alone
+    /// - [`InvalidData`](std::io::ErrorKind::InvalidData) for what did not work out with this
+    ///   peer, also if all that it sent was well-formed, such as an alert
+    /// - [`Other`](std::io::ErrorKind::Other) for what this side could not do, such as a signer
+    ///   that failed or a verifier that could not check
+    ///
+    /// A [`TlsStream`](crate::TlsStream) makes its errors with this. There is no `From` for it,
+    /// so that `?` makes none unnoticed: [`of`](Self::of) goes by the payload and cannot tell
+    /// whose it is. A driver of your own over a transport that can be TLS as well, as in a tunnel,
+    /// has to wrap the errors of that one, or they pass for its own.
+    pub fn into_io(self) -> std::io::Error {
+        use std::io::ErrorKind;
+        let kind = match self.diagnostic().class() {
+            TlsFailureClass::Truncated => ErrorKind::UnexpectedEof,
+            TlsFailureClass::Peer => ErrorKind::InvalidData,
+            TlsFailureClass::Local => ErrorKind::Other,
+        };
+        std::io::Error::new(kind, self)
     }
 
     /// The refusal, if the peer's certificate was refused here. An alert the
@@ -886,45 +876,6 @@ impl Error {
         }
     }
 
-    /// Whose failure a client stream reports, independent of the wire alert.
-    #[cfg(feature = "ureq")]
-    pub(crate) fn client_fault(&self) -> ClientFault {
-        match self {
-            Self::Truncated => ClientFault::Connection,
-            Self::Limit(limit) => limit.client_fault(),
-            Self::Protocol(_)
-            | Self::BadRecordMac
-            | Self::NothingInCommon(_)
-            | Self::OfferRefused(_)
-            | Self::UnsupportedVersion(_)
-            | Self::Certificate(_)
-            | Self::DisallowedSignature { .. }
-            | Self::AlertReceived(_)
-            | Self::InappropriateFallback
-            | Self::NoApplicationProtocol
-            | Self::FinishedInvalid
-            | Self::PeerSignatureInvalid(_)
-            | Self::CertificateRequired
-            | Self::ExtendedMasterSecretRequired
-            | Self::NotTls => ClientFault::Peer,
-            Self::Internal(_)
-            | Self::Exporter(_)
-            | Self::RsaSigning(_)
-            | Self::VerifierUnavailable(_)
-            | Self::OutputQueued
-            | Self::InappropriateState
-            | Self::NoVerificationTime
-            | Self::MissingServerName
-            | Self::Entropy(_)
-            | Self::SignerFailed(_)
-            | Self::OwnSignatureInvalid
-            | Self::ManualSignatureRequired
-            | Self::UnsupportedKeyType
-            | Self::UnsupportedSignatureScheme(_)
-            | Self::OutputBufferFull => ClientFault::Local,
-        }
-    }
-
     /// [`alert`](Self::alert) in TLS 1.2, which has no `certificate_required`.
     /// By the error and not by its alert: a verifier may choose any code.
     pub(crate) fn alert_tls12(&self) -> AlertDescription {
@@ -1039,6 +990,47 @@ mod tests {
         }
     }
 
+    /// Could not check is not refused, and nobody but the end of the transport is an end.
+    #[test]
+    fn the_kind_of_an_io_error_blames_no_peer_for_this_side() {
+        use super::Negotiated;
+        use crate::tls::{SignerFailure, VerifierUnavailable};
+        use std::io::ErrorKind::{InvalidData, Other, UnexpectedEof};
+        use straumr_crypto::rng::RngError;
+        use straumr_diagnostics::{Level, TlsFailureClass};
+        for (error, kind) in [
+            (Error::Truncated, UnexpectedEof),
+            (Error::AlertReceived(A::CloseNotify), InvalidData),
+            (Error::Certificate(Reason::Expired.into()), InvalidData),
+            (Error::NothingInCommon(Negotiated::Group), InvalidData),
+            (Error::BadRecordMac, InvalidData),
+            (Error::NotTls, InvalidData),
+            (Error::CertificateRequired, InvalidData),
+            (Error::ExtendedMasterSecretRequired, InvalidData),
+            (Error::SignerFailed(SignerFailure::new("no token")), Other),
+            (Error::OwnSignatureInvalid, Other),
+            (Error::Entropy(RngError::Unavailable), Other),
+            (Error::NoVerificationTime, Other),
+            (
+                Error::VerifierUnavailable(VerifierUnavailable::new("busy")),
+                Other,
+            ),
+            (Error::ManualSignatureRequired, Other),
+            (Error::MissingServerName, Other),
+            (Error::UnsupportedKeyType, Other),
+            (Error::OutputQueued, Other),
+            (Error::InappropriateState, Other),
+            (Error::OutputBufferFull, Other),
+        ] {
+            // Whatever is louder than debug is about this side.
+            let told = error.diagnostic();
+            assert!(told.level() == Level::Debug || told.class() == TlsFailureClass::Local);
+            let io = error.clone().into_io();
+            assert_eq!(io.kind(), kind, "{error:?}");
+            assert_eq!(Error::of(&io), Some(&error));
+        }
+    }
+
     #[test]
     fn unsupported_scheme_names_known_codes() {
         use alloc::string::ToString;
@@ -1095,8 +1087,7 @@ mod tests {
                 !core::error::Error::source(&error)
                     .is_some_and(<dyn core::error::Error>::is::<straumr_base::SaidByPeer>)
             );
-            #[cfg(feature = "ureq")]
-            assert!(matches!(error.client_fault(), super::ClientFault::Local));
+            assert_eq!(error.into_io().kind(), std::io::ErrorKind::Other);
         }
     }
 
@@ -1168,13 +1159,12 @@ mod tests {
             assert!(said.contains(about), "{limit:?}: {said}");
             let found = said.split(' ').find(|word| word.parse::<u64>().is_ok());
             assert_eq!(found, number, "{said}");
-            #[cfg(feature = "ureq")]
-            assert!(matches!(
-                (error.client_fault(), peer),
-                (super::ClientFault::Peer, true) | (super::ClientFault::Local, false)
-            ));
-            #[cfg(not(feature = "ureq"))]
-            let _ = peer;
+            let kind = if peer {
+                std::io::ErrorKind::InvalidData
+            } else {
+                std::io::ErrorKind::Other
+            };
+            assert_eq!(error.into_io().kind(), kind, "{limit:?}");
         }
     }
 

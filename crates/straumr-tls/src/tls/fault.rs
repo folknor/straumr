@@ -573,14 +573,10 @@ mod tests {
             assert_eq!(error.alert_tls12(), error.alert());
             assert_eq!(error.peer_alert(), None);
             assert!(core::error::Error::source(&error).is_none());
-            if let Error::Protocol(fault) = error {
+            if let Error::Protocol(fault) = &error {
                 assert_eq!(fault.alert().as_u8(), code);
             }
-            #[cfg(feature = "ureq")]
-            assert!(matches!(
-                error.client_fault(),
-                crate::tls::ClientFault::Peer
-            ));
+            assert_eq!(error.into_io().kind(), std::io::ErrorKind::InvalidData);
         }
     }
 

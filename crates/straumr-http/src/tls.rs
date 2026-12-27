@@ -232,7 +232,9 @@ impl TlsPolicy {
                 UnofferedProtocol,
             ));
         }
-        Connection::client(&config).map(TlsSession).map_err(invalid)
+        Connection::client(&config)
+            .map(TlsSession)
+            .map_err(straumr_tls::tls::Error::into_io)
     }
     /// Run the client handshake over a futures-io stream. A verifier that
     /// blocks runs off the executor. Apply the deadline to the whole future. The end of the
@@ -372,10 +374,6 @@ impl TlsSession {
 
 fn unusable(e: straumr_tls::tls::ConfigError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, e)
-}
-
-fn invalid(e: straumr_tls::tls::Error) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, e)
 }
 
 #[cfg(all(test, feature = "blocking"))]

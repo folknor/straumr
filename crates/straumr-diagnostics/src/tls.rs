@@ -95,6 +95,35 @@ impl TlsFailure {
         }
     }
 
+    /// What the failure is evidence of. It does not follow [`level`](Self::level): the peer can
+    /// help to bring about some of what this side cannot do.
+    pub const fn class(self) -> TlsFailureClass {
+        match self {
+            Self::Truncated => TlsFailureClass::Truncated,
+            Self::Limit(limit) => limit.class(),
+            Self::PeerAlert(_)
+            | Self::OfferRefused(_)
+            | Self::Certificate { .. }
+            | Self::CertificateRequired
+            | Self::NothingInCommon(_)
+            | Self::InappropriateFallback
+            | Self::NotTls
+            | Self::Protocol { .. }
+            | Self::RecordAuthentication
+            | Self::PeerSignature
+            | Self::PeerSignatureDisallowed
+            | Self::Finished => TlsFailureClass::Peer,
+            Self::VerifierUnavailable
+            | Self::NoTime
+            | Self::Entropy
+            | Self::Signer
+            | Self::OwnSignature
+            | Self::Configuration
+            | Self::Misuse
+            | Self::Internal => TlsFailureClass::Local,
+        }
+    }
+
     /// The number of the judgement that refused the certificate.
     pub const fn judgement(self) -> Option<u64> {
         match self {
@@ -102,6 +131,38 @@ impl TlsFailure {
             _ => None,
         }
     }
+}
+
+/// What a [`TlsFailure`] is evidence of, for a client and a server alike.
+///
+/// This names nobody who has to change something. A client that refuses a wrong certificate
+/// tells the server so with an alert, and that is [`Peer`](Self::Peer) to the server, whose
+/// certificate it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsFailureClass {
+    /// The connection under TLS ended, and the peer had not said that it would.
+    Truncated,
+    /// It did not work out with this peer: it sent an alert, or something that TLS, the policy or
+    /// a limit of this side does not permit, or the two have nothing in common. What came before
+    /// the handshake was authenticated can be from anybody on the path.
+    Peer,
+    /// This side could not do its part, or not what it was asked for. That says nothing about the
+    /// peer.
+    Local,
+}
+
+/// What a completed TLS handshake settled, in the numbers that TLS has for it. It says nothing
+/// about trust: a configuration without verification completes its handshakes too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TlsHandshake {
+    /// 0x0303 is TLS 1.2, and 0x0304 is TLS 1.3.
+    pub version: u16,
+    pub cipher_suite: u16,
+    /// Of the key exchange.
+    pub group: u16,
+    /// There was a HelloRetryRequest of TLS 1.3, which costs a round trip. Another connection is
+    /// not meant.
+    pub retried: bool,
 }
 
 /// What a client and a server have nothing in common in.
@@ -142,6 +203,30 @@ pub enum TlsFailureLimit {
     WriteKeyRecords,
     ReadKeyRecords,
     SentKeyUpdates,
+}
+
+impl TlsFailureLimit {
+    /// The bound is one of this side in any case. This goes by what reached it.
+    const fn class(self) -> TlsFailureClass {
+        match self {
+            Self::ClientHello
+            | Self::VersionSelection
+            | Self::Extensions
+            | Self::HandshakeReassembly
+            | Self::RetryCookie
+            | Self::EarlyDataSkip
+            | Self::EarlyDataSkipAfterRetry
+            | Self::QuietMessages
+            | Self::EmptyApplicationRecords
+            | Self::ConsecutiveKeyUpdates
+            | Self::QuietBytes => TlsFailureClass::Peer,
+            // Nobody collected it here, and keys can be used up in either direction.
+            Self::UnreadPlaintext
+            | Self::WriteKeyRecords
+            | Self::ReadKeyRecords
+            | Self::SentKeyUpdates => TlsFailureClass::Local,
+        }
+    }
 }
 
 /// What ended a TLS stream, by whose failure it was.
