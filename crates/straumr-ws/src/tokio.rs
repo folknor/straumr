@@ -131,15 +131,12 @@ use straumr_base::{
     panics::{contain, discard, run_both},
 };
 
-use ::tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
-    task::coop::has_budget_remaining,
-};
+use ::tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub use straumr_time::TokioClock;
 #[cfg(unix)]
 pub use straumr_time::UnixStream;
-use straumr_time::{Clock, Cutoff, Deadline, Sleep, over};
+use straumr_time::{Asked, Clock, Cutoff, Deadline, Sleep, ask, over};
 use sync_wrapper::SyncWrapper;
 
 use crate::reports::Reports;
@@ -224,13 +221,17 @@ impl Turn<'_, '_> {
     }
 
     /// Runs one read, and tells whether a `Pending` from it only puts the read
-    /// off: the stream asked for another poll within the call, or tokio holds
-    /// the task back, which then wakes it after the poll.
-    fn watch_read<T>(&mut self, read: impl FnOnce(&mut Context<'_>) -> T) -> (T, bool) {
+    /// off: the stream says so, or asked for another poll within the call without a
+    /// word. In either case the task is woken, now or after the poll.
+    fn watch_read<T>(&mut self, read: impl FnOnce(&mut Context<'_>) -> Poll<T>) -> (Poll<T>, bool) {
         let before = self.wakers.take_fired();
-        let result = read(self.cx);
+        let asked = ask(self.cx, read);
         let again = self.wakers.restore_fired(before);
-        (result, again || !has_budget_remaining())
+        match asked {
+            Asked::Ready(result) => (Poll::Ready(result), again),
+            Asked::Nothing => (Poll::Pending, again),
+            Asked::PutOff => (Poll::Pending, true),
+        }
     }
 }
 

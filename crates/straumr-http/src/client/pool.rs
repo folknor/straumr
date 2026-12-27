@@ -1092,10 +1092,11 @@ mod tests {
                 panic!()
             };
             let done = Arc::new([const { AtomicUsize::new(0) }; CALLERS]);
+            let mut callers = tokio::task::JoinSet::new();
             for i in 0..CALLERS {
                 let (pool, a, end) = (Arc::clone(&pool), Arc::clone(&a), end.clone());
                 let (home, done) = (home.clone(), Arc::clone(&done));
-                tokio::spawn(async move {
+                callers.spawn(async move {
                     loop {
                         let place = pool
                             .checkout(&a, Protocol::Http2, Shared, &home, 0, &end)
@@ -1119,9 +1120,13 @@ mod tests {
             }
             tokio::task::yield_now().await;
             let begun = tokio::time::Instant::now();
-            let _stalled = (!given_up).then_some(stalled);
+            let stalled = (!given_up).then_some(stalled);
             drop((held, other));
             while done.iter().any(|n| n.load(SeqCst) < TURNS) {
+                if let Some(ended) = callers.try_join_next() {
+                    ended.unwrap();
+                    unreachable!("they go on for ever");
+                }
                 let turns = done.each_ref().map(|n| n.load(SeqCst));
                 assert!(begun.elapsed() < Duration::from_secs(1), "{turns:?}");
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -1131,6 +1136,13 @@ mod tests {
             // Who dials has no turn meanwhile.
             let more = if given_up { TURNS } else { 2 };
             assert!(*most <= TURNS + more, "{turns:?}");
+            // While the dial still hangs, or they would get to make one.
+            callers.abort_all();
+            while let Some(ended) = callers.join_next().await {
+                let error = ended.unwrap_err();
+                assert!(error.is_cancelled(), "{error}");
+            }
+            drop(stalled);
         }
     }
 

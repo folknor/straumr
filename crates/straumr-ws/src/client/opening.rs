@@ -1,6 +1,6 @@
 use crate::{
     ClientHandshake, Connection, Error, HeadReadError, HeadReader, OpeningResponse,
-    ResponseRejected, WsError, head,
+    ResponseRejected, WsError, conn::memory::WipedVec, head,
 };
 use std::sync::Arc;
 use straumr_crypto::{Zeroizing, rng::EntropySource};
@@ -183,11 +183,12 @@ impl ClientOpening {
         if self.connection.is_none() {
             return Err(Error::Closed);
         }
-        let Some((answer, leftover)) = self
-            .response
-            .feed(&self.handshake, chunk)
-            .inspect_err(|_| self.connection = None)?
-        else {
+        let read = self.response.feed(&self.handshake, chunk);
+        if !matches!(read, Ok(None)) {
+            // It is final, and the head can hold a cookie.
+            self.response = ResponseBuffer::default();
+        }
+        let Some((answer, leftover)) = read.inspect_err(|_| self.connection = None)? else {
             return Ok(None);
         };
         let connection = self.connection.take().ok_or(Error::Closed)?;
@@ -204,7 +205,7 @@ impl ClientOpening {
 
 #[derive(Default)]
 struct ResponseBuffer {
-    bytes: Vec<u8>,
+    bytes: WipedVec,
     reader: HeadReader<ResponseRejected>,
 }
 
@@ -216,9 +217,13 @@ impl ResponseBuffer {
     ) -> Result<Option<(OpeningResponse<'c>, &'a [u8])>, ResponseRejected> {
         let before = self.bytes.len();
         // budget: max_head: never copy an unbounded tail of frames or refusal body.
-        let take = chunk
-            .len()
-            .min(handshake.max_response_head().saturating_sub(before));
+        let budget = handshake.max_response_head();
+        let take = chunk.len().min(budget.saturating_sub(before));
+        let needed = before + take;
+        if needed > self.bytes.capacity() {
+            let cap = (self.bytes.capacity() * 2).min(budget).max(needed);
+            self.bytes.move_to(Vec::with_capacity(cap));
+        }
         self.bytes.extend_from_slice(&chunk[..take]);
         let Some((answer, len)) = self.reader.read_client(handshake, &self.bytes)? else {
             return Ok(None);

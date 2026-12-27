@@ -414,7 +414,9 @@ show a secret. It is no protection from code that runs in the same process.
   Configured logins, and those that are remembered as refused or as good, live on after a
   connection.
 - **WebSocket messages (`straumr-ws`):** the buffers of a connection for input, reassembly and output, a
-  Pong that waits, unused masking keys, and the opening request with its fields.
+  Pong that waits, unused masking keys, and the opening request with its fields. Of the server's answer,
+  which can set a cookie, what a `ClientOpening` collects, as every dial and `connect` does, and the
+  values of the fields in a `Refusal`.
 - **HTTP messages (`straumr-http-core`):** only on request, with `set_wipe` of `ServerConn` and
   `ClientConn`, and with `wipe` of `OwnedRequestHead` and `HeaderList`. `straumr-server` and `straumr-http`
   do not turn it on.
@@ -425,6 +427,7 @@ These stay as they are:
 - what the application has: the text given to `Proxy::parse`, the credentials it copied, and what a
   `LoginProvider` of its own allocated before it made a `LoginToken`;
 - the environment of the process, and the variables of `helper_environment`;
+- the fields given to `ClientHandshake::verify`, and the copy that it makes of them to check them;
 - bypass lists such as `no_proxy`, and the locations and texts of PAC scripts;
 - a request that `straumr-http` sends to an HTTP proxy without a tunnel: its own buffers have
   the `Proxy-Authorization` field;

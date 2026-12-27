@@ -260,6 +260,12 @@ pub struct Transport {
     /// stream of your own that ends a read for another reason, to give other tasks a turn, does
     /// it with `straumr_time::come_again`. The sockets and the TLS of this family do, and a
     /// stream that hands each call on to one of them has nothing to add.
+    ///
+    /// Nor may a `Pending` hide that the peer has ended the connection. An asynchronous
+    /// [`TlsStream`] does that before TLS 1.3 while its answer finds no room, so each one that
+    /// you open yourself, also below another, needs [`TlsStream::end_before_answer`]. Those of
+    /// [`TlsPolicy`] have it. The answer is then on
+    /// its way when the stream is closed, as the client does with every one that still works.
     pub io: Box<dyn Duplex>,
     /// Whose TLS it is that `io` runs itself, so that an error with a
     /// [`tls::Error`](straumr_tls::tls::Error) as its payload is about that peer:

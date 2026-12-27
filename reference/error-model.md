@@ -183,8 +183,8 @@ a stream that has nothing keeps the two apart. `TlsStream` does not report lost 
 alone, as it does once there is nothing more to read, and an HTTP/1.1 connection sends its next request only after a read
 that found nothing, or what lay there already would pass for the answer. It waits for such a read without a limit
 of its own. Everything else has one. A search for the reason of a failed write counts the reads that said
-nothing, since it has to end by itself, and so does the last look of the stream of `dial`
-when its time is up. After so many a yield passes for silence. While the HTTP client can write, it judges its
+nothing, since it has to end by itself, also in the opening of a WebSocket, and so does the last look of the
+stream of `dial`, which begins when its time is up. After so many a yield passes for silence. While the HTTP client can write, it judges its
 peer after so many steps too, counted across polls, whatever the reads said.
 
 `Poll` has no word for a yield, so it is said beside the result: `straumr_time::come_again` marks the call that
@@ -197,7 +197,11 @@ polls on the side has an `ask` of its own: output that `TlsStream` sends during 
 input. `ask` also knows when Tokio holds back a task that has used its share of a turn, but
 only while the budget still shows it: not if `tokio::task::coop::cooperative` in between has given
 the last of it back. A stream of somebody else's that yields without a word, or is read in another task, is taken at its
-`Pending`, as `Transport::io` says. And `Nothing` is what the layers know at that moment. What
+`Pending`, as `Transport::io` says. A WebSocket also asks again if such a stream woke its task within the call, which costs it no more than
+another look. An end that waits for its own answer is no yield: before TLS 1.3 the `Pending` of an asynchronous
+`TlsStream` does not say that the peer has said goodbye, while the answer to that finds no room. Whoever has to know at once calls
+`end_before_answer`, as `TlsPolicy` of straumr-http does for the connections of the HTTP client, and closes the
+stream at the end. And `Nothing` is what the layers know at that moment. What
 arrives between that read and the next request cannot be told from an answer by anybody.
 
 This holds for the transport. A body that the application reads from, or a local file, is no stream in this sense.

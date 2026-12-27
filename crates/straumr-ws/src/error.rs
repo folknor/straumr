@@ -935,7 +935,7 @@ mod tests {
         assert!(
             Error::Refused(crate::Refusal::new(
                 straumr_http_core::status::NOT_FOUND,
-                []
+                [].into_iter()
             ))
             .to_string()
             .contains("404")

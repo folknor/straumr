@@ -7,7 +7,7 @@ use std::{
     task::{Context, Poll, ready},
 };
 
-use straumr_time::Cutoff;
+use straumr_time::{Asked, Cutoff, ask, put_off};
 
 use crate::{
     AcceptPolicy, Accepted, Acceptor, ClientHandshake, ClientOpening, Connection, Error,
@@ -75,6 +75,8 @@ fn permit(io: &impl OpeningIo, cx: &Context<'_>, calls: &mut usize) -> Poll<()> 
 
 enum ReadMode {
     Wait,
+    /// Only for what is there already. A read that was put off or interrupted has not said that
+    /// there is nothing, so the search goes on, but only so often, since it has to end by itself.
     AfterWriteFailure(io::Error),
 }
 
@@ -86,22 +88,37 @@ async fn receive<T>(
     mode: &ReadMode,
     mut parse: impl FnMut(&[u8]) -> Option<T>,
 ) -> io::Result<T> {
+    let searching = matches!(mode, ReadMode::AfterWriteFailure(_));
+    let over = || Poll::Ready(Err(io::ErrorKind::WouldBlock.into()));
+    // Reads of a search that said nothing, across polls.
+    let mut unheard = 0;
     poll_fn(|cx| {
         let mut chunk = [0; crate::tuning::STACK_READ];
         let mut calls = 0;
         loop {
             ready!(permit(io, cx, &mut calls));
-            // Only the transport's Pending ends a search for an early
-            // reply. A yield from permit can leave ready bytes unread.
-            let read = io.poll_read(cx, &mut chunk);
-            if read.is_pending() && matches!(mode, ReadMode::AfterWriteFailure(_)) {
-                return Poll::Ready(Err(io::ErrorKind::WouldBlock.into()));
+            let read = ask(cx, |cx| io.poll_read(cx, &mut chunk));
+            let interrupted =
+                matches!(&read, Asked::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted);
+            if searching && (interrupted || matches!(read, Asked::PutOff)) {
+                unheard += 1;
+                if unheard >= crate::tuning::TURN {
+                    return over();
+                }
             }
-            let n = match ready!(read) {
-                Ok(0) => return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into())),
-                Ok(n) => n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Poll::Ready(Err(e)),
+            let n = match read {
+                Asked::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                }
+                Asked::Ready(Ok(n)) => n,
+                Asked::Ready(Err(_)) if interrupted => continue,
+                Asked::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Asked::Nothing if searching => return over(),
+                Asked::Nothing => return Poll::Pending,
+                Asked::PutOff => {
+                    put_off();
+                    return Poll::Pending;
+                }
             };
             if let Some(result) = parse(chunk.get(..n).ok_or(io::ErrorKind::InvalidData)?) {
                 return Poll::Ready(Ok(result));

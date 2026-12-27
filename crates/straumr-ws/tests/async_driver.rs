@@ -1643,6 +1643,82 @@ async fn test_async_put_off_read_is_asked_once_per_poll() {
     assert_eq!((s.output.len(), s.put_off), (22, 1));
 }
 
+/// The stream is none of Tokio's and has looked, so it wakes nobody. Without another poll no
+/// timer would be armed.
+#[tokio::test]
+async fn test_async_read_without_budget_is_made_again() {
+    use tokio::task::coop;
+    #[derive(Default)]
+    struct Woken(AtomicBool);
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let mut ws = WebSocket::from_upgraded(Eager::default(), &[], Connection::server());
+    let woken = Arc::<Woken>::default();
+    let waker = Waker::from(Arc::clone(&woken));
+    let mut receive = pin!(ws.recv());
+    poll_fn(|cx| {
+        while coop::has_budget_remaining() {
+            assert!(pin!(coop::consume_budget()).poll(cx).is_ready());
+        }
+        let polled = receive.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(polled.is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    assert!(woken.0.load(Ordering::SeqCst));
+}
+
+/// As TLS does to let the reactor have a turn: the task is woken only after the poll.
+#[tokio::test(start_paused = true)]
+async fn test_async_read_that_says_it_was_put_off_is_no_silence() {
+    struct Later(Eager, Arc<AtomicBool>);
+    impl AsyncRead for Later {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.1.load(Ordering::SeqCst) {
+                straumr_time::put_off();
+                return pin!(tokio::task::yield_now()).poll(cx).map(Ok);
+            }
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+    impl AsyncWrite for Later {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, bytes)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+    let (stream, later) = (Eager::default(), Arc::<AtomicBool>::default());
+    let idle = Keepalive::new().with_idle_timeout(Duration::from_secs(1));
+    let conn = Connection::server().with_keepalive(idle);
+    let io = Later(stream.clone(), Arc::clone(&later));
+    let mut ws = WebSocket::from_upgraded(io, &[], conn);
+    let mut receive = pin!(ws.recv());
+    assert!(once(receive.as_mut()).await.is_pending());
+    later.store(true, Ordering::SeqCst);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(once(receive.as_mut()).await.is_pending());
+    stream.set(|s| s.input = client_frame(0x1, true, b"here"));
+    later.store(false, Ordering::SeqCst);
+    let message = receive.await.unwrap().unwrap();
+    assert_eq!(message, Message::text("here"));
+}
+
 /// Frames that never complete a message keep the reader busy without an
 /// event; the message still times out.
 #[tokio::test(start_paused = true)]

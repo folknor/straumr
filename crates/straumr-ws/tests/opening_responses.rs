@@ -789,6 +789,75 @@ async fn failed_opening_write_reads_ready_bytes_only() {
     }
 }
 
+/// A read that was put off or interrupted has not said that there is no answer. One that says
+/// nothing else does not keep the failure back, though no time limits this.
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn failed_opening_write_searches_past_reads_that_say_nothing() {
+    use std::{
+        io::{self, ErrorKind},
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    /// Whether each read in turn is interrupted, and not put off, and how many there are.
+    struct Broken(&'static [bool], usize);
+    impl AsyncRead for Broken {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.1 == 0 {
+                buf.put_slice(REFUSAL);
+                return Poll::Ready(Ok(()));
+            }
+            self.1 -= 1;
+            if self.0[self.1 % self.0.len()] {
+                Poll::Ready(Err(ErrorKind::Interrupted.into()))
+            } else {
+                straumr_time::come_again(cx)
+            }
+        }
+    }
+    impl AsyncWrite for Broken {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(io::Error::new(ErrorKind::BrokenPipe, "write")))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            unreachable!()
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            unreachable!()
+        }
+    }
+
+    let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
+    for how in [&[false][..], &[true], &[false, true]] {
+        for (times, found) in [(3, true), (usize::MAX, false)] {
+            let stream = Broken(how, times);
+            let clock = std::sync::Arc::new(straumr_ws::tokio::TokioClock::current());
+            let never = straumr_ws::Cutoff::after(clock, std::time::Duration::MAX);
+            let opening =
+                straumr_ws::tokio::connect_until(stream, "a.test", "/", &handshake, &never);
+            let error = opening.await.unwrap_err();
+            if found {
+                assert_refused(error);
+            } else {
+                assert!(
+                    matches!(error, Error::Io(e) if e.to_string() == "write"),
+                    "{how:?}"
+                );
+            }
+        }
+    }
+}
+
 /// A connection with an answer that the system has received, and that the
 /// reactor has not been polled for. The server's end has to be kept.
 #[cfg(feature = "tokio")]

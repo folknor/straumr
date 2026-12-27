@@ -240,7 +240,8 @@ impl TlsPolicy {
             .inspect_err(|error| report_failure(false, error))
     }
     /// Run the client handshake over a futures-io stream. A verifier that
-    /// blocks runs off the executor. Apply the deadline to the whole future.
+    /// blocks runs off the executor. Apply the deadline to the whole future. The end of the
+    /// stream comes as [`TlsSession::open`] says.
     pub async fn connect<S: AsyncRead + AsyncWrite + Unpin + Send>(
         &self,
         io: S,
@@ -354,20 +355,26 @@ impl TlsSession {
     /// Run the handshake over a futures-io stream. A verifier that blocks runs off
     /// the executor. Apply the deadline to the whole future. A failure is about
     /// this stream and its peer.
+    ///
+    /// The stream gives its end as soon as the peer has said goodbye, as after
+    /// [`TlsStream::end_before_answer`]. A connection that waits to be used again is so known to
+    /// be over at once, also if the peer takes nothing any more. Before TLS 1.3 the peer is owed an
+    /// answer, which can still be on its way then: close the stream and do not only drop it.
     pub async fn open<S: AsyncRead + AsyncWrite + Unpin + Send>(
         self,
         io: S,
     ) -> io::Result<TlsStream<S>> {
-        TlsStream::new_futures(io, self.0)
-            .await
-            .inspect_err(|error| {
-                let refused = straumr_tls::tls::Error::of(error)
-                    .is_some_and(|error| error.certificate().is_some());
-                report_failure(refused, error);
-            })
+        let opened = TlsStream::new_futures(io, self.0).await;
+        let mut stream = opened.inspect_err(|error| {
+            let refused = straumr_tls::tls::Error::of(error)
+                .is_some_and(|error| error.certificate().is_some());
+            report_failure(refused, error);
+        })?;
+        stream.end_before_answer();
+        Ok(stream)
     }
     /// The bare session, for another driver such as `TlsStream::new_async` over a
-    /// tokio stream.
+    /// tokio stream. One that is to carry HTTP needs [`TlsStream::end_before_answer`].
     pub fn into_connection(self) -> Connection {
         self.0
     }

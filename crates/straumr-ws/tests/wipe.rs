@@ -70,6 +70,14 @@ fn test_freed_buffers_hold_no_message_bytes() {
     let single = client_frame(0x1, true, small.as_bytes());
 
     let target = format!("/{small}");
+    // Whatever holds the cookie has to grow for what follows it.
+    let fields = format!("Set-Cookie: {small}\r\nX-Long: {}\r\n", "x".repeat(9000));
+    let switch = format!(
+        "HTTP/1.1 101 Switching Protocols\r\n{fields}Upgrade: websocket\r\n\
+         Connection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+    );
+    let refusal = format!("HTTP/1.1 401 Unauthorized\r\n{fields}\r\n{small}");
+    let malformed = format!("HTTP/1.1 401 Unauthorized\r\n{fields}no field\r\n\r\n");
     let found = search(vec![MARKER.to_vec()], || {
         {
             use straumr_ws::{ClientHandshake, ClientOpening, ServerHandshake};
@@ -82,6 +90,31 @@ fn test_freed_buffers_hold_no_message_bytes() {
                 .unwrap()
                 .unwrap();
             drop(parsed.clone());
+        }
+        // The answer, byte by byte, up to its end or until the opening is given up.
+        for (answer, len) in [
+            (&switch, switch.len()),
+            (&refusal, refusal.len()),
+            (&malformed, malformed.len()),
+            (&switch, switch.len() - 1),
+        ] {
+            use straumr_ws::{ClientHandshake, ClientOpening, Error};
+
+            let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
+            let mut opening = ClientOpening::new(handshake, "example.org", "/").unwrap();
+            let mut ends = answer.as_bytes()[..len].chunks(1);
+            let end = ends.find_map(|byte| opening.feed(byte).transpose());
+            match end {
+                None => assert!(len < answer.len()),
+                Some(Ok(_)) => assert_eq!(answer, &switch),
+                Some(Err(Error::Refused(refused))) => {
+                    assert_eq!(answer, &refusal);
+                    assert_eq!(refused.header("set-cookie"), Some(small.as_bytes()));
+                    drop(refused.clone());
+                }
+                Some(Err(Error::Response(_))) => assert_eq!(answer, &malformed),
+                Some(Err(other)) => panic!("{other:?}"),
+            }
         }
         let mut conn = Connection::server();
         // A message over `retain` in three fragments: the reassembly buffer

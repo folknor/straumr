@@ -1,7 +1,7 @@
 //! WebSocket handshake budgets, reader lifecycle and HTTP refusal storage.
 //! HTTP core owns scanning, field spans and framing.
 
-use crate::{HeadReadError, RequestRefusal, ResponseRejected};
+use crate::{HeadReadError, RequestRefusal, ResponseRejected, conn::memory::WipedVec};
 use straumr_http_core::{LimitKind, PeerError, UpgradeHeadScan as Scan};
 
 /// A resumable reader for the raw handshake head, for a server or a client
@@ -182,17 +182,20 @@ pub struct Refusal {
 #[derive(Clone, PartialEq, Eq)]
 struct RefusalHeaders {
     names: String,
-    values: Vec<u8>,
+    /// Wiped, since one can be a cookie.
+    values: WipedVec,
     fields: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>,
 }
 
 impl Refusal {
     pub(crate) fn new<'a>(
         status: straumr_http_core::Status,
-        headers: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+        headers: impl Iterator<Item = (&'a str, &'a [u8])> + Clone,
     ) -> Self {
+        let size = headers.clone().map(|(_, value)| value.len()).sum();
         let mut names = String::new();
-        let mut values = Vec::new();
+        // budget: max_head: as below, at its full size at once, so that no copy is left behind.
+        let mut values = WipedVec::from(Vec::with_capacity(size));
         let mut fields = Vec::new();
         // budget: max_head: final head only, or fields that HTTP core has held to its ceilings.
         for (name, value) in headers {
