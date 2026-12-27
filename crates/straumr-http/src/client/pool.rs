@@ -5,7 +5,7 @@ use std::sync::{
     MutexGuard, Weak,
     atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst},
 };
-use straumr_base::Lock;
+use straumr_base::{Lock, panics::quietly};
 use straumr_diagnostics::HttpRetirement as Retirement;
 
 type Origins = HashMap<Arc<url::Origin>, Origin>;
@@ -465,7 +465,9 @@ impl Pool {
                     Place(Reservation),
                 }
                 let wait = futures_lite::future::or(
-                    async { Ok(Ready::Dial(gate.lock_arc().await)) },
+                    // The gate wakes in the middle of its own bookkeeping, from the task of
+                    // another caller.
+                    async { Ok(Ready::Dial(quietly(gate.lock_arc()).await)) },
                     async {
                         let clock = deadline.clock().as_ref();
                         let place = self.available(key, &route, &waiter, clock).await;
@@ -1521,6 +1523,39 @@ mod tests {
         drop(first);
         assert_eq!(behind.room.get(), Some(&true));
         assert!(matches!(second.await, Ok(Checkout::Dial(..))));
+    }
+
+    /// The caller whose dial it was hears nothing of it, and the one behind has its turn.
+    #[tokio::test]
+    async fn a_waker_that_panics_at_the_gate_keeps_nobody_out() {
+        #[derive(Default)]
+        struct Woken(std::sync::atomic::AtomicBool);
+        impl std::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, SeqCst);
+            }
+        }
+        let pool = Pool::new(&Config::default());
+        let (a, home, end) = (key("a.test"), home(), deadline());
+        let checkout = || Box::pin(pool.checkout(&a, Protocol::Http2, Shared, &home, 0, &end));
+        let dial = checkout().await.unwrap();
+        let (mut second, mut third) = (checkout(), checkout());
+        let (waker, worst) = crate::testing::Worst::new();
+        let polled = second.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(polled.is_pending());
+        straumr_base::panics::discard(waker);
+        let woken = Arc::new(Woken::default());
+        let waker = Arc::clone(&woken).into();
+        let mut cx = Context::from_waker(&waker);
+        assert!(third.as_mut().poll(&mut cx).is_pending());
+        drop(dial);
+        assert_eq!(worst.counts().0, 1);
+        assert!(!woken.0.load(SeqCst), "one at a time");
+        drop(second);
+        assert_eq!(worst.counts(), (1, 1));
+        assert!(woken.0.load(SeqCst));
+        let polled = third.as_mut().poll(&mut cx);
+        assert!(matches!(polled, Poll::Ready(Ok(Checkout::Dial(_)))));
     }
 
     #[tokio::test]

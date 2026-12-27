@@ -1,12 +1,16 @@
 use super::*;
 use crate::error::Unbuilt;
 use futures_lite::{AsyncRead, AsyncReadExt, io::Cursor};
+#[cfg(feature = "blocking")]
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
 };
 use straumr_base::panics::Contained;
+#[cfg(feature = "blocking")]
+use straumr_base::{Lock, panics::QuietWaker};
 use straumr_crypto::rng::{EntropySource, OsRng};
 
 pub(crate) type Reader = Box<dyn AsyncRead + Unpin + Send>;
@@ -37,6 +41,10 @@ impl Body {
     /// is over. Neither may block: least of all may it wait for another request of
     /// the same client, which can need this very connection or its place. See
     /// `Self::reader` for one that blocks as it reads.
+    ///
+    /// If the reader panics while the connection reads from it, its request fails, as it does with
+    /// an error. One with a declared length of zero is read before there is a connection, and there
+    /// the panic goes on in the task of the caller.
     pub fn stream(reader: impl AsyncRead + Unpin + Send + 'static, length: Option<u64>) -> Self {
         Self {
             source: Source::Stream(Box::new(Guarded(Contained::new(reader)))),
@@ -46,13 +54,11 @@ impl Body {
     #[cfg(feature = "blocking")]
     /// Isolate potentially blocking reads from every socket pump.
     pub fn reader(reader: impl io::Read + Send + 'static, length: Option<u64>) -> Self {
-        // A read that is under way has the reader itself, and drops it where it ends if nobody
-        // waits for it any more. A panic there would end the process.
-        let reader = Guarded(Contained::new(reader));
-        Self::stream(
-            blocking::Unblock::with_capacity(crate::limits::BLOCKING_READER_BUFFER, reader),
-            length,
-        )
+        let reader = Apart(Contained::new(reader));
+        let source =
+            blocking::Unblock::with_capacity(crate::limits::BLOCKING_READER_BUFFER, reader);
+        let waker = QuietWaker::new();
+        Self::stream(Blocking { source, waker }, length)
     }
     #[cfg(feature = "tokio")]
     pub fn tokio(
@@ -89,12 +95,6 @@ impl Body {
 /// under way, beside other readers, in a task that is being taken down. A panic
 /// there would cost other requests their answers, and a second one the process.
 struct Guarded<R>(Contained<R>);
-#[cfg(feature = "blocking")]
-impl<R: io::Read> io::Read for Guarded<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.read(buf)
-    }
-}
 impl<R: AsyncRead + Unpin> AsyncRead for Guarded<R> {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -104,6 +104,82 @@ impl<R: AsyncRead + Unpin> AsyncRead for Guarded<R> {
         Pin::new(&mut *self.0).poll_read(cx, buf)
     }
 }
+
+/// The caller's reader on the thread that it blocks. A read that is under way has the reader
+/// itself, and if nobody waits for it any more, drops all there is where it ends: the reader, its
+/// error, or what it panicked with. A panic there would end the process.
+#[cfg(feature = "blocking")]
+struct Apart<R>(Contained<R>);
+#[cfg(feature = "blocking")]
+impl<R: io::Read> io::Read for Apart<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // panic: goes on in `Blocking`, where the read is waited for.
+        let failed = match catch_unwind(AssertUnwindSafe(|| self.0.read(buf))) {
+            Ok(Ok(n)) => return Ok(n),
+            Ok(Err(error)) => Ok(error),
+            Err(panic) => Err(panic),
+        };
+        let failed = Contained::new(Some(failed));
+        Err(io::Error::other(ReadFailed(Lock::new(failed))))
+    }
+}
+
+/// How the read of an [`Apart`] failed: its error, or its panic. Only [`Blocking`] sees it. The
+/// lock is there since the payload of a panic cannot be shared.
+#[cfg(feature = "blocking")]
+struct ReadFailed(Lock<Contained<Option<std::thread::Result<io::Error>>>>);
+#[cfg(feature = "blocking")]
+impl std::fmt::Debug for ReadFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReadFailed")
+    }
+}
+#[cfg(feature = "blocking")]
+impl std::fmt::Display for ReadFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the reader failed")
+    }
+}
+#[cfg(feature = "blocking")]
+impl std::error::Error for ReadFailed {}
+
+/// The other end of an [`Apart`].
+#[cfg(feature = "blocking")]
+struct Blocking<R> {
+    source: blocking::Unblock<Apart<R>>,
+    /// The thread wakes the task where a panic would end the process.
+    waker: QuietWaker,
+}
+#[cfg(feature = "blocking")]
+impl<R: io::Read + Send + 'static> AsyncRead for Blocking<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        let Self { source, waker } = self.get_mut();
+        let mut cx = Context::from_waker(waker.of(cx.waker()));
+        let read = Pin::new(source).poll_read(&mut cx, buf);
+        read.map_err(|error| match error.downcast::<ReadFailed>() {
+            Ok(failed) => {
+                let failed = failed.0.into_inner().take().expect("taken only here");
+                // panic: goes on in the task that reads.
+                failed.unwrap_or_else(|panic| resume_unwind(panic))
+            }
+            Err(error) => error,
+        })
+    }
+}
+
+/// The source of the error of a request whose reader panicked while the connection read from it.
+#[derive(Debug)]
+pub(crate) struct Panicked;
+impl std::fmt::Display for Panicked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the reader of the request body panicked")
+    }
+}
+impl std::error::Error for Panicked {}
 
 /// Only [`Checked`] says this. The reader's own error can look like a
 /// [`BodyMismatch`] too, and is about something else.
@@ -306,52 +382,132 @@ impl Body {
 #[cfg(all(test, feature = "blocking"))]
 mod tests {
     use super::*;
+    use crate::testing::{Bomb, Dropped, Worst};
     use futures_lite::future::{block_on, poll_once};
     use std::{sync::mpsc, time::Duration};
 
-    /// The request is given up while a thread reads for it, and that drops the reader.
+    const PATIENCE: Duration = Duration::from_secs(20);
+
+    #[derive(Clone, Copy, Debug)]
+    enum Ends {
+        Reads,
+        Fails,
+        Panics,
+    }
+
+    /// Waits to be let go, and then ends with something that panics when it is dropped, as it
+    /// does itself.
+    struct Held {
+        reads: mpsc::Sender<()>,
+        go_on: mpsc::Receiver<()>,
+        ends: Ends,
+        carries: Option<Bomb>,
+        _own: Bomb,
+    }
+    impl Held {
+        /// With the number of drops: the reader, and what the read gives if that is a failure.
+        fn new(ends: Ends) -> (Self, mpsc::Receiver<()>, mpsc::Sender<()>, Dropped) {
+            let (reads, reading) = mpsc::channel();
+            let (release, go_on) = mpsc::channel();
+            let (own, dropped) = Bomb::counted();
+            let held = Self {
+                reads,
+                go_on,
+                ends,
+                carries: (!matches!(ends, Ends::Reads)).then(|| own.another()),
+                _own: own,
+            };
+            (held, reading, release, dropped)
+        }
+    }
+    impl io::Read for Held {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            let _told = self.reads.send(());
+            let _released = self.go_on.recv();
+            match self.ends {
+                Ends::Reads => Ok(0),
+                Ends::Fails => Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    self.carries.take().unwrap(),
+                )),
+                Ends::Panics => std::panic::panic_any(self.carries.take().unwrap()),
+            }
+        }
+    }
+
+    /// The request is given up while a thread reads for it, and that drops the reader and what
+    /// came of the read. The process would end if a panic got away, so it is one of its own.
     #[test]
-    fn a_blocking_reader_that_panics_when_a_read_drops_it_stays_there() {
-        /// What the reader panics with. It is only dropped where the panic is stopped.
-        struct Stopped(mpsc::Sender<()>);
-        impl Drop for Stopped {
-            fn drop(&mut self) {
-                self.0.send(()).unwrap();
-                panic!("a payload that panics when it is dropped");
-            }
+    fn a_blocking_read_that_nobody_waits_for_ends_no_process() {
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "body::tests::the_child_gives_up_its_reads"])
+            .args(["--ignored", "--nocapture"])
+            .output()
+            .unwrap();
+        let [out, err] = [&run.stdout, &run.stderr].map(|text| String::from_utf8_lossy(text));
+        // A name that no test has is a success too.
+        let ran = out.contains("test result: ok. 1 passed;");
+        assert!(run.status.success() && ran, "{out}{err}");
+    }
+
+    #[test]
+    #[ignore = "run in a process of its own by the test that wants to see it survive"]
+    fn the_child_gives_up_its_reads() {
+        // The one thread takes the next work when it is done with all of the last.
+        blocking::set_max_blocking_threads(std::num::NonZeroUsize::MIN);
+        for (ends, drops) in [(Ends::Reads, 1), (Ends::Fails, 2), (Ends::Panics, 2)] {
+            let (held, reading, release, dropped) = Held::new(ends);
+            let mut reader = Body::reader(held, None).open();
+            let first = block_on(poll_once(reader.read(&mut [0])));
+            assert!(first.is_none());
+            reading.recv_timeout(PATIENCE).unwrap();
+            drop(reader);
+            release.send(()).unwrap();
+            block_on(blocking::unblock(|| ()));
+            assert_eq!(dropped.count(), drops, "{ends:?}");
         }
-        struct Bomb {
-            reads: mpsc::Sender<()>,
-            go_on: mpsc::Receiver<()>,
-            stopped: mpsc::Sender<()>,
+    }
+
+    /// The error is the reader's own, and so is what it panicked with.
+    #[test]
+    fn a_blocking_read_that_is_waited_for_gives_what_came_of_it() {
+        for ends in [Ends::Fails, Ends::Panics] {
+            let (held, _reading, release, dropped) = Held::new(ends);
+            let mut reader = Body::reader(held, None).open();
+            release.send(()).unwrap();
+            let read = AssertUnwindSafe(|| block_on(reader.read(&mut [0])));
+            let bomb = match catch_unwind(read) {
+                Ok(read) => {
+                    let error = read.unwrap_err();
+                    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{ends:?}");
+                    error.downcast::<Bomb>().unwrap()
+                }
+                Err(payload) => {
+                    assert!(matches!(ends, Ends::Panics));
+                    *payload.downcast::<Bomb>().unwrap()
+                }
+            };
+            assert_eq!(dropped.count(), 0);
+            straumr_base::panics::discard(bomb);
+            drop(reader);
+            assert_eq!(dropped.count(), 2);
         }
-        impl io::Read for Bomb {
-            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-                let _told = self.reads.send(());
-                let _released = self.go_on.recv();
-                Ok(0)
-            }
-        }
-        impl Drop for Bomb {
-            fn drop(&mut self) {
-                std::panic::panic_any(Stopped(self.stopped.clone()));
-            }
-        }
-        const PATIENCE: Duration = Duration::from_secs(20);
-        let (reads, reading) = mpsc::channel();
-        let (release, go_on) = mpsc::channel();
-        let (stopped, stops) = mpsc::channel();
-        let bomb = Bomb {
-            reads,
-            go_on,
-            stopped,
-        };
-        let mut reader = Body::reader(bomb, None).open();
-        let first = block_on(poll_once(reader.read(&mut [0])));
-        assert!(first.is_none());
+    }
+
+    /// A body of a declared length of zero is read in the task of the caller.
+    #[test]
+    fn a_blocking_read_wakes_a_task_whose_waker_panics() {
+        let (held, reading, release, dropped) = Held::new(Ends::Reads);
+        let mut reader = Body::reader(held, None).open();
+        let (waker, worst) = Worst::new();
+        let polled = Pin::new(&mut reader).poll_read(&mut Context::from_waker(&waker), &mut [0]);
+        assert!(polled.is_pending());
         reading.recv_timeout(PATIENCE).unwrap();
-        drop(reader);
         release.send(()).unwrap();
-        stops.recv_timeout(PATIENCE).unwrap();
+        straumr_test_support::eventually("the wake", || worst.counts().0 > 0);
+        assert_eq!(block_on(reader.read(&mut [0])).unwrap(), 0);
+        drop(reader);
+        straumr_base::panics::discard(waker);
+        assert_eq!((worst.counts().1, dropped.count()), (1, 1));
     }
 }

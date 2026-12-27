@@ -34,7 +34,8 @@ release:
 - `Shown` is the `Debug` of an error that may be anybody's. It quotes only what a crate has
   vouched for, and shows the kind of anything else.
 - `panics` runs what may panic where nobody waits for the panic, and sees to it that of several
-  things none is left out because another one panicked.
+  things none is left out because another one panicked. It also wraps the waker of a task for code
+  that would not outlive its panic.
 - `Lock` and `Signal` are a mutex and a condition variable that a panic elsewhere does not turn
   into a panic here.
 

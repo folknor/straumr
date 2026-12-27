@@ -9,7 +9,9 @@ use std::{
     mem,
     ops::{Deref, DerefMut},
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
-    task::Waker,
+    pin::pin,
+    sync::Arc,
+    task::{Context, Wake, Waker},
     thread,
 };
 
@@ -27,12 +29,64 @@ pub fn discard<T>(value: T) {
     contain(|| drop(value));
 }
 
-/// Wake all of them. A waker is somebody else's code, and its panic is not for whoever happens
-/// to wake it.
+/// A waker is somebody else's code, and its panic is not for whoever happens to wake it.
+///
+/// `Waker::wake` would drop what it wakes while it unwinds, and if that panics too the process
+/// ends. So the waker outlives the call, and its drop stays here by itself.
+pub fn wake(waker: Waker) {
+    let waker = Contained::new(waker);
+    contain(|| waker.wake_by_ref());
+}
+
+/// Wake all of them, as [`wake`] does.
 pub fn wake_all(wakers: impl IntoIterator<Item = Waker>) {
-    for waker in wakers {
-        contain(|| waker.wake());
+    wakers.into_iter().for_each(wake);
+}
+
+/// The waker of a task for those who would not outlive its panic: code of others that calls it,
+/// or drops it, in the middle of something. There it is woken as [`wake`] does.
+///
+/// It keeps the one of the last task, so that a poll of the same task has the same waker.
+#[derive(Default)]
+pub struct QuietWaker(Option<(Arc<Quiet>, Waker)>);
+
+struct Quiet(Contained<Waker>);
+
+impl Wake for Quiet {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
     }
+    fn wake_by_ref(self: &Arc<Self>) {
+        contain(|| self.0.wake_by_ref());
+    }
+}
+
+impl QuietWaker {
+    pub const fn new() -> Self {
+        Self(None)
+    }
+
+    pub fn of(&mut self, waker: &Waker) -> &Waker {
+        let last = self.0.take();
+        let kept = last.filter(|(of, _)| of.0.will_wake(waker));
+        let (_, quiet) = self.0.insert(kept.unwrap_or_else(|| {
+            let of = Arc::new(Quiet(Contained::new(waker.clone())));
+            let quiet = Arc::clone(&of).into();
+            (of, quiet)
+        }));
+        quiet
+    }
+}
+
+/// Wait for `work`, which gets a [`QuietWaker`].
+pub async fn quietly<F: Future>(work: F) -> F::Output {
+    let mut work = pin!(work);
+    let mut waker = QuietWaker::new();
+    std::future::poll_fn(|cx| {
+        let mut cx = Context::from_waker(waker.of(cx.waker()));
+        work.as_mut().poll(&mut cx)
+    })
+    .await
 }
 
 /// Something of somebody else's that can go anywhere, also among what others need. A panic when
@@ -114,11 +168,8 @@ mod tests {
     use std::{
         cell::Cell,
         panic::panic_any,
-        sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        },
-        task::Wake,
+        sync::atomic::{AtomicUsize, Ordering},
+        task::Poll,
     };
 
     /// It panics when it is dropped, and with another one of its kind until `left` is used up.
@@ -188,6 +239,74 @@ mod tests {
         let counts = Arc::new(Counts(AtomicUsize::new(0)));
         wake_all((0..3).map(|_| Arc::clone(&counts).into()));
         assert_eq!(counts.0.load(Ordering::Relaxed), 3);
+    }
+
+    /// It counts, and panics when it is woken and when it is dropped.
+    struct Worst {
+        woken: Arc<AtomicUsize>,
+        dropped: Arc<AtomicUsize>,
+    }
+    impl Wake for Worst {
+        fn wake(self: Arc<Self>) {
+            self.woken.fetch_add(1, Ordering::Relaxed);
+            panic_any(Bomb(2));
+        }
+    }
+    impl Drop for Worst {
+        fn drop(&mut self) {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            panic_any(Bomb(2));
+        }
+    }
+    fn worst() -> (Waker, impl Fn() -> (usize, usize)) {
+        let [woken, dropped] = [(); 2].map(|()| Arc::new(AtomicUsize::new(0)));
+        let counts = [&woken, &dropped].map(Arc::clone);
+        let waker = Arc::new(Worst { woken, dropped }).into();
+        let counted = move || {
+            let [woken, dropped] = counts.each_ref().map(|n| n.load(Ordering::Relaxed));
+            (woken, dropped)
+        };
+        (waker, counted)
+    }
+
+    /// Nobody else has it, so that the wake would drop it as it unwinds.
+    #[test]
+    fn a_waker_can_panic_as_it_wakes_and_as_it_is_dropped() {
+        let (waker, counted) = worst();
+        wake(waker);
+        assert_eq!(counted(), (1, 1));
+    }
+
+    #[test]
+    fn a_quiet_waker_wakes_its_task_and_keeps_its_panics() {
+        let (waker, counted) = worst();
+        let mut quiet = QuietWaker::new();
+        let first = quiet.of(&waker).clone();
+        assert!(quiet.of(&waker).will_wake(&first), "it is the same task");
+        first.wake_by_ref();
+        first.wake();
+        assert_eq!(counted(), (2, 0));
+        discard(waker);
+        // With another task the one before goes.
+        let last = quiet.of(Waker::noop()).clone();
+        assert_eq!(counted(), (2, 1));
+        last.wake();
+    }
+
+    #[test]
+    fn work_that_is_waited_for_quietly_has_such_a_waker() {
+        let (waker, counted) = worst();
+        let kept = Cell::new(None);
+        let mut work = Box::pin(quietly(std::future::poll_fn(|cx| {
+            kept.set(Some(cx.waker().clone()));
+            Poll::<()>::Pending
+        })));
+        let polled = work.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(polled.is_pending());
+        drop(work);
+        discard(waker);
+        kept.take().unwrap().wake();
+        assert_eq!(counted(), (1, 1));
     }
 
     #[test]

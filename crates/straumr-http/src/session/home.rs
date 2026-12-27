@@ -1,5 +1,9 @@
 //! Where the task of a connection runs.
 use super::*;
+#[cfg(feature = "tokio")]
+use std::panic::AssertUnwindSafe;
+#[cfg(feature = "tokio")]
+use straumr_base::panics::{Contained, discard};
 
 /// What runs the task of a connection: a thread of its own, or a Tokio
 /// runtime, which has to be run itself for the connection to go on.
@@ -86,9 +90,68 @@ impl Home {
             }
             #[cfg(feature = "tokio")]
             Self::Runtime(runtime) => {
-                runtime.spawn(task);
+                let mut task = Contained::new(Box::pin(task));
+                runtime.spawn(async move {
+                    let run = AssertUnwindSafe(std::future::poll_fn(|cx| task.as_mut().poll(cx)));
+                    // Nobody waits for the task, and Tokio can end the process over what a panic
+                    // carries. `NamedThread` sees to that itself.
+                    // panic: is dropped here.
+                    if let Err(panic) = futures_lite::FutureExt::catch_unwind(run).await {
+                        discard(panic);
+                    }
+                });
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "tokio"))]
+mod tests {
+    use super::*;
+    use crate::testing::Bomb;
+
+    /// Neither as it runs nor as it is taken down. Tokio would end the process over the second
+    /// one, which the first throws when it is dropped.
+    #[test]
+    fn what_a_task_panics_with_stays_with_it() {
+        fn throw(bomb: Bomb) {
+            std::panic::panic_any(bomb)
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let home = Home::Runtime(runtime.handle().clone());
+        let tasks = [false, true].map(|waits| {
+            let (bomb, dropped) = Bomb::counted();
+            let (begun, begins) = tokio::sync::oneshot::channel();
+            let task = async move {
+                begun.send(()).unwrap();
+                if waits {
+                    std::future::pending::<()>().await;
+                }
+                throw(bomb);
+            };
+            home.spawn(
+                #[cfg(feature = "blocking")]
+                1,
+                task,
+            )
+            .unwrap();
+            (begins, dropped)
+        });
+        let dropped = tasks.map(|(begins, dropped)| {
+            runtime.block_on(begins).unwrap();
+            dropped
+        });
+        assert_eq!(
+            dropped.each_ref().map(crate::testing::Dropped::count),
+            [1, 0]
+        );
+        drop(runtime);
+        assert_eq!(
+            dropped.each_ref().map(crate::testing::Dropped::count),
+            [1, 1]
+        );
     }
 }

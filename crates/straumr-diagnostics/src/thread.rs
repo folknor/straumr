@@ -1,7 +1,13 @@
 //! How the family starts its threads: named alike, and with one event for a thread
 //! that the system refuses, but for the one that would tell of it. It is here since every crate with threads depends on this
 //! one, which has the event.
-use std::{fmt::Write, io, thread};
+use std::{
+    fmt::{self, Write},
+    io,
+    panic::{AssertUnwindSafe, catch_unwind},
+    thread,
+};
+use straumr_base::panics::Contained;
 
 const PREFIX: &str = "straumr-";
 
@@ -42,10 +48,13 @@ impl NamedThread {
     }
 
     /// Start it. A refusal is reported here, and returned for the caller to act on.
+    ///
+    /// Whoever wants to know what comes of it keeps the handle. Without that the thread goes on by
+    /// itself.
     pub fn spawn<T: Send + 'static>(
         self,
         run: impl FnOnce() -> T + Send + 'static,
-    ) -> io::Result<thread::JoinHandle<T>> {
+    ) -> io::Result<ThreadHandle<T>> {
         self.spawn_untold(run)
             .inspect_err(|error| self.report_refusal(error))
     }
@@ -61,7 +70,7 @@ impl NamedThread {
     pub(crate) fn spawn_untold<T: Send + 'static>(
         self,
         run: impl FnOnce() -> T + Send + 'static,
-    ) -> io::Result<thread::JoinHandle<T>> {
+    ) -> io::Result<ThreadHandle<T>> {
         let mut name = format!("{PREFIX}{}", self.name);
         if let Some(id) = self.id {
             let _infallible = write!(name, "-{id}");
@@ -70,19 +79,148 @@ impl NamedThread {
         if let Some(bytes) = self.stack {
             builder = builder.stack_size(bytes);
         }
-        builder.spawn(run)
+        let run = move || {
+            // panic: goes to whoever joins the thread. If nobody does, `Contained` drops it.
+            Contained::new(Some(catch_unwind(AssertUnwindSafe(run))))
+        };
+        builder.spawn(run).map(ThreadHandle)
+    }
+}
+
+/// A thread that was started, as [`thread::JoinHandle`].
+///
+/// If nobody joins the thread, what it returned or panicked with is dropped where the last of the
+/// two goes, the thread or this. The standard library ends the process if that drop panics. Here
+/// the panic stays where it is.
+pub struct ThreadHandle<T>(thread::JoinHandle<Contained<Option<thread::Result<T>>>>);
+
+impl<T> ThreadHandle<T> {
+    /// Wait for its end. The error is what it panicked with, for the caller to drop with care.
+    pub fn join(self) -> thread::Result<T> {
+        let mut outcome = self.0.join()?;
+        outcome.take().expect("taken only here")
+    }
+
+    pub fn thread(&self) -> &thread::Thread {
+        self.0.thread()
+    }
+}
+
+impl<T> fmt::Debug for ThreadHandle<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ThreadHandle").field(self.thread()).finish()
     }
 }
 
 #[cfg(test)]
-#[test]
-fn a_thread_has_its_whole_name() {
-    let name = || thread::current().name().map(str::to_owned);
-    let plain = NamedThread::new("read").spawn(name).unwrap();
-    assert_eq!(plain.join().unwrap().as_deref(), Some("straumr-read"));
-    let numbered = NamedThread::new("http").with_id(1234).spawn(name).unwrap();
-    assert_eq!(
-        numbered.join().unwrap().as_deref(),
-        Some("straumr-http-1234")
-    );
+mod tests {
+    use super::*;
+    use std::{cell::RefCell, panic::panic_any, process::Command, sync::mpsc, time::Duration};
+
+    #[test]
+    fn a_thread_has_its_whole_name() {
+        let name = || thread::current().name().map(str::to_owned);
+        let plain = NamedThread::new("read").spawn(name).unwrap();
+        assert_eq!(plain.join().unwrap().as_deref(), Some("straumr-read"));
+        let numbered = NamedThread::new("http").with_id(1234).spawn(name).unwrap();
+        assert_eq!(
+            numbered.join().unwrap().as_deref(),
+            Some("straumr-http-1234")
+        );
+    }
+
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    /// Says when it is dropped, and panics then with one that panics again.
+    struct Bomb(mpsc::Sender<()>, usize);
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            let _told = self.0.send(());
+            if let Some(left) = self.1.checked_sub(1) {
+                panic_any(Bomb(self.0.clone(), left));
+            }
+        }
+    }
+
+    thread_local! {
+        /// Hung up when the thread ends, which is after it has let go of its result.
+        static LIVES: RefCell<Option<mpsc::Sender<()>>> = const { RefCell::new(None) };
+    }
+
+    /// The process ends if one of these gets away, so this runs in one of its own. That it is
+    /// still there at the end is the point.
+    #[test]
+    fn what_nobody_joins_a_thread_for_ends_no_process() {
+        let run = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "thread::tests::the_child_joins_nobody"])
+            .args(["--ignored", "--nocapture"])
+            .output()
+            .unwrap();
+        let [out, err] = [&run.stdout, &run.stderr].map(|text| String::from_utf8_lossy(text));
+        // A name that no test has is a success too.
+        let ran = out.contains("test result: ok. 1 passed;");
+        assert!(run.status.success() && ran, "{out}{err}");
+    }
+
+    #[test]
+    #[ignore = "run in a process of its own by the test that wants to see it survive"]
+    fn the_child_joins_nobody() {
+        for panics in [false, true] {
+            for handle_first in [false, true] {
+                let (dropped, drops) = mpsc::channel();
+                let (lives, end) = mpsc::channel();
+                let (go, gate) = mpsc::channel::<()>();
+                let bomb = Bomb(dropped, 2);
+                let run = move || {
+                    LIVES.set(Some(lives));
+                    gate.recv().unwrap();
+                    if panics {
+                        panic_any(bomb);
+                    }
+                    bomb
+                };
+                let mut handle = Some(NamedThread::new("read").spawn(run).unwrap());
+                if handle_first {
+                    handle = None;
+                }
+                go.send(()).unwrap();
+                let ended = end.recv_timeout(PATIENCE);
+                assert_eq!(ended, Err(mpsc::RecvTimeoutError::Disconnected));
+                assert_eq!(drops.try_recv().is_ok(), handle_first);
+                drop(handle);
+                if !handle_first {
+                    drops.try_recv().unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn whoever_joins_a_thread_gets_what_came_of_it() {
+        let (dropped, drops) = mpsc::channel();
+        for panics in [false, true] {
+            let bomb = Bomb(dropped.clone(), 0);
+            let run = move || {
+                if panics {
+                    panic_any(bomb);
+                }
+                bomb
+            };
+            let handle = NamedThread::new("read").spawn(run).unwrap();
+            assert_eq!(handle.thread().name(), Some("straumr-read"));
+            let own = match handle.join() {
+                Ok(bomb) => {
+                    assert!(!panics);
+                    bomb
+                }
+                Err(payload) => {
+                    assert!(panics);
+                    *payload.downcast().unwrap()
+                }
+            };
+            assert!(drops.try_recv().is_err());
+            drop(own);
+            drops.try_recv().unwrap();
+        }
+    }
 }

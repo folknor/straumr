@@ -11,14 +11,15 @@ use crate::{
 use futures_lite::{AsyncRead, AsyncWrite};
 use std::{
     collections::BTreeMap,
+    panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering::SeqCst},
     },
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
 };
-use straumr_base::panics::{contain, to_each};
+use straumr_base::panics::{Contained, discard, to_each, wake};
 use straumr_diagnostics::{HttpFailure, HttpRetirement as Retirement};
 use straumr_http_core::h2::{conn::PeerGoAway, frame::StreamId};
 
@@ -41,7 +42,6 @@ mod pipe {
     //! response pipe.
     use super::*;
     use crate::error::Evidence;
-    use async_channel::Sender;
     use futures_util::task::AtomicWaker;
     use std::{
         collections::VecDeque,
@@ -651,6 +651,9 @@ mod pipe {
     impl Drop for Hold {
         fn drop(&mut self) {
             let Place { cap, pipe, .. } = &*self.0;
+            // The pump can have the pipe for longer, and is not to be the one that drops this. It
+            // goes behind everything below: it is the caller's, and can do anything then.
+            let _waker = Contained::new(pipe.data.lock().reader.take());
             let mut withdrawn = None;
             let calls = {
                 let mut shared = cap.lock();
@@ -678,7 +681,7 @@ mod pipe {
                 }
                 Capacity::release(shared).1
             };
-            // The pump comes first: a waker of a caller can panic.
+            // The pump comes first: a waker of a caller can run any code.
             cap.wake.wake();
             drop(calls);
             // Last: a reader of the caller's can take its time to drop, or
@@ -902,14 +905,10 @@ mod pipe {
             end: Deadline,
         ) -> Result<(Head, Reader)> {
             let Self { hold, last_word } = self;
-            let (tx, rx) = async_channel::bounded(1);
             let place = Arc::clone(&hold.0);
             let job = Job {
                 delivery: Delivery {
-                    reply: Reply {
-                        tx,
-                        pipe: Arc::clone(&place.pipe),
-                    },
+                    reply: Reply(Arc::clone(&place.pipe)),
                     lease: Lease(place),
                 },
                 req,
@@ -921,10 +920,7 @@ mod pipe {
             }
             // The pump answers from here on.
             drop(last_word);
-            let head = rx
-                .recv()
-                .await
-                .map_err(|_| Error::new(ErrorKind::Local(LocalKind::Task)))??;
+            let head = std::future::poll_fn(|cx| hold.0.pipe.poll_head(cx)).await?;
             Ok((head, Box::new(hold)))
         }
     }
@@ -951,12 +947,11 @@ mod pipe {
             &self.delivery.lease.0
         }
         pub(super) fn pipe(&self) -> &Arc<Pipe> {
-            &self.delivery.reply.pipe
+            &self.delivery.reply.0
         }
         pub(super) fn reject(self, error: Error) -> Request {
             self.pipe().progress.finish(Dispatch::NotSent);
-            let reply = self.delivery.release();
-            drop(reply.tx.try_send(Err(error)));
+            self.delivery.finish(None, Err(error));
             self.req
         }
     }
@@ -972,26 +967,27 @@ mod pipe {
         lease: Lease,
         reply: Reply,
     }
-    struct Reply {
-        tx: Sender<Result<Head>>,
-        pipe: Arc<Pipe>,
-    }
+    struct Reply(Arc<Pipe>);
     impl Drop for Reply {
         fn drop(&mut self) {
-            // Nobody finished this exchange, or it was rejected, in which case
-            // the caller has its answer and never gets a body to read.
-            let mut data = self.pipe.data.lock();
-            if data.done.is_none() {
-                data.done = Some(Err(Error::new(ErrorKind::Local(LocalKind::Task))));
-                drop(data);
-                contain(|| self.pipe.reader.wake());
+            // Only the pump writes it.
+            let finished = self.0.data.lock().done.is_some();
+            if !finished {
+                let gone = Error::new(ErrorKind::Local(LocalKind::Task));
+                self.0.publish(|data| data.done = Some(Err(gone)));
             }
         }
     }
+    /// What the caller has not taken yet: the head, the body, and how it all ended. An end can
+    /// be there beside a head, which then comes first.
     #[derive(Default)]
     struct Buffer {
+        head: Option<Head>,
         bytes: VecDeque<u8>,
+        /// Without a head before it, an error here is the answer to the request.
         done: Option<Result<()>>,
+        /// The task of the caller, while that waits for the head or for more of the body.
+        reader: Option<Waker>,
     }
     /// What is known of one exchange. The pump writes it down before it tells
     /// the caller of a failure, or lets code of others run that can fail. So the
@@ -1146,10 +1142,55 @@ mod pipe {
         pub(super) released: AtomicUsize,
         /// Partial data never passes for a whole body: only [`Delivery::finish`] says that all
         /// is there, and a pump that panics drops the [`Reply`], which says that it is not. No
-        /// code of the caller's runs under this lock.
+        /// code of the caller's runs under this lock, and its waker is some.
         data: Lock<Buffer>,
         pub(super) cancel: AtomicBool,
-        reader: AtomicWaker,
+    }
+    impl Pipe {
+        /// The pump has something for the caller.
+        fn publish(&self, change: impl FnOnce(&mut Buffer)) {
+            let mut data = self.data.lock();
+            change(&mut data);
+            let reader = data.reader.take();
+            drop(data);
+            if let Some(reader) = reader {
+                wake(reader);
+            }
+        }
+        /// Waits until `look` finds something. It is called under the lock.
+        fn poll_for<T>(
+            &self,
+            cx: &Context<'_>,
+            mut look: impl FnMut(&mut Buffer) -> Option<T>,
+        ) -> Poll<T> {
+            let mut waker = None;
+            let (found, left) = loop {
+                let mut data = self.data.lock();
+                let found = look(&mut data);
+                if found.is_some() {
+                    break (found, [waker, data.reader.take()]);
+                }
+                let same = |last: &Waker| last.will_wake(cx.waker());
+                if data.reader.as_ref().is_some_and(same) {
+                    break (None, [waker, None]);
+                }
+                if waker.is_some() {
+                    break (None, [std::mem::replace(&mut data.reader, waker), None]);
+                }
+                drop(data);
+                waker = Some(cx.waker().clone());
+            };
+            left.into_iter().for_each(discard);
+            found.map_or(Poll::Pending, Poll::Ready)
+        }
+        fn poll_head(&self, cx: &Context<'_>) -> Poll<Result<Head>> {
+            self.poll_for(cx, |data| match (data.head.take(), &data.done) {
+                (Some(head), _) => Some(Ok(head)),
+                (None, Some(Err(error))) => Some(Err(error.clone())),
+                (None, Some(Ok(()))) => Some(Err(Error::invariant())),
+                (None, None) => None,
+            })
+        }
     }
     #[cfg(test)]
     impl Pipe {
@@ -1175,24 +1216,22 @@ mod pipe {
                 return Poll::Ready(Ok(0));
             }
             let Place { cap, pipe: p, .. } = &*self.0;
-            p.reader.register(cx.waker());
-            let mut b = p.data.lock();
-            if b.bytes.is_empty() {
-                return match b.done.clone() {
-                    Some(r) => Poll::Ready(r.map(|()| 0).map_err(io::Error::from)),
-                    None => Poll::Pending,
-                };
-            }
-            let n = io::Read::read(&mut b.bytes, out)?;
-            p.released.fetch_add(n, SeqCst);
-            p.buffered.store(b.bytes.len(), SeqCst);
+            let (read, live) = std::task::ready!(p.poll_for(cx, |b| {
+                if b.bytes.is_empty() {
+                    let end = b.done.clone()?;
+                    return Some((end.map(|()| 0).map_err(io::Error::from), false));
+                }
+                let read = io::Read::read(&mut b.bytes, out).inspect(|&n| {
+                    p.released.fetch_add(n, SeqCst);
+                    p.buffered.store(b.bytes.len(), SeqCst);
+                });
+                Some((read, b.done.is_none()))
+            }));
             // The pump only wants to know of an exchange it still has.
-            let live = b.done.is_none();
-            drop(b);
             if live {
                 cap.wake.wake();
             }
-            Poll::Ready(Ok(n))
+            Poll::Ready(read)
         }
     }
 
@@ -1202,35 +1241,26 @@ mod pipe {
             self.reply
         }
         /// `head` is one the caller has not been given yet: the response ended
-        /// with it. Without one, `answered` says whether it had a head before.
-        pub(super) fn finish(self, head: Option<Head>, answered: bool, result: Result<()>) {
+        /// with it. An error without any is the answer.
+        pub(super) fn finish(self, head: Option<Head>, result: Result<()>) {
             let reply = self.release();
-            let answer = match head {
-                Some(head) => Some(Ok(head)),
-                None if answered => None,
-                None => Some(Err(result
-                    .as_ref()
-                    .err()
-                    .cloned()
-                    .unwrap_or_else(|| Error::invariant()))),
-            };
-            reply.pipe.data.lock().done = Some(result);
-            if let Some(answer) = answer {
-                drop(reply.tx.try_send(answer));
-            }
-            contain(|| reply.pipe.reader.wake());
+            reply.0.publish(|data| {
+                if head.is_some() {
+                    data.head = head;
+                }
+                data.done = Some(result);
+            });
         }
         /// The head of a response that goes on.
         pub(super) fn head(&self, head: Head) {
-            drop(self.reply.tx.try_send(Ok(head)));
+            self.reply.0.publish(|data| data.head = Some(head));
         }
         pub(super) fn data(&self, bytes: &[u8]) {
-            let pipe = &self.reply.pipe;
-            let mut data = pipe.data.lock();
-            data.bytes.extend(bytes);
-            pipe.buffered.store(data.bytes.len(), SeqCst);
-            drop(data);
-            contain(|| pipe.reader.wake());
+            let pipe = &self.reply.0;
+            pipe.publish(|data| {
+                data.bytes.extend(bytes);
+                pipe.buffered.store(data.bytes.len(), SeqCst);
+            });
         }
     }
 }
@@ -1391,7 +1421,16 @@ impl<Upload: Copy> Exchange<Upload> {
         if self.pos == self.chunk.len() && !self.read {
             self.chunk.resize(UPLOAD_BLOCK, 0);
             self.pos = 0;
-            match Pin::new(reader).poll_read(cx, &mut self.chunk) {
+            // The reader is one caller's, and all others would go down with this task. After an
+            // error it is not asked again.
+            let chunk = &mut self.chunk;
+            let poll = AssertUnwindSafe(|| Pin::new(reader).poll_read(cx, chunk));
+            // panic: is dropped here, and its request fails.
+            let read = catch_unwind(poll).unwrap_or_else(|panic| {
+                discard(panic);
+                Poll::Ready(Err(io::Error::other(crate::body::Panicked)))
+            });
+            match read {
                 Poll::Ready(Ok(n)) => {
                     self.chunk.truncate(n);
                     self.read = n == 0;
@@ -1447,7 +1486,7 @@ impl<Upload: Copy> Exchange<Upload> {
         headers: HeaderMap,
         head_waits: bool,
     ) -> Result<Head> {
-        // At most one head per exchange, so its channel always has room.
+        // At most one head per exchange.
         if status.is_informational() || self.answered {
             return Err(Error::invariant());
         }
@@ -1794,9 +1833,9 @@ impl<E: Engine> Session<E> {
             } else if x.span.open() {
                 self.departed.push(x.span);
             }
-            // This wakes callers, which can panic, so the span is in its place.
+            // This wakes callers, which can run any code, so the span is in its place.
             self.update_capacity();
-            x.job.delivery.finish(head, x.answered, result);
+            x.job.delivery.finish(head, result);
         }
     }
     /// No more of this request goes out.
@@ -2084,6 +2123,7 @@ impl<E: Engine> Session<E> {
                 Poll::Ready(Offer::Taken)
             }
             Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                discard(e);
                 self.offered = false;
                 Poll::Ready(Offer::Interrupted)
             }
@@ -2284,7 +2324,8 @@ fn launch<E: Engine>(
 /// socket is gone. What others made comes after that.
 struct Pump<E: Engine> {
     line: Line,
-    io: Box<dyn Duplex>,
+    /// It can be an application's, and be dropped after a panic of its own.
+    io: Contained<Box<dyn Duplex>>,
     session: Session<E>,
     slot: Slot,
     bin: Arc<Bin>,
@@ -2295,7 +2336,7 @@ impl<E: Engine> Pump<E> {
         session.bin = Arc::clone(&bin);
         Self {
             line,
-            io,
+            io: Contained::new(io),
             session,
             slot,
             bin,
@@ -2312,6 +2353,7 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
         slot,
         bin,
     } = &mut work;
+    let io = &mut **io;
     let mut alarm = Cutoff::after(Arc::clone(&clock), Duration::MAX).alarm();
     let mut buf = vec![0; READ_BLOCK];
     let mut flush = false;
@@ -2359,6 +2401,7 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
                 // the same, or interruptions without end would put off every limit. A
                 // request that waits for a clear wire waits on, for as long as its caller does.
                 Some(Poll::Ready(Err(e))) if e.kind() == io::ErrorKind::Interrupted => {
+                    discard(e);
                     // The search for why a write failed has to end by itself.
                     if s.dead.is_some() {
                         cut_reads += 1;
@@ -2444,6 +2487,7 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
                             again = true;
                         }
                         Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                            discard(e);
                             again = true;
                         }
                         Poll::Ready(Err(e)) => {
@@ -2492,7 +2536,7 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
     s.settle();
     for x in std::mem::take(&mut s.active).into_values() {
         // One reader that panics as it goes must not cost the next its answer.
-        x.job.delivery.finish(None, x.answered, result.clone());
+        x.job.delivery.finish(None, result.clone());
         bin.keep((x.upload, x.job.req));
     }
     // Everybody has an answer, so what follows holds up nobody but who waits for the
@@ -2511,6 +2555,16 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
         let hurry = s.wire.let_go();
         goodbye(io, slot, &s.cap, hurry, &clock).await;
     }
+}
+
+/// For whoever looks at no more than the kind of an error. What a connector has put into it can
+/// panic when it is dropped.
+fn plain<T>(result: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+    result.map_err(|error| {
+        let kind = error.kind();
+        discard(error);
+        kind.into()
+    })
 }
 
 fn interrupted<T>(result: &Poll<io::Result<T>>) -> bool {
@@ -2542,12 +2596,12 @@ async fn goodbye(
         }
         // It can fail only by not closing, which its drop does as well. An interruption is no
         // attempt.
-        let mut closed = Pin::new(&mut *io).poll_close(cx);
+        let mut closed = plain(Pin::new(&mut *io).poll_close(cx));
         for _ in 1..PUMP_STEPS_PER_POLL {
             if !interrupted(&closed) {
                 break;
             }
-            closed = Pin::new(&mut *io).poll_close(cx);
+            closed = plain(Pin::new(&mut *io).poll_close(cx));
         }
         if hurry || slot.wanted() || straumr_time::poll_again(closed, cx).is_ready() {
             return Poll::Ready(());
@@ -2577,7 +2631,7 @@ async fn farewell<E: Engine>(
                 let mut io = Pin::new(&mut *io);
                 let output = wire.output();
                 let step = if !output.is_empty() {
-                    match io.as_mut().poll_write(cx, output) {
+                    match plain(io.as_mut().poll_write(cx, output)) {
                         Poll::Ready(Ok(0)) => return Poll::Ready(()),
                         Poll::Ready(Ok(n)) => {
                             // No request counts these bytes: all were answered.
@@ -2588,11 +2642,11 @@ async fn farewell<E: Engine>(
                         Poll::Pending => Poll::Pending,
                     }
                 } else if !flushed {
-                    let step = io.as_mut().poll_flush(cx);
+                    let step = plain(io.as_mut().poll_flush(cx));
                     flushed = step.is_ready() && !interrupted(&step);
                     step
                 } else {
-                    let step = io.as_mut().poll_close(cx);
+                    let step = plain(io.as_mut().poll_close(cx));
                     writing = step.is_pending() || interrupted(&step);
                     step
                 };
@@ -2604,7 +2658,7 @@ async fn farewell<E: Engine>(
                 }
             }
             if reading {
-                match Pin::new(&mut *io).poll_read(cx, buf) {
+                match plain(Pin::new(&mut *io).poll_read(cx, buf)) {
                     read if interrupted(&read) => progress = true,
                     Poll::Ready(Ok(n)) => {
                         reading = n > 0;
@@ -2638,7 +2692,10 @@ mod tests {
         pipe::{Pipe, Place, Stage},
         *,
     };
-    use crate::error::Evidence;
+    use crate::{
+        error::Evidence,
+        testing::{Bomb, Worst},
+    };
     use straumr_tls::tls::{AlertDescription, Error as TlsError};
 
     #[test]
@@ -3040,6 +3097,120 @@ mod tests {
             assert_eq!((&body[..], end.unwrap()), (&b"a"[..], 1));
         }
         assert!(w.entry.reserve().is_some());
+    }
+
+    /// Whether it waits for its head or for its body. Nobody else has the waker, so it is
+    /// dropped by whoever wakes it.
+    #[test]
+    fn a_task_whose_waker_panics_costs_nobody_the_connection() {
+        let (mut w, first) = wired(h2);
+        w.entry.capacity().set_max(2);
+        let second = w.entry.reserve().unwrap();
+        let mut calls = [first, second].map(|r| w.sent(r, Body::empty()));
+        w.received(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).unwrap();
+        let (waker, worst) = Worst::new();
+        let polled = calls[0]
+            .sending
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker));
+        assert!(polled.is_pending());
+        discard(waker);
+        for stream in [1, 3] {
+            w.received(&[0, 0, 1, 1, 4, 0, 0, 0, stream, 0x88]).unwrap();
+        }
+        assert_eq!(worst.counts(), (1, 1));
+        let mut readers = calls.each_mut().map(|call| call.answer().unwrap().1);
+        let (waker, worst) = Worst::new();
+        let mut cx = Context::from_waker(&waker);
+        assert!(
+            Pin::new(&mut readers[0])
+                .poll_read(&mut cx, &mut [0])
+                .is_pending()
+        );
+        discard(waker);
+        for stream in [1, 3] {
+            w.received(&[0, 0, 1, 0, 1, 0, 0, 0, stream, b'a']).unwrap();
+        }
+        assert_eq!(worst.counts(), (1, 1));
+        for reader in readers {
+            let (body, end) = read(reader);
+            assert_eq!((&body[..], end.unwrap()), (&b"a"[..], 1));
+        }
+        assert!(w.entry.reserve().is_some());
+    }
+
+    /// The pump has the exchange still, and nothing of the caller's task.
+    #[test]
+    fn a_call_that_is_given_up_leaves_no_waker() {
+        for answered in [false, true] {
+            let (mut w, first) = wired(h2);
+            let mut call = w.sent(first, Body::empty());
+            let mut reader = None;
+            let (waker, worst) = Worst::new();
+            let mut cx = Context::from_waker(&waker);
+            if answered {
+                w.received(&SETTINGS).unwrap();
+                w.received(&H2_HEAD).unwrap();
+                let reader = reader.insert(call.answer().unwrap().1);
+                assert!(Pin::new(reader).poll_read(&mut cx, &mut [0]).is_pending());
+            } else {
+                assert!(call.sending.as_mut().poll(&mut cx).is_pending());
+            }
+            discard(waker);
+            assert_eq!(worst.counts(), (0, 0));
+            drop((reader, call));
+            assert_eq!(worst.counts(), (0, 1));
+            assert_eq!(w.work.session.active.len(), 1);
+        }
+    }
+
+    /// It fails as with an error, whatever it panicked with. Nothing goes out of what it had
+    /// written by then.
+    #[test]
+    fn a_reader_that_panics_fails_its_own_request() {
+        struct Panics(Arc<std::sync::atomic::AtomicUsize>);
+        impl AsyncRead for Panics {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                out: &mut [u8],
+            ) -> Poll<io::Result<usize>> {
+                self.0.fetch_add(1, SeqCst);
+                out.fill(b'~');
+                std::panic::panic_any(Bomb::new());
+            }
+        }
+        let asked = Arc::default();
+        let panics = || Body::stream(Panics(Arc::clone(&asked)), None);
+        let (w, first) = wired(h2);
+        w.entry.capacity().set_max(2);
+        let second = w.entry.reserve().unwrap();
+        let mut broken = queued(first, Deadline::NEVER, panics());
+        let mut other = queued(second, Deadline::NEVER, Body::bytes(b"abc"));
+        let mut p = pump_of(w);
+        p.push(&SETTINGS);
+        p.run();
+        assert!(!p.done);
+        let error = broken.answer().err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::RequestBody);
+        let cause = std::error::Error::source(&error).unwrap();
+        assert_eq!(cause.to_string(), crate::body::Panicked.to_string());
+        let output = p.output();
+        assert!(!output.contains(&b'~') && output.windows(3).any(|w| w == b"abc"));
+        // RST_STREAM on the first one.
+        assert!(output.windows(9).any(|f| f == [0, 0, 4, 3, 0, 0, 0, 0, 1]));
+        p.push(&[0, 0, 1, 1, 5, 0, 0, 0, 3, 0x89]);
+        p.run();
+        assert_eq!(other.answer().unwrap().0.status.as_u16(), 204);
+        assert_eq!(evidence(&other).dispatch, Dispatch::Sent);
+        assert_eq!(asked.load(SeqCst), 1);
+
+        let (mut p, mut call) = pumped(h1, Duration::MAX, panics());
+        p.run();
+        assert!(p.done);
+        assert_eq!(call.refusal(), ErrorKind::RequestBody);
+        assert_eq!(evidence(&call).dispatch, Dispatch::NotSent);
+        assert_eq!((p.output().len(), asked.load(SeqCst)), (0, 2));
     }
 
     #[test]
@@ -3749,6 +3920,8 @@ mod tests {
         /// many were.
         interrupts: [usize; 4],
         interrupted: [usize; 4],
+        /// Those errors panic when they are dropped.
+        bombs: bool,
     }
     impl Scripted {
         fn interrupt(&mut self, way: usize) -> io::Result<()> {
@@ -3758,7 +3931,11 @@ mod tests {
             self.interrupts[way] -= 1;
             self.interrupted[way] += 1;
             assert!(self.interrupted[way] < 100_000, "one poll never ends");
-            Err(io::ErrorKind::Interrupted.into())
+            Err(if self.bombs {
+                io::Error::new(io::ErrorKind::Interrupted, Bomb::new())
+            } else {
+                io::ErrorKind::Interrupted.into()
+            })
         }
         fn broken(&mut self) -> io::Result<()> {
             assert!(!self.broke, "written to after a failure");
@@ -3943,8 +4120,9 @@ mod tests {
             ends: None,
             interrupts: [0; 4],
             interrupted: [0; 4],
+            bombs: false,
         })));
-        work.io = Box::new(script.clone());
+        work.io = Contained::new(Box::new(script.clone()));
         work.session.tls_peer = Some(TlsPeer::Origin);
         let pump = Box::pin(pump(work, Arc::new(script.clone())));
         Pumped {
@@ -4363,6 +4541,20 @@ mod tests {
     }
 
     /// Attempts that took nothing are no sign of the peer, and give it no more time.
+    /// What a connector says of an interruption is its own type, and goes unread.
+    #[test]
+    fn the_error_of_an_interruption_can_panic_as_it_is_dropped() {
+        let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+        p.script.0.lock().unwrap().bombs = true;
+        p.interrupt([1; 4]);
+        p.run();
+        p.push(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1\r\n\r\na");
+        p.run();
+        assert_eq!(call.answer().unwrap().0.status.as_u16(), 200);
+        assert!(p.done);
+        assert_eq!(p.interrupted(), [1; 4]);
+    }
+
     #[test]
     fn a_ping_that_is_interrupted_does_not_put_off_its_limit() {
         let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());

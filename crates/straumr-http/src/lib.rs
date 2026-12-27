@@ -92,6 +92,12 @@ pub mod resume;
 ))]
 mod session;
 #[cfg(all(
+    test,
+    feature = "high-level-client",
+    any(feature = "blocking", feature = "tokio")
+))]
+mod testing;
+#[cfg(all(
     feature = "high-level-client",
     any(feature = "blocking", feature = "tokio")
 ))]

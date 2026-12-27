@@ -20,7 +20,7 @@ mod thread;
 #[doc(hidden)]
 pub use gather::{carry, gather};
 #[doc(hidden)]
-pub use thread::NamedThread;
+pub use thread::{NamedThread, ThreadHandle};
 
 /// Whether this build includes event dispatch, for drivers that defer reports.
 #[doc(hidden)]

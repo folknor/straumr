@@ -107,7 +107,7 @@ impl Slot {
                 }
             }
             drop(table);
-            drop(waker);
+            discard(waker);
             for connection in leaving {
                 connection.wake.wake();
             }
@@ -131,7 +131,7 @@ impl Drop for Slot {
             let at = table.queue.iter().position(|(id, _)| *id == self.id);
             let given_up = at.and_then(|at| table.queue.remove(at));
             drop(table);
-            drop(given_up);
+            discard(given_up);
             return;
         };
         let next = table.queue.pop_front();

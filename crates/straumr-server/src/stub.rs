@@ -280,7 +280,7 @@ pub struct Stub {
     pub addr: SocketAddr,
     stop: ShutdownHandle,
     drain: Duration,
-    worker: Option<thread::JoinHandle<io::Result<()>>>,
+    worker: Option<straumr_diagnostics::ThreadHandle<io::Result<()>>>,
     calls: Arc<CallLog>,
     counts: Arc<Lock<Counts>>,
 }

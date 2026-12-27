@@ -1,10 +1,7 @@
 //! The checkouts that would take a place on any connection of one route.
 use super::*;
-use std::{
-    sync::{MutexGuard, Weak},
-    task::Waker,
-};
-use straumr_base::Lock;
+use std::sync::{MutexGuard, Weak};
+use straumr_base::{Lock, panics::wake_all};
 
 /// Shared by the callers that wait and by the connections of the route, those
 /// that come later too, so no connection has to be told who waits for it.
@@ -168,7 +165,7 @@ pub(crate) struct Calls {
 
 impl Drop for Calls {
     fn drop(&mut self) {
-        to_each(std::mem::take(&mut self.wakers), Waker::wake);
+        wake_all(std::mem::take(&mut self.wakers));
     }
 }
 
@@ -314,7 +311,7 @@ impl Waiter {
             std::mem::swap(&mut seat.waker, &mut waker);
         }
         // What was there before is dropped here, without the lock.
-        drop(waker);
+        discard(waker);
     }
 
     /// Before the look of a caller that has the gate.
@@ -366,11 +363,11 @@ impl Waiter {
 
 impl Drop for Waiter {
     fn drop(&mut self) {
-        // Dropped last. They can panic, and the connection must be seen to first.
+        // Dropped last. They run any code, and the connection must be seen to first.
         let mut first = Calls::default();
         let _next = self.leave();
         let mut table = self.waiting.lock();
-        let _seat = table.waiters.remove(&self.id);
+        let _seat = Contained::new(table.waiters.remove(&self.id));
         if table.first == Some(self.id) {
             table.first = None;
         }
@@ -516,13 +513,12 @@ mod tests {
         let pump = Arc::new(Woken::default());
         for held in others.into_iter().chain([held]) {
             entry.capacity().wake.register(&Arc::clone(&pump).into());
-            // The first two are offered to one that panics each.
-            let dropped = std::panic::AssertUnwindSafe(|| drop(held));
-            let panicked = std::panic::catch_unwind(dropped).is_err();
-            assert_eq!(panicked, !woken.0.load(SeqCst));
+            // The first two are offered to one that panics each, which is nobody else's.
+            assert!(!woken.0.load(SeqCst));
+            drop(held);
             assert!(pump.0.swap(false, SeqCst));
         }
-        assert!(entry.idle());
+        assert!(entry.idle() && woken.0.load(SeqCst));
 
         // One that takes no part any more panics as well, and is gone.
         waiters[1].watch(&Arc::new(Bad).into());
@@ -531,8 +527,7 @@ mod tests {
         assert!(taken.iter().all(Option::is_some));
         let last = look(&entry, &second);
         assert!(last.is_none(), "it is offered to the first");
-        let dropped = std::panic::AssertUnwindSafe(|| drop(first));
-        assert!(std::panic::catch_unwind(dropped).is_err());
+        drop(first);
         assert_eq!(route.waiting.lock().waiters.len(), 2);
     }
 
