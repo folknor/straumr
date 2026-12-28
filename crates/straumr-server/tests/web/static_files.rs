@@ -19,6 +19,10 @@ fn validators_before_ranges() {
     };
     for (span, status, data) in [
         ("bytes=1-3", 206, "bcd"),
+        ("bytes=, \t1-3, ,", 206, "bcd"),
+        ("bytes=6-,", 416, ""),
+        ("bytes=, ,", 200, "abcdef"),
+        ("bytes=0-1,,2-3,", 200, "abcdef"),
         ("bytes=-2", 206, "ef"),
         ("bytes=4-", 206, "ef"),
         ("bytes=-0", 416, ""),
@@ -110,7 +114,7 @@ fn a_compressed_asset_is_sent_to_a_client_without_accept_encoding() {
     assert_eq!(get("If-None-Match: \"g\"\r\n", &[Gzip]).status(), 304);
 }
 
-/// Only dates with a year of two digits depend on it.
+/// A driver clock behind the filesystem.
 #[cfg(all(feature = "files", any(unix, windows)))]
 const NOW: Option<std::time::SystemTime> = Some(std::time::SystemTime::UNIX_EPOCH);
 
@@ -173,7 +177,13 @@ fn disk_variants_and_traversal() {
     );
     assert!(published.response().header_value("last-modified").is_none());
 
-    let serve = |s: &str| dir.serve(&head(s).view(), RawPath::new("a"), "text/plain", NOW);
+    let now = Some(
+        std::fs::metadata(root.join("a"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+    );
+    let serve = |s: &str| dir.serve(&head(s).view(), RawPath::new("a"), "text/plain", now);
     let reply = serve("Accept-Encoding: br, gzip;q=0\r\nRange: bytes=1-2\r\n");
     assert_eq!(reply.response().status(), 206);
     assert_eq!(
@@ -199,6 +209,29 @@ fn disk_variants_and_traversal() {
             .status(),
         412
     );
+}
+
+#[cfg(all(feature = "files", any(unix, windows)))]
+#[test]
+fn file_date_and_preconditions_follow_the_driver_clock() {
+    let root = straumr_test_support::Scratch::new("file-date");
+    std::fs::write(root.path().join("a"), b"original").unwrap();
+    let dir = files::Directory::open(root.path()).unwrap();
+    let serve = |s: &str| dir.serve(&head(s).view(), RawPath::new("a"), "text/plain", NOW);
+    let date = "Thu, 01 Jan 1970 00:00:00 GMT";
+    for (fields, status) in [
+        (String::new(), 200),
+        (format!("If-Modified-Since: {date}\r\n"), 304),
+        (format!("If-Unmodified-Since: {date}\r\n"), 200),
+    ] {
+        let reply = serve(&fields);
+        let response = reply.response();
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            response.header_value("last-modified"),
+            Some(date.as_bytes())
+        );
+    }
 }
 
 #[cfg(feature = "files")]

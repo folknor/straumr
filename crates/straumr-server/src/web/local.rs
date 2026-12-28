@@ -5,7 +5,7 @@ use std::{
     ffi::OsString,
     fs::{File, TryLockError},
     io,
-    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+    os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -23,7 +23,7 @@ use std::{
 struct PathLock {
     name: PathBuf,
     /// Closed, and with that unlocked, once the name is gone.
-    _file: File,
+    file: File,
 }
 impl PathLock {
     /// Go on without one if there is none to be had. All it guards against are
@@ -43,30 +43,37 @@ impl PathLock {
     /// Fails if the file cannot be made or the file system has no locks, and
     /// with `WouldBlock` if somebody keeps it for longer than `patience`.
     fn take(socket: &Path, patience: Duration) -> io::Result<Self> {
+        use rustix::fs::{Mode, OFlags, open};
         let mut name = OsString::from(".");
         name.push(socket.file_name().ok_or(io::ErrorKind::InvalidInput)?);
         name.push(".straumr-lock");
         let name = socket.with_file_name(name);
+        // A FIFO must not wait for a reader before the first try, nor may
+        // creating the lock create the target of a dangling link.
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
         // real-time: it waits for other processes.
         let start = Instant::now();
         loop {
-            let file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600)
-                .open(&name)?;
+            let file = File::from(open(&name, flags, Mode::RUSR | Mode::WUSR)?);
+            // Even a lock left by a crash is an empty regular file.
+            let meta = file.metadata()?;
+            if !meta.is_file() || meta.len() != 0 || meta.nlink() > 1 {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
             match file.try_lock() {
                 // Whoever had it before has removed the name, and somebody
                 // else may have a new file under it by now.
-                Ok(()) if is_named(&file, &name) => return Ok(Self { name, _file: file }),
+                Ok(()) if is_named(&file, &name) => return Ok(Self { name, file }),
                 Ok(()) => {}
                 // real-time: as above.
                 Err(TryLockError::WouldBlock) => thread::sleep(PATH_LOCK_PAUSE),
                 Err(TryLockError::Error(error)) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(TryLockError::Error(error)) => {
-                    // Nobody can lock it here.
-                    drop(std::fs::remove_file(&name));
+                    // A filesystem without locks still gets its temporary file cleaned up.
+                    if is_named(&file, &name) {
+                        drop(std::fs::remove_file(&name));
+                    }
                     return Err(error);
                 }
             }
@@ -81,13 +88,15 @@ impl Drop for PathLock {
     fn drop(&mut self) {
         // Not reported: a file left here is not locked, the next to come takes
         // it, and nobody has to do anything about it.
-        drop(std::fs::remove_file(&self.name));
+        if is_named(&self.file, &self.name) {
+            drop(std::fs::remove_file(&self.name));
+        }
     }
 }
 fn is_named(file: &File, name: &Path) -> bool {
     let id = |meta: std::fs::Metadata| (meta.dev(), meta.ino());
     match (file.metadata(), std::fs::symlink_metadata(name)) {
-        (Ok(file), Ok(named)) => id(file) == id(named),
+        (Ok(file), Ok(named)) => named.len() == 0 && named.nlink() == 1 && id(file) == id(named),
         _ => false,
     }
 }
@@ -419,6 +428,45 @@ mod tests {
         bound.unwrap();
         connected.unwrap();
         assert!(is_empty(scratch.path()));
+    }
+
+    #[test]
+    fn a_lock_neither_follows_links_nor_removes_a_replacement() {
+        let scratch = Scratch::new("lock-name");
+        let path = scratch.path().join("s.sock");
+        let name = scratch.path().join(".s.sock.straumr-lock");
+        let target = scratch.path().join("missing");
+        std::os::unix::fs::symlink(&target, &name).unwrap();
+        assert!(PathLock::take(&path, Duration::ZERO).is_err());
+        assert!(!target.exists());
+        fs::remove_file(&name).unwrap();
+
+        fs::write(&target, "").unwrap();
+        fs::hard_link(&target, &name).unwrap();
+        assert!(PathLock::take(&path, Duration::ZERO).is_err());
+        fs::remove_file(&name).unwrap();
+
+        let held = PathLock::take(&path, PATH_LOCK_PATIENCE).unwrap();
+        fs::remove_file(&name).unwrap();
+        fs::write(&name, "other").unwrap();
+        drop(held);
+        assert_eq!(fs::read_to_string(&name).unwrap(), "other");
+        drop(bind(path).unwrap());
+        assert_eq!(fs::read_to_string(&name).unwrap(), "other");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_fifo_is_never_a_path_lock() {
+        use rustix::fs::{CWD, Mode, OFlags, mkfifoat, open};
+        let scratch = Scratch::new("lock-fifo");
+        let path = scratch.path().join("s.sock");
+        let name = scratch.path().join(".s.sock.straumr-lock");
+        mkfifoat(CWD, &name, Mode::RUSR | Mode::WUSR).unwrap();
+        // Even a blocking open would return, so a regression cannot hang this test.
+        let _reader = open(&name, OFlags::RDONLY | OFlags::NONBLOCK, Mode::empty()).unwrap();
+        assert!(PathLock::take(&path, Duration::ZERO).is_err());
+        assert!(name.exists());
     }
 
     /// The lock is no condition for a server to start or to clean up.

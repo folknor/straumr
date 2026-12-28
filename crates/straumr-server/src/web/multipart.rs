@@ -167,6 +167,12 @@ pub struct Multipart {
 fn invalid() -> BodyError {
     ContentError::malformed(Format::Multipart).into()
 }
+/// A part can be streamed past the size of one Vec on a narrow target.
+/// Only the headers and a part collected in memory need to fit in one.
+fn room(used: usize, limit: u64) -> usize {
+    let ceiling = usize::try_from(limit).unwrap_or(usize::MAX);
+    ceiling.min(isize::MAX.unsigned_abs()).saturating_sub(used)
+}
 /// What the bytes of an open part have in them.
 #[derive(Debug, PartialEq, Eq)]
 enum Found {
@@ -384,7 +390,7 @@ impl Multipart {
     async fn collect(&mut self, cap: BodyLimit) -> Result<Vec<u8>, BodyError> {
         let mut data = Vec::new();
         while let Some(piece) = self.piece().await? {
-            if (data.len() + piece.len()) as u64 > cap.0 {
+            if piece.len() > room(data.len(), cap.0) {
                 return self.settle(Err(BodyError::TooLarge));
             }
             data.extend_from_slice(&self.buf[piece]);
@@ -509,7 +515,11 @@ impl Multipart {
         // more byte tells more from the end. Reading on would make it a matter of luck how much of
         // the body is left.
         let most = self.limits.total.clamp(1, FORM_READ as u64);
-        let end = self.held.end + usize::try_from(most).unwrap_or(FORM_READ);
+        let space = room(self.held.end, u64::MAX);
+        if space == 0 {
+            return Err(BodyError::TooLarge);
+        }
+        let end = self.held.end + space.min(usize::try_from(most).unwrap_or(FORM_READ));
         if self.buf.len() < end {
             self.buf.resize(end, 0);
         }
@@ -525,6 +535,15 @@ impl Multipart {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multipart_buffers_stop_at_the_smaller_of_the_cap_and_one_vec() {
+        let max = isize::MAX.unsigned_abs();
+        assert_eq!(room(max - 1, u64::MAX), 1);
+        assert_eq!(room(max, u64::MAX), 0);
+        assert_eq!(room(3, 4), 1);
+        assert_eq!(room(4, 4), 0);
+    }
 
     /// What it was before: every place is compared.
     fn plain(data: &[u8], marker: &[u8]) -> Option<usize> {

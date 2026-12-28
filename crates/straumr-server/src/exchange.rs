@@ -23,10 +23,10 @@ use std::{
         OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
-    task::{Context, Poll, Waker},
+    task::{Context, Poll},
 };
 #[cfg(feature = "web")]
-use straumr_base::panics::{let_go, wake_all, waker_of};
+use straumr_base::panics::{CallerWaker, let_go, wake_all};
 use straumr_http_core::{CloseReason, Persistence};
 use straumr_time::Clock;
 
@@ -516,7 +516,9 @@ struct UploadFlow {
     /// One per side to avoid allocating a channel per upload just for
     /// closure. Clone, drop and wake outside the lock since all three can
     /// run the executor's code.
-    wakers: [Option<Waker>; 2],
+    /// A reader can stop waiting from Body's destructor, before it closes
+    /// the upload. A panic dropping the waker must leave that close to run.
+    wakers: [Option<CallerWaker>; 2],
 }
 
 #[cfg(feature = "web")]
@@ -788,20 +790,20 @@ impl UploadState {
         cx: &Context<'_>,
         done: impl FnOnce(&UploadFlow) -> bool,
     ) -> Poll<()> {
-        let waker = waker_of(cx);
+        let waker = CallerWaker::new(cx.waker());
         let mut flow = self.flow();
         if done(&flow) {
             return Poll::Ready(());
         }
         let old = flow.wakers[who as usize].replace(waker);
         drop(flow);
-        let_go(old);
+        drop(old);
         Poll::Pending
     }
     /// The wait is over for another reason, and nobody is to be woken.
     pub fn stop_waiting(&self, who: Waiting) {
         let old = self.flow().wakers[who as usize].take();
-        let_go(old);
+        drop(old);
     }
     /// Decide under the same lock as close so a cancelled read cannot
     /// request more input after the upload closes. Once granted, send the
@@ -912,7 +914,7 @@ mod tests {
             Arc,
             atomic::{AtomicUsize, Ordering},
         },
-        task::Wake,
+        task::{Wake, Waker},
     };
 
     #[test]
@@ -1128,6 +1130,41 @@ mod tests {
         assert_eq!(Arc::strong_count(reader), 1);
         two.close();
         assert_eq!(woken(), [0, 1, 2]);
+    }
+
+    #[test]
+    fn dropping_a_reader_waker_cannot_prevent_upload_closure() {
+        struct BadDrop;
+        #[expect(clippy::manual_noop_waker, reason = "it is there for its drop")]
+        impl Wake for BadDrop {
+            fn wake(self: Arc<Self>) {}
+        }
+        impl Drop for BadDrop {
+            fn drop(&mut self) {
+                panic!("reader task dropped");
+            }
+        }
+        let state = UploadState::wire(
+            BodyFraming::Chunked,
+            Deadline::NEVER,
+            &crate::clock::system(),
+        );
+        let driver = Arc::new(Count::default());
+        let waker = Waker::from(Arc::clone(&driver));
+        assert!(
+            state
+                .poll_unwanted(&Context::from_waker(&waker))
+                .is_pending()
+        );
+        let reader = Waker::from(Arc::new(BadDrop));
+        let cx = Context::from_waker(&reader);
+        assert!(state.poll_closed(Waiting::Reader, &cx).is_pending());
+        drop(reader);
+
+        // As in Body::drop, withdraw the read before closing the upload.
+        state.stop_waiting(Waiting::Reader);
+        state.close();
+        assert_eq!(driver.0.load(Ordering::Relaxed), 1);
     }
 
     /// A reader waits on whatever polls it, and the connection must hear of the end all the same.

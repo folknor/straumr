@@ -2,7 +2,7 @@
 //! I/O of its own: what it has goes into the [`Mail`], and so do its timers.
 use super::mail::{End, Mail, Over, Part};
 use crate::{
-    BodyError, Cancelled, HandoffRefused, Method, Phase,
+    BodyError, Cancelled, HandoffRefused, Method,
     exchange::{BLOCK, UploadFailure, UploadState},
     failure::Failed,
     web::{
@@ -93,10 +93,7 @@ impl<A: Deref<Target = App>> Job<A> {
         drive::tell(whose, &mut reply);
         reply.answers(&method);
         let mut stage = Stage::default();
-        let sent = if mail.is_over() {
-            Ok(())
-        } else {
-            mail.set_phase(Phase::Response);
+        let sent = if mail.begin_reply() {
             let mut page = Page { mail, cfg };
             match answer(&mut page, app, whose, &method, &mut reply, &mut stage).await {
                 // Nobody wants it, and why that is has been said, also to a worker
@@ -105,6 +102,8 @@ impl<A: Deref<Target = App>> Job<A> {
                 Err(_) if mail.is_over() => Ok(()),
                 sent => sent.map_err(|failed| whose.break_off(failed)),
             }
+        } else {
+            Ok(())
         };
         drop(stage);
         drop(reply);

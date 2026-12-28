@@ -682,11 +682,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O> drive::Runs for Socket<'_, S, O> {
         let clock = self.cfg.transport.clocks.clock();
         let mut quiet = Patience::of(self.cfg).read(r, clock);
         let watch = self.cfg.on_disconnect.watches();
+        let total = self.total;
+        let alive = || {
+            if total != Deadline::NEVER {
+                connected(total, straumr_time::now(clock.as_ref()))?;
+            }
+            Ok::<_, Cancelled>(())
+        };
         let stream = &mut self.stream;
         // Most reads find something, and need none.
         let mut alarm = None;
         poll_fn(|cx| {
-            if let Poll::Ready(read) = quiet.poll(cx, b) {
+            // A poll can spend the rest of the connection's time without
+            // yielding to its timer. As on the blocking driver, keep the
+            // source's own failure but check the connection before blaming
+            // silence or looking for the peer.
+            alive()?;
+            let read = quiet.poll(cx, b);
+            if let Poll::Ready(Ok(Err(own))) = read {
+                return Poll::Ready(Err(Failed::application(own)));
+            }
+            alive()?;
+            if let Poll::Ready(read) = read {
                 return Poll::Ready(quiet::told(read));
             }
             // The body of the request is nobody's any more.

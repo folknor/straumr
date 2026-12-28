@@ -367,8 +367,23 @@ impl Mail {
 
     // The request's side.
 
-    pub fn set_phase(&self, phase: Phase) {
-        self.inner.lock().phase = phase;
+    /// Either the job starts its reply and EndReply sees it, or the connection
+    /// has decided to leave the handler running and no source may start.
+    pub fn begin_reply(&self) -> bool {
+        let mut inner = self.inner.lock();
+        if inner.over {
+            return false;
+        }
+        inner.phase = Phase::Response;
+        true
+    }
+    /// Close the output before waking anybody over the loss of the upload.
+    /// The phase decides whether the upload can stay, so decide both under
+    /// the same lock as begin_reply.
+    pub fn disconnect(&self) -> Phase {
+        let mut inner = self.inner.lock();
+        inner.over = true;
+        inner.phase
     }
     pub fn is_over(&self) -> bool {
         self.inner.lock().over

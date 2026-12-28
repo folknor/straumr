@@ -727,11 +727,14 @@ impl Poller {
         let mut timer = Timer::new(Arc::clone(clock), waker);
         let mut left = |next: Until| timer.wait(next.clock).left(next.system).unwrap_or_default();
         while let Some(next) = self.plan(false) {
-            let timeout = if keys.is_empty() {
-                left(next)
-            } else {
-                Duration::ZERO
-            };
+            // Retry the batch left by a panic before asking the system again.
+            // In particular, poll reports the same ready sockets on every try,
+            // so appending to the batch while the clock fails would grow it without bound.
+            if !keys.is_empty() {
+                self.run_ready(clock.as_ref(), keys);
+                continue;
+            }
+            let timeout = left(next);
             match self.sys.wait(keys, timeout) {
                 Ok(()) => {
                     let waited = Streak::Wait(WaitsFor::Connections);

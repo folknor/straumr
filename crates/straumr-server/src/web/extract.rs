@@ -80,12 +80,12 @@
 //! | Argument | What it is | If it fails |
 //! |---|---|---|
 //! | [`State<S>`](State) | a clone of the state | |
-//! | [`Path<T>`](Path) | the captures of the route | 400 |
+//! | [`Path<T>`](Path) | the captures of the route | 400 for the content, 500 for the route (see [`PathError`]) |
 //! | `Query<T>` (`form`) | the query | 400 |
 //! | [`Extension<T>`](Extension) | a clone of a value that a layer has attached | 500 |
 //! | [`OwnedRequestHead`], [`ContextInfo`], [`Peer`] | a copy of that of the request | |
-//! | `Json<T>` (`json`) | the body, last | 415, 413 or 400 |
-//! | `Form<T>` (`form`) | the body, last | 415, 413 or 400 |
+//! | `Json<T>` (`json`) | the body, last | [`BodyError::status`](crate::BodyError::status) |
+//! | `Form<T>` (`form`) | the body, last | [`BodyError::status`](crate::BodyError::status) |
 //! | `Multipart` (`multipart`) | the body as a form with the default `Limits`, last | 415 or 400 |
 //! | [`Body`] | the body, still to be read, last | |
 //! | [`Request`] | all of it, last | |

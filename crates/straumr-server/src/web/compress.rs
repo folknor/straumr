@@ -226,7 +226,7 @@ pub struct Compression {
     /// This saves work and not bytes: whatever the length, an encoder takes a few
     /// microseconds, and there is less and less to gain for them. JSON of 256 bytes gets
     /// about 60 shorter, with the header for the coding counted in. A buffered body that
-    /// does not get shorter is sent as it is in any case, see
+    /// does not get shorter is sent as it is if the client accepts identity, see
     /// [`Reply::compress_with`].
     pub min_length: u64,
     /// Whether a body of this media type gets smaller, by default
@@ -356,7 +356,9 @@ impl Reply {
     /// A reply stays as it is, whatever the client accepts, if it has a
     /// `content-encoding` or a `content-range`, is a `text/event-stream`, says
     /// `cache-control: no-transform`, or has validators or digests, since those
-    /// describe the bytes there are. All others vary by `accept-encoding`, and a
+    /// describe the bytes there are. Pending [trailers](Self::trailers) may
+    /// carry those too, so the same applies to any reply with trailers already
+    /// attached. All others vary by `accept-encoding`, and a
     /// client that accepts nothing on offer gets a 406.
     ///
     /// A body that is too short or not
@@ -365,8 +367,9 @@ impl Reply {
     ///
     /// A buffered body of up to [`BLOCK`](crate::BLOCK) bytes is compressed right here, also in
     /// answer to HEAD. It stays a buffered one with a length, and is left as it is if it does
-    /// not get shorter. Any other is compressed as it is sent, and its length is not known
-    /// before. The encoder gives what it has when a writer flushes, after each read of a
+    /// not get shorter and the client accepts identity. Any other is compressed
+    /// as it is sent, and its length is not known before. The encoder gives
+    /// what it has when a writer flushes, after each read of a
     /// synchronous reader and when an asynchronous source has nothing for now: see
     /// [`BodyFilter::flush`].
     #[must_use]
@@ -386,6 +389,7 @@ impl Reply {
             Some(std::str::from_utf8(value).ok()?.trim().to_ascii_lowercase())
         });
         let allowed = !matches!(self.body, ReplyBody::Upgrade(_))
+            && !self.has_trailers()
             && [
                 "etag",
                 "last-modified",
@@ -435,8 +439,10 @@ impl Reply {
             }
         };
         let coding = setup.coding().token();
-        let small = match (&self.body, self.response.body_bytes()) {
-            (ReplyBody::Buffered, Some(body)) if (1..=BLOCK).contains(&body.len()) => body,
+        // An explicit empty body has a known encoded length too. A bare
+        // Response::new must still tell HEAD nothing about the length of GET.
+        let small = match (self.response.outgoing_body(), self.response.body_bytes()) {
+            (crate::OutgoingBody::Full(_), Some(body)) if body.len() <= BLOCK => body,
             _ => {
                 return self
                     .header("content-encoding", coding)
@@ -463,6 +469,61 @@ mod tests {
     use super::{super::coding::ranked, *};
     use futures_lite::{AsyncReadExt, future::block_on, io::Cursor};
     use straumr_http_core::{ServerConn, ServerEvent};
+
+    #[test]
+    fn compression_refusal_keeps_the_request_to_close() {
+        let mut conn = ServerConn::new();
+        let wire = b"GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: *;q=0\r\n\r\n";
+        assert_eq!(conn.feed(wire), wire.len());
+        let ServerEvent::Request(head) = conn.poll().unwrap() else {
+            panic!("request")
+        };
+        let ok = crate::Response::new(crate::FinalStatus::OK).close();
+        let reply = Reply::from(ok).compress(&head);
+        assert_eq!(reply.response().status(), 406);
+        assert!(reply.response().closes());
+    }
+
+    #[test]
+    fn an_explicit_empty_body_keeps_its_encoded_length_for_head() {
+        let mut conn = ServerConn::new();
+        let wire = b"HEAD / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip, identity;q=0\r\n\r\n";
+        assert_eq!(conn.feed(wire), wire.len());
+        let ServerEvent::Request(head) = conn.poll().unwrap() else {
+            panic!("request")
+        };
+        let ok = crate::Response::new(crate::FinalStatus::OK);
+        let mut empty = Reply::from(ok.clone().body("")).compress(&head);
+        empty.answers(&crate::Method::HEAD);
+        assert_eq!(
+            empty.response().outgoing_body(),
+            crate::OutgoingBody::Full(20)
+        );
+        let mut bare = Reply::from(ok).compress(&head);
+        bare.answers(&crate::Method::HEAD);
+        assert_eq!(bare.response().outgoing_body(), crate::OutgoingBody::Empty);
+    }
+
+    #[test]
+    fn compression_keeps_the_bytes_described_by_trailers() {
+        let mut conn = ServerConn::new();
+        let wire = b"GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\n";
+        assert_eq!(conn.feed(wire), wire.len());
+        let ServerEvent::Request(head) = conn.poll().unwrap() else {
+            panic!("request")
+        };
+        let ok = crate::Response::new(crate::FinalStatus::OK);
+        let mut reply = Reply::stream(ok, None, Cursor::new(b"abc"))
+            .trailers(async { Ok(crate::web::Trailers::new().field("etag", "\"plain\"")) })
+            .compress(&head);
+        assert!(reply.response().header_value("content-encoding").is_none());
+        let trailers = reply.take_trailers().unwrap();
+        let mut bytes = Vec::new();
+        reply.write_to(&mut bytes).unwrap();
+        assert_eq!(bytes, b"abc");
+        let fields = block_on(trailers).unwrap();
+        assert_eq!(fields.checked().unwrap(), [("etag", &b"\"plain\""[..])]);
+    }
 
     #[test]
     fn compression_checks_list_members_and_unencoded_length() {

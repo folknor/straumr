@@ -30,7 +30,9 @@ use crate::locks::{CallsLock, CountsLock};
 use crate::{
     BodyError, BodyPlan, OwnedRequestHead, Response, ServerConn,
     blocking::{
-        Config, Context, Decision, Driver, Final, Server, ShutdownHandle, endpoint::Endpoint,
+        Config, Context, Decision, Driver, Final, Server, ShutdownHandle,
+        endpoint::Endpoint,
+        listener::{Listen, Ready},
     },
     events::Whose,
     failure::Failed,
@@ -307,9 +309,20 @@ impl Stub {
     ) -> io::Result<Self> {
         config.validate_simple()?;
         let server = Server::bind("127.0.0.1:0", config)?;
+        Self::start_on(server, rules, limit, Listen::ready)
+    }
+
+    fn start_on(
+        server: Server,
+        rules: Vec<Rule>,
+        limit: usize,
+        prepare: fn(Listen) -> io::Result<Ready>,
+    ) -> io::Result<Self> {
         let addr = server.local_addr()?;
         let stop = server.shutdown_handle();
         let (listener, config) = server.into_listener();
+        // Failure to open the wake descriptor belongs to start, before there is a worker.
+        let listener = prepare(listener)?;
         let drain = config.admission.drain_timeout;
         let calls = Arc::new(CallLog {
             limit,
@@ -326,7 +339,6 @@ impl Stub {
         let tracker = std::sync::Arc::<_>::clone(&counts);
         let worker = straumr_diagnostics::NamedThread::new("stub").spawn(move || {
             listener
-                .ready()?
                 .serve(move |slot, origin| {
                     let driver =
                         Driver::new(config.clone(), origin.start, Some(slot), Whose::default());
@@ -371,6 +383,15 @@ impl Stub {
         self.counts.lock().verified()
     }
 }
+
+#[test]
+fn listener_setup_failure_reaches_the_stub_caller() {
+    let server = Server::bind("127.0.0.1:0", Config::default()).unwrap();
+    let fail = |_| Err(io::ErrorKind::OutOfMemory.into());
+    let result = Stub::start_on(server, Vec::new(), 0, fail);
+    assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::OutOfMemory));
+}
+
 impl Drop for Stub {
     fn drop(&mut self) {
         self.stop.shutdown();

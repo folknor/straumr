@@ -239,7 +239,7 @@ impl Body {
         // as well, and there was nothing to lose.
         if self.state.finished() {
             watcher.finish();
-        } else if self.source.is_some() && self.state.failure().is_none() {
+        } else if self.source.is_some() && !self.state.is_unwanted() {
             self.watchers.push(Box::new(watcher));
         }
     }
@@ -443,6 +443,30 @@ mod tests {
     use crate::clock::system;
     use crate::{BodyFraming, time::Deadline};
     use std::sync::Mutex;
+
+    #[test]
+    fn a_watcher_added_after_the_upload_closed_is_dropped_at_once() {
+        struct Watch(Arc<()>);
+        impl BodyWatch for Watch {
+            fn push(&mut self, _: &[u8]) {
+                panic!("closed upload");
+            }
+            fn finish(&mut self) {
+                panic!("unread upload");
+            }
+        }
+        let state = Arc::new(UploadState::wire(
+            BodyFraming::Chunked,
+            Deadline::NEVER,
+            &system(),
+        ));
+        let mut body = Body::new(Box::new(Cursor::new(vec![1])), state);
+        body.state.close();
+        let watcher = Watch(Arc::new(()));
+        let kept = Arc::downgrade(&watcher.0);
+        body.watch(watcher);
+        assert!(kept.upgrade().is_none());
+    }
 
     /// The driver of HTTP/1 asks the state whether anybody wants the rest once
     /// the feed is gone, and reads on from the peer if that does not say no.

@@ -343,13 +343,14 @@ impl<D: Driver> Hall<D> {
     }
 
     /// When a stop ends the connections, or why it has, and the time it is by
-    /// `clock`. That is asked last, so whatever else it is held against has
-    /// lost none to a wait for the lock.
+    /// `clock`. Do not ask the clock once the connection is known to be over.
+    /// The clock itself can stop the server or abort a drain, so check the
+    /// registry after the sample whenever there is a stop.
     pub fn check(&self, clock: impl FnOnce() -> Instant) -> Result<(Instant, Deadline), Cancelled> {
-        let end = self.deadline()?;
+        self.deadline()?;
         let now = clock();
-        if !end.passed(now) {
-            return Ok((now, end));
+        if !self.stopped() {
+            return Ok((now, Deadline::NEVER));
         }
         // An abort may have come meanwhile. Nobody is told of the end before
         // it is the reason for everybody.

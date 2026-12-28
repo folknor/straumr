@@ -17,7 +17,9 @@ All features are off by default. `json`, `form`, `multipart`, `extract`,
 | `web` | `web::App` with blocking and async handlers, and `web::blocking::Server` on plain threads |
 | `tokio` | Tokio driver support; enable `web` as well for `web::runtime::Server` |
 | `tls` | HTTPS over `straumr-tls` on any listener given a `tls::Acceptor` |
-| `json`, `form`, `multipart` | Request and response formats for `web` |
+| `json` | Read JSON requests and send JSON replies |
+| `form` | Decode URL-encoded forms and query strings |
+| `multipart` | Read multipart form uploads |
 | `extract` | Typed arguments for the handlers of `web` |
 | `files` | Static files with byte ranges and precompressed variants |
 | `compression` | gzip and zstd responses |

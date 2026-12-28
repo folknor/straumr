@@ -881,10 +881,14 @@ impl Kept {
     /// asked for.
     pub fn told(&self) -> io::Error {
         let error = &*self.0;
-        if let Some(code) = error.raw_os_error() {
+        // A writer repeats this failure on every call. Recreating a raw
+        // Interrupted would keep write_all retrying forever.
+        let kind = lasting(error.kind());
+        if kind == error.kind()
+            && let Some(code) = error.raw_os_error()
+        {
             return io::Error::from_raw_os_error(code);
         }
-        let kind = lasting(error.kind());
         if let Some(payload) = error.get_ref().and_then(|payload| copied(payload)) {
             return io::Error::new(kind, payload);
         }

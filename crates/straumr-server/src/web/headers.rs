@@ -80,6 +80,7 @@ pub fn cookie<'a>(h: &RequestHead<'a>, key: &str) -> Option<&'a str> {
     matches.next().is_none().then_some(value)
 }
 /// Host-only HttpOnly session cookie. Use secure on HTTPS, including behind a proxy.
+/// Names beginning with `__Host-`, `__Secure-` or `__Http-` require secure.
 pub fn session(name: &str, value: &str, secure: bool, max_age: Option<u64>) -> io::Result<String> {
     // Browsers know these prefixes in any case, and drop the cookie.
     let prefixed = |prefix: &str| {
@@ -88,7 +89,7 @@ pub fn session(name: &str, value: &str, secure: bool, max_age: Option<u64>) -> i
     };
     if !is_token(name.as_bytes())
         || !cookie_value(value)
-        || (!secure && (prefixed("__Host-") || prefixed("__Secure-")))
+        || (!secure && (prefixed("__Host-") || prefixed("__Secure-") || prefixed("__Http-")))
     {
         return Err(invalid());
     }
@@ -106,6 +107,17 @@ pub fn session(name: &str, value: &str, secure: bool, max_age: Option<u64>) -> i
 mod tests {
     use super::*;
     use crate::{ServerConn, ServerEvent};
+
+    #[test]
+    fn http_prefixed_session_cookies_require_secure() {
+        for name in ["__Http-id", "__hTtP-id", "__Host-Http-id"] {
+            assert!(session(name, "v", false, None).is_err());
+            let cookie = session(name, "v", true, None).unwrap();
+            assert!(cookie.contains("; HttpOnly"));
+            assert!(cookie.contains("; Secure"));
+        }
+        assert!(session("__HttpOnly-id", "v", false, None).is_ok());
+    }
 
     #[test]
     fn basic_credentials_are_read_in_their_one_form() {

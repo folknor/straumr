@@ -325,6 +325,29 @@ fn the_error_of_the_last_listener_is_that_of_the_server() {
 }
 
 #[test]
+fn the_clock_can_start_or_end_the_drain_during_a_budget_check() {
+    let clock = HandClock::new();
+    let (server, mut door) = server(clock.handle(), 1, (1, 0));
+    let _first = door.accepted(0, Ok(("first", PEER))).unwrap();
+    let hall = &server.hall;
+    let now = clock.time();
+    let draining = hall.check(|| {
+        hall.shutdown();
+        now
+    });
+    assert_eq!(draining, Ok((now, Deadline::at(now + STEP * 5))));
+    let aborted = hall.check(|| {
+        hall.abort();
+        now
+    });
+    assert_eq!(aborted, Err(Cancelled::Forced));
+    assert_eq!(
+        hall.check(|| panic!("already over")),
+        Err(Cancelled::Forced)
+    );
+}
+
+#[test]
 fn nobody_gets_a_place_after_a_stop() {
     let (server, mut door) = server(HandClock::new().handle(), 1, (1, 1));
     server.hall.shutdown();

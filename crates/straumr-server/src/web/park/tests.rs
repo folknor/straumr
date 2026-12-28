@@ -626,6 +626,23 @@ fn the_poller_never_calls_the_clock_under_its_table_lock() {
         .expect("it waits for itself");
 }
 
+/// A failed clock leaves one batch behind. Even a socket that is ready
+/// again must not be added to it before the clock recovers.
+#[test]
+fn a_repeated_clock_panic_does_not_grow_the_saved_batch() {
+    let poller = Poller::idle(Threads::default(), Duration::from_millis(1)).unwrap();
+    let clock = AskedClock::new(|| panic!("test clock panic")).handle();
+    let (_peer, socket) = pair();
+    poller.park(7, socket, Interest::Room, Times::default(), Box::new(drop));
+    let mut keys = vec![7];
+    let mut waits = Failing::default();
+    for _ in 0..3 {
+        contain(|| poller.watch(&clock, &mut keys, &mut waits));
+        assert_eq!(keys, [7]);
+    }
+    poller.forget(7);
+}
+
 /// The system names a socket once, and that is not lost with the panic.
 #[test]
 fn a_clock_that_panics_costs_a_pause_and_nobody_the_poller() {

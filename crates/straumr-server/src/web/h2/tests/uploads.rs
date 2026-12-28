@@ -360,3 +360,44 @@ fn h2_an_adaptive_window_grows_with_an_upload() {
         assert_eq!(client.stream_send_window(stream), window - 50_000);
     }
 }
+
+/// Run the other side of the race synchronously when the upload fails, after
+/// EndReply has decided whether to leave the handler running.
+#[test]
+fn a_disconnect_decides_the_reply_before_waking_the_handler() {
+    struct Handler {
+        mail: Arc<Mail>,
+        woke: AtomicUsize,
+    }
+    impl std::task::Wake for Handler {
+        fn wake(self: Arc<Self>) {
+            let over = self.mail.is_over();
+            self.woke.store(if over { 1 } else { 2 }, Ordering::Relaxed);
+        }
+    }
+    let app = App::default();
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    for started in [false, true] {
+        let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
+        let mut link = crate::web::drive::memory_link();
+        let mut client = ClientConn::new(crate::h2::conn::Config::default());
+        client.send_request(&parts(Method::POST), false).unwrap();
+        conn.input = client.output().to_vec().into();
+        digest(&mut conn, &mut link);
+        let stream = conn.streams.values_mut().next().unwrap();
+        let handler = Arc::new(Handler {
+            mail: Arc::clone(&stream.mail),
+            woke: AtomicUsize::new(0),
+        });
+        let waker = Waker::from(Arc::clone(&handler));
+        stream.mail.state.listen(&Context::from_waker(&waker));
+        if started {
+            assert!(stream.mail.begin_reply());
+        }
+        let lost = BodyError::Io(Arc::new(io::ErrorKind::ConnectionReset.into()));
+        stream.abandon(&lost, OnDisconnect::EndReply, None);
+        assert_eq!(handler.woke.load(Ordering::Relaxed), 1);
+        assert_eq!(stream.work.is_none(), started);
+        assert!(!stream.mail.begin_reply());
+    }
+}

@@ -337,3 +337,26 @@ fn h2_what_was_read_comes_before_a_failed_write() {
         assert!(matches!(over, Poll::Ready(Over { result: Ok(()), .. })));
     }
 }
+
+#[test]
+fn h2_a_truncated_upload_leaves_no_open_stream_after_the_reply() {
+    let app = App::default();
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
+    let mut link = crate::web::drive::memory_link();
+    let mut client = ClientConn::new(crate::h2::conn::Config::default());
+    client.send_request(&parts(Method::POST), false).unwrap();
+    conn.input = client.output().to_vec().into();
+    digest(&mut conn, &mut link);
+    let mail = Arc::clone(&conn.streams.values().next().unwrap().mail);
+    conn.end_of_input();
+    assert!(matches!(
+        mail.state.failure(),
+        Some(BodyError::Malformed(PeerError::UnexpectedEof))
+    ));
+    answer(&mut conn, &mut link, &[]);
+    assert!(conn.owed > 0 && !conn.reply_pending());
+    assert_eq!(conn.engine.open_streams(), 0);
+    let gone = Failed::wire(io::ErrorKind::BrokenPipe.into());
+    assert!(conn.cut_off(&mut link, gone).result.is_ok());
+}

@@ -502,16 +502,17 @@ impl Stream<'_> {
     /// work goes on, it can still read an upload that has come in whole, unless
     /// more than `room` is left of that.
     fn abandon(&mut self, lost: &BodyError, policy: OnDisconnect, room: Option<usize>) {
+        self.mail.state.end(lost);
+        let phase = self.mail.disconnect();
         let ends = match policy {
             OnDisconnect::Ignore => false,
-            OnDisconnect::EndReply => self.mail.phase() == Phase::Response,
+            OnDisconnect::EndReply => phase == Phase::Response,
             OnDisconnect::EndRequest => true,
         };
         // Also if the work is let go on. It can end before synchronous code does
         // that it has called.
         self.cut |= self.work.is_some();
         if self.complete && !ends && self.work.is_some() {
-            self.mail.state.end(lost);
             self.whose.upload_over();
             self.close();
             self.mail.leave(room, lost);
@@ -1228,7 +1229,7 @@ impl<'a> Conn<'a> {
         stream.mail.state.close();
         // Or what still comes would be kept while the answer waits for a window.
         stream.mail.let_go();
-        stream.mail.set_phase(Phase::Response);
+        let _started = stream.mail.begin_reply();
         let response = self.cfg.exchange.head_errors.refusal(error);
         let mut response = self.app.decorate(response.into()).response;
         let date = self.cfg.transport.clocks.date();
@@ -1290,8 +1291,10 @@ impl<'a> Conn<'a> {
             };
             return self.finish(result);
         }
-        for stream in self.streams.values_mut() {
-            if stream.open && !std::mem::replace(&mut stream.complete, true) {
+        // EOF is not END_STREAM. The engine still has the upload open,
+        // so the reply must finish it with the usual NO_ERROR reset.
+        for stream in self.streams.values() {
+            if stream.open && !stream.complete {
                 let cut = BodyError::Malformed(PeerError::UnexpectedEof);
                 let _told = stream.mail.state.fail(cut);
                 stream.mail.stir();

@@ -385,6 +385,51 @@ async fn web_driver_expiry_inside_a_handler_prevents_output() {
 }
 
 #[tokio::test]
+async fn a_connection_that_expires_in_a_source_poll_is_neither_silent_nor_disconnected() {
+    use crate::{BodyLimit, FailureCause, FinalStatus, Method, Response, web::Reply};
+
+    struct Late(bool);
+    impl futures_lite::AsyncRead for Late {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            hand::pass(Duration::from_secs(1));
+            if self.0 {
+                Poll::Ready(Ok(0))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    for ready in [true, false] {
+        let mut cfg = Config {
+            on_disconnect: OnDisconnect::EndReply,
+            silence: Duration::from_secs(1),
+            ..Config::default()
+        };
+        cfg.transport.clocks = hand::clocks();
+        cfg.transport.connection_timeout = cfg.silence;
+        let mut app = App::default();
+        app.route(Method::GET, "/", BodyLimit(0), move |_| async move {
+            Reply::stream(Response::new(FinalStatus::OK), None, Late(ready))
+        });
+        // A look behind the request would find EOF.
+        let stream = tokio::io::join(&b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"[..], tokio::io::sink());
+        let info = ContextInfo::default();
+        let served = serve_connection(stream, &app, cfg, info, Default::default());
+        let failed = served.await.err().unwrap();
+        assert_eq!(failed.phase, Phase::Connection);
+        assert_eq!(
+            failed.cause,
+            FailureCause::Cancelled(Cancelled::ConnectionDeadline)
+        );
+    }
+}
+
+#[tokio::test]
 async fn web_driver_expiry_while_pending_prevents_another_poll() {
     let end = Deadline::after(hand::now(), Duration::from_secs(1));
     let task = async {

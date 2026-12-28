@@ -81,6 +81,8 @@ pub enum IdentityField {
     /// The certificate at this place in the chain. The leaf is at zero, also
     /// where there is none.
     Certificate(usize),
+    /// The chain as a whole exceeds the message limit.
+    CertificateChain,
     PrivateKey,
     /// Each can be read, but the key is not that of the leaf.
     LeafAndKey,
@@ -109,6 +111,9 @@ impl std::fmt::Display for IdentityError {
         match self.field {
             IdentityField::Certificate(index) => {
                 write!(f, "the certificate at index {index} cannot be used")
+            }
+            IdentityField::CertificateChain => {
+                f.write_str("the certificate chain is too large for a TLS message")
             }
             IdentityField::PrivateKey => f.write_str("the private key cannot be used"),
             IdentityField::LeafAndKey => {
@@ -204,17 +209,11 @@ impl Identity {
                 return Err(identity_input(IdentityField::PrivateKey, error));
             }
         };
-        let empty = chain.iter().position(Vec::is_empty);
-        let largest = (0..chain.len()).max_by_key(|&index| chain[index].len());
         let identity = tls::Identity::new(chain, key).map_err(|error| {
             let field = match error {
                 tls::ConfigError::IdentityKeyMismatch => IdentityField::LeafAndKey,
-                tls::ConfigError::IdentityChainEmpty => {
-                    IdentityField::Certificate(empty.unwrap_or(0))
-                }
-                tls::ConfigError::IdentityChainTooLarge => {
-                    IdentityField::Certificate(largest.unwrap_or(0))
-                }
+                tls::ConfigError::IdentityChainEmpty => IdentityField::Certificate(0),
+                tls::ConfigError::IdentityChainTooLarge => IdentityField::CertificateChain,
                 tls::ConfigError::IdentityCertificate { index, .. }
                 | tls::ConfigError::IdentityWeakSignature { index } => {
                     IdentityField::Certificate(index)
@@ -712,6 +711,23 @@ mod tests {
                 assert_eq!(error.source().unwrap().downcast_ref(), Some(&expected));
             }
         }
+    }
+
+    #[test]
+    fn a_chain_too_large_for_one_message_has_no_faulty_index() {
+        let validity = straumr_test_tls::validity();
+        let (leaf, key) = Certificate::loopback_server(&validity, &["localhost"]).unwrap();
+        let der = leaf.to_der();
+        let key = key.to_pkcs8_der();
+        Identity::from_der(vec![der.to_vec()], &key).unwrap();
+        let chain = vec![der.to_vec(); (1 << 24) / der.len() + 1];
+        let error = Identity::from_der(chain, &key).err().unwrap();
+        let error = IdentityError::of(&error).unwrap();
+        assert_eq!(error.field(), IdentityField::CertificateChain);
+        assert_eq!(
+            error.source().unwrap().downcast_ref(),
+            Some(&tls::ConfigError::IdentityChainTooLarge)
+        );
     }
 
     fn config_error(error: &io::Error) -> Option<&tls::ConfigError> {

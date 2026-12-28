@@ -39,8 +39,12 @@ impl Meta<'_> {
         use straumr_http_core::HttpDate;
         let m = self
             .modified
+            // Use the same date for the field and preconditions even if
+            // the publisher's clock runs ahead (RFC 9110 section 8.8.2.1).
+            .map(|t| t.min(now.unwrap_or(t)))
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs());
+            .map(|d| d.as_secs())
+            .filter(|&s| s <= HttpDate::MAX_SECONDS);
         let modified = m.map(HttpDate::from_unix_seconds);
         let response = |code| {
             let mut r = Response::new(code)
@@ -417,7 +421,8 @@ mod disk {
         /// short ones, such as `REPORT~1.PDF`.
         ///
         /// `now` is the wall time of the driver, `req.info.clocks.time()`, as for
-        /// [`conditional::plan`].
+        /// [`conditional::plan`]. It also bounds the Last-Modified date when
+        /// the file's timestamp is ahead of that clock.
         pub fn serve(
             &self,
             h: &RequestHead<'_>,
@@ -500,13 +505,9 @@ mod disk {
             let (modified, tag) = match self.revision {
                 Some(revision) => (None, format!("W/\"{coding}-{revision:016x}\"")),
                 None => {
-                    let modified = meta.modified().ok().filter(|t| {
-                        t.duration_since(UNIX_EPOCH)
-                            .is_ok_and(|d| d.as_secs() <= straumr_http_core::HttpDate::MAX_SECONDS)
-                    });
                     // These validators describe a local filesystem. The
                     // release policy uses the publication revision instead.
-                    (modified, local_tag(&meta, coding))
+                    (meta.modified().ok(), local_tag(&meta, coding))
                 }
             };
             let (r, span) = Meta {

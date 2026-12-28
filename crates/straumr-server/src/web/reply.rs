@@ -501,6 +501,10 @@ impl Reply {
     pub(super) fn take_trailers(&mut self) -> Option<Pending> {
         self.beside.as_mut()?.trailers.take()
     }
+    #[cfg(feature = "compression")]
+    pub(super) fn has_trailers(&self) -> bool {
+        self.beside.as_ref().is_some_and(|b| b.trailers.is_some())
+    }
     /// The last thing before it is sent in answer to a request with this
     /// method. [`Response::new`] tells `HEAD` no length that was not declared,
     /// and neither does a layer that has filtered such a response.
@@ -752,9 +756,13 @@ impl Reply {
         self
     }
     /// Send this buffered response in its place. What is known of the request, its
-    /// trouble and the values, stays.
+    /// trouble and the values, stays. So does a request to close the connection.
     pub(super) fn replace(&mut self, response: Response) {
-        self.response = response;
+        self.response = if self.response.closes() {
+            response.close()
+        } else {
+            response
+        };
         self.body = ReplyBody::Buffered;
         if let Some(beside) = &mut self.beside {
             beside.trailers = None;

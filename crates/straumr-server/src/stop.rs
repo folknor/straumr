@@ -138,13 +138,14 @@ impl StopSource {
     /// Stop, for good. This wakes whoever waits, on this thread and before it returns. Others
     /// can see the stop before that is done, and a second call does not wait for the first.
     pub fn stop(&self) {
-        self.mark();
-        self.notify();
+        if self.mark() {
+            self.notify();
+        }
     }
-    /// The stop is there from here on, and nobody has been told. This runs no code of anybody
-    /// else's, so it can be called under a lock.
-    pub(crate) fn mark(&self) {
-        self.0.0.state.store(STOPPED, Ordering::Release);
+    /// Whether this caller was the first to mark the stop. This runs no code
+    /// of anybody else's, so it can be called under a lock.
+    pub(crate) fn mark(&self) -> bool {
+        self.0.0.state.swap(STOPPED, Ordering::AcqRel) == LIVE
     }
     pub(crate) fn is_marked(&self) -> bool {
         self.0.0.state() == STOPPED
@@ -332,6 +333,22 @@ mod tests {
     }
     fn waiting(source: &StopSource) -> usize {
         source.0.0.line.lock().waiting.len()
+    }
+
+    #[test]
+    fn a_second_stop_leaves_the_wakes_to_the_first() {
+        let source = StopSource::new();
+        let task = task(&source, |_| {});
+        let mut stopped = source.token().stopped();
+        assert!(!poll(&mut stopped, &Arc::clone(&task).into()));
+        // Pause the first caller after publishing the stop, before taking the line.
+        source.mark();
+        assert!(source.token().stopping());
+        source.clone().stop();
+        assert_eq!(task.woken.load(Ordering::SeqCst), 0);
+        source.notify();
+        assert_eq!(task.woken.load(Ordering::SeqCst), 1);
+        assert!(poll(&mut stopped, Waker::noop()));
     }
 
     #[test]

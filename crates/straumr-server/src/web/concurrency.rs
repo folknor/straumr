@@ -14,12 +14,12 @@ use std::{
     io,
     pin::Pin,
     sync::Arc,
-    task::{Context, Poll, Waker},
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 use straumr_base::{
     RankedGuard, Signal,
-    panics::{let_go, wake_all, waker_of},
+    panics::{CallerWaker, wake_all},
 };
 
 /// So many at once, and the others wait or are turned away. A clone is the same
@@ -85,7 +85,7 @@ struct Line {
 }
 struct Waiter {
     end: Deadline,
-    waker: Waker,
+    waker: CallerWaker,
 }
 enum Outcome {
     Granted,
@@ -101,7 +101,7 @@ impl Line {
     /// and does not know yet, who waits and whose upload is under way have to add up, so a count
     /// beside the lock could not give a place away. A request that finds one takes the lock
     /// twice, and all that a limit costs it is less than a fiftieth of the request.
-    fn expire(&mut self, wakes: &mut Vec<Waker>) -> Option<Instant> {
+    fn expire(&mut self, wakes: &mut Vec<CallerWaker>) -> Option<Instant> {
         if self.waiting.is_empty() {
             return None;
         }
@@ -117,7 +117,7 @@ impl Line {
         Some(now)
     }
     /// A place is given back, and goes to the first who waits.
-    fn release(&mut self, wakes: &mut Vec<Waker>) {
+    fn release(&mut self, wakes: &mut Vec<CallerWaker>) {
         self.expire(wakes);
         if let Some((id, waiter)) = self.waiting.pop_first() {
             self.settled.insert(id, Outcome::Granted);
@@ -140,7 +140,7 @@ impl Shared {
         self.line.lock()
     }
     /// Unlock the line and wake whom that concerns.
-    fn tell(&self, line: RankedGuard<'_, Line>, wakes: Vec<Waker>) {
+    fn tell(&self, line: RankedGuard<'_, Line>, wakes: Vec<CallerWaker>) {
         if line.kept && line.waiting.is_empty() {
             self.empty.notify_one();
         }
@@ -356,7 +356,7 @@ impl Future for Turn<'_> {
     type Output = Result<Held, NoPlace>;
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // The line is not locked while a waker is cloned or dropped.
-        let mut waker = waker_of(cx);
+        let mut waker = CallerWaker::new(cx.waker());
         let limit = self.limit;
         let shared = &limit.0;
         // Reserving may start a system thread. Recheck admission and the
@@ -454,7 +454,7 @@ impl Drop for Turn<'_> {
             line.release(&mut wakes);
         }
         shared.tell(line, wakes);
-        let_go(waiter);
+        drop(waiter);
     }
 }
 
@@ -525,7 +525,7 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
             mpsc,
         },
-        task::Wake,
+        task::{Wake, Waker},
         thread,
     };
 
@@ -807,6 +807,39 @@ mod tests {
         threads.set_barren(false);
         let turn = join(&limit, &Arc::default());
         drop((place, turn));
+        assert_eq!(counts(&limit), (0, 0, 0));
+    }
+
+    #[test]
+    fn replacing_or_cancelling_a_wait_contains_the_old_wakers_drop() {
+        struct BadDrop;
+        #[expect(clippy::manual_noop_waker, reason = "it is there for its drop")]
+        impl Wake for BadDrop {
+            fn wake(self: Arc<Self>) {}
+        }
+        impl Drop for BadDrop {
+            fn drop(&mut self) {
+                panic!("test waker drop");
+            }
+        }
+
+        let limit = Concurrency::with_queue(1, 1, Duration::MAX);
+        let place = limit.acquire_blocking().unwrap();
+        for replace in [false, true] {
+            let mut turn = Box::pin(limit.acquire());
+            {
+                let waker = Waker::from(Arc::new(BadDrop));
+                let mut cx = Context::from_waker(&waker);
+                assert!(turn.as_mut().poll(&mut cx).is_pending());
+            }
+            if replace {
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(turn.as_mut().poll(&mut cx).is_pending());
+            }
+            drop(turn);
+            assert_eq!(counts(&limit), (1, 0, 0));
+        }
+        drop(place);
         assert_eq!(counts(&limit), (0, 0, 0));
     }
 

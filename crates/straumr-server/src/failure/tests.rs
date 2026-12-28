@@ -287,6 +287,23 @@ fn both_sides(error: io::Error) -> [io::Error; 2] {
     [told, kept.into_error()]
 }
 
+#[cfg(all(feature = "web", any(unix, windows)))]
+#[test]
+fn a_latched_os_error_never_asks_the_writer_to_retry() {
+    #[cfg(unix)]
+    let codes =
+        [rustix::io::Errno::INTR, rustix::io::Errno::AGAIN].map(rustix::io::Errno::raw_os_error);
+    #[cfg(windows)]
+    let codes = [10035];
+    for code in codes {
+        let error = io::Error::from_raw_os_error(code);
+        for side in both_sides(error) {
+            assert_eq!(side.kind(), io::ErrorKind::Other);
+            assert_eq!(unshared(&side).raw_os_error(), Some(code));
+        }
+    }
+}
+
 #[cfg(feature = "web")]
 #[test]
 fn what_is_copied_is_the_payload_on_both_sides() {

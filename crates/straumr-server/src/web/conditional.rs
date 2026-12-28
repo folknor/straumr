@@ -143,10 +143,13 @@ fn number(s: &str) -> Option<u64> {
 }
 fn range(value: &str, len: u64) -> Option<Result<ByteRange, ()>> {
     let (unit, span) = value.split_once('=')?;
-    if !unit.eq_ignore_ascii_case("bytes") || span.contains(',') {
+    if !unit.eq_ignore_ascii_case("bytes") {
         return None;
     }
-    let (a, b) = span.trim_ascii().split_once('-')?;
+    // A range-set is a list. Empty members at either end do not turn
+    // one range into several (RFC 9110 sections 14.1 and 5.6.1.2).
+    let span = span.trim_matches([',', ' ', '\t']);
+    let (a, b) = span.split_once('-')?;
     let last = len.saturating_sub(1);
     let (start, end) = if a.is_empty() {
         (len.saturating_sub(number(b)?), last)
