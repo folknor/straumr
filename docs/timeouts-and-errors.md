@@ -192,7 +192,7 @@ These are the sizes and counts.
 | `web::multipart::Limits::header` | 8 KiB | The headers of one part. |
 | `web::multipart::Limits::part` | 50 MiB | One part. |
 | `web::multipart::Limits::total` | 52 MiB | The whole form as it is sent. The `BodyLimit` of the route holds as well. |
-| `web::Compression::min_length` | 256 B | Shorter bodies of a known length are not compressed. |
+| `web::Compression::min_length` | 256 B | Shorter bodies of a known length are not compressed. Of the others a buffered one of up to 16 KiB is sent as it is if it gets no shorter. |
 | `stub::DEFAULT_RETAINED_CALLS` | 64 | Calls that a stub keeps to be looked at. |
 
 ### `straumr-tls`

@@ -298,31 +298,241 @@ fn reject_bombs_before_admission() {
 #[test]
 fn http10_compression_ends_at_close() {
     let mut app = App::default();
-    app.route(
-        straumr_server::Method::GET,
-        "/",
-        BodyLimit(0),
-        |req| async move {
-            Reply::from(Response::text(
-                straumr_server::FinalStatus::OK,
-                &"payload".repeat(40),
-            ))
-            .compress(&req.head.view())
-        },
-    );
-    let out = block_on(app.exchange(
-        b"GET / HTTP/1.0\r\nAccept-Encoding: gzip\r\n\r\n",
-        Config::default(),
-    ))
-    .unwrap();
-    let end = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-    let head = std::str::from_utf8(&out[..end]).unwrap();
-    assert!(head.starts_with("HTTP/1.1 200"));
-    assert!(head.contains("content-encoding: gzip") && head.contains("connection: close"));
-    assert!(!head.contains("transfer-encoding:") && !head.contains("content-length:"));
-    let body = &out[end + 4..];
-    assert!(body.starts_with(&[31, 139, 8]));
-    assert!(body.ends_with(&280u32.to_le_bytes()));
+    for (path, streamed) in [("/stream", true), ("/text", false)] {
+        app.route(
+            straumr_server::Method::GET,
+            path,
+            BodyLimit(0),
+            move |req| async move {
+                let (ok, text) = (
+                    Response::new(straumr_server::FinalStatus::OK),
+                    "payload".repeat(40),
+                );
+                let reply = if streamed {
+                    Reply::stream(ok, None, futures_lite::io::Cursor::new(text))
+                } else {
+                    ok.body(text).into()
+                };
+                reply.compress(&req.head.view())
+            },
+        );
+        let wire = format!(
+            "GET {path} HTTP/1.0\r\nConnection: keep-alive\r\nAccept-Encoding: gzip\r\n\r\n"
+        );
+        let out = block_on(app.exchange(wire.as_bytes(), Config::default())).unwrap();
+        let end = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = std::str::from_utf8(&out[..end]).unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"));
+        assert!(head.contains("content-encoding: gzip"));
+        assert_eq!(head.contains("connection: close"), streamed, "{head}");
+        assert!(!head.contains("transfer-encoding:"));
+        let body = &out[end + 4..];
+        let length = format!("content-length: {}", body.len());
+        assert_eq!(head.contains(&length), !streamed, "{head}");
+        assert_eq!(head.contains("content-length:"), !streamed, "{head}");
+        assert!(body.starts_with(&[31, 139, 8]));
+        assert!(body.ends_with(&280u32.to_le_bytes()));
+    }
+}
+
+/// Bytes without any repetition to speak of.
+#[cfg(feature = "compression")]
+fn noise(len: usize) -> Vec<u8> {
+    let mut x = 0x2545_F491_u32;
+    std::iter::repeat_with(|| {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        x.to_le_bytes()[1]
+    })
+    .take(len)
+    .collect()
+}
+
+/// A small body that is there is encoded before the head, so the head tells its length, and
+/// one that would get no shorter goes out as it is.
+#[cfg(feature = "compression")]
+#[test]
+fn a_small_body_is_compressed_ahead_of_its_head() {
+    use straumr_server::{BLOCK, FinalStatus, Method, web::Compression};
+    let ok = || Response::new(FinalStatus::OK);
+    let text = |n: usize| b"{\"lat\":55.12,\"lon\":12.76},".repeat(n)[..n].to_vec();
+    for coding in ["gzip", "zstd"] {
+        for (body, accepts, coded, whole) in [
+            (text(256), "", true, true),
+            (text(BLOCK), "", true, true),
+            (text(BLOCK + 1), "", true, false),
+            (noise(256), "", false, true),
+            (noise(BLOCK), "", false, true),
+            (noise(BLOCK), ", identity;q=0", true, true),
+            // It is not looked at ahead of its turn.
+            (noise(BLOCK + 1), "", true, false),
+        ] {
+            let mut app = App::default();
+            app.compress(Compression::default());
+            let sent = body.clone();
+            app.route(Method::GET, "/", BodyLimit(0), move |_| {
+                let reply = Reply::from(ok().body(sent.clone())).header("etc", "1");
+                async { reply }
+            });
+            let ask = |method: &str| {
+                let wire = format!(
+                    "{method} / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: {coding}{accepts}\r\n\r\n"
+                );
+                let mut out = block_on(app.exchange(wire.as_bytes(), Config::default())).unwrap();
+                let end = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                let body = out.split_off(end);
+                let head = String::from_utf8(out).unwrap();
+                let fields: Vec<_> = head
+                    .lines()
+                    .filter(|line| !line.starts_with("date:"))
+                    .map(str::to_owned)
+                    .collect();
+                (fields, body)
+            };
+            let what = format!("{coding}{accepts}, {} bytes", body.len());
+            let (head, got) = ask("GET");
+            let has = |field: &str| head.iter().any(|line| line == field);
+            assert!(has("etc: 1") && has("vary: Accept-Encoding"), "{what}");
+            assert_eq!(has(&format!("content-encoding: {coding}")), coded, "{what}");
+            let length = has(&format!("content-length: {}", got.len()));
+            assert_eq!((length, has("transfer-encoding: chunked")), (whole, !whole));
+            assert_eq!(got == body, !coded, "{what}");
+            assert_eq!(ask("HEAD"), (head, Vec::new()), "{what}");
+        }
+    }
+}
+
+/// What a decoder makes of the bytes there are, which may not be all. That is at most so much.
+#[cfg(feature = "compression")]
+fn gunzip(packed: &[u8], most: usize) -> Vec<u8> {
+    let mut plain = vec![0; most];
+    let mut dec = zlib_rs::Inflate::new(true, 31);
+    dec.decompress(packed, &mut plain, zlib_rs::InflateFlush::SyncFlush)
+        .unwrap();
+    plain.truncate(usize::try_from(dec.total_out()).unwrap());
+    plain
+}
+/// Whether that is `whole`. Without a decoder nobody can tell, and it is.
+#[cfg(feature = "compression")]
+fn decodes(coding: &str, packed: &[u8], whole: &[u8]) -> bool {
+    use std::{io::Write, process::Stdio};
+    if coding == "gzip" {
+        return gunzip(packed, whole.len() + 1) == whole;
+    }
+    let Some(peer) = straumr_test_support::test_peer("zstd") else {
+        return true;
+    };
+    let mut child = peer
+        .command()
+        .arg("-dc")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(packed).unwrap();
+    // It fails over what is missing, after all that it could decode.
+    child.wait_with_output().unwrap().stdout == whole
+}
+
+/// Whatever has been given is with the client while the source waits for it to say so.
+#[cfg(feature = "compression")]
+#[test]
+fn a_compressed_stream_holds_nothing_back_while_its_source_waits() {
+    use futures_lite::future::poll_once;
+    use std::sync::{Mutex, mpsc};
+    use straumr_server::{BLOCK, FinalStatus};
+    use straumr_test_support::patience;
+    /// Gives a piece, and the next once somebody has seen it.
+    struct Turns(mpsc::Receiver<()>, usize, Vec<u8>);
+    impl std::io::Read for Turns {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.1 > 0 {
+                self.0
+                    .recv_timeout(patience())
+                    .map_err(|_| std::io::Error::other("nobody saw it"))?;
+            }
+            self.1 += 1;
+            if self.1 == 4 {
+                return Ok(0);
+            }
+            buf[..self.2.len()].copy_from_slice(&self.2);
+            Ok(self.2.len())
+        }
+    }
+    let ok = || Response::new(FinalStatus::OK);
+    for coding in ["gzip", "zstd"] {
+        for kind in ["reader", "writer", "stream"] {
+            for piece in [noise(5), noise(BLOCK)] {
+                let what = format!("{coding}, {kind}, {}", piece.len());
+                let (seen, turn) = mpsc::channel();
+                let mut turns = Turns(turn, 0, piece.clone());
+                let reply = match kind {
+                    "reader" => Reply::reader(ok(), None, turns),
+                    "writer" => Reply::writer(ok(), None, move |out| {
+                        let mut block = vec![0; BLOCK];
+                        loop {
+                            let n = std::io::Read::read(&mut turns, &mut block)?;
+                            if n == 0 {
+                                return Ok(());
+                            }
+                            out.write_all(&block[..n])?;
+                            out.flush()?;
+                        }
+                    }),
+                    _ => {
+                        let (turn, piece) = (Mutex::new(turns.0), piece.clone());
+                        let mut given = 0;
+                        let pieces = futures_lite::stream::poll_fn(move |_| {
+                            if given > 0 && turn.lock().unwrap().try_recv().is_err() {
+                                return std::task::Poll::Pending;
+                            }
+                            given += 1;
+                            let piece = (given < 4).then(|| Ok(piece.clone()));
+                            std::task::Poll::Ready(piece)
+                        });
+                        Reply::chunks(ok(), None, pieces)
+                    }
+                };
+                let h = head(&format!("Accept-Encoding: {coding}\r\n"));
+                let mut reader = reply.compress(&h.view()).into_reader().unwrap();
+                let (mut packed, mut block) = (Vec::new(), vec![0; BLOCK]);
+                let mut whole = Vec::new();
+                for _ in 0..3 {
+                    whole.extend_from_slice(&piece);
+                    while let Some(n) = block_on(poll_once(reader.read(&mut block))) {
+                        packed.extend_from_slice(&block[..n.unwrap()]);
+                    }
+                    // On a worker the rest of it may still be on its way.
+                    while kind != "stream" && !decodes(coding, &packed, &whole) {
+                        let n = block_on(reader.read(&mut block)).unwrap();
+                        assert!(n > 0, "{what}");
+                        packed.extend_from_slice(&block[..n]);
+                    }
+                    assert!(decodes(coding, &packed, &whole), "{what}");
+                    seen.send(()).unwrap();
+                }
+                block_on(reader.read_to_end(&mut packed)).unwrap();
+                assert!(decodes(coding, &packed, &whole), "{what}");
+            }
+        }
+    }
+}
+
+/// A source that always has a little more never pauses, and is not kept waiting for a block.
+#[cfg(feature = "compression")]
+#[test]
+fn a_trickle_that_never_pauses_comes_out() {
+    let endless = futures_lite::stream::repeat_with(|| Ok("x"));
+    let ok = Response::new(straumr_server::FinalStatus::OK);
+    let h = head("Accept-Encoding: gzip\r\n");
+    let reply = Reply::chunks(ok, None, endless).compress(&h.view());
+    let mut reader = reply.into_reader().unwrap();
+    let mut block = [0; 1024];
+    let n = block_on(reader.read(&mut block)).unwrap();
+    let plain = gunzip(&block[..n], 1 << 16);
+    assert!((1..=1024).contains(&plain.len()), "{}", plain.len());
 }
 
 #[cfg(all(feature = "files", feature = "compression"))]

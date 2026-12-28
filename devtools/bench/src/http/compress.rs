@@ -13,7 +13,8 @@
 //!
 //! Setup keeps the first reply. Every later one has to have the coding and the bytes
 //! of that: a reused encoder gives the same ones. One that is not compressed has to
-//! be the body.
+//! be the body. That goes for a buffered body of up to 16 KiB as well that would get no
+//! shorter, which is for the web layer to find out.
 
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixture};
 use std::io::{self, Write};
@@ -92,11 +93,13 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     };
     let options = Compression::default();
     let known = source == "buffered";
-    let expected = if kind == "png" || (known && (body.len() as u64) < options.min_length) {
+    let mut expected = if kind == "png" || (known && (body.len() as u64) < options.min_length) {
         "identity"
     } else {
         &coding
     };
+    // It is encoded ahead of its head, and sent as it is if that does not pay.
+    let may_stay = known && body.len() <= straumr_server::BLOCK;
     let mut app = App::default();
     app.compress(options);
     let from = source.clone();
@@ -114,7 +117,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             _ => head.body(body).into(),
         }
     });
-    let ask = || -> Result<Reply, Failure> {
+    let ask = |expected: Option<&str>| -> Result<Reply, Failure> {
         let request = Request::build(Method::GET, "/")
             .header("host", "localhost")
             .header("accept-encoding", &coding)
@@ -122,14 +125,22 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             .map_err(|e| format!("building a request: {e}"))?;
         let reply = app.call_blocking(request);
         let got = coding_of(&reply)?;
-        if got != expected {
+        if let Some(expected) = expected
+            && got != expected
+        {
             return Err(format!("a reply is {got}, not {expected}"));
         }
         Ok(reply)
     };
     let mut first = Vec::new();
-    let reply = ask()?;
+    let reply = ask((!may_stay).then_some(expected))?;
     let observed = coding_of(&reply)?.to_owned();
+    if may_stay && observed == "identity" {
+        expected = "identity";
+    }
+    if observed != expected {
+        return Err(format!("a reply is {observed}, not {expected}"));
+    }
     reply
         .write_to(&mut first)
         .map_err(|e| format!("a reply: {e}"))?;
@@ -140,7 +151,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     phases.open_window();
     for _ in 0..requests {
         let mut sink = Same(&first);
-        ask()?
+        ask(Some(expected))?
             .write_to(&mut sink)
             .map_err(|e| format!("a reply: {e}"))?;
         if !sink.0.is_empty() {

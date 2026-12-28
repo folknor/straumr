@@ -11,7 +11,8 @@
 --
 -- The body is a committed fixture of made-up map data (body_bytes long), or the
 -- first --bytes of it. By default a body of known length is compressed from 256
--- bytes on. --type png calls the same bytes image/png, a type that is never
+-- bytes on, if that makes it shorter, as it does with this one. Up to 16 KiB
+-- that happens before the head, which then has a length. --type png calls the same bytes image/png, a type that is never
 -- compressed: that is the cost of the decision alone, and says nothing of images.
 -- --reply stream takes the body from an asynchronous stream of 4 KiB pieces and
 -- writer from a closure. Neither says how long it is, so JSON is compressed

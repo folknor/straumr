@@ -5,8 +5,8 @@
 //! the next one.
 //!
 //! Input is gathered into blocks of [`BLOCK`] bytes, and each is compressed as a
-//! whole once more arrives or the end is known. So the output does not depend on
-//! how the input was cut up, and comes in steps of a block.
+//! whole once more arrives or the end is known, or at a [flush](Deflater::flush). So the
+//! output depends on where the flushes are, and on no other way to cut up the input.
 //!
 //! For each position there is one look into a table for an earlier one with the
 //! same five bytes. Shorter matches hardly pay in what replies are made of, digits
@@ -22,7 +22,7 @@ use super::huffman;
 /// As far back as a match may reach.
 const HISTORY: usize = 32 * 1024;
 /// The most that one stored block can hold.
-const BLOCK: usize = 65_535;
+pub const BLOCK: usize = 65_535;
 const MIN_MATCH: usize = 5;
 const MAX_MATCH: usize = 258;
 const HASH_BITS: u32 = 13;
@@ -117,6 +117,10 @@ struct Seq {
 pub struct Deflater {
     /// What came before the current block, and the block.
     buf: Box<[u8; HISTORY + BLOCK]>,
+    /// Where the current block starts, never less than `HISTORY`. It moves on with each
+    /// block, and everything moves back only once the buffer is full: a short block must
+    /// not cost a copy of the history.
+    start: usize,
     /// Bytes of the current block.
     fill: usize,
     /// Where the history starts.
@@ -171,6 +175,14 @@ struct Freq {
 }
 
 impl Deflater {
+    /// What the buffers take, which is the same for all.
+    pub const RETAINED: usize = HISTORY
+        + BLOCK
+        + size_of::<[u16; 1 << HASH_BITS]>()
+        + (BLOCK / MIN_MATCH + 1) * size_of::<Seq>()
+        + BLOCK
+        + SLACK;
+
     #[expect(
         clippy::unwrap_used,
         reason = "each vector is made as long as its array"
@@ -178,6 +190,7 @@ impl Deflater {
     pub fn new() -> Self {
         Self {
             buf: vec![0; HISTORY + BLOCK].try_into().unwrap(),
+            start: HISTORY,
             fill: 0,
             valid: HISTORY,
             base: 0,
@@ -198,6 +211,7 @@ impl Deflater {
     /// encoder, byte for byte.
     pub fn reset(&mut self) {
         self.taken = 0;
+        self.start = HISTORY;
         self.fill = 0;
         self.valid = HISTORY;
         self.base = 0;
@@ -208,15 +222,32 @@ impl Deflater {
     pub fn push(&mut self, mut data: &[u8], out: &mut Vec<u8>) {
         self.taken = self.taken.wrapping_add(data.len() as u32);
         while !data.is_empty() {
-            if self.fill == BLOCK {
-                self.block(false, out);
+            if self.start + self.fill == self.buf.len() {
+                if self.fill == BLOCK {
+                    self.block(false, out);
+                }
+                self.slide();
             }
-            let n = data.len().min(BLOCK - self.fill);
-            let at = HISTORY + self.fill;
+            let at = self.start + self.fill;
+            let n = data.len().min(self.buf.len() - at);
             self.buf[at..at + n].copy_from_slice(&data[..n]);
             self.fill += n;
             data = &data[n..];
         }
+    }
+    /// Have all that was taken come out, so that a decoder can give it back. This ends the
+    /// block early, and an empty stored one behind it fills the last byte. Without anything
+    /// new it does nothing.
+    pub fn flush(&mut self, out: &mut Vec<u8>) {
+        if self.fill == 0 {
+            return;
+        }
+        self.block(false, out);
+        // Three bits of zero, and the rest of the byte that the last of them is in.
+        let bytes = (self.count + 3).div_ceil(8) as usize;
+        out.extend_from_slice(&self.bits.to_le_bytes()[..bytes]);
+        out.extend_from_slice(&[0, 0, 0xFF, 0xFF]);
+        (self.bits, self.count) = (0, 0);
     }
     pub fn finish(&mut self, out: &mut Vec<u8>) {
         self.block(true, out);
@@ -231,11 +262,18 @@ impl Deflater {
         let freq = self.parse();
         self.write(&freq, last, out);
         if !last {
-            self.buf.copy_within(self.fill..self.fill + HISTORY, 0);
-            self.base = self.base.wrapping_add(self.fill as u16);
-            self.valid = 0;
+            self.start += self.fill;
             self.fill = 0;
         }
+    }
+
+    /// Make room behind the current block, and keep the history before it.
+    fn slide(&mut self) {
+        let by = self.start - HISTORY;
+        self.buf.copy_within(by.., 0);
+        self.start = HISTORY;
+        self.base = self.base.wrapping_add(by as u16);
+        self.valid = self.valid.saturating_sub(by);
     }
 
     /// Split the block into literals and matches.
@@ -247,10 +285,11 @@ impl Deflater {
         };
         let buf = &self.buf[..];
         let head = &mut self.head;
-        let end = HISTORY + self.fill;
+        let end = self.start + self.fill;
         let (base, valid) = (self.base, self.valid);
         self.seqs.clear();
-        let mut s = HISTORY;
+        // It is no less anyway. This tells the compiler, which drops checks for it.
+        let mut s = self.start.max(HISTORY);
         let mut from = s;
         let lits = &mut self.lits[..];
         let mut nlits = 0;
@@ -406,7 +445,7 @@ impl Deflater {
             w.put(u64::from(n) | u64::from(!n) << 16, 32);
             w.flush();
             let end = w.at + self.fill;
-            w.out[w.at..end].copy_from_slice(&self.buf[HISTORY..HISTORY + self.fill]);
+            w.out[w.at..end].copy_from_slice(&self.buf[self.start..self.start + self.fill]);
             w.at = end;
         } else if fixed == best {
             w.put(1, 2);
@@ -604,150 +643,6 @@ impl Rle {
             for _ in 0..left {
                 self.put(v, 0);
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use proptest::prelude::*;
-    use zlib_rs::{Inflate, InflateFlush, Status};
-
-    fn deflate(enc: &mut Deflater, pieces: impl Iterator<Item = impl AsRef<[u8]>>) -> Vec<u8> {
-        enc.reset();
-        let mut out = Vec::new();
-        for piece in pieces {
-            enc.push(piece.as_ref(), &mut out);
-        }
-        enc.finish(&mut out);
-        out
-    }
-    fn inflate(data: &[u8], len: usize) -> Vec<u8> {
-        let mut dec = Inflate::new(false, 15);
-        let mut out = vec![0; len + 1];
-        let status = dec.decompress(data, &mut out, InflateFlush::Finish);
-        assert_eq!(status, Ok(Status::StreamEnd));
-        assert_eq!(dec.total_in(), data.len() as u64, "bytes after the end");
-        out.truncate(usize::try_from(dec.total_out()).unwrap());
-        out
-    }
-    /// What it gives has to come back, and no block may be longer than a stored
-    /// one is.
-    fn check(enc: &mut Deflater, data: &[u8]) -> Vec<u8> {
-        let out = deflate(enc, std::iter::once(data));
-        assert!(inflate(&out, data.len()) == data, "{} bytes", data.len());
-        assert!(out.len() <= data.len() + 5 * (data.len() / BLOCK + 1));
-        assert_eq!(enc.len() as usize, data.len());
-        out
-    }
-    /// Pseudorandom bytes out of the first `symbols`.
-    fn noise(len: usize, symbols: u32) -> Vec<u8> {
-        let mut x = 0x2545_F491_u32;
-        std::iter::repeat_with(|| {
-            x ^= x << 13;
-            x ^= x >> 17;
-            x ^= x << 5;
-            ((x >> 8) % symbols) as u8
-        })
-        .take(len)
-        .collect()
-    }
-
-    #[test]
-    fn every_length_around_a_boundary_comes_back() {
-        let mut enc = Deflater::new();
-        let sources = [noise(200_000, 256), noise(200_000, 3), vec![0; 200_000]];
-        let lengths = (0..600)
-            .chain(BLOCK - 40..BLOCK + 40)
-            .chain(2 * BLOCK - 20..2 * BLOCK + 20);
-        for len in lengths {
-            for source in &sources {
-                check(&mut enc, &source[..len]);
-            }
-        }
-    }
-
-    /// Repetition at a distance, up to the farthest one and past it, for long
-    /// enough that positions wrap. Few positions inside a match are kept, so some
-    /// repetition is only found again after a while.
-    #[test]
-    fn matches_reach_as_far_as_the_format_allows() {
-        let mut enc = Deflater::new();
-        for period in [
-            1, 2, 3, 4, 5, 7, 8, 9, 255, 256, 257, 258, 259, 32_767, 32_768,
-        ] {
-            let data = noise(period, 256).repeat(300_000 / period);
-            let out = check(&mut enc, &data);
-            assert!(
-                out.len() < period + data.len() / 10,
-                "{period}: {}",
-                out.len()
-            );
-        }
-        for period in [32_769, 65_535, 65_536, 65_537] {
-            let data = noise(period, 256).repeat(4);
-            let out = check(&mut enc, &data);
-            assert!(out.len() > data.len() * 9 / 10, "{period}: {}", out.len());
-        }
-    }
-
-    /// Fibonacci frequencies ask for codes longer than the limit.
-    #[test]
-    fn a_skewed_block_keeps_to_the_code_limit() {
-        let (mut a, mut b) = (1, 1);
-        let mut data = Vec::new();
-        for symbol in 0..23 {
-            data.resize(data.len() + a, symbol);
-            (a, b) = (b, a + b);
-        }
-        // In an order without matches to speak of.
-        let n = data.len();
-        let shuffled: Vec<_> = (0..n).map(|i| data[i * 7_919 % n]).collect();
-        check(&mut Deflater::new(), &shuffled);
-    }
-
-    /// Codes made up for the sake of old decoders cost nothing.
-    #[test]
-    fn the_smallest_form_is_chosen() {
-        let data: Vec<_> = (0x90..=0xa5).collect();
-        assert_eq!(check(&mut Deflater::new(), &data).len(), 26);
-        assert_eq!(check(&mut Deflater::new(), b""), [3, 0]);
-    }
-
-    /// Bytes that match and bytes that do not, in runs of all lengths.
-    fn body() -> impl Strategy<Value = Vec<u8>> {
-        let piece = prop_oneof![
-            proptest::collection::vec(any::<u8>(), 0..300),
-            (1..60_000_usize, 1..=256_u32).prop_map(|(len, symbols)| noise(len, symbols)),
-            (any::<u8>(), 0..3000_usize).prop_map(|(byte, len)| vec![byte; len]),
-            Just(b"{\"lat\":55.1234567,\"lon\":12.7654321},".to_vec()),
-        ];
-        // Each is there again for as often as it is picked.
-        (
-            proptest::collection::vec(piece, 1..6),
-            proptest::collection::vec(any::<proptest::sample::Index>(), 0..24),
-        )
-            .prop_map(|(pieces, picks)| picks.iter().flat_map(|i| i.get(&pieces).clone()).collect())
-    }
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(256))]
-        #[test]
-        fn cuts_and_reuse_do_not_show(
-            before in body(),
-            data in body(),
-            cuts in proptest::collection::vec(any::<proptest::sample::Index>(), 0..12),
-        ) {
-            let mut used = Deflater::new();
-            check(&mut used, &before);
-            // Left half way.
-            used.push(&before, &mut Vec::new());
-            let whole = check(&mut used, &data);
-            let mut cuts: Vec<_> = cuts.iter().map(|i| i.index(data.len() + 1)).collect();
-            cuts.extend([0, data.len()]);
-            cuts.sort_unstable();
-            let pieces = cuts.windows(2).map(|w| &data[w[0]..w[1]]);
-            prop_assert!(deflate(&mut Deflater::new(), pieces) == whole);
         }
     }
 }

@@ -248,8 +248,8 @@ pub(super) enum ReplyBody {
 pub(super) struct Trouble {
     /// What the handler returned in place of a reply.
     pub(super) error: Option<io::Error>,
-    /// The first filter that failed ahead of the head, while the answer to a
-    /// failed upload was completed.
+    /// What failed ahead of the head and was not the handler: the first filter, while the
+    /// answer to a failed upload was completed, or the encoder of a small reply.
     pub(super) spoiled: Option<io::Error>,
     /// There was no room for the request, or this is what came of one within it.
     refusal: Option<Refusal>,
@@ -699,8 +699,8 @@ impl Reply {
         self.beside.as_ref()?.trouble.upload.as_ref()
     }
     /// The error a handler returned in place of a reply, or else that of a
-    /// [`filter`](Self::filter_body) around the answer to a failed upload. The
-    /// client never sees it.
+    /// [`filter`](Self::filter_body) around the answer to a failed upload, or of an encoder
+    /// that failed ahead of the head. The client never sees it.
     pub fn error(&self) -> Option<&io::Error> {
         let trouble = &self.beside.as_ref()?.trouble;
         trouble.error.as_ref().or(trouble.spoiled.as_ref())
@@ -729,7 +729,7 @@ impl Reply {
         let deliberate = match &trouble.replaced {
             // By an inner layer. Those since may have added to it.
             Some(by) => std::ptr::eq(by.as_ptr(), Arc::as_ptr(&upload)),
-            None => trouble.error.is_none(),
+            None => trouble.error.is_none() && trouble.spoiled.is_none(),
         };
         // Without a connection there is nobody to run any filters for.
         let mut kept = deliberate
@@ -760,6 +760,12 @@ impl Reply {
             beside.trailers = None;
             beside.undeclared = false;
         }
+    }
+    /// It could not be made ready to be sent, by no fault of the handler's.
+    #[cfg(feature = "compression")]
+    pub(super) fn spoil(&mut self, error: io::Error) {
+        self.trouble().spoiled.get_or_insert(error);
+        self.replace(Response::new(crate::FinalStatus::INTERNAL_SERVER_ERROR));
     }
     pub(super) fn body(head: Response, len: Option<u64>, source: Source) -> Self {
         if head.status() == 101 {

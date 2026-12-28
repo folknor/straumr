@@ -85,6 +85,9 @@ straumr_base::lock_classes! {
     /// The block between a worker and the reader of its reply.
     #[cfg(feature = "web")]
     Block: BlockLock under [];
+    /// The encoders that no reply uses.
+    #[cfg(feature = "compression")]
+    Encoders: EncodersLock under [];
     /// The trailers of a reply.
     #[cfg(feature = "web")]
     Trailers: TrailersLock under [];

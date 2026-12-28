@@ -102,14 +102,15 @@ fn ranking(values: &[&[u8]], marks: &mut Marks) -> Vec<&'static str> {
     ranked.into_iter().map(|(_, name)| name).collect()
 }
 
-/// The status and the coding of a reply that is as long as compression asks for, or is not.
+/// The status and the coding of a reply that is as long as compression asks for, or is not. It gets
+/// shorter by it in any case.
 fn sent(values: &[&[u8]], long: bool) -> (u16, Option<Vec<u8>>) {
     fields::request("Accept-Encoding", values, |head| {
         let options = Compression {
             min_length: if long { 0 } else { u64::MAX },
             ..Compression::default()
         };
-        let reply = Reply::from(Response::new(FinalStatus::OK).body(b"body".to_vec()));
+        let reply = Reply::from(Response::new(FinalStatus::OK).body(b"body".repeat(64)));
         let reply = reply.compress_with(head, options);
         let response = reply.response();
         let coding = response

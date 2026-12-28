@@ -1,83 +1,56 @@
-use super::{App, Reply, ReplyBody, coding::Preferences, filter::BodyFilter};
+use super::{App, Reply, ReplyBody, coding::Preferences, drive::BLOCK, filter::BodyFilter};
 use crate::RequestHead;
-use crate::tuning::web::{DEFAULT_MIN_LENGTH, DEFAULT_ZSTD_LEVEL, SPARE_ENCODERS};
+use crate::tuning::web::{DEFAULT_MIN_LENGTH, DEFAULT_ZSTD_LEVEL};
 use std::io;
 use straumr_http_core::ContentCoding;
 mod deflate;
+#[cfg(test)]
+mod deflate_tests;
 mod huffman;
+mod spares;
 
+use spares::Idle;
+
+/// An encoder at work on one body.
 enum Codec {
     Gzip(Box<deflate::Deflater>, crc32fast::Hasher),
     Zstd(mzstd::Level, Box<mzstd::EncoderSessionOwned>),
 }
-
-#[derive(Default)]
-struct Spare {
-    #[expect(
-        clippy::vec_box,
-        reason = "The cache retains the same boxed encoder that the active codec owns"
-    )]
-    gzip: Vec<Box<deflate::Deflater>>,
-    zstd: Vec<(mzstd::Level, Box<mzstd::EncoderSessionOwned>)>,
-}
-thread_local! {
-    static SPARE: std::cell::RefCell<Spare> = std::cell::RefCell::default();
-}
-
 impl Codec {
-    fn gzip() -> Self {
-        let spare = SPARE.try_with(|s| s.borrow_mut().gzip.pop()).ok().flatten();
-        let enc = match spare {
-            Some(mut enc) => {
-                enc.reset();
-                enc
-            }
-            None => Box::new(deflate::Deflater::new()),
-        };
-        Self::Gzip(enc, crc32fast::Hasher::new())
-    }
-    fn zstd(level: mzstd::Level) -> io::Result<Self> {
-        let spare = SPARE
-            .try_with(|s| {
-                let mut spare = s.borrow_mut();
-                let index = spare.zstd.iter().position(|(cached, _)| *cached == level)?;
-                Some(spare.zstd.swap_remove(index).1)
-            })
-            .ok()
-            .flatten();
-        if let Some(mut enc) = spare {
-            enc.reinit(Default::default());
-            return Ok(Self::Zstd(level, enc));
+    /// For another body.
+    fn rest(self) -> Idle {
+        match self {
+            Self::Gzip(enc, _) => Idle::Gzip(enc),
+            Self::Zstd(level, enc) => Idle::Zstd(level, Box::new(enc.into_compressor())),
         }
-        let cfg = mzstd::EncoderConfig::default().with_level(level);
-        // It refuses only a configuration, and this is none of those.
-        let enc = mzstd::Compressor::new(cfg).map_err(io::Error::other)?;
-        Ok(Self::Zstd(
-            level,
-            Box::new(enc.into_session(Default::default())),
-        ))
+    }
+    fn run(&mut self, data: &[u8], then: Then, out: &mut Vec<u8>) -> io::Result<()> {
+        match self {
+            Self::Gzip(enc, crc) => {
+                crc.update(data);
+                enc.push(data, out);
+                match then {
+                    Then::More => {}
+                    Then::Flush => enc.flush(out),
+                    Then::End => {
+                        enc.finish(out);
+                        out.extend_from_slice(&crc.clone().finalize().to_le_bytes());
+                        out.extend_from_slice(&enc.len().to_le_bytes());
+                    }
+                }
+                Ok(())
+            }
+            Self::Zstd(_, enc) => zstd(enc, data, then, out),
+        }
     }
 }
-
-/// Hands its encoder to the spares of whichever thread drops the reply, so
-/// it is reused there rather than freed across threads.
-struct Pooled(Option<Codec>);
-impl Drop for Pooled {
-    fn drop(&mut self) {
-        let Some(codec) = self.0.take() else { return };
-        let _try_with_result = SPARE.try_with(|s| {
-            let Ok(mut s) = s.try_borrow_mut() else {
-                return;
-            };
-            match codec {
-                Codec::Gzip(enc, _) if s.gzip.len() < SPARE_ENCODERS => s.gzip.push(enc),
-                Codec::Zstd(level, enc) if s.zstd.len() < SPARE_ENCODERS => {
-                    s.zstd.push((level, enc));
-                }
-                _ => {}
-            }
-        });
-    }
+/// What comes behind the bytes that an encoder is given.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Then {
+    More,
+    /// Nothing for now, so all that there was has to come out.
+    Flush,
+    End,
 }
 
 /// What a reply is encoded with. The encoder itself is taken where the body
@@ -88,64 +61,121 @@ enum Setup {
     Zstd(ZstdLevel),
 }
 impl Setup {
-    /// The encoder, and what goes out ahead of its output.
-    fn start(self, out: &mut Vec<u8>) -> io::Result<Codec> {
+    fn coding(self) -> ContentCoding {
         match self {
-            Self::Gzip { mtime, os } => {
-                out.extend_from_slice(&[31, 139, 8, 0]);
-                out.extend_from_slice(&mtime.to_le_bytes());
-                // XFL=4 stands for the fastest algorithm.
-                out.extend_from_slice(&[4, os]);
-                Ok(Codec::gzip())
+            Self::Gzip { .. } => ContentCoding::Gzip,
+            Self::Zstd(_) => ContentCoding::Zstd,
+        }
+    }
+    fn start(self) -> io::Result<Codec> {
+        match self {
+            Self::Gzip { .. } => Ok(Codec::Gzip(spares::gzip(), crc32fast::Hasher::new())),
+            Self::Zstd(ZstdLevel(level)) => {
+                let enc = spares::zstd(level)?.into_session(mzstd::StreamConfig::default());
+                Ok(Codec::Zstd(level, Box::new(enc)))
             }
-            Self::Zstd(level) => Codec::zstd(level.0),
+        }
+    }
+    /// What goes out ahead of all that the encoder gives.
+    fn head(self, out: &mut Vec<u8>) {
+        if let Self::Gzip { mtime, os } = self {
+            out.extend_from_slice(&[31, 139, 8, 0]);
+            out.extend_from_slice(&mtime.to_le_bytes());
+            // XFL=4 stands for the fastest algorithm.
+            out.extend_from_slice(&[4, os]);
+        }
+    }
+    /// All of a body at once.
+    fn whole(self, data: &[u8]) -> io::Result<Vec<u8>> {
+        match self {
+            Self::Gzip { .. } => {
+                let mut out = Vec::new();
+                Encoder::new(self).run(data, Then::End, &mut out)?;
+                Ok(out)
+            }
+            // It goes by the size, and needs none of the buffers of a stream.
+            Self::Zstd(ZstdLevel(level)) => {
+                let mut enc = spares::zstd(level)?;
+                let out = enc.compress(data).map_err(io::Error::other)?;
+                spares::keep(Idle::Zstd(level, enc));
+                Ok(out)
+            }
         }
     }
 }
 struct Encoder {
     setup: Setup,
-    codec: Pooled,
+    /// None before the first bytes and after the last. It is not in here while it runs, so
+    /// one that has failed or panicked is freed, and nobody gets it again.
+    codec: Option<Codec>,
+    /// Something has come out, and the head before it.
+    begun: bool,
 }
 impl Encoder {
-    fn run(&mut self, data: &[u8], end: bool, out: &mut Vec<u8>) -> io::Result<()> {
-        let codec = match &mut self.codec.0 {
+    fn new(setup: Setup) -> Self {
+        Self {
+            setup,
+            codec: None,
+            begun: false,
+        }
+    }
+    fn run(&mut self, data: &[u8], then: Then, out: &mut Vec<u8>) -> io::Result<()> {
+        let mut codec = match self.codec.take() {
             Some(codec) => codec,
-            none => none.insert(self.setup.start(out)?),
+            None => self.setup.start()?,
         };
-        match codec {
-            Codec::Gzip(enc, crc) => {
-                crc.update(data);
-                enc.push(data, out);
-                if end {
-                    enc.finish(out);
-                    out.extend_from_slice(&crc.clone().finalize().to_le_bytes());
-                    out.extend_from_slice(&enc.len().to_le_bytes());
-                }
-                Ok(())
-            }
-            Codec::Zstd(_, enc) => zstd(enc, data, end, out),
+        // The head alone is of no use to anybody, and would be a write of its own.
+        let before = out.len();
+        if !self.begun {
+            self.setup.head(out);
+        }
+        let from = out.len();
+        codec.run(data, then, out)?;
+        if out.len() == from {
+            out.truncate(before);
+        } else {
+            self.begun = true;
+        }
+        if then == Then::End {
+            // The last output may take long to send, and the reply may be kept.
+            spares::keep(codec.rest());
+        } else {
+            self.codec = Some(codec);
+        }
+        Ok(())
+    }
+}
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        if let Some(codec) = self.codec.take() {
+            spares::keep(codec.rest());
         }
     }
 }
 fn zstd(
     enc: &mut mzstd::EncoderSessionOwned,
     mut data: &[u8],
-    end: bool,
+    then: Then,
     out: &mut Vec<u8>,
 ) -> io::Result<()> {
-    let op = if end {
-        mzstd::Operation::End
-    } else {
-        mzstd::Operation::Continue
+    let op = match then {
+        Then::More => mzstd::Operation::Continue,
+        Then::Flush => mzstd::Operation::Flush,
+        Then::End => mzstd::Operation::End,
     };
-    let mut block = [0; super::drive::BLOCK];
+    let mut block = [0; BLOCK];
     loop {
         let p = enc
             .process(data, &mut block, op)
             .map_err(io::Error::other)?;
         out.extend_from_slice(&block[..p.produced]);
         data = &data[p.consumed..];
-        if p.status != mzstd::EncoderStatus::NeedsOutput && data.is_empty() {
+        let done = match p.status {
+            mzstd::EncoderStatus::Finished => true,
+            mzstd::EncoderStatus::NeedsInput => then != Then::End,
+            mzstd::EncoderStatus::NeedsOutput => false,
+        };
+        if done && data.is_empty() {
             return Ok(());
         }
         if p.produced == 0 && p.consumed == 0 {
@@ -155,10 +185,13 @@ fn zstd(
 }
 impl BodyFilter for Encoder {
     fn push(&mut self, data: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
-        self.run(data, false, out)
+        self.run(data, Then::More, out)
+    }
+    fn flush(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
+        self.run(&[], Then::Flush, out)
     }
     fn finish(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
-        self.run(&[], true, out)
+        self.run(&[], Then::End, out)
     }
 }
 /// A zstd compression level.
@@ -189,9 +222,12 @@ pub struct Compression {
     pub gzip_mtime: u32,
     /// Gzip operating system byte. The default, 255, indicates an unknown OS.
     pub gzip_os: u8,
-    /// The shortest body to compress, where the length is known. By default that
-    /// is 256 bytes. JSON of 200 bytes gets about 45 shorter, and the headers and
-    /// chunks of a compressed reply take that up again.
+    /// The shortest body to compress, where the length is known, 256 bytes by default.
+    /// This saves work and not bytes: whatever the length, an encoder takes a few
+    /// microseconds, and there is less and less to gain for them. JSON of 256 bytes gets
+    /// about 60 shorter, with the header for the coding counted in. A buffered body that
+    /// does not get shorter is sent as it is in any case, see
+    /// [`Reply::compress_with`].
     pub min_length: u64,
     /// Whether a body of this media type gets smaller, by default
     /// [`worth_compressing`]. It is given what `content-type` says ahead of
@@ -270,11 +306,16 @@ impl App {
     /// the reply as it was, and before the headers of
     /// [`permissive_cors`](Self::permissive_cors).
     ///
-    /// An encoder gives nothing until it has a block, which for gzip is 64 KiB
-    /// of the body, and a flush does not change that. And the length of a compressed reply gives a secret away that is in it
-    /// beside something an attacker may choose. A route with a live stream or
-    /// such a secret says `cache-control: no-transform`, which also keeps a
-    /// proxy from compressing it. The event streams of this crate have it.
+    /// The length of a compressed reply gives a secret away that is in it
+    /// beside something an attacker may choose. A route with such a secret says
+    /// `cache-control: no-transform`, which also keeps a
+    /// proxy from compressing it. The event streams of this crate have it, since a proxy may
+    /// hold back what it compresses.
+    ///
+    /// A stream can be compressed while it is live: what it has given goes out when it
+    /// flushes or has nothing more for now, as it does without compression. Each time costs
+    /// some of the gain, and a stream keeps an encoder to itself until it ends. That is about
+    /// 250 KiB for gzip, and more than a MiB for zstd.
     ///
     /// What a handler has compressed itself stays as it is, and so does a reply
     /// that came compressed from another app. That one has gone by the
@@ -308,9 +349,8 @@ impl Reply {
         self.compress_with(h, Compression::default())
     }
 
-    /// Compress a 200 with gzip or zstd, whichever the client prefers. Encoders
-    /// hold input back, so leave live streams alone, and replies that have a
-    /// secret beside something reflected from the request.
+    /// Compress a 200 with gzip or zstd, whichever the client prefers. Leave replies
+    /// alone that have a secret beside something reflected from the request.
     /// [`App::compress`] does this for all replies of an app.
     ///
     /// A reply stays as it is, whatever the client accepts, if it has a
@@ -322,6 +362,13 @@ impl Reply {
     /// A body that is too short or not
     /// [worth it](Compression::worth_compressing) is sent as it is, but not to a
     /// client that refuses that.
+    ///
+    /// A buffered body of up to [`BLOCK`](crate::BLOCK) bytes is compressed right here, also in
+    /// answer to HEAD. It stays a buffered one with a length, and is left as it is if it does
+    /// not get shorter. Any other is compressed as it is sent, and its length is not known
+    /// before. The encoder gives what it has when a writer flushes, after each read of a
+    /// synchronous reader and when an asynchronous source has nothing for now: see
+    /// [`BodyFilter::flush`].
     #[must_use]
     pub fn compress_with(self, h: &RequestHead<'_>, options: Compression) -> Self {
         self.compress_for(Preferences::of(h), &options)
@@ -387,15 +434,27 @@ impl Reply {
                 return self;
             }
         };
-        let coding = match setup {
-            Setup::Zstd(_) => ContentCoding::Zstd,
-            Setup::Gzip { .. } => ContentCoding::Gzip,
+        let coding = setup.coding().token();
+        let small = match (&self.body, self.response.body_bytes()) {
+            (ReplyBody::Buffered, Some(body)) if (1..=BLOCK).contains(&body.len()) => body,
+            _ => {
+                return self
+                    .header("content-encoding", coding)
+                    .filter_body(Encoder::new(setup));
+            }
         };
-        self.header("content-encoding", coding.token())
-            .filter_body(Encoder {
-                setup,
-                codec: Pooled(None),
-            })
+        match setup.whole(small) {
+            Ok(packed) => {
+                let header = "content-encoding: \r\n".len() + coding.len();
+                if packed.len() + header >= small.len() && accepts.accept(ContentCoding::Identity) {
+                    return self;
+                }
+                self = self.header("content-encoding", coding);
+                self.response = self.response.body(packed);
+            }
+            Err(error) => self.spoil(error),
+        }
+        self
     }
 }
 

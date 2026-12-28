@@ -146,7 +146,8 @@ pub(crate) mod web {
     /// have nothing else, for ever.
     pub(crate) const EMPTY_PIECES: usize = 32;
     /// How often a source is read for one block after it has given something, for as long as it
-    /// has more. One that gives a byte at a time would keep all others waiting.
+    /// has more. One that gives a byte at a time would keep all others waiting. Filters that
+    /// have given nothing for so many reads are flushed.
     pub(crate) const JOINED_READS: usize = 256;
     /// How long that may take before what there is goes out. Bytes are in hand, and a source can
     /// be slow without ever saying that it has nothing.
@@ -171,14 +172,15 @@ pub(crate) mod web {
     /// Between two tries for that lock.
     #[cfg(unix)]
     pub(crate) const PATH_LOCK_PAUSE: Duration = Duration::from_millis(2);
-    /// Encoders kept per codec on each thread. A gzip encoder holds a few
-    /// hundred KiB of zeroed tables and a zstd one its context, so building one
-    /// per response is the costliest allocation in the web layer, and its large
-    /// blocks go through `mmap` under glibc. Threads are pooled by every driver,
-    /// so the bound is this many per codec per thread, whatever the global
-    /// allocator.
+    /// Bytes of idle encoders that are kept for each core, of all kinds together. That is
+    /// room for one of each at the default level, as a test sees to. One for zstd at a high level
+    /// can be larger than all of it, and is not kept: its work costs far more than making it.
     #[cfg(feature = "compression")]
-    pub(crate) const SPARE_ENCODERS: usize = 2;
+    pub(crate) const SPARE_ENCODERS: usize = 2 << 20;
+    /// Counted for each of them on top of its buffers. It stands for what mzstd does not
+    /// report, and bounds their number.
+    #[cfg(feature = "compression")]
+    pub(crate) const SPARE_CHARGE: usize = 32 * 1024;
     /// Bytes that one read takes of a form.
     #[cfg(feature = "multipart")]
     pub(crate) const FORM_READ: usize = super::BLOCK;

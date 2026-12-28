@@ -5,7 +5,7 @@
 //!
 //! An input of the engine is far shorter than a block or the window, so it is a
 //! script that says how to make the bodies, and how to cut them.
-use std::{io, panic::resume_unwind, thread};
+use std::io;
 use straumr_fuzz_engine::{Marks, Seed, Target};
 use straumr_http_core::{RequestHead, ServerConn, ServerEvent};
 use straumr_server::{
@@ -14,6 +14,12 @@ use straumr_server::{
 };
 use zlib_rs::{Inflate, InflateFlush, Status};
 
+#[expect(
+    dead_code,
+    reason = "what one takes in memory is for the server to count"
+)]
+#[path = "../../../crates/straumr-server/src/web/compress/deflate.rs"]
+mod deflate;
 #[path = "../../../crates/straumr-server/src/web/compress/huffman.rs"]
 mod huffman;
 
@@ -29,7 +35,7 @@ const BLOCK: usize = 65_535;
 struct Body {
     bytes: Vec<u8>,
     /// How much to write at once, and whether to flush after it. Only a flush
-    /// has the encoder see the cut: the web layer joins writes.
+    /// shows in the output: the web layer joins writes, and the encoder joins the rest.
     pieces: Vec<(usize, bool)>,
     /// The source fails instead of ending, which leaves the encoder half fed.
     abandoned: bool,
@@ -170,8 +176,25 @@ impl Script<'_> {
     }
 }
 
+/// What a reply has written, and how much of it there was at each flush.
+#[derive(Default)]
+struct Sink {
+    out: Vec<u8>,
+    flushed: Vec<usize>,
+}
+impl io::Write for Sink {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.out.extend_from_slice(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.flushed.push(self.out.len());
+        Ok(())
+    }
+}
+
 /// A reply behind the encoder.
-fn packed(reply: Reply, head: &RequestHead<'_>) -> io::Result<Vec<u8>> {
+fn packed(reply: Reply, head: &RequestHead<'_>) -> io::Result<Sink> {
     let options = Compression {
         min_length: 0,
         ..Compression::default()
@@ -179,89 +202,128 @@ fn packed(reply: Reply, head: &RequestHead<'_>) -> io::Result<Vec<u8>> {
     let reply = reply.compress_with(head, options);
     let coding = reply.response().header_value("content-encoding");
     assert_eq!(coding, Some(&b"gzip"[..]));
-    let mut out = Vec::new();
-    reply.write_to(&mut out).map(|()| out)
+    let mut sink = Sink::default();
+    reply.write_to(&mut sink).map(|()| sink)
 }
 
-/// Run on a thread of its own, which has no encoder to use again. So an input
-/// does the same whatever ran before it. The caller waits, as the counters of the
-/// engine are for one thread at a time.
-fn alone<T: Send>(run: impl FnOnce(&RequestHead<'_>) -> T + Send) -> T {
-    let run = || {
-        let mut conn = ServerConn::new();
-        let wire = b"GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\n";
-        assert_eq!(conn.feed(wire), wire.len());
-        let Ok(ServerEvent::Request(head)) = conn.poll() else {
-            panic!("a request")
-        };
-        run(&head)
-    };
-    thread::scope(|s| s.spawn(run).join()).unwrap_or_else(|panic| resume_unwind(panic))
+/// What has to come of these pieces, by an encoder that nobody else has.
+fn expected(body: &[u8], pieces: &[(usize, bool)]) -> Vec<u8> {
+    let mut enc = deflate::Deflater::new();
+    // Whatever is left of another body has to go, and this reaches every field of it.
+    enc.push(body, &mut Vec::new());
+    enc.flush(&mut Vec::new());
+    enc.reset();
+    let mut out = vec![31, 139, 8, 0, 0, 0, 0, 0, 4, 255];
+    let mut rest = body;
+    for &(len, flush) in pieces {
+        let (piece, after) = rest.split_at(len);
+        enc.push(piece, &mut out);
+        if flush {
+            enc.flush(&mut out);
+        }
+        rest = after;
+    }
+    enc.push(rest, &mut out);
+    enc.finish(&mut out);
+    out.extend_from_slice(&crc32fast::hash(body).to_le_bytes());
+    out.extend_from_slice(&enc.len().to_le_bytes());
+    out
 }
 
-/// Bodies one after the other with the same encoder, cut into pieces, some of
-/// them broken off. Each that ends has to come back from another implementation,
-/// may not be longer than stored blocks are, and is the same as from a new
-/// encoder that got it in even pieces.
+/// Bodies one after the other, most of them with an encoder that had another before, cut
+/// into pieces, some of them broken off. All that was written before a flush has to be
+/// there by then, for another implementation to decode. Each that ends may not be longer
+/// than stored blocks are, and is the same as from an encoder of its own.
 fn gzip(data: &[u8], marks: &mut Marks) {
     let script = Script {
         rest: data,
         noise: Noise(0x2545_F491),
     };
-    let bodies = script.bodies();
-    let broken = bodies.iter().any(|body| body.abandoned);
-    let used = alone(|head| {
-        let mut done = Vec::new();
-        for body in bodies {
-            let bytes = body.bytes.clone();
-            let writer = Reply::writer(Response::new(FinalStatus::OK), None, move |out| {
-                let mut rest = &body.bytes[..];
-                for (len, flush) in body.pieces {
-                    let (piece, after) = rest.split_at(len);
-                    out.write_all(piece)?;
-                    if flush {
-                        out.flush()?;
-                    }
-                    rest = after;
+    let mut conn = ServerConn::new();
+    let wire = b"GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip, identity;q=0\r\n\r\n";
+    assert_eq!(conn.feed(wire), wire.len());
+    let Ok(ServerEvent::Request(head)) = conn.poll() else {
+        panic!("a request")
+    };
+    for body in script.bodies() {
+        let Body {
+            bytes,
+            pieces,
+            abandoned,
+        } = body;
+        let source = (bytes.clone(), pieces.clone());
+        let writer = Reply::writer(Response::new(FinalStatus::OK), None, move |out| {
+            let (bytes, pieces) = source;
+            let mut rest = &bytes[..];
+            for (len, flush) in pieces {
+                let (piece, after) = rest.split_at(len);
+                out.write_all(piece)?;
+                if flush {
+                    out.flush()?;
                 }
-                assert!(rest.is_empty());
-                if body.abandoned {
-                    return Err(io::ErrorKind::ConnectionAborted.into());
-                }
-                Ok(())
-            });
-            match packed(writer, head) {
-                Ok(out) if !body.abandoned => done.push((bytes, out)),
-                Err(e) if body.abandoned => {
-                    assert_eq!(e.kind(), io::ErrorKind::ConnectionAborted);
-                }
-                other => panic!("{:?}", other.map(|out| out.len())),
+                rest = after;
             }
-        }
-        done
-    });
-    if broken {
-        marks.reached("abandoned");
-    }
-    for (bytes, out) in used {
-        assert_eq!(out[..10], [31, 139, 8, 0, 0, 0, 0, 0, 4, 255]);
-        let blocks = bytes.len().div_ceil(BLOCK).max(1);
+            assert!(rest.is_empty());
+            if abandoned {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            Ok(())
+        });
+        let sink = match packed(writer, &head) {
+            Ok(sink) if !abandoned => sink,
+            Err(e) if abandoned => {
+                assert_eq!(e.kind(), io::ErrorKind::ConnectionAborted);
+                marks.reached("abandoned");
+                continue;
+            }
+            other => panic!("{:?}", other.map(|sink| sink.out.len())),
+        };
+        let out = sink.out;
+        let flushes = pieces.iter().filter(|(_, flush)| *flush).count();
+        // Each cuts a block in two and has an empty one of its own. The last one of all may
+        // be empty as well.
+        let cuts = if flushes == 0 { 0 } else { 2 * flushes + 1 };
+        let blocks = bytes.len().div_ceil(BLOCK).max(1) + cuts;
         assert!(out.len() <= 18 + bytes.len() + 5 * blocks);
 
-        // This checks the sum and the length at the end as well.
+        // The last flush is that of `write_to`.
+        assert_eq!(sink.flushed.len(), flushes + 1);
         let mut dec = Inflate::new(true, 31);
         let mut plain = vec![0; bytes.len() + 1];
-        let status = dec.decompress(&out, &mut plain, InflateFlush::Finish);
+        let (mut written, mut from, mut got) = (0, 0, 0);
+        let mut ends = sink.flushed.iter();
+        for &(len, flush) in &pieces {
+            written += len;
+            if !flush {
+                continue;
+            }
+            let end = *ends.next().expect("counted above");
+            let status =
+                dec.decompress(&out[from..end], &mut plain[got..], InflateFlush::SyncFlush);
+            assert_eq!(status, Ok(Status::Ok));
+            (from, got) = (end, written);
+            assert_eq!(dec.total_in(), end as u64);
+            assert_eq!(
+                dec.total_out(),
+                written as u64,
+                "a flush holds something back"
+            );
+            marks.reached("flushed");
+        }
+        // This checks the sum and the length at the end as well.
+        let status = dec.decompress(&out[from..], &mut plain[got..], InflateFlush::Finish);
         assert_eq!(status, Ok(Status::StreamEnd));
         assert_eq!(dec.total_in(), out.len() as u64);
         assert_eq!(dec.total_out(), bytes.len() as u64);
         plain.truncate(bytes.len());
         assert!(plain == bytes, "another body");
-        let some = !bytes.is_empty();
 
+        assert!(out == expected(&bytes, &pieces), "cuts or reuse show");
+        let without = expected(&bytes, &[]);
+        let some = !bytes.is_empty();
         let whole = Response::new(FinalStatus::OK).body(bytes);
-        let new = alone(|head| packed(whole.into(), head)).expect("a whole body");
-        assert!(out == new, "cuts or reuse show");
+        let whole = packed(whole.into(), &head).expect("a whole body");
+        assert!(whole.out == without, "a buffered body is another one");
         if some {
             marks.reached("body");
         }
@@ -343,7 +405,11 @@ pub(super) const TARGETS: &[Target] = &[
         words: STEPS,
         seeds: || {
             let script = b"\x02\xff\x7f\xff\x04\xff\x7f\xff\xff\x07\x01\x06\x10\x02\x01\x00\x04hello\x04\x04\x00\x40\x00";
-            vec![Seed::new("two bodies", script, &["body", "abandoned"])]
+            vec![Seed::new(
+                "two bodies",
+                script,
+                &["body", "abandoned", "flushed"],
+            )]
         },
         mutate: None,
     },

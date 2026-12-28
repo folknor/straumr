@@ -155,6 +155,114 @@ fn what_a_filter_holds_goes_through_the_ones_after_it() {
     }
 }
 
+/// Holds everything until it is told not to, and says which call it was that gave it.
+struct Holds {
+    mark: u8,
+    held: Vec<u8>,
+    flush: fn(&mut Vec<u8>) -> io::Result<()>,
+}
+fn holds(mark: u8) -> Holds {
+    Holds {
+        mark,
+        held: Vec::new(),
+        flush: |_| Ok(()),
+    }
+}
+impl BodyFilter for Holds {
+    fn push(&mut self, data: &[u8], _: &mut Vec<u8>) -> io::Result<()> {
+        self.held.extend_from_slice(data);
+        Ok(())
+    }
+    fn flush(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
+        assert!(!self.held.is_empty(), "flushed for nothing");
+        out.append(&mut self.held);
+        out.push(self.mark);
+        (self.flush)(out)
+    }
+    fn finish(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
+        out.append(&mut self.held);
+        out.push(b'.');
+        Ok(())
+    }
+}
+
+#[test]
+fn a_flush_goes_through_all_filters_and_only_for_something_new() {
+    let writer = || {
+        Reply::writer(ok(), None, |out| {
+            out.flush()?;
+            out.write_all(b"ab")?;
+            out.flush()?;
+            out.flush()?;
+            out.write_all(b"c")
+        })
+    };
+    for read in READS {
+        let reply = writer().filter_body(holds(b'1')).filter_body(holds(b'2'));
+        assert_eq!(read(reply).unwrap(), b"ab12c..");
+        // The second has nothing to say of what the first keeps.
+        let silent = filter(nothing, done, unknown).0;
+        let reply = writer().filter_body(silent).filter_body(holds(b'2'));
+        assert_eq!(read(reply).unwrap(), b".");
+        // A synchronous reader cannot say when somebody waits.
+        let reply = Reply::reader(ok(), None, &b"ab"[..]).filter_body(holds(b'1'));
+        assert_eq!(read(reply).unwrap(), b"ab1.");
+        // This one never waits.
+        let reply = Reply::stream(ok(), None, Cursor::new(b"ab")).filter_body(holds(b'1'));
+        assert_eq!(read(reply).unwrap(), b"ab.");
+    }
+}
+
+/// None of what a failed flush has put together goes out, and the source cannot hide it.
+#[test]
+fn a_flush_that_fails_is_the_end_of_the_body() {
+    fn fails(_: &mut Vec<u8>) -> io::Result<()> {
+        Err(ErrorKind::WouldBlock.into())
+    }
+    fn panics(_: &mut Vec<u8>) -> io::Result<()> {
+        panic!("test flush panic")
+    }
+    for flush in [fails, panics] {
+        for read in READS {
+            let reply = Reply::writer(ok(), None, |out| {
+                out.write_all(b"ab")?;
+                let flushed =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| out.flush()));
+                assert!(!matches!(flushed, Ok(Ok(()))));
+                assert!(out.flush().is_err());
+                Ok(())
+            });
+            let bad = Holds {
+                flush,
+                ..holds(b'2')
+            };
+            let reply = reply.filter_body(holds(b'1')).filter_body(bad);
+            let error = read(reply).unwrap_err();
+            assert_ne!(error.kind(), ErrorKind::WouldBlock);
+        }
+        // An asynchronous source has nothing after the first piece.
+        let mut given = false;
+        let pieces = futures_lite::stream::poll_fn(move |_| {
+            if std::mem::replace(&mut given, true) {
+                return std::task::Poll::Pending;
+            }
+            std::task::Poll::Ready(Some(Ok("ab")))
+        });
+        let bad = Holds {
+            flush,
+            ..holds(b'1')
+        };
+        let reply = Reply::chunks(ok(), None, pieces).filter_body(bad);
+        let mut reader = reply.into_reader().unwrap();
+        let mut out = [0; 16];
+        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            block_on(reader.read(&mut out))
+        }));
+        assert!(!matches!(read, Ok(Ok(_))));
+        assert!(block_on(reader.read(&mut out)).is_err());
+    }
+}
+
 /// Also of a reply without filters, which could otherwise be passed on as a
 /// whole one.
 #[test]

@@ -52,18 +52,20 @@ mod compression {
         out
     }
 
-    /// A compressed response takes its encoder from the thread's spares and
-    /// gives it back: the second one allocates none of the window, hash or
+    /// A compressed response takes a spare encoder and gives it back: the second one
+    /// allocates none of the window, hash or
     /// symbol tables, and its output is byte for byte the first one's, even
-    /// after an encoder was abandoned half way.
+    /// after an encoder was abandoned half way, and on another thread.
     #[test]
     fn test_compressed_responses_reuse_their_encoder() {
-        let data = b"{\"name\":\"tile\",\"zoom\":12,\"x\":2047,\"y\":1361}\n".repeat(1500);
+        // More than a block of either, so that something comes out before the end.
+        let data = b"{\"name\":\"tile\",\"zoom\":12,\"x\":2047,\"y\":1361}\n".repeat(3100);
         for coding in ["gzip", "zstd"] {
             let h = head(coding);
             let (first, cold) = measure(|| compress(&h, &data, None));
             let _ = compress(&h, &data, Some(8));
-            let (second, warm) = measure(|| compress(&h, &data, None));
+            let again = || measure(|| compress(&h, &data, None));
+            let (second, warm) = std::thread::scope(|s| s.spawn(again).join().unwrap());
             assert_eq!(first, second, "{coding}: reused encoder changed the output");
             assert!(first.len() < data.len() / 10, "{coding}: not compressed");
             // The data copy, the output buffer and the reply are what is left.

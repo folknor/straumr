@@ -159,8 +159,12 @@ fn main() -> io::Result<()> {
   the media types that are worth it, by default all but images other than SVG,
   audio, video and what is compressed already. A reply with
   `cache-control: no-transform`, an `etag` or a `content-encoding` stays as it
-  is. Say `no-transform` on live streams, and on pages that have a secret beside
-  something reflected from the request. For another encoder there are
+  is. Say `no-transform` on pages that have a secret beside
+  something reflected from the request. A small buffered reply is compressed ahead of
+  its head and keeps a length, or is sent as it is if it would get no shorter. A
+  live stream gives what it has when it flushes or pauses, compressed or not. It
+  keeps an encoder until it ends: 250 KiB for gzip, and more than a MiB for zstd. For
+  another encoder there are
   `Reply::filter_body` and `web::coding::ranked`. A client that sends no
   `accept-encoding` gets the plain form, and only what `files::embedded` has in no
   plain form is sent to it compressed.

@@ -3,12 +3,16 @@
 //! where it runs, on its worker or on the connection's thread, and any other
 //! is read through them.
 use super::{Producer, Reader, SyncReader, blocks::Owed, drive::BLOCK, sync::terminal};
-use crate::failure::Kept;
+use crate::{
+    failure::Kept,
+    tuning::web::{JOINED_READS, JOINING},
+};
 use futures_lite::{AsyncRead, AsyncReadExt, future::block_on, io::Cursor};
 use std::{
     io::{self, Write},
     pin::Pin,
     task::{Context, Poll, ready},
+    time::Instant,
 };
 
 /// Changes, or only watches, the bytes of a reply's body on their way out. A
@@ -27,9 +31,8 @@ use std::{
 /// [`Reply::filter_body`](super::Reply::filter_body).
 pub trait BodyFilter: Send + 'static {
     /// Take the next bytes, never none, and append to `out` what goes on from
-    /// here. What a source wants out at once, by a flush or because it is a
-    /// reader, goes out as far as it is in `out` by then. Bytes that are held
-    /// back wait for a later call. The server also keeps the last block of a
+    /// here. Bytes that are held back wait for a later call, a
+    /// [`flush`](Self::flush) for one. The server also keeps the last block of a
     /// body whose length is known until the source and every filter have ended
     /// well.
     ///
@@ -37,6 +40,18 @@ pub trait BodyFilter: Send + 'static {
     /// call has put into `out` goes nowhere. The body has failed then. `out`
     /// has no limit but the filter's own restraint.
     fn push(&mut self, data: &[u8], out: &mut Vec<u8>) -> io::Result<()>;
+    /// Somebody may be waiting for what has been pushed: append as much of it as can
+    /// go on by now. A filter that holds nothing back, or cannot do without what
+    /// comes next, has nothing to do here.
+    ///
+    /// It is called when a synchronous writer flushes, after each read of a
+    /// synchronous reader, and when an asynchronous source has nothing at the moment. One
+    /// that always has something, but so little that nothing comes out of the filters,
+    /// gets it now and then as well. It never comes twice without a push in between.
+    fn flush(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
+        let _ = out;
+        Ok(())
+    }
     /// The body has ended, and as announced. Append what is left.
     fn finish(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
         let _ = out;
@@ -62,11 +77,20 @@ struct Stage {
     filter: Box<dyn BodyFilter>,
     /// To this filter, of the length announced to it.
     owed: Owed,
+    /// Something was pushed since the last flush.
+    dirty: bool,
 }
 impl Stage {
     fn push(&mut self, data: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
         self.owed.take(data.len())?;
+        self.dirty = true;
         self.filter.push(data, out).map_err(terminal)
+    }
+    fn flush(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
+        if !std::mem::take(&mut self.dirty) {
+            return Ok(());
+        }
+        self.filter.flush(out).map_err(terminal)
     }
     fn finish(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
         self.owed.finish()?;
@@ -120,7 +144,11 @@ impl Chain {
         let owed = Owed::new(self.output);
         self.output = filter.length(self.output);
         self.owed = Owed::new(self.output);
-        self.stages.push(Stage { filter, owed });
+        self.stages.push(Stage {
+            filter,
+            owed,
+            dirty: false,
+        });
     }
     /// The length declared for the source itself.
     pub fn source(&self) -> Option<u64> {
@@ -180,16 +208,30 @@ impl Chain {
             chain.pass(1, out)
         })
     }
-    /// Replace `out` with what the filters still had. Each has all that is
-    /// before it by the time it is finished itself.
+    /// Have each stage give what it held, and pass that on. Each has all that is before
+    /// it by the time of its own turn.
+    fn drain(
+        &mut self,
+        out: &mut Vec<u8>,
+        mut call: impl FnMut(&mut Stage, &mut Vec<u8>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut last = Vec::new();
+        for at in 0..self.stages.len() {
+            call(&mut self.stages[at], &mut last)?;
+            self.pass(at + 1, &mut last)?;
+            out.append(&mut last);
+        }
+        Ok(())
+    }
+    /// Replace `out` with what the filters can give without more to come. That is nothing
+    /// if nothing was pushed since the last time.
+    pub fn flush(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
+        self.guard(out, |chain, out| chain.drain(out, Stage::flush))
+    }
+    /// Replace `out` with what the filters still had.
     pub fn finish(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
         self.guard(out, |chain, out| {
-            let mut last = Vec::new();
-            for at in 0..chain.stages.len() {
-                chain.stages[at].finish(&mut last)?;
-                chain.pass(at + 1, &mut last)?;
-                out.append(&mut last);
-            }
+            chain.drain(out, Stage::finish)?;
             chain.owed.finish()
         })
     }
@@ -344,6 +386,8 @@ impl Write for FilterWriter<'_> {
     fn flush(&mut self) -> io::Result<()> {
         self.guard(|out| {
             out.pass()?;
+            out.chain.flush(&mut out.output)?;
+            out.sink.write_all(&out.output)?;
             out.sink.flush()
         })
     }
@@ -365,6 +409,9 @@ pub(crate) struct Filtered {
     spent: Option<Reader>,
     chain: Box<Chain>,
     output: Cursor<Vec<u8>>,
+    /// Reads whose bytes the filters have taken since anything came out of them, or since
+    /// the last flush.
+    absorbed: usize,
     /// The filters are finished, and this is their last output.
     ended: bool,
 }
@@ -375,6 +422,7 @@ impl Filtered {
             spent: None,
             chain,
             output: Cursor::new(Vec::new()),
+            absorbed: 0,
             ended: false,
         }
     }
@@ -389,12 +437,22 @@ impl Filtered {
             source.beat();
         }
     }
+    /// Read until something comes out of the filters or the source has nothing, which is
+    /// when they are flushed. If each read that gives nothing let other tasks go first, a
+    /// source with pauses could always have the next piece by its turn, and nobody would
+    /// see the pauses.
+    ///
+    /// The time for that is only for the sake of those tasks. It must not decide on a
+    /// flush: the same source gives the same bytes behind an encoder, however busy the
+    /// machine is.
     fn poll(
         &mut self,
         source: &mut Option<Reader>,
         cx: &mut Context<'_>,
         out: &mut [u8],
     ) -> Poll<io::Result<usize>> {
+        // Since the first read that gave nothing.
+        let mut since = None;
         loop {
             // First: after a panic there is output that was never finished.
             if let Some(kind) = self.chain.failed {
@@ -408,17 +466,42 @@ impl Filtered {
                 return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
             };
             let mut block = [0; BLOCK];
-            let n = ready!(Pin::new(source).poll_read(cx, &mut block))
-                .inspect_err(|error| self.chain.fail(error.kind()))?;
+            let read = Pin::new(source)
+                .poll_read(cx, &mut block)
+                .map_err(|error| {
+                    self.chain.fail(error.kind());
+                    error
+                })?;
             self.output.set_position(0);
             let output = self.output.get_mut();
+            let Poll::Ready(n) = read else {
+                self.absorbed = 0;
+                self.chain.flush(output)?;
+                if output.is_empty() {
+                    return Poll::Pending;
+                }
+                continue;
+            };
             if n == 0 {
                 self.chain.finish(output)?;
                 self.ended = true;
-            } else {
-                self.chain.push(&block[..n], output)?;
+                continue;
+            }
+            self.chain.push(&block[..n], output)?;
+            self.absorbed += 1;
+            let full = self.absorbed == JOINED_READS;
+            if output.is_empty() && full {
+                self.chain.flush(output)?;
+            }
+            if full || !output.is_empty() {
+                self.absorbed = 0;
+            }
+            if output.is_empty() {
+                // real-time: the other tasks of this thread wait in it.
+                let now = Instant::now();
+                let late = now.duration_since(*since.get_or_insert(now)) >= JOINING;
                 // The source may be ready for ever.
-                if output.is_empty() {
+                if full || late {
                     cx.waker().wake_by_ref();
                     return Poll::Pending;
                 }
