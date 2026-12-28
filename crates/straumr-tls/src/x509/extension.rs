@@ -761,50 +761,58 @@ impl From<ExtensionRef<'_>> for Extension {
 ///
 /// Nobody else reads a list of extensions. What an identifier or a value means, and
 /// whether a critical one is known, is for the caller.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct Extensions<'a>(&'a [u8]);
+///
+/// Each is framed once and kept, since nearly everybody who has the list goes through it again.
+/// The first has a place of its own: an entry of a CRL that has any nearly always has one,
+/// there are many entries, and none of them allocates for that.
+#[derive(Default)]
+pub(crate) struct Extensions<'a> {
+    first: Option<ExtensionRef<'a>>,
+    others: Vec<ExtensionRef<'a>>,
+}
 
 impl<'a> Extensions<'a> {
     /// Reads the `Extensions` that come next in `reader`.
     pub(crate) fn read(field: ExtensionsField, reader: &mut Reader<'a>) -> Result<Self, Error> {
         let mut rest = reader.read_sequence()?;
-        let list = rest.remaining();
         // `SEQUENCE SIZE (1..MAX)` (RFC 5280 §4.1): whoever has none leaves the field out.
         if rest.is_empty() {
             return Err(field.breaks(ExtensionsRule::Empty));
         }
         let first = ExtensionRef::read(field, &mut rest)?;
-        if !rest.is_empty() {
-            Self::check_others(field, first.id, rest)?;
-        }
-        Ok(Self(list))
+        let others = if rest.is_empty() {
+            Vec::new()
+        } else {
+            Self::read_others(field, first.id, rest)?
+        };
+        Ok(Self {
+            first: Some(first),
+            others,
+        })
     }
 
     /// RFC 5280 §4.2: "A certificate MUST NOT include more than one instance of a
     /// particular extension." Of two readers one can go by the first and the other by the
     /// last, and so read a different policy from the same signed bytes.
-    ///
-    /// A function of its own, because an entry of a CRL nearly always has one extension and
-    /// there are many entries.
-    fn check_others(
+    fn read_others(
         field: ExtensionsField,
         first: Oid<'a>,
         mut rest: Reader<'a>,
-    ) -> Result<(), Error> {
-        let mut seen = [first; MAX_EXTENSIONS];
-        let mut count = 1;
+    ) -> Result<Vec<ExtensionRef<'a>>, Error> {
+        // Room for those of nearly every certificate.
+        let mut others: Vec<ExtensionRef<'a>> = Vec::with_capacity(16);
         while !rest.is_empty() {
-            let id = ExtensionRef::read(field, &mut rest)?.id;
+            let next = ExtensionRef::read(field, &mut rest)?;
             // A duplicate is a defect and the limit is ours, so the defect is reported.
-            if seen[..count].contains(&id) {
+            if is_same(next.id, first) || others.iter().any(|other| is_same(next.id, other.id)) {
                 return Err(field.breaks(ExtensionsRule::Duplicate));
             }
-            *seen
-                .get_mut(count)
-                .ok_or(Error::LimitExceeded(ParseLimit::Extensions))? = id;
-            count += 1;
+            if others.len() + 1 >= MAX_EXTENSIONS {
+                return Err(Error::LimitExceeded(ParseLimit::Extensions));
+            }
+            others.push(next);
         }
-        Ok(())
+        Ok(others)
     }
 
     /// Reads `[number] EXPLICIT Extensions OPTIONAL`, which is the last field of every
@@ -831,26 +839,25 @@ impl<'a> Extensions<'a> {
     }
 
     /// Whether the field is absent: one that is there has an entry.
-    pub(crate) fn is_empty(self) -> bool {
-        self.0.is_empty()
+    pub(crate) fn is_empty(&self) -> bool {
+        self.first.is_none()
     }
 
     /// All of them in their order.
-    pub(crate) fn iter(self) -> impl Iterator<Item = ExtensionRef<'a>> {
-        let mut rest = Reader::new(self.0);
-        core::iter::from_fn(move || (!rest.is_empty()).then(|| read_again(&mut rest)))
+    pub(crate) fn iter(&self) -> impl Iterator<Item = ExtensionRef<'a>> {
+        self.first.iter().chain(&self.others).copied()
     }
 
     /// The one with this identifier.
-    pub(crate) fn get(self, id: Oid<'_>) -> Option<ExtensionRef<'a>> {
+    pub(crate) fn get(&self, id: Oid<'_>) -> Option<ExtensionRef<'a>> {
         self.iter().find(|extension| extension.id == id)
     }
 }
 
-fn read_again<'a>(list: &mut Reader<'a>) -> ExtensionRef<'a> {
-    // Whose list it is only matters to an error, and there is none.
-    ExtensionRef::read(ExtensionsField::Certificate, list)
-        .expect("every extension is read when the list is made")
+/// Whether two identifiers are equal. Most in a list are of one length and differ in the last
+/// octet, and to look at that first saves nearly every call to compare the rest.
+fn is_same(a: Oid<'_>, b: Oid<'_>) -> bool {
+    a.body().last() == b.body().last() && a == b
 }
 
 /// Reads a `BOOLEAN DEFAULT FALSE` field at the reader's current position: an

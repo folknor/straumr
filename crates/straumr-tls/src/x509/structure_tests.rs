@@ -319,6 +319,17 @@ fn a_list_of_extensions_is_the_same_everywhere() {
             many(&mut (0..64).chain([0])),
             Breaks(Duplicate),
         ),
+        // An extension is read to its end before it is compared with the others.
+        (
+            "one more, a repeated one, not critical, spelled out",
+            [many(&mut (0..64)), odd(&[&encode_boolean(false), &value])].concat(),
+            Breaks(CriticalFalse),
+        ),
+        (
+            "three that end in the same octet, two of one length",
+            many(&mut [1, 129, 257].into_iter()),
+            Fine,
+        ),
         ("long identifiers", long.concat(), Fine),
         (
             "a long one twice",

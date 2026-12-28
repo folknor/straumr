@@ -158,6 +158,7 @@ impl<'a> Reader<'a> {
         self.data.is_empty()
     }
 
+    #[inline]
     fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
         if self.data.len() < n {
             return Err(Error::Truncated);
@@ -167,16 +168,27 @@ impl<'a> Reader<'a> {
         Ok(head)
     }
 
+    #[inline]
     fn read_u8(&mut self) -> Result<u8, Error> {
         Ok(self.take(1)?[0])
     }
 
     /// Reads a DER length (definite form only, minimally encoded).
+    ///
+    /// Most elements are shorter than 128 octets, and a certificate has more than a hundred of
+    /// them, so the readers of those can be inlined and the rest is a call.
+    #[inline]
     fn read_length(&mut self) -> Result<usize, Error> {
         let first = self.read_u8()?;
         if first < 0x80 {
-            return Ok(first as usize);
+            Ok(first as usize)
+        } else {
+            self.read_long_length(first)
         }
+    }
+
+    /// The rest of a length whose `first` octet says how many more there are.
+    fn read_long_length(&mut self, first: u8) -> Result<usize, Error> {
         let count = (first & 0x7f) as usize;
         // 0x80 is the (forbidden) indefinite form; cap multi-byte lengths at
         // what usize can hold.
@@ -213,6 +225,7 @@ impl<'a> Reader<'a> {
     /// signature verification. No ASN.1 structure this crate supports uses a
     /// tag number ≥ 31, so the form is rejected outright. Only
     /// [`read_unknown`](Self::read_unknown) takes it, and with it the framing of a `SET OF`.
+    #[inline]
     fn read_tag(&mut self) -> Result<u8, Error> {
         let tag = self.read_u8()?;
         // DER has no end-of-contents marker. Universal tag 15 is reserved.
@@ -257,6 +270,7 @@ impl<'a> Reader<'a> {
 
     /// Reads a tag-length-value with the given `expected_tag`, returning the
     /// value bytes.
+    #[inline]
     pub fn read_tlv(&mut self, expected_tag: u8) -> Result<&'a [u8], Error> {
         let tag = self.read_tag()?;
         if tag != expected_tag {
@@ -270,6 +284,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Reads a `SEQUENCE`, returning a sub-reader over its contents.
+    #[inline]
     pub fn read_sequence(&mut self) -> Result<Reader<'a>, Error> {
         Ok(Reader::new(self.read_tlv(tag::SEQUENCE)?))
     }
@@ -300,11 +315,13 @@ impl<'a> Reader<'a> {
     }
 
     /// Reads an `OCTET STRING`.
+    #[inline]
     pub fn read_octet_string(&mut self) -> Result<&'a [u8], Error> {
         self.read_tlv(tag::OCTET_STRING)
     }
 
     /// Reads an `OBJECT IDENTIFIER`, whatever the size of its arcs.
+    #[inline]
     pub fn read_oid(&mut self) -> Result<Oid<'a>, Error> {
         Oid::from_body(self.read_tlv(tag::OID)?)
     }
@@ -354,6 +371,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Reads a tag-length-value of any tag, returning `(tag, value)`.
+    #[inline]
     pub fn read_any(&mut self) -> Result<(u8, &'a [u8]), Error> {
         let tag = self.read_tag()?;
         let len = self.read_length()?;
@@ -401,6 +419,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Succeeds only if all input has been consumed.
+    #[inline]
     pub fn finish(self) -> Result<(), Error> {
         if self.data.is_empty() {
             Ok(())

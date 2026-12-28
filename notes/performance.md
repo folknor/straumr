@@ -27,7 +27,6 @@ says how they measure), with calibration figures from this host noted:
 | Finding | Benches | First reading |
 |---|---|---|
 | PERF-001 | `tls-bulk`, `chacha20poly1305`, `tls-handshake`, `digest`, `mlkem`, `signature` | what is left needs a real Sandy Bridge; measure with `--build x86-64` elsewhere, see the entry |
-| PERF-181 | `x509-parse`, `crl-ingest` | both about 6% slower than before the new X.509 readers |
 | PERF-182 | `server-connect`, `server-reply` | the blocking server about 8% slower for each new connection, 3% for each reply |
 | PERF-183 | `key-agreement` | portable X25519 takes 25.7 us in most builds and 38.5 in some |
 
@@ -112,26 +111,6 @@ Sandy Bridge figures here come from masked runs on a newer host; crossover
 and throughput claims still want a run on the real machine.
 
 Bench: PARTLY - the runs named above; for Keccak `brokkr bench mlkem --op keygen,encapsulate,decapsulate`, `brokkr bench digest --algo sha3-256,shake128` and `brokkr bench signature --key mldsa65`, for the AEAD in records `brokkr bench tls-bulk --suite tls13-chacha20 --build x86-64 --record-bytes 1024,16384`, wall, and for Poly1305 by itself `brokkr bench chacha20poly1305 --part poly1305 --build x86-64 --message 1024,16384`, kv.ns_per_byte (cycles per block are 16 times that, times the clock in GHz). Missed: everything that needs a real Sandy Bridge.
-
-## PERF-181 - Reading a small certificate or a revocation list costs about 6% more than before the new X.509 readers
-
-Measured on the host bygg on 2026-12-28, three interleaved rounds, ba397b97b against cb1d762b, slower in all three
-rounds of both. The cause is not known.
-
-- `x509-parse --case cert-leaf`: median 10.44 s before, 11.02 s after (invocation
-  241f59f37e0a4244a8af48bc7e5ecd44).
-- `crl-ingest --size 5k-random`: median 10.80 s before, 11.45 s after (4c72b49a26f540c4a0e5b76695f35cac).
-- `x509-parse --case cert-issuer-rsa` is level (e8d77ffad15c419daec87b433c949acd), so it is not a cost that is the same
-  share of every certificate.
-
-Some two dozen commits touch the readers in that range, from 60abfb92 on, and several add checks. A cost that a check
-needs may stay. The two may have one cause or two. Not looked at again since 48d2e763, which changed the stores and not
-these readers. It is far below the cost of the signatures of a handshake, so it matters to who reads many certificates
-or large lists.
-
-Move: find the commit with more `--commit` between the two, then decide whether what it added has to cost that.
-
-Bench: COVERED - `brokkr bench --rounds 3 --commit ba397b97b --commit REV --commit cb1d762b x509-parse --case cert-leaf`, and the same with `crl-ingest --size 5k-random`, wall. Runs of ba397b97b stored from the host plantasjen do not compare with these.
 
 ## PERF-182 - The blocking web server spends about 10% more CPU on a connection with one request than at d38be541
 

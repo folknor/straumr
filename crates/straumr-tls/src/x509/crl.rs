@@ -518,7 +518,7 @@ impl<'a> Frame<'a> {
             next_update,
             entries,
             serials,
-            number: read_crl_extensions(extensions)?,
+            number: read_crl_extensions(&extensions)?,
         })
     }
 }
@@ -539,52 +539,52 @@ impl<'a> Entry<'a> {
         let body = entry.read_unsigned_integer_bytes()?;
         let magnitude = SerialNumber::without_sign_pad(body);
         let revocation_date = read_time(TimeField::RevocationDate, &mut entry)?;
-        let extensions = if entry.is_empty() {
-            Extensions::default()
-        } else {
-            Extensions::read(ExtensionsField::CrlEntry, &mut entry)?
-        };
-        entry.finish()?;
         let mut reason = None;
-        for ExtensionRef {
-            id,
-            critical,
-            value,
-            ..
-        } in extensions.iter()
-        {
-            if id == oid::CERTIFICATE_ISSUER {
-                // Indirect CRLs are not supported; refuse the entry
-                // rather than mis-attribute it to the CRL issuer.
-                return Err(CrlError::UnsupportedEntryExtension(id.into()));
-            } else if id == oid::CRL_REASON_CODE || id == oid::INVALIDITY_DATE {
-                // RFC 5280 §§5.3.1, 5.3.2: these are non-critical. The date is a hint.
-                if critical {
-                    let fault = if id == oid::CRL_REASON_CODE {
-                        Fault::CriticalReason
-                    } else {
-                        Fault::CriticalInvalidityDate
-                    };
-                    return Err(Error::Malformed(fault).into());
+        // Most entries of most lists have none, and there are many entries.
+        let has_extensions = !entry.is_empty();
+        if has_extensions {
+            let extensions = Extensions::read(ExtensionsField::CrlEntry, &mut entry)?;
+            entry.finish()?;
+            for ExtensionRef {
+                id,
+                critical,
+                value,
+                ..
+            } in extensions.iter()
+            {
+                if id == oid::CERTIFICATE_ISSUER {
+                    // Indirect CRLs are not supported; refuse the entry
+                    // rather than mis-attribute it to the CRL issuer.
+                    return Err(CrlError::UnsupportedEntryExtension(id.into()));
+                } else if id == oid::CRL_REASON_CODE || id == oid::INVALIDITY_DATE {
+                    // RFC 5280 §§5.3.1, 5.3.2: these are non-critical. The date is a hint.
+                    if critical {
+                        let fault = if id == oid::CRL_REASON_CODE {
+                            Fault::CriticalReason
+                        } else {
+                            Fault::CriticalInvalidityDate
+                        };
+                        return Err(Error::Malformed(fault).into());
+                    }
+                    if id == oid::CRL_REASON_CODE {
+                        let mut value = Reader::new(value);
+                        let code = CrlReason::read(&mut value)?;
+                        value.finish()?;
+                        reason = Some(code.in_complete_crl()?);
+                    }
+                } else if critical {
+                    // RFC 5280 §5.3: an unrecognized *critical* entry
+                    // extension MUST cause rejection. Fail closed.
+                    return Err(CrlError::UnsupportedEntryExtension(id.into()));
                 }
-                if id == oid::CRL_REASON_CODE {
-                    let mut value = Reader::new(value);
-                    let code = CrlReason::read(&mut value)?;
-                    value.finish()?;
-                    reason = Some(code.in_complete_crl()?);
-                }
-            } else if critical {
-                // RFC 5280 §5.3: an unrecognized *critical* entry
-                // extension MUST cause rejection. Fail closed.
-                return Err(CrlError::UnsupportedEntryExtension(id.into()));
+                // Unrecognized non-critical entry extensions: ignored.
             }
-            // Unrecognized non-critical entry extensions: ignored.
         }
         Ok(Self {
             magnitude,
             revocation_date,
             reason,
-            has_extensions: !extensions.is_empty(),
+            has_extensions,
         })
     }
 
@@ -610,7 +610,7 @@ impl<'a> Entry<'a> {
 ///   recognized; per RFC 5280 they MUST be non-critical, so a critical
 ///   instance is rejected.
 fn read_crl_extensions(
-    extensions: Extensions<'_>,
+    extensions: &Extensions<'_>,
 ) -> Result<Result<Option<CrlNumber>, Error>, CrlError> {
     let mut number = Ok(None);
     for ExtensionRef {

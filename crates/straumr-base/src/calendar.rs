@@ -3,34 +3,45 @@
 //! the last day of one, and 400 years are always as long.
 
 /// Days in 400 years.
-const ERA: i128 = 146_097;
+const ERA: i64 = 146_097;
 /// From the first of March of the year 0 to 1970-01-01.
-const EPOCH: i128 = 719_468;
+const EPOCH: i64 = 719_468;
 
 /// The days from 1970-01-01 to this date. `None` if there is no such date, or if it is too far away
 /// to be counted.
+///
+/// A revocation list has a date for each of its entries, so nothing here divides in `i128`, which
+/// is a call for every division and took more of the time of reading a list than anything else.
 #[must_use]
+#[inline]
 pub const fn days(year: i64, month: u8, day: u8) -> Option<i64> {
-    if month < 1 || month > 12 || day < 1 || day > 31 {
+    if day < 1 || day > days_in_month(year, month) {
         return None;
     }
-    let month_from_march = (month as i128 + 9) % 12;
-    let y = year as i128 - (month <= 2) as i128;
+    let month_from_march = (month as i64 + 9) % 12;
+    let Some(y) = year.checked_sub((month <= 2) as i64) else {
+        return None;
+    };
     let year_of_era = y.rem_euclid(400);
-    let day_of_year = (153 * month_from_march + 2) / 5 + day as i128 - 1;
+    let day_of_year = (153 * month_from_march + 2) / 5 + day as i64 - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let days = y.div_euclid(400) * ERA + day_of_era - EPOCH;
+    // Only this can be too large. Near the last date that fits the product alone already is.
+    let days = y.div_euclid(400) as i128 * ERA as i128 + (day_of_era - EPOCH) as i128;
     if days < i64::MIN as i128 || days > i64::MAX as i128 {
         return None;
     }
     #[expect(clippy::cast_possible_truncation, reason = "it was compared just now")]
-    let days = days as i64;
-    // The 30th of February is a day in March.
-    let (y, m, d) = date(days);
-    if y == year && m == month && d == day {
-        Some(days)
-    } else {
-        None
+    Some(days as i64)
+}
+
+/// How long a month is, and 0 for one that does not exist.
+const fn days_in_month(year: i64, month: u8) -> u8 {
+    match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => 0,
     }
 }
 
@@ -39,19 +50,21 @@ pub const fn days(year: i64, month: u8, day: u8) -> Option<i64> {
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    reason = "a year is longer than a day, and the others are below 32"
+    reason = "a day is below 32 and a month below 13"
 )]
 pub const fn date(days: i64) -> (i64, u8, u8) {
-    let z = days as i128 + EPOCH;
-    let day_of_era = z.rem_euclid(ERA);
+    // The epoch is added to the two parts, since the sum with all the days may not fit.
+    let day = days.rem_euclid(ERA) + EPOCH % ERA;
+    let era = days.div_euclid(ERA) + EPOCH / ERA + day / ERA;
+    let day_of_era = day % ERA;
     let year_of_era =
         (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
     let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
     let month_from_march = (5 * day_of_year + 2) / 153;
     let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
     let month = (month_from_march + 2) % 12 + 1;
-    let year = z.div_euclid(ERA) * 400 + year_of_era + (month <= 2) as i128;
-    (year as i64, month as u8, day as u8)
+    let year = era * 400 + year_of_era + (month <= 2) as i64;
+    (year, month as u8, day as u8)
 }
 
 #[cfg(test)]
@@ -118,10 +131,18 @@ mod tests {
             let (year, month, day) = date(n);
             assert_eq!(days(year, month, day), Some(n));
         }
+        // The two ends as such, in what the compiler computes too, and the days beyond them.
+        const FIRST: Option<i64> = days(-25_252_734_927_764_585, 6, 7);
+        const LAST: Option<i64> = days(25_252_734_927_768_524, 7, 27);
+        assert_eq!((FIRST, LAST), (Some(i64::MIN), Some(i64::MAX)));
+        assert_eq!(days(-25_252_734_927_764_585, 6, 6), None);
+        assert_eq!(days(25_252_734_927_768_524, 7, 28), None);
         // And not every date is a count of days that fits.
         let ((first, ..), (last, ..)) = (date(i64::MIN), date(i64::MAX));
         for year in [i64::MIN, first - 1, last + 1, i64::MAX] {
-            assert_eq!(days(year, 1, 1), None, "{year}");
+            for month in 1..=12 {
+                assert_eq!(days(year, month, 1), None, "{year} {month}");
+            }
         }
     }
 }
