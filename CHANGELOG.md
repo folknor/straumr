@@ -122,6 +122,10 @@ breaking: raise the requirements on all straumr crates together.
   opening was not over, and a blocking client did not look for the server's refusal.
   **Breaking changes**: `blocking::connect_over` no longer looks for an answer once the request could not be written, since
   nothing would end that. `Punctual` requires `straumr_time::BoundedIo`.
+- **straumr-ws**: An opening whose input ends together with its output fails at once. It read on past the end, which over
+  a stream that does not repeat its end took up to a second. And if the time of the whole opening is over when the wait
+  for an answer behind a failed write ends, every opening tells the timeout. `dial` and the Tokio `connect` could tell the
+  error of the write.
 - **straumr-time**: `ask_past_loss` is for a poll whose caller has a limit of its own for how long it waits after
   the output of the stream was lost, and `read_past_loss` for any read. A `TlsStream` goes on to wait for it, and says the loss
   beside that. A blocking read that has yet to find out goes through `read_until_loss`. `waits_past_loss`, `say_loss` and `news_of_loss` are

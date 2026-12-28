@@ -353,15 +353,32 @@ impl Case {
         // Nothing can be settled before the request is out, or known to be lost.
         let open = [sent, loss].into_iter().flatten().min();
         let open = open.map(|at| calls[at].at);
+        let step = u64::try_from(self.faults.step().as_millis()).unwrap();
         let until = match (loss, self.mode) {
             (_, Mode::Over) => u64::MAX,
-            (Some(at), _) => self.deadline.min(calls[at].at + SECOND),
+            // The second counts from the end of the call that told of the loss.
+            (Some(at), _) => {
+                let took = if calls[at].came == Came::Off { step } else { 0 };
+                self.deadline.min(calls[at].at + took + SECOND)
+            }
             _ => self.deadline,
         };
         let settled = found
             .settled
             .and_then(|(n, out)| Some((read_of(calls, n)?, out)));
-        let settled = settled.or_else(|| self.end());
+        let settled = settled.or_else(|| {
+            let (at, out) = self.end()?;
+            let more = calls[at + 1..].iter().any(|call| call.way == Way::Read);
+            assert!(!more, "a read behind the end");
+            Some((at, out))
+        });
+        if loss.is_some() {
+            let late = |call: &Call| call.way == Way::Read && call.at >= until;
+            assert!(
+                !calls.iter().any(late),
+                "a read behind the time for an answer"
+            );
+        }
         let there = open.and_then(|open| Some(self.arrives(found)?.max(open)));
         if self.faults.timed() {
             let expected = there.is_some_and(|there| there < until);
@@ -371,20 +388,16 @@ impl Case {
             if self.mode == Mode::Over {
                 // The stream itself has given up.
                 assert_eq!(self.done.out, Out::Timeout);
-            } else if loss.is_some() && until < self.deadline {
+            } else if loss.is_some() && self.done.at < self.deadline {
                 self.at_the_time(lost.unwrap(), until);
                 marks.reached("answer time");
             } else {
-                // If the time goes by while the inner wait looks, the end of that comes first, and
-                // both are the truth.
-                let step = u64::try_from(self.faults.step().as_millis()).unwrap();
+                // Also behind a loss, if the driver only comes to look once all of the time is over.
                 let crossed = calls.iter().any(|call| {
-                    let within = call.at..call.at + step;
-                    call.came == Came::Off && within.contains(&(self.deadline - 1))
+                    call.came == Came::Off && call.at < until && call.at + step >= self.deadline
                 });
-                let either = loss.is_some() && (crossed || self.mode == Mode::BlockingDial);
-                let out = lost.filter(|lost| either && *lost == self.done.out);
-                self.at_the_time(out.unwrap_or(Out::Timeout), self.deadline);
+                assert!(until == self.deadline || crossed, "a wait that is too long");
+                self.at_the_time(Out::Timeout, self.deadline);
                 marks.reached("timeout");
             }
             return;
@@ -469,13 +482,10 @@ impl Case {
                 closes, 0,
                 "a close behind a failed write can send what is left"
             );
+            let last = calls.iter().rposition(|call| call.way == Way::Read);
             assert!(
-                calls
-                    .iter()
-                    .rfind(|call| call.way == Way::Read)
-                    .is_none_or(|last| {
-                        failure.is_none_or(|failure| last.at <= calls[failure].at)
-                    })
+                failure.is_none_or(|failure| last < Some(failure)),
+                "nobody is there to wait for"
             );
             if self.faults.timed() {
                 let at = failure.map_or(self.deadline, |at| calls[at].at);

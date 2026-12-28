@@ -53,7 +53,7 @@ pub(crate) trait OpeningIo {
         true
     }
 
-    /// The timeout, if the time of the whole opening is over and nobody else sees to that.
+    /// The timeout, if the time of the whole opening is over and there is no [`cutoff`](Self::cutoff).
     fn in_time(&self) -> io::Result<()> {
         Ok(())
     }
@@ -116,8 +116,9 @@ enum Listen {
 
 /// Why there was no head.
 enum Cut {
+    /// Nothing more comes. If the output is lost too, this is the error of that.
     Failed(io::Error),
-    /// The stream can send nothing any more, and all that was read has been parsed.
+    /// The stream can send nothing any more, and all that was read has been parsed. More can come.
     Lost(io::Error),
 }
 
@@ -158,7 +159,11 @@ async fn receive<T>(
                     }
                     None
                 }
-                Asked::Ready(Ok(_)) => Some(io::ErrorKind::UnexpectedEof.into()),
+                // With the output lost as well there is nobody left who could say why.
+                Asked::Ready(Ok(_)) => {
+                    let ended = loss.unwrap_or_else(|| io::ErrorKind::UnexpectedEof.into());
+                    return Poll::Ready(Err(Cut::Failed(ended)));
+                }
                 Asked::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => None,
                 Asked::Ready(Err(e)) if is_news_of_loss(&e) => Some(e),
                 // It says itself what it was.
@@ -293,10 +298,14 @@ pub(crate) async fn connect(
 /// [`LAST_ANSWER_TIME`] to be complete, and never more than the opening has. That time is
 /// fixed, or a server could put off the word of the failure with interim responses. It takes a
 /// stream that ends a read in time.
+///
+/// If the time of the whole opening is over when nothing was found, that is what is told, and not
+/// the failure. Whoever polls this under a cutoff has the error for it, so then this never ends.
 pub(crate) async fn drive_client(
     io: &mut impl OpeningIo,
     mut opening: ClientOpening,
 ) -> Result<(Connection, Option<String>), Error> {
+    let whole = io.cutoff().cloned();
     let sent = send(io, opening.request()).await;
     let mut parse = |chunk: &[u8]| {
         let answer = opening.feed(chunk).transpose()?;
@@ -333,6 +342,14 @@ pub(crate) async fn drive_client(
     };
     if let Some(explained) = explained {
         return Err(explained);
+    }
+    if whole.is_some_and(|end| end.expired()) {
+        return poll_fn(|cx| {
+            // The race around this looks at the time before it polls this again.
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        })
+        .await;
     }
     io.in_time()?;
     Err(lost.into())

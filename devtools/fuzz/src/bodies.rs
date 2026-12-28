@@ -1,7 +1,7 @@
 //! What a client of straumr-http makes of a `gzip`, `br` or `zstd` body. A connector gives it a
 //! connection that answers with a head and a body, all in one piece and then cut up, and what the
 //! caller gets is held against a second reading of the content by other decoders: that in
-//! [`inflate`], mbrotli and ruzstd, with the envelopes of gzip and zstd read here.
+//! [`inflate`], with the envelope of gzip read here, mbrotli, and that in [`zstd`].
 //!
 //! The two readings have to agree on what is sound, wherever the second one comes to a verdict:
 //! see [`Verdict`]. If they do not, that says that one of them is wrong, and not which: the RFC of
@@ -10,11 +10,11 @@
 //! An input is [`HEAD`] bytes of settings, the answers of the connection, and the coded content
 //! as it is. So a saved input stays the same whatever the encoders do, which only make new ones.
 mod inflate;
-mod literals;
+mod zstd;
 
 use std::{
     cell::Cell,
-    io::{self, Read},
+    io,
     panic::{AssertUnwindSafe, catch_unwind},
     pin::{Pin, pin},
     sync::{
@@ -26,9 +26,7 @@ use std::{
 };
 
 use futures_lite::{AsyncRead, AsyncReadExt, AsyncWrite};
-use literals::Literals;
 use mbrotli::{Quality, WindowLimit};
-use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
 use straumr_fuzz_engine::{
     Marks, Rng, Seed, Target, edit,
     wire::{Answer, End, Wire},
@@ -421,15 +419,16 @@ enum Verdict {
     /// go on in a sound way.
     Short,
     Bad,
-    /// The client refuses what RFC 1951 allows here, whatever comes behind it, which is not read:
-    /// see [`inflate::Stop::Distances`].
-    Distances,
+    /// The client refuses something that the RFC of the coding allows, whatever comes behind it,
+    /// which is not read, and need not be sound: see [`inflate::Stop::Distances`] and [`zstd`]. A
+    /// seed reaches each of these by its name.
+    Stricter(&'static str),
     Dictionary,
     Window(u64),
     /// More than [`MAX_BYTES`]. Nothing is known of the rest.
     Large,
     /// A block of zstd has literals that are not coded as RFC 8878 has it, and that mzstd, the
-    /// client's decoder, can take all the same, as the C decoder does: see [`literals`]. It was
+    /// client's decoder, can take all the same, as the C decoder does: see [`zstd`]. It was
     /// decided that the client leaves that to mzstd. So it may take them or refuse them, and what
     /// comes from there on is compared with nothing. The end of a run says how often, as
     /// "not compared".
@@ -470,16 +469,15 @@ impl<'a> Reading<'a> {
         if self.content.is_empty() {
             return Verdict::Whole;
         }
-        let read = AssertUnwindSafe(|| match coding {
+        let end = match coding {
             Coding::Gzip => self.members(),
-            Coding::Br => self.brotli(),
+            // The others are our own. A panic there is for us to repair.
+            Coding::Br => {
+                catch_unwind(AssertUnwindSafe(|| self.brotli())).unwrap_or(Err(Verdict::Unknown))
+            }
             Coding::Zstd => self.frames(),
-        });
-        match catch_unwind(read) {
-            Ok(Ok(())) => Verdict::Whole,
-            Ok(Err(verdict)) => verdict,
-            Err(_) => Verdict::Unknown,
-        }
+        };
+        end.err().unwrap_or(Verdict::Whole)
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], Verdict> {
@@ -552,7 +550,7 @@ impl<'a> Reading<'a> {
         end.map_err(|stop| match stop {
             Stop::Short => Verdict::Short,
             Stop::Large => Verdict::Large,
-            Stop::Distances => Verdict::Distances,
+            Stop::Distances => Verdict::Stricter("too many distances"),
             Stop::Bad(why) => {
                 self.why = why.into();
                 Verdict::Bad
@@ -594,122 +592,6 @@ impl<'a> Reading<'a> {
         }
         Ok(())
     }
-
-    /// RFC 8878.
-    fn frames(&mut self) -> Result<(), Verdict> {
-        while self.at < self.content.len() {
-            let start = self.at;
-            let magic = self.content[start..].iter().take(4);
-            let skipped = [0x2a, 0x4d, 0x18];
-            let may_be =
-                |right: [u8; 4]| magic.clone().zip(right).all(|(&byte, right)| byte == right);
-            let frame = may_be([0x28, 0xb5, 0x2f, 0xfd]);
-            let first = self.content[start];
-            if !frame
-                && !(first & 0xf0 == 0x50 && may_be([first, skipped[0], skipped[1], skipped[2]]))
-            {
-                return Err(Verdict::Bad);
-            }
-            let _magic = self.take(4)?;
-            if !frame {
-                let len = u32::from_le_bytes(self.number()?);
-                let _content = self.take(usize::try_from(len).map_err(|_| Verdict::Unknown)?)?;
-                self.parts += 1;
-                continue;
-            }
-            self.frame(start)?;
-            self.parts += 1;
-        }
-        Ok(())
-    }
-
-    fn frame(&mut self, start: usize) -> Result<(), Verdict> {
-        let descriptor = self.take(1)?[0];
-        let single = descriptor & 0x20 != 0;
-        if descriptor & 8 != 0 {
-            return Err(Verdict::Bad);
-        }
-        let window = if single {
-            None
-        } else {
-            let byte = self.take(1)?[0];
-            let base = 1u64 << (10 + (byte >> 3));
-            Some(base + base / 8 * u64::from(byte & 7))
-        };
-        let number = |bytes: &[u8]| {
-            let digits = bytes.iter().rev();
-            digits.fold(0u64, |number, &byte| number << 8 | u64::from(byte))
-        };
-        let dictionary = number(self.take([0, 1, 2, 4][usize::from(descriptor & 3)])?);
-        let size = match descriptor >> 6 {
-            0 if !single => None,
-            0 => Some(number(self.take(1)?)),
-            1 => Some(number(self.take(2)?) + 256),
-            2 => Some(number(self.take(4)?)),
-            _ => Some(number(self.take(8)?)),
-        };
-        if dictionary != 0 {
-            return Err(Verdict::Dictionary);
-        }
-        let window = window.or(size).ok_or(Verdict::Unknown)?;
-        if window > MAX_WINDOW {
-            return Err(Verdict::Window(window));
-        }
-
-        let mut source = Source {
-            rest: &self.content[start..],
-            dry: false,
-        };
-        let from = self.bytes.len();
-        let mut decoder = FrameDecoder::new();
-        let mut last = decoder.init(&mut source).map(|()| false);
-        let mut literals = Literals::default();
-        while let Ok(false) = last {
-            if let [first, second, third, rest @ ..] = source.rest {
-                let head = u32::from_le_bytes([*first, *second, *third, 0]);
-                let size = usize::try_from(head >> 3).map_err(|_| Verdict::Unknown)?;
-                let coded = head >> 1 & 3 == 2;
-                if coded && rest.get(..size).and_then(|block| literals.exact(block)) == Some(false)
-                {
-                    return Err(Verdict::Disputed);
-                }
-            }
-            last = decoder.decode_blocks(&mut source, BlockDecodingStrategy::UptoBlocks(1));
-            if let Some(bytes) = decoder.collect() {
-                self.give(&bytes)?;
-            }
-        }
-        if source.dry {
-            return Err(Verdict::Short);
-        }
-        if let Err(error) = last {
-            self.why = format!("{error:?}");
-            return Err(Verdict::Bad);
-        }
-        self.at = self.content.len() - source.rest.len();
-        if size.is_some_and(|size| size != (self.bytes.len() - from) as u64) {
-            return Err(Verdict::Bad);
-        }
-        if descriptor & 4 != 0 {
-            // The decoder has read it and leaves the comparison to its caller.
-            self.at -= 4;
-            let sum = decoder.get_calculated_checksum().ok_or(Verdict::Unknown)?;
-            self.checksum(&sum.to_le_bytes())?;
-        }
-        Ok(())
-    }
-}
-
-/// Knows whether somebody wanted more than there is.
-struct Source<'a> {
-    rest: &'a [u8],
-    dry: bool,
-}
-impl Read for Source<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.dry |= self.rest.is_empty() && !buf.is_empty();
-        Read::read(&mut self.rest, buf)
-    }
 }
 
 /// Whether the caller may get this, or has to.
@@ -720,6 +602,20 @@ fn check(
     got: &(Vec<u8>, Result<(), Failure>),
 ) {
     let (bytes, end) = got;
+    let wire_over = script.content.len() as u64 > script.wire_limit;
+    // The second reading of zstd judges where the client's decoder does, and has all bytes that are
+    // before that. So more is asked of the client there, first of all that it knows nothing of what
+    // is behind the limit of the wire.
+    let zstd = script.coding == Coding::Zstd;
+    let mut given;
+    let (reading, verdict) = if zstd && wire_over {
+        let len = usize::try_from(script.wire_limit).expect("less than there is");
+        given = Reading::new(&script.content[..len]);
+        let verdict = given.run(script.coding);
+        (&given, verdict)
+    } else {
+        (reading, verdict)
+    };
     let second = &reading.bytes;
     let said = || {
         format!(
@@ -743,19 +639,36 @@ fn check(
         said()
     );
 
+    let exact = zstd && !unknown;
+    assert!(
+        !exact || bytes.len() <= second.len(),
+        "bytes of a block that is not sound. {}",
+        said()
+    );
+
     let failed = verdict == Verdict::Unknown;
     let over = !failed && second.len() as u64 > script.limit;
-    let wire_over = script.content.len() as u64 > script.wire_limit;
+    // The client asks its decoder for one byte more than its caller may have, and the decoder goes on
+    // only when all that it has is taken. So it finds nothing wrong behind this. The wire is read
+    // ahead of it, and can fail before.
+    let taken_up = zstd && second.len() as u64 > script.limit + 1;
     let complete = script.message == Message::Complete;
     // How far a reading gets before it fails is its own matter, so the other one can have come
     // to the limit where this one did not.
-    let partly = matches!(verdict, Verdict::Bad | Verdict::Distances | Verdict::Short) || unknown;
+    let partly = !exact
+        && matches!(
+            verdict,
+            Verdict::Bad | Verdict::Stricter(_) | Verdict::Short
+        )
+        || unknown;
     let sound_uncut = verdict == Verdict::Short
         && Reading::new(script.uncut).run(script.coding) == Verdict::Whole;
     let allowed = match *end {
         Ok(()) => {
             let sound = verdict == Verdict::Whole && bytes == second;
-            complete && !over && !wire_over && (sound || unknown)
+            // What came before a disputed block is not disputed.
+            let open = unknown && (!zstd || bytes.len() >= second.len());
+            complete && !over && !wire_over && (sound || open)
         }
         Err((ErrorKind::Truncated, _)) => script.message == Message::Ended,
         Err((ErrorKind::Transport, _)) => script.message == Message::Failed,
@@ -770,9 +683,13 @@ fn check(
         }
         Err((ErrorKind::Decode, Some(reason))) => {
             let own = script.coding.named();
-            let refused =
-                unknown || matches!(verdict, Verdict::Bad | Verdict::Distances | Verdict::Large);
+            let wrong = matches!(verdict, Verdict::Bad | Verdict::Stricter(_));
+            let refused = unknown || wrong || verdict == Verdict::Large;
             match reason {
+                DecodeError::Corrupt(coding) if exact && coding == own => wrong,
+                DecodeError::EndsEarly(coding) if exact && coding == own => {
+                    complete && !wire_over && verdict == Verdict::Short
+                }
                 // One reading can see sooner than the other that there is no way on. There is one
                 // if the content was sound before it was cut.
                 DecodeError::Corrupt(coding) if coding == own => {
@@ -788,7 +705,18 @@ fn check(
         }
         Err(_) => false,
     };
-    assert!(allowed, "the two do not agree. {}", said());
+    let decoder = matches!(
+        end,
+        Err((
+            ErrorKind::Decode | ErrorKind::Limit(LimitKind::DecoderWindow),
+            _
+        ))
+    );
+    assert!(
+        allowed && !(decoder && taken_up),
+        "the two do not agree. {}",
+        said()
+    );
 }
 
 fn bodies(data: &[u8], marks: &mut Marks) {
@@ -834,8 +762,8 @@ fn bodies(data: &[u8], marks: &mut Marks) {
         }
         Err((ErrorKind::Decode, _)) if verdict == Verdict::Short => marks.reached("ends early"),
         Err((ErrorKind::Decode, _)) if verdict == Verdict::Bad => marks.reached("corrupt"),
-        Err((ErrorKind::Decode, _)) if verdict == Verdict::Distances => {
-            marks.reached("too many distances");
+        Err((ErrorKind::Decode, _)) if let Verdict::Stricter(what) = verdict => {
+            marks.reached(what);
         }
         Err((ErrorKind::Limit(LimitKind::DecodedBody), _)) => marks.reached("limit"),
         Err((ErrorKind::Limit(LimitKind::WireBody), _)) => marks.reached("wire limit"),
@@ -1031,6 +959,10 @@ fn disputed(coded: &[u8]) -> impl Iterator<Item = Vec<u8>> {
 /// zeros.
 const FAR_BACK: &[u8] = b"\x1f\x8b\x08\0\0\0\0\0\0\xff\x03\x02\0\x12\xd9\x41\xff\x03\0\0\0";
 
+/// A literal whose tree has its weights in a table of 64 states for 13 symbols.
+const WEIGHTS: &[u8] =
+    b"\x28\xb5\x2f\xfd\0\0\x75\0\0\x12\x80\x02\x08\x21\xd4\x92\x24\x49\x3a\x41\x10\x04\0";
+
 fn seeds() -> Vec<Seed> {
     const PIECES: &[u8] = &[5, 70, 30, 50, 200, 75, 61];
     // Settings that are not zero, by their place.
@@ -1115,6 +1047,16 @@ fn seeds() -> Vec<Seed> {
             &["dictionary"],
         ),
         Seed::new(
+            "weights of 13 symbols",
+            input(&[zstd_is], WEIGHTS),
+            &["too many weights"],
+        ),
+        Seed::new(
+            "all that can be skipped",
+            input(&[zstd_is], b"\x50\x2a\x4d\x18\xff\xff\xff\xff"),
+            &["too much to skip"],
+        ),
+        Seed::new(
             "a window that is too large",
             input(&[zstd_is], b"\x28\xb5\x2f\xfd\0\x78\x01\0\0"),
             &["window"],
@@ -1156,6 +1098,74 @@ pub(super) const TARGETS: &[Target] = &[Target {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether the target lets a client pass that made `bytes` and `end` of this.
+    fn passes(limits: [u8; 2], content: &[u8], bytes: &[u8], end: Result<(), Failure>) -> bool {
+        let settings = [2, 0, 0, 0, limits[0], limits[1], 0, 0, 0];
+        let input = [&settings, content].concat();
+        let script = Script::read(&input).unwrap();
+        let mut reading = Reading::new(script.content);
+        let verdict = reading.run(script.coding);
+        let got = (bytes.to_vec(), end);
+        catch_unwind(AssertUnwindSafe(|| {
+            check(&script, &reading, verdict, &got);
+        }))
+        .is_ok()
+    }
+
+    /// The limits are one byte that is decoded, and eight that are not.
+    #[test]
+    fn a_client_cannot_know_what_is_behind_a_limit_or_forget_what_was_before() {
+        let corrupt = DecodeError::Corrupt(ContentCoding::Zstd);
+        let corrupt = Err((ErrorKind::Decode, Some(corrupt)));
+        let wire = Err((ErrorKind::Limit(LimitKind::WireBody), None));
+        let decoded = Err((ErrorKind::Limit(LimitKind::DecodedBody), None));
+
+        let dictionary = b"\x28\xb5\x2f\xfd\x23\x01\0\0\0\0\x01\0\0";
+        let needed = Err((ErrorKind::Decode, Some(DecodeError::DictionaryRequired)));
+        assert!(passes([0, 0], dictionary, b"", needed));
+        assert!(!passes([0, 1], dictionary, b"", needed));
+        assert!(passes([0, 1], dictionary, b"", wire));
+
+        let window = b"\x28\xb5\x2f\xfd\xa0\x01\0\0\x01\x01\0\0";
+        let too_large = DecodeError::Window {
+            window_size: MAX_WINDOW + 1,
+            limit: MAX_WINDOW,
+        };
+        let too_large = Err((ErrorKind::Limit(LimitKind::DecoderWindow), Some(too_large)));
+        assert!(passes([0, 0], window, b"", too_large));
+        assert!(!passes([0, 1], window, b"", too_large));
+
+        // So many times the same byte, and then a kind of block that there is not.
+        let repeated = |count: u8| {
+            let head = [0x28, 0xb5, 0x2f, 0xfd, 0, 0, count << 3 | 2, 0, 0, b'a'];
+            [&head[..], &[7, 0, 0]].concat()
+        };
+        assert!(!passes([1, 1], &repeated(3), b"", decoded));
+        assert!(!passes([1, 1], &repeated(3), b"a", wire));
+        assert!(passes([1, 1], &repeated(3), b"", wire));
+        for (count, may_fail, over) in [(1, true, false), (2, true, true), (3, false, true)] {
+            assert_eq!(passes([1, 0], &repeated(count), b"", corrupt), may_fail);
+            assert_eq!(passes([1, 0], &repeated(count), b"", decoded), over);
+            assert!(!passes([0, 0], &repeated(count), b"", decoded));
+            // The connection is read ahead of the decoder, so its limit can come first.
+            let behind = [&repeated(count)[..10], &[0; 9]].concat();
+            assert!(passes([1, 2], &behind, b"", wire));
+            bodies(
+                &[&[2, 0, 0, 0, 1, 0, 0, 0, 0], &repeated(count)[..]].concat(),
+                &mut Marks::default(),
+            );
+        }
+        // Bytes of a block that is not sound.
+        assert!(passes([0, 0], &repeated(3), b"aaa", corrupt));
+        assert!(!passes([0, 0], &repeated(3), b"aaaa", corrupt));
+
+        let second = disputed(&frame(&symbols(), 1, false, true)).next().unwrap();
+        let both = [frame(b"abc", 1, false, true), second].concat();
+        assert!(passes([0, 0], &both, b"abc and more", Ok(())));
+        assert!(!passes([0, 0], &both, b"ab", Ok(())));
+        assert!(passes([0, 0], &both, b"ab", corrupt));
+    }
 
     /// The rest of a frame is not compared if its literals end elsewhere, so what the client checks
     /// there is shown here.

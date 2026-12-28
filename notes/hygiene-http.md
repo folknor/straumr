@@ -51,23 +51,6 @@ Move: let go of the poller's clock before the listener tells the end, or say the
 
 Bench: N/A
 
-## HTTP-190 - A blocking `dial` can tell of a failed write where its time is over
-
-*Paths relative to the repository. From reading and from the fuzz target `openings`; no test shows it.*
-
-`docs/timeouts-and-errors.md` says of a client's opening whose request cannot be written that it waits for the server's
-refusal "no more than is left of the whole opening. Then the error of the write is told". If the time of the whole
-opening ends during that wait, the answer depends on which wait sees the end first. An opening on Tokio tells the
-timeout, and so do the blocking openings that go through `By` (`crates/straumr-ws/src/blocking/handshake.rs`), which
-ask the time again (`in_time`). `blocking::dial` can tell the error of the write: the race in `establish`
-(`crates/straumr-ws/src/dial.rs`) passes on an error that the work ends with, although the time is over by then. Both
-errors are true. The target `openings` lets either pass.
-
-Move: say in the guide that either can be told, or have the opening tell one of them everywhere, and hold the target
-to it.
-
-Bench: N/A
-
 ## HTTP-191 - The guide does not say from when `continue_timeout` runs
 
 *Paths relative to the repository. Found by the fuzz target `http_pump`.*

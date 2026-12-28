@@ -638,7 +638,8 @@ it finds no more input. One with a limit of its own can read through `straumr_ti
 `straumr-ws` waits as long, on Tokio and on blocking streams:
 
 - A client's opening whose request cannot be written has one second for the server's refusal to be complete, and
-  no more than is left of the whole opening. Then the error of the write is told.
+  no more than is left of the whole opening. Then the error of the write is told, or the timeout if the time
+  of the whole opening is over by then. If the input has ended too, nothing is waited for.
 - On an open WebSocket a receive goes on after a failed write, and gives every message that comes and the
   peer's Close. That ends one second after the first receive that needed more input, whatever
   has come meanwhile, and what is there at the end is still read. `close_timeout` can end it sooner, and behind

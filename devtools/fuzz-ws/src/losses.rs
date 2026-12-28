@@ -5,6 +5,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    cmp::Ordering,
     collections::VecDeque,
     future::poll_fn,
     io,
@@ -22,8 +23,8 @@ use straumr_ws::{
 
 use crate::{
     line::{
-        Call, Came, FAULTS, Faults, Input, Last, Line, Parts, Said, Story, Virtual, drive, loss_of,
-        ms, read_of, told,
+        Call, Came, FAULTS, Faults, Input, Last, Line, Parts, Said, Story, Virtual, drive, ms,
+        read_of, told,
     },
     masks,
 };
@@ -336,7 +337,7 @@ fn halves(log: &Log<'_>, socket: ws::WebSocket<Line>, plan: Plan, clock: &Virtua
         ],
         |task, flags| {
             let calls = log.line.calls();
-            let news = loss_of(&calls[known..]).is_some() && loss_of(&calls[..known]).is_none();
+            let news = output_lost(&calls).is_some_and(|loss| loss >= known);
             known = calls.len();
             // Before anything else can wake it.
             if news && task == 1 && log.receives.borrow().is_some() {
@@ -405,6 +406,32 @@ fn frames(mut bytes: &[u8]) -> (Vec<Frame>, bool) {
     (all, !bytes.is_empty())
 }
 
+/// Whether a call belongs to the shutdown of the stream. Once that has said that the stream is shut
+/// already, a flush stands for it, also in later calls. A driver has nothing to send any more by then.
+fn shuts(calls: &[Call], at: usize) -> bool {
+    let already = |call: &Call| {
+        call.way == Way::Close && call.came == Came::Failed(io::ErrorKind::NotConnected)
+    };
+    match calls[at].way {
+        Way::Close => true,
+        Way::Flush => calls[..at].iter().any(already),
+        Way::Read | Way::Write => false,
+    }
+}
+
+/// The first call that told of output that is lost. A shutdown that fails says nothing of that: the
+/// connection is over then, and only whoever ends it hears of the failure.
+fn output_lost(calls: &[Call]) -> Option<usize> {
+    (0..calls.len()).find(|&at| calls[at].loss && !shuts(calls, at))
+}
+
+/// Whether an error of this kind says that the peer has left, which nobody is told once both Closes
+/// are through.
+fn leaves(kind: io::ErrorKind) -> bool {
+    use io::ErrorKind::{BrokenPipe, ConnectionReset, NotConnected};
+    matches!(kind, BrokenPipe | ConnectionReset | NotConnected)
+}
+
 /// All that is known behind a run.
 struct Case {
     plan: Plan,
@@ -435,6 +462,44 @@ impl Case {
     fn ending(&self) -> Option<u64> {
         let loss = self.loss.map(|at| self.calls[at].at);
         self.closing().into_iter().chain(loss).min()
+    }
+
+    /// What the shutdown in these calls came to, with the number of the call that said so. None if it
+    /// was put off, or there was none.
+    fn shutdown(&self, from: usize, to: usize) -> Option<(usize, Result<(), io::ErrorKind>)> {
+        let at = (from..to).rfind(|&at| shuts(&self.calls, at))?;
+        match self.calls[at].came {
+            Came::Done => Some((at, Ok(()))),
+            Came::Failed(kind) => Some((at, Err(kind))),
+            _ => None,
+        }
+    }
+
+    /// The read that brought the end of the Close of the peer, or of what broke the rules, if there was
+    /// one by the end of so many calls. That is the earliest that the driver can have known of it.
+    fn ended_by_peer(&self, found: &Found, to: usize) -> Option<usize> {
+        let close = found.messages.back();
+        let close = close.filter(|(_, message)| matches!(message, Message::Close(_)));
+        let last = found.fault.map(|(n, _)| n).or(close.map(|(n, _)| *n));
+        last.and_then(|n| read_of(&self.calls[..to], n))
+    }
+
+    /// Whether the loss may have come when the driver had given up its output. It does that once the
+    /// time to end the connection is over and something is left, and takes no notice of a loss then.
+    fn lost_late(&self, found: &Found) -> bool {
+        let Some(loss) = self.loss else { return false };
+        let call = &self.calls[loss];
+        let mut closing = self.did.iter();
+        let closing = closing.find(|did| matches!(did.what, What::Closed(_)) && did.from <= loss);
+        let read = self.ended_by_peer(found, loss);
+        let since = read.map(|at| self.calls[at].at);
+        let since = since.into_iter().chain(closing.map(|did| did.start)).min();
+        let output = self.calls[..loss]
+            .iter()
+            .rfind(|call| matches!(call.way, Way::Write | Way::Flush));
+        let left = call.flushed < call.output
+            || output.is_some_and(|call| matches!(call.came, Came::Off | Came::Nothing));
+        call.way == Way::Read && left && since.is_some_and(|since| call.at >= since + CLOSE)
     }
 
     /// From when on the last words are waited for: the first time that a receive that knows of the
@@ -609,13 +674,17 @@ impl Case {
                 } else {
                     Why::Protocol(WsError::CloseTimeout)
                 };
-                // What broke the rules was read, so only a search without end can miss it.
+                // It was read, so only a search that has used up its looks can miss it.
                 let looks = calls
                     .iter()
                     .filter(|c| close.is_some_and(|close| c.at >= close));
-                let missed = found.fault.is_none() || looks.count() >= SEARCH;
+                let missed = looks.count() >= SEARCH;
+                // Without the loss the same input means what it always does.
+                let timeout = Why::Protocol(WsError::CloseTimeout);
+                let given_up = self.lost_late(found)
+                    && (told_as == own || missed && !explains && told_as == timeout);
                 assert!(
-                    told_as == expected || missed && told_as == late,
+                    told_as == expected || missed && told_as == late || given_up,
                     "{told_as:?}"
                 );
             } else {
@@ -646,7 +715,15 @@ impl Case {
         };
         // A loss that is only found by the last words behind that changes nothing.
         let lost = self.loss.map(|at| self.calls[at].at);
-        let settled = lost.is_none_or(|lost| lost > own.1 || lost == own.1 && told_as == own.0);
+        let settled = lost.is_none_or(|lost| match lost.cmp(&own.1) {
+            _ if !self.exact => lost >= own.1 && told_as == own.0,
+            Ordering::Less => false,
+            // It is over by the first look that finds nothing then.
+            Ordering::Equal => calls[..self.loss.unwrap()]
+                .iter()
+                .any(|c| c.way == Way::Read && c.at == own.1 && c.came == Came::Nothing),
+            Ordering::Greater => true,
+        });
         let (expected, at) = if settled {
             own
         } else {
@@ -689,25 +766,25 @@ impl Case {
 
     /// Behind the Close of the peer there is only the failure to answer it.
     fn behind_a_close(&self, closed: &Did, next: &Did, told_as: Option<Why>) {
-        let shut = self.calls[..closed.to]
-            .iter()
-            .find_map(|c| match (c.way, c.came) {
-                (Way::Close, Came::Failed(kind)) => Some(kind),
-                _ => None,
-            });
-        let late = self.ending().map_or(closed.start, |at| at.min(closed.end)) + CLOSE;
+        let shut = self.shutdown(0, closed.to);
+        let found = reference(self.plan, &self.parts.bytes());
+        let since = self.calls[self.ended_by_peer(&found, closed.to).unwrap()].at;
+        let late = self.ending().map_or(since, |at| at.min(since)) + CLOSE;
         if self.known_before(closed.to.saturating_sub(1)) {
-            assert_eq!(
-                told_as,
-                Some(self.lost),
+            let given_up =
+                self.lost_late(&found) && told_as == Some(Why::Protocol(WsError::CloseTimeout));
+            assert!(
+                told_as == Some(self.lost) || given_up,
                 "nobody hears that the Close was not answered"
             );
-        } else if let Some(kind) = shut {
-            use io::ErrorKind::{BrokenPipe, ConnectionReset, NotConnected};
-            let gone = matches!(kind, BrokenPipe | ConnectionReset | NotConnected);
-            assert_eq!(told_as, (!gone).then_some(Why::Io(told(kind))));
-        } else if next.end < late {
-            assert_eq!(told_as, None);
+        } else if let Some((_, Err(kind))) = shut {
+            assert_eq!(told_as, (!leaves(kind)).then_some(Why::Io(told(kind))));
+        } else {
+            let timeout = told_as == Some(Why::Protocol(WsError::CloseTimeout));
+            assert!(
+                told_as.is_none() || timeout && next.end >= late,
+                "{told_as:?} for nothing"
+            );
         }
     }
 
@@ -751,12 +828,15 @@ impl Case {
         // A shutdown that took too long is tried once more, and can take too long again.
         let own = &self.calls[second.from..second.to];
         let late = What::Finished(Err(Why::Protocol(WsError::CloseTimeout)));
-        let again = matches!(own, [call] if call.way == Way::Close && call.came == Came::Off);
-        let open = self.calls[first.from..first.to].last();
-        let open = open.is_some_and(|call| call.way == Way::Close && call.came == Came::Off);
+        let put_off = |at: usize| {
+            shuts(&self.calls, at) && matches!(self.calls[at].came, Came::Off | Came::Nothing)
+        };
+        let again = own.len() == 1 && put_off(second.from);
+        let open = first.to > first.from && put_off(first.to - 1);
         let again = again && open && result.is_err() && second.what == late;
         assert!(again || second.what == What::Finished(Ok(())), "told twice");
         assert!(second.end <= second.start + self.faults.cost(own, second.start));
+        self.shut_down(first, *result, told_as, found, marks);
         if told_as.is_none() {
             // Nobody else could be told.
             let known = self.loss.is_some_and(|loss| loss < first.from);
@@ -793,6 +873,7 @@ impl Case {
                 && matches!(found.messages.back(), Some((_, Message::Close(_))))
                 && self.last == Last::Eof
                 && self.last_at < first.start + CLOSE
+                && !matches!(self.shutdown(first.from, first.to), Some((_, Err(_))))
             {
                 assert_eq!(*result, Ok(()));
             }
@@ -814,6 +895,62 @@ impl Case {
                 assert_eq!(*result, expected);
                 marks.reached("departed");
             }
+        }
+    }
+
+    /// The failure of a shutdown is told by the finish that made it, unless something is owed from
+    /// before, or it only says that the peer has left behind both Closes.
+    fn shut_down(
+        &self,
+        did: &Did,
+        result: Result<(), Why>,
+        told_as: Option<Option<Why>>,
+        found: &Found,
+        marks: &mut Marks,
+    ) {
+        let Some((at, Err(kind))) = self.shutdown(did.from, did.to) else {
+            return;
+        };
+        if self.loss.is_some() && told_as.is_none() {
+            // That is what it has to tell, and was judged.
+            return;
+        }
+        let before = &self.calls[..at];
+        let close = found.messages.back();
+        let close = close.is_some_and(|(_, message)| matches!(message, Message::Close(_)));
+        let ended = self.ended_by_peer(found, at);
+        let by_close = close && ended.is_some() && !matches!(told_as, Some(Some(_)));
+        let call = &self.calls[at];
+        let (out, _) = frames(&self.output);
+        let answered = out
+            .iter()
+            .any(|frame| frame.0 == Opcode::Close && frame.2 <= call.flushed);
+        let through = by_close && answered && call.flushed == call.output && self.loss.is_none();
+        // What this finish has read behind the end of the connection, and nobody was told of.
+        let lingers = told_as.is_some() || ended.is_some();
+        let end = self.input_end(before);
+        let end = end.filter(|&(at, ..)| at >= did.from);
+        // Then the peer has left without the goodbye of TLS.
+        let gone =
+            lingers && end.is_some() && self.last == Last::Fails(io::ErrorKind::UnexpectedEof);
+        let fault = found.fault.filter(|_| ended.is_some() && told_as.is_none());
+        let owed = match (fault, end) {
+            (Some((_, fault)), _) => Some(Why::Protocol(fault)),
+            (None, Some((_, why, _))) if !lingers => Some(why),
+            (None, Some((_, why, _))) if self.last != Last::Eof && !gone => Some(why),
+            // Only the time was over.
+            (None, None) if !lingers => Some(Why::Protocol(WsError::CloseTimeout)),
+            _ => None,
+        };
+        let left = leaves(kind) || gone && kind == io::ErrorKind::UnexpectedEof;
+        let expected = match owed {
+            Some(why) => Err(why),
+            None if (through || gone) && left => Ok(()),
+            None => Err(Why::Io(told(kind))),
+        };
+        assert_eq!(result, expected, "a shutdown that failed with {kind:?}");
+        if self.loss.is_none() {
+            marks.reached("shutdown failed");
         }
     }
 
@@ -868,7 +1005,7 @@ impl Case {
             let result = match &did.what {
                 What::Sent(result) => result,
                 What::Closed(result) => {
-                    self.said_closed(did, *result, &earlier, &frames);
+                    self.said_closed(did, *result, &earlier, &frames, &found);
                     continue;
                 }
                 _ => continue,
@@ -880,7 +1017,21 @@ impl Case {
             if let Ok(()) = result {
                 let end = frame.expect("a send that is not there").2;
                 assert!(end <= did.flushed, "a send that was not flushed");
-            } else if loss.is_some_and(|loss| loss < did.to) {
+            } else if frame.is_none_or(|frame| frame.2 > did.flushed)
+                && *result == Err(Why::Protocol(WsError::CloseTimeout))
+            {
+                // It was let in before the driver knew that the peer had ended the connection, and is
+                // not through in time.
+                let read = self.ended_by_peer(&found, did.to);
+                let read = read.filter(|&read| frame.is_some() || read >= did.from);
+                let known = loss.is_some_and(|loss| loss < did.to) && !self.lost_late(&found);
+                assert!(
+                    !known && read.is_some_and(|read| did.end >= self.calls[read].at + CLOSE),
+                    "a send that had time"
+                );
+            } else if loss.is_some_and(|loss| loss < did.to)
+                && !(self.lost_late(&found) && *result == Err(Why::Closed))
+            {
                 assert_eq!(*result, Err(self.lost));
                 marks.reached("send failed");
                 let loss = self.calls[loss.unwrap()].at;
@@ -899,20 +1050,25 @@ impl Case {
         assert!(closes.count() <= 1, "more than one Close");
     }
 
-    /// Whether anything had come by the end of this that ends the connection, or a time was over.
+    /// Whether anything had come by the end of this that ends the connection, or a time was over. That
+    /// somebody closed it is another matter: whoever sends does that too, one after the other.
     fn over_by(&self, found: &Found, did: &Did) -> bool {
         let calls = &self.calls[..did.to];
-        let close = found.messages.back();
-        let close = close.filter(|(_, message)| matches!(message, Message::Close(_)));
-        let last = found.fault.map(|(n, _)| n).or(close.map(|(n, _)| *n));
-        last.is_some_and(|n| read_of(calls, n).is_some())
+        self.ended_by_peer(found, did.to).is_some()
             || self.input_end(calls).is_some()
             || did.end >= IDLE.min(CLOSE)
     }
 
     /// A Close can only fail for a loss, because it is not through in time, or because there was an
     /// end before. If it does not, the frame is through.
-    fn said_closed(&self, did: &Did, result: Result<(), Why>, earlier: &[&Did], out: &[Frame]) {
+    fn said_closed(
+        &self,
+        did: &Did,
+        result: Result<(), Why>,
+        earlier: &[&Did],
+        out: &[Frame],
+        found: &Found,
+    ) {
         let lost = self.loss.is_some_and(|loss| loss < did.to);
         let close = out.iter().find(|frame| frame.0 == Opcode::Close);
         let through = close.is_some_and(|close| close.2 <= did.flushed);
@@ -925,8 +1081,10 @@ impl Case {
                 .closing()
                 .is_none_or(|at| known.is_none_or(|loss| loss >= at + CLOSE));
             assert!(late && !through && first, "a Close that had time");
-        } else if !(lost && result == Err(self.lost)) {
+        } else if !lost || self.lost_late(found) && result == Err(Why::Closed) {
             self.refused(result, earlier);
+        } else {
+            assert_eq!(result, Err(self.lost));
         }
     }
 
@@ -1014,7 +1172,7 @@ fn run(data: &[u8], marks: &mut Marks, dialled: bool) {
         marks.reached("woken");
     }
     let calls = line.calls();
-    let loss = loss_of(&calls);
+    let loss = output_lost(&calls);
     let kind = faults.breaks.map_or(io::ErrorKind::Other, |b| b.kind);
     let last_at = parts.last() + faults.last_after;
     let case = Case {
@@ -1135,6 +1293,15 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked, Marked)> {
             &[],
             &["lost on the way"],
             &["lost on the way"],
+        ),
+        // The answer to the Close is out, and then the shutdown finds that nothing works any more.
+        of(
+            "a shutdown that fails",
+            0,
+            [19, 8, 0, 0, 1, 5, 0, 0, 0, 0],
+            &[(0, BYE)],
+            &["close", "shutdown failed"],
+            &["close", "shutdown failed"],
         ),
         of(
             "a peer that goes",

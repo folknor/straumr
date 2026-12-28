@@ -826,6 +826,126 @@ async fn a_loss_beside_a_read_is_a_failed_write() {
     }
 }
 
+/// The end of the input that comes with the loss is the end of the wait. The stream has nothing more
+/// to say, and need not repeat that.
+#[cfg(feature = "tokio")]
+#[tokio::test(start_paused = true)]
+async fn an_opening_that_has_ended_both_ways_waits_for_nothing() {
+    use std::{
+        io::{self, ErrorKind},
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    /// What it still has to give, and whether it has ended.
+    struct Ends(&'static [u8], bool);
+    impl AsyncRead for Ends {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            assert!(!self.1, "it is read past its end");
+            straumr_time::say_loss(|| ErrorKind::BrokenPipe.into());
+            self.1 = self.0.is_empty();
+            buf.put_slice(std::mem::take(&mut self.0));
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl AsyncWrite for Ends {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(bytes.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            unreachable!()
+        }
+    }
+    let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
+    for reply in [b"", INTERIM] {
+        let start = tokio::time::Instant::now();
+        let stream = Ends(reply, false);
+        let opened = straumr_ws::tokio::connect_with(stream, "a.example", "/", &handshake).await;
+        assert_eq!(start.elapsed(), std::time::Duration::ZERO);
+        assert!(matches!(opened, Err(Error::Io(e)) if e.kind() == ErrorKind::BrokenPipe));
+    }
+}
+
+/// The time of the opening can run out while the driver is at work, and then nobody has looked at
+/// it before the search for an answer is over.
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn an_opening_that_is_out_of_time_says_so_behind_a_failed_write() {
+    use std::{
+        io::{self, ErrorKind},
+        pin::Pin,
+        task::{Context, Poll},
+        time::Duration,
+    };
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    /// The write takes so long and fails, and the read takes so long and gives the end.
+    struct Slow(
+        std::sync::Arc<straumr_test_support::HandClock>,
+        [Duration; 2],
+    );
+    impl AsyncRead for Slow {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.0.advance(self.1[1]);
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl AsyncWrite for Slow {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.0.advance(self.1[0]);
+            Poll::Ready(Err(ErrorKind::BrokenPipe.into()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            unreachable!()
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            unreachable!()
+        }
+    }
+    let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
+    let limit = Duration::from_millis(700);
+    let half = limit / 2;
+    for (took, late) in [
+        ([half, Duration::ZERO], false),
+        ([limit, Duration::ZERO], true),
+        ([limit * 2, Duration::ZERO], true),
+        ([Duration::ZERO, half], false),
+        ([half, half], true),
+        ([half, limit], true),
+    ] {
+        let clock = straumr_test_support::HandClock::new();
+        let deadline = straumr_ws::Cutoff::after(clock.handle(), limit);
+        let stream = Slow(clock, took);
+        let opening =
+            straumr_ws::tokio::connect_until(stream, "a.example", "/", &handshake, &deadline);
+        let error = opening.await.map(drop).unwrap_err();
+        assert_eq!(error.is_timeout(), late, "{error:?}");
+        if !late {
+            assert!(matches!(error, Error::Io(e) if e.kind() == ErrorKind::BrokenPipe));
+        }
+    }
+}
+
 /// A read that was put off or interrupted has not said that there is no answer. One that says
 /// nothing else does not keep the failure back for longer.
 #[cfg(feature = "tokio")]
