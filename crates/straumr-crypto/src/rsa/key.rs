@@ -32,9 +32,10 @@ pub struct RsaPublicKey {
 }
 
 /// A runtime-sized RSA private key. It always has its factors, which the private
-/// operation computes and blinds with: no constructor takes a modulus and
+/// operation computes with: no constructor takes a modulus and
 /// exponents alone, and all of them hold the private components to the same
-/// checks. Nobody tests the factors for being prime.
+/// checks. The factors of a key that is read are not tested for being prime. Those of
+/// [`try_generate`](Self::try_generate) are.
 ///
 /// # Multi-prime keys
 ///
@@ -187,13 +188,7 @@ fn validate_private_exponent(n: &BoxedUint, d: &BoxedUint) -> Result<(), Error> 
 /// Validates that the parsed PKCS#1 / PKCS#8 private-key components are
 /// internally consistent: each prime is odd and at least `5`, the primes are
 /// pairwise distinct, and their product is `n` (RFC 8017 §3.2; `primes` is
-/// `p`, `q`, then the extra primes of a multi-prime key). Without this check
-/// a corrupted (or maliciously crafted) key file with mismatched primes
-/// silently slips through and produces wrong signatures, leaks information
-/// through the CRT recombination path, and in the worst case enables a
-/// Bleichenbacher-style fault on the secret exponent. We reject before the
-/// key is constructed.
-///
+/// `p`, `q`, then the extra primes of a multi-prime key).///
 /// Of a key that is refused this shows which check it failed, and of any key the sizes
 /// of its primes. Nothing else about them steers a branch.
 ///
@@ -255,10 +250,10 @@ pub(super) fn validate_private_components(
 /// The CRT exponents `dᵢ = d mod (rᵢ−1)`, one for each prime, once it is known that
 /// the private exponent really inverts `e` in every prime field:
 /// `e·dᵢ ≡ 1 (mod rᵢ−1)` (RFC 8017 §3.2).
-/// This is exactly the relation the CRT exponentiations rely on, and a `d`
-/// that violates it - a corrupted key file, a fault-injected blob, or a
-/// deliberately inconsistent one - otherwise silently produces wrong
-/// signatures whose CRT halves can reveal a factor of `n`. Reducing `d` is a
+/// This is exactly the relation the CRT exponentiations rely on. With a `d`
+/// that violates it - of a corrupted key file, a fault-injected blob, or a
+/// deliberately inconsistent one - they give wrong results that can reveal a
+/// factor of `n`, and only the check of each result would hold them back. Reducing `d` is a
 /// division of its whole width bit by bit, so what was checked is handed on and
 /// not computed again.
 fn crt_exponents(
@@ -387,16 +382,17 @@ impl RsaPrivateKey {
     /// * `e` odd, `3 ≤ e < n`, `e < 2^256`; `1 ≤ d < n`;
     /// * `p`, `q` odd, `≥ 5`, distinct, and `p · q = n`;
     /// * `e · d ≡ 1 (mod p − 1)` and `(mod q − 1)`, i.e. `d` inverts `e`
-    ///   modulo `λ(n) = lcm(p − 1, q − 1)` (a `d` reduced mod `λ(n)` and the
-    ///   textbook one mod `φ(n)` are both accepted);
+    ///   modulo `lcm(p − 1, q − 1)`, which is `λ(n)` if both are prime (a `d`
+    ///   reduced mod `λ(n)` and the textbook one mod `φ(n)` are both accepted);
     /// * `dP`, `dQ`, `qInv` equal to `d mod (p − 1)`, `d mod (q − 1)` and
     ///   `q⁻¹ mod p` (fully reduced, so `qInv · q ≡ 1 (mod p)`).
     ///
     /// `p` and `q` are not tested for primality (nor are they by the
-    /// parsers): a composite factor breaks the CRT relations, which the
-    /// per-operation fault check then catches. The secret comparisons run
-    /// on the constant-time limb compare; which check failed is not
-    /// reported.
+    /// parsers). With a composite one results can be wrong. Each is checked with
+    /// the public exponent, and a wrong one is not released. That says nothing of the
+    /// next one, or of the factors. The secret comparisons run
+    /// on the constant-time limb compare; which check of the private components
+    /// failed is not reported.
     ///
     /// # Errors
     /// * [`Error::ModulusBits`] for a modulus outside 256..=16384 bits.
@@ -430,10 +426,10 @@ impl RsaPrivateKey {
 
     /// Every private key is made here: from `n`, `e`, `d`, the first two factors
     /// and those beyond them (RFC 8017 §3.2 `r₃ ... rᵤ`, in `otherPrimeInfos`
-    /// order; none for a two-prime key). The private components are checked before
-    /// anything is derived from them: the range of `d`, that the factors are odd,
-    /// at least 5, distinct and multiply to `n`, and that `d` inverts `e` modulo
-    /// each of them less one. Failing that, or if two factors have a divisor in common, it
+    /// order; none for a two-prime key). There is no key unless the private components
+    /// pass their checks: the range of `d`, that the factors are odd,
+    /// at least 5, distinct and multiply to `n`, that `d` inverts `e` modulo
+    /// each of them less one, and that no two have a divisor in common. Failing that, it
     /// is [`Error::InvalidKey`]. So every key
     /// has CRT parameters and what the blinding needs.
     ///

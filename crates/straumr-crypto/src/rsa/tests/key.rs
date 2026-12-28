@@ -8,7 +8,9 @@ use super::*;
 use crate::bignum::SecretExponent;
 use crate::bignum::test_support::inverse_oracle::inv_mod_boxed;
 use crate::hash::{Sha1, Sha256};
-use crate::rsa::fixtures::{raw_input, raw_private, three_prime_components};
+use crate::rsa::fixtures::{
+    assert_crt, key_with_primes, raw_input, raw_private, three_prime_components, without_a_fault,
+};
 use crate::rsa::{Mgf1Scheme, PssSalt, PssSpec, ShakeScheme};
 use crate::test_util::rsa_test_key_a;
 
@@ -254,9 +256,10 @@ fn raw_private_releases_nothing_on_a_fault() {
     assert_eq!(raw_private(&broken, &[0x42; 64]), Err(Error::SelfCheck));
 }
 
-/// What a key can do beside being a key: be shared, outlive a panic, wipe itself.
+/// The types say that a key can be shared, outlives a panic and wipes itself. Nothing here
+/// looks at the memory of one that is gone.
 #[test]
-fn private_keys_are_shared_and_wipe_themselves() {
+fn private_keys_have_the_traits_they_promise() {
     use std::panic::{RefUnwindSafe, UnwindSafe};
     fn holds<T: Send + Sync + Unpin + UnwindSafe + RefUnwindSafe + crate::ZeroizeOnDrop>() {}
     holds::<BoxedUint>();
@@ -266,8 +269,8 @@ fn private_keys_are_shared_and_wipe_themselves() {
 }
 
 /// Raw private / public round trips (both directions) at modulus sizes
-/// that land on and off the limb and 52-bit-digit boundaries of the
-/// exponentiation kernels, under the cached-blinding CRT path.
+/// that land on and off the limb boundaries of the
+/// exponentiation kernels, under the cached-blinding CRT path and without a fault in it.
 #[test]
 fn raw_round_trips_across_sizes() {
     for bits in [512usize, 768, 1024, 1031, 1536, 2048, 2049] {
@@ -282,11 +285,40 @@ fn raw_round_trips_across_sizes() {
                 *b = (i as u8).wrapping_mul(31).wrapping_add(j);
             }
             let c = raw_public(pk, &msg).unwrap();
-            assert_eq!(raw_private(&key, &c).unwrap(), msg, "bits={bits} j={j}");
-            let s = raw_private(&key, &msg).unwrap();
+            let back = without_a_fault(|| raw_private(&key, &c)).unwrap();
+            assert_eq!(back, msg, "bits={bits} j={j}");
+            let s = without_a_fault(|| raw_private(&key, &msg)).unwrap();
             assert_eq!(raw_public(pk, &s).unwrap(), msg, "bits={bits} j={j}");
         }
     }
+}
+
+/// The CRT by itself is `c^d mod n` whichever of its factors is the largest, with two of
+/// them and with more, and also for a number that one of them, or all but one, divide.
+#[test]
+fn crt_matches_full_width_for_factors_of_any_size() {
+    fn check<const N: usize>(bits: [usize; N]) {
+        let key = key_with_primes(bits);
+        assert_eq!(key.num_primes(), N);
+        let n = &key.public.n;
+        for v in [0, 1, 2, u64::MAX] {
+            assert_crt(&key, &BoxedUint::from_u64(v));
+        }
+        assert_crt(&key, &n.sub(&BoxedUint::from_u64(1)));
+        for factor in [&key.p, &key.q].into_iter().chain(&key.other_primes) {
+            assert_crt(&key, factor);
+            assert_crt(&key, &n.divrem(factor).0);
+        }
+    }
+    check([128, 384]);
+    check([384, 128]);
+    check([200, 700]);
+    check([700, 200]);
+    // In as many limbs.
+    check([96, 128]);
+    // The third is larger than the product of the first two, and the fourth than the third.
+    check([96, 64, 180, 300]);
+    check([511, 40, 256, 130, 65]);
 }
 
 /// What a private operation makes with a wrong exponent stays inside. In every

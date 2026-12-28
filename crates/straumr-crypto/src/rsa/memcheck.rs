@@ -1,6 +1,7 @@
-//! Making a key, from its parts and anew, and every private operation, with the factors,
-//! the private exponent and the randomness hidden. What is released: the sizes, the
-//! verdicts on the parts and on each candidate for a prime, and the signatures.
+//! Making a key, from its parts and anew, and the private operation on each of its ways,
+//! with the factors, the private exponent and the randomness hidden. What is released: the
+//! sizes, the modulus of a new key, the signatures, and the verdicts on the parts of a key,
+//! on what was drawn and on each result.
 //! Reading the parts from DER is not part of this.
 use super::keygen::generate;
 use super::private_op::{Blinder, raw_private_checked, raw_private_full_width, salt_from};
@@ -11,6 +12,8 @@ use crate::hash::Sha256;
 use crate::memcheck::{HiddenRng, all_hidden, check, hidden, released};
 use crate::zeroize::Zeroizing;
 use alloc::vec::Vec;
+use straumr_diagnostics::Event;
+use straumr_test_support::observed;
 
 fn rng() -> HiddenRng<impl crate::rng::RngCore + crate::rng::CryptoRng> {
     HiddenRng(crate::test_util::drbg(b"memcheck", b"rsa"))
@@ -94,7 +97,7 @@ fn signing() {
 fn the_other_private_operations() {
     check(|| {
         at_every_level("RSA private operation", || {
-            let key = hidden_key(&crate::test_util::rsa_test_key_a());
+            let mut key = hidden_key(&crate::test_util::rsa_test_key_a());
             let c = BoxedUint::from_u64(2);
             let salt = salt_from(&mut rng()).unwrap();
             let pair = Blinder::draw(&key, 1, &salt, &c).unwrap();
@@ -102,6 +105,11 @@ fn the_other_private_operations() {
             assert!(is_secret(&raw_private_full_width(&key, &c, &pair)));
             let work = || raw_private_checked(&key, &c, &salt).unwrap();
             let m = key.blind_cache.held_during(work);
+            assert!(is_secret(&m));
+
+            key.crt.dp = secret(&BoxedUint::from_u64(0x1337));
+            let (m, told) = observed(|| raw_private_checked(&key, &c, &salt).unwrap());
+            assert_eq!(told, [Event::RsaFault { recovered: true }]);
             assert!(is_secret(&m));
         });
     });

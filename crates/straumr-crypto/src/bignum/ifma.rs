@@ -11,8 +11,8 @@
 //! # Arithmetic
 //!
 //! Values are in radix `2^52` with `R = 2^(52·d)`, where `d` is the smallest
-//! digit count with `R ≥ 4n`. The multiplication is *almost* Montgomery
-//! (Walter's no-final-subtraction form): for inputs `a, b < 2n` the result
+//! digit count with `R ≥ 4n` that also holds the limbs of `n`. The multiplication
+//! is *almost* Montgomery (Walter's no-final-subtraction form): for inputs `a, b < 2n` the result
 //! `(a·b + m·n)/R` is below `4n²/R + n ≤ 2n`, so the bound is closed under
 //! multiplication and the exponentiation ladders never need a conditional
 //! subtraction; one masked subtraction at the very end brings the result
@@ -29,13 +29,14 @@
 //!
 //! # Constant time
 //!
-//! The digit count, the row count and every loop bound are functions of the
-//! modulus width only. IFMA, the shifts, blends and mask moves have
+//! The digit count and the row count are functions of the modulus width. A ladder takes
+//! as many windows as the public bound on its exponent has, and a public power
+//! follows the bits of its public exponent. IFMA, the shifts, blends and mask moves have
 //! data-independent timing; carry normalisation resolves the
 //! carry-propagation chain with a scalar add over lane masks rather than a
 //! loop; table lookups scan every entry with a masked move whose mask comes
-//! from a comparison against an opaque (`black_box`ed) index vector, so the
-//! compiler cannot turn the scan into an indexed load or a branch.
+//! from a comparison against an opaque (`black_box`ed) index vector, to
+//! keep the compiler from turning the scan into an indexed load or a branch.
 //!
 //! A modulus built for the backend carries the proof that the CPU can run it,
 //! so the choice is made once, when the modulus is built.
@@ -439,8 +440,7 @@ fn ladder_kernel<const V: usize, const K: usize>(
     outs: [&mut [Limb]; K],
 ) {
     let d = ms[0].d;
-    // Copies of the moduli, which are the primes of an RSA key: wiped below
-    // like everything made from the bases.
+    // Copies of the moduli, which can be the primes of an RSA key: wiped below.
     let mut n: [Zv<V>; K] = core::array::from_fn(|k| zv_from(&ms[k].n));
     let mut rr: [Zv<V>; K] = core::array::from_fn(|k| zv_from(&ms[k].rr));
     let k0: [u64; K] = core::array::from_fn(|k| *ms[k].k0);

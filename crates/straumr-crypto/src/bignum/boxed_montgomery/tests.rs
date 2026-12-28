@@ -566,8 +566,8 @@ fn dispatched_pow_matches_portable(range: core::ops::Range<usize>) {
 }
 
 /// The paired exponentiations (lock-step on the IFMA backend) against
-/// two portable runs, for equal-width moduli (paired) and unequal ones
-/// (sequential fallback).
+/// two portable runs: for moduli with the same number of digits (paired), for others, and
+/// for some that are too wide for a pair (one after the other).
 #[test]
 fn pow_pairs_match_portable() {
     let mut rng = 0x5eed_0fba_1100_u64;

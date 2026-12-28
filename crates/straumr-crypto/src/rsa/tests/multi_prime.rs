@@ -1,6 +1,8 @@
 use super::*;
 use crate::rsa::fixtures::ThreePrime;
 use crate::rsa::private_op::{Blinder, raw_private_crt};
+use straumr_diagnostics::Event;
+use straumr_test_support::observed;
 
 // ---- Multi-prime (RFC 8017 §3.2) ----
 
@@ -74,50 +76,45 @@ fn three_prime_crt_matches_full_width_and_roundtrips() {
     );
 
     // Raw private op: blinded multi-prime CRT == direct c^d mod n.
-    for &v in &[2u64, 0x1234_5678_9abc_def0, u64::MAX] {
-        let x = BoxedUint::from_u64(v);
-        assert_eq!(
-            raw_private_checked(&key, &x, &[0; 16]).unwrap(),
-            key.public.mont.pow(&x, SecretExponent(&c.d)),
-            "c = {v:#x}"
-        );
+    for v in [2u64, 0x1234_5678_9abc_def0, u64::MAX] {
+        assert_crt(&key, &BoxedUint::from_u64(v));
     }
-    let big = c.n.sub(&BoxedUint::from_u64(12345));
-    assert_eq!(
-        raw_private_checked(&key, &big, &[0; 16]).unwrap(),
-        key.public.mont.pow(&big, SecretExponent(&c.d))
-    );
+    assert_crt(&key, &c.n.sub(&BoxedUint::from_u64(12345)));
 
     let mut plain = key.clone();
     plain.crt.others[0].d = BoxedUint::from_u64(0x1337);
     for msg in [&b"three primes"[..], b"", b"garner"] {
+        let signature = without_a_fault(|| key.sign_pkcs1v15::<Sha256>(msg)).unwrap();
+        let (full_width, told) = observed(|| plain.sign_pkcs1v15::<Sha256>(msg).unwrap());
+        assert_eq!(told, [Event::RsaFault { recovered: true }]);
         assert_eq!(
-            key.sign_pkcs1v15::<Sha256>(msg).unwrap(),
-            plain.sign_pkcs1v15::<Sha256>(msg).unwrap(),
+            signature, full_width,
             "multi-prime CRT and full-width paths diverged"
         );
     }
 
     let pk = key.public_key();
     let mut rng = crate::test_util::drbg(b"rsa-three-prime-ops", b"n");
-    let sig = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
-        .sign(&key, b"pss", &mut rng)
-        .unwrap();
-    PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
-        .verify(pk, b"pss", &sig)
-        .unwrap();
-    let sig = PssSpec::<ShakeScheme<crate::hash::Shake128>>::new(PssSalt::Digest)
-        .sign(&key, b"pss", &mut rng)
-        .unwrap();
-    PssSpec::<ShakeScheme<crate::hash::Shake128>>::new(PssSalt::Digest)
-        .verify(pk, b"pss", &sig)
-        .unwrap();
+    without_a_fault(|| {
+        let sig = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
+            .sign(&key, b"pss", &mut rng)
+            .unwrap();
+        PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
+            .verify(pk, b"pss", &sig)
+            .unwrap();
+        let sig = PssSpec::<ShakeScheme<crate::hash::Shake128>>::new(PssSalt::Digest)
+            .sign(&key, b"pss", &mut rng)
+            .unwrap();
+        PssSpec::<ShakeScheme<crate::hash::Shake128>>::new(PssSalt::Digest)
+            .verify(pk, b"pss", &sig)
+            .unwrap();
 
-    // The blinded operation stays correct across repeated calls (fresh
-    // blinder each time) and a clone.
-    let sig = key.sign_pkcs1v15::<Sha256>(b"again").unwrap();
-    assert_eq!(key.sign_pkcs1v15::<Sha256>(b"again").unwrap(), sig);
-    assert_eq!(key.clone().sign_pkcs1v15::<Sha256>(b"again").unwrap(), sig);
+        // The blinded operation stays correct across repeated calls (another
+        // blinder each time) and a clone.
+        let sig = key.sign_pkcs1v15::<Sha256>(b"again").unwrap();
+        assert_eq!(key.sign_pkcs1v15::<Sha256>(b"again").unwrap(), sig);
+        assert_eq!(key.clone().sign_pkcs1v15::<Sha256>(b"again").unwrap(), sig);
+    });
 }
 
 /// A three-prime key serializes as `version = 1` with `otherPrimeInfos`
@@ -183,38 +180,49 @@ fn three_prime_pkcs1_der_rejections() {
     let k = RsaPrivateKey::from_pkcs1_der(&garbage).unwrap();
     assert_eq!(*k.to_pkcs1_der(), good);
 
-    let cases: [(&str, Vec<u8>); 6] = [
+    // Right for `p` and `q`, so that only the check for `r` can refuse it.
+    let d_of_two = c.d.reduce(&c.p.sub(&one).mul(&c.q.sub(&one)));
+    assert!(crt_exponents(&c.e, &d_of_two, &[&c.p, &c.q]).is_ok());
+    assert!(crt_exponents(&c.e, &d_of_two, &[&c.r]).is_err());
+
+    use crate::der::Error::{Malformed, TrailingData, Truncated};
+    let cases: [(&str, Vec<u8>, Error); 6] = [
         (
             "version 0 with otherPrimeInfos",
             pkcs1_blob(0, &c, &c.d, &[(&c.r, &d3, &t3)], false),
+            Error::Der(TrailingData),
         ),
         (
             "version 1 without otherPrimeInfos",
             pkcs1_blob(1, &c, &c.d, &[], false),
+            Error::Der(Truncated),
         ),
         (
             "version 1 with empty otherPrimeInfos",
             pkcs1_blob(1, &c, &c.d, &[], true),
+            Error::Der(Malformed),
         ),
         (
             "r does not divide n",
             pkcs1_blob(1, &c, &c.d, &[(&c.r.add(&two), &d3, &t3)], false),
+            Error::InvalidKey,
         ),
         (
             "d inconsistent mod r − 1",
-            pkcs1_blob(1, &c, &c.d.sub(&two), &[(&c.r, &d3, &t3)], false),
+            pkcs1_blob(1, &c, &d_of_two, &[(&c.r, &d3, &t3)], false),
+            Error::InvalidKey,
         ),
         (
             "nine primes",
             pkcs1_blob(1, &c, &c.d, &[(&c.r, &d3, &t3); 7], false),
+            Error::PrimeCount,
         ),
     ];
-    for (why, blob) in &cases {
-        // The version / `otherPrimeInfos` disagreements surface as DER
-        // structure errors, the semantic checks as `Malformed`.
-        assert!(
-            RsaPrivateKey::from_pkcs1_der(blob).is_err(),
-            "{why} must be rejected"
+    for (why, blob, error) in cases {
+        assert_eq!(
+            RsaPrivateKey::from_pkcs1_der(&blob).err(),
+            Some(error),
+            "{why}"
         );
     }
     // A repeated prime: n = p·q·p presented with primes (p, q, p). The
@@ -233,7 +241,10 @@ fn three_prime_pkcs1_der_rejections() {
         r: c.p.clone(),
     };
     let blob = pkcs1_blob(1, &dup, &dup.d, &[(&dup.r, &d3, &t3)], false);
-    assert!(RsaPrivateKey::from_pkcs1_der(&blob).is_err());
+    assert_eq!(
+        RsaPrivateKey::from_pkcs1_der(&blob).err(),
+        Some(Error::InvalidKey)
+    );
     assert!(dup.d.lt(&dup.n));
 }
 

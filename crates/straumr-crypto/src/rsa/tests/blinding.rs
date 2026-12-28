@@ -11,16 +11,19 @@ fn rsa_contract_blinding_retries_non_units() {
         let key = RsaPrivateKey::from_factors(uint(n), uint(7), uint(d), uint(5), uint(7), extra)
             .unwrap();
         let c = uint(2);
-        let expected = key.public.mont.pow(&c, SecretExponent(&key.d));
-        key.blind_cache.held_during(|| {
-            for i in 0..32 {
+        let expected = assert_crt(&key, &c);
+        let before = key.blind_counter.load(Ordering::Relaxed);
+        without_a_fault(|| {
+            key.blind_cache.held_during(|| {
+                for i in 0..32 {
+                    assert_eq!(raw_private_checked(&key, &c, &[i; 16]).unwrap(), expected);
+                }
+            });
+            assert!(key.blind_counter.load(Ordering::Relaxed) - before > 32);
+            for i in 0..200 {
                 assert_eq!(raw_private_checked(&key, &c, &[i; 16]).unwrap(), expected);
             }
         });
-        assert!(key.blind_counter.load(Ordering::Relaxed) > 32);
-        for i in 0..200 {
-            assert_eq!(raw_private_checked(&key, &c, &[i; 16]).unwrap(), expected);
-        }
     }
 }
 
@@ -125,7 +128,7 @@ fn cached_blinding_through_refreshes() {
     pk.verify_pkcs1v15::<Sha256>(b"cache", &sig0).unwrap();
     assert_eq!(key.blind_cache.uses_left(), REFRESH_INTERVAL - 1);
     for i in 0..2 * REFRESH_INTERVAL + 5 {
-        let sig = key.sign_pkcs1v15::<Sha256>(b"cache").unwrap();
+        let sig = without_a_fault(|| key.sign_pkcs1v15::<Sha256>(b"cache")).unwrap();
         assert_eq!(sig, sig0, "signature {i}");
         // The first of each walk leaves one less than the interval, the last none.
         let used = (i + 1) % REFRESH_INTERVAL;
@@ -134,7 +137,8 @@ fn cached_blinding_through_refreshes() {
     let left = key.blind_cache.uses_left();
 
     let sign = || key.sign_pkcs1v15::<Sha256>(b"cache").unwrap();
-    assert_eq!(key.blind_cache.held_during(sign), sig0);
+    let busy = without_a_fault(|| key.blind_cache.held_during(sign));
+    assert_eq!(busy, sig0);
     assert_eq!(key.blind_cache.uses_left(), left, "busy cache untouched");
 
     // A panic leaves no walk behind, not even the discarded one that was there, and
@@ -274,8 +278,8 @@ fn a_named_pss_salt_does_not_name_the_blinding() {
 }
 
 /// Concurrent signing with one key: threads race for the blinding
-/// cache, the losers draw a pair of their own, and every signature is
-/// still the deterministic PKCS#1 v1.5 one.
+/// cache, whoever loses draws a pair of its own, and every signature is
+/// still the deterministic PKCS#1 v1.5 one, made without a fault.
 #[test]
 fn concurrent_signing_with_shared_cache() {
     let key = std::sync::Arc::new(gen_small_key(b"blinding-threads"));
@@ -285,9 +289,11 @@ fn concurrent_signing_with_shared_cache() {
             let key = std::sync::Arc::<_>::clone(&key);
             let sig0 = sig0.clone();
             std::thread::spawn(move || {
-                for _ in 0..40 {
-                    assert_eq!(key.sign_pkcs1v15::<Sha256>(b"threads").unwrap(), sig0);
-                }
+                without_a_fault(|| {
+                    for _ in 0..40 {
+                        assert_eq!(key.sign_pkcs1v15::<Sha256>(b"threads").unwrap(), sig0);
+                    }
+                });
             })
         })
         .collect();
@@ -300,17 +306,22 @@ fn concurrent_signing_with_shared_cache() {
 fn blinded_and_unblinded_raw_results_agree() {
     let key = rsa_test_key_a();
     let c = BoxedUint::from_be_bytes(b"some-message-bytes-for-the-rsa-private-op-1234567");
-    let expected = key.public.mont.pow(&c, SecretExponent(&key.d));
-    for k in [&key, &key.clone()] {
-        for salt in [[0; 16], [7; 16]] {
-            assert_eq!(raw_private_checked(k, &c, &salt).unwrap(), expected);
-        }
-    }
+    let expected = assert_crt(&key, &c);
     let small = BoxedUint::from_u64(5);
-    assert_eq!(
-        raw_private_checked(&key, &key.public.n.add(&small), &[7; 16]).unwrap(),
-        raw_private_checked(&key, &small, &[7; 16]).unwrap()
-    );
+    let of_small = assert_crt(&key, &small);
+    without_a_fault(|| {
+        for k in [&key, &key.clone()] {
+            for salt in [[0; 16], [7; 16]] {
+                assert_eq!(raw_private_checked(k, &c, &salt).unwrap(), expected);
+            }
+        }
+        // A number that is not below the modulus is reduced.
+        let wide = key.public.n.add(&small);
+        assert_eq!(
+            raw_private_checked(&key, &wide, &[7; 16]).unwrap(),
+            of_small
+        );
+    });
 }
 
 /// The operation counter alone starts at 0 on every parse, is copied by `Clone`, and is

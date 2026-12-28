@@ -7,7 +7,7 @@
 //! conditional move on the secret. Elsewhere it falls back to
 //! [`core::hint::black_box`], which std documents as best-effort and which
 //! costs a memory round-trip (on the safegcd divstep chain that nearly
-//! doubles the inversion time). Every mask built from a secret bit goes
+//! doubles the inversion time). Every scalar mask built from a secret bit goes
 //! through [`mask_from_bit`] or [`opaque`], except in the `const fn`s of
 //! `bignum::montgomery`, which use `const_mask_from_bit` on every
 //! target. A `brokkr.toml` text rule keeps the `asm!` barrier and the

@@ -5,24 +5,24 @@
 //! `rᵉ` (to blind the input) and `r⁻¹` (to unblind the output): a [`Blinder`]. To
 //! draw one takes a few hashes, a power with the public exponent and an inversion.
 //! Like OpenSSL's `BN_BLINDING`, the key instead
-//! keeps a pair `(A, B) = (rᵉ, r⁻¹) mod n` and *updates* it after each use,
+//! keeps a pair `(A, B) = (rᵉ, r⁻¹) mod n` and *updates* it for the next use,
 //! which costs a few modular multiplications.
 //!
-//! The update is not a bare squaring (OpenSSL's `r ← r²`): every operation
+//! The update is not a bare squaring (OpenSSL's `r ← r²`): it
 //! also multiplies in a power `xᵗ` of the refresh-time base `x`, with
-//! `t ∈ 0..16` taken from the per-operation blinder (keyed by the
-//! operation's salt from [`salt_from`]), so the blinder walks
+//! `t ∈ 0..16` derived from the operation's salt ([`salt_from`]) and the
+//! key ([`blind_walk_index`]), so the blinder walks
 //! `rₖ₊₁ = rₖ² · x^tₖ`. The table `xᵗ`, `x^(−t)` (both kept with the
 //! `e`-th power where needed) is built once per refresh, the multiplier is
 //! picked by a constant-time scan, so the update is a fixed sequence of two
 //! squarings, two multiplications and two table scans. The fresh `t` is what
 //! keeps two copies of the same state - a key inherited across `fork(2)` -
-//! from replaying each other's blinders: they diverge with probability
-//! 15/16 at every operation. That rests on the salt, so there is no private
+//! from replaying each other's blinders: at every update their `t` differ
+//! with probability 15/16. That rests on the salt, so there is no private
 //! operation without one: if the source fails, so does the operation. A clone
 //! starts with an empty cache.
 //!
-//! Every [`REFRESH_INTERVAL`] operations the pair is re-derived from scratch
+//! After [`REFRESH_INTERVAL`] pairs, or a fault, the next one is derived from scratch
 //! (a fresh HMAC-derived `x` and its inverse).
 //!
 //! The state is in a lock that nobody waits for: an operation that finds the
@@ -77,9 +77,9 @@ pub(super) fn salt_from<R: crate::rng::RngCore + ?Sized>(
     Ok(salt)
 }
 
-/// Private operations between two full re-derivations of a key's cached
-/// blinding pair (a fresh base and its inverse). Between refreshes the pair
-/// is updated by squaring and a per-operation multiplier.
+/// Pairs that the cache of a key hands out for one full derivation (a fresh base and
+/// its inverse): that one, and those it is updated to by squaring and a per-operation
+/// multiplier.
 pub(super) const REFRESH_INTERVAL: u32 = 64;
 
 /// A blinding pair for one operation, in the Montgomery form of the key's modulus.
@@ -298,7 +298,7 @@ pub fn assert_fresh_blinding<R>(
 }
 
 /// Precomputed CRT parameters for the runtime-sized private key: the
-/// half-width exponents `dP`/`dQ` and the recombination coefficient
+/// exponents `dP`/`dQ` and the recombination coefficient
 /// `qInv = q⁻¹ mod p`. Everything here is derived
 /// from (and as secret as) the prime factors.
 #[derive(Clone)]
@@ -382,11 +382,11 @@ pub(super) fn derive_crt(
     }))
 }
 
-/// Derives the per-call blinder `r` - `HMAC-SHA256(seed, nonce ‖ salt ‖ c)`, keyed by
-/// the key-bound seed - reduced into `[2, n)`. `nonce` is the caller's
-/// per-operation counter: it is what makes two operations on the *same*
-/// ciphertext use different blinders, so an attacker cannot replay a
-/// ciphertext and average traces of a byte-identical computation.
+/// Derives the per-call blinder `r`: the blocks `HMAC-SHA256(seed, "r" ‖ i ‖ nonce ‖
+/// salt ‖ c)` for `i = 0, 1, ...`, as many as the modulus is long, reduced into
+/// `[2, n)`. `nonce` is a number from the key's counter. It and the salt vary the
+/// blinder between operations on the *same* ciphertext, so that an attacker cannot
+/// replay a ciphertext and average traces of a byte-identical computation.
 pub(super) fn derive_blinder(
     mont: &BoxedMontModulus,
     blinding_seed: &[u8; 32],
@@ -401,8 +401,8 @@ pub(super) fn derive_blinder(
     // length that is not a multiple of 32 (a 2056-bit key, say) the last
     // tag would overrun a `k_bytes` capacity. A `Vec` that grows copies its
     // contents and frees the old buffer *unwiped*, leaving most of the
-    // blinder on the heap; sized up front, the buffer below is the only
-    // copy and `wipe` reaches all of it.
+    // blinder on the heap; sized up front, the buffer below stays where it
+    // is and is wiped whole.
     let reserved = k_bytes.div_ceil(32) * 32;
     let mut blinder_bytes = Zeroizing::new(Vec::with_capacity(reserved));
     let cap = blinder_bytes.capacity();
@@ -415,7 +415,7 @@ pub(super) fn derive_blinder(
         m.update(b"r");
         m.update(&counter.to_be_bytes());
         m.update(&nonce.to_be_bytes());
-        // Random salt (see the struct docs): the counter is predictable and
+        // Random salt (see `salt_from`): the counter is predictable and
         // copied by `Clone` / inherited across `fork(2)`, so on its own it
         // does not make the blinder sequence unpredictable.
         m.update(salt);
@@ -450,9 +450,10 @@ fn find_blinder<T>(mut candidate: impl FnMut(u32) -> Option<T>) -> Result<T, sup
     ))
 }
 
-/// Raw RSA private operation via the CRT, blinded with `pair`: two half-width
-/// exponentiations instead of one full-width one (~4× fewer limb
-/// multiplications).
+/// Raw RSA private operation via the CRT, blinded with `pair`: one exponentiation
+/// for each factor instead of one as wide as the modulus. The first two are as wide as the
+/// larger of their factors, and each of the others as wide as its own. With two factors of
+/// the same size that takes ~4× fewer limb multiplications.
 ///
 /// ```text
 ///   c' = c · r^e mod n
@@ -478,8 +479,8 @@ fn find_blinder<T>(mut candidate: impl FnMut(u32) -> Option<T>) -> Result<T, sup
 /// number of Montgomery multiplications, and `sub_residues` / `mul_mod` / the
 /// widening `add` and `mul` have operand-independent schedules. The caller MUST
 /// fault-check the result (`m^e ≡ c mod n`) before releasing it: a fault in
-/// one CRT half - or a key imported with inconsistent primes - otherwise
-/// yields output that factors `n` (Boneh-DeMillo-Lipton).
+/// one CRT half - or a key imported with a composite factor - otherwise
+/// can yield output that factors `n` (Boneh-DeMillo-Lipton).
 pub(super) fn raw_private_crt(key: &RsaPrivateKey, c: &BoxedUint, pair: &Blinder) -> BoxedUint {
     let (mont, crt) = (&key.public.mont, &*key.crt);
     // The pair is in Montgomery form, so one Montgomery multiply by a plain
@@ -537,7 +538,7 @@ fn garner(key: &RsaPrivateKey, m_p: &BoxedUint, m_q: &BoxedUint) -> BoxedUint {
 /// The per-operation multiplier index `t ∈ 0..16` of the cached blinding
 /// walk (see [`super::private_op`]): four bits of
 /// `HMAC-SHA256(seed, "t" ‖ nonce ‖ salt)`, so fresh whenever the salt is
-/// (OS entropy per operation) and unpredictable without the key otherwise.
+/// and unpredictable without the key otherwise.
 fn blind_walk_index(blinding_seed: &[u8; 32], nonce: u32, salt: &[u8; 16]) -> usize {
     let mut m = HmacSha256::new(crate::hash::HmacKey::new(blinding_seed));
     m.update(b"t");
@@ -564,9 +565,9 @@ pub(super) fn raw_private_full_width(
 /// full-width recomputation, blinded as well.
 /// A failed full-width check returns an error even for padded signatures.
 ///
-/// The fault is reported each time and not made the caller's error. No faulty
-/// value leaves either way, and refusing would only take a server down for a
-/// result that can still be had. Nor is the CRT given up for this key after a
+/// A fault is reported to diagnostics. It is not made the caller's error if the second
+/// attempt succeeds: no faulty value leaves either way, and refusing would only take a
+/// server down for a result that can still be had. Nor is the CRT given up for this key after a
 /// fault: a machine that miscomputed once would then sign at a quarter of the
 /// speed until it is restarted.
 pub(super) fn raw_private_checked(

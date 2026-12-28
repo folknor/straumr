@@ -83,15 +83,16 @@ index by round and message position. ML-KEM uses reciprocal arithmetic,
 re-encryption and masked selection on decapsulation.
 
 Secret EC multiplications use ladders or full table scans. Scalar sampling
-uses the constant-time range check. RSA private powers use width-bounded
-loops, masked window selection and a public-key result check, all under
-base blinding. The inverse of each blinder, and those among the factors of a key, take a
+uses the constant-time range check. RSA private powers use base blinding,
+width-bounded loops and masked window selection, and each result is checked with the
+public exponent. The inverse of each blinder, and those among the factors of a key, take a
 number of masked steps that follows from the width of the modulus (`src/bignum/safegcd.rs`).
 A private key always has its factors. A key of which two have a divisor in common is refused.
-Nobody tests them for being prime, and no result of any key is released that does not give its
-input back under the public exponent.
-Variable-time public verification, parsing, public lengths, sampling retries
-and final success/failure are outside that claim. ML-DSA signing scans whole
+The factors of a key that is read are not tested for being prime, those of a generated one are.
+No result is released that does not give its input back under the public exponent, whatever the
+key. That says nothing about the factors.
+Variable-time public verification, parsing, public lengths, the verdicts on the parts of a key,
+sampling retries and final success/failure are outside that claim. ML-DSA signing scans whole
 polynomials. A signature shows how many candidates were rejected before it, and an error
 that the search for one was given up. The expansion of an ML-DSA seed samples by
 rejection and is outside the claim. These claims describe

@@ -1,13 +1,16 @@
 //! Test keys, raw primitive checks and generation.
 use super::key::public_exponent_shape;
-use super::private_op::raw_private_checked;
+use super::private_op::{Blinder, raw_private_checked, raw_private_crt};
 use super::{Error, RsaPolicy, RsaPrivateKey};
-use crate::bignum::BoxedUint;
 use crate::bignum::prime::TrialDivision;
 use crate::bignum::test_support::inverse_oracle::inv_mod_boxed;
+use crate::bignum::{BoxedUint, SecretExponent};
 use crate::ct::ConstantTimeLess;
 use crate::rng::{CryptoRng, RngCore};
 use alloc::{vec, vec::Vec};
+use core::sync::atomic::Ordering;
+use straumr_diagnostics::Event;
+use straumr_test_support::observed;
 
 /// Smallest modulus [`try_generate`] produces and [`RsaPrivateKey::from_crt_components`] accepts:
 /// [`RsaPolicy::LEGACY`]'s floor, so every generated key reads back under it.
@@ -63,25 +66,64 @@ pub(super) struct ThreePrime {
     pub(super) r: BoxedUint,
 }
 
-/// Draws three 384-bit primes from a seeded DRBG (a 1152-bit modulus,
-/// above the default parse floor so the DER parsers accept it) and
-/// derives `d`.
-pub(super) fn three_prime_components(seed: &[u8]) -> ThreePrime {
+/// Primes with these numbers of bits from a seeded DRBG, their product, and
+/// `d = e⁻¹ mod φ(n)` for `e = 65537`.
+fn components<const N: usize>(
+    seed: &[u8],
+    bits: [usize; N],
+) -> ([BoxedUint; N], BoxedUint, BoxedUint) {
     let mut rng = crate::test_util::drbg(seed, b"three-prime");
-    let e = BoxedUint::from_u64(65537);
     let one = BoxedUint::from_u64(1);
     let table = TrialDivision::new();
-    let mut draw = || super::keygen::random_prime(&mut rng, 384, &table).unwrap();
     loop {
-        let p = draw();
-        let q = draw();
-        let r = draw();
-        let n = p.mul(&q).mul(&r);
-        let phi = p.sub(&one).mul(&q.sub(&one)).mul(&r.sub(&one));
-        if let Some(d) = inv_mod_boxed(&e, &phi) {
-            return ThreePrime { n, e, d, p, q, r };
+        let primes = bits.map(|bits| super::keygen::random_prime(&mut rng, bits, &table).unwrap());
+        let phi = primes
+            .iter()
+            .fold(one.clone(), |phi, prime| phi.mul(&prime.sub(&one)));
+        if let Some(d) = inv_mod_boxed(&BoxedUint::from_u64(65537), &phi) {
+            let n = primes.iter().fold(one, |n, prime| n.mul(prime));
+            return (primes, n, d);
         }
     }
+}
+
+/// Three 384-bit primes, whose product is above the default parse floor, so that the DER
+/// parsers accept it.
+pub(super) fn three_prime_components(seed: &[u8]) -> ThreePrime {
+    let ([p, q, r], n, d) = components(seed, [384; 3]);
+    let e = BoxedUint::from_u64(65537);
+    ThreePrime { n, e, d, p, q, r }
+}
+
+/// A key with primes of these sizes, in this order.
+pub(super) fn key_with_primes<const N: usize>(bits: [usize; N]) -> RsaPrivateKey {
+    let (primes, n, d) = components(b"primes of these sizes", bits);
+    let mut primes = primes.into_iter();
+    let (p, q) = (primes.next().unwrap(), primes.next().unwrap());
+    RsaPrivateKey::from_factors(n, BoxedUint::from_u64(65537), d, p, q, primes.collect()).unwrap()
+}
+
+/// The CRT gives `c^d mod n`, which is returned. This looks at its own result:
+/// [`raw_private_checked`] replaces a wrong one by that of the full-width path.
+#[track_caller]
+pub(super) fn assert_crt(key: &RsaPrivateKey, c: &BoxedUint) -> BoxedUint {
+    let plain = key.public.mont.pow(c, SecretExponent(&key.d));
+    for salt in [[0; 16], [7; 16]] {
+        let nonce = key.blind_counter.fetch_add(1, Ordering::Relaxed);
+        let pair = Blinder::draw(key, nonce, &salt, c).unwrap();
+        assert!(raw_private_crt(key, c, &pair) == plain, "c = {c:?}");
+    }
+    plain
+}
+
+/// Runs `work`, in which no private operation on this thread may go wrong on the CRT
+/// path. The results do not show it, since the full-width path makes them good.
+#[track_caller]
+pub(super) fn without_a_fault<T>(work: impl FnOnce() -> T) -> T {
+    let (outcome, told) = observed(work);
+    let fault = told.iter().any(|e| matches!(e, Event::RsaFault { .. }));
+    assert!(!fault, "the CRT went wrong");
+    outcome
 }
 
 impl ThreePrime {
@@ -112,8 +154,8 @@ pub(super) fn three_prime_key(seed: &[u8]) -> RsaPrivateKey {
 ///
 /// This is the same private operation every padded scheme on this key
 /// runs: Coron base blinding (`c · r^e`, the
-/// blinder derived as described in the [type docs](RsaPrivateKey), so no RNG is
-/// needed) over the CRT, with the result fault-checked by re-applying
+/// blinder derived as described in the [type docs](RsaPrivateKey), with a salt from
+/// the system) over the CRT, with the result fault-checked by re-applying
 /// the public exponent (`m^e ≡ c mod n`) and recomputed on the
 /// full-width path if that fails.
 ///
@@ -127,6 +169,7 @@ pub(super) fn three_prime_key(seed: &[u8]) -> RsaPrivateKey {
 ///   "ciphertext / message representative out of range").
 /// * [`Error::SelfCheck`] - the full-width result failed verification (a persistent fault, or a key whose
 ///   `e`, `d` and primes are not consistent); nothing is released.
+/// * [`Error::Entropy`] - there is no salt or no blinder.
 pub(super) fn raw_private(key: &RsaPrivateKey, input: &[u8]) -> Result<Vec<u8>, Error> {
     let c = raw_input(key.public.k, &key.public.n, input)?;
     let salt = crate::rsa::private_op::salt_from(&mut crate::rng::OsRng).map_err(Error::Entropy)?;

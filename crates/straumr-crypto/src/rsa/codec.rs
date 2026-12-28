@@ -67,9 +67,8 @@ impl RsaPrivateKey {
     /// Parses a PKCS#1 `RSAPrivateKey` DER structure, retaining the modulus,
     /// public exponent, private exponent, and the prime factors (the CRT
     /// parameters `dP`/`dQ`/`qInv` - and a multi-prime key's `dᵢ`/`tᵢ` -
-    /// are recomputed on the constant-time ladder, so the blob's copies are
-    /// not used and need not round-trip). The primes enable base-blinding
-    /// on the secret-side path.
+    /// are recomputed, so the blob's copies are
+    /// not used and need not round-trip).
     ///
     /// Both RFC 8017 A.1.2 forms are accepted: `version = 0` (two-prime, no
     /// `otherPrimeInfos`) and `version = 1` (multi-prime, with a non-empty
@@ -81,13 +80,14 @@ impl RsaPrivateKey {
     /// Under [`RsaPolicy::DEFAULT`], rejects moduli outside 1024..=16384
     /// bits, degenerate public exponents (`e < 3`, even, `≥ n`, or
     /// `≥ 2^256`), a private
-    /// exponent outside `[1, n)`, primes `≤ 1` or even, repeated primes,
-    /// a product of primes `≠ n`, and a `d` that does not invert `e` in
-    /// every prime field (`e·dP ≢ 1 mod p−1`, `e·dQ ≢ 1 mod q−1`, and
-    /// likewise `dᵢ`) - the relation the CRT path depends on. Any private
+    /// exponent outside `[1, n)`, primes that are even or below 5, two that are the
+    /// same or have a divisor in common, a product of primes `≠ n`, and a `d` that
+    /// does not invert `e` in every prime field (`e·dP ≢ 1 mod p−1`, `e·dQ ≢ 1 mod q−1`, and
+    /// likewise `dᵢ`) - the relation the CRT path depends on. Whether the primes are
+    /// prime is not tested. Any private
     /// INTEGER whose encoding is longer than `n`'s, a prime wider than `n`,
-    /// or primes whose bit lengths cannot multiply out to `n`'s are rejected
-    /// up front, before any bignum arithmetic runs on them.
+    /// or primes whose bit lengths add up to too many for `n` are rejected
+    /// before the primes are multiplied.
     pub fn from_pkcs1_der(der: &[u8]) -> Result<Self, super::Error> {
         Self::from_pkcs1_der_with_policy(der, &RsaPolicy::DEFAULT)
     }

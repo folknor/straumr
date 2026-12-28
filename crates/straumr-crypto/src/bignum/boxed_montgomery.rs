@@ -375,10 +375,10 @@ impl BoxedMontModulus {
     /// Horner over `limbs`-sized chunks `c_i` of `x = Σ c_i·R^i` in the
     /// Montgomery domain: `M(c) = mont_mul(c, R²)` holds for *any* `c < R`
     /// (CIOS only needs one operand below `n` for its `< 2n` output bound),
-    /// and `M(acc·R) = mont_mul(M(acc), R²)`, so each chunk costs two
-    /// Montgomery multiplications plus a modular addition, and one final
-    /// multiplication by 1 undoes the domain. For the RSA CRT split (a 2048-bit value
-    /// mod a 1024-bit prime) that is five half-width multiplies instead of
+    /// and `M(acc·R) = mont_mul(M(acc), R²)`, so the first chunk costs one
+    /// Montgomery multiplication and each further one two and a modular addition, and one
+    /// final multiplication by 1 undoes the domain. For the RSA CRT split (a 2048-bit value
+    /// mod a 1024-bit prime) that is four half-width multiplies instead of
     /// the 2048 trial subtractions of [`BoxedUint::reduce`].
     ///
     /// Constant time: the chunk count and every loop bound are functions of
@@ -437,7 +437,7 @@ impl BoxedMontModulus {
     /// The exponent is zero-padded to at least `self.limbs` 64-bit limbs, so
     /// the loop runs over `max(self.limbs, exp.limbs())` limbs: the storage
     /// width, which is public, never the position of the exponent's top set
-    /// bit. The RSA case (`d < n`) is exactly `self.limbs`; a wider exponent
+    /// bit. An RSA `d < n` takes `self.limbs`, unless its storage is wider; a wider exponent
     /// keeps every bit rather than being silently truncated to
     /// `exp mod 2^(64·self.limbs)`. A caller whose secret exponent has a
     /// smaller public bound should use [`pow_bits`](Self::pow_bits) to skip
@@ -462,11 +462,11 @@ impl BoxedMontModulus {
     ///
     /// Fixed 4-bit window: precompute `base^0 ... base^15` (Montgomery form)
     /// once, then consume the exponent four bits at a time - four squarings
-    /// and one multiply by the window's value per nibble. The table value is
+    /// and one multiply by the window's value for each nibble after the first. The table value is
     /// chosen by scanning all 16 entries with a constant-time select (no
     /// secret-indexed memory access) and the per-nibble multiply is
-    /// unconditional, so the operation sequence is a function of `bits`
-    /// only, leaking nothing about `base` or the exponent's bits.
+    /// unconditional, so the operation sequence is a function of `bits` and the
+    /// storage widths only, leaking nothing about `base` or the exponent's bits.
     ///
     /// On x86_64 CPUs with AVX-512 IFMA the same ladder runs on the 52-bit
     /// radix kernels of `bignum::ifma` (5-bit windows, 32-entry table), with
@@ -639,8 +639,9 @@ impl BoxedMontModulus {
 
     /// Two independent constant-time exponentiations, `base_a^exp_a mod a`
     /// and `base_b^exp_b mod b`, each as [`pow_bits`](Self::pow_bits) with
-    /// the same public bound `bits`. On the IFMA backend, two moduli of the
-    /// same width run in lock step (the RSA CRT halves); otherwise this is
+    /// the same public bound `bits`. On the IFMA backend, two moduli with
+    /// the same number of digits, and not too many for a pair, run in lock step (the CRT
+    /// halves of most RSA keys, see `IfmaModulus::pairs_with`); otherwise this is
     /// two `pow_bits` calls.
     pub(crate) fn pow_bits_pair(
         ma: &Self,
