@@ -85,6 +85,7 @@ pub use stop::{StopSource, StopToken, Stopped};
 #[cfg(feature = "web")]
 pub use straumr_http_core::h2;
 pub mod router;
+mod threads;
 
 /// Compiles the examples of the README.
 #[cfg(all(doctest, feature = "web", feature = "tokio", feature = "tls"))]

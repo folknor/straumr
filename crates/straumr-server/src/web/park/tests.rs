@@ -168,14 +168,7 @@ fn whoever_is_hurried_runs_on_a_thread_of_the_server() {
     drop(watcher);
 
     // Without the watcher, to see what is left in the table.
-    let poller = Arc::new(Poller {
-        clock: system(),
-        threads: Threads::default(),
-        retry: Duration::from_secs(60),
-        sys: sys::Sys::new().unwrap(),
-        table: TableLock::default(),
-        rung: Rung::default(),
-    });
+    let poller = Poller::idle(Threads::default(), Duration::from_secs(60)).unwrap();
     let (_peer, socket) = pair();
     let past = Instant::now();
     poller.park(1, socket, Interest::Later, until(past), Box::new(drop));
@@ -193,14 +186,7 @@ fn whoever_is_hurried_runs_on_a_thread_of_the_server() {
 fn a_wait_for_room_in_a_unix_socket_is_looked_at_again() {
     // It stands still, which does not keep anybody from looking.
     let clock = HandClock::new();
-    let poller = Arc::new(Poller {
-        clock: clock.handle(),
-        threads: Threads::default(),
-        retry: Duration::from_secs(60),
-        sys: sys::Sys::new().unwrap(),
-        table: TableLock::default(),
-        rung: Rung::default(),
-    });
+    let poller = Poller::idle(Threads::default(), Duration::from_secs(60)).unwrap();
     let (near, _far) = std::os::unix::net::UnixStream::pair().unwrap();
     near.set_nonblocking(true).unwrap();
     let unix = Endpoint::Unix(Arc::new(near));
@@ -239,14 +225,7 @@ backend!(poll_backend, fallback::Sys);
 
 #[test]
 fn stale_readiness_cannot_end_a_retry_pause_or_an_application_wait() {
-    let poller = Arc::new(Poller {
-        clock: system(),
-        threads: Threads::default(),
-        retry: Duration::from_secs(60),
-        sys: sys::Sys::new().unwrap(),
-        table: TableLock::default(),
-        rung: Rung::default(),
-    });
+    let poller = Poller::idle(Threads::default(), Duration::from_secs(60)).unwrap();
     let (mut peer, socket) = pair();
     peer.write_all(b"x").unwrap();
     for interest in [
@@ -280,7 +259,7 @@ fn stale_readiness_cannot_end_a_retry_pause_or_an_application_wait() {
             Times::default(),
             Box::new(drop),
         );
-        poller.ready(keys[0], poller.now());
+        poller.ready(keys[0], Now::by(&*system()));
         assert_eq!(poller.parked(), 1, "{interest:?}");
         poller.recall(1, serial);
     }
@@ -454,14 +433,7 @@ fn whoever_is_roused_runs_on_a_thread_of_the_server() {
     drop(watcher);
 
     // Without the watcher, to see what is left in the table.
-    let poller = Arc::new(Poller {
-        clock: system(),
-        threads: Threads::default(),
-        retry: Duration::from_secs(60),
-        sys: sys::Sys::new().unwrap(),
-        table: TableLock::default(),
-        rung: Rung::default(),
-    });
+    let poller = Poller::idle(Threads::default(), Duration::from_secs(60)).unwrap();
     let (_peer, socket) = pair();
     poller.park(
         1,
@@ -478,6 +450,91 @@ fn whoever_is_roused_runs_on_a_thread_of_the_server() {
     let now = Instant::now();
     assert_eq!(poller.table().due(now, None).system, Some(now));
     poller.finish();
+}
+
+/// A waker has a connection run by a thread that is idle, without the watcher, which is not there.
+/// It starts none, and leaves whoever is marked already, or left at the end, to the watcher.
+#[test]
+fn a_waker_gives_a_connection_an_idle_thread() {
+    let threads = Threads::new(Duration::from_secs(3600));
+    let poller = Poller::idle(threads.clone(), Duration::from_secs(60)).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let (_peer, socket) = pair();
+    let park = |interest| {
+        let tx = tx.clone();
+        let task = Box::new(move |why| tx.send((why, thread::current().id())).unwrap());
+        poller.park(1, socket.clone(), interest, Times::default(), task);
+    };
+    let neither = Interest::Duplex {
+        input: false,
+        room: false,
+    };
+    // Nobody is idle, and that is no reason to start one here.
+    park(Interest::Called);
+    poller.rouse(1);
+    assert_eq!((threads.started(), poller.table().roused.len()), (0, 1));
+    drop(threads.reserve().unwrap());
+    poller.rouse(1);
+    assert_eq!((poller.parked(), threads.idle()), (1, 1));
+    poller.run_due(Now::by(&*system()));
+    assert!(rx.recv_timeout(patience()).is_ok());
+
+    for interest in [Interest::Called, neither] {
+        eventually("an idle thread", || threads.idle() == 1);
+        park(interest);
+        poller.rouse(1);
+        let (why, ran) = rx.recv_timeout(patience()).unwrap();
+        assert_eq!(why, Reason::Notified);
+        assert_ne!(ran, thread::current().id());
+        assert!(poller.table().roused.is_empty());
+    }
+    eventually("an idle thread", || threads.idle() == 1);
+    for (interest, ends) in [(Interest::Later, false), (Interest::Called, true)] {
+        park(interest);
+        if ends {
+            poller.finish();
+        }
+        poller.rouse(1);
+        assert_eq!((poller.parked(), threads.idle()), (1, 1));
+        if !ends {
+            poller.forget(1);
+        }
+    }
+    let (closed, _closing) = mpsc::channel();
+    poller.close(closed);
+    let (why, _) = rx.recv_timeout(patience()).unwrap();
+    assert_eq!(why, Reason::Finished);
+    assert_eq!(threads.started(), 1);
+}
+
+/// Whoever wakes a connection can be the last to know the poller, under a lock that the drop of
+/// the application's clock takes as well.
+#[test]
+fn the_clock_does_not_go_with_a_waker() {
+    struct Told(Arc<dyn Clock>, mpsc::Sender<thread::ThreadId>);
+    // own clock: says where it is dropped, which `HandClock` cannot.
+    impl Clock for Told {
+        fn now(&self) -> Instant {
+            self.0.now()
+        }
+        fn sleep_until(&self, at: Instant) -> straumr_time::Sleep {
+            self.0.sleep_until(at)
+        }
+    }
+    impl Drop for Told {
+        fn drop(&mut self) {
+            let _told = self.1.send(thread::current().id());
+        }
+    }
+    let (tx, rx) = mpsc::channel();
+    let clock = Arc::new(Told(system(), tx));
+    let (poller, watcher) =
+        Poller::start(clock, Threads::default(), Duration::from_secs(60)).unwrap();
+    drop(watcher);
+    let ran = rx.recv_timeout(patience()).unwrap();
+    assert_ne!(ran, thread::current().id());
+    poller.rouse(1);
+    eventually("the end of the watcher", || Arc::strong_count(&poller) == 1);
 }
 
 /// A ring is for a connection that waits for input. The rest is for the
@@ -533,20 +590,14 @@ fn the_poller_never_calls_the_clock_under_its_table_lock() {
             INSIDE.set(false);
         }
     });
-    let poller = Arc::new(Poller {
-        clock,
-        threads: Threads::default(),
-        retry: Duration::from_millis(1),
-        sys: sys::Sys::new().unwrap(),
-        table: TableLock::default(),
-        rung: Rung::default(),
-    });
+    let poller = Poller::idle(Threads::default(), Duration::from_millis(1)).unwrap();
     assert!(POLLER.set(Arc::clone(&poller)).is_ok());
     let (done, waits) = mpsc::channel();
     thread::spawn(move || {
         let (closed, closing) = mpsc::channel();
         let watching = Arc::clone(&poller);
-        thread::spawn(move || watching.run(closed));
+        let watched = Arc::clone(&clock);
+        thread::spawn(move || watching.run(watched, closed));
         let watcher = Watcher {
             poller: Arc::clone(&poller),
             closing,
@@ -565,7 +616,7 @@ fn the_poller_never_calls_the_clock_under_its_table_lock() {
         for failed in [false, true] {
             assert!(poller.plan(failed).is_some());
         }
-        poller.run_due(poller.now());
+        poller.run_due(Now::by(&*clock));
         drop(watcher);
         assert!(poller.plan(true).is_none());
         done.send(()).unwrap();
@@ -851,15 +902,8 @@ fn a_poller_on_a_clock_that_stands_still_looks_and_expires() {
 #[test]
 fn unrelated_events_do_not_retry_a_failed_dispatch_early() {
     let clock = HandClock::new();
-    let poller = Arc::new(Poller {
-        clock: clock.handle(),
-        threads: Threads::default(),
-        retry: Duration::from_secs(10),
-        sys: sys::Sys::new().unwrap(),
-        table: TableLock::default(),
-        rung: Rung::default(),
-    });
-    let start = poller.now();
+    let poller = Poller::idle(Threads::default(), Duration::from_secs(10)).unwrap();
+    let start = Now::by(&*clock.handle());
     let (tx, rx) = mpsc::channel();
     poller.threads.set_barren(true);
     for (id, times) in [
@@ -898,22 +942,16 @@ fn a_failed_dispatch_keeps_the_times_still_ahead() {
     let threads = Threads::default();
     threads.set_barren(true);
     // Without its thread, so that nobody empties the backlog.
-    let poller = Arc::new(Poller {
-        clock: HandClock::new().handle(),
-        threads,
-        retry: HOUR * 2,
-        sys: sys::Sys::new().unwrap(),
-        table: TableLock::default(),
-        rung: Rung::default(),
-    });
-    let now = poller.now();
+    let poller = Poller::idle(threads, HOUR * 2).unwrap();
+    let now = Now::by(&*HandClock::new().handle());
     let end = Some(now.clock + HOUR);
     let times = Times {
         wake: Some(now.clock),
         end,
         look: Some(now.system),
     };
-    poller.attempt(times, Box::new(|| {}), now);
+    poller.attempt(times, Box::new(|| {}), now, None);
+    assert_eq!(poller.threads.owed(), 1);
     poller.plan(false);
     let left = |poller: &Poller| {
         let table = poller.table();
@@ -934,6 +972,8 @@ fn a_failed_dispatch_keeps_the_times_still_ahead() {
         ..now
     };
     poller.run_due(later);
+    // It is the same debt.
+    assert_eq!(poller.threads.owed(), 1);
     poller.plan(false);
     let times = left(&poller);
     assert_eq!((times.wake, times.end), (None, None));
@@ -980,7 +1020,7 @@ fn web_diagnostics_reach_the_observer() {
     })
     .expect("only observer in the unit test binary");
     let kind = io::ErrorKind::WouldBlock;
-    let poller = Poller::idle(crate::clock::system(), Threads::default(), Duration::ZERO).unwrap();
+    let poller = Poller::idle(Threads::default(), Duration::ZERO).unwrap();
     let events = poller.events();
     events.emit(ListenerEvent::PollRegistrationFailed {
         id: 42,

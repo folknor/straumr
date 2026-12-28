@@ -94,8 +94,17 @@ enum Outcome {
 impl Line {
     /// Turn away whoever is late. Nobody has a place by an old look at the
     /// clock, so this comes first in everything, with the time as it is now that
-    /// the line is locked.
-    fn expire(&mut self, wakes: &mut Vec<Waker>) -> Instant {
+    /// the line is locked. None if nobody waits, which is most of the time, and takes no look
+    /// at the clock.
+    ///
+    /// The lock itself stays, also where a place is free. Who has one, who has been granted one
+    /// and does not know yet, who waits and whose upload is under way have to add up, so a count
+    /// beside the lock could not give a place away. A request that finds one takes the lock
+    /// twice, and all that a limit costs it is less than a fiftieth of the request.
+    fn expire(&mut self, wakes: &mut Vec<Waker>) -> Option<Instant> {
+        if self.waiting.is_empty() {
+            return None;
+        }
         // real-time: one limit can be that of several servers, each with a clock of its own.
         let now = Instant::now();
         while let Some(first) = self.waiting.first_entry()
@@ -105,7 +114,7 @@ impl Line {
             self.settled.insert(id, Outcome::Late);
             wakes.push(waiter.waker);
         }
-        now
+        Some(now)
     }
     /// A place is given back, and goes to the first who waits.
     fn release(&mut self, wakes: &mut Vec<Waker>) {
@@ -147,7 +156,8 @@ impl Shared {
                 if !wakes.is_empty() {
                     break;
                 }
-                let Some((_, first)) = line.waiting.first_key_value() else {
+                let first = line.waiting.first_key_value();
+                let Some((now, (_, first))) = now.zip(first) else {
                     line.kept = false;
                     return;
                 };
@@ -353,10 +363,10 @@ impl Future for Turn<'_> {
         // keeper after that unlocked interval, even if reservation failed.
         // A spare reservation returns to the pool after tell unlocks.
         let mut reservation = None;
-        let (mut line, now, wakes) = loop {
+        let (mut line, wakes) = loop {
             let mut wakes = Vec::new();
             let mut line = shared.line();
-            let now = line.expire(&mut wakes);
+            line.expire(&mut wakes);
             if self.id.is_some()
                 || line.taken < shared.parallel
                 || self.is_refused(&line)
@@ -364,7 +374,7 @@ impl Future for Turn<'_> {
                 || shared.timeout == Duration::MAX
                 || reservation.is_some()
             {
-                break (line, now, wakes);
+                break (line, wakes);
             }
             shared.tell(line, wakes);
             reservation = Some(shared.threads.reserve());
@@ -409,7 +419,8 @@ impl Future for Turn<'_> {
             }
             let id = line.joined;
             line.joined += 1;
-            let end = Deadline::after(now, shared.timeout);
+            // real-time: as in `expire`. Read here, whoever comes later also ends later.
+            let end = Deadline::after(Instant::now(), shared.timeout);
             self.arrive(&mut line);
             // With the ticket, so that nobody who waits is without.
             if matches!(self.stake, Stake::Unread) {

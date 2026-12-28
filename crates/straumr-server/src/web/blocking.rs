@@ -87,6 +87,7 @@ use crate::{
     exchange::{UploadNeed, UploadPump, UploadState, UploadStep, Waiting},
     failure::{CutShort, Failed, departed},
     goodbye::Goodbye,
+    threads::Threads,
     time::Deadline,
 };
 use futures_lite::Stream as _;
@@ -252,9 +253,12 @@ impl Server {
         let behind = Box::new(self.files);
         #[cfg(not(unix))]
         let behind = Box::new(());
+        let events = self.events.sink.weak();
+        let threads = Threads::of_server(self.worker_idle_timeout, events);
         // Before the poller, which can have something to report.
         let listen = Listen {
             behind,
+            threads: threads.clone(),
             sources: self.places,
             first: self.listener,
             events: self.events.clone(),
@@ -262,12 +266,10 @@ impl Server {
             admission: self.admission,
         }
         .ready()?;
-        let events = self.events.sink.weak();
-        let threads = super::Threads::of_server(self.worker_idle_timeout, events);
         // Dropped however this ends, once the listener has cut off whoever is left.
         let (poller, _watcher) = Poller::start(
             Arc::clone(self.config.transport.clocks.clock()),
-            super::Threads::clone(&threads),
+            threads.clone(),
             self.poll_retry.get(),
         )?;
         let told = Arc::downgrade(&poller);
@@ -305,7 +307,7 @@ impl Server {
 struct Worker {
     poller: Arc<Poller>,
     /// The poller's threads, also lent to offloaded work.
-    threads: super::Threads,
+    threads: Threads,
     app: Arc<App>,
     config: Config,
     admission: crate::Admission,
@@ -1069,7 +1071,7 @@ impl Wire for Direct<'_> {
         }));
         let borrowed = Borrowed {
             lent: Arc::clone(&lease.0),
-            threads: req.threads.clone().unwrap_or_else(super::Threads::shared),
+            threads: req.threads.clone().unwrap_or_else(Threads::shared),
             waiting: None,
             yield_every: cfg.upload_yield_every.get(),
             reads: 0,
@@ -1208,6 +1210,10 @@ impl<'d> h2::Link for Line<'d> {
     }
     fn poll_read(&mut self, _: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
         let (read, owes) = self.wire.link.read_at_once(buf)?;
+        if read == Some(0) {
+            // The server may have cut it off itself, since this turn began.
+            self.wire.link.remaining()?;
+        }
         self.room |= owes;
         self.input |= read.is_none();
         self.moved |= read.is_some();
@@ -1645,7 +1651,7 @@ impl Drop for Lease {
 /// admission bounds, and a refusal would break off an upload half way.
 struct Borrowed {
     lent: Arc<Lent>,
-    threads: super::Threads,
+    threads: Threads,
     /// Closed as soon as a thread that waits for the peer is done. Nobody
     /// else touches the connection until then, the lock would block.
     waiting: Option<Pin<Box<async_channel::Receiver<()>>>>,

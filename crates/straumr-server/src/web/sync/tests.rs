@@ -1,6 +1,7 @@
 use super::*;
 use crate::{FinalStatus, Method, OwnedRequestHead, Response};
 use futures_lite::AsyncReadExt;
+use std::{sync::mpsc, time::Duration};
 use tokio::runtime::{Builder, Handle, Runtime};
 
 fn runtime() -> Runtime {
@@ -29,7 +30,7 @@ fn a_reused_worker_enters_the_runtime_of_each_request_and_keeps_none() {
     let threads = Threads::new(Duration::from_secs(60));
     let request = || {
         // The last job has given its thread back.
-        while threads.0.ids.load(Ordering::Relaxed) != 0 && threads.spare().is_empty() {
+        while threads.started() != 0 && threads.idle() == 0 {
             std::thread::yield_now();
         }
         let mut req = Request::new(head(), Vec::new());
@@ -230,11 +231,11 @@ fn a_replaced_request_stays_on_the_threads_of_its_call() {
         req.set_threads(ours.clone());
         let reply = block_on(app.call(req));
         let runs = claimed(&reply).workers.threads.clone();
-        let started = |threads: &Threads| threads.0.ids.load(Ordering::Relaxed);
+        let started = |threads: &Threads| threads.started();
         assert_eq!(started(&ours), u64::from(chosen.is_none()));
         let expected = chosen.as_ref().unwrap_or(&ours);
         assert_eq!(started(expected), 1);
-        assert!(Arc::ptr_eq(&runs.0, &expected.0));
+        assert!(runs.is(expected));
     }
 }
 
@@ -266,7 +267,7 @@ fn a_connection_of_ones_own_has_the_threads_it_is_given() {
         threads: Threads::new(Duration::MAX),
         ..Resources::default()
     };
-    let started = || resources.threads.0.ids.load(Ordering::Relaxed);
+    let started = || resources.threads.started();
     assert_eq!(started(), 0);
     let (cfg, info) = (Config::default(), ContextInfo::default());
     let mut wire = Wire(GET, Vec::new());
@@ -281,7 +282,7 @@ fn a_connection_of_ones_own_has_the_threads_it_is_given() {
     assert!(wire.1.ends_with(b"done"));
     assert_eq!(started(), 1);
     // The thread is there for the next connection.
-    while resources.threads.spare().is_empty() {
+    while resources.threads.idle() == 0 {
         std::thread::yield_now();
     }
     let mut output = Vec::new();
@@ -315,7 +316,7 @@ fn a_body_runs_on_the_workers_it_is_given() {
     };
     let (tx, ran) = mpsc::channel();
     let threads = Threads::new(Duration::MAX);
-    let started = || threads.0.ids.load(Ordering::Relaxed);
+    let started = || threads.started();
     let (none, one) = (
         Workers::new(0, threads.clone()),
         Workers::new(1, threads.clone()),
@@ -396,116 +397,6 @@ fn leave_to_block_ends_with_the_call_that_gave_it() {
         }
     });
     assert_ne!(ran_on, std::thread::current().id());
-}
-
-/// A job that has its thread report, now and when the thread ends.
-fn witness() -> (Job, mpsc::Receiver<&'static str>) {
-    struct Last(mpsc::Sender<&'static str>);
-    impl Drop for Last {
-        fn drop(&mut self) {
-            // Nobody listens once the test has failed.
-            let _heard = self.0.send("ended");
-        }
-    }
-    thread_local! {
-        static LAST: Cell<Option<Last>> = const { Cell::new(None) };
-    }
-    let (tx, rx) = mpsc::channel();
-    let job = Box::new(move || {
-        tx.send("ran").unwrap();
-        LAST.set(Some(Last(tx)));
-    });
-    (job, rx)
-}
-
-/// However long it may be idle, given its reservation back or not.
-#[test]
-fn an_idle_thread_ends_with_its_pool() {
-    for idle in [Duration::MAX, Duration::MAX - Duration::from_nanos(1)] {
-        let threads = Threads::new(idle);
-        let (job, seen) = witness();
-        assert!(threads.submit(job).is_ok());
-        assert_eq!(
-            seen.recv_timeout(straumr_test_support::patience()),
-            Ok("ran")
-        );
-        while threads.spare().is_empty() {
-            std::thread::yield_now();
-        }
-        drop(threads.reserve().unwrap());
-        assert_eq!(threads.0.ids.load(Ordering::Relaxed), 1);
-        // real-time: a wait for so long that ends too early does so at once, most likely.
-        assert!(seen.recv_timeout(Duration::from_millis(20)).is_err());
-        drop(threads);
-        assert_eq!(
-            seen.recv_timeout(straumr_test_support::patience()),
-            Ok("ended")
-        );
-    }
-}
-
-/// Time spent reserved is not idle time.
-#[test]
-fn a_reservation_given_back_starts_the_idle_time_again() {
-    let threads = Threads::new(Duration::from_secs(3600));
-    drop(threads.reserve().unwrap());
-    let since = threads.spare()[0].until.instant().unwrap();
-    let reserved = threads.reserve().unwrap();
-    let held = Duration::from_millis(20);
-    // real-time: that is what the pool goes by.
-    std::thread::sleep(held);
-    drop(reserved);
-    assert_eq!(threads.0.ids.load(Ordering::Relaxed), 1);
-    assert!(threads.spare()[0].until.instant().unwrap() >= since + held);
-}
-
-#[test]
-fn a_reserved_thread_outlives_its_idle_time_and_then_ends() {
-    let threads = Threads::new(Duration::ZERO);
-    let reserved = threads.reserve().unwrap();
-    // real-time: that is what the pool goes by. Nothing tells that the thread stays.
-    std::thread::sleep(Duration::from_millis(20));
-    assert!(threads.spare().is_empty());
-    let (job, seen) = witness();
-    reserved.run(job);
-    for expected in ["ran", "ended"] {
-        assert_eq!(
-            seen.recv_timeout(straumr_test_support::patience()),
-            Ok(expected)
-        );
-    }
-    assert!(threads.spare().is_empty());
-}
-
-#[test]
-fn web_driver_zero_idle_time_also_applies_to_unused_reservations() {
-    let threads = Threads::new(Duration::ZERO);
-    drop(threads.reserve().unwrap());
-    threads.set_barren(true);
-    assert!(threads.reserve().is_err());
-}
-
-#[test]
-fn web_driver_an_expired_spare_cannot_be_reassigned() {
-    let threads = Threads::new(Duration::from_secs(3600));
-    drop(threads.reserve().unwrap());
-    // Simulate the worker still waiting to take the pool lock at expiry.
-    threads.spare()[0].until = Deadline::at(Instant::now());
-    threads.set_barren(true);
-    assert!(threads.reserve().is_err());
-}
-
-#[test]
-fn a_thread_reserved_in_vain_is_free_again_at_once() {
-    let threads = Threads::new(Duration::from_secs(60));
-    let reserved = threads.reserve().unwrap();
-    threads.set_barren(true);
-    assert!(threads.reserve().is_err());
-    drop(reserved);
-    let (tx, rx) = mpsc::channel();
-    let again = threads.reserve().expect("the same thread");
-    again.run(Box::new(move || tx.send(()).unwrap()));
-    rx.recv_timeout(straumr_test_support::patience()).unwrap();
 }
 
 /// Whether a layer passes on the request it got or another like it, the

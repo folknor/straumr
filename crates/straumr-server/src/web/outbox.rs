@@ -37,10 +37,7 @@
 //! A pump that waits does not hold the outbox. The connection does, and once
 //! that is gone neither the socket nor the bytes stay behind for a thread to
 //! come by.
-use super::{
-    park::{Interest, Key, Poller, Reason, Times},
-    sync::Job,
-};
+use super::park::{Interest, Key, Poller, Reason, Times};
 use crate::tuning::web::DEEPEST_CAUSE;
 use crate::{
     Cancelled,
@@ -51,6 +48,7 @@ use crate::{
     exchange::BLOCK,
     failure::shown,
     locks::OutboxLock,
+    threads::Job,
     time::{Deadline, cancelled, expired},
 };
 use std::{
@@ -335,6 +333,10 @@ impl Outbox {
     /// It waits while the queue is full. This thread then sends as well,
     /// because there may be none for the pump, but leaves the end to it.
     ///
+    /// Once it helps it goes on for as long as the socket takes any, and not only until there
+    /// is room. Where the peer takes a little at a time, a session that has more to send would
+    /// otherwise find the queue full again with each write.
+    ///
     /// The queue keeps the time it was given, and this wait has its own, which
     /// is what the timeout is now: the peer may take nothing for as long.
     pub fn room(&self) -> io::Result<usize> {
@@ -455,6 +457,9 @@ impl Outbox {
                 Err(error) => return Err(error),
             }
             if sent < data.len() {
+                // The clock is not asked under the lock, and the next try is judged by the
+                // time that it is made at. It costs little beside the write that has just
+                // been cut short.
                 drop(state);
                 now = self.now();
                 state = self.lock();

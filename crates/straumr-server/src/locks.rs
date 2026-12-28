@@ -80,11 +80,9 @@ straumr_base::lock_classes! {
     /// The workers of a reply.
     #[cfg(feature = "web")]
     Writers: WritersLock under [];
-    /// The threads without work.
-    #[cfg(feature = "web")]
-    Spare: SpareLock under [];
+    /// The threads without work. A waker gives one to whoever it wakes.
+    Spare: SpareLock under [#[cfg(feature = "web")] Table];
     /// Whether the system refuses threads.
-    #[cfg(feature = "web")]
     Refusing: RefusingLock under [];
     /// The block between a worker and the reader of its reply.
     #[cfg(feature = "web")]

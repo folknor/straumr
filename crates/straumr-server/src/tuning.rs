@@ -37,6 +37,10 @@ pub(crate) const DEFAULT_HEAD_GRACE: Duration = Duration::from_secs(2);
 pub(crate) const DEFAULT_ACCEPT_RETRY: Duration = Duration::from_millis(25);
 pub(crate) const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
+// That of the web servers and of `Threads`. The callback server has it without a setting.
+
+pub(crate) const DEFAULT_WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
 // Those of `blocking::Config`.
 
 pub(crate) const DEFAULT_BODY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -93,9 +97,9 @@ pub(crate) mod web {
     pub(crate) const DEFAULT_SILENCE: Duration = Duration::from_secs(60);
     pub(crate) const DEFAULT_HEARTBEAT: Duration = Duration::from_secs(15);
 
-    // Those of the two servers, and of `Threads`.
+    // Those of the two servers.
 
-    pub(crate) const DEFAULT_WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+    pub(crate) use super::DEFAULT_WORKER_IDLE_TIMEOUT;
     pub(crate) const DEFAULT_POLL_RETRY: Duration = Duration::from_millis(25);
     /// For the synchronous work of an app.
     pub(crate) const DEFAULT_MAX_WORKERS: usize = 256;

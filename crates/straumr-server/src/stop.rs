@@ -146,6 +146,9 @@ impl StopSource {
     pub(crate) fn mark(&self) {
         self.0.0.state.store(STOPPED, Ordering::Release);
     }
+    pub(crate) fn is_marked(&self) -> bool {
+        self.0.0.state() == STOPPED
+    }
     /// Tell those who wait of the [mark](Self::mark).
     pub(crate) fn notify(&self) {
         wake_all(self.0.0.empty());

@@ -1,0 +1,140 @@
+use super::*;
+use std::cell::Cell;
+
+/// A job that has its thread report, now and when the thread ends.
+fn witness() -> (Job, mpsc::Receiver<&'static str>) {
+    struct Last(mpsc::Sender<&'static str>);
+    impl Drop for Last {
+        fn drop(&mut self) {
+            // Nobody listens once the test has failed.
+            let _heard = self.0.send("ended");
+        }
+    }
+    thread_local! {
+        static LAST: Cell<Option<Last>> = const { Cell::new(None) };
+    }
+    let (tx, rx) = mpsc::channel();
+    let job = Box::new(move || {
+        tx.send("ran").unwrap();
+        LAST.set(Some(Last(tx)));
+    });
+    (job, rx)
+}
+
+/// However long it may be idle, given its reservation back or not.
+#[test]
+fn an_idle_thread_ends_with_its_pool() {
+    for idle in [Duration::MAX, Duration::MAX - Duration::from_nanos(1)] {
+        let threads = Threads::new(idle);
+        let (job, seen) = witness();
+        assert!(threads.submit(job).is_ok());
+        assert_eq!(
+            seen.recv_timeout(straumr_test_support::patience()),
+            Ok("ran")
+        );
+        while threads.idle() == 0 {
+            std::thread::yield_now();
+        }
+        drop(threads.reserve().unwrap());
+        assert_eq!(threads.started(), 1);
+        // real-time: a wait for so long that ends too early does so at once, most likely.
+        assert!(seen.recv_timeout(Duration::from_millis(20)).is_err());
+        drop(threads);
+        assert_eq!(
+            seen.recv_timeout(straumr_test_support::patience()),
+            Ok("ended")
+        );
+    }
+}
+
+/// Time spent reserved is not idle time.
+#[test]
+fn a_reservation_given_back_starts_the_idle_time_again() {
+    let threads = Threads::new(Duration::from_secs(3600));
+    drop(threads.reserve().unwrap());
+    let since = threads.spare().workers[0].until.instant().unwrap();
+    let reserved = threads.reserve().unwrap();
+    let held = Duration::from_millis(20);
+    // real-time: that is what the pool goes by.
+    std::thread::sleep(held);
+    drop(reserved);
+    assert_eq!(threads.started(), 1);
+    assert!(threads.spare().workers[0].until.instant().unwrap() >= since + held);
+}
+
+#[test]
+fn a_reserved_thread_outlives_its_idle_time_and_then_ends() {
+    let threads = Threads::new(Duration::ZERO);
+    let reserved = threads.reserve().unwrap();
+    // real-time: that is what the pool goes by. Nothing tells that the thread stays.
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(threads.idle(), 0);
+    let (job, seen) = witness();
+    reserved.run(job);
+    for expected in ["ran", "ended"] {
+        assert_eq!(
+            seen.recv_timeout(straumr_test_support::patience()),
+            Ok(expected)
+        );
+    }
+    assert_eq!(threads.idle(), 0);
+}
+
+#[test]
+fn zero_idle_time_also_applies_to_unused_reservations() {
+    let threads = Threads::new(Duration::ZERO);
+    drop(threads.reserve().unwrap());
+    threads.set_barren(true);
+    assert!(threads.reserve().is_err());
+}
+
+#[test]
+fn an_expired_spare_cannot_be_reassigned() {
+    let threads = Threads::new(Duration::from_secs(3600));
+    drop(threads.reserve().unwrap());
+    // Simulate the worker still waiting to take the pool lock at expiry.
+    threads.spare().workers[0].until = Deadline::at(Instant::now());
+    threads.set_barren(true);
+    assert!(threads.reserve().is_err());
+}
+
+#[test]
+fn a_thread_reserved_in_vain_is_free_again_at_once() {
+    let threads = Threads::new(Duration::from_secs(60));
+    let reserved = threads.reserve().unwrap();
+    threads.set_barren(true);
+    assert!(threads.reserve().is_err());
+    drop(reserved);
+    let (tx, rx) = mpsc::channel();
+    let again = threads.reserve().expect("the same thread");
+    again.run(Box::new(move || tx.send(()).unwrap()));
+    rx.recv_timeout(straumr_test_support::patience()).unwrap();
+}
+
+/// It takes an idle one only if there are more of them.
+#[cfg(feature = "web")]
+#[test]
+fn a_new_connection_leaves_a_thread_to_each_who_is_owed_one() {
+    let threads = Threads::new(Duration::from_secs(3600));
+    let all = [(); 3].map(|()| threads.reserve().unwrap());
+    drop(all);
+    threads.set_barren(true);
+    let owed = [threads.owe(), threads.owe()];
+    let new = threads.reserve_new().unwrap();
+    assert!(threads.reserve_new().is_err());
+    let [first, second] = owed;
+    let again = threads.reserve_spare().unwrap();
+    drop(first);
+    assert!(threads.reserve_new().is_err());
+    drop(second);
+    let last = threads.reserve_new().unwrap();
+    assert!(threads.reserve_spare().is_none());
+    drop((new, again, last));
+    // One whose time is over is left to nobody.
+    let _owed = threads.owe();
+    for spare in &mut threads.spare().workers[..2] {
+        spare.until = Deadline::at(Instant::now());
+    }
+    assert!(threads.reserve_new().is_err());
+    assert!(threads.reserve_spare().is_some());
+}

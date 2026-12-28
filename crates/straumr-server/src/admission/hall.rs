@@ -326,11 +326,27 @@ impl<D: Driver> Hall<D> {
         (victims, next)
     }
 
+    /// Whether the server stops. This takes no lock: every way into a stop leaves the mark
+    /// before it lets go of the registry. What has been done to the sockets by then, only the
+    /// registry says.
+    pub fn stopped(&self) -> bool {
+        self.stop.is_marked()
+    }
+
+    /// See [`Registry::deadline`]. While there is no stop this takes no lock. A connection asks
+    /// before and after everything that it does, and all of them have the one registry.
+    pub fn deadline(&self) -> Result<Deadline, Cancelled> {
+        if !self.stopped() {
+            return Ok(Deadline::NEVER);
+        }
+        self.lock().deadline()
+    }
+
     /// When a stop ends the connections, or why it has, and the time it is by
     /// `clock`. That is asked last, so whatever else it is held against has
     /// lost none to a wait for the lock.
     pub fn check(&self, clock: impl FnOnce() -> Instant) -> Result<(Instant, Deadline), Cancelled> {
-        let end = self.lock().deadline()?;
+        let end = self.deadline()?;
         let now = clock();
         if !end.passed(now) {
             return Ok((now, end));
@@ -351,7 +367,7 @@ impl<D: Driver> Hall<D> {
     /// Why the connections that are left had to end, if they had to. This looks at no clock.
     #[cfg(all(feature = "web", feature = "tokio"))]
     pub fn reason(&self) -> Option<Cancelled> {
-        self.lock().deadline().err()
+        self.deadline().err()
     }
 
     /// Whoever is left once the drain is over is counted and cut off in one step.

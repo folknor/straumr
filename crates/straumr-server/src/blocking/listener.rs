@@ -15,6 +15,7 @@ use crate::{
         Seat, Step, Term, Why,
     },
     events::{Counts, Failing},
+    threads::Threads,
 };
 use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::sync::{
@@ -219,7 +220,7 @@ impl ShutdownHandle {
     /// See [`Registry::deadline`]. This looks at no clock.
     #[cfg(feature = "web")]
     pub(crate) fn deadline(&self) -> Result<Deadline, Cancelled> {
-        self.lock().deadline()
+        self.0.deadline()
     }
 
     /// See [`Hall::check`].
@@ -525,7 +526,7 @@ impl Slot {
     }
 
     pub fn stopping(&self) -> bool {
-        self.stop().lock().stopped()
+        self.stop().0.stopped()
     }
 
     /// See [`ShutdownHandle::check`].
@@ -604,7 +605,9 @@ impl Drop for Slot {
     }
 }
 
-/// Bounded TCP listener with one thread and one descriptor per connection. With
+/// Bounded TCP listener with one thread and one descriptor per connection. A thread that has
+/// finished with a connection serves others, and ends after ten idle seconds. So whatever a handler
+/// leaves in a thread local is there for connections of other peers, and may be for good. With
 /// [`Config::cancel_on_disconnect`] a handler in [`Context::wait`] has another descriptor on Linux and
 /// Android, and two on other systems, and the server keeps those of up to 32 handlers for the next ones.
 pub struct Server {
@@ -720,7 +723,9 @@ impl Server {
 
     pub(crate) fn into_listener(self) -> (Listen, Config) {
         let config = self.config;
+        let idle = crate::tuning::DEFAULT_WORKER_IDLE_TIMEOUT;
         let listen = Listen {
+            threads: Threads::of_server(idle, self.events.sink.weak()),
             sources: vec![Source::Tcp(self.listener, self.security)],
             first: self.number,
             events: self.events,
@@ -741,6 +746,8 @@ pub(crate) struct Listen {
     pub events: Events,
     pub transport: crate::TransportConfig,
     pub admission: crate::Admission,
+    /// Where each connection gets its first thread.
+    pub threads: Threads,
     /// Dropped once the sources are closed, before the drain. The paths of Unix
     /// sockets for one: nobody may find one that no listener is behind.
     pub behind: Box<dyn std::any::Any + Send>,
@@ -780,7 +787,7 @@ impl Listen {
 
 impl Ready {
     /// Run until stopped, then drain. Returns the connections left over.
-    /// Each connection gets a thread for `run` and then for what that returns,
+    /// Each connection gets one of the threads for `run` and then for what that returns,
     /// which may take the slot along to other threads: this one has let go of
     /// it by then. The last to hold it reports a panic, so nobody else may.
     pub fn serve<N: FnOnce()>(
@@ -797,11 +804,13 @@ impl Ready {
             events,
             transport,
             admission,
+            threads: workers,
         } = listen;
         // The application's, whose drop may look at the stop or wait for it. So that is told
         // first, also if this unwinds.
-        let threads = Threads {
+        let starter = Starter {
             run: Arc::new(run),
+            workers,
             events: events.clone(),
             transport,
             accept_retry: admission.accept_retry,
@@ -815,11 +824,11 @@ impl Ready {
         let mut door = Door::new(
             (Arc::clone(&stop.0), sink.clone()),
             admission,
-            threads.transport.connection_timeout,
+            starter.transport.connection_timeout,
             (first, sources),
             Entry::new,
         );
-        let waited = threads.accept(&mut door, &wake);
+        let waited = starter.accept(&mut door, &wake);
         let result = waited.and(door.close());
         drop(stop.0.driver.accept_wake.lock().take());
         term.stop();
@@ -827,7 +836,7 @@ impl Ready {
         let over = stop.drained(&term);
         drop(bells);
         // Any drop of the application's may panic. A server that has drained says so last.
-        drop((threads, events));
+        drop((starter, events));
         let survivors = term.finish(over);
         result.map(|()| survivors)
     }
@@ -848,15 +857,16 @@ impl Drop for Bells<'_> {
     }
 }
 
-/// What starts the thread of a connection, and waits for the next.
-struct Threads<R> {
+/// What gives each connection its first thread, and waits for the next.
+struct Starter<R> {
     run: Arc<R>,
+    workers: Threads,
     events: Events,
     transport: crate::TransportConfig,
     accept_retry: Duration,
 }
 
-impl<R, N> Threads<R>
+impl<R, N> Starter<R>
 where
     R: Fn(&Arc<Slot>, Origin) -> N + Send + Sync + 'static,
     N: FnOnce(),
@@ -894,7 +904,10 @@ where
             }
             let until = timer.wait(wait.until);
             use rustix::event::{PollFd, PollFlags, poll};
-            let mut fds = vec![PollFd::new(&wake.0, PollFlags::IN)];
+            // Made for each wait, since it borrows the listeners from the door, which gives
+            // them up in between. It is one allocation, mostly beside an accept and a poll.
+            let mut fds = Vec::with_capacity(door.positions() + 1);
+            fds.push(PollFd::new(&wake.0, PollFlags::IN));
             fds.extend(door.open(wait.now).map(|(_, source)| source.poll_fd()));
             // It may have passed since, which is no wait at all.
             let Some(timeout) = until.left(wait.retry) else {
@@ -980,24 +993,27 @@ where
             return;
         }
         let worker = Arc::clone(&self.run);
-        // The slot goes to the thread alone: whoever else held it could be the last, and a panic
-        // of the connection would go by unseen.
-        let thread = straumr_diagnostics::NamedThread::new("conn");
-        let spawned = thread.spawn_with(slot, move |slot| {
-            // Drop application state before releasing registration on unwind too.
-            let slot = Arc::new(slot);
-            let worker = worker;
-            let then = worker(&slot, origin);
-            drop(worker);
-            drop(slot);
-            then();
-        });
-        if let Err((slot, error)) = spawned {
-            slot.failure(Failed::internal(error).at(Phase::Spawn));
-            // The peer is not to wait for the end of the pause.
-            drop(slot);
-            // Not past the end of anybody's wait.
-            stop.pause(door.next_deadline(), self.retry_at());
+        // One that has just finished, if there is any: to start a thread for each connection is
+        // dear for those that have one request.
+        match self.workers.reserve_new() {
+            // The slot goes to the thread alone: whoever else held it could be the last, and a
+            // panic of the connection would go by unseen.
+            Ok(thread) => thread.run(Box::new(move || {
+                // Drop application state before releasing registration on unwind too.
+                let slot = Arc::new(slot);
+                let worker = worker;
+                let then = worker(&slot, origin);
+                drop(worker);
+                drop(slot);
+                then();
+            })),
+            Err(error) => {
+                slot.failure(Failed::internal(error).at(Phase::Spawn));
+                // The peer is not to wait for the end of the pause.
+                drop(slot);
+                // Not past the end of anybody's wait.
+                stop.pause(door.next_deadline(), self.retry_at());
+            }
         }
     }
 }

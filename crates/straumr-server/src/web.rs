@@ -73,7 +73,7 @@ mod refusal;
 mod reply;
 mod routes;
 mod stage;
-pub use crate::Peer;
+pub use crate::{Peer, threads::Threads};
 use app::Task;
 pub use app::{App, Next};
 pub use body::{BlockingBody, Body, BodyWatch};
@@ -97,7 +97,7 @@ pub(crate) mod park;
 mod sync;
 mod values;
 pub use drive::{Config, Handoff, OnDisconnect, Resources, Upgraded, serve_connection};
-pub use sync::{NoWorker, SyncNext, Threads, Workers};
+pub use sync::{NoWorker, SyncNext, Workers};
 pub use values::{NoValue, Values};
 #[cfg(any(feature = "compression", feature = "files"))]
 pub mod coding;

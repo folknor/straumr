@@ -101,6 +101,15 @@ breaking: raise the requirements on all straumr crates together.
   asynchronous source has nothing for now. It held back up to 64 KiB of the body with gzip and 128 KiB with zstd, whatever the source did, so a slow
   one could end in `web::Config::silence`. `BodyFilter::flush` is new, for filters that hold something back.
 - **straumr-server**: Threads no longer keep encoders of their own, up to two for each coding. All of them share the idle ones, up to 2 MiB for each core.
+- **straumr-server**: The blocking servers and the test stub give a new connection a thread that has finished with another one, if there is any,
+  and start none for it. The web server takes connections with one request each at twice the rate. On `blocking::Server` such a thread ends after ten
+  idle seconds, and what a handler leaves in a thread local is there for later connections. The threads are named
+  `straumr-worker` and no longer `straumr-conn`, and `ListenerEvent::NoThread` tells of them on every blocking server.
+- **straumr-server**: On `web::blocking::Server` the waker of a handler that waits gives the connection to an idle thread itself, with no other
+  thread in between. A waker never drops the application's clock any more, which it could where it outlived the server.
+- **straumr-server**: An HTTP/2 connection of the blocking web server that is aborted while it reads says so. It could take the server's own
+  shutdown of the socket for the end of the client.
+- **straumr-diagnostics**: **Breaking change**: `NamedThread::spawn_with` is gone, since nothing here uses it.
 - **straumr-http-core**: The head of an HTTP/2 response takes two allocations, however many fields it has.
 - **straumr-http**: A connection that is idle beyond `IdlePool::max_per_host` stays for a second and is not closed at once, so bursts
   of requests that come closer than that dial no more. When a connection has to make room, one of these goes first.

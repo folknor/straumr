@@ -121,7 +121,6 @@ pub enum ListenerEvent {
     /// The system gives this server no thread for its connections and its synchronous
     /// work. Whoever needed it is refused, or waits and tries again. Once per streak,
     /// until a thread has started again, which is not told.
-    #[cfg(feature = "web")]
     NoThread { kind: io::ErrorKind },
     /// The system could not wait for these, and the server tries again after a pause.
     /// Once per streak, until a wait has succeeded, which is told as
@@ -287,7 +286,6 @@ impl fmt::Debug for ListenerEvent {
                 .field("refusal", refusal)
                 .field("total", total)
                 .finish(),
-            #[cfg(feature = "web")]
             Self::NoThread { kind } => f.debug_struct("NoThread").field("kind", kind).finish(),
             Self::PollWaitFailed { waits_for, error } => f
                 .debug_struct("PollWaitFailed")
@@ -353,7 +351,6 @@ impl ListenerEvent {
             // One for each connection, see `EventSink::evicted`.
             Self::Evicted { .. } => return None,
             // Whatever has tried to start it has reported that, every time.
-            #[cfg(feature = "web")]
             Self::NoThread { .. } => return None,
             Self::Rejected {
                 id,
@@ -753,7 +750,6 @@ impl WeakSink {
     /// For the channel alone: the diagnostics hear of each thread that is refused, from
     /// whatever has tried to start it. This runs nobody else's code, so it can be called
     /// under a lock. What it gives has to be reported outside of that.
-    #[cfg(feature = "web")]
     pub fn no_thread(&self, kind: io::ErrorKind) -> Option<Loss> {
         self.send(ListenerEvent::NoThread { kind })
     }

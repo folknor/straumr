@@ -557,17 +557,15 @@ fn guide_server() {
     contains_once(tuning, &format!("const SHARED_WORKERS: usize = {workers};"));
     let _: fn(usize, usize, Duration) -> web::Concurrency = web::Concurrency::with_queue;
     // Threads of one's own have the default of those of a server.
-    let threads = include_str!("../../straumr-server/src/web/sync.rs");
+    let threads = include_str!("../../straumr-server/src/threads.rs");
     contains_once(
         threads,
-        "Self::new(crate::tuning::web::DEFAULT_WORKER_IDLE_TIMEOUT)",
+        "Self::new(crate::tuning::DEFAULT_WORKER_IDLE_TIMEOUT)",
     );
+    let sync = include_str!("../../straumr-server/src/web/sync.rs");
+    contains_once(sync, "Self::new(crate::tuning::web::DEFAULT_MAX_WORKERS)");
     contains_once(
-        threads,
-        "Self::new(crate::tuning::web::DEFAULT_MAX_WORKERS)",
-    );
-    contains_once(
-        threads,
+        sync,
         "Workers::new(crate::tuning::web::SHARED_WORKERS, Threads::shared())",
     );
     contains_once(threads, "LazyLock::new(Threads::default)");

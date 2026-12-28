@@ -36,17 +36,3 @@ turn, so it is rare and costs one event too many and a shorter goodbye.
 Move: let `head_timeout` look for the stop once it has the time.
 
 Bench: N/A
-
-## HTTP-185 - A blocking web server can panic after it has told `Drained`, in the drop of a clock
-
-*Paths relative to `crates/straumr-server/src/`. From reading, not run. Contrived.*
-
-`docs/timeouts-and-errors.md` says that a server which has panicked has no `Drained`. `web::blocking::Server::serve`
-(`web/blocking.rs`) keeps its poller until after the listener has told `Drained`, since the poller has to serve the
-drain, and the poller holds the clock of `Config::transport`. If the server has the last reference and the `Drop` of the
-application's clock panics, the server panics behind its `Drained`. The handler and the other things of the
-application are dropped before.
-
-Move: let go of the poller's clock before the listener tells the end, or say the exception in the guide.
-
-Bench: N/A

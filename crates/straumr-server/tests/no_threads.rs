@@ -53,7 +53,7 @@ static ASKED: Mutex<Option<ServerStats>> = Mutex::new(None);
 
 fn observe(event: Event) {
     let what = match event {
-        Event::ThreadStartFailed { name: "conn", .. } => "thread",
+        Event::ThreadStartFailed { name: "worker", .. } => "thread",
         Event::ServerFailed {
             phase: ServerPhase::Spawn,
             ..
@@ -75,6 +75,8 @@ fn refuses(events: &Receiver<ListenerEvent>, stats: &ServerStats, addr: SocketAd
     };
     *ASKED.lock().unwrap() = Some(stats.clone());
     let mut peer = Peer::connect(addr, patience());
+    let none = support::next(events);
+    assert!(matches!(none, ListenerEvent::NoThread { .. }), "{none:?}");
     let refused = support::next(events);
     let ListenerEvent::Failure {
         phase: Phase::Spawn,

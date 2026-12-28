@@ -137,6 +137,11 @@ impl<L, S, D: Driver> Door<L, S, D> {
         })
     }
 
+    /// [`open`](Self::open) never has more.
+    pub fn positions(&self) -> usize {
+        self.listeners.len()
+    }
+
     /// A listener has given a peer, or has failed to. Whom to let in after that, which may be
     /// one who has waited. Whoever has come is settled by then.
     pub fn accepted(
@@ -209,7 +214,7 @@ impl<L, S, D: Driver> Door<L, S, D> {
 
     /// What to do now. The stop comes first, and then those that wait.
     pub fn next(&mut self) -> Step<S, D> {
-        if self.failed.is_some() || self.hall.lock().stopped() {
+        if self.failed.is_some() || self.hall.stopped() {
             return Step::Close;
         }
         let (admitted, now) = self.settle(None);

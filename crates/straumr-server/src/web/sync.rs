@@ -9,13 +9,13 @@ use super::{
     filter::{self, BodySink, Chain},
     routes::Layer,
 };
-use crate::locks::{BlockLock, RefusingLock, SpareLock};
+use crate::locks::BlockLock;
 use crate::{
     BodyLimit, Phase,
-    events::{Owing, WeakSink},
+    events::Owing,
     exchange::{Reading, Writing},
     failure::shown,
-    time::Deadline,
+    threads::{Reserved, Threads},
 };
 use futures_lite::{
     AsyncRead, Stream as _,
@@ -31,14 +31,12 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     pin::Pin,
     sync::{
-        Arc, Weak,
+        Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
-        mpsc,
     },
     task::{Context, Poll, ready},
-    time::{Duration, Instant},
 };
-use straumr_base::{RankedGuard, panics::discard};
+use straumr_base::panics::discard;
 
 /// Counts running synchronous calls against a limit, without a queue. The
 /// limit is the app's, not a server's: every server sharing the app shares
@@ -175,255 +173,6 @@ pub(crate) fn lend<T>(leave: Leave, call: impl FnOnce() -> T) -> T {
     }
     let _outer = Restore(SCOPE.replace(leave.0), PhantomData);
     call()
-}
-
-pub(crate) type Job = Box<dyn FnOnce() + Send>;
-
-/// The threads a server runs its work on: connections handed over by the
-/// blocking server's poller, offloaded synchronous handlers, layers and body
-/// producers. It keeps finished threads for reuse, so a job costs no thread
-/// spawn and runs where the allocator's thread cache is already warm. It only
-/// keeps threads: it never caps them. Connections are bounded by admission,
-/// offloads by the [`App`]'s permits, which a server shares with every other
-/// server serving the same `App`, or by those of the [`Workers`] that a reply
-/// was given. The newest idle thread is taken first, and
-/// one left idle for the idle timeout ends, as do all of them with the last
-/// clone.
-///
-/// Each server builds its own from its `worker_idle_timeout`. Work that no
-/// server drives uses [`shared`](Self::shared), unless it is told otherwise:
-///
-/// - a connection that you drive yourself by [`Resources::threads`](super::Resources::threads),
-/// - a request made in the process by [`Request::set_threads`],
-/// - the body of a reply that has not been through an app by [`Reply::with_workers`].
-///
-/// Clones share the threads, and a clone stays usable after its server has stopped.
-#[derive(Clone)]
-pub struct Threads(Arc<Pool>);
-struct Pool {
-    idle_timeout: Duration,
-    /// Threads waiting for work, newest last. One that waits and is not
-    /// listed belongs to a [`Reserved`].
-    spare: SpareLock<Vec<Spare>>,
-    ids: AtomicU64,
-    /// Those of the server whose threads these are. The process-wide default has none.
-    events: WeakSink,
-    /// The last thread that was asked for did not start.
-    refusing: RefusingLock<bool>,
-    /// No thread can be started, as on a system that has run out of them.
-    #[cfg(test)]
-    barren: std::sync::atomic::AtomicBool,
-}
-/// The way to hand a thread some work. There is one for each thread, and it is
-/// in the list, in a [`Reserved`] or with the job the thread has. An idle
-/// thread has neither this nor the pool, so it ends when nobody else has.
-struct Worker {
-    id: u64,
-    tx: mpsc::Sender<Message>,
-}
-struct Spare {
-    worker: Worker,
-    /// When it has been idle for long enough.
-    until: Deadline,
-}
-enum Message {
-    Run(Work),
-    /// A reservation was given back without a job.
-    Idle(Deadline),
-}
-struct Work {
-    job: Job,
-    worker: Worker,
-    threads: Threads,
-}
-impl Default for Threads {
-    /// New ones, which end after ten idle seconds.
-    fn default() -> Self {
-        Self::new(crate::tuning::web::DEFAULT_WORKER_IDLE_TIMEOUT)
-    }
-}
-impl Threads {
-    /// Threads of one's own, which nobody shares but the clones. No
-    /// [`ListenerEvent::NoThread`](crate::ListenerEvent::NoThread) tells of them, since they are
-    /// no server's.
-    pub fn new(idle_timeout: Duration) -> Self {
-        Self::of_server(idle_timeout, WeakSink::default())
-    }
-    /// The server hears if the system gives it no threads.
-    pub(crate) fn of_server(idle_timeout: Duration, events: WeakSink) -> Self {
-        Self(Arc::new(Pool {
-            idle_timeout,
-            spare: SpareLock::default(),
-            ids: AtomicU64::new(0),
-            events,
-            refusing: RefusingLock::default(),
-            #[cfg(test)]
-            barren: false.into(),
-        }))
-    }
-    /// Those of the server, if these are the threads of one.
-    pub(crate) fn events(&self) -> &WeakSink {
-        &self.0.events
-    }
-    #[cfg(test)]
-    pub(super) fn set_barren(&self, barren: bool) {
-        self.0.barren.store(barren, Ordering::Relaxed);
-    }
-    /// Those of the process, for work that no server drives. They end after ten idle seconds.
-    #[must_use]
-    pub fn shared() -> Self {
-        static SHARED: std::sync::LazyLock<Threads> = std::sync::LazyLock::new(Threads::default);
-        SHARED.clone()
-    }
-    fn spare(&self) -> RankedGuard<'_, Vec<Spare>> {
-        self.0.spare.lock()
-    }
-    /// List a thread that is idle from now on.
-    fn rest(&self, worker: Worker, notify: bool) -> Deadline {
-        let mut spare = self.spare();
-        // real-time: servers with clocks of their own can share the threads.
-        let until = Deadline::after(Instant::now(), self.0.idle_timeout);
-        // Send before listing it so the timer cannot arrive after its next job.
-        if !self.0.idle_timeout.is_zero()
-            && (!notify || worker.tx.send(Message::Idle(until)).is_ok())
-        {
-            spare.push(Spare { worker, until });
-        }
-        until
-    }
-    /// Take an idle thread, or start one, without giving it anything to do
-    /// yet. Only that can fail.
-    pub(crate) fn reserve(&self) -> io::Result<Reserved> {
-        let spare = {
-            let mut spare = self.spare();
-            // A worker can still be waiting for this lock when its time is up.
-            // The newest entry has the latest deadline.
-            // real-time: see `rest`.
-            if spare.last().is_some_and(|s| s.until.passed(Instant::now())) {
-                spare.clear();
-            }
-            spare.pop()
-        };
-        let worker = match spare {
-            Some(spare) => spare.worker,
-            None => self.start()?,
-        };
-        Ok(Reserved {
-            threads: self.clone(),
-            worker: Some(worker),
-        })
-    }
-    fn start(&self) -> io::Result<Worker> {
-        let started = self.spawn();
-        let loss = {
-            let mut refusing = self.0.refusing.lock();
-            let before = std::mem::replace(&mut *refusing, started.is_err());
-            // Under the lock, so that the events are in the order of the streaks.
-            let refused = started.as_ref().err().filter(|_| !before);
-            refused.and_then(|error| self.0.events.no_thread(error.kind()))
-        };
-        if let Some(loss) = loss {
-            loss.report();
-        }
-        started
-    }
-    fn spawn(&self) -> io::Result<Worker> {
-        #[cfg(test)]
-        if self.0.barren.load(Ordering::Relaxed) {
-            return Err(io::ErrorKind::OutOfMemory.into());
-        }
-        let id = self.0.ids.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::channel();
-        let pool = Arc::downgrade(&self.0);
-        straumr_diagnostics::NamedThread::new("worker").spawn(move || {
-            Self::work(&pool, id, &rx);
-        })?;
-        Ok(Worker { id, tx })
-    }
-    /// Hand `job` to an idle thread, or start one. When no thread can be
-    /// started the job comes back unstarted with the error.
-    pub(crate) fn submit(&self, job: Job) -> Result<(), (Job, io::Error)> {
-        match self.reserve() {
-            Ok(thread) => {
-                thread.run(job);
-                Ok(())
-            }
-            Err(error) => Err((job, error)),
-        }
-    }
-    /// A thread of the pool: run jobs until none comes for a while. A
-    /// panicking job ends its thread, which was in no idle list at the time.
-    fn work(pool: &Weak<Pool>, id: u64, jobs: &mpsc::Receiver<Message>) {
-        // A reservation lasts until its owner sends a job or gives it back.
-        let mut until = Deadline::NEVER;
-        loop {
-            // real-time: see `rest`.
-            let next = match until.step(Instant::now()) {
-                None => jobs.recv().map_err(Into::into),
-                // real-time: as above.
-                Some(step) => jobs.recv_timeout(step),
-            };
-            match next {
-                Ok(Message::Run(Work {
-                    job,
-                    worker,
-                    threads,
-                })) => {
-                    job();
-                    until = threads.rest(worker, false);
-                }
-                Ok(Message::Idle(end)) => until = end,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let Some(threads) = pool.upgrade().map(Self) else {
-                        return;
-                    };
-                    let mut spare = threads.spare();
-                    let Some(at) = spare.iter().position(|spare| spare.worker.id == id) else {
-                        until = Deadline::NEVER;
-                        continue;
-                    };
-                    until = spare[at].until;
-                    // real-time: see `rest`.
-                    if until.passed(Instant::now()) {
-                        spare.remove(at);
-                        return;
-                    }
-                }
-            }
-        }
-    }
-}
-/// A thread that waits for one job. Dropped without one, it is idle again at
-/// once, and starts its idle timer.
-pub(crate) struct Reserved {
-    threads: Threads,
-    worker: Option<Worker>,
-}
-impl Reserved {
-    pub fn run(mut self, job: Job) {
-        if let Some(worker) = self.worker.take() {
-            let tx = worker.tx.clone();
-            let work = Work {
-                job,
-                worker,
-                threads: self.threads.clone(),
-            };
-            // It ends only while it is listed as idle, or by the panic of a
-            // job it has.
-            assert!(
-                tx.send(Message::Run(work)).is_ok(),
-                "a reserved thread ended"
-            );
-        }
-    }
-}
-impl Drop for Reserved {
-    fn drop(&mut self) {
-        if let Some(worker) = self.worker.take() {
-            self.threads.rest(worker, true);
-        }
-    }
 }
 
 /// The Tokio runtime work comes from, entered again on the thread it moves

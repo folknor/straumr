@@ -1086,7 +1086,7 @@ Some events say what no error does:
   for it.
 - `ThreadStartFailed`: the system refused a thread. `name` says which, without the
   `straumr-` that the names of all threads here begin with. Whatever needed it reports its
-  own failure, or goes on without it. This comes for each thread. A web server tells its own
+  own failure, or goes on without it. This comes for each thread. A server that keeps threads tells its own
   listener of it as well, as `NoThread`, once until a thread has started again.
 - `RsaFault`, at `Error`: a private RSA operation gave a wrong result, which was not
   released. The key is damaged in memory, or the machine miscomputed.
@@ -1278,8 +1278,9 @@ or its limits had no room for, and not that of the 503s that were sent. These do
 - an upload that found no thread to be received on. That is a `Failure` in `Phase::Body`, with
   `BodyError::NoThread`
 
-`NoThread` says that the system gives a web server no more threads. The server goes on: what
-needs one is refused or tried again after `poll_retry`. It comes once, and again only
+`NoThread` says that the system gives a server no more threads. The server goes on: what
+needs one is refused or tried again, on the blocking web server after `poll_retry`. A new connection
+is refused with a `Failure` in `Phase::Spawn`, unless a thread is idle that nobody waits for. It comes once, and again only
 after a thread has started in between. It is about the threads of this server alone, and not about
 those of `Threads::shared`, `web::Resources` or `Request::set_threads`, which are for work outside
 of it.

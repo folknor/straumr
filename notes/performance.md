@@ -27,8 +27,6 @@ says how they measure), with calibration figures from this host noted:
 | Finding | Benches | First reading |
 |---|---|---|
 | PERF-001 | `tls-bulk`, `chacha20poly1305`, `tls-handshake`, `digest`, `mlkem`, `signature`, `key-agreement` | what is left needs a real Sandy Bridge; measure with `--build x86-64` elsewhere, see the entry |
-| PERF-182 | `server-connect`, `server-reply` | the blocking server about 8% slower for each new connection, 3% for each reply |
-| PERF-185 | `server-reply` | 14.8 KB allocated for each HTTP/2 request on Tokio |
 
 ---
 
@@ -118,45 +116,3 @@ Sandy Bridge figures here come from masked runs on a newer host; crossover
 and throughput claims still want a run on the real machine.
 
 Bench: PARTLY - the runs named above; for Keccak `brokkr bench mlkem --op keygen,encapsulate,decapsulate`, `brokkr bench digest --algo sha3-256,shake128` and `brokkr bench signature --key mldsa65`, for the AEAD in records `brokkr bench tls-bulk --suite tls13-chacha20 --build x86-64 --record-bytes 1024,16384`, wall, and for Poly1305 by itself `brokkr bench chacha20poly1305 --part poly1305 --build x86-64 --message 1024,16384`, kv.ns_per_byte (cycles per block are 16 times that, times the clock in GHz), and for the X25519 ladder `brokkr bench key-agreement --group x25519 --mask sandybridge`, kv.us_per_op. Missed: everything that needs a real Sandy Bridge.
-
-## PERF-182 - The blocking web server spends about 10% more CPU on a connection with one request than at d38be541
-
-Measured on the host bygg on 2026-12-28, three interleaved rounds, d38be541 against 5ef7de22, slower in all three rounds
-of both. The cause is not known.
-
-- `server-connect --driver blocking`: median 7.36 s before, 7.97 s after, 8% (invocation
-  ee525c1f0acc4957897e1d0bbba07ec0). In one run of each, 69.9 and 77.0 us of server CPU for a connection.
-- `server-reply --driver blocking`, on standing connections: median 12.67 s before, 13.09 s after, 3%
-  (6fd250f917414261b1646dc2d460d2ad).
-- The Tokio server is about 2% faster in both.
-
-27 commits touch the server, its clock, its base and its diagnostics in the range. f6770b70, the one admission core, is
-among them, and nothing says that it is the one. The server also tells of more than it did, and `server-connect` is
-built with the observer, so in that bench a part may be events that an application without an observer does not pay for.
-`server-reply` is built without it only since abaaf72e, so both sides of that comparison have it too.
-
-The server benches cannot run at the commits from 6fe025c1 to cb1d762b: their instrument takes the server's word that it
-listens for a failure. A bisection there has to put `devtools/bench` of 5ef7de22 or later into each.
-
-The figures are from before 8258ffcd, which prepares the head of a reply once where it was prepared twice, on every
-driver. What that gives back here was not measured.
-
-Move: measure again, with `server-reply` built without the observer, to see what is left of the 3%, then bisect it.
-
-Bench: COVERED - `brokkr bench --rounds 3 --commit d38be541 --commit REV server-connect --driver blocking,tokio` and the same with `server-reply`, wall and server_cpu_us_per_request. straumr#120 to #124 ask about single costs of the same server.
-
-## PERF-185 - Each HTTP/2 request on the Tokio server allocates about 14.8 KB
-
-*Paths relative to `crates/straumr-server/src/`. The total is measured, what it consists of is not.*
-
-`server-reply --protocol h2 --driver tokio` with a buffered reply of 64 bytes allocates 14,795 bytes for each request, in
-15 allocations (run 3f65454f, with the code of 8258ffcd). It was 15,138 before that change (0b97fb85). With 64 requests
-open at a time the peak was 0.9 MB, about 14 KB for each. So the time of the allocations may be the smaller part of it, and what an
-open request holds the larger, for a server with many long replies open, as event streams are.
-
-Which allocation has most of it is not known. A guess is the future of the task that `Conn::start` in `web/h2.rs` spawns
-for each request: it holds all of `Job::run`, with every kind of reply that there is.
-
-Move: find the sizes of the single allocations. If it is the future, box the parts that a buffered reply does not need.
-
-Bench: COVERED - `brokkr bench server-reply --protocol h2 --driver tokio --build allocations --requests 64000`, kv.bytes_per_op and kv.peak_bytes. What the bytes belong to needs a count by size, as straumr#109 does, which asks the same of idle connections.
