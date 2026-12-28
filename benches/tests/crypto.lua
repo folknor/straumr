@@ -463,6 +463,62 @@ test("digest refuses bytes that are not whole chunks", function()
     assert(r.stage == "validate" and r.outcome == "refused", r.stage .. " " .. r.outcome)
 end)
 
+-- chacha20poly1305
+
+local function parts_stderr(part, message, bytes, messages)
+    return with_phases({
+        "part=" .. part, "message=" .. message, "chacha20_at_size=avx-4way",
+        "poly1305_at_size=scalar", "kernel_poly1305=scalar", "bytes=" .. bytes,
+        "messages=" .. messages, "fold=3",
+    })
+end
+
+test("chacha20poly1305 passes part, message and bytes, and gives the time of a message", function()
+    local r = run {
+        bench = "chacha20poly1305",
+        params = { "--part", "chacha20", "--message", "200", "--bytes", "20000", "--mask", "haswell" },
+        calls = { { stderr = parts_stderr("chacha20", 200, 20000, 100) } },
+    }
+    assert(r.outcome == "completed", r.reason)
+    local f = flags(r.calls[1].argv)
+    assert(r.calls[1].argv[1] == "chacha20poly1305", r.calls[1].argv[1])
+    assert(f.part == "chacha20" and f.message == "200" and f.bytes == "20000", "wrong argv")
+    assert(r.calls[1].env.STRAUMR_TEST_CPU == "haswell", "wrong mask")
+    assert(r.record.child.poly1305_at_size == "scalar", "no kernel of this size")
+    assert(r.record.kv.ns_per_message == 500000000, tostring(r.record.kv.ns_per_message))
+    assert(r.record.kv.ns_per_byte == 2500000, tostring(r.record.kv.ns_per_byte))
+end)
+
+test("chacha20poly1305 defaults the bytes to whole messages", function()
+    local messages = math.floor(8192 * 1024 * 1024 / 255)
+    local r = run {
+        bench = "chacha20poly1305", params = { "--message", "255" },
+        calls = { { stderr = parts_stderr("poly1305", 255, messages * 255, messages) } },
+    }
+    assert(r.outcome == "completed", r.reason)
+    assert(flags(r.calls[1].argv).bytes == tostring(messages * 255), "wrong default bytes")
+end)
+
+test("chacha20poly1305 refuses bytes that are not whole messages", function()
+    local r = run { bench = "chacha20poly1305", params = { "--message", "64", "--bytes", "100" } }
+    assert(r.stage == "validate" and r.outcome == "refused", r.stage .. " " .. r.outcome)
+end)
+
+test("chacha20poly1305 fails a child that ran other work", function()
+    for _, stderr in ipairs({
+        parts_stderr("both", 64, 6400, 100),
+        parts_stderr("poly1305", 65, 6400, 100),
+        parts_stderr("poly1305", 64, 6336, 99),
+        parts_stderr("poly1305", 64, 6400, 99),
+    }) do
+        local r = run {
+            bench = "chacha20poly1305", params = { "--message", "64", "--bytes", "6400" },
+            calls = { { stderr = stderr } },
+        }
+        assert(r.stage == "bench" and r.outcome == "failed", r.stage .. " " .. r.outcome)
+    end
+end)
+
 -- mlkem
 
 test("mlkem passes op and count", function()

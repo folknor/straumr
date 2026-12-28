@@ -29,30 +29,6 @@ const CONSTANTS: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574]
 
 use crate::zeroize::{ZeroizeOnDrop, Zeroizing};
 
-/// Best-effort wipe of what the scalar path leaves behind for each block: the
-/// state matrices of [`ChaCha20::block`] and the keystream made from them.
-///
-/// Every ChaCha20 state matrix embeds the 256-bit key, and raw keystream is
-/// key-equivalent for the bytes it covers - neither should be left behind in a
-/// dead stack frame for a later caller to read.
-///
-/// This is deliberately **not** [`crate::zeroize::Zeroize`]: it runs once
-/// per 64 bytes on the scalar path, and with volatile stores, which are never merged into
-/// the vector stores the plain assignment compiles to, it was measured for the
-/// matrices at ~7% of that kernel's throughput. `Zeroize` no longer goes by volatile
-/// stores for an array, and has not been measured here since.
-///
-/// That is the whole of the exception, and `brokkr.toml` holds the crate's
-/// symmetric code to it. A plain store and `black_box` promise nothing, so
-/// what is wiped once per call uses `Zeroize` or `cpu::wipe`: the tails of the
-/// wide kernels here, and the powers and stripes of Poly1305, whose cost is a
-/// few words per message and not per block.
-#[inline]
-fn wipe_block<T: Copy + Default, const N: usize>(block: &mut [T; N]) {
-    *block = [T::default(); N];
-    let _ = core::hint::black_box(block); // measured: per-block wipe
-}
-
 /// The ChaCha20 quarter-round on four words of the state (RFC 8439 §2.1).
 #[inline]
 fn quarter_round(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
@@ -111,9 +87,12 @@ impl ChaCha20 {
     }
 
     /// Generates the 64-byte keystream block for `(nonce, counter)`.
+    ///
+    /// Both matrices are wiped, since the key is in the one and can be computed from the
+    /// other. The block is as good as the key for the bytes it covers, and the caller's to wipe.
     pub fn block(&self, nonce: &[u8; 12], counter: u32) -> [u8; 64] {
-        let mut initial = self.state(nonce, counter);
-        let mut s = initial;
+        let initial = Zeroizing::new(self.state(nonce, counter));
+        let mut s = Zeroizing::new(*initial);
         // 20 rounds = 10 double-rounds (column rounds then diagonal rounds).
         for _ in 0..10 {
             quarter_round(&mut s, 0, 4, 8, 12);
@@ -131,10 +110,6 @@ impl ChaCha20 {
             let word = s[i].wrapping_add(initial[i]);
             *chunk = word.to_le_bytes();
         }
-        // `initial[4..12]` is the key; `s` is the pre-feed-forward state
-        // (key-equivalent for this block).
-        wipe_block(&mut initial);
-        wipe_block(&mut s);
         out
     }
 
@@ -225,21 +200,20 @@ impl ChaCha20 {
             Kernel::Scalar => (0, counter),
         };
         for block in buf[done..].chunks_mut(64) {
-            let mut ks = self.block(nonce, block_counter);
+            let ks = Zeroizing::new(self.block(nonce, block_counter));
             for (b, k) in block.iter_mut().zip(ks.iter()) {
                 *b ^= *k;
             }
-            wipe_block(&mut ks);
             block_counter = block_counter.wrapping_add(1);
         }
     }
 }
 
-/// The kernel [`ChaCha20::xor_ctr32`] picks for a long buffer under the
+/// The kernel [`ChaCha20::xor_ctr32`] picks for a buffer of `len` bytes under the
 /// active CPU profile.
 #[cfg(straumr_bench)]
-pub(super) fn bench_kernel() -> &'static str {
-    match Backend::detect().kernel(usize::MAX) {
+pub(super) fn bench_kernel(len: usize) -> &'static str {
+    match Backend::detect().kernel(len) {
         #[cfg(target_arch = "x86_64")]
         Kernel::Avx512f(_) => "avx512-16way",
         #[cfg(target_arch = "x86_64")]

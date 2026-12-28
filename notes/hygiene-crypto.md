@@ -58,7 +58,7 @@ of OpenSSL that would need a notice.
 Move: compare the two files with both projects, at the revision of `purecrypto`
 that `NOTICE` names, and credit or rule out each.
 
-Bench: PARTLY - if other code has to replace them: `brokkr bench digest --algo sha512 --mask haswell` for the AVX2 SHA-512 (check record.child.kernel_sha512), wall, and `brokkr bench tls-bulk --suite tls13-chacha20 --mask sandybridge,haswell --record-bytes 200,16384`, wall, for Poly1305. Missed: Poly1305 without the cipher. Where the code came from is no measurement.
+Bench: PARTLY - if other code has to replace them: `brokkr bench digest --algo sha512 --mask haswell` for the AVX2 SHA-512 (check record.child.kernel_sha512), wall, and `brokkr bench chacha20poly1305 --part poly1305 --mask sandybridge,haswell,none --message 64,200,256,384,16384`, kv.ns_per_message, for Poly1305 by itself. Where the code came from is no measurement.
 
 ## CRY-068 - Point formulas written twice
 
@@ -81,9 +81,10 @@ Bench: COVERED - `brokkr bench signature --key ecdsa-p256,ecdsa-p384 --op sign,v
 `SafegcdModulus` is instantiated three times in production: the prime and order
 of P-256 and the prime of curve25519, all of four limbs. P-384 and P-521 invert
 with Fermat in `ec/weierstrass.rs`. In `bignum/safegcd.rs`, support for up to
-nine limbs, the closed-form bound and its extra round, `MAX_FIELD_LIMBS` and
+nine limbs, `MAX_FIELD_LIMBS` and
 arrays of ten limbs where five would do ("the 256-bit path only pays the larger
-stack frame") serve tests alone. `MAX_FIELD_LIMBS` in `ec/mod.rs` re-exports
+stack frame") serve tests alone. The closed-form bound and its extra round do
+not: RSA inverts by them, in the same file, at a width known at run time. `MAX_FIELD_LIMBS` in `ec/mod.rs` re-exports
 `MAX_LIMBS` from `ec/weierstrass.rs`.
 
 One option is to use it on P-384. `ec/p256.rs` claims about six times over

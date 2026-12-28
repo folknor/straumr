@@ -3,7 +3,7 @@
 //! verdicts on the parts and on each candidate for a prime, and the signatures.
 //! Reading the parts from DER is not part of this.
 use super::keygen::generate;
-use super::private_op::{raw_private_checked, raw_private_full_width, salt_from};
+use super::private_op::{Blinder, raw_private_checked, raw_private_full_width, salt_from};
 use super::*;
 use crate::bignum::BoxedUint;
 use crate::cpu::levels::at_every_level;
@@ -45,7 +45,7 @@ fn hidden_key(key: &RsaPrivateKey) -> RsaPrivateKey {
 /// The marks of the parts are on what is derived from them, as far as this looks.
 fn assert_derived(key: &RsaPrivateKey) {
     let crt = &key.crt;
-    for value in [&key.phi_n_minus_1, &crt.dp, &crt.dq, &crt.qinv] {
+    for value in [&crt.dp, &crt.dq, &crt.qinv] {
         assert!(is_secret(value));
     }
     for other in &crt.others {
@@ -81,7 +81,7 @@ fn signing() {
     check(|| {
         at_every_level("RSA signing", || {
             sign(&hidden_key(&crate::test_util::rsa_test_key_a()));
-            // More than two factors have no blinding pair and a CRT of their own.
+            // More than two factors have more of a CRT.
             sign(&hidden_key(&fixtures::three_prime_key(b"memcheck")));
         });
     });
@@ -97,9 +97,9 @@ fn the_other_private_operations() {
             let key = hidden_key(&crate::test_util::rsa_test_key_a());
             let c = BoxedUint::from_u64(2);
             let salt = salt_from(&mut rng()).unwrap();
-            assert!(is_secret(
-                &raw_private_full_width(&key, 1, &salt, &c).unwrap()
-            ));
+            let pair = Blinder::draw(&key, 1, &salt, &c).unwrap();
+            assert!(is_secret(&pair.a) && is_secret(&pair.b));
+            assert!(is_secret(&raw_private_full_width(&key, &c, &pair)));
             let work = || raw_private_checked(&key, &c, &salt).unwrap();
             let m = key.blind_cache.held_during(work);
             assert!(is_secret(&m));

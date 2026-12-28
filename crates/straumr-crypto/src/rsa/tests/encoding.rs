@@ -312,8 +312,8 @@ fn from_pkcs1_der_rejects_unit_prime() {
 /// `e·d ≡ 1` in both prime fields) PKCS#1 private-key blob with a modulus
 /// of roughly `2 × half_bits` bits from two arbitrary odd half-width
 /// factors - primality is irrelevant to the width gate under test, but
-/// `d` must invert `e` mod `p−1` and `q−1` or the parser's CRT
-/// consistency check rejects the blob before the width gate.
+/// `d` must invert `e` mod `p−1` and `q−1`, and `q` must have an inverse
+/// mod `p`, or the parser refuses a blob that passes the gate.
 fn synthetic_private_der(half_bits: usize) -> Vec<u8> {
     let half_bytes = half_bits.div_ceil(8);
     let mut p_raw = alloc::vec![0x5au8; half_bytes];
@@ -326,15 +326,16 @@ fn synthetic_private_der(half_bits: usize) -> Vec<u8> {
     let q = Uint::<32>::from_be_bytes(&q_raw);
     let e = Uint::<32>::from_u64(65537);
     // `d = e^-1 mod (p−1)(q−1)` satisfies the parser's per-prime check.
-    // Nudge `p` upward (staying odd) until `e` is invertible mod φ.
+    // Nudge `p` upward (staying odd) until `e` is invertible mod φ and `q` mod `p`.
     let (p, q, n, d) = {
+        use crate::bignum::test_support::inverse_oracle::inv_mod;
         let one = Uint::<32>::ONE;
         let mut p = p;
         loop {
             let (n, hi) = p.mul_wide(&q);
             assert_eq!(hi, Uint::<32>::ZERO);
             let phi = p.wrapping_sub(&one).mul_wide(&q.wrapping_sub(&one)).0;
-            if let Some(d) = crate::bignum::test_support::inverse_oracle::inv_mod(&e, &phi) {
+            if let (Some(d), Some(_)) = (inv_mod(&e, &phi), inv_mod(&q, &p)) {
                 break (p, q, n, d);
             }
             p = p.wrapping_add(&Uint::<32>::from_u64(2));

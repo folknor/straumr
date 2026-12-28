@@ -10,7 +10,7 @@
 //! that is used up is [`RngError::RetryLimitExceeded`]. That is no test of the
 //! source: a predictable one gives a key like any other.
 
-use super::private_op::{raw_private_crt_blinded, salt_from};
+use super::private_op::{Blinder, raw_private_crt, salt_from};
 use super::{Error, RsaPolicy, RsaPrivateKey};
 use crate::bignum::inverse::invert_public_exponent;
 use crate::bignum::prime::{TrialDivision, miller_rabin};
@@ -19,6 +19,7 @@ use crate::ct::{Choice, ConstantTimeEq, ConstantTimeLess};
 use crate::rng::{CryptoRng, RngCore, RngError};
 use crate::zeroize::Zeroizing;
 use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
 
 const GENERATED: RsaPolicy = RsaPolicy::GENERATION;
 
@@ -130,7 +131,9 @@ pub(super) fn generate<R: RngCore + CryptoRng>(
 fn check(key: &RsaPrivateKey, rng: &mut impl RngCore) -> Result<(), Error> {
     let salt = salt_from(rng).map_err(Error::Entropy)?;
     let c = BoxedUint::from_u64(2);
-    let m = raw_private_crt_blinded(key, 0, &salt, &c)?;
+    // A number of its own, or a second attempt would derive the same blinder again.
+    let nonce = key.blind_counter.fetch_add(1, Ordering::Relaxed);
+    let m = raw_private_crt(key, &c, &Blinder::draw(key, nonce, &salt, &c)?);
     let back = key
         .public
         .mont

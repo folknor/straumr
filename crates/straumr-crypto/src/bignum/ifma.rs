@@ -201,29 +201,21 @@ impl IfmaModulus {
     }
 }
 
-/// What a ladder exponentiates.
+/// Bits of the exponent that a ladder takes at a time.
+const WINDOW: usize = 5;
+
+/// What a ladder exponentiates: `base^exp` over `bits` exponent bits.
 #[derive(Clone, Copy)]
-pub(crate) enum Job<'a> {
-    /// `base^exp` with 5-bit fixed windows over `bits` exponent bits.
-    Pow {
-        base: &'a [Limb],
-        exp: &'a [Limb],
-        bits: usize,
-    },
-    /// `a^x · b^y` with a 2-bit joint (Straus) window over `bits` bits.
-    Pow2 {
-        a: &'a [Limb],
-        x: &'a [Limb],
-        b: &'a [Limb],
-        y: &'a [Limb],
-        bits: usize,
-    },
+pub(crate) struct Job<'a> {
+    pub(crate) base: &'a [Limb],
+    pub(crate) exp: &'a [Limb],
+    pub(crate) bits: usize,
 }
 
 /// Runs `K` independent exponentiations (`K = 1` or `2`, all moduli of the
 /// same digit count) and writes each fully reduced result to `outs[k]`
 /// (`n_limbs.len()` limbs). Every base must fit its modulus storage width. All jobs
-/// must be of the same kind and the same `bits`.
+/// must have the same `bits`.
 pub(crate) fn run<const K: usize>(
     ms: [&IfmaModulus; K],
     jobs: [Job<'_>; K],
@@ -464,91 +456,42 @@ fn ladder_kernel<const V: usize, const K: usize>(
 
     // The Montgomery one, R mod n (below 2n).
     let mut one_m = mul(core::array::from_fn(|k| &rr[k]), ones);
-    let (joint, size, width, bits) = match jobs[0] {
-        Job::Pow { bits, .. } => (false, 32usize, 5usize, bits),
-        Job::Pow2 { bits, .. } => (true, 16, 2, bits),
-    };
-    let mut tables: [Zeroizing<Box<[Zv<V>]>>; K] =
-        core::array::from_fn(|_| Zeroizing::new(vec![Zv::<V>::ZERO; size].into_boxed_slice()));
+    let mut tables: [Zeroizing<Box<[Zv<V>]>>; K] = core::array::from_fn(|_| {
+        Zeroizing::new(vec![Zv::<V>::ZERO; 1 << WINDOW].into_boxed_slice())
+    });
     for k in 0..K {
         tables[k][0] = one_m[k];
     }
     one_m.zeroize();
     // Plain bases → Montgomery form (`base · R² · R⁻¹`).
-    let mut plain: [[Zv<V>; 2]; K] = core::array::from_fn(|k| match jobs[k] {
-        Job::Pow { base, .. } => [digits_of(base), Zv::ZERO],
-        Job::Pow2 { a, b, .. } => [digits_of(a), digits_of(b)],
-    });
+    let mut plain: [Zv<V>; K] = core::array::from_fn(|k| digits_of(jobs[k].base));
     let mut base_m = mul(
-        core::array::from_fn(|k| &plain[k][0]),
+        core::array::from_fn(|k| &plain[k]),
         core::array::from_fn(|k| &rr[k]),
     );
     for k in 0..K {
         tables[k][1] = base_m[k];
     }
     base_m.zeroize();
-    if !joint {
-        // table[i] = base^i.
-        for i in 2..size {
-            let r = mul(
-                core::array::from_fn(|k| &tables[k][i - 1]),
-                core::array::from_fn(|k| &tables[k][1]),
-            );
-            for k in 0..K {
-                tables[k][i] = r[k];
-            }
-        }
-    } else {
-        // table[i + 4j] = a^i · b^j.
-        let mut b_m = mul(
-            core::array::from_fn(|k| &plain[k][1]),
-            core::array::from_fn(|k| &rr[k]),
+    // table[i] = base^i.
+    for i in 2..1 << WINDOW {
+        let r = mul(
+            core::array::from_fn(|k| &tables[k][i - 1]),
+            core::array::from_fn(|k| &tables[k][1]),
         );
         for k in 0..K {
-            tables[k][4] = b_m[k];
-        }
-        b_m.zeroize();
-        for (dst, src) in [(8usize, 4usize), (12, 8)] {
-            let r = mul(
-                core::array::from_fn(|k| &tables[k][src]),
-                core::array::from_fn(|k| &tables[k][4]),
-            );
-            for k in 0..K {
-                tables[k][dst] = r[k];
-            }
-        }
-        for j in 0..4 {
-            for i in 1..4 {
-                if j == 0 && i == 1 {
-                    continue;
-                }
-                let e = 4 * j + i;
-                let r = mul(
-                    core::array::from_fn(|k| &tables[k][e - 1]),
-                    core::array::from_fn(|k| &tables[k][1]),
-                );
-                for k in 0..K {
-                    tables[k][e] = r[k];
-                }
-            }
+            tables[k][i] = r[k];
         }
     }
     plain.zeroize();
 
-    let digit = |k: usize, w: usize| -> usize {
-        match jobs[k] {
-            Job::Pow { exp, bits, .. } => window(exp, 5 * w, 5, bits),
-            Job::Pow2 { x, y, bits, .. } => {
-                window(x, 2 * w, 2, bits) | (window(y, 2 * w, 2, bits) << 2)
-            }
-        }
-    };
-    let windows = bits.div_ceil(width).max(1);
+    let digit = |k: usize, w: usize| window(jobs[k].exp, WINDOW * w, WINDOW, jobs[k].bits);
+    let windows = jobs[0].bits.div_ceil(WINDOW).max(1);
     let mut w = windows - 1;
     let mut acc: [Zv<V>; K] = core::array::from_fn(|k| gather(&tables[k], digit(k, w)));
     while w > 0 {
         w -= 1;
-        for _ in 0..width {
+        for _ in 0..WINDOW {
             acc = mul(
                 core::array::from_fn(|k| &acc[k]),
                 core::array::from_fn(|k| &acc[k]),

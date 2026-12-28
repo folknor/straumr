@@ -1,6 +1,6 @@
 use super::*;
 use crate::rsa::fixtures::ThreePrime;
-use crate::rsa::private_op::raw_private_crt_blinded;
+use crate::rsa::private_op::{Blinder, raw_private_crt};
 
 // ---- Multi-prime (RFC 8017 §3.2) ----
 
@@ -256,7 +256,8 @@ fn corrupted_third_prime_exponent_falls_back_to_correct_signature() {
     // The raw faulty CRT output really is wrong (so the check did work).
     let x = BoxedUint::from_u64(0xabcdef);
     let salt = [0u8; 16];
-    let faulty = raw_private_crt_blinded(&key, 0, &salt, &x).unwrap();
+    let pair = Blinder::draw(&key, 0, &salt, &x).unwrap();
+    let faulty = raw_private_crt(&key, &x, &pair);
     assert_ne!(faulty, key.public.mont.pow(&x, SecretExponent(&c.d)));
     assert_eq!(
         raw_private_checked(&key, &x, &[0; 16]).unwrap(),

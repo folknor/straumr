@@ -21,10 +21,13 @@
 //! - `signature`, `key-agreement` ([`signature`]): the public-key operations by
 //!   themselves.
 //! - `digest`: one streaming hash over a fixed number of bytes.
+//! - `chacha20poly1305` ([`parts`]): the AEAD, or its cipher or authenticator alone, over
+//!   messages of one size.
 //! - `mlkem`: ML-KEM-768 or ML-KEM-1024 key generation, encapsulation or decapsulation.
 //! - `ct-eq`: `[u8]::ct_eq` over a batch of buffer pairs.
 
 mod negotiation;
+mod parts;
 mod signature;
 
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixture};
@@ -52,6 +55,7 @@ pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) 
         "signature" => signature::signature(args, report, markers),
         "key-agreement" => signature::agreement(args, report, markers),
         "digest" => digest(args, report, markers),
+        "chacha20poly1305" => parts::run(args, report, markers),
         "mlkem" => mlkem(args, report, markers),
         "ct-eq" => ct_eq(args, report, markers),
         _ => return None,

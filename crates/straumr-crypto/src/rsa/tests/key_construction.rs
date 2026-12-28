@@ -336,6 +336,30 @@ fn from_crt_components_rejects_inconsistent_parts() {
     from_parts(good).unwrap();
 }
 
+/// Two factors with a divisor in common have no `qInv`, so there is no key, though all
+/// else fits: `n = 21·15`, with `d` right modulo 20 and modulo 14. Neither is one of
+/// more than two factors whose last shares one with those before it.
+#[test]
+fn factors_with_a_common_divisor_make_no_key() {
+    let uint = BoxedUint::from_u64;
+    // 3·47 = 141 = 1 (mod 20) and (mod 14).
+    for (p, q) in [(21, 15), (15, 21)] {
+        let key =
+            RsaPrivateKey::from_factors(uint(p * q), uint(3), uint(47), uint(p), uint(q), vec![]);
+        assert_eq!(key.err(), Some(Error::InvalidKey), "{p} {q}");
+    }
+    // 7·103 = 721 = 1 (mod 4), (mod 6) and (mod 24).
+    let key = RsaPrivateKey::from_factors(
+        uint(5 * 7 * 25),
+        uint(7),
+        uint(103),
+        uint(5),
+        uint(7),
+        vec![uint(25)],
+    );
+    assert_eq!(key.err(), Some(Error::InvalidKey));
+}
+
 /// Whoever makes a key, with whatever private components, it has consistent ones or
 /// there is none.
 #[test]

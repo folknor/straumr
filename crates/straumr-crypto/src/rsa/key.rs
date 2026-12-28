@@ -13,7 +13,6 @@ use alloc::vec::Vec;
 use super::emsa;
 use super::private_op::{
     BlindingCache, RsaCrt, blinding_seed, derive_crt, raw_private_checked, salt_from,
-    totient_minus_1,
 };
 use super::{Error, Pkcs1Digest, RsaPolicy};
 use crate::bignum::{BoxedMontModulus, BoxedUint, PublicExponent};
@@ -50,8 +49,8 @@ pub struct RsaPublicKey {
 ///
 /// # Side-channel protection
 ///
-/// Every private operation uses base blinding. Two-prime keys cache a
-/// blinding pair and update it on each use. Fresh pairs and the updates
+/// Every private operation uses base blinding. A key caches a
+/// blinding pair and updates it on each use. Fresh pairs and the updates
 /// use a key-derived HMAC seed, an operation counter and a salt from the
 /// caller's random source, or from the system's where a function takes none.
 /// So every signature needs randomness when it is made, also one that comes
@@ -75,9 +74,7 @@ pub struct RsaPrivateKey {
     /// The primes beyond `p` and `q` of a multi-prime key (RFC 8017 §3.2
     /// `r_3 ... r_u`, in `otherPrimeInfos` order); empty for a two-prime key.
     pub(super) other_primes: Vec<BoxedUint>,
-    /// `∏(rᵢ − 1) − 1`, which is `φ(n) − 1` if the factors are prime.
-    pub(super) phi_n_minus_1: BoxedUint,
-    /// CRT parameters (`dP`, `dQ`, `qInv`, Fermat exponents, and the
+    /// CRT parameters (`dP`, `dQ`, `qInv`, and the
     /// per-extra-prime `(dᵢ, tᵢ)` of a multi-prime key). In a `Box` so the
     /// extra `BoxedUint`s don't bloat every `AnyPrivateKey`.
     pub(super) crt: alloc::boxed::Box<RsaCrt>,
@@ -86,7 +83,7 @@ pub struct RsaPrivateKey {
     /// `u64`) because some 32-bit targets (e.g. 32-bit PowerPC and MIPS)
     /// have no 64-bit atomics.
     pub(super) blind_counter: AtomicU32,
-    /// The cached blinding pair of the two-prime CRT path (see
+    /// The cached blinding pair (see
     /// [`super::private_op`]); empty on construction and on `Clone`.
     pub(super) blind_cache: BlindingCache,
 }
@@ -101,7 +98,6 @@ impl Clone for RsaPrivateKey {
             p: self.p.clone(),
             q: self.q.clone(),
             other_primes: self.other_primes.clone(),
-            phi_n_minus_1: self.phi_n_minus_1.clone(),
             crt: self.crt.clone(),
             blinding_seed: self.blinding_seed.clone(),
             blind_counter: AtomicU32::new(self.blind_counter.load(Ordering::Relaxed)),
@@ -210,8 +206,9 @@ fn validate_private_exponent(n: &BoxedUint, d: &BoxedUint) -> Result<(), Error> 
 /// before the final comparison rejected it.
 ///
 /// What passes here is what `derive_crt` can work with: distinct odd
-/// factors with an exponent `r − 2` that is no degenerate one, hence the floor
-/// of 5 (bit length ≥ 3). No real RSA factor is anywhere near that small.
+/// factors of at least 5 (bit length ≥ 3). Whether two have a divisor in common is not
+/// seen here. `derive_crt` finds that out and refuses the key.
+/// No real RSA factor is anywhere near that small.
 pub(super) fn validate_private_components(
     n: &BoxedUint,
     primes: &[&BoxedUint],
@@ -255,27 +252,33 @@ pub(super) fn validate_private_components(
     Ok(())
 }
 
-/// Validates that the private exponent really inverts `e` in every prime
-/// field: `e·(d mod (rᵢ−1)) ≡ 1 (mod rᵢ−1)` for each prime (RFC 8017 §3.2).
+/// The CRT exponents `dᵢ = d mod (rᵢ−1)`, one for each prime, once it is known that
+/// the private exponent really inverts `e` in every prime field:
+/// `e·dᵢ ≡ 1 (mod rᵢ−1)` (RFC 8017 §3.2).
 /// This is exactly the relation the CRT exponentiations rely on, and a `d`
 /// that violates it - a corrupted key file, a fault-injected blob, or a
 /// deliberately inconsistent one - otherwise silently produces wrong
-/// signatures whose CRT halves can reveal a factor of `n`. Cheap: one
-/// reduction and one multiplication per prime, once per parse.
-fn validate_crt_consistency(
+/// signatures whose CRT halves can reveal a factor of `n`. Reducing `d` is a
+/// division of its whole width bit by bit, so what was checked is handed on and
+/// not computed again.
+fn crt_exponents(
     e: &BoxedUint,
     d: &BoxedUint,
     primes: &[&BoxedUint],
-) -> Result<(), Error> {
+) -> Result<Vec<BoxedUint>, Error> {
     let one = BoxedUint::from_u64(1);
-    for prime in primes {
-        let pm1 = prime.sub(&one);
-        let dx = d.reduce(&pm1);
-        if !e.mul(&dx).reduce(&pm1).ct_eq(&one).declassify() {
-            return Err(Error::InvalidKey);
-        }
-    }
-    Ok(())
+    primes
+        .iter()
+        .map(|prime| {
+            let pm1 = prime.sub(&one);
+            let dx = d.reduce(&pm1);
+            if e.mul(&dx).reduce(&pm1).ct_eq(&one).declassify() {
+                Ok(dx)
+            } else {
+                Err(Error::InvalidKey)
+            }
+        })
+        .collect()
 }
 
 pub(super) fn public_exponent_shape(e: &BoxedUint, policy: &RsaPolicy) -> bool {
@@ -415,7 +418,7 @@ impl RsaPrivateKey {
     ) -> Result<Self, Error> {
         validate_public_params(&n, &e, &RsaPolicy::LEGACY)?;
         let key = Self::from_factors(n, e, d, p, q, Vec::new())?;
-        // The three values were computed anew on the constant-time ladder.
+        // The three values were computed anew.
         // One public verdict over the three secret comparisons.
         let crt = &key.crt;
         let ok = crt.dp.ct_eq(&dp) & crt.dq.ct_eq(&dq) & crt.qinv.ct_eq(&qinv);
@@ -430,7 +433,8 @@ impl RsaPrivateKey {
     /// order; none for a two-prime key). The private components are checked before
     /// anything is derived from them: the range of `d`, that the factors are odd,
     /// at least 5, distinct and multiply to `n`, and that `d` inverts `e` modulo
-    /// each of them less one. Failing that is [`Error::InvalidKey`]. So every key
+    /// each of them less one. Failing that, or if two factors have a divisor in common, it
+    /// is [`Error::InvalidKey`]. So every key
     /// has CRT parameters and what the blinding needs.
     ///
     /// The size and shape of `n` and `e` are for the caller to check, under its
@@ -443,16 +447,13 @@ impl RsaPrivateKey {
         q: BoxedUint,
         other_primes: Vec<BoxedUint>,
     ) -> Result<Self, Error> {
-        let (phi_n_minus_1, crt) = {
+        let crt = {
             let mut factors: Vec<&BoxedUint> = alloc::vec![&p, &q];
             factors.extend(other_primes.iter());
             validate_private_exponent(&n, &d)?;
             validate_private_components(&n, &factors)?;
-            validate_crt_consistency(&e, &d, &factors)?;
-            (
-                totient_minus_1(&factors),
-                derive_crt(&p, &q, &other_primes, &d),
-            )
+            let exponents = crt_exponents(&e, &d, &factors)?;
+            derive_crt(&p, &q, &other_primes, exponents).ok_or(Error::InvalidKey)?
         };
         let public = RsaPublicKey::from_checked_components(n, e);
         Ok(RsaPrivateKey {
@@ -462,7 +463,6 @@ impl RsaPrivateKey {
             p,
             q,
             other_primes,
-            phi_n_minus_1,
             crt,
             blind_counter: AtomicU32::new(0),
             blind_cache: BlindingCache::new(),

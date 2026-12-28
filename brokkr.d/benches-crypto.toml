@@ -21,8 +21,8 @@
 # Each also has a certificate for client authentication, which the leaf is not
 # good for: client-leaf, for the same key, under client-root, a CA of its own.
 #
-# The Poly1305 of ChaCha20-Poly1305 cannot be measured by itself: nothing public
-# reaches it. tls-bulk has it together with the cipher.
+# ChaCha20 and Poly1305 by themselves are in no public API. straumr_crypto::bench,
+# which only a bench build has, gives them to the bench chacha20poly1305.
 
 [data.tls_identity.ecdsa-p256.root.der]
 file = "devtools/bench/fixtures/tls/ecdsa-p256/root.der"
@@ -230,6 +230,22 @@ rustflags = [{ from_param = "build" }]
 params.algo = { choices = ["sha1", "sha256", "sha384", "sha512", "sha3-256", "shake128"], default = "sha256", help = "the hash" }
 params.chunk = { integer = "u32", min = 1, default = "16384", help = "bytes per update call" }
 params.bytes = { integer = "u64", min = 1, help = "bytes hashed in the window, a multiple of chunk; unset, the script's per-algorithm default" }
+
+[bench.chacha20poly1305]
+script_file = "../benches/crypto/chacha20poly1305.lua"
+description = "ChaCha20-Poly1305 over messages of one size, or its cipher or authenticator alone"
+version = 1
+date = 2026-12-28
+changelog = [
+  { version = 1, date = 2026-12-28, note = "Added: the parts through straumr_crypto::bench and the AEAD through its public API" },
+]
+target = "straumr-bench"
+profile = "release"
+uses = ["crypto_build", "crypto_mask"]
+rustflags = [{ from_param = "build" }]
+params.part = { choices = ["chacha20", "poly1305", "both"], default = "poly1305", help = "what to run: the cipher, the authenticator, or the AEAD" }
+params.message = { integer = "u32", min = 1, default = "16384", help = "bytes per message; the script says which sizes reach which code" }
+params.bytes = { integer = "u64", min = 1, help = "bytes in the window, a multiple of message; unset, the script's default for the part" }
 
 [bench.mlkem]
 script_file = "../benches/crypto/mlkem.lua"

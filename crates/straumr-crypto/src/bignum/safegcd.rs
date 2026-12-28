@@ -1,11 +1,13 @@
-//! Constant-time modular inversion modulo a public odd modulus of up to
-//! nine 64-bit limbs by Bernstein-Yang "safegcd" divsteps ("Fast
-//! constant-time gcd computation and modular inversion", TCHES 2019), in the
-//! form of libsecp256k1's `modinv64` (Pieter Wuille's
-//! `doc/safegcd_implementation.md`).
+//! Constant-time modular inversion modulo an odd number by Bernstein-Yang
+//! "safegcd" divsteps ("Fast constant-time gcd computation and modular
+//! inversion", TCHES 2019), in the form of libsecp256k1's `modinv64` (Pieter
+//! Wuille's `doc/safegcd_implementation.md`). [`SafegcdModulus`] is for the
+//! public moduli of the curves, of up to nine 64-bit limbs, and is made at
+//! compile time. [`invert_odd`] is for RSA, at a width known only at run time and
+//! with a modulus that may itself be a secret. Both run the same steps.
 //!
-//! Numbers are held as signed 62-bit limbs (`Σ vᵢ·2⁶²ⁱ`), `⌊64·LIMBS/62⌋ + 1`
-//! of them (five for 256 bits). Each round runs 59 divsteps on the low 64
+//! Numbers are held as signed 62-bit limbs (`Σ vᵢ·2⁶²ⁱ`), `⌊64·l/62⌋ + 1`
+//! of them for `l` limbs of 64 bits (five for 256 bits). Each round runs 59 divsteps on the low 64
 //! bits of `f`, `g` alone, collecting them into a 2×2 transition matrix
 //! scaled by 2⁶², then applies that matrix to the full-width `(f, g)`
 //! (dividing by 2⁶², exact) and to the Bézout coefficients `(d, e)` (made
@@ -18,20 +20,23 @@
 //! bound established by the computer-verified convex-hull analysis of
 //! sipa/safegcd-bounds, which libsecp256k1 relies on (after Bernstein-Yang
 //! §11, whose closed-form theorem for the original δ = 1 divstep gives the
-//! weaker ⌊(49·b + 57)/17⌋). For `b = 256` the exact computation gives
+//! weaker ⌊(49·b + 57)/17⌋). Its `genproofhd.md` proves the closed form for
+//! every `b`. For `b = 256` the exact computation gives
 //! **590 divsteps, ten rounds** (the closed form, 591, is one step looser);
 //! above 256 bits the closed form is used with one extra round of margin:
 //! 384 bits need 885 (16 rounds), 448 bits 1033 (19), 521 bits 1201 (22).
 //! The round count is derived from the modulus's bit length at construction
-//! and is a public constant of the modulus; a debug assertion checks
-//! `g = 0` at the end, and the tests hunt for 256-bit inputs with long
+//! and is a public constant of the modulus. A debug assertion checks
+//! `g = 0` at the end, or in `invert_odd` the result says whether it was, and the tests hunt for 256-bit inputs with long
 //! divstep chains (the longest found are ~535 steps).
 //!
 //! **Constant time.** Every round does the same work. Inside a divstep the
 //! two data-dependent conditions (`δ > 0`, `g` odd) become all-ones/all-zero
 //! masks that pass through an optimisation barrier (`ct::barrier::opaque`), so
 //! LLVM cannot re-materialise them as jumps; no memory index depends on the
-//! input. The only branches are on the modulus limbs, which are public. The
+//! input. The only branches are on the limbs of a [`SafegcdModulus`], which are
+//! public, and on the bit length of a modulus, which is public also where it is an
+//! RSA prime (see `BoxedUint::public_bit_len`). The
 //! 64×64→128 products are a multiply-instruction pair on 64-bit targets; on
 //! 32-bit ones LLVM expands them inline into 32×32 multiplies (no
 //! `__multi3` call on thumbv7em) - the same exposure as the crate's other
@@ -49,7 +54,9 @@
     reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
 )]
 
-use super::Uint;
+use super::limbs::Limbs;
+use super::{BoxedUint, Uint};
+use crate::ct::{Choice, ConstantTimeEq, ConstantTimeLess};
 // The asm barrier, not `black_box`: on the serial divstep chain the
 // `black_box` memory round-trip nearly doubles the inversion time.
 use crate::ct::barrier::opaque;
@@ -62,7 +69,7 @@ const M62: u64 = u64::MAX >> 2;
 /// fit `2⁶²`-scaled `i64`s).
 const DIVSTEPS_PER_ROUND: usize = 59;
 
-/// The widest modulus supported, in 64-bit limbs: the widest curve field
+/// The widest [`SafegcdModulus`], in 64-bit limbs: the widest curve field
 /// (P-521 in nine limbs).
 const MAX_LIMBS: usize = crate::ec::MAX_FIELD_LIMBS;
 
@@ -79,13 +86,15 @@ const fn divstep_bound(bits: usize) -> usize {
     if bits <= 256 {
         590
     } else {
-        (45907 * bits + 26313) / 19929
+        // In 64 bits: the numerator outgrows a `usize` of 32 bits at 93,558 bits.
+        ((45907 * bits as u64 + 26313) / 19929) as usize
     }
 }
 
 /// 59-divstep rounds for a `bits`-bit modulus: the bound rounded up to
 /// whole rounds, plus one round of margin above 256 bits, where the bound
-/// is the closed form rather than the exact convex-hull computation.
+/// is the closed form rather than the exact convex-hull computation. That of
+/// 256 bits holds for every shorter modulus.
 const fn rounds_for(bits: usize) -> usize {
     let rounds = divstep_bound(bits).div_ceil(DIVSTEPS_PER_ROUND);
     if bits <= 256 { rounds } else { rounds + 1 }
@@ -111,52 +120,99 @@ pub(crate) struct SafegcdModulus<const LIMBS: usize = 4> {
     rounds: usize,
 }
 
-/// Splits `LIMBS` 64-bit limbs into `n62` 62-bit ones (all non-negative).
-const fn to_signed62<const LIMBS: usize>(a: &[u64; LIMBS], n62: usize) -> [i64; S] {
-    let mut out = [0i64; S];
+/// The signed-62 limbs for numbers of `limbs` 64-bit limbs. That leaves 2 to 62
+/// bits above the number (2 for 30 limbs), so a value of the `(−2m, m)` range of the
+/// Bézout coefficients has a top limb of at most 2⁶¹ in size.
+const fn limbs62(limbs: usize) -> usize {
+    64 * limbs / 62 + 1
+}
+
+/// `m⁻¹ mod 2⁶²` for an odd `m`, of which this is the lowest limb.
+const fn inverse_mod_2_62(m0: u64) -> u64 {
+    // Newton's iteration x ← x·(2 − m·x) doubles the correct low bits;
+    // x = m is right mod 8 for any odd m, so five steps give 96 ≥ 62.
+    let mut x = m0;
     let mut i = 0;
-    while i < n62 {
+    while i < 5 {
+        x = x.wrapping_mul(2u64.wrapping_sub(m0.wrapping_mul(x)));
+        i += 1;
+    }
+    x & M62
+}
+
+/// Splits 64-bit limbs into 62-bit ones (all non-negative), as many as `out` has.
+const fn split62(a: &[u64], out: &mut [i64]) {
+    let mut i = 0;
+    while i < out.len() {
         let bit = 62 * i;
         let (w, sh) = (bit / 64, bit % 64);
-        let mut v = if w < LIMBS { a[w] >> sh } else { 0 };
+        let mut v = if w < a.len() { a[w] >> sh } else { 0 };
         // With `sh ≤ 2` the 62 bits lie within one word.
-        if sh > 2 && w + 1 < LIMBS {
+        if sh > 2 && w + 1 < a.len() {
             v |= a[w + 1] << (64 - sh);
         }
         out[i] = (v & M62) as i64;
         i += 1;
     }
-    out
 }
 
-/// Joins normalised 62-bit limbs (`vᵢ ∈ [0, 2⁶²)`, the value below
-/// `2^(64·LIMBS)`).
-fn from_signed62<const LIMBS: usize>(v: &[i64; S], n62: usize) -> [u64; LIMBS] {
-    let mut out = [0u64; LIMBS];
-    for (i, &x) in v.iter().enumerate().take(n62) {
+/// Joins normalised 62-bit limbs (`vᵢ ∈ [0, 2⁶²)`) into `out`, which is all zero
+/// and has room for the value.
+#[inline(always)]
+fn join62(v: &[i64], out: &mut [u64]) {
+    for (i, &x) in v.iter().enumerate() {
         let x = x as u64;
         let bit = 62 * i;
         let (w, sh) = (bit / 64, bit % 64);
-        if w < LIMBS {
+        if w < out.len() {
             out[w] |= x << sh;
         }
-        if sh > 2 && w + 1 < LIMBS {
+        if sh > 2 && w + 1 < out.len() {
             out[w + 1] |= x >> (64 - sh);
         }
     }
-    out
+}
+
+/// `a⁻¹ mod m` for an odd `m ≥ 3` and an `a` below it, either of which may be a
+/// secret, and whether there is one: whether `gcd(a, m) = 1`. If not, the value means
+/// nothing. It has as many limbs as `m`, the leading zeros included. That the inverse is
+/// one follows from `g = 0` and `f = ±1` at the end, which the [`Choice`] is made of, and
+/// not from the bound on the number of steps.
+pub(crate) fn invert_odd(a: &BoxedUint, m: &BoxedUint) -> (BoxedUint, Choice) {
+    let limbs = m.limbs();
+    debug_assert!(m.limbs() > 1 || m.as_limbs()[0] > 1);
+    debug_assert!(crate::ct::declassify(m.is_odd()) && a.ct_lt(m).declassify());
+    let n = limbs62(limbs);
+    let mut space = Zeroizing::new(alloc::vec![0i64; 5 * n].into_boxed_slice());
+    let (m62, rest) = space.split_at_mut(n);
+    let (d, rest) = rest.split_at_mut(n);
+    let (e, rest) = rest.split_at_mut(n);
+    let (f, g) = rest.split_at_mut(n);
+    split62(m.as_limbs(), m62);
+    split62(&a.limbs_at(limbs), g);
+    let m_inv62 = Zeroizing::new(inverse_mod_2_62(m.as_limbs()[0]));
+    run(m62, *m_inv62, rounds_for(m.public_bit_len()), d, e, f, g);
+
+    let f_top = f[n - 1];
+    normalize(m62, d, f_top);
+    let neg = opaque((f_top >> 63) as u64) as i64;
+    negate_masked(f, neg);
+    carry62(f);
+    f[0] ^= 1;
+    let rest = f.iter().chain(&*g).fold(0, |all, &x| all | x);
+    let mut inverse = Limbs::zeroed(limbs);
+    join62(d, &mut inverse);
+    (BoxedUint { limbs: inverse }, (rest as u64).ct_eq(&0))
 }
 
 impl<const LIMBS: usize> SafegcdModulus<LIMBS> {
-    /// Signed-62 limbs in use: `62·N62 > 64·LIMBS`, leaving at least 30
-    /// bits of headroom in the top limb for the sign and the `(−2m, m)`
-    /// range of the Bézout coefficients.
-    const N62: usize = 64 * LIMBS / 62 + 1;
+    /// Signed-62 limbs in use.
+    const N62: usize = limbs62(LIMBS);
 
     /// Prepares an odd modulus (compile-time constructible).
     ///
-    /// The round count is `⌈bound / 59⌉` for the divstep bound of the
-    /// modulus's bit length (a public quantity of a public modulus).
+    /// The number of rounds is [`rounds_for`] the modulus's bit length (a public
+    /// quantity of a public modulus).
     pub(crate) const fn new(m: &Uint<LIMBS>) -> Self {
         assert!(
             LIMBS >= 1 && LIMBS <= MAX_LIMBS,
@@ -164,22 +220,16 @@ impl<const LIMBS: usize> SafegcdModulus<LIMBS> {
         );
         let l = m.as_limbs();
         assert!(l[0] & 1 == 1, "safegcd modulus must be odd");
-        // Newton's iteration x ← x·(2 − m·x) doubles the correct low bits;
-        // x = m is right mod 8 for any odd m, so five steps give 96 ≥ 62.
-        let mut x = l[0];
-        let mut i = 0;
-        while i < 5 {
-            x = x.wrapping_mul(2u64.wrapping_sub(l[0].wrapping_mul(x)));
-            i += 1;
-        }
         let mut top = LIMBS;
         while top > 1 && l[top - 1] == 0 {
             top -= 1;
         }
         let bits = 64 * top - l[top - 1].leading_zeros() as usize;
+        let mut m62 = [0; S];
+        split62(l, m62.split_at_mut(Self::N62).0);
         SafegcdModulus {
-            m: to_signed62(l, Self::N62),
-            m_inv62: x & M62,
+            m: m62,
+            m_inv62: inverse_mod_2_62(l[0]),
             rounds: rounds_for(bits),
         }
     }
@@ -190,102 +240,132 @@ impl<const LIMBS: usize> SafegcdModulus<LIMBS> {
         let n = Self::N62;
         let mut d = [0i64; S];
         let mut e = [0i64; S];
-        e[0] = 1;
-        let mut f = self.m;
-        let mut g = to_signed62(a.as_limbs(), n);
-        let mut zeta: i64 = -1; // ζ = −(δ + ½), δ = ½.
-        for _ in 0..self.rounds {
-            let (z, t) = divsteps_59(zeta, f[0] as u64, g[0] as u64);
-            zeta = z;
-            self.update_de(&mut d, &mut e, &t);
-            update_fg(&mut f, &mut g, &t, n);
-        }
+        let mut f = [0i64; S];
+        let mut g = [0i64; S];
+        split62(a.as_limbs(), &mut g[..n]);
+        let m = &self.m[..n];
+        run(
+            m,
+            self.m_inv62,
+            self.rounds,
+            &mut d[..n],
+            &mut e[..n],
+            &mut f[..n],
+            &mut g[..n],
+        );
         // g = 0, f = ±gcd = ±1 and d = ±a⁻¹ (for a = 0: f = m, d = 0).
         debug_assert!(g == [0; S], "safegcd: g did not reach 0 within the bound");
-        self.normalize(&mut d, f[n - 1]);
+        normalize(m, &mut d[..n], f[n - 1]);
         // The inverse of a nonce gives away the private key, so wipe every
         // copy. Of the rest, g is zero by now and f is 1 or -1.
-        let joined = Zeroizing::new(from_signed62(&d, n));
+        let mut joined = Zeroizing::new([0u64; LIMBS]);
+        join62(&d[..n], &mut joined[..]);
         d.zeroize();
         e.zeroize();
         Uint::from_limbs(*joined)
     }
+}
 
-    /// `(d, e) ← (t·(d, e) + m·(md, me)) / 2⁶²`, with `md`, `me` chosen to
-    /// make the division exact and to keep `d`, `e` in `(−2m, m)`.
-    #[inline(always)]
-    fn update_de(&self, d: &mut [i64; S], e: &mut [i64; S], t: &Trans) {
-        let n = Self::N62;
-        let m = &self.m;
-        let (u, v, q, r) = (t.u as i128, t.v as i128, t.q as i128, t.r as i128);
-        // Start (md, me) at [u, q] if d < 0 plus [v, r] if e < 0: this, with
-        // the correction below, keeps the outputs in range.
-        let sd = opaque((d[n - 1] >> 63) as u64) as i64;
-        let se = opaque((e[n - 1] >> 63) as u64) as i64;
-        let mut md = (t.u & sd).wrapping_add(t.v & se);
-        let mut me = (t.q & sd).wrapping_add(t.r & se);
-        let mut cd = u * d[0] as i128 + v * e[0] as i128;
-        let mut ce = q * d[0] as i128 + r * e[0] as i128;
-        // Correct md, me so the low 62 bits of cd + m·md vanish.
-        md = md.wrapping_sub(
-            (self.m_inv62.wrapping_mul(cd as u64).wrapping_add(md as u64) & M62) as i64,
-        );
-        me = me.wrapping_sub(
-            (self.m_inv62.wrapping_mul(ce as u64).wrapping_add(me as u64) & M62) as i64,
-        );
-        cd += m[0] as i128 * md as i128;
-        ce += m[0] as i128 * me as i128;
-        debug_assert!(cd as u64 & M62 == 0 && ce as u64 & M62 == 0);
-        cd >>= 62;
-        ce >>= 62;
-        for i in 1..n {
-            cd += u * d[i] as i128 + v * e[i] as i128;
-            ce += q * d[i] as i128 + r * e[i] as i128;
-            // Always multiply, even by a zero modulus limb: a "skip zero
-            // limbs" branch on the public modulus can be folded by LLVM on
-            // 32-bit ARM into a branch on secret-derived halves, and the
-            // saved multiplies are noise.
-            cd += m[i] as i128 * md as i128;
-            ce += m[i] as i128 * me as i128;
-            d[i - 1] = (cd as u64 & M62) as i64;
-            e[i - 1] = (ce as u64 & M62) as i64;
-            cd >>= 62;
-            ce >>= 62;
-        }
-        d[n - 1] = cd as i64;
-        e[n - 1] = ce as i64;
-    }
-
-    /// Brings `d ∈ (−2m, m)` to `sign(f)·d mod m ∈ [0, m)` with masked adds.
-    #[inline(always)]
-    fn normalize(&self, d: &mut [i64; S], f_top: i64) {
-        let n = Self::N62;
-        let m = &self.m;
-        // Add m if negative: (−2m, m) → (−m, m).
-        let add = opaque((d[n - 1] >> 63) as u64) as i64;
-        for i in 0..n {
-            d[i] += m[i] & add;
-        }
-        // Negate if f = −1.
-        let neg = opaque((f_top >> 63) as u64) as i64;
-        for x in d.iter_mut().take(n) {
-            *x = (*x ^ neg).wrapping_sub(neg);
-        }
-        carry62(d, n);
-        // Add m again if still negative: (−m, m) → [0, m).
-        let add = opaque((d[n - 1] >> 63) as u64) as i64;
-        for i in 0..n {
-            d[i] += m[i] & add;
-        }
-        carry62(d, n);
+/// All rounds, for the modulus `m` and the number that is in `g`. `d`, `e` and `f` are
+/// zero when it begins. Afterwards `f = ±gcd` and `d ∈ (−2m, m)` is the inverse with the
+/// sign of `f`, as far as there is one.
+#[inline(always)]
+fn run(
+    m: &[i64],
+    m_inv62: u64,
+    rounds: usize,
+    d: &mut [i64],
+    e: &mut [i64],
+    f: &mut [i64],
+    g: &mut [i64],
+) {
+    e[0] = 1;
+    f.copy_from_slice(m);
+    let mut zeta: i64 = -1; // ζ = −(δ + ½), δ = ½.
+    for _ in 0..rounds {
+        let (z, t) = divsteps_59(zeta, f[0] as u64, g[0] as u64);
+        zeta = z;
+        update_de(m, m_inv62, d, e, &t);
+        update_fg(f, g, &t);
     }
 }
 
-/// Propagates carries so limbs `0..n−1` lie in `[0, 2⁶²)` (signed arithmetic
-/// shifts move each limb's excess, negative or not, upward).
+/// `(d, e) ← (t·(d, e) + m·(md, me)) / 2⁶²`, with `md`, `me` chosen to
+/// make the division exact and to keep `d`, `e` in `(−2m, m)`.
 #[inline(always)]
-fn carry62(d: &mut [i64; S], n: usize) {
-    for i in 0..n - 1 {
+fn update_de(m: &[i64], m_inv62: u64, d: &mut [i64], e: &mut [i64], t: &Trans) {
+    let n = m.len();
+    assert!(d.len() == n && e.len() == n);
+    let (u, v, q, r) = (t.u as i128, t.v as i128, t.q as i128, t.r as i128);
+    // Start (md, me) at [u, q] if d < 0 plus [v, r] if e < 0: this, with
+    // the correction below, keeps the outputs in range.
+    let sd = opaque((d[n - 1] >> 63) as u64) as i64;
+    let se = opaque((e[n - 1] >> 63) as u64) as i64;
+    let mut md = (t.u & sd).wrapping_add(t.v & se);
+    let mut me = (t.q & sd).wrapping_add(t.r & se);
+    let mut cd = u * d[0] as i128 + v * e[0] as i128;
+    let mut ce = q * d[0] as i128 + r * e[0] as i128;
+    // Correct md, me so the low 62 bits of cd + m·md vanish.
+    md = md.wrapping_sub((m_inv62.wrapping_mul(cd as u64).wrapping_add(md as u64) & M62) as i64);
+    me = me.wrapping_sub((m_inv62.wrapping_mul(ce as u64).wrapping_add(me as u64) & M62) as i64);
+    cd += m[0] as i128 * md as i128;
+    ce += m[0] as i128 * me as i128;
+    debug_assert!(cd as u64 & M62 == 0 && ce as u64 & M62 == 0);
+    cd >>= 62;
+    ce >>= 62;
+    for i in 1..n {
+        cd += u * d[i] as i128 + v * e[i] as i128;
+        ce += q * d[i] as i128 + r * e[i] as i128;
+        // Always multiply, even by a zero modulus limb: a "skip zero
+        // limbs" branch on the public modulus can be folded by LLVM on
+        // 32-bit ARM into a branch on secret-derived halves, and the
+        // saved multiplies are noise.
+        cd += m[i] as i128 * md as i128;
+        ce += m[i] as i128 * me as i128;
+        d[i - 1] = (cd as u64 & M62) as i64;
+        e[i - 1] = (ce as u64 & M62) as i64;
+        cd >>= 62;
+        ce >>= 62;
+    }
+    d[n - 1] = cd as i64;
+    e[n - 1] = ce as i64;
+}
+
+/// Brings `d ∈ (−2m, m)` to `sign(f)·d mod m ∈ [0, m)` with masked adds.
+#[inline(always)]
+fn normalize(m: &[i64], d: &mut [i64], f_top: i64) {
+    let n = m.len();
+    assert!(d.len() == n);
+    // Add m if negative: (−2m, m) → (−m, m).
+    let add = opaque((d[n - 1] >> 63) as u64) as i64;
+    for i in 0..n {
+        d[i] += m[i] & add;
+    }
+    // Negate if f = −1.
+    let neg = opaque((f_top >> 63) as u64) as i64;
+    negate_masked(d, neg);
+    carry62(d);
+    // Add m again if still negative: (−m, m) → [0, m).
+    let add = opaque((d[n - 1] >> 63) as u64) as i64;
+    for i in 0..n {
+        d[i] += m[i] & add;
+    }
+    carry62(d);
+}
+
+/// Negates every limb if `neg` is all ones, and changes nothing if it is zero.
+#[inline(always)]
+fn negate_masked(d: &mut [i64], neg: i64) {
+    for x in d {
+        *x = (*x ^ neg).wrapping_sub(neg);
+    }
+}
+
+/// Propagates carries so that all limbs but the top one lie in `[0, 2⁶²)` (signed
+/// arithmetic shifts move each limb's excess, negative or not, upward).
+#[inline(always)]
+fn carry62(d: &mut [i64]) {
+    for i in 0..d.len() - 1 {
         d[i + 1] += d[i] >> 62;
         d[i] &= M62 as i64;
     }
@@ -333,9 +413,11 @@ fn divsteps_59(mut zeta: i64, f0: u64, g0: u64) -> (i64, Trans) {
     (zeta, t)
 }
 
-/// `(f, g) ← t·(f, g) / 2⁶²` (exact by construction of `t`), over `n` limbs.
+/// `(f, g) ← t·(f, g) / 2⁶²` (exact by construction of `t`).
 #[inline(always)]
-fn update_fg(f: &mut [i64; S], g: &mut [i64; S], t: &Trans, n: usize) {
+fn update_fg(f: &mut [i64], g: &mut [i64], t: &Trans) {
+    let n = f.len();
+    assert!(g.len() == n);
     let (u, v, q, r) = (t.u as i128, t.v as i128, t.q as i128, t.r as i128);
     let mut cf = u * f[0] as i128 + v * g[0] as i128;
     let mut cg = q * f[0] as i128 + r * g[0] as i128;
@@ -358,6 +440,107 @@ fn update_fg(f: &mut [i64; S], g: &mut [i64; S], t: &Trans, n: usize) {
 mod tests {
     use super::*;
     use crate::bignum::MontModulus;
+    use crate::bignum::test_support::inverse_oracle::inv_mod_boxed;
+    use alloc::vec::Vec;
+
+    fn round_trip<const L: usize>(a: &[u64; L]) -> [u64; L] {
+        let mut split = [0; S];
+        let split = &mut split[..limbs62(L)];
+        split62(a, split);
+        let mut out = [0; L];
+        join62(split, &mut out);
+        out
+    }
+
+    fn check_odd(a: &BoxedUint, m: &BoxedUint) {
+        let (value, present) = invert_odd(a, m);
+        assert_eq!(value.limbs(), m.limbs());
+        let got = present.declassify().then_some(value);
+        let (al, ml) = (a.as_limbs(), m.as_limbs());
+        assert_eq!(got, inv_mod_boxed(a, m), "a={al:x?} m={ml:x?}");
+    }
+
+    /// Against the variable-time Euclid, across widths: moduli with a short top limb, with
+    /// leading zero limbs and with a factor of 3, and numbers that share it, 0, 1 and
+    /// `m − 1`.
+    #[test]
+    fn a_run_time_width_matches_euclid() {
+        let mut rng = SplitMix64(0x9E37_79B9_7F4A_7C15);
+        for m in (3..200).step_by(2) {
+            for a in 0..m {
+                check_odd(&BoxedUint::from_u64(a), &BoxedUint::from_u64(m));
+            }
+        }
+        // Thirty limbs leave the least room above the modulus.
+        for limbs in (1..=17usize).chain([30, 31, 32]) {
+            for k in 0..5 {
+                let mut ml: Vec<u64> = (0..limbs).map(|_| rng.next()).collect();
+                match k {
+                    0 => ml = alloc::vec![u64::MAX; limbs],
+                    1 => ml[limbs - 1] = (ml[limbs - 1] >> 37).max(1),
+                    2 => ml[limbs - 1] >>= 2,
+                    3 => ml.extend([0, 0]),
+                    _ => {}
+                }
+                ml[0] |= 1;
+                if ml[0] == 1 {
+                    ml[0] = 3;
+                }
+                let mut m = BoxedUint::from_limbs(ml);
+                if k == 2 {
+                    m = m.mul(&BoxedUint::from_u64(3));
+                }
+                let random = |rng: &mut SplitMix64| {
+                    BoxedUint::from_limbs((0..limbs).map(|_| rng.next()).collect())
+                };
+                let small = [0, 1, 2].map(BoxedUint::from_u64);
+                for a in small.iter().chain([
+                    &m.sub(&small[1]),
+                    &m.shr_bits(1),
+                    &random(&mut rng).reduce(&m),
+                    &random(&mut rng).mul(&BoxedUint::from_u64(3)).reduce(&m),
+                ]) {
+                    check_odd(a, &m);
+                    // The leading zeros of the number say nothing.
+                    let mut padded = a.as_limbs().to_vec();
+                    padded.extend([0; 3]);
+                    check_odd(&BoxedUint::from_limbs(padded), &m);
+                }
+            }
+        }
+    }
+
+    /// The widths of RSA moduli and their factors, up to the widest key that is read. The
+    /// product with the inverse is 1, and nothing that shares a factor has one.
+    #[test]
+    fn the_widths_of_rsa_have_inverses() {
+        let mut rng = SplitMix64(0x5a3e_16384);
+        for bits in [1024usize, 1025, 1536, 2048, 3072, 4096, 8192, 16384] {
+            let mut ml: Vec<u64> = (0..bits.div_ceil(64)).map(|_| rng.next()).collect();
+            let top = (bits - 1) % 64;
+            let last = ml.len() - 1;
+            ml[last] = ml[last] & ((1 << top) - 1) | 1 << top;
+            ml[0] |= 1;
+            let m = BoxedUint::from_limbs(ml);
+            let mont = crate::bignum::BoxedMontModulus::new(&m);
+            // A power of two shares no factor with an odd number.
+            for shift in [1, bits / 2, bits - 1] {
+                let mut a = alloc::vec![0; m.limbs()];
+                a[shift / 64] = 1 << (shift % 64);
+                let a = BoxedUint::from_limbs(a);
+                for a in [m.sub(&a), a] {
+                    let (inverse, present) = invert_odd(&a, &m);
+                    assert!(present.declassify(), "{bits} {shift}");
+                    assert!(inverse.lt(&m), "{bits} {shift}");
+                    let product = mont.mul_mod(&a, &inverse);
+                    assert_eq!(product, BoxedUint::from_u64(1), "{bits} {shift}");
+                }
+            }
+            let three_m = m.mul(&BoxedUint::from_u64(3));
+            let (_, present) = invert_odd(&m, &three_m);
+            assert!(!present.declassify(), "{bits}");
+        }
+    }
 
     const MODULI: [(&str, &str); 4] = [
         (
@@ -463,7 +646,7 @@ mod tests {
         for (name, h) in MODULI {
             let m = hex(h);
             let sg = SafegcdModulus::new(&m);
-            assert_eq!(from_signed62(&sg.m, 5), *m.as_limbs(), "{name}");
+            assert_eq!(round_trip(m.as_limbs()), *m.as_limbs(), "{name}");
             assert_eq!(sg.m_inv62.wrapping_mul(m.as_limbs()[0]) & M62, 1, "{name}");
             assert_eq!(sg.rounds, 10, "{name}: 590 divsteps = 10 rounds");
             assert_eq!(SafegcdModulus::<4>::N62, 5);
@@ -477,6 +660,8 @@ mod tests {
         assert_eq!(rounds_for(384), 16);
         assert_eq!(rounds_for(448), 19);
         assert_eq!(rounds_for(521), 22);
+        assert_eq!(rounds_for(2), 10);
+        assert_eq!((divstep_bound(16384), rounds_for(16384)), (37742, 641));
     }
 
     fn hex_wide<const L: usize>(s: &str) -> Uint<L> {
@@ -495,11 +680,7 @@ mod tests {
         let m = hex_wide::<L>(h);
         let sg = SafegcdModulus::<L>::new(&m);
         assert_eq!(sg.rounds, rounds, "{name}");
-        let n = SafegcdModulus::<L>::N62;
-        assert_eq!(
-            from_signed62::<L>(&to_signed62(m.as_limbs(), n), n),
-            *m.as_limbs()
-        );
+        assert_eq!(round_trip(m.as_limbs()), *m.as_limbs());
         let mm = MontModulus::new(m);
         let one = Uint::ONE;
         let m1 = m.wrapping_sub(&one);

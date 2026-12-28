@@ -29,7 +29,7 @@ use crate::zeroize::Zeroizing;
 const PASS_BYTES: usize = 16 * 64;
 
 /// Per-message Poly1305 key. In production only the AEAD key derivation
-/// constructs it.
+/// constructs it. A bench build has [`ChaChaPoly1305Parts`] beside that.
 pub(super) struct OneTimeKey(Zeroizing<[u8; 32]>);
 
 impl OneTimeKey {
@@ -53,6 +53,42 @@ impl OneTimeKey {
 pub struct ChaCha20Poly1305 {
     cipher: ChaCha20,
     backend: Backend,
+}
+
+/// The cipher and the authenticator of [`ChaCha20Poly1305`] by themselves, for the
+/// bench instruments alone: a record shows only the cost of both. Neither is a safe way
+/// to protect anything.
+#[cfg(straumr_bench)]
+pub struct ChaChaPoly1305Parts(ChaCha20Poly1305);
+
+#[cfg(straumr_bench)]
+impl ChaChaPoly1305Parts {
+    /// Looks at the CPU once, as the cipher of a connection does.
+    pub fn new(key: &Zeroizing<[u8; 32]>) -> Self {
+        Self(ChaCha20Poly1305::new(key))
+    }
+
+    /// Encrypts `buffer` as the payload of a record: from block 1.
+    pub fn chacha20(&self, nonce: Nonce96, buffer: &mut [u8]) {
+        self.0.cipher.apply_keystream(&nonce.0, 1, buffer);
+    }
+
+    /// The Poly1305 tag of `message`, from the key to the wiping of the state.
+    pub fn poly1305(&self, key: &[u8; 32], message: &[u8]) -> [u8; 16] {
+        let key = OneTimeKey(Zeroizing::new(*key));
+        let mut mac = Poly1305::with_backend(key, self.0.backend);
+        mac.update(message);
+        mac.finish()
+    }
+
+    /// The kernels that `len` bytes in one piece get, of ChaCha20 and of Poly1305. What
+    /// a kernel leaves of them goes through the scalar code.
+    pub fn kernels(len: usize) -> [&'static str; 2] {
+        [
+            super::chacha20::bench_kernel(len),
+            Poly1305::bench_kernel(len),
+        ]
+    }
 }
 
 /// Feeds `len` worth of zero padding to round `mac` up to a 16-byte boundary.

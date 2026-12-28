@@ -462,29 +462,14 @@ message = "read the list as crate::x509::extension::Extensions and go through it
 # types a cause first. A module that is done can then turn on `clippy::map_err_ignore`,
 # which knows a dropped error from text, as `ec` and `pbes2` of straumr-crypto do.
 
-# A plain store and `black_box` promise nothing, so secrets are wiped with
-# the stores of `straumr_base::wipe` and `cpu::wipe`, which the compiler has to
-# keep. The one exception is measured: `wipe_block` in cipher/chacha20.rs, which
-# runs for each block of the scalar path.
-[[textlint]]
-name = "crypto-wipe-owner"
-pattern = '\bblack_box\('
-require_live_paths = true
-paths = ["crates/straumr-crypto/src/cipher/**/*.rs", "crates/straumr-crypto/src/hash/**/*.rs", "crates/straumr-crypto/src/kdf/**/*.rs", "crates/straumr-crypto/src/rng/**/*.rs"]
-region = "code"
-test_code = "skip"
-allow_marker = "// measured: per-block wipe"
-message = "wipe with crate::zeroize or cpu::wipe, and take a mask through crate::ct::barrier"
-
-# Memory is wiped in one way. The files left out are the owner, the wipe of vector registers, the
-# barrier for masks, the test with Valgrind, and the wipe of ChaCha20 blocks, which
-# crypto-wipe-owner knows by its marker.
+# Memory is wiped in one way. A plain store and `black_box` promise nothing. The files left out
+# are the owner, the wipe of vector registers, the barrier for masks and the test with Valgrind.
 [[textlint]]
 name = "wipe-owner"
 pattern = '\b(?:write_volatile|write_bytes|black_box)\s*\('
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs"]
-exclude = ["crates/straumr-base/src/wipe.rs", "crates/straumr-crypto/src/cpu.rs", "crates/straumr-crypto/src/ct/barrier.rs", "crates/straumr-crypto/src/memcheck.rs", "crates/straumr-crypto/src/cipher/chacha20.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**"]
+exclude = ["crates/straumr-base/src/wipe.rs", "crates/straumr-crypto/src/cpu.rs", "crates/straumr-crypto/src/ct/barrier.rs", "crates/straumr-crypto/src/memcheck.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**"]
 region = "code"
 test_code = "skip"
 allow_marker = "// opaque:"

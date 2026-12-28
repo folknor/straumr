@@ -1,9 +1,12 @@
-//! The benchmark instruments' report of which kernels this process
-//! dispatches to, read once outside the measured window. Compiled only under
+//! What the benchmark instruments need and nobody else may have: the kernels that this
+//! process dispatches to, read once outside the measured window, and the two halves of
+//! ChaCha20-Poly1305 by themselves. Compiled only under
 //! `straumr_bench`, which also lets the `STRAUMR_TEST_CPU` mask apply outside
 //! tests (`cpu.rs`).
 
 use alloc::vec::Vec;
+
+pub use crate::cipher::ChaChaPoly1305Parts;
 
 /// The kernels selected in this process, as (primitive, kernel) pairs, under the active CPU profile and any
 /// `STRAUMR_TEST_CPU` mask. Names describe long inputs except for the explicit

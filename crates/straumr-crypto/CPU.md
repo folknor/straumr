@@ -85,8 +85,11 @@ re-encryption and masked selection on decapsulation.
 Secret EC multiplications use ladders or full table scans. Scalar sampling
 uses the constant-time range check. RSA private powers use width-bounded
 loops, masked window selection and a public-key result check, all under
-base blinding. A private key always has the factors that the blinding needs.
-Nobody tests them for being prime, and with one that is not the result check fails.
+base blinding. The inverse of each blinder, and those among the factors of a key, take a
+number of masked steps that follows from the width of the modulus (`src/bignum/safegcd.rs`).
+A private key always has its factors. A key of which two have a divisor in common is refused.
+Nobody tests them for being prime, and no result of any key is released that does not give its
+input back under the public exponent.
 Variable-time public verification, parsing, public lengths, sampling retries
 and final success/failure are outside that claim. ML-DSA signing scans whole
 polynomials. A signature shows how many candidates were rejected before it, and an error

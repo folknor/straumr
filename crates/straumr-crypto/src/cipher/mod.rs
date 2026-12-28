@@ -17,6 +17,8 @@ pub(crate) use aes::AesKey;
 pub(crate) use aes::{Aes128, Aes256};
 pub(crate) use cbc::Cbc;
 pub(crate) use chacha20poly1305::ChaCha20Poly1305;
+#[cfg(straumr_bench)]
+pub use chacha20poly1305::ChaChaPoly1305Parts;
 pub(crate) use gcm::Gcm;
 #[cfg(all(straumr_probe, target_arch = "x86_64"))]
 pub use gcm::{GcmBlocks, gcm_at_every_level};
@@ -48,8 +50,8 @@ pub(crate) fn bench_kernels() -> [(&'static str, &'static str); 6] {
         aes,
         ghash,
         gcm,
-        ("chacha20", chacha20::bench_kernel()),
-        ("poly1305", poly1305::Poly1305::bench_kernel()),
+        ("chacha20", chacha20::bench_kernel(usize::MAX)),
+        ("poly1305", poly1305::Poly1305::bench_kernel(usize::MAX)),
         (
             "chacha20poly1305",
             // The stitched loop takes the same token as Poly1305's IFMA

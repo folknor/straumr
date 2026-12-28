@@ -12,13 +12,6 @@
     reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
 )]
 
-type PowerProduct<'a> = (
-    &'a BoxedUint,
-    SecretExponent<'a>,
-    &'a BoxedUint,
-    SecretExponent<'a>,
-);
-
 use super::boxed::{BoxedUint, LimbsAt, adc_limbs, sbb_limbs, select_limbs};
 use super::limbs::Limbs;
 use super::montgomery::{inv_mod_2_64, mont_mul_kernel, mont_sqr_kernel};
@@ -487,7 +480,7 @@ impl BoxedMontModulus {
         #[cfg(target_arch = "x86_64")]
         if let Some(im) = &self.ifma {
             let mut out = Limbs::zeroed(self.limbs);
-            let job = Job::Pow {
+            let job = Job {
                 base: &self.power_base(base),
                 exp: exp.as_limbs(),
                 bits,
@@ -527,133 +520,27 @@ impl BoxedMontModulus {
         }
     }
 
-    /// The portable (64-bit-limb CIOS) body of [`pow_bits`](Self::pow_bits).
-    fn pow_bits_portable(&self, base: &BoxedUint, exp: &BoxedUint, bits: usize) -> BoxedUint {
-        let table = self.powers(&self.power_base_to_mont(base));
-        let exp = exp.as_limbs();
-        let windows = bits.div_ceil(4).max(1);
-        self.window_ladder(&table, windows, 4, |w| window(exp, 4 * w, 4, bits))
-    }
-
-    /// Computes `a^x · b^y mod n` in constant time, for secret `x, y` below
-    /// `2^bits` (`bits` public, as in [`pow_bits`](Self::pow_bits)), with one
-    /// shared chain of squarings (Straus/Shamir): a 2-bit joint window over
-    /// the table `a^i·b^j`, `i, j ∈ 0..4`, so `bits` squarings plus `bits/2`
-    /// multiplies instead of the `2·bits` squarings two separate ladders
-    /// would spend.
-    ///
-    /// The RSA CRT half uses it to fold the Fermat inverse of the blinder
-    /// (`r^(p−2)`) into the exponentiation it unblinds. Same constant-time
-    /// discipline as `pow_bits`: the 16-entry table is gathered by a full
-    /// masked scan and every window multiplies unconditionally.
-    pub(crate) fn pow2_bits(
-        &self,
-        a: &BoxedUint,
-        SecretExponent(x): SecretExponent<'_>,
-        b: &BoxedUint,
-        SecretExponent(y): SecretExponent<'_>,
-        bits: usize,
-    ) -> BoxedUint {
-        #[cfg(target_arch = "x86_64")]
-        if let Some(im) = &self.ifma {
-            let mut out = Limbs::zeroed(self.limbs);
-            let job = Job::Pow2 {
-                a: &self.power_base(a),
-                x: x.as_limbs(),
-                b: &self.power_base(b),
-                y: y.as_limbs(),
-                bits,
-            };
-            ifma::run([im], [job], [&mut out]);
-            return BoxedUint { limbs: out };
-        }
-        self.pow2_bits_portable(a, x, b, y, bits)
-    }
-
-    /// The portable body of [`pow2_bits`](Self::pow2_bits).
-    fn pow2_bits_portable(
-        &self,
-        a: &BoxedUint,
-        x: &BoxedUint,
-        b: &BoxedUint,
-        y: &BoxedUint,
-        bits: usize,
-    ) -> BoxedUint {
-        let l = self.limbs;
-        // Entry i + 4j = a^i · b^j, in Montgomery form.
-        let mut joint = PowerTable::zeroed(l);
-        let table = &mut joint.entries;
-        let mut t = Limbs::zeroed(l);
-        let mut one = Limbs::zeroed(l);
-        one[0] = 1;
-        self.mont_mul_to(&one, &self.r2, &mut t, &mut table[..l]);
-        self.mont_mul_to(&self.power_base(a), &self.r2, &mut t, &mut table[l..2 * l]);
-        self.mont_mul_to(
-            &self.power_base(b),
-            &self.r2,
-            &mut t,
-            &mut table[4 * l..5 * l],
-        );
-        // Entry 8 = b², entry 12 = b³.
-        for (dst, src) in [(8usize, 4usize), (12, 8)] {
-            let (done, rest) = table.split_at_mut(dst * l);
-            self.mont_mul_to(
-                &done[src * l..(src + 1) * l],
-                &done[4 * l..5 * l],
-                &mut t,
-                &mut rest[..l],
-            );
-        }
-        // Within each row j: entry 4j+i = entry 4j+i−1 · a.
-        for j in 0..4 {
-            for i in 1..4 {
-                if j == 0 && i == 1 {
-                    continue;
-                }
-                let k = 4 * j + i;
-                let (done, rest) = table.split_at_mut(k * l);
-                self.mont_mul_to(
-                    &done[(k - 1) * l..],
-                    &done[l..2 * l],
-                    &mut t,
-                    &mut rest[..l],
-                );
-            }
-        }
-        let (x, y) = (x.as_limbs(), y.as_limbs());
-        let windows = bits.div_ceil(2).max(1);
-        self.window_ladder(&joint, windows, 2, |w| {
-            window(x, 2 * w, 2, bits) | (window(y, 2 * w, 2, bits) << 2)
-        })
-    }
-
-    /// The shared fixed-window ladder: `windows` windows of `width` bits,
-    /// most significant first, where `digit(w)` is the (secret) table index
-    /// of window `w`. The accumulator starts at the top window's entry (saving
-    /// the squarings of 1); each later window squares `width` times and
-    /// multiplies by its entry. Entries are taken by the full masked scan of
+    /// The portable (64-bit-limb CIOS) body of [`pow_bits`](Self::pow_bits), most
+    /// significant window first. The accumulator starts at the top window's entry (saving
+    /// the squarings of 1). Entries are taken by the full masked scan of
     /// [`PowerTable::gather_into`], and every multiply is unconditional, so the
-    /// operation sequence depends only on `windows` and `width`.
-    fn window_ladder(
-        &self,
-        table: &PowerTable,
-        windows: usize,
-        width: usize,
-        digit: impl Fn(usize) -> usize,
-    ) -> BoxedUint {
+    /// operation sequence depends only on `bits`.
+    fn pow_bits_portable(&self, base: &BoxedUint, exp: &BoxedUint, bits: usize) -> BoxedUint {
         let l = self.limbs;
+        let table = self.powers(&self.power_base_to_mont(base));
+        let digit = |w: usize| window(exp.as_limbs(), 4 * w, 4, bits);
         // Reused scratch: accumulator `t` (sized 2·limbs for the squaring's
         // full product; `mont_mul_to` uses its low half), ping-pong output
         // `nxt`, and the gather buffer `sel`.
         let mut t = Limbs::zeroed(2 * l);
         let mut nxt = Limbs::zeroed(l);
         let mut sel = Limbs::zeroed(l);
-        let mut w = windows - 1;
+        let mut w = bits.div_ceil(4).max(1) - 1;
         let mut acc = Limbs::zeroed(l);
         table.gather_into(digit(w), &mut acc);
         while w > 0 {
             w -= 1;
-            for _ in 0..width {
+            for _ in 0..4 {
                 self.mont_sqr_to(&acc, &mut t, &mut nxt);
                 core::mem::swap(&mut acc, &mut nxt);
             }
@@ -773,12 +660,12 @@ impl BoxedMontModulus {
             ifma::run(
                 [ia, ib],
                 [
-                    Job::Pow {
+                    Job {
                         base: &ma.power_base(base_a),
                         exp: exp_a.as_limbs(),
                         bits,
                     },
-                    Job::Pow {
+                    Job {
                         base: &mb.power_base(base_b),
                         exp: exp_b.as_limbs(),
                         bits,
@@ -791,50 +678,6 @@ impl BoxedMontModulus {
         (
             ma.pow_bits(base_a, SecretExponent(exp_a), bits),
             mb.pow_bits(base_b, SecretExponent(exp_b), bits),
-        )
-    }
-
-    /// Two independent [`pow2_bits`](Self::pow2_bits), run in lock step on
-    /// the IFMA backend when the moduli have the same width.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn pow2_bits_pair(
-        ma: &Self,
-        (a1, SecretExponent(x1), b1, SecretExponent(y1)): PowerProduct<'_>,
-        mb: &Self,
-        (a2, SecretExponent(x2), b2, SecretExponent(y2)): PowerProduct<'_>,
-        bits: usize,
-    ) -> (BoxedUint, BoxedUint) {
-        #[cfg(target_arch = "x86_64")]
-        if let (Some(ia), Some(ib)) = (&ma.ifma, &mb.ifma)
-            && ia.pairs_with(ib)
-        {
-            let mut oa = Limbs::zeroed(ma.limbs);
-            let mut ob = Limbs::zeroed(mb.limbs);
-            ifma::run(
-                [ia, ib],
-                [
-                    Job::Pow2 {
-                        a: &ma.power_base(a1),
-                        x: x1.as_limbs(),
-                        b: &ma.power_base(b1),
-                        y: y1.as_limbs(),
-                        bits,
-                    },
-                    Job::Pow2 {
-                        a: &mb.power_base(a2),
-                        x: x2.as_limbs(),
-                        b: &mb.power_base(b2),
-                        y: y2.as_limbs(),
-                        bits,
-                    },
-                ],
-                [&mut oa, &mut ob],
-            );
-            return (BoxedUint { limbs: oa }, BoxedUint { limbs: ob });
-        }
-        (
-            ma.pow2_bits(a1, SecretExponent(x1), b1, SecretExponent(y1), bits),
-            mb.pow2_bits(a2, SecretExponent(x2), b2, SecretExponent(y2), bits),
         )
     }
 

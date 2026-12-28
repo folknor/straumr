@@ -1,5 +1,5 @@
 use super::*;
-use crate::rsa::private_op::{blinding_pair, derive_blinder, fresh_blinding_base};
+use crate::rsa::private_op::{Blinder, blinding_pair, derive_blinder};
 
 /// With small test factors, sampling a non-unit is frequent. The result
 /// must agree with ordinary exponentiation for every salt, even when
@@ -18,6 +18,9 @@ fn rsa_contract_blinding_retries_non_units() {
             }
         });
         assert!(key.blind_counter.load(Ordering::Relaxed) > 32);
+        for i in 0..200 {
+            assert_eq!(raw_private_checked(&key, &c, &[i; 16]).unwrap(), expected);
+        }
     }
 }
 
@@ -110,7 +113,7 @@ fn blinder_differs_between_operations_on_the_same_ciphertext() {
 /// v1.5 signatures are deterministic, so every one must equal the
 /// first (whatever blinder it ran under), and the cache must actually
 /// be in use (its counter moves) - then a busy cache must fall back to
-/// the stateless path with the same result, and a clone must start
+/// a pair of the operation's own with the same result, and a clone must start
 /// empty.
 #[test]
 fn cached_blinding_through_refreshes() {
@@ -141,9 +144,8 @@ fn cached_blinding_through_refreshes() {
     assert_eq!(clone.sign_pkcs1v15::<Sha256>(b"cache").unwrap(), sig0);
     clone.blind_cache.discard();
     assert!(!clone.blind_cache.is_empty());
-    let refresh = std::panic::catch_unwind(|| {
-        blinding_pair(&clone, 0, || panic!("refresh"));
-    });
+    let refresh =
+        std::panic::catch_unwind(|| blinding_pair(&clone, 0, || panic!("refresh")).is_ok());
     assert!(refresh.is_err());
     assert!(clone.blind_cache.is_empty());
     assert_eq!(clone.sign_pkcs1v15::<Sha256>(b"cache").unwrap(), sig0);
@@ -154,22 +156,46 @@ fn cached_blinding_through_refreshes() {
 #[test]
 fn a_discard_during_a_refresh_is_not_lost() {
     let key = gen_small_key(b"blinding-discard");
-    let one = || (BoxedUint::from_u64(1), BoxedUint::from_u64(1));
+    let one = || Blinder {
+        a: BoxedUint::from_u64(1),
+        b: BoxedUint::from_u64(1),
+    };
     blinding_pair(&key, 0, || {
         key.blind_cache.discard();
-        Some(one())
+        Ok(one())
     })
+    .unwrap()
     .unwrap();
     assert_eq!(key.blind_cache.uses_left(), 0);
     let mut refreshed = 0;
     for _ in 0..2 {
         blinding_pair(&key, 0, || {
             refreshed += 1;
-            Some(one())
+            Ok(one())
         })
+        .unwrap()
         .unwrap();
     }
     assert_eq!(refreshed, 1);
+}
+
+/// The failure of a refresh is the caller's to hear of. Neither the walk that was due nor
+/// half of another stays behind, and the next refresh is like any other.
+#[test]
+fn a_refresh_that_fails_leaves_no_walk() {
+    let key = gen_small_key(b"blinding-refresh-fails");
+    let c = BoxedUint::from_u64(7);
+    let sig = key.sign_pkcs1v15::<Sha256>(b"m").unwrap();
+    key.blind_cache.discard();
+    let failure = || Error::Entropy(crate::rng::RngError::RetryLimitExceeded);
+    let result = blinding_pair(&key, 0, || Err(failure()));
+    assert_eq!(result.err(), Some(failure()));
+    assert!(key.blind_cache.is_empty());
+
+    let pair = blinding_pair(&key, 0, || Blinder::draw(&key, 9, &[1; 16], &c));
+    assert!(pair.unwrap().is_some());
+    assert!(!key.blind_cache.is_empty());
+    assert_eq!(key.sign_pkcs1v15::<Sha256>(b"m").unwrap(), sig);
 }
 
 /// Each step squares the pair and multiplies in the power of the first one that the
@@ -183,11 +209,16 @@ fn each_index_picks_its_multiplier() {
         BoxedUint::from_u64(3),
         key.public.n.sub(&BoxedUint::from_u64(5)),
     ];
-    let begin = blinding_pair(&key, 7, || Some((first[0].clone(), first[1].clone()))).unwrap();
+    let [a, b] = first.each_ref().map(|value| mont.to_mont(value));
+    let begin = blinding_pair(&key, 7, || Ok(Blinder { a, b }))
+        .unwrap()
+        .unwrap();
     let mut expected = first.clone();
-    assert!([mont.demont(&begin.0), mont.demont(&begin.1)] == expected);
+    assert!([mont.demont(&begin.a), mont.demont(&begin.b)] == expected);
     for t in (0..16).rev() {
-        let (a, b) = blinding_pair(&key, t, || panic!("not due")).unwrap();
+        let Blinder { a, b } = blinding_pair(&key, t, || panic!("not due"))
+            .unwrap()
+            .unwrap();
         for (value, base) in expected.iter_mut().zip(&first) {
             // Not by `pow`, which can pick from the same kind of table.
             let mut power = BoxedUint::from_u64(1);
@@ -212,10 +243,10 @@ fn cached_blinding_pairs_are_consistent() {
     let mut prev: Option<BoxedUint> = None;
     for i in 0..REFRESH_INTERVAL as usize + 20 {
         let salt = [i as u8; 16];
-        let (a, b) = blinding_pair(&key, i % 16, || {
-            fresh_blinding_base(&key, i as u32, &salt, &c)
-        })
-        .unwrap();
+        let Blinder { a, b } =
+            blinding_pair(&key, i % 16, || Blinder::draw(&key, i as u32, &salt, &c))
+                .unwrap()
+                .unwrap();
         let (a, b) = (mont.demont(&a), mont.demont(&b));
         let check = mont.mul_mod(&a, &mont.pow_public(&b, PublicExponent(&key.public.e)));
         assert!(
@@ -243,7 +274,7 @@ fn a_named_pss_salt_does_not_name_the_blinding() {
 }
 
 /// Concurrent signing with one key: threads race for the blinding
-/// cache, the losers take the stateless path, and every signature is
+/// cache, the losers draw a pair of their own, and every signature is
 /// still the deterministic PKCS#1 v1.5 one.
 #[test]
 fn concurrent_signing_with_shared_cache() {

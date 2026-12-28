@@ -182,12 +182,14 @@ impl Poly1305 {
         }
     }
 
-    /// The bulk kernel [`update`](Self::update) picks for a long message
+    /// The bulk kernel [`update`](Self::update) picks for a message of `len` bytes
     /// under the active CPU profile.
     #[cfg(straumr_bench)]
-    pub(super) fn bench_kernel() -> &'static str {
+    pub(super) fn bench_kernel(len: usize) -> &'static str {
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = len;
         #[cfg(target_arch = "x86_64")]
-        match Backend::detect().kernel(usize::MAX) {
+        match Backend::detect().kernel(len) {
             Some(Kernel::Ifma(_)) => return "avx512ifma",
             Some(Kernel::Avx2(_)) => return "avx2",
             None => {}

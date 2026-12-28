@@ -44,10 +44,6 @@ fn power_contract_wide_bases() {
             m.pow_public(&b, PublicExponent(&e)),
             BoxedUint::from_u64(16)
         );
-        assert_eq!(
-            m.pow2_bits(&a, SecretExponent(&e), &b, SecretExponent(&e), 2),
-            BoxedUint::from_u64(8)
-        );
     };
     check(&m);
     #[cfg(target_arch = "x86_64")]
@@ -72,12 +68,6 @@ fn power_contract_partial_windows() {
         });
         assert_eq!(m.pow_bits_portable(&a, &e, bits), want);
         assert_eq!(m.pow_bits(&a, SecretExponent(&e), bits), want);
-        let want = m.mul_mod(&want, &want);
-        assert_eq!(m.pow2_bits_portable(&a, &e, &a, &e, bits), want);
-        assert_eq!(
-            m.pow2_bits(&a, SecretExponent(&e), &a, SecretExponent(&e), bits),
-            want
-        );
     }
 }
 
@@ -434,23 +424,6 @@ fn pow_variants_match_reference() {
                 );
             }
         }
-        for i in 0..exps.len() {
-            let j = (i * 5 + 3) % exps.len();
-            let (x, y) = (&exps[i], &exps[j]);
-            let (a, b) = (&bases[i % 4], &bases[3 - j % 4]);
-            let want = m.mul_mod(&pow_reference(&m, a, x), &pow_reference(&m, b, y));
-            let bits = x.bit_len().max(y.bit_len());
-            assert_eq!(
-                m.pow2_bits(a, SecretExponent(x), b, SecretExponent(y), bits),
-                want,
-                "pow2 nl={nl}"
-            );
-            assert_eq!(
-                m.pow2_bits(a, SecretExponent(x), b, SecretExponent(y), bits + 3),
-                want,
-                "pow2 nl={nl}"
-            );
-        }
     }
 }
 
@@ -554,9 +527,7 @@ fn dispatched_pow_matches_portable(range: core::ops::Range<usize>) {
                 1 => n.sub(&BoxedUint::from_u64(1)),
                 _ => BoxedUint::from_u64(t as u64 - 2),
             };
-            let base2 = random_below(&mut rng, &n);
             let exp = random_below(&mut rng, &n);
-            let exp2 = random_below(&mut rng, &n);
             // Bounds that are and are not multiples of the window
             // widths, and one that cuts the exponent short (bits above
             // the bound must be ignored identically).
@@ -575,25 +546,12 @@ fn dispatched_pow_matches_portable(range: core::ops::Range<usize>) {
                     }
                     BoxedUint::from_limbs(l)
                 };
-                let (exp, exp2) = (cut(&exp), cut(&exp2));
+                let exp = cut(&exp);
                 assert_eq!(
                     m.pow_bits(&base, SecretExponent(&exp), eb),
                     m.pow_bits_portable(&base, &exp, eb),
                     "pow_bits bits={bits} eb={eb} t={t}"
                 );
-                if !big {
-                    assert_eq!(
-                        m.pow2_bits(
-                            &base,
-                            SecretExponent(&exp),
-                            &base2,
-                            SecretExponent(&exp2),
-                            eb
-                        ),
-                        m.pow2_bits_portable(&base, &exp, &base2, &exp2, eb),
-                        "pow2_bits bits={bits} eb={eb} t={t}"
-                    );
-                }
             }
             for e in [0u64, 1, 2, 3, 65537, splitmix64(&mut rng), u64::MAX] {
                 let e = BoxedUint::from_u64(e);
@@ -631,18 +589,8 @@ fn pow_pairs_match_portable() {
         );
         let (ma, mb) = (BoxedMontModulus::new(&na), BoxedMontModulus::new(&nb));
         let bits = 64 * na.limbs().max(nb.limbs());
-        let (xa, ea, ya, fa) = (
-            random_below(&mut rng, &na),
-            random_below(&mut rng, &na),
-            random_below(&mut rng, &na),
-            random_below(&mut rng, &na),
-        );
-        let (xb, eb, yb, fb) = (
-            random_below(&mut rng, &nb),
-            random_below(&mut rng, &nb),
-            random_below(&mut rng, &nb),
-            random_below(&mut rng, &nb),
-        );
+        let (xa, ea) = (random_below(&mut rng, &na), random_below(&mut rng, &na));
+        let (xb, eb) = (random_below(&mut rng, &nb), random_below(&mut rng, &nb));
         let (ra, rb) = BoxedMontModulus::pow_bits_pair(
             &ma,
             &xa,
@@ -654,14 +602,5 @@ fn pow_pairs_match_portable() {
         );
         assert_eq!(ra, ma.pow_bits_portable(&xa, &ea, bits), "{ba}/{bb}");
         assert_eq!(rb, mb.pow_bits_portable(&xb, &eb, bits), "{ba}/{bb}");
-        let (ra, rb) = BoxedMontModulus::pow2_bits_pair(
-            &ma,
-            (&xa, SecretExponent(&ea), &ya, SecretExponent(&fa)),
-            &mb,
-            (&xb, SecretExponent(&eb), &yb, SecretExponent(&fb)),
-            bits,
-        );
-        assert_eq!(ra, ma.pow2_bits_portable(&xa, &ea, &ya, &fa, bits));
-        assert_eq!(rb, mb.pow2_bits_portable(&xb, &eb, &yb, &fb, bits));
     }
 }
