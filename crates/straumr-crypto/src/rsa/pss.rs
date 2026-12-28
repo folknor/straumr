@@ -76,7 +76,9 @@ impl<S: PssHasher> PssSpec<S> {
     /// # Errors
     /// * [`Error::MessageTooLong`] if the modulus has no room for a salt of this length.
     ///   Nothing is drawn then.
-    /// * [`Error::Entropy`] if `rng` fails.
+    /// * [`Error::Entropy`] if `rng` fails, or no usable value to blind with was found.
+    /// * [`Error::SelfCheck`] if the result fails its check with the public key, and so
+    ///   does that of a second computation.
     pub fn sign_with_salt(
         key: &RsaPrivateKey,
         msg: &[u8],
