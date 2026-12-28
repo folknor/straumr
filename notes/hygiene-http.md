@@ -64,3 +64,17 @@ head for that long. Nothing goes out in a wrong order. `docs/timeouts-and-errors
 Move: say it in the guide and in the rustdoc of `continue_timeout`, or let the time run from the flush of the head.
 
 Bench: N/A
+
+## HTTP-192 - A fragmented WebSocket message grows the output buffer in steps although its whole size is known
+
+*Paths relative to `crates/straumr-ws/src/`. From reading, not measured.*
+
+`write_fragments` in `conn/send.rs` computes the encoded length of all frames of a send for `check_data_room`, and then
+each frame asks `make_room` for itself alone. So the buffer doubles its way up, and each time what is in it is copied and
+the old allocation is wiped. It takes one send of more than `Limits::send_frame`, which is 1 MiB unless it is set, or a
+smaller setting of that. It is a cost and no fault: by the doubling, a large message is copied about once more in all,
+and as much is wiped.
+
+Move: one `make_room` for the whole length before the loop.
+
+Bench: COVERED - `brokkr bench ws-messages --transport memory --flow send --size 1048576 --frame 4096`, us_per_message, and kv.allocations_per_op with `--build allocations`.

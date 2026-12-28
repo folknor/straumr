@@ -362,8 +362,9 @@ with a stapled response. To renew a staple, or the CRLs and roots for client
 certificates, take an `acceptor.snapshot()` first and hand the changed
 configuration to `acceptor.replace`, which refuses it if somebody else has
 changed the acceptor meanwhile. Without such a replacement,
-`Acceptor::private` restricts connections to TLS 1.3 with hybrid key exchange
-and P-384 certificates (matching `straumr_tls::tls::ClientPolicy::private()`),
+`Acceptor::private` restricts connections to TLS 1.3 with `SecP384r1MLKEM1024`
+and P-384 certificates (matching `straumr_tls::tls::ClientPolicy::private()`, while
+a client with the public profile cannot connect),
 and `Acceptor::with_config` accepts a custom `ServerConfig` for client
 certificates or custom policies. Handlers read negotiated TLS details from
 `request.info.tls` or `Context::tls()`.

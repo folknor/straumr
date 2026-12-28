@@ -35,18 +35,21 @@ have been reviewed, and 60abfb9, the one reader of certificates, CRLs and OCSP r
 - Nothing of these commits has run on Windows, macOS or a BSD. No workflow has been started on
   them: `gh workflow run FILE --ref main` does it, for what has been pushed. The test `system_extra_root_limits` is required there and has run on neither. straumr#26 is the ticket. The changes that lean on
   it most: 0b308d2, 8260b16, a755975, f6353e0.
-- These benches were left over. The machine is shared, so run them when it is quiet.
-  - `brokkr bench --rounds 6 --commit a74eea2 --commit a755975` for the shared clock, with each of: `sftp-ops`;
+- These benches were left over. The machine is shared, and the lock of brokkr shares it: they wait their turn, and then
+  run undisturbed. Look in `brokkr results` first, since some may have run since. Runs from the host plantasjen do not
+  compare with runs from bygg.
+  - `brokkr bench --rounds 6 --commit a74eea2 --commit a755975` for the shared clock, with each of:
     `http-callers --protocol h1 --callers 64 --idle 64 --driver blocking`; `tls-connect --signer polled --driver tokio`;
     `server-reply --driver blocking`. Known already: the HTTP/2 server got about 5% slower on Tokio's current-thread
-    runtime and 2 to 3% on the multi-thread one.
+    runtime and 2 to 3% on the multi-thread one, and `sftp-ops` is level.
   - `tls-connect --signer polled,descriptor --wait-us 1000`, for the same change.
   - `signature --key ecdsa-p384 --op sign,verify,keygen` and `key-agreement --group p384`, around 2d97ee0.
   - `signature --key rsa2048 --op verify` and `--op sign`, around 162053d.
   - `ws-messages --transport memory --driver tokio,tokio-split --keepalive off,armed` and `ws-messages --content ping
     --size 8 --driver tokio,tokio-split`, around fe10543.
   - `tls-connect --side client --verifier blocking --abandoned 64 --concurrent 16 --count 2000`, around 344a6fb.
-- Before a release, a fuzz run of what changed: `cd devtools/fuzz && python3 run_all.py 10 - x509 csr crl client_hello`.
+- Before a release, a fuzz run of what changed: `cd devtools/fuzz && python3 run_all.py 10 - x509 path csr crl client_hello`.
+  `x509` and `path` are due for 48d2e763 too, which changed how roots and revocation lists are held.
   `reference/fuzzes.md` says what ran and when, and `AGENTS.md` that agents do not start such runs by themselves.
 
 ## The queue

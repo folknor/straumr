@@ -2,15 +2,15 @@
 
 use super::options::*;
 use crate::signature_registry::SignatureScheme;
-use crate::tls::NamedGroup::{Secp256r1, Secp384r1, X25519, X25519MlKem768};
+use crate::tls::NamedGroup::{Secp256r1, Secp384r1, Secp384r1MlKem1024, X25519, X25519MlKem768};
 use crate::tls::ProtocolVersion::{TLSv1_2, TLSv1_3};
 use crate::tls::SupportedCipherSuite as Suite;
 use crate::tls::pair::run;
 use crate::tls::{
     AlertDescription, ClientAuth, ClientConfig, ClientConfigBuilder, ClientPolicy, ConfigError,
-    Connection, Error, Identity, IssuerPolicy, Negotiated, PolicySetting, ProtocolVersion,
-    RetryRequest, ServerConfig, ServerConfigBuilder, ServerIdentity, ServerPolicy, SigningKey,
-    Trust,
+    Connection, Error, Identity, IssuerPolicy, Negotiated, PolicySetting, PrivateAuthentication,
+    PrivateExchange, ProtocolVersion, RetryRequest, ServerConfig, ServerConfigBuilder,
+    ServerIdentity, ServerPolicy, SigningKey, Trust,
 };
 use crate::x509::CertSigner;
 use alloc::sync::Arc;
@@ -777,20 +777,52 @@ fn private_ends_meet() {
         assert_eq!(end.peer_certificates(), Some(peer.chain()));
         let info = end.handshake_info().unwrap();
         assert_eq!(info.version, TLSv1_3);
-        assert_eq!((info.group, info.retried), (X25519MlKem768, false));
+        assert_eq!((info.group, info.retried), (Secp384r1MlKem1024, false));
         assert_eq!(
             info.peer_signature_scheme,
             Some(SignatureScheme::ECDSA_SECP384R1_SHA384)
         );
     }
-    // One that would do worse is refused before anything is negotiated.
-    let old = trusting(
-        ClientPolicy::public().key_exchange_groups(&[Secp384r1, X25519]),
-        &server,
-    );
-    let mut c = Connection::client(&old.build().unwrap()).unwrap();
-    let out = run(&mut c, &mut Connection::server(&serving));
-    assert_eq!(out.server, Err(Error::NothingInCommon(Negotiated::Group)));
+    // One that would do worse is refused before anything is negotiated, and so is every profile
+    // without this hybrid. The private one with the other hybrid has to be asked for.
+    let public = ClientPolicy::public;
+    let other = PrivateExchange::X25519MlKem768;
+    for policy in [
+        public(),
+        public().key_exchange_groups(&[Secp384r1, X25519]),
+        public().hybrid_only(),
+        ClientPolicy::private_with(other, PrivateAuthentication::P384),
+    ] {
+        let theirs = trusting(policy, &server).build().unwrap();
+        let mut c = Connection::client(&theirs).unwrap();
+        let out = run(&mut c, &mut Connection::server(&serving));
+        assert_eq!(out.server, Err(Error::NothingInCommon(Negotiated::Group)));
+    }
+}
+
+/// With X25519MLKEM768 one end can be private while the other still has the public profile.
+#[test]
+fn a_private_end_with_the_public_hybrid_meets_a_public_one() {
+    let server = ecdsa_from(b"private server", CurveId::P384);
+    let (hybrid, p384) = (PrivateExchange::X25519MlKem768, PrivateAuthentication::P384);
+    for (ours, theirs) in [
+        (
+            ClientPolicy::private_with(hybrid, p384),
+            ServerPolicy::public(),
+        ),
+        (
+            ClientPolicy::public(),
+            ServerPolicy::private_with(hybrid, p384),
+        ),
+    ] {
+        let theirs = ServerConfig::builder(theirs, server.clone()).build();
+        let ours = trusting(ours, &server).build().unwrap();
+        let mut c = Connection::client(&ours).unwrap();
+        let mut s = Connection::server(&theirs.unwrap());
+        let out = run(&mut c, &mut s);
+        assert_eq!((out.client, out.server), (Ok(()), Ok(())));
+        assert_eq!(c.handshake_info().unwrap().group, X25519MlKem768);
+    }
 }
 
 /// What a server says that has nothing in common with a client, and what is left of it at
@@ -839,9 +871,18 @@ fn a_refusal_of_the_offer_says_what_was_offered() {
             Negotiated::SignatureScheme,
         ),
         (
-            ClientPolicy::private(),
+            ClientPolicy::private_with(
+                PrivateExchange::X25519MlKem768,
+                PrivateAuthentication::P384,
+            ),
             serve(public_server(), &rsa()),
             Negotiated::SignatureScheme,
+        ),
+        // The two profiles have no group in common.
+        (
+            ClientPolicy::private(),
+            serve(public_server(), &p384),
+            Negotiated::Group,
         ),
     ] {
         let config = trusting(client, &p384).build().unwrap();

@@ -80,7 +80,7 @@ comes of it. A combination that cannot be used fails there, before there is a pe
 | | Public | Private |
 | --- | --- | --- |
 | Versions | TLS 1.3 and 1.2 | TLS 1.3 |
-| Key exchange | see below | X25519MLKEM768 by default, SecP384r1MLKEM1024 by explicit choice |
+| Key exchange | see below | SecP384r1MLKEM1024 by default, X25519MLKEM768 by explicit choice |
 | Handshake signatures | RSA from 2048 bits, P-256, P-384 | P-384 with SHA-384 by default, optional ML-DSA modes below |
 | Certificates | the same, P-521 and RSA PKCS#1 with SHA-512 | P-384 by default, same optional modes |
 | Verification | can be switched off, in part or in whole | always |
@@ -217,7 +217,13 @@ issuers on the chosen path through the anchor, CRL signatures and OCSP responder
 An exact pin on a CA-issued leaf relies on no issuer. The signature on each
 handshake is still required. After completion, `handshake_info().unwrap().peer_signature_scheme`
 identifies the signature actually verified, or is `None` for a client without a
-certificate. In transition mode this says nothing about the family of each issuer.
+certificate. In transition mode this says nothing about the family of each issuer, so it is
+for a migration and promises less than either family alone.
+
+P-384 stays the default for as long as it can be trusted beyond the time that it takes to
+replace the keys and anchors that are deployed. Someone who can forge a signature one day cannot
+read with that what was recorded before, so authentication can move to ML-DSA later than the key
+exchange moved to ML-KEM. It has to move before a forgery is possible.
 
 The [IANA TLS SignatureScheme registry](https://www.iana.org/assignments/tls-parameters/#tls-signaturescheme)
 assigns `0x0904`, `0x0905` and `0x0906` to ML-DSA-44, -65 and -87 respectively.
@@ -242,9 +248,20 @@ for authentication count. Unused certificates cannot invalidate a permitted path
 | TLS 1.2 | P-384, X25519, P-256 | P-384, X25519 |
 
 These are the groups of the public profile, best first. `ClientPolicy::private()` and
-`ServerPolicy::private()` use X25519MLKEM768 alone. To use SecP384r1MLKEM1024 alone, choose
-`PrivateExchange::Secp384r1MlKem1024` in `private_with` at both ends. The other choice
-is `PrivateExchange::X25519MlKem768`. Each permits one hybrid. There is no fallback.
+`ServerPolicy::private()` use SecP384r1MLKEM1024 alone. To use X25519MLKEM768 alone, choose
+`PrivateExchange::X25519MlKem768` in `private_with` at both ends. The other choice
+is `PrivateExchange::Secp384r1MlKem1024`. Each permits one hybrid. There is no fallback.
+
+A hybrid protects as long as one of its halves does. P-384 is what the private profile trusts
+for signatures as well. If a curve of 256 bits gives no protection, X25519MLKEM768 rests on
+ML-KEM-768 alone, and that is why it is not the default. It is for peers that do not have the
+other one, and takes less work and 994 bytes less for the two shares. The public profile has no
+SecP384r1MLKEM1024, so an end with `private()` and one with `public()` have no key exchange in
+common, even with `hybrid_only`. An end that is to go private before the other one does needs
+X25519MLKEM768. Neither choice is that of
+[the draft of a CNSA 2.0 profile](https://datatracker.ietf.org/doc/draft-becker-cnsa2-tls-profile/),
+which has ML-KEM-1024 alone.
+
 `key_exchange_groups`, `hybrid_only` and `no_256_bit_key_exchange` can only remove groups
 from the starting choice. The order stays.
 
@@ -269,9 +286,23 @@ share that cannot be read, or is empty, is `decode_error`.
   P-384, and none for X25519 and P-256, since a server may take any share it gets. A
   server that wants one of these asks for it and gets it. `ClientPolicy::first_shares`
   leaves out some of what is shared.
-* So the public defaults do not rule out a key exchange over a curve of 256 bits alone: a
+* A public server refuses a client that has only P-256, in both versions, and no setting
+  changes that. In TLS 1.3 this departs from
+  [RFC 9846 section 9.1](https://www.rfc-editor.org/rfc/rfc9846.html#section-9.1), which
+  requires P-256 where no application profile says otherwise. X25519 alone is no stronger if
+  curves of 256 bits are in doubt. But such a curve alone is here only as far as peers need one,
+  and we know of no client in use that could agree on P-256 alone. If one turns up, P-256 can
+  become the last choice of TLS 1.3.
+* In TLS 1.2 the signature of the server does not cover the client's list. So its order of
+  preference is no protection by itself if a group that both ends have can be broken during the
+  handshake, and each group counts that the handshake can otherwise use.
+* The public defaults do not rule out a key exchange over a curve of 256 bits alone: a
   server without the hybrid and P-384 gets one. Check the group where that
-  matters, or narrow the policy with `no_256_bit_key_exchange`.
+  matters, or narrow the policy with `no_256_bit_key_exchange`. X25519 and P-256 have no
+  date at which they go. Each stays while servers that programs need have nothing better, and
+  goes once there is good reason to hold it for broken, whatever that costs.
+* There is no profile below the public one, for mail between servers either. Whether a
+  mail that cannot be sent that way goes in plaintext is for the application to say.
 * In TLS 1.2 the client's list limits the curves of certificates as well. That is
   why P-256 is in it. A server without P-256 in its own list can still have a P-256
   certificate.
@@ -364,7 +395,8 @@ or the negotiated `record_size_limit` allows is a broken rule, an `Error::Protoc
   of a peer where one is due. The latter alone can be set, to 512 KiB at most, with
   `ClientConfigBuilder::max_certificate_message` and `ClientAuth::max_certificate_message`. A
   chain has 64 certificates at most, of 128 KiB each, whatever is set. Once the complete messages are processed, a connection keeps a buffer for
-  reassembly only while part of another waits. At most 4 MiB of plaintext may await collection.
+  reassembly only while part of another waits, and one for wire bytes only while part of a record does. A
+  `TlsStream` holds sealed records and plaintext only until the last byte is taken. At most 4 MiB of plaintext may await collection.
 * The receiver permits 32 empty application records without data or a handshake message among them. A separate
   1,024-event budget covers empty records, alerts that end nothing, change_cipher_spec
   and every complete handshake message between nonempty application records. 64 key

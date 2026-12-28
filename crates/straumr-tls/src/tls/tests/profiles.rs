@@ -49,7 +49,8 @@ enum Policy {
     NoCurve256,
     Hybrid,
     Private,
-    PrivateP384,
+    /// With the hybrid that is not the default.
+    PrivateX25519,
 }
 use Policy::*;
 
@@ -76,7 +77,7 @@ macro_rules! narrowed {
                 .no_256_bit_key_exchange(),
             Hybrid => public().hybrid_only(),
             Private => $policy::private(),
-            PrivateP384 => $policy::private_with(Exchange::Secp384r1MlKem1024, Auth::P384),
+            PrivateX25519 => $policy::private_with(Exchange::X25519MlKem768, Auth::P384),
         }
     }};
 }
@@ -95,7 +96,7 @@ impl Policy {
     fn ways(self) -> &'static [(ProtocolVersion, &'static [ProtocolVersion])] {
         const NEW: (ProtocolVersion, &[ProtocolVersion]) = (TLSv1_3, &[TLSv1_3]);
         match self {
-            Hybrid | Private | PrivateP384 => &[NEW],
+            Hybrid | Private | PrivateX25519 => &[NEW],
             _ => &[
                 NEW,
                 (TLSv1_3, &[TLSv1_2, TLSv1_3]),
@@ -110,7 +111,7 @@ impl Policy {
         match self {
             Public | StrictIssuers | NoExchange | Hybrid => &[P256, P384, Rsa],
             NoAuth | NoCurve256 => &[P384, Rsa],
-            Private | PrivateP384 => &[P384],
+            Private | PrivateX25519 => &[P384],
         }
     }
 }
@@ -470,9 +471,18 @@ fn client(policy: ClientPolicy, roots: &RootCertStore) -> ClientConfigBuilder {
         .verification_time(now())
 }
 
-/// Any that speaks `version`, to be the other end.
+/// Any that speaks `version`, to be the other end. It has the groups of every profile, so
+/// that none is refused for that.
 fn peer(version: ProtocolVersion, roots: &RootCertStore) -> ClientConfigBuilder {
-    client(ClientPolicy::public().versions(&[version]), roots)
+    let policy = ClientPolicy::public().versions(&[version]);
+    client(policy.with_groups(&NamedGroup::ALL), roots)
+}
+
+/// The same for a server.
+fn serving(version: ProtocolVersion) -> ServerPolicy {
+    let groups = [X25519MlKem768, Secp384r1MlKem1024, Secp384r1, X25519];
+    let policy = ServerPolicy::public().versions(&[version]);
+    policy.with_groups(&groups)
 }
 
 fn server(policy: ServerPolicy, identity: Identity) -> ServerConfigBuilder {
@@ -550,14 +560,14 @@ impl<'a> Shown<'a> {
         reason = "Only the end that judges may refuse, and the rest has to work"
     )]
     fn to_client(&self, judge: &ClientConfig, version: ProtocolVersion) -> Judged {
-        let public = ServerPolicy::public().versions(&[version]);
+        let any = serving(version);
         if version == TLSv1_2 {
             let honest = self.party.under(&Party::new("root", P384));
-            let honest = server(public, honest).build().unwrap();
+            let honest = server(any, honest).build().unwrap();
             return lying_server(judge, &honest, &self.lie());
         }
         let mut judge = Connection::client(judge).unwrap();
-        let server = server(public, self.hostile()).build().unwrap();
+        let server = server(any, self.hostile()).build().unwrap();
         let out = run(&mut judge, &mut Connection::server(&server));
         verdict(&judge, out.client, &out.server)
     }
@@ -639,10 +649,7 @@ fn a_client_takes_only_the_leaves_of_its_profile() {
             for kind in KINDS {
                 let what = format!("{policy:?} {version:?} of {versions:?}: {kind:?}");
                 let party = Party::new("leaf", kind);
-                let serve = |identity| {
-                    let public = ServerPolicy::public().versions(&[version]);
-                    server(public, identity).build().unwrap()
-                };
+                let serve = |identity| server(serving(version), identity).build().unwrap();
                 let show = || vec![ca.leaf(&party)];
                 if !policy.signs().contains(&kind) {
                     let result = if version == TLSv1_3 {
@@ -921,8 +928,7 @@ fn an_ocsp_responder_has_a_key_of_the_profile() {
             });
             for &(version, versions) in policy.ways() {
                 let what = format!("{policy:?} {version:?} of {versions:?}: {who}");
-                let public = ServerPolicy::public().versions(&[version]);
-                let server = server(public, leaf.under(&ca))
+                let server = server(serving(version), leaf.under(&ca))
                     .staple(|own| own.stapled_ocsp_response(response.clone()));
                 let client = client(policy.client(versions), &roots).build().unwrap();
                 let mut client = Connection::client(&client).unwrap();
@@ -1072,7 +1078,7 @@ fn the_exact_terms_of_each_server_profile() {
     assert_eq!(of(refuse, P384), strict);
     assert_eq!(
         of(ServerPolicy::private(), P384),
-        ((vec![0x11ec], new(), vec![0x0503], vec![0x0503]), None)
+        ((vec![0x11ed], new(), vec![0x0503], vec![0x0503]), None)
     );
     for (exchange, group) in EXCHANGES {
         for (auth, schemes, kind) in PRIVATE_AUTH {
@@ -1132,24 +1138,24 @@ fn an_impossible_narrowing_builds_nothing() {
                 (public(), None),
                 (private(), None),
                 (
-                    $policy::private_with(Exchange::Secp384r1MlKem1024, Auth::P384)
+                    $policy::private_with(Exchange::X25519MlKem768, Auth::P384)
                         .hybrid_only()
                         .no_256_bit_key_exchange()
-                        .key_exchange_groups(&[Secp384r1MlKem1024]),
+                        .key_exchange_groups(&[X25519MlKem768]),
                     None,
                 ),
                 (
-                    $policy::private_with(Exchange::Secp384r1MlKem1024, Auth::P384)
+                    $policy::private_with(Exchange::X25519MlKem768, Auth::P384)
                         .versions(&[TLSv1_2]),
                     beyond(PolicySetting::Versions),
                 ),
                 (
-                    $policy::private_with(Exchange::Secp384r1MlKem1024, Auth::P384)
-                        .key_exchange_groups(&[X25519MlKem768]),
+                    $policy::private_with(Exchange::X25519MlKem768, Auth::P384)
+                        .key_exchange_groups(&[Secp384r1MlKem1024]),
                     beyond(PolicySetting::KeyExchangeGroups),
                 ),
                 (
-                    private().key_exchange_groups(&[Secp384r1MlKem1024]),
+                    private().key_exchange_groups(&[X25519MlKem768]),
                     beyond(PolicySetting::KeyExchangeGroups),
                 ),
                 (
@@ -1161,7 +1167,7 @@ fn an_impossible_narrowing_builds_nothing() {
                     beyond(PolicySetting::Versions),
                 ),
                 (
-                    private().key_exchange_groups(&[X25519MlKem768, Secp384r1]),
+                    private().key_exchange_groups(&[Secp384r1MlKem1024, Secp384r1]),
                     beyond(PolicySetting::KeyExchangeGroups),
                 ),
                 (
@@ -1225,7 +1231,7 @@ fn an_impossible_narrowing_builds_nothing() {
         .build()
         .err());
 
-    // A server never had P-256. A client without another signature has nothing for TLS 1.2
+    // P-256 is in no profile of a server. A client without another signature has nothing for TLS 1.2
     // to offer, unless its groups say that there is none on P-256.
     let with_p256 = ServerPolicy::public().key_exchange_groups(&[Secp384r1, Secp256r1]);
     let refused = ServerConfig::builder(with_p256, own()).build().err();
@@ -1242,18 +1248,18 @@ fn an_impossible_narrowing_builds_nothing() {
     assert_eq!(build(stuck.clone()), Some(E::NoUsableSignatureSchemes));
     assert_eq!(build(stuck.no_256_bit_key_exchange()), None);
     // Nor does a client share a key for a group that would only invite a worse choice.
-    for (policy, group) in [
-        (ClientPolicy::public(), X25519),
-        (ClientPolicy::public(), Secp256r1),
-        (ClientPolicy::private(), Secp384r1),
-        (ClientPolicy::private(), Secp384r1MlKem1024),
-        (ClientPolicy::public(), Secp384r1MlKem1024),
-        (
-            ClientPolicy::private_with(Exchange::Secp384r1MlKem1024, Auth::P384),
-            Secp384r1MlKem1024,
-        ),
+    let other = || ClientPolicy::private_with(Exchange::X25519MlKem768, Auth::P384);
+    for (policy, permitted, group) in [
+        (ClientPolicy::public(), X25519MlKem768, X25519),
+        (ClientPolicy::public(), X25519MlKem768, Secp256r1),
+        (ClientPolicy::public(), X25519MlKem768, Secp384r1MlKem1024),
+        (ClientPolicy::private(), Secp384r1MlKem1024, Secp384r1),
+        (ClientPolicy::private(), Secp384r1MlKem1024, X25519MlKem768),
+        (other(), X25519MlKem768, Secp384r1),
+        (other(), X25519MlKem768, Secp384r1MlKem1024),
     ] {
-        let refused = build(policy.first_shares(&[X25519MlKem768, group]));
+        assert_eq!(build(policy.clone().first_shares(&[permitted])), None);
+        let refused = build(policy.first_shares(&[permitted, group]));
         assert_eq!(refused, beyond(PolicySetting::FirstShares));
     }
 

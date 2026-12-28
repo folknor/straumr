@@ -261,7 +261,7 @@ fn server_key_exchange_groups_selects_and_retries() {
         // Against the default client, which shares the hybrid and P-384.
         (&[Secp384r1, X25519MlKem768][..], Secp384r1, false),
         (&[X25519, X25519MlKem768], X25519, true),
-        // Not by default, but it can be had.
+        // In no profile. The engine could.
         (&[Secp256r1], Secp256r1, true),
     ] {
         let server_cfg = tls13_server_builder().policy(|p| p.with_groups(accepted));

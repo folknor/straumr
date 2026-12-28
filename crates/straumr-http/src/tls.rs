@@ -789,7 +789,10 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         };
-        assert_eq!(config(&private).unwrap().offer().groups, hybrid);
+        assert_eq!(
+            config(&private).unwrap().offer().groups,
+            [NamedGroup::Secp384r1MlKem1024]
+        );
         assert_eq!(
             setting(&private.require_extended_master_secret(false)),
             PolicySetting::ExtendedMasterSecret

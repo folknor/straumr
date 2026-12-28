@@ -101,9 +101,9 @@ Key verification rules:
 
 A policy controls permitted TLS versions, key-exchange groups, cipher suites,
 and signature schemes. Start from `public()` for general peers or `private()`
-where you control both ends (`private()` requires TLS 1.3, hybrid post-quantum
-key exchange, and no 256-bit authentication). Policies can only be narrowed,
-never widened:
+where you control both ends (`private()` requires TLS 1.3, key exchange with
+`SecP384r1MLKEM1024`, and P-384 certificates). A `public()` end and a `private()`
+one do not connect. Policies can only be narrowed, never widened:
 
 ```rust
 use straumr_tls::tls::ClientPolicy;
@@ -112,14 +112,14 @@ let policy = ClientPolicy::public().tls13_only().no_256_bit_key_exchange();
 println!("{:?}", policy.offer().unwrap());
 ```
 
-For private TLS 1.3 deployments using `SecP384r1MLKEM1024` or ML-DSA
-authentication (or `P384OrMlDsa` during migration), use `private_with` on both
-sides:
+For private TLS 1.3 deployments with ML-DSA authentication (or `P384OrMlDsa`
+during migration), or with a peer that has `X25519MLKEM768` and not
+`SecP384r1MLKEM1024`, use `private_with` on both sides:
 
 ```rust
 use straumr_tls::tls::{ClientPolicy, PrivateAuthentication, PrivateExchange, ServerPolicy};
 
-let exchange = PrivateExchange::Secp384r1MlKem1024;
+let exchange = PrivateExchange::X25519MlKem768;
 let auth = PrivateAuthentication::MlDsa;
 let client = ClientPolicy::private_with(exchange, auth);
 let server = ServerPolicy::private_with(exchange, auth);
@@ -132,8 +132,10 @@ handling, and record-layer limits.
 ## Sans-I/O core, async drivers, and errors
 
 Drive `Connection` directly with `drive`, `feed`, `pop`/`pop_into`, `send`, and
-`recv`/`recv_into` (`pop_into` and `recv_into` reuse caller buffers to avoid
-per-record allocation, as `TlsStream` does internally). For virtual hosting,
+`recv`/`recv_into`. `pop_into` and `recv_into` trade buffers with the caller: the
+engine uses the room of the caller's for the next records, which spares allocations.
+A `TlsStream` instead frees each buffer with its last byte, so while no data is under
+way it holds none. For virtual hosting,
 `tls::ClientHelloPeeker` extracts SNI and ALPN without consuming the initial
 bytes.
 

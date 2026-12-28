@@ -3,8 +3,8 @@ use super::*;
 /// The groups that a client takes, best first.
 fn client_groups(policy: Policy, version: ProtocolVersion) -> &'static [NamedGroup] {
     match (policy, version) {
-        (Hybrid | Private, _) => &[X25519MlKem768],
-        (PrivateP384, _) => &[Secp384r1MlKem1024],
+        (Hybrid | PrivateX25519, _) => &[X25519MlKem768],
+        (Private, _) => &[Secp384r1MlKem1024],
         (NoExchange | NoCurve256, TLSv1_3) => &[X25519MlKem768, Secp384r1],
         (NoExchange | NoCurve256, _) => &[Secp384r1],
         (_, TLSv1_3) => &[X25519MlKem768, Secp384r1, X25519, Secp256r1],
@@ -18,7 +18,7 @@ fn client_groups(policy: Policy, version: ProtocolVersion) -> &'static [NamedGro
 fn a_key_exchange_has_a_group_of_the_profile() {
     let ca = Party::new("ca", P384);
     let roots = roots_of(&ca.ca(&ca));
-    for policy in POLICIES.into_iter().chain([PrivateP384]) {
+    for policy in POLICIES.into_iter().chain([PrivateX25519]) {
         for &(version, versions) in policy.ways() {
             let kind = if version == TLSv1_2 { Rsa } else { P384 };
             let identity = Party::new("server", kind).under(&ca);
@@ -59,7 +59,7 @@ fn a_key_exchange_has_a_group_of_the_profile() {
                     .versions(&[version])
                     .with_groups(&[group]);
                 let one = client(one, &roots).build().unwrap();
-                // No server takes P-256.
+                // No server takes P-256, on purpose: see `NamedGroup::SERVER`.
                 judge(&one, &ours, taken && group != Secp256r1, false);
             }
         }
@@ -93,7 +93,7 @@ fn a_server_cannot_choose_another_group() {
     use crate::tls::codec::{CipherSuite, ExtensionType, HRR_RANDOM, ServerHello};
     let ca = Party::new("ca", P384);
     let roots = roots_of(&ca.ca(&ca));
-    for policy in POLICIES.into_iter().chain([PrivateP384]) {
+    for policy in POLICIES.into_iter().chain([PrivateX25519]) {
         for &(version, versions) in policy.ways() {
             let ours = client(policy.client(versions), &roots).build().unwrap();
             let offered = client_groups(policy, version);
@@ -176,13 +176,13 @@ fn a_server_cannot_choose_another_group() {
 fn a_server_asks_for_the_best_group_of_its_profile() {
     let ca = Party::new("ca", P384);
     let roots = roots_of(&ca.ca(&ca));
-    for policy in POLICIES.into_iter().chain([PrivateP384]) {
+    for policy in POLICIES.into_iter().chain([PrivateX25519]) {
         let own = Party::new("server", P384).under(&ca);
         let server = server(policy.server(&[TLSv1_3]), own).build().unwrap();
         for shares in [&[Secp384r1][..], &[]] {
             let best = client_groups(policy, TLSv1_3)[0];
             let mut sparing = ClientPolicy::public().first_shares(shares);
-            if policy == PrivateP384 {
+            if policy == Private {
                 sparing = sparing.with_groups(&[best, Secp384r1]);
             }
             let mut client = Connection::client(&client(sparing, &roots).build().unwrap()).unwrap();

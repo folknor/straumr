@@ -74,8 +74,9 @@ limits.
 
 - **TLS policies (`straumr-tls`):** start from `ClientPolicy::public()` /
   `ServerPolicy::public()` for general peers or `private()` / `private_with()`
-  when you control both ends (`private()` requires TLS 1.3, hybrid post-quantum
-  key exchange, and P-384 or ML-DSA authentication). Policies can only be
+  when you control both ends (`private()` requires TLS 1.3, key exchange with
+  `SecP384r1MLKEM1024`, and P-384 authentication. The other hybrid and ML-DSA are for
+  `private_with()`). Policies can only be
   narrowed, never widened. TLS 1.2 Extended Master Secret (EMS) is required by
   default. Failed connections erase their secrets, and transport EOF without
   `close_notify` is reported as truncation (`Error::Truncated`). A
@@ -375,7 +376,7 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
 
 - **No `unsafe` (`#![forbid(unsafe_code)]`):** `straumr-http-core`,
   `straumr-http`, `straumr-ws`, `straumr-time`, `straumr-diagnostics`.
-- **`straumr-base` (`#![deny(unsafe_code)]`):** volatile memory wiping (`src/wipe.rs`),
+- **`straumr-base` (`#![deny(unsafe_code)]`):** memory wiping, with an empty block of inline assembly (`src/wipe.rs`),
   which the other crates use from safe code.
 - **`straumr-crypto` (`#![deny(unsafe_code)]`):** runtime CPU feature dispatch and
   wide x86 AES/GCM/GHASH vector loads/stores (`src/cpu.rs` and
@@ -395,7 +396,8 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
   static files without traversing symlinks or junctions
   (`src/web/files/disk/windows.rs`).
 - **`straumr-sftp` (`#![deny(unsafe_code)]`):** Windows `PeekNamedPipe` on `ssh`
-  stderr (`src/windows_pipe.rs`).
+  stderr (`src/windows_pipe.rs`), and on Linux the registration of a process descriptor with
+  Tokio (`src/driver/tokio/child.rs`).
 
 Third-party Rust dependencies (such as `getrandom`, which every random byte of
 the system comes through, `rustix`, `socket2`, `tokio`,
@@ -403,9 +405,9 @@ the system comes through, `rustix`, `socket2`, `tokio`,
 
 ## What is wiped
 
-Wiping overwrites memory with zeros by volatile stores, which the compiler cannot leave
-out. It shortens the time in which a core dump, swap or a bug that reads freed memory can
-show a secret. It is no protection from code that runs in the same process.
+Wiping overwrites memory with zeros in a way that the compiler cannot leave out: by volatile
+stores, or by a fill behind which it has to assume that the memory is read. It
+shortens the time in which a core dump, swap or a bug that reads freed memory can show a secret. It is no protection from code that runs in the same process.
 
 - **Keys (`straumr-crypto`, `straumr-tls`):** private keys and what is derived from them, in types
   that wipe themselves on drop.
@@ -483,7 +485,8 @@ These stay as they are:
   the CPU has hardware AES-GCM instructions, which an observer can distinguish.
   `ClientPolicy::public()` prefers `X25519MLKEM768` and `P-384`, but still
   allows 256-bit key exchange (`X25519`, `P-256`) unless narrowed with
-  `no_256_bit_key_exchange()` or `hybrid_only()`.
+  `no_256_bit_key_exchange()` or `hybrid_only()`. `ServerPolicy::public()` allows
+  `X25519` and refuses clients that have only `P-256`.
 - **Faults while signing (`straumr-crypto`, `straumr-tls`):** of the built-in
   signing primitives, only RSA checks its result with the public key before it
   returns it. A faulty RSA private operation can expose the private key. TLS

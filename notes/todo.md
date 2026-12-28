@@ -46,8 +46,8 @@ Bench: PARTLY - `brokkr bench proxy-pac --work load,evaluate --script small,larg
 Everything that uses `unsafe`, listed on 2026-12-23 at the owner's request, also where
 it looks unavoidable. The remarks on what could replace it are ideas from reading.
 None has been tried or measured. straumr-http, straumr-http-core, straumr-ws,
-straumr-time, straumr-base and straumr-diagnostics forbid it in their sources. The other published
-crates deny it, with exceptions for the places below.
+straumr-time and straumr-diagnostics forbid it in their sources. The other published
+crates deny it, with exceptions for the places below. Places found since are added.
 
 straumr-crypto, CPU instructions and constant time:
 
@@ -72,7 +72,7 @@ straumr-base, wiping secrets:
 
 - [ ] `straumr-base/src/wipe.rs`: volatile writes, a fill with a barrier of assembly behind it, spare capacity of vectors, strings as bytes.
   The `zeroize` crate would move it into a dependency.
-  Bench: PARTLY - `brokkr bench tls-bulk --suite tls13-chacha20 --record-bytes 200,16384` and `brokkr bench key-agreement --group x25519` (wall). The wipes of vectors and strings are not told apart in any bench. See straumr#181.
+  Bench: PARTLY - `brokkr bench tls-bulk --suite tls13-chacha20 --record-bytes 200,16384` and `brokkr bench key-agreement --group x25519` (wall) for small ranges, and `brokkr bench ws-messages --transport memory --size 1048576 --flow send,recv` for large ones. The wipes of strings are not told apart in any bench. See straumr#181.
 
 straumr-tls, calls into the operating system:
 
@@ -81,6 +81,8 @@ straumr-tls, calls into the operating system:
 - [ ] `src/system/macos.rs`: Security.framework and CoreFoundation, for the same on
   macOS. Without these two there is no `SystemTrust` there.
   Bench: NONE - needs macOS, and a bench of `SystemTrust`. Related: straumr#195.
+- [ ] `src/tls/keylog/windows.rs`: the owner and the permissions of a key log file on Windows.
+  Bench: N/A
 
 straumr-proxy:
 
@@ -114,6 +116,9 @@ straumr-sftp:
 - [ ] `src/windows_pipe.rs`: `PeekNamedPipe`, to read what `ssh` says without waiting.
   Overlapped I/O (straumr#33) may replace it, with unsafe code of its own.
   Bench: NONE - needs Windows, where sftp-idle and sftp-transfer over a process would do.
+- [ ] `src/driver/tokio/child.rs`: registers the descriptor of a process with Tokio on Linux. `AsyncFd::register_with_interest`
+  is unsafe because of the lifetime of descriptors. The safe functions that it replaced are deprecated as unsound.
+  Bench: COVERED - `brokkr bench sftp-session --driver tokio --beside 256 --beside_as idle,closing`, window_ms, for what it saves over the signal.
 
 Tests and tools, which are not in the published packages except for the first:
 
@@ -136,11 +141,6 @@ Tests and tools, which are not in the published packages except for the first:
 
 Dependencies such as `rustix`, `socket2`, `tokio`, `windows-sys` and Boa have unsafe
 code of their own, which is not listed here.
-
-### In `bz`
-
-- straumr#25: the post-quantum profiles.
-  Bench: PARTLY - `brokkr bench tls-negotiation --versions tls13 --identity mldsa65 --group x25519mlkem768,secp384r1mlkem1024` (kv.us_per_handshake and the bytes), `brokkr bench signature --key mldsa44,mldsa65,mldsa87 --op sign,verify` and `brokkr bench mlkem --set 1024` for the costs. When to require what is not a matter of time.
 
 ## Only if somebody needs it
 
@@ -191,9 +191,13 @@ code of their own, which is not listed here.
   Ed25519 certificates.** They add state and risk, and connection pools recover
   much of the cost. Public web sites do not use Ed25519 certificates.
   Bench: PARTLY - `brokkr bench http-connect --tls no,yes --driver blocking,tokio` (p50_us, wall) is what a full handshake adds to each new connection, and `brokkr bench http-callers --tls yes` what a pool recovers. What a resumed handshake would cost does not show.
-- **ML-DSA only by choice, in private TLS 1.3.** When it should be required is in
-  straumr#25.
+- **ML-DSA only by choice, in private TLS 1.3.** `HANDSHAKE.md` of straumr-tls says when that
+  changes ("Private authentication").
   Bench: PARTLY - `brokkr bench tls-negotiation --versions tls13 --identity ecdsa-p256,mldsa65` (kv.us_per_handshake, kv.server_bytes_per_handshake) for the cost. When to require it is not a matter of time.
+- **The groups of the profiles.** The private one has SecP384r1MLKEM1024 unless told otherwise, the public client
+  keeps X25519 and P-256 without a date, and the public server refuses clients that have only P-256.
+  `HANDSHAKE.md` of straumr-tls has the reasons and what would change each ("Key exchange").
+  Bench: COVERED - `brokkr bench tls-negotiation --versions tls13 --identity ecdsa-p384 --group x25519mlkem768,secp384r1mlkem1024` for the cost of the two hybrids.
 - **The HTTP client neither retries nor looks up proxies unless it is told to.** Only the
   application knows whether a request can be repeated.
   `Error::unprocessed()` tells when one was certainly not processed, and

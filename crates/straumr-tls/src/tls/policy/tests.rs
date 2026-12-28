@@ -77,19 +77,19 @@ fn the_exact_offer_of_each_profile() {
         of(ClientPolicy::private()),
         (
             vec![0x0304],
-            vec![0x11ec],
-            vec![0x11ec],
+            vec![0x11ed],
+            vec![0x11ed],
             vec![0x1301, 0x1302, 0x1303],
             vec![0x0503],
             Some(vec![0x0503]),
         )
     );
     let mut expected = of(ClientPolicy::private());
-    expected.1 = vec![0x11ed];
-    expected.2 = vec![0x11ed];
+    expected.1 = vec![0x11ec];
+    expected.2 = vec![0x11ec];
     assert_eq!(
         of(ClientPolicy::private_with(
-            PrivateExchange::Secp384r1MlKem1024,
+            PrivateExchange::X25519MlKem768,
             PrivateAuthentication::P384
         )),
         expected
@@ -189,10 +189,7 @@ fn an_offer_is_what_the_hello_says() {
             ]),
         public().tls13_only().issuers(IssuerPolicy::refuse_p256()),
         ClientPolicy::private(),
-        ClientPolicy::private_with(
-            PrivateExchange::Secp384r1MlKem1024,
-            PrivateAuthentication::P384,
-        ),
+        ClientPolicy::private_with(PrivateExchange::X25519MlKem768, PrivateAuthentication::P384),
         ClientPolicy::private_with(
             PrivateExchange::X25519MlKem768,
             PrivateAuthentication::P384OrMlDsa,
@@ -365,14 +362,14 @@ fn narrowings_intersect_in_any_order() {
             &[0x11ec, 0x18, 0x1d, 0x17][..],
             &ALL[..],
         ),
-        (ClientPolicy::private(), &[0x0304], &[0x11ec], &ALL[..3]),
+        (ClientPolicy::private(), &[0x0304], &[0x11ed], &ALL[..3]),
         (
             ClientPolicy::private_with(
-                PrivateExchange::Secp384r1MlKem1024,
+                PrivateExchange::X25519MlKem768,
                 PrivateAuthentication::P384,
             ),
             &[0x0304],
-            &[0x11ed],
+            &[0x11ec],
             &ALL[..3],
         ),
     ] {
@@ -529,7 +526,7 @@ fn the_first_fault_is_told() {
         ),
         (private().versions(&[TLSv1_3, TLSv1_2]), beyond(Versions)),
         (
-            private().key_exchange_groups(&[X25519MlKem768, Secp384r1]),
+            private().key_exchange_groups(&[Secp384r1MlKem1024, Secp384r1]),
             beyond(KeyExchangeGroups),
         ),
         (

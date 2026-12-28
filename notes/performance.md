@@ -27,6 +27,8 @@ says how they measure), with calibration figures from this host noted:
 | Finding | Benches | First reading |
 |---|---|---|
 | PERF-001 | `tls-bulk`, `tls-handshake`, `digest`, `mlkem`, `signature` | what is left needs a real Sandy Bridge; measure with `--build x86-64` elsewhere, see the entry |
+| PERF-181 | `x509-parse`, `crl-ingest` | both about 6% slower than before the new X.509 readers |
+| PERF-182 | `server-connect`, `server-reply` | the blocking server about 8% slower for each new connection, 3% for each reply |
 
 ---
 
@@ -109,3 +111,46 @@ Sandy Bridge figures here come from masked runs on a newer host; crossover
 and throughput claims still want a run on the real machine.
 
 Bench: PARTLY - the runs named above; for Keccak `brokkr bench mlkem --op keygen,encapsulate,decapsulate`, `brokkr bench digest --algo sha3-256,shake128` and `brokkr bench signature --key mldsa65`, and for the AEAD `brokkr bench tls-bulk --suite tls13-chacha20 --build x86-64 --record-bytes 1024,16384`, wall. Missed: everything that needs a real Sandy Bridge, and Poly1305 by itself (cycles per block).
+
+## PERF-181 - Reading a small certificate or a revocation list costs about 6% more than before the new X.509 readers
+
+Measured on the host bygg on 2026-12-28, three interleaved rounds, ba397b97b against cb1d762b, slower in all three
+rounds of both. The cause is not known.
+
+- `x509-parse --case cert-leaf`: median 10.44 s before, 11.02 s after (invocation
+  241f59f37e0a4244a8af48bc7e5ecd44).
+- `crl-ingest --size 5k-random`: median 10.80 s before, 11.45 s after (4c72b49a26f540c4a0e5b76695f35cac).
+- `x509-parse --case cert-issuer-rsa` is level (e8d77ffad15c419daec87b433c949acd), so it is not a cost that is the same
+  share of every certificate.
+
+Some two dozen commits touch the readers in that range, from 60abfb92 on, and several add checks. A cost that a check
+needs may stay. The two may have one cause or two. Not looked at again since 48d2e763, which changed the stores and not
+these readers. It is far below the cost of the signatures of a handshake, so it matters to who reads many certificates
+or large lists.
+
+Move: find the commit with more `--commit` between the two, then decide whether what it added has to cost that.
+
+Bench: COVERED - `brokkr bench --rounds 3 --commit ba397b97b --commit REV --commit cb1d762b x509-parse --case cert-leaf`, and the same with `crl-ingest --size 5k-random`, wall. Runs of ba397b97b stored from the host plantasjen do not compare with these.
+
+## PERF-182 - The blocking web server spends about 10% more CPU on a connection with one request than at d38be541
+
+Measured on the host bygg on 2026-12-28, three interleaved rounds, d38be541 against 5ef7de22, slower in all three rounds
+of both. The cause is not known.
+
+- `server-connect --driver blocking`: median 7.36 s before, 7.97 s after, 8% (invocation
+  ee525c1f0acc4957897e1d0bbba07ec0). In one run of each, 69.9 and 77.0 us of server CPU for a connection.
+- `server-reply --driver blocking`, on standing connections: median 12.67 s before, 13.09 s after, 3%
+  (6fd250f917414261b1646dc2d460d2ad).
+- The Tokio server is about 2% faster in both.
+
+27 commits touch the server, its clock, its base and its diagnostics in the range. f6770b70, the one admission core, is
+among them, and nothing says that it is the one. The server also tells of more than it did, and `server-connect` is
+built with the observer, so in that bench a part may be events that an application without an observer does not pay for.
+`server-reply` is built without it only since abaaf72e, so both sides of that comparison have it too.
+
+The server benches cannot run at the commits from 6fe025c1 to cb1d762b: their instrument takes the server's word that it
+listens for a failure. A bisection there has to put `devtools/bench` of 5ef7de22 or later into each.
+
+Move: bisect it, first with `server-reply` built without the observer to see what is left of the 3%.
+
+Bench: COVERED - `brokkr bench --rounds 3 --commit d38be541 --commit REV server-connect --driver blocking,tokio` and the same with `server-reply`, wall and server_cpu_us_per_request. straumr#115 and #120 to #124 ask about single costs of the same server.

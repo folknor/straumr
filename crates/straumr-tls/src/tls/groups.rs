@@ -23,16 +23,23 @@ pub enum NamedGroup {
     X25519,
     /// X25519MLKEM768 PQ-hybrid (RFC 10024).
     X25519MlKem768,
-    /// SecP384r1MLKEM1024 (RFC 10024), by explicit private policy only.
+    /// SecP384r1MLKEM1024 (RFC 10024), in the private profile only.
     Secp384r1MlKem1024,
 }
 
 /// Each private policy starts with exactly one hybrid. Narrowing a policy
 /// cannot switch to the other one or permit a fallback.
+///
+/// ML-KEM-1024 alone, as draft-becker-cnsa2-tls-profile has it, is not here: a private
+/// connection does not rest on ML-KEM alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PrivateExchange {
+    /// For a peer that does not have the other, and for the least work. If a 256-bit curve
+    /// gives no protection any more, the secret rests on ML-KEM-768 alone.
     X25519MlKem768,
+    /// The default. Its curve is P-384, which the private profile trusts for signatures too. Even
+    /// if 256-bit curves give no protection any more, both halves still count.
     Secp384r1MlKem1024,
 }
 
@@ -70,9 +77,13 @@ impl NamedGroup {
         Self::Secp256r1,
     ];
 
-    /// What a server accepts by default, best first. A server decides, so it does
-    /// without P-256. Its own certificate may still have a P-256 key: that is up
-    /// to the list of the client.
+    /// What a server accepts by default, best first. It does without P-256 on purpose, in
+    /// both versions, although RFC 9846 section 9.1 requires it in TLS 1.3 where no profile says
+    /// otherwise. X25519 alone is no stronger if 256-bit curves are in doubt. But of those there is
+    /// to be no more than peers need, and we know of no client in use that could agree on
+    /// P-256 alone. If one turns up, P-256 can come last in TLS 1.3. In TLS 1.2 that
+    /// is worse, since there the signature of the server does not cover the client's list. Its own
+    /// certificate may still have a P-256 key: that is up to the list of the client.
     pub(crate) const SERVER: [Self; 3] = [Self::X25519MlKem768, Self::Secp384r1, Self::X25519];
 
     /// Whether the secret rests on ML-KEM as well as on a curve.

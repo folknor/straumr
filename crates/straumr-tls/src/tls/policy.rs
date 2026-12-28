@@ -23,12 +23,18 @@ use straumr_crypto::ec::CurveId;
 
 /// Authentication at both ends of a private connection, including issuers
 /// and revocation evidence. ML-DSA includes the 44, 65 and 87 parameter sets.
+///
+/// P-384 is the default as long as it can be trusted for longer than it takes to replace the
+/// keys and anchors that are deployed. A signature that can be forged one day does not
+/// open what was recorded before, so this can change later than the key exchange. It has to
+/// change before a forgery is possible, and not after. Whoever wants ML-DSA today says so.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PrivateAuthentication {
     /// ECDSA on P-384, the private default.
     P384,
-    /// Either family at each step of the path, for migration.
+    /// Either family at each step of the path, for migration. This promises less than either
+    /// alone: a P-384 issuer can vouch for a leaf with ML-DSA.
     P384OrMlDsa,
     /// Only ML-DSA, including the handshake signature.
     MlDsa,
@@ -366,16 +372,27 @@ impl ClientPolicy {
     /// - Signatures as in [`SignaturePolicy::modern`]: RSA from 2048 bits, P-256 and
     ///   P-384, and on certificates P-521 too.
     /// - Issuers as in [`IssuerPolicy::default`].
+    ///
+    /// X25519 and P-256 stay for as long as servers that programs need have nothing better, and
+    /// there is no reason to hold either for broken. There is no date for that. Whoever can do without says
+    /// [`no_256_bit_key_exchange`](Self::no_256_bit_key_exchange) or
+    /// [`hybrid_only`](Self::hybrid_only). There is no wider profile, for mail servers either.
     pub fn public() -> Self {
         Self(Requested::new(Profile::PublicClient))
     }
 
-    /// For servers of our own, which have to be set up for it: TLS 1.3, X25519MLKEM768 and
+    /// For servers of our own, which have to be set up for it: TLS 1.3, SecP384r1MLKEM1024 and
     /// P-384 certificates throughout, as in [`SignaturePolicy::private`].
     ///
-    /// No key exchange and no signature rests on a 256-bit curve alone.
+    /// No key exchange and no signature rests on a 256-bit curve, nor the exchange on ML-KEM
+    /// alone. The public profile does not have this group, so the two do not connect, not even
+    /// with [`hybrid_only`](Self::hybrid_only). For a server that has X25519MLKEM768 and not this
+    /// one, choose [`PrivateExchange::X25519MlKem768`] in [`private_with`](Self::private_with).
     pub fn private() -> Self {
-        Self::private_with(PrivateExchange::X25519MlKem768, PrivateAuthentication::P384)
+        Self::private_with(
+            PrivateExchange::Secp384r1MlKem1024,
+            PrivateAuthentication::P384,
+        )
     }
 
     /// Starts a TLS 1.3 private profile with one hybrid and an explicit
@@ -534,20 +551,28 @@ impl ServerPolicy {
     /// - TLS 1.3 and 1.2, with every suite of this crate.
     /// - Key exchange with X25519MLKEM768, P-384 and X25519. The server decides: it takes the
     ///   first that the client has, and asks for a key share if there is none for it. A
-    ///   client that has only P-256 is refused.
+    ///   client that has only P-256 is refused in both versions. That is on purpose, and in
+    ///   TLS 1.3 departs from RFC 9846 section 9.1.
     /// - Signatures as in [`SignaturePolicy::modern`], so its own key can be RSA from 2048
     ///   bits, P-256 or P-384.
     pub fn public() -> Self {
         Self::new(Profile::PublicServer)
     }
 
-    /// For clients of our own: TLS 1.3, X25519MLKEM768 and P-384 certificates. Its own leaf
+    /// For clients of our own: TLS 1.3, SecP384r1MLKEM1024 and P-384 certificates. Its own leaf
     /// has to have such a key too, and so do the issuers that its chain shows. A client with
     /// [`ClientPolicy::private`] wants that of every issuer on the path to an anchor of its
     /// own, and only a leaf that it trusts as itself has none. The issuers of such a leaf
     /// need not be sent.
+    ///
+    /// No client with the public profile has this group. For clients that have
+    /// X25519MLKEM768 and not this one, choose [`PrivateExchange::X25519MlKem768`] in
+    /// [`private_with`](Self::private_with).
     pub fn private() -> Self {
-        Self::private_with(PrivateExchange::X25519MlKem768, PrivateAuthentication::P384)
+        Self::private_with(
+            PrivateExchange::Secp384r1MlKem1024,
+            PrivateAuthentication::P384,
+        )
     }
 
     /// Starts a TLS 1.3 private profile with one hybrid and an explicit

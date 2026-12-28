@@ -101,3 +101,20 @@ a change of the engine or of `Connection::feed`.
 Move: say it at the constructors, or make that change.
 
 Bench: N/A
+
+## TLS-132 - The documentation of an external signer names a function of Tokio that is deprecated as unsound
+
+*Paths relative to `crates/straumr-tls/src/tls/`.*
+
+The rustdoc of `Readiness` in `signer.rs` says that it "drops straight into `tokio::io::unix::AsyncFd::new(readiness)`".
+In Tokio 1.55.1, the locked version, `AsyncFd::new`, `with_interest`, `try_new` and `try_with_interest` are deprecated
+as unsound for want of I/O safety. What replaces them, `register` and `register_with_interest`, is `unsafe`, with a
+promise that the descriptor stays open and the same for as long as the `AsyncFd` has it. Whoever follows our text gets a
+deprecation warning, which is an error under `-D warnings`, and then has to find out whether `Readiness` keeps that
+promise. It does by its construction: it shares an `OwnedFd` that nobody can take out of it.
+
+Move: name `AsyncFd::register`, and have `Readiness` promise in its documentation what its caller has to promise to
+Tokio. The comment above its `AsRawFd` says "takes the `Readiness` token directly" and goes with it.
+`crates/straumr-sftp/src/driver/tokio/child.rs` does such a registration for a process descriptor.
+
+Bench: N/A
