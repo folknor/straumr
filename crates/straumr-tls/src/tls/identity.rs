@@ -3,9 +3,10 @@
 use super::codec::SignatureScheme;
 use super::config::ConfigError;
 use super::crypto::SigKind;
+use super::pki::StapledCrl;
 use super::shown::{ShownChain, read_chain};
 use super::signer::HandshakeSigner;
-use super::{CertChain, CrlStore, ProtocolVersion};
+use super::{CertChain, ProtocolVersion};
 use crate::signature_registry::{SignaturePolicy, Use, find_by_tls_scheme};
 use crate::x509::cert::{ParsedCert, certifies};
 use crate::x509::{Certificate, Fault, KeyUsageBit, OcspResponse};
@@ -455,7 +456,7 @@ impl ServerIdentity {
     /// clients that [ask for one](super::ClientConfigBuilder::request_stapled_crl). A server
     /// for TLS 1.2 alone does not send it.
     ///
-    /// This refuses a CRL that does not fit the message, that [`CrlStore::add_der`] refuses
+    /// This refuses a CRL that does not fit the message, that [`CrlStore::add_der`](super::CrlStore::add_der) refuses
     /// or that has no `nextUpdate`. Whether it fits together with an OCSP response is for the
     /// `build` of the server to say. Whether clients can use it (its
     /// issuer, its dates, its signature) is not checked. A client that
@@ -466,7 +467,7 @@ impl ServerIdentity {
         if !super::codec::extension::staples_fit(None, Some(&der)) {
             return Err(ConfigError::StaplesTooLarge);
         }
-        let staple = CrlStore::from_staple(&der).map_err(ConfigError::StapledCrl)?;
+        let staple = StapledCrl::from_der(&der).map_err(ConfigError::StapledCrl)?;
         if !staple.is_dated() {
             return Err(ConfigError::StapledCrlUndated);
         }

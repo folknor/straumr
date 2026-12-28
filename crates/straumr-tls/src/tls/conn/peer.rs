@@ -23,7 +23,8 @@ use crate::tls::crypto::{SigKind, Transcript, certificate_verify_content, verify
 use crate::tls::opts::{ClientCommon, ServerCommon};
 use crate::tls::pki::search::{ChainPurpose, Verifier};
 use crate::tls::pki::{
-    CertificateReason, CrlStore, Fault, IssuerPolicy, Judgement, RootCertStore, decode_peer,
+    CertificateReason, CrlStore, Fault, IssuerPolicy, Judgement, RootCertStore, StapledCrl,
+    decode_peer,
 };
 use crate::tls::{
     CertChain, CertificateMessageLimit, ClientAuth, Due, Error, ExtensionRule, HandshakeField,
@@ -56,7 +57,7 @@ pub(crate) struct Stapled<'a> {
     /// end has none.
     pub(crate) ocsp: &'a [Option<Vec<u8>>],
     /// The CRL, which counts beside the configured ones. Only what the peer
-    /// sent, as it sent it: every judgement reads it and merges it with its
+    /// sent, as it sent it: every judgement reads it and holds it beside its
     /// own, so none can miss that it cannot be read.
     pub(crate) crl: Option<&'a [u8]>,
 }
@@ -122,17 +123,14 @@ pub(crate) fn verify_server(
     time: &Time,
     judgement: Judgement,
 ) -> Result<AnyPublicKey, Error> {
-    let (merged, unreadable) = match stapled.crl.map(CrlStore::from_staple) {
+    let (crl, unreadable) = match stapled.crl.map(StapledCrl::from_der) {
         None => (None, None),
-        Some(Ok(staple)) => (Some(trust.crls.merged_with(&staple)), None),
+        Some(Ok(crl)) => (Some(crl), None),
         Some(Err(refusal)) => (None, Some(refusal)),
     };
-    let trust = Trust {
-        crls: merged.as_ref().unwrap_or(trust.crls),
-        ..*trust
-    };
-    let path = Verifier::of(&trust, time, ChainPurpose::Server, judgement)
+    let path = Verifier::of(trust, time, ChainPurpose::Server, judgement)
         .with_staples(stapled.ocsp)
+        .with_stapled_crl(crl.as_ref())
         .verify(chain.as_slice())?;
     match check {
         NameCheck::Required => path.verify_hostname(name)?,

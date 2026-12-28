@@ -2,7 +2,6 @@ use super::{NativeRoots, RootCertStore, RootSetting, RootsError, SkipReason, Ski
 use crate::x509::limits::{HASHED_ROOT_BYTES, ROOT_BUNDLE_BYTES};
 use alloc::{borrow::Cow, sync::Arc, vec::Vec};
 use std::{
-    collections::HashMap,
     ffi::{OsStr, OsString},
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -116,7 +115,6 @@ pub(super) fn add_if_expected(
 pub(super) fn load(store: &mut RootCertStore, sources: &Sources) -> NativeRoots {
     let mut out = NativeRoots::default();
     let mut staged = store.clone();
-    let mut seen = HashMap::new();
     let skip = |out: &mut NativeRoots, path: &Path, reason: SkipReason| {
         out.skipped.push(Skipped {
             path: path.to_path_buf(),
@@ -143,7 +141,7 @@ pub(super) fn load(store: &mut RootCertStore, sources: &Sources) -> NativeRoots 
         match read_root_file(path, ROOT_BUNDLE_BYTES) {
             Ok(bytes) => {
                 out.sources.push(path.clone());
-                add_file(&mut staged, &mut seen, &mut out, path, &bytes);
+                add_file(&mut staged, &mut out, path, &bytes);
                 if sources.first_file_only {
                     break;
                 }
@@ -180,7 +178,7 @@ pub(super) fn load(store: &mut RootCertStore, sources: &Sources) -> NativeRoots 
         names.sort();
         for path in names {
             match read_root_file(&path, HASHED_ROOT_BYTES) {
-                Ok(bytes) => add_file(&mut staged, &mut seen, &mut out, &path, &bytes),
+                Ok(bytes) => add_file(&mut staged, &mut out, &path, &bytes),
                 Err(reason) => skip(&mut out, &path, reason),
             }
         }
@@ -249,13 +247,7 @@ fn is_der(bytes: &[u8]) -> bool {
 }
 
 /// Every PEM certificate in a file, or the file as one DER certificate.
-fn add_file(
-    store: &mut RootCertStore,
-    seen: &mut HashMap<[u8; 32], Result<(), crate::tls::StoreError>>,
-    out: &mut NativeRoots,
-    path: &Path,
-    bytes: &[u8],
-) {
+fn add_file(store: &mut RootCertStore, out: &mut NativeRoots, path: &Path, bytes: &[u8]) {
     let mut skip = |index, reason| {
         out.skipped.push(Skipped {
             path: path.to_path_buf(),
@@ -263,21 +255,18 @@ fn add_file(
             reason,
         });
     };
-    // Parse a certificate once, but report a refusal at every occurrence.
-    let mut add = |der: Vec<u8>| {
-        seen.entry(straumr_crypto::hash::sha256(&der))
-            .or_insert_with(|| {
-                let before = store.len();
-                store.add_imported(&der, super::imposed_names)?;
-                out.usable = true;
-                out.loaded += store.len() - before;
-                Ok(())
-            })
-            .clone()
+    // The store knows by its bytes a root that it has. One that it refuses is
+    // reported at every occurrence.
+    let mut add = |der: &[u8]| -> Result<(), crate::tls::StoreError> {
+        let before = store.len();
+        store.admit(der, super::imposed_names)?;
+        out.usable = true;
+        out.loaded += store.len() - before;
+        Ok(())
     };
     // OpenSSL takes a DER file in a hashed directory too.
     if is_der(bytes) {
-        if let Err(e) = add(bytes.to_vec()) {
+        if let Err(e) = add(bytes) {
             skip(None, SkipReason::Refused(e));
         }
         return;
@@ -293,7 +282,7 @@ fn add_file(
         let result = block
             .decode_as(PemLabel::Certificate)
             .map_err(SkipReason::Pem)
-            .and_then(|der| add(der).map_err(SkipReason::Refused));
+            .and_then(|der| add(&der).map_err(SkipReason::Refused));
         if let Err(reason) = result {
             skip(Some(index), reason);
         }

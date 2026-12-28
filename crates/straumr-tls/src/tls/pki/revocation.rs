@@ -14,7 +14,9 @@
 //! anchor). The search supplies the issuer to `check_staple`: the matched
 //! trust anchor or the CA one step up the path it completed.
 
-use super::crls::{Coverage, CrlStore};
+#[cfg(test)]
+use super::CrlStore;
+use super::crls::{Coverage, Lists};
 use super::error::{CertificateReason, Fault, OcspRefusal, SignatureFault};
 use super::store::RootCertStore;
 use crate::x509::{
@@ -144,7 +146,7 @@ impl OcspResponse {
                 })
                 .map(|cert| match cert {
                     None => OcspSigner::Issuer,
-                    Some(cert) => OcspSigner::Delegated(cert.into_certificate()),
+                    Some(cert) => OcspSigner::Delegated(cert.fields.into_certificate()),
                 });
             if matches!(signer, Ok(_) | Err(OcspCheckError::SignatureLimit)) {
                 break;
@@ -229,7 +231,7 @@ impl<'a> Pair<'a> {
 
 /// Whether `signer`, one of [`OcspResponse::signers`], signed the response: the
 /// issuer itself (`None`), or a responder it certified for that, whose
-/// certificate is returned. Both the `BasicOCSPResponse` signature and the
+/// certificate is returned as it was read. Both the `BasicOCSPResponse` signature and the
 /// responder certificate's are gated by the policy. `charge` is asked
 /// before each signature check, and what it says ends the matter.
 ///
@@ -242,34 +244,32 @@ fn authenticate<'r, E: From<OcspCheckError>>(
     issuer_key: &AnyPublicKey,
     opts: &OcspCheckOptions<'_>,
     mut charge: impl FnMut() -> Result<(), E>,
-) -> Result<Option<CertFields<'r>>, E> {
+) -> Result<Option<ParsedCert<'r>>, E> {
     let policy = opts.policy;
     let Some(embedded) = signer else {
         charge()?;
         response.verify_signature_with_policy(issuer_key, policy)?;
         return Ok(None);
     };
-    let ParsedCert {
-        fields: responder,
-        key: responder_key,
-    } = Certificate::decode_checked(embedded.der).map_err(OcspCheckError::from)?;
-    if responder.usage.forbidden_for(&responder_key).is_some() {
+    let responder = Certificate::decode_checked(embedded.der).map_err(OcspCheckError::from)?;
+    let ParsedCert { fields, key } = &responder;
+    if fields.usage.forbidden_for(key).is_some() {
         return Err(OcspCheckError::ResponderKeyUsage.into());
     }
-    check_responder(&responder, issuer_name_der, opts.now)?;
+    check_responder(fields, issuer_name_der, opts.now)?;
     // The responder cert chains back to the issuer (single hop - RFC 6960
     // §4.2.2.2 requires the delegation come from the same CA that issued
     // the certificate the response covers). Gate the responder cert's own
     // signatureAlgorithm through `policy` before verifying it.
     charge()?;
-    super::verify::verify_cert_against_issuer(&responder, issuer_key, policy).map_err(|err| {
-        match err {
+    super::verify::verify_cert_against_issuer(fields, issuer_key, policy).map_err(
+        |err| match err {
             SignatureFault::Refused(refusal) => crate::x509::Error::from(refusal).into(),
             SignatureFault::Invalid(cause) => OcspCheckError::ResponderSignature(cause),
-        }
-    })?;
+        },
+    )?;
     charge()?;
-    response.verify_signature_with_policy(&responder_key, policy)?;
+    response.verify_signature_with_policy(key, policy)?;
     Ok(Some(responder))
 }
 
@@ -360,7 +360,7 @@ pub(super) struct IssuerView<'a> {
 #[derive(Clone, Copy)]
 pub(super) struct Rules<'a> {
     pub(super) roots: &'a RootCertStore,
-    pub(super) crls: &'a CrlStore,
+    pub(super) crls: Lists<'a>,
     pub(super) time: &'a Time,
     pub(super) policy: &'a SignaturePolicy,
 }
@@ -407,15 +407,21 @@ pub(super) fn check_staple(
         // different uses, so check this on every path outside the memo.
         issuer_usage(issuer.key.key(), issuer.usage, signer.is_some()).map_err(check)?;
         let candidate = signer.map(|cert| cert.index);
+        let mut read = None;
         work.authenticate_staple(staple.entry, candidate, issuer.key.digest(), |charge| {
             let issuer_key = issuer.key.key();
-            authenticate(response, signer, issuer.name, issuer_key, &opts, charge).map(|_| ())
+            read = authenticate(response, signer, issuer.name, issuer_key, &opts, charge)?;
+            Ok(())
         })?;
         let Some(embedded) = signer else {
             return Ok(());
         };
         let refused = |reason| Refused(OcspRefusal::Responder(Box::new(reason)));
-        let parsed = Certificate::decode_checked(embedded.der).map_err(unreadable)?;
+        // The memo has the verdict alone, so after an answer from there it is read again.
+        let parsed = match read {
+            Some(parsed) => parsed,
+            None => Certificate::decode_checked(embedded.der).map_err(unreadable)?,
+        };
         let responder = parsed.fields;
         rules
             .roots

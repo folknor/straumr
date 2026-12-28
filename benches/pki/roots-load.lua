@@ -8,9 +8,11 @@
 --   directory  the same 120, a file each, named as c_rehash does. Setup writes
 --              them to the scratch directory. That call also wants a bundle file
 --              named, or it reads the system's, so it gets the first of them: one
---              file is read and hashed twice and decoded once
+--              file is read twice
+--   again      the file of pem, into a copy of a store that has all of it: what
+--              a program pays for the roots that two of its sources share
 --
--- pem and directory have made-up roots with the mix of keys that Mozilla's have,
+-- pem, directory and again have made-up roots with the mix of keys that Mozilla's have,
 -- and a few renewals with the name and key of another. They include reading the
 -- files, which are in the page cache by then.
 --
@@ -32,7 +34,7 @@
 
 local result = require("result")
 
-local DEFAULT_COUNT = { bundled = 10000, pem = 6000, directory = 5200 }
+local DEFAULT_COUNT = { bundled = 10000, pem = 6000, directory = 5200, again = 20000 }
 
 function bench(params, keys)
     local count = params.count or DEFAULT_COUNT[keys.source]

@@ -71,7 +71,7 @@ fn an_unreadable_stapled_crl_is_refused() {
         critical,
     ];
     for (crl, reason) in crls.into_iter().zip(reasons) {
-        let refusal = crate::tls::CrlStore::from_staple(&crl).err().unwrap();
+        let refusal = crate::tls::pki::StapledCrl::from_der(&crl).err().unwrap();
         assert!(reason(&refusal), "{refusal:?}");
         let expected = Error::from(Fault::from(Reason::StapledCrl(refusal.clone())));
         assert_eq!(expected.alert(), AlertDescription::BadCertificate);

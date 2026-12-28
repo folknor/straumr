@@ -231,7 +231,7 @@ impl RootCertStore {
         let before = self.len();
         let mut skipped = alloc::vec::Vec::new();
         for der in bundle {
-            if let Err(reason) = self.add_imported(der, imposed_names) {
+            if let Err(reason) = self.admit(der, imposed_names) {
                 skipped.push(SkippedRoot { der, reason });
             }
         }

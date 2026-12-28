@@ -161,7 +161,6 @@ fn read_bundle(bundle: &str) -> NativeRoots {
     let mut report = NativeRoots::default();
     add_file(
         &mut store,
-        &mut HashMap::new(),
         &mut report,
         Path::new("bundle.pem"),
         bundle.as_bytes(),
@@ -211,7 +210,6 @@ fn text_that_is_not_utf8_costs_no_certificate() {
         let mut report = NativeRoots::default();
         add_file(
             &mut RootCertStore::new(),
-            &mut HashMap::new(),
             &mut report,
             Path::new("bundle.pem"),
             bytes,
@@ -254,7 +252,7 @@ fn text_can_begin_with_the_digit_0_and_der_is_never_text() {
         let mut store = RootCertStore::new();
         let mut report = NativeRoots::default();
         let path = Path::new("bundle.pem");
-        add_file(&mut store, &mut HashMap::new(), &mut report, path, bytes);
+        add_file(&mut store, &mut report, path, bytes);
         assert_eq!(store.len(), report.loaded);
         let skipped = report.skipped.into_iter().map(|s| (s.index, s.reason));
         (report.loaded, skipped.collect::<Vec<_>>())

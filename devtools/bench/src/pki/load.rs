@@ -15,12 +15,20 @@ use straumr_tls::x509::{CertSigner, Certificate, SignatureAlgId};
 enum Source {
     Bundled,
     Pem(PathBuf),
-    Directory { first: PathBuf, directory: PathBuf },
+    Directory {
+        first: PathBuf,
+        directory: PathBuf,
+    },
+    /// The file once more, into a store that has all of it.
+    Again {
+        file: PathBuf,
+        held: RootCertStore,
+    },
 }
 
 impl Source {
-    /// Loads them into a new store. Gives how many it holds and how many were
-    /// left out.
+    /// Loads them into a new store, or a copy of the one that has them. Gives how many
+    /// it holds and how many were left out.
     fn load(&self) -> Result<(RootCertStore, usize), Failure> {
         let mut store = RootCertStore::new();
         // Both kinds of source are always named. One that is not would be the
@@ -31,6 +39,10 @@ impl Source {
                 return Ok((store, skipped));
             }
             Self::Pem(file) => store.add_native_roots_from(Some(file), Some(&[])),
+            Self::Again { file, held } => {
+                store = held.clone();
+                store.add_native_roots_from(Some(file), Some(&[]))
+            }
             Self::Directory { first, directory } => {
                 let directories = std::slice::from_ref(directory);
                 store.add_native_roots_from(Some(first), Some(directories))
@@ -48,7 +60,7 @@ impl Source {
 
 pub fn roots(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let mut phases = Phases::start(markers);
-    let name = args.choice("source", &["bundled", "pem", "directory"])?;
+    let name = args.choice("source", &["bundled", "pem", "directory", "again"])?;
     let manifest = Manifest::read(&args.path("manifest")?)?;
     let count = args.u64("count")?;
     let declared = manifest.get("roots")?;
@@ -67,6 +79,11 @@ pub fn roots(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
             Source::Bundled
         }
         "pem" => Source::Pem(args.path("bundle")?),
+        "again" => {
+            let file = args.path("bundle")?;
+            let (held, _) = Source::Pem(file.clone()).load()?;
+            Source::Again { file, held }
+        }
         _ => split_bundle(&args.path("bundle")?, args.path("scratch")?)?,
     };
     let (store, skipped) = source.load()?;

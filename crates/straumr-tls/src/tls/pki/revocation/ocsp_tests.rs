@@ -139,9 +139,10 @@ fn mldsa_direct_ocsp_authority_belongs_to_the_certificate() {
     let mut work = SignatureWork::new(crate::tls::pki::Judgement::begin());
     let issuer = IssuerKey::new(signer.public_key());
     let leaf = Certificate::decode_fields(leaf.to_der()).unwrap();
+    let no_lists = CrlStore::new();
     let rules = Rules {
         roots: &roots(&[&allowed, &restricted]),
-        crls: &CrlStore::new(),
+        crls: Lists::of(&no_lists),
         time: &time,
         policy: &policy,
     };
@@ -456,8 +457,12 @@ fn distrusted_delegated_responder_is_refused() {
     let run = |store: &RootCertStore, ocsp: &[u8]| {
         check_stapled_ocsp(store, &chain, ocsp, &policy, &now())
     };
-    run(&p.store, &delegated).unwrap();
-    run(&p.store, &direct).unwrap();
+    // The leaf and the responder are each read once, and one that is only embedded is not.
+    for (ocsp, expected) in [(&delegated, 2), (&direct, 1)] {
+        let before = crate::x509::cert::STRICT_READS.get();
+        run(&p.store, ocsp).unwrap();
+        assert_eq!(crate::x509::cert::STRICT_READS.get() - before, expected);
+    }
 
     let mut by_cert = p.store.clone();
     by_cert.distrust_cert_sha256(crate::CertSha256(straumr_crypto::hash::sha256(

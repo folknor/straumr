@@ -355,6 +355,18 @@ impl Certificate {
         Ok(SubjectPublicKeyInfo::from_der(self.spki_der()?)?.key)
     }
 
+    /// The subject and the key bits of a certificate that is only looked at, as
+    /// [`subject_der`](Self::subject_der) and
+    /// [`subject_public_key_bits`](Self::subject_public_key_bits) give them, without a copy of
+    /// it. It says nothing about whether the rest of the certificate is in order, and there may
+    /// even be no signature.
+    pub(crate) fn subject_and_key_bits(der: &[u8]) -> Result<(&[u8], &[u8]), Error> {
+        let tbs = Tbs::read(Envelope::from_der(der)?.tbs)?;
+        tbs.validity()?;
+        Name::skip(NameField::Subject, &mut Reader::new(tbs.subject))?;
+        Ok((tbs.subject, SubjectPublicKeyInfo::from_der(tbs.spki)?.key))
+    }
+
     /// The identifier carried by the subjectKeyIdentifier extension, if present.
     pub fn subject_key_identifier(&self) -> Result<Option<Vec<u8>>, Error> {
         self.read_extension(oid::SUBJECT_KEY_IDENTIFIER, |value| {

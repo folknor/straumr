@@ -275,7 +275,8 @@ fn parse_extra(der: &[u8]) -> Result<(TrustAnchor, Validity), ExtraRootFault> {
         return Err(ExtraRootFault::NotSelfIssued);
     }
     let validity = parsed.fields.validity.clone();
-    let anchor = TrustAnchor::new(parsed).map_err(ExtraRootFault::Refused)?;
+    let anchor = TrustAnchor::new(parsed, straumr_crypto::hash::sha256(der))
+        .map_err(ExtraRootFault::Refused)?;
     Ok((anchor, validity))
 }
 

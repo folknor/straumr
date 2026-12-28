@@ -151,7 +151,7 @@ fn enforce_constraints_on_cert(
     // standard "delegate example.com but not secure.example.com" pattern be
     // defeated: a leaf with `SAN = *.example.com` passed both the permitted
     // and excluded checks and then authenticated `secure.example.com` via
-    // `dns_name_matches`. Normalise the wildcard to the subtree it covers.
+    // `dns_names_match`. Normalise the wildcard to the subtree it covers.
     //
     // The permitted-subtree direction below needs no such treatment: a
     // wildcard is permitted only when its literal suffix already sits inside

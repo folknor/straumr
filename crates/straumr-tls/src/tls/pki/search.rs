@@ -18,7 +18,7 @@
 //! A platform chooses the path itself. Where it accepted one only for a root that the
 //! caller supplied, that path is walked here with the same steps (`verify_chosen`), and
 //! nothing is searched.
-use super::crls::CrlId;
+use super::crls::{Lists, StapledCrl};
 use super::error::{CertificateReason, Fault, OcspRefusal, PathLimit, SignatureFault};
 use super::issuers::{IssuerPolicy, is_p256};
 use super::judgement::{Judgement, Trail};
@@ -44,7 +44,7 @@ use crate::{
 };
 use alloc::{boxed::Box, vec::Vec};
 use straumr_crypto::keys::AnyPublicKey;
-use straumr_diagnostics::{CrlRejection, Event};
+use straumr_diagnostics::{CrlRejection, Event, TlsCrl};
 
 struct Candidate<'a> {
     /// Position in the peer's chain. On a path that a platform chose there can be some that
@@ -83,7 +83,7 @@ impl<'a> Verifier<'a> {
         Self {
             rules: Rules {
                 roots,
-                crls,
+                crls: Lists::of(crls),
                 time,
                 policy,
             },
@@ -98,6 +98,12 @@ impl<'a> Verifier<'a> {
     /// certificate it sent, none after the last that carried a response.
     pub(in crate::tls) fn with_staples(mut self, staples: &'a [Option<Vec<u8>>]) -> Self {
         self.staples = staples;
+        self
+    }
+
+    /// The same, with the CRL that the peer stapled beside the configured ones.
+    pub(in crate::tls) fn with_stapled_crl(mut self, crl: Option<&'a StapledCrl>) -> Self {
+        self.rules.crls = self.rules.crls.with_stapled(crl);
         self
     }
 }
@@ -258,7 +264,7 @@ impl Work {
 pub(super) struct SignatureWork {
     trail: Trail,
     remaining: usize,
-    crls: Vec<(CrlId, Fingerprint, bool)>,
+    crls: Vec<(TlsCrl, Fingerprint, bool)>,
     /// Whether one of those the response of a chain entry may be signed by did sign
     /// it: the issuer (`None`) or a certificate in the response, by its position
     /// there. The issuer goes by its key. The entry fixes the response and
@@ -286,11 +292,11 @@ impl SignatureWork {
     }
 
     /// Tells that a try to use this list came to nothing.
-    pub fn skipped(&mut self, id: CrlId, cause: CrlRejection) {
+    pub fn skipped(&mut self, list: TlsCrl, cause: CrlRejection) {
         self.trail.tell(|judgement, search| Event::TlsCrlSkipped {
             judgement,
             search,
-            list: id.told(),
+            list,
             cause,
         });
     }
@@ -318,7 +324,7 @@ impl SignatureWork {
 
     pub fn check_crl(
         &mut self,
-        id: CrlId,
+        id: TlsCrl,
         crl: &crate::x509::CertificateRevocationList,
         key: &AnyPublicKey,
         digest: Fingerprint,

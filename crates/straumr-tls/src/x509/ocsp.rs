@@ -844,10 +844,8 @@ impl OcspResponse {
         let mut first_error = None;
         for (index, cert) in self.certs.iter().enumerate() {
             let der = &self.der[cert.clone()];
-            let matches = Certificate::from_der(der.to_vec()).and_then(|cert| {
-                let (subject, bits) = (cert.subject_der()?, cert.subject_public_key_bits()?);
-                Ok(self.names(subject, bits))
-            });
+            let matches = Certificate::subject_and_key_bits(der)
+                .map(|(subject, bits)| self.names(subject, bits));
             match matches {
                 Ok(true) => found.push(Embedded { index, der }),
                 Ok(false) => {}

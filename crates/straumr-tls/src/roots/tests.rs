@@ -160,7 +160,7 @@ fn bundled_roots_have_the_constraints_of_mozilla() {
     let mut constrained = 0;
     for der in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
         let bare = crate::x509::Certificate::decode_checked(der).unwrap();
-        let bare = TrustAnchor::new(bare).unwrap();
+        let bare = TrustAnchor::new(bare, straumr_crypto::hash::sha256(der)).unwrap();
         let loaded = store
             .anchors_with_subject(&bare.subject_der)
             .find(|anchor| anchor.cert_sha256 == bare.cert_sha256)

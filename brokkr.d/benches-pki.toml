@@ -239,6 +239,10 @@ file = "devtools/bench/fixtures/pki/roots/bundle.pem"
 file = "devtools/bench/fixtures/pki/roots/manifest.json"
 [data.fixtures.pki.roots.directory.bundle.pem]
 file = "devtools/bench/fixtures/pki/roots/bundle.pem"
+[data.fixtures.pki.roots.again.manifest.json]
+file = "devtools/bench/fixtures/pki/roots/manifest.json"
+[data.fixtures.pki.roots.again.bundle.pem]
+file = "devtools/bench/fixtures/pki/roots/bundle.pem"
 
 # Private keys, PKCS#8 DER: those of the TLS leaves, and the same encrypted.
 [data.fixtures.pki.key.ecdsa-p256.plain.p8]
@@ -385,7 +389,7 @@ params.count = { integer = "u64", min = 1, help = "reads in the window (defaults
 
 [bench.roots-load]
 script_file = "../benches/pki/roots-load.lua"
-description = "Fill a RootCertStore from the compiled-in roots, a PEM bundle or a hashed directory"
+description = "Fill a RootCertStore from the compiled-in roots, a PEM bundle or a hashed directory, or load the bundle where it is already"
 version = 1
 date = 2026-12-25
 changelog = [
@@ -395,7 +399,7 @@ target = "straumr-bench"
 profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
-params.source = { from = "data.fixtures.pki.roots", default = "bundled", help = "bundled (Mozilla's, compiled in), pem (a file of 120) or directory (the same, a file each)" }
+params.source = { from = "data.fixtures.pki.roots", default = "bundled", help = "bundled (Mozilla's, compiled in), pem (a file of 120), directory (the same, a file each) or again (the file, into a store that has it)" }
 params.manifest = { from = "data.fixtures.pki.roots.{source}.manifest", default_only = true, help = "how many roots, and for the compiled-in ones which (bound from source)" }
 params.bundle = { from = "data.fixtures.pki.roots.{source}.bundle", default_only = true, help = "the PEM bundle, none for the compiled-in roots (bound from source)" }
 params.count = { integer = "u64", min = 1, help = "loads in the window (defaults by source)" }

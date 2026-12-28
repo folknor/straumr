@@ -225,7 +225,7 @@ test("x509-parse binds the object of its case", function()
 end)
 
 test("roots-load gives only a directory run somewhere to write", function()
-    for source, bundle in pairs({ bundled = false, pem = true, directory = true }) do
+    for source, bundle in pairs({ bundled = false, pem = true, directory = true, again = true }) do
         local r = run {
             bench = "roots-load",
             params = { "--source", source, "--count", "2" },

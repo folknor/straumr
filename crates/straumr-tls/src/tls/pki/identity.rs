@@ -1,7 +1,6 @@
 //! TLS reference identities and SAN matching.
 
-use crate::ident::looks_like_ip_literal;
-use crate::ident::{ReferenceName, strip_trailing_dot};
+use crate::ident::{DnsName, ReferenceName, strip_trailing_dot};
 #[cfg(test)]
 use crate::tls::Error;
 #[cfg(test)]
@@ -29,10 +28,7 @@ impl SubjectAltNames<'_> {
     pub(crate) fn verify_hostname(&self, host: &ReferenceName) -> Result<(), Fault> {
         let matched = match host {
             ReferenceName::Ip(ip) => self.ips.contains(ip),
-            ReferenceName::Dns(name) => self
-                .dns
-                .iter()
-                .any(|pattern| dns_name_matches(pattern, name.as_str())),
+            ReferenceName::Dns(name) => dns_names_match(&self.dns, name),
         };
         if matched {
             Ok(())
@@ -42,34 +38,28 @@ impl SubjectAltNames<'_> {
     }
 }
 
-/// Matches a certificate dNSName `pattern` against `host`, case-insensitively,
-/// allowing a single leftmost-label `*` wildcard (`*.example.com` matches
-/// `a.example.com` but not `example.com` or `a.b.example.com`). A single
-/// trailing dot on either side is normalized away first
+/// Whether one of the dNSNames `patterns` of a certificate is for `host`, whatever the case of
+/// its letters. A pattern may have a wildcard for the leftmost label (`*.example.com` matches
+/// `a.example.com` but not `example.com` or `a.b.example.com`), and one trailing dot
 /// ([`strip_trailing_dot`]).
-pub(super) fn dns_name_matches(pattern: &str, host: &str) -> bool {
-    // A name with an empty label (`victim.com..`, `a..b`) is no host name;
-    // matching it would let a peer present a spelling that escapes a
-    // dNSName constraint on the name it resolves to. Checked before the
-    // single trailing dot is stripped below.
-    if crate::ident::has_empty_dns_label(pattern) || crate::ident::has_empty_dns_label(host) {
-        return false;
-    }
-    let pattern = strip_trailing_dot(pattern);
-    let host = strip_trailing_dot(host);
-    // DNS matching must never be used
-    // for IP-literal hosts. If either side looks IP-shaped, refuse the
-    // match - IPs belong in the iPAddress SAN slot and have a separate
-    // matcher.
-    if looks_like_ip_literal(pattern) || looks_like_ip_literal(host) {
-        return false;
-    }
-    if let Some(suffix) = pattern.strip_prefix("*.") {
-        // RFC 6125 §6.4.3: wildcard is the leftmost label only, must
-        // cover exactly one label, and the wildcard label MUST NOT be
-        // partial (`f*.example.com` is forbidden - already prevented by
-        // requiring the prefix `*.`).
-        //
+///
+/// Of a pattern nothing else needs to be asked, as `host` is a normalized name: it has no
+/// empty label, no trailing dot and no look of an address, and what equals it has
+/// none either. An address belongs in the iPAddress names and is matched there.
+fn dns_names_match(patterns: &[&str], host: &DnsName) -> bool {
+    let name = host.as_str();
+    let rest = name.split_once('.').map(|(_, rest)| rest);
+    let mut wildcards_refused = false;
+    patterns.iter().any(|pattern| {
+        let pattern = strip_trailing_dot(pattern);
+        // RFC 6125 §6.4.3: the wildcard is all of the leftmost label (`f*.example.com` is
+        // none) and covers exactly one.
+        let Some(suffix) = pattern.strip_prefix("*.") else {
+            return pattern.eq_ignore_ascii_case(name);
+        };
+        let Some(rest) = rest.filter(|rest| rest.eq_ignore_ascii_case(suffix)) else {
+            return false;
+        };
         // Refuse a wildcard over a public suffix (CA/B Forum BR §3.2.2.6),
         // as browsers do: `*.com` and `*.co.uk` cover nothing. The host
         // must not be a public suffix either, which catches the children
@@ -78,24 +68,25 @@ pub(super) fn dns_name_matches(pattern: &str, host: &str) -> bool {
         // `city.kawasaki.jp` is `kawasaki.jp`, the wildcard's remainder.
         // Together these are Chromium's rule: the host's registry, ICANN
         // section only, must be shorter than the wildcard's remainder.
-        match host.split_once('.') {
-            Some((label, rest)) => {
-                !label.is_empty()
-                    && !rest.is_empty()
-                    && rest.eq_ignore_ascii_case(suffix)
-                    && matches!(ReferenceName::parse(host), Some(ReferenceName::Dns(name))
-                        if registry_suffix(&name).len() < suffix.len())
-            }
-            None => false,
-        }
-    } else {
-        !pattern.is_empty() && pattern.eq_ignore_ascii_case(host)
-    }
+        //
+        // That remainder is always `rest`, so the answer is the same for every wildcard, and
+        // a certificate with many of them has the list searched once.
+        wildcards_refused = wildcards_refused || registry_suffix(host).len() >= rest.len();
+        !wildcards_refused
+    })
+}
+
+/// One pattern against a host as somebody wrote it. A text that is no host matches nothing.
+#[cfg(test)]
+pub(super) fn dns_name_matches(pattern: &str, host: &str) -> bool {
+    matches!(ReferenceName::parse(host), Some(ReferenceName::Dns(host))
+        if dns_names_match(&[pattern], &host))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ident::looks_like_ip_literal;
     use crate::test_util::rsa_test_key_a;
     use crate::tls::pki::name_constraints::cn_is_plausible_dns_name;
     use crate::tls::pki::test_support::*;
@@ -274,6 +265,12 @@ mod tests {
             ("w*.example.com", "www.example.com"),
             ("www.*.example.com", "www.a.example.com"),
             ("*.example.com", "a.b.example.com"),
+            ("*", "example"),
+            ("*..example.com", "a.example.com"),
+            ("*.example.com..", "a.example.com"),
+            ("*.example.com", ".example.com"),
+            // A pattern is not mapped, only the host.
+            ("*.b\u{fc}cher.example", "www.b\u{fc}cher.example"),
             ("mail-internal.example", "mail_internal.example"),
             ("*.my-zone.example", "www.my_zone.example"),
         ] {
@@ -300,12 +297,31 @@ mod tests {
             ("*.city.kawasaki.jp", "www.city.kawasaki.jp"),
             ("city.kawasaki.jp", "city.kawasaki.jp"),
             ("*.github.io", "user.github.io"),
+            ("*.EXAMPLE.COM.", "A.Example.Com."),
+            ("*.xn--bcher-kva.example", "www\u{3002}b\u{fc}cher.example"),
             ("example.co.uk", "example.co.uk"),
             ("mail_internal.example", "Mail_Internal.example"),
             ("*.example.com", "mail_internal.example.com"),
             ("*.my_zone.example", "www.my_zone.example"),
         ] {
             assert!(dns_name_matches(pattern, host), "{pattern} {host}");
+        }
+    }
+
+    /// A wildcard that is refused hides no other name, wherever that is in the list.
+    #[test]
+    fn a_refused_wildcard_costs_the_other_names_nothing() {
+        let Some(ReferenceName::Dns(host)) = ReferenceName::parse("example.com") else {
+            panic!("a DNS name");
+        };
+        for (patterns, expected) in [
+            (&["*.com", "*.COM."][..], false),
+            (&["*.com", "example.com"], true),
+            (&["example.com", "*.com"], true),
+            (&["*.com", "other.com", "*.example.com", "*.com"], false),
+            (&[], false),
+        ] {
+            assert_eq!(dns_names_match(patterns, &host), expected, "{patterns:?}");
         }
     }
 

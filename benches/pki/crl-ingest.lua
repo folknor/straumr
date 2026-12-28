@@ -1,8 +1,8 @@
 -- crl-ingest loads the same committed CRL into a fresh CrlStore each time.
 -- The window includes copying the DER, calling CrlStore::add_der and
 -- dropping the store. Each load validates the entries, builds a sorted
--- serial index, checks the algorithm identifiers and issuer, and hashes
--- the DER with SHA-256. Chain verification checks the CRL signature.
+-- serial index, and checks the algorithm identifiers and issuer. Chain
+-- verification checks the CRL signature.
 --
 -- Setup counts the entries and tries one load. Every load must succeed.
 -- --size picks the CRL by entry count. --count overrides DEFAULT_COUNT

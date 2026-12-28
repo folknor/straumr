@@ -46,7 +46,8 @@ use crate::x509::{CertificateRevocationList, KeyUsage, KeyUsageBit};
 /// indexed. The store is not capped: the configured CRLs come from the
 /// application, and a peer can add at most one stapled CRL to a connection
 /// (the leaf's CRL extension, bounded by the TLS extension length field
-/// and handshake message limit), if the client asked for one. CRL signature checks share the path
+/// and handshake message limit), if the client asked for one, which is never added to a store.
+/// CRL signature checks share the path
 /// verification budget. Identical DER counts once, including staples.
 /// Use [`Self::retain`] to retire old lists when refreshing coverage.
 #[derive(Clone, Default)]
@@ -61,45 +62,104 @@ struct StoredCrl {
     crl: CertificateRevocationList,
     /// The [`name_key`] of its issuer.
     issuer: Vec<u8>,
-    /// A server sent it.
-    stapled: bool,
-}
-
-/// An entry of the one store that a search uses.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct CrlId {
-    /// Those of the configuration come first, so this is their place in it too.
-    index: usize,
-    stapled: bool,
-}
-
-impl CrlId {
-    /// As the diagnostics name it.
-    pub(super) fn told(self) -> TlsCrl {
-        if self.stapled {
-            TlsCrl::Stapled
-        } else {
-            TlsCrl::Configured(self.index)
-        }
-    }
 }
 
 impl StoredCrl {
-    fn new(crl: CertificateRevocationList, stapled: bool) -> Self {
+    fn new(crl: CertificateRevocationList) -> Self {
         let issuer = name_key(crl.issuer().to_der());
-        Self {
-            crl,
-            issuer,
-            stapled,
-        }
+        Self { crl, issuer }
     }
 }
 
-type IndexedCrl<'a> = (CrlId, &'a CertificateRevocationList);
+/// The one CRL that a server stapled. This is what admits a staple: every
+/// judgement of one goes through here, and so does a server's configuration
+/// before it sends one.
+pub(crate) struct StapledCrl(StoredCrl);
+
+impl StapledCrl {
+    /// It has to be a CRL that [`CrlStore::add_der`] takes.
+    pub(crate) fn from_der(der: &[u8]) -> Result<Self, StoreError> {
+        let crl = CertificateRevocationList::from_der(der.to_vec()).map_err(StoreError::Crl)?;
+        Ok(Self(StoredCrl::new(crl)))
+    }
+
+    /// Whether it has a `nextUpdate`, without which it vouches for nothing.
+    pub(crate) fn is_dated(&self) -> bool {
+        self.0.crl.next_update().is_some()
+    }
+}
+
+/// The lists that one search goes by: those of the application, and beside them the one that
+/// the server stapled. They are not put into one store, since that would copy all of the
+/// application's for each connection with a staple.
+#[derive(Clone, Copy)]
+pub(super) struct Lists<'a> {
+    configured: &'a CrlStore,
+    /// Never one that is configured too.
+    stapled: Option<&'a StoredCrl>,
+}
+
+/// With each list, how the diagnostics name it, which is also what tells it from the others.
+type NamedCrl<'a> = (TlsCrl, &'a CertificateRevocationList);
 
 pub(super) enum Coverage<I> {
     NotRequested,
     Lists(I),
+}
+
+impl<'a> Lists<'a> {
+    pub(super) fn of(configured: &'a CrlStore) -> Self {
+        Self {
+            configured,
+            stapled: None,
+        }
+    }
+
+    /// The same with what the server stapled. Identical DER counts once, as a configured list.
+    pub(super) fn with_stapled(self, stapled: Option<&'a StapledCrl>) -> Self {
+        let stapled = stapled.map(|StapledCrl(stored)| stored);
+        Self {
+            stapled: stapled.filter(|stored| !self.configured.has(stored)),
+            ..self
+        }
+    }
+
+    /// The lists that name this issuer, the application's first. Only complete CRLs
+    /// are among them (the parser rejects
+    /// delta and issuingDistributionPoint CRLs). A matching issuer name
+    /// therefore requests coverage for every certificate it signed, however
+    /// either side spells it. A namesake's list counts for nothing, since the
+    /// key of the issuer has to have signed it. If
+    /// keyUsage forbids cRLSign the requested status is undetermined.
+    pub(super) fn coverage(
+        self,
+        name_der: &[u8],
+        usage: KeyUsage,
+    ) -> Result<Coverage<impl Iterator<Item = NamedCrl<'a>> + use<'a>>, CertificateReason> {
+        let Self {
+            configured,
+            stapled,
+        } = self;
+        // Mostly there are none, and then no name needs preparing.
+        if configured.is_empty() && stapled.is_none() {
+            return Ok(Coverage::NotRequested);
+        }
+        let issuer = name_key(name_der);
+        let own = configured.by_issuer.get(&issuer);
+        let stapled = stapled.filter(|stored| stored.issuer == issuer);
+        if own.is_none() && stapled.is_none() {
+            return Ok(Coverage::NotRequested);
+        }
+        if !usage.permits(KeyUsageBit::CrlSign) {
+            return Err(CertificateReason::MissingKeyUsage(KeyUsageBit::CrlSign));
+        }
+        let own = own
+            .into_iter()
+            .flatten()
+            .map(|&index| (TlsCrl::Configured(index), &configured.crls[index].crl));
+        let stapled = stapled.map(|stored| (TlsCrl::Stapled, &stored.crl));
+        Ok(Coverage::Lists(own.chain(stapled)))
+    }
 }
 
 impl CrlStore {
@@ -122,20 +182,13 @@ impl CrlStore {
         Ok(())
     }
 
-    /// The store of the one CRL a server stapled. This is what admits a
-    /// staple: every judgement of one goes through here, and so does a
-    /// server's configuration before it sends one.
-    pub(crate) fn from_staple(der: &[u8]) -> Result<Self, StoreError> {
-        let crl = CertificateRevocationList::from_der(der.to_vec()).map_err(StoreError::Crl)?;
-        let mut store = Self::new();
-        store.push(StoredCrl::new(crl, true));
-        Ok(store)
-    }
-
     /// Adds a CRL already parsed, which has been through all the checks of
     /// [`add_der`](Self::add_der).
     pub fn add(&mut self, crl: CertificateRevocationList) {
-        self.push(StoredCrl::new(crl, false));
+        let stored = StoredCrl::new(crl);
+        if !self.has(&stored) {
+            self.push(stored);
+        }
     }
 
     /// The CRLs in the order in which they were added, without those that were there before.
@@ -154,6 +207,7 @@ impl CrlStore {
     pub fn retain(&mut self, mut keep: impl FnMut(&CertificateRevocationList) -> bool) {
         let mut retained = Self::new();
         for stored in self.crls.iter() {
+            // No two of them are the same.
             if keep(&stored.crl) {
                 retained.push(stored.clone());
             }
@@ -161,14 +215,20 @@ impl CrlStore {
         *self = retained;
     }
 
+    /// Whether the same DER is there. This goes through the lists of the issuer, and there is no
+    /// index by a digest on purpose. A digest reads all of every list that is added, and a
+    /// comparison mostly ends at the length or at the first bytes that differ. An index
+    /// would only pay with very many lists of one issuer, and those are a burden to every
+    /// verification, which goes through them for each certificate of that issuer.
+    fn has(&self, stored: &StoredCrl) -> bool {
+        let same_issuer = self.by_issuer.get(&stored.issuer).into_iter().flatten();
+        same_issuer
+            .map(|&index| &self.crls[index].crl)
+            .any(|crl| crl.to_der() == stored.crl.to_der())
+    }
+
+    /// Adds one that is not there.
     fn push(&mut self, stored: StoredCrl) {
-        if let Some(indices) = self.by_issuer.get(&stored.issuer)
-            && indices
-                .iter()
-                .any(|&i| self.crls[i].crl.to_der() == stored.crl.to_der())
-        {
-            return;
-        }
         Arc::make_mut(&mut self.by_issuer)
             .entry(stored.issuer.clone())
             .or_default()
@@ -182,13 +242,6 @@ impl CrlStore {
         Ok(())
     }
 
-    /// Whether every CRL has a `nextUpdate`, without which it vouches for
-    /// nothing.
-    pub(crate) fn is_dated(&self) -> bool {
-        let dated = |stored: &StoredCrl| stored.crl.next_update().is_some();
-        self.crls.iter().all(dated)
-    }
-
     /// The number of CRLs held.
     pub fn len(&self) -> usize {
         self.crls.len()
@@ -197,53 +250,6 @@ impl CrlStore {
     /// Whether the store is empty.
     pub fn is_empty(&self) -> bool {
         self.crls.is_empty()
-    }
-
-    /// Only complete CRLs can enter the store (the parser rejects
-    /// delta and issuingDistributionPoint CRLs). A matching issuer name
-    /// therefore requests coverage for every certificate it signed, however
-    /// either side spells it. A namesake's list counts for nothing, since the
-    /// key of the issuer has to have signed it. If
-    /// keyUsage forbids cRLSign the requested status is undetermined.
-    pub(super) fn coverage(
-        &self,
-        name_der: &[u8],
-        usage: KeyUsage,
-    ) -> Result<Coverage<impl Iterator<Item = IndexedCrl<'_>>>, CertificateReason> {
-        // Most stores are empty, and then no name needs preparing.
-        if self.is_empty() {
-            return Ok(Coverage::NotRequested);
-        }
-        let Some(indices) = self.by_issuer.get(&name_key(name_der)) else {
-            return Ok(Coverage::NotRequested);
-        };
-        if !usage.permits(KeyUsageBit::CrlSign) {
-            return Err(CertificateReason::MissingKeyUsage(KeyUsageBit::CrlSign));
-        }
-        Ok(Coverage::Lists(indices.iter().map(|&index| {
-            let StoredCrl { crl, stapled, .. } = &self.crls[index];
-            let stapled = *stapled;
-            (CrlId { index, stapled }, crl)
-        })))
-    }
-
-    /// Builds a new store containing every CRL from `self` followed by every
-    /// CRL from `other`. Used to unite the connection-config CRLs with
-    /// per-connection stapled CRLs at verify time.
-    pub(crate) fn merged_with(&self, other: &CrlStore) -> CrlStore {
-        // The common cases share rather than copy: no stapled CRLs, or no
-        // configured ones.
-        if other.crls.is_empty() {
-            return self.clone();
-        }
-        if self.crls.is_empty() {
-            return other.clone();
-        }
-        let mut merged = self.clone();
-        for stored in other.crls.iter() {
-            merged.push(stored.clone());
-        }
-        merged
     }
 }
 
@@ -274,13 +280,16 @@ mod tests {
         store.add_der(crl.to_der().to_vec()).unwrap();
         store.add(crl.clone());
         assert_eq!(store.len(), 1);
-        let mut merged = store.merged_with(&store);
-        assert_eq!(merged.len(), 1);
-        merged.retain(|_| false);
-        assert!(merged.is_empty());
+        let mut emptied = store.clone();
+        emptied.retain(|_| false);
+        assert!(emptied.is_empty());
+        assert_eq!(store.len(), 1);
 
         let dn_der = dn.to_der();
-        let Coverage::Lists(lists) = store.coverage(&dn_der, KeyUsage::Absent).unwrap() else {
+        let Coverage::Lists(lists) = Lists::of(&store)
+            .coverage(&dn_der, KeyUsage::Absent)
+            .unwrap()
+        else {
             panic!("missing issuer coverage");
         };
         let found: Vec<_> = lists.collect();
@@ -295,15 +304,70 @@ mod tests {
 
         let forbidden = KeyUsage::Present(crate::x509::KeyUsageBits::KEY_CERT_SIGN);
         assert!(matches!(
-            store.coverage(&dn_der, forbidden),
+            Lists::of(&store).coverage(&dn_der, forbidden),
             Err(CertificateReason::MissingKeyUsage(KeyUsageBit::CrlSign))
         ));
         // A usage restriction is irrelevant without a matching list.
         let other = DistinguishedName::common_name("nope").to_der();
         assert!(matches!(
-            store.coverage(&other, forbidden),
+            Lists::of(&store).coverage(&other, forbidden),
             Ok(Coverage::NotRequested)
         ));
+    }
+
+    /// A staple counts beside the configured lists and after them, for its own issuer alone,
+    /// and not at all if it is one of them.
+    #[test]
+    fn a_staple_counts_beside_the_configured_lists() {
+        let key = crate::test_util::rsa_test_key_a();
+        let list = |issuer: &DistinguishedName, year| {
+            let (from, to) = (
+                Time::utc(2026, 1, 1, 0, 0, 0),
+                Time::utc(year, 1, 1, 0, 0, 0),
+            );
+            let list = CrlBuilder::new(issuer, from, to).unwrap();
+            list.sign(&CertSigner::Rsa(&key)).unwrap()
+        };
+        let [ours, other] = ["ours", "other"].map(DistinguishedName::common_name);
+        let configured = |lists: &[&CertificateRevocationList]| {
+            let mut store = CrlStore::new();
+            for &list in lists {
+                store.add(list.clone());
+            }
+            store
+        };
+        let (first, second, third) = (list(&ours, 2090), list(&ours, 2091), list(&other, 2092));
+        let (own, stapled) = (TlsCrl::Configured, TlsCrl::Stapled);
+        for (lists, staple, expected) in [
+            (&[][..], &first, &[(stapled, &first)][..]),
+            (&[&third], &first, &[(stapled, &first)]),
+            (
+                &[&third, &first],
+                &second,
+                &[(own(1), &first), (stapled, &second)],
+            ),
+            (
+                &[&first, &second],
+                &second,
+                &[(own(0), &first), (own(1), &second)],
+            ),
+            (&[&first], &third, &[(own(0), &first)]),
+            (&[], &third, &[]),
+            (&[&third], &third, &[]),
+        ] {
+            let store = configured(lists);
+            let staple = StapledCrl::from_der(staple.to_der()).unwrap();
+            let lists = Lists::of(&store).with_stapled(Some(&staple));
+            let found = match lists.coverage(&ours.to_der(), KeyUsage::Absent).unwrap() {
+                Coverage::NotRequested => Vec::new(),
+                Coverage::Lists(found) => found.collect(),
+            };
+            assert!(found == expected, "{found:?}");
+            // Whoever may not sign lists is at fault only if there is one.
+            let forbidden = KeyUsage::Present(crate::x509::KeyUsageBits::KEY_CERT_SIGN);
+            let refused = lists.coverage(&ours.to_der(), forbidden).is_err();
+            assert_eq!(refused, !expected.is_empty());
+        }
     }
 
     /// A list is found under every spelling of its issuer's name, and under no
@@ -335,7 +399,7 @@ mod tests {
             ];
             let rdn = encode_tlv(tag::SET, &encode_sequence(&attribute.concat()));
             let name = encode_sequence(&rdn);
-            let found = store.coverage(&name, KeyUsage::Absent).unwrap();
+            let found = Lists::of(&store).coverage(&name, KeyUsage::Absent).unwrap();
             assert_eq!(matches!(found, Coverage::Lists(_)), known, "{cn:?}");
         }
     }
