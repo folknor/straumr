@@ -63,7 +63,8 @@ pub struct Limits {
     pub parts: usize,
     pub header: usize,
     pub part: u64,
-    /// Entire encoded form, including headers and boundaries.
+    /// Entire encoded form, including headers and boundaries. What is within it is read as if it
+    /// were all, so parts come out and mistakes are found before this limit is told.
     pub total: u64,
 }
 impl Default for Limits {
@@ -503,9 +504,11 @@ impl Multipart {
             self.buf.copy_within(self.held.clone(), 0);
             self.held = 0..self.held.len();
         }
-        // One past the limit tells more from the end. Reading on would
-        // make it a matter of luck how much of the body is left.
-        let most = self.limits.total.saturating_add(1).min(FORM_READ as u64);
+        // Up to the limit first, so that all within it is looked at before anybody hears that there
+        // is more. Otherwise the way the body is cut would decide what is wrong with it. Then one
+        // more byte tells more from the end. Reading on would make it a matter of luck how much of
+        // the body is left.
+        let most = self.limits.total.clamp(1, FORM_READ as u64);
         let end = self.held.end + usize::try_from(most).unwrap_or(FORM_READ);
         if self.buf.len() < end {
             self.buf.resize(end, 0);

@@ -598,5 +598,10 @@ pub fn seeds() -> Vec<Seed> {
             seed(&[(0, 7), (6, 21)], &long),
             &["HTTP/2 conversation", "late credit"],
         ),
+        Seed::new(
+            "streams of pieces that are ready",
+            seed(&[(0, 3), (1, 1 + 3 * 63), (4, 255)], &streams),
+            &["HTTP/2 conversation", "late credit"],
+        ),
     ]
 }

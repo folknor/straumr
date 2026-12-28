@@ -13,6 +13,15 @@
 //! Each input is run three times: whole, cut as the setup says, and cut with an end that it also
 //! chooses, where reads, writes and a stop fail together or apart. The connection is only
 //! polled when it was woken, so a lost wake is a hang, and a hang is found at once.
+//!
+//! Three things are out of reach here, whatever the input, and are for the tests of the crate:
+//!
+//! - A connection that loses its place to another peer, and the tasks that a listener gives the
+//!   requests of HTTP/2. A connection that somebody drives by itself has a place that nobody waits
+//!   for, and no such tasks. Behind a listener they depend on real sockets and on the scheduler, so
+//!   that an input would not decide what happens.
+//! - What the connection of HTTP/2 makes of an operation that was interrupted. The wire interrupts
+//!   them, but the driver of Tokio makes such a call again by itself and passes none on.
 
 mod h1;
 mod h2;
@@ -40,8 +49,8 @@ use straumr_fuzz_engine::{
 };
 use straumr_http_core::{H2_PREFACE, grammar::is_protocol};
 use straumr_server::{
-    BodyLimit, EventSink, FailureCause, FinalStatus, HeadErrors, ListenerEvent, Method, Response,
-    StopSource,
+    BodyLimit, Cancelled, EventSink, FailureCause, FinalStatus, HeadErrors, ListenerEvent, Method,
+    Response, StopSource,
     web::{
         App, Body, Config, ContextInfo, Http2, OnDisconnect, Reply, Request, Trailers,
         runtime::serve_connection,
@@ -64,6 +73,8 @@ const HELD_OFF: usize = 20_000;
 /// Neither is one that the server or the application makes itself, or takes for a departure.
 const READ_FAILS: io::ErrorKind = io::ErrorKind::HostUnreachable;
 const WRITE_FAILS: io::ErrorKind = io::ErrorKind::StorageFull;
+
+const OVER: FailureCause = FailureCause::Cancelled(Cancelled::ConnectionDeadline);
 
 const SETUP: usize = 20;
 
@@ -93,6 +104,19 @@ impl Setup {
             2 if !self.talks() => OnDisconnect::EndReply,
             3 if !self.talks() => OnDisconnect::EndRequest,
             _ => OnDisconnect::Ignore,
+        }
+    }
+    /// Before which pieces of a body the application has nothing to wait for, by bits that go round.
+    /// Not every pattern of the highest three can be had.
+    fn ready(&self) -> u8 {
+        self.0[1] / 3
+    }
+    /// How long the connection may go on in the last run.
+    fn time(&self) -> Duration {
+        match self.0[2] / 8 {
+            0 => Duration::MAX,
+            n @ 1..16 => Duration::from_millis(125) * u32::from(n),
+            n => SECOND * 5 * u32::from(n - 15),
         }
     }
     fn answers(&self) -> &[u8] {
@@ -204,6 +228,7 @@ impl Setup {
         if self.0[6] & 1 == 1 {
             script.stop = Some(ms(self.0[6] - 1));
         }
+        script.time = self.time();
         script
     }
 }
@@ -215,6 +240,8 @@ struct Script {
     /// What the output fails with from then on.
     arm: Option<(Duration, Break)>,
     stop: Option<Duration>,
+    /// All that the connection may take.
+    time: Duration,
 }
 impl Script {
     fn of(wire: Wire) -> Self {
@@ -223,6 +250,7 @@ impl Script {
             zero: false,
             arm: None,
             stop: None,
+            time: Duration::MAX,
         }
     }
 }
@@ -371,15 +399,18 @@ fn locked(log: &Log) -> MutexGuard<'_, Vec<Entry>> {
     log.lock().expect("nobody panicked")
 }
 
-/// Pieces of a body, with a wait before every other one.
+/// Pieces of a body, with a wait before each one and before the end, but for those that are
+/// `ready` right behind the one before.
 struct Pieces {
     parts: VecDeque<io::Result<Vec<u8>>>,
+    ready: u8,
     waited: bool,
 }
 impl Pieces {
-    fn of(parts: impl IntoIterator<Item = io::Result<Vec<u8>>>) -> Self {
+    fn of(parts: impl IntoIterator<Item = io::Result<Vec<u8>>>, ready: u8) -> Self {
         Self {
             parts: parts.into_iter().collect(),
+            ready,
             waited: false,
         }
     }
@@ -387,11 +418,13 @@ impl Pieces {
 impl Stream for Pieces {
     type Item = io::Result<Vec<u8>>;
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.waited = !self.waited;
-        if self.waited {
+        if self.ready & 1 == 0 && !self.waited {
+            self.waited = true;
             cx.waker().wake_by_ref();
             return Poll::Pending;
         }
+        self.waited = false;
+        self.ready = self.ready.rotate_right(1);
         Poll::Ready(self.parts.pop_front())
     }
 }
@@ -430,6 +463,7 @@ struct Own {
     log: Log,
     delivered: Arc<AtomicUsize>,
     number: usize,
+    ready: u8,
 }
 impl Own {
     fn intend(&self, change: impl FnOnce(&mut Entry)) {
@@ -473,14 +507,14 @@ async fn handle(req: Request, own: Own) -> io::Result<Reply> {
                 entry.trailers = true;
             });
             let parts = ["one", "two", "three"].map(|part| Ok(part.as_bytes().to_vec()));
-            Reply::chunks(ok(), None, Pieces::of(parts))
+            Reply::chunks(ok(), None, Pieces::of(parts, own.ready))
                 .trailers(async { Ok(Trailers::new().field("x-t", "1")) })
         }
         b'e' => {
             let long = long();
             own.intend(|entry| entry.body.clone_from(&long));
             let parts: Vec<_> = long.chunks(9000).map(|part| Ok(part.to_vec())).collect();
-            Reply::chunks(ok(), Some(LONG as u64), Pieces::of(parts))
+            Reply::chunks(ok(), Some(LONG as u64), Pieces::of(parts, own.ready))
         }
         b'f' => {
             let end = clock.now() + SECOND;
@@ -503,7 +537,7 @@ async fn handle(req: Request, own: Own) -> io::Result<Reply> {
             });
             let parts = [Ok(b"half".to_vec()), Err(io::Error::other("the source"))];
             let length = (letter == b'l').then_some(4);
-            Reply::chunks(ok(), length, Pieces::of(parts))
+            Reply::chunks(ok(), length, Pieces::of(parts, own.ready))
         }
         b'k' => {
             own.intend(|entry| entry.echo = true);
@@ -524,7 +558,7 @@ fn upgrade(req: &Request) -> Option<String> {
     Some(String::from_utf8(protocol.to_vec()).expect("a token"))
 }
 
-fn app(log: &Log, delivered: &Arc<AtomicUsize>, stop: &StopSource) -> App {
+fn app(log: &Log, delivered: &Arc<AtomicUsize>, stop: &StopSource, ready: u8) -> App {
     let mut app = App::default();
     let (records, seen, token) = (Arc::clone(log), Arc::clone(delivered), stop.token());
     app.layer(move |mut req: Request, next| {
@@ -579,6 +613,7 @@ fn app(log: &Log, delivered: &Arc<AtomicUsize>, stop: &StopSource) -> App {
                     log: Arc::clone(&log),
                     delivered: Arc::clone(&delivered),
                     number: *req.values.get().expect("the layer has numbered it"),
+                    ready,
                 };
                 handle(req, own)
             });
@@ -700,7 +735,8 @@ impl AsyncWrite for Link {
     }
 }
 
-struct Woken(AtomicBool);
+#[derive(Default)]
+pub struct Woken(pub AtomicBool);
 impl Wake for Woken {
     fn wake(self: Arc<Self>) {
         self.0.store(true, Ordering::Relaxed);
@@ -714,13 +750,15 @@ fn run(setup: &Setup, script: Script, peer: &mut dyn Peer) -> Outcome {
         zero,
         mut arm,
         stop: mut stop_at,
+        time,
     } = script;
     let clock = HandClock::dated(Duration::from_secs(1_800_000_000));
-    let config = setup.config(&clock);
+    let mut config = setup.config(&clock);
+    config.transport.connection_timeout = time;
     let stop = StopSource::new();
     let delivered = Arc::<AtomicUsize>::default();
     let log = Log::default();
-    let app = app(&log, &delivered, &stop);
+    let app = app(&log, &delivered, &stop, setup.ready());
     let start = clock.time();
     let line = Rc::new(RefCell::new(Line {
         wire,
@@ -821,6 +859,14 @@ fn run(setup: &Setup, script: Script, peer: &mut dyn Peer) -> Outcome {
             wakers.into_iter().flatten().for_each(Waker::wake);
         }
     };
+    let took = clock.time() - start;
+    assert!(took <= time, "{took:?} is more than {time:?}");
+    if served
+        .as_ref()
+        .is_err_and(|ended| matches!(ended.cause, OVER))
+    {
+        assert_eq!(took, time, "its time was not up");
+    }
     let result = match served {
         Ok(None) => Ok(None),
         Ok(Some((up, state))) => {
@@ -895,6 +941,12 @@ impl Outcome {
         }
         if self.log.iter().any(|entry| entry.failed) {
             marks.reached("failed upload");
+        }
+        if matches!(self.result, Err((OVER, _))) {
+            marks.reached("out of time");
+        }
+        if !self.input.starts_with(H2_PREFACE) && h1::joined(&self.output, &self.log) {
+            marks.reached("joined pieces");
         }
     }
 }

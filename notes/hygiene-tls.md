@@ -66,14 +66,18 @@ so its `finish` can check the signature, which `PreparedCertificate::finish` can
 
 Bench: N/A
 
-## TLS-125 - `CrlStore` cannot add every list of a PEM text
+## TLS-125 - `CrlStore` cannot add every list of a PEM text, and the guide leaves out two reasons for refusing one
 
 *Paths relative to `crates/straumr-tls/src/tls/pki/`.*
 
 `RootCertStore::add_all_pem` adds every certificate of a text and reports what it left out. `CrlStore` in `crls.rs` has
 `add_pem`, which reads one CRL, so a caller with a bundle of lists has to split it.
 
-Move: `CrlStore::add_all_pem`, with a report like that of the roots.
+`docs/tls-trust.md` ("Accepted CRLs") lists what in the structure of a CRL gets it refused. Two rules of
+`CertificateRevocationList::from_der` are not in it: a serial number that is listed twice, and a `nextUpdate` before
+`thisUpdate`. The rustdoc has both.
+
+Move: `CrlStore::add_all_pem`, with a report like that of the roots, and the two rules in the guide.
 
 Bench: N/A
 
@@ -101,3 +105,25 @@ a change of the engine or of `Connection::feed`.
 Move: say it at the constructors, or make that change.
 
 Bench: N/A
+
+## TLS-133 - A configuration has its private key twice, and a server's connections keep a key that was replaced
+
+*Paths relative to `crates/straumr-tls/src/tls/`. From reading, not measured. A cost and no fault.*
+
+`EngineIdentity::new` in `opts.rs` clones the `SigningKey` of the `Identity`, so each built configuration, of a client or
+a server, holds an RSA or ECDSA key twice for as long as it lives. ML-DSA keys are shared. `ServerEngines::new` in
+`connection/translate.rs` copies the OCSP response and the CRL that the `ServerIdentity` has already.
+
+`Server13` and `Server12` (`conn/server.rs`, `conn/server12.rs`) hold an `Arc` of the engine's configuration, and the
+`Engine` keeps them after the handshake, when no signature is made any more. So after `Acceptor::set_identity` of
+straumr-server the old key stays in memory until the last connection from before has ended. That happens at every
+renewal with a new key, and can be days with WebSockets. It is one key for all these connections, not one for each.
+
+Move: decide on both together, since they are about how long a key lives and how often it is there.
+
+- An `Arc<SigningKey>` in both places leaves one key. All clones of an `Identity` then share one RSA blinding cache, also
+  a client and a server, or two acceptors. One that is busy costs a fresh blinder and the event `RsaBlindingCacheBusy`.
+- To let go of the identity when the handshake is complete, the connection must not drop the caller's signer or verifier
+  inside the step that completes it. That is why the configuration is kept whole today.
+
+Bench: PARTLY - `brokkr bench --rounds 3 --versus threads signature --key rsa2048 --threads 1,2,4,8`, kv.busy_per_op, for what sharing a cache costs. How long a key stays in memory is in no bench.

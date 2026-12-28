@@ -236,6 +236,15 @@ fn multipart_limits() {
         let error = parse(sample, l).unwrap_err();
         assert!(matches!(error, straumr_server::BodyError::TooLarge));
     }
+    // What is within the limit is looked at first, however much comes in one read.
+    let within = |data: &str, total| parse(data, Limits { total, ..limits });
+    let error = within("--abX and a lot more", 7).unwrap_err();
+    assert!(matches!(error, straumr_server::BodyError::Content(_)));
+    assert_eq!(within("--abc--\r\n", 9).unwrap(), b"");
+    for total in [0, 8] {
+        let error = within("--abc--\r\n", total).unwrap_err();
+        assert!(matches!(error, straumr_server::BodyError::TooLarge));
+    }
     for data in [
         // Behind a later boundary white space is no more content than behind
         // the first.

@@ -26,7 +26,7 @@ says how they measure), with calibration figures from this host noted:
 
 | Finding | Benches | First reading |
 |---|---|---|
-| PERF-001 | `tls-bulk`, `chacha20poly1305`, `tls-handshake`, `digest`, `mlkem`, `signature` | what is left needs a real Sandy Bridge; measure with `--build x86-64` elsewhere, see the entry |
+| PERF-001 | `tls-bulk`, `chacha20poly1305`, `tls-handshake`, `digest`, `mlkem`, `signature`, `key-agreement` | what is left needs a real Sandy Bridge; measure with `--build x86-64` elsewhere, see the entry |
 | PERF-182 | `server-connect`, `server-reply` | the blocking server about 8% slower for each new connection, 3% for each reply |
 | PERF-185 | `server-reply` | 14.8 KB allocated for each HTTP/2 request on Tokio |
 
@@ -102,6 +102,13 @@ kernels need AVX2 or AVX-512, so a Sandy Bridge runs it scalar. The hunter named
 that, and nobody has decided whether a kernel for SSE or AVX is worth it. `mlkem`,
 `digest` and, with an ML-DSA key, `signature` measure it.
 
+Nor has the **portable X25519 ladder** been looked at for speed (`ladder` in `ec/x25519.rs` of straumr-crypto), which every
+CPU without AVX-512 IFMA runs, so a Sandy Bridge too. Under the sandybridge mask on bygg, one exchange of
+`key-agreement --group x25519` takes about 142,000 cycles and 650,000 instructions; that includes making the public key
+and two inversions. By a count in one build that nobody checked, about a third of the instructions in the loop have an
+operand on the stack. The order of the field operations and of the partial products may keep more in registers. What
+that would give is not known.
+
 A server could also follow a client that lists ChaCha20 first, as OpenSSL's
 `SSL_OP_PRIORITIZE_CHACHA` does, which spares a phone without AES instructions.
 `ServerPolicy::follow_client_cipher_order` does that already, but follows the
@@ -110,7 +117,7 @@ whole order of every client. A mode for ChaCha20 alone does not exist.
 Sandy Bridge figures here come from masked runs on a newer host; crossover
 and throughput claims still want a run on the real machine.
 
-Bench: PARTLY - the runs named above; for Keccak `brokkr bench mlkem --op keygen,encapsulate,decapsulate`, `brokkr bench digest --algo sha3-256,shake128` and `brokkr bench signature --key mldsa65`, for the AEAD in records `brokkr bench tls-bulk --suite tls13-chacha20 --build x86-64 --record-bytes 1024,16384`, wall, and for Poly1305 by itself `brokkr bench chacha20poly1305 --part poly1305 --build x86-64 --message 1024,16384`, kv.ns_per_byte (cycles per block are 16 times that, times the clock in GHz). Missed: everything that needs a real Sandy Bridge.
+Bench: PARTLY - the runs named above; for Keccak `brokkr bench mlkem --op keygen,encapsulate,decapsulate`, `brokkr bench digest --algo sha3-256,shake128` and `brokkr bench signature --key mldsa65`, for the AEAD in records `brokkr bench tls-bulk --suite tls13-chacha20 --build x86-64 --record-bytes 1024,16384`, wall, and for Poly1305 by itself `brokkr bench chacha20poly1305 --part poly1305 --build x86-64 --message 1024,16384`, kv.ns_per_byte (cycles per block are 16 times that, times the clock in GHz), and for the X25519 ladder `brokkr bench key-agreement --group x25519 --mask sandybridge`, kv.us_per_op. Missed: everything that needs a real Sandy Bridge.
 
 ## PERF-182 - The blocking web server spends about 10% more CPU on a connection with one request than at d38be541
 

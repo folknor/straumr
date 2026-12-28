@@ -665,5 +665,10 @@ pub fn seeds() -> Vec<Seed> {
             seed(stuck, &[get(1, b'm')]),
             &["HTTP/2", "read before write"],
         ),
+        Seed::new(
+            "HTTP/2: a handler that takes longer than the connection may",
+            seed(&[(1, 2), (2, 8 * 4)], &[get(1, b'f')]),
+            &["HTTP/2", "out of time"],
+        ),
     ]
 }

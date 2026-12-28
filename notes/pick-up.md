@@ -52,10 +52,14 @@ have been reviewed, and 60abfb9, the one reader of certificates, CRLs and OCSP r
   - `client_hello`, and `x509`, `path`, `csr` and `crl` for the model of a certificate, for 48d2e763 (how roots and
     revocation lists are held) and for 0dd83ef2 (the reader of extensions and dates), with `der`, `ocsp` and `http_date`;
   - `http1_server` and `reference_diff` for 0de45465 (the parser's buffer);
-  - `server_connection` for 0de45465 (uploads) and 8258ffcd (joined pieces, turns of the streams, the input buffer);
+  - `server_connection` for 0de45465 (uploads) and 8258ffcd (joined pieces, turns of the streams, the input buffer), and since
+    the target itself now joins pieces and lets the time of the connection run out;
+  - `form`, which is new and has never had a run: `python3 run_all.py 10 form` in `devtools/fuzz` runs it alone;
   - `hpack`, `h2_client` and `h2_server` for 47747698 (Huffman strings, the adaptive window) and 8258ffcd (heads of responses);
   - `http_pump` in `devtools/fuzz-ws` for dc496be6 (the session of a connection that is used again);
-  - `tls_stream`, `tls13_client`, `tls13_server`, `tls12_client` and `tls12_server` for e92c9d43 (record buffers);
+  - `tls_stream`, `tls13_client`, `tls13_server`, `tls12_client` and `tls12_server` for e92c9d43 (record buffers) and
+    fad2fa89 (the ALPN list of a server goes with its handshake);
+  - `crl` for b54374c1 too (how the serial numbers are sorted);
   - `private_keys` for aa65e6f2 (RSA keys).
 
   `reference/fuzzes.md` says what ran and when, and `AGENTS.md` that agents do not start such runs by themselves.
@@ -63,12 +67,19 @@ have been reviewed, and 60abfb9, the one reader of certificates, CRLs and OCSP r
   of that work read the arithmetic and declined to judge leakage and faults, so this is the check that is missing. It needs
   a release build and Valgrind: `RUSTFLAGS=-Ctarget-cpu=x86-64 brokkr test --release --sweep all -p straumr-crypto memcheck`,
   as `reference/releasing.md` asks before a release.
+- Nothing has run against OpenSSH 10.7. What a6c69218 says of it is from its source, and it was tested with 10.6p2. On the first
+  machine that has 10.7 (`ssh -V`), on Linux, run `brokkr test --debug -p straumr-sftp FILTER` with these filters. Each looks
+  for itself at what is installed, and passes on an older version without having shown it:
+  - `a_port_without_a_host_key_goes_by_the_bare_host`: a key that is `@revoked` for the bare host is refused on every port;
+  - `files_without_a_meaningful_size_can_be_read`: `sftp-server` opens `/proc` only with `-O allow-procfs`.
+
+  No test makes a real `ssh` write a log line of over 1,024 bytes, as 10.7 can by escaping. Only made-up text was read. Run the
+  other tests of the crate there too: `sshd` has new rules for locked and expired accounts. Do not compare runs of the
+  `sftp-*` benches over `sftp-server` across the upgrade.
 
 ## The queue
 
 Not scouted, and picked as the next one worth it: TOOL-046.
-
-A small one that can go along with anything near it: TOOL-048.
 
 The other entries of `notes/` have not been scouted. All were compared with the code when the work stopped. Some can only be
 settled on a Mac, on Windows or on a real Sandy Bridge and say so. CRY-047 and TLS-035 in `todo.md` are there to stay. The open

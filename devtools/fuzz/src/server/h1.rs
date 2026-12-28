@@ -60,15 +60,33 @@ fn asked(input: &[u8]) -> Vec<Asked> {
 
 /// The answers in the output, each read as that to the request in its place.
 pub fn answers(output: &[u8], log: &[Entry]) -> Vec<Got> {
+    let all = framed(output, log).into_iter();
+    all.map(|(got, _)| got).collect()
+}
+
+/// Whether the three pieces of an answer came in one chunk.
+pub fn joined(output: &[u8], log: &[Entry]) -> bool {
+    const CHUNK: &[u8] = b"\r\nb\r\nonetwothree\r\n";
+    framed(output, log)
+        .iter()
+        .zip(log)
+        .any(|((_, bytes), entry)| {
+            entry.letter == b'd' && bytes.windows(CHUNK.len()).any(|part| part == CHUNK)
+        })
+}
+
+/// Each answer, and its bytes.
+fn framed<'a>(output: &'a [u8], log: &[Entry]) -> Vec<(Got, &'a [u8])> {
     let mut all = Vec::new();
     let mut rest = output;
     while !rest.is_empty() {
         let (got, len) = answer(rest, log.get(all.len()));
-        rest = &rest[len..];
+        let (bytes, behind) = rest.split_at(len);
+        rest = behind;
         let whole = got.complete;
         // Without a final head there is no answer yet.
         if got.status != 0 {
-            all.push(got);
+            all.push((got, bytes));
         }
         if !whole {
             break;
@@ -235,6 +253,8 @@ pub fn seeds() -> Vec<Seed> {
     let switch = b"GET /x HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: y\r\n\r\n\
         GET /h HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: y\r\n\r\nwhat follows";
     let last = b"GET /d HTTP/1.0\r\n\r\n";
+    let pieces = b"GET /d HTTP/1.1\r\nHost: a\r\n\r\nGET /e HTTP/1.1\r\nHost: a\r\n\r\n\
+        GET /j HTTP/1.1\r\nHost: a\r\n\r\n";
     let malformed = b"GET /a HTTP/1.1\r\nHost: a\r\n\r\nGET /a HTTP/1.1\r\nHost : a\r\n\r\n";
     let short = b"POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\nabc";
     let long = b"GET /e HTTP/1.1\r\nHost: a\r\n\r\nGET /j HTTP/1.1\r\nHost: a\r\n\r\n";
@@ -284,6 +304,32 @@ pub fn seeds() -> Vec<Seed> {
             "HTTP/1.1: no room for a long answer, and a source that fails",
             seed(with(&[(1, 2), (2, 6), (3, 100), (4, 1)]), long),
             &["HTTP/1.1"],
+        ),
+        Seed::new(
+            "HTTP/1.1: pieces that are ready",
+            seed(with(&[(1, 2 + 3 * 0b11_1111)]), pieces),
+            &["HTTP/1.1", "joined pieces"],
+        ),
+        Seed::new(
+            "HTTP/1.1: pieces of which some are ready",
+            seed(with(&[(1, 2 + 3 * 0b110)]), pieces),
+            &["HTTP/1.1", "joined pieces"],
+        ),
+        Seed::new(
+            "HTTP/1.1: a source that fails behind a piece",
+            seed(
+                with(&[(1, 2 + 3 * 0b11_1111)]),
+                b"GET /l HTTP/1.1\r\nHost: a\r\n\r\n",
+            ),
+            &[],
+        ),
+        Seed::new(
+            "HTTP/1.1: a handler that takes longer than the connection may",
+            seed(
+                with(&[(1, 2), (2, 8 * 4)]),
+                b"GET /f HTTP/1.1\r\nHost: a\r\n\r\n",
+            ),
+            &["HTTP/1.1", "out of time"],
         ),
     ]
 }

@@ -46,18 +46,6 @@ does: the field and the group operations of P-256. ECDSA, ECDH and RSA signing h
 
 Bench: PARTLY - `brokkr bench signature --key ecdsa-p256 --op sign,verify,keygen` (kv.us_per_op) and `brokkr bench key-agreement --group p256` (wall): whole operations. A single field or group operation is not measured by itself.
 
-## TOOL-048 - `proxy-pac` does not show `load_us`
-
-*Paths relative to the repository.*
-
-The instrument in `devtools/bench/src/proxy/pac.rs` prints `load_us`, the time until a script can be
-asked, and `benches/proxy/proxy-pac.lua` fails when it is missing. But the list of fields that the bench
-puts out has only `first_load_us`, so the figure that its own comment explains is not in the result.
-
-Move: add `load_us` to the list.
-
-Bench: N/A
-
 ## TOOL-053 - What the fuzz targets of transports that fail do not reach
 
 *Paths relative to the repository.*
@@ -114,31 +102,6 @@ behind it. It does not reach:
 
 It accepts one difference by how the peer is cut: if something is wrong behind the last flight of the peer and comes in
 the same read, the handshake fails, and data between the two is not given.
-
-Bench: N/A
-
-## TOOL-062 - No fuzz target reads a multipart form, and what that of a connection of straumr-server does not reach
-
-*Paths relative to the repository.*
-
-`crates/straumr-server/src/web/multipart.rs` parses what a peer sends: boundaries, the headers of parts, limits. Nothing in
-`devtools/fuzz` calls `Request::multipart`. Since 0de45465 the search for a boundary goes from CR to CR. A unit test holds
-it to the plain search with the input cut at every place, over a fixed set of contents, so a form that this set does not
-have could still come out wrong. No such form is known.
-
-Move: a target that reads one body cut in two ways and compares the parts and the error, and holds the parts to a plain
-search over the whole body.
-
-The target `server_connection` of `devtools/fuzz` (`src/server.rs` and `src/server/`) runs `serve_connection` of the
-Tokio driver over a scripted wire, with HTTP/1.1 and HTTP/2. These things it does not reach, and only tests cover them:
-
-- that a connection loses its place to another peer;
-- the tasks that a listener gives the requests of HTTP/2;
-- `connection_timeout`;
-- the branches of `Conn::read` and `Conn::write` in `crates/straumr-server/src/web/h2.rs` for an operation that was
-  interrupted, which the driver never passes on to them;
-- the joining of ready pieces of a reply (`crates/straumr-server/src/web/blocks.rs`, since 8258ffcd), unless the reply
-  echoes an upload: its source `Pieces` waits before each piece. The input could decide where it waits.
 
 Bench: N/A
 
