@@ -636,7 +636,10 @@ impl ServerConn {
                     exchange.body = BodyRead::Complete;
                     Ok(ServerEvent::RequestEnd)
                 }
-                Step::NeedMore => Ok(self.need_input()),
+                Step::NeedMore => {
+                    self.buf.await_body();
+                    Ok(ServerEvent::NeedInput)
+                }
             };
         }
     }

@@ -216,3 +216,135 @@ fn web_driver_a_late_heartbeat_is_still_silence() {
         }
     }
 }
+
+/// Has some input, and then nothing for now, its end or a failure.
+#[cfg(feature = "tokio")]
+struct Sends {
+    input: std::io::Cursor<Vec<u8>>,
+    then: Option<io::ErrorKind>,
+    /// Reads that found no input any more.
+    past: Arc<std::sync::atomic::AtomicUsize>,
+}
+#[cfg(feature = "tokio")]
+impl tokio::io::AsyncRead for Sends {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _: &mut task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let n = io::Read::read(&mut self.input, buf.initialize_unfilled())?;
+        buf.advance(n);
+        if n > 0 {
+            return Poll::Ready(Ok(()));
+        }
+        self.past.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match self.then {
+            // Whoever serves it is dropped.
+            None => Poll::Pending,
+            Some(kind) => Poll::Ready(Err(kind.into())),
+        }
+    }
+}
+#[cfg(feature = "tokio")]
+impl tokio::io::AsyncWrite for Sends {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _: &mut task::Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(Ok(data.len()))
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut task::Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut task::Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// A thread that sleeps until it gets some of an upload gets all there is, up to a limit. A
+/// handler in the task of the connection sleeps on nothing, and gets it as it comes.
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn a_synchronous_reader_gets_what_has_arrived_in_one_go() {
+    const MOST: usize = tuning::HANDED_OVER;
+    let mut app = App::default();
+    let (tx, mut reads) = tokio::sync::mpsc::unbounded_channel();
+    let also = tx.clone();
+    app.blocking_route(Method::POST, "/sync", BodyLimit(u64::MAX), move |req| {
+        let n = io::Read::read(&mut req.body.blocking(), &mut vec![0; 2 * MOST]);
+        tx.send(n.unwrap()).unwrap();
+        FinalStatus::OK
+    });
+    app.route(
+        Method::POST,
+        "/async",
+        BodyLimit(u64::MAX),
+        move |mut req| {
+            let also = also.clone();
+            async move {
+                also.send(req.body.read(&mut vec![0; 2 * MOST]).await.unwrap())
+                    .unwrap();
+                FinalStatus::OK
+            }
+        },
+    );
+    let mut first = async |path: &str, size: usize| {
+        let head = format!("POST {path} HTTP/1.1\r\nHost: a\r\nContent-Length: 999999\r\n\r\n");
+        let stream = Sends {
+            input: std::io::Cursor::new([head.as_bytes(), &vec![b'x'; size]].concat()),
+            then: None,
+            past: Arc::default(),
+        };
+        let own = (Config::default(), ContextInfo::default());
+        let served = runtime::serve_connection(stream, &app, own.0, own.1, Default::default());
+        tokio::select! {
+            biased;
+            read = reads.recv() => read.unwrap(),
+            // It has been told of before the answer.
+            _ = served => reads.recv().await.unwrap(),
+        }
+    };
+    assert_eq!(first("/sync", MOST - 9).await, MOST - 9);
+    let read = first("/sync", 4 * MOST).await;
+    assert!((MOST..2 * MOST).contains(&read), "{read}");
+    assert!(first("/async", 4 * MOST).await < MOST);
+}
+
+/// A failure that shows while more is gathered ends the exchange as one that a demand
+/// comes upon, and nobody reads the connection after it.
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn a_connection_that_fails_behind_some_of_an_upload_is_not_read_again() {
+    for on_disconnect in [OnDisconnect::Ignore, OnDisconnect::EndRequest] {
+        let mut app = App::default();
+        app.blocking_route(Method::POST, "/", BodyLimit(u64::MAX), |req| {
+            // It would have been content with this.
+            drop(io::Read::read(&mut req.body.blocking(), &mut [0; 9]));
+            FinalStatus::OK
+        });
+        let past = Arc::<std::sync::atomic::AtomicUsize>::default();
+        let post = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9999\r\n\r\n";
+        let stream = Sends {
+            input: std::io::Cursor::new([&post[..], &[b'x'; 6000]].concat()),
+            then: Some(io::ErrorKind::ConnectionReset),
+            past: Arc::clone(&past),
+        };
+        let cfg = Config {
+            on_disconnect,
+            ..Config::default()
+        };
+        let info = ContextInfo::default();
+        let served = runtime::serve_connection(stream, &app, cfg, info, Default::default()).await;
+        let Err(error) = served else {
+            panic!("the upload was cut off");
+        };
+        // A look at the peer may have come upon it before the handler asked for anything.
+        let looked = on_disconnect == OnDisconnect::EndRequest && error.phase == Phase::Handler;
+        assert!(looked || error.phase == Phase::Body, "{error:?}");
+        if !looked {
+            assert_eq!(error.error.kind(), io::ErrorKind::ConnectionReset);
+        }
+        assert_eq!(past.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+}

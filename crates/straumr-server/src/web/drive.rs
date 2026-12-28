@@ -111,7 +111,8 @@ pub struct Config {
     pub upload_timeout: Duration,
     /// For the whole body of a request, however it comes.
     pub upload_total: Duration,
-    /// Parser events between cooperative yields on the async upload path.
+    /// Parser events between cooperative yields on the async upload path. On
+    /// [`blocking::Server`](super::blocking::Server) it is reads that find something.
     pub upload_yield_every: NonZeroUsize,
     /// Per-read silence budget for Tokio response sources and asynchronous
     /// sources on the blocking drivers. It covers the filters too: what counts is
@@ -234,6 +235,11 @@ pub(crate) trait Wire: Runs + Sized {
     ) -> io::Result<usize> {
         shrink();
         self.read(b, deadline).await
+    }
+    /// Read what is there already. `None` if there is nothing, or if this driver cannot tell
+    /// without waiting for it.
+    async fn read_arrived(&mut self, _b: &mut [u8]) -> Option<io::Result<usize>> {
+        None
     }
     async fn write(&mut self, b: &[u8], deadline: Deadline) -> io::Result<()>;
     /// See [`goodbye::close`](crate::goodbye::close).
@@ -815,8 +821,7 @@ enum Waited {
     Received(Result<(), Failed>),
 }
 struct Upload {
-    /// Each demand for a packet brings back the one the reader emptied.
-    demand: async_channel::Receiver<Vec<u8>>,
+    demand: async_channel::Receiver<Demand>,
     /// The next packet's buffer, filled from the parser.
     spare: Vec<u8>,
     send: async_channel::Sender<Packet>,
@@ -841,10 +846,10 @@ impl Upload {
         let (send, rx) = async_channel::bounded(1);
         let body = Body::new(
             Box::new(Incoming {
-                back: tx,
+                demand: tx,
                 data: Box::pin(rx),
                 pending: false,
-                ended: false,
+                last: false,
                 current: Cursor::new(Vec::new()),
             }),
             Arc::clone(&state),
@@ -911,6 +916,26 @@ impl Upload {
         sent.map_err(|e| self.state.lose_wire(Phase::Continue, e))?;
         Ok(true)
     }
+    /// Give the parser what has arrived. False if that is nothing. No wait begins with that,
+    /// and none has gone on.
+    ///
+    /// A connection that fails here ends the exchange at once, though there is data that the
+    /// handler has not seen. All of the body can never come, and nothing may read
+    /// this connection again, neither a look at the peer nor the goodbye.
+    async fn gather(&self, w: &mut impl Wire, c: &mut ServerConn) -> Result<bool, Failed> {
+        let buf = c.read_buf();
+        if buf.is_empty() {
+            return Ok(false);
+        }
+        match w.read_arrived(buf).await {
+            None => return Ok(false),
+            Some(Ok(0)) => c.feed_eof(),
+            Some(Ok(n)) => c.commit(n),
+            Some(Err(error)) if error.kind() == io::ErrorKind::Interrupted => return Ok(false),
+            Some(Err(error)) => return Err(self.state.lose_wire(Phase::Body, error)),
+        }
+        Ok(true)
+    }
     /// A driver that is dropped while it gets what the handler has asked for was
     /// at the body, or at the interim response while it sent that. After each of
     /// those waits the phase is the handler's again. An error that ends the
@@ -930,10 +955,18 @@ impl Upload {
                 Ok(self.demand.recv().await.ok())
             });
             let demand = self.attend(w, c, terminal.is_some(), demand).await?;
+            let mut most = BLOCK;
             match demand {
                 Err(reply) => return Ok(reply),
-                Ok(Some(spent)) if spent.capacity() > 0 => self.spare = spent,
-                Ok(_) => {}
+                Ok(Some(Demand { spent, blocks })) => {
+                    if spent.capacity() > 0 {
+                        self.spare = spent;
+                    }
+                    if blocks {
+                        most = tuning::HANDED_OVER;
+                    }
+                }
+                Ok(None) => {}
             }
             self.spare.clear();
             loop {
@@ -952,17 +985,14 @@ impl Upload {
                 if self.state.closed() {
                     return self.attend(w, c, false, task.as_mut()).await;
                 }
-                if let Some(result) = terminal.take() {
-                    match result {
-                        Ok(()) => drop(self.send.try_send(Ok(Vec::new()))),
-                        Err(error) => self.fail(error),
-                    }
+                if let Some(error) = terminal.take() {
+                    self.fail(error);
                     return self.attend(w, c, true, task.as_mut()).await;
                 }
                 let start = cfg.transport.clocks.now();
                 match self.pump.poll(c, start) {
                     Err(error) => {
-                        terminal = Some(Err(error));
+                        terminal = Some(error);
                         if !self.spare.is_empty() {
                             break;
                         }
@@ -974,15 +1004,18 @@ impl Upload {
                         if let Some(left) = &mut self.left {
                             *left = left.saturating_sub(bytes.len() as u64);
                         }
-                        if self.spare.len() >= BLOCK {
+                        if self.spare.len() >= most {
                             break;
                         }
                     }
                     Ok(UploadStep::End) => {
-                        terminal = Some(Ok(()));
-                        if !self.spare.is_empty() {
-                            break;
-                        }
+                        let last = Piece {
+                            data: std::mem::take(&mut self.spare),
+                            last: true,
+                        };
+                        // Nobody may be left to read it.
+                        drop(self.send.try_send(Ok(last)));
+                        return self.attend(w, c, true, task.as_mut()).await;
                     }
                     Ok(UploadStep::Need(UploadNeed::Continue(d))) => {
                         w.phase(Phase::Continue);
@@ -994,6 +1027,12 @@ impl Upload {
                     }
                     Ok(UploadStep::Need(UploadNeed::Read(d, limit))) => {
                         if !self.spare.is_empty() {
+                            // What is there already goes along, but nobody waits for it, and
+                            // no other task either: that would be with data in hand.
+                            let more = most > BLOCK && events + 1 < cfg.upload_yield_every.get();
+                            if more && self.gather(w, c).await? {
+                                continue;
+                            }
                             break;
                         }
                         // The handler is polled in there as well, and a panic
@@ -1045,7 +1084,10 @@ impl Upload {
                     }
                 }
             }
-            let packet = std::mem::take(&mut self.spare);
+            let packet = Piece {
+                data: std::mem::take(&mut self.spare),
+                last: false,
+            };
             if self.send.try_send(Ok(packet)).is_err() {
                 return self.attend(w, c, terminal.is_some(), task.as_mut()).await;
             }

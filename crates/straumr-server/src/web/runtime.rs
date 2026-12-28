@@ -582,6 +582,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'_, S, O> {
         shrink();
         self.read(b, d).await
     }
+    async fn read_arrived(&mut self, b: &mut [u8]) -> Option<io::Result<usize>> {
+        let read = poll_fn(|cx| self.inlet.poll_read(cx, &mut self.stream, b));
+        let read = futures_lite::future::poll_once(read).await?;
+        // As behind every other read.
+        let now = self.cfg.transport.clocks.now();
+        Some(connected(self.total, now).map_err(Into::into).and(read))
+    }
     async fn write(&mut self, mut b: &[u8], d: Deadline) -> io::Result<()> {
         let clock = self.cfg.transport.clocks.clock();
         let stream = &mut self.stream;

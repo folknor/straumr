@@ -175,5 +175,11 @@ pub(crate) mod web {
     pub(crate) const SPARE_ENCODERS: usize = 2;
     /// Bytes that one read takes of a form.
     #[cfg(feature = "multipart")]
-    pub(crate) const FORM_READ: usize = 8 * 1024;
+    pub(crate) const FORM_READ: usize = super::BLOCK;
+    /// Bytes of a form that are searched for a boundary at a time.
+    #[cfg(feature = "multipart")]
+    pub(crate) const SEARCHED: usize = 64;
+    /// Bytes of an upload that the driver gathers for a handler on another thread, if they are
+    /// there, before it hands them over. Each time costs the two threads a wake each.
+    pub(crate) const HANDED_OVER: usize = 64 * 1024;
 }

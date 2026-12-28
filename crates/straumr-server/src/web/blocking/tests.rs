@@ -129,6 +129,21 @@ fn request_deadline_is_rejected_before_reading() {
     assert_eq!(refused, Some(InvalidSetting::RequestTimeoutWithoutTokio));
 }
 
+fn link(socket: std::net::TcpStream, cfg: &Config) -> Socket<Transport> {
+    Socket {
+        stream: Transport::Plain(endpoint::Endpoint::Tcp(Arc::new(socket), Security::Plain)),
+        io: crate::blocking::transport::Conn::new(
+            cfg.transport.clone(),
+            cfg.transport.clocks.now(),
+            None,
+            super::super::Whose::default(),
+        ),
+        patience: crate::web::quiet::Patience::of(cfg),
+        on_disconnect: cfg.on_disconnect,
+        ahead: Ahead::default(),
+    }
+}
+
 /// The engine refuses to ask for the body, by a fault of this server's own. That is
 /// nothing the connection said, and everybody hears so, unless the exchange ends by
 /// a panic.
@@ -142,18 +157,7 @@ fn a_refused_interim_response_is_not_the_connections_failure() {
         let (socket, _) = listener.accept().unwrap();
         socket.set_nonblocking(true).unwrap();
         let cfg = Config::default();
-        let link = Socket {
-            stream: Transport::Plain(endpoint::Endpoint::Tcp(Arc::new(socket), Security::Plain)),
-            io: crate::blocking::transport::Conn::new(
-                cfg.transport.clone(),
-                Instant::now(),
-                None,
-                super::super::Whose::default(),
-            ),
-            patience: crate::web::quiet::Patience::of(&cfg),
-            on_disconnect: cfg.on_disconnect,
-            ahead: Ahead::default(),
-        };
+        let link = link(socket, &cfg);
         let mut app = App::default();
         let (tx, heard) = std::sync::mpsc::channel();
         app.route(Method::POST, "/", BodyLimit(1), move |req| {
@@ -206,12 +210,155 @@ fn a_refused_interim_response_is_not_the_connections_failure() {
 }
 
 fn lent() -> Arc<Lent> {
+    lend(None, Arc::default())
+}
+fn lend(upload: Option<Upload>, state: Arc<UploadState>) -> Arc<Lent> {
     Arc::new(Lent {
-        upload: TellingMutex::default(),
-        state: Arc::default(),
+        upload: TellingMutex::new(upload),
+        state,
         begun: AtomicUsize::new(0),
         done: AtomicUsize::new(0),
     })
+}
+/// An upload of so many bytes, whose head has been read, with the one who sends it.
+fn uploading(length: u64, cfg: &Config) -> (Borrowed, straumr_test_support::Peer) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let limit = straumr_test_support::patience();
+    let peer = straumr_test_support::Peer::connect(listener.local_addr().unwrap(), limit);
+    let (socket, _) = listener.accept().unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let mut conn = ServerConn::new();
+    let head = format!("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: {length}\r\n\r\n");
+    assert_eq!(conn.feed(head.as_bytes()), head.len());
+    assert!(matches!(conn.poll(), Ok(crate::ServerEvent::Request(_))));
+    let clock = cfg.transport.clocks.clock();
+    let framing = crate::BodyFraming::Length(length);
+    let state = Arc::new(UploadState::wire(framing, Deadline::NEVER, clock));
+    let upload = Upload {
+        link: link(socket, cfg),
+        conn,
+        pump: cfg.pump(&state, false),
+        state: Arc::clone(&state),
+        rest: Vec::new(),
+        at: 0,
+        ended: false,
+        left: Some(length),
+        broken: None,
+    };
+    let borrowed = Borrowed {
+        lent: lend(Some(upload), state),
+        threads: crate::web::Threads::default(),
+        waiting: None,
+        yield_every: cfg.upload_yield_every.get(),
+        reads: 0,
+    };
+    (borrowed, peer)
+}
+/// Until the socket has something to read.
+fn arrives(body: &Borrowed) {
+    let upload = body.lent.lock();
+    let socket = match &upload.as_ref().unwrap().link.stream {
+        Transport::Plain(endpoint::Endpoint::Tcp(socket, _)) => Arc::clone(socket),
+        _ => unreachable!("just made"),
+    };
+    let mut wait = [rustix::event::PollFd::new(&*socket, PollFlags::IN)];
+    let limit = rustix::event::Timespec {
+        tv_sec: 60,
+        tv_nsec: 0,
+    };
+    // real-time: the system says when.
+    assert_eq!(rustix::event::poll(&mut wait, Some(&limit)).unwrap(), 1);
+}
+
+/// What has arrived is read where the body is polled. Only a wait takes a thread.
+#[test]
+fn an_upload_that_has_arrived_takes_no_thread() {
+    let (mut body, mut peer) = uploading(6, &Config::default());
+    body.threads.set_barren(true);
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut out = [0; 9];
+    for part in [b"abc", b"def"] {
+        peer.write_all(part).unwrap();
+        arrives(&body);
+        let read = body.poll_feed(&mut cx, &mut out, false);
+        assert!(matches!(read, Poll::Ready(Ok(3))));
+        assert_eq!(&out[..3], part);
+    }
+    assert!(matches!(
+        body.poll_feed(&mut cx, &mut out, false),
+        Poll::Ready(Ok(0))
+    ));
+    let (mut body, _peer) = uploading(6, &Config::default());
+    body.threads.set_barren(true);
+    let read = body.poll_feed(&mut cx, &mut out, false);
+    assert!(matches!(read, Poll::Ready(Err(BodyError::NoThread(_)))));
+}
+
+/// The reader makes room for others with something in hand. The client that has gone right
+/// behind it is found only after the application had its turn.
+#[test]
+fn an_upload_that_makes_room_for_others_comes_before_a_look() {
+    let cfg = Config {
+        upload_yield_every: std::num::NonZeroUsize::MIN,
+        ..Config::default()
+    };
+    // Whole, or cut short.
+    for (length, whole) in [(3, true), (4, false)] {
+        let (mut body, mut peer) = uploading(length, &cfg);
+        body.threads.set_barren(true);
+        let signal = Arc::<Flag>::default();
+        let waker = Waker::from(Arc::clone(&signal));
+        let mut cx = Context::from_waker(&waker);
+        peer.write_all(b"abc").unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut out = [0; 9];
+        let mut read = 0;
+        let ended = loop {
+            arrives(&body);
+            let turn = body.lent.turn();
+            match body.poll_feed(&mut cx, &mut out, false) {
+                Poll::Pending => {
+                    assert!(signal.take());
+                    let look = body.lent.look(&cx, turn);
+                    assert_eq!(look.map_err(|failed| failed.error).unwrap(), None);
+                }
+                Poll::Ready(Ok(n)) => {
+                    read += n;
+                    if n == 0 || read as u64 == length {
+                        break true;
+                    }
+                }
+                Poll::Ready(Err(_)) => break false,
+            }
+        };
+        assert_eq!((read, ended), (3, whole));
+    }
+}
+
+/// The time of the peer runs from the read that found nothing, however late a
+/// thread comes to wait for it.
+#[test]
+fn a_wait_for_an_upload_begins_with_the_read_that_found_nothing() {
+    let clock = HandClock::new();
+    let mut cfg = Config {
+        upload_timeout: Duration::from_secs(1),
+        ..Config::default()
+    };
+    cfg.transport.clocks.monotonic = Some(clock.handle());
+    let (body, mut peer) = uploading(6, &cfg);
+    let begun = match body.lent.lock().as_mut().unwrap().arrived() {
+        Arrived::Nothing(Some(begun)) => begun,
+        _ => panic!("nothing was sent"),
+    };
+    clock.advance(Duration::from_secs(2));
+    peer.write_all(b"abc").unwrap();
+    arrives(&body);
+    Fetching::new(&body.lent).0.run(Some(begun));
+    let failure = body.lent.state.failure();
+    assert!(matches!(
+        failure,
+        Some(BodyError::Timeout(crate::UploadLimit::Progress))
+    ));
 }
 
 #[cfg(feature = "tls")]
@@ -455,7 +602,7 @@ fn the_application_comes_first_after_a_read_for_its_body() {
     // One that ends during the turn it began in.
     let turn = lent.turn();
     let (fetching, waiting) = Fetching::new(&lent);
-    fetching.run();
+    fetching.run(None);
     assert!(waiting.is_closed());
     assert_eq!(look(turn), None);
     // One that takes longer, and ends without having run at all.

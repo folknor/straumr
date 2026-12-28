@@ -196,7 +196,7 @@ fn multipart_limits() {
     let parse = |data: &str, limits: Limits| {
         block_on(async {
             let mut form = form(data, limits);
-            let mut data = vec![];
+            let mut data: Vec<u8> = vec![];
             let read = async {
                 while let Some(mut part) = form.next().await? {
                     while let Some(piece) = part.data().await? {
@@ -302,7 +302,8 @@ fn multipart_limits() {
         )
         .is_err()
     );
-    for n in 8090..8200 {
+    // The boundary comes to be where one read of the form ends.
+    for n in straumr_server::BLOCK - 110..straumr_server::BLOCK {
         let s = sample.replace("first", &"a".repeat(n));
         assert_eq!(parse(&s, limits).unwrap().len(), n + 13);
     }

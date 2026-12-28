@@ -5,7 +5,8 @@
 //! `data[pos..filled]` is unread input, `data[filled..]` is spare space, and
 //! everything else (earlier messages, consumed body bytes) is reclaimable.
 //! Compaction moves the pinned head to the front and the unread input right
-//! after it. It only runs when the spare space is exhausted, and total copying
+//! after it. It only runs when the spare space is exhausted, or nearly so in a
+//! body, and total copying
 //! stays linear in the input however the caller interleaves reading and
 //! parsing:
 //!
@@ -23,9 +24,23 @@
 //!   the capacity covers a head, such a unit, and a window
 //!   ([`Limits::buffer_capacity`](crate::Limits::buffer_capacity)).
 //! - Growth doubles.
+//! - Body bytes are consumed as they come, so a small buffer would always have
+//!   room again, and a large body be read a few KiB at a time for ever. A parser
+//!   that waits for them says so with [`Buffer::await_body`]. Then a peer that has
+//!   filled a buffer whose window is less than [`BODY_WINDOW`] gets a larger one,
+//!   and the room is made before only a short piece of it is left at the end.
 
-use crate::tuning::MIN_ALLOC;
+use crate::tuning::{BODY_WINDOW, MIN_ALLOC};
 use std::ops::Range;
+
+/// What the parser waits for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Awaits {
+    Nothing,
+    Input,
+    /// As [`Input`](Self::Input), with a window that suits the bytes of a body.
+    Body,
+}
 
 pub(crate) struct Buffer {
     data: Vec<u8>,
@@ -34,9 +49,10 @@ pub(crate) struct Buffer {
     pin: Option<(usize, usize)>,
     cap: usize,
     eof: bool,
-    /// The parser is waiting for input: one compaction may free less than it
-    /// moves.
-    awaiting: bool,
+    /// Not nothing until input has come.
+    awaits: Awaits,
+    /// One compaction may free less than it moves.
+    urgent: bool,
     /// Bytes compaction has copied.
     #[cfg(test)]
     pub(crate) compacted: usize,
@@ -54,7 +70,8 @@ impl Buffer {
             pin: None,
             cap,
             eof: false,
-            awaiting: false,
+            awaits: Awaits::Nothing,
+            urgent: false,
             #[cfg(test)]
             compacted: 0,
             #[cfg(test)]
@@ -79,7 +96,7 @@ impl Buffer {
         self.filled = 0;
         self.pos = 0;
         self.pin = None;
-        self.awaiting = false;
+        self.await_nothing();
         std::mem::take(&mut self.data)
     }
 
@@ -90,7 +107,7 @@ impl Buffer {
         self.pos = 0;
         self.pin = None;
         self.eof = false;
-        self.awaiting = false;
+        self.await_nothing();
     }
 
     pub(crate) fn storage_capacity(&self) -> usize {
@@ -199,7 +216,17 @@ impl Buffer {
     /// [`spare`](Self::spare) must not be empty.
     #[inline]
     pub(crate) fn await_input(&mut self) {
-        self.awaiting = true;
+        (self.awaits, self.urgent) = (Awaits::Input, true);
+    }
+
+    /// The same for more of a body, of which much may come.
+    #[inline]
+    pub(crate) fn await_body(&mut self) {
+        (self.awaits, self.urgent) = (Awaits::Body, true);
+    }
+
+    fn await_nothing(&mut self) {
+        (self.awaits, self.urgent) = (Awaits::Nothing, false);
     }
 
     #[inline]
@@ -215,15 +242,27 @@ impl Buffer {
     /// Writable space after the input. Empty when the buffer is at capacity
     /// and making room would cost more copying than it frees (see the module
     /// comment): parse first. Never empty after
-    /// [`await_input`](Self::await_input).
+    /// [`await_input`](Self::await_input) or [`await_body`](Self::await_body).
     pub(crate) fn spare(&mut self) -> &mut [u8] {
-        if self.filled == self.data.len() {
-            let reclaimable = self.reclaimable();
-            let len = self.data.len();
-            let pays = reclaimable > 0 && reclaimable >= self.movable();
-            if pays && (len == self.cap || reclaimable >= len / 2) {
+        let len = self.data.len();
+        let body = self.awaits == Awaits::Body;
+        let reclaimable = self.reclaimable();
+        let pays = reclaimable > 0 && reclaimable >= self.movable();
+        let half = reclaimable >= len / 2;
+        if self.filled < len {
+            if body && len - self.filled < BODY_WINDOW && pays && half {
+                self.compact();
+            }
+        } else {
+            // The peer has filled it, so it may have more than that at once.
+            let small = body && reclaimable < BODY_WINDOW;
+            if pays && (len == self.cap || (half && !small)) {
                 self.compact();
             } else if len < self.cap {
+                if small && pays {
+                    // Or the consumed bytes would be carried along, and be in the way.
+                    self.compact();
+                }
                 #[cfg(test)]
                 {
                     self.regrown += self.filled;
@@ -233,7 +272,7 @@ impl Buffer {
                 // again on the final step can overshoot a non-power-of-two cap.
                 self.data.reserve_exact(grown - len);
                 self.data.resize(grown, 0);
-            } else if reclaimable > 0 && self.awaiting {
+            } else if reclaimable > 0 && self.urgent {
                 self.compact();
             }
         }
@@ -249,7 +288,9 @@ impl Buffer {
         let n = n.min(self.data.len() - self.filled);
         self.filled += n;
         // A read that brought nothing leaves the parser waiting.
-        self.awaiting &= n == 0;
+        if n > 0 {
+            self.await_nothing();
+        }
     }
 
     /// Copies as much of `bytes` as fits; returns how many were taken.
@@ -278,7 +319,7 @@ impl Buffer {
     }
 
     fn compact(&mut self) {
-        self.awaiting = false;
+        self.urgent = false;
         let kept = match self.pin {
             Some((start, end)) => {
                 if start > 0 {
@@ -382,7 +423,7 @@ mod tests {
         let mut b = full();
         b.await_input();
         b.reset();
-        assert!(!b.awaiting);
+        assert!(b.awaits == Awaits::Nothing && !b.urgent);
     }
 
     /// The pinned head moves to the front once and stays there.
@@ -403,6 +444,58 @@ mod tests {
         assert_eq!(b.spare().len(), 3990);
         assert_eq!(b.compacted, 106);
         assert_eq!(b.range(0, 100), [2; 100]);
+    }
+
+    /// A peer that fills what it is given gets a window worth a read, and
+    /// asking again without input changes nothing.
+    #[test]
+    fn test_a_body_that_fills_the_buffer_gets_a_larger_window() {
+        for head in [0, 100, 4094, 4095] {
+            let mut b = Buffer::new(64 * 1024);
+            b.pin_at_pos();
+            assert_eq!(b.feed(&vec![1; head]), head);
+            b.consume(head);
+            b.extend_pin_to_pos();
+            let mut windows = Vec::new();
+            for _ in 0..12 {
+                b.await_body();
+                let window = b.spare().len();
+                assert_eq!(b.spare().len(), window);
+                windows.push(window);
+                b.commit(window);
+                b.consume(window);
+            }
+            let large = windows.iter().filter(|n| **n >= BODY_WINDOW).count();
+            assert!(large >= 8, "head of {head}: {windows:?}");
+            assert!(b.storage_capacity() <= 32 * 1024, "head of {head}");
+            assert_eq!(b.range(b.pin(), b.pin() + head), vec![1; head]);
+        }
+    }
+
+    /// One that sends less keeps the smallest buffer, and never gets less than half of it.
+    #[test]
+    fn test_a_body_in_small_pieces_keeps_a_small_buffer() {
+        let mut b = Buffer::new(64 * 1024);
+        assert_eq!(b.feed(&[1; 100]), 100);
+        b.pin_at_pos();
+        b.consume(100);
+        b.extend_pin_to_pos();
+        for _ in 0..1000 {
+            b.await_body();
+            assert!(b.spare().len() > 1900);
+            b.commit(1000);
+            b.consume(1000);
+        }
+        assert_eq!(b.storage_capacity(), 4096);
+        // The end of a chunk line that is cut off goes along.
+        b.await_body();
+        b.spare()[..2].copy_from_slice(b"1f");
+        b.commit(2);
+        for _ in 0..2 {
+            b.await_body();
+            assert!(!b.spare().is_empty());
+            assert_eq!(b.unread(), b"1f");
+        }
     }
 
     #[test]

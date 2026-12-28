@@ -48,10 +48,11 @@
 //! was in a part or between two, and has let go of the body.
 use super::{Body, Request, media};
 use crate::tuning::web::{
-    DEFAULT_FORM, DEFAULT_PART, DEFAULT_PART_HEADER, DEFAULT_PARTS, FORM_READ,
+    DEFAULT_FORM, DEFAULT_PART, DEFAULT_PART_HEADER, DEFAULT_PARTS, FORM_READ, SEARCHED,
 };
 use crate::{BodyError, BodyLimit, ContentError, Format};
 use futures_lite::future::block_on;
+use std::ops::Range;
 use straumr_http_core::grammar::is_token;
 
 /// The route body limit applies independently. The first limit reached
@@ -102,13 +103,15 @@ impl std::fmt::Debug for Part<'_> {
     }
 }
 impl Part<'_> {
-    /// The next piece, which is never empty, or `None` at the end of the part.
-    pub async fn data(&mut self) -> Result<Option<Vec<u8>>, BodyError> {
+    /// The next piece, which is never empty, or `None` at the end of the part. It is lent
+    /// from the buffer of the reader, until the next call.
+    pub async fn data(&mut self) -> Result<Option<&[u8]>, BodyError> {
         self.form.data().await
     }
     /// [`data`](Self::data) for a synchronous handler.
-    pub fn data_blocking(&mut self) -> Result<Option<Vec<u8>>, BodyError> {
-        self.form.wait(async |form| form.data().await)
+    pub fn data_blocking(&mut self) -> Result<Option<&[u8]>, BodyError> {
+        let piece = self.form.wait(async |form| form.piece().await)?;
+        Ok(piece.map(|piece| &self.form.buf[piece]))
     }
     /// All that is still to come of the part, up to this cap and
     /// [`Limits::part`]. More is a [`BodyError::TooLarge`], and the end of the form.
@@ -149,7 +152,11 @@ enum State {
 /// The reader of a form, from [`Request::multipart`].
 pub struct Multipart {
     body: Body,
+    /// All of it is initialized, and what was read and not used yet is at `held`.
     buf: Vec<u8>,
+    held: Range<usize>,
+    /// Bytes of `held` in which there is no end of the open part's headers.
+    seen: usize,
     marker: Vec<u8>,
     state: State,
     limits: Limits,
@@ -158,6 +165,59 @@ pub struct Multipart {
 }
 fn invalid() -> BodyError {
     ContentError::malformed(Format::Multipart).into()
+}
+/// What the bytes of an open part have in them.
+#[derive(Debug, PartialEq, Eq)]
+enum Found {
+    /// So many bytes of content, and all of them if there is none.
+    Content(usize),
+    /// A boundary is right at the start, and this is behind it.
+    Boundary([u8; 2]),
+}
+/// Look for the boundary in what there is of a part. The marker is the one before a boundary, with
+/// its CR LF.
+///
+/// Nothing but its first byte can be a CR, so another one never begins within it. That is why a
+/// search that goes from CR to CR looks at each byte about once, whatever the content.
+fn find(data: &[u8], marker: &[u8]) -> Found {
+    let mut from = 0;
+    while let Some(at) = find_cr(&data[from..]).map(|n| from + n) {
+        let rest = &data[at..];
+        let n = rest.len().min(marker.len());
+        if rest[..n] != marker[..n] {
+            from = at + 1;
+            continue;
+        }
+        let behind = match rest[n..] {
+            [first, second, ..] => [first, second],
+            // More of it has yet to come, and until then this may be one.
+            [] | [b'-' | b'\r' | b' ' | b'\t'] => return Found::Content(at),
+            [_] => [0; 2],
+        };
+        // White space may follow a boundary (RFC 2046 section
+        // 5.1.1). Nobody sends it, and it is refused here as
+        // behind the first one. Taken for content, it would hide
+        // the next part, which others see, in this one.
+        if !matches!(&behind, b"--" | b"\r\n" | [b' ' | b'\t', _]) {
+            // The two bytes may begin the next one.
+            from = at + n;
+        } else if at > 0 {
+            return Found::Content(at);
+        } else {
+            return Found::Boundary(behind);
+        }
+    }
+    Found::Content(data.len())
+}
+/// The first CR. Whole blocks without one are passed over, by a comparison of all their bytes
+/// that every compiler target with vectors does in a few instructions.
+fn find_cr(data: &[u8]) -> Option<usize> {
+    let (blocks, _) = data.as_chunks::<SEARCHED>();
+    let has_cr =
+        |block: &[u8; SEARCHED]| block.iter().fold(false, |found, b| found | (*b == b'\r'));
+    let from = SEARCHED * blocks.iter().take_while(|block| !has_cr(block)).count();
+    let at = data[from..].iter().position(|b| *b == b'\r')?;
+    Some(from + at)
 }
 fn headers(data: &[u8]) -> Result<Head, BodyError> {
     let mut name = None;
@@ -251,6 +311,8 @@ impl Request {
             body: self.body.take(),
             marker,
             buf: vec![],
+            held: 0..0,
+            seen: 0,
             state: State::First,
             limits,
             left: 0,
@@ -304,75 +366,73 @@ impl Multipart {
         {
             self.state = State::Failed(error.clone());
             self.buf = Vec::new();
+            self.held = 0..0;
             self.body.refuse();
         }
         result
     }
     async fn open(&mut self) -> Result<Option<Head>, BodyError> {
-        while let Some(n) = self.piece().await? {
-            self.buf.drain(..n);
-        }
+        while self.piece().await?.is_some() {}
         let head = self.advance().await;
         self.settle(head)
     }
-    async fn data(&mut self) -> Result<Option<Vec<u8>>, BodyError> {
+    async fn data(&mut self) -> Result<Option<&[u8]>, BodyError> {
         let piece = self.piece().await?;
-        Ok(piece.map(|n| self.buf.drain(..n).collect()))
+        Ok(piece.map(|piece| &self.buf[piece]))
     }
     async fn collect(&mut self, cap: BodyLimit) -> Result<Vec<u8>, BodyError> {
         let mut data = Vec::new();
-        while let Some(n) = self.piece().await? {
-            if (data.len() + n) as u64 > cap.0 {
+        while let Some(piece) = self.piece().await? {
+            if (data.len() + piece.len()) as u64 > cap.0 {
                 return self.settle(Err(BodyError::TooLarge));
             }
-            data.extend_from_slice(&self.buf[..n]);
-            self.buf.drain(..n);
+            data.extend_from_slice(&self.buf[piece]);
         }
         Ok(data)
     }
     fn text(&mut self, data: Vec<u8>) -> Result<String, BodyError> {
         self.settle(String::from_utf8(data).map_err(|_| invalid()))
     }
-    /// How many bytes at the start of the buffer are the next of the open part. They
-    /// count as read, and the caller takes them out at once. `None` if no part is open.
-    async fn piece(&mut self) -> Result<Option<usize>, BodyError> {
+    /// Where in the buffer the next bytes of the open part are, until more is read. They
+    /// are not held any more. `None` if no part is open.
+    async fn piece(&mut self) -> Result<Option<Range<usize>>, BodyError> {
         let piece = self.scan().await;
         self.settle(piece)
     }
-    async fn scan(&mut self) -> Result<Option<usize>, BodyError> {
+    /// The bytes that are held.
+    fn rest(&self) -> &[u8] {
+        &self.buf[self.held.clone()]
+    }
+    /// The first `n` of them are not held any more.
+    fn pass(&mut self, n: usize) -> Range<usize> {
+        let from = self.held.start;
+        self.held.start += n;
+        from..self.held.start
+    }
+    async fn scan(&mut self) -> Result<Option<Range<usize>>, BodyError> {
         loop {
             match &self.state {
                 State::Data => {}
                 State::Failed(error) => return Err(error.clone()),
                 _ => return Ok(None),
             }
-            let size = self.buf.len();
-            let n = self.marker.len();
-            // White space may follow a boundary (RFC 2046 section
-            // 5.1.1). Nobody sends it, and it is refused here as
-            // behind the first one. Taken for content, it would hide
-            // the next part, which others see, in this one.
-            let end = self.buf.windows(n + 2).position(|w| {
-                w.starts_with(&self.marker)
-                    && matches!(&w[n..], b"--" | b"\r\n" | [b' ' | b'\t', _])
-            });
-            let ready = match end {
-                Some(0) => {
-                    self.state = match &self.buf[n..n + 2] {
+            match find(self.rest(), &self.marker) {
+                Found::Boundary(behind) => {
+                    self.state = match &behind {
                         b"--" => State::Tail,
                         b"\r\n" => State::Headers,
                         _ => return Err(invalid()),
                     };
-                    self.buf.drain(..n + 2);
+                    self.seen = 0;
+                    self.pass(self.marker.len() + 2);
                     return Ok(None);
                 }
-                Some(i) => i,
-                None => size.saturating_sub(n + 1),
-            };
-            if ready > 0 {
-                let left = self.left.checked_sub(ready as u64);
-                self.left = left.ok_or(BodyError::TooLarge)?;
-                return Ok(Some(ready));
+                Found::Content(0) => {}
+                Found::Content(n) => {
+                    let left = self.left.checked_sub(n as u64);
+                    self.left = left.ok_or(BodyError::TooLarge)?;
+                    return Ok(Some(self.pass(n)));
+                }
             }
             self.fill().await?;
         }
@@ -380,28 +440,34 @@ impl Multipart {
     /// From the end of a part, or the start of the form, to the next part.
     async fn advance(&mut self) -> Result<Option<Head>, BodyError> {
         loop {
-            let size = self.buf.len();
+            let size = self.held.len();
             match &self.state {
                 State::First if size >= self.marker.len() => {
                     let end = self.marker.len();
-                    if self.buf[..end - 2] != self.marker[2..] {
+                    let (first, behind) = self.rest()[..end].split_at(end - 2);
+                    if first != &self.marker[2..] {
                         return Err(invalid());
                     }
-                    self.state = match &self.buf[end - 2..end] {
+                    self.state = match behind {
                         b"\r\n" => State::Headers,
                         b"--" => State::Tail,
                         _ => return Err(invalid()),
                     };
-                    self.buf.drain(..end);
+                    self.pass(end);
                     continue;
                 }
                 State::Headers => {
-                    if let Some(n) = self.buf.windows(4).position(|s| s == b"\r\n\r\n") {
+                    // The end may have begun with the last three.
+                    let from = self.seen.saturating_sub(3);
+                    let end = self.rest()[from..]
+                        .windows(4)
+                        .position(|s| s == b"\r\n\r\n");
+                    if let Some(n) = end.map(|n| from + n) {
                         if n > self.limits.header || self.limits.parts == 0 {
                             return Err(BodyError::TooLarge);
                         }
-                        let head = headers(&self.buf[..n])?;
-                        self.buf.drain(..n + 4);
+                        let head = headers(&self.rest()[..n])?;
+                        self.pass(n + 4);
                         self.limits.parts -= 1;
                         self.left = self.limits.part;
                         self.state = State::Data;
@@ -410,12 +476,13 @@ impl Multipart {
                     if size > self.limits.header.saturating_add(3) {
                         return Err(BodyError::TooLarge);
                     }
+                    self.seen = size;
                 }
                 State::Tail => {
                     if size > 2 {
                         return Err(invalid());
                     }
-                    if self.eof && (self.buf.is_empty() || self.buf == b"\r\n") {
+                    if self.eof && matches!(self.rest(), b"" | b"\r\n") {
                         self.state = State::Done;
                         return Ok(None);
                     }
@@ -431,15 +498,104 @@ impl Multipart {
         if self.eof {
             return Err(invalid());
         }
+        // What is held is little of a part, which is all a boundary may be, or its headers.
+        if self.held.start > 0 {
+            self.buf.copy_within(self.held.clone(), 0);
+            self.held = 0..self.held.len();
+        }
         // One past the limit tells more from the end. Reading on would
         // make it a matter of luck how much of the body is left.
         let most = self.limits.total.saturating_add(1).min(FORM_READ as u64);
-        let mut buf = vec![0; usize::try_from(most).unwrap_or(FORM_READ)];
-        let n = self.body.read(&mut buf).await?;
+        let end = self.held.end + usize::try_from(most).unwrap_or(FORM_READ);
+        if self.buf.len() < end {
+            self.buf.resize(end, 0);
+        }
+        let n = self.body.read(&mut self.buf[self.held.end..end]).await?;
         let total = self.limits.total.checked_sub(n as u64);
         self.limits.total = total.ok_or(BodyError::TooLarge)?;
-        self.buf.extend_from_slice(&buf[..n]);
+        self.held.end += n;
         self.eof = n == 0;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What it was before: every place is compared.
+    fn plain(data: &[u8], marker: &[u8]) -> Option<usize> {
+        let n = marker.len();
+        data.windows(n + 2).position(|w| {
+            w.starts_with(marker) && matches!(&w[n..], b"--" | b"\r\n" | [b' ' | b'\t', _])
+        })
+    }
+
+    /// Cut off anywhere, the content comes out up to the boundary and no further, and only what
+    /// may still be one is held back.
+    #[test]
+    fn a_boundary_is_found_wherever_the_input_is_cut() {
+        for boundary in ["b", "-", "--", "abc--abc", &"x".repeat(70)] {
+            let marker = format!("\r\n--{boundary}");
+            let near = [
+                String::new(),
+                "\r".into(),
+                "\r\r\n-".into(),
+                marker.clone(),
+                format!("{marker}-"),
+                format!("{marker}\r"),
+                format!("{marker}x"),
+                format!("{marker}-\r"),
+                format!("{marker}\r{marker}x{marker}-"),
+                format!("{}\r{}", "y".repeat(63), "z".repeat(130)),
+            ];
+            for content in &near {
+                for end in ["--", "\r\n", " \r", "\t\r"] {
+                    let all = format!("{content}{marker}{end}");
+                    let (data, marker) = (all.as_bytes(), marker.as_bytes());
+                    let at = plain(data, marker).unwrap();
+                    for cut in 0..=data.len() {
+                        // Fed bit by bit, as the reader does it.
+                        let (mut out, mut held) = (0, 0..cut);
+                        let boundary = loop {
+                            match find(&data[held.clone()], marker) {
+                                Found::Boundary(_) => break true,
+                                Found::Content(0) if held.end == data.len() => break false,
+                                Found::Content(0) => held.end += 1,
+                                Found::Content(n) => {
+                                    assert!(n <= held.len());
+                                    held.start += n;
+                                    out += n;
+                                }
+                            }
+                        };
+                        assert!(boundary, "{all:?} cut at {cut}");
+                        assert_eq!(out, at, "{all:?} cut at {cut}");
+                    }
+                }
+            }
+        }
+        // Nothing that cannot be one is held back.
+        for data in ["x", "\r\n", "\r\n--ax", "\r\n--b-x", "\r\n--b\n"] {
+            let held = usize::from(data == "\r\n") * 2;
+            assert_eq!(
+                find(data.as_bytes(), b"\r\n--b"),
+                Found::Content(data.len() - held)
+            );
+        }
+        assert_eq!(find(b"ab\r\n--b\r", b"\r\n--b"), Found::Content(2));
+    }
+
+    #[test]
+    fn the_first_cr_is_found_at_every_place() {
+        for size in 0..200 {
+            assert_eq!(find_cr(&vec![b'\n'; size]), None);
+            for at in 0..size {
+                let mut data = vec![b'\x0c'; size];
+                data[at] = b'\r';
+                data[size - 1] = b'\r';
+                assert_eq!(find_cr(&data), Some(at));
+            }
+        }
     }
 }

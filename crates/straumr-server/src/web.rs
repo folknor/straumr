@@ -77,7 +77,7 @@ pub use crate::Peer;
 use app::Task;
 pub use app::{App, Next};
 pub use body::{BlockingBody, Body, BodyWatch};
-use body::{Incoming, Packet};
+use body::{Demand, Incoming, Packet, Piece};
 pub use build::RequestBuilder;
 pub use concurrency::{Concurrency, NoPlace, Place};
 pub use filter::BodyFilter;

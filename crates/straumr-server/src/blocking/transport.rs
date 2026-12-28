@@ -724,7 +724,9 @@ impl Socket<Transport> {
     ) -> io::Result<Option<usize>> {
         (&mut &self.stream).end_at(self.io.clock(), end);
         let read = self.stream.try_read(buf, left, reads);
-        let read = read.map_err(|error| self.io.blame(error))?;
+        // Before anything else is made of it, as `note` asks.
+        let read = read.transpose().inspect(|read| self.io.note(read));
+        let read = read.transpose().map_err(|error| self.io.blame(error))?;
         self.remaining()?;
         Ok(read)
     }

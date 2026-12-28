@@ -5,8 +5,8 @@
 //! ([`App::blocking_route`]) may block as they like. Async ones work too, as
 //! long as they need no particular runtime. One that waits, for a
 //! [`Concurrency`](super::Concurrency) limit, a channel or a timer of its own,
-//! has no thread meanwhile, and goes on with any thread of the server. While it
-//! waits for more of its upload a thread does that. An async handler or layer
+//! has no thread meanwhile, and goes on with any thread of the server. It takes
+//! what has arrived of its upload itself, and while it waits for more a thread does that. An async handler or layer
 //! that still waits when the connection is over, by `connection_timeout`, the
 //! end of `drain_timeout` or an abort, is dropped, and with
 //! [`EndRequest`](super::OnDisconnect::EndRequest) also once its client has left.
@@ -1074,6 +1074,8 @@ impl Wire for Direct<'_> {
             lent: Arc::clone(&lease.0),
             threads: req.threads.clone().unwrap_or_else(super::Threads::shared),
             waiting: None,
+            yield_every: cfg.upload_yield_every.get(),
+            reads: 0,
         };
         req.body = Body::new(Box::new(borrowed), Arc::clone(&state));
         let watched = cfg.on_disconnect == OnDisconnect::EndRequest;
@@ -1283,6 +1285,20 @@ impl h2::Stay for Ashore<'_> {
     }
 }
 
+/// A wait for the peer that has begun, with a read that found nothing.
+#[derive(Clone, Copy)]
+struct ReadWait {
+    start: Instant,
+    end: Deadline,
+    limit: crate::UploadLimit,
+}
+/// What a read that does not wait has come to.
+enum Arrived {
+    /// The next [`read`](Upload::read) finds that, or the failure.
+    Something,
+    /// The peer has to be waited for, since then if it is late already.
+    Nothing(Option<ReadWait>),
+}
 /// A connection in the middle of a request body.
 struct Upload {
     link: Socket<Transport>,
@@ -1312,8 +1328,8 @@ impl Upload {
         self.state.lose_track();
         self.broken = Some(failed);
     }
-    /// None if the peer has to be waited for, which [`wait`](Self::wait) does,
-    /// here or elsewhere.
+    /// None if the parser needs more, which [`arrived`](Self::arrived) and
+    /// [`wait`](Self::wait) get it.
     fn read(&mut self, out: &mut [u8]) -> Option<Result<usize, BodyError>> {
         if self.ended || out.is_empty() {
             return Some(Ok(0));
@@ -1366,11 +1382,40 @@ impl Upload {
         let found = look(&mut self.link, owes);
         found.map_err(|failed| self.state.lose_wire(Phase::Handler, failed.error))
     }
+    /// Get the parser what is there for it. That does not wait, so it may be
+    /// on anybody's thread, and it costs the peer none of its time.
+    fn arrived(&mut self) -> Arrived {
+        let start = self.link.now();
+        let (end, limit) = match self.pump.need(start) {
+            Err(e) => {
+                drop(self.fail(e));
+                return Arrived::Something;
+            }
+            // There may be no room for it.
+            Ok(UploadNeed::Continue(_)) => return Arrived::Nothing(None),
+            Ok(UploadNeed::Read(end, limit)) => (end, limit),
+        };
+        let buf = self.conn.read_buf();
+        if !buf.is_empty() {
+            let write = self.link.write_timeout();
+            let read = self.link.try_read(buf, end, write).transpose();
+            match read.filter(|read| !interrupted(read)) {
+                None => return Arrived::Nothing(Some(ReadWait { start, end, limit })),
+                Some(read) => self.received(read, limit),
+            }
+        } else {
+            self.full();
+        }
+        Arrived::Something
+    }
     /// Get the parser more input, blocking. The next [`read`](Self::read)
     /// finds that, or the failure. What this takes is counted from here, not
-    /// from when it was found necessary.
-    fn wait(&mut self) {
+    /// from when it was found necessary, unless the wait has `begun` elsewhere.
+    fn wait(&mut self, begun: Option<ReadWait>) {
         while !self.state.closed() {
+            if let Some(begun) = begun {
+                return self.receive(begun);
+            }
             let start = self.link.now();
             match self.pump.need(start) {
                 Err(e) => drop(self.fail(e)),
@@ -1388,16 +1433,19 @@ impl Upload {
                         continue;
                     }
                 }
-                Ok(UploadNeed::Read(d, limit)) => self.receive(start, d, limit),
+                Ok(UploadNeed::Read(end, limit)) => self.receive(ReadWait { start, end, limit }),
             }
             return;
         }
     }
-    fn receive(&mut self, start: Instant, end: Deadline, limit: crate::UploadLimit) {
+    fn full(&mut self) {
+        let full = Failed::internal(io::Error::other("parser input full"));
+        self.astray(full.at(Phase::Body));
+    }
+    fn receive(&mut self, ReadWait { start, end, limit }: ReadWait) {
         let buf = self.conn.read_buf();
         if buf.is_empty() {
-            let full = Failed::internal(io::Error::other("parser input full"));
-            return self.astray(full.at(Phase::Body));
+            return self.full();
         }
         let result = {
             let given_up = std::cell::Cell::new(false);
@@ -1416,6 +1464,9 @@ impl Upload {
             result
         };
         self.pump.waited(start, self.link.now());
+        self.received(result, limit);
+    }
+    fn received(&mut self, result: io::Result<usize>, limit: crate::UploadLimit) {
         match result {
             Ok(0) => self.conn.feed_eof(),
             Ok(n) => {
@@ -1429,13 +1480,19 @@ impl Upload {
     }
 }
 
+fn interrupted<T>(read: &io::Result<T>) -> bool {
+    matches!(read, Err(error) if error.kind() == ErrorKind::Interrupted)
+}
+
 // unranked: it is held for a read, which asks the application's clock.
 // poison: is what tells `Lent::recover` of a read that has panicked.
 use std::sync::Mutex as TellingMutex;
 struct Lent {
     upload: TellingMutex<Option<Upload>>,
     state: Arc<UploadState>,
-    /// How many [`Fetching`] there have been, and how many of them are done.
+    /// How many reads for the body have begun of which the application has yet to see what
+    /// came of them, and how many of those are done: every [`Fetching`], and what
+    /// [`defer`](Self::defer) says.
     begun: AtomicUsize,
     done: AtomicUsize,
 }
@@ -1464,6 +1521,13 @@ impl Lent {
             _told: Told(&self.state),
         }
     }
+    /// The body has something, and its reader gets it only with its next turn, to leave
+    /// others theirs. Until then no look may find that the client has left. Say so
+    /// before the connection is given back.
+    fn defer(&self) {
+        self.begun.fetch_add(1, Ordering::Release);
+        self.done.fetch_add(1, Ordering::Release);
+    }
     /// Before the application's turn. Nobody needs to tell the connection of what
     /// happens in there: it has a look right after. What was read for the body by
     /// now is there for the application to find.
@@ -1471,12 +1535,8 @@ impl Lent {
         self.state.stop_waiting(Waiting::Driver);
         self.done.load(Ordering::Acquire)
     }
-    /// Look whether the client is still there, after the application's turn. The
-    /// connection is not waited for: whoever has it, or takes it from here on, has
-    /// this one come back. That also counts if there was nothing to see, since
-    /// others can read the goodbye of TLS, and the socket never tells of it again.
-    fn look(&self, cx: &Context<'_>, turn: usize) -> Result<Option<Interest>, Failed> {
-        self.state.listen(cx);
+    /// What a look has to say if a read for the body comes before it. None if there is none.
+    fn reads(&self, turn: usize) -> Option<Option<Interest>> {
         // In this order, or one that ends in between would seem never to have
         // been under way.
         let begun = self.begun.load(Ordering::Acquire);
@@ -1484,16 +1544,29 @@ impl Lent {
         if done != turn {
             // The application may have the rest of the body by now, or hear why
             // not, and answer. It comes first, whatever became of the client.
-            return Ok(None);
+            return Some(None);
         }
-        if begun != done {
-            return Ok(Some(Interest::Called));
+        (begun != done).then_some(Some(Interest::Called))
+    }
+    /// Look whether the client is still there, after the application's turn. The
+    /// connection is not waited for: whoever has it, or takes it from here on, has
+    /// this one come back. That also counts if there was nothing to see, since
+    /// others can read the goodbye of TLS, and the socket never tells of it again.
+    fn look(&self, cx: &Context<'_>, turn: usize) -> Result<Option<Interest>, Failed> {
+        self.state.listen(cx);
+        if let Some(first) = self.reads(turn) {
+            return Ok(first);
         }
         let mut upload = match self.upload.try_lock() {
             Ok(upload) => upload,
             Err(TryLockError::Poisoned(poisoned)) => self.recover(poisoned.into_inner()),
             Err(TryLockError::WouldBlock) => return Ok(Some(Interest::Called)),
         };
+        // Somebody may have read, or begun to, before the lock was free for this. Whoever
+        // does so says it with the lock, so from here on this is the last of it.
+        if let Some(first) = self.reads(turn) {
+            return Ok(first);
+        }
         upload
             .as_mut()
             .map_or(Ok(Some(Interest::Called)), Upload::look)
@@ -1528,10 +1601,10 @@ impl Fetching {
         };
         (fetching, waiting)
     }
-    fn run(self) {
+    fn run(self, begun: Option<ReadWait>) {
         // The lock is free again before anybody is woken.
         if let Some(upload) = &mut *self.fetched.0.lock() {
-            upload.wait();
+            upload.wait(begun);
         }
     }
 }
@@ -1560,9 +1633,12 @@ impl Drop for Lease {
 }
 /// The body's side of a [`Lent`] connection. Whoever polls it may be the
 /// thread of a runtime, or drive something else besides, a timeout for one,
-/// so a poll never waits for the peer. It has a thread of the server do that.
+/// so a poll never waits for the peer. It takes what has arrived, which is
+/// most of a large upload, and has a thread of the server wait for the rest.
 /// The connection's own would not do: a synchronous handler may be holding it
-/// until this very body has been read somewhere else.
+/// until this very body has been read somewhere else. That the body was polled
+/// with the waker of the connection says nothing of that. The read may have been
+/// given up by then, and the time of the peer runs on.
 ///
 /// That thread takes no place under the app's worker limit, as the
 /// connection's takes none. At most one waits for each connection, which
@@ -1573,6 +1649,10 @@ struct Borrowed {
     /// Closed as soon as a thread that waits for the peer is done. Nobody
     /// else touches the connection until then, the lock would block.
     waiting: Option<Pin<Box<async_channel::Receiver<()>>>>,
+    /// So many reads in a row may find something before others get a turn.
+    yield_every: usize,
+    /// How many have since the last wait, in any number of polls.
+    reads: usize,
 }
 impl Feed for Borrowed {
     fn poll_feed(
@@ -1586,24 +1666,40 @@ impl Feed for Borrowed {
                 ready!(waiting.as_mut().poll_next(cx));
                 self.waiting = None;
             }
-            if let Some(upload) = &mut *self.lent.borrow().upload {
+            let begun = if let Some(upload) = &mut *self.lent.borrow().upload {
                 if let Some(result) = upload.read(buf) {
                     return Poll::Ready(result);
                 }
                 if blocks {
-                    upload.wait();
+                    upload.wait(None);
                     continue;
+                }
+                match upload.arrived() {
+                    // Before the connection is given back, or a look could take what comes.
+                    Arrived::Nothing(begun) => Some((begun, Fetching::new(&self.lent))),
+                    Arrived::Something => {
+                        self.reads += 1;
+                        if self.reads < self.yield_every {
+                            continue;
+                        }
+                        self.lent.defer();
+                        None
+                    }
                 }
             } else {
                 return Poll::Ready(Err(BodyError::Unavailable));
-            }
+            };
+            self.reads = 0;
+            let Some((begun, (fetching, waiting))) = begun else {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            };
             // The driver reports it, as it does any failure of an upload.
             let thread = self.threads.reserve().map_err(|error| {
                 let failure = BodyError::NoThread(Arc::new(error));
                 self.lent.state.fail(failure)
             })?;
-            let (fetching, waiting) = Fetching::new(&self.lent);
-            thread.run(Box::new(move || fetching.run()));
+            thread.run(Box::new(move || fetching.run(begun)));
             self.waiting = Some(Box::pin(waiting));
         }
     }

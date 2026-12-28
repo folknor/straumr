@@ -15,19 +15,33 @@ use std::{
     task::{Context, Poll, ready},
 };
 
-pub(super) type Packet = Result<Vec<u8>, BodyError>;
+pub(super) type Packet = Result<Piece, BodyError>;
+/// Some of an upload.
+#[derive(Default)]
+pub(super) struct Piece {
+    pub data: Vec<u8>,
+    /// The parser has seen the end of the body behind it.
+    pub last: bool,
+}
+/// The wish for the next packet.
+pub(super) struct Demand {
+    /// The packet that was emptied, to be filled again. So packets alternate between a few
+    /// buffers instead of being freed here, often on another thread than the
+    /// one that allocated them.
+    pub spent: Vec<u8>,
+    /// Whoever reads has a thread for itself, and sleeps on it until the packet is there. That
+    /// is worth more in one go.
+    pub blocks: bool,
+}
 pub(super) type Receiver = Pin<Box<async_channel::Receiver<Packet>>>;
 
 /// The upload a driver feeds, packet by packet.
 pub(super) struct Incoming {
-    /// Where each emptied packet goes back to the driver, as the demand for
-    /// the next one and to be filled again, so packets alternate between a few
-    /// buffers instead of being freed here, often on another thread than the
-    /// one that allocated them.
-    pub(super) back: async_channel::Sender<Vec<u8>>,
+    pub(super) demand: async_channel::Sender<Demand>,
     pub(super) data: Receiver,
     pub(super) pending: bool,
-    pub(super) ended: bool,
+    /// Nothing comes behind the current packet.
+    pub(super) last: bool,
     pub(super) current: Cursor<Vec<u8>>,
 }
 impl Feed for Incoming {
@@ -35,33 +49,30 @@ impl Feed for Incoming {
         &mut self,
         cx: &mut Context<'_>,
         out: &mut [u8],
-        _: bool,
+        blocks: bool,
     ) -> Poll<Result<usize, BodyError>> {
-        if self.ended || out.is_empty() {
+        if out.is_empty() {
             return Poll::Ready(Ok(0));
         }
         loop {
             let n = take(&mut self.current, out);
-            if n > 0 {
+            if n > 0 || self.last {
                 return Poll::Ready(Ok(n));
             }
             if !self.pending {
                 let mut spent = std::mem::take(self.current.get_mut());
                 self.current.set_position(0);
                 spent.clear();
-                self.back
-                    .try_send(spent)
+                self.demand
+                    .try_send(Demand { spent, blocks })
                     .map_err(|_| BodyError::Unavailable)?;
                 self.pending = true;
             }
-            let packet =
+            let Piece { data, last } =
                 ready!(self.data.as_mut().poll_next(cx)).ok_or(BodyError::Unavailable)??;
             self.pending = false;
-            if packet.is_empty() {
-                self.ended = true;
-                return Poll::Ready(Ok(0));
-            }
-            self.current = Cursor::new(packet);
+            self.last = last;
+            self.current = Cursor::new(data);
         }
     }
 }
