@@ -220,6 +220,9 @@ impl<S> TlsStream<S> {
     ///
     /// It goes around the whole call. The end drops things of the caller's, whose own
     /// panics can only be contained once the first one has been caught.
+    ///
+    /// Comparing reads and writes of one byte with and without this catch gave no reason to
+    /// have a way around it for a read that finds its data decrypted.
     pub(super) fn unless_it_panics<T>(&mut self, call: impl FnOnce(&mut Self) -> T) -> T {
         // panic: goes on, once the stream has ended.
         match catch_unwind(AssertUnwindSafe(|| call(self))) {

@@ -9,7 +9,7 @@ use straumr_diagnostics::process::{Reaper, is_gone};
 
 use crate::ForeignText;
 use crate::error::{Failure, PipeFailure, PipeOp, StopFailure};
-use crate::limits::{REAP_BACKOFF_INITIAL, REAP_BACKOFF_MAX, STDERR_TAIL};
+use crate::limits::{REAP_BACKOFF_INITIAL, REAP_BACKOFF_MAX, REAP_BACKOFF_PART, STDERR_TAIL};
 use crate::locks::KnownLock;
 use crate::login::{Login, Verdict};
 
@@ -280,6 +280,7 @@ impl Default for Backoff {
         Self(straumr_time::Backoff::new(
             REAP_BACKOFF_INITIAL,
             REAP_BACKOFF_MAX,
+            REAP_BACKOFF_PART,
         ))
     }
 }

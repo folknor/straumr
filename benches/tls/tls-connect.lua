@@ -13,14 +13,12 @@
 -- --signer polled is a device without a descriptor. The driver asks it again
 -- after the growing pauses of SignerPause, asynchronous ones through the one
 -- timer thread of the process. descriptor gives a timer to wait on, which the
--- asynchronous drivers do on a thread of the handshake. Either computes the
+-- asynchronous drivers do on a shared thread that is used again. Either computes the
 -- signature here and keeps it for --wait-us, so the work is that of in-process.
 --
 -- --verifier blocking adds a check that sleeps for --wait-us. A blocking driver
--- sleeps with it. An asynchronous one starts a thread for each handshake at
--- present, so verifier_threads is the count. With a bounded pool it is the
--- size of the pool, and with more handshakes at once than places the wall and
--- the latencies say what waiting for a place costs. --wait-us 0 leaves only the
+-- sleeps with it. An asynchronous one has it done on a shared thread, which is used
+-- again, and verifier_threads says how many there were. --wait-us 0 leaves only the
 -- way to the thread and back, if one handshake runs at a time. With many, the
 -- check and the cryptography before it run beside the four threads of the
 -- runtime, so the wall can be shorter than with built-in: compare blocking with
@@ -84,8 +82,8 @@ local function count_for(params)
     local wait = tonumber(params["wait-us"])
     local work = WORK_US[params["client-auth"]]
     local each = work
-    -- The pauses of a polled device double, so it is found done late.
-    if params.signer == "polled" then each = each + wait * 2 end
+    -- The pauses of a polled device grow by an eighth, so it is found done late.
+    if params.signer == "polled" then each = each + wait * 1.125 + 60 end
     if params.signer == "descriptor" then each = each + wait + 60 end
     if params.verifier == "blocking" then each = each + wait + 60 end
     -- Whatever there are more, they share the workers.

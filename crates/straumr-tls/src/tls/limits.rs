@@ -50,6 +50,7 @@
 use super::crypto::AeadAlg;
 use super::{Error, TlsLimit};
 use crate::x509::limits::VERIFY_LIMITS;
+use core::num::NonZeroU32;
 use core::ops::Sub;
 use core::time::Duration;
 
@@ -323,11 +324,17 @@ pub(crate) const DRIVER_WRITE_CHUNK: usize = MAX_PLAINTEXT_FRAGMENT;
 pub(crate) const SIGNER_LISTEN_BYTES: usize = 512 * 1024;
 
 /// How long a driver first waits before it asks again a signer that has no readiness to wait
-/// for. The wait doubles each time.
+/// for. The waits grow by [`SIGNER_PAUSE_PART`].
 pub(crate) const SIGNER_FIRST_PAUSE: Duration = Duration::from_micros(50);
 
 /// The longest of these waits.
 pub(crate) const SIGNER_LONGEST_PAUSE: Duration = Duration::from_millis(10);
+
+/// Each of these waits is longer than the one before by an eighth. Every handshake pays for how
+/// late a signature is found, which this keeps to an eighth of the time that the signer took,
+/// and 50 microseconds. Where they double it is up to the whole of that time. The price is
+/// more questions: about nine and not six while a signer works for a millisecond.
+pub(crate) const SIGNER_PAUSE_PART: NonZeroU32 = NonZeroU32::new(8).unwrap();
 
 /// The threads of the process that may be at work for verifiers that block, waited for or
 /// not. It bounds the damage if every check hangs at the same moment and all the

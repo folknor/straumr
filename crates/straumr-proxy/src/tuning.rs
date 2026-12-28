@@ -27,10 +27,13 @@ pub(crate) const SOCKS_ADDRESSES: usize = 4;
     all(feature = "pac", any(test, not(any(windows, target_os = "macos"))))
 ))]
 pub(crate) mod helper {
+    use std::num::NonZeroU32;
     use std::time::Duration;
 
     pub(crate) const FIRST_POLL: Duration = Duration::from_millis(1);
     pub(crate) const MAX_POLL: Duration = Duration::from_millis(100);
+    /// The pauses double: only a helper that closed its output early is asked at all.
+    pub(crate) const POLL_PART: NonZeroU32 = NonZeroU32::MIN;
     pub(crate) const OUTPUT: usize = 1 << 20;
     pub(crate) const READERS: usize = super::BLOCKING_READERS;
 }

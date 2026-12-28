@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
+use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
 mod ask;
@@ -82,26 +83,36 @@ pub fn wait_step(left: Duration) -> Duration {
     left.min(MAX_WAIT)
 }
 
-/// Doubling pauses for polling, with a ceiling chosen by the caller.
+/// Growing pauses for polling, with a ceiling.
+///
+/// How fast they grow decides how late the end of a thing is seen, against how long it took:
+/// where they double that can be as long again, and where they grow by an eighth it is about
+/// an eighth.
 #[derive(Clone, Debug)]
 pub struct Backoff {
     next: Duration,
     longest: Duration,
+    part: NonZeroU32,
 }
 
 impl Backoff {
+    /// Each pause is longer than the one before by one `part`-th of it, rounded down, and by
+    /// a nanosecond at least: a `part` of 1 doubles them. None is longer than `longest`, the
+    /// first one included.
     #[must_use]
-    pub fn new(first: Duration, longest: Duration) -> Self {
+    pub fn new(first: Duration, longest: Duration, part: NonZeroU32) -> Self {
         Self {
             next: first.min(longest),
             longest,
+            part,
         }
     }
 
     #[must_use]
     pub fn pause(&mut self) -> Duration {
         let pause = self.next;
-        self.next = pause.saturating_mul(2).min(self.longest);
+        let more = (pause / self.part.get()).max(Duration::from_nanos(1));
+        self.next = pause.saturating_add(more).min(self.longest);
         pause
     }
 }
@@ -269,12 +280,48 @@ mod tests {
     pub(crate) const PATIENCE: Duration = Duration::from_secs(10);
 
     #[test]
-    fn pauses_saturate_even_when_doubling_overflows() {
-        let mut pauses = Backoff::new(Duration::from_secs(2), Duration::from_secs(5));
-        let steps = [pauses.pause(), pauses.pause(), pauses.pause()];
-        assert_eq!(steps.map(|d| d.as_secs()), [2, 4, 5]);
-        let mut huge = Backoff::new(Duration::MAX, Duration::MAX);
-        assert_eq!(huge.pause(), Duration::MAX);
+    fn pauses_grow_by_their_part_up_to_the_longest() {
+        const MOST: Duration = Duration::MAX;
+        let ns = Duration::from_nanos;
+        for (first, longest, part, expected) in [
+            (ns(2), ns(9), 1, [ns(2), ns(4), ns(8), ns(9), ns(9)]),
+            (
+                ns(80),
+                ns(100),
+                8,
+                [ns(80), ns(90), ns(100), ns(100), ns(100)],
+            ),
+            // Rounded down.
+            (
+                ns(100),
+                MOST,
+                8,
+                [ns(100), ns(112), ns(126), ns(141), ns(158)],
+            ),
+            // Never stuck below the longest.
+            (ns(1), MOST, 8, [ns(1), ns(2), ns(3), ns(4), ns(5)]),
+            (ns(0), MOST, 1, [ns(0), ns(1), ns(2), ns(4), ns(8)]),
+            (ns(7), MOST, u32::MAX, [ns(7), ns(8), ns(9), ns(10), ns(11)]),
+            (ns(9), ns(5), 1, [ns(5); 5]),
+            (ns(9), ns(0), 1, [ns(0); 5]),
+            // No sum overflows.
+            (
+                MOST / 4 * 3,
+                MOST,
+                1,
+                [MOST / 4 * 3, MOST, MOST, MOST, MOST],
+            ),
+            (
+                MOST - ns(1),
+                MOST,
+                8,
+                [MOST - ns(1), MOST, MOST, MOST, MOST],
+            ),
+        ] {
+            let mut pauses = Backoff::new(first, longest, NonZeroU32::new(part).unwrap());
+            let found = [(); 5].map(|()| pauses.pause());
+            assert_eq!(found, expected, "{first:?} {longest:?} {part}");
+        }
     }
 
     const TICK: Duration = Duration::from_nanos(1);

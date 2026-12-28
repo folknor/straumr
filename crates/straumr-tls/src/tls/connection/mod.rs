@@ -89,7 +89,9 @@ pub enum Step {
     /// [`Readiness`](super::signer::Readiness) (sync: [`wait`][super::signer::Readiness::wait];
     /// async: register its fd with your reactor), then call
     /// [`drive`](Connection::drive) again. `None` means the op has no waitable
-    /// descriptor - just call `drive` again. In-process keys never yield this.
+    /// descriptor: wait for the next pause of the one [`SignerPause`](crate::SignerPause) of
+    /// this handshake before you call `drive` again, or the loop costs a core. In-process
+    /// keys never yield this.
     WantSigner(Option<super::signer::Readiness>),
     /// The handshake is complete; application data may flow.
     Complete,
@@ -256,7 +258,8 @@ impl Connection {
     /// [`Identity::with_signer`](super::Identity::with_signer).
     ///
     /// Service peer I/O on `WantRead` or `WantWrite`. On `WantSigner`, wait
-    /// for device readiness when available, then call `drive` again.
+    /// for the readiness of the device, or for a [`SignerPause`](crate::SignerPause) if it has
+    /// none, then call `drive` again.
     ///
     /// With a [`SigningKey::External`](super::SigningKey::External) nobody signs in here. This
     /// then fails with [`Error::ManualSignatureRequired`] as often as it is called, until
