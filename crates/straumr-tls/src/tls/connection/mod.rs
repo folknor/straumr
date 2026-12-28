@@ -216,6 +216,7 @@ impl Connection {
     pub fn server(config: &ServerConfig) -> Self {
         use translate::ServerEngine;
         let engines = &config.engines;
+        let alpn = config.alpn.clone();
         let rng = ConfigRng::new(&engines.rng);
         // A client is only judged if it is asked for a certificate.
         let verifier = engines.common.peer_verifier.as_ref();
@@ -231,16 +232,18 @@ impl Connection {
                 Box::new(select::ServerSelector::new(select::PendingServer {
                     tls13: Arc::clone(tls13),
                     tls12: Arc::clone(tls12),
+                    alpn,
                     rng,
                 }))
             }
             ServerEngine::Tls13(config) => {
-                Box::new(super::conn::ServerConnection::new(Arc::clone(config), rng))
+                let config = Arc::clone(config);
+                Box::new(super::conn::ServerConnection::awaiting(config, alpn, rng))
             }
-            ServerEngine::Tls12(config) => Box::new(super::conn::ServerConnection12::new(
-                Arc::clone(config),
-                rng,
-            )),
+            ServerEngine::Tls12(config) => {
+                let config = Arc::clone(config);
+                Box::new(super::conn::ServerConnection12::awaiting(config, alpn, rng))
+            }
         };
         Connection {
             session: Session::new(engine),

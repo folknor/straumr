@@ -26,7 +26,6 @@ pub(crate) struct EngineCommon {
     pub signature_policy: SignaturePolicy,
     pub issuer_policy: IssuerPolicy,
     pub verification_time: Option<Time>,
-    pub alpn_protocols: Vec<Vec<u8>>,
     pub record_size_limit: Option<RecordSizeLimit>,
     pub key_log: Option<Arc<dyn KeyLog>>,
     pub require_extended_master_secret: bool,
@@ -40,6 +39,7 @@ pub(crate) struct EngineCommon {
 #[derive(Clone)]
 pub(crate) struct ClientCommon {
     pub core: EngineCommon,
+    pub alpn_protocols: Vec<Vec<u8>>,
     pub roots: RootCertStore,
     pub request_stapled_crl: bool,
     pub certificate_message: CertificateMessageLimit,
@@ -94,7 +94,6 @@ impl EngineCommon {
             rng: _,
             crls,
             verification_time,
-            alpn_protocols,
             record_size_limit,
             require_extended_master_secret,
             key_log,
@@ -106,7 +105,6 @@ impl EngineCommon {
             signature_policy: signatures,
             issuer_policy: issuers,
             verification_time: *verification_time,
-            alpn_protocols: alpn_protocols.clone(),
             record_size_limit: *record_size_limit,
             key_log: key_log.clone(),
             peer_verifier,
@@ -160,6 +158,7 @@ impl Default for ClientCommon {
     fn default() -> Self {
         Self {
             core: EngineCommon::default(),
+            alpn_protocols: Vec::new(),
             roots: RootCertStore::new(),
             request_stapled_crl: false,
             certificate_message: CertificateMessageLimit::DEFAULT,

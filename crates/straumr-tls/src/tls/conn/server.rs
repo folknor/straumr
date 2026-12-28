@@ -21,6 +21,7 @@ use crate::tls::codec::{
     CertificateFormat, CertificateList, CertificateVerify, ClientHello, EncryptedExtensions,
     ExtensionType, Finished, HRR_RANDOM, NamedGroup, Random, ServerHello, SignatureScheme, hs_type,
 };
+use crate::tls::config::AlpnList;
 use crate::tls::crypto::{
     KeySchedule, Secret, SuiteParams, TrafficSecret, Transcript, certificate_verify_content, kex,
 };
@@ -171,7 +172,7 @@ pub(crate) struct Server13<R> {
 pub(crate) enum ServerState {
     /// The hello can have been read already, to find its version. It is the message that comes
     /// first.
-    ClientHello(Option<Box<DecodedHello>>),
+    ClientHello(AlpnList, Option<Box<DecodedHello>>),
     /// After our HelloRetryRequest.
     SecondHello(Box<Asked>),
     /// The flight is out through our Certificate, and the caller owes us the signature of our
@@ -191,6 +192,8 @@ pub(crate) struct Asked {
     suite: SuiteParams,
     pub(super) group: NamedGroup,
     first: Ch1Immutable,
+    /// The second hello is answered from the same protocols.
+    alpn: AlpnList,
 }
 
 /// What a flight goes on with behind our Certificate.
@@ -322,18 +325,32 @@ mod retry_tests;
 impl<R: RngCore + CryptoRng> ServerConnection<R> {
     /// Creates a server awaiting a `ClientHello`.
     /// The configuration is shared, unchanged, by every connection built
-    /// from the same `Arc`.
-    pub fn new(config: impl Into<Arc<ServerConfig>>, rng: R) -> Self {
-        Self::reading(config.into(), rng, RecordBuffers::default(), None)
+    /// from the same `Arc`. It selects from the protocols of `alpn`.
+    pub(crate) fn awaiting(config: Arc<ServerConfig>, alpn: AlpnList, rng: R) -> Self {
+        Self::reading(config, alpn, rng, RecordBuffers::default(), None)
     }
 
-    /// [`new`](Self::new), for a ClientHello that was read before its version was known.
-    pub(crate) fn opened(config: Arc<ServerConfig>, rng: R, opened: super::Opened) -> Self {
-        Self::reading(config, rng, opened.io, Some(Box::new(opened.offer)))
+    /// One that has no protocols to select from.
+    #[cfg(test)]
+    pub fn new(config: impl Into<Arc<ServerConfig>>, rng: R) -> Self {
+        Self::awaiting(config.into(), AlpnList::of(&[]), rng)
+    }
+
+    /// [`awaiting`](Self::awaiting), for a ClientHello that was read before its version was
+    /// known.
+    pub(crate) fn opened(
+        config: Arc<ServerConfig>,
+        alpn: AlpnList,
+        rng: R,
+        opened: super::Opened,
+    ) -> Self {
+        let hello = Some(Box::new(opened.offer));
+        Self::reading(config, alpn, rng, opened.io, hello)
     }
 
     fn reading(
         config: Arc<ServerConfig>,
+        alpn: AlpnList,
         rng: R,
         io: RecordBuffers,
         hello: Option<Box<DecodedHello>>,
@@ -346,7 +363,7 @@ impl<R: RngCore + CryptoRng> ServerConnection<R> {
             #[cfg(test)]
             signed_under: None,
         };
-        let state = ServerState::ClientHello(hello);
+        let state = ServerState::ClientHello(alpn, hello);
         Engine::at(side, ConnectionCore::new_server(io), state)
     }
 
@@ -378,8 +395,11 @@ impl<R: RngCore + CryptoRng> Side for Server13<R> {
 
     fn on_message(cx: &mut Cx<'_, Self>, state: ServerState, message: Received<'_>) -> Step<Self> {
         match state {
-            ServerState::ClientHello(read) => on_client_hello(cx, read, None, message),
-            ServerState::SecondHello(asked) => on_client_hello(cx, None, Some(asked), message),
+            ServerState::ClientHello(alpn, read) => on_client_hello(cx, alpn, read, None, message),
+            ServerState::SecondHello(asked) => {
+                let alpn = asked.alpn.clone();
+                on_client_hello(cx, alpn, None, Some(asked), message)
+            }
             ServerState::Signature(_) => Err(Fault::BeforeServerFinished(message.name()).into()),
             ServerState::ClientCertificate(mut flown, requested) => {
                 let format = CertificateFormat::Tls13Client;
@@ -447,6 +467,7 @@ impl<R: RngCore + CryptoRng> Side for Server13<R> {
 /// the message, if that was read before.
 fn on_client_hello<R: RngCore + CryptoRng>(
     cx: &mut Cx<'_, Server13<R>>,
+    protocols: AlpnList,
     read: Option<Box<DecodedHello>>,
     asked: Option<Box<Asked>>,
     message: Received<'_>,
@@ -529,7 +550,7 @@ fn on_client_hello<R: RngCore + CryptoRng>(
     cx.observed.server_name = fields.server_name()?;
     let alpn = super::common::select_alpn(
         fields.alpn()?.as_deref(),
-        &config.common.alpn_protocols,
+        protocols.as_slice(),
         ProtocolVersion::TLSv1_3,
     )?;
 
@@ -587,7 +608,7 @@ fn on_client_hello<R: RngCore + CryptoRng>(
     }
     let Some((_, share)) = shares.iter().find(|(g, _)| *g == group) else {
         let first = Ch1Immutable::from_ch(offer.hello, identities);
-        return ask_again(cx, transcript, first, suite, group);
+        return ask_again(cx, transcript, first, suite, group, protocols);
     };
     let share = (group, &share[..]);
     let signing = start_flight(cx, ch, transcript, suite, share, retried, &wants)?;
@@ -623,6 +644,7 @@ fn ask_again<R: RngCore + CryptoRng>(
     first: Ch1Immutable,
     suite: SuiteParams,
     group: NamedGroup,
+    alpn: AlpnList,
 ) -> Step<Server13<R>> {
     // RFC 8446 §4.4.1: rewrite the transcript so that subsequent hashes
     // see `message_hash(Hash(CH1)) || HRR || ...`.
@@ -649,6 +671,7 @@ fn ask_again<R: RngCore + CryptoRng>(
         suite,
         group,
         first,
+        alpn,
     };
     Ok(Progress::Continue(ServerState::SecondHello(Box::new(
         asked,

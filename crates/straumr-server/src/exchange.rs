@@ -157,23 +157,20 @@ pub(crate) enum HeadFailure {
 #[cfg(feature = "tls")]
 pub(crate) use straumr_tls::ALPN_H2;
 
-/// What a TLS listener offers whose driver speaks both versions. HTTP/1.1 is
-/// always among it: not every driver has the other one, and the TLS crate keeps
-/// `h2` from a handshake of TLS 1.2.
+/// Whether a TLS listener whose driver speaks both versions can offer this list, which is not
+/// empty. HTTP/1.1 has to be among it: not every driver has the other one, and the TLS crate
+/// keeps `h2` from a handshake of TLS 1.2.
 #[cfg(feature = "tls")]
-pub(crate) fn listener_alpn(configured: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, crate::InvalidSetting> {
+pub(crate) fn check_listener_alpn(configured: &[Vec<u8>]) -> Result<(), crate::InvalidSetting> {
     use crate::InvalidSetting;
     use straumr_tls::ALPN_HTTP_11;
-    if configured.is_empty() {
-        return Ok(vec![ALPN_HTTP_11.to_vec()]);
-    }
     if configured.iter().any(|p| p != ALPN_HTTP_11 && p != ALPN_H2) {
         return Err(InvalidSetting::UnknownProtocol);
     }
     if !configured.iter().any(|p| p == ALPN_HTTP_11) {
         return Err(InvalidSetting::Http11Missing);
     }
-    Ok(configured.to_vec())
+    Ok(())
 }
 
 impl HeadErrors {

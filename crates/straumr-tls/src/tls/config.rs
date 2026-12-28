@@ -31,7 +31,6 @@ pub(crate) struct Common {
     pub(crate) rng: Arc<dyn EntropySource>,
     pub(crate) crls: CrlStore,
     pub(crate) verification_time: Option<Time>,
-    pub(crate) alpn_protocols: Vec<Vec<u8>>,
     pub(crate) record_size_limit: Option<RecordSizeLimit>,
     pub(crate) require_extended_master_secret: bool,
     pub(crate) key_log: Option<Arc<dyn KeyLog>>,
@@ -45,7 +44,6 @@ impl Default for Common {
             rng: Arc::new(OsRng),
             crls: CrlStore::new(),
             verification_time: None,
-            alpn_protocols: Vec::new(),
             record_size_limit: None,
             require_extended_master_secret: true,
             key_log: None,
@@ -62,10 +60,31 @@ impl Common {
                 PolicySetting::ExtendedMasterSecret,
             ));
         }
-        if !super::codec::extension::alpn_names(&self.alpn_protocols) {
+        Ok(())
+    }
+}
+
+/// The protocols that a server selects from, best first, each with a name that fits. It is
+/// apart from the rest, which does not depend on it, so that configurations with different
+/// lists can share that.
+#[derive(Clone)]
+pub(crate) struct AlpnList(Arc<[Vec<u8>]>);
+
+impl AlpnList {
+    fn new(protocols: Vec<Vec<u8>>) -> Result<Self, ConfigError> {
+        if !super::codec::extension::alpn_names(&protocols) {
             return Err(ConfigError::Alpn);
         }
-        Ok(())
+        Ok(Self(protocols.into()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn of(protocols: &[&[u8]]) -> Self {
+        Self::new(protocols.iter().map(|name| name.to_vec()).collect()).unwrap()
+    }
+
+    pub(crate) fn as_slice(&self) -> &[Vec<u8>] {
+        &self.0
     }
 }
 
@@ -74,6 +93,7 @@ impl Common {
 pub(crate) struct ClientSettings {
     pub(crate) policy: ClientPolicy,
     pub(crate) common: Common,
+    pub(crate) alpn_protocols: Vec<Vec<u8>>,
     pub(crate) identity: Option<Identity>,
     pub(crate) request_stapled_crl: bool,
     pub(crate) certificate_message: CertificateMessageLimit,
@@ -87,7 +107,9 @@ impl ClientSettings {
         let resolved = self.policy.resolve(self.identity.as_ref())?;
         self.common.check(private)?;
         // A server names one of its list, a client all of them.
-        if !super::codec::extension::alpn_fits(&self.common.alpn_protocols) {
+        if !super::codec::extension::alpn_names(&self.alpn_protocols)
+            || !super::codec::extension::alpn_fits(&self.alpn_protocols)
+        {
             return Err(ConfigError::Alpn);
         }
         if let Some(trust) = trust {
@@ -99,7 +121,7 @@ impl ClientSettings {
             && plan
                 .suites
                 .contains(&SupportedCipherSuite::EcdheRsaAes128GcmSha256);
-        if old && !baseline && self.common.alpn_protocols.iter().any(|p| p == H2) {
+        if old && !baseline && self.alpn_protocols.iter().any(|p| p == H2) {
             return Err(ConfigError::Http2NeedsTls13);
         }
         Ok(resolved)
@@ -162,11 +184,15 @@ pub(crate) struct ServerSettings {
 }
 
 impl ServerSettings {
-    fn resolve(&self) -> Result<Resolved<ServerPlan>, ConfigError> {
+    fn resolve(
+        &self,
+        protocols: Vec<Vec<u8>>,
+    ) -> Result<(Resolved<ServerPlan>, AlpnList), ConfigError> {
         let resolved = self.policy.resolve(self.identity.identity())?;
         self.common.check(self.policy.is_private())?;
+        let alpn = AlpnList::new(protocols)?;
         self.check_staples(resolved.plan.versions)?;
-        Ok(resolved)
+        Ok((resolved, alpn))
     }
 
     /// The clients that ask would refuse the server over a staple that they cannot read.
@@ -205,6 +231,7 @@ pub struct ClientConfig {
 #[derive(Clone)]
 pub struct ServerConfig {
     pub(crate) settings: Arc<ServerSettings>,
+    pub(crate) alpn: AlpnList,
     pub(crate) engines: Arc<ServerEngines>,
 }
 
@@ -225,7 +252,6 @@ impl core::fmt::Debug for Common {
             rng: _,
             crls,
             verification_time,
-            alpn_protocols,
             record_size_limit,
             require_extended_master_secret,
             key_log,
@@ -236,7 +262,6 @@ impl core::fmt::Debug for Common {
             .field("rng", &"configured")
             .field("crls", &!crls.is_empty())
             .field("verification_time", &verification_time.is_some())
-            .field("alpn_protocols", &!alpn_protocols.is_empty())
             .field("record_size_limit", &record_size_limit.is_some())
             .field(
                 "require_extended_master_secret",
@@ -253,12 +278,14 @@ impl core::fmt::Debug for ClientConfig {
         let ClientSettings {
             policy,
             common,
+            alpn_protocols,
             identity,
             request_stapled_crl,
             certificate_message,
         } = self.settings.as_ref();
         f.debug_struct("ClientConfig")
             .field("common", common)
+            .field("alpn_protocols", &!alpn_protocols.is_empty())
             .field("private_policy", &policy.is_private())
             .field("server_name", &self.server_name.is_some())
             .field("identity", &identity.is_some())
@@ -283,6 +310,7 @@ impl core::fmt::Debug for ServerConfig {
         } = self.settings.as_ref();
         f.debug_struct("ServerConfig")
             .field("common", common)
+            .field("alpn_protocols", &!self.alpn_protocols().is_empty())
             .field("private_policy", &policy.is_private())
             .field("identity", &true)
             .field("client_auth", &client_auth.is_some())
@@ -327,6 +355,7 @@ impl ClientConfig {
             settings: ClientSettings {
                 policy,
                 common: Common::default(),
+                alpn_protocols: Vec::new(),
                 identity: None,
                 request_stapled_crl: false,
                 certificate_message: CertificateMessageLimit::DEFAULT,
@@ -399,7 +428,7 @@ impl ClientConfig {
 
     /// The ALPN protocols offered, in preference order.
     pub fn alpn_protocols(&self) -> &[Vec<u8>] {
-        &self.settings.common.alpn_protocols
+        &self.settings.alpn_protocols
     }
 
     /// Where its randomness comes from.
@@ -458,6 +487,7 @@ impl ServerConfig {
                 #[cfg(test)]
                 unchecked_staples: false,
             },
+            alpn_protocols: Vec::new(),
         }
     }
 
@@ -466,7 +496,18 @@ impl ServerConfig {
     pub fn to_builder(&self) -> ServerConfigBuilder {
         ServerConfigBuilder {
             settings: (*self.settings).clone(),
+            alpn_protocols: self.alpn_protocols().to_vec(),
         }
+    }
+
+    /// The same configuration with other [ALPN protocols](ServerConfigBuilder::alpn), for a
+    /// listener that speaks something else. The two share everything but the list. Nothing is
+    /// built, so a key log is not reported again either. It fails with [`ConfigError::Alpn`] alone.
+    pub fn with_alpn(&self, protocols: Vec<Vec<u8>>) -> Result<Self, ConfigError> {
+        Ok(Self {
+            alpn: AlpnList::new(protocols)?,
+            ..self.clone()
+        })
     }
 
     /// What client certificates are checked against, or `None` without
@@ -494,7 +535,7 @@ impl ServerConfig {
     /// The configured ALPN protocols, in preference order. An empty list
     /// disables ALPN. TLS 1.2 skips `h2` during selection.
     pub fn alpn_protocols(&self) -> &[Vec<u8>] {
-        &self.settings.common.alpn_protocols
+        self.alpn.as_slice()
     }
 
     /// The clock that the certificates of clients are checked by.
@@ -1006,6 +1047,7 @@ pub struct NoTrustYet(());
 /// Sets what a [`ServerConfig`] is made of.
 pub struct ServerConfigBuilder {
     pub(crate) settings: ServerSettings,
+    pub(crate) alpn_protocols: Vec<Vec<u8>>,
 }
 
 /// The settings of [`Common`] for a builder.
@@ -1111,7 +1153,7 @@ impl<T> ClientConfigBuilder<T> {
     /// The ALPN protocols to offer, best first. With `h2` see
     /// [`ConfigError::Http2NeedsTls13`].
     pub fn alpn(mut self, protocols: Vec<Vec<u8>>) -> Self {
-        self.settings.common.alpn_protocols = protocols;
+        self.settings.alpn_protocols = protocols;
         self
     }
     /// Authenticate as `identity` if a server asks for a certificate, in place of an
@@ -1213,7 +1255,7 @@ impl ServerConfigBuilder {
     /// `h2` is never chosen in TLS 1.2. There a client that offers nothing else of the list
     /// is refused as well.
     pub fn alpn(mut self, protocols: Vec<Vec<u8>>) -> Self {
-        self.settings.common.alpn_protocols = protocols;
+        self.alpn_protocols = protocols;
         self
     }
     /// Asks clients for a certificate.
@@ -1233,11 +1275,12 @@ impl ServerConfigBuilder {
 
     /// Works out what a server with these settings does, or says why it cannot be.
     pub fn build(self) -> Result<ServerConfig, ConfigError> {
-        let resolved = self.settings.resolve()?;
+        let (resolved, alpn) = self.settings.resolve(self.alpn_protocols)?;
         let engines = ServerEngines::new(&self.settings, resolved);
         self.settings.common.report_key_log(TlsRole::Server);
         Ok(ServerConfig {
             settings: Arc::new(self.settings),
+            alpn,
             engines: Arc::new(engines),
         })
     }

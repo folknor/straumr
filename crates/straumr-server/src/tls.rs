@@ -285,17 +285,20 @@ pub struct Info {
     /// whether this server asked for another key share, which costs a round trip.
     pub handshake: HandshakeInfo,
     /// The client's DER chain, leaf first. Only a certificate that passed the
-    /// configured `ClientAuth` gets this far. Empty for an anonymous client.
-    pub client_certificates: Vec<Vec<u8>>,
+    /// configured `ClientAuth` gets this far. `None` for an anonymous client. The connection
+    /// has the same chain, and not another copy of it.
+    pub client_certificates: Option<tls::CertChain>,
 }
 
 impl std::fmt::Debug for Info {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let certificates = self.client_certificates.as_ref();
+        let count = certificates.map_or(0, |chain| chain.as_slice().len());
         f.debug_struct("Info")
             .field("server_name_present", &self.server_name.is_some())
             .field("alpn", &self.alpn)
             .field("handshake", &self.handshake)
-            .field("client_certificate_count", &self.client_certificates.len())
+            .field("client_certificate_count", &count)
             .finish()
     }
 }
@@ -310,9 +313,7 @@ impl Info {
             server_name: conn.peer_server_name().map(str::to_owned),
             alpn: conn.alpn_selected().map(<[u8]>::to_vec),
             handshake,
-            client_certificates: conn
-                .peer_certificates()
-                .map_or_else(Vec::new, |chain| chain.as_slice().to_vec()),
+            client_certificates: conn.peer_certificates().cloned(),
         }))
     }
 }
@@ -385,7 +386,7 @@ where
     }
 }
 
-/// One configuration for drivers of either kind.
+/// One configuration for drivers of either kind. The two share all but their ALPN list.
 struct Offers {
     /// With HTTP/2, unless the application has left that out.
     all: ServerConfig,
@@ -630,19 +631,24 @@ impl Offers {
 /// `since` is what is served before.
 fn prepare(config: &ServerConfig, since: Option<&Offers>) -> io::Result<Arc<Offers>> {
     config.check_automatic_signing().map_err(invalid)?;
-    let alpn = crate::exchange::listener_alpn(config.alpn_protocols())?;
-    let offer = |alpn| config.to_builder().alpn(alpn).build().map_err(invalid);
-    let leaf = |config: &ServerConfig| config.identity().identity().chain().as_slice()[0].clone();
+    let http1 = vec![straumr_tls::ALPN_HTTP_11.to_vec()];
+    let http1 = config.with_alpn(http1).map_err(invalid)?;
+    let all = if config.alpn_protocols().is_empty() {
+        http1.clone()
+    } else {
+        crate::exchange::check_listener_alpn(config.alpn_protocols())?;
+        config.clone()
+    };
     let own = leaf(config);
     let aging = match since.filter(|since| leaf(&since.all) == own) {
         Some(since) => Arc::clone(&since.aging),
-        None => Arc::new(Aging::of(own)),
+        None => Arc::new(Aging::of(own.to_vec())),
     };
-    Ok(Arc::new(Offers {
-        aging,
-        all: offer(alpn)?,
-        http1: offer(vec![straumr_tls::ALPN_HTTP_11.to_vec()])?,
-    }))
+    Ok(Arc::new(Offers { all, http1, aging }))
+}
+
+fn leaf(config: &ServerConfig) -> &[u8] {
+    config.identity().identity().chain().leaf()
 }
 
 #[cfg(test)]
@@ -839,6 +845,84 @@ mod tests {
     fn named(acceptor: &Acceptor) -> tls::CertChain {
         let now = acceptor.snapshot();
         now.config().identity().identity().chain().clone()
+    }
+
+    /// One chain for the connection and for whoever is told of it, which both can outlive.
+    #[test]
+    fn the_chain_of_a_client_is_kept_once() {
+        use tls::{ClientAuth, ClientConfig, ClientPolicy, ProtocolVersion, RootCertStore, Trust};
+        // A generated one is for servers alone.
+        let (server, client) = (generated(), p256());
+        let store = |identity: &Identity| {
+            let mut roots = RootCertStore::new();
+            roots.add_pem(&identity.certificate_pem()).unwrap();
+            roots
+        };
+        let auth = ClientAuth::new(store(&client), false).unwrap();
+        let config = ServerConfig::builder(ServerPolicy::public(), server.clone());
+        let acceptor = Acceptor::with_config(&config.client_auth(auth).build().unwrap()).unwrap();
+        let connect = |version, identity: Option<&Identity>| {
+            let policy = ClientPolicy::public().versions(&[version]);
+            let trust = Trust::roots(store(&server)).unwrap();
+            let mut config = ClientConfig::builder(policy, trust).server_name("localhost");
+            if let Some(identity) = identity {
+                config = config.identity(identity.clone().into());
+            }
+            let mut near = acceptor.connection(false);
+            let mut far = Connection::client(&config.build().unwrap()).unwrap();
+            for _ in 0..4 {
+                near.feed(&far.pop()).unwrap();
+                far.feed(&near.pop()).unwrap();
+            }
+            assert!(near.is_handshake_complete() && far.is_handshake_complete());
+            near
+        };
+        for version in [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3] {
+            let info = Info::new(&connect(version, None)).unwrap();
+            assert!(info.client_certificates.is_none());
+
+            let mut near = connect(version, Some(&client));
+            let place = |conn: &Connection| conn.peer_certificates().unwrap().as_slice().as_ptr();
+            let info = Info::new(&near).unwrap();
+            let chain = info.client_certificates.as_ref().unwrap();
+            assert_eq!(chain, client.0.chain());
+            assert_eq!(chain.as_slice().as_ptr(), place(&near));
+            // A connection that has failed still tells who it was, from the same chain.
+            near.feed(&[0; 32]).unwrap_err();
+            assert_eq!(chain.as_slice().as_ptr(), place(&near));
+            drop(near);
+            assert_eq!(chain, client.0.chain());
+            assert!(format!("{info:?}").contains("client_certificate_count: 1"));
+        }
+    }
+
+    /// Both offers of an acceptor are what it was given, but for their protocols.
+    #[test]
+    fn an_acceptor_builds_nothing_of_a_configuration() {
+        let offers = |config: &ServerConfig| {
+            let offers = Acceptor::with_config(config).unwrap().offers();
+            for offer in [&offers.all, &offers.http1] {
+                let (own, given) = (offer.identity(), config.identity());
+                assert!(std::ptr::eq(own, given), "it has an identity of its own");
+            }
+            let of = |config: &ServerConfig| config.alpn_protocols().to_vec();
+            (of(&offers.all), of(&offers.http1))
+        };
+        let config = ServerConfig::builder(ServerPolicy::public(), generated());
+        let config = config.build().unwrap();
+        let (h1, h2) = (b"http/1.1".to_vec(), b"h2".to_vec());
+        let only = vec![h1.clone()];
+        for given in [
+            vec![],
+            only.clone(),
+            vec![h1.clone(), h1.clone()],
+            vec![h2.clone(), h1.clone()],
+            vec![h1, h2],
+        ] {
+            let all = if given.is_empty() { &only } else { &given };
+            let expected = (all.clone(), only.clone());
+            assert_eq!(offers(&config.with_alpn(given).unwrap()), expected);
+        }
     }
 
     /// Not even one that is served again in the end.

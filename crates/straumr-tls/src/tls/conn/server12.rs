@@ -28,6 +28,7 @@ use crate::tls::codec::{
     CertificateFormat, CertificateList, CipherSuite, ExtensionType, NamedGroup, Random,
     ServerHello, SignatureScheme, hs_type,
 };
+use crate::tls::config::AlpnList;
 use crate::tls::crypto::aead12::RecordCrypter12;
 use crate::tls::crypto::kex::ecdhe::{Curve, EcdheKey};
 #[cfg(test)]
@@ -164,7 +165,7 @@ pub(crate) struct Server12<R> {
 pub(crate) enum ServerState12 {
     /// The hello can have been read already, to find its version. It is the message that comes
     /// first.
-    ClientHello(Option<Box<DecodedHello>>),
+    ClientHello(AlpnList, Option<Box<DecodedHello>>),
     /// mTLS only: after our `ServerHelloDone`, the client's first message
     /// MUST be `Certificate` (RFC 5246 §7.3).
     ClientCertificate(Box<Exchanging12>, CertificateRequested),
@@ -194,18 +195,32 @@ pub(crate) struct Keyed12 {
 impl<R: RngCore + CryptoRng> ServerConnection12<R> {
     /// Creates a server awaiting a `ClientHello`.
     /// The configuration is shared, unchanged, by every connection built
-    /// from the same `Arc`.
-    pub fn new(config: impl Into<Arc<ServerConfig12>>, rng: R) -> Self {
-        Self::reading(config.into(), rng, RecordBuffers::default(), None)
+    /// from the same `Arc`. It selects from the protocols of `alpn`.
+    pub(crate) fn awaiting(config: Arc<ServerConfig12>, alpn: AlpnList, rng: R) -> Self {
+        Self::reading(config, alpn, rng, RecordBuffers::default(), None)
     }
 
-    /// [`new`](Self::new), for a ClientHello that was read before its version was known.
-    pub(crate) fn opened(config: Arc<ServerConfig12>, rng: R, opened: super::Opened) -> Self {
-        Self::reading(config, rng, opened.io, Some(Box::new(opened.offer)))
+    /// One that has no protocols to select from.
+    #[cfg(test)]
+    pub fn new(config: impl Into<Arc<ServerConfig12>>, rng: R) -> Self {
+        Self::awaiting(config.into(), AlpnList::of(&[]), rng)
+    }
+
+    /// [`awaiting`](Self::awaiting), for a ClientHello that was read before its version was
+    /// known.
+    pub(crate) fn opened(
+        config: Arc<ServerConfig12>,
+        alpn: AlpnList,
+        rng: R,
+        opened: super::Opened,
+    ) -> Self {
+        let hello = Some(Box::new(opened.offer));
+        Self::reading(config, alpn, rng, opened.io, hello)
     }
 
     fn reading(
         config: Arc<ServerConfig12>,
+        alpn: AlpnList,
         rng: R,
         io: RecordBuffers,
         hello: Option<Box<DecodedHello>>,
@@ -216,7 +231,7 @@ impl<R: RngCore + CryptoRng> ServerConnection12<R> {
             #[cfg(test)]
             force_no_ems: false,
         };
-        let state = ServerState12::ClientHello(hello);
+        let state = ServerState12::ClientHello(alpn, hello);
         Engine::at(side, Records12::of_server(io), state)
     }
 
@@ -247,7 +262,7 @@ impl<R: RngCore + CryptoRng> Side for Server12<R> {
     ) -> Step<Self> {
         refuse_hello_request(message)?;
         match state {
-            ServerState12::ClientHello(read) => on_client_hello(cx, read, message),
+            ServerState12::ClientHello(alpn, read) => on_client_hello(cx, &alpn, read, message),
             ServerState12::ClientCertificate(mut exchanging, requested) => {
                 let format = CertificateFormat::Tls12;
                 let answer = requested.receive(format, &mut exchanging.transcript, message)?;
@@ -313,6 +328,7 @@ struct Wanted12 {
 
 fn on_client_hello<R: RngCore + CryptoRng>(
     cx: &mut Cx<'_, Server12<R>>,
+    protocols: &AlpnList,
     read: Option<Box<DecodedHello>>,
     message: Received<'_>,
 ) -> Step<Server12<R>> {
@@ -342,7 +358,7 @@ fn on_client_hello<R: RngCore + CryptoRng>(
     cx.observed.server_name = fields.server_name()?;
     let alpn = super::common::select_alpn(
         fields.alpn()?.as_deref(),
-        &common.alpn_protocols,
+        protocols.as_slice(),
         ProtocolVersion::TLSv1_2,
     )?;
 

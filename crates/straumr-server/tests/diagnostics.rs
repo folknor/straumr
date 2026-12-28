@@ -297,6 +297,35 @@ fn an_acceptor_says_that_its_certificate_ages() {
     assert_eq!(told(end), [Stage::Ending, Stage::Expired, Stage::Expired]);
 }
 
+/// Of all that an acceptor is given and does, only a new identity makes it build one.
+#[test]
+fn an_acceptor_that_logs_keys_says_so_once_for_each_identity() {
+    struct Sink;
+    impl straumr_tls::tls::KeyLog for Sink {
+        fn log(&self, _: &str, _: &[u8; 32], _: &[u8]) {}
+    }
+    listen();
+    // Nothing else in this binary logs keys.
+    let told = || {
+        let logged = |event| matches!(event, Event::TlsKeyLogEnabled { .. });
+        seen(|event| logged(event).then_some(())).len()
+    };
+    let identity = || Identity::self_signed(&[]).unwrap();
+    let config = ServerConfig::builder(ServerPolicy::public(), identity());
+    let config = config.alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+    let config = config.key_log(Arc::new(Sink)).build().unwrap();
+    assert_eq!(told(), 1);
+    let acceptor = Acceptor::with_config(&config).unwrap();
+    let now = acceptor.snapshot();
+    acceptor.replace(&now, &config).unwrap();
+    acceptor.replace(&now, &config).unwrap_err();
+    assert_eq!(told(), 1);
+    for times in 2..5 {
+        acceptor.set_identity(identity()).unwrap();
+        assert_eq!(told(), times);
+    }
+}
+
 #[test]
 fn a_clock_that_fails_is_no_failure_of_the_acceptor() {
     struct Broken;

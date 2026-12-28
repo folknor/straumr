@@ -10,6 +10,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use super::super::config::AlpnList;
 use super::super::conn::{ClientConnection, Opened, Opening, ServerConnection, ServerConnection12};
 use super::super::error::{AlertDescription, Error};
 use super::super::limits::MAX_HS_PEEK;
@@ -23,6 +24,7 @@ use super::translate::Downgrade;
 pub(super) struct PendingServer {
     pub(super) tls13: Arc<super::super::conn::ServerConfig>,
     pub(super) tls12: Arc<super::super::conn::ServerConfig12>,
+    pub(super) alpn: AlpnList,
     pub(super) rng: ConfigRng,
 }
 
@@ -93,11 +95,16 @@ impl ServerSelector {
         offers13: bool,
         io: Opened,
     ) -> Result<(), Error> {
-        let PendingServer { tls13, tls12, rng } = pending;
+        let PendingServer {
+            tls13,
+            tls12,
+            alpn,
+            rng,
+        } = pending;
         let mut engine: Box<dyn SessionEngine> = if offers13 {
-            Box::new(ServerConnection::opened(tls13, rng, io))
+            Box::new(ServerConnection::opened(tls13, alpn, rng, io))
         } else {
-            Box::new(ServerConnection12::opened(tls12, rng, io))
+            Box::new(ServerConnection12::opened(tls12, alpn, rng, io))
         };
         let r = engine.feed(&[]);
         self.resolved = Some(engine);

@@ -50,17 +50,3 @@ application are dropped before.
 Move: let go of the poller's clock before the listener tells the end, or say the exception in the guide.
 
 Bench: N/A
-
-## HTTP-193 - The server keeps a second copy of the certificate chain of an authenticated client
-
-*Paths relative to `crates/straumr-server/src/`. From reading, not measured.*
-
-`Info::new` in `tls.rs` copies the whole chain out of `Connection::peer_certificates()` into the public field
-`Info::client_certificates`, a `Vec<Vec<u8>>`. The `TlsStream` beside it keeps its own for the life of the connection, as
-`peer_certificates()` promises, so there are two. It takes a server that asks for client certificates, and costs the
-length of the chain once more for each such connection, a few KB. Since e92c9d43 an idle `TlsStream` has 2 to 3 KB on the
-heap beside its chain, so for such a server the copy is a good part of what a connection holds.
-
-Move: a chain that is shared, with an `Arc` inside `CertChain` of straumr-tls, and that type in the public field.
-
-Bench: NONE - `tls-idle --client-auth yes` has a bare `TlsStream` and no `Info`, and no server bench has clients with certificates.

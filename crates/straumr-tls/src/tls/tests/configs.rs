@@ -200,6 +200,7 @@ fn a_server_serves_what_its_identity_can_sign() {
         for asks in [false, true] {
             let mut server = ServerConfigBuilder {
                 settings: server.settings.clone(),
+                alpn_protocols: Vec::new(),
             };
             if asks {
                 server = server.client_auth(

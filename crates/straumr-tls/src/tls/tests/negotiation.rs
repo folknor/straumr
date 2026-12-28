@@ -111,6 +111,76 @@ fn a_hello_has_room_for_every_accepted_alpn_list() {
     }
 }
 
+/// A listener with other protocols. It answers by its own list on every way that a server takes
+/// to its engine, also after a retry, and the configuration it is from by the one that it had.
+#[test]
+fn a_configuration_can_be_shared_under_another_alpn_list() {
+    use ProtocolVersion::{TLSv1_2, TLSv1_3};
+    // None of them is skipped in TLS 1.2.
+    let list =
+        |names: &[&str]| -> Vec<Vec<u8>> { names.iter().map(|n| n.as_bytes().to_vec()).collect() };
+    let (first, second) = (list(&["one", "two"]), list(&["two", "one"]));
+    let retrying = tls13_server_builder().policy(|p| p.with_groups(&[NamedGroup::Secp256r1]));
+    for (server, versions, retried) in [
+        (tls13_server_cfg(), &[TLSv1_3][..], false),
+        (retrying.build().unwrap(), &[TLSv1_3], true),
+        (tls12_server_cfg(), &[TLSv1_2], false),
+        (auto_server_cfg(), &[TLSv1_2, TLSv1_3], false),
+    ] {
+        let server = server.with_alpn(first.clone()).unwrap();
+        let other = server.with_alpn(second.clone()).unwrap();
+        let none = other.with_alpn(Vec::new()).unwrap();
+        assert!(Arc::ptr_eq(&server.engines, &other.engines));
+        assert!(Arc::ptr_eq(&server.settings, &other.settings));
+        for &version in versions {
+            let client = ClientConfig::builder(
+                ClientPolicy::public().versions(&[version]),
+                Trust::dangerously_accept_invalid_certificates(),
+            );
+            let client = client.alpn(list(&["one", "two"])).build().unwrap();
+            for (config, chosen) in [
+                (&server, Some(&b"one"[..])),
+                (&other, Some(b"two")),
+                (&none, None),
+                (&server, Some(b"one")),
+            ] {
+                let mut client = Connection::client(&client).unwrap();
+                let mut server = Connection::server(config);
+                drive_pair(&mut client, &mut server);
+                assert_eq!(server.hello_retry_request_used(), retried);
+                assert_eq!(client.alpn_selected(), chosen, "{version:?}");
+                assert_eq!(server.alpn_selected(), chosen, "{version:?}");
+            }
+        }
+        // What is made of it later keeps the list.
+        let identity = other.identity().clone();
+        let renewed = other.to_builder().identity(identity).build().unwrap();
+        assert_eq!(renewed.alpn_protocols(), second);
+        assert_eq!(server.alpn_protocols(), first);
+        for bad in [Vec::new(), alloc::vec![b'a'; 256]] {
+            let refused = server.with_alpn(alloc::vec![bad]).err();
+            assert_eq!(refused, Some(ConfigError::Alpn));
+        }
+    }
+}
+
+/// Nobody is asked for another share who would be refused for the protocol all the same.
+#[test]
+fn a_client_without_a_common_protocol_is_refused_before_a_retry() {
+    let retrying = tls13_server_builder().policy(|p| p.with_groups(&[NamedGroup::Secp256r1]));
+    let server = retrying.alpn(alloc::vec![b"one".to_vec()]).build().unwrap();
+    let server = server.with_alpn(alloc::vec![b"two".to_vec()]).unwrap();
+    let client = tls13_client_builder().alpn(alloc::vec![b"one".to_vec()]);
+    let mut client = Connection::client(&client.build().unwrap()).unwrap();
+    let mut server = Connection::server(&server);
+    let refused = server.feed(&client.pop());
+    assert_eq!(refused, Err(Error::NoApplicationProtocol));
+    assert!(!server.hello_retry_request_used());
+    let told = client.feed(&server.pop()).unwrap_err();
+    let alert = Some(crate::tls::AlertDescription::NoApplicationProtocol);
+    assert_eq!(told.peer_alert(), alert);
+}
+
 /// The negotiated-parameter accessors on a plain TLS 1.3 handshake.
 #[test]
 fn negotiated_parameters_of_a_fresh_handshake() {

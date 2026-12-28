@@ -6,13 +6,24 @@ use crate::x509::limits::VERIFY_LIMITS;
 /// Entries are the original DER bytes. Construction asserts no trust or path
 /// ordering beyond that supplied by the sender. Path validation produces its
 /// own selected path.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CertChain(alloc::vec::Vec<alloc::vec::Vec<u8>>);
+///
+/// Clones share the entries. `Debug` tells their number and not what is in them: a certificate
+/// can say who a client is.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CertChain(alloc::sync::Arc<[alloc::vec::Vec<u8>]>);
+
+impl core::fmt::Debug for CertChain {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CertChain")
+            .field("certificates", &self.0.len())
+            .finish()
+    }
+}
 
 impl CertChain {
     /// An empty Certificate message means no chain was presented.
     pub fn new(entries: alloc::vec::Vec<alloc::vec::Vec<u8>>) -> Option<Self> {
-        (!entries.is_empty()).then_some(Self(entries))
+        (!entries.is_empty()).then(|| Self(entries.into()))
     }
 
     /// The leaf certificate.
@@ -23,11 +34,6 @@ impl CertChain {
     /// All entries, including the leaf.
     pub fn as_slice(&self) -> &[alloc::vec::Vec<u8>] {
         &self.0
-    }
-
-    /// Recover the original entries without copying them.
-    pub fn into_vec(self) -> alloc::vec::Vec<alloc::vec::Vec<u8>> {
-        self.0
     }
 }
 
@@ -110,7 +116,19 @@ mod tests {
         let entries = vec![vec![3], vec![1], vec![2]];
         let chain = CertChain::new(entries.clone()).unwrap();
         assert_eq!(chain.leaf(), &[3]);
-        assert_eq!(chain.into_vec(), entries);
+        assert_eq!(chain.as_slice(), entries);
+    }
+
+    #[test]
+    fn clones_of_a_chain_share_it_and_tell_nobody_what_it_says() {
+        let chain = CertChain::new(vec![vec![77; 9], vec![1]]).unwrap();
+        let shared = chain.clone();
+        let place = chain.as_slice().as_ptr();
+        drop(chain);
+        assert_eq!(shared.as_slice().as_ptr(), place);
+        assert_eq!(shared.as_slice(), [vec![77; 9], vec![1]]);
+        let told = alloc::format!("{shared:?}");
+        assert_eq!(told, "CertChain { certificates: 2 }");
     }
 
     #[test]

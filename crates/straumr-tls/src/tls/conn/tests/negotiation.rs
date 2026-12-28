@@ -1,4 +1,5 @@
 use super::*;
+use crate::tls::config::AlpnList;
 
 #[test]
 fn both_offered_negotiates() {
@@ -14,8 +15,6 @@ fn both_offered_negotiates() {
 #[test]
 fn alpn_negotiates_h2() {
     let (server_config, cert_der) = rsa_server();
-    let server_config = server_config
-        .configure(|opts| opts.alpn_protocols = alloc::vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
 
@@ -29,7 +28,8 @@ fn alpn_negotiates_h2() {
         &mut crng,
     )
     .unwrap();
-    let mut server = ServerConnection::new(server_config, srng);
+    let protocols = AlpnList::of(&[b"h2", b"http/1.1"]);
+    let mut server = ServerConnection::awaiting(server_config.into(), protocols, srng);
 
     drive_pair(&mut client, &mut server);
     assert!(!client.is_handshaking() && !server.is_handshaking());
@@ -41,8 +41,6 @@ fn alpn_negotiates_h2() {
 #[test]
 fn alpn_no_overlap_rejected() {
     let (server_config, cert_der) = rsa_server();
-    let server_config =
-        server_config.configure(|opts| opts.alpn_protocols = alloc::vec![b"h3".to_vec()]);
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
 
@@ -55,7 +53,8 @@ fn alpn_no_overlap_rejected() {
         &mut crng,
     )
     .unwrap();
-    let mut server = ServerConnection::new(server_config, srng);
+    let protocols = AlpnList::of(&[b"h3"]);
+    let mut server = ServerConnection::awaiting(server_config.into(), protocols, srng);
 
     for _ in 0..16 {
         let c = client.write_tls();

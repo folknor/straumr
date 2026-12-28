@@ -119,6 +119,7 @@ impl ClientEngines {
         let ClientSettings {
             policy: _,
             common,
+            alpn_protocols,
             identity,
             request_stapled_crl,
             certificate_message,
@@ -139,6 +140,7 @@ impl ClientEngines {
         Self {
             common: Arc::new(ClientCommon {
                 core: EngineCommon::new(common, verifier, signatures, issuers),
+                alpn_protocols: alpn_protocols.clone(),
                 // The other sources never ask for these.
                 roots: trust
                     .roots()
