@@ -9,18 +9,25 @@ use super::{
 };
 
 /// Where a decoded string's bytes are.
-#[derive(Clone)]
-enum Src {
-    /// In the block (a literal sent without Huffman coding).
-    Block(Range<usize>),
+enum Src<'b, 't> {
+    /// In the block (a literal sent without Huffman coding), or a name of the
+    /// static table.
+    Given(&'b [u8]),
     /// In the decoder's scratch buffer (a Huffman string).
     Scratch(Range<usize>),
-    /// A static table name.
-    Static(&'static [u8]),
-    /// The name of the dynamic table entry at this index. It is read before
-    /// the table changes, and never copied out: two bytes on the wire can ask
-    /// for one that fills most of the table.
-    Table(usize),
+    /// The name of a dynamic table entry. It is looked up once, and never copied
+    /// out: two bytes on the wire can ask for one that fills most of the table.
+    /// It is borrowed until the table changes.
+    Table(&'t [u8]),
+}
+
+impl Src<'_, '_> {
+    fn bytes<'a>(&'a self, scratch: &'a [u8]) -> &'a [u8] {
+        match self {
+            Src::Given(bytes) | Src::Table(bytes) => bytes,
+            Src::Scratch(at) => scratch.get(at.clone()).unwrap_or_default(),
+        }
+    }
 }
 
 /// An HPACK decoder: one per connection, fed every field block the peer
@@ -157,14 +164,12 @@ impl Decoder {
                 continue;
             }
             at_start = false;
-            self.scratch.clear();
+            let Self { table, scratch, .. } = self;
+            scratch.clear();
             if first & 0x80 != 0 {
                 // Indexed field (section 6.1).
                 let index = int::decode(block, &mut pos, 7)?;
-                let (name, value) = self
-                    .table
-                    .get(index)
-                    .ok_or(HpackError::BadIndex { index })?;
+                let (name, value) = table.get(index).ok_or(HpackError::BadIndex { index })?;
                 let _ = list.push(HeaderField::new(name, value));
                 continue;
             }
@@ -179,55 +184,53 @@ impl Decoder {
             // Only the list and an incremental insert can need literal bytes.
             // Both charge the same overhead and count the full decoded name.
             let remaining = list.budget().saturating_sub(list.size());
-            let table_limit = if index_it { self.table.max() } else { 0 };
+            let table_limit = if index_it { table.max() } else { 0 };
             let limit = remaining.max(table_limit).saturating_sub(FIELD_OVERHEAD);
             // Enough to recognise a lost field that the list remembers something of,
             // whatever is left.
             let name_room = limit.max(NAME_ROOM);
             let (name, name_len) = if name_index == 0 {
-                self.string(block, &mut pos, name_room)?
+                string(block, &mut pos, scratch, name_room)?
             } else if let Some(&(n, _)) = STATIC.get(name_index - 1) {
-                (Src::Static(n), n.len())
+                (Src::Given(n), n.len())
             } else {
-                let (n, _) = self
-                    .table
+                let (n, _) = table
                     .get(name_index)
                     .ok_or(HpackError::BadIndex { index: name_index })?;
-                (Src::Table(name_index), n.len())
+                (Src::Table(n), n.len())
             };
             // Only a Huffman string can have been cut short.
             let named = name_len <= name_room || !matches!(name, Src::Scratch(_));
             let mut value_room = limit.saturating_sub(name_len);
-            if named && resolve(block, &self.scratch, Some(&self.table), &name) == b":method" {
+            if named && name.bytes(scratch) == b":method" {
                 value_room = value_room.max(METHOD_ROOM);
             }
-            let (value, value_len) = self.string(block, &mut pos, value_room)?;
+            let (value, value_len) = string(block, &mut pos, scratch, value_room)?;
             let len = name_len + value_len;
             if len > limit {
                 // Neither destination can use this field. Of a Huffman string
                 // there may only be a prefix in scratch.
                 list.account(len + FIELD_OVERHEAD);
-                let name = named.then(|| resolve(block, &self.scratch, Some(&self.table), &name));
-                let value = resolve(block, &self.scratch, None, &value);
-                list.lose(name, value, value_len);
+                let name = named.then(|| name.bytes(scratch));
+                list.lose(name, value.bytes(scratch), value_len);
                 if index_it {
-                    self.table.clear();
+                    table.clear();
                 }
                 continue;
             }
-            let Self { table, scratch, .. } = self;
+            let value = value.bytes(scratch);
             let _ = list.push(HeaderField {
-                name: resolve(block, scratch, Some(table), &name),
-                value: resolve(block, scratch, Some(table), &value),
+                name: name.bytes(scratch),
+                value,
                 sensitive,
             });
             if index_it {
-                // A value is never in the table, so neither slice borrows it
-                // while it changes.
-                let value = resolve(block, scratch, None, &value);
                 match name {
-                    Src::Table(index) => table.insert_with_name_of(index, value),
-                    _ => table.insert(resolve(block, scratch, None, &name), value),
+                    Src::Table(_) => table.insert_with_name_of(name_index, value),
+                    Src::Given(name) => table.insert(name, value),
+                    Src::Scratch(at) => {
+                        table.insert(scratch.get(at).unwrap_or_default(), value);
+                    }
                 }
             }
         }
@@ -243,43 +246,28 @@ impl Decoder {
             self.scratch.shrink_to_fit();
         }
     }
-
-    /// Reads a string literal (section 5.2), returning its full decoded length.
-    fn string(
-        &mut self,
-        block: &[u8],
-        pos: &mut usize,
-        limit: usize,
-    ) -> Result<(Src, usize), HpackError> {
-        let huffman = block.get(*pos).ok_or(HpackError::Truncated)? & 0x80 != 0;
-        let len = int::decode(block, pos, 7)?;
-        let end = pos.checked_add(len).ok_or(HpackError::Truncated)?;
-        let raw = block.get(*pos..end).ok_or(HpackError::Truncated)?;
-        let src = if huffman {
-            let start = self.scratch.len();
-            let decoded = huffman::decode_bounded(raw, &mut self.scratch, limit)?;
-            (Src::Scratch(start..self.scratch.len()), decoded)
-        } else {
-            (Src::Block(*pos..end), len)
-        };
-        *pos = end;
-        Ok(src)
-    }
 }
 
-/// The bytes of a decoded string. `table` is `None` while the table is
-/// about to change, for a string that is not in it.
-fn resolve<'a>(
-    block: &'a [u8],
-    scratch: &'a [u8],
-    table: Option<&'a Table>,
-    src: &Src,
-) -> &'a [u8] {
-    match src {
-        Src::Block(r) => block.get(r.clone()).unwrap_or_default(),
-        Src::Scratch(r) => scratch.get(r.clone()).unwrap_or_default(),
-        Src::Static(s) => s,
-        Src::Table(i) => table.and_then(|t| t.get(*i)).map_or(&[][..], |(n, _)| n),
+/// Reads a string literal (section 5.2), returning its full decoded length. Of
+/// a Huffman string no more than `limit` bytes go to `scratch`, behind what it
+/// holds.
+fn string<'b, 't>(
+    block: &'b [u8],
+    pos: &mut usize,
+    scratch: &mut Vec<u8>,
+    limit: usize,
+) -> Result<(Src<'b, 't>, usize), HpackError> {
+    let huffman = block.get(*pos).ok_or(HpackError::Truncated)? & 0x80 != 0;
+    let len = int::decode(block, pos, 7)?;
+    let end = pos.checked_add(len).ok_or(HpackError::Truncated)?;
+    let raw = block.get(*pos..end).ok_or(HpackError::Truncated)?;
+    *pos = end;
+    if huffman {
+        let start = scratch.len();
+        let decoded = huffman::decode_bounded(raw, scratch, limit)?;
+        Ok((Src::Scratch(start..scratch.len()), decoded))
+    } else {
+        Ok((Src::Given(raw), len))
     }
 }
 

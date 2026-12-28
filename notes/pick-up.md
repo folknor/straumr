@@ -49,8 +49,14 @@ have been reviewed, and 60abfb9, the one reader of certificates, CRLs and OCSP r
     --size 8 --driver tokio,tokio-split`, around fe10543.
   - `tls-connect --side client --verifier blocking --abandoned 64 --concurrent 16 --count 2000`, around 344a6fb.
 - Before a release, a fuzz run of what changed: `cd devtools/fuzz && python3 run_all.py 10 - x509 path csr crl client_hello`.
-  `x509` and `path` are due for 48d2e763 too, which changed how roots and revocation lists are held.
+  `x509` and `path` are due for 48d2e763 too, which changed how roots and revocation lists are held. Also due:
+  `http1_server`, `reference_diff` and `server_connection` for 0de45465 (the parser's buffer, uploads), `tls_stream`, `tls13_client`,
+  `tls13_server`, `tls12_client` and `tls12_server` for e92c9d43 (record buffers), and `private_keys` for aa65e6f2 (RSA keys).
   `reference/fuzzes.md` says what ran and when, and `AGENTS.md` that agents do not start such runs by themselves.
+- Memcheck has not run since aa65e6f2, which rewrote the constant-time inversion and the private operation of RSA. The partner
+  of that work read the arithmetic and declined to judge leakage and faults, so this is the check that is missing. It needs
+  a release build and Valgrind: `RUSTFLAGS=-Ctarget-cpu=x86-64 brokkr test --release --sweep all -p straumr-crypto memcheck`,
+  as `reference/releasing.md` asks before a release.
 
 ## The queue
 

@@ -201,6 +201,11 @@ const TRAILER_FORBIDDEN: &[&str] = &[
 ///
 /// Other fields are not safe to merge into a head for that: only the
 /// definition of a field can allow it.
+///
+/// It goes through the whole list for a name that is allowed. That is cheap: the
+/// comparison looks at the length first, which rules out nearly all of them, and trailers
+/// are usually few. A faster lookup would buy less than it costs to read beside a list that
+/// people have to check against the specifications.
 pub fn is_trailer_forbidden(name: &[u8]) -> bool {
     is_h1_managed_field(name) || is_one_of(TRAILER_FORBIDDEN, name)
 }

@@ -4,6 +4,62 @@ All crates of the straumr family share one version and are released together. As
 the version is 0.0.x, any release may change the public API, and Cargo treats every one as
 breaking: raise the requirements on all straumr crates together.
 
+## Unreleased
+
+- **straumr-http-core**, **straumr-http**, **straumr-server**: The adaptive window of HTTP/2 could stop growing for good where the
+  connection's window was small, or once the round trip had become longer. It grows now if more than half of the window arrives in a
+  round trip, whatever earlier ones brought. A window update goes out once a third of a window is released and not half of it, so that
+  a peer far away gets more out of a window of fixed size as well. That can take up to twice as many updates.
+- **straumr-http-core**: HPACK decodes Huffman strings of ASCII in 60 to 75% of the time. A name from the dynamic
+  table is borrowed once, where it was looked up to three times.
+- **straumr-sftp**: `download_file` cuts a local file only if it is longer than the checkpoint. It cut one that it had
+  just made too, and ext4 wrote each such file to the disk as it was closed. An empty file that stays empty keeps its time of change.
+- **straumr-sftp**: On Linux a session that closes waits for a descriptor of its own process, where there is one: since Linux
+  5.3, unless a sandbox refuses it. A blocking session asked again after up to 50 ms whether the process had ended, and
+  on Tokio the end of any process woke every session that was closing. On Linux the Tokio driver
+  registers for `SIGCHLD` only when it falls back to asking whether the process has ended.
+- **straumr-sftp**: A blocking session that has failed no longer asks again and again for the last words of a process that has ended,
+  on any system. It is told when they are complete.
+- **straumr-crypto**, **straumr-ws**: Memory is wiped by a fill that the compiler cannot leave out, on x86-64 and AArch64, and a
+  vector or string once and not twice. Since 0.0.2 the wiping had made sending WebSocket messages of 1 MiB almost three times as slow.
+- **straumr-crypto**: Reading an RSA private key is about three times as fast, and signing with one RSA-2048 key on 8 or 16 threads
+  4 to 8% faster. A private key of which two factors have a common divisor is refused with `InvalidKey`.
+
+- **straumr-tls**: A root that a `RootCertStore` has already is known by its bytes and not read again. That is most of the work where
+  two sources share their roots, as `configured` finds them with `webpki-roots` and `native-roots`.
+- **straumr-tls**: A CRL that a server staples no longer makes the client copy its whole `CrlStore` for the connection. The certificate
+  of a delegated OCSP responder is read once and not twice.
+- **straumr-tls**, **straumr-server**: **Breaking change**: `ClientPolicy::private`, `ServerPolicy::private` and `Acceptor::private` use
+  SecP384r1MLKEM1024, whose curve the private profile also trusts for signatures. They had X25519MLKEM768. Update both ends together: an
+  end with `private()` no longer connects to one with the public profile, or to one of 0.0.2 with `private()`. For a peer that has
+  X25519MLKEM768 and not the new group choose `PrivateExchange::X25519MlKem768` in `private_with`.
+- **straumr-tls**: An idle `TlsStream` holds no record buffers. It kept those of its handshake and of the largest records that went
+  through it: up to 70 KB on the heap after one full record each way, where it holds 2 to 3 KB now, and little more in TLS 1.3 than in
+  TLS 1.2. A stream reads up to 16,645 bytes at a time, not 16,384, so that a full record fits. `Connection::pop_into` and `recv_into`
+  still trade buffers with their caller, but each `feed` allocates one for what it is given. The connections of a `ClientConfig`
+  share what they offer.
+
+- **straumr-server**: Large uploads over HTTP/1.1 are read in larger pieces, by every server. A peer that sends more than 4 KiB at a time
+  had them read 4 KiB at a time. Now its connection gets a buffer of up to 32 KiB.
+- **straumr-server**: On `web::blocking::Server` an asynchronous read of a body takes what has arrived where it is polled.
+  Every such read gave its wait to another thread, also if there was nothing to wait for, and uploads of 64 KiB took five times as long
+  as with a synchronous handler. On that server `upload_yield_every` counts reads that find something.
+- **straumr-server**: On Tokio a synchronous handler gets up to 64 KiB of an upload in one go, if they are there, and the end of the body
+  with the last of them. If the connection fails while more is read for it, what it was not given yet is lost.
+- **straumr-server**: Forms are searched for their boundaries many times faster. **Breaking change**: `Part::data` and `Part::data_blocking`
+  lend their piece as a `&[u8]`, and copy nothing. They gave a `Vec<u8>`.
+
+- **straumr-http**: A connection that is idle beyond `IdlePool::max_per_host` stays for a second and is not closed at once, so bursts
+  of requests that come closer than that dial no more. When a connection has to make room, one of these goes first.
+- **straumr-http**, **straumr-proxy**: With a PAC script, paths of a plain `http://` origin for which the script says the same share their
+  connections. Each path had connections of its own, so requests to more paths than idle connections are kept dialled nearly every time. The client
+  remembers the route of recent paths, each until it has not been used for `IdlePool::timeout`. **Breaking change**: `Connector::route` takes the place of
+  `Connector::path_dependent`, with `RouteId`, `WeakRouteId`, `Routed` and `Routing`.
+- **straumr-http**, **straumr-proxy**: Plain HTTP that a proxy forwards uses its connection to the proxy again, for requests to the same origin.
+  It sent `Connection: close` and dialled for each request. The wait for the turn with a password has the time of `ProxyConnector::with_timeout`
+  for each request. **Breaking change**: a `ForwardProxy` stays with its connection and gives a `ForwardRequest` for each request, which has what was in `ForwardProxy` before.
+- **straumr-diagnostics**: **Breaking change**: `HttpRetirement::ForwardProxy` is gone, since no connection ends for that.
+
 ## 0.0.2 - 2026-12-28
 
 - **straumr-server**: `files::embedded` sends a compressed variant to a client without `Accept-Encoding` if there is no

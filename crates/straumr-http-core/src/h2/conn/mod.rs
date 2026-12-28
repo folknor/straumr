@@ -805,15 +805,30 @@ fn a_setting_is_taken_or_refused_and_never_changed() {
     }
 }
 
-/// Whether a `WINDOW_UPDATE` for `unreleased` bytes goes out: once they are half
-/// the window, or as much as the peer has `left`. The application can hold on to
-/// more than the other half, and the peer, once it has nothing left, sends
+/// Whether a `WINDOW_UPDATE` for `unreleased` bytes goes out: once they are a third
+/// of the window, or as much as the peer has `left`. What waits here is missing from
+/// what the peer can send in a round trip, so a larger part would make a window
+/// that much slower than its size, and leave a sample for the adaptive one (`Bdp`) too
+/// little of it to see that it is full. The application can hold on to
+/// more than the other two thirds, and the peer, once it has nothing left, sends
 /// nothing that would lead to an update later. Even one byte may be the
 /// only release before the reader waits for more data. A minimum increment
 /// would strand it. Exempting an empty window still gives one update per
 /// small read when the peer spends each grant before the next read.
 fn credit_is_due(unreleased: u32, window: u32, left: i64) -> bool {
-    unreleased > 0 && (unreleased >= window / 2 || i64::from(unreleased) >= left)
+    unreleased > 0 && (unreleased >= window / 3 || i64::from(unreleased) >= left)
+}
+
+#[cfg(test)]
+#[test]
+fn credit_goes_back_at_a_third_of_the_window() {
+    assert!(!credit_is_due(33_332, 100_000, 66_668));
+    assert!(credit_is_due(33_333, 100_000, 66_667));
+    // The peer has no more left than this gives back.
+    assert!(!credit_is_due(10, 100_000, 11));
+    assert!(credit_is_due(10, 100_000, 10));
+    assert!(credit_is_due(1, 100_000, 0));
+    assert!(!credit_is_due(0, 100_000, 0));
 }
 
 /// What became of a [`ping`](Connection::ping).
@@ -1643,17 +1658,17 @@ impl<R: Role> Connection<R> {
     }
 
     /// As [`poll`](Self::poll), with the time now, by which the stream and
-    /// connection windows grow toward the measured
-    /// bandwidth-delay product, as hyper does: a single
+    /// connection windows grow with what arrives in a round trip: a single
     /// stream's throughput is otherwise capped at window / round trip, so
-    /// 64 KiB over 100 ms is 640 KB/s. While body bytes arrive, a `PING`
-    /// measures the round trip; a sample matching or exceeding the
-    /// peak bandwidth and reaching 2/3 of the smaller window grows each
-    /// window toward twice the sample size, by a new
+    /// 64 KiB over 100 ms is 640 KiB/s. While body bytes arrive, a `PING`
+    /// marks out a round trip. If more than half the smaller window
+    /// arrives in it, each window that is smaller than twice those bytes, or than one and
+    /// a half times the smaller window if that is more, grows to that, by a new
     /// `SETTINGS_INITIAL_WINDOW_SIZE` and a
     /// connection `WINDOW_UPDATE`, up to 16 MiB. Samples go on as long as
-    /// bytes do, further apart once the estimate holds still. Memory: what the
-    /// application leaves unreleased, up to the grown window per stream.
+    /// bytes do, further apart once the windows hold still. They do not shrink
+    /// again. Memory: what the application leaves unreleased, up to the grown window
+    /// per stream.
     ///
     /// Poll like this every time, and soon after [`feed`](Self::feed): the time is
     /// that of the frames which this call reads. Those that a [`poll`](Self::poll)
@@ -2665,7 +2680,7 @@ impl<R: Role> Connection<R> {
 
     /// Gives `n` bytes handed out in [`Event::Data`] back
     /// to the peer's windows: the application has dealt with them. A window
-    /// update goes out once half a window is released, or as much as the peer
+    /// update goes out once a third of a window is released, or as much as the peer
     /// has left of it. More than the stream
     /// holds is capped; a stream that has ended already gave its bytes back.
     pub fn release(&mut self, stream: StreamId, n: usize) {

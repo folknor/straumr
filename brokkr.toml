@@ -1424,7 +1424,7 @@ message = "use straumr_http_core::Limits::for_head"
 [[textlint]]
 name = "http-core-tuning-owner"
 pattern = '^\s*(?:pub(?:\([^)]*\))? )?(?:const|static) \w+: (?:u8|u16|u32|u64|usize|(?:\w+::)*Duration) ='
-except = ['\bconst (?:TCHAR|FIELD_TEXT|QDTEXT|HEXDIG|HOST|TARGET|LENGTHS): (?:u8|u32) =', '\bconst (?:ENTRY_OVERHEAD|FIELD_OVERHEAD|PER_LINE|PER_COOKIE|PSEUDO|SHORTEST_LINE|NAME_ROOM): usize =', '\bconst (?:CAP|FIELDS|INITIAL_WINDOW|WINDOW|TABLE|ANY): u64 =', '\bconst (?:EOS|MAX_LEN|MAX_TABLE_SIZE|STATIC_LEN): (?:u16|u32|usize) =', '\bconst (?:HEADER_LEN|TYPE_OFFSET|DEFAULT_MAX_FRAME_SIZE|MAX_FRAME_SIZE_LIMIT|MAX_WINDOW|INITIAL_WINDOW_SIZE|INITIAL_HEADER_TABLE_SIZE|MAX_SECONDS|END_STREAM|ACK|END_HEADERS|PADDED|PRIORITY): (?:u8|u32|u64|usize) =']
+except = ['\bconst (?:TCHAR|FIELD_TEXT|QDTEXT|HEXDIG|HOST|TARGET|LENGTHS): (?:u8|u32) =', '\bconst (?:ENTRY_OVERHEAD|FIELD_OVERHEAD|PER_LINE|PER_COOKIE|PSEUDO|SHORTEST_LINE|NAME_ROOM): usize =', '\bconst (?:CAP|FIELDS|INITIAL_WINDOW|WINDOW|TABLE|ANY): u64 =', '\bconst (?:MAX_LEN|MAX_TABLE_SIZE|STATIC_LEN): (?:u16|u32|usize) =', '\bconst (?:HEADER_LEN|TYPE_OFFSET|DEFAULT_MAX_FRAME_SIZE|MAX_FRAME_SIZE_LIMIT|MAX_WINDOW|INITIAL_WINDOW_SIZE|INITIAL_HEADER_TABLE_SIZE|MAX_SECONDS|END_STREAM|ACK|END_HEADERS|PADDED|PRIORITY): (?:u8|u32|u64|usize) =']
 require_live_paths = true
 paths = ["crates/straumr-http-core/src/**/*.rs"]
 exclude = ["crates/straumr-http-core/src/tuning.rs"]

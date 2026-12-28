@@ -47,7 +47,7 @@ or `Client::try_tokio`). Setting any of these to `Duration::MAX` turns it off.
 | `total_timeout` | 600 s | Whole call: queueing, DNS, dial, redirects, response head, and reading the response body to EOF. Overridable per request with `Request::timeout`. |
 | `continue_timeout` | 1 s | Wait for `100 Continue` when `Request::expect_continue` is set before sending the request body anyway. |
 | `ping_interval` / `ping_timeout` | 30 s / 10 s | HTTP/2 only, on idle pooled connections too. After `ping_interval` without any incoming byte the client sends a `PING`. `ping_timeout` is the time for its answer, and starts again with each write until the `PING` has gone out. Nothing else that comes in counts as the answer. Without one the connection ends (`ErrorKind::PingTimeout`). A `ping_interval` of `Duration::MAX` sends none. |
-| `idle_pool` (`IdlePool::timeout`) | 60 s | Retention time for an idle pooled connection. `Duration::MAX` keeps connections for ever, and an `idle_pool` of `None` disables reuse. |
+| `idle_pool` (`IdlePool::timeout`) | 60 s | Retention time for an idle pooled connection. One beyond `IdlePool::max_per_host` stays for a second, if this is not over first. `Duration::MAX` keeps connections for ever, and an `idle_pool` of `None` disables reuse. |
 | `tcp_keepalive` | 60 s | OS TCP keepalive idle time (not on `Config::clock`). `Duration::MAX` keeps the OS default. Any other time works in every crate: it is rounded up to a positive whole second (Windows: millisecond) and capped at 32,767 s, the most that Linux takes. |
 | `limits.attempt_delay` | 250 ms | Delay before starting the next concurrent attempt at another address of the origin or, through `HttpConnector`, of a proxy. |
 
@@ -183,7 +183,7 @@ These are the sizes and counts.
 | `ExchangeConfig::limits` | `Limits::new()`; without a limit on the body in `ExchangeConfig::streaming`, used by `web::Config` | One message, see [`straumr-http-core`](#straumr-http-core). |
 | `blocking::Config::collection_limit` | 1 MiB | The body that is collected for a callback. It does not follow `ExchangeConfig::limits`. |
 | `web::Config::idle_buffer_bytes` | 0 B | Buffers above this capacity are released after `idle_buffer_timeout`. |
-| `web::Config::upload_yield_every` | 128 | Parser events of an upload before other tasks get a turn. |
+| `web::Config::upload_yield_every` | 128 | Parser events of an upload, or on `blocking::Server` reads that find something, before other tasks get a turn. |
 | `web::Config::http2` | on | HTTP/2, with the limits of `web::Http2`. |
 | `web::blocking::Server::session_output` | 32 MiB | Output that a parked session can leave to the server. |
 | `web::App::max_workers` | 256 | Synchronous handlers, layers and body sources that run on other threads at once, for one app on all its servers. |
@@ -326,7 +326,7 @@ opening:
 
 | Setting | Default | What it counts |
 | --- | --- | --- |
-| `ProxyConnector::with_timeout` | 9 s | Whole connection attempt from route lookup to open stream. Bounded by any shorter HTTP/caller deadline. Each candidate route has an equal part of the remaining time before [the next begins beside it](proxy-discovery.md#failover-between-routes). Default is 1 s under `straumr-http`'s 10 s `connect_timeout` so proxy timeouts report themselves first. |
+| `ProxyConnector::with_timeout` | 9 s | Whole connection attempt from route lookup to open stream, without what the request waits in the pool of an HTTP client between the two. The wait for the login of a forwarded request has as much for itself. Bounded by any shorter HTTP/caller deadline. Each candidate route has an equal part of the remaining time before [the next begins beside it](proxy-discovery.md#failover-between-routes). Default is 1 s under `straumr-http`'s 10 s `connect_timeout` so proxy timeouts report themselves first. |
 | `ProxyConnector::with_down_ttl` | 300 s | How long a proxy that did not answer goes behind the other proxies of its group, for all targets or for one. [Proxy discovery](proxy-discovery.md#failover-between-routes) says when, and that it is still asked if another one refuses. |
 | `ProxyConnector::with_login_backoff` | 64 s | Maximum wait after password attempts that received no clear verdict. |
 | `ProxyConnector::with_limits` | 16384 bytes per head, 131072 bytes total, 6 requests | `Limits` for a [tunnel handshake](proxy-discovery.md#tunnels-http-forwarding-and-failover). Total reads include reconnections. Head and request counts apply to CONNECT, including the initial request. |
@@ -441,7 +441,7 @@ acceptor, so give both the same one.
 Some waits go by the system's clock whatever is configured, since they are about the
 system: a pause before another try for a thread, a descriptor or a socket, or for the lock of a socket
 path that another process has, the pauses between questions to a signer and between looks at a
-process, the end of an idle worker thread, and the looks at a Unix socket that
+process where nothing tells of its end (those of `straumr-sftp` on Tokio go by the runtime), the end of an idle worker thread, and the looks at a Unix socket that
 has no room, since Linux does not tell a writer that there will never be any. A `web::Concurrency` limit can be
 shared by several servers, so its timeout does as well. A thread that waits for a socket,
 or for the channel of an application, cannot be woken by a clock, so on one that does not keep the system's time the blocking

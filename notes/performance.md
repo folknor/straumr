@@ -26,9 +26,10 @@ says how they measure), with calibration figures from this host noted:
 
 | Finding | Benches | First reading |
 |---|---|---|
-| PERF-001 | `tls-bulk`, `tls-handshake`, `digest`, `mlkem`, `signature` | what is left needs a real Sandy Bridge; measure with `--build x86-64` elsewhere, see the entry |
+| PERF-001 | `tls-bulk`, `chacha20poly1305`, `tls-handshake`, `digest`, `mlkem`, `signature` | what is left needs a real Sandy Bridge; measure with `--build x86-64` elsewhere, see the entry |
 | PERF-181 | `x509-parse`, `crl-ingest` | both about 6% slower than before the new X.509 readers |
 | PERF-182 | `server-connect`, `server-reply` | the blocking server about 8% slower for each new connection, 3% for each reply |
+| PERF-183 | `key-agreement` | portable X25519 takes 25.7 us in most builds and 38.5 in some |
 
 ---
 
@@ -110,7 +111,7 @@ whole order of every client. A mode for ChaCha20 alone does not exist.
 Sandy Bridge figures here come from masked runs on a newer host; crossover
 and throughput claims still want a run on the real machine.
 
-Bench: PARTLY - the runs named above; for Keccak `brokkr bench mlkem --op keygen,encapsulate,decapsulate`, `brokkr bench digest --algo sha3-256,shake128` and `brokkr bench signature --key mldsa65`, and for the AEAD `brokkr bench tls-bulk --suite tls13-chacha20 --build x86-64 --record-bytes 1024,16384`, wall. Missed: everything that needs a real Sandy Bridge, and Poly1305 by itself (cycles per block).
+Bench: PARTLY - the runs named above; for Keccak `brokkr bench mlkem --op keygen,encapsulate,decapsulate`, `brokkr bench digest --algo sha3-256,shake128` and `brokkr bench signature --key mldsa65`, for the AEAD in records `brokkr bench tls-bulk --suite tls13-chacha20 --build x86-64 --record-bytes 1024,16384`, wall, and for Poly1305 by itself `brokkr bench chacha20poly1305 --part poly1305 --build x86-64 --message 1024,16384`, kv.ns_per_byte (cycles per block are 16 times that, times the clock in GHz). Missed: everything that needs a real Sandy Bridge.
 
 ## PERF-181 - Reading a small certificate or a revocation list costs about 6% more than before the new X.509 readers
 
@@ -154,3 +155,30 @@ listens for a failure. A bisection there has to put `devtools/bench` of 5ef7de22
 Move: bisect it, first with `server-reply` built without the observer to see what is left of the 3%.
 
 Bench: COVERED - `brokkr bench --rounds 3 --commit d38be541 --commit REV server-connect --driver blocking,tokio` and the same with `server-reply`, wall and server_cpu_us_per_request. straumr#115 and #120 to #124 ask about single costs of the same server.
+
+## PERF-183 - Portable X25519 takes 50% longer in some builds, with the same machine code
+
+*Paths relative to `crates/straumr-crypto/src/`. Measured on the host bygg on 2026-12-28. The cause is inferred.*
+
+`brokkr bench key-agreement --group x25519` runs the portable code, `x25519` and `ladder` in `ec/x25519.rs`. One key
+exchange takes 25.7 us or 38.5, always the same for one binary, and again in a second invocation.
+
+- Slow: 1c6310ff and 3760b6fd, one binary of a changed tree.
+- Fast: d6db4f3a (20ff7597, 9104d7ae), a later binary of the changed tree (f936f925), and both with `--build x86-64`
+  (3685607f, 39b6cd07).
+
+In the slow binary and that of d6db4f3a, `diffie_hellman` (10.6 KB, with the ladder in it), `public_key`,
+`Point::add_niels` and `Fe::invert` are the same instruction for instruction and lie elsewhere: `diffie_hellman` began 16
+bytes into a cache line in the slow one, and 0 or 48 in fast ones. `SafegcdModulus::invert`, which both use, did differ
+between those two, since the tree changed it. But the tree was fast once it was linked again after an edit of a crate above
+straumr-crypto alone. So the position in the binary is the likely cause. No performance counters were read, so what it
+upsets in the CPU is not known, nor whether any CPU but that of bygg has it.
+
+It takes a CPU without AVX-512 IFMA and an unlucky position, which any change anywhere can bring or take away. The portable
+code is what the declared target runs, and X25519 is a part of X25519MLKEM768, the first choice of the public profile. It
+also means that this bench cannot compare two revisions unless the position is looked at too.
+
+Move: read the counters of a slow and a fast binary (`perf stat`), then see whether an alignment of the loop or a ladder
+that is not inlined ends it.
+
+Bench: PARTLY - `brokkr bench key-agreement --group x25519`, kv.us_per_op, shows which kind a binary is. It cannot bring the slow one about.

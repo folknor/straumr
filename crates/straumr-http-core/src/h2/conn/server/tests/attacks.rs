@@ -363,7 +363,7 @@ fn test_attack_oversized_requests() {
     assert!(conn.is_done());
 }
 
-/// `DATA` needs no control frame to grow the output: each half window gets an
+/// `DATA` needs no control frame to grow the output: credit goes back in an
 /// update, whether the client reads it or not.
 #[test]
 fn test_attack_data_without_reading() {

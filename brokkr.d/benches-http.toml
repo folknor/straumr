@@ -130,3 +130,23 @@ changelog = [
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
 params.connections = { integer = "u32", min = 1, max = 2550000, default = "10000", help = "loopback sockets per process, raise the descriptor limit first" }
+
+[bench.hpack-decode]
+script_file = "../benches/http/hpack-decode.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }]
+description = "Decode one HTTP/2 field block over and over, without a connection"
+version = 1
+date = 2026-12-28
+changelog = [
+  { version = 1, date = 2026-12-28, note = "First version" },
+]
+params.names = { choices = ["spelled", "static", "dynamic"], default = "spelled", help = "where each field's name comes from: spelled out, the static table or the newest entry of the dynamic one" }
+params.huffman = { choices = ["yes", "no"], default = "yes", help = "yes: the strings of the block are Huffman-coded" }
+params.index = { choices = ["yes", "no"], default = "no", help = "yes: every field goes into the dynamic table" }
+params.text = { choices = ["ascii", "high"], default = "ascii", help = "ascii: values of letters, digits and a few signs; high: of bytes from 0x80 on, whose Huffman codes are long" }
+params.fields = { integer = "u32", min = 1, max = 100, default = "40", help = "fields in the block" }
+params.value-bytes = { integer = "u32", min = 1, max = 100, default = "48", help = "bytes in each value" }
+params.blocks = { integer = "u64", min = 1, default = "200000", help = "blocks decoded in the window (about a second)" }

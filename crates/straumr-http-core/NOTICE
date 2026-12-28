@@ -47,4 +47,5 @@ MIT: Copyright (c) 2022-2026 Glen Henri J. De Cauwsemaecker
 MIT (hyper, which rama-http-core forks): Copyright (c) 2014-2025 Sean McArthur
 rama-http-core/src/proto/h2/ping.rs BDP estimator and its regression test,
 adapted in src/h2/conn/bdp.rs: driven by the time the caller passes in, no
-locks, keep-alive left out. LICENSES/hyper-MIT holds hyper's licence.
+locks, keep-alive left out, the bandwidth and round-trip estimates replaced by the
+size of the sample. LICENSES/hyper-MIT holds hyper's licence.

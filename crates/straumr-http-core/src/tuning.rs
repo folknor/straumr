@@ -7,7 +7,7 @@
 //! [`h2::conn::Config`](crate::h2::conn::Config), and
 //! [`Setting::bounds`](crate::Setting::bounds) has the ranges.
 //!
-//! The proportions of a calculation stay with it: half a window in `h2/conn/mod.rs`
+//! The proportions of a calculation stay with it: a third of a window in `h2/conn/mod.rs`
 //! (`credit_is_due`), half the table in `h2/hpack/encoder.rs`, and all the factors of the
 //! estimate in `h2/conn/bdp.rs`.
 

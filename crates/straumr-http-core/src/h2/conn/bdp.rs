@@ -1,17 +1,32 @@
-//! Bandwidth-delay estimate for the adaptive receive window. Adapted from
-//! rama-http-core's `proto/h2/ping.rs`, itself hyper's, both under MIT. See
-//! NOTICE.
+//! How far the adaptive receive window grows, from what arrives in a round trip. The
+//! sampling is adapted from rama-http-core's `proto/h2/ping.rs`, itself hyper's, both
+//! under MIT. See NOTICE.
 //!
 //! 1. On a `DATA` frame, when no sample is out and the delay since the last
 //!    one has passed, send a `PING` and note the time.
 //! 2. Count the bytes received while it is out.
-//! 3. On its acknowledgment, fold the round trip into a running average and
-//!    take bytes / round trip as the bandwidth. A peak sample reaching 2/3 of
-//!    the current window sets it to twice the sample size, up to
-//!    [`WIDEST_WINDOW`].
+//! 3. If they are more than half the window once it is acknowledged, the window
+//!    becomes twice as large as they are, or half as large again as it was if that
+//!    is more, up to [`WIDEST_WINDOW`].
+//!
+//! A peer that the window holds up does not always fill all of it in a sample. Some
+//! credit waits here for the next update (`credit_is_due`), and the peer can
+//! answer a `PING` before it spends the credit that came just ahead. So anything over half
+//! is enough, and a sample of little more still has to widen the window by a good step.
+//! Even so a sample can miss, and nothing makes the next one hit.
+//!
+//! A sample can also hold more than the path carries in a round trip: what was here
+//! before the `PING` left, and what stood ahead of the answer at the peer. The window then
+//! ends wider than the path needs, and only [`WIDEST_WINDOW`] bounds it.
+//!
+//! No bandwidth is estimated, and no earlier sample speaks against growth. One that
+//! was taken when the round trip was shorter would do so for as long as the connection
+//! lives, although the window holds the peer up more than before. A window too
+//! wide costs memory while the application does not read. One too small costs speed all
+//! the time.
 //!
 //! Every acknowledgment schedules the next sample, whether or not it grew
-//! the window, so growth never stops after the first one (rama #1362).
+//! the window, so sampling never stops after the first one (rama #1362).
 use crate::tuning::{FIRST_SAMPLE_DELAY, LONGEST_SAMPLE_DELAY, WIDEST_WINDOW};
 use std::time::{Duration, Instant};
 
@@ -19,9 +34,6 @@ use std::time::{Duration, Instant};
 pub(super) struct Bdp {
     /// The window the estimate stands at, in bytes.
     window: u32,
-    max_bandwidth: f64,
-    /// Seconds, a moving average.
-    rtt: f64,
     /// Between samples: halves while the estimate grows, and quadruples
     /// (to [`LONGEST_SAMPLE_DELAY`]) once it holds still.
     delay: Duration,
@@ -36,8 +48,6 @@ impl Bdp {
     pub(super) const fn new(window: u32) -> Self {
         Self {
             window,
-            max_bandwidth: 0.0,
-            rtt: 0.0,
             delay: FIRST_SAMPLE_DELAY,
             stable: 0,
             bytes: 0,
@@ -66,8 +76,9 @@ impl Bdp {
         self.sent_at.is_some()
     }
 
-    /// The sample's `PING` was acknowledged, and nobody said when. There is
-    /// nothing to learn from it, and the next `DATA` can begin another.
+    /// The sample's `PING` was acknowledged, and nobody said when. So
+    /// nobody can say that the bytes came in a round trip, and the next `DATA` can
+    /// begin another.
     pub(super) fn abandon(&mut self) {
         self.sent_at = None;
         self.bytes = 0;
@@ -78,45 +89,30 @@ impl Bdp {
     pub(super) fn pong(&mut self, now: Instant) -> Option<u32> {
         let sent = self.sent_at.take()?;
         let bytes = std::mem::take(&mut self.bytes);
-        let grown = self.calculate(bytes, now.saturating_duration_since(sent));
+        // With both ends on one tick of the driver's clock there is no sign that the
+        // bytes took a round trip and were not all here before.
+        let grown = if now > sent { self.grow(bytes) } else { None };
+        if grown.is_some() {
+            self.stable = 0;
+            self.delay /= 2;
+        } else {
+            self.hold();
+        }
         self.next_at = now.checked_add(self.delay);
         grown
     }
 
-    fn calculate(&mut self, bytes: usize, rtt: Duration) -> Option<u32> {
-        // A coarse driver clock can put both ends of a sample on the
-        // same tick. An infinite peak would bar all later timed samples.
-        if self.window >= WIDEST_WINDOW || rtt.is_zero() {
-            self.stabilize();
+    fn grow(&mut self, bytes: usize) -> Option<u32> {
+        let twice = u32::try_from(bytes.saturating_mul(2)).unwrap_or(u32::MAX);
+        if self.window >= WIDEST_WINDOW || twice <= self.window {
             return None;
         }
-        let rtt = rtt.as_secs_f64();
-        // The first sample is the average.
-        self.rtt = if self.rtt <= 0.0 {
-            rtt
-        } else {
-            (rtt - self.rtt).mul_add(0.125, self.rtt)
-        };
-        let bandwidth = bytes as f64 / (self.rtt * 1.5);
-        if bandwidth < self.max_bandwidth {
-            self.stabilize();
-            return None;
-        }
-        self.max_bandwidth = bandwidth;
-        if bytes >= (self.window as usize * 2).div_ceil(3) {
-            self.window = u32::try_from(bytes.saturating_mul(2))
-                .unwrap_or(WIDEST_WINDOW)
-                .min(WIDEST_WINDOW);
-            self.stable = 0;
-            self.delay /= 2;
-            Some(self.window)
-        } else {
-            self.stabilize();
-            None
-        }
+        let step = self.window.saturating_add(self.window.div_ceil(2));
+        self.window = twice.max(step).min(WIDEST_WINDOW);
+        Some(self.window)
     }
 
-    fn stabilize(&mut self) {
+    fn hold(&mut self) {
         if self.delay < LONGEST_SAMPLE_DELAY {
             self.stable += 1;
             if self.stable >= 2 {
@@ -183,11 +179,12 @@ mod tests {
         assert!(b.data(10, t0 + Duration::from_secs(1)));
     }
 
+    /// Both ends of a sample on one tick of a coarse clock.
     #[test]
-    fn a_same_tick_sample_does_not_pin_the_peak() {
+    fn a_sample_that_took_no_time_does_not_count() {
         let now = Instant::now();
         let mut b = Bdp::new(65_536);
-        assert!(b.data(100, now));
+        assert!(b.data(65_536, now));
         assert_eq!(b.pong(now), None);
         let later = now + Duration::from_secs(1);
         assert!(b.data(50_000, later));
@@ -196,13 +193,70 @@ mod tests {
 
     #[test]
     fn sampling_observes_the_threshold_and_delay_cap() {
+        let mut now = Instant::now();
         let mut b = Bdp::new(65_536);
-        assert!(!b.data(0, Instant::now()));
+        assert!(!b.data(0, now));
+        let mut sample = |bytes| {
+            now += LONGEST_SAMPLE_DELAY;
+            assert!(b.data(bytes, now));
+            now += Duration::from_millis(1);
+            (b.pong(now), b.delay)
+        };
         for _ in 0..10 {
-            assert_eq!(b.calculate(43_690, Duration::from_millis(1)), None);
+            assert_eq!(sample(32_768).0, None);
         }
-        assert_eq!(b.delay, Duration::from_secs(10));
-        assert_eq!(b.calculate(43_691, Duration::from_millis(1)), Some(87_382));
+        let halved = LONGEST_SAMPLE_DELAY / 2;
+        assert_eq!(sample(32_768), (None, LONGEST_SAMPLE_DELAY));
+        // Twice the sample is hardly more than there was, so it is half as much again.
+        assert_eq!(sample(32_769), (Some(98_304), halved));
+        assert_eq!(sample(90_000), (Some(180_000), halved / 2));
+        assert_eq!(sample(usize::MAX), (Some(WIDEST_WINDOW), halved / 4));
+        assert_eq!(sample(usize::MAX).0, None);
+    }
+
+    /// A window that is full in each round trip holds the peer up, however much came
+    /// in less time before.
+    #[test]
+    fn a_longer_round_trip_does_not_end_the_growth() {
+        let mut now = Instant::now();
+        let mut b = Bdp::new(65_535);
+        let mut window = 65_535;
+        for trip in [10, 100, 100, 1000] {
+            now += LONGEST_SAMPLE_DELAY;
+            assert!(b.data(window as usize, now));
+            now += Duration::from_millis(trip);
+            window *= 2;
+            assert_eq!(b.pong(now), Some(window), "{trip}");
+        }
+    }
+
+    /// If each sample is what the path carries in a round trip and no more, the window ends
+    /// at two to three times that, or stays if it was wide enough before.
+    #[test]
+    fn it_ends_near_what_the_path_carries() {
+        for carries in [
+            1,
+            32_767,
+            32_768,
+            40_000,
+            100_000,
+            700_001,
+            2 << 20,
+            5 << 20,
+        ] {
+            let mut now = Instant::now();
+            let mut b = Bdp::new(65_535);
+            let mut window = 65_535u32;
+            for _ in 0..40 {
+                now += LONGEST_SAMPLE_DELAY;
+                assert!(b.data(carries.min(window as usize), now));
+                now += Duration::from_millis(50);
+                window = b.pong(now).unwrap_or(window);
+            }
+            let window = window as usize;
+            assert!(window >= 2 * carries, "{carries}: {window}");
+            assert!(window <= (3 * carries).max(65_535), "{carries}: {window}");
+        }
     }
 
     #[test]

@@ -22,9 +22,12 @@
 //!   server over one connection.
 //! * `http-compress` (`compress`): a fixed number of compressed replies from
 //!   an application called without one.
+//!
+//! And one has neither: `hpack-decode` (`hpack`) decodes a field block.
 
 mod clock;
 mod compress;
+mod hpack;
 mod idle;
 mod peer;
 mod reply;
@@ -50,6 +53,7 @@ pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) 
         "http-idle" => network::own().and_then(|()| idle::run(args, report, markers)),
         "http-reply" => network::own().and_then(|()| reply::run(args, report, markers)),
         "http-compress" => compress::run(args, report, markers),
+        "hpack-decode" => hpack::run(args, report, markers),
         "http-peer" => peer::run(args),
         _ => return None,
     })

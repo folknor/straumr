@@ -121,9 +121,17 @@ the same read, the handshake fails, and data between the two is not given.
 
 Bench: N/A
 
-## TOOL-062 - What the fuzz target of a connection of straumr-server does not reach
+## TOOL-062 - No fuzz target reads a multipart form, and what that of a connection of straumr-server does not reach
 
 *Paths relative to the repository.*
+
+`crates/straumr-server/src/web/multipart.rs` parses what a peer sends: boundaries, the headers of parts, limits. Nothing in
+`devtools/fuzz` calls `Request::multipart`. Since 0de45465 the search for a boundary goes from CR to CR. A unit test holds
+it to the plain search with the input cut at every place, over a fixed set of contents, so a form that this set does not
+have could still come out wrong. No such form is known.
+
+Move: a target that reads one body cut in two ways and compares the parts and the error, and holds the parts to a plain
+search over the whole body.
 
 The target `server_connection` of `devtools/fuzz` (`src/server.rs` and `src/server/`) runs `serve_connection` of the
 Tokio driver over a scripted wire, with HTTP/1.1 and HTTP/2. It does not reach four things, each of which only tests

@@ -132,7 +132,7 @@ fn a_sample_whose_answer_has_no_time_is_dropped() {
     let head = s.send_headers(stream, crate::status::OK, &[], false);
     assert_eq!(head, Ok(ResponsePlan::Body));
     let pings = |c: &ClientConn| c.output().windows(8).filter(|w| *w == BDP_PING).count();
-    // Two full frames are half a window, so the credit for them is all given back.
+    // Two full frames are more than a third of a window, so the credit for them is all given back.
     let body = vec![7; 45_000];
     for (sent, pinged, answered, window) in [
         (32_768, Some(now), None, 65_535),
@@ -141,7 +141,7 @@ fn a_sample_whose_answer_has_no_time_is_dropped() {
             45_000,
             Some(now),
             Some(now + Duration::from_millis(100)),
-            90_000,
+            98_303,
         ),
     ] {
         assert_eq!(s.send_data(stream, &body[..sent], false), Ok(sent));
@@ -151,5 +151,159 @@ fn a_sample_whose_answer_has_no_time_is_dropped() {
         to_client(&mut s, &mut c, answered);
         assert_eq!(c.config.stream_window, window);
         to_server(&mut c, &mut s);
+    }
+}
+
+/// A connection over a link that takes its time: what one side writes is with the other
+/// half a round trip later, and no more than `RATE` bytes go down in a millisecond.
+struct Link {
+    client: ClientConn,
+    server: ServerConn,
+    now: Instant,
+    up: VecDeque<(Instant, Vec<u8>)>,
+    down: VecDeque<(Instant, Vec<u8>)>,
+    /// The body bytes that came, for each stream.
+    came: std::collections::BTreeMap<u32, usize>,
+}
+
+impl Link {
+    const HALF: Duration = Duration::from_millis(50);
+    const RATE: usize = 10_000;
+
+    fn new(stream_window: u32, connection_window: u32) -> Self {
+        let config = Config::new().try_stream_window(stream_window);
+        let config = config.and_then(|config| config.try_connection_window(connection_window));
+        let mut client = ClientConn::new(config.unwrap());
+        let mut server = ServerConn::new(Config::new().try_max_output(1 << 26).unwrap());
+        pump(&mut client, &mut server);
+        Self {
+            client,
+            server,
+            now: Instant::now(),
+            up: VecDeque::new(),
+            down: VecDeque::new(),
+            came: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// A stream whose response has begun. Before the first [`run`](Self::run) only.
+    fn open(&mut self) -> StreamId {
+        let stream = self.client.send_request(&get("/big"), true).unwrap();
+        pump(&mut self.client, &mut self.server);
+        let ok = crate::status::OK;
+        let head = self.server.send_headers(stream, ok, &[], false);
+        assert_eq!(head, Ok(ResponsePlan::Body));
+        pump(&mut self.client, &mut self.server);
+        stream
+    }
+
+    fn window(&self) -> usize {
+        let config = &self.client.config;
+        config.stream_window.min(config.connection_window) as usize
+    }
+
+    /// So many milliseconds, in which the server sends what it may on `streams`, a frame of each
+    /// in turn. The body bytes that came.
+    fn run(&mut self, milliseconds: u32, streams: &[StreamId]) -> usize {
+        fn due(queue: &mut VecDeque<(Instant, Vec<u8>)>, now: Instant) -> Option<Vec<u8>> {
+            queue.pop_front_if(|(at, _)| *at <= now).map(|(_, b)| b)
+        }
+        let chunk = [7; 16_384];
+        let before: usize = self.came.values().sum();
+        for _ in 0..milliseconds {
+            self.now += Duration::from_millis(1);
+            while let Some(bytes) = due(&mut self.up, self.now) {
+                let mut rest = &bytes[..];
+                while !rest.is_empty() {
+                    let n = self.server.feed(rest);
+                    rest = &rest[n..];
+                    drain_server(&mut self.server);
+                }
+            }
+            let mut sent = true;
+            while sent {
+                sent = false;
+                for &stream in streams {
+                    sent |= self.server.send_data(stream, &chunk, false).unwrap() > 0;
+                }
+            }
+            let out = self.server.output();
+            let out = out[..out.len().min(Self::RATE)].to_vec();
+            self.server.consume_output(out.len());
+            self.down.push_back((self.now + Self::HALF, out));
+            while let Some(bytes) = due(&mut self.down, self.now) {
+                let mut rest = &bytes[..];
+                while !rest.is_empty() {
+                    let n = self.client.feed(rest);
+                    rest = &rest[n..];
+                    for event in drain_client_at(&mut self.client, Some(self.now)) {
+                        match event {
+                            C::Data { stream, data, .. } => {
+                                *self.came.entry(stream).or_default() += data.len();
+                            }
+                            C::Error(error) => panic!("{error:?}"),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            let out = self.client.output().to_vec();
+            self.client.consume_output(out.len());
+            self.up.push_back((self.now + Self::HALF, out));
+        }
+        self.came.values().sum::<usize>() - before
+    }
+}
+
+/// Whichever window holds the peer up, and whether or not the first sample is one that
+/// says nothing, the windows come to carry what the link does.
+#[test]
+fn the_windows_grow_to_what_a_slow_link_carries() {
+    let product = Link::RATE * 100;
+    for (stream_window, connection_window) in [
+        (65_535, 8 << 20),
+        (256 << 10, 65_535),
+        (256 << 10, 100_000),
+        (8 << 20, 200_000),
+    ] {
+        for count in [1, 3] {
+            for small_first in [false, true] {
+                let case = (stream_window, connection_window, count, small_first);
+                let mut link = Link::new(stream_window, connection_window);
+                let first = link.open();
+                let streams: Vec<_> = (0..count).map(|_| link.open()).collect();
+                if small_first {
+                    let body = [7; 1000];
+                    assert_eq!(link.server.send_data(first, &body, true), Ok(1000));
+                    assert_eq!(link.run(150, &[]), 1000);
+                }
+                link.run(2500, &streams);
+                assert!(link.window() >= product, "{case:?}: {}", link.window());
+                let last = link.run(300, &streams);
+                assert!(last >= Link::RATE * 300 / 10 * 9, "{case:?}: {last}");
+                // No stream waited for the others to end.
+                let total: usize = link.came.values().sum();
+                for stream in &streams {
+                    let came = link.came.get(&stream.value()).copied();
+                    assert!(came >= Some(total / count / 2), "{case:?}: {:?}", link.came);
+                }
+            }
+        }
+    }
+}
+
+/// A window that does not grow is worth at least two thirds of its size in a round trip, on
+/// the average, to a peer that sends all it may. That is what is left when the most credit waits
+/// for an update.
+#[test]
+fn a_window_that_stays_carries_two_thirds_of_itself() {
+    for window in [65_535, 100_000, 200_000, 300_000] {
+        let mut link = Link::new(8 << 20, window);
+        // As wide as it gets, so nothing grows.
+        link.client.bdp = Some(bdp::Bdp::new(crate::tuning::WIDEST_WINDOW));
+        let stream = link.open();
+        link.run(1000, &[stream]);
+        let came = link.run(1000, &[stream]);
+        assert!(came >= window as usize * 10 * 2 / 3, "{window}: {came}");
     }
 }

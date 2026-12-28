@@ -317,6 +317,50 @@ test("http-compress knows what is worth compressing", function()
     end
 end)
 
+local function decoded(change)
+    local values = {
+        setup_ms = "0.1", window_ms = "700.5", teardown_ms = "0.1", names = "dynamic",
+        huffman = "yes", index = "no", text = "ascii", fields = "40", value_bytes = "48",
+        blocks = "200000", block_bytes = "1500", ns_per_field = "87.56",
+    }
+    for name, value in pairs(change or {}) do values[name] = value end
+    local lines = {}
+    for name, value in pairs(values) do lines[#lines + 1] = name .. "=" .. value end
+    return block(lines)
+end
+
+test("hpack-decode passes its params and keeps the block", function()
+    local r = run {
+        bench = "hpack-decode",
+        params = { "--names", "dynamic" },
+        calls = { { exit = 0, stderr = decoded() } },
+    }
+    assert(r.outcome == "completed", r.reason)
+    local expected = {
+        "hpack-decode", "--blocks", "200000", "--fields", "40", "--huffman", "yes", "--index", "no",
+        "--names", "dynamic", "--text", "ascii", "--value-bytes", "48",
+    }
+    local argv = r.calls[1].argv
+    assert(#argv == #expected, "nothing else")
+    for at, word in ipairs(expected) do assert(argv[at] == word, argv[at]) end
+    assert(r.calls[1].measured == true, "the instrument is the measured call")
+    assert(r.record.child.ns_per_field == 87.56, "ns_per_field")
+end)
+
+test("hpack-decode refuses another run than it asked for", function()
+    for _, change in ipairs({
+        { names = "spelled" }, { huffman = "no" }, { index = "yes" }, { text = "high" },
+        { fields = "39" }, { value_bytes = "8" }, { blocks = "10" },
+    }) do
+        local r = run {
+            bench = "hpack-decode",
+            params = { "--names", "dynamic" },
+            calls = { { exit = 0, stderr = decoded(change) } },
+        }
+        assert(r.outcome == "failed", r.outcome)
+    end
+end)
+
 local function resting(change)
     local values = {
         setup_ms = "9000.5", window_ms = "30000.1", teardown_ms = "20.5",

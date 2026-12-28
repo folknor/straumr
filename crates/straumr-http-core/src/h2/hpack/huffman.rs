@@ -1,12 +1,12 @@
 //! The Huffman code of HPACK string literals (RFC 7541 section 5.2 and
 //! Appendix B).
 //!
-//! Decoding reads the longest code (30 bits) at a time: one table lookup
-//! for codes of up to 8 bits (every printable ASCII symbol but a few), and
-//! otherwise a walk over the code lengths, which works because the code is
-//! canonical (checked by this module's tests). The padding at the end must
-//! be shorter than 8 bits and all ones, and the EOS symbol must not appear;
-//! anything else is refused.
+//! Decoding takes a word of the input at a time and gives out up to eight
+//! symbols of it at once: one table lookup for each code of up to 8 bits
+//! (every printable ASCII symbol but a few). A longer code takes a walk over the
+//! code lengths, which works because the code is canonical (checked by this
+//! module's tests). The padding at the end must be shorter than 8 bits and
+//! all ones, and the EOS symbol must not appear; anything else is refused.
 //!
 //! # Examples
 //!
@@ -28,7 +28,6 @@
 use super::HpackError;
 use super::tables::{CODES, LENGTHS};
 
-const EOS: u16 = 256;
 const MAX_LEN: u32 = 30;
 
 /// For each code length: the first code of that length, the number of codes
@@ -154,10 +153,12 @@ pub fn encode(src: &[u8], out: &mut Vec<u8>) {
 pub fn decode(src: &[u8], out: &mut Vec<u8>) -> Result<(), HpackError> {
     // Each symbol takes at least 5 bits.
     out.reserve(src.len().saturating_mul(8) / 5);
-    decode_into(src, |byte| out.push(byte))
+    decode_into(src, |piece| out.extend_from_slice(piece))
 }
 
-/// Count and validate the entire string even when only a prefix fits.
+/// Appends no more than the first `limit` bytes of the decoding of `src` to `out`,
+/// whatever `out` holds. Counts and validates the entire string even when only a
+/// prefix fits.
 pub(super) fn decode_bounded(
     src: &[u8],
     out: &mut Vec<u8>,
@@ -165,88 +166,106 @@ pub(super) fn decode_bounded(
 ) -> Result<usize, HpackError> {
     out.reserve(limit.min(src.len().saturating_mul(8) / 5));
     let mut len = 0;
-    decode_into(src, |byte| {
-        if len < limit {
-            out.push(byte);
-        }
-        len += 1;
+    decode_into(src, |piece| {
+        let room = piece.len().min(limit.saturating_sub(len));
+        out.extend_from_slice(piece.get(..room).unwrap_or_default());
+        len += piece.len();
     })?;
     Ok(len)
 }
 
-fn decode_into(src: &[u8], mut emit: impl FnMut(u8)) -> Result<(), HpackError> {
+/// Decodes `src` in pieces of one to eight symbols.
+///
+/// The next bits of the input are at the top of `acc`. The first `bits` of them count
+/// as read, and what is below them is either zero or what comes next in the input, so
+/// that reading it again changes nothing. A code found in the table is right whatever
+/// is below, as long as all of its bits count: no code begins with another.
+fn decode_into(src: &[u8], mut emit: impl FnMut(&[u8])) -> Result<(), HpackError> {
     let mut acc: u64 = 0;
     let mut bits: u32 = 0;
-    let mut input = src.iter();
+    let mut input = src;
     loop {
-        // Keep at least 30 bits when the input has them.
-        while bits <= 56 - 8 {
-            match input.next() {
-                Some(&b) => {
-                    acc = (acc << 8) | u64::from(b);
-                    bits += 8;
-                }
-                None => break,
+        // At least 56 bits, or all there are. Whether the rest is a long code or
+        // padding could be told from 30, the most that a code has. More of them make
+        // for more symbols at a time.
+        if let Some(word) = input.first_chunk::<8>() {
+            acc |= u64::from_be_bytes(*word) >> bits;
+            let whole = (63 - bits) / 8;
+            input = input.get(whole as usize..).unwrap_or_default();
+            bits += whole * 8;
+        } else {
+            while bits < 56
+                && let Some((&byte, rest)) = input.split_first()
+            {
+                acc |= u64::from(byte) << (56 - bits);
+                bits += 8;
+                input = rest;
             }
+        }
+        let mut piece = [0; 8];
+        let mut len = 0;
+        for symbol in &mut piece {
+            let (short, code) = SHORT
+                .get(usize::from(acc.to_be_bytes()[0]))
+                .copied()
+                .unwrap_or_default();
+            let code = u32::from(code);
+            if code == 0 || code > bits {
+                break;
+            }
+            *symbol = short;
+            acc <<= code;
+            bits -= code;
+            len += 1;
+        }
+        if len > 0 {
+            emit(piece.get(..len).unwrap_or_default());
+            continue;
         }
         if bits == 0 {
             return Ok(());
         }
-        // The next 8 bits, ones-filled past the end.
-        let top8 = if bits >= 8 {
-            (acc >> (bits - 8)).to_le_bytes()[0]
-        } else {
-            ((acc << (8 - bits)) | ((1u64 << (8 - bits)) - 1)).to_le_bytes()[0]
-        };
-        if let Some(&(sym, len)) = SHORT.get(usize::from(top8)) {
-            let len = u32::from(len);
-            if len != 0 && len <= bits {
-                emit(sym);
-                bits -= len;
-                acc &= (1u64 << bits) - 1;
-                continue;
-            }
-        }
         // A longer code, or the padding.
-        let mut len = 9;
-        let mut found = None;
-        while len <= MAX_LEN.min(bits) {
-            let code = u32::try_from(acc >> (bits - len)).map_err(|_| HpackError::Huffman)?;
-            let i = len as usize;
-            let first = CANON.first.get(i).copied().unwrap_or(0);
-            let count = CANON.count.get(i).copied().unwrap_or(0);
-            if code >= first && code - first < count {
-                let at = usize::from(CANON.offset.get(i).copied().unwrap_or(0))
-                    + (code - first) as usize;
-                found = Some((CANON.sorted.get(at).copied().unwrap_or(EOS), len));
-                break;
-            }
-            len += 1;
-        }
-        match found {
-            Some((sym, len)) if sym != EOS => {
-                emit(u8::try_from(sym).map_err(|_| HpackError::Huffman)?);
-                bits -= len;
-                acc &= (1u64 << bits) - 1;
-            }
-            Some(_) => return Err(HpackError::Huffman),
-            None => {
-                // No code fits in what is left: it must be padding, under
-                // 8 bits of ones (RFC 7541 section 5.2).
-                let ones = (1u64 << bits) - 1;
-                if bits < 8 && acc == ones {
-                    return Ok(());
-                }
-                return Err(HpackError::Huffman);
-            }
-        }
+        let Some((symbol, code)) = long_code(acc, bits) else {
+            // No code fits in what is left: it must be padding, under
+            // 8 bits of ones (RFC 7541 section 5.2).
+            return if bits < 8 && acc.leading_ones() >= bits {
+                Ok(())
+            } else {
+                Err(HpackError::Huffman)
+            };
+        };
+        // EOS is no byte.
+        emit(&[u8::try_from(symbol).map_err(|_| HpackError::Huffman)?]);
+        acc <<= code;
+        bits -= code;
     }
+}
+
+/// The symbol whose code of 9 bits or more is at the top of `acc`, of which `bits`
+/// count, and the length of the code.
+fn long_code(acc: u64, bits: u32) -> Option<(u16, u32)> {
+    // No more than 30 bits of it.
+    let [.., a, b, c, d] = (acc >> (64 - MAX_LEN)).to_be_bytes();
+    let top = u32::from_be_bytes([a, b, c, d]);
+    (9..=MAX_LEN.min(bits)).find_map(|len| {
+        let at = len as usize;
+        let code = top >> (MAX_LEN - len);
+        let index = code.checked_sub(*CANON.first.get(at)?)?;
+        if index >= *CANON.count.get(at)? {
+            return None;
+        }
+        let place = usize::from(*CANON.offset.get(at)?) + index as usize;
+        Some((*CANON.sorted.get(place)?, len))
+    })
 }
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
+    use proptest::prelude::*;
+    use std::collections::HashMap;
+    use std::sync::LazyLock;
 
     #[test]
     fn test_the_code_is_canonical_and_prefix_free() {
@@ -293,6 +312,101 @@ mod tests {
         let mut back = vec![];
         decode(&wire, &mut back).unwrap();
         assert_eq!(back, all);
+    }
+
+    /// Bit by bit, by the table of RFC 7541 alone.
+    fn by_definition(src: &[u8]) -> Option<Vec<u8>> {
+        static SYMBOLS: LazyLock<HashMap<(u8, u32), usize>> =
+            LazyLock::new(|| (0..257).map(|s| ((LENGTHS[s], CODES[s]), s)).collect());
+        let mut out = vec![];
+        let (mut code, mut len) = (0u32, 0u8);
+        for byte in src {
+            for bit in (0..8).rev() {
+                code = code << 1 | u32::from(byte >> bit & 1);
+                len += 1;
+                if let Some(&symbol) = SYMBOLS.get(&(len, code)) {
+                    // EOS is no byte.
+                    out.push(u8::try_from(symbol).ok()?);
+                    (code, len) = (0, 0);
+                }
+            }
+        }
+        (len < 8 && code == (1 << len) - 1).then_some(out)
+    }
+
+    fn check(wire: &[u8]) {
+        let expected = by_definition(wire).ok_or(HpackError::Huffman);
+        let mut out = vec![];
+        let result = decode(wire, &mut out).map(|()| out);
+        assert_eq!(result, expected, "{wire:02x?}");
+        for limit in [0, 1, 3, 7, 8, 9, 12] {
+            let mut out = b"name".to_vec();
+            let len = decode_bounded(wire, &mut out, limit);
+            assert_eq!(len, expected.as_ref().map(Vec::len).map_err(|e| *e));
+            if let Ok(text) = &expected {
+                assert_eq!(out[..4], *b"name");
+                assert_eq!(out[4..], text[..limit.min(text.len())], "{wire:02x?}");
+            }
+        }
+    }
+
+    /// A code of each length at every place in a byte, on both sides of the last word: whole, cut off before
+    /// its last byte, and with its first or its last bit changed.
+    #[test]
+    fn words_and_single_bytes_decode_as_the_definition_does() {
+        for symbol in 0..=255u8 {
+            let len = LENGTHS[usize::from(symbol)];
+            if LENGTHS[..usize::from(symbol)].contains(&len) {
+                continue;
+            }
+            for before in 0..18 {
+                // Of 5 bits and of 8.
+                for filler in *b"0X" {
+                    for after in [0, 1, 9] {
+                        let mut text = vec![filler; before];
+                        text.push(symbol);
+                        text.resize(before + 1 + after, b'a');
+                        let mut wire = vec![];
+                        encode(&text, &mut wire);
+                        assert_eq!(by_definition(&wire).as_deref(), Some(&text[..]));
+                        check(&wire);
+                        check(&[&wire[..], &[0xff]].concat());
+                        let start = before * usize::from(LENGTHS[usize::from(filler)]);
+                        let end = start + usize::from(len) - 1;
+                        check(&wire[..end / 8]);
+                        for bit in [start, end] {
+                            let mut wire = wire.clone();
+                            wire[bit / 8] ^= 0x80 >> (bit % 8);
+                            check(&wire);
+                        }
+                    }
+                }
+            }
+        }
+        // Ones up to and past EOS, behind short codes that end at any bit.
+        for zeros in 0..12 {
+            for ones in 0..6 {
+                check(&[vec![0; zeros], vec![0xff; ones]].concat());
+                check(&[vec![0; zeros], vec![0xff; ones], vec![0xf3]].concat());
+            }
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn any_bytes_decode_as_the_definition_does(
+            wire in proptest::collection::vec(prop_oneof![any::<u8>(), Just(0xff)], 0..40),
+        ) {
+            check(&wire);
+        }
+
+        #[test]
+        fn any_text_decodes_to_itself(text in proptest::collection::vec(any::<u8>(), 0..60)) {
+            let mut wire = vec![];
+            encode(&text, &mut wire);
+            prop_assert_eq!(by_definition(&wire), Some(text));
+            check(&wire);
+        }
     }
 
     #[test]

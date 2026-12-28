@@ -66,13 +66,13 @@ straumr-crypto, CPU instructions and constant time:
 - [ ] `src/ct/barrier.rs`: an empty assembly block, so that the compiler makes no
   branch out of a secret mask. Without it only `black_box` is left, which promises
   nothing.
-  Bench: PARTLY - `brokkr bench ct-eq --len 16,48,47` and `brokkr bench signature --key ecdsa-p256` (wall) for the time it costs. Whether a branch comes out of a mask is not a matter of time. See straumr#191.
+  Bench: PARTLY - `brokkr bench ct-eq --len 16,48,47` and `brokkr bench signature --key ecdsa-p256` (wall) for the time it costs. Whether a branch comes out of a mask is not a matter of time.
 
 straumr-base, wiping secrets:
 
 - [ ] `straumr-base/src/wipe.rs`: volatile writes, a fill with a barrier of assembly behind it, spare capacity of vectors, strings as bytes.
   The `zeroize` crate would move it into a dependency.
-  Bench: PARTLY - `brokkr bench tls-bulk --suite tls13-chacha20 --record-bytes 200,16384` and `brokkr bench key-agreement --group x25519` (wall) for small ranges, and `brokkr bench ws-messages --transport memory --size 1048576 --flow send,recv` for large ones. The wipes of strings are not told apart in any bench. See straumr#181.
+  Bench: PARTLY - `brokkr bench tls-bulk --suite tls13-chacha20 --record-bytes 200,16384` and `brokkr bench key-agreement --group x25519` (wall) for small ranges, and `brokkr bench ws-messages --transport memory --size 1048576 --flow send,recv` for large ones. The wipes of strings are not told apart in any bench.
 
 straumr-tls, calls into the operating system:
 
