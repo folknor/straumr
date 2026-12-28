@@ -20,5 +20,12 @@ pub fn recent_validity() -> (u64, u64) {
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap();
-    ((now - DAY).as_secs(), (now + DAY * 90).as_secs())
+    let from = now - DAY;
+    (from.as_secs(), (from + DAY * 90).as_secs())
+}
+
+#[test]
+fn recent_certificates_span_ninety_days() {
+    let (from, until) = recent_validity();
+    assert_eq!(until - from, 90 * 24 * 60 * 60);
 }

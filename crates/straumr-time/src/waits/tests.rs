@@ -410,6 +410,24 @@ fn a_bound_on_another_clock_never_ends_early() {
     assert_eq!(until.bar(), Deadline::at(start + PACE * 9 / 5));
 }
 
+#[test]
+fn a_bound_across_the_full_clock_range_keeps_its_mark_and_end() {
+    let span = Duration::MAX - Duration::from_nanos(1);
+    let last = Deadline::after(Instant::now(), span);
+    let end = last.instant().unwrap();
+    if let Some(first) = end.checked_sub(Duration::MAX) {
+        let waits = TransportWaits::default();
+        let driver = asked(move || first);
+        let transport = asked(move || first);
+        let bound = bounded(end, &driver, HARD, false);
+        let until = Operation::default().within(Some(bound), || {
+            waits.until(Way::Write, Deadline::NEVER, &transport)
+        });
+        assert!(until.bounded());
+        assert_eq!([until.end(), until.bar()], [last; 2]);
+    }
+}
+
 /// Whoever ends the wait, no write begins after the first bound that forbids it.
 #[test]
 fn the_first_hard_bound_bars_writes_whatever_ends_the_wait() {

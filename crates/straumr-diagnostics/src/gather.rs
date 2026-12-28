@@ -33,7 +33,7 @@ pub fn pass_on(events: Vec<Event>) -> Vec<Event> {
 #[cfg(feature = "observer")]
 mod held {
     use crate::{Event, locks::GatheredLock};
-    use std::{cell::RefCell, sync::Arc};
+    use std::{cell::RefCell, mem::ManuallyDrop, sync::Arc};
 
     struct Scope {
         /// `None` once the work is over.
@@ -43,24 +43,31 @@ mod held {
     }
 
     thread_local! {
-        static CURRENT: RefCell<Option<Arc<Scope>>> = const { RefCell::new(None) };
+        // A thread-local destructor can report an event whose observer looks up a proxy.
+        // That lookup must still be able to gather. Give this slot no destructor of its
+        // own. Within restores it even on unwind, leaving None at the end of the thread.
+        static CURRENT: ManuallyDrop<RefCell<Option<Arc<Scope>>>> =
+            const { ManuallyDrop::new(RefCell::new(None)) };
     }
 
-    /// `None` also on a thread that is ending.
     fn current() -> Option<Arc<Scope>> {
-        CURRENT.try_with(|scope| scope.borrow().clone()).ok()?
+        CURRENT.with(|scope| scope.borrow().clone())
+    }
+
+    fn replace(scope: Option<Arc<Scope>>) -> Option<Arc<Scope>> {
+        CURRENT.with(|slot| slot.replace(scope))
     }
 
     /// Has the thread in a scope, and back in that of before however the work ends.
     struct Within(Option<Arc<Scope>>);
     impl Within {
         fn enter(scope: Option<Arc<Scope>>) -> Self {
-            Self(CURRENT.replace(scope))
+            Self(replace(scope))
         }
     }
     impl Drop for Within {
         fn drop(&mut self) {
-            CURRENT.set(self.0.take());
+            drop(replace(self.0.take()));
         }
     }
 
@@ -159,6 +166,32 @@ mod tests {
     /// The outer one stands for the observer, which is one for the whole process.
     fn outer(work: impl FnOnce()) -> Vec<Event> {
         gather(work).1
+    }
+
+    #[test]
+    fn a_thread_local_destructor_can_still_gather() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static GATHERED: AtomicBool = AtomicBool::new(false);
+        struct Last;
+        impl Drop for Last {
+            fn drop(&mut self) {
+                // A panic escaping a thread-local destructor would abort the test process.
+                let result = catch_unwind(|| outer(|| crate::report!(One)));
+                GATHERED.store(result.is_ok_and(|events| events == [One]), Ordering::SeqCst);
+            }
+        }
+        thread_local! {
+            static LAST: Last = const { Last };
+        }
+        thread::spawn(|| {
+            // Where destructors run in reverse order, CURRENT used to go first.
+            LAST.with(|_| {});
+            assert!(!is_open());
+        })
+        .join()
+        .unwrap();
+        assert!(GATHERED.load(Ordering::SeqCst));
     }
 
     #[test]

@@ -101,7 +101,10 @@ pub fn ended_by(error: &io::Error) -> Option<&io::Error> {
 /// such as that the peer is silent, polls through [`ask`](crate::ask), which tells the two apart.
 pub fn poll_again<T>(result: Poll<io::Result<T>>, cx: &Context<'_>) -> Poll<io::Result<T>> {
     match result {
-        Poll::Ready(Err(error)) if error.kind() == ErrorKind::Interrupted => crate::come_again(cx),
+        Poll::Ready(Err(error)) if error.kind() == ErrorKind::Interrupted => {
+            crate::apart(|| drop(error));
+            crate::come_again(cx)
+        }
         other => other,
     }
 }

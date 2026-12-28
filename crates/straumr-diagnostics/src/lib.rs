@@ -583,7 +583,8 @@ pub enum Event {
         session: u64,
         reason: SftpEnd,
     },
-    /// The process of a session was still there when the session ended, and was killed.
+    /// The session asked the system to kill its process. A refusal is reported separately
+    /// as [`ProcessStopFailed`](Self::ProcessStopFailed). The process may still be running.
     SftpProcessStopRequested {
         session: u64,
         /// The number that the system gave the process.
@@ -784,7 +785,8 @@ impl Event {
                 end: HttpConnectionEnd::Failed { failure, .. },
                 ..
             }
-            | Self::HttpDialFailed { cause: failure, .. } => failure.level(),
+            | Self::HttpDialFailed { cause: failure, .. }
+            | Self::HttpReplay { failure, .. } => failure.level(),
             Self::ProxyRouteFailed {
                 cause: ProxyRouteFailure::ProxyTls(cause),
                 ..
@@ -873,7 +875,6 @@ impl Event {
             | Self::HttpLookupQueued { .. }
             | Self::HttpOriginEvicted { .. }
             | Self::HttpRedirect { .. }
-            | Self::HttpReplay { .. }
             | Self::HttpTlsEstablished { .. }
             | Self::ProxyAnsweredAgain { .. }
             | Self::ProxyDiscoveryEngineMissing
@@ -1060,6 +1061,20 @@ pub fn emit(event: Event) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replay_keeps_the_level_of_the_first_failure() {
+        let connection = ClientConnection::next(ClientPurpose::Application);
+        let replay = |failure| Event::HttpReplay {
+            connection,
+            failure,
+        };
+        let tls = |failure| replay(HttpFailure::OriginTls(TlsCause::Tls(failure)));
+        assert_eq!(tls(TlsFailure::Internal).level(), Level::Error);
+        assert_eq!(tls(TlsFailure::Entropy).level(), Level::Warn);
+        assert_eq!(tls(TlsFailure::Truncated).level(), Level::Debug);
+        assert_eq!(replay(HttpFailure::Transport(None)).level(), Level::Debug);
+    }
 
     /// There is one observer for the whole process. This is it for as long as the guard lives.
     #[cfg(feature = "observer")]

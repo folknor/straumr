@@ -82,10 +82,12 @@ whatever it does within a call, is a `BoundedIo`.
 ## Features
 
 With no features enabled, `straumr-time` depends on `straumr-base` and
-`straumr-diagnostics` alone, which have no dependencies.
+`straumr-diagnostics` directly. On Unix, diagnostics also uses `rustix`.
 
 - `tokio` -- adds `TokioClock`, a `Clock` backed by a Tokio runtime.
-- `socket` -- adds `TimedSocket`, a `TcpStream` (or the standard library's `UnixStream` on
+- `tcp` -- enables the internal TCP keepalive and socket error helpers shared by
+  diallers and listeners.
+- `socket` -- enables `tcp` and adds `TimedSocket`, a `TcpStream` (or the standard library's `UnixStream` on
   Unix) for blocking code whose timeouts hold across signals and leave the socket usable
   after a timeout.
 - `tokio` and `socket` together, on Unix -- add `straumr_time::UnixStream` around Tokio's. A

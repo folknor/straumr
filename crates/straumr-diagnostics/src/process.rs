@@ -214,6 +214,15 @@ struct Mail {
     again: Option<Instant>,
 }
 
+impl Mail {
+    fn push(&mut self, event: Event) {
+        if self.untold.len() == MOST_UNTOLD {
+            self.untold.pop_front();
+        }
+        self.untold.push_back(event);
+    }
+}
+
 impl<P> Desk<P> {
     const fn new() -> Self {
         Self {
@@ -362,15 +371,21 @@ impl<P: Process + Send + 'static> Desk<P> {
         }
         let mut mail = self.mail.lock();
         for event in events {
-            if mail.untold.len() == MOST_UNTOLD {
-                mail.untold.pop_front();
-            }
-            mail.untold.push_back(event);
+            mail.push(event);
         }
         let due = mail.again.is_none_or(|again| again <= now);
         if due && !mail.telling && !mail.untold.is_empty() {
-            mail.telling = spawn(Box::new(|| self.tell())).is_ok();
-            mail.again = (!mail.telling).then(|| now + LONGEST_PAUSE);
+            match spawn(Box::new(|| self.tell())) {
+                Ok(()) => {
+                    mail.telling = true;
+                    mail.again = None;
+                }
+                Err(error) => {
+                    // The reaper must never call the observer, even for this refusal.
+                    mail.push(REPORTER.refusal(&error));
+                    mail.again = Some(now + LONGEST_PAUSE);
+                }
+            }
         }
         mail.again
     }
@@ -640,6 +655,34 @@ mod tests {
             }
         });
         assert_eq!(started.load(SeqCst), 1);
+    }
+
+    #[test]
+    fn reporter_refusals_are_told_in_order_when_it_starts() {
+        static DESK: Desk<Script> = Desk::new();
+        // real-time: only a place to count from.
+        let start = Instant::now();
+        let event = Event::ProcessOutlivesKill {
+            owner: HELPER,
+            pid: PID,
+            count: 1,
+        };
+        let post = || DESK.post(vec![event], start, |_| Err(refused()));
+        let (again, immediate) = crate::gather(post);
+        assert!(immediate.is_empty());
+        let again = DESK.post(Vec::new(), again.unwrap(), |_| Err(refused()));
+        let mut run = None;
+        let next = DESK.post(Vec::new(), again.unwrap(), |tell| {
+            run = Some(tell);
+            Ok(())
+        });
+        assert_eq!(next, None);
+        let ((), told) = crate::gather(run.unwrap());
+        let failure = Event::ThreadStartFailed {
+            name: "report",
+            kind: io::ErrorKind::PermissionDenied,
+        };
+        assert_eq!(told, [event, failure, failure]);
     }
 
     #[test]

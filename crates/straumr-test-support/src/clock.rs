@@ -174,8 +174,14 @@ impl HandClock {
     /// Set the time, back as well, and wake whoever waits for one that has come.
     pub fn set(&self, now: Instant) {
         let mut hand = self.hand.lock().unwrap();
-        hand.now = now;
-        hand.advance(Duration::ZERO);
+        if let Some(by) = now.checked_duration_since(hand.now) {
+            hand.advance(by);
+        } else {
+            let back = hand.now.duration_since(now);
+            hand.unix = hand.unix.and_then(|unix| unix.checked_sub(back));
+            hand.now = now;
+            hand.advance(Duration::ZERO);
+        }
     }
 
     /// Move the time, and wake whoever waits for one that has come.
@@ -286,7 +292,7 @@ impl Hand {
 
     fn pass(&mut self, by: Duration) {
         self.now += by;
-        self.unix = self.unix.map(|unix| unix + by);
+        self.unix = self.unix.and_then(|unix| unix.checked_add(by));
     }
 
     fn advance(&mut self, by: Duration) {
@@ -307,7 +313,9 @@ impl Clock for HandClock {
         let mut hand = self.hand.lock().unwrap();
         hand.readings += 1;
         let step = hand.step;
-        hand.pass(step);
+        if !step.is_zero() {
+            hand.advance(step);
+        }
         hand.now
     }
 
@@ -391,6 +399,41 @@ mod tests {
         assert_eq!(clock.sleeps(), 2);
         drop(sleeps);
         assert_eq!(clock.sleeps(), 0);
+    }
+
+    #[test]
+    fn setting_the_hand_moves_the_calendar_too() {
+        let clock = HandClock::dated(SECOND);
+        let start = clock.time();
+        clock.set(start + SECOND);
+        assert_eq!(clock.unix(), Some(SECOND * 2));
+        clock.set(start);
+        assert_eq!(clock.unix(), Some(SECOND));
+        clock.date(Some(Duration::MAX));
+        clock.advance(SECOND);
+        assert_eq!(clock.unix(), None);
+    }
+
+    #[test]
+    fn a_tick_wakes_a_due_sleep() {
+        use std::task::Wake;
+
+        struct Bell(std::sync::atomic::AtomicBool);
+        impl Wake for Bell {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let clock = HandClock::ticking(SECOND);
+        let mut sleep = clock.sleep_until(clock.time() + SECOND);
+        let bell = Arc::new(Bell(false.into()));
+        let waker = Waker::from(Arc::clone(&bell));
+        let mut cx = Context::from_waker(&waker);
+        assert!(sleep.as_mut().poll(&mut cx).is_pending());
+        let _now = clock.now();
+        assert!(bell.0.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(sleep.as_mut().poll(&mut cx).is_ready());
     }
 
     #[test]

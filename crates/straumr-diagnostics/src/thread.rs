@@ -1,6 +1,6 @@
 //! How the family starts its threads: named alike, and with one event for a thread
-//! that the system refuses, but for the one that would tell of it. It is here since every crate with threads depends on this
-//! one, which has the event.
+//! that the system refuses. The process reporter's own refusal waits for its next start.
+//! Every crate with threads depends on this one, which has the event.
 use std::{
     fmt::{self, Write},
     io,
@@ -55,15 +55,22 @@ impl NamedThread {
         self,
         run: impl FnOnce() -> T + Send + 'static,
     ) -> io::Result<ThreadHandle<T>> {
-        self.spawn_untold(run)
+        // On refusal the builder drops the unused closure on this thread. A panic
+        // from its captures must not replace the error or prevent its report.
+        let mut pending = Contained::new(Some(run));
+        self.spawn_untold(move || pending.take().expect("run only once")())
             .inspect_err(|error| self.report_refusal(error))
     }
 
     pub(crate) fn report_refusal(self, error: &io::Error) {
-        crate::report!(crate::Event::ThreadStartFailed {
+        crate::report!(self.refusal(error));
+    }
+
+    pub(crate) fn refusal(self, error: &io::Error) -> crate::Event {
+        crate::Event::ThreadStartFailed {
             name: self.name,
             kind: error.kind(),
-        });
+        }
     }
 
     /// The same without a report, for who holds a lock.
@@ -201,8 +208,23 @@ mod tests {
     #[test]
     fn the_system_refuses_a_thread() {
         let greedy = NamedThread::new("read").with_stack_size(1 << 60);
-        let error = greedy.spawn(|| ()).err().unwrap();
+        let (dropped, drops) = mpsc::channel();
+        let bomb = Bomb(dropped, 1);
+        let (started, events) = crate::gather(|| greedy.spawn(move || drop(bomb)));
+        let error = started.unwrap_err();
         assert!(error.raw_os_error().is_some(), "{error:?}");
+        assert_eq!(drops.try_iter().count(), 2);
+        if crate::REPORTING {
+            assert_eq!(
+                events,
+                [crate::Event::ThreadStartFailed {
+                    name: "read",
+                    kind: error.kind(),
+                }]
+            );
+        } else {
+            assert!(events.is_empty());
+        }
     }
 
     #[test]

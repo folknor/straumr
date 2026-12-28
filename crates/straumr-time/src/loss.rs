@@ -144,7 +144,13 @@ pub fn ask_past_loss<T>(
     // No poll waits, so there is nothing to end for the news.
     let (asked, lost) = read_past_loss(|| ask(cx, poll));
     let failed = matches!(&asked, Asked::Ready(Err(e)) if e.kind() != io::ErrorKind::Interrupted);
-    (asked, lost.filter(|_| !failed))
+    // A discarded error can run another stream in its destructor. The caller's
+    // listener and poll mark have already been restored.
+    if failed && lost.is_some() {
+        apart(|| drop(lost));
+        return (asked, None);
+    }
+    (asked, lost)
 }
 
 /// Whether the read that runs in this thread belongs to a caller of [`read_past_loss`], who ends
@@ -198,11 +204,14 @@ pub fn say_loss(error: impl FnOnce() -> io::Error) {
         Some(Scope::Open(Listener { known, heard: None })) => {
             // It stays open if the error cannot be made.
             let mut said = Restore(Scope::Open(Listener { known, heard: None }));
-            let heard = Some(error());
+            let heard = Some(apart(error));
             said.0 = Scope::Open(Listener { known, heard });
         }
-        Some(scope) => drop(replace(scope)),
-        None => {}
+        other => {
+            // The unused closure may own values with destructors too.
+            let _around = Restore(other.unwrap_or_default());
+            apart(|| drop(error));
+        }
     }
 }
 
@@ -359,12 +368,51 @@ mod tests {
         });
         assert_eq!(around, None);
         assert_eq!(WITHIN.get(), Some(&false));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let around = heard(|| {
+            let (_, lost) = ask_past_loss::<()>(&mut cx, |_| {
+                say_loss(|| io::Error::other(Speaks));
+                Poll::Ready(Err(ConnectionReset.into()))
+            });
+            assert!(lost.is_none());
+        });
+        assert_eq!(around, None);
+        let around = heard(|| {
+            let cut = io::Error::new(ErrorKind::Interrupted, Speaks);
+            assert!(crate::poll_again::<()>(Poll::Ready(Err(cut)), &cx).is_pending());
+        });
+        assert_eq!(around, None);
         let made = heard(|| {
             let panic = || say_loss(|| panic!("on purpose"));
             assert!(catch_unwind(AssertUnwindSafe(panic)).is_err());
             say(BrokenPipe);
         });
         assert_eq!(made, Some(BrokenPipe));
+    }
+
+    #[test]
+    fn making_a_loss_cannot_put_off_the_read() {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let (asked, lost) = ask_past_loss::<()>(&mut cx, |_| {
+            struct Deferred;
+            impl Drop for Deferred {
+                fn drop(&mut self) {
+                    crate::put_off();
+                }
+            }
+            say_loss(|| {
+                crate::put_off();
+                BrokenPipe.into()
+            });
+            let unused = Deferred;
+            say_loss(move || {
+                drop(unused);
+                WriteZero.into()
+            });
+            Poll::Pending
+        });
+        assert!(matches!(asked, Asked::Nothing));
+        assert_eq!(lost.unwrap().kind(), BrokenPipe);
     }
 
     /// The variables of a thread go in no order that anybody can rely on.

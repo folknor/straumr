@@ -6,13 +6,24 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering::SeqCst},
 };
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct Measured {
     pub allocations: usize,
     pub peak_bytes: usize,
     live: usize,
     /// By the power of two that a size reaches.
-    sizes: [usize; 32],
+    sizes: [usize; usize::BITS as usize],
+}
+
+impl Default for Measured {
+    fn default() -> Self {
+        Self {
+            allocations: 0,
+            peak_bytes: 0,
+            live: 0,
+            sizes: [0; usize::BITS as usize],
+        }
+    }
 }
 
 impl Measured {
@@ -24,9 +35,7 @@ impl Measured {
 }
 
 fn rank(bytes: usize) -> usize {
-    bytes
-        .checked_ilog2()
-        .map_or(0, |rank| rank.min(31) as usize)
+    bytes.checked_ilog2().unwrap_or(0) as usize
 }
 
 thread_local! {
@@ -47,6 +56,13 @@ pub fn measure<T>(work: impl FnOnce() -> T) -> (T, Measured) {
     assert!(ACTIVE.get().is_none(), "nested allocation measurement");
     ACTIVE.set(Some(Measured::default()));
     let _reset = Reset;
+    // A missing global allocator would make every zero-allocation assertion pass.
+    drop(std::hint::black_box(Box::new(0u8)));
+    let control = ACTIVE.replace(Some(Measured::default())).unwrap();
+    assert_ne!(
+        control.allocations, 0,
+        "install Counting as global allocator"
+    );
     let value = work();
     (value, ACTIVE.get().unwrap())
 }
@@ -65,7 +81,8 @@ fn record(size: usize, old: usize) {
         if let Some(mut count) = active.get() {
             if size != 0 {
                 count.allocations = count.allocations.saturating_add(1);
-                count.sizes[rank(size)] += 1;
+                let bucket = &mut count.sizes[rank(size)];
+                *bucket = bucket.saturating_add(1);
             }
             // A test may free buffers it owned before counting started.
             count.live = count.live.saturating_add(size).saturating_sub(old);
@@ -188,4 +205,20 @@ unsafe impl GlobalAlloc for Heap {
         self.added(result, size, layout.size());
         result
     }
+}
+
+#[test]
+#[should_panic(expected = "install Counting as global allocator")]
+fn an_unobserved_allocation_is_not_a_zero_count() {
+    // The test-support unit test binary uses the system allocator directly.
+    allocations(|| {});
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn large_allocations_have_distinct_buckets() {
+    let mut measured = Measured::default();
+    measured.sizes[rank(1 << 31)] = 1;
+    assert_eq!(measured.at_least(1 << 31), 1);
+    assert_eq!(measured.at_least(1 << 32), 0);
 }

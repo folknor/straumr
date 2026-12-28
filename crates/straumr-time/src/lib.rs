@@ -190,12 +190,17 @@ impl Deadline {
     pub fn after(start: Instant, timeout: Duration) -> Self {
         match limit(timeout) {
             None => Self::NEVER,
-            Some(timeout) => Self::at(
-                start
-                    .checked_add(timeout)
-                    .unwrap_or_else(|| last_instant(start, timeout)),
-            ),
+            Some(timeout) => Self::after_finite(start, timeout),
         }
+    }
+
+    // A measured interval between two instants is finite even at Duration::MAX.
+    fn after_finite(start: Instant, span: Duration) -> Self {
+        Self::at(
+            start
+                .checked_add(span)
+                .unwrap_or_else(|| last_instant(start, span)),
+        )
     }
 
     /// None if it never ends.
@@ -213,12 +218,16 @@ impl Deadline {
     }
 
     /// The time left, as a timeout: [`Duration::MAX`] if it never ends, and
-    /// zero once it has passed. Divide a deadline with [`share`](Self::share),
+    /// zero once it has passed. A finite span of exactly [`Duration::MAX`]
+    /// is rounded down one nanosecond to keep the timeout finite.
+    /// Divide a deadline with [`share`](Self::share),
     /// since a fraction of `Duration::MAX` is no longer off.
     #[must_use]
     pub fn left(self, now: Instant) -> Duration {
-        self.instant()
-            .map_or(Duration::MAX, |end| end.saturating_duration_since(now))
+        const FINITE: Duration = Duration::MAX.saturating_sub(Duration::from_nanos(1));
+        self.instant().map_or(Duration::MAX, |end| {
+            end.saturating_duration_since(now).min(FINITE)
+        })
     }
 
     /// The first of `count` equal parts of the time left. Every part of never
@@ -355,6 +364,19 @@ mod tests {
         assert_eq!(never.wake(now), None);
         // What is left makes the same deadline again.
         assert_eq!(Deadline::after(now, never.left(now)), never);
+    }
+
+    #[test]
+    fn the_full_span_of_a_clock_stays_finite() {
+        let last = Deadline::after(Instant::now(), Duration::MAX - TICK);
+        let end = last.instant().unwrap();
+        // Only clocks with the full range of signed seconds and nanoseconds
+        // can have two instants this far apart.
+        if let Some(first) = end.checked_sub(Duration::MAX) {
+            assert_eq!(last.left(first), Duration::MAX - TICK);
+            assert_ne!(Deadline::after(first, last.left(first)), Deadline::NEVER);
+            assert_eq!(last.share(first, 1), last);
+        }
     }
 
     #[test]

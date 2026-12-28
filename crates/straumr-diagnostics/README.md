@@ -11,8 +11,8 @@ which reports a bug in the HTTP client.
 ## Features
 
 All networking crates depend on `straumr-diagnostics` with no features enabled.
-Without a feature enabled in your application, this crate has no dependencies
-and event dispatch compiles away.
+With neither feature enabled, event dispatch compiles away. The crate still
+uses `straumr-base` and, on Unix, `rustix` for error numbers.
 
 - `observer` -- enables `set_observer`, which hands every event to one
   process-wide function or closure.

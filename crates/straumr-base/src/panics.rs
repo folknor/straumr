@@ -196,18 +196,28 @@ pub fn run_both(first: impl FnOnce(), second: impl FnOnce()) {
 
 /// Call `act` with all of them, one by one, also if it panics for some. The first of those
 /// panics goes on in the end, unless the thread unwinds from another one already: two at a time
-/// would end the process.
+/// would end the process. A panic from the iterator ends iteration. It and a panic from
+/// dropping `act` follow the same rule as one from a call.
 pub fn to_each<T>(all: impl IntoIterator<Item = T>, mut act: impl FnMut(T)) {
     let mut first = None;
-    for one in all {
-        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| act(one))) {
+    let mut record = |result: thread::Result<()>| {
+        if let Err(panic) = result {
             if first.is_none() {
                 first = Some(panic);
             } else {
                 discard(panic);
             }
         }
-    }
+    };
+    // Both the iterator and the callback can own values that panic on drop. Finish
+    // each separately before resuming anything, with the first payload out of reach.
+    let iteration = catch_unwind(AssertUnwindSafe(|| {
+        for one in all {
+            record(catch_unwind(AssertUnwindSafe(|| act(one))));
+        }
+    }));
+    record(iteration);
+    record(catch_unwind(AssertUnwindSafe(|| drop(act))));
     if let Some(panic) = first {
         if thread::panicking() {
             discard(panic);
@@ -417,6 +427,30 @@ mod tests {
         let panic = all([None, Some(0), Some(2), Some(0)]).unwrap_err();
         assert!(panic.downcast_ref::<String>().unwrap().contains("number 1"));
         assert_eq!(seen.get(), 4);
+    }
+
+    #[test]
+    fn cleanup_of_the_iterator_and_callback_keeps_the_first_panic() {
+        for left in [0, 1] {
+            let dropped = Cell::new(0);
+            let capture = |left| Again {
+                dropped: &dropped,
+                left,
+            };
+            let iterator = capture(1);
+            let callback = capture(left);
+            let all = [()].into_iter().inspect(move |_| {
+                let _keep = &iterator;
+            });
+            let panic = catch_unwind(AssertUnwindSafe(|| {
+                to_each(all, move |()| {
+                    let _keep = &callback;
+                    panic_any("first");
+                });
+            }));
+            assert_eq!(panic.unwrap_err().downcast_ref(), Some(&"first"));
+            assert_eq!(dropped.get(), 2);
+        }
     }
 
     #[test]

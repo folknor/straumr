@@ -463,17 +463,17 @@ impl TransportWaits {
                 until.end = Deadline::NEVER;
             }
             // One without an end leaves no mark, since nothing can have ended by it.
-            if bound.end == Deadline::NEVER {
+            let Some(at) = bound.end.instant() else {
                 continue;
-            }
+            };
             let end = if same_time(&bound.clock, clock) {
                 bound.end
             } else {
                 // In this order, so that the wait does not end before the bound does. Nobody
                 // knows how the two clocks stand to each other at one moment, so a pause of the
                 // thread between the readings makes it end later.
-                let left = bound.end.left(crate::now(bound.clock.as_ref()));
-                Deadline::after(crate::now(clock.as_ref()), left)
+                let left = at.saturating_duration_since(crate::now(bound.clock.as_ref()));
+                Deadline::after_finite(crate::now(clock.as_ref()), left)
             };
             if !bound.last_look {
                 until.bar = until.bar.min(end);

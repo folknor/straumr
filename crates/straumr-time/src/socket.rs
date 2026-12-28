@@ -366,7 +366,7 @@ fn complete<T>(
     let mut vain = Vain::new(PACE);
     // An attempt that was cut short says nothing, but not even signals without end may hold up
     // the caller once its time is over.
-    let mut cut_late = 0;
+    let mut cuts = 0;
     loop {
         let began = steps.now();
         if bar.passed(began) {
@@ -374,9 +374,9 @@ fn complete<T>(
         }
         match steps.attempt() {
             Err(error) if error.kind() == ErrorKind::Interrupted => {
-                if end.passed(began) {
-                    cut_late += 1;
-                    if cut_late == ATTEMPTS {
+                if !may_wait || end.passed(began) {
+                    cuts += 1;
+                    if cuts == ATTEMPTS {
                         return not_now();
                     }
                 }
@@ -633,6 +633,17 @@ mod tests {
             assert_eq!(once(&[cut, Attempt(0, Ok(1))]), Ok(1));
         }
         assert_eq!(run_as(0, false, false, &[]).0, Err(WouldBlock));
+    }
+
+    #[test]
+    fn suspended_attempts_end_even_if_every_one_is_interrupted() {
+        let cuts = [Attempt(1, Err(Interrupted)); ATTEMPTS];
+        for look_again in [false, true] {
+            assert_eq!(
+                run_as(1000, look_again, false, &cuts),
+                (Err(WouldBlock), vec![])
+            );
+        }
     }
 
     #[test]
