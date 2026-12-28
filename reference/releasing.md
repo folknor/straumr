@@ -113,7 +113,8 @@ out of the packages. A normal or build dependency cannot use this exception.
    their dependencies, and waits for the index in between. `--dry-run`
    still contacts the registry but uploads nothing. It only warns of a version
    that is already there. Both commands build. The compiler is refused while
-   a `brokkr` command holds its lock, so let nothing else run.
+   a `brokkr` command of any project holds the lock. If the machine is not free, put
+   `BROKKR_CARGO=1` before the command: it builds beside the others then.
 7. Tag the commit that was published and make a GitHub release of it:
 
        git tag -a vVERSION -m "straumr VERSION" SHA
