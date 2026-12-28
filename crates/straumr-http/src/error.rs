@@ -209,7 +209,8 @@ pub enum ErrorKind {
     HeadTimeout,
     /// An HTTP/2 ping got no answer in time.
     PingTimeout,
-    /// There was no place for the request.
+    /// There was no place for the request, which does not wait for one: see
+    /// [`Config::max_connections_per_host`](crate::Config::max_connections_per_host).
     PoolFull(PoolLimit),
     /// The connection that the request was given stopped taking requests
     /// before this one began on it, or before any of it was sent. The source says why

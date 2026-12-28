@@ -131,8 +131,12 @@ impl From<FetchFailure> for Loaded {
 /// script from being fetched over plain HTTP, which needs none. Over TLS it fails before the dial.
 struct Unchecked(crate::http::HttpConnector);
 impl straumr_http::Connector for Unchecked {
-    fn path_dependent(&self, url: &url::Url) -> bool {
-        self.0.path_dependent(url)
+    fn route<'a>(
+        &'a self,
+        origin: &'a straumr_http::OriginHost,
+        deadline: &'a straumr_http::Cutoff,
+    ) -> Option<straumr_http::Routing<'a>> {
+        self.0.route(origin, deadline)
     }
     fn connect(&self, target: straumr_http::Target) -> straumr_http::Connect<'_> {
         self.0.connect(target)

@@ -51,8 +51,6 @@ pub enum HttpConnectionEnd {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HttpRetirement {
-    /// The connection to a forwarding proxy is for one request.
-    ForwardProxy,
     ReuseDisabled,
     Http1Reset,
     Http1NonPersistent,
@@ -66,6 +64,8 @@ pub enum HttpRetirement {
     /// some of it meanwhile.
     OutputStalled,
     IdleTimeout,
+    /// It was idle beyond the number of connections that its origin keeps, for longer than a burst
+    /// of requests is waited for.
     IdleLimit,
     EvictedForHost,
     EvictedForClient,

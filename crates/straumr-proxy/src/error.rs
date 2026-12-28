@@ -567,7 +567,7 @@ reasons! {
     Misuse {
         BytesBeforeRequest => "bytes before a request",
         OutOfOrder => "handshake driven out of order",
-        /// The login of a request was asked for before the `ForwardProxy` was ready.
+        /// The login of a request was asked for before the `ForwardRequest` was ready.
         NotReady => "a forwarded request without its turn",
     }
 }

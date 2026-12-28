@@ -417,16 +417,16 @@ fn driver_a_total_timeout_says_what_it_ended() {
     });
     assert_eq!(never.0.load(Ordering::SeqCst), 1);
 }
-/// Asking the connector about the path takes as long as `hold` says.
+/// Asking the connector about the route takes as long as `hold` says.
 struct Asked {
     clock: Arc<HandClock>,
     hold: std::sync::Mutex<Duration>,
     dials: AtomicUsize,
 }
 impl Connector for Asked {
-    fn path_dependent(&self, _: &Url) -> bool {
+    fn route<'a>(&'a self, _: &'a OriginHost, _: &'a Cutoff) -> Option<Routing<'a>> {
         self.clock.advance(*self.hold.lock().unwrap());
-        false
+        None
     }
     fn connect(&self, target: Target) -> Connect<'_> {
         self.dials.fetch_add(1, Ordering::SeqCst);

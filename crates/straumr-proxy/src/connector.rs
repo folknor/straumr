@@ -262,7 +262,9 @@ impl ProxyConnector {
     }
 
     /// For everything from the lookup to the open stream, 9 seconds by
-    /// default. Routes share the time remaining under this and the HTTP deadline: each has
+    /// default. Under an HTTP client the time between the two does not count, when the
+    /// request waits for a connection of others. The login of a request that is forwarded has
+    /// as much for itself, on a new connection and on one that is used again. Routes share the time remaining under this and the HTTP deadline: each has
     /// an equal part of it before the next begins, and goes on beside that one.
     /// `Duration::MAX` turns it off. If nothing else limits the attempt either,
     /// a route that never answers and never fails is waited for without end,
@@ -288,7 +290,7 @@ impl ProxyConnector {
     /// How long a proxy that did not answer is moved behind other proxies. One that is
     /// silent counts as that after 1.5 seconds, whoever's limit ended the wait. Shorter
     /// waits add up to that for similar or smaller budgets per route, measured
-    /// just after route lookup, before any wait for a login.
+    /// after route lookup, when the connection is begun, before any wait for a login.
     ///
     /// An `http`, `socks4` or `socks4a` proxy that was connected is there and is not moved
     /// for being silent then. If another proxy opens a tunnel to the same target in less time,
@@ -347,8 +349,9 @@ impl ProxyConnector {
         self
     }
     /// Called once with every error that `connect` and its variants return. Under an
-    /// HTTP client those are the errors of its dials, and the refusal of a forwarded
-    /// request, even one that reaches the caller as a response.
+    /// HTTP client those are the errors of its dials and of the lookups for its requests, and
+    /// what keeps a request from being forwarded, a refusal included, even one that reaches the
+    /// caller as a response.
     ///
     /// This includes connect timeouts detected by the connector. The HTTP
     /// request's total timeout can cancel it before it has an error to report. A
@@ -486,7 +489,10 @@ impl ProxyConnector {
             }),
             needs_socket,
         };
-        let opened = self.open(target, None, means, plan);
+        let opened = async {
+            let routes = self.find(target, &plan.end, plan.limit).await?;
+            self.open(target, &routes, None, means, plan).await
+        };
         self.report(target, opened.await.map(|(t, _)| t))
     }
     /// The same for blocking code. The socket has no timeouts set. Fails with
@@ -521,14 +527,41 @@ impl ProxyConnector {
     /// The time under a deadline from outside, and whose limit it is.
     #[cfg(feature = "http-connector")]
     pub(crate) fn within(&self, outer: &Cutoff) -> (Cutoff, TimeLimit) {
-        let (end, first) = outer.cap(self.timeout);
+        Self::capped(outer, self.timeout)
+    }
+    /// This connector's own time from now, whatever limits it from outside.
+    #[cfg(feature = "http-connector")]
+    pub(crate) fn allowance(&self, clock: &Arc<dyn Clock>) -> Cutoff {
+        Cutoff::after(Arc::clone(clock), self.timeout)
+    }
+    #[cfg(feature = "http-connector")]
+    pub(crate) fn capped(outer: &Cutoff, own: Duration) -> (Cutoff, TimeLimit) {
+        let (end, first) = outer.cap(own);
         let limit = match first {
             straumr_time::CutoffSource::Added => TimeLimit::Connector,
             straumr_time::CutoffSource::Outer => TimeLimit::Caller,
         };
         (end, limit)
     }
-    /// `address` replaces the resolved address of the origin. A proxy is
+    /// The routes for a target, in the order of the resolver.
+    pub(crate) async fn find(
+        &self,
+        target: &Target,
+        end: &Cutoff,
+        limit: TimeLimit,
+    ) -> Connected<Vec<Route>> {
+        let lookup = self.resolver.lookup_async(target);
+        // A late poll of the lookup could start more work. Only Attempt::run
+        // needs a final poll to learn whether a proxy answered.
+        let late = Error::Timeout {
+            step: ConnectStep::Routes,
+            limit,
+            shared_out: false,
+        };
+        let routes = end.race(lookup, late).await;
+        routes.map_err(|e| selection_failure(e, None))
+    }
+    /// `routes` are those of [`Self::find`]. `address` replaces the resolved address of the origin. A proxy is
     /// asked for that address then.
     ///
     /// The first route that opens or fails for good decides. Which one is asked first is up to the resolver
@@ -543,16 +576,11 @@ impl ProxyConnector {
     pub(crate) async fn open(
         &self,
         target: &Target,
+        routes: &[Route],
         address: Option<SocketAddr>,
         means: Means,
         plan: Plan,
     ) -> Connected<Opened> {
-        let lookup = self.resolver.lookup_async(target);
-        // A late poll of the lookup could start more work. Only Attempt::run
-        // needs a final poll to learn whether a proxy answered.
-        let late = plan.timeout(ConnectStep::Routes);
-        let routes = plan.end.race(lookup, late).await;
-        let routes = routes.map_err(|e| selection_failure(e, None))?;
         let asked = match address {
             Some(a) => target
                 .at_address(a)
@@ -563,7 +591,7 @@ impl ProxyConnector {
         // A login provider is the application's, so it is asked only if that can matter. It
         // can say something else later. So this is good for the order alone, and what is
         // learned goes by what a proxy was asked for in the end.
-        let reader = self.reader(plan.end.left(), &routes);
+        let reader = self.reader(plan.end.left(), routes);
         let ordered = down.has_winners(&asked, reader);
         let through = routes.iter().map(|route| match route {
             Route::Proxy(proxy) if ordered => plan.mode.tunnels(proxy, || {
@@ -575,8 +603,8 @@ impl ProxyConnector {
             to: &asked,
             through: &through.collect::<Vec<_>>(),
         };
-        let order = down.order(&routes, &tunnels, reader);
-        let routes = (&*routes, order);
+        let order = down.order(routes, &tunnels, reader);
+        let routes = (routes, order);
         let search = Search::new(self, &asked, &means, &plan, reader, routes);
         search.run().await
     }

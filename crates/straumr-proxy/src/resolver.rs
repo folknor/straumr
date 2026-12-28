@@ -377,8 +377,8 @@ impl Resolver {
 
     /// False if all paths of this URL's origin get the same routes. Only a PAC
     /// script can tell them apart, so this asks whether its engine is given the
-    /// path. That CFNetwork keeps it from the script is not relied on: connections
-    /// are kept apart all the same. The answer never changes for a resolver: settings that are read
+    /// path. That CFNetwork keeps it from the script is not relied on: each path is
+    /// looked up all the same. The answer never changes for a resolver: settings that are read
     /// again can gain a script, and count as having one.
     #[cfg(feature = "http-connector")]
     pub(crate) fn path_dependent(&self, url: &url::Url) -> bool {

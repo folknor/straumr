@@ -6,7 +6,7 @@ fn a_failed_connection_is_retired_before_its_exchange_is_released() {
     // the caller cannot harm it either by giving up just then.
     let (w, first) = wired(h1);
     let mut call = w.queue(first, w.now.into(), Body::empty());
-    let Next::Refused(job, error) = w.entry.capacity().next(w.now, true) else {
+    let Next::Refused(job, error) = w.entry.capacity().next(w.now, Ready::Anybody) else {
         panic!("an expired request")
     };
     assert_eq!(call.place.stage(), Stage::Free);
@@ -124,7 +124,8 @@ fn a_lost_pump_answers_every_queued_request() {
     let request = Request::get("http://example.test/").unwrap();
     let host = OriginHost::from_url(request.url.clone()).unwrap();
     let pipe = first.pipe();
-    let mut late: Sending = Box::pin(first.start(request, host, Deadline::at(now)));
+    let mut late: Sending =
+        Box::pin(first.start(request, host, Deadline::at(now), Deadline::at(now)));
     let Poll::Ready(Err(error)) = poll(&mut late) else {
         panic!("an answer")
     };
@@ -503,6 +504,7 @@ fn idle_expiry_never_retires_a_reserved_connection() {
     let mut send = std::pin::pin!(reservation.start(
         Request::get("http://example.test/").unwrap(),
         OriginHost::from_url(Url::parse("http://example.test/").unwrap()).unwrap(),
+        Deadline::NEVER,
         Deadline::at(late + timeout),
     ));
     let mut cx = Context::from_waker(std::task::Waker::noop());

@@ -10,7 +10,7 @@ fn forward_absolute_form_and_redirect_isolation() {
         requests.lock().unwrap().push(head_so_far(&mut s));
         write!(
             s,
-            "HTTP/1.1 302 Found\r\nLocation: http://{origin}/target\r\nContent-Length: 0\r\n\r\n"
+            "HTTP/1.1 302 Found\r\nLocation: http://{origin}/target\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
         )
         .unwrap();
     });
@@ -35,7 +35,7 @@ fn forward_absolute_form_and_redirect_isolation() {
     ));
     assert!(contains(&log, "host: example.invalid:81\r\n"));
     assert!(contains(&log, "proxy-authorization: Basic dTpw\r\n"));
-    assert!(contains(&log, "connection: close\r\n"));
+    assert!(!contains(&log, "connection: "));
     assert!(contains(&seen, "GET /target "));
     assert!(!contains(&seen, "authorization"));
 }
@@ -65,7 +65,7 @@ fn only_prior_knowledge_keeps_plain_http_in_a_tunnel() {
                 // And no more, so the request fails.
                 heads.lock().unwrap().push(head_so_far(&mut s));
             } else {
-                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
                     .unwrap();
             }
         });
@@ -133,10 +133,12 @@ fn redirect_distinguishes_connect_and_forward_challenges() {
         let proxy = serve(move |mut s| {
             let request = head_so_far(&mut s);
             if request.starts_with(b"GET http://first.invalid/ ") {
-                write!(s, "HTTP/1.1 303 See Other\r\nLocation: {scheme}://second.invalid/private?token\r\nContent-Length: 0\r\n\r\n").unwrap();
+                write!(s, "HTTP/1.1 303 See Other\r\nLocation: {scheme}://second.invalid/private?token\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
             } else {
-                s.write_all(b"HTTP/1.1 407 Login\r\nContent-Length: 0\r\n\r\n")
-                    .unwrap();
+                s.write_all(
+                    b"HTTP/1.1 407 Login\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                )
+                .unwrap();
             }
         });
         let client = forward(ProxyConnector::new(explicit(&format!("http://{proxy}"))));
@@ -184,7 +186,7 @@ fn scripted_login(user: &str, replies: &'static [(u16, bool)]) -> (ProxyConnecto
                 let flag = if stale { ", stale=true" } else { "" };
                 format!("Proxy-Authenticate: Digest realm=r, nonce=n{index}, qop=auth{flag}\r\n")
             } else {
-                String::new()
+                "Connection: close\r\n".to_owned()
             };
             write!(
                 socket,
@@ -295,13 +297,11 @@ fn a_forwarded_request_without_random_numbers_is_not_sent() {
     assert!(error.unprocessed());
     assert_eq!(error.connect_stage(), None);
     assert_eq!(error.connection_reused(), None);
-    let silent = heads
-        .recv_timeout(straumr_test_support::patience())
-        .unwrap();
-    assert!(silent.is_empty(), "{silent:?}");
 
+    // Its connection has heard nothing, and the next request goes out there.
     source.0.store(true, SeqCst);
     assert_eq!(send().unwrap().status, 200);
+    drop(c);
     let answer = heads
         .recv_timeout(straumr_test_support::patience())
         .unwrap();
@@ -349,7 +349,7 @@ fn forward_407_is_terminal_and_remembered() {
         let requests = std::sync::Arc::<_>::clone(&log);
         let proxy = serve(move |mut s| {
             requests.lock().unwrap().push(head_so_far(&mut s));
-            s.write_all(b"HTTP/1.1 407 Login\r\nContent-Length: 0\r\n\r\n")
+            s.write_all(b"HTTP/1.1 407 Login\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
                 .unwrap();
         });
         let route = ProxyConnector::new(explicit(&format!("http://{login}{proxy}")));
@@ -427,7 +427,7 @@ fn a_forwarded_407_can_be_the_response() {
         let log = Arc::clone(&heads);
         let proxy = serve(move |mut s| {
             log.lock().unwrap().push(head_so_far(&mut s));
-            s.write_all(b"HTTP/1.1 407 Login\r\nProxy-Authenticate: Basic realm=p\r\nX-Why: this\r\nContent-Length: 4\r\n\r\npage")
+            s.write_all(b"HTTP/1.1 407 Login\r\nProxy-Authenticate: Basic realm=p\r\nX-Why: this\r\nConnection: close\r\nContent-Length: 4\r\n\r\npage")
                 .unwrap();
         });
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -458,5 +458,56 @@ fn a_forwarded_407_can_be_the_response() {
             assert_eq!(again.unwrap().status, 407);
             assert_eq!(count(&heads), 2);
         }
+    }
+}
+
+/// Requests to one origin go out on one connection to the proxy, each with a login of its own,
+/// and a refusal that is given to the caller does not end it. Another origin has another
+/// connection, as with a tunnel.
+#[test]
+fn forwarded_requests_use_their_connection_again() {
+    let (addr, heads) = until_gone(|head| {
+        if head.contains("proxy-authorization: Digest ") {
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_owned()
+        } else {
+            asks("Digest realm=r, nonce=n, qop=auth")
+        }
+    });
+    let routes = ProxyConnector::new(explicit(&format!("http://u:p@{addr}")));
+    let connector = HttpConnector::new(routes).forward_http();
+    let c = BlockingClient::new(Config {
+        connector: Arc::new(connector.refusals_as_responses()),
+        ..Config::default()
+    });
+    let send = |url: &str| {
+        let response = c.send(Request::get(url).unwrap()).unwrap();
+        let status = response.status.as_u16();
+        response.bytes().unwrap();
+        status
+    };
+    assert_eq!(send("http://one.test/a"), 407);
+    for path in ["b", "c?d"] {
+        assert_eq!(send(&format!("http://one.test/{path}")), 200);
+    }
+    assert_eq!(send("http://other.test/"), 200);
+    drop(c);
+    let mut seen = [(); 2].map(|()| {
+        heads
+            .recv_timeout(straumr_test_support::patience())
+            .unwrap()
+    });
+    seen.sort_by_key(|heads| std::cmp::Reverse(heads.len()));
+    let [one, other] = seen;
+    let lines = |heads: &[String]| -> Vec<String> {
+        let first = heads.iter().map(|head| head.lines().next().unwrap());
+        first.map(str::to_owned).collect()
+    };
+    assert_eq!(
+        lines(&one),
+        ["a", "b", "c?d"].map(|path| format!("GET http://one.test/{path} HTTP/1.1"))
+    );
+    assert_eq!(lines(&other), ["GET http://other.test/ HTTP/1.1"]);
+    for (head, count) in one[1..].iter().chain(&other).zip(1..) {
+        assert!(head.contains(&format!("nc=0000000{count}")), "{head}");
     }
 }

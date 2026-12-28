@@ -437,6 +437,11 @@ fn driver_loopback_is_direct_and_cannot_be_overridden_off_host() {
 fn forwarding_checks_credentials_only_while_writing_the_head() {
     struct Route(Arc<std::sync::atomic::AtomicBool>);
     impl ForwardProxy for Route {
+        fn request(&mut self, _: &OriginHost, _: &Cutoff) -> Box<dyn ForwardRequest> {
+            Box::new(Route(Arc::<_>::clone(&self.0)))
+        }
+    }
+    impl ForwardRequest for Route {
         fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> Result<PreparedForward> {
             Ok(PreparedForward {
                 header: None,

@@ -263,3 +263,84 @@ fn driver_a_response_outlives_its_client() {
     assert_eq!(r.bytes().unwrap().len(), LEN);
     t.join().unwrap();
 }
+
+/// Goes by the first part of the path.
+#[derive(Clone, Default)]
+struct ByPath {
+    ways: [RouteId; 2],
+    lookups: Arc<AtomicUsize>,
+}
+impl Connector for ByPath {
+    fn route<'a>(&'a self, origin: &'a OriginHost, _: &'a Cutoff) -> Option<Routing<'a>> {
+        Some(Box::pin(async move {
+            self.lookups.fetch_add(1, Ordering::SeqCst);
+            let first = origin.url().path_segments().unwrap().next();
+            let way = match first {
+                Some("a") => 0,
+                Some("b") => 1,
+                Some("stuck") => std::future::pending().await,
+                _ => return Err(Error::new(ErrorKind::Proxy)),
+            };
+            Ok(Routed {
+                route: self.ways[way].clone(),
+                connector: Arc::new(Tcp),
+            })
+        }))
+    }
+    fn connect(&self, _: Target) -> Connect<'_> {
+        unreachable!("the way is known")
+    }
+}
+
+/// The connector is asked about each path once, and those with the same answer have their
+/// connections in common. A question that fails costs nothing but its own request.
+#[test]
+fn driver_shares_connections_between_paths_that_go_the_same_way() {
+    use straumr_test_support::{Server, head_so_far};
+    let connections = Arc::new(AtomicUsize::new(0));
+    let accepted = Arc::<_>::clone(&connections);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = Server::concurrent(listener, move |mut s| {
+        let number = accepted.fetch_add(1, Ordering::SeqCst);
+        while !head_so_far(&mut s).is_empty() {
+            write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{number}").unwrap();
+        }
+    });
+    let ways = ByPath::default();
+    let config = Config {
+        connector: Arc::new(ways.clone()),
+        ..setup()
+    };
+    let client = BlockingClient::new(config.clone());
+    let send_by = |client: &BlockingClient, path: &str| {
+        let url = format!("http://{}/{path}", server.address());
+        let sent = client.send(Request::get(&url).unwrap());
+        sent.and_then(BlockingResponse::text)
+    };
+    let send = |path: &str| send_by(&client, path);
+    // Which connection it is, and how often the connector was asked by then.
+    for (path, connection, lookups) in [
+        ("a/1", "0", 1),
+        ("a/2", "0", 2),
+        ("a/1?query", "0", 2),
+        ("b/1", "1", 3),
+        ("a/2", "0", 3),
+        ("b/1", "1", 3),
+    ] {
+        assert_eq!(send(path).unwrap(), connection, "{path}");
+        assert_eq!(ways.lookups.load(Ordering::SeqCst), lookups, "{path}");
+    }
+    let lost = send("nowhere").unwrap_err();
+    assert_eq!(lost.kind(), ErrorKind::Proxy);
+    assert!(lost.unprocessed());
+    let hurried = BlockingClient::new(Config {
+        connect_timeout: NonZeroDuration::new(T).unwrap(),
+        ..config
+    });
+    let late = send_by(&hurried, "stuck").unwrap_err();
+    assert_eq!(late.kind(), ErrorKind::ConnectTimeout);
+    assert_eq!(late.connect_stage(), Some(ConnectStage::Connector));
+    assert_eq!(send("a/1").unwrap(), "0");
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+    drop(client);
+}

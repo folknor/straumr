@@ -49,7 +49,7 @@ use std::time::{Duration, Instant};
 use straumr_crypto::keys::{AnyPrivateKey, PrivateKeyReadOptions};
 use straumr_http::{
     BlockingClient, BlockingResponse, Client, Config, Connect, Connector, Direct, Duplex, Protocol,
-    ProtocolPolicy, Request, Response, StatusCode, Target, TlsPolicy, Url,
+    ProtocolPolicy, Request, Response, StatusCode, Target, TlsPolicy,
 };
 use straumr_tls::tls::{self, RootCertStore, SigningKey, Trust};
 use tokio::sync::{Semaphore, watch};
@@ -585,10 +585,6 @@ struct Dialer {
 impl Connector for Dialer {
     fn check(&self) -> straumr_http::Result<()> {
         self.direct.check()
-    }
-
-    fn path_dependent(&self, url: &Url) -> bool {
-        self.direct.path_dependent(url)
     }
 
     fn connect(&self, target: Target) -> Connect<'_> {

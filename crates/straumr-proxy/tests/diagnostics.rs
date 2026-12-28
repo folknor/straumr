@@ -276,7 +276,7 @@ fn failures_before_and_after_route_attempts() {
     )));
     let proxy = serve(|mut peer| {
         head_so_far(&mut peer);
-        peer.write_all(b"HTTP/1.1 407 Login\r\nContent-Length: 0\r\n\r\n")
+        peer.write_all(b"HTTP/1.1 407 Login\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
             .unwrap();
     });
     for (login, rejected) in [("", false), ("u:p@", true)] {

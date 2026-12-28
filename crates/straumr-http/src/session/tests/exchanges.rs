@@ -2,13 +2,16 @@ use super::*;
 
 #[test]
 fn retirement_blocks_reservations_and_preserves_the_first_reason() {
-    for reason in [Retirement::ForwardProxy, Retirement::ReuseDisabled] {
+    for reason in [Retirement::EvictedForHost, Retirement::ReuseDisabled] {
         let (entry, reservation, _line) =
             Entry::open(connection(), Protocol::Http1, 3, Some(reason), None);
         let cap = entry.capacity();
         assert!(entry.reserve().is_none());
         // Looking at an empty queue does not use up the one request.
-        assert!(matches!(cap.next(Instant::now(), true), Next::Idle));
+        assert!(matches!(
+            cap.next(Instant::now(), Ready::Anybody),
+            Next::Idle
+        ));
         assert!(!cap.drained() && !cap.leaving() && entry.busy());
         drop(reservation);
         assert!(cap.drained() && cap.leaving() && !entry.busy());
@@ -60,10 +63,108 @@ fn idle_room_follows_reuse_retirement_and_the_last_reader() {
     let woken = Arc::new(Woken::default());
     w.entry.capacity().wake.register(&Arc::clone(&woken).into());
     drop(reader);
-    assert!(w.entry.leaving() && woken.0.load(SeqCst));
+    assert!(woken.0.load(SeqCst), "the pump counts the time from now on");
+    assert!(w.entry.excess() && !w.entry.leaving());
     assert_eq!(room.load(SeqCst), 0);
     drop(other);
     assert_eq!(room.load(SeqCst), 1);
+    assert!(!w.entry.excess() && w.entry.idle());
+    assert_eq!(room.load(SeqCst), 0);
+    w.entry.capacity().drain(Retirement::PoolClosed);
+    assert_eq!(room.load(SeqCst), 1);
+}
+
+/// One that is idle beyond the limit of its origin.
+fn excess() -> (Entry, Line, Arc<std::sync::atomic::AtomicUsize>) {
+    let room = Arc::default();
+    let (entry, held, line) = Entry::open(connection(), Protocol::Http1, 1, None, None);
+    entry.join(Arc::clone(&room), Arc::default(), &Arc::default());
+    drop(held);
+    assert!(entry.excess());
+    (entry, line, room)
+}
+
+/// The pump may not have run by then, and whoever asks for a place sees it all the same.
+#[test]
+fn an_excess_connection_stays_for_a_moment_after_each_use() {
+    let (entry, _line, _room) = excess();
+    let (cap, idle) = (entry.capacity(), Duration::from_secs(IDLE));
+    let mut now = Instant::now();
+    for _ in 0..3 {
+        assert_eq!(
+            cap.expire(now, idle),
+            Expiry::At((now + EXCESS_TIME).into())
+        );
+        now += EXCESS_TIME - Duration::from_nanos(1);
+        // Looked at in between, it has no more time than before.
+        assert_ne!(cap.expire(now, idle), Expiry::Expired);
+        drop(entry.reserve_at(now, Claim::Any).unwrap());
+    }
+    assert_eq!(
+        cap.expire(now, idle),
+        Expiry::At((now + EXCESS_TIME).into())
+    );
+    assert!(entry.reserve_at(now + EXCESS_TIME, Claim::Any).is_none());
+    assert!(entry.leaving());
+    let end = cap.close(None).unwrap().end;
+    assert_eq!(end, Some(HttpConnectionEnd::Retired(Retirement::IdleLimit)));
+}
+
+#[test]
+fn a_permit_that_came_back_keeps_an_excess_connection() {
+    for asked in [false, true] {
+        let (entry, _line, room) = excess();
+        let (cap, idle) = (entry.capacity(), Duration::from_secs(IDLE));
+        let now = Instant::now();
+        cap.expire(now, idle);
+        room.store(1, SeqCst);
+        let late = now + EXCESS_TIME;
+        if asked {
+            // Its place is free, whatever the pump has seen.
+            assert!(entry.reserve_at(late, Claim::Any).is_some());
+            assert_eq!(room.load(SeqCst), 0, "it is idle again");
+        } else {
+            assert_eq!(cap.expire(late, idle), Expiry::At((now + idle).into()));
+            assert_eq!(room.load(SeqCst), 0);
+        }
+        assert!(entry.idle());
+    }
+}
+
+/// Being excess gives a connection no more time than any other has, and it is excess only once
+/// the last reader is gone.
+#[test]
+fn the_time_of_an_excess_connection_begins_with_the_last_reader_and_ends_with_its_idle_time() {
+    let idle = Duration::from_secs(IDLE);
+    for (held, end) in [
+        (Duration::from_secs(5), Duration::from_secs(5) + EXCESS_TIME),
+        (idle - EXCESS_TIME / 2, idle),
+    ] {
+        let (mut w, first) = wired(h1);
+        let room = Arc::<std::sync::atomic::AtomicUsize>::default();
+        w.entry
+            .join(Arc::clone(&room), Arc::default(), &Arc::default());
+        let mut call = w.sent(first, Body::empty());
+        w.received(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
+        let (_, reader) = call.answer().unwrap();
+        let (cap, now) = (w.entry.capacity(), w.now);
+        assert_eq!(cap.expire(now, idle), Expiry::At((now + idle).into()));
+        assert_eq!(
+            cap.expire(now + held, idle),
+            Expiry::At((now + idle).into())
+        );
+        drop(reader);
+        assert_eq!(cap.expire(now + held, idle), Expiry::At((now + end).into()));
+        room.store(usize::from(end == idle), SeqCst);
+        assert_eq!(cap.expire(now + end, idle), Expiry::Expired);
+        let end = cap.close(None).unwrap().end;
+        let reason = if room.load(SeqCst) == 0 {
+            Retirement::IdleLimit
+        } else {
+            Retirement::IdleTimeout
+        };
+        assert_eq!(end, Some(HttpConnectionEnd::Retired(reason)));
+    }
 }
 
 #[test]

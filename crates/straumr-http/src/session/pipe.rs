@@ -57,6 +57,11 @@ struct Shared {
     /// checks and clears it under this same lock, even if the timer
     /// has fired but the pump has yet to run.
     idle_end: Option<Deadline>,
+    /// Set when the pump first sees the connection idle without a permit, and cleared with the
+    /// next reservation or permit. It is never before that one's time, which goes on as well.
+    excess_end: Option<Deadline>,
+    /// So many have been queued. Each has the number that this was then.
+    jobs: u64,
     /// The connection failed before any request began on it, and the pump
     /// still looks whether the peer said why. Requests wait for that.
     settling: bool,
@@ -75,17 +80,16 @@ struct Shared {
     /// and never while it still looks. An exchange has it from here as it has the `goaway`.
     ended_without_input: bool,
 }
-/// What a connection shares with others of its origin. With it, the last
-/// caller can retire an excess connection without taking the pool lock or
-/// waiting for another checkout.
+/// What a connection shares with others of its origin. With it, the pump can retire an excess
+/// connection without taking the pool lock or waiting for another checkout.
 struct Site {
     /// The idle permits, shared across all routes of the origin.
     idle_room: Arc<AtomicUsize>,
-    /// Held only while idle. An idle connection without one is a spare in
-    /// `waiting`, or about to be asked by whoever took it off that list.
+    /// Held only while idle. An idle connection without one is there for a moment more: see
+    /// [`Shared::excess_end`].
     permit: bool,
     waiting: Arc<Waiting>,
-    /// The connection itself, to put on that list.
+    /// The connection itself, for the offers there.
     cap: Weak<dyn Room>,
     /// When it came into the pool, in the order of `count`.
     opened: u64,
@@ -96,26 +100,18 @@ fn number(count: &AtomicU64) -> u64 {
     count.fetch_add(1, SeqCst) + 1
 }
 impl Site {
-    /// Whether the connection, which is idle, may stay open. The answer
-    /// depends on nothing but what is so now, so it can be asked for at any time.
-    fn stay(&mut self) -> bool {
-        if self.permit {
-            return true;
-        }
-        self.permit = self
-            .idle_room
-            .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
-            .is_ok();
-        if self.permit {
-            self.waiting.forget(&self.cap);
-        }
-        self.permit || self.waiting.keep(&self.cap, self.opened)
+    /// Whether the connection, which is idle, has a permit to stay so, or gets one now.
+    fn permitted(&mut self) -> bool {
+        self.permit = self.permit
+            || self
+                .idle_room
+                .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                .is_ok();
+        self.permit
     }
     fn leave_idle(&mut self) {
         if std::mem::take(&mut self.permit) {
             self.idle_room.fetch_add(1, SeqCst);
-        } else {
-            self.waiting.forget(&self.cap);
         }
     }
 }
@@ -190,15 +186,37 @@ impl Shared {
             site.leave_idle();
         }
     }
-    /// Retires an idle connection that is over the limit and that nobody
-    /// waits for.
-    fn rest(&mut self) {
-        if self.idle()
-            && let Some(site) = &mut self.site
-            && !site.stay()
-        {
-            self.drain(Retirement::IdleLimit);
+    /// Idle beyond the limit of its origin.
+    fn excess(&mut self) -> bool {
+        self.idle() && self.site.as_mut().is_some_and(|site| !site.permitted())
+    }
+    /// The connection may have become idle. Returns whether the pump has yet to see that it is
+    /// excess, and to count the time of that.
+    fn rest(&mut self) -> bool {
+        if self.excess() {
+            return self.excess_end.is_none();
         }
+        self.excess_end = None;
+        false
+    }
+    /// Retires a connection that nobody holds and whose time is up. The pump asks, and so does
+    /// every reservation, since the pump can be late. A permit can have come free by the end of
+    /// an excess connection's time.
+    fn over(&mut self, now: Instant) -> bool {
+        let passed = |end: Option<Deadline>| end.is_some_and(|end| end.passed(now));
+        if passed(self.idle_end) {
+            self.drain(Retirement::IdleTimeout);
+            return true;
+        }
+        if !passed(self.excess_end) {
+            return false;
+        }
+        if self.excess() {
+            self.drain(Retirement::IdleLimit);
+            return true;
+        }
+        self.excess_end = None;
+        false
     }
     /// Without a reason it is for a failure.
     fn drain(&mut self, reason: impl Into<Option<Retirement>>) {
@@ -273,8 +291,6 @@ pub(super) trait Room: Send + Sync {
     fn call(&self);
     /// See [`Capacity::withdraw`].
     fn withdraw(&self, waiter: u64) -> Calls;
-    /// See [`Capacity::rest`].
-    fn rest(&self);
 }
 impl Room for Capacity {
     fn leaving(&self) -> bool {
@@ -285,9 +301,6 @@ impl Room for Capacity {
     }
     fn withdraw(&self, waiter: u64) -> Calls {
         Self::withdraw(self, waiter)
-    }
-    fn rest(&self) {
-        Self::rest(self);
     }
 }
 
@@ -330,9 +343,9 @@ impl Capacity {
     /// There may be a free place. Returns whether the pump has to be woken, and
     /// what wakes the callers that wait for a place.
     fn release(mut shared: RankedGuard<'_, Shared>) -> (bool, Calls) {
-        shared.rest();
+        let excess = shared.rest();
         let calls = shared.offer();
-        (shared.leaving() || calls.offered, calls)
+        (excess || shared.leaving() || calls.offered, calls)
     }
     /// A caller does not take the place that it was offered.
     pub(super) fn withdraw(&self, waiter: u64) -> Calls {
@@ -363,22 +376,12 @@ impl Capacity {
         drop(calls);
         next
     }
-    /// Somebody no longer waits, for whom this connection may have stayed open.
-    pub(super) fn rest(&self) {
-        let mut shared = self.lock();
-        shared.rest();
-        let leaving = shared.leaving();
-        drop(shared);
-        if leaving {
-            self.wake.wake();
-        }
-    }
-    /// Takes the next request out of the queue. `room`: another head may be
-    /// encoded. A request that can never go out does not wait for that.
+    /// Takes the next request out of the queue, if it is one that can begin. One that can never
+    /// go out does not wait for that.
     ///
     /// Whoever gives up a request before this admits it can be sure that
     /// nothing of it is sent, and the connection does not suffer.
-    pub(super) fn next(&self, now: Instant, room: bool) -> Next {
+    pub(super) fn next(&self, now: Instant, ready: Ready) -> Next {
         let mut shared = self.lock();
         if shared.reap {
             return Next::Reap;
@@ -396,7 +399,12 @@ impl Capacity {
         } else {
             None
         };
-        if refusal.is_none() && !room {
+        let ready = match ready {
+            Ready::Nobody => false,
+            Ready::Anybody => true,
+            Ready::Only(number) => first.number == number,
+        };
+        if refusal.is_none() && !ready {
             return Next::Idle;
         }
         let Some(job) = shared.queue.pop_front() else {
@@ -413,11 +421,17 @@ impl Capacity {
         shared.settle(job.place(), Stage::Admitted);
         Next::Admitted(job)
     }
-    /// Until when the next request can wait, if there is one that may still begin.
-    pub(super) fn queued(&self) -> Option<Deadline> {
+    /// The next request, if there is one that may still begin.
+    pub(super) fn queued(&self) -> Option<Queued> {
         let shared = self.lock();
         let admits = shared.state.admits() && !shared.settling;
-        shared.queue.front().filter(|_| admits).map(|job| job.end)
+        let job = shared.queue.front().filter(|_| admits)?;
+        Some(Queued {
+            number: job.number,
+            host: job.host.clone(),
+            connect_end: job.connect_end,
+            end: job.end,
+        })
     }
     /// Whether callers have given up exchanges since this was last asked.
     /// Look for them after this, and [`Pipe::cancel`] shows every one.
@@ -425,12 +439,14 @@ impl Capacity {
         std::mem::take(&mut self.lock().reap)
     }
     /// Gives the request back if it can no longer go out.
-    fn push(&self, job: Job) -> Option<Job> {
+    fn push(&self, mut job: Job) -> Option<Job> {
         let mut shared = self.lock();
         if !shared.state.admits() && !shared.settling {
             shared.refuse(&job);
             return Some(job);
         }
+        shared.jobs += 1;
+        job.number = shared.jobs;
         shared.queue.push_back(job);
         drop(shared);
         self.wake.wake();
@@ -498,22 +514,28 @@ impl Capacity {
             ConnState::Draining(_) | ConnState::Closed => true,
         }
     }
-    /// Retire the connection if nobody has leased it for `timeout`. The
-    /// time runs from when the pump first saw it idle, which the wake of
-    /// the last lease asks it to do at once.
+    /// Retire the connection if nobody has leased it for `timeout`, or if it has been idle beyond
+    /// the limit of its origin for [`EXCESS_TIME`]. Each time runs from when the pump first saw
+    /// that, which the wake of the last lease, or of the last reader, asks it to do at once.
     pub(super) fn expire(&self, now: Instant, timeout: Duration) -> Expiry {
         let mut shared = self.lock();
         if shared.leases != 0 {
             return Expiry::Leased;
         }
-        let end = *shared
+        let mut end = *shared
             .idle_end
             .get_or_insert_with(|| Deadline::after(now, timeout));
-        if !end.passed(now) {
-            return Expiry::At(end);
+        // First, or one that goes now could take the permit for which another waits.
+        if shared.over(now) {
+            return Expiry::Expired;
         }
-        shared.drain(Retirement::IdleTimeout);
-        Expiry::Expired
+        if shared.rest() {
+            shared.excess_end = Some(Deadline::after(now, EXCESS_TIME));
+        }
+        if let Some(excess) = shared.excess_end {
+            end = end.min(excess);
+        }
+        Expiry::At(end)
     }
     /// Something the first time only.
     pub(super) fn close(&self, mut ending: Option<Ending>) -> Option<Closed> {
@@ -778,6 +800,10 @@ impl Entry {
         let shared = self.cap.lock();
         (shared.used, shared.leases)
     }
+    /// Idle, and to be closed in a moment. It can get a permit right after this.
+    pub fn excess(&self) -> bool {
+        self.cap.lock().excess()
+    }
     /// Neither idle nor leaving.
     pub fn busy(&self) -> bool {
         let shared = self.cap.lock();
@@ -796,8 +822,7 @@ impl Entry {
         if shared.state != ConnState::Open {
             return None;
         }
-        if shared.idle_end.is_some_and(|end| end.passed(now)) {
-            shared.drain(Retirement::IdleTimeout);
+        if shared.over(now) {
             drop(shared);
             self.cap.wake.wake();
             return None;
@@ -818,6 +843,7 @@ impl Entry {
         shared.used += 1;
         shared.leases += 1;
         shared.idle_end = None;
+        shared.excess_end = None;
         let pipe = Arc::new(Pipe::new(self.cap.connection));
         Reservation {
             hold: Hold(Arc::new(Place {
@@ -925,10 +951,13 @@ impl Reservation {
     pub(super) fn pipe(&self) -> Arc<Pipe> {
         Arc::clone(&self.hold.0.pipe)
     }
+    /// `connect_end` is for what the connection may still have to wait for before the request can
+    /// go out, and `end` for all of the request.
     pub async fn start(
         self,
         req: Request,
         host: OriginHost,
+        connect_end: Deadline,
         end: Deadline,
     ) -> Result<(Head, Reader)> {
         let Self { hold, last_word } = self;
@@ -938,8 +967,10 @@ impl Reservation {
                 reply: Reply(Arc::clone(&place.pipe)),
                 lease: Lease(place),
             },
+            number: 0,
             req,
             host,
+            connect_end,
             end,
         };
         if hold.0.cap.push(job).is_some() {
@@ -950,6 +981,22 @@ impl Reservation {
         let head = std::future::poll_fn(|cx| hold.0.pipe.poll_head(cx)).await?;
         Ok((head, Box::new(hold)))
     }
+}
+/// Which request can begin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Ready {
+    Nobody,
+    /// Whichever is the next.
+    Anybody,
+    /// The one with this number, for which something was made ready.
+    Only(u64),
+}
+/// What the wire has to know of a request to make itself ready for it.
+pub(super) struct Queued {
+    pub(super) number: u64,
+    pub(super) host: OriginHost,
+    pub(super) connect_end: Deadline,
+    pub(super) end: Deadline,
 }
 /// What the pump can do about the queue.
 pub(super) enum Next {
@@ -965,8 +1012,12 @@ pub(super) enum Next {
 /// The caller is answered before the request, with any reader in it, drops.
 pub(super) struct Job {
     pub(super) delivery: Delivery,
+    /// Its own on this connection. A place can be given up and taken again between two looks at
+    /// the queue. Set as it is queued.
+    pub(super) number: u64,
     pub(super) req: Request,
     pub(super) host: OriginHost,
+    pub(super) connect_end: Deadline,
     pub(super) end: Deadline,
 }
 impl Job {

@@ -4,17 +4,20 @@
 -- connection for each of them, or for every --streams over HTTP/2.
 --
 -- The client keeps --idle idle connections for a host, 8 by default, and closes
--- the others as soon as their answers are read. So every burst beyond that dials
--- again: dials_per_burst. That number is exact, and is the result to look at
+-- the others when they have been idle for a second. So bursts that come closer than
+-- that find all of their connections again, and with a longer pause every burst
+-- dials what it needs beyond --idle: dials_per_burst. That number is exact, and is the result to look at
 -- when the pool changes, with burst_p50_us and burst_p99_us, the time from the
 -- first request to the last answer. The wall has the pauses in it (busy_ms has
 -- not). p50_us and p99_us are of single requests.
 --
 -- The checks: no request failed, the first burst dialed as many connections as
--- it needs, and each later one those that were not kept. A change to what the
+-- it needs, and each later one those that were not kept. A pause of about a second is
+-- refused, since nobody could say that. A change to what the
 -- pool keeps has to change expected_dials in the instrument too.
 --
 --   brokkr bench http-burst --protocol h1 --callers 32 --idle 8,32
+--   brokkr bench http-burst --protocol h1 --pause-ms 1500 --bursts 10
 --   brokkr bench http-burst --protocol h2 --callers 256 --streams 8
 --   brokkr bench http-burst --protocol h1 --tls yes --driver tokio
 

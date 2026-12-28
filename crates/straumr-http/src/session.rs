@@ -4,8 +4,8 @@ use crate::{
     body::Reader,
     client::Settings,
     limits::{
-        FAREWELL_BYTES, FAREWELL_TIME, OFFER_TIME, OUTPUT_HIGH_WATER, PUMP_STEPS_PER_POLL,
-        READ_BLOCK, UPLOAD_BLOCK,
+        EXCESS_TIME, FAREWELL_BYTES, FAREWELL_TIME, OFFER_TIME, OUTPUT_HIGH_WATER,
+        PUMP_STEPS_PER_POLL, READ_BLOCK, UPLOAD_BLOCK,
     },
 };
 use futures_lite::{AsyncRead, AsyncWrite};
@@ -32,7 +32,7 @@ mod waiting;
 
 pub(crate) use home::{Home, HomeId};
 
-use pipe::{Bin, Capacity, Ending, Expiry, Job, Line, Next};
+use pipe::{Bin, Capacity, Ending, Expiry, Job, Line, Next, Queued, Ready};
 pub(crate) use pipe::{Entry, Head, Loss, Progress, Reservation};
 pub(crate) use slots::{Slot, Slots};
 use waiting::Calls;
@@ -396,10 +396,23 @@ trait Engine: Send + 'static {
     fn can_begin(&self) -> bool {
         true
     }
-    /// Whether the request that waits can begin. Asked only if there is one.
-    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<()> {
+    /// Whether this request, which is the next, can begin.
+    fn poll_ready(
+        &mut self,
+        _cx: &mut Context<'_>,
+        _next: &Queued,
+        _clock: &Arc<dyn Clock>,
+    ) -> Poll<()> {
         Poll::Ready(())
     }
+    /// The number of the request that something was made ready for, or is being. No other can
+    /// begin with that.
+    fn prepared(&self) -> Option<u64> {
+        None
+    }
+    /// That request does not begin here. What others may wait for is let go of. This is not about
+    /// one that has begun.
+    fn forget(&mut self) {}
     /// Some of the head of the one request on the wire has not gone out, and can
     /// still be taken back.
     fn head_waits(&self) -> bool {
@@ -550,19 +563,31 @@ impl<E: Engine> Session<E> {
         let wire = &self.wire;
         self.cap.update(wire.limit(), wire.goaway(), retire);
     }
-    /// Whether the next request can begin, and until when it can wait if not. The proxy that it
-    /// waits for can run code of others, so nothing is locked, and a request can come right
-    /// behind this. The proxy was not asked for that one, which has to wait for the next step. It
-    /// has woken the pump for it.
-    fn poll_next(&mut self, cx: &mut Context<'_>) -> (bool, Deadline) {
-        match self.cap.queued() {
-            Some(end) if self.wire.poll_ready(cx).is_pending() => (false, end),
-            queued => (queued.is_some(), Deadline::NEVER),
+    /// What was made ready for a request that is not the next any more is let go of. Its caller
+    /// can have given it up at any time, and another can have taken its place.
+    fn tidy(&mut self) {
+        if let Some(number) = self.wire.prepared()
+            && self.cap.queued().is_none_or(|next| next.number != number)
+        {
+            self.wire.forget();
         }
     }
-    /// Take one request from the queue. `ready`: it could begin. Returns whether anything was
-    /// done.
-    fn begin_next(&mut self, now: Instant, ready: bool) -> bool {
+    /// Which request can begin, and until when the next can wait if it cannot. The proxy that it
+    /// waits for can run code of others, so nothing is locked, and a request can come right
+    /// behind this, also in place of the one that this has seen. The proxy was not asked for that
+    /// one, which has to wait for the next step. It has woken the pump for it.
+    fn poll_next(&mut self, cx: &mut Context<'_>, clock: &Arc<dyn Clock>) -> (Ready, Deadline) {
+        let Some(next) = self.cap.queued() else {
+            return (Ready::Nobody, Deadline::NEVER);
+        };
+        if self.wire.poll_ready(cx, &next, clock).is_pending() {
+            return (Ready::Nobody, next.end);
+        }
+        let ready = self.wire.prepared().map_or(Ready::Anybody, Ready::Only);
+        (ready, Deadline::NEVER)
+    }
+    /// Take one request from the queue, if it is `ready`. Returns whether anything was done.
+    fn begin_next(&mut self, now: Instant, ready: Ready) -> bool {
         // A request that waits here can still be sent elsewhere.
         let full = self.wire.output().len() >= OUTPUT_HIGH_WATER;
         // A request with the wire to itself has times that cover this.
@@ -572,19 +597,27 @@ impl<E: Engine> Session<E> {
                 room: Deadline::after(now, self.cfg.head_timeout),
             });
         }
-        let room = ready && !full && !self.wire.overdue(now);
-        match self.cap.next(now, room) {
+        let room = !full && !self.wire.overdue(now);
+        let ready = if room { ready } else { Ready::Nobody };
+        match self.cap.next(now, ready) {
             Next::Idle => return false,
             // `tick` does it, before the queue is looked at again.
             Next::Reap => {}
-            Next::Refused(job, error) => drop(job.reject(error)),
+            Next::Refused(job, error) => {
+                // Before its caller hears of it, whose waker can run any code. It can be for
+                // another, whose place this one had just taken.
+                self.wire.forget();
+                drop(job.reject(error));
+            }
             Next::Admitted(job) => self.admit(job, now),
         }
         true
     }
     #[cfg(test)]
     fn take(&mut self, now: Instant) -> bool {
-        self.begin_next(now, true)
+        let mut cx = Context::from_waker(Waker::noop());
+        let (ready, _) = self.poll_next(&mut cx, straumr_time::SystemClock::shared());
+        self.begin_next(now, ready)
     }
     fn admit(&mut self, job: Job, now: Instant) {
         let ahead = self.wire.output().len();
@@ -596,6 +629,7 @@ impl<E: Engine> Session<E> {
         let (key, upload) = match begun {
             Ok(k) => k,
             Err(e) => {
+                self.wire.forget();
                 self.update_capacity();
                 drop(job.reject(e));
                 return;
@@ -1155,13 +1189,7 @@ pub(super) fn spawn(
     home: &Home,
     clock: Arc<dyn Clock>,
 ) -> Result<(Entry, Reservation)> {
-    let single = if matches!(transport.route, TransportRoute::Forward(_)) {
-        Some(Retirement::ForwardProxy)
-    } else if cfg.idle_pool.is_none() {
-        Some(Retirement::ReuseDisabled)
-    } else {
-        None
-    };
+    let single = cfg.idle_pool.is_none().then_some(Retirement::ReuseDisabled);
     let laid = Laid {
         io: transport.io,
         tls_peer: transport.tls_peer,
@@ -1261,6 +1289,14 @@ impl<E: Engine> Pump<E> {
         }
     }
 }
+/// The line answers what is still queued, and a request there can have the turn with a password.
+/// So that goes before, also if the task is taken down in the middle. What is of a request that
+/// has begun stays for the order above.
+impl<E: Engine> Drop for Pump<E> {
+    fn drop(&mut self) {
+        self.session.wire.forget();
+    }
+}
 
 /// `clock` is that of every request it is given, whose ends it judges.
 async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
@@ -1307,6 +1343,8 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
                 // Nobody waits for an answer, so nothing more is read, but a write can have failed.
                 return Poll::Ready(s.dead.take().map_or(Ok(()), Err));
             };
+            // Whether or not the wire is clear for the next.
+            s.tidy();
             let room = s.room(begun);
             // TLS can find out in a read that it can send nothing any more. It goes on to give
             // what comes, and the times here are what ends the wait for that.
@@ -1379,7 +1417,7 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
             if clear {
                 let ready;
                 // Its caller need not be there to see that it is too late.
-                (ready, waits) = s.poll_next(cx);
+                (ready, waits) = s.poll_next(cx, &clock);
                 again |= s.begin_next(straumr_time::now(clock.as_ref()), ready);
             }
             if s.dead.is_none() {
@@ -1452,6 +1490,7 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
         refusal: s.refusal(error),
         explained: error.is_peer_alert(),
     });
+    s.wire.forget();
     line.close(ending);
     // `farewell` still writes, but nothing of a request that had not begun.
     s.settle();

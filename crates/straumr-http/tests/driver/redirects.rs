@@ -262,6 +262,11 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
     }
     struct Foreign(Error, At);
     impl ForwardProxy for Foreign {
+        fn request(&mut self, _: &OriginHost, _: &Cutoff) -> Box<dyn ForwardRequest> {
+            Box::new(Foreign(self.0.clone(), self.1))
+        }
+    }
+    impl ForwardRequest for Foreign {
         fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> Result<PreparedForward> {
             Ok(PreparedForward {
                 header: None,
@@ -537,6 +542,11 @@ fn driver_redirect_forward_failure_depends_on_bytes_written() {
         DuringWrite,
     }
     impl ForwardProxy for Fail {
+        fn request(&mut self, _: &OriginHost, _: &Cutoff) -> Box<dyn ForwardRequest> {
+            Box::new(*self)
+        }
+    }
+    impl ForwardRequest for Fail {
         fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> Result<PreparedForward> {
             if matches!(*self, Self::Authorization) {
                 return Err(Error::new(ErrorKind::Local(LocalKind::Random)));

@@ -3,8 +3,9 @@ use super::{
     *,
 };
 use crate::{
+    ForwardExchange, ForwardProxy, ForwardRequest, PreparedForward,
     error::Evidence,
-    testing::{Bomb, Worst},
+    testing::{Bomb, Worst, forwards, forwards_one},
 };
 use straumr_tls::tls::{AlertDescription, Error as TlsError};
 
@@ -126,7 +127,7 @@ fn queued_as(r: Reservation, end: Deadline, body: Body, expect: bool) -> Call {
     request.expect_continue = expect;
     let host = OriginHost::from_url(Url::parse(url).unwrap()).unwrap();
     let (pipe, place) = (r.pipe(), r.place());
-    let mut sending: Sending = Box::pin(r.start(request, host, end));
+    let mut sending: Sending = Box::pin(r.start(request, host, end, end));
     assert!(poll(&mut sending).is_pending());
     Call {
         pipe,

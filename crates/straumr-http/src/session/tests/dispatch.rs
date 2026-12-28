@@ -243,7 +243,7 @@ fn what_is_known_of_a_request_does_not_wait_for_its_end() {
 
     /// Looks at what the caller could see while it runs.
     struct Hook(Arc<std::sync::OnceLock<Arc<Pipe>>>);
-    impl ForwardProxy for Hook {
+    impl ForwardRequest for Hook {
         fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> Result<PreparedForward> {
             Ok(PreparedForward {
                 header: None,
@@ -279,7 +279,7 @@ fn what_is_known_of_a_request_does_not_wait_for_its_end() {
             let mut cfg = Config::default();
             cfg.limits.interim = interim;
             cfg.limits.h1_response_head_bytes = 16;
-            http1::H1Engine::new(&Settings::new(cfg).unwrap(), Some(hook))
+            http1::H1Engine::new(&Settings::new(cfg).unwrap(), Some(forwards_one(hook)))
         });
         let mut call = w.queue(first, Deadline::NEVER, Body::empty());
         assert!(pipe.set(Arc::clone(&call.pipe)).is_ok());
@@ -361,6 +361,7 @@ fn multiplexed_uploads_track_each_request_past_the_preface() {
         let mut receive = Box::pin(r.start(
             request,
             OriginHost::from_url(Url::parse("http://example.test/").unwrap()).unwrap(),
+            Deadline::NEVER,
             Deadline::after(now, Duration::from_secs(1)),
         ));
         assert!(receive.as_mut().poll(&mut cx).is_pending());

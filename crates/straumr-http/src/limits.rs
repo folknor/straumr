@@ -17,6 +17,10 @@ pub(crate) const PUMP_STEPS_PER_POLL: usize = 32;
 /// How long a place on a connection is kept for the caller it is offered to. One
 /// that is polled takes it long before that.
 pub(crate) const OFFER_TIME: std::time::Duration = std::time::Duration::from_millis(50);
+/// How long an idle connection beyond [`IdlePool::max_per_host`](crate::IdlePool::max_per_host)
+/// is there for the next burst of requests. Without this each burst dials for all but those few,
+/// however close it comes behind the last.
+pub(crate) const EXCESS_TIME: std::time::Duration = std::time::Duration::from_secs(1);
 /// How long a dial that its caller did not see to the end is there for the next one. Nobody
 /// looks after the connection meanwhile. Each caller that is not polled either costs it an
 /// [`OFFER_TIME`].
@@ -27,6 +31,10 @@ pub(crate) const HANDOVER_TIME: std::time::Duration = std::time::Duration::from_
 pub(crate) const FAREWELL_TIME: std::time::Duration = std::time::Duration::from_secs(1);
 pub(crate) const FAREWELL_BYTES: usize = 1024 * 1024;
 pub(crate) const DEFAULT_REPRESENTATION_LIMIT: u64 = 2 << 30;
+/// The paths of one origin whose route is remembered, and the longest of them. The route of any
+/// other is asked for with each request.
+pub(crate) const KNOWN_PATHS: usize = 256;
+pub(crate) const KNOWN_PATH_BYTES: usize = 1024;
 /// Bound the number of origin records retained by a client.
 pub(crate) const MAX_ORIGINS: usize = 256;
 /// Each field also counts 32 bytes against [`MAX_REQUEST_FIELD_BYTES`]. At 2048
@@ -121,7 +129,9 @@ impl BodyBudget {
 /// Resource limits for client requests, responses, and connection admission.
 #[derive(Clone, Debug)]
 pub struct ClientLimits {
-    /// Origins a client keeps connections for. At least 1.
+    /// Origins a client keeps connections for. A request to one more takes the place of the
+    /// origin that has not been asked for the longest, unless all of them are in use: then it is
+    /// refused with [`PoolLimit::Origins`](crate::PoolLimit::Origins). At least 1.
     /// Default: 256.
     pub origins: usize,
     /// Default: 1,024.
@@ -174,7 +184,10 @@ pub struct ClientLimits {
     pub buffered_body: BufferedBytes,
     /// Maximum simultaneous connections per client. One counts from its dial
     /// until its socket is closed, also while it no longer takes requests. A
-    /// request that needs the place of one that is closing waits for it. At
+    /// request that needs another takes the place of an idle one, or waits for
+    /// that of one that is closing. If all are in use it is refused with
+    /// [`PoolLimit::Connections`](crate::PoolLimit::Connections), as at
+    /// [`Config::max_connections_per_host`](crate::Config::max_connections_per_host). At
     /// least 1. Each established blocking connection holds a system thread
     /// with the default stack, including while idle. A full pool may check
     /// every connection under the pool lock when admitting a new dial.

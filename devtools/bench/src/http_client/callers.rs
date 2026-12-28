@@ -25,6 +25,10 @@ use straumr_http::Config;
 /// The most callers: a loopback connection and a thread for each.
 const MOST: u64 = 1024;
 
+/// The pauses between bursts that are neither well under nor well over the second for which the
+/// client keeps a connection beyond its idle limit, in milliseconds.
+const UNDECIDED: std::ops::RangeInclusive<u64> = 800..=1200;
+
 /// What a caller found.
 #[derive(Default)]
 struct Found {
@@ -240,6 +244,12 @@ pub fn burst(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     if bursts == 0 {
         return Err("--bursts must be positive".to_owned());
     }
+    if UNDECIDED.contains(&pause) {
+        return Err(format!(
+            "--pause-ms {pause}: about as long as an excess connection stays, so nobody can say \
+             how many are dialed"
+        ));
+    }
     let script = [
         ("gather", callers.to_string()),
         ("rounds", u64::MAX.to_string()),
@@ -316,8 +326,14 @@ pub fn burst(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     let needed = callers.div_ceil(per_connection);
     report.put("first_dials", first);
     report.put("expected_first_dials", needed);
-    let again = needed.saturating_sub(idle) as u64;
-    report.put("expected_dials", again * bursts);
+    // Within the second everything is still there. After it, what the pool keeps for longer.
+    // Setup's burst has no pause behind it.
+    let again = if pause < *UNDECIDED.start() {
+        0
+    } else {
+        needed.saturating_sub(idle) as u64 * (bursts - 1)
+    };
+    report.put("expected_dials", again);
     report.put(
         "dials_per_burst",
         per(after.tally.dials - before.tally.dials, bursts),

@@ -133,9 +133,9 @@ driver_items! {
     #[cfg(unix)]
     pub use transport::Unix;
     pub use transport::{
-        Connect, Connector, Direct, Duplex, ForwardExchange, ForwardProxy, OriginHost,
-        OriginSession, PreparedForward, Protocol, RouteRequirement, Target, Tcp, Transport,
-        TransportRoute,
+        Connect, Connector, Direct, Duplex, ForwardExchange, ForwardProxy, ForwardRequest,
+        OriginHost, OriginSession, PreparedForward, Protocol, RouteId, RouteRequirement, Routed,
+        Routing, Target, Tcp, Transport, TransportRoute, WeakRouteId,
     };
     pub use url::Url;
     pub use error::{

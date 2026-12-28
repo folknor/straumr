@@ -124,7 +124,8 @@ on invalid settings.
   `straumr-proxy` has one of the same pool while it reads settings or a PAC script is at work. The environment variable
   `BLOCKING_MAX_THREADS` sets its size, from 1 to 10000. It is 500 without that.
 - Each blocking connection runs on a system thread with the default stack,
-  including idle pooled connections. With reuse disabled each new connection
+  including idle pooled connections, and those that stay for a second beyond
+  `IdlePool::max_per_host`. With reuse disabled each new connection
   starts a thread. The default connection limit is 256 per client.
 
 ## Streaming, pooling, and policy
@@ -143,6 +144,15 @@ on invalid settings.
   connection could be shared. A dial that others wait for goes on without its
   caller: if that one does not poll it when it could go on, a task on the Tokio
   runtime does, and the connection is for whoever is there first.
+- **Idle connections**: `IdlePool::max_per_host` is how many an origin keeps. Those beyond that
+  stay for a second, for the next of several requests at once. Bursts that come closer than
+  that can keep more connections open for as long as they go on.
+- **No queue for connections**: A request that needs one more connection than
+  `Config::max_connections_per_host` or `ClientLimits::connections` allows fails at once with
+  `ErrorKind::PoolFull`. That attempt has sent nothing, though one before it, or a request that was redirected, can have. A connection is free only when somebody has read its
+  response to the end or dropped it, which can be the caller that would wait. To have requests wait in line, put a semaphore with as
+  many permits in front of the client, and hold a permit until the body has been read. With several origins,
+  redirects or HTTP/2 the number of permits is an estimate, so be ready for `PoolFull` all the same.
 - **Connections that are gone**: A server can close an idle connection just as a
   request starts on it. With `Config::replay` (or `Request::replay`) set to
   `Replay::StaleConnection` the client makes such a request again, once and on a newer
@@ -186,8 +196,11 @@ on invalid settings.
   `Target::preferred_protocol` is what to ask for: over TLS the head of the ALPN
   offer, and on `http` what to speak.
   Its `route` is a `TransportRoute`: `Origin` with the negotiated `Protocol` for a
-  stream that reaches the origin, or `Forward` with a `ForwardProxy` (and its
-  `ForwardExchange`) for a proxy that takes requests in absolute form.
+  stream that reaches the origin, or `Forward` with a `ForwardProxy` for a proxy that takes
+  requests in absolute form. That one stays with the connection and gives a `ForwardRequest` (and its
+  `ForwardExchange`) for each request.
+  If the way to an origin depends on the path of a request, implement `Connector::route`. Requests
+  with the same `RouteId` share their connections, and the client remembers the ids of recent paths.
 
 ## Errors
 

@@ -1,22 +1,24 @@
 use super::*;
 
-/// Whether a connection that forwards has the turn with its login, if there is one.
-fn has_turn(route: &mut straumr_http::TransportRoute) -> bool {
-    let straumr_http::TransportRoute::Forward(proxy) = route else {
+use straumr_http::{ForwardRequest, PreparedForward, TransportRoute};
+
+/// What a driver asks a connection that forwards for the next request, one for `http://o.test/`.
+fn request(route: &mut TransportRoute, clock: &Arc<HandClock>) -> Box<dyn ForwardRequest> {
+    let TransportRoute::Forward(proxy) = route else {
         panic!("it leads to the origin");
     };
-    let mut cx = Context::from_waker(Waker::noop());
-    proxy.poll_ready(&mut cx).is_ready()
+    let origin = straumr_http::OriginHost::from_url("http://o.test/".parse().unwrap()).unwrap();
+    let deadline = straumr_http::Cutoff::after(clock.handle(), Duration::from_secs(10));
+    proxy.request(&origin, &deadline)
 }
-/// What a driver does with a connection that forwards, for `http://o.test/`.
-fn authorize(
-    mut route: straumr_http::TransportRoute,
-) -> straumr_http::Result<straumr_http::PreparedForward> {
-    assert!(has_turn(&mut route));
-    let straumr_http::TransportRoute::Forward(proxy) = route else {
-        panic!("it leads to the origin");
-    };
-    proxy.authorize(&straumr_http::Method::GET, "http://o.test/")
+/// Whether it has the turn with its login, if there is one.
+fn has_turn(request: &mut Box<dyn ForwardRequest>) -> bool {
+    let mut cx = Context::from_waker(Waker::noop());
+    request.poll_ready(&mut cx).is_ready()
+}
+fn authorize(mut request: Box<dyn ForwardRequest>) -> straumr_http::Result<PreparedForward> {
+    assert!(has_turn(&mut request));
+    request.authorize(&straumr_http::Method::GET, "http://o.test/")
 }
 
 /// All of a configured connector under a client: what the proxy hears, the response, and
@@ -94,13 +96,14 @@ fn a_login_that_cannot_be_made_gives_up_its_turn() {
     let Transport { mut route, io, .. } = block_on(poll_once(connect()))
         .expect("it waits for nobody")
         .unwrap();
-    assert!(has_turn(&mut route));
+    let mut turn = request(&mut route, &clock);
+    assert!(has_turn(&mut turn));
     assert_eq!(fake.dialled().len(), 1);
     let mut waiting = connect();
     assert!(block_on(poll_once(&mut waiting)).is_none());
     assert!(fake.dialled().is_empty());
 
-    let error = authorize(route).err().unwrap();
+    let error = authorize(turn).err().unwrap();
     assert_eq!(error.kind(), ErrorKind::Local(LocalKind::Random));
     assert!(matches!(own(&error), Error::Entropy(_)));
     let next = block_on(poll_once(&mut waiting)).expect("still waits");
@@ -108,7 +111,8 @@ fn a_login_that_cannot_be_made_gives_up_its_turn() {
     drop(io);
 
     source.0.store(true, SeqCst);
-    let header = authorize(next.unwrap().route).unwrap().header.unwrap();
+    let next = request(&mut next.unwrap().route, &clock);
+    let header = authorize(next).unwrap().header.unwrap();
     let header = header.to_str().unwrap();
     assert!(header.starts_with("Digest ") && header.contains("nc=00000001"));
 }
@@ -117,7 +121,7 @@ fn a_login_that_cannot_be_made_gives_up_its_turn() {
 /// becomes of the write, and whoever still holds the connection.
 #[test]
 fn a_login_is_in_doubt_once_the_stream_can_have_taken_it() {
-    use straumr_http::{Connector, Cutoff, Driver, OriginHost, Protocol, Transport};
+    use straumr_http::{Connector, Cutoff, Driver, OriginHost, Protocol};
     #[derive(Clone, Copy, Debug)]
     enum Write {
         Takes(usize),
@@ -190,8 +194,9 @@ fn a_login_is_in_doubt_once_the_stream_can_have_taken_it() {
                 requirement: straumr_http::RouteRequirement::Any,
             })
         };
-        let Transport { route, mut io, .. } = block_on(poll_once(connect())).unwrap().unwrap();
-        let mut prepared = authorize(route).unwrap();
+        let opened = block_on(poll_once(connect())).unwrap().unwrap();
+        let (mut route, mut io) = (opened.route, opened.io);
+        let mut prepared = authorize(request(&mut route, &clock)).unwrap();
         assert_eq!(prepared.header.is_some(), login == basic, "{case}");
         prepared.exchange.before_write().unwrap();
         for step in writes {
@@ -221,6 +226,55 @@ fn a_login_is_in_doubt_once_the_stream_can_have_taken_it() {
         assert!(matches!(opened, Some(Ok(_))), "{case}");
         drop(io);
     }
+}
+
+/// What the requests before have written says nothing of the one that is on the connection now.
+/// An answer that proves nothing of the password leaves the next one in doubt as ever.
+#[test]
+fn each_request_of_a_connection_has_a_doubt_of_its_own() {
+    use straumr_http::{Connector, Cutoff, Dispatch, Driver, OriginHost, Protocol};
+    let (fake, _) = Fake::peers(|| Peer::new(OPEN));
+    let clock = HandClock::new();
+    let route = Route::Proxy(Proxy::parse("http://u:p@proxy.test").unwrap());
+    let routes = ProxyConnector::new_with_clock(Resolver::routes(vec![route]), clock.handle())
+        .with_network(Arc::<Fake>::clone(&fake) as Arc<dyn Network>);
+    let connector = HttpConnector::new(routes).forward_http();
+    let connect = || {
+        connector.connect(straumr_http::Target {
+            origin: OriginHost::from_url("http://o.test/".parse().unwrap()).unwrap(),
+            address: None,
+            preferred_protocol: Protocol::Http1,
+            context: straumr_http::DialContext::new(Default::default()),
+            driver: Driver::Blocking,
+            deadline: Cutoff::after(clock.handle(), Duration::from_secs(10)),
+            requirement: straumr_http::RouteRequirement::Any,
+        })
+    };
+    let opened = block_on(poll_once(connect())).unwrap().unwrap();
+    let (mut route, mut io) = (opened.route, opened.io);
+    let mut write = || {
+        let written = Pin::new(&mut *io).poll_write(&mut Context::from_waker(Waker::noop()), b"G");
+        assert!(matches!(written, Poll::Ready(Ok(1))));
+    };
+    for _ in 0..2 {
+        let first = authorize(request(&mut route, &clock)).unwrap();
+        write();
+        let status = straumr_http_core::status::BAD_GATEWAY;
+        first
+            .exchange
+            .response(status, &[], Dispatch::Sent)
+            .unwrap();
+        // Nothing of this one goes out.
+        drop(authorize(request(&mut route, &clock)).unwrap());
+    }
+    let last = authorize(request(&mut route, &clock)).unwrap();
+    write();
+    drop(last);
+    let mut next = request(&mut route, &clock);
+    assert!(!has_turn(&mut next));
+    clock.advance(Duration::from_secs(2));
+    assert!(has_turn(&mut next));
+    assert!(authorize(next).unwrap().header.is_some());
 }
 
 /// The same under the client: the proxy accepts connections and takes nothing.

@@ -298,6 +298,29 @@ fn pac_path_changes_do_not_reuse_direct_connections() {
     assert_eq!(log.lock().unwrap().len(), 1);
 }
 
+/// The script is asked about each path, and says the same of most.
+#[cfg(all(feature = "pac", not(windows), not(target_os = "macos")))]
+#[test]
+fn paths_with_the_same_answer_of_a_script_share_a_tunnel() {
+    let (origin, _) = http_origin();
+    let (proxy, log) = proxy(Rules::default());
+    let script = format!(
+        "function FindProxyForURL(url,host) {{ return url.endsWith('/direct') ? 'DIRECT' : 'PROXY {proxy}'; }}"
+    );
+    let c = client(ProxyConnector::new(Resolver::pac_script(&script)));
+    let send = |path: &str| {
+        let request = Request::get(&format!("http://{origin}/{path}")).unwrap();
+        assert_eq!(c.send(request).unwrap().text().unwrap(), "origin");
+    };
+    for _ in 0..2 {
+        for i in 0..20 {
+            send(&i.to_string());
+        }
+        send("direct");
+    }
+    assert_eq!(log.lock().unwrap().len(), 1);
+}
+
 /// The same where the system names the script. Each path has a proxy of its own,
 /// so none can be right without the script.
 #[cfg(all(feature = "pac", not(windows), not(target_os = "macos")))]

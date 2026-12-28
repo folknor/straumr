@@ -13,7 +13,7 @@ fn told_late(reservation: Reservation) -> Error {
     let url = Url::parse("http://example.test/").unwrap();
     let request = Request::get(url.as_str()).unwrap();
     let host = OriginHost::from_url(url).unwrap();
-    let late = reservation.start(request, host, Deadline::NEVER);
+    let late = reservation.start(request, host, Deadline::NEVER, Deadline::NEVER);
     futures_lite::future::block_on(late).err().unwrap()
 }
 

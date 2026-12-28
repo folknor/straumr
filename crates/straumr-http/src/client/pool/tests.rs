@@ -1,5 +1,6 @@
 use super::*;
-use RoutePartition::{Path, Shared};
+use crate::limits::EXCESS_TIME;
+use RoutePartition::{Chosen, Shared};
 use futures_lite::future::poll_once;
 use straumr_test_support::paused;
 
@@ -12,6 +13,9 @@ fn settings(cfg: &Config) -> Arc<Settings> {
 }
 fn home() -> Home {
     Home::current(Driver::Tokio).unwrap()
+}
+fn two_ways() -> [RouteId; 2] {
+    [(); 2].map(|()| RouteId::new())
 }
 /// With the slot too, which the dial would wait for.
 async fn granted(checkout: impl Future<Output = Result<Checkout>>) -> Result<Checkout> {
@@ -111,8 +115,7 @@ async fn idle_limit_retires_excess_without_another_checkout() {
     let home = home();
     let end = deadline();
     let mut connections = Vec::new();
-    for path in ["/a", "/b"] {
-        let route = Path(path.into());
+    for route in two_ways().map(Chosen) {
         let Checkout::Dial(ticket) = pool
             .checkout(&a, Protocol::Http1, route, &home, 0, &end)
             .await
@@ -134,6 +137,11 @@ async fn idle_limit_retires_excess_without_another_checkout() {
     drop(second);
     tokio::task::yield_now().await;
     let mut buf = [0];
+    paused::pass(EXCESS_TIME / 2).await;
+    for peer in [&mut one, &mut two] {
+        assert!(poll_once(peer.read(&mut buf)).await.is_none());
+    }
+    paused::pass(EXCESS_TIME).await;
     assert!(poll_once(one.read(&mut buf)).await.is_none());
     assert_eq!(
         poll_once(two.read(&mut buf)).await.transpose().unwrap(),
@@ -225,7 +233,8 @@ async fn h2_waiters_share_only_overlapping_failures_in_their_partition() {
     let a = key("a.test");
     let home = home();
     let end = deadline();
-    let path = || Path("/a".into());
+    let [way, other] = two_ways();
+    let path = || Chosen(way.clone());
     let Checkout::Dial(ticket) = pool
         .checkout(&a, Protocol::Http2, path(), &home, 0, &end)
         .await
@@ -247,7 +256,7 @@ async fn h2_waiters_share_only_overlapping_failures_in_their_partition() {
     ticket.failed(Error::new(ErrorKind::Connect));
     assert_eq!(waiter.await.err().unwrap().kind(), ErrorKind::Connect);
     assert!(matches!(
-        pool.checkout(&a, Protocol::Http2, Path("/b".into()), &home, 0, &end)
+        pool.checkout(&a, Protocol::Http2, Chosen(other), &home, 0, &end)
             .await,
         Ok(Checkout::Dial(..))
     ));
@@ -264,22 +273,23 @@ async fn h2_waiters_keep_the_failure_of_their_own_dial() {
     let a = key("a.test");
     let home = home();
     let end = deadline();
+    let [one, two] = two_ways();
     let checkout =
-        |path: &str| pool.checkout(&a, Protocol::Http2, Path(path.into()), &home, 0, &end);
-    let Checkout::Dial(first) = checkout("/a").await.unwrap() else {
+        |way: &RouteId| pool.checkout(&a, Protocol::Http2, Chosen(way.clone()), &home, 0, &end);
+    let Checkout::Dial(first) = checkout(&one).await.unwrap() else {
         panic!()
     };
-    let mut same = std::pin::pin!(checkout("/a"));
+    let mut same = std::pin::pin!(checkout(&one));
     assert!(poll_once(&mut same).await.is_none());
     // These routes cannot share a connection, so neither waits for
     // the other. Let both fail before the waiter runs.
-    let Checkout::Dial(second) = checkout("/b").await.unwrap() else {
+    let Checkout::Dial(second) = checkout(&two).await.unwrap() else {
         panic!()
     };
     first.failed(Error::new(ErrorKind::Connect));
     second.failed(Error::new(ErrorKind::Proxy));
     // Even a fresh dial of the same route cannot hold up the answer.
-    let again = checkout("/a").await.unwrap();
+    let again = checkout(&one).await.unwrap();
     assert!(matches!(again, Checkout::Dial(_)));
     assert_eq!(same.await.err().unwrap().kind(), ErrorKind::Connect);
 }
@@ -291,19 +301,20 @@ async fn an_http1_fallback_does_not_split_a_dial_on_another_route() {
     let a = key("a.test");
     let home = home();
     let end = deadline();
+    let [one, two] = two_ways();
     let checkout =
-        |path: &str| pool.checkout(&a, Protocol::Http2, Path(path.into()), &home, 0, &end);
-    let Checkout::Dial(first) = checkout("/a").await.unwrap() else {
+        |way: &RouteId| pool.checkout(&a, Protocol::Http2, Chosen(way.clone()), &home, 0, &end);
+    let Checkout::Dial(first) = checkout(&one).await.unwrap() else {
         panic!()
     };
     let transport = Transport::origin(futures_lite::io::Cursor::new(Vec::new()), Protocol::Http1);
     let held = first
         .connected(transport, &settings(&cfg), end.clock())
         .unwrap();
-    let Checkout::Dial(next) = checkout("/b").await.unwrap() else {
+    let Checkout::Dial(next) = checkout(&two).await.unwrap() else {
         panic!()
     };
-    let mut waiter = std::pin::pin!(checkout("/b"));
+    let mut waiter = std::pin::pin!(checkout(&two));
     assert!(poll_once(&mut waiter).await.is_none());
     next.failed(Error::new(ErrorKind::Connect));
     assert_eq!(waiter.await.err().unwrap().kind(), ErrorKind::Connect);
@@ -634,17 +645,16 @@ async fn a_second_attempt_waits_only_for_connections_after_the_loss() {
 /// Another route holds the only idle permit, a connection of this one is in
 /// use, and somebody dials a second.
 #[tokio::test(start_paused = true)]
-async fn a_connection_over_the_idle_limit_stays_for_callers_that_wait() {
+async fn a_connection_over_the_idle_limit_is_there_for_callers_that_wait() {
     #[derive(Clone, Copy, PartialEq)]
     enum Then {
         Takes,
         GateOpens,
         DialFails,
         GivesUp,
-        TimesOut,
     }
     use Then::*;
-    for then in [Takes, GateOpens, DialFails, GivesUp, TimesOut] {
+    for then in [Takes, GateOpens, DialFails, GivesUp] {
         let mut cfg = Config {
             idle_pool: Some(IdlePool {
                 timeout: NonZeroDuration::new(Duration::MAX).unwrap(),
@@ -657,13 +667,14 @@ async fn a_connection_over_the_idle_limit_stays_for_callers_that_wait() {
         let a = key("a.test");
         let home = home();
         let end = deadline();
-        let checkout = |path: &str| {
-            Box::pin(pool.checkout(&a, Protocol::Http2, Path(path.into()), &home, 0, &end))
+        let [idle, way] = two_ways();
+        let checkout = |way: &RouteId| {
+            Box::pin(pool.checkout(&a, Protocol::Http2, Chosen(way.clone()), &home, 0, &end))
         };
         let mut held = Vec::new();
         let mut peers = Vec::new();
-        for path in ["/idle", "/b"] {
-            let Checkout::Dial(ticket) = checkout(path).await.unwrap() else {
+        for way in [&idle, &way] {
+            let Checkout::Dial(ticket) = checkout(way).await.unwrap() else {
                 panic!()
             };
             let (io, peer) = tokio::io::duplex(4096);
@@ -680,10 +691,10 @@ async fn a_connection_over_the_idle_limit_stays_for_callers_that_wait() {
         }
         let used = held.pop().unwrap();
         drop(held);
-        let Checkout::Dial(stalled) = checkout("/b").await.unwrap() else {
+        let Checkout::Dial(stalled) = checkout(&way).await.unwrap() else {
             panic!()
         };
-        let mut waiter = checkout("/b");
+        let mut waiter = checkout(&way);
         assert!(poll_once(&mut waiter).await.is_none());
         let open = || {
             let origins = pool.lock();
@@ -709,13 +720,11 @@ async fn a_connection_over_the_idle_limit_stays_for_callers_that_wait() {
                 stalled.take().unwrap().failed(error);
                 waiter.await
             }
-            GivesUp | TimesOut => {
+            GivesUp => {
                 release.await;
-                assert_eq!(open(), 2, "it stays while somebody waits");
-                if then == TimesOut {
-                    tokio::time::advance(Duration::from_secs(2)).await;
-                }
                 drop(waiter);
+                assert_eq!(open(), 2);
+                paused::pass(EXCESS_TIME * 2).await;
                 assert_eq!(open(), 1, "nobody needs it any more");
                 continue;
             }
@@ -723,14 +732,127 @@ async fn a_connection_over_the_idle_limit_stays_for_callers_that_wait() {
         assert!(matches!(taken, Ok(Checkout::Reused(_))));
         assert_eq!(open(), 2);
         drop(taken);
+        paused::pass(EXCESS_TIME * 2).await;
         assert_eq!(open(), 1);
     }
+}
+
+/// A connection that is to go in a moment gives way before one that is kept, also one of
+/// another origin.
+#[tokio::test]
+async fn an_excess_connection_is_the_first_to_give_way() {
+    for same_host in [true, false] {
+        let mut cfg = Config {
+            max_connections_per_host: if same_host { 2 } else { 9 },
+            idle_pool: Some(IdlePool {
+                timeout: NonZeroDuration::new(Duration::MAX).unwrap(),
+                max_per_host: NonZeroUsize::new(1).unwrap(),
+            }),
+            ..Config::default()
+        };
+        cfg.limits.connections = 6;
+        let pool = Pool::new(&cfg, ClientPurpose::Application);
+        let (home, end) = (home(), deadline());
+        // The order of the origins is another each time, and that of the connections is that of
+        // their dials.
+        let hosts = ["a.test", "b.test", "c.test", "d.test"].map(key);
+        for (i, host) in hosts.iter().enumerate() {
+            let excess = i >= 2;
+            let mut held = Vec::new();
+            for _ in 0..=usize::from(excess) {
+                let route = Chosen(RouteId::new());
+                let checkout = pool.checkout(host, Protocol::Http1, route, &home, 0, &end);
+                let Checkout::Dial(ticket) = checkout.await.unwrap() else {
+                    panic!()
+                };
+                let io = futures_lite::io::Cursor::new(Vec::new());
+                let transport = Transport::origin(io, Protocol::Http1);
+                held.push(ticket.connected(transport, &settings(&cfg), end.clock()));
+            }
+            // The first keeps its place, or the second does.
+            if excess && i % 2 == 0 {
+                held.reverse();
+            }
+            drop(held);
+        }
+        let left = |pool: &Pool| {
+            let origins = pool.lock();
+            hosts.each_ref().map(|host| origins[host].connections.len())
+        };
+        let wanted = if same_host { &hosts[3] } else { &key("e.test") };
+        let mut dials = Vec::new();
+        for _ in 0..if same_host { 1 } else { 2 } {
+            let route = Chosen(RouteId::new());
+            let checkout = pool.checkout(wanted, Protocol::Http1, route, &home, 0, &end);
+            dials.push(checkout.await.unwrap());
+        }
+        assert_eq!(left(&pool), [1, 1, if same_host { 2 } else { 1 }, 1]);
+        let origins = pool.lock();
+        for host in &hosts[..2] {
+            assert!(!origins[host].connections[0].entry.leaving());
+        }
+        for host in &hosts[2..] {
+            let mut of = origins[host].connections.iter();
+            assert_eq!(of.any(|c| c.entry.excess()), same_host && *host == hosts[2]);
+        }
+    }
+}
+
+/// The connection is offered to one of them after the other, and may be gone before the last has
+/// its turn. That one dials then.
+#[tokio::test(start_paused = true)]
+async fn callers_that_are_parked_cost_the_last_no_more_than_their_turns() {
+    const PARKED: u32 = 25;
+    let mut cfg = Config {
+        idle_pool: Some(IdlePool {
+            timeout: NonZeroDuration::new(Duration::MAX).unwrap(),
+            max_per_host: NonZeroUsize::new(1).unwrap(),
+        }),
+        ..Config::default()
+    };
+    cfg.limits.h2_streams = 1;
+    let pool = Pool::new(&cfg, ClientPurpose::Application);
+    let (a, home) = (key("a.test"), home());
+    let end = Cutoff::after(Driver::Tokio.clock(), Duration::from_secs(60));
+    let [idle, way] = two_ways();
+    let checkout = |way: &RouteId| {
+        Box::pin(pool.checkout(&a, Protocol::Http2, Chosen(way.clone()), &home, 0, &end))
+    };
+    let mut held = Vec::new();
+    let mut peers = Vec::new();
+    for way in [&idle, &way] {
+        let Checkout::Dial(ticket) = checkout(way).await.unwrap() else {
+            panic!()
+        };
+        let (io, peer) = tokio::io::duplex(4096);
+        let io = tokio_util::compat::TokioAsyncReadCompatExt::compat(io);
+        let transport = Transport::origin(io, Protocol::Http2);
+        let connected = ticket.connected(transport, &settings(&cfg), end.clock());
+        held.push(connected.unwrap());
+        peers.push(peer);
+    }
+    let _stalled = checkout(&way).await.unwrap();
+    let mut parked = Vec::new();
+    for _ in 0..PARKED {
+        let mut caller = checkout(&way);
+        assert!(poll_once(&mut caller).await.is_none());
+        parked.push(caller);
+    }
+    let last = checkout(&way);
+    drop(held);
+    assert!(OFFER_TIME * PARKED > EXCESS_TIME);
+    drop(_stalled);
+    let got = paused::within(OFFER_TIME * (PARKED + 5), last).await;
+    assert!(
+        got.expect("it waits for somebody who is not polled")
+            .is_ok()
+    );
 }
 
 /// Callers can wait before there is a connection. The one that is dialed
 /// then can be free again before any of them has looked.
 #[tokio::test]
-async fn a_new_connection_over_the_idle_limit_knows_who_waits() {
+async fn a_new_connection_over_the_idle_limit_is_there_for_who_waits() {
     let cfg = Config {
         idle_pool: Some(IdlePool {
             timeout: NonZeroDuration::new(Duration::MAX).unwrap(),
@@ -742,8 +864,9 @@ async fn a_new_connection_over_the_idle_limit_knows_who_waits() {
     let a = key("a.test");
     let home = home();
     let end = deadline();
-    let checkout = |path: &str| {
-        Box::pin(pool.checkout(&a, Protocol::Http2, Path(path.into()), &home, 0, &end))
+    let [idle, way] = two_ways();
+    let checkout = |way: &RouteId| {
+        Box::pin(pool.checkout(&a, Protocol::Http2, Chosen(way.clone()), &home, 0, &end))
     };
     let connected = |dial| {
         let Checkout::Dial(ticket) = dial else {
@@ -755,9 +878,9 @@ async fn a_new_connection_over_the_idle_limit_knows_who_waits() {
             .connected(transport, &settings(&cfg), end.clock())
             .unwrap()
     };
-    drop(connected(checkout("/idle").await.unwrap()));
-    let dial = checkout("/b").await.unwrap();
-    let mut waiter = checkout("/b");
+    drop(connected(checkout(&idle).await.unwrap()));
+    let dial = checkout(&way).await.unwrap();
+    let mut waiter = checkout(&way);
     assert!(poll_once(&mut waiter).await.is_none());
     drop(connected(dial));
     assert!(matches!(
@@ -793,8 +916,6 @@ async fn h2_waiter_uses_checked_in_capacity() {
     drop(reservation);
 }
 
-/// No other request can use its connection, so nobody waits for the dial of
-/// another or is told of its failure. The limits hold all the same.
 /// Nobody waits for a dial that was to bring HTTP/1. If a connector returns HTTP/2 all
 /// the same, that connection is shared like any other.
 #[tokio::test]
@@ -816,6 +937,8 @@ async fn an_unasked_h2_connection_is_shared_but_its_dial_is_not() {
     assert!(matches!(checkout().await, Ok(Checkout::Reused(_))));
 }
 
+/// No other request can use its connection, so nobody waits for the dial of
+/// another or is told of its failure. The limits hold all the same.
 #[tokio::test]
 async fn h2_requests_dial_at_once_when_reuse_is_disabled() {
     let cfg = Config {
@@ -1100,7 +1223,7 @@ async fn a_dial_error_drops_with_the_gate_open_as_soon_as_nobody_waits() {
                 }
                 let home = home();
                 let route = Wanted { key: RouteKey(Shared, home.id()), preferred: Protocol::Http2, after: 0 };
-                let entered = self.pool.enter(&self.key, route, &home, Instant::now(), &mut None);
+                let entered = self.pool.enter(&self.key, route, None, &home, Instant::now(), &mut None);
                 matches!(entered, Ok(Entered::Ahead(Checkout::Dial(ticket))) if ticket.slot.granted())
             });
         }
@@ -1167,7 +1290,8 @@ async fn checkin_reuses_only_matching_partitions_and_releases_idle_capacity() {
         let (a, b) = (key("a.test"), key("b.test"));
         let home = home();
         let end = deadline();
-        let path = || Path("/a".into());
+        let [way, _] = two_ways();
+        let path = || Chosen(way.clone());
         let Checkout::Dial(ticket) = pool
             .checkout(&a, Protocol::Http1, path(), &home, 0, &end)
             .await
@@ -1210,5 +1334,263 @@ async fn checkin_reuses_only_matching_partitions_and_releases_idle_capacity() {
                 .await,
             Ok(Checkout::Dial(..))
         ));
+    }
+}
+
+/// What a client does with the route of a path, on connections without a peer.
+struct Ways {
+    pool: Arc<Pool>,
+    key: Arc<url::Origin>,
+    home: Home,
+    cfg: Config,
+    clock: Arc<straumr_test_support::HandClock>,
+    end: Cutoff,
+}
+impl Ways {
+    fn new(cfg: Config) -> Self {
+        let clock = straumr_test_support::HandClock::new();
+        Self {
+            pool: Pool::new(&cfg, ClientPurpose::Application),
+            key: key("a.test"),
+            home: home(),
+            end: Cutoff::after(clock.handle(), Duration::MAX),
+            clock,
+            cfg,
+        }
+    }
+    fn recall(&self, path: &str, after: u64) -> Recalled {
+        let (key, home, end) = (&self.key, &self.home, &self.end);
+        let recalled = self
+            .pool
+            .recall(key, Protocol::Http1, path.into(), home, after, end);
+        recalled.unwrap()
+    }
+    fn ask(&self, path: &str) -> Asked {
+        let Recalled::Ask(asked) = self.recall(path, 0) else {
+            panic!("it is known")
+        };
+        asked
+    }
+    fn is_known(&self, path: &str) -> bool {
+        matches!(self.recall(path, 0), Recalled::Reused(_))
+    }
+    fn learn(&self, asked: Asked, way: &RouteId) {
+        let mut origins = self.pool.lock();
+        let used = self.pool.number(&mut origins);
+        let origin = origins.get_mut(&self.key).unwrap();
+        self.pool.learn(origin, asked, way, used, self.clock.now());
+    }
+    /// A connection that goes this way, and is idle from then on.
+    async fn open(&self, way: &RouteId) {
+        let route = Chosen(way.clone());
+        let checkout =
+            self.pool
+                .checkout(&self.key, Protocol::Http1, route, &self.home, 0, &self.end);
+        let Checkout::Dial(ticket) = checkout.await.unwrap() else {
+            panic!()
+        };
+        let io = futures_lite::io::Cursor::new(Vec::new());
+        let transport = Transport::origin(io, Protocol::Http1);
+        let settings = settings(&self.cfg);
+        drop(ticket.connected(transport, &settings, self.end.clock()));
+    }
+    fn known_way(&self, path: &str) -> Option<RouteId> {
+        let origins = self.pool.lock();
+        let known = origins
+            .get(&self.key)?
+            .paths
+            .get(&(self.home.id(), path.into()));
+        known?.route.upgrade()
+    }
+}
+
+/// The paths that go the same way have their connections in common.
+#[tokio::test]
+async fn a_path_goes_the_way_that_was_found_for_it() {
+    let ways = Ways::new(Config::default());
+    let [one, two] = two_ways();
+    let asked = ways.ask("/a");
+    ways.open(&one).await;
+    ways.learn(asked, &one);
+    assert!(ways.is_known("/a"));
+    ways.learn(ways.ask("/b"), &one);
+    assert!(ways.is_known("/b") && ways.is_known("/a"));
+    // One that is found to go elsewhere uses none of those.
+    ways.learn(ways.ask("/c"), &two);
+    assert!(!ways.is_known("/c"));
+    // Nor does whoever comes back from a connection that was lost after all of them.
+    let after = ways.pool.lost();
+    assert!(matches!(ways.recall("/a", after), Recalled::Ask(_)));
+    // The way is known for as long as anybody has it.
+    let Recalled::Reused(held) = ways.recall("/a", 0) else {
+        panic!()
+    };
+    drop(one);
+    assert!(ways.known_way("/a").is_some());
+    assert!(matches!(ways.recall("/a", 0), Recalled::Ask(_)), "in use");
+    drop(held);
+    ways.pool
+        .lock()
+        .get_mut(&ways.key)
+        .unwrap()
+        .connections
+        .clear();
+    // Its pump has it too, and the pool until the next connection.
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    ways.open(&two).await;
+    assert!(ways.known_way("/a").is_none());
+}
+
+/// A script can say something else for the same path at any time. Lookups run side by side and
+/// end in any order.
+#[tokio::test]
+async fn the_answer_to_the_last_question_counts() {
+    let ways = Ways::new(Config::default());
+    let [one, two] = two_ways();
+    let (first, second) = (ways.ask("/a"), ways.ask("/a"));
+    ways.open(&one).await;
+    ways.learn(second, &two);
+    ways.learn(first, &one);
+    assert!(ways.known_way("/a") == Some(two));
+    ways.learn(ways.ask("/a"), &one);
+    assert!(ways.known_way("/a") == Some(one));
+}
+
+/// Though the request that asked gets no connection, the paths go the new way, and no earlier
+/// answer comes after it.
+#[tokio::test]
+async fn an_answer_counts_without_a_connection_for_it() {
+    let checkout = async |ways: &Ways, asked, way: &RouteId| {
+        let way = Way {
+            partition: Chosen(way.clone()),
+            asked: Some(asked),
+        };
+        let (key, home, end) = (&ways.key, &ways.home, &ways.end);
+        let checkout = ways.pool.checkout(key, Protocol::Http1, way, home, 0, end);
+        checkout.await.err().map(|e| e.kind())
+    };
+    let [one, two] = two_ways();
+    let ways = Ways::new(Config {
+        max_connections_per_host: 1,
+        ..Config::default()
+    });
+    let first = ways.ask("/a");
+    ways.open(&one).await;
+    ways.learn(first, &one);
+    let Recalled::Reused(busy) = ways.recall("/a", 0) else {
+        panic!()
+    };
+    let (old, new) = (ways.ask("/a"), ways.ask("/a"));
+    let full = Some(ErrorKind::PoolFull(PoolLimit::ConnectionsPerHost));
+    assert_eq!(checkout(&ways, new, &two).await, full);
+    drop(busy);
+    assert!(!ways.is_known("/a"));
+    ways.learn(old, &one);
+    assert!(ways.known_way("/a") == Some(two.clone()));
+    // Nor has the request any time for one.
+    let last = ways.ask("/a");
+    let way = Way {
+        partition: Chosen(one.clone()),
+        asked: Some(last),
+    };
+    let late = ways.end.within(Duration::ZERO);
+    let late = ways
+        .pool
+        .checkout(&ways.key, Protocol::Http1, way, &ways.home, 0, &late);
+    assert_eq!(late.await.err().unwrap().kind(), ErrorKind::ConnectTimeout);
+    assert!(ways.known_way("/a") == Some(one.clone()));
+
+    // There is not even room for the origin.
+    let mut cfg = Config::default();
+    cfg.limits.origins = 1;
+    let ways = Ways::new(cfg);
+    let other = key("b.test");
+    let dial = ways
+        .pool
+        .checkout(&other, Protocol::Http1, Shared, &ways.home, 0, &ways.end);
+    let dial = dial.await.unwrap();
+    let (old, new) = (ways.ask("/a"), ways.ask("/a"));
+    let full = Some(ErrorKind::PoolFull(PoolLimit::Origins));
+    assert_eq!(checkout(&ways, new, &two).await, full);
+    drop(dial);
+    ways.open(&one).await;
+    ways.learn(old, &one);
+    assert!(ways.known_way("/a").is_none());
+}
+
+/// Otherwise an old answer would pass for the only one, once the newer is forgotten.
+#[tokio::test]
+async fn an_answer_that_is_older_than_what_was_forgotten_is_not_kept() {
+    for whole_origin in [false, true] {
+        let mut cfg = Config::default();
+        cfg.limits.origins = 1;
+        let ways = Ways::new(cfg);
+        let [one, two] = two_ways();
+        let old = ways.ask("/a");
+        ways.open(&one).await;
+        ways.learn(ways.ask("/a"), &two);
+        if whole_origin {
+            let other = key("b.test");
+            let dial =
+                ways.pool
+                    .checkout(&other, Protocol::Http1, Shared, &ways.home, 0, &ways.end);
+            drop(dial.await.unwrap());
+            ways.open(&one).await;
+        } else {
+            for i in 1..KNOWN_PATHS {
+                ways.learn(ways.ask(&format!("/{i}")), &two);
+            }
+            assert!(ways.known_way("/a").is_some());
+            ways.learn(ways.ask("/last"), &two);
+        }
+        assert!(ways.known_way("/a").is_none());
+        ways.learn(old, &one);
+        assert!(ways.known_way("/a").is_none());
+        ways.learn(ways.ask("/a"), &one);
+        assert!(ways.known_way("/a") == Some(one));
+    }
+}
+
+/// What was used last stays longest, among all that there is room for and in time.
+#[tokio::test]
+async fn a_route_is_remembered_from_its_last_use() {
+    let ways = Ways::new(Config::default());
+    let timeout = ways.cfg.idle_pool.unwrap().timeout.get();
+    let [way, other] = two_ways();
+    let asked = ways.ask("/a");
+    ways.open(&way).await;
+    ways.learn(asked, &way);
+    for i in 0..KNOWN_PATHS * 2 {
+        assert!(ways.is_known("/a"), "{i}");
+        ways.learn(ways.ask(&format!("/{i}")), &other);
+    }
+    assert_eq!(ways.pool.lock()[&ways.key].paths.len(), KNOWN_PATHS);
+    for _ in 0..3 {
+        ways.clock.advance(timeout * 2 / 3);
+        assert!(ways.is_known("/a"));
+    }
+    ways.clock.advance(timeout);
+    // The pump has not run, so the connection is still there.
+    assert!(!ways.is_known("/a"));
+    ways.learn(ways.ask("/a"), &way);
+    assert!(ways.is_known("/a"));
+}
+
+#[tokio::test]
+async fn no_route_is_remembered_that_is_of_no_use() {
+    let long = "/".repeat(KNOWN_PATH_BYTES + 1);
+    let single = Config {
+        idle_pool: None,
+        ..Config::default()
+    };
+    for (cfg, path) in [(Config::default(), &*long), (single, "/a")] {
+        let ways = Ways::new(cfg);
+        let way = RouteId::new();
+        let asked = ways.ask(path);
+        ways.open(&way).await;
+        ways.learn(asked, &way);
+        assert!(ways.known_way(path).is_none());
     }
 }

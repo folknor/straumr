@@ -11,6 +11,7 @@ use crate::limits::{BodyBudget, BodyFailure, CHUNK, DEFAULT_REPRESENTATION_LIMIT
 use crate::{
     body::Reader,
     session::{self, Claim, Entry, Home, Reservation, Slot, Slots, Waiter, Waiting},
+    transport::held_to,
 };
 use dial::{Dialed, Dialing};
 #[cfg(feature = "blocking")]
@@ -18,7 +19,7 @@ use futures_lite::future::block_on;
 use futures_lite::{AsyncRead, AsyncReadExt};
 pub use policy::ReservedHeader;
 use policy::{RedirectPolicy, RedirectStep, RequestPolicy, Route, repeats};
-use pool::{Checkout, Pool, RoutePartition};
+use pool::{Checkout, Pool, Recalled, RoutePartition, Way};
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -153,9 +154,15 @@ impl ProtocolPolicy {
 pub struct IdlePool {
     pub timeout: NonZeroDuration,
     /// How many idle connections one origin keeps, whatever route or runtime they
-    /// are for. One that becomes idle beyond that is closed at once, unless a
-    /// request is waiting that could use it. When no more requests wait, it is
-    /// closed if the limit still leaves no room for it.
+    /// are for. One that becomes idle beyond that stays for a second, for the next
+    /// of several requests at once, and is closed then if the limit still leaves no
+    /// room for it. So bursts that come closer than that can find their
+    /// connections again. This is what is kept in the long run, and no bound on the
+    /// sockets and threads there are at any time: those are
+    /// [`Config::max_connections_per_host`] and
+    /// [`ClientLimits::connections`](crate::ClientLimits::connections). A new
+    /// connection that would go over them takes the place of an idle one, and
+    /// first of one that is beyond this limit.
     pub max_per_host: NonZeroUsize,
 }
 
@@ -214,6 +221,18 @@ pub struct Config {
     /// Connections to one origin that wait to be dialed, are being dialed,
     /// take requests or still have one under way. One that is only closing no
     /// longer counts. At least 1.
+    ///
+    /// A request that would need one more is refused at once with
+    /// [`ErrorKind::PoolFull`] and does not wait. A connection becomes free when
+    /// whoever has the response on it has read that or let go of it, which can be
+    /// the very caller that asks, or one that is waiting for it. A wait for that
+    /// might end with nothing but the timeout. What a request does wait for ends by
+    /// itself: a dial that it can share, a place that is offered to somebody else for
+    /// a moment, and a connection that is closing. To have requests wait in line, put
+    /// a semaphore in front of the client with as many permits as may be under way,
+    /// and hold one until the body was read. The refused attempt has sent nothing,
+    /// but a redirect or an attempt before it can have: see
+    /// [`Error::unprocessed`].
     /// Default: 64 across the 256 total connections allowed by default.
     pub max_connections_per_host: usize,
     /// Where a host is dialed, whatever the port in the URL, instead of looking
@@ -585,7 +604,7 @@ impl Client {
     }
 
     /// A place on a connection that came into the pool after `after`, and whether it
-    /// did so for somebody else. See [`Pool::checkout`].
+    /// did so for somebody else, with the end of the time to connect. See [`Pool::checkout`].
     async fn acquire(
         &self,
         host: &OriginHost,
@@ -594,18 +613,40 @@ impl Client {
         route: Route,
         after: u64,
         call: &mut Connecting,
-    ) -> Result<(Reservation, bool)> {
+    ) -> Result<(Reservation, bool, Deadline)> {
         let cfg = &self.cfg;
         let origin = Arc::clone(&call.hop.origin);
         let deadline = total.within(cfg.connect_timeout.get());
-        let url = host.url();
-        let partition =
-            if matches!(route, Route::Configured(_)) && cfg.connector.path_dependent(url) {
-                RoutePartition::Path(url.path().to_owned())
-            } else {
-                RoutePartition::Shared
-            };
+        let end = deadline.end();
         let preferred = cfg.protocol.preferred(host.scheme());
+        let routing = match route {
+            Route::Configured(_) => cfg.connector.route(host, &deadline),
+            Route::Loopback(_) => None,
+        };
+        let mut connector = Arc::clone(&cfg.connector);
+        let mut partition = RoutePartition::Shared;
+        // The first checkout tells the pool what the connector said.
+        let mut asked = None;
+        if let Some(routing) = routing {
+            call.stage = Some(ConnectStage::Pool);
+            let path = host.url().path().into();
+            let recalled = self
+                .pool
+                .recall(&origin, preferred, path, home, after, &deadline);
+            asked = match in_time(total, &deadline, recalled)? {
+                Recalled::Reused(place) => {
+                    call.stage = None;
+                    return Ok((place, true, end));
+                }
+                Recalled::Ask(asked) => Some(asked),
+            };
+            call.stage = Some(ConnectStage::Connector);
+            let routed = home.run(held_to(&deadline, routing)).await;
+            // An answer that came in time goes to the pool, which judges the time after it.
+            let routed = routed.or_else(|error| in_time(total, &deadline, Err(error)))?;
+            connector = routed.connector;
+            partition = RoutePartition::Chosen(routed.route);
+        }
         // Once more if the dial was ended for this caller while nobody polled it.
         let (stream, ticket) = loop {
             call.stage = Some(ConnectStage::Pool);
@@ -613,15 +654,19 @@ impl Client {
             let checkout = self.pool.checkout(
                 &origin,
                 preferred,
-                partition.clone(),
+                Way {
+                    partition: partition.clone(),
+                    asked: asked.take(),
+                },
                 home,
                 after,
                 &deadline,
             );
-            let ticket = match in_time(total, &deadline, checkout.await)? {
+            let checkout = in_time(total, &deadline, checkout.await)?;
+            let ticket = match checkout {
                 Checkout::Reused(r) => {
                     call.stage = None;
-                    return Ok((r, true));
+                    return Ok((r, true, end));
                 }
                 Checkout::Dialed(stream, ticket) => break (stream, ticket),
                 Checkout::Dial(ticket) => ticket,
@@ -649,13 +694,9 @@ impl Client {
                 driver: self.driver,
                 requirement: RouteRequirement::Any,
             };
-            let connector = Arc::clone(cfg);
+            let connector = Arc::clone(&connector);
             let work = async move {
-                let connector: &dyn Connector = if loopback {
-                    &Tcp
-                } else {
-                    connector.connector.as_ref()
-                };
+                let connector = if loopback { &Tcp } else { connector.as_ref() };
                 target.connect(connector).await
             };
             let mut dialing = Dialing::new(ticket, &deadline, work);
@@ -673,7 +714,7 @@ impl Client {
         let reservation = in_time(total, &deadline, connected)?;
         call.stage = None;
         call.dial = None;
-        Ok((reservation, false))
+        Ok((reservation, false, end))
     }
 
     /// Send a request and wait for the head of its response.
@@ -769,7 +810,7 @@ impl Client {
                 return Err(Error::new(ErrorKind::TotalTimeout));
             }
             let sent = admitted.sent();
-            let (reserve, pooled) = self
+            let (reserve, pooled, connect_end) = self
                 .acquire(&admitted.host, total, home, admitted.route, after, call)
                 .await?;
             let hop = &mut call.hop;
@@ -780,7 +821,7 @@ impl Client {
                 .flatten();
             // The pool gave out a connection on the same time as `total`.
             let started = reserve
-                .start(admitted.request, admitted.host, total.end())
+                .start(admitted.request, admitted.host, connect_end, total.end())
                 .await;
             let (mut head, reader) = match started {
                 Ok(answer) => answer,

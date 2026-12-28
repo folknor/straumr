@@ -734,13 +734,15 @@ These limits do not apply to forwarded HTTP responses.
 
 `HttpConnector` (for `straumr-http`) defaults to `CONNECT` even for plain
 `http://`. Call `HttpConnector::new(proxies).forward_http()` to send
-absolute-form plain HTTP/1.1 requests (one request per connection). HTTPS
+absolute-form plain HTTP/1.1 requests. A connection to the proxy is used again for requests to the
+same origin, as a tunnel is, and each request brings the login anew. HTTPS
 origins, plain HTTP with `ProtocolPolicy::Http2PriorKnowledgeOnHttp`, address
 overrides, SOCKS proxies, connection-bound authentication (`Negotiate` /
 `NTLM`), and custom `CONNECT` headers (`Proxy::with_header`) still use tunnels.
 `Proxy::with_header` rejects framing, hop-by-hop, `Host`, and `Expect` fields; a
 single `Proxy-Authorization` header overrides built-in logins for both `CONNECT`
-and forwarding. Call `HttpConnector::refusals_as_responses()` to receive a forwarded `407` as an HTTP
+and forwarding. It goes out unchanged with every request that is forwarded, so its value has to be good for
+more than one: that of a Digest login is not. Call `HttpConnector::refusals_as_responses()` to receive a forwarded `407` as an HTTP
 response instead of an error (the login is still judged and `on_failure` is
 still called).
 
@@ -802,15 +804,23 @@ lookup permits and the default delay.
 
 ### Pooled connections
 
-`straumr-http` looks up a route when it opens a connection, not when it reuses
-one. A new connection uses the settings and scripts the resolver has cached,
+Unless a script could tell the paths of an origin apart, `straumr-http` looks up a route when it opens
+a connection, not when it reuses one. A new connection uses the settings and scripts the resolver has cached,
 under its refresh policy; an open one keeps the route it was opened on, also
 after the system settings change.
 
 A connection can be reused for any path of its origin, unless a PAC script could
-tell the paths apart. Only for plain `http://` URLs is an engine given the path. Their
-connections are reused only for the same path, also on macOS, where CFNetwork does not show it to the
-script, if the resolver:
+tell the paths apart. Only for plain `http://` URLs is an engine given the path. For them the
+client looks up the route of each path, and a connection is reused for all paths with the same
+answer: the same list of proxies, in the same order and with the same logins. It remembers the route of up to
+256 paths of an origin, each until no request has used it for `IdlePool::timeout`, and does not look a
+path up again while a connection is there that can be used for it. So with a steady flow of
+requests to one path a change of the settings, or of what the script says, can stay unnoticed for that path
+for as long as the flow lasts, also while one connection takes the place of another. Whenever a new connection has
+to be opened the route is looked up again, and the last answer counts from then on. A path of more
+than 1,024 bytes is looked up for every request.
+
+It is so if the resolver:
 
 - was made with `Resolver::pac_url` or `Resolver::pac_script`, or
 - follows the system, and the target is not bypassed by `NO_PROXY` or as
@@ -819,8 +829,16 @@ script, if the resolver:
   `ResolverBuilder::settings` do not change, and count only if they have a
   script or `auto_detect`.
 
+That holds also on macOS, where CFNetwork does not show the path to the
+script: each path is looked up, and all of them have the same answer.
+
 Without an engine to run scripts (no `pac` feature on systems other than Windows
 and macOS), connections are never kept apart by path.
+
+A lookup that fails before a connection is asked for fails the request, and `on_failure` hears of it. The
+time of `ProxyConnector::with_timeout` is for the lookup and the opening of the connection
+together. What the request waits in the pool between the two does not count, and ends with the
+`connect_timeout` of the client.
 
 ### Failover between routes
 
@@ -881,8 +899,8 @@ parts, and nothing begins beside a silent route.
   - Shorter waits add up to 1.5 seconds, if they came one after the other and the proxy
     has not answered since. Two routes under a connect timeout of 2 seconds have a second
     each if lookup took no time. The sum belongs to a budget class and also
-    counts for smaller classes. The connector divides the time left just after
-    lookup by the original route count, once. The time actually available can
+    counts for smaller classes. The connector divides the time that is left when it begins with the
+    routes, after the lookup and after any wait in the pool of the client, by the original route count, once. The time actually available can
     differ. An early failure can leave more for a later route. Waiting half a
     second for a login can leave only half a second before another route wins.
     Only that last half second of silence adds to the sum, still in the
@@ -1056,7 +1074,9 @@ given `(ProxyAddress, Credentials)`; other connections wait for a turn.
 - A forwarded request takes its turn when there is a request to send, and not when its
   connection is opened. So several connections to the proxy can be open and wait, and the proxy can close
   one of them meanwhile, which fails that request like any on a connection that was
-  closed. The wait ends with the time for the connection or that of the request, whichever is over first.
+  closed. Whether the connection is new or used again, the wait for the turn ends after the
+  time of `ProxyConnector::with_timeout`, counted from the beginning of that wait, or with the
+  `connect_timeout` or the total time of the request, whichever is over first.
 - A `2xx` reply after the full credential-bearing message was sent (on either
   `CONNECT` or a forwarded request), or a successful SOCKS 5 login, marks the
   password proven and releases waiting connections immediately. Even if the

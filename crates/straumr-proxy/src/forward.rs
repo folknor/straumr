@@ -83,14 +83,15 @@ enum Used {
     Digest(Answer),
 }
 
-/// A proxy that is there for one request, which is not made yet.
+/// A proxy that is there for the requests of a connection.
 ///
-/// It has no turn with the login. Nobody knows when the request comes, or whether, and others
-/// would wait for that.
+/// It has no turn with the login. Nobody knows when the next request comes, or whether, and
+/// others would wait for that.
 #[cfg_attr(
     not(feature = "http-connector"),
     expect(dead_code, reason = "Consumed by the HTTP integration")
 )]
+#[derive(Clone)]
 pub(crate) struct Forward {
     proxy: Proxy,
 }
@@ -110,12 +111,12 @@ pub(crate) struct Forwarded {
     used: Used,
 }
 
-/// The stream that a forwarded request is written to. It sees for itself whether the
-/// request can have left, whoever writes it and however that ends.
+/// The stream that forwarded requests are written to, one after the other. It sees for itself
+/// whether the last one can have left, whoever writes it and however that ends.
 #[cfg(feature = "http-connector")]
 pub(crate) struct Watched<T> {
     io: T,
-    /// Some of what was written was taken, or may have been.
+    /// Some of what was written of the last request was taken, or may have been.
     taken: Arc<AtomicBool>,
 }
 #[cfg(feature = "http-connector")]
@@ -158,7 +159,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Watched<T> {
 
 #[cfg(feature = "http-connector")]
 impl<T> Watched<T> {
-    /// The stream for the request. What it takes counts as sent. The second is for
+    /// The stream for the requests. What it takes counts as sent. The second is for
     /// [`Forward::admit`].
     pub fn new(io: T) -> (Self, Arc<AtomicBool>) {
         let taken = Arc::<AtomicBool>::default();
@@ -208,6 +209,8 @@ impl Admitted {
         if !matches!(used, Used::Nothing(_))
             && let Some(permit) = &mut self.permit
         {
+            // What went out of the requests before had other turns.
+            self.taken.store(false, SeqCst);
             permit.watch(Arc::clone(&self.taken));
         }
         Ok((header, Forwarded { turn: self, used }))

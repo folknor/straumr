@@ -24,8 +24,8 @@ changelog = [
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
 params.route = { choices = ["direct", "connect", "forward", "socks4", "socks5"], default = "connect", help = "direct: no proxy; connect: a CONNECT tunnel; forward: absolute form; socks4, socks5: a tunnel through that" }
-params.resolver = { choices = ["fixed", "explicit", "script"], default = "explicit", help = "fixed: Resolver::routes; explicit: a ProxyConfig; script: a PAC script given as text, for which connections are kept by path" }
-params.paths = { integer = "u32", min = 1, max = 4096, default = "64", help = "different paths, asked for in rotation. Up to 8 fit the idle connections that a client keeps for a host" }
+params.resolver = { choices = ["fixed", "explicit", "script"], default = "explicit", help = "fixed: Resolver::routes; explicit: a ProxyConfig; script: a PAC script given as text, which is asked about each path" }
+params.paths = { integer = "u32", min = 1, max = 4096, default = "64", help = "different paths, asked for in rotation. The client remembers what a script said about 256 of them" }
 params.reuse = { choices = ["yes", "no"], default = "yes", help = "no: the peer closes every connection with its answer, so each request opens one" }
 params.requests = { integer = "u64", min = 2, default = "200000", help = "requests in the window, at least twice --paths" }
 

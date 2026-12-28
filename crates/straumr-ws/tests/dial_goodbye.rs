@@ -15,7 +15,8 @@ use std::{
 
 use futures_util::{AsyncRead, AsyncWrite};
 use straumr_http::{
-    Connect, Duplex, ForwardProxy, PreparedForward, Protocol, Target, Transport, TransportRoute,
+    Connect, Cutoff, Duplex, ForwardProxy, ForwardRequest, OriginHost, Protocol, Target, Transport,
+    TransportRoute,
 };
 use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver, Route};
 use straumr_test_support::{HandClock, Peer, patience, read_head};
@@ -399,11 +400,7 @@ impl Drop for Line {
 
 struct Turn(Arc<Seen>);
 impl ForwardProxy for Turn {
-    fn authorize(
-        self: Box<Self>,
-        _: &straumr_http::Method,
-        _: &str,
-    ) -> straumr_http::Result<PreparedForward> {
+    fn request(&mut self, _: &OriginHost, _: &Cutoff) -> Box<dyn ForwardRequest> {
         unreachable!("nobody forwards a WebSocket")
     }
 }

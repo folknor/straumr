@@ -37,6 +37,9 @@ straumr_base::lock_classes! {
     /// The scripts that are kept.
     #[cfg(feature = "pac")]
     Scripts: ScriptsLock under [];
+    /// The lists of routes that connections have.
+    #[cfg(feature = "http-connector")]
+    Ways: WaysLock under [];
     /// The lookups that wait for WinHTTP.
     #[cfg(windows)]
     WinHttp: WinHttpLock under [];

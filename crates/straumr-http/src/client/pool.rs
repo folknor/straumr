@@ -4,7 +4,11 @@ use super::{
     gate::{Gate, Look, Spot},
     *,
 };
-use crate::locks::PoolLock;
+use crate::{
+    RouteId, WeakRouteId,
+    limits::{KNOWN_PATH_BYTES, KNOWN_PATHS},
+    locks::PoolLock,
+};
 use std::sync::{
     Weak,
     atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst},
@@ -28,14 +32,62 @@ pub(super) struct Pool {
     max_origins: usize,
     max_connections_per_host: usize,
     max_idle: usize,
-    /// A connection can be used by others than the caller it was opened for.
-    reuses: bool,
+    /// For how long a route is remembered. If there is none, no connection can be used by others
+    /// than the caller it was opened for.
+    idle_time: Option<Duration>,
+    /// The highest [`Known::lookup`] of all that were forgotten, or zero.
+    forgotten: AtomicU64,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) enum RoutePartition {
+    /// The connector finds the way for the origin.
     Shared,
-    Path(String),
+    /// It has found it for the request.
+    Chosen(RouteId),
+}
+
+/// The way that the connector has found for a path. It holds for later requests until it was not
+/// used for as long as an idle connection stays. While they come, and any connection goes that
+/// way, the connector is not asked again.
+///
+/// An entry that is of no more use stays for its number, until its place is needed.
+struct Known {
+    route: WeakRouteId,
+    /// Of the question that this is the answer to, in the order of the pool. The answer to an
+    /// earlier one can come later, and does not replace this.
+    lookup: u64,
+    /// The last use in the same order, which holds across runtimes, and on the clock of its own.
+    used: u64,
+    at: Instant,
+}
+type PathKey = (session::HomeId, Arc<str>);
+
+/// A question to the connector, whose answer can be told to the pool.
+pub(super) struct Asked {
+    path: PathKey,
+    lookup: u64,
+}
+
+/// Which connections a caller can use, and the question that this is the answer to, if the pool
+/// has not heard of that.
+pub(super) struct Way {
+    pub partition: RoutePartition,
+    pub asked: Option<Asked>,
+}
+impl From<RoutePartition> for Way {
+    fn from(partition: RoutePartition) -> Self {
+        Self {
+            partition,
+            asked: None,
+        }
+    }
+}
+
+pub(super) enum Recalled {
+    Reused(Reservation),
+    /// No connection that is free is known to go the way of the path.
+    Ask(Asked),
 }
 
 /// Dials can be shared exactly where connections can. A different
@@ -59,6 +111,7 @@ trait Pooled: Send + Sync {
     fn reserve_at(&self, now: Instant, claim: Claim<'_>) -> Option<Reservation>;
     fn has_room(&self) -> bool;
     fn busy(&self) -> bool;
+    fn excess(&self) -> bool;
     fn leaving(&self) -> bool;
     fn retire(self: Box<Self>, reason: Retirement);
 }
@@ -71,6 +124,9 @@ impl Pooled for Entry {
     }
     fn busy(&self) -> bool {
         Self::busy(self)
+    }
+    fn excess(&self) -> bool {
+        Self::excess(self)
     }
     fn leaving(&self) -> bool {
         Self::leaving(self)
@@ -96,6 +152,7 @@ struct Origin {
     /// response. A gate that has one leaves this map first.
     gates: HashMap<RouteKey, Weak<Gate>>,
     waiting: HashMap<RouteKey, Weak<Waiting>>,
+    paths: HashMap<PathKey, Known>,
     // One clone per outstanding dial. Clones are minted only under the
     // topology lock. Dropping a cancelled dial needs no lock or cleanup task.
     pending: Arc<()>,
@@ -109,6 +166,7 @@ impl Origin {
             connections: Vec::new(),
             gates: HashMap::new(),
             waiting: HashMap::new(),
+            paths: HashMap::new(),
             pending: Arc::default(),
         }
     }
@@ -178,9 +236,16 @@ impl Origin {
 
     // Reservations and evictions both run under the topology lock, so a
     // connection that is idle or leaving stays so here. An entry that is
-    // dropped retires its connection.
-    fn evict(&mut self, reason: Retirement) -> bool {
-        let spare = self.connections.iter().position(|c| !c.entry.busy());
+    // dropped retires its connection. Those that are to go in a moment anyway come first: see
+    // [`EXCESS_FIRST`].
+    fn evict(&mut self, reason: Retirement, excess: bool) -> bool {
+        let spare = self.connections.iter().position(|c| {
+            if excess {
+                c.entry.excess()
+            } else {
+                !c.entry.busy()
+            }
+        });
         let Some(at) = spare else {
             return false;
         };
@@ -192,7 +257,14 @@ impl Origin {
         self.connections.retain(|c| !c.entry.leaving());
     }
 }
+/// The passes over all connections that could make room for another.
+const EXCESS_FIRST: [bool; 2] = [true, false];
 
+/// Nobody waits here for a connection that is in use. Only the polls of its caller read the
+/// response that frees it, and that caller can be parked, or be the one that asks. So the wait
+/// would have no other end than a timeout, and none at all without one. What is waited for
+/// elsewhere in this file ends by itself.
+///
 /// This is the outcome of one request, whose caller has it as the error. So it is no event,
 /// however useful it is to count: whoever wants that counts where the requests are made.
 fn full(limit: PoolLimit) -> Error {
@@ -255,20 +327,12 @@ impl DialTicket {
     }
 
     /// Its caller was not there at the end, so whoever has the turn next does the checkin.
-    /// A connection through a forward proxy was made ready for one request, and can hold what
-    /// others wait for. Nobody else can use it, so it goes.
     pub fn hand_over(mut self, transport: Transport, end: Deadline) {
-        match self.spot.take() {
-            Some(spot) if matches!(transport.route, TransportRoute::Origin(_)) => {
-                let number = self.pool.lost();
-                spot.finish(transport, self, number, end);
-            }
-            spot => {
-                discard(transport);
-                drop(self);
-                drop(spot);
-            }
-        }
+        let Some(spot) = self.spot.take() else {
+            return discard(transport);
+        };
+        let number = self.pool.lost();
+        spot.finish(transport, self, number, end);
     }
 
     pub fn connected(
@@ -365,7 +429,8 @@ impl Pool {
             max_origins: cfg.limits.origins,
             max_connections_per_host: cfg.max_connections_per_host,
             max_idle: cfg.idle_pool.map_or(0, |p| p.max_per_host.get()),
-            reuses: cfg.idle_pool.is_some(),
+            idle_time: cfg.idle_pool.map(|p| p.timeout.get()),
+            forgotten: AtomicU64::new(0),
         })
     }
 
@@ -387,6 +452,111 @@ impl Pool {
         self.count.fetch_add(1, SeqCst) + 1
     }
 
+    fn forget(&self, lookup: u64) {
+        self.forgotten.fetch_max(lookup, SeqCst);
+    }
+
+    /// A place on a connection that is known to go the way of `path`. If there is none, the
+    /// connector has to be asked, also if the way itself is known: the route of a new connection is
+    /// always a new answer. Whoever can wait leaves alone what is offered to others, as in
+    /// [`Self::enter`].
+    pub fn recall(
+        &self,
+        key: &url::Origin,
+        preferred: Protocol,
+        path: Arc<str>,
+        home: &Home,
+        after: u64,
+        deadline: &Cutoff,
+    ) -> Result<Recalled> {
+        // As in `checkout`.
+        let now = straumr_time::now(deadline.clock().as_ref());
+        if deadline.end().passed(now) {
+            return Err(Error::timeout(ConnectStage::Pool, deadline.end()));
+        }
+        let path = (home.id(), path);
+        let mut origins = self.lock();
+        let number = self.number(&mut origins);
+        // Zero is before all of them.
+        let ask = |path| {
+            Ok(Recalled::Ask(Asked {
+                path,
+                lookup: number + 1,
+            }))
+        };
+        let Some(origin) = origins.get_mut(key) else {
+            return ask(path);
+        };
+        origin.last_checkout = number;
+        let known = origin.paths.get(&path).filter(|known| {
+            let idle = now.saturating_duration_since(known.at);
+            self.idle_time.is_some_and(|time| idle < time)
+        });
+        let Some(route) = known.and_then(|known| known.route.upgrade()) else {
+            return ask(path);
+        };
+        let route = Wanted {
+            key: RouteKey(RoutePartition::Chosen(route), home.id()),
+            preferred,
+            after,
+        };
+        let claim = if preferred == Protocol::Http2 && !origin.fell_back(&route) {
+            Claim::Newcomer
+        } else {
+            Claim::Any
+        };
+        let Some(place) = origin.reserve(&route, now, claim) else {
+            return ask(path);
+        };
+        if let Some(known) = origin.paths.get_mut(&path) {
+            (known.used, known.at) = (number, now);
+        }
+        Ok(Recalled::Reused(place))
+    }
+
+    /// The answer to the question, unless there is that of a later one. One that began before
+    /// something was forgotten may be older than that.
+    fn learn(&self, origin: &mut Origin, asked: Asked, route: &RouteId, used: u64, now: Instant) {
+        let Asked { path, lookup } = asked;
+        if self.idle_time.is_none() || path.1.len() > KNOWN_PATH_BYTES {
+            return;
+        }
+        let last = match origin.paths.get(&path) {
+            Some(known) => known.lookup,
+            None => self.forgotten.load(SeqCst),
+        };
+        if lookup <= last {
+            return;
+        }
+        if origin.paths.len() >= KNOWN_PATHS && !origin.paths.contains_key(&path) {
+            let oldest = origin.paths.iter().min_by_key(|(_, known)| known.used);
+            let oldest = oldest.map(|(path, _)| path.clone());
+            if let Some(known) = oldest.and_then(|path| origin.paths.remove(&path)) {
+                self.forget(known.lookup);
+            }
+        }
+        let known = Known {
+            route: route.downgrade(),
+            lookup,
+            used,
+            at: now,
+        };
+        origin.paths.insert(path, known);
+    }
+
+    /// The answer to a request that has no more time to use it. It came in time, so it counts.
+    fn hear(&self, key: &url::Origin, way: &RoutePartition, asked: Option<Asked>, now: Instant) {
+        let (Some(asked), RoutePartition::Chosen(way)) = (asked, way) else {
+            return;
+        };
+        let mut origins = self.lock();
+        let used = self.number(&mut origins);
+        match origins.get_mut(key) {
+            Some(origin) => self.learn(origin, asked, way, used, now),
+            None => self.forget(asked.lookup),
+        }
+    }
+
     /// The gate is for callers that may have to wait for each other's dial.
     /// If somebody is ahead there, this returns it. Otherwise it is one step
     /// from here to the claim of a slot, so a caller that evicts an origin
@@ -395,6 +565,7 @@ impl Pool {
         self: &Arc<Self>,
         key: &Arc<url::Origin>,
         route: Wanted,
+        asked: Option<Asked>,
         home: &Home,
         now: Instant,
         evicted: &mut Option<usize>,
@@ -408,14 +579,20 @@ impl Pool {
                 .iter()
                 .filter(|(_, p)| p.evictable())
                 .min_by_key(|(_, p)| p.last_checkout)
-                .map(|(k, _)| Arc::clone(k))
-                .ok_or_else(|| full(PoolLimit::Origins))?;
+                .map(|(k, _)| Arc::clone(k));
+            let Some(victim) = victim else {
+                // Without a place for this answer, no earlier one may pass for the last.
+                self.forget(asked.map_or(0, |asked| asked.lookup));
+                return Err(full(PoolLimit::Origins));
+            };
             // Dropping the connections makes room at once.
             let Some(removed) = origins.remove(&victim) else {
                 // It is reported.
                 drop(origins);
                 return Err(Error::invariant());
             };
+            let lookups = removed.paths.values().map(|known| known.lookup);
+            self.forget(lookups.max().unwrap_or_default());
             *evicted = Some(removed.connections.len());
             for connection in removed.connections {
                 connection.entry.retire(Retirement::EvictedForOriginLimit);
@@ -425,20 +602,23 @@ impl Pool {
             .entry(Arc::clone(key))
             .or_insert_with(|| Origin::new(number, self.max_idle));
         origin.last_checkout = number;
+        // Whether or not there is a connection for it: the way is known all the same, and may
+        // not be that of the last answer.
+        if let (Some(asked), RoutePartition::Chosen(way)) = (asked, &route.key.0) {
+            self.learn(origin, asked, way, number, now);
+        }
         let fell_back = origin.fell_back(&route);
         origin.prune();
         // Only a dial for HTTP/2 is worth waiting for: its connection can take the
         // requests of several callers.
-        let shares = self.reuses && route.preferred == Protocol::Http2 && !fell_back;
+        let shares = self.idle_time.is_some() && route.preferred == Protocol::Http2 && !fell_back;
         let claim = if shares { Claim::Newcomer } else { Claim::Any };
         // A place can have come free since somebody had to dial for want of one.
         // Whoever can have it neither waits for that dial nor shares its failure.
         let mut place = origin.reserve(&route, now, claim);
         if shares && place.is_none() {
             // Only now, or a pump would offer places to a caller that waits for nothing,
-            // and arm a timer for each. Until here nothing is kept for us: a connection
-            // over the idle limit that comes free during the first look is gone, as if
-            // we had come a moment later. From here on it is kept.
+            // and arm a timer for each.
             let joined = waiter.insert(origin.waiting(&route.key).join(route.after));
             place = origin.reserve(&route, now, Claim::Waiter(joined));
         }
@@ -581,16 +761,18 @@ impl Pool {
         self: &Arc<Self>,
         key: &Arc<url::Origin>,
         preferred: Protocol,
-        partition: RoutePartition,
+        way: impl Into<Way>,
         home: &Home,
         after: u64,
         deadline: &Cutoff,
     ) -> Result<Checkout> {
+        let Way { partition, asked } = way.into();
         let timeout = || Error::timeout(ConnectStage::Pool, deadline.end());
         // The clock is the caller's own code, so it is not asked with the
         // lock held.
         let now = straumr_time::now(deadline.clock().as_ref());
         if deadline.end().passed(now) {
+            self.hear(key, &partition, asked, now);
             return Err(timeout());
         }
         let mut evicted = None;
@@ -599,7 +781,7 @@ impl Pool {
             preferred,
             after,
         };
-        let entered = self.enter(key, route, home, now, &mut evicted);
+        let entered = self.enter(key, route, asked, home, now, &mut evicted);
         if let Some(connections) = evicted {
             report!(Event::HttpOriginEvicted { connections });
         }
@@ -636,7 +818,9 @@ impl Pool {
             return Ok(Checkout::Reused(reservation));
         }
         if origin.connections.len() + origin.dialing() >= self.max_connections_per_host
-            && !origin.evict(Retirement::EvictedForHost)
+            && !EXCESS_FIRST
+                .into_iter()
+                .any(|excess| origin.evict(Retirement::EvictedForHost, excess))
         {
             return Err(full(PoolLimit::ConnectionsPerHost));
         }
@@ -647,10 +831,12 @@ impl Pool {
             if let Some(slot) = self.slots.claim() {
                 break slot;
             }
-            if !origins
-                .values_mut()
-                .any(|origin| origin.evict(Retirement::EvictedForClient))
-            {
+            let evicted = EXCESS_FIRST.into_iter().any(|excess| {
+                origins
+                    .values_mut()
+                    .any(|origin| origin.evict(Retirement::EvictedForClient, excess))
+            });
+            if !evicted {
                 return Err(full(PoolLimit::Connections));
             }
         };

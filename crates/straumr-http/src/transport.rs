@@ -183,17 +183,29 @@ impl OriginHost {
 
 pub trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
-/// The proxy of a connection that carries one request in absolute form, before
-/// the head of that request is made. Credentials stay outside the origin request.
+/// The proxy of a connection that carries requests in absolute form, one after the other and all
+/// to one origin. Credentials stay outside the origin request.
+///
+/// It is there for as long as the connection, also while that is idle or is handed on to
+/// somebody else. So it holds nothing that other connections wait for: what a request needs of
+/// that is with its [`ForwardRequest`].
+pub trait ForwardProxy: Send {
+    /// For the next request of the connection. A driver asks for it once that request is there
+    /// and not before, and only when the [`ForwardExchange`] of the last one has heard its
+    /// response or is gone. `origin` has the URL of the request, and `deadline` is what the
+    /// request has left of its connect time.
+    fn request(&mut self, origin: &OriginHost, deadline: &Cutoff) -> Box<dyn ForwardRequest>;
+}
+/// One request to a forward proxy, before its head is made.
 ///
 /// It can hold what other connections wait for, such as the turn to try a
-/// password. A driver that does not go on drops it at once, and likewise the
-/// [`ForwardExchange`] that comes of it.
-pub trait ForwardProxy: Send {
+/// password. A driver that does not go on with this very request drops it at once, and likewise
+/// the [`ForwardExchange`] that comes of it.
+pub trait ForwardRequest: Send {
     /// Whether the credentials can be settled now, or have to wait, as for a request on another
-    /// connection that tries the same password. A driver asks once it has a request for this
-    /// connection and not before, and calls [`authorize`](Self::authorize) when this is ready.
-    /// It goes on with the connection and with the deadline of the request meanwhile.
+    /// connection that tries the same password. A driver calls [`authorize`](Self::authorize)
+    /// when this is ready. It goes on with the connection and with the deadline of the request
+    /// meanwhile.
     ///
     /// Once ready it stays so. What went wrong is for `authorize` to say.
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<()> {
@@ -203,13 +215,13 @@ pub trait ForwardProxy: Send {
     /// Settles the credentials of the request with this method and absolute-form
     /// target. Digest answers each request on its own.
     ///
-    /// If it fails, nothing may be sent on the connection, which is of no more use.
+    /// If it fails, nothing of this request may be sent. The connection is there for the next.
     /// An implementation that cannot make the credentials it should send says so
     /// with an error: a [`header`](PreparedForward::header) of `None` lets the
     /// request go out without any.
     fn authorize(self: Box<Self>, method: &http::Method, uri: &str) -> Result<PreparedForward>;
 }
-/// From [`ForwardProxy::authorize`]. Nothing of the request has been sent yet, nor is its
+/// From [`ForwardRequest::authorize`]. Nothing of the request has been sent yet, nor is its
 /// head made.
 #[must_use = "the request needs this header, and its exchange hears what becomes of it"]
 pub struct PreparedForward {
@@ -218,7 +230,7 @@ pub struct PreparedForward {
     pub header: Option<HeaderValue>,
     pub exchange: Box<dyn ForwardExchange>,
 }
-/// The one exchange over a forward proxy, from the choice of its credentials to the
+/// One exchange over a forward proxy, from the choice of its credentials to the
 /// head of the final response. If the request is given up before that, also because
 /// its head cannot be made, it is dropped.
 ///
@@ -233,7 +245,7 @@ pub trait ForwardExchange: Send {
     fn before_write(&mut self) -> Result<()>;
     /// The head of the final response, with its `Proxy-Authenticate` values in
     /// `challenges`. What is left of the request's head by then may not be sent any
-    /// more. After an error the caller does not get the response.
+    /// more. After an error the caller does not get the response, and the connection ends.
     ///
     /// `asked` says what of the request's head the response can be an answer to.
     /// [`Dispatch::Sent`]: all of it had gone before the first byte of this response
@@ -254,12 +266,11 @@ pub trait ForwardExchange: Send {
 pub enum TransportRoute {
     /// To the origin itself, also through a tunnel.
     Origin(Protocol),
-    /// To a proxy that forwards. The connection is for a single request in absolute
-    /// form, prepared with this. Such a request is always HTTP/1.1.
+    /// To a proxy that forwards. The connection is for requests in absolute form, each
+    /// prepared with this. Such a request is always HTTP/1.1.
     ///
     /// Whoever takes the proxy out has to see that the stream is not used for anything
-    /// else afterwards, whether or not that request is ever sent. Taking the
-    /// `Transport` apart by value is the way.
+    /// else afterwards. Taking the `Transport` apart by value is the way.
     ///
     /// A connector that puts a stream of its own around the `io` of another's `Transport`
     /// and keeps this may not take bytes there that the stream inside has not taken: how
@@ -313,6 +324,55 @@ pub struct Transport {
     pub origin_handshake: Option<HandshakeInfo>,
 }
 pub type Connect<'a> = Pin<Box<dyn Future<Output = Result<Transport>> + Send + 'a>>;
+/// See [`Connector::route`].
+pub type Routing<'a> = Pin<Box<dyn Future<Output = Result<Routed>> + Send + 'a>>;
+
+/// Which of several ways to an origin a request goes. Two requests can share a connection if
+/// the ids of their routes are clones of one.
+///
+/// A connector that finds the same way again gives a clone of the id that it gave before, for
+/// as long as there is one: a client keeps those of its connections. It finds them again by a
+/// [`WeakRouteId`], which does not keep them.
+#[derive(Clone, Debug, Default)]
+pub struct RouteId(Arc<()>);
+impl RouteId {
+    /// Of a way like no other.
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn downgrade(&self) -> WeakRouteId {
+        WeakRouteId(Arc::downgrade(&self.0))
+    }
+}
+impl PartialEq for RouteId {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for RouteId {}
+impl std::hash::Hash for RouteId {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0).hash(state);
+    }
+}
+#[derive(Clone, Debug)]
+pub struct WeakRouteId(std::sync::Weak<()>);
+impl WeakRouteId {
+    /// The id, if anybody still has it.
+    pub fn upgrade(&self) -> Option<RouteId> {
+        self.0.upgrade().map(RouteId)
+    }
+}
+
+/// The way of one request, from [`Connector::route`].
+#[derive(Clone)]
+pub struct Routed {
+    pub route: RouteId,
+    /// Opens connections that go this way and no other. Only its [`connect`](Connector::connect)
+    /// is called, for the request that asked and as often as that needs a new one, each time with
+    /// the target of that dial. It can be a while after the question.
+    pub connector: Arc<dyn Connector>,
+}
 /// Establish a ready origin stream. A TLS connector authenticates the URL
 /// host even if the physical address is overridden. Proxy setup, including
 /// any CONNECT negotiation, finishes before returning.
@@ -326,14 +386,23 @@ pub trait Connector: Send + Sync {
         Ok(())
     }
 
-    /// Whether the path of a request can affect its route. If so, a connection
-    /// is used again only for the path it was opened for. Otherwise it can be
-    /// used again for any path of the origin, and the connector is not asked
-    /// about those. The client asks this before it looks for a pooled
-    /// connection, so the answer has to be the same for all URLs of an origin
-    /// and each time. A connector around another one passes the question on.
-    fn path_dependent(&self, _url: &Url) -> bool {
-        false
+    /// Which way a request goes, where that depends on more than its origin, such as on its
+    /// path. A connection is then used again only for requests that go the same way. `None`: all
+    /// requests to this origin can share their connections, and [`connect`](Self::connect) finds
+    /// the way of each new one.
+    ///
+    /// The client calls this for each request, before it looks for a pooled connection, so
+    /// whether there is an answer has to be the same for all URLs of an origin and each time. It
+    /// polls the future only if it has no connection that it knows to be right for the path of
+    /// the URL: it remembers the routes of a number of paths, each until it has not been used for
+    /// [`IdlePool::timeout`](crate::IdlePool::timeout). So the route may depend on the path, and
+    /// not on the query. The rules for the deadline are those of [`connect`](Self::connect).
+    ///
+    /// A connector around another one passes the question on. The [`Routed::connector`] that
+    /// it gets is not its own: if it does anything itself in its `connect`, it has to put the
+    /// same around that one.
+    fn route<'a>(&'a self, _origin: &'a OriginHost, _deadline: &'a Cutoff) -> Option<Routing<'a>> {
+        None
     }
 
     /// The [context](Target::context) of the target has what the caller has set for lookups and
@@ -461,34 +530,16 @@ impl Target {
     /// [`origin_handshake`](Transport::origin_handshake) here, so a connector around another one
     /// does not call this: see [`Connector`].
     pub async fn connect(self, connector: &dyn Connector) -> Result<Transport> {
-        use futures_lite::future::{or, poll_once};
         let deadline = self.deadline.clone();
         let connection = self.context.connection();
-        let mut work = connector.connect(self);
-        let ended = async { Some((&mut work).await) };
-        let expired = async {
-            deadline.wait().await;
-            None
-        };
-        // Once more after the end was seen: the connector judges the same deadline, and
-        // may have looked just before, but it alone knows what it was waiting for.
-        let result = match or(ended, expired).await {
-            Some(result) => Some(result),
-            None => poll_once(&mut work).await,
-        };
-        match result {
-            Some(Err(error)) => Err(error.connector_failure()),
-            Some(Ok(transport)) if !deadline.expired() => {
-                if let Some(info) = &transport.origin_handshake {
-                    straumr_diagnostics::report!(straumr_diagnostics::Event::HttpTlsEstablished {
-                        connection,
-                        handshake: info.diagnostic(),
-                    });
-                }
-                Ok(transport)
-            }
-            _ => Err(Error::timeout(ConnectStage::Connector, deadline.end())),
+        let transport = held_to(&deadline, connector.connect(self)).await?;
+        if let Some(info) = &transport.origin_handshake {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::HttpTlsEstablished {
+                connection,
+                handshake: info.diagnostic(),
+            });
         }
+        Ok(transport)
     }
 
     async fn dial(&self) -> Result<socket::Socket> {
@@ -594,6 +645,30 @@ impl Target {
             Some(Box::new(session))
         };
         Ok(OriginSession { tls, protocol })
+    }
+}
+
+/// What a connector works on, until the deadline.
+pub(crate) async fn held_to<T>(
+    deadline: &Cutoff,
+    mut work: Pin<Box<dyn Future<Output = Result<T>> + Send + '_>>,
+) -> Result<T> {
+    use futures_lite::future::{or, poll_once};
+    let ended = async { Some((&mut work).await) };
+    let expired = async {
+        deadline.wait().await;
+        None
+    };
+    // Once more after the end was seen: the connector judges the same deadline, and
+    // may have looked just before, but it alone knows what it was waiting for.
+    let result = match or(ended, expired).await {
+        Some(result) => Some(result),
+        None => poll_once(&mut work).await,
+    };
+    match result {
+        Some(Err(error)) => Err(error.connector_failure()),
+        Some(Ok(done)) if !deadline.expired() => Ok(done),
+        _ => Err(Error::timeout(ConnectStage::Connector, deadline.end())),
     }
 }
 

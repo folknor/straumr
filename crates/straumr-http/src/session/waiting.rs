@@ -45,11 +45,6 @@ struct Table {
     /// The last to have the turn to dial. It can be waiting because of an offer to another. It
     /// is woken when anybody leaves, since that can be what it waits for.
     first: Option<u64>,
-    /// Connections that are idle beyond the limit of the origin and stay open for
-    /// the callers above, each at most once, from the first that came into the pool
-    /// to the last. There is a caller for each of them that can use it: see
-    /// [`Self::wanted`].
-    spares: Vec<Spare>,
 }
 
 #[derive(Default)]
@@ -60,12 +55,6 @@ struct Seat {
     absent: bool,
     /// Only connections that came into the pool after this are of use to it.
     after: u64,
-}
-
-struct Spare {
-    cap: Weak<dyn Room>,
-    /// When it came into the pool.
-    opened: u64,
 }
 
 struct Offer {
@@ -87,17 +76,6 @@ impl Table {
             !own || held <= free
         });
         held.min(free)
-    }
-
-    /// Whether the callers that wait can use all of the spares, one each. Whoever can
-    /// use one can use all that are newer. So it is enough to look, for each, whether
-    /// as many callers can use it as there are spares up to it. When this no longer
-    /// holds because one caller has left, it does again without the oldest spare.
-    fn wanted(&self) -> bool {
-        self.spares.iter().enumerate().all(|(i, spare)| {
-            let seats = self.waiters.values();
-            seats.filter(|seat| seat.after < spare.opened).count() > i
-        })
     }
 
     /// Brings the offers of a connection in line with its free places.
@@ -136,9 +114,7 @@ impl Table {
 
 /// A caller that waits. Only one that has found no place is to become this: whoever is
 /// in the table is offered places, and the pump arms a timer for each offer, also if the
-/// caller is gone a moment later. What comes free from here on is kept for it, or for
-/// whoever is before it, until this is dropped. So keep it until the last look for
-/// a place, and drop it without the lock of the pool.
+/// caller is gone a moment later. Drop it without the lock of the pool.
 pub(crate) struct Waiter {
     waiting: Arc<Waiting>,
     id: u64,
@@ -284,26 +260,6 @@ impl Waiting {
         }
         (calls, next)
     }
-
-    /// Whether the idle connection may stay open for a caller that waits.
-    pub(super) fn keep(&self, cap: &Weak<dyn Room>, opened: u64) -> bool {
-        let mut table = self.lock();
-        if table.spares.iter().any(|spare| spare.cap.ptr_eq(cap)) {
-            return true;
-        }
-        let at = table.spares.partition_point(|spare| spare.opened < opened);
-        let cap = Weak::clone(cap);
-        table.spares.insert(at, Spare { cap, opened });
-        let wanted = table.wanted();
-        if !wanted {
-            table.spares.remove(at);
-        }
-        wanted
-    }
-
-    pub(super) fn forget(&self, cap: &Weak<dyn Room>) {
-        self.lock().spares.retain(|spare| !spare.cap.ptr_eq(cap));
-    }
 }
 
 impl Waiter {
@@ -368,7 +324,7 @@ impl Waiter {
 
 impl Drop for Waiter {
     fn drop(&mut self) {
-        // Dropped last. They run any code, and the connection must be seen to first.
+        // Dropped last, without the lock: they run any code.
         let mut first = Calls::default();
         let _next = self.leave();
         let mut table = self.waiting.lock();
@@ -380,13 +336,7 @@ impl Drop for Waiter {
         if let Some(seat) = id.and_then(|id| table.waiters.get_mut(&id)) {
             first.wakers.extend(seat.waker.take());
         }
-        let spare = (!table.wanted()).then(|| table.spares.remove(0));
         drop(table);
-        // By now it can be in use, or kept for somebody else. It decides from
-        // what is so then, and whoever took it off the list has to ask it.
-        if let Some(cap) = spare.and_then(|spare| spare.cap.upgrade()) {
-            cap.rest();
-        }
     }
 }
 
@@ -417,78 +367,6 @@ mod tests {
             opened.0.join(Arc::clone(&self.room), waiting, &self.count);
             opened
         }
-        fn spares(&self) -> usize {
-            self.waiting.lock().spares.len()
-        }
-        fn room(&self) -> usize {
-            self.room.load(SeqCst)
-        }
-    }
-
-    #[test]
-    fn no_more_connections_stay_than_callers_wait() {
-        let route = Route::new(0);
-        let (one, two) = (route.join(), route.join());
-        let opened = [(); 3].map(|()| route.open());
-        let connections = opened.map(|(entry, held, line)| {
-            drop(held);
-            (entry, line)
-        });
-        let left = || connections.each_ref().map(|(entry, _)| entry.leaving());
-        assert_eq!(left(), [false, false, true]);
-        drop(one);
-        assert_eq!(left().into_iter().filter(|gone| !gone).count(), 1);
-        drop(two);
-        assert_eq!(left(), [true; 3]);
-        assert_eq!((route.spares(), route.room()), (0, 0));
-    }
-
-    #[test]
-    fn a_spare_takes_a_permit_that_came_back_when_nobody_waits_any_more() {
-        let route = Route::new(1);
-        let (other, held, _other_line) = route.open();
-        drop(held);
-        assert_eq!(route.room(), 0);
-        let waiter = route.join();
-        let (entry, held, _line) = route.open();
-        drop(held);
-        assert_eq!(route.spares(), 1);
-        drop(other);
-        assert_eq!(route.room(), 1);
-        drop(waiter);
-        assert!(entry.idle());
-        assert_eq!((route.spares(), route.room()), (0, 0));
-        drop(entry);
-        assert_eq!(route.room(), 1);
-    }
-
-    /// A caller that goes takes a spare off the list and asks it afterwards.
-    /// In between it can have been used and kept again for somebody else.
-    #[test]
-    fn a_late_question_does_not_cost_the_next_caller_its_spare() {
-        let route = Route::new(0);
-        let _waiter = route.join();
-        let (entry, held, _line) = route.open();
-        drop(held);
-        let cap = entry.capacity();
-        for listed in [true, false] {
-            if !listed {
-                route.waiting.lock().spares.clear();
-            }
-            cap.rest();
-            assert!(entry.idle());
-            assert_eq!(route.spares(), 1);
-        }
-        // In use it is on no list, and the question changes nothing.
-        let held = entry.reserve().unwrap();
-        cap.rest();
-        assert_eq!(route.spares(), 0);
-        drop(held);
-        // A permit that is there by then takes it off the list.
-        route.room.store(1, SeqCst);
-        cap.rest();
-        assert!(entry.idle());
-        assert_eq!((route.spares(), route.room()), (0, 0));
     }
 
     #[test]
@@ -573,12 +451,12 @@ mod tests {
         assert!(route.offers().is_empty() && !late.offered());
     }
 
-    /// A caller whose last connection was lost comes first, and has no use for one that
-    /// was there by then: not for a place on it, and not for it to stay open.
+    /// A caller whose last connection was lost comes first, and has no use for a place on one
+    /// that was there by then.
     #[test]
-    fn connections_from_before_a_loss_are_kept_and_offered_to_others_only() {
+    fn connections_from_before_a_loss_are_offered_to_others_only() {
         let route = Route::new(0);
-        let (old, busy, _line) = route.open();
+        let (_old, busy, _line) = route.open();
         let (lost, held, _lost_line) = route.open();
         lost.capacity().drain(Retirement::GoAway);
         drop(held);
@@ -593,18 +471,12 @@ mod tests {
         drop(other);
         assert_eq!(route.offers(), [any.id, again.id]);
         assert!(look(&new, &again).is_some());
-        assert_eq!(route.spares(), 2);
         drop(any);
-        assert!(old.leaving() && !new.leaving());
         assert_eq!(route.offers(), [again.id]);
-        // Alone it keeps no other from before either.
-        let (older, held, _line) = route.open();
-        let late = Arc::clone(&route.waiting).join(u64::MAX);
+        // Alone it is offered no other from before either.
+        let _late = Arc::clone(&route.waiting).join(u64::MAX);
         drop(again);
-        assert!(new.leaving());
-        drop(held);
-        assert!(older.leaving());
-        drop(late);
+        assert!(route.offers().is_empty());
     }
 
     #[test]

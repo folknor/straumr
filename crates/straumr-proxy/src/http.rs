@@ -2,8 +2,11 @@
 use crate::{
     ConnectError, ConnectStep, DialStep, Error, ProxyConnector, Target, TimeLimit, TlsPolicy,
     connector::Plan,
+    forward::Forward,
     forward::{Admitted, Forwarded, Mode, Watched},
+    locks::WaysLock,
     network::Means,
+    proxy::Route,
     route::Way,
     unclaimed::Unclaimed,
 };
@@ -12,15 +15,17 @@ use straumr_diagnostics::{
 };
 use straumr_http::{
     Connect, ConnectStage, Connector, Cutoff, Deadline, Dispatch, Duplex, Error as HttpError,
-    ErrorKind, ForwardExchange, ForwardProxy, LocalKind, OriginSession, PreparedForward, TlsPeer,
-    Transport, TransportRoute,
+    ErrorKind, ForwardExchange, ForwardProxy, ForwardRequest, LocalKind, OriginHost, OriginSession,
+    PreparedForward, RouteId, Routed, Routing, TlsPeer, Transport, TransportRoute, WeakRouteId,
 };
 use straumr_tls::failure_cause;
 
 use std::{
     future::Future,
     pin::Pin,
+    sync::{Arc, atomic::AtomicBool},
     task::{Context, Poll},
+    time::Duration,
 };
 
 /// A [`ProxyConnector`] for the HTTP client and the WebSocket dialer. CONNECT by default.
@@ -34,6 +39,44 @@ pub struct HttpConnector {
     routes: ProxyConnector,
     forward: bool,
     refusals: bool,
+    ways: Ways,
+}
+/// The lists of routes that the script gave for requests, each with an id for as long as a
+/// client keeps that. All connections that were opened over the same list are good for the same
+/// requests: whichever of the routes one has got, another request could have got that too.
+#[derive(Clone)]
+struct Ways(Arc<WaysLock<Vec<KnownList>>>);
+type KnownList = (WeakRouteId, Arc<[Route]>);
+impl std::fmt::Debug for Ways {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Ways")
+    }
+}
+impl Ways {
+    fn of(&self, routes: Vec<Route>) -> (RouteId, Arc<[Route]>) {
+        let mut ways = self.0.lock();
+        let known = ways.iter().find(|(_, known)| **known == *routes);
+        if let Some(way) = known.and_then(|(id, known)| Some((id.upgrade()?, Arc::clone(known)))) {
+            return way;
+        }
+        ways.retain(|(id, _)| id.upgrade().is_some());
+        let (id, routes) = (RouteId::new(), Arc::<[Route]>::from(routes));
+        ways.push((id.downgrade(), Arc::clone(&routes)));
+        (id, routes)
+    }
+}
+/// The connector for the requests that have these routes.
+struct OnRoutes {
+    connector: HttpConnector,
+    routes: Arc<[Route]>,
+    /// What the lookup has left of the connector's own time.
+    left: Duration,
+}
+impl Connector for OnRoutes {
+    fn connect(&self, target: straumr_http::Target) -> Connect<'_> {
+        let given = Some((&*self.routes, self.left));
+        Box::pin(self.connector.open(target, given))
+    }
 }
 impl HttpConnector {
     /// Trust what this machine trusts and use its proxy settings:
@@ -96,6 +139,7 @@ impl HttpConnector {
             routes,
             forward: false,
             refusals: false,
+            ways: Ways(Arc::new(WaysLock::new(Vec::new()))),
         }
     }
     /// Forward plain HTTP/1.1 through HTTP(S) proxies. Keep tunnels for
@@ -124,19 +168,43 @@ impl HttpConnector {
     pub fn proxies(&self) -> &ProxyConnector {
         &self.routes
     }
-    async fn open(&self, request: straumr_http::Target) -> straumr_http::Result<Transport> {
+    /// `given`: the routes, if they were looked up before, and the time that this left.
+    async fn open(
+        &self,
+        request: straumr_http::Target,
+        given: Option<(&[Route], Duration)>,
+    ) -> straumr_http::Result<Transport> {
         let end = request.deadline.end();
         let failed = |error| connector_error(error, end);
         let target = Target::from_url(request.origin.url())
             .map_err(|e| failed(ConnectError::without_route(e)))?;
-        let (cutoff, limit) = self.routes.within(&request.deadline);
-        let opened = self.transport(&request, &target, cutoff, limit).await;
-        self.routes.report(&target, opened).map_err(failed)
+        let (cutoff, limit) = match given {
+            Some((_, left)) => ProxyConnector::capped(&request.deadline, left),
+            None => self.routes.within(&request.deadline),
+        };
+        let given = given.map(|(routes, _)| routes);
+        let opened = self.transport(&request, &target, given, cutoff, limit);
+        self.routes.report(&target, opened.await).map_err(failed)
+    }
+    async fn find(&self, target: Target, deadline: &Cutoff) -> straumr_http::Result<Routed> {
+        let own = self.routes.allowance(deadline.clock());
+        let (end, limit) = self.routes.within(deadline);
+        let found = self.routes.find(&target, &end, limit).await;
+        let found = self.routes.report(&target, found);
+        let found = found.map_err(|e| connector_error(e, deadline.end()))?;
+        let (route, routes) = self.ways.of(found);
+        let connector = Arc::new(OnRoutes {
+            connector: self.clone(),
+            routes,
+            left: own.left(),
+        });
+        Ok(Routed { route, connector })
     }
     async fn transport(
         &self,
         request: &straumr_http::Target,
         target: &Target,
+        given: Option<&[Route]>,
         end: Cutoff,
         limit: TimeLimit,
     ) -> Result<Transport, ConnectError> {
@@ -150,7 +218,6 @@ impl HttpConnector {
         // Without TLS its two steps do nothing that the time could run out on.
         let late = |step| plan.timeout(step);
         let (early, spent) = (late(ConnectStep::OriginTls), late(ConnectStep::OriginTls));
-        let no_turn = late(ConnectStep::Login);
         // First, so that a policy that cannot be used reaches nobody.
         let session = async {
             let session = request.origin_session(&self.routes.origin_tls).await;
@@ -167,25 +234,28 @@ impl HttpConnector {
             context: request.context.clone(),
             needs_socket: false,
         };
-        let opened = self.routes.open(target, request.address, means, plan);
+        let found;
+        let routes = if let Some(given) = given {
+            given
+        } else {
+            found = self.routes.find(target, &end, limit).await?;
+            &*found
+        };
+        let opened = self
+            .routes
+            .open(target, routes, request.address, means, plan);
         let (tunnel, forward) = opened.await?;
         let way = tunnel.way().clone();
         let tls_peer = tunnel.is_tls().then_some(TlsPeer::Proxy);
         if let Some(login) = forward {
             let (io, taken) = Watched::new(tunnel);
-            let turn = login.admit(self.routes.clone(), taken);
             return Ok(Transport {
                 io: Box::new(io),
                 tls_peer,
                 origin_handshake: None,
-                route: TransportRoute::Forward(Box::new(Ready {
-                    // The wait for the login is a part of what the connection may take. If
-                    // there is nothing to wait for it is not too late for it.
-                    turn: Turn::Waits(Box::pin(futures_lite::future::or(turn, async move {
-                        end.wait().await;
-                        Err(no_turn)
-                    }))),
-                    limit: request.deadline.end(),
+                route: TransportRoute::Forward(Box::new(Forwarding {
+                    login,
+                    taken,
                     call: Call {
                         routes: self.routes.clone(),
                         target: target.clone(),
@@ -232,6 +302,7 @@ fn origin_failure(route: ProxyRoute, error: &Error) {
     });
 }
 /// What a forwarded request is reported with.
+#[derive(Clone)]
 struct Call {
     routes: ProxyConnector,
     target: Target,
@@ -243,10 +314,17 @@ impl Call {
         self.way.clone().failed(error)
     }
 }
-/// A proxy that forwards, before its request has begun.
+/// A proxy that forwards, for as long as the connection.
+struct Forwarding {
+    login: Forward,
+    taken: Arc<AtomicBool>,
+    /// With the target that the connection was opened for.
+    call: Call,
+}
+/// The same for one request that has not begun.
 struct Ready {
     turn: Turn,
-    /// That of the client for the connection.
+    /// That of the client for the request to connect.
     limit: Deadline,
     call: Call,
 }
@@ -258,7 +336,45 @@ struct Prepared {
     login: Forwarded,
     call: Call,
 }
-impl ForwardProxy for Ready {
+impl ForwardProxy for Forwarding {
+    fn request(&mut self, origin: &OriginHost, deadline: &Cutoff) -> Box<dyn ForwardRequest> {
+        let mut call = self.call.clone();
+        let turn = match Target::from_url(origin.url()) {
+            Ok(target) => {
+                call.target = target;
+                let turn = self.login.clone();
+                let turn = turn.admit(call.routes.clone(), Arc::clone(&self.taken));
+                let (end, limit) = call.routes.within(deadline);
+                Turn::Waits(Box::pin(in_turn(turn, end, limit)))
+            }
+            Err(error) => Turn::Over(Err(error)),
+        };
+        Box::new(Ready {
+            turn,
+            limit: deadline.end(),
+            call,
+        })
+    }
+}
+/// If there is nothing to wait for it is not too late for it. A turn that had to be waited for
+/// has to come in time.
+async fn in_turn(
+    turn: impl Future<Output = crate::Result<Admitted>>,
+    end: Cutoff,
+    limit: TimeLimit,
+) -> crate::Result<Admitted> {
+    let mut turn = std::pin::pin!(turn);
+    if let Some(admitted) = futures_lite::future::poll_once(turn.as_mut()).await {
+        return admitted;
+    }
+    let late = Error::Timeout {
+        step: ConnectStep::Login,
+        limit,
+        shared_out: false,
+    };
+    end.race(turn, late).await
+}
+impl ForwardRequest for Ready {
     /// It has the turn with the password from when this is ready.
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         if let Turn::Waits(turn) = &mut self.turn {
@@ -277,7 +393,8 @@ impl ForwardProxy for Ready {
             Turn::Over(admitted) => admitted,
             Turn::Waits(_) => Err(Error::Misuse(crate::Misuse::NotReady)),
         };
-        // It would have been a failure to connect if it had been found before the dial.
+        // On a new connection it would have been a failure to connect if it had been found
+        // before the dial. It is the same for one that is used again.
         let admitted = admitted.map_err(|e| call.failed(e));
         let admitted = call.routes.report(&call.target, admitted);
         let login = admitted.map_err(|e| connector_error(e, limit))?;
@@ -329,13 +446,20 @@ impl Connector for HttpConnector {
         let checked = self.routes.check_policies();
         checked.map_err(|e| http_error(ConnectError::without_route(e)))
     }
-    fn path_dependent(&self, url: &url::Url) -> bool {
-        self.routes.resolver().path_dependent(url)
+    /// Of a script, for plain HTTP alone: it does not see the path of a request with TLS. The
+    /// requests that it gives the same list of proxies share their connections.
+    fn route<'a>(&'a self, origin: &'a OriginHost, deadline: &'a Cutoff) -> Option<Routing<'a>> {
+        let url = origin.url();
+        if !self.routes.resolver().path_dependent(url) {
+            return None;
+        }
+        let target = Target::from_url(url).ok()?;
+        Some(Box::pin(self.find(target, deadline)))
     }
     /// Every step of `open` ends at the deadline by itself. Ended from outside
     /// it would leave no error to report, nor to say what took so long.
     fn connect(&self, target: straumr_http::Target) -> Connect<'_> {
-        Box::pin(self.open(target))
+        Box::pin(self.open(target, None))
     }
 }
 /// A failure while opening the connection, before any request on it, with the
@@ -447,11 +571,42 @@ mod tests {
     #[test]
     fn only_plain_http_is_pooled_by_path() {
         let connector = HttpConnector::new(ProxyConnector::new(crate::Resolver::pac_script("")));
-        let ask = |url: &str| connector.path_dependent(&url.parse().unwrap());
-        assert_eq!(ask("HTTP://host/path"), crate::pac::Engine::AVAILABLE);
-        assert!(!ask("https://host/path"));
+        let ask = |connector: &HttpConnector, url: &str| {
+            let origin = OriginHost::from_url(url.parse().unwrap()).unwrap();
+            let clock = Arc::clone(straumr_time::SystemClock::shared());
+            let deadline = Cutoff::after(clock, Duration::MAX);
+            connector.route(&origin, &deadline).is_some()
+        };
+        assert_eq!(
+            ask(&connector, "HTTP://host/path"),
+            crate::pac::Engine::AVAILABLE
+        );
+        assert!(!ask(&connector, "https://host/path"));
         let connector = HttpConnector::new(ProxyConnector::new(crate::Resolver::direct()));
-        assert!(!connector.path_dependent(&"http://host/path".parse().unwrap()));
+        assert!(!ask(&connector, "http://host/path"));
+    }
+
+    /// Whatever tells two lists apart is of the answer: the order, and the login.
+    #[test]
+    fn a_list_of_routes_has_one_id_for_as_long_as_somebody_has_it() {
+        let connector = HttpConnector::new(ProxyConnector::new(crate::Resolver::direct()));
+        let proxy = |url: &str| Route::Proxy(crate::Proxy::parse(url).unwrap());
+        let list = || vec![proxy("http://p"), Route::Direct];
+        let id = |routes| connector.ways.of(routes).0;
+        let first = id(list());
+        assert!(first == connector.clone().ways.of(list()).0);
+        let others = [
+            vec![Route::Direct, proxy("http://p")],
+            vec![proxy("http://p")],
+            vec![proxy("http://u:p@p"), Route::Direct],
+        ];
+        let others = others.map(id);
+        assert!(others.iter().all(|other| *other != first));
+        assert_eq!(connector.ways.0.lock().len(), 4);
+        // An id that nobody has any more is no other's, and its list goes with the next one.
+        drop((first, others));
+        let _again = id(list());
+        assert_eq!(connector.ways.0.lock().len(), 1);
     }
 
     #[test]

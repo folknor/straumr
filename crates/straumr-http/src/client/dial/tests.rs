@@ -70,7 +70,7 @@ impl futures_lite::AsyncWrite for Io {
 }
 
 struct Prepared;
-impl crate::ForwardProxy for Prepared {
+impl crate::ForwardRequest for Prepared {
     fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> Result<crate::PreparedForward> {
         Err(Error::new(ErrorKind::Proxy))
     }
@@ -101,7 +101,8 @@ impl Connector for Steps {
             };
             let mut transport = Transport::origin(io, Protocol::Http2);
             if matches!(ends, Ends::Forwards) {
-                transport.route = TransportRoute::Forward(Box::new(Prepared));
+                transport.route =
+                    TransportRoute::Forward(crate::testing::forwards(|| Box::new(Prepared)));
             }
             Ok(transport)
         })
@@ -162,6 +163,7 @@ impl Scene {
             client
                 .acquire(&host, &total, &home, route, after, &mut call)
                 .await
+                .map(|(place, pooled, _)| (place, pooled))
                 .map_err(|error| error.timed_out_in(call.stage()))
         })
     }
@@ -426,20 +428,19 @@ async fn a_connector_that_panics_without_its_caller_costs_nobody_else_the_turn()
     }
 }
 
-/// A connection for one request, which nobody else may use.
+/// It has nothing yet that is for one request alone.
 #[tokio::test(start_paused = true)]
-async fn a_forward_connection_is_not_handed_over() {
-    let scene = Scene::with(&[Ends::Forwards, Ends::Connects], |cfg| {
-        cfg.max_connections_per_host = 2;
-    });
-    let mut first = scene.parked().await;
+async fn a_forward_connection_is_handed_over() {
+    let scene = Scene::new(&[Ends::Forwards]);
+    let first = scene.parked().await;
     let second = scene.parked().await;
-    scene.steps.go.add_permits(2);
-    let (_held, pooled) = within(1, second).await.unwrap();
+    scene.go();
+    let (held, pooled) = within(1, second).await.unwrap();
     assert!(!pooled);
-    assert_eq!(scene.dials(), 2);
-    assert!(poll_once(&mut first).await.is_none());
-    assert_eq!(scene.dials(), 3);
+    drop(held);
+    let (_held, pooled) = within(0, first).await.unwrap();
+    assert!(pooled);
+    assert_eq!(scene.dials(), 1);
 }
 
 /// The first is dropped, or polled again, by the very work that somebody else polls for it.

@@ -161,6 +161,13 @@ impl Cutoff {
         Self { end, clock }
     }
 
+    /// An end that was found before, on this clock. Unlike the time that was left of it, it
+    /// does not move with a second reading.
+    #[must_use]
+    pub fn until(clock: Arc<dyn Clock>, end: Deadline) -> Self {
+        Self { end, clock }
+    }
+
     #[must_use]
     pub fn clock(&self) -> &Arc<dyn Clock> {
         &self.clock

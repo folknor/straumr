@@ -1,5 +1,6 @@
 //! Single-exchange HTTP/1 adapter, including forward-proxy head handling.
 use super::*;
+use crate::{ForwardExchange, ForwardProxy, ForwardRequest, PreparedForward};
 use straumr_http_core as h1;
 
 #[derive(Default)]
@@ -25,18 +26,24 @@ impl Output {
     }
 }
 
-/// Where the connection leads, and how far the one exchange is that a forward
-/// proxy takes.
+/// Where the connection leads.
 enum Forward {
     /// To the origin, or through a tunnel to it.
     Direct,
-    Ready(Box<dyn ForwardProxy>),
-    /// The request has its head, and any part of that can have gone out.
-    Prepared(Box<dyn ForwardExchange>),
-    /// The proxy hears no more: the request could not be made, or its final response
-    /// has begun. Its body can still be on the way. Nothing else may begin here, as
-    /// it would be sent as if to the origin.
+    To(Through),
+    /// It was to a proxy that forwards, which hears no more. Nothing else may begin here, as it
+    /// would be sent as if to the origin.
     Over,
+}
+/// A proxy that forwards, and what it has for one request after the other.
+struct Through {
+    proxy: Box<dyn ForwardProxy>,
+    /// For the request with this number, which is still in the queue. It can hold the turn with
+    /// a password, so it does not stay without that request.
+    next: Option<(u64, Box<dyn ForwardRequest>)>,
+    /// From when a request has its head, of which any part can have gone out, to when its final
+    /// response has begun. The body of that can still be on the way.
+    exchange: Option<Box<dyn ForwardExchange>>,
 }
 
 pub(super) struct H1Engine {
@@ -67,7 +74,13 @@ impl H1Engine {
         conn.set_report_informational(true);
         Self {
             conn,
-            forward: forward.map_or(Forward::Direct, Forward::Ready),
+            forward: forward.map_or(Forward::Direct, |proxy| {
+                Forward::To(Through {
+                    proxy,
+                    next: None,
+                    exchange: None,
+                })
+            }),
             out: Output::default(),
             head_left: 0,
             head: Dispatch::NotSent,
@@ -79,6 +92,23 @@ impl H1Engine {
             read_ahead: cfg.limits.h1_read_ahead,
             bare: false,
         }
+    }
+    fn exchange(&mut self) -> Option<&mut Box<dyn ForwardExchange>> {
+        match &mut self.forward {
+            Forward::To(through) => through.exchange.as_mut(),
+            Forward::Direct | Forward::Over => None,
+        }
+    }
+}
+
+impl Through {
+    /// The header of the request that was made ready, and the exchange that it begins.
+    fn authorize(&mut self, method: &Method, target: &str) -> Result<PreparedForward> {
+        let next = self.next.take();
+        let Some((_, request)) = next.filter(|_| self.exchange.is_none()) else {
+            return Err(Error::invariant());
+        };
+        request.authorize(method, target).map_err(Error::connected)
     }
 }
 
@@ -174,7 +204,7 @@ impl Engine for H1Engine {
 
     fn let_go(&mut self) -> bool {
         // Bytes that the transport took of the head can still go out.
-        let stays = matches!(self.forward, Forward::Prepared(_)) && self.head != Dispatch::NotSent;
+        let stays = self.exchange().is_some() && self.head != Dispatch::NotSent;
         if !stays && !matches!(self.forward, Forward::Direct) {
             self.forward = Forward::Over;
         }
@@ -183,9 +213,9 @@ impl Engine for H1Engine {
 
     fn before_write(&mut self) -> Result<()> {
         if self.head_left > 0
-            && let Forward::Prepared(proxy) = &mut self.forward
+            && let Some(exchange) = self.exchange()
         {
-            proxy.before_write().map_err(Error::connected)?;
+            exchange.before_write().map_err(Error::connected)?;
         }
 
         Ok(())
@@ -212,10 +242,36 @@ impl Engine for H1Engine {
     fn reset(&mut self, (): ()) {
         self.stop_upload();
     }
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        match &mut self.forward {
-            Forward::Ready(proxy) => proxy.poll_ready(cx),
-            Forward::Direct | Forward::Prepared(_) | Forward::Over => Poll::Ready(()),
+    fn poll_ready(
+        &mut self,
+        cx: &mut Context<'_>,
+        next: &Queued,
+        clock: &Arc<dyn Clock>,
+    ) -> Poll<()> {
+        if self.prepared().is_some_and(|number| number != next.number) {
+            self.forget();
+        }
+        let Forward::To(through) = &mut self.forward else {
+            return Poll::Ready(());
+        };
+        let (_, request) = through.next.get_or_insert_with(|| {
+            let deadline = Cutoff::until(Arc::clone(clock), next.connect_end);
+            (next.number, through.proxy.request(&next.host, &deadline))
+        });
+        request.poll_ready(cx)
+    }
+    fn prepared(&self) -> Option<u64> {
+        match &self.forward {
+            Forward::To(Through {
+                next: Some((number, _)),
+                ..
+            }) => Some(*number),
+            _ => None,
+        }
+    }
+    fn forget(&mut self) {
+        if let Forward::To(through) = &mut self.forward {
+            discard(through.next.take());
         }
     }
     fn head_waits(&self) -> bool {
@@ -241,20 +297,11 @@ impl Engine for H1Engine {
         } else {
             request_path(&r.url)
         };
-        // Whatever fails from here on lets go of the proxy.
-        let prepared = match std::mem::replace(&mut self.forward, Forward::Over) {
-            Forward::Direct => {
-                self.forward = Forward::Direct;
-                None
-            }
-            Forward::Ready(proxy) => {
-                let prepared = proxy.authorize(&r.method, target);
-                Some(prepared.map_err(Error::connected)?)
-            }
-            Forward::Prepared(exchange) => {
-                self.forward = Forward::Prepared(exchange);
-                return Err(Error::invariant());
-            }
+        // Whatever fails from here on lets go of what the proxy had for this request, and the
+        // connection is there for the next.
+        let prepared = match &mut self.forward {
+            Forward::Direct => None,
+            Forward::To(through) => Some(through.authorize(&r.method, target)?),
             Forward::Over => return Err(Error::invariant()),
         };
         // The builder checks each field and keeps the lines, which are then
@@ -265,11 +312,8 @@ impl Engine for H1Engine {
         // that can undo a partly written head; it was not judged worth that.
         let mut head =
             h1::Request::new(r.method.clone(), target).header("host", host.authority().as_str());
-        if let Some(prepared) = &prepared {
-            head = head.close();
-            if let Some(value) = &prepared.header {
-                head = head.header("proxy-authorization", value.as_bytes());
-            }
+        if let Some(value) = prepared.as_ref().and_then(|p| p.header.as_ref()) {
+            head = head.header("proxy-authorization", value.as_bytes());
         }
         for (k, v) in &r.headers {
             head = head.header(k.as_str(), v.as_bytes());
@@ -288,8 +332,8 @@ impl Engine for H1Engine {
             .conn
             .send_request(&head, &mut self.out.bytes)
             .map_err(not_begun)?;
-        if let Some(prepared) = prepared {
-            self.forward = Forward::Prepared(prepared.exchange);
+        if let (Forward::To(through), Some(prepared)) = (&mut self.forward, prepared) {
+            through.exchange = Some(prepared.exchange);
         }
 
         self.head_left = self.output().len();
@@ -358,9 +402,8 @@ impl Engine for H1Engine {
                 ExchangeEvent::Interim(r.status())
             }
             h1::ClientEvent::Response(r) => {
-                if matches!(self.forward, Forward::Prepared(_))
-                    && let Forward::Prepared(proxy) =
-                        std::mem::replace(&mut self.forward, Forward::Over)
+                if let Forward::To(through) = &mut self.forward
+                    && let Some(exchange) = through.exchange.take()
                 {
                     let challenges: Vec<&[u8]> = r
                         .headers()
@@ -372,7 +415,7 @@ impl Engine for H1Engine {
                         (_, Dispatch::NotSent) => Dispatch::NotSent,
                         _ => Dispatch::MaybeSent,
                     };
-                    proxy
+                    exchange
                         .response(r.status(), &challenges, asked)
                         .map_err(Error::connected)?;
                 }
@@ -413,6 +456,21 @@ impl Engine for H1Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{forwards, forwards_one};
+
+    /// With what the proxy has to make ready first.
+    fn begin(wire: &mut H1Engine, request: &Request, host: &OriginHost) -> Result<()> {
+        let next = Queued {
+            number: 1,
+            host: host.clone(),
+            connect_end: Deadline::NEVER,
+            end: Deadline::NEVER,
+        };
+        let clock = straumr_time::SystemClock::shared();
+        let ready = wire.poll_ready(&mut Context::from_waker(Waker::noop()), &next, clock);
+        assert!(ready.is_ready());
+        wire.begin(request, host).map(|_| ())
+    }
 
     #[test]
     fn what_send_refuses_is_never_the_readers_fault() {
@@ -445,7 +503,7 @@ mod tests {
     fn a_proxys_answer_is_held_against_the_head_that_was_out_when_it_began() {
         type Asked = Arc<std::sync::OnceLock<Dispatch>>;
         struct Hook(Asked);
-        impl ForwardProxy for Hook {
+        impl ForwardRequest for Hook {
             fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> Result<PreparedForward> {
                 Ok(PreparedForward {
                     header: None,
@@ -505,12 +563,12 @@ mod tests {
             ),
         ] {
             let asked = Asked::default();
-            let hook: Box<dyn ForwardProxy> = Box::new(Hook(Arc::clone(&asked)));
+            let hook = forwards_one(Box::new(Hook(Arc::clone(&asked))));
             let settings = Settings::new(Config::default()).unwrap();
             let mut wire = H1Engine::new(&settings, Some(hook));
             let request = Request::get("http://example.com/").unwrap();
             let host = OriginHost::from_url(request.url.clone()).unwrap();
-            wire.begin(&request, &host).unwrap();
+            begin(&mut wire, &request, &host).unwrap();
             let now = Instant::now();
             for step in steps {
                 match step {
@@ -535,10 +593,10 @@ mod tests {
         }
     }
 
-    /// Whatever became of the first request, another would not be known to the
-    /// proxy's login. And what the login holds is let go of with the request.
+    /// No request goes out that the proxy has not seen, whatever became of the one before. And
+    /// what the login holds is let go of with its request.
     #[test]
-    fn a_forward_proxy_takes_one_request_and_is_dropped_with_it() {
+    fn a_forward_proxy_is_asked_for_each_request() {
         #[derive(Clone, Copy, PartialEq, Debug)]
         enum End {
             NoCredentials,
@@ -550,7 +608,7 @@ mod tests {
             end: End,
             _held: Arc<()>,
         }
-        impl ForwardProxy for Hook {
+        impl ForwardRequest for Hook {
             fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> Result<PreparedForward> {
                 if self.end == End::NoCredentials {
                     return Err(Error::new(ErrorKind::Local(LocalKind::Random)));
@@ -583,16 +641,19 @@ mod tests {
             (End::Answered, Method::GET, None),
         ] {
             let held = Arc::new(());
-            let hook = Box::new(Hook {
-                end,
-                _held: Arc::clone(&held),
+            let (made, mut first) = (Arc::downgrade(&held), Some(end));
+            let hook = forwards(move || {
+                Box::new(Hook {
+                    end: first.take().unwrap_or(End::Waits),
+                    _held: made.upgrade().unwrap(),
+                })
             });
             let settings = Settings::new(Config::default()).unwrap();
             let mut wire = H1Engine::new(&settings, Some(hook));
             let mut request = Request::get("http://example.com/").unwrap();
             request.method = method;
             let host = OriginHost::from_url(request.url.clone()).unwrap();
-            let begun = wire.begin(&request, &host).err();
+            let begun = begin(&mut wire, &request, &host).err();
             assert_eq!(begun.as_ref().map(Error::kind), failure, "{end:?}");
             if end == End::NoHead {
                 let error = begun.unwrap();
@@ -609,6 +670,7 @@ mod tests {
                     wire.poll(false, now, &mut |()| {}).unwrap(),
                     Step::Exchange((), ExchangeEvent::Head { end: true, .. })
                 ));
+                assert!(wire.response_end(false).unwrap().is_none());
             }
             let holders = 1 + usize::from(end == End::Waits);
             assert_eq!(Arc::strong_count(&held), holders, "{end:?}");
@@ -625,12 +687,17 @@ mod tests {
                 source.to_string().starts_with("invariant failed at "),
                 "{end:?}: {source}"
             );
-            let kept = matches!(wire.forward, Forward::Prepared(_));
-            let over = matches!(wire.forward, Forward::Over);
-            assert_eq!((kept, over), (end == End::Waits, end != End::Waits));
             assert_eq!(wire.output(), queued, "{end:?}");
             // The refusal took nothing from the request under way.
             assert_eq!(Arc::strong_count(&held), holders, "{end:?}");
+            assert_eq!(wire.exchange().is_some(), end == End::Waits);
+
+            // Asked for, it goes out, unless the one before is still under way.
+            let next = begin(&mut wire, &request, &host).err();
+            let refused = (end == End::Waits).then_some(invariant);
+            assert_eq!(next.map(|e| e.kind()), refused, "{end:?}");
+            assert!(wire.output().starts_with(b"GET http://example.com/ "));
+            assert_eq!(Arc::strong_count(&held), 2, "{end:?}");
         }
     }
 

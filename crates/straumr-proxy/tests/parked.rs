@@ -357,18 +357,24 @@ fn forwarding<'a>(connector: &'a HttpConnector, clock: &Arc<HandClock>) -> Forwa
         requirement: straumr_http::RouteRequirement::Any,
     }))
 }
-type Forward = Box<dyn straumr_http::ForwardProxy>;
-fn proxy(done: Option<straumr_http::Result<Transport>>) -> Forward {
-    let TransportRoute::Forward(proxy) = done.expect("it waits").unwrap().route else {
+type Forward = Box<dyn straumr_http::ForwardRequest>;
+/// What a connection has for its next request, which has so much time.
+fn asked(
+    done: Option<straumr_http::Result<Transport>>,
+    clock: &Arc<HandClock>,
+    time: Duration,
+) -> Forward {
+    let TransportRoute::Forward(mut proxy) = done.expect("it waits").unwrap().route else {
         panic!("it leads to the origin");
     };
-    proxy
+    let origin = OriginHost::from_url("http://o.test/".parse().unwrap()).unwrap();
+    proxy.request(&origin, &Cutoff::after(clock.handle(), time))
 }
-/// The proxy, once its request can go out.
-fn ready(mut proxy: Forward) -> Task<'static, Forward> {
+/// The same, once the request can go out.
+fn ready(mut request: Forward) -> Task<'static, Forward> {
     Task::new(async move {
-        std::future::poll_fn(|cx| proxy.poll_ready(cx)).await;
-        proxy
+        std::future::poll_fn(|cx| request.poll_ready(cx)).await;
+        request
     })
 }
 
@@ -384,9 +390,14 @@ fn a_forwarding_connection_has_no_turn_before_its_request() {
         .connector()
         .on_failure(move |_, error| log.lock().unwrap().push(format!("{:?}", error.error())));
     let connector = HttpConnector::new(routes.clone()).forward_http();
-    let connections = [(); 3].map(|()| proxy(forwarding(&connector, &proxied.clock).run()));
-    assert_eq!(proxied.asked(), (3, 0));
-    let [idle, one, other] = connections;
+    let connections = [(); 4].map(|()| forwarding(&connector, &proxied.clock).run());
+    assert_eq!(proxied.asked(), (4, 0));
+    // However long they were idle, the time of each request is its own.
+    proxied.clock.advance(CONNECT_TIME * 2);
+    let clock = &proxied.clock;
+    let [idle, one, other, brief] = connections;
+    let [one, other] = [one, other].map(|done| asked(done, clock, Duration::MAX));
+    let brief = asked(brief, clock, SECOND);
 
     let turn = ready(one).run().expect("nobody has the turn");
     let mut waiting = ready(other);
@@ -395,32 +406,65 @@ fn a_forwarding_connection_has_no_turn_before_its_request() {
     let mut tunnel = connecting(&routes);
     let mut third = forwarding(&connector, &proxied.clock);
     assert!(tunnel.run().is_none() && third.run().is_none());
-    assert_eq!(proxied.asked(), (3, 0));
-    let get = |proxy: Forward| proxy.authorize(&straumr_http::Method::GET, "http://o.test/");
+    assert_eq!(proxied.asked(), (4, 0));
+    let get = |request: Forward| request.authorize(&straumr_http::Method::GET, "http://o.test/");
     let mut prepared = get(turn).unwrap();
     assert!(prepared.header.is_some());
     prepared.exchange.before_write().unwrap();
     assert!(waiting.run().is_none());
 
-    // The wait is a part of the time for the connection.
-    proxied.clock.advance(CONNECT_TIME);
+    // The wait ends with the time that the client gives the request to connect, or with that of
+    // the connector.
+    let mut brief = ready(brief);
+    assert!(brief.run().is_none());
+    proxied.clock.advance(SECOND);
+    let late = get(brief.run().expect("it waits")).err().unwrap();
+    assert_eq!(late.kind(), ErrorKind::ConnectTimeout);
+    assert!(waiting.run().is_none());
+    proxied.clock.advance(CONNECT_TIME - SECOND);
     let late = get(waiting.run().expect("it waits")).err().unwrap();
     assert_eq!(late.kind(), ErrorKind::ConnectTimeout);
     let timeout = "Timeout { step: Login, limit: Connector, shared_out: false }";
     assert!(matches!(why(tunnel.run()), Error::Timeout { step, .. } if step == ConnectStep::Login));
     let third = third.run().expect("it waits").err().unwrap();
     assert_eq!(third.kind(), ErrorKind::ConnectTimeout);
-    assert_eq!(*told.lock().unwrap(), [timeout; 3]);
+    let told = told.lock().unwrap();
+    assert_eq!(told[0], timeout.replace("Connector", "Caller"));
+    assert_eq!(told[1..], [timeout; 3]);
+    drop(told);
 
-    // Nothing was sent, so the next one goes on at once. It is too late for `idle` only if it
-    // has to wait.
+    // Nothing was sent, so the next one goes on at once. One without any time is too late only
+    // if it has to wait.
     drop(prepared);
-    let turn = ready(idle).run().expect("nobody has the turn");
+    let turn = ready(asked(idle, clock, Duration::ZERO))
+        .run()
+        .expect("nobody has the turn");
     assert!(get(turn).is_ok());
     // A driver that does not ask first is told so.
-    let unasked = proxy(forwarding(&connector, &proxied.clock).run());
+    let done = forwarding(&connector, clock).run();
+    let unasked = asked(done, clock, Duration::MAX);
     let error = get(unasked).err().unwrap();
     assert!(matches!(error.kind(), ErrorKind::Local(_)), "{error:?}");
+}
+
+/// The turn is free by then, and goes to somebody who has the time for it.
+#[test]
+fn a_turn_that_comes_too_late_is_not_taken() {
+    let proxied = Proxied::new(OPEN);
+    proxied.there.open();
+    let connector = HttpConnector::new(proxied.connector()).forward_http();
+    let clock = &proxied.clock;
+    let connections = [(); 3].map(|()| forwarding(&connector, clock).run());
+    let [first, late, next] = connections.map(|done| asked(done, clock, SECOND));
+    let first = ready(first).run().expect("nobody has the turn");
+    let mut late = ready(late);
+    assert!(late.run().is_none());
+    clock.advance(SECOND);
+    drop(first);
+    let get = |request: Forward| request.authorize(&straumr_http::Method::GET, "http://o.test/");
+    let error = get(late.run().expect("it waits")).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::ConnectTimeout);
+    assert!(get(ready(next).run().expect("the turn is lost")).is_ok());
 }
 
 /// The turn that a forwarded request has ends as ever: with a refusal nobody else sends the
@@ -430,11 +474,13 @@ fn a_refusal_reaches_connections_that_wait_with_their_request() {
     let proxied = Proxied::new(OPEN);
     proxied.there.open();
     let connector = HttpConnector::new(proxied.connector()).forward_http();
-    let [one, other] = [(); 2].map(|()| proxy(forwarding(&connector, &proxied.clock).run()));
+    let clock = &proxied.clock;
+    let connections = [(); 2].map(|()| forwarding(&connector, clock).run());
+    let [one, other] = connections.map(|done| asked(done, clock, Duration::MAX));
     let turn = ready(one).run().unwrap();
     let mut waiting = ready(other);
     assert!(waiting.run().is_none());
-    let get = |proxy: Forward| proxy.authorize(&straumr_http::Method::GET, "http://o.test/");
+    let get = |request: Forward| request.authorize(&straumr_http::Method::GET, "http://o.test/");
     let refused = get(turn).unwrap().exchange.response(
         straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED,
         &[b"Basic realm=p"],
