@@ -402,6 +402,47 @@ fn crl_number_extension(number: &[u8]) -> super::Extension {
     }
 }
 
+/// A serial number's magnitude with a key to sort it by. The order is that of the bytes of
+/// the magnitudes, which is the order the lookups search in.
+///
+/// Zeros behind a magnitude never put it after one that it comes before, so where the heads
+/// differ they decide, and where they are equal the whole magnitudes do. Random numbers
+/// nearly always differ in the head, and a sort then has no need to follow the slices.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct SortedSerial<'a> {
+    // The derived order is that of the fields, so this one stays first.
+    /// The first eight octets, big-endian, with zeros behind a shorter magnitude.
+    head: u64,
+    magnitude: &'a [u8],
+}
+
+impl<'a> SortedSerial<'a> {
+    fn new(magnitude: &'a [u8]) -> Self {
+        let head = magnitude.first_chunk().copied().unwrap_or_else(|| {
+            let mut head = [0; 8];
+            head[..magnitude.len()].copy_from_slice(magnitude);
+            head
+        });
+        Self {
+            head: u64::from_be_bytes(head),
+            magnitude,
+        }
+    }
+}
+
+/// Sorts the serial numbers of a list, and refuses one that is there twice.
+///
+/// Such a list is malformed: the two entries can disagree on date and reason, a differential
+/// on a signed object (CA/Browser Forum servercert issue 589; rustls-webpki and x509-limbo
+/// reject it too).
+fn sort_distinct(mut serials: Vec<SortedSerial<'_>>) -> Result<Vec<SortedSerial<'_>>, Error> {
+    serials.sort_unstable();
+    if serials.windows(2).any(|w| w[0] == w[1]) {
+        return Err(Error::Malformed(Fault::CrlDuplicateSerial));
+    }
+    Ok(serials)
+}
+
 /// Encodes a `TBSCertList`, with the inner `signature` algid set to `algid`
 /// (DER bytes - the outer `signatureAlgorithm` must equal this) and, when
 /// `crl_number` is given, a `crlExtensions` block holding the `cRLNumber`.
@@ -415,11 +456,8 @@ fn encode_tbs_cert_list(
 ) -> Result<Vec<u8>, Error> {
     // A serial listed twice makes a CRL no parser here accepts: refused
     // before anything is signed.
-    let mut serials: Vec<&[u8]> = entries.iter().map(|e| e.serial.magnitude()).collect();
-    serials.sort_unstable();
-    if serials.windows(2).any(|w| w[0] == w[1]) {
-        return Err(Error::Malformed(Fault::CrlDuplicateSerial));
-    }
+    let serials = entries.iter().map(|e| e.serial.magnitude());
+    sort_distinct(serials.map(SortedSerial::new).collect())?;
     let mut body = Vec::new();
     // version = v2 (1) - required when extensions or v2 fields are present.
     body.extend_from_slice(&encode_integer(&[1]));
@@ -455,8 +493,8 @@ struct Frame<'a> {
     next_update: Option<Time>,
     /// The contents of `revokedCertificates`, empty if there is none.
     entries: &'a [u8],
-    /// The magnitudes of the serial numbers in the entries, in their order.
-    serials: Vec<&'a [u8]>,
+    /// The serial numbers of the entries, in their order.
+    serials: Vec<SortedSerial<'a>>,
     number: Result<Option<CrlNumber>, Error>,
 }
 
@@ -502,7 +540,7 @@ impl<'a> Frame<'a> {
         while !rest.is_empty() {
             let entry = Entry::read(&mut rest)?;
             has_extensions |= entry.has_extensions;
-            serials.push(entry.magnitude);
+            serials.push(SortedSerial::new(entry.magnitude));
         }
         let extensions = Extensions::read_last_field(ExtensionsField::Crl, seq, 0)?;
         has_extensions |= !extensions.is_empty();
@@ -690,17 +728,10 @@ impl CertificateRevocationList {
             this_update,
             next_update,
             entries,
-            mut serials,
+            serials,
             number,
         } = Frame::read(&der)?;
-        // Compared by magnitude, as the lookups are. A serial listed twice
-        // is malformed: the two entries can disagree on date and reason, a
-        // differential on a signed object (CA/Browser Forum servercert issue
-        // 589; rustls-webpki and x509-limbo reject it too).
-        serials.sort_unstable();
-        if serials.windows(2).any(|w| w[0] == w[1]) {
-            return Err(Error::Malformed(Fault::CrlDuplicateSerial).into());
-        }
+        let serials = sort_distinct(serials)?;
         let listed = Listed {
             issuer,
             this_update,
@@ -708,7 +739,10 @@ impl CertificateRevocationList {
             signed: KeptSignature::of(&der, signed),
             number,
             entries: place(&der, entries),
-            serials: serials.iter().map(|serial| place(&der, serial)).collect(),
+            serials: serials
+                .iter()
+                .map(|serial| place(&der, serial.magnitude))
+                .collect(),
             der,
         };
         Ok(CertificateRevocationList(Arc::new(listed)))

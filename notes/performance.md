@@ -28,8 +28,6 @@ says how they measure), with calibration figures from this host noted:
 |---|---|---|
 | PERF-001 | `tls-bulk`, `chacha20poly1305`, `tls-handshake`, `digest`, `mlkem`, `signature` | what is left needs a real Sandy Bridge; measure with `--build x86-64` elsewhere, see the entry |
 | PERF-182 | `server-connect`, `server-reply` | the blocking server about 8% slower for each new connection, 3% for each reply |
-| PERF-183 | `key-agreement` | portable X25519 takes 25.7 us in most builds and 38.5 in some |
-| PERF-184 | `crl-ingest` | sorting was about 40% of the cycles of reading a list of 5,000 random serial numbers |
 | PERF-185 | `server-reply` | 14.8 KB allocated for each HTTP/2 request on Tokio |
 
 ---
@@ -139,50 +137,6 @@ driver. What that gives back here was not measured.
 Move: measure again, with `server-reply` built without the observer, to see what is left of the 3%, then bisect it.
 
 Bench: COVERED - `brokkr bench --rounds 3 --commit d38be541 --commit REV server-connect --driver blocking,tokio` and the same with `server-reply`, wall and server_cpu_us_per_request. straumr#120 to #124 ask about single costs of the same server.
-
-## PERF-183 - Portable X25519 takes 50% longer in some builds, with the same machine code
-
-*Paths relative to `crates/straumr-crypto/src/`. Measured on the host bygg on 2026-12-28. The cause is inferred.*
-
-`brokkr bench key-agreement --group x25519` runs the portable code, `x25519` and `ladder` in `ec/x25519.rs`. One key
-exchange takes 25.7 us or 38.5, always the same for one binary, and again in a second invocation.
-
-- Slow: 1c6310ff and 3760b6fd, one binary of a changed tree.
-- Fast: d6db4f3a (20ff7597, 9104d7ae), a later binary of the changed tree (f936f925), and both with `--build x86-64`
-  (3685607f, 39b6cd07).
-
-In the slow binary and that of d6db4f3a, `diffie_hellman` (10.6 KB, with the ladder in it), `public_key`,
-`Point::add_niels` and `Fe::invert` are the same instruction for instruction and lie elsewhere: `diffie_hellman` began 16
-bytes into a cache line in the slow one, and 0 or 48 in fast ones. `SafegcdModulus::invert`, which both use, did differ
-between those two, since the tree changed it. But the tree was fast once it was linked again after an edit of a crate above
-straumr-crypto alone. So the position in the binary is the likely cause. No performance counters were read, so what it
-upsets in the CPU is not known, nor whether any CPU but that of bygg has it.
-
-It takes a CPU without AVX-512 IFMA and an unlucky position, which any change anywhere can bring or take away. The portable
-code is what the declared target runs, and X25519 is a part of X25519MLKEM768, the first choice of the public profile. It
-also means that this bench cannot compare two revisions unless the position is looked at too.
-
-Move: read the counters of a slow and a fast binary (`perf stat`), then see whether an alignment of the loop or a ladder
-that is not inlined ends it.
-
-Bench: PARTLY - `brokkr bench key-agreement --group x25519`, kv.us_per_op, shows which kind a binary is. It cannot bring the slow one about.
-
-## PERF-184 - Sorting the serial numbers takes a large part of reading a revocation list
-
-*Paths relative to `crates/straumr-tls/src/`. Seen in a profile on the host bygg on 2026-12-28. The cure is not tried.*
-
-`CertificateRevocationList::from_der` in `x509/crl.rs` sorts the serial numbers, to refuse one that is listed twice and to
-find one later. In a profile of `crl-ingest --size 5k-random` at dc496be6, 5,000 random numbers of 16 octets, the sort and
-the `memcmp` that it calls were about 40% of the cycles. Since 0dd83ef2 the rest is cheaper, so the share should be larger.
-Each comparison follows a slice into the list and calls `memcmp`.
-
-It takes a list of thousands of entries whose numbers are not in order already, as those of a large public CA are not. It is
-paid once for each list that is read, and is no slower than it was in earlier versions.
-
-Move: sort pairs of the first eight octets, as a big-endian number padded with zeros, and the slice. That is the same
-order, and calls `memcmp` only where the numbers are equal. It takes 8 octets more for each entry while the list is read.
-
-Bench: COVERED - `brokkr bench crl-ingest --size 5k-random`, wall, 8.1 s with 0dd83ef2.
 
 ## PERF-185 - Each HTTP/2 request on the Tokio server allocates about 14.8 KB
 

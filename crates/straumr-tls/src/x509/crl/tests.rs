@@ -494,6 +494,140 @@ fn a_received_serial_listed_twice_is_refused() {
     assert!(CertificateRevocationList::from_der(wire_crl(&unique)).is_ok());
 }
 
+/// Magnitudes that agree in their first eight octets, zeros behind a shorter one included,
+/// or differ just before or after them, in no particular order.
+fn serials_alike_in_their_first_octets() -> Vec<Vec<u8>> {
+    let mut serials = alloc::vec![
+        alloc::vec![0],
+        alloc::vec![2],
+        alloc::vec![1, 0xff],
+        alloc::vec![0x7f],
+        alloc::vec![0x80],
+        alloc::vec![0xff],
+        alloc::vec![0xff; 8],
+        alloc::vec![0xff; 9],
+    ];
+    // Each of these begins with the one after it.
+    for len in (1..=20).rev() {
+        let mut serial = alloc::vec![0; len];
+        serial[0] = 1;
+        serials.push(serial);
+    }
+    for len in [7, 8, 9, 16, 20, 300] {
+        for last in [9, 3, 0xff, 4] {
+            let mut serial = alloc::vec![0x5a; len];
+            serial[len - 1] = last;
+            serials.push(serial);
+        }
+    }
+    serials
+}
+
+#[test]
+fn the_sort_key_keeps_the_order_of_the_bytes() {
+    // Without the head the order is the same, and slower to find.
+    for (magnitude, head) in [
+        (&[][..], 0),
+        (&[1, 2, 3], 0x0102_0300_0000_0000),
+        (&[1, 2, 3, 4, 5, 6, 7, 8], 0x0102_0304_0506_0708),
+        (&[1, 2, 3, 4, 5, 6, 7, 8, 9], 0x0102_0304_0506_0708),
+    ] {
+        assert_eq!(SortedSerial::new(magnitude).head, head, "{magnitude:02x?}");
+    }
+    let mut serials = serials_alike_in_their_first_octets();
+    serials.push(Vec::new());
+    for a in &serials {
+        for b in &serials {
+            let (key_a, key_b) = (SortedSerial::new(a), SortedSerial::new(b));
+            assert_eq!(key_a.cmp(&key_b), a.cmp(b), "{a:02x?} {b:02x?}");
+            assert_eq!(key_a == key_b, a == b, "{a:02x?} {b:02x?}");
+        }
+    }
+}
+
+/// Every one is found, none that is only like them is, and each is refused if it is there
+/// twice, in a list that is read as in one that is made.
+#[test]
+fn serials_alike_in_their_first_octets_are_told_apart() {
+    let serials = serials_alike_in_their_first_octets();
+    // With a sign pad where DER has one.
+    let bodies: Vec<Vec<u8>> = serials
+        .iter()
+        .map(|serial| [&[0][..usize::from(serial[0] >= 0x80)], serial].concat())
+        .collect();
+    let mut wire: Vec<&[u8]> = bodies.iter().map(Vec::as_slice).collect();
+    let at = Time::utc(2026, 1, 2, 0, 0, 0);
+    let prepare = |serials: &[&[u8]]| {
+        let mut list = CrlBuilder::new(&issuer_dn(), at, at).unwrap();
+        for serial in serials {
+            list.revoke(SerialNumber::from_magnitude(serial), at, None);
+        }
+        list.prepare(SignatureAlgId::RsaPkcs1(
+            straumr_crypto::hash::HashId::Sha256,
+        ))
+    };
+
+    let read = CertificateRevocationList::from_der(wire_crl(&wire)).unwrap();
+    let made = prepare(&wire).unwrap().finish(&[0]).unwrap();
+    for crl in [read, made] {
+        let entries = crl.entries();
+        let listed = entries.iter().map(|entry| entry.serial.magnitude());
+        assert!(listed.eq(serials.iter().map(Vec::as_slice)));
+        for serial in &serials {
+            assert!(crl.contains_serial(&SerialNumber::from_magnitude(serial)));
+            let longer = [&serial[..], &[0]].concat();
+            let mut other = serial.clone();
+            *other.last_mut().unwrap() ^= 0x20;
+            for near in [&longer[..], &other, &serial[..serial.len() - 1]] {
+                let near = SerialNumber::from_magnitude(near);
+                assert_eq!(
+                    crl.contains_serial(&near),
+                    serials.iter().any(|serial| serial == near.magnitude()),
+                    "{near:?}"
+                );
+            }
+        }
+    }
+
+    for body in &bodies {
+        wire.push(body);
+        let twice = Error::Malformed(Fault::CrlDuplicateSerial);
+        assert_eq!(
+            CertificateRevocationList::from_der(wire_crl(&wire)),
+            Err(CrlError::Invalid(twice)),
+            "{body:02x?}"
+        );
+        assert_eq!(prepare(&wire).err(), Some(twice), "{body:02x?}");
+        wire.pop();
+    }
+}
+
+/// In a list that is read, an extension that is not supported is refused before a number
+/// that is there twice. In one that is made, that number is refused before a `cRLNumber`
+/// that is too wide.
+#[test]
+fn what_is_refused_before_a_serial_listed_twice() {
+    let at = Time::utc(2026, 1, 1, 0, 0, 0);
+    let date = at.to_der_choice(TimeField::Time).unwrap();
+    let entry = encode_sequence(&[encode_integer(&[5]), date].concat());
+    let id = straumr_crypto::oid!(2, 5, 29, 99);
+    let read = |critical| {
+        let list = encode_sequence(&[entry.clone(), entry.clone()].concat());
+        let extension = ext(id, critical, &[0x05, 0x00]);
+        CertificateRevocationList::from_der(crl_der_with_splices(&list, &extension, &[]))
+    };
+    let twice = Error::Malformed(Fault::CrlDuplicateSerial);
+    assert_eq!(read(false), Err(CrlError::Invalid(twice)));
+    assert_eq!(read(true), Err(CrlError::UnsupportedExtension(id.into())));
+
+    let mut list = CrlBuilder::new(&issuer_dn(), at, at).unwrap();
+    list.crl_number(CrlNumber::from_magnitude(&[0x80; 20]))
+        .revoke(SerialNumber::from_magnitude(&[5]), at, None)
+        .revoke(SerialNumber::from_magnitude(&[5]), at, None);
+    let algorithm = SignatureAlgId::RsaPkcs1(straumr_crypto::hash::HashId::Sha256);
+    assert_eq!(list.prepare(algorithm).err(), Some(twice));
+}
+
 #[test]
 fn rejects_unknown_version() {
     // Forge a TBSCertList carrying version=99. RFC 5280 §5.1 only
