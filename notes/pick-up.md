@@ -1,72 +1,56 @@
-# Where the work of 26 and 27 December 2026 stopped, and how to go on
+# Where the work of 26 to 28 December 2026 stopped, and how to go on
 
-Start here. The entries of `notes/` and some tickets were worked in a loop of agents, from 914383c on. Everything that
-was begun has landed on main and nothing is half done in the tree. It stopped because too much of it had not been read by
-somebody who set out to break it, not because the list was empty.
+Start here. The entries of `notes/` and the tickets were worked in a loop of agents in three sessions, from 914383c on.
+Everything that was begun has landed on main and nothing is half done in the tree. 0.0.2 (b827e24) has the work of the first
+two. What came after it is in no release and had not been pushed when this was written.
 
-Beside this page, `swarm-1226/` has:
+What was decided on the way, item by item, with the commits, so that nobody opens it again without a reason:
 
-- `scout-*.md`: the reports on items that are scouted and not begun. A scout reads the code and the entry, says what is
-  still true, what the item touches and what has to be decided. They were written between the commits of those two days, so
-  check a claim before building on it.
-- `rulings.md`: what was decided on the way, item by item, with the commits.
-- `review-TLS-027.md`: a review of f790a1d, 60 rules one by one. Its gaps in the tests are closed.
+- `swarm-1226/rulings.md` for the first session. Beside it, `review-TLS-027.md` is a review of f790a1d, 60 rules one by one.
+- `briefs/swarm-1227/ledger.md` and `briefs/swarm-1228/ledger.md` for the other two. They are gitignored, so only the checkout
+  on bygg has them.
 
-## First: the adversarial review that is missing
+## What nobody else has read
 
-Every commit had the full gate green in the end, on Linux. What most of them did not have is a reader who looked for a wrong
-accept, a lost error or a race and who had not taken part. None of it is in a release yet, so this is the time for it.
-
-Read by an independent second session, from the source alone, with no difference found that was not announced: 189029f
-(TLS-081, the server's reading of an offer) and f790a1d (TLS-027 and TLS-024, the model of a certificate).
-
-Written by codex with nobody beside it, in the order in which I would review them:
-
-| Commit | Items | Why |
-|---|---|---|
-| c276dd9 | HTTP-160 | Small |
-| c6ab1ad, 6f057a6 | SHR-037, TOOL-043 | Tests, a lint |
-
-All others were written by Claude and argued over with codex. The commits that codex wrote and that are not in this table
-have been reviewed, and 60abfb9, the one reader of certificates, CRLs and OCSP responses, with them.
+Nearly all of it was argued over by two models before it landed. Codex wrote these with nobody beside it, and no review of them
+is on record. They are small: c276dd9 (documentation of straumr-http-core), c6ab1ad and 6f057a6 (tests and a lint), which are in
+0.0.2, and 08a0dff (one reservation in straumr-ws, two benches and texts), which is not.
 
 ## What has never run
 
-- Nothing of these commits has run on Windows, macOS or a BSD. No workflow has been started on
-  them: `gh workflow run FILE --ref main` does it, for what has been pushed. The test `system_extra_root_limits` is required there and has run on neither. straumr#26 is the ticket. The changes that lean on
-  it most: 0b308d2, 8260b16, a755975, f6353e0.
-- These benches were left over. The machine is shared, and the lock of brokkr shares it: they wait their turn, and then
-  run undisturbed. Look in `brokkr results` first, since some may have run since. Runs from the host plantasjen do not
-  compare with runs from bygg.
-  - `brokkr bench --rounds 6 --commit a74eea2 --commit a755975` for the shared clock, with each of:
-    `http-callers --protocol h1 --callers 64 --idle 64 --driver blocking`; `server-reply --driver blocking`. Known already:
-    the HTTP/2 server got about 5% slower on Tokio's current-thread runtime and 2 to 3% on the multi-thread one, and
-    `sftp-ops` is level.
+- Windows, macOS and the oldest Rust we promise passed on b827e24, the release. Nothing after that has run there, and clippy
+  alone has seen it for Windows and macOS. `gh workflow run FILE --ref main` does it, for what has been pushed. The changes that
+  lean on it most: 0e7b60a (the wake-up socket of the server, which is another kind on macOS now, and is made by a handler
+  while it waits, over TCP on Windows) and dddfe94 (the poller of the blocking server). No workflow covers a BSD.
+- These benches were left over, and none had run on 28 December. The machine is shared, and the lock of brokkr shares it: they
+  wait their turn, and then run undisturbed. Look in `brokkr results` first, since some may have run since. Runs from the host
+  plantasjen do not compare with runs from bygg.
+  - `brokkr bench --rounds 6 --commit a74eea2 --commit a755975 http-callers --protocol h1 --callers 64 --idle 64 --driver
+    blocking`, for the clock that all crates share.
   - `signature --key ecdsa-p384 --op sign,verify,keygen` and `key-agreement --group p384`, around 2d97ee0.
-  - `signature --key rsa2048 --op verify` and `--op sign`, around 162053d.
+  - `signature --key rsa2048 --op verify`, around 162053d.
   - `ws-messages --transport memory --driver tokio,tokio-split --keepalive off,armed` and `ws-messages --content ping
     --size 8 --driver tokio,tokio-split`, around fe10543.
   - `tls-connect --side client --verifier blocking --abandoned 64 --concurrent 16 --count 2000`, around 344a6fb.
 - Before a release, a fuzz run of what changed: `python3 run_all.py 10` in `devtools/fuzz` and in `devtools/fuzz-ws`, which
-  runs every target that has not passed since its code changed. These matter most:
-  - `client_hello`, and `x509`, `path`, `csr` and `crl` for the model of a certificate, for 48d2e763 (how roots and
-    revocation lists are held) and for 0dd83ef2 (the reader of extensions and dates), with `der`, `ocsp` and `http_date`;
+  runs every target that has not passed since its code changed. All that there were passed for 0.0.2. These matter most:
+  - `x509` and `path` for 48d2e763 (how roots and revocation lists are held), and with `csr`, `crl`, `der`, `ocsp` and
+    `http_date` for 0dd83ef2 (the reader of extensions and dates);
+  - `crl` for b54374c1 too (how the serial numbers are sorted);
   - `http1_server` and `reference_diff` for 0de45465 (the parser's buffer);
-  - `server_connection` for 0de45465 (uploads) and 8258ffcd (joined pieces, turns of the streams, the input buffer), and since
-    the target itself now joins pieces and lets the time of the connection run out;
-  - `form`, which is new and has never had a run: `python3 run_all.py 10 form` in `devtools/fuzz` runs it alone;
-  - `hpack`, `h2_client` and `h2_server` for 47747698 (Huffman strings, the adaptive window) and 8258ffcd (heads of responses);
+  - `form`, which is new and has never had a run;
+  - `server_connection` for 0de45465 (uploads), 8258ffcd (joined pieces, turns of the streams, the input buffer) and 8ee59983
+    (when a connection lets go of its buffers, and the block that HTTP/2 reads into), and since the target itself now
+    joins pieces and lets the time of the connection run out;
+  - `hpack`, `h2_client` and `h2_server` for 47747698 (Huffman strings, the adaptive window) and 8258ffcd (heads of responses),
+    and `h2_server` for 8ee59983 (what the engine frees while it is quiet);
+  - `gzip`, `huffman` and `accept_encoding` for c0c648b3 (the encoder flushes, and small replies are encoded ahead of the head);
   - `http_pump` in `devtools/fuzz-ws` for dc496be6 (the session of a connection that is used again);
   - `tls_stream`, `tls13_client`, `tls13_server`, `tls12_client` and `tls12_server` for e92c9d43 (record buffers) and
     fad2fa89 (the ALPN list of a server goes with its handshake);
-  - `crl` for b54374c1 too (how the serial numbers are sorted);
   - `private_keys` for aa65e6f2 (RSA keys).
 
   `reference/fuzzes.md` says what ran and when, and `AGENTS.md` that agents do not start such runs by themselves.
-- Memcheck has not run since aa65e6f2, which rewrote the constant-time inversion and the private operation of RSA. The partner
-  of that work read the arithmetic and declined to judge leakage and faults, so this is the check that is missing. It needs
-  a release build and Valgrind: `RUSTFLAGS=-Ctarget-cpu=x86-64 brokkr test --release --sweep all -p straumr-crypto memcheck`,
-  as `reference/releasing.md` asks before a release.
 - Nothing has run against OpenSSH 10.7. What a6c69218 says of it is from its source, and it was tested with 10.6p2. On the first
   machine that has 10.7 (`ssh -V`), on Linux, run `brokkr test --debug -p straumr-sftp FILTER` with these filters. Each looks
   for itself at what is installed, and passes on an older version without having shown it:
@@ -79,16 +63,17 @@ have been reviewed, and 60abfb9, the one reader of certificates, CRLs and OCSP r
 
 ## The queue
 
-Not scouted, and picked as the next one worth it: TOOL-046.
+What is left in `bz` waits for something from outside: another machine, a push, a newer brokkr, a release of ureq or a date.
+`bz ls` has it, and each ticket says what it waits for.
 
-The other entries of `notes/` have not been scouted. All were compared with the code when the work stopped. Some can only be
-settled on a Mac, on Windows or on a real Sandy Bridge and say so. CRY-047 and TLS-035 in `todo.md` are there to stay. The open
-`bz` tickets are nearly all questions about performance that nobody has measured. `bz ls` has them.
+Of the entries of `notes/`, these can be worked at once: PERF-186, PERF-187, HTTP-194 and TOOL-046, none of them scouted. Many
+of the others can only be settled on a Mac, on Windows or on a real Sandy Bridge and say so. Compare an entry with the code
+before you build on it.
 
 ## How the loop runs
 
 `orchestrate resolve swarm` prints the procedure, on top of `orchestrate resolve spar`. It begins with questions about the
-roster and about how many agents may run at once. Last time six to ten ran at once on separate files, and these things cost
+roster and about how many agents may run at once. Six to ten at once on separate files worked well, and these things cost
 the most time:
 
 - The footprint of an item names real files. An agent stopped at once when whole folders were reserved for others.

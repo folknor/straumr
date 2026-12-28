@@ -12,10 +12,11 @@
 -- window_ms is the unfairness.
 --
 -- What to vary:
---   --driver    blocking has one lock for the registry of all connections, taken
---               twice for each request, so raise --cores with small replies to
---               see it. tokio is a current-thread runtime, tokio-multi one with a
---               thread for each CPU of --cores.
+--   --driver    blocking has one lock for the registry of all connections, which
+--               a request over HTTP/1.1 takes whenever its connection becomes
+--               idle or busy or begins to read a head, so raise --cores with small
+--               replies to see it. tokio is a current-thread runtime, tokio-multi
+--               one with a thread for each CPU of --cores.
 --   --handler   ready answers at once. wait awaits another thread, which wakes it
 --               --wait-us later: the way out of the server's hands and back. sync
 --               is a sync_route with --places places and a queue for the rest.

@@ -27,6 +27,8 @@ says how they measure), with calibration figures from this host noted:
 | Finding | Benches | First reading |
 |---|---|---|
 | PERF-001 | `tls-bulk`, `chacha20poly1305`, `tls-handshake`, `digest`, `mlkem`, `signature`, `key-agreement` | what is left needs a real Sandy Bridge; measure with `--build x86-64` elsewhere, see the entry |
+| PERF-186 | none yet; `server-idle` needs another state | from reading, not measured |
+| PERF-187 | `server-reply` in the allocations build | the block is from reading, not measured |
 
 ---
 
@@ -116,3 +118,38 @@ Sandy Bridge figures here come from masked runs on a newer host; crossover
 and throughput claims still want a run on the real machine.
 
 Bench: PARTLY - the runs named above; for Keccak `brokkr bench mlkem --op keygen,encapsulate,decapsulate`, `brokkr bench digest --algo sha3-256,shake128` and `brokkr bench signature --key mldsa65`, for the AEAD in records `brokkr bench tls-bulk --suite tls13-chacha20 --build x86-64 --record-bytes 1024,16384`, wall, and for Poly1305 by itself `brokkr bench chacha20poly1305 --part poly1305 --build x86-64 --message 1024,16384`, kv.ns_per_byte (cycles per block are 16 times that, times the clock in GHz), and for the X25519 ladder `brokkr bench key-agreement --group x25519 --mask sandybridge`, kv.us_per_op. Missed: everything that needs a real Sandy Bridge.
+
+## PERF-186 - A connection that a handler has taken over on the blocking web server wakes 10 times a second
+
+*Paths relative to `crates/straumr-server/src/`. From reading, not measured.*
+
+A session of `Reply::takeover` has a thread, and a blocking WebSocket spends most of its life there in a read. That read
+waits for the socket for no longer than `TransportConfig::read_slice` at a time, 100 ms by default (`Stream::call` in
+`web/blocking.rs`, `Taken::complete` in `blocking/taken.rs`). The look is how it hears of a stop of the server while it
+can still say goodbye, since a stop leaves the socket of a session open. So each quiet session wakes 10 times a second.
+On the callback server about that rate cost 139 clock ticks in 10 s for 1000 connections (run 735a32e3), some 14% of one core.
+Sessions of `Reply::session` are parked and do not pay this, nor do connections between requests.
+
+Move: the callback server has the means since 0e7b60ab. A handler there polls its socket beside a `Bell` of the server's,
+whose waker stands in the registry entry of the connection and is rung by a stop (`blocking/rest.rs`, `Slot::wakes`).
+A slice has to stay for a clock that does not keep the system's time, unless the clock rings that bell too, and so has the look every tenth of a
+second at a Unix socket without room, which Linux makes necessary.
+
+Bench: NONE - `server-idle` has parked sessions (`--state session`) and none with a thread. It needs such a state, read by voluntary_switches_per_connection_s and cpu_ticks.
+
+## PERF-187 - Each streamed reply over HTTP/2 allocates a block of 16 KiB, and each request a second upload state
+
+*Paths relative to `crates/straumr-server/src/web/`. From reading, not measured.*
+
+`answer` in `h2/job.rs` asks `Mail::buffer` for a block and makes it 16 KiB long. The block is used again within
+the stream, but the first one of each stream is new and zeroed, however short the reply is. HTTP/1.1 takes its block from
+a spare one of the thread (`SPARE_BLOCK` in `drive.rs`). When that was missing, streamed replies on the blocking server
+took 7 to 9% longer over HTTP/1.1, so there may be as much to gain here.
+
+In the same path, `Conn::request` in `h2.rs` builds each request with `Request::new(head, Vec::new())`, which makes a body and
+an `UploadState` of its own beside the one of `track`. It is a small allocation or two for each request.
+
+Move: take the first block of a stream from the thread and give it back with the end of the stream, whichever thread that is
+on. It must hold nothing of another connection when it is lent.
+
+Bench: COVERED - `brokkr bench server-reply --protocol h2 --reply stream,buffered --driver blocking,tokio --build allocations --requests 64000`, kv.bytes_per_op and window_sizes in record.child, and the same with `--build native` for the wall.
