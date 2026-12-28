@@ -28,7 +28,57 @@ pub fn open_window() {
 
 /// What was allocated since [`open_window`]. The window ends here.
 pub fn close_window() -> Allocated {
-    ALLOCATOR.with(|totals| totals.window())
+    ALLOCATOR.with(Totals::close)
+}
+
+/// The blocks of the window that was closed last, by size.
+pub fn sizes() -> Sizes {
+    let mut found = Vec::with_capacity(SIZES);
+    // It has room for all of them, so nothing is allocated under the lock.
+    ALLOCATOR.with(|totals| found.extend(totals.sizes.iter().filter(|of| of.size > 0).copied()));
+    Sizes(found)
+}
+
+/// Blocks by size, as they were when a window was closed.
+pub struct Sizes(Vec<Size>);
+impl Sizes {
+    /// What the window has made, with those that weigh most first: `SIZE*COUNT`, with commas.
+    /// Size `0` stands for all that there was no place to count apart.
+    pub fn made(&self) -> String {
+        self.list(|of| of.closed.0)
+    }
+    /// The same for how many more are live than when it was opened. A count can be negative.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn live(&self) -> String {
+        self.list(|of| of.closed.1)
+    }
+    fn list(&self, count: impl Fn(&Size) -> i64) -> String {
+        let weight = |of: &Size| signed(of.size).saturating_mul(count(of)).unsigned_abs();
+        let mut listed: Vec<_> = self.0.iter().filter(|of| count(of) != 0).collect();
+        listed.sort_by_key(|of| std::cmp::Reverse((weight(of), of.size)));
+        let listed = listed.iter().take(LISTED).map(|of| {
+            let size = if of.size == OTHERS { 0 } else { of.size };
+            format!("{size}*{}", count(of))
+        });
+        listed.collect::<Vec<_>>().join(",")
+    }
+}
+
+/// Have the system's allocator give back every page that has nothing in it. False if it is
+/// none that can be asked.
+#[cfg(target_os = "linux")]
+pub fn trim() -> bool {
+    #[cfg(target_env = "gnu")]
+    {
+        // SAFETY: that of glibc, which any thread may call at any time.
+        unsafe extern "C" {
+            safe fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        let _gave_any = malloc_trim(0);
+        true
+    }
+    #[cfg(not(target_env = "gnu"))]
+    false
 }
 
 /// What one window allocated, on all threads.
@@ -48,6 +98,35 @@ pub struct Allocated {
     pub retained_bytes: i64,
 }
 
+/// How many sizes there is room for, a power of two, and how many of them are listed.
+const SIZES: usize = 1 << 12;
+const LISTED: usize = 32;
+/// The size of a place that counts all blocks for which there was none.
+const OTHERS: usize = usize::MAX;
+
+/// The blocks of one size.
+#[derive(Clone, Copy)]
+struct Size {
+    /// Zero in a place that is free. No block has it.
+    size: usize,
+    /// Since the window was opened, and how many are live.
+    made: i64,
+    live: i64,
+    /// How many were live when it was opened.
+    start: i64,
+    /// What was made and what is more, when it was closed.
+    closed: (i64, i64),
+}
+impl Size {
+    const NONE: Self = Self {
+        size: 0,
+        made: 0,
+        live: 0,
+        start: 0,
+        closed: (0, 0),
+    };
+}
+
 /// The counts since the process started, and the window's start. One lock holds
 /// them together, so that no reading sees half of an allocation.
 struct Totals {
@@ -59,6 +138,8 @@ struct Totals {
     live: i64,
     peak: i64,
     start: Start,
+    /// Each size is in the first place that was free from where its hash points.
+    sizes: [Size; SIZES],
 }
 
 #[derive(Clone, Copy)]
@@ -83,22 +164,46 @@ impl Totals {
                 bytes: 0,
                 live: 0,
             },
+            sizes: [Size::NONE; SIZES],
         }
     }
 
+    /// The place of a size. The last one is for all that came once the others were taken.
+    fn of(&mut self, size: usize) -> &mut Size {
+        const FEW: usize = 64;
+        let hash = size.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (usize::BITS - SIZES.ilog2());
+        let places = (0..FEW).map(|step| (hash + step) % (SIZES - 1));
+        let place = places
+            .into_iter()
+            .find(|at| matches!(self.sizes[*at].size, known if known == size || known == 0));
+        let (place, size) = place.map_or((SIZES - 1, OTHERS), |place| (place, size));
+        let of = &mut self.sizes[place];
+        of.size = size;
+        of
+    }
+    fn made(&mut self, size: usize) {
+        let of = self.of(size);
+        of.made += 1;
+        of.live += 1;
+    }
+
     fn added(&mut self, size: usize) {
+        self.made(size);
         self.allocations += 1;
         self.bytes += size as u64;
         self.grow(signed(size));
     }
 
     fn resized(&mut self, old: usize, new: usize) {
+        self.of(old).live -= 1;
+        self.made(new);
         self.reallocations += 1;
         self.bytes += new as u64;
         self.grow(signed(new) - signed(old));
     }
 
     fn freed(&mut self, size: usize) {
+        self.of(size).live -= 1;
         self.live -= signed(size);
     }
 
@@ -108,6 +213,9 @@ impl Totals {
     }
 
     fn open(&mut self) {
+        for of in &mut self.sizes {
+            (of.made, of.start) = (0, of.live);
+        }
         self.peak = self.live;
         self.start = Start {
             allocations: self.allocations,
@@ -115,6 +223,13 @@ impl Totals {
             bytes: self.bytes,
             live: self.live,
         };
+    }
+
+    fn close(&mut self) -> Allocated {
+        for of in &mut self.sizes {
+            of.closed = (of.made, of.live - of.start);
+        }
+        self.window()
     }
 
     fn window(&self) -> Allocated {
@@ -145,6 +260,10 @@ struct Counting {
 unsafe impl Sync for Counting {}
 
 impl Counting {
+    #[expect(
+        clippy::large_unopt_stack_frames,
+        reason = "only statics are made with this, at compile time"
+    )]
     const fn new() -> Self {
         Self {
             locked: AtomicBool::new(false),
@@ -212,7 +331,8 @@ mod tests {
     /// An allocator of its own, since the other tests of this binary allocate.
     #[test]
     fn a_window_counts_what_happens_in_it() {
-        let heap = Counting::new();
+        static HEAP: Counting = Counting::new();
+        let heap = &HEAP;
         let layout = |size| Layout::from_size_align(size, 8).unwrap();
         // SAFETY: each block is freed once, with the layout it has by then.
         unsafe {
@@ -248,9 +368,53 @@ mod tests {
         }
     }
 
+    /// Whatever the order, and also those that there is no place for.
+    #[test]
+    fn blocks_are_counted_by_size() {
+        static HEAP: Counting = Counting::new();
+        let list = |totals: &mut Totals| {
+            totals.close();
+            let sizes = Sizes(
+                totals
+                    .sizes
+                    .iter()
+                    .filter(|of| of.size > 0)
+                    .copied()
+                    .collect(),
+            );
+            (sizes.made(), sizes.live())
+        };
+        HEAP.with(|totals| {
+            totals.added(100);
+            totals.open();
+            totals.added(16);
+            totals.added(16);
+            totals.resized(16, 4096);
+            totals.freed(100);
+            assert_eq!(
+                list(totals),
+                ("4096*1,16*2".to_owned(), "4096*1,100*-1,16*1".to_owned())
+            );
+            for size in 1..=2 * SIZES {
+                totals.added(size);
+            }
+            totals.open();
+            for size in 1..=2 * SIZES {
+                totals.added(size);
+                totals.freed(size);
+            }
+            totals.close();
+            let counted: i64 = totals.sizes.iter().map(|of| of.closed.0).sum();
+            assert_eq!(counted, signed(2 * SIZES));
+            assert!(totals.sizes.iter().all(|of| of.closed.1 == 0));
+            assert!(totals.sizes[SIZES - 1].closed.0 >= signed(SIZES));
+        });
+    }
+
     #[test]
     fn threads_are_counted_together() {
-        let heap = Counting::new();
+        static HEAP: Counting = Counting::new();
+        let heap = &HEAP;
         let layout = Layout::from_size_align(16, 8).unwrap();
         std::thread::scope(|scope| {
             for _ in 0..4 {

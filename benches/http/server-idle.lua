@@ -30,15 +30,22 @@
 --       bytes that the instrument keeps for each connection
 --   warm_bytes_per_connection    idle and session: the same some seconds
 --       earlier, after an exchange on each. The threads that made it have ended by
---       then (threads_warm), and knob_idle_buffer_timeout_ms is not over, after which
---       the web servers let go of what an idle connection has in buffers above
---       idle_buffer_bytes. The two were equal in calibration: letting go of a block
---       need not return it to the system. Look at the next two for that
+--       then (threads_warm). What is above bytes_per_connection was given back only
+--       after a time. The web servers let go of what a connection has in buffers
+--       above knob_idle_buffer_bytes as soon as it waits for its next request.
+--       Letting go of a block need not return it to the system
+--   trimmed_bytes_per_connection    the same after the window, once the allocator was
+--       told to give back every page that has nothing in it (malloc_trim, glibc alone).
+--       What bytes_per_connection has above this is free memory that the allocator
+--       keeps, which the process uses again before it asks for more
 --   live_bytes_per_connection, live_warm_bytes_per_connection    with --build
 --       allocations alone: how many more bytes of the heap are in use than before
 --       the connections came, at the same two moments. That is the server's state
 --       and buffers, without stacks and whatever the allocator has beside them,
 --       and what the instrument notes of each connection
+--   live_sizes, live_warm_sizes    the same by size of block, as SIZE*COUNT, those that
+--       weigh most first. One that comes about as often as there are connections is
+--       part of each
 --   threads_*                    of the process, two of them the instrument's.
 --       threads_baseline is without any connection
 --   cpu_ticks                    CPU time over the window, in clock ticks
@@ -111,7 +118,7 @@ end
 
 local REQUIRED = {
     "setup_ms", "window_ms", "teardown_ms", "server", "state", "protocol",
-    "connections", "observation_s", "knob_idle_buffer_timeout_ms",
+    "connections", "observation_s",
     "resident_baseline_kib", "bytes_per_connection", "end_bytes_per_connection",
     "threads_baseline", "threads_start", "threads_end",
     "threads_seen_only_at_start", "threads_seen_only_at_end", "cpu_ticks",
@@ -158,6 +165,7 @@ function bench(params, keys)
     record.child = child
     record.kv = {
         bytes_per_connection = child.bytes_per_connection,
+        trimmed_bytes_per_connection = child.trimmed_bytes_per_connection,
         live_bytes_per_connection = child.live_bytes_per_connection,
         live_warm_bytes_per_connection = child.live_warm_bytes_per_connection,
         threads = child.threads_start,

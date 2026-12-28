@@ -5,10 +5,7 @@ fn a_partial_head_has_its_own_deadline_across_other_replies() {
     let app = App::default();
     let info = ContextInfo::default();
     let threads = Threads::shared();
-    let cfg = Config {
-        idle_buffer_timeout: Duration::MAX,
-        ..Config::default()
-    };
+    let cfg = Config::default();
     let since = Instant::now();
     let mut conn = Conn::new(Start {
         app: &app,
@@ -175,11 +172,7 @@ fn a_block_that_was_no_request_leaves_the_place_as_it_was() {
 fn refused_trailers_leave_the_next_head_its_time() {
     let app = App::default();
     let (info, threads) = (ContextInfo::default(), Threads::shared());
-    let cfg = Config {
-        // The time of the head alone.
-        idle_buffer_timeout: Duration::MAX,
-        ..Config::default()
-    };
+    let cfg = Config::default();
     let since = Instant::now();
     let mut conn = conn(&app, cfg.clone(), &info, &threads, since);
     let mut link = crate::web::drive::memory_link();
@@ -218,11 +211,7 @@ fn refused_trailers_leave_the_next_head_its_time() {
 fn late_trailers_of_a_reset_request_leave_the_next_head_its_time() {
     let app = App::default();
     let (info, threads) = (ContextInfo::default(), Threads::shared());
-    let cfg = Config {
-        // The time of the head alone.
-        idle_buffer_timeout: Duration::MAX,
-        ..Config::default()
-    };
+    let cfg = Config::default();
     let since = Instant::now();
     let mut conn = conn(&app, cfg.clone(), &info, &threads, since);
     let mut link = crate::web::drive::memory_link();
@@ -258,7 +247,6 @@ fn h2_head_budget_includes_idle_time_without_a_separate_idle_timeout() {
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut cfg = Config::default();
     cfg.exchange.head_timeouts.idle = None;
-    cfg.idle_buffer_timeout = Duration::MAX;
     let since = Instant::now();
     let mut conn = conn(&app, cfg.clone(), &info, &threads, since);
     let mut link = crate::web::drive::memory_link();
@@ -310,11 +298,7 @@ fn h2_head_budget_ends_when_the_peer_finishes_sending() {
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let since = Instant::now();
     for eof in [false, true] {
-        let cfg = Config {
-            // The time of the head alone.
-            idle_buffer_timeout: Duration::MAX,
-            ..Config::default()
-        };
+        let cfg = Config::default();
         let mut conn = conn(&app, cfg, &info, &threads, since);
         let mut client = ClientConn::new(crate::h2::conn::Config::default());
         if eof {

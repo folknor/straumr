@@ -85,7 +85,9 @@ pub(crate) mod web {
 
     /// For `TcpOptions`, beside the keepalive that every crate has.
     pub(crate) const DEFAULT_USER_TIMEOUT_FLOOR: Duration = Duration::from_secs(90);
-    pub(crate) const DEFAULT_IDLE_BUFFER_TIMEOUT: Duration = Duration::from_secs(1);
+    /// With more, up to the 4 KiB that the HTTP/1.1 parser begins with, busy connections gained
+    /// nothing that could be measured, and with none those of HTTP/2 lost several percent.
+    pub(crate) const DEFAULT_IDLE_BUFFER_BYTES: usize = 1024;
     pub(crate) const DEFAULT_UPLOAD_TIMEOUT: Duration = Duration::from_secs(30);
     pub(crate) const DEFAULT_UPLOAD_YIELD_EVERY: usize = 128;
     pub(crate) const DEFAULT_SILENCE: Duration = Duration::from_secs(60);
@@ -143,6 +145,9 @@ pub(crate) mod web {
 
     /// The first read of a head, which is all that a connection holds while it waits for one.
     pub(crate) const FIRST_READ: usize = 512;
+    /// The largest buffer for replies that a thread keeps for its next connection. A block of a
+    /// stream with its framing makes a vector grow to a little more than two blocks.
+    pub(crate) const SPARE_BUFFER: usize = 4 * super::BLOCK;
     /// For a look at the input of a stream. Not every stream looks if it may not wait at all.
     pub(crate) const GLANCE: Duration = Duration::from_millis(1);
     /// How many empty pieces are passed over before others get a turn. A stream may

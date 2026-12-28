@@ -86,7 +86,14 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-server**: On systems other than Linux a word to a thread of a blocking server can no longer be lost for want of memory. If that is all that could
   wake the accept loop, it ends with `PollWaitFatal`.
 - **straumr-server**: Small replies over HTTP/2 take 4 to 8% less CPU. The server no longer goes through all streams of a
-  connection for each block that it sends. It keeps its input buffer until the connection has not used it for `idle_buffer_timeout`.
+  connection for each block that it sends.
+- **straumr-server**: An idle connection of the web servers takes up 6 to 10 KB, where it took 46 to 73 KB, and one of the Tokio server no
+  longer takes more than one of the blocking server. A request over HTTP/2 on Tokio allocates less than half of what it did. Replies on
+  connections that are kept alive are a little faster too.
+  **Breaking change**: `web::Config::idle_buffer_timeout` is gone. A buffer above `idle_buffer_bytes` goes as soon as the connection has to wait for its
+  next request, and not a second later. `idle_buffer_bytes` is 1 KiB by default and was zero.
+- **straumr-http-core**: `ServerConn::shrink_idle_above` and `h2::conn::Connection::shrink_idle_above` go by the size of each
+  allocation. The first kept or freed all of them by the input buffer, and the second replaced the list of fields whenever its limit was larger.
 - **straumr-server**: With compression on, a buffered reply of up to 16 KiB is compressed ahead of its head. It has a `content-length` then, also in
   answer to HEAD, goes out in one write over HTTP/1.1 where it took four, and leaves an HTTP/1.0 connection open. If it gets no shorter it is sent
   as it is. Trailers of such a reply are dropped over HTTP/1.1, as they are without compression.

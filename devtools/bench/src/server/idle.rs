@@ -55,15 +55,12 @@ use straumr_server::{
 
 /// Beyond every run, so that no time of the server's own ends a wait.
 const DAY: Duration = Duration::from_secs(24 * 3600);
-/// `idle_buffer_timeout`: long enough for the second round of all connections to
-/// end before the first of them gives its buffers back.
-const RETAIN: Duration = Duration::from_secs(5);
 /// `worker_idle_timeout`, so that no thread of a pool ends inside the window.
 const WORKER_IDLE: Duration = Duration::from_secs(1);
-/// From the last exchange to the warm sample: the threads that made it are gone and
-/// the buffers are not.
+/// From the last exchange to the warm sample: the threads that made it are gone.
 const HELD: Duration = Duration::from_millis(2500);
-/// From there to the window: the buffers go, and then the threads that saw to that.
+/// From there to the window: whatever goes after a time goes, and then the threads that saw to
+/// that.
 const SETTLE: Duration = Duration::from_millis(4500);
 /// For the server to be rid of the first connection, and at most for its thread.
 const RETIRE: Duration = Duration::from_secs(2);
@@ -425,7 +422,6 @@ fn web_config(plan: Plan) -> Config {
     let mut config = Config::default();
     config.exchange.head_timeouts = patient();
     config.transport.write_timeout = DAY;
-    config.idle_buffer_timeout = RETAIN;
     config.http2 = Some(Http2::default().with_prior_knowledge(plan.h2));
     config
 }
@@ -731,7 +727,7 @@ struct Sample {
     progress: Vec<usize>,
     switches: BTreeMap<Task, u64>,
     resident: usize,
-    live: Option<i64>,
+    live: Option<Live>,
     ticks: u64,
 }
 impl Sample {
@@ -765,10 +761,18 @@ impl Sample {
     }
 }
 
-/// How many more bytes of the heap the process has in use than at the baseline, in the
-/// build that counts that. The window of the observation begins a new count.
-fn live() -> Option<i64> {
-    alloc::COUNTING.then(|| alloc::close_window().retained_bytes)
+/// How much more of the heap the process has in use than at the baseline: how many bytes,
+/// and in blocks of which sizes.
+struct Live {
+    bytes: i64,
+    sizes: String,
+}
+/// In the build that counts that. The window of the observation begins a new count.
+fn live() -> Option<Live> {
+    alloc::COUNTING.then(|| Live {
+        bytes: alloc::close_window().retained_bytes,
+        sizes: alloc::sizes().live(),
+    })
 }
 
 /// What is resident above the baseline, for each connection. It can be negative.
@@ -814,10 +818,6 @@ fn observe(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         let took = start.elapsed();
         std::thread::sleep(HELD);
         let warm = (resident_kib()?, live());
-        // The first may have given its buffers back by now.
-        if start.elapsed() >= RETAIN {
-            return Err(format!("a round of exchanges took {took:?}"));
-        }
         Some((warm, switches()?.len(), took))
     } else {
         std::thread::sleep(HELD);
@@ -830,6 +830,8 @@ fn observe(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     std::thread::sleep(observation);
     let window = phases.close_window();
     let after = Sample::after(&shared)?;
+    // What the allocator had kept for itself is gone after that.
+    let trimmed = alloc::trim().then(resident_kib).transpose()?;
 
     for (sample, end) in [(&before, "start"), (&after, "end")] {
         if sample.counts != (inside, 0) {
@@ -896,16 +898,21 @@ fn observe(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.put("protocol", plan.protocol());
     report.put("connections", n);
     report.put("observation_s", seconds);
-    report.put("knob_idle_buffer_timeout_ms", RETAIN.as_millis());
+    report.put(
+        "knob_idle_buffer_bytes",
+        Config::default().idle_buffer_bytes,
+    );
     report.put("resident_baseline_kib", baseline);
     let share = |bytes: i64| Ok::<_, Failure>(bytes / i64::try_from(n).map_err(|e| e.to_string())?);
-    if let Some(live) = before.live {
-        report.put("live_bytes_per_connection", share(live)?);
+    if let Some(live) = &before.live {
+        report.put("live_bytes_per_connection", share(live.bytes)?);
+        report.put("live_sizes", &live.sizes);
     }
     if let Some(((warm, live), threads, took)) = warm {
         report.put("threads_warm", threads);
         if let Some(live) = live {
-            report.put("live_warm_bytes_per_connection", share(live)?);
+            report.put("live_warm_bytes_per_connection", share(live.bytes)?);
+            report.put("live_warm_sizes", live.sizes);
         }
         report.put("round_ms", millis(took));
         report.put("resident_warm_kib", warm);
@@ -918,6 +925,9 @@ fn observe(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         "end_bytes_per_connection",
         each(after.resident, baseline, n)?,
     );
+    if let Some(trimmed) = trimmed {
+        report.put("trimmed_bytes_per_connection", each(trimmed, baseline, n)?);
+    }
     report.put("threads_baseline", threads_baseline);
     report.put("threads_start", before.switches.len());
     report.put("threads_end", after.switches.len());

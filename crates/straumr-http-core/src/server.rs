@@ -13,7 +13,7 @@ use crate::{
     out::OutBody,
     parse::{
         interpret::{RequestInfo, interpret_request},
-        scanner::{HeadKind, HeadScanner, Scan, drop_forbidden_trailers},
+        scanner::{FieldSpan, HeadKind, HeadScanner, Scan, drop_forbidden_trailers},
     },
     preface::is_h2_preface,
     status::{HandOff, ResponseKind, response_kind, write_status_line},
@@ -1247,8 +1247,8 @@ impl ServerConn {
     }
 
     /// Frees the input buffer and the field indexes while the connection is
-    /// idle between requests with nothing buffered, so thousands of idle
-    /// keep-alive connections cost only their struct size. Returns whether
+    /// idle between requests with nothing buffered, so that all it takes up is this
+    /// struct. Returns whether
     /// memory was released; the next input allocates again. Empty lines that
     /// [`poll`](Self::poll) has seen do not stand in the way. Half of one costs
     /// an allocation of one byte.
@@ -1271,9 +1271,9 @@ impl ServerConn {
         self.shrink_idle_above(0)
     }
 
-    /// Release idle storage if the input allocation exceeds `retained_bytes`.
-    /// Buffered requests, and input that has not been polled for, are kept
-    /// regardless of their size.
+    /// The same for each of these allocations with room for more than
+    /// `retained_bytes`. Buffered requests, and input that has not been polled for, are
+    /// kept regardless of their size.
     pub fn shrink_idle_above(&mut self, retained_bytes: usize) -> bool {
         // The start of an empty line is all that polling leaves of an idle
         // connection's input.
@@ -1283,15 +1283,17 @@ impl ServerConn {
         {
             return false;
         }
-        if self.buf.storage_capacity() <= retained_bytes {
-            return false;
+        let mut freed = false;
+        if self.buf.storage_capacity() > retained_bytes {
+            self.buf.unpin();
+            freed = self.buf.shrink();
+            self.buf.pin_at_pos();
         }
-        self.buf.unpin();
-        let freed = self.buf.shrink();
-        self.buf.pin_at_pos();
-        if freed {
-            self.scanner.fields = Vec::new();
-            self.trailers.fields = Vec::new();
+        for fields in [&mut self.scanner.fields, &mut self.trailers.fields] {
+            if fields.capacity() * size_of::<FieldSpan>() > retained_bytes {
+                drop(std::mem::take(fields));
+                freed = true;
+            }
         }
         freed
     }

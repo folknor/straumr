@@ -419,15 +419,16 @@ impl Handshake {
 // One outer timer includes queueing, handshake, exchanges and any upgrade.
 // A connection timeout aborts the operation even while a handler is pending.
 // What is `settled` by then stays so, however late the clock is looked at.
+//
+// The task is the caller's to drop. By value it would be in the future of this twice.
 async fn bounded<T>(
     clock: &Arc<dyn Clock>,
     end: Deadline,
     ends: &Ends,
     settled: impl FnOnce(&T) -> bool,
-    task: impl Future<Output = Result<T, Failed>>,
+    task: Pin<&mut impl Future<Output = Result<T, Failed>>>,
 ) -> Result<T, Unfinished> {
-    let mut task = std::pin::pin!(task);
-    let Some(done) = within(clock, end, task.as_mut()).await else {
+    let Some(done) = within(clock, end, task).await else {
         // The task is dropped after this, and says why to whoever it leaves.
         ends.over.store(true, Ordering::Release);
         return Err(Unfinished::Over);
@@ -511,13 +512,18 @@ impl Inlet {
         stream: &mut (impl AsyncRead + Unpin),
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
-        let mut read = ReadBuf::new(buf);
+        // Other connections have read into the block that HTTP/2 lends, and a stream can look at
+        // whatever is initialized. This part is not, as far as it is told.
+        let len = buf.len();
+        let mut whole = ReadBuf::new(buf);
+        let mut read = whole.take(len);
+        read.initialized_mut().fill(0);
         let polled = std::task::ready!(Pin::new(stream).poll_read(cx, &mut read));
         // Only request input can turn a stream error into a 408. Writes,
         // shutdown and HTTP/2 output never select that response.
         polled.map_err(crate::time::of_stream)?;
         let n = read.filled().len();
-        self.eof |= n == 0 && !buf.is_empty();
+        self.eof |= n == 0 && len > 0;
         Poll::Ready(Ok(n))
     }
     /// Ready once the peer has left. What it sends until then is kept, or
@@ -570,17 +576,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'_, S, O> {
         &mut self,
         b: &mut [u8],
         d: Deadline,
-        shrink_at: Deadline,
         shrink: &mut (dyn FnMut() + Send),
     ) -> io::Result<usize> {
-        let clock = self.cfg.transport.clocks.clock();
-        // Empty lines can stay ready while the connection remains idle.
-        // Check retention before each poll, including the first.
-        if let Some(input) = within(clock, shrink_at, self.input(b, d)).await {
-            return self.settle(input);
-        }
-        shrink();
-        self.read(b, d).await
+        let input = {
+            let mut input = std::pin::pin!(self.input(b, d));
+            match poll_once(input.as_mut()).await {
+                Some(input) => input,
+                None => {
+                    shrink();
+                    input.await
+                }
+            }
+        };
+        self.settle(input)
     }
     async fn read_arrived(&mut self, b: &mut [u8]) -> Option<io::Result<usize>> {
         let read = poll_fn(|cx| self.inlet.poll_read(cx, &mut self.stream, b));
@@ -637,8 +645,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'_, S, O> {
     fn multiplexes(&self) -> bool {
         true
     }
-    async fn multiplex(self, start: h2::Start<'_>) -> Result<(), Failed> {
-        h2::serve(Line::new(self), start).await
+    fn multiplex(self, start: h2::Start<'_>) -> impl Future<Output = Result<(), Failed>> {
+        h2::serve(Line::new(self), start)
     }
     fn ahead(&mut self) -> Option<&mut Ahead> {
         Some(&mut self.inlet.ahead)
@@ -871,13 +879,15 @@ struct Host<'a, O> {
     ended: &'a mut Ending,
     whose: Whose,
 }
-async fn connection<S: AsyncRead + AsyncWrite + Unpin, O: Owner>(
+/// A connection that is to be handed over, if it is.
+type Over<S, O> = Option<(Upgraded<S>, <O as Owner>::Handoff)>;
+fn connection<'a, S: AsyncRead + AsyncWrite + Unpin, O: Owner>(
     stream: S,
-    app: &App,
-    cfg: &Config,
+    app: &'a App,
+    cfg: &'a Config,
     mut info: ContextInfo,
-    host: Host<'_, O>,
-) -> Result<Option<(Upgraded<S>, O::Handoff)>, Failed> {
+    host: Host<'a, O>,
+) -> impl Future<Output = Result<Over<S, O>, Failed>> {
     let wire = Socket {
         stream,
         cfg,
@@ -892,15 +902,18 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin, O: Owner>(
         phase: host.phase,
         ended: host.ended,
     };
-    let served = drive::drive(wire, app, cfg, &mut info, host.whose, host.threads).await?;
-    Ok(served.map(|(wire, leftover, handoff)| {
-        let up = Upgraded {
-            stream: wire.stream,
-            leftover,
-            info,
-        };
-        (up, handoff)
-    }))
+    let (whose, threads) = (host.whose, host.threads);
+    async move {
+        let served = drive::drive(wire, app, cfg, &mut info, whose, threads).await?;
+        Ok(served.map(|(wire, leftover, handoff)| {
+            let up = Upgraded {
+                stream: wire.stream,
+                leftover,
+                info,
+            };
+            (up, handoff)
+        }))
+    }
 }
 /// The clock that everything of a driver goes by: that of its runtime, if there is no other.
 fn own_clock(cfg: &mut Config) -> Arc<dyn Clock> {
@@ -945,29 +958,20 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
         cfg.transport.connection_timeout,
     );
     let ends = Arc::<Ends>::default();
-    let served = bounded(
-        &clock,
-        total,
-        &ends,
-        |_| false,
-        connection(
-            stream,
-            app,
-            &cfg,
-            info,
-            Host {
-                total,
-                place: &place,
-                ends: Arc::clone(&ends),
-                owner: Caller,
-                threads: &threads,
-                phase: &mut phase,
-                ended: &mut ended,
-                whose,
-            },
-        ),
-    )
-    .await;
+    let served = {
+        let host = Host {
+            total,
+            place: &place,
+            ends: Arc::clone(&ends),
+            owner: Caller,
+            threads: &threads,
+            phase: &mut phase,
+            ended: &mut ended,
+            whose,
+        };
+        let task = std::pin::pin!(connection(stream, app, &cfg, info, host));
+        bounded(&clock, total, &ends, |_| false, task).await
+    };
     if let Some(ended) = ended {
         return ended.map(|()| None).map_err(|failed| failed.ended(phase));
     }
@@ -1322,12 +1326,8 @@ impl Server {
                 let (phase, whose) = (&mut running.phase, &running.whose);
                 let ended = &mut running.ended;
                 let total = Deadline::after(start, cfg.transport.connection_timeout);
-                let result = std::panic::AssertUnwindSafe(bounded(
-                    &clock,
-                    total,
-                    &ends,
-                    |ended| *ended == Ended::Cut,
-                    async {
+                let result = std::panic::AssertUnwindSafe(async {
+                    let task = std::pin::pin!(async {
                         let setup = stream.setup(tcp, cfg.transport.write_timeout);
                         setup.map_err(Failed::wire)?;
                         *phase = Phase::Handshake;
@@ -1336,7 +1336,8 @@ impl Server {
                             biased;
                             _ = stop.stopped() => return Ok(Ended::Cut),
                             _ = place.wake.notified() => return Ok(Ended::Cut),
-                            r = accept(stream, handshake) => r?,
+                            // Boxed, since the connection has no more use for it after that.
+                            r = Box::pin(accept(stream, handshake)) => r?,
                         };
                         // The handshake has a budget of its own, which may outlast
                         // the connection's. No request is served then.
@@ -1384,8 +1385,10 @@ impl Server {
                             return Ok(Ended::Cut);
                         }
                         Ok(Ended::Served)
-                    },
-                ))
+                    });
+                    let settled = |ended: &Ended| *ended == Ended::Cut;
+                    bounded(&clock, total, &ends, settled, task).await
+                })
                 // panic: reported, and dropped below.
                 .catch_unwind()
                 .await;

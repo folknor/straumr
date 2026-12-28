@@ -379,7 +379,7 @@ impl Mail {
     }
     /// Hand over the next part, once the connection has taken the last one. An
     /// error means that nobody will.
-    pub async fn publish(&self, part: Part) -> Result<(), Over> {
+    pub fn publish(&self, part: Part) -> impl Future<Output = Result<(), Over>> {
         let mut part = Some(part);
         std::future::poll_fn(move |cx| {
             let waker = waker_of(cx);
@@ -397,7 +397,6 @@ impl Mail {
             self.ring(inner);
             Poll::Ready(Ok(()))
         })
-        .await
     }
     /// Wait for the last published block to pass both flow-control windows
     /// before asking a streamed source for more and starting its silence timer.

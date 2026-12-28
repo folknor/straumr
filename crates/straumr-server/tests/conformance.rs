@@ -625,8 +625,8 @@ impl Row {
             exchange: self.exchange(),
             upload_timeout: self.budgets.or(self.upload).unwrap_or(UNUSED_BUDGET),
             upload_total: self.budgets.or(self.upload).unwrap_or(Duration::MAX),
-            // Buffers go at once, so rows that wait also cover starting over.
-            idle_buffer_timeout: self.budgets.unwrap_or_default(),
+            // Nothing is kept, so rows that wait also cover starting over.
+            idle_buffer_bytes: 0,
             silence: self.budgets.unwrap_or(UNUSED_BUDGET),
             ..web::Config::default()
         }

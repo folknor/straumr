@@ -155,7 +155,6 @@ ALPN list, and a driver of a single connection give an `io::Error` of the kind
 | `web::Concurrency::with_queue` (`timeout`) | set by the caller | Wait for a place under the limit, until one is given to this caller. If none is in time, the answer is 503, and the server reports [`Refused`](#requests-without-room). `connection_timeout` and `drain_timeout` count this wait as well. |
 | `web::Config::silence` | 60 s | Per-read silence limit for async response body sources (including filters). |
 | `web::Config::heartbeat` | 15 s | Interval for automatic SSE heartbeats on quiet async event streams (shortened to half of `silence` if smaller; `Duration::MAX` disables heartbeats). |
-| `web::Config::idle_buffer_timeout` | 1 s | Time to retain connection buffers while idle between keep-alive requests before shrinking them. On HTTP/2 the buffer that input is read into goes as well while requests are open, if the connection has not used it for this long. That can take twice the time. |
 | `web::blocking::Server::worker_idle_timeout` | 10 s | How long to keep an idle worker available for reuse. |
 | `web::runtime::Server::worker_idle_timeout` | 10 s | How long to keep an idle worker for synchronous work. |
 | `web::Threads::new` | 10 s (`Threads::default`, and `Threads::shared` of the process) | The same for work that no server drives. |
@@ -184,7 +183,7 @@ These are the sizes and counts.
 | `Admission::max_pending` | 16 | Accepted connections that wait for a slot. Zero disables the queue. |
 | `ExchangeConfig::limits` | `Limits::new()`; without a limit on the body in `ExchangeConfig::streaming`, used by `web::Config` | One message, see [`straumr-http-core`](#straumr-http-core). |
 | `blocking::Config::collection_limit` | 1 MiB | The body that is collected for a callback. It does not follow `ExchangeConfig::limits`. |
-| `web::Config::idle_buffer_bytes` | 0 B | Buffers above this capacity are released after `idle_buffer_timeout`. |
+| `web::Config::idle_buffer_bytes` | 1 KiB | What each buffer of a connection may keep between two requests. A larger one is released as soon as the connection has to wait for the next. |
 | `web::Config::upload_yield_every` | 128 | Parser events of an upload, or on `blocking::Server` reads that find something, before other tasks get a turn. |
 | `web::Config::http2` | on | HTTP/2, with the limits of `web::Http2`. |
 | `web::blocking::Server::session_output` | 32 MiB | Output that a parked session can leave to the server. |

@@ -985,7 +985,6 @@ impl Wire for Direct<'_> {
         &mut self,
         b: &mut [u8],
         d: Deadline,
-        mut shrink_at: Deadline,
         shrink: &mut (dyn FnMut() + Send),
     ) -> io::Result<usize> {
         loop {
@@ -1001,14 +1000,12 @@ impl Wire for Direct<'_> {
             if let Some(n) = link.io.settle(read)? {
                 return Ok(n);
             }
-            if shrink_at.passed(now) {
-                shrink();
-                shrink_at = Deadline::NEVER;
-            }
+            // There is nothing left to let go of the next time.
+            shrink();
             let link = &self.link;
             let ask = Ask::Input {
                 times: Times {
-                    wake: shrink_at.instant(),
+                    wake: None,
                     end: d.min(link.total()).instant(),
                     look: None,
                 },
@@ -1116,7 +1113,7 @@ impl Wire for Direct<'_> {
     fn multiplexes(&self) -> bool {
         true
     }
-    async fn multiplex(self, start: h2::Start<'_>) -> Result<(), Failed> {
+    fn multiplex(self, start: h2::Start<'_>) -> impl Future<Output = Result<(), Failed>> {
         self.slot().never_waits();
         let line = Line {
             wire: self,
@@ -1125,7 +1122,7 @@ impl Wire for Direct<'_> {
             told: false,
             moved: false,
         };
-        h2::serve(line, start).await
+        h2::serve(line, start)
     }
     fn phase(&mut self, phase: Phase) {
         self.link.io.phase(phase);

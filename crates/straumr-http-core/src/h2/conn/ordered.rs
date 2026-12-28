@@ -3,6 +3,12 @@
 //! behind a long-lived stream.
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
+/// About how much an empty tree of these entries keeps. The standard library makes nodes for
+/// eleven, and leaves the last of them there.
+pub(super) const fn root<T>() -> usize {
+    11 * size_of::<T>()
+}
+
 pub(super) struct Ordered<T> {
     streams: BTreeMap<u32, (u64, T)>,
     positions: BTreeSet<(u64, u32)>,
@@ -44,10 +50,10 @@ impl<T> Ordered<T> {
         Some(at)
     }
 
-    // Reuse the roots between replies. A serial connection empties the
+    // Reuse the roots between replies, if they may stay. A serial connection empties the
     // index every time it drains its output.
-    pub(super) fn shrink_idle(&mut self) {
-        if self.streams.is_empty() {
+    pub(super) fn shrink_idle_above(&mut self, retained_bytes: usize) {
+        if self.streams.is_empty() && root::<(u32, (u64, T))>() > retained_bytes {
             *self = Self::new();
         }
     }

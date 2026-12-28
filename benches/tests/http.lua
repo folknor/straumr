@@ -365,7 +365,7 @@ local function resting(change)
     local values = {
         setup_ms = "9000.5", window_ms = "30000.1", teardown_ms = "20.5",
         server = "blocking", state = "idle", protocol = "h1", connections = "1000",
-        observation_s = "30", knob_idle_buffer_timeout_ms = "5000",
+        observation_s = "30", knob_idle_buffer_bytes = "4096",
         resident_baseline_kib = "7600", round_ms = "30.5",
         warm_bytes_per_connection = "45000", bytes_per_connection = "12000",
         end_bytes_per_connection = "12000", threads_baseline = "4", threads_warm = "4", threads_start = "4",

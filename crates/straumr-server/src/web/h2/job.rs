@@ -31,17 +31,20 @@ use straumr_time::Clock;
 /// `A` is however the app is held where this runs.
 pub(super) struct Job<A> {
     pub app: A,
-    pub req: Request,
+    /// Until it runs.
+    pub req: Option<Request>,
     pub mail: Arc<Mail>,
     pub cfg: Config,
     pub whose: Whose,
 }
 impl<A: Deref<Target = App>> Job<A> {
     /// A panic belongs to the one request. The others on the connection go on.
-    pub async fn run(self) {
-        let (mail, whose) = (Arc::clone(&self.mail), self.whose.clone());
+    ///
+    /// Once. All of it is borrowed, so that the task of a request has room for it once.
+    pub async fn run(&mut self) {
         // panic: reported, and dropped here.
         let done = AssertUnwindSafe(self.work()).catch_unwind().await;
+        let Self { mail, whose, .. } = self;
         let failed = match done {
             Ok(done) => done,
             Err(payload) => {
@@ -66,7 +69,7 @@ impl<A: Deref<Target = App>> Job<A> {
         mail.done();
     }
     /// An error is still to be reported, if there is anything to say.
-    async fn work(self) -> Result<(), Option<Failed>> {
+    async fn work(&mut self) -> Result<(), Option<Failed>> {
         let Self {
             app,
             req,
@@ -74,27 +77,28 @@ impl<A: Deref<Target = App>> Job<A> {
             cfg,
             whose,
         } = self;
+        let app: &App = app;
+        let Some(req) = req.take() else {
+            return Ok(());
+        };
         let method = req.head.view().method();
         let mut reply = app.serve(req, sync::Leave::default()).await;
         // The loss of the client is told by the connection.
         let state = Arc::clone(&mail.state);
         if let Some(trouble) = reply.some_trouble()
-            && learned(trouble.error.as_ref(), &state, &mail)
+            && learned(trouble.error.as_ref(), &state, mail)
         {
             trouble.error = None;
         }
-        drive::tell(&whose, &mut reply);
+        drive::tell(whose, &mut reply);
         reply.answers(&method);
         let mut stage = Stage::default();
         let sent = if mail.is_over() {
             Ok(())
         } else {
             mail.set_phase(Phase::Response);
-            let mut page = Page {
-                mail: &mail,
-                cfg: &cfg,
-            };
-            match answer(&mut page, &app, &whose, &method, &mut reply, &mut stage).await {
+            let mut page = Page { mail, cfg };
+            match answer(&mut page, app, whose, &method, &mut reply, &mut stage).await {
                 // Nobody wants it, and why that is has been said, also to a worker
                 // that writes it. This is asked once: what is told to a worker is
                 // reported, whatever becomes of the stream since.
@@ -129,9 +133,9 @@ struct Page<'a> {
     cfg: &'a Config,
 }
 impl Page<'_> {
-    async fn publish(&self, part: Part) -> Result<(), Failed> {
-        let sent = self.mail.publish(part).await;
-        sent.map_err(|Over| gone().into())
+    fn publish(&self, part: Part) -> impl Future<Output = Result<(), Failed>> {
+        let sent = self.mail.publish(part);
+        async { sent.await.map_err(|Over| gone().into()) }
     }
 }
 /// Never told to anybody: only the connection knows why the stream is over.

@@ -471,7 +471,6 @@ fn guide_server() {
     let web::Config {
         transport: _,
         exchange: _,
-        idle_buffer_timeout,
         idle_buffer_bytes,
         upload_timeout,
         upload_total,
@@ -627,7 +626,6 @@ fn guide_server() {
                     ),
                     field!(web::Config, silence),
                     field!(web::Config, heartbeat.get()),
-                    field!(web::Config, idle_buffer_timeout),
                     field!(web::blocking::Server, worker_idle_timeout),
                     field!(web::runtime::Server, worker_idle_timeout),
                     (

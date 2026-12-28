@@ -1519,9 +1519,9 @@ impl<R: Role> Connection<R> {
     }
 
     /// Lets go of every buffer that holds nothing and has room for more than
-    /// `retained_bytes`, for a connection that is quiet. The decoded field
-    /// section goes if its limit
-    /// ([`max_header_list_size`](Config::try_max_header_list_size)) is over that.
+    /// `retained_bytes`, for a connection that is quiet, and of what an index of its
+    /// streams leaves behind once it is empty. If there is nothing to let go of, this costs
+    /// next to nothing, so call it whenever the connection is about to wait.
     /// The HPACK tables stay: the peer mirrors them.
     pub fn shrink_idle_above(&mut self, retained_bytes: usize) {
         self.apply_consume();
@@ -1538,12 +1538,17 @@ impl<R: Role> Connection<R> {
         if self.slots.capacity() * size_of::<FieldSpan>() > retained_bytes {
             self.slots.shrink_to_fit();
         }
-        let section = self.config.get_max_header_list_size() as usize;
-        if section > retained_bytes {
-            self.list = HeaderList::new(section);
+        self.list.shrink_above(retained_bytes);
+        if self.streams.is_empty()
+            && ordered::root::<(u32, Stream<R::StreamState>)>() > retained_bytes
+        {
+            self.streams = BTreeMap::new();
         }
-        self.recent_resets.shrink_idle();
-        self.closing.shrink_idle();
+        if self.unread_answers.is_empty() && ordered::root::<u64>() > retained_bytes {
+            self.unread_answers = BTreeSet::new();
+        }
+        self.recent_resets.shrink_idle_above(retained_bytes);
+        self.closing.shrink_idle_above(retained_bytes);
         self.decoder.shrink_idle_above(retained_bytes);
         for buffer in [
             &mut self.input,

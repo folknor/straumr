@@ -90,13 +90,12 @@ mod drive {
         web::{App, Config, Reply},
     };
 
-    /// A streamed reply leaves a 16 KiB block behind. Check the live
-    /// allocation while the server is still waiting for the next request.
+    /// A streamed reply goes through a 16 KiB block. Nothing of that is left once the server
+    /// waits for the next request, nor after whatever comes that is none.
     #[cfg(feature = "tokio")]
     #[test]
-    fn empty_lines_do_not_extend_buffer_retention() {
+    fn a_connection_that_waits_has_let_go_of_its_buffers() {
         use futures_lite::future::poll_once;
-        use std::time::Duration;
         use straumr_server::{FinalStatus, Method, web::runtime::serve_connection};
         use straumr_test_support::live_bytes as live;
         use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
@@ -105,62 +104,292 @@ mod drive {
         app.route(Method::GET, "/", BodyLimit(0), |_| async {
             Reply::stream(Response::new(FinalStatus::OK), Some(2), Cursor::new(b"ok"))
         });
-        let mut cfg = Config::default();
-        cfg.exchange.head_timeouts.idle = None;
-        cfg.idle_buffer_timeout = Duration::from_secs(1);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .start_paused(true)
             .build()
             .unwrap();
-        let check = async |readable_at_expiry: bool| {
-            let (mut peer, server) = duplex(4096);
-            let mut serving = std::pin::pin!(serve_connection(
+        let get = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+        for retained in [0, 1024, 1 << 20] {
+            let cfg = || Config {
+                idle_buffer_bytes: retained,
+                ..Config::default()
+            };
+            let serve = |stream| {
+                serve_connection(stream, &app, cfg(), Default::default(), Default::default())
+            };
+            let check = async {
+                // The thread keeps the buffers of this one for the other.
+                let (mut early, server) = duplex(4096);
+                let mut first = std::pin::pin!(serve(server));
+                early.write_all(get).await.unwrap();
+                assert!(poll_once(&mut first).await.is_none());
+
+                let (mut peer, server) = duplex(4096);
+                let mut serving = std::pin::pin!(serve(server));
+                assert!(poll_once(&mut serving).await.is_none());
+                let before = live();
+                peer.write_all(get).await.unwrap();
+                assert!(poll_once(&mut serving).await.is_none());
+                let kept = live().saturating_sub(before);
+                if retained > BLOCK {
+                    assert!(kept > BLOCK, "{kept}");
+                } else {
+                    // The reply is still in the pipe, and each buffer may be as large as allowed.
+                    assert!(kept < 1024 + 3 * retained, "{kept} of {retained}");
+                }
+                // The lone CR must survive that.
+                for bytes in [b"\r\n".as_slice(), b"\r", b"\n"] {
+                    peer.write_all(bytes).await.unwrap();
+                    assert!(poll_once(&mut serving).await.is_none());
+                    assert!(live() <= before + kept + 1024);
+                }
+                peer.write_all(get).await.unwrap();
+                peer.shutdown().await.unwrap();
+                assert!(serving.await.unwrap().is_none());
+                let mut replies = String::new();
+                peer.read_to_string(&mut replies).await.unwrap();
+                assert_eq!(replies.matches("HTTP/1.1 200 OK").count(), 2, "{replies}");
+            };
+            measure(|| rt.block_on(check));
+        }
+    }
+
+    /// A busy connection waits for a moment between any two requests. The buffers of a streamed
+    /// reply are not made again for each of them.
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn a_connection_that_waits_for_a_moment_gets_its_buffers_back() {
+        use futures_lite::future::poll_once;
+        use straumr_server::{FinalStatus, Method, web::runtime::serve_connection};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+        static BODY: [u8; BLOCK] = [b'a'; BLOCK];
+        let mut app = App::default();
+        app.route(Method::GET, "/", BodyLimit(0), |_| async {
+            Reply::stream(Response::new(FinalStatus::OK), None, Cursor::new(&BODY))
+        });
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let run = |requests: usize| {
+            let (mut peer, server) = duplex(2 * BLOCK);
+            let mut got = vec![0; 2 * BLOCK];
+            let work = async {
+                let mut serving = std::pin::pin!(serve_connection(
+                    server,
+                    &app,
+                    Config::default(),
+                    Default::default(),
+                    Default::default()
+                ));
+                for _ in 0..requests {
+                    peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+                        .await
+                        .unwrap();
+                    let mut n = 0;
+                    while !got[..n].ends_with(b"\r\n0\r\n\r\n") {
+                        assert!(poll_once(&mut serving).await.is_none());
+                        if let Some(read) = poll_once(peer.read(&mut got[n..])).await {
+                            n += read.unwrap();
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                    assert!(n > BLOCK);
+                    // It finds that there is nothing more to read.
+                    assert!(poll_once(&mut serving).await.is_none());
+                }
+            };
+            measure(|| rt.block_on(work)).1.at_least(BLOCK)
+        };
+        assert!(run(1) > 0, "no block allocations observed");
+        assert_eq!(run(40), run(10));
+    }
+
+    /// On HTTP/2 as well, also after a client that asks for nothing has said something.
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn an_idle_http2_connection_has_let_go_of_its_buffers() {
+        use futures_lite::future::poll_once;
+        use straumr_http_core::{
+            Authority, OriginForm,
+            h2::conn::{ClientConn, Config as Engine, Probe, RequestMarks, RequestParts, Scheme},
+        };
+        use straumr_server::{FinalStatus, Method, web::Http2, web::runtime::serve_connection};
+        use straumr_test_support::live_bytes as live;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+        let mut app = App::default();
+        app.route(Method::GET, "/", BodyLimit(0), |_| async {
+            Response::new(FinalStatus::OK).body(vec![b'a'; 3 * BLOCK])
+        });
+        let cfg = Config {
+            http2: Some(Http2::default().with_prior_knowledge(true)),
+            idle_buffer_bytes: 0,
+            ..Config::default()
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let check = async {
+            let (mut peer, server) = duplex(8 * BLOCK);
+            let mut serving = Box::pin(serve_connection(
                 server,
                 &app,
-                cfg.clone(),
+                cfg,
                 Default::default(),
-                Default::default()
+                Default::default(),
             ));
-            let get = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
-            // Time before the first request cannot age the reply's buffers.
-            peer.write_all(b"\r\n").await.unwrap();
-            assert!(poll_once(&mut serving).await.is_none());
-            tokio::time::advance(Duration::from_secs(2)).await;
-            peer.write_all(get).await.unwrap();
-            assert!(poll_once(&mut serving).await.is_none());
-            // Half a block leaves room for small allocations in the runtime.
-            let warm = live();
-            for bytes in [b"\r\n".as_slice(), b"\r"] {
-                tokio::time::advance(Duration::from_millis(400)).await;
-                peer.write_all(bytes).await.unwrap();
+            let mut client = ClientConn::new(Engine::default());
+            let mut wire = vec![0; 8 * BLOCK];
+            let mut exchange = async |client: &mut ClientConn| {
+                peer.write_all(client.output()).await.unwrap();
+                client.consume_output(usize::MAX);
                 assert!(poll_once(&mut serving).await.is_none());
-                assert!(live() + 8192 > warm, "freed the block early");
+                let mut all = 0;
+                while let Some(read) = poll_once(peer.read(&mut wire)).await {
+                    let n = read.unwrap();
+                    all += n;
+                    let mut rest = &wire[..n];
+                    while !rest.is_empty() {
+                        rest = &rest[client.feed(rest)..];
+                        while client.poll().unwrap().is_some() {}
+                    }
+                    assert!(poll_once(&mut serving).await.is_none());
+                }
+                all
+            };
+            let get = RequestParts {
+                method: Method::GET,
+                scheme: Scheme::Http,
+                authority: Authority::parse("a").unwrap(),
+                path: OriginForm::parse("/"),
+                fields: &[],
+                marks: RequestMarks::default(),
+            };
+            let mut held = Vec::new();
+            for asks in [true, true, false, false, true] {
+                if asks {
+                    client.send_request(&get, true).unwrap();
+                } else {
+                    assert_eq!(client.ping(), Probe::Queued);
+                }
+                let came = exchange(&mut client).await;
+                assert_eq!(came > 3 * BLOCK, asks, "{came}");
+                // The server hears of the windows that this has opened.
+                exchange(&mut client).await;
+                client.shrink_idle_above(0);
+                held.push(live());
             }
-            tokio::time::advance(Duration::from_millis(400)).await;
-            if readable_at_expiry {
-                // Input wins over a ready timer. Poll between timer ticks
-                // so a new zero-duration sleep would still be pending.
-                tokio::time::advance(Duration::from_micros(500)).await;
-                peer.write_all(b"\n\r").await.unwrap();
+            let (first, rest) = held.split_first().unwrap();
+            for later in rest {
+                assert!(later.abs_diff(*first) < 1024, "{held:?}");
             }
-            assert!(poll_once(&mut serving).await.is_none());
-            assert!(
-                live() + 8192 < warm,
-                "still holding the block after 1.2 s, readable={readable_at_expiry}"
-            );
-
-            // The lone CR must survive shrinking.
-            peer.write_all(b"\n").await.unwrap();
-            peer.write_all(get).await.unwrap();
-            peer.shutdown().await.unwrap();
-            assert!(serving.await.unwrap().is_none());
-            let mut replies = String::new();
-            peer.read_to_string(&mut replies).await.unwrap();
-            assert_eq!(replies.matches("HTTP/1.1 200 OK").count(), 2, "{replies}");
+            // The client and the pipe have buffers too, and stay. This is the server's part, and
+            // most of it are the futures.
+            let before = live();
+            drop(serving);
+            let part = before - live();
+            assert!(part < BLOCK, "{part}");
+            drop(peer);
         };
-        for readable in [false, true] {
-            measure(|| rt.block_on(check(readable)));
+        measure(|| rt.block_on(check));
+    }
+
+    /// What the futures of a connection and of a request take up. An argument that is stored
+    /// twice, or something rare that every connection has room for, is not seen anywhere else.
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn connections_and_requests_of_the_tokio_server_are_small() {
+        use straumr_http_core::{
+            Authority, OriginForm,
+            h2::conn::{ClientConn, Config as Engine, RequestMarks, RequestParts, Scheme},
+        };
+        use straumr_server::{FinalStatus, Method, web::Http2, web::runtime::Server};
+        use straumr_test_support::live_bytes as live;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        fn get(client: &mut ClientConn) -> Vec<u8> {
+            let get = RequestParts {
+                method: Method::GET,
+                scheme: Scheme::Http,
+                authority: Authority::parse("a").unwrap(),
+                path: OriginForm::parse("/"),
+                fields: &[],
+                marks: RequestMarks::default(),
+            };
+            client.send_request(&get, true).unwrap();
+            let wire = client.output().to_vec();
+            client.consume_output(wire.len());
+            wire
+        }
+        // The heap of the thread after so many requests on each of so many connections.
+        let run = |h2: bool, connections: usize, requests: usize, retained: usize| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            measure(|| {
+                rt.block_on(async {
+                    let mut app = App::default();
+                    app.route(Method::GET, "/", BodyLimit(0), |_| async {
+                        Response::new(FinalStatus::OK).body("ok")
+                    });
+                    let mut server = Server::new(app);
+                    server.config.http2 = Some(Http2::default().with_prior_knowledge(h2));
+                    server.config.idle_buffer_bytes = retained;
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let address = listener.local_addr().unwrap();
+                    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+                    let serving = tokio::spawn(server.tcp(listener, async { drop(stopped.await) }));
+                    let mut peers = Vec::with_capacity(connections);
+                    for _ in 0..connections {
+                        let mut peer = TcpStream::connect(address).await.unwrap();
+                        let mut client = ClientConn::new(Engine::default());
+                        for _ in 0..requests {
+                            let asked = if h2 {
+                                get(&mut client)
+                            } else {
+                                b"GET / HTTP/1.1\r\nHost: a\r\n\r\n".to_vec()
+                            };
+                            peer.write_all(&asked).await.unwrap();
+                            // The content is what comes last.
+                            let (mut buf, mut n) = ([0; 512], 0);
+                            while !buf[..n].ends_with(b"ok") {
+                                let more = peer.read(&mut buf[n..]).await.unwrap();
+                                assert!(more > 0);
+                                n += more;
+                            }
+                        }
+                        peers.push(peer);
+                    }
+                    // They have yet to find that there is nothing more to read.
+                    for _ in 0..8 {
+                        tokio::task::yield_now().await;
+                    }
+                    let idle = live();
+                    drop(peers);
+                    drop(stop);
+                    serving.await.unwrap().unwrap();
+                    idle
+                })
+            })
+        };
+        for (h2, most) in [(false, 8 << 10), (true, 11 << 10)] {
+            let (few, _) = run(h2, 1, 2, 0);
+            let (many, _) = run(h2, 65, 2, 0);
+            let each = (many - few) / 64;
+            assert!(each <= most, "{each} bytes for each connection, {h2}");
+            // The buffers stay here, so what is left is the futures.
+            let (_, few) = run(h2, 1, 10, 1 << 20);
+            let (_, many) = run(h2, 1, 40, 1 << 20);
+            let more = |bytes| many.at_least(bytes) - few.at_least(bytes);
+            assert_eq!(more(4096), 0, "{h2}: {few:?}, {many:?}");
+            assert!(more(2048) <= 30, "{h2}: {few:?}, {many:?}");
         }
     }
 
@@ -199,6 +428,8 @@ mod drive {
             assert!(out.len() > n * BLOCK);
             m
         };
+        // The thread keeps the buffers of the first one for the others.
+        run(1);
         let (few, many) = (run(10), run(40));
         assert!(few.at_least(BLOCK) > 0, "no block allocations observed");
         // The output collected here has to double twice more.

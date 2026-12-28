@@ -680,90 +680,63 @@ fn the_urgent_go_first_and_equals_take_turns() {
     assert_eq!(served(&mut conn), [11, 11, 1, 3, 1, 3]);
 }
 
-/// Nor does one whose requests wait for something, once it has said nothing for a while.
+/// Whatever a connection waits for, and whatever it has said before.
 #[test]
-fn the_input_buffer_does_not_wait_for_a_handler() {
+fn a_connection_that_waits_has_no_block_for_input() {
     let mut app = App::default();
     app.route(Method::GET, "/", BodyLimit(0), |_| async {
         let pieces = futures_lite::stream::pending::<io::Result<&[u8]>>();
         crate::web::Reply::chunks(Response::new(FinalStatus::OK), None, pieces)
     });
     let (info, threads) = (ContextInfo::default(), Threads::shared());
-    let cfg = clocked();
-    let mut conn = conn(&app, cfg.clone(), &info, &threads, hand::now());
+    let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
     let mut link = Script::open();
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
+    let hello = said(&mut client);
     client.send_request(&parts(Method::GET), true).unwrap();
-    let first = said(&mut client);
-    for (input, held) in [
-        (&first[..], BLOCK),
-        (&PING, BLOCK),
-        (&[], 0),
-        // It may be woken for something else.
-        (&[], 0),
-        (&PING, BLOCK),
-        (&[], 0),
-    ] {
+    let get = said(&mut client);
+    let mut shared = None;
+    for input in [&hello[..], &PING, &get, &PING, &[]] {
         if !input.is_empty() {
             link.give(input);
         }
         assert!(run(&mut conn, &mut link).is_pending());
-        assert_eq!(conn.input.block.capacity(), held);
-        let now = later(cfg.idle_buffer_timeout);
-        assert_eq!(conn.spare.passed(now), held > 0);
+        assert_eq!(conn.input.block.capacity(), 0);
+        // The next connection of the thread gets the same, and nothing of this one with it.
+        let block = READ_INTO.take();
+        assert_eq!(block, [0; BLOCK]);
+        assert_eq!(block.as_ptr(), *shared.get_or_insert(block.as_ptr()));
+        READ_INTO.set(block);
     }
     assert_eq!(conn.streams.len(), 1);
-
-    // It is part of how long the connection waits. Replies alone keep no buffer for input.
-    link.give(PING);
-    assert!(run(&mut conn, &mut link).is_pending());
-    for held in [true, false] {
-        let block = conn.streams.get_mut(&1).unwrap();
-        (block.block, block.at) = (vec![1; 5], 0);
-        assert!(
-            conn.fill()
-                && conn
-                    .write(&mut link, &mut Context::from_waker(Waker::noop()))
-                    .unwrap()
-        );
-        let Turn::Wait(end) = conn.settle(&mut link) else {
-            panic!("a request is open");
-        };
-        assert_eq!(conn.input.block.capacity() > 0, held);
-        assert_eq!(end.passed(later(cfg.idle_buffer_timeout)), held);
-    }
     // There is nothing more to read behind the end of it.
     link.give([]);
     assert!(run(&mut conn, &mut link).is_pending());
     assert_eq!(conn.input.block.capacity(), 0);
 }
 
-/// A connection that asks for nothing holds no buffer, whatever else it says.
+/// What the engine has no room for stays with its connection, and is not wiped or lent.
 #[test]
-fn the_input_buffer_goes_with_the_others() {
-    let mut app = App::default();
-    app.route(Method::GET, "/", BodyLimit(0), |_| async {
-        Response::new(FinalStatus::OK)
-    });
-    let (info, threads) = (ContextInfo::default(), Threads::shared());
-    let cfg = clocked();
-    let mut conn = conn(&app, cfg.clone(), &info, &threads, hand::now());
-    let mut link = Script::open();
-    let mut client = ClientConn::new(crate::h2::conn::Config::default());
-    let held = |conn: &Conn<'_>| conn.input.block.capacity();
-    link.give(said(&mut client));
-    assert!(run(&mut conn, &mut link).is_pending());
-    assert_eq!(held(&conn), 0, "nothing was asked yet");
-    client.send_request(&parts(Method::GET), true).unwrap();
-    link.give(said(&mut client));
-    assert!(run(&mut conn, &mut link).is_pending());
-    assert_eq!(held(&conn), BLOCK, "the next request may be near");
-    later(cfg.idle_buffer_timeout);
-    for ping in [false, true] {
-        if ping {
-            link.give(PING);
-        }
-        assert!(run(&mut conn, &mut link).is_pending());
-        assert_eq!(held(&conn), 0, "{ping}");
+fn input_that_is_left_keeps_its_block() {
+    let mut input = Input::default();
+    input.room()[..3].copy_from_slice(b"abc");
+    input.came(3);
+    input.take(1);
+    input.release();
+    assert_eq!(input.rest(), b"bc");
+    let mut other = Input::default();
+    other.room()[0] = b'x';
+    other.came(1);
+    assert_eq!(input.rest(), b"bc");
+    for input in [&mut input, &mut other] {
+        input.take(input.rest().len());
+        input.release();
+        assert_eq!(input.block.capacity(), 0);
     }
+    assert_eq!(READ_INTO.take(), [0; BLOCK]);
+    // What another driver has read is as long as it is.
+    let mut leftover = Input::from(b"abc".to_vec());
+    leftover.take(3);
+    leftover.release();
+    assert_eq!(READ_INTO.take().capacity(), 0);
 }

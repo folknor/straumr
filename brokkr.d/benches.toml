@@ -78,6 +78,8 @@
 #   window_allocated_bytes   bytes asked for; a new size counts in full
 #   window_peak_bytes        the most live at once, above the window's start
 #   window_retained_bytes    live at the end less at the start, maybe negative
+#   window_sizes             the new blocks by size, as SIZE*COUNT, those that weigh
+#                            most first. One that got another size is in there again
 # The wall of such a run says nothing. `build` is part of what runs pair on, so
 # they pair only with each other. The counts hardly depend on how much work the
 # window has once it is divided out, so give a small --count and one iteration.

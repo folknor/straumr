@@ -319,6 +319,23 @@ impl HeaderList {
         self.lost = Lost::NOTHING;
     }
 
+    /// Empties the list, and lets go of each allocation with room for more than
+    /// `retained_bytes`.
+    pub(crate) fn shrink_above(&mut self, retained_bytes: usize) {
+        self.clear();
+        if self.bytes.capacity() > retained_bytes {
+            self.bytes = Vec::new();
+        }
+        if self.fields.capacity() * size_of::<Stored>() > retained_bytes {
+            self.fields = Vec::new();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allocations(&self) -> [usize; 2] {
+        [self.bytes.capacity(), self.fields.capacity()]
+    }
+
     /// The number of fields stored.
     #[must_use]
     pub fn len(&self) -> usize {

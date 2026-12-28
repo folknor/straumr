@@ -25,6 +25,7 @@ use futures_lite::future::{block_on, or, poll_fn};
 use futures_lite::{AsyncReadExt, FutureExt as _, io::Cursor};
 use std::{
     any::Any,
+    cell::Cell,
     convert::Infallible,
     future::Future,
     io,
@@ -97,16 +98,12 @@ pub struct Config {
     /// for the TCP user timeout. `TransportConfig::default()` has neither.
     pub transport: crate::TransportConfig,
     pub exchange: crate::ExchangeConfig,
-    /// Time to retain buffers while idle, measured from the end of the last
-    /// exchange. Empty lines and a lone CR leave this deadline unchanged.
-    /// The blocking [`serve_connection`] releases buffers before waiting.
+    /// What each buffer of a connection may keep while that waits for its next request. A
+    /// larger one is let go of as soon as there is nothing more to read, and made anew for that
+    /// request. That costs a busy connection little. The default is 1 KiB, so the heads of small
+    /// replies need no new buffer. Zero keeps nothing.
     ///
-    /// On HTTP/2 the buffer that input is read into goes as well while requests are open, if
-    /// the connection has not used it for this long. That can take twice the time.
-    pub idle_buffer_timeout: Duration,
-    /// Release each response buffer above this capacity. When the input
-    /// buffer exceeds it, release its storage and field index too, keeping
-    /// only a pending CR. Defaults to zero.
+    /// It does not count the state of a connection, nor what is there of the next request.
     pub idle_buffer_bytes: usize,
     /// Time waiting for each [`crate::BLOCK`] bytes of decoded upload progress.
     /// It runs from a read
@@ -145,8 +142,7 @@ impl Default for Config {
                 ..crate::TransportConfig::default()
             },
             exchange: crate::ExchangeConfig::streaming(),
-            idle_buffer_timeout: tuning::DEFAULT_IDLE_BUFFER_TIMEOUT,
-            idle_buffer_bytes: 0,
+            idle_buffer_bytes: tuning::DEFAULT_IDLE_BUFFER_BYTES,
             upload_timeout: tuning::DEFAULT_UPLOAD_TIMEOUT,
             upload_total: Duration::MAX,
             upload_yield_every: const { NonZeroUsize::new(tuning::DEFAULT_UPLOAD_YIELD_EVERY).unwrap() },
@@ -230,14 +226,12 @@ pub(crate) trait Wire: Runs + Sized {
     async fn read(&mut self, b: &mut [u8], deadline: Deadline) -> io::Result<usize>;
     /// Read the first bytes of a head, between requests or before the first.
     /// The wait may be long, so a driver can let go of its thread meanwhile.
-    /// Timed drivers call `shrink` if still waiting at `shrink_at`, or
-    /// before parking if it has passed. Before the first request there is
-    /// no previous exchange and hence no timer for its buffers.
+    /// A driver calls `shrink` once it knows that it has to wait, or before it
+    /// reads if it cannot tell.
     async fn idle_read(
         &mut self,
         b: &mut [u8],
         deadline: Deadline,
-        _shrink_at: Deadline,
         shrink: &mut (dyn FnMut() + Send),
     ) -> io::Result<usize> {
         shrink();
@@ -696,7 +690,6 @@ impl Wire for &mut Memory<'_> {
         &mut self,
         b: &mut [u8],
         deadline: Deadline,
-        _shrink_at: Deadline,
         _shrink: &mut (dyn FnMut() + Send),
     ) -> io::Result<usize> {
         // In-memory input is immediately available or already at EOF, so
@@ -1381,7 +1374,56 @@ struct Out {
     block: Vec<u8>,
 }
 
+thread_local! {
+    /// The two buffers of [`Out`] that were let go of last on this thread, empty. A busy
+    /// connection waits for a moment between any two requests, and would make them anew each time.
+    static SPARE_WIRE: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+    static SPARE_BLOCK: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
+type Spare = thread::LocalKey<Cell<Vec<u8>>>;
+/// Have the spare one instead, if that is larger. There is none on a thread that ends.
+fn stock(own: &mut Vec<u8>, spare: &'static Spare) {
+    let other = spare.try_with(Cell::take).unwrap_or_default();
+    if other.capacity() > own.capacity() {
+        put(std::mem::replace(own, other), spare);
+    } else {
+        put(other, spare);
+    }
+}
+/// Let go of a buffer if it is larger than that.
+fn give_up(own: &mut Vec<u8>, spare: &'static Spare, retained: usize) {
+    if own.capacity() > retained {
+        put(std::mem::take(own), spare);
+    }
+}
+/// Whatever reads into it later finds zeros and nothing of this connection. The larger one stays.
+fn put(mut buffer: Vec<u8>, spare: &'static Spare) {
+    buffer.clear();
+    if (1..=tuning::SPARE_BUFFER).contains(&buffer.capacity()) {
+        let _ending = spare.try_with(|shared| {
+            let other = shared.take();
+            shared.set(if other.capacity() > buffer.capacity() {
+                other
+            } else {
+                buffer
+            });
+        });
+    }
+}
+impl Out {
+    fn shrink_above(&mut self, retained: usize) {
+        give_up(&mut self.wire, &SPARE_WIRE, retained);
+        give_up(&mut self.block, &SPARE_BLOCK, retained);
+    }
+}
+impl Drop for Out {
+    fn drop(&mut self) {
+        self.shrink_above(0);
+    }
+}
+
 /// What every reply of a connection is sent with.
+#[derive(Clone, Copy)]
 struct Site<'a> {
     app: &'a App,
     cfg: &'a Config,
@@ -1444,6 +1486,7 @@ async fn answer<W: Wire>(
         }
     };
     let clocks = &cfg.transport.clocks;
+    stock(&mut bufs.wire, &SPARE_WIRE);
     let out = &mut bufs.wire;
     let sent = if taken {
         commit(w, c, site, reply, &mut outgoing.stage, out).await
@@ -1498,6 +1541,7 @@ async fn answer<W: Wire>(
                 }
                 Started::Read(source) => {
                     let buf = &mut bufs.block;
+                    stock(buf, &SPARE_BLOCK);
                     buf.resize(BLOCK, 0);
                     // Those of a chunked body have none to wait for with the last block.
                     let mut blocks = Blocks::new(source, &reply.response, false);
@@ -1544,19 +1588,32 @@ fn engine(error: crate::UsageError) -> Failed {
     Failed::internal(io::Error::other(error))
 }
 
-/// Serve a connection. If it is to be handed over it comes back, with what was read behind the
-/// last request.
-pub(crate) async fn drive<W: Wire>(
-    mut w: W,
+/// Say goodbye. That takes a buffer, which a connection is not to have room for all along.
+async fn close(w: &mut impl Wire, goodbye: Goodbye) -> Result<(), Failed> {
+    Box::pin(w.close(goodbye)).await
+}
+
+/// What came of a connection. If it is to be handed over it comes back, with what was read behind
+/// the last request.
+type Served<W> = Result<Option<(W, Vec<u8>, <W as Wire>::Handoff)>, Failed>;
+
+/// Serve a connection.
+///
+/// What a connection takes up while it is idle is mostly this future, so nothing is in it that
+/// only some connections need, or for a while: HTTP/2 comes in the place of HTTP/1.1, and each
+/// request has a box of its own. A future that is made of arguments has room for them twice if it
+/// is that of an `async fn`, and so some functions here return one instead.
+pub(crate) fn drive<W: Wire>(
+    w: W,
     app: &App,
     cfg: &Config,
     info: &mut ContextInfo,
     whose: Whose,
     threads: &Threads,
-) -> Result<Option<(W, Vec<u8>, W::Handoff)>, Failed> {
+) -> impl Future<Output = Served<W>> {
     info.clocks = cfg.transport.clocks.clone();
-    let clock = cfg.transport.clocks.clock();
-    let since = straumr_time::now(clock.as_ref());
+    let info = &*info;
+    let since = cfg.transport.clocks.now();
     let http2 = cfg.http2.filter(|_| w.multiplexes());
     #[cfg(feature = "tls")]
     let (encrypted, chosen) = {
@@ -1566,15 +1623,32 @@ pub(crate) async fn drive<W: Wire>(
     };
     #[cfg(not(feature = "tls"))]
     let (encrypted, chosen) = (false, false);
-    if chosen {
-        let Some(http2) = http2 else {
-            // Whoever made the handshake should not have offered it. No listener here does.
-            let refused = if w.multiplexes() {
-                InvalidSetting::Http2Off
-            } else {
-                InvalidSetting::Http2Unsupported
+    async move {
+        let (w, http2, input) = if chosen {
+            let Some(http2) = http2 else {
+                // Whoever made the handshake should not have offered it. No listener here does.
+                let refused = if w.multiplexes() {
+                    InvalidSetting::Http2Off
+                } else {
+                    InvalidSetting::Http2Unsupported
+                };
+                return Err(refused.into());
             };
-            return Err(refused.into());
+            (w, http2, Vec::new())
+        } else {
+            // A client that agreed on something else has to keep to it. The engine only
+            // looks for a preface where the connection begins.
+            let prior = http2.filter(|http2| http2.prior_knowledge && !encrypted);
+            let site = Site {
+                app,
+                cfg,
+                whose: &whose,
+            };
+            match Box::pin(http1(w, site, info, threads, prior)).await? {
+                Next::Over => return Ok(None),
+                Next::Handoff(w, leftover, handoff) => return Ok(Some((w, leftover, handoff))),
+                Next::Http2(w, http2, input) => (w, http2, input),
+            }
         };
         let start = h2::Start {
             app,
@@ -1583,184 +1657,246 @@ pub(crate) async fn drive<W: Wire>(
             info,
             whose,
             threads,
-            input: Vec::new(),
+            input,
             since,
         };
-        return Box::pin(w.multiplex(start)).await.map(|()| None);
+        Box::pin(w.multiplex(start)).await.map(|()| None)
     }
-    // A client that agreed on something else has to keep to it. The engine only
-    // looks for a preface where the connection begins.
-    let prior = http2.filter(|http2| http2.prior_knowledge && !encrypted);
+}
+
+/// How HTTP/1.1 has ended on a connection.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "there is one for a connection, and it is taken apart at once"
+)]
+enum Next<W: Wire> {
+    Over,
+    /// See [`drive`].
+    Handoff(W, Vec<u8>, W::Handoff),
+    /// The client has begun with HTTP/2, with these bytes.
+    Http2(W, Http2, Vec<u8>),
+}
+
+/// Serve HTTP/1.1, until the client turns out to speak the HTTP/2 that it need not agree on.
+fn http1<W: Wire>(
+    mut w: W,
+    site: Site<'_>,
+    info: &ContextInfo,
+    threads: &Threads,
+    prior: Option<Http2>,
+) -> impl Future<Output = Result<Next<W>, Failed>> {
+    let Site { app, cfg, whose } = site;
+    let clock = cfg.transport.clocks.clock();
     let (mut exchange, mut c) = Exchange::new(cfg.exchange, clock);
     let mut bufs = Out::default();
-    let site = Site {
-        app,
-        cfg,
-        whose: &whose,
-    };
     // The connection has waited for this head since it got its place, which is
     // what counts for making room.
     w.phase(Phase::Head);
-    loop {
-        let head = loop {
-            // What has been read is judged first, whatever became of the
-            // connection since. A stop then ends the next read, or keeps the
-            // request from the handler.
-            match exchange.poll(&mut c).map_err(Failed::internal)? {
-                Head::Call(h) => break Ok(h.to_owned()),
-                Head::Again => continue,
-                Head::Close => {
-                    w.close(Goodbye::default()).await?;
-                    return Ok(None);
-                }
-                Head::Read(d) => {
-                    let cap = exchange.capacity(&c);
-                    // It counts as arrived, so it comes before any wait, and
-                    // before anybody takes the connection for idle.
-                    if hand_over(&mut w, &mut c, cap) {
-                        continue;
+    async move {
+        loop {
+            let head = loop {
+                // What has been read is judged first, whatever became of the
+                // connection since. A stop then ends the next read, or keeps the
+                // request from the handler.
+                match exchange.poll(&mut c).map_err(Failed::internal)? {
+                    Head::Call(h) => break Ok(h.to_owned()),
+                    Head::Again => continue,
+                    Head::Close => {
+                        close(&mut w, Goodbye::default()).await?;
+                        return Ok(Next::Over);
                     }
-                    let result = if c.progress() == Progress::Idle {
-                        // We can park even before the first request. Being idle
-                        // and buffer retention both need the end of a prior
-                        // exchange and work without a separate idle timeout.
-                        // Until then the place is kept for its grace.
-                        let since = exchange.idle_since(&c);
-                        let shrink_at = since.map_or(Deadline::NEVER, |start| {
-                            Deadline::after(start, cfg.idle_buffer_timeout)
-                        });
-                        if since.is_some_and(|since| !w.idle(since)) {
-                            w.close(Goodbye::default()).await?;
-                            return Ok(None);
+                    Head::Read(d) => {
+                        let cap = exchange.capacity(&c);
+                        // It counts as arrived, so it comes before any wait, and
+                        // before anybody takes the connection for idle.
+                        if hand_over(&mut w, &mut c, cap) {
+                            continue;
                         }
-                        let mut first = [0; tuning::FIRST_READ];
-                        let first_len = cap.min(first.len());
-                        let mut shrink = || {
-                            c.shrink_idle_above(cfg.idle_buffer_bytes);
-                            for buffer in [&mut bufs.wire, &mut bufs.block] {
-                                if buffer.capacity() > cfg.idle_buffer_bytes {
-                                    drop(std::mem::take(buffer));
+                        let result = if c.progress() == Progress::Idle {
+                            // We can park even before the first request. Being idle
+                            // needs the end of a prior exchange and works without a
+                            // separate idle timeout. Until then the place is kept
+                            // for its grace.
+                            let since = exchange.idle_since(&c);
+                            if since.is_some_and(|since| !w.idle(since)) {
+                                close(&mut w, Goodbye::default()).await?;
+                                return Ok(Next::Over);
+                            }
+                            let mut first = [0; tuning::FIRST_READ];
+                            let first_len = cap.min(first.len());
+                            let mut shrink = || {
+                                c.shrink_idle_above(cfg.idle_buffer_bytes);
+                                bufs.shrink_above(cfg.idle_buffer_bytes);
+                            };
+                            let n = w.idle_read(&mut first[..first_len], d, &mut shrink).await;
+                            let fed = n.map_err(Failed::wire).and_then(|n| {
+                                if n == 0 {
+                                    c.feed_eof();
+                                } else if c.feed(&first[..n]) != n {
+                                    let full = io::Error::other("HTTP head buffer is full");
+                                    return Err(Failed::internal(full));
                                 }
+                                Ok(())
+                            });
+                            // Empty lines are nothing, and leave it as idle as
+                            // before.
+                            let begun = fed.is_ok() && c.progress() != Progress::Idle;
+                            if since.is_some() && begun {
+                                w.resume();
                             }
+                            fed
+                        } else {
+                            receive(&mut w, &mut c, d, cap).await
                         };
-                        let n = w
-                            .idle_read(&mut first[..first_len], d, shrink_at, &mut shrink)
-                            .await;
-                        let fed = n.map_err(Failed::wire).and_then(|n| {
-                            if n == 0 {
-                                c.feed_eof();
-                            } else if c.feed(&first[..n]) != n {
-                                let full = io::Error::other("HTTP head buffer is full");
-                                return Err(Failed::internal(full));
+                        if let Err(e) = result {
+                            if e.cut_short() {
+                                // TLS peers are owed a close_notify.
+                                close(&mut w, Goodbye::default()).await?;
+                                return Ok(Next::Over);
                             }
-                            Ok(())
-                        });
-                        // Empty lines are nothing, and leave it as idle as
-                        // before.
-                        let begun = fed.is_ok() && c.progress() != Progress::Idle;
-                        if since.is_some() && begun {
-                            w.resume();
+                            if !crate::exchange::phase_timeout(&e.error) {
+                                return Err(e);
+                            }
+                            break Err(HeadFailure::Timeout);
                         }
-                        fed
-                    } else {
-                        receive(&mut w, &mut c, d, cap).await
-                    };
-                    if let Err(e) = result {
-                        if e.cut_short() {
-                            // TLS peers are owed a close_notify.
-                            w.close(Goodbye::default()).await?;
-                            return Ok(None);
-                        }
-                        if !crate::exchange::phase_timeout(&e.error) {
-                            return Err(e);
-                        }
-                        break Err(HeadFailure::Timeout);
                     }
+                    Head::Failed(HeadFailure::Parse(crate::PeerError::Http2Preface))
+                        if let Some(http2) = prior =>
+                    {
+                        let mut input = c.remaining_input().to_vec();
+                        if let Some(ahead) = w.ahead() {
+                            input.extend_from_slice(ahead.rest());
+                            ahead.clear();
+                        }
+                        return Ok(Next::Http2(w, http2, input));
+                    }
+                    Head::Failed(error) => break Err(error),
                 }
-                Head::Failed(HeadFailure::Parse(crate::PeerError::Http2Preface))
-                    if let Some(http2) = prior =>
-                {
-                    let mut input = c.remaining_input().to_vec();
+            };
+            if !w.head(false) {
+                // There is no answer, but what the client sent did fail.
+                if let Err(failure @ HeadFailure::Parse(_)) = head {
+                    whose.failure(Phase::Head, failure.failed());
+                }
+                close(&mut w, Goodbye::default()).await?;
+                return Ok(Next::Over);
+            }
+            // At once: a connection that only waits for a head may have ended
+            // without a failure, and this one does so no more.
+            w.phase(match head {
+                Ok(_) => Phase::Handler,
+                Err(_) => Phase::Response,
+            });
+            let head = match head {
+                Ok(head) => head,
+                Err(failure) => {
+                    if matches!(failure, HeadFailure::Timeout) {
+                        // If the connection's own time is up as well, that alone
+                        // is told.
+                        w.alive()?;
+                    }
+                    whose.failure(Phase::Head, failure.failed());
+                    w.alive()?;
+                    let mut unread = false;
+                    if let Some(response) = cfg.exchange.head_errors.response(&mut c, failure) {
+                        unread = true;
+                        let mut reply = app.decorate(response.into());
+                        let mut outgoing = Outgoing::default();
+                        let sent = answer(
+                            &mut w,
+                            &mut c,
+                            &site,
+                            &mut reply,
+                            unread,
+                            &mut outgoing,
+                            &mut bufs,
+                        );
+                        Box::pin(sent).await?;
+                    }
+                    close(&mut w, Goodbye::unread(unread)).await?;
+                    return Ok(Next::Over);
+                }
+            };
+            w.alive()?;
+            let done = Box::pin(request(w, &mut c, site, head, (info, threads), &mut bufs)).await?;
+            let Done {
+                wire,
+                unread,
+                handoff,
+            } = done;
+            w = wire;
+            // answer retains a handoff only when the wire supports it and the
+            // HTTP engine accepted the switching response.
+            match (c.is_upgraded(), handoff) {
+                (false, None) => {}
+                (true, Some(handoff)) => {
+                    let mut leftover = c.remaining_input().to_vec();
                     if let Some(ahead) = w.ahead() {
-                        input.extend_from_slice(ahead.rest());
+                        leftover.extend_from_slice(ahead.rest());
                         ahead.clear();
                     }
-                    let start = h2::Start {
-                        app,
-                        cfg: cfg.clone(),
-                        http2,
-                        info,
-                        whose,
-                        threads,
-                        input,
-                        since,
-                    };
-                    return Box::pin(w.multiplex(start)).await.map(|()| None);
+                    return Ok(Next::Handoff(w, leftover, handoff));
                 }
-                Head::Failed(error) => break Err(error),
-            }
-        };
-        if !w.head(false) {
-            // There is no answer, but what the client sent did fail.
-            if let Err(failure @ HeadFailure::Parse(_)) = head {
-                whose.failure(Phase::Head, failure.failed());
-            }
-            w.close(Goodbye::default()).await?;
-            return Ok(None);
-        }
-        // At once: a connection that only waits for a head may have ended
-        // without a failure, and this one does so no more.
-        w.phase(match head {
-            Ok(_) => Phase::Handler,
-            Err(_) => Phase::Response,
-        });
-        let head = match head {
-            Ok(head) => head,
-            Err(failure) => {
-                if matches!(failure, HeadFailure::Timeout) {
-                    // If the connection's own time is up as well, that alone
-                    // is told.
-                    w.alive()?;
-                }
-                whose.failure(Phase::Head, failure.failed());
-                w.alive()?;
-                let mut unread = false;
-                if let Some(response) = cfg.exchange.head_errors.response(&mut c, failure) {
-                    unread = true;
-                    let mut reply = app.decorate(response.into());
-                    let mut outgoing = Outgoing::default();
-                    let sent = answer(
-                        &mut w,
-                        &mut c,
-                        &site,
-                        &mut reply,
-                        unread,
-                        &mut outgoing,
-                        &mut bufs,
+                _ => {
+                    return Err(
+                        disagree("a handoff that only one side knows of").at(Phase::Response)
                     );
-                    sent.await?;
                 }
-                w.close(Goodbye::unread(unread)).await?;
-                return Ok(None);
             }
-        };
-        w.alive()?;
-        let mut req = Request::new(head, vec![]);
-        req.route_unknown_expectations = cfg.exchange.route_unknown_expectations;
-        req.info = info.clone();
-        req.threads = Some(threads.clone());
-        let framing = req.head.view().framing();
-        let method = req.head.view().method();
-        let state = Arc::new(UploadState::wire(
-            framing,
-            cfg.budget(cfg.upload_total),
-            clock,
-        ));
-        let whose = Whose {
-            exchange: Some(Arc::clone(&state)),
-            ..whose.clone()
-        };
-        req.whose = Some(whose.clone());
+            // So that a goodbye knows of it as well.
+            let cap = exchange.capacity(&c);
+            hand_over(&mut w, &mut c, cap);
+            // The buffer can be full, of empty lines for one.
+            let begun = w
+                .ahead()
+                .is_some_and(|ahead| c.progress_with(ahead.rest()) == Progress::Head);
+            if let Some(goodbye) = exchange.finish(&c, unread, begun, || {
+                w.phase(Phase::Head);
+                !w.stopping() && !lost(&mut w) && w.head(true)
+            }) {
+                close(&mut w, goodbye).await?;
+                return Ok(Next::Over);
+            }
+        }
+    }
+}
+
+/// What is left of a [`request`].
+struct Done<W: Wire> {
+    wire: W,
+    /// Part of the request was not read.
+    unread: bool,
+    handoff: Option<W::Handoff>,
+}
+
+/// Serve one request, from its head to the last of its reply.
+fn request<W: Wire>(
+    mut w: W,
+    c: &mut ServerConn,
+    site: Site<'_>,
+    head: crate::OwnedRequestHead,
+    (info, threads): (&ContextInfo, &Threads),
+    bufs: &mut Out,
+) -> impl Future<Output = Result<Done<W>, Failed>> {
+    let Site { app, cfg, .. } = site;
+    let clock = cfg.transport.clocks.clock();
+    let mut req = Request::new(head, vec![]);
+    req.route_unknown_expectations = cfg.exchange.route_unknown_expectations;
+    req.info = info.clone();
+    req.threads = Some(threads.clone());
+    let framing = req.head.view().framing();
+    let method = req.head.view().method();
+    let state = Arc::new(UploadState::wire(
+        framing,
+        cfg.budget(cfg.upload_total),
+        clock,
+    ));
+    let whose = Whose {
+        exchange: Some(Arc::clone(&state)),
+        ..site.whose.clone()
+    };
+    req.whose = Some(whose.clone());
+    async move {
         let site = Site {
             whose: &whose,
             ..site
@@ -1776,8 +1912,7 @@ pub(crate) async fn drive<W: Wire>(
             settle.done(reply.is_ok());
             reply?
         } else {
-            let mut exchange =
-                std::pin::pin!(w.exchange(&mut c, app, cfg, req, Arc::clone(&state)));
+            let mut exchange = std::pin::pin!(w.exchange(c, app, cfg, req, Arc::clone(&state)));
             let settle = Settle::new(&state, &whose, cut);
             let done = exchange.as_mut().await;
             settle.done(done.is_ok());
@@ -1789,52 +1924,21 @@ pub(crate) async fn drive<W: Wire>(
         reply.answers(&method);
         // What was dropped behind the request was not read either.
         let unread = !state.finished() || lost(&mut w);
-        Exchange::before_reply(&mut c, unread, w.stopping());
+        Exchange::before_reply(c, unread, w.stopping());
         let mut outgoing = Outgoing::default();
         let settle = Settle::new(&state, &whose, w.cut());
-        let sent = answer(
-            &mut w,
-            &mut c,
-            &site,
-            &mut reply,
-            unread,
-            &mut outgoing,
-            &mut bufs,
-        );
-        let sent = Box::pin(sent).await;
+        let sent = answer(&mut w, c, &site, &mut reply, unread, &mut outgoing, bufs);
+        let sent = sent.await;
         settle.done(true);
         sent.map_err(|failed| whose.break_off(failed))?;
         let handoff = outgoing.handoff.take();
         drop(outgoing);
         drop(reply);
-        // answer retains a handoff only when the wire supports it and the
-        // HTTP engine accepted the switching response.
-        match (c.is_upgraded(), handoff) {
-            (false, None) => {}
-            (true, Some(handoff)) => {
-                let mut leftover = c.remaining_input().to_vec();
-                if let Some(ahead) = w.ahead() {
-                    leftover.extend_from_slice(ahead.rest());
-                    ahead.clear();
-                }
-                return Ok(Some((w, leftover, handoff)));
-            }
-            _ => return Err(disagree("a handoff that only one side knows of").at(Phase::Response)),
-        }
-        // So that a goodbye knows of it as well.
-        let cap = exchange.capacity(&c);
-        hand_over(&mut w, &mut c, cap);
-        // The buffer can be full, of empty lines for one.
-        let begun = w
-            .ahead()
-            .is_some_and(|ahead| c.progress_with(ahead.rest()) == Progress::Head);
-        if let Some(goodbye) = exchange.finish(&c, unread, begun, || {
-            w.phase(Phase::Head);
-            !w.stopping() && !lost(&mut w) && w.head(true)
-        }) {
-            w.close(goodbye).await?;
-            return Ok(None);
-        }
+        Ok(Done {
+            wire: w,
+            unread,
+            handoff,
+        })
     }
 }
 

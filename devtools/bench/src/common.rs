@@ -9,7 +9,8 @@
 //! allocations`) a [`Phases`] also counts what the process allocates in its
 //! window and reports `window_allocations`, `window_reallocations`,
 //! `window_allocated_bytes`, `window_peak_bytes` and `window_retained_bytes`
-//! ([`Allocated`] says what each is). An instrument has nothing to do for it
+//! ([`Allocated`] says what each is), and in `window_sizes` how many blocks of each size
+//! those were (see [`alloc::Sizes`]). An instrument has nothing to do for it
 //! but open and close its window, and no other build counts anything. All
 //! threads count, so a peer that runs in the same process does too, and so does
 //! what the instrument itself allocates between the two calls.
@@ -177,6 +178,7 @@ pub struct Phases<'a> {
     window_len: Option<Duration>,
     /// What the window allocated, in a build that counts.
     allocated: Option<Allocated>,
+    sizes: Option<String>,
 }
 
 impl<'a> Phases<'a> {
@@ -189,6 +191,7 @@ impl<'a> Phases<'a> {
             window: None,
             window_len: None,
             allocated: None,
+            sizes: None,
         }
     }
 
@@ -208,6 +211,7 @@ impl<'a> Phases<'a> {
         let len = opened.elapsed();
         if alloc::COUNTING {
             self.allocated = Some(alloc::close_window());
+            self.sizes = Some(alloc::sizes().made());
         }
         self.markers.mark("WINDOW_END");
         self.markers.mark("TEARDOWN_START");
@@ -232,6 +236,7 @@ impl<'a> Phases<'a> {
             report.put("window_allocated_bytes", allocated.bytes);
             report.put("window_peak_bytes", allocated.peak_bytes);
             report.put("window_retained_bytes", allocated.retained_bytes);
+            report.put("window_sizes", self.sizes.unwrap_or_default());
         }
     }
 }

@@ -412,73 +412,84 @@ impl App {
         self.serve(req, sync::Leave::default())
     }
     /// A call whose synchronous code may run wherever `leave` holds.
-    pub(super) async fn serve(&self, mut req: Request, leave: sync::Leave) -> Reply {
-        let rewritten = self.rewrite(&mut req.head);
-        let head = req.head.view();
-        let refusal = if rewritten.is_err() {
-            Some(Miss::Path)
-        } else {
-            crate::exchange::expectation_refusal(&head, req.route_unknown_expectations)
-                .map(|response| Miss::Answer(Box::new(response)))
-        };
-        // The head goes to the layers.
-        #[cfg(feature = "compression")]
-        let compression = self
-            .compression
-            .as_ref()
-            .map(|options| (super::coding::Preferences::of(&head), options));
-        let upload = Arc::clone(&req.body.state);
-        if refusal.is_none()
-            && self.cors
-            && let Some(reply) = cors::preflight(&head)
-        {
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "an async fn has room for its arguments twice, and a request is large"
+    )]
+    pub(super) fn serve(
+        &self,
+        mut req: Request,
+        leave: sync::Leave,
+    ) -> impl Future<Output = Reply> + Send {
+        async move {
+            let rewritten = self.rewrite(&mut req.head);
+            let head = req.head.view();
+            let refusal = if rewritten.is_err() {
+                Some(Miss::Path)
+            } else {
+                crate::exchange::expectation_refusal(&head, req.route_unknown_expectations)
+                    .map(|response| Miss::Answer(Box::new(response)))
+            };
+            // The head goes to the layers.
+            #[cfg(feature = "compression")]
+            let compression = self
+                .compression
+                .as_ref()
+                .map(|options| (super::coding::Preferences::of(&head), options));
+            let upload = Arc::clone(&req.body.state);
+            if refusal.is_none()
+                && self.cors
+                && let Some(reply) = cors::preflight(&head)
+            {
+                let failure = upload.answer();
+                return match Reply::from(reply).settled(upload, failure) {
+                    Ok(reply) => reply,
+                    Err(task) => task.await,
+                };
+            }
+            let (endpoint, limit, layers) =
+                match refusal.map_or_else(|| self.dispatch(&mut req), Err) {
+                    Ok((endpoint, limit, layers)) => (endpoint, Some(limit), Some(layers)),
+                    Err(miss) => {
+                        // A nested call may still carry the outer route's captures.
+                        req.params = Params::default();
+                        // Logging and request taps also see misses. No layer may
+                        // demand an upload we refused at its head.
+                        req.body.refuse();
+                        (Endpoint::Miss(miss), None, None)
+                    }
+                };
+            let next = Next {
+                layers: Chain::new(self.routes.layers.clone(), layers),
+                endpoint,
+                limit,
+                leave,
+                #[cfg(feature = "tokio")]
+                clock: Arc::clone(req.info.clocks.clock()),
+                offload: sync::Offload {
+                    workers: sync::Workers {
+                        permits: Arc::clone(&self.workers),
+                        threads: req.threads.clone().unwrap_or_else(Threads::shared),
+                    },
+                    whose: req.whose(),
+                    ambient: sync::Ambient::here(),
+                },
+            };
+            let reply = next.run(req).await;
+            // Everything below, and the driver after it, goes by the upload as it is
+            // now, whoever still holds the body.
             let failure = upload.answer();
-            return match Reply::from(reply).settled(upload, failure) {
+            let reply = match reply.settled(upload, failure) {
                 Ok(reply) => reply,
                 Err(task) => task.await,
             };
+            #[cfg(feature = "compression")]
+            let reply = match compression {
+                Some((accepts, options)) => reply.compress_for(accepts, options),
+                None => reply,
+            };
+            self.decorate(reply)
         }
-        let (endpoint, limit, layers) = match refusal.map_or_else(|| self.dispatch(&mut req), Err) {
-            Ok((endpoint, limit, layers)) => (endpoint, Some(limit), Some(layers)),
-            Err(miss) => {
-                // A nested call may still carry the outer route's captures.
-                req.params = Params::default();
-                // Logging and request taps also see misses. No layer may
-                // demand an upload we refused at its head.
-                req.body.refuse();
-                (Endpoint::Miss(miss), None, None)
-            }
-        };
-        let next = Next {
-            layers: Chain::new(self.routes.layers.clone(), layers),
-            endpoint,
-            limit,
-            leave,
-            #[cfg(feature = "tokio")]
-            clock: Arc::clone(req.info.clocks.clock()),
-            offload: sync::Offload {
-                workers: sync::Workers {
-                    permits: Arc::clone(&self.workers),
-                    threads: req.threads.clone().unwrap_or_else(Threads::shared),
-                },
-                whose: req.whose(),
-                ambient: sync::Ambient::here(),
-            },
-        };
-        let reply = next.run(req).await;
-        // Everything below, and the driver after it, goes by the upload as it is
-        // now, whoever still holds the body.
-        let failure = upload.answer();
-        let reply = match reply.settled(upload, failure) {
-            Ok(reply) => reply,
-            Err(task) => task.await,
-        };
-        #[cfg(feature = "compression")]
-        let reply = match compression {
-            Some((accepts, options)) => reply.compress_for(accepts, options),
-            None => reply,
-        };
-        self.decorate(reply)
     }
     pub(super) fn decorate(&self, mut reply: Reply) -> Reply {
         if self.cors {

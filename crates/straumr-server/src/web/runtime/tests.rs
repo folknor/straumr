@@ -742,12 +742,15 @@ async fn an_interruption_is_no_error_to_http2() {
         .unwrap();
 }
 
+/// Whatever is there already is read into the buffers that there are.
 #[tokio::test]
-async fn idle_buffers_expire_even_with_empty_lines_ready() {
+async fn idle_buffers_go_once_a_read_has_to_wait() {
+    use tokio::io::AsyncWriteExt as _;
     let info = ContextInfo::default();
     let place = Held::alone((info.id, info.listener), system());
+    let (mut peer, stream) = tokio::io::duplex(16);
     let mut socket = Socket {
-        stream: tokio::io::join(&b"\r\n"[..], tokio::io::sink()),
+        stream,
         cfg: &Config::default(),
         total: Deadline::NEVER,
         stop: info.stop.stopped(),
@@ -760,21 +763,53 @@ async fn idle_buffers_expire_even_with_empty_lines_ready() {
         phase: &mut Phase::Head,
         ended: &mut None,
     };
-    let mut shrunk = false;
-    let mut buf = [0; 2];
-    let n = socket
-        .idle_read(
-            &mut buf,
-            Deadline::NEVER,
-            Deadline::at(Instant::now()),
-            &mut || {
-                shrunk = true;
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(&buf[..n], b"\r\n");
-    assert!(shrunk);
+    for early in [true, false] {
+        let shrunk = AtomicBool::new(false);
+        let mut buf = [0; 2];
+        if early {
+            peer.write_all(b"\r\n").await.unwrap();
+        }
+        {
+            let mut shrink = || shrunk.store(true, Ordering::Relaxed);
+            let read = socket.idle_read(&mut buf, Deadline::NEVER, &mut shrink);
+            let mut read = std::pin::pin!(read);
+            let done = poll_once(read.as_mut()).await;
+            assert_eq!(done.is_some(), early);
+            assert_eq!(shrunk.load(Ordering::Relaxed), !early);
+            let n = match done {
+                Some(done) => done,
+                None => {
+                    peer.write_all(b"\r\n").await.unwrap();
+                    read.await
+                }
+            };
+            assert_eq!(n.unwrap(), 2);
+        }
+        assert_eq!(&buf, b"\r\n");
+    }
+}
+
+/// The block that input is read into was that of another connection before.
+#[tokio::test]
+async fn a_stream_sees_nothing_of_the_buffer_that_it_is_lent() {
+    struct Nosy;
+    impl AsyncRead for Nosy {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            assert!(buf.initialized().iter().all(|byte| *byte == 0));
+            assert!(buf.initialize_unfilled().iter().all(|byte| *byte == 0));
+            buf.put_slice(b"x");
+            Poll::Ready(Ok(()))
+        }
+    }
+    let mut buf = [7; 32];
+    let mut inlet = Inlet::default();
+    let read = poll_fn(|cx| inlet.poll_read(cx, &mut Nosy, &mut buf)).await;
+    assert_eq!(read.unwrap(), 1);
+    assert_eq!(buf[0], b'x');
 }
 
 #[test]

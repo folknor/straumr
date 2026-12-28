@@ -549,8 +549,6 @@ fn a_stop_waits_only_so_long_for_a_client_that_does_not_answer() {
             let clock = HandClock::new();
             let server = start_with(at, app(), |setup| {
                 setup.config.exchange.head_timeouts.idle = Some(BEYOND);
-                // An idle connection would wait for that as well.
-                setup.config.idle_buffer_timeout = Duration::MAX;
                 setup.config.transport.linger_timeout = MOMENT * linger;
                 setup.config.transport.write_timeout = MOMENT * write;
                 setup.config.transport.clocks.monotonic = Some(clock.handle());

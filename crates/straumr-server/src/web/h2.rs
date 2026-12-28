@@ -24,6 +24,7 @@ use crate::{
 use job::Job;
 use mail::{Bell, Caller, End, Incoming, Mail, Part};
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     future::Future,
     io,
@@ -328,38 +329,49 @@ pub(crate) struct Start<'a> {
 }
 
 /// Serve the connection to its end, which includes the goodbye.
-pub(super) async fn serve<L: Link>(mut link: L, start: Start<'_>) -> Result<(), Failed> {
+///
+/// An `async fn` has room for its arguments twice, and `start` and the [`Conn`] are most of what
+/// an idle connection holds. This has them once.
+pub(super) fn serve<L: Link>(
+    mut link: L,
+    start: Start<'_>,
+) -> impl Future<Output = Result<(), Failed>> {
     let mut conn = Conn::new(start);
     conn.cut = link.wire().cut();
     #[cfg(feature = "tokio")]
     {
         conn.shared = link.shared();
     }
-    let Over {
-        result,
-        close,
-        excused,
-    } = std::future::poll_fn(|cx| conn.poll(&mut link, cx, Conn::turn)).await;
-    let failed = result.is_err();
-    let mut ended = result.or_else(|failed| link.report(failed));
-    if !failed {
-        link.excuse(excused);
-    }
-    if let Some(unread) = close {
-        let goodbye = Goodbye {
-            excused: failed || excused,
-            ..Goodbye::unread(unread)
-        };
-        if let Err(failure) = link.wire().close(goodbye).await {
-            ended = link.report(failure.during(Phase::Linger));
+    async move {
+        let Over {
+            result,
+            close,
+            excused,
+        } = std::future::poll_fn(|cx| conn.poll(&mut link, cx, Conn::turn)).await;
+        let failed = result.is_err();
+        let mut ended = result.or_else(|failed| link.report(failed));
+        if !failed {
+            link.excuse(excused);
         }
+        if let Some(unread) = close {
+            let goodbye = Goodbye {
+                excused: failed || excused,
+                ..Goodbye::unread(unread)
+            };
+            // Its buffer is none that a connection has all along.
+            if let Err(failure) = Box::pin(link.wire().close(goodbye)).await {
+                ended = link.report(failure.during(Phase::Linger));
+            }
+        }
+        // Whatever still runs has no connection any more, but the place of one.
+        let mut left = link.release();
+        conn.input = Input::default();
+        // With its buffers and tables, for as long as that work may take.
+        conn.engine = ServerConn::new(ENGINE);
+        left.phase(Phase::Linger);
+        std::future::poll_fn(|cx| conn.poll(&mut left, cx, Conn::outlive)).await;
+        ended
     }
-    // Whatever still runs has no connection any more, but the place of one.
-    let mut left = link.release();
-    conn.input = Input::default();
-    left.phase(Phase::Linger);
-    std::future::poll_fn(|cx| conn.poll(&mut left, cx, Conn::outlive)).await;
-    ended
 }
 
 /// Whether the connection takes one more request.
@@ -524,10 +536,17 @@ impl Drop for Stream<'_> {
     }
 }
 
-/// What was read, until the engine has taken it. The buffer stays for a while after that, see
-/// [`Conn::keep_spare`].
+thread_local! {
+    /// The block that input is read into. All connections of a thread share it: each has it only
+    /// while it takes in what it has read. One that waits with input that its engine has no
+    /// room for keeps it, and the next makes another.
+    static READ_INTO: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
+
+/// What was read, until the engine has taken it.
 #[derive(Default)]
 struct Input {
+    /// Empty if there is no input and no read under way.
     block: Vec<u8>,
     /// What is left lies between these two.
     at: usize,
@@ -550,22 +569,30 @@ impl Input {
     fn take(&mut self, n: usize) {
         self.at += n;
     }
-    /// For one read, once nothing is left of the last. Say [how much](Self::came) that has given.
+    /// For one read, once nothing is left of the last. Say [how much](Self::came) that has given,
+    /// or [let go](Self::release) of it.
     fn room(&mut self) -> &mut [u8] {
         debug_assert!(self.is_empty());
-        (self.at, self.end) = (0, 0);
-        if self.block.len() < BLOCK {
+        if self.block.len() != BLOCK {
+            // There is none on a thread that ends.
+            self.block = READ_INTO.try_with(Cell::take).unwrap_or_default();
             self.block.resize(BLOCK, 0);
         }
-        &mut self.block[..BLOCK]
+        &mut self.block
     }
     fn came(&mut self, n: usize) {
         self.end = n;
     }
-    /// If there is nothing in it and it is larger than that.
-    fn shrink_above(&mut self, retained: usize) {
-        if self.is_empty() && self.block.capacity() > retained {
-            *self = Self::default();
+    /// Leave the block to the next connection of the thread, if there is nothing in it.
+    fn release(&mut self) {
+        if !self.is_empty() {
+            return;
+        }
+        let Self { mut block, end, .. } = std::mem::take(self);
+        if block.len() == BLOCK {
+            // No stream is to find in it what the client of another one has said.
+            block[..end].fill(0);
+            let _ending = READ_INTO.try_with(|shared| shared.set(block));
         }
     }
 }
@@ -583,7 +610,8 @@ struct Conn<'a> {
     threads: &'a Threads,
     engine: ServerConn,
     bell: Arc<Bell>,
-    streams: BTreeMap<u32, Stream<'a>>,
+    /// Boxed, since a map keeps room for some eleven of what is in it, also when it is empty.
+    streams: BTreeMap<u32, Box<Stream<'a>>>,
     /// The synchronous work of those that were cut and are gone from there.
     left: Vec<Arc<AtomicUsize>>,
     input: Input,
@@ -616,13 +644,6 @@ struct Conn<'a> {
     /// The place was told that a head has begun, since it was last told of a request or that it
     /// is idle.
     resumed: bool,
-    shrunk: bool,
-    /// When to look if input has come since the last look, which is `used`. If not, the buffer for
-    /// it goes although requests are open, which can stay so for ever.
-    spare: Deadline,
-    used: bool,
-    /// Input has come since it went. Until then there is one for each try alone.
-    fed: bool,
     /// How long to wait for a client that has nothing under way to say that it has
     /// read everything.
     farewell: Option<Deadline>,
@@ -699,10 +720,6 @@ impl<'a> Conn<'a> {
             served: false,
             head: None,
             resumed: false,
-            shrunk: false,
-            spare: Deadline::NEVER,
-            used: false,
-            fed: false,
             farewell: None,
             dismissed: false,
             last: None,
@@ -822,6 +839,15 @@ impl<'a> Conn<'a> {
         }
         match self.settle(link) {
             Turn::Wait(_) if moved => Turn::Again,
+            Turn::Wait(end) => {
+                // The next request may be a long time away, and a client that asks for nothing
+                // can still say something, a PING for one. Work that goes on for a cancelled
+                // request needs none of this.
+                if self.engine.open_streams() == 0 && !self.reply_pending() {
+                    self.engine.shrink_idle_above(self.cfg.idle_buffer_bytes);
+                }
+                Turn::Wait(end)
+            }
             turn => turn,
         }
     }
@@ -833,20 +859,17 @@ impl<'a> Conn<'a> {
         }
         match link.poll_read(cx, self.input.room()) {
             Poll::Ready(Ok(0)) => {
-                self.input = Input::default();
+                self.input.release();
                 Found::End
             }
             Poll::Ready(Ok(n)) => {
                 self.input.came(n);
-                (self.used, self.fed) = (true, true);
                 Found::Moved
             }
             Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => Found::Moved,
             Poll::Ready(Err(error)) => Found::Failed(error),
             Poll::Pending => {
-                if !self.fed {
-                    self.input.shrink_above(self.cfg.idle_buffer_bytes);
-                }
+                self.input.release();
                 Found::Nothing
             }
         }
@@ -961,8 +984,6 @@ impl<'a> Conn<'a> {
                     }
                     Event::Reset { stream, cause, .. } => self.reset_by_peer(stream.value(), cause),
                     Event::Rejected { reason, .. } => {
-                        // An idle connection has buffers again for that.
-                        self.shrunk = false;
                         let refused = Http2Error::Request(reason);
                         self.whose.failure(Phase::Head, refused.into());
                     }
@@ -990,6 +1011,7 @@ impl<'a> Conn<'a> {
                 break;
             }
         }
+        input.release();
         self.input = input;
         Ok(())
     }
@@ -1006,7 +1028,6 @@ impl<'a> Conn<'a> {
         stream: StreamId,
         phase: Phase,
     ) -> Room {
-        self.shrunk = false;
         self.hear_stop(link, cx);
         let room = if self.draining {
             Room::Gone
@@ -1111,7 +1132,7 @@ impl<'a> Conn<'a> {
         self.refuse(&mut known, head.error(), head.method());
         self.keep(stream, known);
     }
-    fn keep(&mut self, stream: StreamId, known: Stream<'a>) {
+    fn keep(&mut self, stream: StreamId, known: Box<Stream<'a>>) {
         self.streams.insert(stream.value(), known);
         if !self.cfg.exchange.keep_alive {
             self.drain();
@@ -1124,7 +1145,7 @@ impl<'a> Conn<'a> {
         framing: BodyFraming,
         priority: PriorityParams,
         complete: bool,
-    ) -> Stream<'a> {
+    ) -> Box<Stream<'a>> {
         let cfg = &self.cfg;
         let clock = cfg.transport.clocks.clock();
         let total = cfg.budget(cfg.upload_total);
@@ -1142,7 +1163,7 @@ impl<'a> Conn<'a> {
             exchange: Some(state),
             ..self.whose.clone()
         };
-        Stream {
+        Box::new(Stream {
             whose,
             waker: Waker::from(Arc::new(Caller(Arc::clone(&mail)))),
             mail,
@@ -1161,37 +1182,44 @@ impl<'a> Conn<'a> {
             stall: Pace::new(cfg.transport.write_timeout),
             until: Deadline::NEVER,
             next: 0,
-        }
+        })
     }
     fn start(&self, req: Request, mail: Arc<Mail>, whose: Whose) -> Running<'a> {
         let cfg = self.cfg.clone();
         #[cfg(feature = "tokio")]
         if let Some(Shared { app, alive }) = self.shared.clone() {
-            let job = Job {
-                app,
-                req,
-                mail,
-                cfg,
-                whose,
-            };
             // Dropped in this order, also if it never runs.
-            let task = (job.run(), alive);
+            struct Task {
+                job: Job<Arc<App>>,
+                _alive: async_channel::Sender<()>,
+            }
+            let mut task = Task {
+                job: Job {
+                    app,
+                    req: Some(req),
+                    mail,
+                    cfg,
+                    whose,
+                },
+                _alive: alive,
+            };
             return Running::Task(tokio::spawn(async move {
-                let (work, _alive) = task;
-                work.await;
+                // All of it moves in here, and not the job alone.
+                let task = &mut task;
+                task.job.run().await;
             }));
         }
         let app = self.app;
         // The first poll comes with the ring.
         mail.call();
-        let job = Job {
+        let mut job = Job {
             app,
-            req,
+            req: Some(req),
             mail,
             cfg,
             whose,
         };
-        Running::Here(Box::pin(job.run()))
+        Running::Here(Box::pin(async move { job.run().await }))
     }
     /// Put the answer of the server itself in the place of the application's. The
     /// failure is told already, and what comes of the upload is no second one. The
@@ -1549,9 +1577,8 @@ impl<'a> Conn<'a> {
     /// How long the client may take for its next request. None if it has had
     /// that time.
     fn heads<L: Link>(&mut self, link: &mut L, now: Instant) -> Option<Deadline> {
-        let busy = self.busy_now();
         let mut kept = true;
-        let ended = !busy && self.idle.is_none();
+        let ended = self.idle.is_none() && !self.busy_now();
         if ended {
             self.idle = Some(now);
             link.wire().phase(Phase::Head);
@@ -1571,53 +1598,12 @@ impl<'a> Conn<'a> {
             // The next turn hears of it.
             return None;
         }
-        let mut end = self.head_deadline();
-        if let Some(since) = self.idle {
-            // Before the first request there is nothing to let go of.
-            if self.served && !self.shrunk {
-                let retained = Deadline::after(since, self.cfg.idle_buffer_timeout);
-                if retained.passed(now) {
-                    self.engine.shrink_idle_above(self.cfg.idle_buffer_bytes);
-                    self.shrunk = true;
-                } else {
-                    end = end.min(retained);
-                }
-            }
-        }
-        // Every time: a client that asks for nothing can still say something, a PING for one.
-        if !busy && (self.shrunk || !self.served) {
-            self.release_spare();
-        }
+        let end = self.head_deadline();
         if !end.passed(now) {
-            // This may be over at once, and is not the client's time.
-            let spare = if busy {
-                self.keep_spare(now)
-            } else {
-                Deadline::NEVER
-            };
-            return Some(end.min(spare));
+            return Some(end);
         }
         self.head_timeout(now);
         None
-    }
-    fn release_spare(&mut self) {
-        (self.spare, self.used, self.fed) = (Deadline::NEVER, false, false);
-        self.input.shrink_above(self.cfg.idle_buffer_bytes);
-    }
-    /// Until when the buffer for input stays while requests are open. The time is not
-    /// set anew with each read, which would move a timer every time.
-    fn keep_spare(&mut self, now: Instant) -> Deadline {
-        if self.input.block.capacity() <= self.cfg.idle_buffer_bytes {
-            self.spare = Deadline::NEVER;
-        } else if self.spare == Deadline::NEVER || self.spare.passed(now) {
-            let used = std::mem::take(&mut self.used);
-            if used || self.spare == Deadline::NEVER || !self.input.is_empty() {
-                self.spare = Deadline::after(now, self.cfg.idle_buffer_timeout);
-            } else {
-                self.release_spare();
-            }
-        }
-        self.spare
     }
     /// The number of the field block that has begun and is not whole yet.
     fn block(&self) -> Option<u64> {
