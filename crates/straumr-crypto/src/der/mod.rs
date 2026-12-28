@@ -126,9 +126,16 @@ impl From<PemError> for Error {
 }
 
 /// A cursor that reads DER values from a borrowed byte slice.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Reader<'a> {
     data: &'a [u8],
+}
+
+impl core::fmt::Debug for Reader<'_> {
+    // The unread bytes can be a private key.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Reader").finish_non_exhaustive()
+    }
 }
 
 impl<'a> Reader<'a> {
@@ -488,6 +495,15 @@ pub fn unsigned_u32(body: &[u8]) -> Result<Option<u32>, Error> {
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn debug_omits_the_unread_key() {
+        let key = encode_octet_string(b"private");
+        let der = encode_sequence(&[encode_integer(&[0]), key].concat());
+        let mut fields = Reader::only_sequence(&der).unwrap();
+        fields.read_unsigned_integer_bytes().unwrap();
+        assert_eq!(alloc::format!("{fields:?}"), "Reader { .. }");
+    }
 
     #[test]
     #[should_panic]

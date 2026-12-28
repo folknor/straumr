@@ -347,8 +347,8 @@ pub(super) fn gcm_crypt<S: Schedule>(
     }
 }
 
-/// The nonempty runs of the kernel that one tier completed in one direction,
-/// and their blocks together.
+/// Runs completed by one tier in one direction and their total block count.
+/// Even an empty message or a partial block enters the kernel once.
 #[cfg(any(test, straumr_probe))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Completions {
@@ -381,13 +381,11 @@ const fn slot(lanes: usize, encrypt: bool) -> usize {
 #[cfg(any(test, straumr_probe))]
 #[inline(always)]
 fn completed<V: Lanes, const ENC: bool>(blocks: usize) {
-    if blocks > 0 {
-        let mut all = COMPLETED.get();
-        let one = &mut all[const { slot(V::L, ENC) }];
-        one.runs = one.runs.saturating_add(1);
-        one.blocks = one.blocks.saturating_add(blocks);
-        COMPLETED.set(all);
-    }
+    let mut all = COMPLETED.get();
+    let one = &mut all[const { slot(V::L, ENC) }];
+    one.runs = one.runs.saturating_add(1);
+    one.blocks = one.blocks.saturating_add(blocks);
+    COMPLETED.set(all);
 }
 
 /// Compares what the stitched GCM kernels did with what one record needs of
@@ -516,6 +514,26 @@ fn a_long_message_takes_the_stitched_kernel_of_each_level() {
     });
 }
 
+#[test]
+fn one_run_even_without_a_whole_block() {
+    use crate::cipher::{Aead, AeadAlgorithm, AeadKey, Nonce96};
+
+    crate::cpu::levels::at_every_level("short gcm", || {
+        let blocks = GcmBlocks::default();
+        let aead = Aead::new(&AeadKey::zeroed(AeadAlgorithm::Aes128Gcm));
+        for len in [0u8, 1, 15] {
+            let nonce = Nonce96([len; 12]);
+            let mut buf = alloc::vec![42; usize::from(len)];
+            let tag = blocks.seal(0, || aead.seal(nonce, b"", &mut buf)).unwrap();
+            blocks
+                .open(0, || aead.open(nonce, b"", &mut buf, &tag))
+                .unwrap();
+            assert_eq!(buf, alloc::vec![42; usize::from(len)]);
+        }
+        blocks.assert_checks("short gcm", 6);
+    });
+}
+
 /// An observation fails for a wrong number of blocks, for the other direction
 /// and within another one, and is over after a panic.
 #[test]
@@ -540,6 +558,11 @@ fn an_observation_sees_what_did_not_happen() {
         assert!(fails(&|| blocks.seal(1023, || seal(16384))));
         assert!(fails(&|| blocks.open(1024, || seal(16384))));
         assert!(fails(&|| blocks.seal(1024, || ())));
+        assert!(fails(&|| blocks.seal(0, || ())));
+        assert!(fails(&|| blocks.seal(1, || {
+            seal(16);
+            seal(0);
+        })));
         assert!(fails(&|| blocks.seal(1024, || {
             seal(8192);
             seal(8192);

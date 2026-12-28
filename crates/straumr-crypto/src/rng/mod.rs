@@ -3,8 +3,9 @@
 //! [`RngCore`] is the byte-source interface; [`CryptoRng`] marks generators
 //! that are cryptographically secure. [`HmacDrbg`] is a deterministic
 //! SP 800-90A generator built on our HMAC, and [`OsRng`] draws directly from
-//! the operating system. [`EntropySource`] is either of these to share, or a
-//! source that the application brings.
+//! the operating system. [`EntropySource`] lets callers share [`OsRng`] or
+//! an application-provided source. Sharing a [`HmacDrbg`] requires an
+//! adapter that synchronizes access to its mutable state.
 
 mod hmac_drbg;
 // NIST PQCgenKAT AES-256 CTR_DRBG, for reproducing official PQC `.rsp` KATs.

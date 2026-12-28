@@ -171,12 +171,22 @@ impl<Z: Zeroize> Zeroize for Vec<Z> {
     /// unwiped); reserve the final capacity up front for buffers that will hold
     /// secrets.
     fn zeroize(&mut self) {
-        if !Z::is_only_bytes() || core::mem::needs_drop::<Z>() {
-            self.as_mut_slice().zeroize();
+        // An element's wipe or destructor may unwind. Always cover the spare
+        // capacity, including any slots vacated by clear, without touching
+        // elements that are still live.
+        struct WipeSpare<'a, T>(&'a mut Vec<T>);
+
+        impl<T> Drop for WipeSpare<'_, T> {
+            fn drop(&mut self) {
+                wipe::spare(self.0.spare_capacity_mut());
+            }
         }
-        self.clear();
-        // After clear the entire allocation is spare. MaybeUninit accepts zeros.
-        wipe::spare(self.spare_capacity_mut());
+
+        let guard = WipeSpare(self);
+        if !Z::is_only_bytes() || core::mem::needs_drop::<Z>() {
+            guard.0.as_mut_slice().zeroize();
+        }
+        guard.0.clear();
     }
 }
 
@@ -542,6 +552,35 @@ mod tests {
         zst.push(Zst);
         zst.zeroize();
         assert!(zst.is_empty());
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn vec_wipes_spare_capacity_during_unwind() {
+        struct Element(u8);
+
+        impl Zeroize for Element {
+            fn zeroize(&mut self) {
+                self.0.zeroize();
+            }
+        }
+
+        impl Drop for Element {
+            fn drop(&mut self) {
+                panic!("element destructor");
+            }
+        }
+
+        let mut values = Vec::with_capacity(2);
+        values.push(Element(1));
+        let spare = values.spare_capacity_mut();
+        spare.last_mut().unwrap().write(Element(42));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| values.zeroize()));
+        assert!(result.is_err());
+        let last = values.spare_capacity_mut().last().unwrap();
+        // SAFETY: the last slot was initialized above and stayed spare.
+        // Both its original byte and a wiped byte are valid for Element.
+        assert_eq!(unsafe { last.assume_init_ref() }.0, 0);
     }
 
     #[test]

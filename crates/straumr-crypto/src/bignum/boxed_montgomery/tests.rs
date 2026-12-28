@@ -55,6 +55,22 @@ fn power_contract_wide_bases() {
 }
 
 #[test]
+fn full_width_powers_count_windows_past_the_bit_limit() {
+    let limbs = usize::MAX / 64 + 1;
+    assert_eq!(nibble_count(limbs), usize::MAX / 4 + 1);
+    assert_eq!(nibble_count(limbs + 1), usize::MAX / 4 + 17);
+
+    // The highest bit of the second limb, followed by a padding limb.
+    // 2^127 = 2 mod 6, so 3^(2^127) = 2 mod 7.
+    let m = BoxedMontModulus::new(&BoxedUint::from_u64(7));
+    let base = BoxedUint::from_u64(3);
+    let exp = BoxedUint::from_slice(&[0, 1 << 63, 0]);
+    let want = BoxedUint::from_u64(2);
+    assert_eq!(m.pow(&base, SecretExponent(&exp)), want);
+    assert_eq!(m.pow_public(&base, PublicExponent(&exp)), want);
+}
+
+#[test]
 fn power_contract_partial_windows() {
     let m = BoxedMontModulus::new(&BoxedUint::from_u64(7));
     let a = BoxedUint::from_u64(3);

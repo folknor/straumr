@@ -340,6 +340,27 @@ mod tests {
     use super::super::{MlKem768, MlKem1024};
     use crate::cpu::levels::at_every_level;
 
+    // Neither fixture adds error polynomials or compresses coefficients.
+    // Both products must therefore agree exactly modulo q.
+    fn cancels(v: &Poly, w: &Poly) -> bool {
+        let mut diff = Poly::zero();
+        diff.sub(v, w);
+        diff.reduce();
+        diff.c == [0; N]
+    }
+
+    #[test]
+    fn cancellation_rejects_unit_residuals() {
+        let zero = Poly::zero();
+        let mut other = Poly::zero();
+        for residual in [-1, 1] {
+            other.c[N - 1] = residual;
+            assert!(!cancels(&zero, &other));
+        }
+        other.c[N - 1] = poly::Q;
+        assert!(cancels(&zero, &other));
+    }
+
     #[test]
     fn minimal_cancellation() {
         // 1×1 "matrix": t = A·s, b = A·sp. Then t·sp − s·b = 0 exactly.
@@ -368,22 +389,18 @@ mod tests {
         v.inv_ntt();
         let mut w = poly::poly_basemul(&ns, &b);
         w.inv_ntt();
-        let mut diff = Poly::zero();
-        diff.sub(&v, &w);
-        diff.reduce();
-        let maxabs = diff.c.iter().map(|&c| c.unsigned_abs()).max().unwrap();
-        assert!(maxabs <= 1, "1x1 cancellation failed: {maxabs}");
+        assert!(cancels(&v, &w), "1x1 cancellation failed");
     }
 
     #[test]
-    fn cancellation_leaves_only_small_noise() {
-        at_every_level("cancellation_leaves_only_small_noise", || {
-            cancellation_leaves_only_small_noise_rank::<3>();
-            cancellation_leaves_only_small_noise_rank::<4>();
+    fn noiseless_cancellation_is_exact() {
+        at_every_level("noiseless_cancellation_is_exact", || {
+            check_cancellation::<3>();
+            check_cancellation::<4>();
         });
     }
 
-    fn cancellation_leaves_only_small_noise_rank<const K: usize>() {
+    fn check_cancellation<const K: usize>() {
         let rho = [5u8; 32];
         let a = gen_matrix::<K>(&rho, false);
         let at = gen_matrix::<K>(&rho, true);
@@ -417,11 +434,7 @@ mod tests {
         let mut w = basemul_acc::<K>(&s, &b);
         w.inv_ntt();
 
-        let mut diff = Poly::zero();
-        diff.sub(&v, &w);
-        diff.reduce();
-        let maxabs = diff.c.iter().map(|&c| c.unsigned_abs()).max().unwrap();
-        assert!(maxabs <= 1, "cancellation residual too large: {maxabs}");
+        assert!(cancels(&v, &w), "rank {K} cancellation failed");
     }
 
     /// The batched `gen_matrix` must be byte-identical to

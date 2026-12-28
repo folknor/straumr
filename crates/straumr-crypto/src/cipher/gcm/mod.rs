@@ -928,11 +928,10 @@ mod tests {
         );
     }
 
-    /// The fallible forms report an empty nonce as an error with the buffer
-    /// untouched, map a bad tag to `AeadError::TagMismatch`, and otherwise
-    /// agree byte for byte with the panicking forms.
+    /// The vector harness rejects an empty nonce without changing the buffer.
+    /// With a 96-bit nonce it agrees with the fixed-nonce API in both directions.
     #[test]
-    fn try_forms_reject_empty_nonce_and_match_infallible() {
+    fn variable_nonce_rejects_empty_and_matches_fixed_nonce() {
         let g = gcm128("00000000000000000000000000000000");
         let mut buf = *b"twelve bytes";
         assert_eq!(
@@ -950,17 +949,30 @@ mod tests {
         let mut a = *b"twelve bytes";
         let mut b = *b"twelve bytes";
         let tag_a = g.try_encrypt(Nonce96(nonce), b"aad", &mut a).unwrap();
-        let tag_b = g.try_encrypt(Nonce96(nonce), b"aad", &mut b).unwrap();
+        let tag_b = g
+            .encrypt_with_variable_nonce(&nonce, b"aad", &mut b)
+            .unwrap();
         assert_eq!(a, b);
         assert_eq!(tag_a, tag_b);
 
+        let ciphertext = a;
         let mut bad = tag_b;
         bad.0[3] ^= 1;
+        assert_eq!(
+            g.decrypt_with_variable_nonce(&nonce, b"aad", &mut a, &bad),
+            Err(AeadError::TagMismatch)
+        );
+        assert_eq!(a, ciphertext, "variable nonce restored ciphertext");
         assert_eq!(
             g.try_decrypt(Nonce96(nonce), b"aad", &mut b, &bad),
             Err(AeadError::TagMismatch)
         );
-        assert_eq!(a, b, "ciphertext restored on tag failure");
+        assert_eq!(b, ciphertext, "fixed nonce restored ciphertext");
+        assert_eq!(
+            g.decrypt_with_variable_nonce(&nonce, b"aad", &mut a, &tag_a),
+            Ok(())
+        );
+        assert_eq!(&a, b"twelve bytes");
         assert_eq!(
             g.try_decrypt(Nonce96(nonce), b"aad", &mut b, &tag_b),
             Ok(())

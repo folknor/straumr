@@ -82,8 +82,15 @@ use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, 
 /// with the bitwise operators (`&`, `|`, `^`, `!`); turn one *into* a real
 /// [`bool`] only at the end of a computation, once the result is public -
 /// that conversion is **not** constant time.
-#[derive(Clone, Copy, Debug, Default)]
+/// Formatting with `Debug` keeps the bit secret.
+#[derive(Clone, Copy, Default)]
 pub struct Choice(u8);
+
+impl core::fmt::Debug for Choice {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Choice([REDACTED])")
+    }
+}
 
 /// A [`Choice`] derived from secret data (a ladder's
 /// previous scalar bit, a comparison result) is as sensitive as the data, so
@@ -223,6 +230,15 @@ impl ConditionallySelectable for Choice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn choice_debug_is_redacted() {
+        for bit in [0, 1] {
+            let choice = Choice::from(bit);
+            assert_eq!(alloc::format!("{choice:?}"), "Choice([REDACTED])");
+            assert_eq!(alloc::format!("{choice:#?}"), "Choice([REDACTED])");
+        }
+    }
 
     #[test]
     fn choice_zeroize() {

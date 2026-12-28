@@ -123,6 +123,14 @@ impl core::fmt::Debug for BoxedUint {
     }
 }
 
+// Match der::unsigned_magnitude. On 32-bit targets the bytes can fit in memory
+// even when their bit count would wrap into the range of ordinary key sizes.
+fn magnitude_bits(lower_limbs: usize, top_zeros: u32) -> usize {
+    lower_limbs
+        .saturating_mul(LIMB_BITS)
+        .saturating_add(LIMB_BITS - top_zeros as usize)
+}
+
 impl BoxedUint {
     #[cfg(test)]
     /// The value zero, occupying `limbs` limbs.
@@ -243,12 +251,12 @@ impl BoxedUint {
         &self.limbs
     }
 
-    /// The bit length (most-significant set bit + 1); zero for zero. Not constant
-    /// time.
+    /// The bit length (most-significant set bit + 1), zero for zero and capped
+    /// at `usize::MAX` if the count cannot fit. Not constant time.
     pub fn bit_len(&self) -> usize {
         for i in (0..self.limbs.len()).rev() {
             if self.limbs[i] != 0 {
-                return i * LIMB_BITS + (LIMB_BITS - self.limbs[i].leading_zeros() as usize);
+                return magnitude_bits(i, self.limbs[i].leading_zeros());
             }
         }
         0
@@ -261,7 +269,7 @@ impl BoxedUint {
     pub(crate) fn public_bit_len(&self) -> usize {
         let limbs = self.significant_limbs();
         let top = crate::ct::declassify(self.limbs[limbs - 1].leading_zeros());
-        limbs * LIMB_BITS - top as usize
+        magnitude_bits(limbs - 1, top)
     }
 
     /// Makes the value public, see [`crate::ct::declassify_mut`].
@@ -567,6 +575,22 @@ mod tests {
         assert!(BoxedUint::from_u64(3).is_odd());
         assert!(!BoxedUint::from_u64(4).is_odd());
         assert!(BoxedUint::zero(4).is_zero());
+    }
+
+    #[test]
+    fn bit_lengths_saturate_only_when_the_count_overflows() {
+        // Model the top limb without allocating the entire integer.
+        let last = usize::MAX / LIMB_BITS;
+        assert_eq!(magnitude_bits(last, 2), usize::MAX - 1);
+        assert_eq!(magnitude_bits(last, 1), usize::MAX);
+        assert_eq!(magnitude_bits(last, 0), usize::MAX);
+        assert_eq!(magnitude_bits(last + 1, 63), usize::MAX);
+
+        for (limbs, expected) in [([0, 0, 0], 0), ([1, 0, 0], 1), ([0, 2, 0], 66)] {
+            let value = BoxedUint::from_slice(&limbs);
+            assert_eq!(value.bit_len(), expected);
+            assert_eq!(value.public_bit_len(), expected);
+        }
     }
 
     #[test]

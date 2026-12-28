@@ -281,26 +281,33 @@ mod tests {
         assert_eq!(short_len(2, [50, 3].into_iter(), 55), Some(55));
     }
 
-    /// The raw-compression `hmac_iterate` fast paths must equal the generic
-    /// clone-and-finalize loop bit for bit, for short and over-long keys,
+    /// The raw-compression `hmac_iterate` fast paths must equal repeated
+    /// one-shot HMACs bit for bit, for short and over-long keys,
     /// several round counts and every digest that has the fast path (plus
     /// one without it, to exercise the fallback through `iterate_xor`).
     #[test]
     fn hmac_iterate_fast_paths_match_generic_loop() {
-        fn check<D: Digest>() {
+        fn check<D: Digest>(has_fast_path: bool) {
             let long_key = [0x5au8; 200];
             for key in [&b"pw"[..], &long_key[..]] {
                 let mac = Hmac::<D>::new(HmacKey::new(key));
                 for rounds in [0u32, 1, 2, 7] {
                     let mut u = mac.clone().chain(b"salt\0\0\0\x01").finalize();
-                    let (mut acc, mut u_ref) = (u, u);
-                    let mut acc_ref = acc;
+                    let mut acc = u;
+                    let (mut raw, mut sum) = (u, acc);
+                    let taken = D::hmac_iterate(&mac.inner, &mac.outer, &mut raw, &mut sum, rounds);
+                    assert_eq!(taken, has_fast_path);
+                    let (mut u_ref, mut acc_ref) = (u, acc);
                     for _ in 0..rounds {
-                        u_ref = mac.clone().chain(u_ref.as_ref()).finalize();
+                        u_ref = Hmac::<D>::mac(HmacKey::new(key), u_ref.as_ref());
                         for (a, b) in acc_ref.as_mut().iter_mut().zip(u_ref.as_ref()) {
                             *a ^= *b;
                         }
                     }
+                    // A declined fast path must leave both inputs untouched.
+                    let (last, xor) = if taken { (u_ref, acc_ref) } else { (u, acc) };
+                    assert_eq!(raw.as_ref(), last.as_ref());
+                    assert_eq!(sum.as_ref(), xor.as_ref());
                     mac.iterate_xor(&mut u, &mut acc, rounds);
                     assert_eq!(u.as_ref(), u_ref.as_ref(), "{} r={rounds}", D::OUTPUT_LEN);
                     assert_eq!(
@@ -319,10 +326,11 @@ mod tests {
                 &mac.inner, &mac.outer, &mut u, &mut acc, 1
             ));
         }
-        check::<crate::hash::Sha1>();
-        check::<crate::hash::Sha256>();
-        check::<crate::hash::Sha384>();
-        check::<crate::hash::Sha512>();
+        check::<crate::hash::Sha1>(true);
+        check::<crate::hash::Sha256>(true);
+        check::<crate::hash::Sha384>(true);
+        check::<crate::hash::Sha512>(true);
+        check::<crate::hash::Sha3_256>(false);
     }
 
     /// The raw-compression `hmac_short` fast path (behind `finalize` and
@@ -376,8 +384,7 @@ mod tests {
                     );
                     // Every split between the buffered prefix and `parts`,
                     // with `parts` itself split in two.
-                    for cut in [0usize, 1, len / 3, len / 2, len] {
-                        let cut = cut.min(len);
+                    for cut in 0..=len {
                         let mut fed = mac.clone();
                         fed.update(&msg[..cut]);
                         let rest = &msg[cut..len];

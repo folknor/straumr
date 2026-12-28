@@ -23,6 +23,17 @@ use crate::zeroize::Zeroizing;
 #[cfg(target_arch = "x86_64")]
 use super::ifma::{self, IfmaModulus, Job};
 
+// A limb holds 16 nibbles. Even when a bit count overflows usize, twice
+// the byte count of an allocated slice still fits.
+fn nibble_count(limbs: usize) -> usize {
+    16 * limbs
+}
+
+fn nibble(exp: &[Limb], w: usize) -> usize {
+    let limb = exp.get(w / 16).copied().unwrap_or(0);
+    ((limb >> (4 * (w % 16))) & 0xf) as usize
+}
+
 /// `width` bits of `e` from bit `pos`, with bits at or above `bound` read
 /// as zero. Every index and shift is a public position.
 #[inline(always)]
@@ -450,7 +461,15 @@ impl BoxedMontModulus {
         // `exp.limbs()` (the storage width) is public; `significant_limbs()`
         // would scan the secret exponent's leading zero limbs.
         let exp_width = exp.limbs().max(self.limbs);
-        self.pow_bits(base, SecretExponent(exp), 64 * exp_width)
+        #[cfg(target_arch = "x86_64")]
+        if self.ifma.is_some()
+            && let Some(bits) = exp_width.checked_mul(64)
+        {
+            return self.pow_bits(base, SecretExponent(exp), bits);
+        }
+        self.pow_windows(base, nibble_count(exp_width) - 1, |w| {
+            nibble(exp.as_limbs(), w)
+        })
     }
 
     /// Computes `base^exp mod n` in constant time for a secret `exp` known to
@@ -526,16 +545,24 @@ impl BoxedMontModulus {
     /// [`PowerTable::gather_into`], and every multiply is unconditional, so the
     /// operation sequence depends only on `bits`.
     fn pow_bits_portable(&self, base: &BoxedUint, exp: &BoxedUint, bits: usize) -> BoxedUint {
+        let top = bits.saturating_sub(1) / 4;
+        self.pow_windows(base, top, |w| window(exp.as_limbs(), 4 * w, 4, bits))
+    }
+
+    fn pow_windows(
+        &self,
+        base: &BoxedUint,
+        mut w: usize,
+        digit: impl Fn(usize) -> usize,
+    ) -> BoxedUint {
         let l = self.limbs;
         let table = self.powers(&self.power_base_to_mont(base));
-        let digit = |w: usize| window(exp.as_limbs(), 4 * w, 4, bits);
         // Reused scratch: accumulator `t` (sized 2·limbs for the squaring's
         // full product; `mont_mul_to` uses its low half), ping-pong output
         // `nxt`, and the gather buffer `sel`.
         let mut t = Limbs::zeroed(2 * l);
         let mut nxt = Limbs::zeroed(l);
         let mut sel = Limbs::zeroed(l);
-        let mut w = bits.div_ceil(4).max(1) - 1;
         let mut acc = Limbs::zeroed(l);
         table.gather_into(digit(w), &mut acc);
         while w > 0 {
@@ -589,7 +616,9 @@ impl BoxedMontModulus {
     /// The portable body of [`pow_public`](Self::pow_public).
     fn pow_public_portable(&self, base: &BoxedUint, exp: &BoxedUint) -> BoxedUint {
         let l = self.limbs;
-        let bits = exp.bit_len();
+        let lower = exp.significant_limbs() - 1;
+        let exp = exp.as_limbs();
+        let bits = 64 - exp[lower].leading_zeros() as usize;
         if bits == 0 {
             // base^0 = 1.
             let mut one = Limbs::zeroed(l);
@@ -598,34 +627,31 @@ impl BoxedMontModulus {
                 limbs: self.demont_limbs(&self.to_mont_limbs(&one)),
             };
         }
-        let exp = exp.as_limbs();
-        let bit = |i: usize| (exp[i / 64] >> (i % 64)) & 1 == 1;
         let base_m = self.power_base_to_mont(base);
         let mut t = Limbs::zeroed(2 * l);
         let mut nxt = Limbs::zeroed(l);
         let mut acc;
-        if bits <= 64 {
+        if lower == 0 {
             acc = base_m.limbs.clone();
             for i in (0..bits - 1).rev() {
                 self.mont_sqr_to(&acc, &mut t, &mut nxt);
                 core::mem::swap(&mut acc, &mut nxt);
-                if bit(i) {
+                if (exp[0] >> i) & 1 == 1 {
                     self.mont_mul_to(&acc, &base_m.limbs, &mut t, &mut nxt);
                     core::mem::swap(&mut acc, &mut nxt);
                 }
             }
         } else {
             let table = self.powers(&base_m);
-            let digit = |w: usize| ((exp[w / 16] >> (4 * (w % 16))) & 0xf) as usize;
-            let mut w = (bits - 1) / 4;
-            acc = Limbs::copied(table.entry(digit(w))); // the top window is nonzero
+            let mut w = nibble_count(lower) + (bits - 1) / 4;
+            acc = Limbs::copied(table.entry(nibble(exp, w))); // the top window is nonzero
             while w > 0 {
                 w -= 1;
                 for _ in 0..4 {
                     self.mont_sqr_to(&acc, &mut t, &mut nxt);
                     core::mem::swap(&mut acc, &mut nxt);
                 }
-                let d = digit(w);
+                let d = nibble(exp, w);
                 if d != 0 {
                     self.mont_mul_to(&acc, table.entry(d), &mut t, &mut nxt);
                     core::mem::swap(&mut acc, &mut nxt);

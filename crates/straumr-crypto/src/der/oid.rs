@@ -283,17 +283,21 @@ impl core::error::Error for InvalidOidArcs where Self: Send + Sync + 'static {}
 #[macro_export]
 macro_rules! oid {
     ($($arc:expr),* $(,)?) => {{
-        const ARCS: &[u128] = &[$($arc),*];
-        const LEN: usize = match $crate::der::Oid::body_len(ARCS) {
-            Some(len) => len,
-            None => ::core::panic!("no object identifier has these arcs"),
-        };
-        const BODY: [u8; LEN] = $crate::der::Oid::body_of(ARCS);
-        const OID: $crate::der::Oid<'static> = match $crate::der::Oid::from_body(&BODY) {
-            Ok(oid) => oid,
-            Err(_) => ::core::panic!("no object identifier has these arcs"),
-        };
-        OID
+        // Named const items here would shadow names in the caller's arc expressions.
+        const {
+            let body = const {
+                &$crate::der::Oid::body_of::<{
+                    $crate::der::Oid::body_len(&[$($arc),*])
+                        .expect("no object identifier has these arcs")
+                }>(&[$($arc),*])
+            };
+            match $crate::der::Oid::from_body(body) {
+                ::core::result::Result::Ok(oid) => oid,
+                ::core::result::Result::Err(_) => {
+                    ::core::panic!("no object identifier has these arcs")
+                }
+            }
+        }
     }};
 }
 
@@ -302,6 +306,16 @@ mod tests {
     use super::super::encode_oid;
     use super::*;
     use alloc::string::ToString;
+
+    #[test]
+    fn arc_expressions_use_the_callers_constants() {
+        const ARCS: [u128; 2] = [1, 2];
+        const LEN: u128 = 3;
+        const BODY: u128 = 4;
+        const OID: u128 = 5;
+        const ID: Oid<'static> = crate::oid!(ARCS[0], ARCS[1], LEN, BODY, OID);
+        assert_eq!(ID.body(), &[42, 3, 4, 5]);
+    }
 
     /// The numbers, the encoding and the text say the same, whichever one begins with.
     #[test]

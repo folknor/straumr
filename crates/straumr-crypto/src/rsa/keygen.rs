@@ -141,6 +141,7 @@ fn check(key: &RsaPrivateKey, rng: &mut impl RngCore) -> Result<(), Error> {
     if (m.ct_lt(&key.public.n) & back.ct_eq(&c)).declassify() {
         Ok(())
     } else {
+        straumr_diagnostics::report!(straumr_diagnostics::Event::RsaFault { recovered: false });
         Err(Error::SelfCheck)
     }
 }
@@ -320,10 +321,18 @@ mod tests {
 
     #[test]
     fn a_key_whose_crt_path_is_wrong_is_not_handed_out() {
+        use straumr_diagnostics::Event;
+        use straumr_test_support::observed;
+
         let mut key = crate::test_util::rsa_test_key_a();
-        check(&key, &mut OsRng).unwrap();
+        let mut rng = crate::test_util::drbg(b"keygen check", b"nonce");
+        let (result, events) = observed(|| check(&key, &mut rng));
+        result.unwrap();
+        assert!(events.is_empty());
         key.crt.dp = BoxedUint::from_u64(0x1337);
-        assert_eq!(check(&key, &mut OsRng), Err(Error::SelfCheck));
+        let (result, events) = observed(|| check(&key, &mut rng));
+        assert_eq!(result, Err(Error::SelfCheck));
+        assert_eq!(events, [Event::RsaFault { recovered: false }]);
     }
 
     #[test]

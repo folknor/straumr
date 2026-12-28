@@ -12,6 +12,11 @@ use crate::zeroize::Zeroizing;
 /// seed it is fully deterministic, which is what makes it testable against the
 /// NIST known-answer vectors.
 ///
+/// The SHA-1, SHA-2 and SHA-3 variants implement [`CryptoRng`]. Enabling
+/// `legacy-digests` also makes MD4 and MD5 available as [`Digest`]s for
+/// interoperability. Generators using those digests implement only [`RngCore`]
+/// and must never supply key material or nonces.
+///
 /// SP 800-90A §10.1.2.4 permits up to `2^48` requests per seed
 /// ([`RESEED_INTERVAL`](Self::RESEED_INTERVAL)). After the last request,
 /// [`generate`](Self::generate) and
@@ -232,12 +237,37 @@ impl<D: Digest> RngCore for HmacDrbg<D> {
     }
 }
 
-impl<D: Digest> CryptoRng for HmacDrbg<D> {}
+// Adding a digest for protocol interoperability must never implicitly opt
+// its generator into key generation.
+impl CryptoRng for HmacDrbg<crate::hash::Sha1> {}
+impl CryptoRng for HmacDrbg<crate::hash::Sha256> {}
+impl CryptoRng for HmacDrbg<crate::hash::Sha384> {}
+impl CryptoRng for HmacDrbg<crate::hash::Sha512> {}
+impl CryptoRng for HmacDrbg<crate::hash::Sha3_256> {}
+impl CryptoRng for HmacDrbg<crate::hash::Sha3_512> {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::hash::Sha256;
+
+    #[cfg(feature = "legacy-digests")]
+    #[test]
+    fn legacy_generators_are_not_crypto_rngs() {
+        use crate::hash::legacy::{Md4, Md5};
+
+        // Either legacy generator acquiring CryptoRng makes its impl
+        // overlap the blanket impl and fails compilation.
+        trait Check {}
+        impl<R: CryptoRng> Check for R {}
+        impl Check for HmacDrbg<Md4> {}
+        impl Check for HmacDrbg<Md5> {}
+
+        fn check<R: Check + RngCore>() {}
+        check::<HmacDrbg<Md4>>();
+        check::<HmacDrbg<Md5>>();
+        check::<HmacDrbg<Sha256>>();
+    }
 
     #[test]
     fn request_boundary_preflights_the_whole_fill() {

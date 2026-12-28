@@ -122,7 +122,7 @@ fn push_base64(out: &mut String, data: &[u8]) {
     }
 }
 
-/// Base64-decodes `s`, treating ASCII whitespace as transparent and `=` only
+/// Base64-decodes `s`, treating ASCII whitespace (including vertical tab) as transparent and `=` only
 /// as trailing padding (RFC 4648 §3.2). Enforces:
 ///   * the total non-whitespace character count is a multiple of 4 (canonical
 ///     padded form),
@@ -173,16 +173,21 @@ fn check_base64(s: &str) -> Result<(), PemError> {
 
 /// Whether the contents of a block begin with the name of a header.
 fn has_headers(body: &str) -> bool {
-    let name = body.trim_ascii_start().split_once(':');
+    let name = body.trim_start_matches(whitespace).split_once(':');
     name.is_some_and(|(name, _)| {
         !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
     })
 }
 
+/// RFC 7468 §2 includes vertical tab, which Rust's ASCII whitespace predicate omits.
+fn whitespace(c: char) -> bool {
+    c.is_ascii_whitespace() || c == '\x0b'
+}
+
 /// The one reader of Base64 here, for [`base64_decode`] and for whoever only checks. RFC 7468 lets
 /// whitespace be anywhere.
 fn run_base64(s: &str, push: impl FnMut(u8)) -> Result<(), PemError> {
-    let text = s.bytes().filter(|c| !c.is_ascii_whitespace());
+    let text = s.bytes().filter(|&c| !whitespace(char::from(c)));
     base64::decode(text, push).map_err(|base64::Malformed| PemError::Base64)
 }
 
@@ -276,6 +281,21 @@ mod tests {
             assert_eq!(base64_encode(input), expected);
             assert_eq!(base64_decode(expected).unwrap(), input);
             assert_eq!(&base64_decode_secret(expected).unwrap()[..], input);
+        }
+    }
+
+    #[test]
+    fn pem_whitespace_includes_vertical_tab() {
+        let body = " \tZ\x0bg\x0c=\r=\n";
+        let pem = alloc::format!("-----BEGIN DATA-----\n{body}-----END DATA-----");
+        assert_eq!(base64_decode(body).unwrap(), b"f");
+        assert_eq!(&base64_decode_secret(body).unwrap()[..], b"f");
+        assert_eq!(pem_decode(&pem, "DATA").unwrap(), b"f");
+        assert_eq!(&pem_decode_secret(&pem, "DATA").unwrap()[..], b"f");
+        let headers = "\x0bProc-Type: 4,ENCRYPTED";
+        assert_eq!(check_base64(headers), Err(PemError::Headers));
+        for invalid in ["Z\x08g==", "Z\u{a0}g==", "Zg=\x0b=A"] {
+            assert_eq!(check_base64(invalid), Err(PemError::Base64));
         }
     }
 

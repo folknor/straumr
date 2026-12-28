@@ -353,7 +353,7 @@ impl EcdsaPrivateKey {
         let mut seq = outer.read_sequence()?;
         outer.finish()?;
         // version: ecPrivkeyVer1 (RFC 5915 §3).
-        if seq.read_integer_bytes()? != [1] {
+        if seq.read_unsigned_integer_bytes()? != [1] {
             return Err(Error::Malformed);
         }
         let priv_bytes = seq.read_octet_string()?;

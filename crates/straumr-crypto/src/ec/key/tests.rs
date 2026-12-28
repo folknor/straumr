@@ -775,6 +775,23 @@ fn private_scalar_matches_sec1_octets() {
     assert_eq!(&der[pos + 2..pos + 2 + 48], &d[..]);
 }
 
+#[test]
+fn sec1_version_encoding_errors_keep_the_der_cause() {
+    use crate::der::{encode_context, encode_octet_string, encode_sequence, encode_tlv, tag};
+
+    let curve = CurveId::P256;
+    let parameters = encode_context(0, &curve.to_ec_parameters_der());
+    let scalar = encode_octet_string(&[7; 32]);
+    for body in [&[][..], &[0, 1]] {
+        let version = encode_tlv(tag::INTEGER, body);
+        let sec1 = encode_sequence(&[&version[..], &scalar, &parameters].concat());
+        let pkcs8 = crate::der::pkcs8::encode(&key_algorithm(curve), &sec1);
+        let cause = Some(Error::Der(crate::der::Error::Malformed));
+        assert_eq!(EcdsaPrivateKey::from_sec1_der(&sec1).err(), cause);
+        assert_eq!(EcdsaPrivateKey::from_pkcs8_der(&pkcs8).err(), cause);
+    }
+}
+
 /// The SEC1 and PKCS#8 parsers check the version INTEGERs: SEC1 must be
 /// `ecPrivkeyVer1`, PKCS#8 v1 or v2.
 #[test]

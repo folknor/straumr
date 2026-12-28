@@ -142,18 +142,20 @@ mod cap {
     }
 
     /// How often this thread has asked the detector, but for `uncounted`.
-    #[cfg(straumr_probe)]
     pub(super) fn questions() -> usize {
         QUESTIONS.get()
     }
 
-    /// Runs `f`, whose questions to the detector are those of an observer.
-    #[cfg(target_arch = "x86_64")]
+    /// Keep observer and nested level queries out of the enclosing count.
     pub(crate) fn uncounted<R>(f: impl FnOnce() -> R) -> R {
-        let before = QUESTIONS.get();
-        let result = f();
-        QUESTIONS.set(before);
-        result
+        struct Restore(usize);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                QUESTIONS.set(self.0);
+            }
+        }
+        let _restore = Restore(questions());
+        f()
     }
 
     /// Runs `f` on this thread as if the CPU had nothing outside `features`,
@@ -166,7 +168,7 @@ mod cap {
             }
         }
         let _restore = Restore(CAP.replace(CAP.get().intersection(features)));
-        f()
+        uncounted(f)
     }
 }
 #[cfg(any(test, straumr_probe))]
@@ -199,7 +201,7 @@ pub(crate) use probe::probe_every_level;
 /// Levels for tests that link the crate as any program does. They cannot see
 /// which kernel ran, so nothing here rests on what a suite asked: each level
 /// is checked against the CPU as it is entered, and has to be asked about.
-#[cfg(straumr_probe)]
+#[cfg(any(test, straumr_probe))]
 mod probe {
     use super::{Features, Level, cap, cap::questions, named, with_only};
 
@@ -242,14 +244,36 @@ mod probe {
     ///
     /// # Panics
     /// If there is no such level, if the detector answers for another one, or
-    /// if `f` never asked it, so that the level made no difference.
+    /// if `f` never asked it at this level. Nested levels count separately.
     pub fn at_level<R>(name: &str, f: impl FnOnce() -> R) -> R {
         enter("at_level", named(name), f)
     }
 
+    #[test]
+    #[should_panic(expected = "nothing was chosen by the CPU at host")]
+    fn nested_queries_do_not_count_for_the_outer_level() {
+        at_level("host", || {
+            at_level("portable", || super::super::available(Features(0)));
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "nothing was chosen by the CPU at host")]
+    fn unwinding_a_nested_level_restores_the_query_count() {
+        at_level("host", || {
+            let result = std::panic::catch_unwind(|| {
+                at_level("portable", || {
+                    super::super::available(Features(0));
+                    panic!("inner panic");
+                });
+            });
+            assert!(result.is_err());
+        });
+    }
+
     /// Runs `suite` at every level, but once for those that leave the same of
     /// this CPU. It has to make its keys and connections itself.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(straumr_probe, target_arch = "x86_64"))]
     pub(crate) fn probe_every_level(what: &str, suite: impl Fn()) {
         assert!(cap() == Features(u32::MAX), "{what}: started under a level");
         let mut seen = std::vec::Vec::new();
@@ -335,8 +359,15 @@ mod harness {
             let can_run = level == super::HOST.name || host().contains(*features);
             report_kernel(self.what, &format_args!("{kernel} at {level}"), can_run);
             let entered = &self.runs[*run].entered;
+            // Match whole path components. Some callers include the leading
+            // separator when naming just the function.
+            let suffix = kernel.strip_prefix("::").unwrap_or(kernel);
+            let reached = entered.iter().any(|path| {
+                path.strip_suffix(suffix)
+                    .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with("::"))
+            });
             assert!(
-                !can_run || entered.iter().any(|e| e.ends_with(kernel)),
+                !can_run || reached,
                 "{}: {level} did not reach {kernel}, only {entered:?}",
                 self.what,
             );
@@ -492,6 +523,15 @@ mod harness {
         assert!(panicked.is_err());
         assert_eq!(cap(), Features(u32::MAX));
         at_every_level("harness: after a panic", || ());
+    }
+
+    #[test]
+    #[should_panic(expected = "host did not reach simd::blocks")]
+    fn a_partial_module_name_does_not_prove_coverage() {
+        let ran = at_every_level("harness: path", || entered("cipher::other_simd::blocks"));
+        ran.expect("host", "::blocks")
+            .expect("host", "other_simd::blocks")
+            .expect("host", "simd::blocks");
     }
 
     #[test]
