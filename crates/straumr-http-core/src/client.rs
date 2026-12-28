@@ -1275,6 +1275,11 @@ impl ClientConn {
             };
             self.buf.consume(len);
             self.buf.extend_pin_to_pos();
+            // A close on any head, even a skipped 1xx, rules out another
+            // request. A later head cannot undo it or the request's close.
+            if current.persistence.is_keep_alive() {
+                current.persistence = info.persistence;
+            }
             if let Persistence::HandOff(kind) = info.persistence {
                 // RFC 9110 section 7.8 requires every selected protocol to
                 // have been offered. A handoff retires the HTTP upload.
@@ -1300,10 +1305,6 @@ impl ClientConn {
                 self.next_head();
                 continue;
             } else {
-                // Neither peer can undo the other's close.
-                if current.persistence.is_keep_alive() {
-                    current.persistence = info.persistence;
-                }
                 // A final status instead of 100 leaves the promised body
                 // unsent and prevents reuse (RFC 9110 section 10.1.1).
                 if matches!(current.upload, ReqWrite::WaitingContinue(..)) {

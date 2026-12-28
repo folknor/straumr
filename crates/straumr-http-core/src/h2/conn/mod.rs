@@ -2907,6 +2907,7 @@ impl<R: Role> Connection<R> {
     /// with DATA, and so can a client's `CONNECT` that has no final response:
     /// the one that makes it a tunnel can be on its way. Names are lowercased, and
     /// [`HeaderField::sensitive`] forces never-indexed HPACK encoding.
+    /// TRACE request trailers have the same credential restrictions as the head.
     ///
     /// # Errors
     ///
@@ -2936,7 +2937,7 @@ impl<R: Role> Connection<R> {
         if s.data_length(R::CLIENT).is_some_and(|len| len != s.sent) {
             return Err(SendError::Body);
         }
-        let section = Section::trailers(fields)?;
+        let section = Section::trailers(fields, R::CLIENT && s.method == Kind::Trace)?;
         let _ = self.write_section(stream, section);
         self.end_local(stream);
         Ok(())

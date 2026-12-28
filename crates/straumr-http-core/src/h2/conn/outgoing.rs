@@ -109,6 +109,7 @@ impl<'a> Section<'a> {
             name: Vec::new(),
             end_stream,
         };
+        let trace = kind == Kind::Trace;
         let mut expects_continue = false;
         let length = section.check(|field| {
             fields::check_regular(field)?;
@@ -116,16 +117,13 @@ impl<'a> Section<'a> {
                 expects_continue |=
                     crate::grammar::list_elements(field.value).any(crate::fields::is_continue);
             }
-            if kind == Kind::Trace && crate::fields::trace_credential(field.name, field.sensitive) {
-                return Err(Malformed::TraceCredential);
-            }
+            check_trace(trace, field)?;
             // The authority has its own pseudo-field.
             if field.name == b"host" {
                 return Err(Malformed::Authority);
             }
             Ok(())
         })?;
-        let trace = kind == Kind::Trace;
         let bodyless = end_stream || connect || trace;
         if bodyless && length.is_some_and(|n| n > 0) {
             return Err(SendError::Body);
@@ -188,7 +186,7 @@ impl<'a> Section<'a> {
     }
 
     /// Trailers, which end the stream.
-    pub(super) fn trailers(fields: &'a [HeaderField<'a>]) -> Result<Self, SendError> {
+    pub(super) fn trailers(fields: &'a [HeaderField<'a>], trace: bool) -> Result<Self, SendError> {
         let mut section = Self {
             pseudo: Pseudo::Trailers,
             fields: fields.into(),
@@ -196,7 +194,10 @@ impl<'a> Section<'a> {
             end_stream: true,
         };
         // The rule leaves no content-length to report.
-        let _ = section.check(fields::check_trailer)?;
+        let _ = section.check(|field| {
+            fields::check_trailer(field)?;
+            check_trace(trace, field)
+        })?;
         Ok(section)
     }
 
@@ -261,6 +262,13 @@ impl<'a> Section<'a> {
             Ok::<_, std::convert::Infallible>(())
         });
     }
+}
+
+fn check_trace(trace: bool, field: &HeaderField<'_>) -> Result<(), Malformed> {
+    if trace && crate::fields::trace_credential(field.name, field.sensitive) {
+        return Err(Malformed::TraceCredential);
+    }
+    Ok(())
 }
 
 /// `field` with its name in lowercase, as HTTP/2 sends it, and otherwise as

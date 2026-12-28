@@ -744,10 +744,6 @@ impl Client {
     }
 
     async fn send_until(&self, req: Request, outer: Option<&Cutoff>) -> Result<Response> {
-        // Once for the whole request: what it leaves with a connection is
-        // judged there, on the same time.
-        let home = Home::current(self.driver)?;
-        let clock = self.cfg.clock.clone().unwrap_or_else(|| home.clock());
         let mut call = Connecting {
             hop: Hop {
                 origin: Arc::new(req.url.origin()),
@@ -759,6 +755,10 @@ impl Client {
             connects: Arc::default(),
             dial: None,
         };
+        // Once for the whole request: what it leaves with a connection is
+        // judged there, on the same time.
+        let home = Home::current(self.driver).map_err(|error| call.hop.failure(error))?;
+        let clock = self.cfg.clock.clone().unwrap_or_else(|| home.clock());
         let timeout = req.timeout.unwrap_or(self.cfg.total_timeout);
         let total = match outer {
             None => Cutoff::after(clock, timeout),
@@ -800,7 +800,8 @@ impl Client {
             let request = &mut admitted.request;
             // A declared zero is already a complete body on the wire. Prove
             // EOF before acquiring a connection, even with Expect enabled.
-            if request.body.length == Some(0) && !request.body.is_empty() {
+            let probe = request.body.length == Some(0) && !request.body.is_empty();
+            if probe {
                 // The reader is the caller's, and is not begun too late.
                 if total.expired() {
                     return Err(Error::new(ErrorKind::TotalTimeout));
@@ -819,7 +820,9 @@ impl Client {
             let hop = &mut call.hop;
             let progress = reserve.progress();
             hop.progress = Some(Arc::clone(&progress));
-            let again = (pooled && after == 0 && replay == Replay::StaleConnection)
+            // A redirect can use the verified empty body, but stale retries
+            // require bytes supplied by the caller, even at length zero.
+            let again = (pooled && !probe && after == 0 && replay == Replay::StaleConnection)
                 .then(|| admitted.again())
                 .flatten();
             // The pool gave out a connection on the same time as `total`.
@@ -1187,11 +1190,15 @@ async fn spent_outer_cutoff_preserves_dispatch() {
 fn send_outside_tokio() {
     let client = Client::try_tokio(Config::default()).unwrap();
     let request = Request::get("http://example.org/").unwrap();
+    let origin = request.url.origin();
     let result = futures_lite::future::block_on(client.send(request));
     let Err(error) = result else {
         panic!("request succeeded outside Tokio");
     };
     assert_eq!(error.kind(), ErrorKind::Invalid);
+    assert_eq!(error.origin(), Some(&origin));
+    assert_eq!(error.dispatch(), Some(crate::Dispatch::NotSent));
+    assert!(error.unprocessed());
     let source = std::error::Error::source(&error).unwrap();
     assert_eq!(
         source.downcast_ref::<InvalidRequest>(),

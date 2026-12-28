@@ -10,7 +10,9 @@ use std::fmt;
 
 /// A parsed request head, borrowed from the connection's buffer.
 ///
-/// Every accessor is a slice of the bytes that arrived; nothing is copied.
+/// The target, field names and values, and [method text](Self::method_str)
+/// borrow the request bytes. [`method`](Self::method) returns an owned
+/// [`Method`] and can allocate for a long extension method.
 /// The view stays valid until the next call that mutates the connection.
 /// Read it again later with [`ServerConn::request`](crate::ServerConn::request).
 ///
@@ -47,7 +49,8 @@ impl<'a> RequestHead<'a> {
         (self.head, self.fields, self.info)
     }
 
-    /// The method, classified.
+    /// The method as an owned value. Use [`method_str`](Self::method_str)
+    /// to borrow the token without copying it.
     ///
     /// # Examples
     ///

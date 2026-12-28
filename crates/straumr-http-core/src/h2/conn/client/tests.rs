@@ -1526,6 +1526,52 @@ fn trace_never_sends_content_or_credentials() {
 }
 
 #[test]
+fn trace_checks_credentials_in_request_trailers() {
+    let (mut client, mut server) = pair(Config::new());
+    let trace = RequestParts {
+        method: crate::Method::TRACE,
+        ..get("/")
+    };
+    let stream = client.send_request(&trace, false).unwrap();
+    let before = client.output().to_vec();
+    for field in [
+        HeaderField::new(b"X-Api-Key", b"value"),
+        HeaderField::sensitive(b"x-id", b"value"),
+    ] {
+        assert_eq!(
+            client.send_trailers(stream, &[field]),
+            Err(SendError::Field(Malformed::TraceCredential))
+        );
+        assert_eq!(client.output(), before.as_slice());
+    }
+    client
+        .send_trailers(stream, &[HeaderField::new(b"x-id", b"1")])
+        .unwrap();
+    let (_, requests) = pump(&mut client, &mut server);
+    assert!(matches!(
+        requests.as_slice(),
+        [S::Request { end: false, .. }, S::Trailers { stream: 1 }]
+    ));
+
+    // The restriction is on the request, even when the response has trailers too.
+    assert_eq!(
+        server.send_headers(stream, crate::status::OK, &[], false),
+        Ok(ResponsePlan::Body)
+    );
+    server
+        .send_trailers(stream, &[HeaderField::sensitive(b"x-id", b"2")])
+        .unwrap();
+    let (responses, _) = pump(&mut client, &mut server);
+    assert!(matches!(
+        responses.last(),
+        Some(C::Trailers {
+            stream: 1,
+            fields: 1
+        })
+    ));
+}
+
+#[test]
 fn no_continue_expectation_for_an_empty_request() {
     let mut client = ClientConn::new(Config::new());
     let expect = HeaderField::new(b"Expect", b"other, 100-Continue");

@@ -380,13 +380,13 @@ impl AsyncWrite for Script {
     fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut s = self.0.lock().unwrap();
         assert!(!s.broke, "closed after a failure");
-        s.interrupt(3)?;
-        s.closes += 1;
         if let Some(act) = s.at_close.take() {
             drop(s);
             act();
             s = self.0.lock().unwrap();
         }
+        s.interrupt(3)?;
+        s.closes += 1;
         if s.closes <= s.early {
             return Poll::Pending;
         }

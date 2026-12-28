@@ -3,7 +3,7 @@
 use super::{Driver, Socket};
 use crate::Cutoff;
 use std::{fmt, io, net::SocketAddr, sync::Arc, time::Duration};
-use straumr_time::tcp::{Keepalive, exhausted};
+use straumr_time::tcp::{Keepalive, exhausted, no_family};
 #[cfg(feature = "tokio")]
 use tokio_util::compat::TokioAsyncReadCompatExt;
 
@@ -57,6 +57,7 @@ impl DialError {
     fn of_system(e: io::Error) -> Self {
         match e.kind() {
             _ if exhausted(&e) => Self::Local(e),
+            _ if no_family(&e) => Self::NoRoute(e),
             io::ErrorKind::TimedOut => Self::Silent(e),
             // A firewall or a security policy on this host, or the local port
             // that the system chose.
@@ -194,15 +195,12 @@ impl fmt::Debug for DialWaitObserver {
 #[cfg(unix)]
 mod os {
     use rustix::io::Errno;
-    pub(super) const NO_FAMILY: i32 = Errno::AFNOSUPPORT.raw_os_error();
     /// An interrupted connect goes on by itself, as one in progress does.
     pub(super) const PENDING: [i32; 2] =
         [Errno::INPROGRESS.raw_os_error(), Errno::INTR.raw_os_error()];
 }
 #[cfg(windows)]
 mod os {
-    /// `WSAEAFNOSUPPORT`.
-    pub(super) const NO_FAMILY: i32 = 10047;
     /// `WSAEWOULDBLOCK`.
     pub(super) const PENDING: [i32; 1] = [10035];
 }
@@ -244,7 +242,7 @@ fn prepare(addr: SocketAddr, keepalive: Keepalive) -> Result<socket2::Socket, Di
         Some(socket2::Protocol::TCP),
     )
     .map_err(|e| {
-        if e.raw_os_error() == Some(os::NO_FAMILY) {
+        if no_family(&e) {
             DialError::NoRoute(e)
         } else {
             DialError::Local(e)
@@ -489,6 +487,16 @@ mod tests {
             assert_eq!(class(DialError::of_system(e())), "local", "{}", e());
             assert_eq!(class(DialError::lookup(e())), "local", "{}", e());
         }
+        #[cfg(unix)]
+        let unsupported = rustix::io::Errno::AFNOSUPPORT.raw_os_error();
+        #[cfg(windows)]
+        let unsupported = 10047; // WSAEAFNOSUPPORT
+        let family = || io::Error::from_raw_os_error(unsupported);
+        assert_eq!(class(DialError::lookup(family())), "no route");
+        assert!(matches!(
+            begin(Err(family())),
+            Err(Fault::Final(DialError::NoRoute(_)))
+        ));
         assert_eq!(
             class(DialError::lookup(io::Error::other("no such name"))),
             "unreachable"

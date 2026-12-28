@@ -294,12 +294,19 @@ impl RedirectPolicy {
             headers.retain(|name, value| allowed.contains(name) && can_forward_cross_origin(value));
         }
         if rewrite {
+            // The GET has no upload. Its fields must not describe or
+            // authenticate the bytes of the original request.
             for name in [
                 CONTENT_TYPE,
+                CONTENT_DISPOSITION,
                 CONTENT_ENCODING,
                 CONTENT_RANGE,
                 CONTENT_LANGUAGE,
                 CONTENT_LOCATION,
+                HeaderName::from_static("content-digest"),
+                HeaderName::from_static("repr-digest"),
+                HeaderName::from_static("content-md5"),
+                HeaderName::from_static("digest"),
             ] {
                 headers.remove(name);
             }
@@ -754,11 +761,18 @@ mod tests {
             req.head_timeout = Some(Duration::from_secs(2));
             let fields = [
                 CONTENT_TYPE,
+                CONTENT_DISPOSITION,
                 CONTENT_LANGUAGE,
                 CONTENT_ENCODING,
                 CONTENT_RANGE,
                 CONTENT_LOCATION,
+                HeaderName::from_static("content-digest"),
+                HeaderName::from_static("repr-digest"),
+                HeaderName::from_static("content-md5"),
+                HeaderName::from_static("digest"),
             ];
+            req.headers
+                .insert("want-content-digest", HeaderValue::from_static("sha-256=1"));
             for k in &fields {
                 req.headers.insert(k, HeaderValue::from_static("x"));
             }
@@ -773,10 +787,33 @@ mod tests {
             assert_eq!(request.body.is_empty(), rewrite);
             assert_eq!(request.decoded_limit, Some(DecodedBytes(7)));
             assert_eq!(request.head_timeout, Some(Duration::from_secs(2)));
+            assert_eq!(request.headers["want-content-digest"], "sha-256=1");
             for k in fields {
                 assert_eq!(request.headers.contains_key(k), !rewrite);
             }
         }
+    }
+
+    #[test]
+    fn a_single_header_keeps_its_sensitivity_for_trace_and_redirects() {
+        let mut private = HeaderValue::from_static("private");
+        private.set_sensitive(true);
+        let trace = Request::new(Method::TRACE, URL)
+            .unwrap()
+            .header("accept", &private)
+            .unwrap();
+        let error = reject(trace, &Config::default());
+        assert_eq!(
+            error.source().unwrap().downcast_ref::<InvalidRequest>(),
+            Some(&InvalidRequest::TraceCredentials)
+        );
+
+        let req = get().header("accept", private).unwrap();
+        let next = step(&mut follow(), req, 307, &["https://other.test/"]).unwrap();
+        let RedirectStep::Follow { next, .. } = next else {
+            panic!()
+        };
+        assert!(!next.request.headers.contains_key(ACCEPT));
     }
 
     #[test]

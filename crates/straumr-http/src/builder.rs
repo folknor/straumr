@@ -51,7 +51,7 @@ impl<C> RequestBuilder<C> {
     }
 
     /// See [`Request::header`].
-    pub fn header(self, name: &str, value: impl AsRef<[u8]>) -> Self {
+    pub fn header(self, name: &str, value: impl HeaderInput) -> Self {
         self.step(|request| request.header(name, value))
     }
     /// See [`Request::headers`].

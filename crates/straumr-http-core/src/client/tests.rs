@@ -166,6 +166,35 @@ fn a_connect_without_a_request_is_the_same_connect() {
 }
 
 #[test]
+fn interim_close_stops_pipelining_and_survives_the_final_head() {
+    let limits = Limits::new().try_with_pipeline_depth(2).unwrap();
+    for report in [false, true] {
+        let mut conn = ClientConn::with_limits(limits);
+        conn.set_report_informational(report);
+        let mut out = Vec::new();
+        conn.send_request(&get(), &mut out).unwrap();
+        assert!(conn.can_send());
+        let hints = b"HTTP/1.1 103 Early Hints\r\nConnection: close\r\n\r\n";
+        assert_eq!(conn.feed(hints), hints.len());
+        if report {
+            assert!(matches!(conn.poll(), Ok(ClientEvent::Informational(_))));
+        }
+        assert!(matches!(conn.poll(), Ok(ClientEvent::NeedInput)));
+        assert!(!conn.can_send());
+        out.clear();
+        assert!(conn.send_request(&get(), &mut out).is_err());
+        assert!(out.is_empty());
+
+        let answer = b"HTTP/1.1 204 No Content\r\n\r\n";
+        assert_eq!(conn.feed(answer), answer.len());
+        assert!(matches!(conn.poll(), Ok(ClientEvent::Response(_))));
+        assert!(matches!(conn.poll(), Ok(ClientEvent::ResponseEnd)));
+        assert!(!conn.is_reusable());
+        assert!(matches!(conn.poll(), Ok(ClientEvent::Closed)));
+    }
+}
+
+#[test]
 fn test_interim_responses_are_skipped() {
     let mut conn = ClientConn::new();
     conn.send_request(&get(), &mut Vec::new()).unwrap();

@@ -77,6 +77,54 @@ fn a_goodbye_has_an_end() {
     assert!(p.done);
 }
 
+/// A short first read leaves less than a block for the last one.
+#[test]
+fn farewell_reads_only_the_remaining_allowance() {
+    let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
+    p.push(&SETTINGS);
+    p.run();
+    p.push(&BAD);
+    p.push(b"x");
+    for _ in 0..FAREWELL_BYTES / READ_BLOCK {
+        p.push(&[0; READ_BLOCK]);
+    }
+    p.run();
+    assert_eq!(call.refusal(), ErrorKind::Protocol);
+    assert!(p.done);
+    let script = p.script.0.lock().unwrap();
+    assert_eq!(script.input.front().map(Vec::len), Some(1));
+}
+
+#[test]
+fn farewell_stops_when_its_time_is_up_even_with_ready_io() {
+    for stalled in [false, true] {
+        let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
+        p.push(&SETTINGS);
+        p.run();
+        p.script.0.lock().unwrap().writes = false;
+        p.push(&BAD);
+        p.run();
+        assert_eq!(call.refusal(), ErrorKind::Protocol);
+        assert!(!p.done);
+        let before = p.output();
+        {
+            let mut script = p.script.0.lock().unwrap();
+            script.writes = true;
+            if stalled {
+                script.stall_write = FAREWELL_TIME.as_secs();
+            } else {
+                script.now += FAREWELL_TIME;
+            }
+        }
+        p.push(b"x");
+        p.run();
+        assert!(p.done);
+        assert_eq!(p.output() != before, stalled);
+        assert_eq!(p.closes(), 0);
+        assert_eq!(p.script.0.lock().unwrap().input.len(), 1);
+    }
+}
+
 #[test]
 fn a_ping_timeout_is_told_to_the_peer() {
     let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
@@ -104,6 +152,22 @@ fn pooled() -> Pumped {
     assert!(p.entry.idle() && !p.done);
     p
 }
+
+#[test]
+fn an_interrupted_close_is_not_retried_after_the_deadline() {
+    let mut p = pooled();
+    let clock = p.script.clone();
+    p.script.0.lock().unwrap().at_close = Some(Box::new(move || {
+        clock.0.lock().unwrap().now += FAREWELL_TIME;
+    }));
+    p.interrupt([0, 0, 0, 1]);
+    p.entry.capacity().drain(Retirement::PoolClosed);
+    p.run();
+    assert!(p.done);
+    assert_eq!(p.interrupted()[3], 1);
+    assert_eq!(p.closes(), 0);
+}
+
 fn idle_time() -> u64 {
     Config::default().idle_pool.unwrap().timeout.get().as_secs()
 }

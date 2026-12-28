@@ -114,6 +114,40 @@ fn an_upload_that_began_without_a_100_goes_on_beside_the_answer() {
     assert!(read(call.answer().unwrap().1).1.is_ok());
 }
 
+/// Dropping the response inside the read puts cancellation between the
+/// pump's first check and the point where it could queue more DATA.
+#[test]
+fn a_cancelled_stream_does_not_queue_what_its_reader_returns() {
+    struct Cancel(Arc<std::sync::Mutex<Option<Reader>>>);
+    impl AsyncRead for Cancel {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            out: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            let Some(response) = self.0.lock().unwrap().take() else {
+                return Poll::Pending;
+            };
+            drop(response);
+            out[0] = b'x';
+            Poll::Ready(Ok(1))
+        }
+    }
+
+    let response = Arc::default();
+    let body = Body::stream(Cancel(Arc::clone(&response)), None);
+    let (mut p, mut call) = pumped(h2, Duration::MAX, body);
+    p.push(&SETTINGS);
+    p.run();
+    p.push(&H2_HEAD);
+    p.run();
+    *response.lock().unwrap() = Some(call.answer().unwrap().1);
+    p.run();
+    let sent = frames(&p.output());
+    assert!(sent.iter().any(|frame| frame.0 == 3), "missing reset");
+    assert!(sent.iter().all(|frame| frame.0 != 0), "sent DATA");
+}
+
 /// Which failure an upload that is cut short has to show for it.
 #[test]
 fn an_upload_cut_short_by_a_dead_writer_says_so() {

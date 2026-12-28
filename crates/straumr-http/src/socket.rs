@@ -196,7 +196,7 @@ async fn race<T>(
     let mut started = false;
     let mut failed: Option<DialError> = None;
     let worse = |failed: &mut Option<DialError>, e| {
-        if matches!(e, DialError::Local(_)) {
+        if matches!(e, DialError::Local(_)) && !matches!(failed, Some(DialError::Local(_))) {
             observer.on(DialWait::Local);
         }
         *failed = Some(match failed.take() {
@@ -374,13 +374,16 @@ mod tests {
                 &observer,
                 connect,
             )));
-            let last = *heard.lock().unwrap().last().unwrap();
-            (result, last)
+            let heard = heard.lock().unwrap();
+            let local = heard.iter().filter(|&&w| w == DialWait::Local).count();
+            assert!(local <= 1, "{heard:?}");
+            (result, *heard.last().unwrap())
         };
         const ALL: DialWait = DialWait::Peer { all_tried: true };
         const SOME: DialWait = DialWait::Peer { all_tried: false };
         for steps in [
             &[Local, Refuse][..],
+            &[Local, Refuse, Local],
             &[Refuse, Local],
             &[NoRoute, Local],
             &[Silence, Local],

@@ -449,7 +449,7 @@ fn the_first_fault_is_the_one_reported() {
         let code = crate::Status::new(code).unwrap();
         Section::response(Kind::Get, code.into(), fields, end).err()
     };
-    let trailers = |fields: &[HeaderField<'_>]| Section::trailers(fields).err();
+    let trailers = |fields: &[HeaderField<'_>]| Section::trailers(fields, false).err();
     let field = |m| Some(SendError::Field(m));
 
     assert_eq!(

@@ -55,3 +55,37 @@ fn a_reported_failure_keeps_its_progress() {
     assert_eq!(again.kind(), ErrorKind::Limit(LimitKind::DecodedBody));
     assert_eq!(again.dispatch(), Some(Dispatch::MaybeSent));
 }
+
+#[test]
+fn a_probed_empty_reader_is_not_retried_on_a_stale_connection() {
+    use std::{io::Write, net::TcpListener};
+    use straumr_test_support::{Peer, patience, read_head};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let peer = std::thread::spawn(move || {
+        let mut peer = Peer::accept_within(&listener, patience());
+        drop(listener);
+        read_head(&mut peer);
+        peer.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
+        assert!(read_head(&mut peer).starts_with("PUT / "));
+    });
+    let client = BlockingClient::new(Config {
+        replay: Replay::StaleConnection,
+        total_timeout: patience(),
+        ..Config::default()
+    });
+    let warm = client.send(Request::get(&url).unwrap()).unwrap();
+    assert!(warm.bytes().unwrap().is_empty());
+    let request = Request::new(Method::PUT, &url)
+        .unwrap()
+        .body(Body::stream(futures_lite::io::empty(), Some(0)));
+    let error = client.send(request).err().unwrap();
+    peer.join().unwrap();
+    assert!(matches!(
+        error.kind(),
+        ErrorKind::Truncated | ErrorKind::Transport
+    ));
+    assert_eq!(error.connection_reused(), Some(true));
+    assert!(error.lost_attempts().is_empty());
+}

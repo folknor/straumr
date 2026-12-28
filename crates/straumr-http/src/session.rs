@@ -220,7 +220,9 @@ impl<Upload: Copy> Exchange<Upload> {
                 }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(Error::request_body(e))),
             }
-            if too_late(wire) {
+            // The caller can give up while its reader runs. Once HTTP/2
+            // queues DATA, even a reset cannot take those bytes back.
+            if too_late(wire) || self.job.pipe().cancel.load(SeqCst) {
                 return Poll::Pending;
             }
         }
@@ -1558,7 +1560,7 @@ async fn goodbye(
         // attempt.
         let mut closed = plain(Pin::new(&mut *io).poll_close(cx));
         for _ in 1..PUMP_STEPS_PER_POLL {
-            if !interrupted(&closed) {
+            if !interrupted(&closed) || alarm.cutoff().expired() {
                 break;
             }
             closed = plain(Pin::new(&mut *io).poll_close(cx));
@@ -1586,6 +1588,9 @@ async fn farewell<E: Engine>(
     let mut left = FAREWELL_BYTES;
     std::future::poll_fn(|cx| {
         for _ in 0..PUMP_STEPS_PER_POLL {
+            if alarm.cutoff().expired() {
+                return Poll::Ready(());
+            }
             let mut progress = false;
             if writing {
                 let mut io = Pin::new(&mut *io);
@@ -1618,7 +1623,11 @@ async fn farewell<E: Engine>(
                 }
             }
             if reading {
-                match plain(Pin::new(&mut *io).poll_read(cx, buf)) {
+                if alarm.cutoff().expired() {
+                    return Poll::Ready(());
+                }
+                let room = left.min(buf.len());
+                match plain(Pin::new(&mut *io).poll_read(cx, &mut buf[..room])) {
                     read if interrupted(&read) => progress = true,
                     Poll::Ready(Ok(n)) => {
                         reading = n > 0;

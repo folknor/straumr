@@ -7,13 +7,13 @@
 //! time. Evicting an entry leaves its text where it is, since a newer one may
 //! still point at it.
 //!
-//! When an insert would run past twice the table's maximum size, the text of
+//! When an insert would run past twice the table's maximum size, or a
+//! reduction of the maximum leaves more text than that, the text of
 //! the live entries is written out again, each with a name of its own, and
-//! what was before it goes. Every entry counts its whole name towards the
-//! table's size, so this copies at most the maximum size. It happens at most
-//! once per maximum size of inserted bytes: at most one byte moved per byte
-//! inserted. In that moment the buffer holds up to three times the maximum
-//! size, and an insert never allocates once it has reached that.
+//! what was before it goes. Each entry counts its whole name towards the
+//! table's size, so this copies at most the maximum size. On a reduction,
+//! more text is discarded than copied. During compaction the buffer holds
+//! up to twice the previous maximum plus the current maximum.
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -117,6 +117,11 @@ impl Table {
         self.max = max;
         self.evict_to(max);
         self.clear_if_empty();
+        // A surviving entry can still share a name with an evicted one.
+        // Rebase those references before returning to the smaller bound.
+        if self.crowded(0) {
+            let _ = self.compact(Text::default());
+        }
     }
 
     /// Evicts the oldest entries. Their text stays in the buffer.
@@ -360,6 +365,22 @@ mod tests {
                 assert_eq!(t.get(62 + at), Some((&name[..], &value[..])), "{i}");
             }
         }
+    }
+
+    #[test]
+    fn shrinking_keeps_shared_names_without_the_evicted_text() {
+        let mut t = Table::new(4096);
+        t.insert(b"name", &[b'x'; 3000]);
+        t.insert_with_name_of(62, b"a");
+        t.insert_with_name_of(62, b"b");
+        t.set_max(74);
+        assert_eq!(t.size(), 74);
+        assert!(t.bytes.len() <= 2 * t.max());
+        assert_eq!(t.get(62), Some((&b"name"[..], &b"b"[..])));
+        assert_eq!(t.get(63), Some((&b"name"[..], &b"a"[..])));
+        t.insert_with_name_of(63, b"c");
+        assert_eq!(t.get(62), Some((&b"name"[..], &b"c"[..])));
+        assert_eq!(t.get(63), Some((&b"name"[..], &b"b"[..])));
     }
 
     #[test]

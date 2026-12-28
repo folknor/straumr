@@ -364,6 +364,47 @@ fn test_need_input_always_has_room() {
 }
 
 #[test]
+fn streamed_error_response_observes_the_request_version() {
+    for (version, length, error, chunked) in [
+        ("1.0", "x", PeerError::InvalidContentLength, false),
+        ("1.0", "1", PeerError::UnexpectedEof, false),
+        ("1.1", "x", PeerError::InvalidContentLength, true),
+        ("1.1", "1", PeerError::UnexpectedEof, true),
+        ("?", "0", PeerError::InvalidVersion, false),
+    ] {
+        let mut conn = ServerConn::new();
+        let wire = format!("POST / HTTP/{version}\r\nHost: a\r\nContent-Length: {length}\r\n\r\n");
+        assert_eq!(conn.feed(wire.as_bytes()), wire.len());
+        conn.feed_eof();
+        if length == "1" {
+            assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
+        }
+        assert_eq!(conn.poll().unwrap_err(), error);
+        let mut out = Vec::new();
+        let response = Response::new(crate::FinalStatus::BAD_REQUEST).chunked();
+        let BodyPlan::Stream(token) = conn.respond(&response, &mut out).unwrap() else {
+            panic!("expected a streamed error response");
+        };
+        conn.send_body(token, b"bad", &mut out).unwrap();
+        conn.end_body(token, &mut out).unwrap();
+        let framing = if chunked {
+            "transfer-encoding: chunked\r\n"
+        } else {
+            ""
+        };
+        let body = if chunked {
+            "3\r\nbad\r\n0\r\n\r\n"
+        } else {
+            "bad"
+        };
+        let expected =
+            format!("HTTP/1.1 400 Bad Request\r\n{framing}connection: close\r\n\r\n{body}");
+        assert_eq!(out, expected.as_bytes());
+        assert!(matches!(conn.poll(), Ok(ServerEvent::Closed)));
+    }
+}
+
+#[test]
 fn test_respond_after_failure_is_once_and_closes() {
     let mut conn = ServerConn::new();
     let _taken = conn.feed(b"GET / HTTP/1.1\r\n\r\n");

@@ -182,9 +182,9 @@ impl Request {
     /// 9112 section 3.2.2); rewrite it with [`Request::new`] if the upstream
     /// wants origin form. `host` is not copied: it is written from
     /// [`RequestHead::host`](crate::RequestHead::host), the authority this
-    /// proxy read (the absolute-form target's, else the `Host` field's), as
-    /// RFC 9112 section 3.2.2 requires, so the next hop sees the authority
-    /// that was checked. Add `via` and forwarding fields with
+    /// proxy read. Absolute-form targets (RFC 9112 section 3.2.2) and
+    /// `CONNECT` supply their own authority. Other requests use the `Host`
+    /// field. Add `via` and forwarding fields with
     /// [`header`](Self::header); requests are re-serialized, never passed
     /// through as raw bytes.
     ///
@@ -236,6 +236,17 @@ impl Request {
     /// assert!(out.ends_with(b"\r\n\r\nhi"));
     /// # Ok::<(), std::io::Error>(())
     /// ```
+    ///
+    /// ```
+    /// use straumr_http_core::{Request, ServerConn, ServerEvent};
+    ///
+    /// let mut conn = ServerConn::new();
+    /// let _ = conn.feed(b"CONNECT app:443 HTTP/1.1\r\nHost: other:443\r\n\r\n");
+    /// let ServerEvent::Request(head) = conn.poll()? else { unreachable!() };
+    /// let request = Request::forward_from(&head);
+    /// assert_eq!(request.header_value("host"), Some(&b"app:443"[..]));
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     #[must_use]
     pub fn forward_from(head: &RequestHead<'_>) -> Self {
         let mut request = Self::new(head.method(), head.target());
@@ -255,12 +266,24 @@ impl Request {
             if !hop.forward_request_field(name) {
                 continue;
             }
-            if name.eq_ignore_ascii_case("expect") && !head.expects_continue() {
+            if name.eq_ignore_ascii_case("expect")
+                && !head.expects_continue()
+                && list_elements(value).any(crate::fields::is_continue)
+            {
                 // The server side ignored it, so nobody may act on it now.
+                // Extra spaces between compact list members can put the
+                // forwarded line over the same limit it just passed.
+                let others = list_elements(value).filter(|e| !crate::fields::is_continue(e));
+                let padded = others.clone().map(|e| e.len() + 2).sum::<usize>();
+                let separator: &[u8] = if padded <= value.len() + 2 {
+                    b", "
+                } else {
+                    b","
+                };
                 let mut kept = Vec::new();
-                for element in list_elements(value).filter(|e| !crate::fields::is_continue(e)) {
+                for element in others {
                     if !kept.is_empty() {
-                        kept.extend_from_slice(b", ");
+                        kept.extend_from_slice(separator);
                     }
                     kept.extend_from_slice(element);
                 }
@@ -555,6 +578,32 @@ impl fmt::Debug for Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forwarding_does_not_expand_compact_expectations() {
+        use crate::{ClientConn, Limits, ServerConn, ServerEvent};
+
+        let compact = "a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p";
+        for prefix in ["", "100-continue,"] {
+            let line = format!("Expect: {prefix}{compact}\r\n");
+            let limits = Limits::new().try_with_max_field_line(line.len()).unwrap();
+            let wire = format!("GET / HTTP/1.1\r\nHost: a\r\n{line}\r\n");
+            let mut downstream = ServerConn::with_limits(limits);
+            assert_eq!(downstream.feed(wire.as_bytes()), wire.len());
+            let ServerEvent::Request(head) = downstream.poll().unwrap() else {
+                panic!()
+            };
+            let mut out = Vec::new();
+            let request = Request::forward_from(&head);
+            assert_eq!(ClientConn::new().send_request(&request, &mut out), Ok(None));
+            let mut upstream = ServerConn::with_limits(limits);
+            assert_eq!(upstream.feed(&out), out.len());
+            let ServerEvent::Request(head) = upstream.poll().unwrap() else {
+                panic!()
+            };
+            assert_eq!(head.header("expect"), Some(compact.as_bytes()));
+        }
+    }
 
     #[test]
     fn test_request_validates_method_target_and_host() {

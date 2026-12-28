@@ -363,6 +363,24 @@ fn an_error_can_do_without_its_origin() {
 }
 
 #[test]
+fn a_route_failure_cannot_assign_another_requests_connection() {
+    let foreign = ClientConnection::next(crate::ClientPurpose::Application);
+    let error = Error::new(ErrorKind::ConnectTimeout)
+        .of_dial(foreign)
+        .connector_failure();
+    let origin = Arc::new(url::Url::parse("https://o.invalid/").unwrap().origin());
+    let (stream, evidence) = crate::session::Progress::evidence(None, &[]);
+    let failed = error.clone().of(&origin, stream, evidence, &[]);
+    assert_eq!(failed.connection(), None);
+    assert_eq!(failed.connect_stage(), Some(ConnectStage::Connector));
+    assert!(failed.unprocessed());
+
+    let ours = ClientConnection::next(crate::ClientPurpose::Application);
+    let dial = error.of_dial(ours).of(&origin, stream, evidence, &[]);
+    assert_eq!(dial.connection(), Some(ours));
+}
+
+#[test]
 fn a_dial_is_named_by_whose_failure_it_was() {
     let io = || io::Error::from(io::ErrorKind::ConnectionRefused);
     let socket = ErrorKind::Local(LocalKind::Socket);

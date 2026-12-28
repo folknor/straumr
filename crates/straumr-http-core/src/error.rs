@@ -414,12 +414,22 @@ impl fmt::Display for UsageError {
             Self::UpgradeNotOffered => "a 101 names a protocol the request did not offer",
             Self::DeprecatedProtocol => "the h2c upgrade is deprecated",
             Self::InvalidHead(rule) => return write!(f, "invalid request head: {rule}"),
-            Self::InvalidRequest(rule) => return write!(f, "invalid request: {rule}"),
+            Self::InvalidRequest(_) => "invalid request",
             Self::InvalidState(rule) => return write!(f, "invalid state: {rule}"),
         })
     }
 }
-impl std::error::Error for UsageError where Self: Send + Sync + 'static {}
+impl Error for UsageError
+where
+    Self: Send + Sync + 'static,
+{
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidRequest(rule) => Some(rule),
+            _ => None,
+        }
+    }
+}
 
 impl From<UsageError> for std::io::Error {
     fn from(error: UsageError) -> Self {
@@ -570,6 +580,22 @@ mod tests {
         assert_eq!(PeerError::BareCr.status(), 400);
         assert_eq!(PeerError::UnexpectedEof.status(), 400);
     }
+    #[test]
+    fn invalid_request_keeps_the_parser_error_as_its_source() {
+        for &rule in ALL {
+            let error = UsageError::InvalidRequest(rule);
+            assert_eq!(error.to_string(), "invalid request");
+            assert_eq!(
+                error.source().unwrap().downcast_ref::<PeerError>(),
+                Some(&rule)
+            );
+            let expected = format!("invalid request: {rule}");
+            assert_eq!(crate::WithCauses(error).to_string(), expected);
+            let io = std::io::Error::from(error);
+            assert_eq!(crate::WithCauses(io).to_string(), expected);
+        }
+    }
+
     #[test]
     fn display_and_io_source() {
         use std::io::ErrorKind;

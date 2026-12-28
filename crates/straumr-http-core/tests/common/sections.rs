@@ -22,8 +22,8 @@ use straumr_http_core::{
 };
 
 use super::reference::{
-    FieldRanges, Framing, NameValue, Section, field_section, framing, is_dropped_trailer,
-    name_values, unfold,
+    FieldRanges, Framing, NameValue, ResponseVerdict, Section, Then, field_section, framing,
+    is_dropped_trailer, name_values, response_verdict, unfold,
 };
 use super::{Ev, Opts, drive_client_heads, drive_client_opts, drive_server_opts};
 
@@ -397,8 +397,16 @@ fn check_interim(
                     },
                     Ev::End,
                 ];
-                if status.is_none() {
-                    // The body it asked for was never sent.
+                // A close on any head is the end of the connection, whatever the last one says.
+                let closes = matches!(
+                    response_verdict(b"GET", status.unwrap_or(100), reading.said, u64::MAX),
+                    ResponseVerdict::Read {
+                        then: Then::Close,
+                        ..
+                    }
+                );
+                // Without a status, the body it asked for was never sent.
+                if closes || status.is_none() {
                     expected.push(Ev::Closed);
                 }
                 assert_eq!(events, expected, "{what}");

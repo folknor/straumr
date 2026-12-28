@@ -5,6 +5,34 @@ use std::time::{Duration, SystemTime};
 use straumr_base::base64;
 use straumr_crypto::Zeroizing;
 
+/// A field value for [`Request::header`] and [`RequestBuilder::header`].
+/// Text and byte buffers are checked as HTTP field bytes. An existing
+/// [`HeaderValue`] keeps its storage and its sensitivity.
+pub trait HeaderInput: AsRef<[u8]> {
+    fn header_value(&self) -> std::result::Result<HeaderValue, InvalidHeaderValue> {
+        HeaderValue::from_bytes(self.as_ref())
+    }
+}
+
+impl HeaderInput for str {}
+impl HeaderInput for String {}
+impl HeaderInput for [u8] {}
+impl HeaderInput for Vec<u8> {}
+impl HeaderInput for Bytes {}
+impl<const N: usize> HeaderInput for [u8; N] {}
+
+impl HeaderInput for HeaderValue {
+    fn header_value(&self) -> std::result::Result<HeaderValue, InvalidHeaderValue> {
+        Ok(self.clone())
+    }
+}
+
+impl<T: HeaderInput + ?Sized> HeaderInput for &T {
+    fn header_value(&self) -> std::result::Result<HeaderValue, InvalidHeaderValue> {
+        T::header_value(*self)
+    }
+}
+
 /// Request framing and authority come exclusively from the body and URL.
 ///
 /// A method here that fails says so of a request that was never sent:
@@ -118,7 +146,9 @@ impl Request {
     pub fn get(url: &str) -> Result<Self> {
         Self::new(Method::GET, url)
     }
-    pub fn header(mut self, name: &str, value: impl AsRef<[u8]>) -> Result<Self> {
+    /// Replaces all fields of this name. Keeps a header value's sensitivity
+    /// and marks credentials sensitive even if the caller did not.
+    pub fn header(mut self, name: &str, value: impl HeaderInput) -> Result<Self> {
         let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
             // The longest that one can be, if nothing else is wrong with it.
             let long = name.len() > usize::from(u16::MAX)
@@ -129,9 +159,12 @@ impl Request {
                 Unbuilt::Invalid(InvalidRequest::HeaderName)
             }
         })?;
-        let mut value = HeaderValue::from_bytes(value.as_ref())
+        let mut value = value
+            .header_value()
             .map_err(|_| Unbuilt::Invalid(InvalidRequest::HeaderValue))?;
-        value.set_sensitive(straumr_http_core::fields::is_credential(&name));
+        if straumr_http_core::fields::is_credential(&name) {
+            value.set_sensitive(true);
+        }
         self.headers
             .try_insert(name, value)
             .map_err(|_| Unbuilt::HeaderMap)?;

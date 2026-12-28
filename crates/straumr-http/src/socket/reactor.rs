@@ -106,12 +106,10 @@ impl AsyncWrite for AsyncIoStream {
             cx,
         ))
     }
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        this.rearm.after(straumr_time::poll_stream(
-            Pin::new(&mut this.socket).poll_flush(cx),
-            cx,
-        ))
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // TCP has no userspace buffer. Flushing async-net would also drop the
+        // writable future that a pending poll_write registered with the reactor.
+        Poll::Ready(Ok(()))
     }
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
@@ -119,5 +117,49 @@ impl AsyncWrite for AsyncIoStream {
             Pin::new(&mut this.socket).poll_close(cx),
             cx,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{io::Read, net::TcpListener, sync::mpsc, task::Wake};
+    use straumr_test_support::{Peer, patience};
+
+    #[test]
+    fn flushing_keeps_the_wake_for_a_pending_write() {
+        struct Signal(mpsc::Sender<()>);
+        impl Wake for Signal {
+            fn wake(self: Arc<Self>) {
+                let _sent = self.0.send(());
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let far = Peer::connect_with_buffer(listener.local_addr().unwrap(), 16384, patience());
+        let (near, _) = listener.accept().unwrap();
+        let mut near = AsyncIoStream::new(async_io::Async::new(near).unwrap());
+        let mut near = Pin::new(&mut near);
+        let (signal, wake) = mpsc::channel();
+        let waker = Waker::from(Arc::new(Signal(signal)));
+        let mut cx = Context::from_waker(&waker);
+        let mut sent = 0;
+        let data = [1; 1 << 16];
+        while let Poll::Ready(written) = near.as_mut().poll_write(&mut cx, &data) {
+            let n = written.unwrap();
+            assert_ne!(n, 0);
+            sent += n;
+        }
+        assert_ne!(sent, 0);
+        assert!(matches!(near.poll_flush(&mut cx), Poll::Ready(Ok(()))));
+        drop(waker);
+
+        // Only the blocked write can wake us when the peer makes room.
+        let sent = u64::try_from(sent).unwrap();
+        assert_eq!(
+            io::copy(&mut far.take(sent), &mut io::sink()).unwrap(),
+            sent
+        );
+        wake.recv_timeout(patience()).unwrap();
     }
 }

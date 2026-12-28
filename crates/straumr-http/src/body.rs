@@ -56,7 +56,10 @@ impl Body {
     #[cfg(feature = "blocking")]
     /// Isolate potentially blocking reads from every socket pump.
     pub fn reader(reader: impl io::Read + Send + 'static, length: Option<u64>) -> Self {
-        let reader = Apart(Contained::new(reader));
+        let reader = Apart {
+            reader: Contained::new(reader),
+            ended: false,
+        };
         let source =
             blocking::Unblock::with_capacity(crate::limits::BLOCKING_READER_BUFFER, reader);
         let waker = QuietWaker::new();
@@ -104,7 +107,12 @@ impl<R: AsyncRead + Unpin> AsyncRead for Guarded<R> {
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
         nothing_locked();
-        Pin::new(&mut *self.0).poll_read(cx, buf)
+        let n = std::task::ready!(Pin::new(&mut *self.0).poll_read(cx, buf))?;
+        // Checked and the upload pump both account for exactly this many bytes.
+        if n > buf.len() {
+            return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
+        }
+        Poll::Ready(Ok(n))
     }
 }
 
@@ -112,14 +120,27 @@ impl<R: AsyncRead + Unpin> AsyncRead for Guarded<R> {
 /// itself, and if nobody waits for it any more, drops all there is where it ends: the reader, its
 /// error, or what it panicked with. A panic there would end the process.
 #[cfg(feature = "blocking")]
-struct Apart<R>(Contained<R>);
+struct Apart<R> {
+    reader: Contained<R>,
+    ended: bool,
+}
 #[cfg(feature = "blocking")]
 impl<R: io::Read> io::Read for Apart<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         nothing_locked();
+        // The pipe can ask again after a fill that saw both data and EOF.
+        // A growing file might have more by then. A full pipe can also
+        // offer no space, which tells us nothing about EOF.
+        if self.ended || buf.is_empty() {
+            return Ok(0);
+        }
         // panic: goes on in `Blocking`, where the read is waited for.
-        let failed = match catch_unwind(AssertUnwindSafe(|| self.0.read(buf))) {
-            Ok(Ok(n)) => return Ok(n),
+        let failed = match catch_unwind(AssertUnwindSafe(|| self.reader.read(buf))) {
+            Ok(Ok(n)) if n <= buf.len() => {
+                self.ended = n == 0;
+                return Ok(n);
+            }
+            Ok(Ok(_)) => Ok(io::ErrorKind::InvalidData.into()),
             Ok(Err(error)) => Ok(error),
             Err(panic) => Err(panic),
         };
@@ -164,14 +185,24 @@ impl<R: io::Read + Send + 'static> AsyncRead for Blocking<R> {
         let Self { source, waker } = self.get_mut();
         let mut cx = Context::from_waker(waker.of(cx.waker()));
         let read = Pin::new(source).poll_read(&mut cx, buf);
-        read.map_err(|error| match error.downcast::<ReadFailed>() {
+        let read = read.map_err(|error| match error.downcast::<ReadFailed>() {
             Ok(failed) => {
                 let failed = failed.0.into_inner().take().expect("taken only here");
                 // panic: goes on in the task that reads.
                 failed.unwrap_or_else(|panic| resume_unwind(panic))
             }
             Err(error) => error,
-        })
+        });
+        // Unblock has returned the reader to idle. Retry there on the next
+        // poll so repeated interruptions still allow cancellation.
+        if let Poll::Ready(Err(error)) = &read
+            && error.kind() == io::ErrorKind::Interrupted
+        {
+            straumr_base::panics::discard(read);
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        read
     }
 }
 
@@ -379,7 +410,59 @@ impl Body {
         S: futures_lite::Stream<Item = io::Result<Bytes>> + Send + 'static,
     {
         use futures_util::TryStreamExt;
-        Self::stream(Box::pin(stream).into_async_read(), length)
+        // into_async_read skips every ready empty chunk in the same poll.
+        // Even a stream of only empty chunks must let the connection check
+        // its deadlines and drive the other requests.
+        let mut stream = Box::pin(stream);
+        let chunks = futures_lite::stream::poll_fn(move |cx| {
+            for _ in 0..crate::limits::PUMP_STEPS_PER_POLL {
+                match stream.as_mut().poll_next(cx) {
+                    Poll::Ready(Some(Ok(bytes))) if bytes.is_empty() => {}
+                    next => return next,
+                }
+            }
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        });
+        Self::stream(chunks.into_async_read(), length)
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use futures_lite::future::{block_on, poll_once};
+
+    #[test]
+    fn empty_upload_chunks_yield_without_ending_the_body() {
+        let count = crate::limits::PUMP_STEPS_PER_POLL;
+        let empty = std::iter::repeat_with(|| Ok(Bytes::new())).take(count);
+        let data = [Ok(Bytes::from_static(b"a")), Ok(Bytes::from_static(b"b"))];
+        let chunks = futures_lite::stream::iter(empty.chain(data));
+        let mut body = Body::chunks(chunks, Some(2)).open();
+        assert!(block_on(poll_once(body.read(&mut [0]))).is_none());
+        let mut bytes = Vec::new();
+        block_on(body.read_to_end(&mut bytes)).unwrap();
+        assert_eq!(bytes, b"ab");
+    }
+
+    #[test]
+    fn an_upload_cannot_count_more_bytes_than_the_buffer_holds() {
+        struct TooMany;
+        impl AsyncRead for TooMany {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &mut [u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len() + 1))
+            }
+        }
+        for length in [None, Some(2), Some(3)] {
+            let mut body = Body::stream(TooMany, length).open();
+            let error = block_on(body.read(&mut [0])).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
     }
 }
 
@@ -389,6 +472,67 @@ mod tests {
     use crate::testing::{Bomb, Dropped, Worst};
     use futures_lite::future::{block_on, poll_once};
     use std::sync::mpsc;
+
+    #[test]
+    fn a_blocking_upload_stops_at_the_first_eof() {
+        struct Growing(u8);
+        impl io::Read for Growing {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 | 3 => {
+                        buf[0] = self.0;
+                        Ok(1)
+                    }
+                    _ => Ok(0),
+                }
+            }
+        }
+        for length in [None, Some(1)] {
+            let mut body = Body::reader(Growing(0), length).open();
+            let mut bytes = Vec::new();
+            block_on(body.read_to_end(&mut bytes)).unwrap();
+            assert_eq!(bytes, [1]);
+        }
+    }
+
+    #[test]
+    fn a_blocking_upload_retries_an_interrupted_eof_probe() {
+        struct Interrupted(u8);
+        impl io::Read for Interrupted {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 => {
+                        buf[0] = 7;
+                        Ok(1)
+                    }
+                    2 => Err(io::Error::new(io::ErrorKind::Interrupted, Bomb::new())),
+                    _ => Ok(0),
+                }
+            }
+        }
+        let mut body = Body::reader(Interrupted(0), Some(1)).open();
+        let mut bytes = Vec::new();
+        block_on(body.read_to_end(&mut bytes)).unwrap();
+        assert_eq!(bytes, [7]);
+    }
+
+    #[test]
+    fn a_blocking_upload_checks_counts_before_filling_the_pipe() {
+        struct TooMany;
+        impl io::Read for TooMany {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                Ok(buf.len() + 1)
+            }
+        }
+        let mut reader = Apart {
+            reader: Contained::new(TooMany),
+            ended: false,
+        };
+        assert_eq!(io::Read::read(&mut reader, &mut []).unwrap(), 0);
+        assert!(io::Read::read(&mut reader, &mut [0]).is_err());
+    }
 
     #[derive(Clone, Copy, Debug)]
     enum Ends {

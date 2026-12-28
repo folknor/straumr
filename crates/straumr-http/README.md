@@ -73,18 +73,18 @@ async fn fetch() -> straumr_http::Result<()> {
 
 | Feature | Default | What it enables |
 | --- | --- | --- |
-| `blocking` | yes | `BlockingClient`, `BlockingResponse`, and `Body::reader` |
-| `high-level-client` | yes | Pooled client, request/response builders, JSON/form/multipart, decompression, and `resume` |
+| `blocking` | yes | Blocking driver. With `high-level-client`, adds `BlockingClient`, `BlockingResponse`, and `Body::reader` |
+| `high-level-client` | yes | Pooled client, request/response builders, JSON/form/multipart, decompression, and `resume`. Requires `blocking` or `tokio` |
 | `webpki-roots` | yes | Bundled Mozilla root certificates |
 | `public-suffix` | yes | Wildcard certificates do not match names directly under a public suffix (such as `co.uk`) |
-| `tokio` | no | `Client::tokio`, `Client::try_tokio`, and `Body::tokio` |
+| `tokio` | no | Tokio driver. With `high-level-client`, adds `Client::tokio`, `Client::try_tokio`, and `Body::tokio` |
 | `native-roots` | no | System root bundle and certificate directories on Unix (elsewhere, only `SSL_CERT_FILE` / `SSL_CERT_DIR`; does not read the Windows certificate store) |
 | `system-trust` | no | `straumr_tls::tls::Trust::system`, for `TlsPolicy::with_trust` (OS verification on Windows and macOS, installed root bundle elsewhere) |
 
 For a Tokio-only client, disable default features and enable
 `high-level-client`, `tokio`, `public-suffix`, and the root feature(s) you need.
-Without `blocking` or `tokio` there is no client; the sans-IO protocol engines live in
-`straumr-http-core`.
+Either driver alone exposes the socket and TLS APIs. The sans-IO protocol
+engines live in `straumr-http-core`.
 
 ## Configuration and TLS
 

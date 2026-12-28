@@ -4,7 +4,7 @@
 
 /// Why this host can be reached locally. Name-based routing exceptions
 /// must never authorize credentials intended only for literal addresses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Loopback {
     Localhost,
     Literal(std::net::IpAddr),
@@ -258,6 +258,15 @@ impl<'a> Origin<'a> {
 
 // CONNECT uses the authority as its entire target. Keep host text and
 // addresses private even when logged separately from the request.
+impl std::fmt::Debug for Loopback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Localhost => "Localhost",
+            Self::Literal(_) => "Literal(<hidden>)",
+        })
+    }
+}
+
 impl<T> std::fmt::Debug for Host<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -302,6 +311,18 @@ impl std::fmt::Debug for Origin<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_debug_hides_literal_addresses() {
+        for host in [
+            Host::<&str>::V4(Ipv4Addr::new(127, 1, 2, 3)),
+            Host::V6(Ipv6Addr::LOCALHOST),
+        ] {
+            let literal = host.loopback().unwrap();
+            assert_eq!(format!("{literal:?}"), "Literal(<hidden>)");
+        }
+        assert_eq!(format!("{:?}", Loopback::Localhost), "Localhost");
+    }
 
     #[test]
     fn test_host_edge_cases() {

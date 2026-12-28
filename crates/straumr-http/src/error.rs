@@ -634,8 +634,15 @@ impl Error {
         self
     }
 
-    /// A timeout of a connector that does not say where.
-    pub(crate) fn connector_failure(self) -> Self {
+    /// A connector can return an error from a request of its own. In particular,
+    /// routing can fail before we have a dial whose number would replace that
+    /// request's connection. Only our dial or exchange can supply the evidence.
+    pub(crate) fn connector_failure(mut self) -> Self {
+        self.evidence = None;
+        self.origin = None;
+        self.stream = None;
+        self.lost = None;
+        self.read = false;
         self.timed_out_in(Some(ConnectStage::Connector))
     }
 
