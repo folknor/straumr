@@ -39,19 +39,25 @@ have been reviewed, and 60abfb9, the one reader of certificates, CRLs and OCSP r
   run undisturbed. Look in `brokkr results` first, since some may have run since. Runs from the host plantasjen do not
   compare with runs from bygg.
   - `brokkr bench --rounds 6 --commit a74eea2 --commit a755975` for the shared clock, with each of:
-    `http-callers --protocol h1 --callers 64 --idle 64 --driver blocking`; `tls-connect --signer polled --driver tokio`;
-    `server-reply --driver blocking`. Known already: the HTTP/2 server got about 5% slower on Tokio's current-thread
-    runtime and 2 to 3% on the multi-thread one, and `sftp-ops` is level.
-  - `tls-connect --signer polled,descriptor --wait-us 1000`, for the same change.
+    `http-callers --protocol h1 --callers 64 --idle 64 --driver blocking`; `server-reply --driver blocking`. Known already:
+    the HTTP/2 server got about 5% slower on Tokio's current-thread runtime and 2 to 3% on the multi-thread one, and
+    `sftp-ops` is level.
   - `signature --key ecdsa-p384 --op sign,verify,keygen` and `key-agreement --group p384`, around 2d97ee0.
   - `signature --key rsa2048 --op verify` and `--op sign`, around 162053d.
   - `ws-messages --transport memory --driver tokio,tokio-split --keepalive off,armed` and `ws-messages --content ping
     --size 8 --driver tokio,tokio-split`, around fe10543.
   - `tls-connect --side client --verifier blocking --abandoned 64 --concurrent 16 --count 2000`, around 344a6fb.
-- Before a release, a fuzz run of what changed: `cd devtools/fuzz && python3 run_all.py 10 - x509 path csr crl client_hello`.
-  `x509` and `path` are due for 48d2e763 too, which changed how roots and revocation lists are held. Also due:
-  `http1_server`, `reference_diff` and `server_connection` for 0de45465 (the parser's buffer, uploads), `tls_stream`, `tls13_client`,
-  `tls13_server`, `tls12_client` and `tls12_server` for e92c9d43 (record buffers), and `private_keys` for aa65e6f2 (RSA keys).
+- Before a release, a fuzz run of what changed: `python3 run_all.py 10` in `devtools/fuzz` and in `devtools/fuzz-ws`, which
+  runs every target that has not passed since its code changed. These matter most:
+  - `client_hello`, and `x509`, `path`, `csr` and `crl` for the model of a certificate, for 48d2e763 (how roots and
+    revocation lists are held) and for 0dd83ef2 (the reader of extensions and dates), with `der`, `ocsp` and `http_date`;
+  - `http1_server` and `reference_diff` for 0de45465 (the parser's buffer);
+  - `server_connection` for 0de45465 (uploads) and 8258ffcd (joined pieces, turns of the streams, the input buffer);
+  - `hpack`, `h2_client` and `h2_server` for 47747698 (Huffman strings, the adaptive window) and 8258ffcd (heads of responses);
+  - `http_pump` in `devtools/fuzz-ws` for dc496be6 (the session of a connection that is used again);
+  - `tls_stream`, `tls13_client`, `tls13_server`, `tls12_client` and `tls12_server` for e92c9d43 (record buffers);
+  - `private_keys` for aa65e6f2 (RSA keys).
+
   `reference/fuzzes.md` says what ran and when, and `AGENTS.md` that agents do not start such runs by themselves.
 - Memcheck has not run since aa65e6f2, which rewrote the constant-time inversion and the private operation of RSA. The partner
   of that work read the arithmetic and declined to judge leakage and faults, so this is the check that is missing. It needs

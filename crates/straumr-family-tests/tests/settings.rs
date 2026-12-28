@@ -708,6 +708,19 @@ fn guide_server() {
 
 #[test]
 fn guide_signer() {
+    let mut signer = straumr_tls::SignerPause::default();
+    let longest = Duration::from_millis(10);
+    let mut expected = Duration::from_micros(50);
+    while expected < longest {
+        assert_eq!(signer.pause(), expected);
+        expected += expected / 8;
+    }
+    assert_eq!(signer.pause(), longest);
+    assert_eq!(signer.pause(), longest);
+    contains_once(
+        GUIDE,
+        "| Signer polling | 50 µs to 10 ms | Without a descriptor the driver waits 50 µs before asking again. Each pause grows by an eighth up to 10 ms. |",
+    );
     let _ = straumr_tls::tls::Readiness::wait_timeout;
     contains_once(
         GUIDE,

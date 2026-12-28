@@ -202,7 +202,9 @@ fn test_send_wrong_state_refused() {
 fn test_send_over_send_frame_split_into_frames() {
     let mut conn =
         Connection::server().with_limits(Limits::new().try_with_send_frame(200).unwrap());
-    conn.send_binary(&vec![7u8; 450]).unwrap();
+    let payload = vec![7u8; 450];
+    let count = straumr_test_support::allocations(|| conn.send_binary(&payload).unwrap());
+    assert_eq!(count, 1, "one output allocation for all three frames");
     let out = conn.output().to_vec();
     let (h1, n1) = FrameHeader::decode(&out).unwrap().unwrap();
     assert_eq!(

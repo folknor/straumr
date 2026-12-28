@@ -46,7 +46,7 @@ does: the field and the group operations of P-256. ECDSA, ECDH and RSA signing h
 
 Bench: PARTLY - `brokkr bench signature --key ecdsa-p256 --op sign,verify,keygen` (kv.us_per_op) and `brokkr bench key-agreement --group p256` (wall): whole operations. A single field or group operation is not measured by itself.
 
-## TOOL-048 - Two slips: `proxy-pac` does not show `load_us`, and a comment in `brokkr.toml` stands above the wrong rule
+## TOOL-048 - `proxy-pac` does not show `load_us`
 
 *Paths relative to the repository.*
 
@@ -54,11 +54,7 @@ The instrument in `devtools/bench/src/proxy/pac.rs` prints `load_us`, the time u
 asked, and `benches/proxy/proxy-pac.lua` fails when it is missing. But the list of fields that the bench
 puts out has only `first_load_us`, so the figure that its own comment explains is not in the result.
 
-In `brokkr.toml`, the comment "What both versions of HTTP and the WebSocket handshake recognize is spelled once in the
-core. Tests write the bytes out, since they check the constant too." stands above the rule `pem-boundary-owner`, joined
-with the comment of that rule. It belongs to `http2-preface-owner`, a few rules below, which has none.
-
-Move: add `load_us` to the list, and move the two lines.
+Move: add `load_us` to the list.
 
 Bench: N/A
 
@@ -134,10 +130,15 @@ Move: a target that reads one body cut in two ways and compares the parts and th
 search over the whole body.
 
 The target `server_connection` of `devtools/fuzz` (`src/server.rs` and `src/server/`) runs `serve_connection` of the
-Tokio driver over a scripted wire, with HTTP/1.1 and HTTP/2. It does not reach four things, each of which only tests
-cover: that a connection loses its place to another peer, the tasks that a listener gives the requests of HTTP/2,
-`connection_timeout`, and the branches of `Conn::read` and `Conn::write` in `crates/straumr-server/src/web/h2.rs` for an
-operation that was interrupted, which the driver never passes on to them.
+Tokio driver over a scripted wire, with HTTP/1.1 and HTTP/2. These things it does not reach, and only tests cover them:
+
+- that a connection loses its place to another peer;
+- the tasks that a listener gives the requests of HTTP/2;
+- `connection_timeout`;
+- the branches of `Conn::read` and `Conn::write` in `crates/straumr-server/src/web/h2.rs` for an operation that was
+  interrupted, which the driver never passes on to them;
+- the joining of ready pieces of a reply (`crates/straumr-server/src/web/blocks.rs`, since 8258ffcd), unless the reply
+  echoes an upload: its source `Pieces` waits before each piece. The input could decide where it waits.
 
 Bench: N/A
 
@@ -197,20 +198,5 @@ that asks for the time more often before it waits, or waits without asking that 
 the wrong moment or not at all.
 
 Move: move the clock when the close is seen to wait, not after a number of readings.
-
-Bench: N/A
-
-## TOOL-071 - The WebSocket benches over TCP still run on the host's loopback
-
-*Paths relative to the repository.*
-
-`ws-idle`, `ws-blocking-idle`, and `ws-messages` and `ws-handshake` with `--transport tcp` run where a firewall that
-tracks connections has its part in the figures, as on bygg. The connections of `ws-idle --connections 10000` stand in the
-host's table with those of everybody else, which is far from filling it. So this is about figures that hold, and not
-about harm to the host. The other families start themselves again in a network of their own first.
-
-Move: `crate::network::own()` (`devtools/bench/src/network.rs`) in each of these before the first thread, for TCP only.
-A new version with its line in the changelog in `brokkr.d/benches-ws.toml`, since later runs do not compare with earlier
-ones. The last sentence of "The network" in `brokkr.d/benches.toml`, which names the exception, goes.
 
 Bench: N/A

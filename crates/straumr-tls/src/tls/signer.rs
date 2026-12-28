@@ -16,13 +16,13 @@
 //! The key owns its own device transport. When a device is slow it must not
 //! block the engine, so [`SignOp`] is itself a non-blocking state machine:
 //! [`resume`](SignOp::resume) advances one step and returns [`SignProgress`],
-//! and while it is [`Pending`](SignProgress::Pending) the op exposes an opaque
+//! and while it is [`Pending`](SignProgress::Pending) the op can expose an opaque
 //! [`Readiness`] token the caller folds into the event loop it already runs -
 //! `poll(2)`/epoll for a synchronous loop, or
 //! [`AsyncFd`](https://docs.rs/tokio/latest/tokio/io/unix/struct.AsyncFd.html)
 //! for an async one. In-process keys never go [`Pending`] and so never block.
 //!
-//! On Unix, [`Readiness`] wraps an OS file descriptor.
+//! Only Unix has [`Readiness`] descriptors. Without one, poll after a [`SignerPause`](crate::SignerPause).
 
 use crate::signature_registry::SignatureScheme;
 use alloc::boxed::Box;
@@ -42,6 +42,9 @@ use super::error::Error;
 /// [`Identity::with_signer`](super::Identity::with_signer). The engine
 /// calls [`start_sign`](Self::start_sign) when the handshake reaches the
 /// identity signature (the TLS 1.3 `CertificateVerify`) and pumps the returned [`SignOp`] to completion.
+///
+/// On Unix a device can signal progress through [`SignOp::readiness`]. On Windows
+/// and other non-Unix systems the driver polls a pending operation instead.
 ///
 /// A signer that cannot sign says so with
 /// [`Error::SignerFailed`], made from a [`SignerFailure`] with any cause. Whatever other
@@ -120,6 +123,7 @@ pub trait SignOp: Send {
 
     /// An opaque readiness token to wait on while the last
     /// [`resume`](Self::resume) returned [`Pending`](SignProgress::Pending).
+    /// Only Unix supports a token. On Windows and other non-Unix systems return `None`.
     /// After `Pending` with no handle, whoever drives the handshake asks again after a
     /// pause of [`SignerPause`](crate::SignerPause). In-process keys return `None` and
     /// complete on the first `resume`.
@@ -202,15 +206,19 @@ pub enum SignProgress {
 /// An opaque "wait until the device can make progress" token, exposed by
 /// [`SignOp::readiness`].
 ///
-/// On unix it wraps a raw file descriptor. Two ways to use it, neither of which
-/// reveals what device is behind it:
+/// Only Unix has a constructor. On Windows and other non-Unix systems a driver
+/// polls pending operations with [`SignerPause`](crate::SignerPause).
+///
+/// On Unix the token owns a file descriptor. There are two ways to use it:
 ///
 /// - **Synchronous** callers block on it with [`wait`][Self::wait] - no fd ever
 ///   surfaces.
 /// - **Asynchronous** callers register it with their reactor through the std fd
 ///   traits: `Readiness` implements [`AsFd`][std::os::fd::AsFd] and
-///   [`AsRawFd`][std::os::fd::AsRawFd] (unix), so it drops straight into
-///   `tokio::io::unix::AsyncFd::new(readiness)` or `mio::unix::SourceFd`. The
+///   [`AsRawFd`][std::os::fd::AsRawFd]. For Tokio's unsafe
+///   `tokio::io::unix::AsyncFd::register` or `register_with_interest`, pass the
+///   token by value. While the reactor owns it, every call to `as_raw_fd` returns
+///   the same open descriptor referring to the same file description. The
 ///   reactor should watch normal and priority input (see `Readiness::poll_fd`).
 ///   On either event, error or hangup the caller re-enters
 ///   [`Connection::drive`](super::Connection::drive).
@@ -246,9 +254,6 @@ impl Readiness {
     /// `EINTR`. Async callers should ignore this and drive readiness through
     /// their reactor via the [`AsFd`](std::os::fd::AsFd) /
     /// [`AsRawFd`](std::os::fd::AsRawFd) impls instead.
-    ///
-    /// On systems other than Unix it returns at once, as if the device were ready:
-    /// there is no descriptor to wait on there.
     pub fn wait(&self) -> std::io::Result<()> {
         self.wait_timeout(Duration::MAX).map(drop)
     }
@@ -257,8 +262,6 @@ impl Readiness {
     /// off. Any other limit is finite and bounds the whole call, `EINTR`
     /// retries included, though the system may return a little late. Whether the
     /// descriptor became ready, which is asked at least once, also with a zero limit.
-    ///
-    /// Systems other than Unix answer that it is ready at once, whatever the limit.
     pub fn wait_timeout(&self, limit: Duration) -> std::io::Result<bool> {
         #[cfg(unix)]
         {
@@ -309,9 +312,8 @@ fn poll_until_ready(
     }
 }
 
-// The std fd traits are the async integration seam: an `AsyncFd`/`SourceFd`
-// takes the `Readiness` token directly, so the caller registers readiness with
-// its reactor without learning what device is behind the file descriptor.
+// AsyncFd::register relies on this descriptor staying open and unchanged.
+// Every token holds the same OwnedFd through its Arc and cannot replace it.
 #[cfg(unix)]
 impl std::os::fd::AsRawFd for Readiness {
     fn as_raw_fd(&self) -> std::os::fd::RawFd {

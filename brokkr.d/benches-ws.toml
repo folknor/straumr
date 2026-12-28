@@ -13,9 +13,10 @@ profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 description = "WebSocket messages over one connection, by driver, side, direction, size and way to receive and send"
-version = 1
-date = 2026-12-25
+version = 2
+date = 2026-12-28
 changelog = [
+  { version = 2, date = 2026-12-28, note = "TCP runs in a network of its own, without the host's firewall" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
 params.driver = { choices = ["blocking", "tokio", "tokio-split"], default = "blocking", help = "blocking: over a TimedSocket; tokio: on a current-thread runtime; tokio-split: its two halves in two tasks" }
@@ -39,9 +40,10 @@ profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 description = "Opening handshakes of a WebSocket server or client, one after another over one stream"
-version = 2
-date = 2026-12-25
+version = 3
+date = 2026-12-28
 changelog = [
+  { version = 3, date = 2026-12-28, note = "TCP runs in a network of its own, without the host's firewall" },
   { version = 2, date = 2026-12-25, note = "No blocking server in memory: it accepts on a socket only" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
@@ -62,9 +64,10 @@ rustflags = [{ from_param = "build" }]
 # the result.
 iterations = 1
 description = "Memory, reads, wakes and answers of blocking WebSocket connections at rest over a fixed observation"
-version = 1
-date = 2026-12-25
+version = 2
+date = 2026-12-28
 changelog = [
+  { version = 2, date = 2026-12-28, note = "TCP runs in a network of its own, without the host's firewall" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
 params.side = { choices = ["server", "client"], default = "server", help = "the measured end" }

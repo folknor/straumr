@@ -198,6 +198,9 @@ pub struct Config {
     pub idle_timeout: Duration,
     /// Default: 600 s.
     pub total_timeout: Duration,
+    /// With `Request::expect_continue`, wait this long for `100 Continue` from
+    /// when the connection takes the request. If the head is still being sent
+    /// when the wait expires, the body can follow it immediately.
     /// Default: 1 s.
     pub continue_timeout: Duration,
     /// Idle time before TCP probes the peer. [`Duration::MAX`] leaves the setting

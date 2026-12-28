@@ -45,7 +45,7 @@ or `Client::try_tokio`). Setting any of these to `Duration::MAX` turns it off.
 | `head_timeout` | 120 s | Time from admission on a connection until the final response head arrives. Overridable per request with `Request::head_timeout`. |
 | `idle_timeout` | 30 s | Time without progress during a request upload or response body (bytes sent, received, or released by the body reader). Waiting only for the final head uses `head_timeout`. |
 | `total_timeout` | 600 s | Whole call: queueing, DNS, dial, redirects, response head, and reading the response body to EOF. Overridable per request with `Request::timeout`. |
-| `continue_timeout` | 1 s | Wait for `100 Continue` when `Request::expect_continue` is set before sending the request body anyway. |
+| `continue_timeout` | 1 s | With `Request::expect_continue`, the wait for `100 Continue` starts when the connection takes the request. If the wait expires while the head is still going out, the body can follow immediately. |
 | `ping_interval` / `ping_timeout` | 30 s / 10 s | HTTP/2 only, on idle pooled connections too. After `ping_interval` without any incoming byte the client sends a `PING`. `ping_timeout` is the time for its answer, and starts again with each write until the `PING` has gone out. Nothing else that comes in counts as the answer. Without one the connection ends (`ErrorKind::PingTimeout`). A `ping_interval` of `Duration::MAX` sends none. |
 | `idle_pool` (`IdlePool::timeout`) | 60 s | Retention time for an idle pooled connection. One beyond `IdlePool::max_per_host` stays for a second, if this is not over first. `Duration::MAX` keeps connections for ever, and an `idle_pool` of `None` disables reuse. |
 | `tcp_keepalive` | 60 s | OS TCP keepalive idle time (not on `Config::clock`). `Duration::MAX` keeps the OS default. Any other time works in every crate: it is rounded up to a positive whole second (Windows: millisecond) and capped at 32,767 s, the most that Linux takes. |
@@ -102,7 +102,7 @@ is for, and what the client and the servers use in place of these defaults.
 
 | HTTP/2 setting | Default | What determines it |
 | --- | --- | --- |
-| `Config::request_limits` | `Limits::new()` | The setting. Only the limits on heads and trailers count. |
+| `Config::request_limits` | `Limits::new()` | The server applies these limits to request heads and trailers. The client bounds response trailers by header list size, with no separate field count limit. |
 | `Config::try_max_concurrent_streams` | 100 | The setting. |
 | `Config::try_stream_window` | 256 KiB | The setting. With `Connection::poll_at` it is where the adaptive window starts. |
 | `Config::try_connection_window` | 1 MiB | As the stream window. |
@@ -236,6 +236,7 @@ with `Error::Limit`, whose `TlsLimit` names it, unless the table says otherwise.
 | Unread plaintext | 4 MiB | Received data that nobody has taken from the `Connection`. |
 | Pending output | 4 MiB | Output that nobody has taken. `Connection::send` returns `Error::OutputBufferFull`, and can be called again. |
 | Input during a signature | 512 KiB | After so much a driver that waits for a signer reads no more until it is done. No error. |
+| Signer polling | 50 µs to 10 ms | Without a descriptor the driver waits 50 µs before asking again. Each pause grows by an eighth up to 10 ms. |
 | Skipped early data | 32 KiB | Early data that a server has declined. |
 | Verifier threads | 1024 | Checks by verifiers that block, on async drivers, in the whole process. More are refused with `Error::VerifierUnavailable`. |
 | Abandoned checks | 64 | With so many of these for handshakes that were given up no other begins. |

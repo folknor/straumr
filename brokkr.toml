@@ -1349,8 +1349,6 @@ region = "code"
 test_code = "skip"
 message = "use straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED"
 
-# What both versions of HTTP and the WebSocket handshake recognize is spelled
-# once in the core. Tests write the bytes out, since they check the constant too.
 # Readers that look for the blocks of a PEM text themselves come to see different ones: a
 # certificate behind a comment sign, or one key where there are two.
 [[textlint]]
@@ -1373,6 +1371,8 @@ region = "string"
 test_code = "skip"
 message = "use a straumr_crypto::der::PemLabel"
 
+# What both versions of HTTP and the WebSocket handshake recognize is spelled
+# once in the core. Tests write the bytes out, since they check the constant too.
 [[textlint]]
 name = "http2-preface-owner"
 pattern = 'PRI \* HTTP/2'

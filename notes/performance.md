@@ -29,6 +29,8 @@ says how they measure), with calibration figures from this host noted:
 | PERF-001 | `tls-bulk`, `chacha20poly1305`, `tls-handshake`, `digest`, `mlkem`, `signature` | what is left needs a real Sandy Bridge; measure with `--build x86-64` elsewhere, see the entry |
 | PERF-182 | `server-connect`, `server-reply` | the blocking server about 8% slower for each new connection, 3% for each reply |
 | PERF-183 | `key-agreement` | portable X25519 takes 25.7 us in most builds and 38.5 in some |
+| PERF-184 | `crl-ingest` | sorting was about 40% of the cycles of reading a list of 5,000 random serial numbers |
+| PERF-185 | `server-reply` | 14.8 KB allocated for each HTTP/2 request on Tokio |
 
 ---
 
@@ -131,9 +133,12 @@ built with the observer, so in that bench a part may be events that an applicati
 The server benches cannot run at the commits from 6fe025c1 to cb1d762b: their instrument takes the server's word that it
 listens for a failure. A bisection there has to put `devtools/bench` of 5ef7de22 or later into each.
 
-Move: bisect it, first with `server-reply` built without the observer to see what is left of the 3%.
+The figures are from before 8258ffcd, which prepares the head of a reply once where it was prepared twice, on every
+driver. What that gives back here was not measured.
 
-Bench: COVERED - `brokkr bench --rounds 3 --commit d38be541 --commit REV server-connect --driver blocking,tokio` and the same with `server-reply`, wall and server_cpu_us_per_request. straumr#115 and #120 to #124 ask about single costs of the same server.
+Move: measure again, with `server-reply` built without the observer, to see what is left of the 3%, then bisect it.
+
+Bench: COVERED - `brokkr bench --rounds 3 --commit d38be541 --commit REV server-connect --driver blocking,tokio` and the same with `server-reply`, wall and server_cpu_us_per_request. straumr#120 to #124 ask about single costs of the same server.
 
 ## PERF-183 - Portable X25519 takes 50% longer in some builds, with the same machine code
 
@@ -161,3 +166,36 @@ Move: read the counters of a slow and a fast binary (`perf stat`), then see whet
 that is not inlined ends it.
 
 Bench: PARTLY - `brokkr bench key-agreement --group x25519`, kv.us_per_op, shows which kind a binary is. It cannot bring the slow one about.
+
+## PERF-184 - Sorting the serial numbers takes a large part of reading a revocation list
+
+*Paths relative to `crates/straumr-tls/src/`. Seen in a profile on the host bygg on 2026-12-28. The cure is not tried.*
+
+`CertificateRevocationList::from_der` in `x509/crl.rs` sorts the serial numbers, to refuse one that is listed twice and to
+find one later. In a profile of `crl-ingest --size 5k-random` at dc496be6, 5,000 random numbers of 16 octets, the sort and
+the `memcmp` that it calls were about 40% of the cycles. Since 0dd83ef2 the rest is cheaper, so the share should be larger.
+Each comparison follows a slice into the list and calls `memcmp`.
+
+It takes a list of thousands of entries whose numbers are not in order already, as those of a large public CA are not. It is
+paid once for each list that is read, and is no slower than it was in earlier versions.
+
+Move: sort pairs of the first eight octets, as a big-endian number padded with zeros, and the slice. That is the same
+order, and calls `memcmp` only where the numbers are equal. It takes 8 octets more for each entry while the list is read.
+
+Bench: COVERED - `brokkr bench crl-ingest --size 5k-random`, wall, 8.1 s with 0dd83ef2.
+
+## PERF-185 - Each HTTP/2 request on the Tokio server allocates about 14.8 KB
+
+*Paths relative to `crates/straumr-server/src/`. The total is measured, what it consists of is not.*
+
+`server-reply --protocol h2 --driver tokio` with a buffered reply of 64 bytes allocates 14,795 bytes for each request, in
+15 allocations (run 3f65454f, with the code of 8258ffcd). It was 15,138 before that change (0b97fb85). With 64 requests
+open at a time the peak was 0.9 MB, about 14 KB for each. So the time of the allocations may be the smaller part of it, and what an
+open request holds the larger, for a server with many long replies open, as event streams are.
+
+Which allocation has most of it is not known. A guess is the future of the task that `Conn::start` in `web/h2.rs` spawns
+for each request: it holds all of `Job::run`, with every kind of reply that there is.
+
+Move: find the sizes of the single allocations. If it is the future, box the parts that a buffered reply does not need.
+
+Bench: COVERED - `brokkr bench server-reply --protocol h2 --driver tokio --build allocations --requests 64000`, kv.bytes_per_op and kv.peak_bytes. What the bytes belong to needs a count by size, as straumr#109 does, which asks the same of idle connections.

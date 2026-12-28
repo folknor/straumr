@@ -51,34 +51,6 @@ Move: let go of the poller's clock before the listener tells the end, or say the
 
 Bench: N/A
 
-## HTTP-191 - The guide does not say from when `continue_timeout` runs
-
-*Paths relative to the repository. Found by the fuzz target `http_pump`.*
-
-The time runs from when the connection takes the request on (`Exchange::new` in `crates/straumr-http/src/session.rs`),
-not from when the head is out. So if the head is not out within that time, the body is released behind it anyway, and
-goes out without the server having had its chance to refuse the request. That takes a peer that leaves no room for the
-head for that long. Nothing goes out in a wrong order. `docs/timeouts-and-errors.md` gives the time as the wait for
-`100 Continue` and names no start.
-
-Move: say it in the guide and in the rustdoc of `continue_timeout`, or let the time run from the flush of the head.
-
-Bench: N/A
-
-## HTTP-192 - A fragmented WebSocket message grows the output buffer in steps although its whole size is known
-
-*Paths relative to `crates/straumr-ws/src/`. From reading, not measured.*
-
-`write_fragments` in `conn/send.rs` computes the encoded length of all frames of a send for `check_data_room`, and then
-each frame asks `make_room` for itself alone. So the buffer doubles its way up, and each time what is in it is copied and
-the old allocation is wiped. It takes one send of more than `Limits::send_frame`, which is 1 MiB unless it is set, or a
-smaller setting of that. It is a cost and no fault: by the doubling, a large message is copied about once more in all,
-and as much is wiped.
-
-Move: one `make_room` for the whole length before the loop.
-
-Bench: COVERED - `brokkr bench ws-messages --transport memory --flow send --size 1048576 --frame 4096`, us_per_message, and kv.allocations_per_op with `--build allocations`.
-
 ## HTTP-193 - The server keeps a second copy of the certificate chain of an authenticated client
 
 *Paths relative to `crates/straumr-server/src/`. From reading, not measured.*

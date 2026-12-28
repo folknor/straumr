@@ -110,11 +110,13 @@ impl OutputQueue {
     /// last. Refused whole, with nothing written, if it does not fit.
     fn write_fragments(&mut self, first: Opcode, data: &[u8], fin: bool) -> Result<(), WsError> {
         let fragments = Fragments::new(first, fin, data, &self.limits);
-        self.check_data_room(fragments.encoded_len(self.endpoint.role() == Role::Client))?;
+        let encoded = fragments.encoded_len(self.endpoint.role() == Role::Client);
+        self.check_data_room(encoded)?;
+        self.make_room(encoded)?;
         let before = self.out.len();
         for (header, piece) in fragments {
             if let Err(e) = self.raw_frame(header, piece) {
-                // A key refill or allocation failed. Keep the previous Pong replaceable
+                // A key refill failed. Keep the previous Pong replaceable
                 // and roll back every frame of this send.
                 self.out.truncate(before);
                 return Err(e);
@@ -160,6 +162,7 @@ impl OutputQueue {
     }
 
     fn raw_control(&mut self, opcode: Opcode, payload: &[u8]) -> Result<(), WsError> {
+        self.make_room(self.frame_size(payload.len()))?;
         self.raw_frame(
             FrameHeader::new(opcode, true, payload.len() as u64),
             payload,
@@ -177,15 +180,14 @@ impl OutputQueue {
 
     fn raw_frame(&mut self, mut frame: FrameHeader, payload: &[u8]) -> Result<(), WsError> {
         frame.mask = self.next_mask()?;
-        self.append_frame(frame, payload)
+        self.append_frame(frame, payload);
+        Ok(())
     }
 
-    fn append_frame(&mut self, frame: FrameHeader, payload: &[u8]) -> Result<(), WsError> {
-        let len = payload.len();
+    /// The caller reserved the whole send, including every header and mask.
+    fn append_frame(&mut self, frame: FrameHeader, payload: &[u8]) {
         let mut header = [0u8; MAX_HEADER_LEN];
         let n = frame.encode_header_into(&mut header);
-        // One capacity check for the whole frame, not one per append.
-        self.make_room(n + len)?;
         // budget: max_output: every caller checked the frame against it,
         // plus `CONTROL_HEADROOM` for the automatic Pong and Close.
         self.out.extend_from_slice(header.get(..n).unwrap_or(&[]));
@@ -194,7 +196,6 @@ impl OutputQueue {
         if let (Some(k), Some(body)) = (frame.mask, self.out.get_mut(start..)) {
             apply_mask(body, k, 0);
         }
-        Ok(())
     }
 
     /// Makes room for `n` more output bytes, doubling as `Vec` does, through
@@ -271,7 +272,8 @@ impl OutputQueue {
         let mut frame = FrameHeader::new(Opcode::Pong, true, payload.len() as u64);
         frame.mask = mask;
         let start = self.out.len();
-        self.append_frame(frame, payload)?;
+        self.make_room(self.frame_size(payload.len()))?;
+        self.append_frame(frame, payload);
         self.pong_at = NonZeroUsize::new(start + 1);
         Ok(())
     }

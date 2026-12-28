@@ -331,6 +331,9 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let plan = Plan::parse(args)?;
     let driver = args.choice("driver", &["blocking", "tokio"])?;
     let transport = args.choice("transport", &["tcp", "memory"])?;
+    if transport == "tcp" {
+        crate::network::own()?;
+    }
 
     if plan.side == Side::Server && driver == "blocking" && transport == "memory" {
         return Err("the blocking server accepts on a socket only: use --transport tcp".to_owned());

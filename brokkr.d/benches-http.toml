@@ -124,9 +124,10 @@ rustflags = [{ from_param = "build" }]
 # the result.
 iterations = 1
 description = "Linux WebSocket server memory, idle and keepalive CPU ticks and five broadcasts"
-version = 1
-date = 2026-12-25
+version = 2
+date = 2026-12-28
 changelog = [
+  { version = 2, date = 2026-12-28, note = "TCP runs in a network of its own, without the host's firewall" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
 params.connections = { integer = "u32", min = 1, max = 2550000, default = "10000", help = "loopback sockets per process, raise the descriptor limit first" }
