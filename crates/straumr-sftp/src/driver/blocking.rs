@@ -137,12 +137,18 @@ impl Shared {
     ///
     /// All that a failure means is said at once, so nobody sees half of it.
     fn fail(&self, mut failure: Option<PipeFailure>, end: impl FnOnce(&mut State)) {
+        let report = failure.clone();
         self.tell(|state| {
-            if state.failure.is_none() {
-                state.failure = failure.take();
+            if let Some(new) = &failure
+                && state.failure.as_ref().is_none_or(|old| new.precedes(old))
+            {
+                std::mem::swap(&mut state.failure, &mut failure);
             }
             end(state);
         });
+        if let Some(report) = report {
+            report.report(self.session);
+        }
         drop(failure);
     }
 
@@ -184,11 +190,11 @@ impl Shared {
                 .unwrap_or(Ok(0))
                 .and_then(|count| checked_read(count, buf.len()))
                 .unwrap_or_else(|error| {
-                    failure = Some(PipeFailure::new(self.session, PipeOp::ReadOutput, error));
+                    failure = Some(PipeFailure::untold(PipeOp::ReadOutput, error));
                     0
                 });
             let mut state = self.lock();
-            while state.received.len() >= RECEIVE_BUFFER && !state.stop {
+            while count != 0 && state.received.len() >= RECEIVE_BUFFER && !state.stop {
                 state = self.wait(state);
             }
             let end = count == 0 || state.stop;
@@ -277,7 +283,7 @@ impl Shared {
             }
             let count = result
                 .and_then(|n| checked_write(n, part.len()))
-                .map_err(|error| PipeFailure::new(self.session, PipeOp::WriteInput, error))?;
+                .map_err(|error| PipeFailure::untold(PipeOp::WriteInput, error))?;
             rest = &rest[count..];
             self.tell(|state| {
                 state.writing = 0;
@@ -286,7 +292,7 @@ impl Shared {
         }
         self.attempt(|state| state.stop || state.output_stopped, || to.flush())
             .unwrap_or(Ok(()))
-            .map_err(|error| PipeFailure::new(self.session, PipeOp::FlushInput, error))
+            .map_err(|error| PipeFailure::untold(PipeOp::FlushInput, error))
     }
 
     /// Collect the child's stderr into `tail` until it ends, which is news, or the session
@@ -778,9 +784,7 @@ impl Transport for Pipes {
         };
         // Before stopping, which can make the threads fail as well.
         let own = self.shared.lock().failure.clone();
-        if own.is_some() {
-            failure.io = own;
-        }
+        failure.io = PipeFailure::first(own, failure.io);
         failure.cleanup = self.stop();
         failure
     }

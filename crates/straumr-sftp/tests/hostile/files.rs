@@ -1,6 +1,44 @@
 use super::*;
 
 #[test]
+fn read_at_accepts_only_eof_at_the_largest_file_size() {
+    for eof in [true, false] {
+        let mut sftp = answering(quick(), &[], move |r| {
+            Some(match r.kind {
+                OPEN => handle(r.id, b"h"),
+                READ if r.range().0 == u64::MAX - 1 => data(r.id, b"a"),
+                READ => {
+                    assert_eq!(r.range(), (u64::MAX, 1));
+                    if eof {
+                        status(r.id, StatusCode::Eof.as_raw())
+                    } else {
+                        data(r.id, b"b")
+                    }
+                }
+                CLOSE => status(r.id, 0),
+                kind => panic!("request {kind}"),
+            })
+        });
+        let file = sftp
+            .open(
+                remote("/a"),
+                straumr_sftp::OpenOptions::read(),
+                &Attrs::default(),
+            )
+            .unwrap();
+        let mut buf = [0; 2];
+        let result = sftp.read_at(&file, u64::MAX - 1, &mut buf);
+        if eof {
+            assert_eq!(result.unwrap(), 1);
+        } else {
+            assert!(matches!(result, Err(Error::LimitExceeded(Limit::Offset))));
+        }
+        assert_eq!(&buf, b"a\0");
+        sftp.close_file(file).unwrap();
+    }
+}
+
+#[test]
 fn write_at_checks_the_whole_range_before_sending_any_chunk() {
     let mut sftp = answering(
         SessionOptions {

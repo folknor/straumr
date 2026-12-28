@@ -274,6 +274,8 @@ struct Pending {
 pub struct Session {
     id: u64,
     decoder: Decoder,
+    /// Output handed over when the first byte of an unfinished frame arrived.
+    partial_sent: Option<u64>,
     output: Vec<u8>,
     written: usize,
     /// All bytes ever handed to the driver from `output`.
@@ -338,6 +340,7 @@ impl Session {
             opening: output.len() as u64,
             id,
             decoder: Decoder::default(),
+            partial_sent: None,
             output,
             written: 0,
             sent: 0,
@@ -519,7 +522,14 @@ impl Session {
     }
 
     fn receive_inner(&mut self, mut bytes: &[u8]) -> Result<()> {
-        while let Some(message) = self.decoder.next_message(&mut bytes)? {
+        while !bytes.is_empty() {
+            // Sending more between fragments cannot legitimize an early reply.
+            // A driver can also retract output that never reached its writer.
+            let sent = self.partial_sent.take().unwrap_or(self.sent).min(self.sent);
+            let Some(message) = self.decoder.next_message(&mut bytes)? else {
+                self.partial_sent = Some(sent);
+                break;
+            };
             self.completed += 1;
             match message {
                 Message::Version {
@@ -534,13 +544,13 @@ impl Session {
                     }
                     self.extensions = Some(extensions);
                 }
-                Message::Reply { id, reply } => self.accept(id, reply)?,
+                Message::Reply { id, reply } => self.accept(id, reply, sent)?,
             }
         }
         Ok(())
     }
 
-    fn accept(&mut self, id: u32, reply: Reply) -> Result<()> {
+    fn accept(&mut self, id: u32, reply: Reply, sent: u64) -> Result<()> {
         let Some(pending) = self.pending.get(&id) else {
             return Err(protocol(Violation::UnknownReply(id)));
         };
@@ -548,7 +558,7 @@ impl Session {
         // What was handed over may still be on its way out, so this does not
         // prove that the server has the request. It keeps a server that answers
         // ahead from making the output grow without end.
-        if pending.end > self.sent {
+        if pending.end > sent {
             return Err(protocol(Violation::EarlyReply(operation)));
         }
         // The draft forbids servers to send these two. One that lost what is
@@ -703,6 +713,49 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sending_between_fragments_cannot_make_an_early_reply_valid() {
+        let reply = [0, 0, 0, 9, 101, 0, 0, 0, 0, 0, 0, 0, 0];
+        for cut in 1..reply.len() {
+            let mut session = Session::new();
+            session.take_output();
+            session.receive(&[0, 0, 0, 5, 2, 0, 0, 0, 3]).unwrap();
+            let path = crate::RemotePath::new("p").unwrap();
+            let ticket = session.request(calls::remove(&path)).unwrap();
+            session.consume_output(session.output().len() - 1);
+            session.receive(&reply[..cut]).unwrap();
+            session.take_output();
+            session.receive(&[]).unwrap();
+            assert!(matches!(
+                session.receive(&reply[cut..]),
+                Err(Error::Protocol {
+                    violation: Violation::EarlyReply(Op::Remove),
+                    ..
+                })
+            ));
+            assert!(!session.is_usable());
+            assert_eq!(session.take_reply(ticket).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn a_second_frame_in_the_same_input_gets_its_own_send_position() {
+        let mut session = Session::new();
+        session.take_output();
+        session.receive(&[0, 0, 0, 5, 2, 0, 0, 0, 3]).unwrap();
+        let path = crate::RemotePath::new("p").unwrap();
+        let first = session.request(calls::remove(&path)).unwrap();
+        session.take_output();
+        session.receive(&[0, 0]).unwrap();
+        let second = session.request(calls::remove(&path)).unwrap();
+        session.take_output();
+        let mut rest = vec![0, 9, 101, 0, 0, 0, 0, 0, 0, 0, 0];
+        rest.extend_from_slice(&[0, 0, 0, 9, 101, 0, 0, 0, 1, 0, 0, 0, 0]);
+        session.receive(&rest).unwrap();
+        assert_eq!(session.take_reply(first).unwrap(), Some(Ok(())));
+        assert_eq!(session.take_reply(second).unwrap(), Some(Ok(())));
+    }
 
     #[test]
     fn a_broken_projection_is_an_internal_error_and_leaves_siblings_alone() {

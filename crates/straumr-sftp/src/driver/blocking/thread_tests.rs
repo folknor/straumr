@@ -200,3 +200,58 @@ fn an_interrupted_call_is_not_repeated_after_the_end() {
     assert!(read.is_none());
     assert_eq!(calls, 3);
 }
+
+/// The first worker can be preempted before taking the lock.
+#[test]
+fn pipe_failures_count_in_observation_order() {
+    let mut pipes = Pipes::new(Arc::new(SystemClock), 1);
+    let read = PipeFailure::untold(PipeOp::ReadOutput, io::ErrorKind::ConnectionReset.into());
+    let write = PipeFailure::untold(PipeOp::WriteInput, io::ErrorKind::BrokenPipe.into());
+    pipes.shared.fail(Some(write), |_| {});
+    pipes.shared.fail(Some(read), |_| {});
+    let first = pipes.known_failure().io.unwrap();
+    assert_eq!(first.operation, PipeOp::ReadOutput);
+    assert_eq!(first.source.kind(), io::ErrorKind::ConnectionReset);
+}
+
+#[test]
+fn a_failed_write_is_known_before_its_observer_runs() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct Broken;
+    impl Write for Broken {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            unreachable!()
+        }
+    }
+
+    let shared = Arc::new(Shared::default());
+    shared.lock().outgoing.push(1);
+    let seen = Rc::new(Cell::new(false));
+    let (pipes, observed) = (Arc::clone(&shared), Rc::clone(&seen));
+    straumr_test_support::observe(
+        move |_| {
+            let state = pipes.state.try_lock().expect("observer runs unlocked");
+            observed.set(state.write_failed && state.writing == 0 && state.failure.is_some());
+        },
+        || shared.write_loop(Broken, None),
+    );
+    assert!(seen.get());
+}
+
+#[test]
+fn a_full_receive_buffer_does_not_delay_the_end_of_input() {
+    watched(|| {
+        let shared = Shared::default();
+        shared.lock().received.resize(RECEIVE_BUFFER, 1);
+        shared.read_loop(io::empty());
+        let state = shared.lock();
+        assert!(state.read_ended);
+        assert_eq!(state.received.len(), RECEIVE_BUFFER);
+    });
+}

@@ -134,10 +134,10 @@ struct Pipes {
 }
 
 impl Pipes {
-    /// Write until there is nothing left or the pipe is full. Ready when all
-    /// is written and flushed, or cannot be.
+    /// Try one write so the caller can check its deadline between short writes.
+    /// Ready when all is written and flushed, or cannot be.
     fn poll_output(&mut self, cx: &mut Context<'_>, session: &mut Session) -> Poll<()> {
-        while let Some(write) = &mut self.write
+        if let Some(write) = &mut self.write
             && !session.output().is_empty()
         {
             let output = session.output();
@@ -148,6 +148,11 @@ impl Pipes {
                     session.consume_output(count);
                     self.written += count as u64;
                     self.unflushed = true;
+                    if !session.output().is_empty() {
+                        // Neither a ready writer nor a pending local source has
+                        // promised to wake us for the rest of this output.
+                        return straumr_time::come_again(cx);
+                    }
                 }
                 // Replies to earlier requests may still come, and then the end
                 // of the other pipe. Closing this one lets the server get there.
@@ -301,7 +306,7 @@ impl Transport for Pipes {
             let mut state = crate::process::observe(&process.stderr, || process.child.try_wait());
             failure = state.last_words();
         }
-        failure.io = self.failure.clone().or(failure.io);
+        failure.io = PipeFailure::first(self.failure.clone(), failure.io);
         failure.cleanup = self.stop();
         failure
     }
@@ -725,5 +730,72 @@ impl std::fmt::Debug for Sftp {
             .field("session", &self.session())
             .field("usable", &self.is_usable())
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Error, RemotePath, Timeout};
+    use ::tokio::io::AsyncWriteExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use straumr_test_support::HandClock;
+
+    /// Accept INIT in full, then take a second for each byte of REMOVE.
+    struct SlowWriter {
+        clock: Arc<HandClock>,
+        writes: Arc<AtomicUsize>,
+    }
+
+    impl AsyncWrite for SlowWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.writes.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Poll::Ready(Ok(buf.len()));
+            }
+            self.clock.slip(Duration::from_secs(1));
+            Poll::Ready(Ok(1))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[::tokio::test]
+    async fn a_short_write_does_not_send_the_rest_after_the_deadline() {
+        let clock = HandClock::new();
+        let options = SessionOptions {
+            clock: Some(clock.handle()),
+            ..SessionOptions::default()
+        };
+        let writes = Arc::new(AtomicUsize::new(0));
+        let writer = SlowWriter {
+            clock,
+            writes: Arc::clone(&writes),
+        };
+        let (reader, mut server) = ::tokio::io::duplex(32);
+        server
+            .write_all(&[0, 0, 0, 5, 2, 0, 0, 0, 3])
+            .await
+            .unwrap();
+        let mut sftp = Sftp::from_io(reader, writer, options).await.unwrap();
+        sftp.set_deadline(Duration::from_secs(1));
+        let result = sftp.remove_file(RemotePath::new("/file").unwrap()).await;
+        assert_eq!(writes.load(Ordering::Relaxed), 2);
+        assert!(matches!(
+            result,
+            Err(Error::TimedOut {
+                limit: Timeout::Deadline,
+                ..
+            })
+        ));
     }
 }

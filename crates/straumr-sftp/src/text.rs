@@ -45,7 +45,7 @@ impl fmt::Display for ForeignText {
 
 impl fmt::Debug for ForeignText {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}", self.to_string_lossy())
+        fmt::Debug::fmt(&Line(&self.0), f)
     }
 }
 
@@ -64,10 +64,10 @@ impl PartialEq<&str> for ForeignText {
 /// Bounded display for bytes supplied by the peer or ssh.
 pub(crate) struct Line<'a>(pub(crate) &'a [u8]);
 
-impl fmt::Display for Line<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Line<'_> {
+    fn excerpt(&self) -> Cow<'_, str> {
         if self.0.len() <= QUOTED_TEXT {
-            return WholeLine(self.0).fmt(f);
+            return String::from_utf8_lossy(self.0);
         }
         let end = QUOTED_TEXT / 2;
         let first = boundary_before(self.0, end);
@@ -75,9 +75,24 @@ impl fmt::Display for Line<'_> {
         let last = (last..last + 4)
             .find(|&i| boundary_before(self.0, i) == i)
             .unwrap_or(last);
-        WholeLine(&self.0[..first]).fmt(f)?;
-        write!(f, "...[{} bytes omitted]...", last - first)?;
-        WholeLine(&self.0[last..]).fmt(f)
+        Cow::Owned(format!(
+            "{}...[{} bytes omitted]...{}",
+            String::from_utf8_lossy(&self.0[..first]),
+            last - first,
+            String::from_utf8_lossy(&self.0[last..])
+        ))
+    }
+}
+
+impl fmt::Debug for Line<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.excerpt(), f)
+    }
+}
+
+impl fmt::Display for Line<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        escaped(&self.excerpt(), f)
     }
 }
 
@@ -107,15 +122,19 @@ pub(crate) struct WholeLine<'a>(pub(crate) &'a [u8]);
 
 impl fmt::Display for WholeLine<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for c in String::from_utf8_lossy(self.0).chars() {
-            if c.is_control() || breaks_or_turns(c) {
-                write!(f, "{}", c.escape_default())?;
-            } else {
-                f.write_char(c)?;
-            }
-        }
-        Ok(())
+        escaped(&String::from_utf8_lossy(self.0), f)
     }
+}
+
+fn escaped(text: &str, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    for c in text.chars() {
+        if c.is_control() || breaks_or_turns(c) {
+            write!(f, "{}", c.escape_default())?;
+        } else {
+            f.write_char(c)?;
+        }
+    }
+    Ok(())
 }
 
 /// The separators of lines and paragraphs, and what sets the direction of the
@@ -140,6 +159,22 @@ mod tests {
         assert!(line.contains("[9888 bytes omitted]"));
         assert!(!line.contains('\n'));
         assert_eq!(text.as_bytes().len(), 10_008);
+    }
+
+    #[test]
+    fn debug_elides_the_same_peer_bytes_as_display() {
+        let side = "a".repeat(59);
+        // Four bytes each, so that neither cut at 60 bytes falls between characters.
+        let raw = format!("{side}\u{1f600}middle\u{1f600}{side}");
+        let text = ForeignText::new(raw.as_bytes());
+        let name = crate::RemoteName::new(&raw).unwrap();
+        let error = crate::Error::UnsafeName(text.clone());
+        let expected = format!(r#""{side}...[14 bytes omitted]...{side}""#);
+        assert_eq!(format!("{name:?}"), expected);
+        assert_eq!(format!("{text:?}"), expected);
+        assert!(format!("{error:#?}").contains(&expected));
+        assert_eq!(text.as_bytes(), raw.as_bytes());
+        assert_eq!(name.as_bytes(), raw.as_bytes());
     }
 
     #[test]

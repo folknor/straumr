@@ -212,3 +212,18 @@ fn the_last_words_of_a_process_that_has_ended_are_not_asked_for() {
         assert_eq!(pipes.known_failure().message, "the end");
     });
 }
+
+#[test]
+fn an_earlier_stderr_error_survives_a_broken_input_pipe() {
+    let (mut pipes, _wake) = pipes_of(None);
+    let process = pipes.process.as_ref().unwrap();
+    assert!(crate::process::record(
+        &process.stderr,
+        &[],
+        Err(io::ErrorKind::Other.into()),
+    ));
+    let write = PipeFailure::untold(PipeOp::WriteInput, io::ErrorKind::BrokenPipe.into());
+    pipes.shared.fail(Some(write), |_| {});
+    let first = pipes.known_failure().io.unwrap();
+    assert_eq!(first.operation, PipeOp::ReadStderr);
+}

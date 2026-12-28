@@ -54,10 +54,10 @@ fn a_message_is_one_line_and_does_not_repeat_its_source() {
             source: cause(),
         },
         Error::Closed(Failure {
-            io: Some(PipeFailure {
-                operation: PipeOp::ReadOutput,
-                source: cause(),
-            }),
+            io: Some(PipeFailure::untold(
+                PipeOp::ReadOutput,
+                io::Error::other("sent1nel\nsecond line"),
+            )),
             ..failure("one\r\ntwo\u{2028}three")
         }),
         Error::Unconfirmed {

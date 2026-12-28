@@ -996,16 +996,22 @@ impl<T: Transport> Client<T> {
         self.settle().await?;
         self.check_file(file)?;
         let mut filled = 0;
+        let mut next = offset;
         while filled < buf.len() {
+            // At the largest file size we can still ask for EOF, but no
+            // returned byte could fit. Check even the reply that fills buf.
+            let room = u32::try_from(u64::MAX - next).unwrap_or(u32::MAX);
             let request = calls::read(
                 &file.handle,
-                advance(offset, filled as u64)?,
+                next,
                 u32::try_from(buf.len() - filled)
                     .unwrap_or(u32::MAX)
+                    .min(room.max(1))
                     .min(self.read_chunk()),
             );
             match self.call(request).await? {
                 (_, Ok(data)) => {
+                    next = advance(next, data.len() as u64)?;
                     buf[filled..filled + data.len()].copy_from_slice(&data);
                     filled += data.len();
                     self.session.recycle(data);

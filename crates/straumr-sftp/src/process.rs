@@ -82,9 +82,10 @@ pub(crate) fn record(
     buf: &[u8],
     result: io::Result<usize>,
 ) -> bool {
-    let session = state.lock().session;
-    let result = result.map_err(|error| PipeFailure::new(session, PipeOp::ReadStderr, error));
+    let result = result.map_err(|error| PipeFailure::untold(PipeOp::ReadStderr, error));
+    let failure = result.as_ref().err().cloned();
     let mut state = state.lock();
+    let session = state.session;
     let ended = state.record_read(buf, result);
     let (new_host_key, weak_key_exchange) = state.login.as_mut().map_or((false, false), |login| {
         (login.take_new_host_key(), login.take_weak_key_exchange())
@@ -92,6 +93,9 @@ pub(crate) fn record(
     #[cfg(feature = "tokio")]
     let waker = if ended { state.waker.take() } else { None };
     drop(state);
+    if let Some(failure) = failure {
+        failure.report(session);
+    }
     if new_host_key {
         straumr_diagnostics::report!(straumr_diagnostics::Event::SftpHostKeyAccepted { session });
     }
@@ -245,11 +249,7 @@ impl ProcessFailure {
             message,
             login_marks: self.login.as_ref().map(|login| login.marks),
             rejected_option: self.login.as_ref().and_then(|login| login.hint),
-            io: self
-                .read_error
-                .as_ref()
-                .or(self.wait_error.as_ref())
-                .cloned(),
+            io: PipeFailure::first(self.read_error.clone(), self.wait_error.clone()),
             cleanup: None,
         }
     }
@@ -455,13 +455,35 @@ mod tests {
     }
 
     #[test]
+    fn the_first_of_wait_and_stderr_failures_is_kept() {
+        for first in [PipeOp::Wait, PipeOp::ReadStderr] {
+            let state = KnownLock::new(ProcessFailure::default());
+            let wait = || {
+                let known = observe(&state, || Err(io::ErrorKind::PermissionDenied.into()));
+                assert!(known.has_ended());
+            };
+            if first == PipeOp::Wait {
+                wait();
+            }
+            assert!(record(&state, &[], Err(io::ErrorKind::InvalidData.into())));
+            if first == PipeOp::ReadStderr {
+                wait();
+            }
+            let mut state = state.lock();
+            assert!(state.is_complete());
+            assert_eq!(state.last_words().io.unwrap().operation, first);
+        }
+    }
+
+    #[test]
     fn process_events_run_unlocked() {
         use std::{cell::RefCell, rc::Rc};
         let state = Rc::new(KnownLock::new(ProcessFailure::default()));
         let told = Rc::new(RefCell::new(Vec::new()));
         let (asked, heard) = (Rc::clone(&state), Rc::clone(&told));
         let observer = move |event| {
-            assert!(asked.try_lock().is_some());
+            let state = asked.try_lock().expect("observer runs unlocked");
+            assert_eq!(state.failure().io.unwrap().operation, PipeOp::ReadStderr);
             heard.borrow_mut().push(event);
         };
         straumr_test_support::observe(observer, || {

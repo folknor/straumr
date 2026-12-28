@@ -251,6 +251,6 @@ impl fmt::Display for RemoteName {
 
 impl fmt::Debug for RemoteName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}", String::from_utf8_lossy(&self.0))
+        fmt::Debug::fmt(&Line(&self.0), f)
     }
 }

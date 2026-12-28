@@ -596,3 +596,56 @@ fn connect_timeout_rounds_up_for_openssh() {
     assert!(SessionTimeout::new(Duration::ZERO).is_err());
     assert!(SessionTimeout::new(crate::limits::MAX_TIMEOUT + timeout).is_err());
 }
+
+#[test]
+fn custom_askpass_checks_the_helper_without_predicting_the_prompt() {
+    let scratch = straumr_test_support::Scratch::new("sftp-askpass");
+    let dir = scratch.path();
+    // Put é across byte 100 wherever the scratch directory leaves room.
+    let padding = "x".repeat(98usize.saturating_sub(dir.as_os_str().len()));
+    let key = dir.join(format!("{padding}é"));
+    std::fs::write(&key, b"fixture").unwrap();
+    let own = std::env::current_exe().unwrap();
+    let config = SshConfig::new("h")
+        .program(&own)
+        .base_directory(dir)
+        .auth(Auth::Key {
+            path: key,
+            passphrase: Some("unused".into()),
+        });
+    let validated = config.clone().askpass(&own).validate().unwrap();
+    assert_eq!(validated.0.askpass, own);
+    assert!(validated.0.answers.is_none());
+    for (path, fault) in [
+        ("missing", SettingFault::Unreadable),
+        (".", SettingFault::NotAFile),
+    ] {
+        let error = config.clone().askpass(path).validate().unwrap_err();
+        assert!(matches!(error, Error::InvalidConfig(e)
+            if e.setting() == Setting::Askpass && e.fault() == fault));
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn path_search_skips_a_program_only_others_can_execute() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Root can execute a file with any execute bit set.
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let scratch = straumr_test_support::Scratch::new("sftp-search");
+    let own = std::env::current_exe().unwrap();
+    let name = own.file_name().unwrap();
+    let first = scratch.path().join(name);
+    std::fs::write(&first, b"fixture").unwrap();
+    std::fs::set_permissions(&first, std::fs::Permissions::from_mode(0o601)).unwrap();
+    let search = std::env::join_paths([scratch.path(), own.parent().unwrap()]).unwrap();
+    let config = SshConfig::new("h").environment([("PATH", search)]);
+    let error = config.clone().program(first).validate().unwrap_err();
+    assert!(matches!(error, Error::InvalidConfig(e)
+        if e.setting() == Setting::Program && e.fault() == SettingFault::NotExecutable));
+    let found = config.program(name).validate().unwrap();
+    assert_eq!(found.0.program.0, own);
+}

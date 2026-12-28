@@ -424,7 +424,9 @@ impl SshConfig {
     ///
     /// `ssh` runs it with the prompt as its only argument and reads one line
     /// from its standard output. How it gets the secret is up to the caller:
-    /// with this set, the secret in [`Auth`] is not passed on.
+    /// with this set, the secret in [`Auth`] is not passed on. When a secret
+    /// is configured, preparation checks that the helper is a regular file
+    /// and, on Unix, checks execute permission.
     ///
     /// The built-in way is `printenv`: `ssh` gets the secret in an environment
     /// variable named exactly like the expected prompt, so no other question
@@ -613,7 +615,7 @@ impl SshConfig {
                 set("IdentityAgent", "none");
                 set("NumberOfPasswordPrompts", "1");
                 set("IdentityFile", &quote(&path, Setting::PrivateKey)?);
-                if passphrase.is_some() {
+                if passphrase.is_some() && self.askpass.is_none() {
                     prompts = passphrase_prompts(&path)?;
                 }
                 passphrase.as_ref()
@@ -735,7 +737,9 @@ impl SshConfig {
             return Ok(null_device().into());
         };
         if let Some(program) = &self.askpass {
-            return paths.absolute(program, Setting::Askpass);
+            let path = paths.absolute(program, Setting::Askpass)?;
+            executable(&path, Setting::Askpass)?;
+            return Ok(path);
         }
         // The secret, and what its prompt is made of besides the checked host.
         let (kind, asked) = match self.auth {
@@ -950,6 +954,22 @@ fn executable(path: &Path, setting: Setting) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         if metadata.permissions().mode() & 0o111 == 0 {
             return Err(Error::config(setting, SettingFault::NotExecutable));
+        }
+        // An execute bit for somebody else does not make this a PATH hit.
+        // Where the kernel lacks effective-ID checks, keep the mode check.
+        #[cfg(not(any(
+            target_os = "android",
+            target_os = "espidf",
+            target_os = "horizon",
+            target_os = "vita"
+        )))]
+        {
+            use rustix::fs::{Access, AtFlags, CWD, accessat};
+            if let Err(rustix::io::Errno::ACCESS) =
+                accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS)
+            {
+                return Err(Error::config(setting, SettingFault::NotExecutable));
+            }
         }
     }
     Ok(())

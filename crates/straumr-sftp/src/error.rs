@@ -593,9 +593,13 @@ pub struct StopFailure {
 }
 
 /// An operation on a pipe or the process that failed.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct PipeFailure {
+    // The pipes and the process record errors independently. Order them before
+    // reporting to an observer, which can delay either side indefinitely. It wraps,
+    // and is no wider since every error of this crate would grow with it.
+    order: u32,
     /// The operation.
     pub operation: PipeOp,
     /// What the system, or a caller's own reader or writer, said. A timeout of the connection
@@ -604,8 +608,30 @@ pub struct PipeFailure {
     pub source: IoCause,
 }
 
+impl fmt::Debug for PipeFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PipeFailure")
+            .field("operation", &self.operation)
+            .field("source", &self.source)
+            .finish_non_exhaustive()
+    }
+}
+
 impl PipeFailure {
+    pub(crate) fn precedes(&self, other: &Self) -> bool {
+        // The two are close together, also where the count has wrapped between them.
+        other.order.wrapping_sub(self.order) <= u32::MAX / 2
+    }
+
+    pub(crate) fn first(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        match (a, b) {
+            (Some(a), Some(b)) => Some(if a.precedes(&b) { a } else { b }),
+            (one, None) | (None, one) => one,
+        }
+    }
+
     /// Tell of a failure and keep it.
+    #[cfg(feature = "tokio")]
     pub(crate) fn new(session: u64, operation: PipeOp, error: io::Error) -> Self {
         let failure = Self::untold(operation, error);
         failure.report(session);
@@ -614,6 +640,9 @@ impl PipeFailure {
 
     /// For whoever holds a lock, and calls [`PipeFailure::report`] after that.
     pub(crate) fn untold(operation: PipeOp, error: io::Error) -> Self {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let order = NEXT.fetch_add(1, Ordering::Relaxed);
         let error = match operation {
             PipeOp::ReadOutput
             | PipeOp::WriteInput
@@ -623,6 +652,7 @@ impl PipeFailure {
             _ => error,
         };
         Self {
+            order,
             operation,
             source: error.into(),
         }
