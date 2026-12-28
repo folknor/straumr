@@ -79,14 +79,14 @@ Platform caveats:
 - **Windows and other non-Unix targets** have no built-in file locations.
   `native()` fails unless `SSL_CERT_FILE` or `SSL_CERT_DIR` names a readable
   source.
-- **macOS** reads `/etc/ssl/cert.pem`, not the keychain trust settings. Roots
+- **macOS** uses the Unix search above, which includes `/etc/ssl/cert.pem`. Roots
   added to or distrusted in a keychain are not seen.
 - **Setuid / raised-privilege programs:** unlike OpenSSL, `native-roots` honours
   `SSL_CERT_FILE` and `SSL_CERT_DIR` even under raised privileges. Pass explicit
   paths with `RootCertStore::add_native_roots_from` instead. With both a file and a list of
   directories, which can be empty, it reads those and nothing else, on every platform.
   `SystemTrust` reads the two variables too
-  where it goes by files, which is on Unix other than macOS.
+  on every target except Windows and macOS.
 
 ### `system-trust`
 
@@ -98,11 +98,16 @@ use straumr_tls::{SystemTrust, tls::{ClientConfig, ClientPolicy, Trust}};
 
 fn config() -> Result<ClientConfig, Box<dyn std::error::Error>> {
     let trust = Trust::system(&SystemTrust::new()?); // or with_extra_roots(ders)
-    Ok(ClientConfig::builder(ClientPolicy::public(), trust).build()?)
+    Ok(ClientConfig::builder(ClientPolicy::public(), trust)
+        .server_name("example.com")
+        .build()?)
 }
 ```
 
-`SystemTrust` is always what the machine trusts. To trust the files you name instead, load them into a
+On Windows and macOS, `SystemTrust` asks the OS. Elsewhere it loads the same files as
+`native()`, including environment overrides, and requires at least one usable root
+from those files even when you supply extra roots. To select files independently
+of the environment, load them into a
 `RootCertStore` with `add_native_roots_from` and pass that to `Trust::roots`.
 
 In `straumr-http`, `straumr-proxy`, and `straumr-ws` (with `dial`), pass the
@@ -144,8 +149,11 @@ are enforced, on every platform (see
   that says CA, is a pin and an issuer. One that may issue and has another issuer, as
   intermediates commonly have, is an issuer only: a peer that presents it as its own certificate gets no
   trust from that. If it says CA, no other anchor helps either, and the peer needs a different
-  certificate. Certificates of version 1 and 2 count as ones that may issue. A pin on a CA-issued leaf bypasses issuer discovery and
-  CRLs, while still checking the leaf's validity dates, usage, and SAN. Put pins
+  certificate. Certificates of version 1 and 2 count as ones that may issue.
+  A pin on a leaf whose issuer has a different name bypasses issuer discovery
+  and CRLs. A self-issued pin must verify under its own key and
+  pass any applicable CRL checks. Both still undergo the leaf checks for validity,
+  usage and, for server authentication, the requested name unless exempt. Put pins
   in their own `RootCertStore`: a pin beside ordinary roots adds a path rather
   than restricting the server to the pin (and interacts with OCSP stapling; see
   [Pins together with OCSP](#pins-together-with-ocsp)).
@@ -203,6 +211,10 @@ and pass it to `Trust::roots`, for `ClientConfig::builder` or `TlsPolicy::with_t
 | `straumr-ws` | `public-suffix` | `tls` enables `straumr-tls` with no default features; `dial` does too, and enables `straumr-http` without root features; `webpki-roots`, `native-roots`, `system-trust`, `public-suffix` forward to `straumr-http` when `dial` is on |
 | `straumr-server` | *(none)* | `tls` enables `straumr-tls` with no default features (no roots, no `public-suffix`) |
 
+Enabling `system-trust` alone makes `SystemTrust` and the native file loaders
+available. It adds no roots to `configured()` and leaves the default `TlsPolicy`
+unchanged. To use the OS verifier, select [system trust](#system-trust) explicitly.
+
 ### `public-suffix`
 
 The `public-suffix` feature embeds the ICANN section of the Public Suffix List
@@ -220,11 +232,13 @@ remains `(MIT OR Apache-2.0) AND MPL-2.0`.
 ### Building without default features
 
 - **`straumr-http` (Tokio-only):** disable default features and enable
-  `high-level-client`, `tokio`, `public-suffix`, and the root feature you want
-  (`webpki-roots`, `native-roots`, or `system-trust`).
+  `high-level-client`, `tokio`, `public-suffix`, and either `webpki-roots` or
+  `native-roots` for the default TLS policy. For `system-trust`, pass a policy
+  built with `TlsPolicy::with_trust(Trust::system(&SystemTrust::new()?))`.
 - **`straumr-ws` (dialling `wss://`):** `dial` enables no roots of its own.
   Enable a root feature alongside it, for example
-  `features = ["dial", "webpki-roots"]`, or pass a policy to `Dialer::with_tls`.
+  `features = ["dial", "webpki-roots"]`, or pass a policy with
+  explicit trust to `Dialer::with_tls`.
 - **`straumr-server`:** `tls` needs no root features unless you verify client
   certificates against public or OS roots.
 
@@ -233,9 +247,9 @@ remains `(MIT OR Apache-2.0) AND MPL-2.0`.
 - **`straumr-tls`:** `RootCertStore::configured()` returns
   `Err(RootsError::NoSource)` if no root source is enabled, or on non-Unix targets
   when only `native-roots` is enabled without `SSL_CERT_FILE` / `SSL_CERT_DIR`.
-  Note also that with `native-roots` enabled on Unix (or with either env var
-  set), `configured()` fails if the native source cannot be read or yields no
-  usable root, even when `webpki-roots` is also enabled. On Windows with both
+  Note also that with `native-roots` enabled on Unix (or with a file or
+  directory named in the environment), `configured()` fails if the native source
+  cannot be read or yields no usable root, even when `webpki-roots` is also enabled. On Windows with both
   `webpki-roots` and `native-roots` and neither env var set, `configured()`
   returns the Mozilla roots. There is no configuration without trust: `Trust::roots`
   fails for an empty store. Settings that are known before the roots are loaded can be
@@ -263,11 +277,12 @@ remains `(MIT OR Apache-2.0) AND MPL-2.0`.
   itself, that is `TlsPolicy::default()` too, unless `Resolver::with_pac_tls` or
   `ProxyConnector::with_pac_tls` gives another one. See
   [whom scripts are fetched from](proxy-discovery.md#whom-scripts-are-fetched-from).
-- **`straumr-ws`:** without roots enabled on `straumr-tls` (and without
-  `Dialer::with_tls`), `wss://` fails before dialling with
-  `DialError::TlsSetup`.
-- **`straumr-server`:** servers do not load roots unless you configure
-  `ClientAuth`.
+- **`straumr-ws`:** without configured roots, the default dialler fails before
+  dialling `wss://` with `DialError::TlsSetup`. `Dialer::with_connector` gives the
+  connector control of TLS and trust. `Dialer::with_tls` replaces that connector
+  with a direct connection, so set trust on the connector to keep using a proxy.
+- **`straumr-server`:** servers load no roots automatically. For client
+  authentication you supply the store to `ClientAuth::new`.
 
 ## Certificate validation rules
 
@@ -289,9 +304,9 @@ remains `(MIT OR Apache-2.0) AND MPL-2.0`.
 
 ### Path limits and search budgets
 
-The first DER certificate from the peer is the leaf; the rest form an unordered
-issuer pool. Issuer names must match subject DER byte-for-byte, and multi-valued
-RDNs must use DER set ordering.
+The first DER certificate from the peer is the leaf. The built-in verifier treats
+the rest as an unordered issuer pool. It requires issuer names to match subject
+DER byte-for-byte and multi-valued RDNs to use DER set ordering.
 
 Shared peer-pool limits (applied before both the built-in and platform
 verifiers):
@@ -304,11 +319,11 @@ verifiers):
   `ClientAuth::max_certificate_message`. They go up to **512 KiB** (see
   [HANDSHAKE.md](../crates/straumr-tls/HANDSHAKE.md#limits)).
 
-Built-in path search limits (shared across all candidate branches; exhausting
-any budget fails validation):
+At most **10 certificates** below the trust anchor (the leaf plus up to 9
+intermediates) are allowed by the built-in verifier. A branch that goes deeper is skipped.
+A shorter path can still succeed within the work limits shared across branches.
+The search fails if it needs more than any of these allowances:
 
-- At most **10 certificates** below the trust anchor (the leaf plus up to 9
-  intermediates).
 - **64** signature verifications, including CRLs and OCSP responses.
 - **512** candidate expansions.
 - **32** complete path closures.
@@ -365,6 +380,9 @@ parsed is rejected by `add_der` / `add_pem` and left out by `add_all_pem`.
   in a name is refused (for both certificates and CRLs).
 
 ### Stapled OCSP and must-staple
+
+The following rules apply to the built-in verifier. For a path trusted by the
+OS itself, see [post-verdict checks](#windows-and-macos-verifiers-systemtrust-and-platform_verifier).
 
 A stapled OCSP response must vouch for the certificate it accompanies: signed
 by that certificate's issuer on the validated path (or a delegated responder
@@ -469,12 +487,15 @@ which has no such policy, has `with_issuer_policy(...)`.
 
 When `SystemTrust` delegates to Windows or macOS (or when you supply a custom
 `platform_verifier`), `straumr-tls` still checks the leaf's syntax, critical
-extensions, leaf profile (usage, EKU, no CA extensions unless the exact
-certificate was supplied as an extra root), SAN (unless
-`dangerously_accept_invalid_hostnames()`), leaf key policy, and handshake
-signature.
+extensions, usage, EKU, SAN (unless `dangerously_accept_invalid_hostnames()`),
+leaf key policy and handshake signature. Only an exact extra root may serve as
+a leaf with the CA flag set. Even then, name constraints, policy mappings and
+`inhibitAnyPolicy` on the leaf are refused.
 
-Platform behaviour differs from the built-in verifier in several ways:
+A custom `platform_verifier` decides chain trust, validity, chain algorithms
+and revocation, including how to handle stapled OCSP responses. It can receive
+`None` from `PeerCertificates::verification_time()` if the clock fails.
+The following OS checks apply to `SystemTrust` on Windows and macOS.
 
 - **Windows (CryptoAPI):** evaluates against the process account's trusted and
   Disallowed stores (including machine and enterprise stores), checks validity
@@ -520,7 +541,7 @@ Platform behaviour differs from the built-in verifier in several ways:
   if the OS tolerates it, and that is final as well.
 - **Disallowed combinations (`ConfigError::PlatformVerifierConflict`):** when
   using Windows/macOS `SystemTrust` or a custom `platform_verifier`, you cannot
-  also set `crls`, a pinned `verification_time`, a
+  also supply a nonempty CRL store, a pinned `verification_time`, a
   second `certificate_verifier`, `request_stapled_crl(true)` when TLS 1.3 is
   offered, or a certificate policy narrower than `public()` (`private()`,
   `no_256_bit_authentication()`, or a higher `min_rsa_bits`). A custom
@@ -560,4 +581,7 @@ implement `CertificateVerifier` and pass it to `certificate_verifier(...)`,
 calling `PeerCertificates::verify_server_with(&policy)` or
 `verify_client_with(&policy)`. That re-evaluates the chain and its staples at
 the handshake's verification time against your `CertificatePolicy`, and can only
-refuse a peer the handshake accepted.
+refuse a peer that passed the preceding checks. Propagate the result with `?`.
+The server check needs a name and a verification time. It respects the explicit
+hostname exemption, but disabling certificate verification alone still leaves
+this check comparing the name.

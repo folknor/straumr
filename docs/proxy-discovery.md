@@ -10,6 +10,13 @@ see [timeouts and errors](timeouts-and-errors.md).
 
 ## Resolution order
 
+The HTTP client and WebSocket dialer connect directly by default. With the
+default `http-connector` feature of `straumr-proxy`, assign
+`Arc::new(HttpConnector::shared())` to the `connector` field of
+`straumr_http::Config` or pass it to `straumr_ws::Dialer::with_connector`.
+The [`ureq` agent](#ureq-reads-the-variables-by-its-own-rule)
+has its own defaults.
+
 `Resolver::default()` chooses routes for a `Target` in this order:
 
 1. **Environment variables**: `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and
@@ -21,6 +28,11 @@ see [timeouts and errors](timeouts-and-errors.md).
    system settings, automatic discovery (WPAD) runs first, then a configured
    PAC script, then manual proxies.
 3. **Direct** (`Route::Direct`).
+
+The resolver checks `NO_PROXY` and implicit loopback exceptions before reading
+system settings. System exceptions apply only when selecting a manual proxy.
+For example, a host listed in Windows `ProxyOverride` can still go through a
+proxy chosen by PAC. A matching `NO_PROXY` entry skips PAC altogether.
 
 Malformed proxy settings fail closed for the targets they cover instead of
 silently going direct. Call `Resolver::invalid_environment_variables()` at
@@ -156,8 +168,9 @@ an incoming HTTP `Proxy` header cannot redirect outbound requests. On Unix,
 lowercase `http_proxy` still counts; on Windows, case-insensitivity means
 neither is used.
 
-A non-UTF-8 or unparseable value marks that slot unreadable and fails every
-target that selects it, even when `ALL_PROXY` is valid.
+A non-UTF-8 or unparseable proxy endpoint marks that slot unreadable and fails
+every target that selects it, even when `ALL_PROXY` is valid. In `NO_PROXY`,
+invalid UTF-8 is replaced with U+FFFD before the individual entries are parsed.
 
 `NO_PROXY` is a comma- or whitespace-separated list of bypass rules:
 
@@ -166,7 +179,9 @@ target that selects it, even when `ALL_PROXY` is valid.
 - **Addresses and CIDRs**: IPv4 and IPv6 literals (bracketed or not) and CIDR
   ranges, including short IPv4 forms such as `169.254/16`. Address rules match
   address literals only and never perform DNS lookups.
-- **Ports**: any host, IP, or CIDR rule may end with `:port`.
+- **Ports**: any host, IP, or CIDR rule may end with `:port`. Use brackets
+  for an IPv6 address with a port, as in `[2001:db8::1]:443`. An entry that
+  parses as a whole IPv6 address has no port restriction.
 - **Wildcards and `<local>`**: `*` matches everything; `<local>` matches
   single-label hostnames without a dot (never IP literals); `*` and `?` globs
   match hostnames, except numeric-only globs (such as `10.*`) match IP literals
@@ -239,6 +254,8 @@ built with `win-system-proxy`.
 | `ALL_PROXY=http://one.test:8080`, `NO_PROXY=.example.com` | `https://a.example.com` | direct | direct |
 | `ALL_PROXY=http://one.test:8080`, `NO_PROXY=.example.com` | `https://example.com` | direct | `http://one.test:8080` |
 | `ALL_PROXY=http://one.test:8080`, `NO_PROXY=example.com:443` | `https://example.com` | direct | `http://one.test:8080` |
+| `ALL_PROXY=http://one.test:8080`, `NO_PROXY=[2001:db8::1]:443` | `https://[2001:db8::1]` | direct | `http://one.test:8080` |
+| `ALL_PROXY=http://one.test:8080`, `NO_PROXY=[2001:db8::1]:443` | `https://[2001:db8::1]:8443` | `http://one.test:8080` | `http://one.test:8080` |
 | `ALL_PROXY=http://one.test:8080`, `NO_PROXY=10.0.0.0/8` | `https://10.1.2.3` | direct | `http://one.test:8080` |
 | `ALL_PROXY=http://one.test:8080`, `NO_PROXY=other.test, example.com` | `https://example.com` | direct | direct |
 | `ALL_PROXY=http://one.test:8080`, `NO_PROXY=other.test example.com` | `https://example.com` | direct | `http://one.test:8080` |
@@ -260,17 +277,19 @@ defaults to `http`. Default ports are `80` for `http`, `443` for `https`, and
 | `socks5` | SOCKS 5; resolves the origin locally |
 | `socks5h` | SOCKS 5; proxy resolves the origin |
 
-Bare `socks://` means `socks4` in environment variables, `Proxy::parse`,
-Windows Internet Options, and PAC scripts, and `socks5h` in macOS, GNOME/MATE,
-and KDE settings. In PAC scripts, `SOCKS5` means `socks5h`.
+Bare `socks://` means `socks4` in environment variables, `Proxy::parse` and
+Windows Internet Options, and `socks5h` in macOS, GNOME/MATE and KDE settings.
+PAC answers use a keyword followed by a host and optional port. For example,
+`SOCKS proxy.example:1080` selects `socks4` in the portable parser and
+`SOCKS5 proxy.example:1080` selects `socks5h`. A URL such as
+`socks://proxy.example:1080` is unusable there.
 
 Credentials in a proxy URL are percent-decoded. In a username or password:
 
 - `/`, `?`, `#`, and `%` must be percent-encoded.
-- A path after an `http://` or `https://` proxy is ignored, **unless** the
-  path, query, or fragment contains `@`, which is rejected-that indicates an
-  unencoded `/`, `?`, or `#` in a password that would otherwise turn the
-  username into the proxy host.
+- `Proxy::parse` ignores the path, query and fragment of an HTTP or HTTPS
+  proxy URL unless one contains `@`. It rejects that URL because an unencoded
+  `/`, `?` or `#` in a password could turn the username into the proxy host.
 - A path other than empty or `/` on a SOCKS proxy is rejected
   (`UnsupportedFeature::SocksPath`).
 - In Windows Internet Options proxy lists, `;` and whitespace end an entry and
@@ -294,8 +313,10 @@ its place after the caller gives up.
   for that. The events
   `ProcessStopFailed` and `ProcessOutlivesKill` of `straumr-diagnostics` tell of it. On macOS the limit of
   256 concurrent CFNetwork evaluations is separate (`NativePacFailure::Worker`).
-- Boa has 64 script workers with 16 MiB of stack each (`WorkerCapacity`) and
-  16 DNS workers. A shortage of these raises an exception the script can catch.
+- Boa has 64 script workers with 16 MiB of stack each and
+  16 DNS workers. Without a script worker the load fails with
+  `ScriptFailure::WorkerCapacity`. A shortage of DNS workers raises an
+  exception the script can catch.
   The `NameCapacity` diagnostic can also mean that the script's own name
   cache has no room.
   A resolver keeps up to 8 scripts at a time. If all of them are in use, one more
@@ -513,19 +534,29 @@ Scripts never receive userinfo, query strings, or fragments. For secure schemes
 (`scheme://host[:port]/`); plain `http` and `ws` include the path. On macOS CFNetwork leaves the path
 out there too, so a script sees no more than the origin of any URL and cannot choose by path.
 
-`FindProxyForURL` returns a semicolon-separated list of `DIRECT`, `PROXY`,
-`HTTP`, `HTTPS`, `SOCKS` / `SOCKS4` (`socks4`), and `SOCKS5` (`socks5h`)
-entries. At most 32 routes of an answer are used, the first ones that can be, whichever
+`FindProxyForURL` returns a semicolon-separated list. The portable parser accepts
+`DIRECT`, `PROXY` or `HTTP` (plain HTTP), `HTTPS` (TLS to the proxy),
+`SOCKS` or `SOCKS4` (`socks4`), and `SOCKS5` (`socks5h`).
+Native engines parse the script's answer themselves. The connector maps a
+WinHTTP SOCKS result to `socks4` and a CFNetwork SOCKS result to `socks5h`.
+Both CFNetwork HTTP and HTTPS proxy types select a plain HTTP proxy.
+At most 32 routes of an answer are used, the first ones that can be, whichever
 engine ran the script. They [share the time](#failover-between-routes) for the connection. The resolver skips unusable
 entries. It reports `ScriptFailure::UnusableAnswer` if none remain or skipping an earlier
 entry would put `DIRECT` first.
 
-A failure of the script or its source is remembered for `PacTuning::failure_ttl`. One that
-says nothing about them is not, and the next lookup tries again at once: no free reader or
-worker, a thread that could not start, a host that is out of descriptors or memory, a TLS policy
-that cannot be used, a deadline that other work had already used part of, or a host function shortage during loading (`ScriptFailure::Limit`). Boa's
-execution limits, such as the loop count, produce `ScriptFailure::ExecutionLimit`. One
-during loading is remembered for the failure TTL.
+Boa remembers a failure to fetch or load a script for `PacTuning::failure_ttl`.
+An exception or unusable answer from a call to `FindProxyForURL` fails that
+lookup. The next lookup can ask the loaded script again. A timed-out worker
+has a separate [quarantine](#security-and-resource-limits-in-boa).
+
+The next lookup retries immediately if a load failed because the host lacked
+a reader, worker, thread, descriptor or memory, the TLS policy could not be
+used, or the load timed out after earlier work spent part of its allowance.
+The same applies to a host function shortage during loading
+(`ScriptFailure::Limit`). Hitting Boa's execution limits during loading, such
+as the loop count, produces `ScriptFailure::ExecutionLimit` and the failure
+TTL applies.
 
 ### Names that a script asks for
 
@@ -676,9 +707,10 @@ same for the resolver of a connector, which keeps what it knows of logins and pr
      message bus) and `8` (NetworkManager not running) mean no lease, not an
      error. They are reported as `ProxyHelperMissing` and `ProxyHelperFailed`.
   2. Searches `http://wpad.<domain>/wpad.dat` from the host's nearest parent
-     domain upward, stopping before any public suffix (using the ICANN Public
-     Suffix List when `public-suffix` is enabled, or stopping below three
-     labels without it). FreeBSD, NetBSD, OpenBSD and DragonFly BSD use
+     domain upward. With `public-suffix` enabled, the search stops before an
+     ICANN public suffix. Without it, the search uses only domains of three
+     or more labels. That length rule cannot exclude all public suffixes.
+     FreeBSD, NetBSD, OpenBSD and DragonFly BSD use
      `gethostname`. A failed call, truncated name or invalid UTF-8 fails discovery with `WpadFailure::Hostname`.
      Other systems read `/proc/sys/kernel/hostname`, trying `/etc/hostname`
      only when the first file is absent. On every system an empty name gives no
@@ -741,6 +773,8 @@ same origin, as a tunnel is, and each request brings the login anew. HTTPS
 origins, plain HTTP with `ProtocolPolicy::Http2PriorKnowledgeOnHttp`, address
 overrides, SOCKS proxies, connection-bound authentication (`Negotiate` /
 `NTLM`), and custom `CONNECT` headers (`Proxy::with_header`) still use tunnels.
+The WebSocket dialer requires a tunnel through a proxy for both `ws` and `wss`,
+even with `forward_http()`.
 `Proxy::with_header` rejects framing, hop-by-hop, `Host`, and `Expect` fields; a
 single `Proxy-Authorization` header overrides built-in logins for both `CONNECT`
 and forwarding. It goes out unchanged with every request that is forwarded, so its value has to be good for
@@ -975,16 +1009,21 @@ a plain `http://` proxy, Basic credentials cross the network in the clear.
 Supports RFC 7616 with `qop=auth` only, UTF-8 charset, and `SHA-256` /
 `SHA-256-sess` preferred over `MD5` / `MD5-sess`.
 
-- Once a proxy challenges with Digest, its nonce is cached with the login and
-  used preemptively on later tunnels and forwarded requests, incrementing `nc`.
+- If a proxy answers a complete Basic login with a `407` offering both Basic
+  and Digest, the login is refused. The connector will not try the same
+  password again with Digest. A supported Digest challenge alone can switch
+  the login from Basic to Digest.
+- The connector caches the chosen Digest nonce with the login and uses it
+  preemptively on later tunnels and forwarded requests, incrementing `nc`.
 - When `nc` reaches `ffffffff`, further requests with that nonce fail with
   `Error::DigestCountExhausted` until `clear_refusals()`.
 - A nonce can be renewed once (on `stale=true`, or after a previously proven
   nonce is challenged) before a request must succeed, across requests and
   connections. If the renewed nonce is also called stale, the login is marked
   exhausted/refused unless an in-flight Digest request still succeeds.
-- Once a proxy has asked for Digest, later requests never fall back to Basic
-  until its entry is cleared.
+- While the connector remembers the Digest challenge, later requests never
+  fall back to Basic. Clearing the entry or [evicting it to make room](#remembered-refusals)
+  loses that preference.
 - If another request learns of Digest while a tunnel is about to send Basic,
   the tunnel switches to Digest. A forwarded request in that position (or
   meeting the first Digest challenge) fails with `ProxyAuthenticationRequired`
@@ -1049,11 +1088,14 @@ connector lives, so [share one](#one-connector-for-the-program).
   that had been [passed over](#failover-between-routes) makes up for a refusal, the
   connection has not failed: the refusal is in `Tunnel::earlier`, and the diagnostic event
   `ProxyPasswordRefused` comes for every password that is remembered as refused.
-- `ProxyConnector::check(&target)` fails early without sending anything if
+- `ProxyConnector::check(&target)` fails early if
   `connect` would end with a proxy whose credentials are remembered as refused (unless a
-  `LoginProvider` logs in as someone else). It looks up the routes and nothing else, and goes
-  by the connector's own timeout. An HTTP client can have less time, and then other proxies
-  count as down.
+  `LoginProvider` logs in as someone else). It opens no connection to the
+  target or its proxies. Route lookup can still run discovery, fetch a PAC
+  script and make DNS queries. The resolver's lookup timeout applies.
+  The connector uses the time left on its own timeout to decide which proxies
+  count as down. Expiry of that timeout alone does not fail the check.
+  An HTTP client can have less time and count different proxies as down.
 - Up to 1,024 logins are tracked (swept starting at 64 entries). Idle entries
   are evicted to make room, keeping Digest-preferring proxies longer; refused
   logins, logins in backoff, active logins, and logins with an exhausted Digest
@@ -1082,16 +1124,21 @@ given `(ProxyAddress, Credentials)`; other connections wait for a turn.
 - A `2xx` reply after the full credential-bearing message was sent (on either
   `CONNECT` or a forwarded request), or a successful SOCKS 5 login, marks the
   password proven and releases waiting connections immediately. Even if the
-  proxy did not check the credentials, `2xx` proves them. Other final statuses
-  apart from `407` leave the verdict unchanged and do not trigger backoff.
+  proxy did not check the credentials, `2xx` proves them. After a complete
+  request, other final statuses apart from `407` leave the verdict unchanged
+  and do not trigger backoff.
 - If an attempt with an unproven password ends without a complete answer after
   at least one byte of the credential-bearing message was taken by the
   transport (or a write failed or panicked on a forwarded request, or a
-  forwarded request received an early reply before its entire head went out),
+  forwarded request received an early reply after a partial write),
   the next attempt waits longer: 2 s, 4 s, 8 s, ... up to
   `ProxyConnector::with_login_backoff` (default 64 seconds).
-- If the attempt was abandoned or failed before any byte of the
-  credential-bearing message left the transport, no backoff is added.
+- For forwarding, the transport must accept the whole request, including
+  body and framing (`Dispatch::Sent`). A reply while the body is still going
+  out neither proves the password nor records a refusal, even when the
+  proxy received the entire head.
+- If the transport is known to have taken no bytes of the credential-bearing
+  message, no backoff is added.
 - Once proven, connections no longer wait on each other and silence does not
   add backoff. Connections through a SOCKS 5 proxy that chooses no-auth,
   SOCKS 4/4a users, custom `Proxy-Authorization` headers, and providers that do

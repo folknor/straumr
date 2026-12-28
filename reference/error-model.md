@@ -415,12 +415,15 @@ transport may have taken what it was given. An error that was made before keeps 
 After a redirect `dispatch()` is the furthest that any request of the call came,
 and at least `MaybeSent`. A dial that failed for several requests says nothing of any of them.
 
-Under `Replay::StaleConnection` the client makes a request again, once, whose pooled connection
-was gone. The kind of the failure and the record of that attempt alone decide, and not the
-evidence that an error has: a call that was redirected before has no `unprocessed()` any more, and the attempt can have it all the same.
-A part of an answer rules it out, since the server had begun on this very request then. A request
-that never began on a connection that is gone goes to another, whatever ended that one: it was
-about others. The new connection has to have come into the pool after the old one was lost. That
+Under `Replay::StaleConnection` the client can try each request once more within the same
+total timeout, including each redirect it follows. The body must be replayable and the
+connection must have come from the pool. The failure must be `ConnectionClosed`, `Transport`,
+`Truncated`, `GoAway` or `PingTimeout`. Even part of an answer to this request rules it out.
+The method must be idempotent or the attempt known to be unprocessed. That last fact comes
+from the record of this attempt alone. After a redirect the call as a whole has already
+had an answer, even if the latest request never began. A request that never began on a
+connection that is gone gets `ConnectionClosed` whatever ended it for the others.
+The new connection has to have come into the pool after the old one was lost. That
 moment is recorded with the connection, so all who lose it together have the same one, and
 a connection that one of them has opened is new enough for the others.
 
@@ -630,8 +633,9 @@ and an `io::Error` without a payload. Of any other it shows at most the `io::Err
 
 One type is this rule for all crates, `straumr_base::Shown`, and no `Debug` prints a source
 past it. It looks into an `io::Error` at any depth, and asks a function which other errors are
-known. Each crate has one, `known`, which lists the error types of its own that follow the rule and
-then asks those of the crates below it. So a new error type belongs in that list, and one that
+known. Crates that recognise their own errors list the types that follow the rule in
+`known` and can ask the crates below them too. For I/O errors straumr-proxy uses
+`straumr_http::SafeDebug` directly. A new error type belongs in the corresponding list, and one that
 prints what somebody else wrote stays out of it, with the reason there: the errors of straumr-sftp,
 which quote paths and servers, and those that name the pattern of a route. An error that wraps an I/O error of
 anybody's is not listed but looked into, since its own `Debug` knows only what is below its

@@ -35,7 +35,7 @@ the sizes of its buffers, is in a file `tuning.rs` or `limits.rs` of its source.
 ### `straumr-http`
 
 Configured on `Config` (validated with `Config::validate`, `BlockingClient::try_new`,
-or `Client::try_tokio`). Setting any of these to `Duration::MAX` turns it off.
+or `Client::try_tokio`). Set a timeout to `Duration::MAX` to turn it off.
 `connect_timeout`, `ping_interval`, `ping_timeout` and `IdlePool::timeout` are of the type
 `NonZeroDuration`, so none of them can be zero.
 
@@ -47,9 +47,9 @@ or `Client::try_tokio`). Setting any of these to `Duration::MAX` turns it off.
 | `total_timeout` | 600 s | Whole call: queueing, DNS, dial, redirects, response head, and reading the response body to EOF. Overridable per request with `Request::timeout`. |
 | `continue_timeout` | 1 s | With `Request::expect_continue`, the wait for `100 Continue` starts when the connection takes the request. If the wait expires while the head is still going out, the body can follow immediately. |
 | `ping_interval` / `ping_timeout` | 30 s / 10 s | HTTP/2 only, on idle pooled connections too. After `ping_interval` without any incoming byte the client sends a `PING`. `ping_timeout` is the time for its answer, and starts again with each write until the `PING` has gone out. Nothing else that comes in counts as the answer. Without one the connection ends (`ErrorKind::PingTimeout`). A `ping_interval` of `Duration::MAX` sends none. |
-| `idle_pool` (`IdlePool::timeout`) | 60 s | Retention time for an idle pooled connection. One beyond `IdlePool::max_per_host` stays for a second, if this is not over first. `Duration::MAX` keeps connections for ever, and an `idle_pool` of `None` disables reuse. |
+| `idle_pool` (`IdlePool::timeout`) | 60 s | How long an idle connection may stay in the pool. `Duration::MAX` removes this time limit. Pool limits still apply. A connection over `IdlePool::max_per_host` has at most one second to find room or be used again. Setting `idle_pool` to `None` disables reuse. |
 | `tcp_keepalive` | 60 s | OS TCP keepalive idle time (not on `Config::clock`). `Duration::MAX` keeps the OS default. Any other time works in every crate: it is rounded up to a positive whole second (Windows: millisecond) and capped at 32,767 s, the most that Linux takes. |
-| `limits.attempt_delay` | 250 ms | Delay before starting the next concurrent attempt at another address of the origin or, through `HttpConnector`, of a proxy. |
+| `limits.attempt_delay` | 250 ms | Delay before starting the next concurrent attempt at another address of the origin or, through `HttpConnector`, of a proxy. With `Duration::MAX` the next attempt waits for a failure. |
 
 While the body reader has buffered bytes to take, the idle limit does not
 end the exchange. The total limit still applies. On HTTP/2, bytes of an
@@ -139,7 +139,7 @@ ALPN list, and a driver of a single connection give an `io::Error` of the kind
 | `TransportConfig::connection_timeout` | off | Whole connection lifetime from acceptance through queueing, TLS handshake, every exchange, and upgrades. The web servers and `web::serve_connection` drop an async handler that still waits then. Synchronous code cannot be interrupted. |
 | `TransportConfig::write_timeout` | 10 s | Whole final response on `blocking::Server` and `stub`; on `web` servers, the response head and again each block of `straumr_server::BLOCK` bytes (16 KiB). On HTTP/2, each such block that the connection sends, and each one of a reply for as long as only its own window holds it up (it is then reset with `CANCEL`). |
 | `TransportConfig::linger_timeout` | 1 s | Time to drain suspected unread client bytes during closing. `Duration::ZERO` disables discarding. On HTTP/2 also the time a client has to answer the `PING` that asks if it has read everything, see [below](#the-end-of-an-http2-connection). |
-| `TransportConfig::tcp` (`keepalive`, `user_timeout_floor`) | off (`TransportConfig::default`) / 60 s, 90 s (`web::Config::default`, both web servers) | OS TCP keepalive idle time and Linux/Android `TCP_USER_TIMEOUT` floor. `Duration::MAX` keeps the OS default. |
+| `TransportConfig::tcp` (`keepalive`, `user_timeout_floor`) | off (`TransportConfig::default`) / 60 s, 90 s (`web::Config::default`, both web servers) | OS TCP keepalive idle time and Linux/Android `TCP_USER_TIMEOUT` floor. Setting either to `Duration::MAX` leaves that option to the OS. With a finite floor the server rounds the larger of the floor and `write_timeout` up to a positive whole millisecond and caps it at 2,147,483,647 ms. Turning off `write_timeout` selects that cap. |
 | `HeadTimeouts::head` | 10 s (`ExchangeConfig::default`) / 30 s (`ExchangeConfig::streaming`, used by `web::Config`) | Time to receive a complete request head once the connection has its slot and any handshake is done. On HTTP/2, the time to the first request, and for each field block that comes in parts, until the server takes no more requests. A block that is late ends the connection, but not the requests that are open on it: see [below](#the-end-of-an-http2-connection). |
 | `HeadTimeouts::idle` | `None` / `Some(60 s)` (`streaming`) | Separate wait for the first byte between keep-alive requests. When `None`, `head` covers that wait too. On HTTP/2 it runs while the connection is [idle](#the-end-of-an-http2-connection) and no field block is on its way, and only a request starts it again: a `PING` does not. |
 | `Admission::admission_timeout` | 5 s | Time an accepted connection may wait in the queue for a slot (capped by `connection_timeout`). |
@@ -149,8 +149,8 @@ ALPN list, and a driver of a single connection give an `io::Error` of the kind
 | `blocking::Config::body_timeout` | 30 s | Total time to collect an admitted request body, including interim responses. |
 | `web::Config::upload_timeout` | 30 s | Wait for each `straumr_server::BLOCK` bytes (16 KiB) of decoded request body progress. It runs from a read that finds nothing until the next bytes or the end of the body come, also if that read was given up, for example by a `select`. It is checked when something comes or the body is read again. On HTTP/2 it no longer counts once the handler has answered. |
 | `web::Config::upload_total` | off | Total time to read a request body. |
-| `web::App::request_timeout` | not installed | The rest of the layers, the upload and the handler of one request, from where it is registered. Then the answer is 503. A reply that streams and an upgraded connection have their own time. Only the Tokio server and requests made in the process can keep it: `web::blocking::Server` and `web::serve_connection` refuse an app that has it, also one with `Duration::MAX`. |
-| `web::blocking::Stream::set_read_timeout` | 1 day | Each read of a connection that was taken over with `Reply::takeover`. Zero only looks for input. The reads of a parked session (`Reply::session`) do not wait. Its writes have `TransportConfig::write_timeout` until `set_write_timeout` says otherwise. |
+| `web::App::request_timeout` | not installed | The rest of the layers, the upload and the handler of one request, from where it is registered. On expiry the layer returns a 503 marked by `Reply::timed_out()`. Futures must yield. A running synchronous handler keeps its worker slot until it returns. A reply that streams and an upgraded connection have their own time. Only the Tokio server and requests made in the process can keep it: `web::blocking::Server` and `web::serve_connection` refuse an app that has it, also one with `Duration::MAX`. |
+| `web::blocking::Stream::set_read_timeout` | 1 day | Each read of a connection that was taken over with `Reply::takeover`. Zero only looks for input. The reads of a parked session (`Reply::session`) do not wait. For both kinds of stream, `set_write_timeout` defaults to `TransportConfig::write_timeout`. It bounds writes and close on a takeover. For parked output it bounds how long the peer can take nothing before the session ends. Output already waiting keeps its previous deadline. |
 | `tls::Stream` (`set_read_timeout`, `set_write_timeout`) | 1 day | Each read, and each write or the close, of a stream from `tls::Acceptor::accept`. |
 | `web::Concurrency::with_queue` (`timeout`) | set by the caller | Wait for a place under the limit, until one is given to this caller. If none is in time, the answer is 503, and the server reports [`Refused`](#requests-without-room). `connection_timeout` and `drain_timeout` count this wait as well. |
 | `web::Config::silence` | 60 s | Per-read silence limit for async response body sources (including filters). |
@@ -257,6 +257,10 @@ with `Error::Limit`, whose `TlsLimit` names it, unless the table says otherwise.
 | `with_write_timeout` on `AcceptPolicy`, `ClientHandshake` or `Connection` | off | Output, or a flush, for which the stream has no room and has taken nothing meanwhile: `WsError::WriteTimeout`, and nothing more is sent. It covers the Pongs and Pings that a receive writes. Over TLS it can last up to twice as long. |
 | `Keepalive::with_message_timeout` | 60 s (`Keepalive::DEFAULT_MESSAGE_TIMEOUT`) | Time a data message, frame header, or control frame may remain incomplete (`WsError::MessageTimeout`, queues Close 1008). Raise it along with `Limits::with_max_message`. |
 
+The engine rounds finite keepalive and write delays up to whole milliseconds.
+A write timeout ends the connection when another attempt still finds no room.
+Elapsed time alone cannot tell whether the stream is writable again.
+
 The WebSocket `Limits` setters use bytes. Pass the result to `with_limits` on
 `AcceptPolicy`, `ClientHandshake` or `Connection`.
 
@@ -292,7 +296,8 @@ opening:
 
 - `set_keepalive` replaces the `Keepalive` of an open connection, in both drivers. On
   Tokio both halves have it after `split`, and a receive that waits goes by the new one at
-  once. Everything counts from that call. The write timeout is not part of it.
+  once. Ping, idle and incomplete input timers restart then. A Close deadline already
+  running stays in force. The write timeout is independent.
 - On the **blocking driver**, the timers run while a call waits, with no timeout set on the
   stream, if the stream takes part: a `TimedSocket`, also under a blocking `TlsStream`, the
   stream that `blocking::dial` returns, that of a `Reply::takeover` or of
@@ -328,7 +333,7 @@ opening:
 
 | Setting | Default | What it counts |
 | --- | --- | --- |
-| `ProxyConnector::with_timeout` | 9 s | Whole connection attempt from route lookup to open stream, without what the request waits in the pool of an HTTP client between the two. The wait for the login of a forwarded request has as much for itself. Bounded by any shorter HTTP/caller deadline. Each candidate route has an equal part of the remaining time before [the next begins beside it](proxy-discovery.md#failover-between-routes). Default is 1 s under `straumr-http`'s 10 s `connect_timeout` so proxy timeouts report themselves first. |
+| `ProxyConnector::with_timeout` | 9 s | Whole connection attempt from route lookup to open stream, without what the request waits in the pool of an HTTP client between the two. The wait for the login of a forwarded request has as much for itself. Bounded by any shorter HTTP/caller deadline. Each route gets an equal share of the time left among routes yet to start. If the network is silent when that share expires, [the next route can start beside it](proxy-discovery.md#failover-between-routes). A local wait or a proxy that has answered keeps the remaining time. With no deadline, silence alone never starts another route. Default is 1 s under `straumr-http`'s 10 s `connect_timeout` so proxy timeouts report themselves first. |
 | `ProxyConnector::with_down_ttl` | 300 s | How long a proxy that did not answer goes behind the other proxies of its group, for all targets or for one. [Proxy discovery](proxy-discovery.md#failover-between-routes) says when, and that it is still asked if another one refuses. |
 | `ProxyConnector::with_login_backoff` | 64 s | Maximum wait after password attempts that received no clear verdict. |
 | `ProxyConnector::with_limits` | 16384 bytes per head, 131072 bytes total, 6 requests | `Limits` for a [tunnel handshake](proxy-discovery.md#tunnels-http-forwarding-and-failover). Total reads include reconnections. Head and request counts apply to CONNECT, including the initial request. |
@@ -349,12 +354,14 @@ opening:
 | --- | --- | --- |
 | `connect_timeout` | 30 s | From `connect` until the SFTP session is usable (network connect, key exchange, login; also sets `ssh`'s own `ConnectTimeout`). |
 | `idle_timeout` | 60 s | Wait without progress once connected (a complete reply or output accepted by the transport; local file I/O and idle time between calls do not count). |
-| `shutdown_timeout` | 5 s | Flushing output and waiting for the peer during `close`. When it is over the process is told to end. That alone is no failure of `close`, since every request had its answer before. |
+| `shutdown_timeout` | 5 s | Flushing output and waiting for the peer or process to finish after settling outstanding requests in `close`. The session deadline can shorten this wait. On expiry the driver asks any remaining process to stop. That alone is no failure of `close`, since every request had its answer before. |
 | `last_words_timeout` | 2 s | Collecting process exit status and stderr after the pipe closes. |
 
-`Sftp::set_deadline(timeout)` bounds all subsequent work on an open session on
-top of `idle_timeout`. Calling it again replaces the previous deadline; passing
-`Duration::MAX` removes it.
+`Sftp::set_deadline(timeout)` sets a deadline from now on the session clock, in addition
+to `idle_timeout`. Time between calls counts, but an unused session only notices expiry
+when asked to do work. The deadline can wake a pending async transfer. It cannot
+interrupt a blocking local read or write. Calling it again replaces the deadline.
+Pass `Duration::MAX` to remove it.
 
 ### HTTP client defaults
 
@@ -569,8 +576,10 @@ HTTP request (`origin()`), other attempts and routes (`lost_attempts()`,
     your own `Connection`.
     Code that does not depend on `straumr-tls` can ask the payload with
     `straumr_base::SaidByPeer::marks`.
-  - `straumr-proxy`: `ConnectError` carries the terminal `error`, `route`
-    (`RouteTaken`), and the `others()` that were tried.
+  - `straumr-proxy`: `ConnectError::error()` gives the terminal error. `route()` gives
+    a reference to the affected `RouteTaken` when there is one. A route lookup failure
+    or a deadline reached before the next attempt gives `None`. `others()` lists
+    the other failed routes in the order tried. Some may have started after the reported route.
   - `straumr-server`: `FailureCause` and `Phase` on `ConnectionError` and
     `ListenerEvent::Failure`; `BodyError::of(&io_err)` on request body reads;
     `InvalidSetting::of(&io_err)` on what fails before anybody is served;
@@ -768,10 +777,14 @@ How each crate separates its own time limits from a broken connection:
   yours returns, whichever connection it came from. On HTTP/2 a client that sends no
   request in time gets a `GOAWAY` instead.
 - **`straumr-proxy`:** `Error::Timeout { step, limit, shared_out }` reports a
-  time limit (distinguishing `TimeLimit::Connector` from `TimeLimit::Caller` and
-  whether only one route's share expired, after which another one was used or the
-  search was over), separate from `Error::Closed`,
-  `Error::Io`, and `Error::Dial`.
+  time limit. An earlier caller deadline gives `TimeLimit::Caller`. The connector's
+  own deadline gives `TimeLimit::Connector`, including a tie. With `shared_out` only
+  a route's share ran out. The attempt may have continued alongside another route.
+  Connection failures have separate errors such as `Error::Closed`, `Error::Io` and
+  `Error::Dial`. When driving a blocking handshake yourself,
+  `Error::NotReady` means you can call `drive` again with the same stream and handshake.
+  It covers `WouldBlock` and a read that returned `TimedOut`. A write or flush that
+  returns `TimedOut` ends the handshake.
 - **`straumr-sftp`:** `Error::TimedOut { limit, duration, failure }` names
   `Timeout::Connect`, `Timeout::Deadline`, or `Timeout::Idle`, separate from
   `Error::Closed(failure)`. `duration` is the configured time, or `None` for an
@@ -828,8 +841,10 @@ setting that asks.
   `interrupted_upload()` for leftover temporary files, and keep
   `DownloadCheckpoint` / `UploadCheckpoint` to resume transfers. On Tokio,
   dropping a future does not cancel an in-flight request: call
-  `take_dropped_changes()` to inspect outcomes (`close()` returns
-  `Error::Unsettled` if dropped changes were not settled). A `RemoteFile` that
+  `take_dropped_changes()` to inspect outcomes before closing.
+  `close()` returns `Error::Unsettled` for uncollected changes that failed or have an
+  unknown outcome, or if the driver lost track of any. For a dropped atomic upload,
+  an unknown outcome or a remaining temporary file counts. A `RemoteFile` that
   was open for writing and is dropped, rather than passed to `close_file`, is
   closed by the next operation, and a refusal of that close is reported in the
   same two places, with its path. It can mean that data was not stored.
@@ -913,8 +928,13 @@ of a server. A client's connection has it from its dial on, so the events of a l
 a proxy, of HTTP and of a WebSocket on it can be put together. `straumr_http::Error::connection()`
 gives the connection that a request was given, or that of the dial that failed,
 so an error in a log leads to the events about it. A connector or `Network` of your own finds it in the
-`DialContext` that it gets. `Event::subject()` says what any event is about: a
-connection, an SFTP session, the judgement of a certificate or a server. No event names a host.
+`DialContext` that it gets.
+
+`Event::subject()` identifies the most specific subject known to the event, such as a
+connection on a server. It returns `None` when there is no single numbered subject
+or its number is unknown (zero). Connections, SFTP sessions, certificate judgements
+and servers have separate number spaces. Keep the `EventSubject` variant with the
+number when grouping events. No event names a host.
 Keep the name beside the number if you need it.
 
 straumr-proxy fetches a PAC script with an HTTP client of its own, whose events come to the same observer. So
@@ -1104,8 +1124,9 @@ Some events say what no error does:
   exchange, also if the login fails after it. It says only that `ssh` warned. An older `ssh` never does, nor one for which
   `KexAlgorithms` is set, by option or in a configuration file, or `WarnWeakCrypto` turned off. So no event proves nothing. If you
   have to have such a key exchange, set `KexAlgorithms`.
-- `SftpShutdownTimedOut`: closing a session took longer than `shutdown_timeout`. At debug, since every
-  request had its answer.
+- `SftpShutdownTimedOut`: the final wait in `close` ran out of time. The event gives the
+  effective `timeout`, the shorter of `shutdown_timeout` and the time left under the session
+  deadline when that wait began. It logs at Debug since every request had its answer.
 - `ProcessOutlivesKill`, at `Warn`: a process is still there five seconds after its kill. Once for
   each, with its `pid` and the `count` of all that are waited for and were seen to outlive theirs. At most 256 such
   reports wait to be told, and then the oldest is left out.

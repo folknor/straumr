@@ -108,9 +108,9 @@ Alternatively, enable `native-roots` for installed Unix CA bundles (outside
 Unix, only `SSL_CERT_FILE` / `SSL_CERT_DIR`), or `system-trust` to opt into OS
 verification on Windows and macOS. For a `SystemTrust` value named `trust`, use
 `TlsPolicy::with_trust(Trust::system(&trust))`.
-Using `default-features = false` also drops
-`public-suffix` (which blocks wildcards over multi-label public suffixes such as
-`*.co.uk`). See [docs/tls-trust.md](docs/tls-trust.md).
+Cargo combines features requested for the same version of `straumr-tls`.
+Another dependency can add roots or enable wildcard checks. When disabling
+defaults, explicitly keep `public-suffix` to block wildcards such as `*.co.uk`. See [docs/tls-trust.md](docs/tls-trust.md).
 
 ## Crates
 
@@ -170,9 +170,10 @@ verified.
 From the repository root, run an example with:
 
 ```sh
-cargo run -p CRATE --no-default-features --features FEATURES --example EXAMPLE -- [ARGS]
+cargo run -p CRATE --features FEATURES --example EXAMPLE -- [ARGS]
 ```
 
+Keep defaults enabled for the wildcard checks in the HTTPS examples.
 Omit `--features FEATURES` when the example has no required features.
 
 | Example | Crate | Required features | What it does |
@@ -180,6 +181,7 @@ Omit `--features FEATURES` when the example has no required features.
 | `https_get` | `straumr-tls` | `ureq,webpki-roots` | Fetches an optional HTTPS URL with ureq and Straumr TLS. |
 | `blocking_server` | `straumr-server` | `web` | Serves GET requests at `http://127.0.0.1:8080/`. |
 | `async_server` | `straumr-server` | `web,tokio` | Echoes WebSocket messages at `ws://127.0.0.1:8081/ws`. |
+| `straumr-fetch` | `straumr-http` | `blocking,high-level-client` | Streams a URL to stdout. Pass `--h2` before the URL to offer HTTP/2 over TLS. |
 | `pooled_client` | `straumr-http` | `high-level-client,tokio,webpki-roots` | Fetches an optional URL twice with one client pool. |
 | `tls_server` | `straumr-server` | `tls` | Binds to `127.0.0.1:8443` and prints its self-signed certificate to stdout. Redirect stdout to `localhost.pem` and run `curl --cacert localhost.pem --resolve localhost:8443:127.0.0.1 https://localhost:8443/`. |
 | `ws_client` | `straumr-ws` | `dial` | Connects to the running `async_server` and reads an echo. |

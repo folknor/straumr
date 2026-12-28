@@ -35,7 +35,12 @@ drivers.
 - **Deliberately left out:** TLS 1.0 and 1.1, CBC/RC4/3DES/static-RSA/FFDHE
   suites, TLS 1.2 renegotiation, session resumption, pre-shared keys (PSKs),
   0-RTT early data, raw public keys, and Ed25519 certificates. Every connection
-  performs a full handshake and verifies the peer's certificate afresh.
+  performs a full handshake. Clients verify the server certificate afresh
+  unless configured with a [verification opt-out](tls-trust.md). Servers
+  do not request a client certificate by default, even with `ServerPolicy::private()`.
+  Use `ServerConfigBuilder::client_auth` with `ClientAuth::new(roots, true)?`
+  to require one. With `false`, the server verifies a certificate if supplied
+  and accepts clients that send none.
 
 See [HANDSHAKE.md](../crates/straumr-tls/HANDSHAKE.md) for the exact
 negotiation rules, key exchange behavior, private profiles, and record-layer
@@ -75,23 +80,31 @@ limits.
 - **TLS policies (`straumr-tls`):** start from `ClientPolicy::public()` /
   `ServerPolicy::public()` for general peers or `private()` / `private_with()`
   when you control both ends (`private()` requires TLS 1.3, key exchange with
-  `SecP384r1MLKEM1024`, and P-384 authentication. The other hybrid and ML-DSA are for
-  `private_with()`). Policies can only be
-  narrowed, never widened. TLS 1.2 Extended Master Secret (EMS) is required by
-  default. Failed connections erase their secrets, and transport EOF without
+  `SecP384r1MLKEM1024`, and P-384 authentication). Both public policies
+  allow `X25519MLKEM768`. To use that hybrid or ML-DSA in a private profile,
+  choose `private_with()`. Settings must stay within the chosen profile.
+  Repeated calls to `issuers` use the last rule. TLS 1.2 requires Extended
+  Master Secret (EMS) by default. Failed connections erase their secrets,
+  and transport EOF without
   `close_notify` is reported as truncation (`Error::Truncated`). A
   client configuration cannot be made without saying whom it trusts (see
-  [tls-trust.md](tls-trust.md)).
+  [tls-trust.md](tls-trust.md)). [Key logging](tls-trust.md#key-logs) is off
+  by default. Enabling `key_log` gives the sink secrets that can decrypt
+  recorded traffic. Wiping connection state leaves those copies untouched.
 - **HTTP parsing, redirects, and limits (`straumr-http-core`, `straumr-http`):**
   client and server share the same HTTP/1.1 grammar and framing rules so
   smuggling shapes are rejected identically. For HTTP/2 see
   [below](#http2-negotiation-and-limits). Redirects default to
   `Redirect::Manual`. `Redirect::Follow` refuses `https` to non-`https`
   downgrades, refuses cross-origin request bodies unless rewritten, and strips
-  credentials and custom headers across origins (retaining only `Accept`,
-  `Accept-Language`, `Accept-Encoding`, and `User-Agent`). `SchemePolicy` can
-  restrict cleartext (`HttpsOnly`, `HttpsOrLoopback`). `wire_limit`, `decoded_limit`, and
-  `ClientLimits::buffered_body` (32 MiB default) bound response memory. Errors
+  credentials and custom headers across origins. Only values of `Accept`,
+  `Accept-Language`, `Accept-Encoding`, and `User-Agent` that are not marked
+  sensitive can carry over. `SchemePolicy` can restrict cleartext (`HttpsOnly`,
+  `HttpsOrLoopback`). The client limits response body bytes before content
+  decoding (`Config::wire_limit`) and after it (`Config::decoded_limit`) to
+  2 GiB each by default. `Request::decoded_limit` overrides the latter.
+  Helpers that buffer a body collect no more than
+  `ClientLimits::buffered_body` (32 MiB default). Errors
   and `Debug` output omit URLs, header values, and bodies.
 - **HTTP server (`straumr-server`):** listeners share `Admission` limits (256
   concurrent connections, 16 queued, 10 s handshake timeout, 5 s admission
@@ -125,9 +138,10 @@ limits.
   Browser-facing servers should restrict hosts with `with_hosts` and set
   `with_endpoint(Endpoint::Known(Transport::Tls))` for public `wss` or
   `Endpoint::Known(Transport::Plain)` for public `ws` to check the scheme.
-  `Limits` default to 16 MiB per message
-  and a 32 MiB output buffer. A frame may be as large as a message unless
-  `try_with_max_frame` says otherwise. A server that reads the opening request itself
+  `Limits` default to 16 MiB per message and a 32 MiB output buffer. The first is for
+  incoming messages. An incoming frame may be as large as a message unless `try_with_max_frame`
+  says otherwise. Outgoing messages are split into frames with at most 1 MiB
+  of payload by default (`try_with_send_frame`). A server that reads the opening request itself
   takes 16 KiB of it, and a client 64 KiB of response heads. An incomplete message times out after 60 s
   (`Keepalive::DEFAULT_MESSAGE_TIMEOUT`), and the wait for the peer's Close after
   5 s (`Keepalive::DEFAULT_CLOSE_TIMEOUT`). `wss://` fails closed before dialing if no trust roots are
@@ -139,9 +153,12 @@ limits.
   [by its own rule](proxy-discovery.md#ureq-reads-the-variables-by-its-own-rule). `LoginPolicy` for
   Negotiate/NTLM is empty by default and requires explicit opt-in
   (`allow_plain_http`) before authenticating over plain HTTP outside a literal
-  loopback address. Refused credentials are remembered until cleared so retries
-  do not lock accounts, and credentials are never forwarded to the origin or
-  printed in errors or `Debug`.
+  loopback address. Reuse a `ProxyConnector` or its clones across retries.
+  They [remember refused passwords](proxy-discovery.md#remembered-refusals)
+  per proxy address and credentials until cleared. A new connector starts
+  with an empty table. The table excludes custom `Proxy-Authorization`
+  headers and SOCKS4/4a usernames. Proxy credentials are never forwarded
+  to the origin or printed in errors or `Debug`.
 - **SFTP (`straumr-sftp`):** `SshConfig` runs `ssh` isolated by default (no SSH
   config file, unknown host keys refused, and `SSH_ASKPASS_REQUIRE=force` so
   `ssh` never prompts the terminal). `SshConfig::environment` replaces the
@@ -375,7 +392,7 @@ has no room for, see [Timeouts and errors](timeouts-and-errors.md#requests-witho
 
 Every published crate sets either `#![forbid(unsafe_code)]` or
 `#![deny(unsafe_code)]` with narrow, module- or item-scoped
-`#[allow(unsafe_code)]` exceptions.
+`#[allow(unsafe_code)]` or `#[expect(unsafe_code, ...)]` exceptions.
 
 - **No `unsafe` (`#![forbid(unsafe_code)]`):** `straumr-http-core`,
   `straumr-http`, `straumr-ws`, `straumr-time`, `straumr-diagnostics`.
@@ -384,8 +401,9 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
 - **`straumr-crypto` (`#![deny(unsafe_code)]`):** runtime CPU feature dispatch and
   wide x86 AES/GCM/GHASH vector loads/stores (`src/cpu.rs` and
   `src/cipher/`), wiping of vector registers (`src/cpu.rs`), inline-assembly constant-time barrier
-  (`src/ct/barrier.rs`), and test-only Valgrind Memcheck requests
-  (`src/memcheck.rs`). See [CPU.md](../crates/straumr-crypto/CPU.md).
+  (`src/ct/barrier.rs`), and, in tests, Valgrind Memcheck requests
+  (`src/memcheck.rs`) and checks of wiped spare capacity (`src/zeroize.rs`).
+  See [CPU.md](../crates/straumr-crypto/CPU.md).
 - **`straumr-tls` (`#![deny(unsafe_code)]`):** Windows CryptoAPI and
   macOS Security.framework bindings (`src/system/`), and the owner and permissions of a key log
   file on Windows (`src/tls/keylog/windows.rs`).
@@ -395,16 +413,17 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
   `getaddrinfo` on Unix (`src/pac/script/names/system.rs`) and `gethostname` on the BSDs
   (`src/pac/wpad.rs`).
 - **`straumr-server` (`#![deny(unsafe_code)]`):** `kqueue` calls for idle
-  connection parking (`src/web/park.rs`) and Windows `NtOpenFile` to open
+  connection parking (`src/web/park/kqueue.rs`) and Windows `NtOpenFile` to open
   static files without traversing symlinks or junctions
   (`src/web/files/disk/windows.rs`).
 - **`straumr-sftp` (`#![deny(unsafe_code)]`):** Windows `PeekNamedPipe` on `ssh`
   stderr (`src/windows_pipe.rs`), and on Linux the registration of a process descriptor with
   Tokio (`src/driver/tokio/child.rs`).
 
-Third-party Rust dependencies (such as `getrandom`, which every random byte of
-the system comes through, `rustix`, `socket2`, `tokio`,
-`windows-sys`, and `boa_engine`) contain `unsafe` of their own.
+Third-party Rust dependencies such as `getrandom`, `rustix`, `socket2`, `tokio`,
+`windows-sys`, and `boa_engine` contain `unsafe` of their own. TLS uses
+`straumr_crypto::rng::OsRng` by default, which draws from `getrandom`.
+Applications can supply their own `EntropySource`.
 
 ## What is wiped
 

@@ -252,12 +252,22 @@ fn mutated(target: &Target, input: &[u8], other: &[u8], rng: &mut Rng) -> Vec<u8
     {
         mutate(&mut new, other, rng);
         // Cut off it would be no better than what comes below.
-        if new.len() <= MAX_INPUT {
+        if new.len() <= MAX_INPUT && new != input {
             return new;
         }
         new = input.to_vec();
     }
     edit(&mut new, other, target.words, rng);
+    // Edits can cancel one another or disappear when the result is truncated.
+    // Even a run with time for only one mutation has to change its input.
+    if new == input {
+        if new.is_empty() {
+            new.push(rng.byte());
+        } else {
+            let at = rng.below(new.len());
+            new[at] ^= 1 << rng.below(8);
+        }
+    }
     new
 }
 
@@ -283,10 +293,19 @@ fn coverage() -> Vec<(usize, usize)> {
     modules
 }
 
-fn marks_of(target: &Target, input: &[u8]) -> BTreeSet<&'static str> {
+fn marks_of(target: &Target, input: &[u8]) -> Result<BTreeSet<&'static str>, String> {
+    let start = Instant::now();
     let mut marks = Marks::default();
     (target.run)(input, &mut marks);
-    marks.0
+    check_time(start.elapsed())?;
+    Ok(marks.0)
+}
+
+fn check_time(took: Duration) -> Result<(), String> {
+    if took > INPUT_LIMIT {
+        return Err(format!("was too slow ({took:?})"));
+    }
+    Ok(())
 }
 
 /// Runs an input that is not a seed. Every mark of the target is one that a seed states, or
@@ -296,7 +315,7 @@ fn run_other(
     stated: &BTreeSet<&'static str>,
     input: &[u8],
 ) -> Result<BTreeSet<&'static str>, String> {
-    let marks = marks_of(target, input);
+    let marks = marks_of(target, input)?;
     match marks.difference(stated).next() {
         Some(mark) => Err(format!("reached {mark:?}, which no seed states")),
         None => Ok(marks),
@@ -310,7 +329,9 @@ fn check_seeds(target: &Target, seeds: &[Seed]) -> std::io::Result<BTreeSet<&'st
     for seed in seeds {
         eprintln!("{}: seed {}", target.name, seed.name);
         let expected: BTreeSet<_> = seed.reaches.iter().copied().collect();
-        let reached = marks_of(target, &seed.input);
+        let reached = marks_of(target, &seed.input).map_err(|failure| {
+            std::io::Error::other(format!("{}: seed {} {failure}", target.name, seed.name))
+        })?;
         if reached != expected {
             return Err(std::io::Error::other(format!(
                 "{}: seed {} misses {:?} and reaches {:?} unexpectedly",
@@ -400,7 +421,7 @@ fn minimise(root: &Path, target: &Target) -> std::io::Result<()> {
 
 /// Runs `target` for `time`, after its seeds. The corpus is read from and added to
 /// `corpus/NAME`; an input that panics goes to `artifacts/NAME`. Returns
-/// whether none did.
+/// whether the run completed with at least one mutation and no failures.
 fn fuzz(root: &Path, target: &Target, time: Duration, seed: u64) -> std::io::Result<bool> {
     let name = target.name;
     let modules = coverage();
@@ -483,7 +504,11 @@ fn fuzz(root: &Path, target: &Target, time: Duration, seed: u64) -> std::io::Res
         }
     }
     let reached = seen.iter().filter(|&&b| b != 0).count();
-    let status = run_status(initial, queue.len(), runs);
+    let outcome = run_status(initial, queue.len(), runs);
+    let status = match &outcome {
+        Ok(status) => *status,
+        Err(expired) => expired.as_str(),
+    };
     println!(
         "{name}: {status}, {runs} runs in {:?}, {} inputs, {reached} of {edges} edges",
         start.elapsed(),
@@ -494,15 +519,17 @@ fn fuzz(root: &Path, target: &Target, time: Duration, seed: u64) -> std::io::Res
         .map(|(mark, count)| format!("{mark} {count}"))
         .collect();
     println!("{name}: new inputs that reached {}", made.join(", "));
-    Ok(true)
+    Ok(outcome.is_ok())
 }
 
 /// The empty input and built-in seeds follow the disk corpus in replay order.
-fn run_status(initial: usize, left: usize, runs: u64) -> String {
+fn run_status(initial: usize, left: usize, runs: u64) -> Result<&'static str, String> {
     if runs <= initial as u64 {
-        format!("time expired, {left} of {initial} initial inputs left, no mutations")
+        Err(format!(
+            "time expired, {left} of {initial} initial inputs left, no mutations"
+        ))
     } else {
-        "passed".to_owned()
+        Ok("passed")
     }
 }
 
@@ -517,10 +544,26 @@ fn inputs(directory: &Path) -> std::io::Result<Vec<fs::DirEntry>> {
     Ok(files)
 }
 
+// The CLI and the regression directories both identify a target by name alone.
+fn check_targets(targets: &[Target]) -> std::io::Result<()> {
+    if targets.is_empty() {
+        return Err(std::io::Error::other("no fuzz targets"));
+    }
+    let mut names = BTreeSet::new();
+    for target in targets {
+        if !names.insert(target.name) {
+            let name = target.name;
+            return Err(std::io::Error::other(format!("duplicate target {name}")));
+        }
+    }
+    Ok(())
+}
+
 /// Run the seeds of every target and replay each committed regression, without coverage or
 /// mutation. Save a reproducer as raw bytes in the package's `regressions/TARGET/`. It states
 /// no marks: what an object has to give is for a test of the crate that reads it.
 pub fn smoke(targets: &[Target], root: &Path) -> std::io::Result<()> {
+    check_targets(targets)?;
     let mut stated = BTreeMap::new();
     for target in targets {
         let _other = stated.insert(target.name, check_seeds(target, &(target.seeds)())?);
@@ -545,6 +588,7 @@ pub fn smoke(targets: &[Target], root: &Path) -> std::io::Result<()> {
 /// `BINARY replay TARGET FILE`.
 pub fn main(targets: &[Target], root: &Path) -> std::io::Result<()> {
     use std::io;
+    check_targets(targets)?;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let find = |name: &str| {
@@ -621,14 +665,35 @@ mod tests {
     #[test]
     fn expiry_during_replay_or_on_its_last_input() {
         assert_eq!(
-            run_status(4, 3, 1),
+            run_status(4, 3, 1).unwrap_err(),
             "time expired, 3 of 4 initial inputs left, no mutations"
         );
         assert_eq!(
-            run_status(4, 0, 4),
+            run_status(4, 0, 4).unwrap_err(),
             "time expired, 0 of 4 initial inputs left, no mutations"
         );
-        assert_eq!(run_status(4, 0, 5), "passed");
+        assert_eq!(run_status(4, 0, 5), Ok("passed"));
+    }
+
+    #[test]
+    fn the_input_limit_includes_the_last_instant() {
+        assert!(check_time(INPUT_LIMIT).is_ok());
+        assert!(check_time(INPUT_LIMIT + Duration::from_nanos(1)).is_err());
+    }
+
+    #[test]
+    fn smoke_requires_a_target_and_unambiguous_names() {
+        let target = Target {
+            name: "one",
+            run: |_, marks| marks.reached("read"),
+            words: &[],
+            seeds: || vec![Seed::new("a", [1], &["read"])],
+            mutate: None,
+        };
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert!(smoke(&[], root).is_err());
+        assert!(smoke(&[target], root).is_ok());
+        assert!(smoke(&[target, target], root).is_err());
     }
 
     #[test]
@@ -717,6 +782,25 @@ mod tests {
             (Vec::new, "t: no seed reaches anything"),
         ] {
             assert_eq!(check(seeds).unwrap_err(), said);
+        }
+    }
+
+    #[test]
+    fn even_a_no_op_mutator_changes_the_input() {
+        let target = Target {
+            name: "t",
+            run: |_, _| {},
+            words: &[],
+            seeds: Vec::new,
+            mutate: Some(|_, _, _| {}),
+        };
+        let mut rng = Rng::from_seed(1);
+        for input in [vec![], vec![0], vec![0; MAX_INPUT]] {
+            for _ in 0..100 {
+                let new = mutated(&target, &input, &input, &mut rng);
+                assert_ne!(new, input);
+                assert!(new.len() <= MAX_INPUT);
+            }
         }
     }
 

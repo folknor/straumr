@@ -65,22 +65,39 @@ fn identifier(body: &[u8], marks: &mut Marks) {
 
 /// Walks every element, into constructed ones, as deep as DER nests.
 fn der_walk(data: &[u8], marks: &mut Marks) {
-    fn walk(mut r: Reader<'_>, depth: u32, marks: &mut Marks) {
+    let mut pending = vec![Reader::new(data)];
+    while let Some(mut r) = pending.pop() {
         while !r.is_empty() {
+            // The typed readers take the tag and length too. Compare how much
+            // they consume with the generic reader, even with siblings after.
+            let mut typed = r.clone();
             let Ok((tag, body)) = r.read_any() else {
-                return;
+                break;
             };
-            let mut inner = Reader::new(body);
             match tag {
-                der::tag::INTEGER => drop(inner.read_integer_bytes()),
-                der::tag::BOOLEAN => drop(inner.read_boolean()),
+                der::tag::INTEGER => {
+                    assert_eq!(typed.read_integer_bytes(), Ok(body));
+                    assert_eq!(typed.remaining().len(), r.remaining().len());
+                    marks.reached("integer");
+                }
+                der::tag::BOOLEAN => {
+                    let expected = match body {
+                        [0] => Ok(false),
+                        [0xff] => Ok(true),
+                        _ => Err(der::Error::Malformed),
+                    };
+                    assert_eq!(typed.read_boolean(), expected);
+                    if let Ok(value) = expected {
+                        assert_eq!(typed.remaining().len(), r.remaining().len());
+                        marks.reached(if value { "true" } else { "false" });
+                    }
+                }
                 der::tag::OID => identifier(body, marks),
-                _ if tag & 0x20 != 0 && depth < 64 => walk(inner, depth + 1, marks),
+                _ if tag & 0x20 != 0 => pending.push(Reader::new(body)),
                 _ => {}
             }
         }
     }
-    walk(Reader::new(data), 0, marks);
     if let Ok(contents) = Reader::only_sequence(data) {
         assert_eq!(der::encode_sequence(contents.remaining()), data);
         marks.reached("whole");
@@ -585,7 +602,15 @@ const TARGETS: &[Target] = &[
         words: DER_WORDS,
         seeds: || {
             let der = b"\x30\x0b\x02\x01\x05\x01\x01\xff\x06\x03\x55\x1d\x11";
-            vec![Seed::new("sequence", der, &["whole", "identifier"])]
+            let mut deep = der::encode_boolean(false);
+            for _ in 0..65 {
+                deep = der::encode_sequence(&deep);
+            }
+            vec![
+                Seed::new("sequence", der, &["whole", "integer", "true", "identifier"]),
+                Seed::new("nested", deep, &["whole", "false"]),
+                Seed::new("noncanonical boolean", [1, 1, 1], &[]),
+            ]
         },
         mutate: None,
     },
