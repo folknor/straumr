@@ -53,6 +53,22 @@
 # phase (avg_cores, vol_cs_delta, nonvol_cs_delta, majflt_delta, disk_*_kb;
 # `brokkr man measure`), never from a special build.
 #
+# A slow binary. A difference can hold for every iteration and a second
+# invocation, then disappear with neither binary changed. key-agreement once
+# took 50% longer in one executable, which hours later was as fast as the
+# others. The comparison alone had not established that the change under test,
+# or where the code lay in the file, caused the difference.
+# `brokkr results UUID` names the kept executable. Run it and the one it was
+# compared with again at once, before building or changing anything, under
+# `brokkr lock run -- perf stat -e task-clock,cycles,instructions --`, with the
+# same arguments and the mask in STRAUMR_TEST_CPU. The state may not come back.
+# These counters cover the whole invocation, setup and teardown included.
+# For one computing thread, compare instructions per operation, cycles per
+# instruction, cycles per second of task-clock, and task-clock against wall
+# time. They tell apart more instructions, fewer instructions completed in a
+# cycle, a lower clock and time off the CPU. A busy sibling hardware thread can
+# cost cycles even when the bench has the lock.
+#
 # Allocations do take a build of their own, so that counting them costs the
 # timed runs nothing: `--build allocations` runs any bench with an allocator
 # that counts (devtools/bench/src/alloc.rs), and record.child then has, for the

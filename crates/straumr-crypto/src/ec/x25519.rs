@@ -132,6 +132,13 @@ fn x25519(scalar: &X25519PrivateKey, point: &X25519PublicKey) -> [u8; 32] {
 
 /// The portable Montgomery ladder over bits 254..0 of the clamped scalar
 /// `k` from the u-coordinate `x1`, returning the projective `(x₂, z₂)`.
+// Do not align this loop, or keep the function out of line, on the strength of a slow
+// bench run. On a Zen 5, two invocations of one executable took 50% longer for a key
+// exchange than other builds. Hours later it was as fast as they were, with the code
+// unmoved. No counters were read in the slow runs, and the cause is unknown. Runs of 85
+// executables found no slow placement that could be reproduced. Four loads on the sibling
+// hardware thread each cost more than 50% in time, with little difference between
+// placements of the version that had been slow.
 fn ladder(k: &[u8; 32], x1: &Fe) -> (Fe, Fe) {
     let x1 = *x1;
     let mut x2 = Fe::ONE;
