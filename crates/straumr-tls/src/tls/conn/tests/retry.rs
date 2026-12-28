@@ -274,9 +274,10 @@ fn cookie_only_hrr_keeps_ch1_key_shares() {
         let mut config = client_config(RootCertStore::new());
         let known = |g: &NamedGroup| crate::tls::NamedGroup::from_wire(*g).unwrap();
         if shares.contains(&NamedGroup::SECP384R1MLKEM1024) {
-            config.plan.groups = alloc::vec![crate::tls::NamedGroup::Secp384r1MlKem1024];
+            alloc::sync::Arc::make_mut(&mut config.plan).groups =
+                alloc::vec![crate::tls::NamedGroup::Secp384r1MlKem1024];
         }
-        config.plan.shares = shares.iter().map(known).collect();
+        alloc::sync::Arc::make_mut(&mut config.plan).shares = shares.iter().map(known).collect();
         let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
         let first = client.write_tls();
         let sent = client_hello_shares(&first);

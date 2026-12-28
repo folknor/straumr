@@ -122,6 +122,8 @@ use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 pub struct TlsStream<S> {
     io: S,
     conn: Connection,
+    /// Plaintext that nobody has read yet, from `offset` on. There is always some if this is not
+    /// empty: see [`hand_out`](Self::hand_out).
     plain: Vec<u8>,
     offset: usize,
     goodbye: Goodbye,
@@ -168,7 +170,12 @@ enum Goodbye {
 /// Ciphertext the engine queued, and how much of it the transport has
 /// taken. One rule for both drivers: the unsent suffix `buf[written..]`
 /// stays here until the transport accepts it, across a blocking error and
-/// an async `Pending` alike.
+/// an async `Pending` alike. The buffer goes with its last byte.
+///
+/// That holds for every buffer of a stream, and so for the engine's, which trades them with this
+/// one. A stream that has nothing to send or to hand out holds no room for the next record,
+/// whoever keeps it and whether or not somebody reads. A pool does not poll what it keeps, and a
+/// blocking read cannot tell that it is going to wait.
 #[derive(Default)]
 struct WireQueue {
     buf: Vec<u8>,
@@ -186,17 +193,18 @@ impl WireQueue {
     }
     fn advance(&mut self, n: usize) {
         self.written += n;
-    }
-    /// Takes what the engine queued. A spent buffer goes back to the engine
-    /// for the next records and its output buffer comes out (the two trade
-    /// places, so neither is freed and allocated again per record); an
-    /// unspent suffix stays first, with the new records appended behind it.
-    fn refill(&mut self, conn: &mut Connection) {
         if self.drained() {
-            self.buf.clear();
-            self.written = 0;
+            *self = Self::default();
         }
+    }
+    /// Takes what the engine queued. An unspent suffix stays first, with the new records
+    /// appended behind it.
+    fn refill(&mut self, conn: &mut Connection) {
         conn.pop_into(&mut self.buf);
+        if self.buf.is_empty() {
+            // It can have room all the same, from an earlier driver of this session.
+            self.buf = Vec::new();
+        }
     }
 }
 
@@ -276,18 +284,28 @@ impl<S> TlsStream<S> {
     /// before the input failed comes before that failure, so where one read of the
     /// transport ends and the next begins makes no difference.
     fn fill(&mut self) -> io::Result<bool> {
-        if self.offset == self.plain.len() {
-            // The spent buffer goes back to the engine for the next records.
-            self.plain.clear();
-            self.offset = 0;
+        if self.plain.is_empty() {
             self.conn.recv_into(&mut self.plain);
             if self.plain.is_empty() {
+                // It can have room all the same, from an earlier driver of this session.
+                self.plain = Vec::new();
                 self.input.check()?;
             } else {
                 self.quiet = 0;
             }
         }
-        Ok(self.offset < self.plain.len())
+        Ok(!self.plain.is_empty())
+    }
+    /// Shows `put` the plaintext, and lets go of what it says it took. The buffer goes with its
+    /// last byte.
+    fn hand_out(&mut self, put: impl FnOnce(&[u8]) -> usize) -> usize {
+        let n = put(&self.plain[self.offset..]);
+        self.offset += n;
+        if self.offset == self.plain.len() {
+            self.plain = Vec::new();
+            self.offset = 0;
+        }
+        n
     }
     /// Give the engine a chance to return data at the limit before charging
     /// it for a later record in the same read. At the limit, one more byte
@@ -421,7 +439,7 @@ impl<S> TlsStream<S> {
             && self.writes_open()
             && !self.conn.received_close_notify()
             && !self.output_owed()
-            && self.offset == self.plain.len()
+            && self.plain.is_empty()
             && self.conn.client_input_drained()
     }
     /// Whether the peer's close_notify ends our write side too. TLS 1.3

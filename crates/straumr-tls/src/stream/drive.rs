@@ -277,9 +277,7 @@ impl<S> TlsStream<S> {
                 port.no_room(halt);
             }
             if self.fill()? {
-                let n = put(&self.plain[self.offset..]);
-                self.offset += n;
-                return Ok(n);
+                return Ok(self.hand_out(put));
             }
             if self.reached_end() {
                 continue;

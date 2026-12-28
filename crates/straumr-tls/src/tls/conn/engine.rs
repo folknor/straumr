@@ -295,7 +295,7 @@ impl<S: Side> Engine<S> {
     }
 
     /// Moves received application plaintext to the end of `out` and returns how much. Into an
-    /// empty `out` the buffers trade places, so nothing allocates.
+    /// empty `out` the buffers trade places.
     ///
     /// A server can send data right behind its Finished. It is kept back until
     /// the handshake has completed, for which a signature of ours can be missing.

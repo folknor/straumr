@@ -304,9 +304,9 @@ pub(crate) const ASYNC_POLL_BUDGET: usize = 32;
 /// version-selection buffers.
 pub(crate) const FEED_CHUNK: usize = 32 * 1024;
 
-/// Bytes a driver asks the transport for per read: one full plaintext
-/// fragment's worth.
-pub(crate) const DRIVER_READ_CHUNK: usize = MAX_PLAINTEXT_FRAGMENT;
+/// Bytes a driver asks the transport for per read. There is room for the longest record, so that
+/// one which is there as a whole can come in one read and need no longer buffer than itself.
+pub(crate) const DRIVER_READ_CHUNK: usize = RECORD_HEADER_LEN + MAX_FRAGMENT;
 
 /// Plaintext a driver accepts per write call: one record, so a slow peer
 /// holds the writer back after at most one record of new output.

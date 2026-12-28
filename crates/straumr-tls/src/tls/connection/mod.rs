@@ -556,8 +556,10 @@ impl Connection {
 
     /// [`recv`](Self::recv) appending to `out` instead of returning a new
     /// buffer; returns the number of bytes appended. Into an empty `out` the
-    /// engine's buffer and `out` trade places, so a caller that empties and
-    /// reuses one buffer reads records without allocating or freeing.
+    /// engine's buffer and `out` trade places, also if there is nothing to
+    /// give. A caller that empties and reuses one buffer so spares an
+    /// allocation for each record, and the engine holds its room between them.
+    /// One that hands in a `Vec` without capacity leaves the engine with none.
     pub fn recv_into(&mut self, out: &mut Vec<u8>) -> usize {
         self.session.seen_mut().take_received_into(out)
     }
@@ -565,8 +567,8 @@ impl Connection {
     /// [`pop`](Self::pop) appending to `out` instead of returning a new
     /// buffer, and returning the number of bytes appended (0 when nothing is
     /// pending). Into an empty `out` the buffers trade places, as in
-    /// [`recv_into`](Self::recv_into), so the engine keeps an allocation to
-    /// seal the next records into.
+    /// [`recv_into`](Self::recv_into): the engine seals the next records into
+    /// the room that `out` had.
     pub fn pop_into(&mut self, out: &mut Vec<u8>) -> usize {
         self.session.seen_mut().write_into(out)
     }

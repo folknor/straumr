@@ -50,7 +50,7 @@ pub(crate) struct ClientConfig {
     /// What the hellos say. If it has TLS 1.2 as well, there is
     /// `ec_point_formats` and `extended_master_secret` in them, and on a 1.2
     /// ServerHello the engine hands off rather than erroring.
-    pub(crate) plan: ClientPlan,
+    pub(crate) plan: Arc<ClientPlan>,
     /// Exercise future-version ClientHello values outside local policy.
     #[cfg(test)]
     pub test_wire_record_limit: Option<u16>,
@@ -64,16 +64,16 @@ impl ClientConfig {
             ..Default::default()
         };
         let plan = ClientPlan::of_defaults(&common, Versions::Tls13);
-        Self::new(Arc::new(common), plan)
+        Self::new(Arc::new(common), Arc::new(plan))
     }
 
     /// The same with TLS 1.2 beside it.
     #[cfg(test)]
     pub(crate) fn spanning(mut self) -> Self {
-        self.plan = ClientPlan::of_defaults(&self.common, Versions::Both);
+        self.plan = Arc::new(ClientPlan::of_defaults(&self.common, Versions::Both));
         self
     }
-    pub(crate) fn new(common: Arc<ClientCommon>, plan: ClientPlan) -> Self {
+    pub(crate) fn new(common: Arc<ClientCommon>, plan: Arc<ClientPlan>) -> Self {
         ClientConfig {
             common,
             plan,
@@ -529,7 +529,7 @@ fn on_server_hello(
                     random: offered.random,
                     suites: offered.suites,
                     groups: offered.groups,
-                    schemes: core::mem::take(&mut cx.side.config.plan.schemes),
+                    schemes: cx.side.config.plan.schemes.clone(),
                     extensions: offered.extensions,
                     signing_seed: offered.signing_seed,
                 }))

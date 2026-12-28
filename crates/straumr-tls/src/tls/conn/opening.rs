@@ -1,6 +1,6 @@
 //! What a server reads before it knows which version is spoken: the plaintext records as
 //! far as the end of the first ClientHello.
-use super::records::{HandshakeReassembly, ReceiveBudget, RecordBuffers};
+use super::records::{HandshakeReassembly, ReceiveBudget, RecordBuffers, drop_read};
 use crate::tls::codec::{
     AlertAction, Framing, InboundAlertPolicy, offer::DecodedHello, read_handshake, read_record_with,
 };
@@ -100,8 +100,7 @@ impl Opening {
 
     /// Drops from `wire` what was read, while the hello is incomplete.
     pub(crate) fn compact(&mut self, wire: &mut Vec<u8>) {
-        wire.drain(..self.at);
-        self.at = 0;
+        drop_read(wire, &mut self.at);
     }
 
     /// Whether TLS 1.2 takes the records of the hello.

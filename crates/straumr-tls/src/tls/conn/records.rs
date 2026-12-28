@@ -41,10 +41,23 @@ impl ReceiveBudget {
     }
 }
 
+/// Drops the first `at` bytes of `buf`, which were read, and starts at its front again. If that
+/// is all of it, its room goes too: a connection can be idle for hours, and keeps none for what
+/// may come then.
+pub(super) fn drop_read(buf: &mut Vec<u8>, at: &mut usize) {
+    if *at == buf.len() {
+        drop(core::mem::take(buf));
+    } else {
+        buf.drain(..*at);
+    }
+    *at = 0;
+}
+
 /// Moves every byte of `from` to the end of `out` and returns how many.
-/// Both keep their allocations: into an empty `out` the two buffers trade
-/// places, so the engine's buffer and the caller's alternate and neither is
-/// freed or allocated again; otherwise the bytes are copied.
+/// Into an empty `out` the two buffers trade places, also if there is nothing in either. So the
+/// caller decides whether there is an allocation for the next bytes: the engine goes on with the
+/// room that `out` had, and with none if it had none. Otherwise the bytes are copied, and `from`
+/// keeps its room.
 pub(crate) fn drain_into(from: &mut Vec<u8>, out: &mut Vec<u8>) -> usize {
     let n = from.len();
     if out.is_empty() {
@@ -68,7 +81,8 @@ pub(crate) struct RecordBuffers {
     /// Read cursor into `inbuf`: the bytes before it are consumed records.
     /// Records are parsed (and decrypted in place) at the cursor and the
     /// consumed prefix is dropped by [`Self::compact`], so a burst of
-    /// records costs one memmove rather than one per record.
+    /// records costs one memmove rather than one per record. No room is kept
+    /// once all is consumed.
     pub(super) in_off: usize,
     pub(super) outbuf: Vec<u8>,
     /// Reassembly buffer for handshake-message bytes spanning records.
@@ -93,15 +107,12 @@ impl RecordBuffers {
 
     /// Drops the consumed prefix of `inbuf`.
     pub(super) fn compact(&mut self) {
-        if self.in_off > 0 {
-            self.inbuf.drain(..self.in_off);
-            self.in_off = 0;
-        }
+        drop_read(&mut self.inbuf, &mut self.in_off);
     }
 
     /// Drops every received byte not yet handed to the state machine.
     pub(super) fn discard_input(&mut self) {
-        self.inbuf.clear();
+        self.inbuf = Vec::new();
         self.in_off = 0;
         self.hs_pending.clear();
     }

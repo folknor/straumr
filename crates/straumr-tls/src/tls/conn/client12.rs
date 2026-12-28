@@ -60,7 +60,7 @@ pub(crate) struct ClientConfig12 {
     pub(crate) common: Arc<ClientCommon>,
     /// What a hello of its own says. A client that adopts one for both versions
     /// reads that instead.
-    pub(crate) plan: ClientPlan,
+    pub(crate) plan: Arc<ClientPlan>,
     /// Test-only: the `signature_algorithms` the ClientHello carries in
     /// place of what the policy permits, to model a peer whose
     /// 1.2 offer differs from ours (Mbed TLS lists no RSA-PSS scheme).
@@ -76,9 +76,9 @@ impl ClientConfig12 {
             ..Default::default()
         };
         let plan = ClientPlan::of_defaults(&common, Versions::Tls12);
-        Self::new(Arc::new(common), plan)
+        Self::new(Arc::new(common), Arc::new(plan))
     }
-    pub(crate) fn new(common: Arc<ClientCommon>, plan: ClientPlan) -> Self {
+    pub(crate) fn new(common: Arc<ClientCommon>, plan: Arc<ClientPlan>) -> Self {
         ClientConfig12 {
             common,
             plan,

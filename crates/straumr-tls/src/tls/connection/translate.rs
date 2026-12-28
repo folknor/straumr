@@ -97,7 +97,7 @@ fn issuer_unknown(refusal: &CertificateError) -> bool {
 /// What every connection of a [`ClientConfig`](super::super::ClientConfig) is made from.
 pub(crate) struct ClientEngines {
     pub(crate) common: Arc<ClientCommon>,
-    pub(crate) plan: ClientPlan,
+    pub(crate) plan: Arc<ClientPlan>,
     /// The plan again, for whoever asks.
     pub(crate) offer: Arc<Offer>,
     pub(crate) signer: Option<Arc<dyn HandshakeSigner>>,
@@ -150,7 +150,7 @@ impl ClientEngines {
                 identity: own,
             }),
             offer: Arc::new(Offer::of(&plan)),
-            plan,
+            plan: Arc::new(plan),
             signer: identity.and_then(|id| id.signer().cloned()),
             rng: Arc::clone(&common.rng),
         }
@@ -160,12 +160,12 @@ impl ClientEngines {
         &self,
         server_name: Option<ReferenceName>,
     ) -> Result<conn::ClientConnection, Error> {
-        let config = conn::ClientConfig::new(Arc::clone(&self.common), self.plan.clone());
+        let config = conn::ClientConfig::new(Arc::clone(&self.common), Arc::clone(&self.plan));
         conn::ClientConnection::new(config, server_name, &mut ConfigRng::new(&self.rng))
     }
 
     fn tls12_config(&self) -> conn::ClientConfig12 {
-        conn::ClientConfig12::new(Arc::clone(&self.common), self.plan.clone())
+        conn::ClientConfig12::new(Arc::clone(&self.common), Arc::clone(&self.plan))
     }
 
     pub(super) fn tls12(

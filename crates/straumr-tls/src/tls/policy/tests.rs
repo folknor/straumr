@@ -121,12 +121,12 @@ fn sent(plan: ClientPlan) -> Numbers {
     let common = alloc::sync::Arc::new(crate::tls::opts::ClientCommon::default());
     let mut rng = crate::test_util::drbg(b"offer", b"n");
     let record = if plan.versions == Versions::Tls12 {
-        let config = ClientConfig12::new(common, plan);
+        let config = ClientConfig12::new(common, plan.into());
         ClientConnection12::new(config, None, &mut rng)
             .unwrap()
             .write_tls()
     } else {
-        let config = ClientConfig::new(common, plan);
+        let config = ClientConfig::new(common, plan.into());
         ClientConnection::new(config, None, &mut rng)
             .unwrap()
             .write_tls()
