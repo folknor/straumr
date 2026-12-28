@@ -23,11 +23,12 @@ use crate::limits::LINE_MAX;
 use crate::ssh::RejectedOption;
 
 /// The functions of OpenSSH that are made to mark what they say, and their files.
-const PLACES: [(&str, &str); 5] = [
+const PLACES: [(&str, &str); 6] = [
     ("sshconnect2.c", VERIFY),
     ("sshconnect2.c", USERAUTH),
     ("sshconnect2.c", LOGIN),
     ("packet.c", FATAL),
+    ("sshconnect.c", WEAK),
     ("sshconnect.c", CHECK),
 ];
 /// Ends `ssh` if the host key is refused, for whatever reason, and is quiet
@@ -39,6 +40,10 @@ const USERAUTH: &str = "userauth";
 const LOGIN: &str = "ssh_userauth2";
 /// Ends `ssh` when the connection does.
 const FATAL: &str = "sshpkt_vfatal";
+/// Warns, since 10.1, that the key exchange was not a post-quantum one, and says nothing
+/// else. A later key exchange has another function for that, which is not marked: after the
+/// login nothing on standard error is known to be of `ssh`.
+const WEAK: &str = "warn_nonpq_kex";
 /// Says that a new host key was recorded.
 const CHECK: &str = "check_host_key";
 
@@ -101,9 +106,10 @@ pub(crate) struct Login {
     /// Whom the last line said to have refused more attempts.
     refused_by: Option<String>,
     new_host_key: Notice,
+    weak_key_exchange: Notice,
 }
 
-/// The one event for a new host key.
+/// Something that `ssh` says and that is told as an event, once.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Notice {
     /// Nobody has asked `ssh` to say it.
@@ -111,6 +117,22 @@ enum Notice {
     Awaited,
     Seen,
     Told,
+}
+
+impl Notice {
+    fn see(&mut self) {
+        if *self == Self::Awaited {
+            *self = Self::Seen;
+        }
+    }
+
+    fn take(&mut self) -> bool {
+        let seen = *self == Self::Seen;
+        if seen {
+            *self = Self::Told;
+        }
+        seen
+    }
 }
 
 impl Login {
@@ -134,6 +156,7 @@ impl Login {
             } else {
                 Notice::Unasked
             },
+            weak_key_exchange: Notice::Awaited,
         }
     }
 
@@ -156,11 +179,12 @@ impl Login {
 
     /// Whether `ssh` has recorded a new host key, once.
     pub(crate) fn take_new_host_key(&mut self) -> bool {
-        let seen = self.new_host_key == Notice::Seen;
-        if seen {
-            self.new_host_key = Notice::Told;
-        }
-        seen
+        self.new_host_key.take()
+    }
+
+    /// Whether `ssh` has warned of the key exchange, once.
+    pub(crate) fn take_weak_key_exchange(&mut self) -> bool {
+        self.weak_key_exchange.take()
     }
 
     /// The beginning of a line whose end has not come.
@@ -235,6 +259,12 @@ impl Login {
             return;
         }
         if self.phase == Phase::LoggingIn {
+            if said.function == WEAK {
+                // Whatever the words. They are said only because of the mark, and in front of
+                // the reason of a failure they would look like it.
+                self.weak_key_exchange.see();
+                return;
+            }
             self.judge(&said, refused_by.as_deref());
         }
         shown.extend_from_slice(said.message.as_bytes());
@@ -256,11 +286,10 @@ impl Login {
                 Verdict::Denied
             }
             CHECK => {
-                if self.new_host_key == Notice::Awaited
-                    && said.message.starts_with("Warning: Permanently added '")
+                if said.message.starts_with("Warning: Permanently added '")
                     && said.message.ends_with("to the list of known hosts.")
                 {
-                    self.new_host_key = Notice::Seen;
+                    self.new_host_key.see();
                 }
                 return;
             }
@@ -586,6 +615,77 @@ mod tests {
         }
     }
 
+    const WEAK_KEX: &str = "sshconnect.c:warn_nonpq_kex()";
+
+    #[test]
+    fn a_warning_of_the_key_exchange_is_noticed_once_and_not_shown() {
+        let warning = "** WARNING: connection is not using a post-quantum key exchange algorithm.";
+        for [weak, new, success] in [0, 1]
+            .map(|form| [WEAK_KEX, NEW_KEY, SUCCESS].map(|place| marks(place, PID)[form].clone()))
+        {
+            let lines = format!("{weak}{warning}\r\n{weak}** Other words.\r\n");
+            let mut reader = login();
+            // Both notices in one read.
+            let added = "Warning: Permanently added 'h' (ED25519) to the list of known hosts.\r\n";
+            let shown = reader.read(format!("{new}{added}{lines}after\n").as_bytes());
+            assert_eq!(String::from_utf8(shown).unwrap(), format!("{added}after\n"));
+            assert!(reader.take_new_host_key());
+            assert!(reader.take_weak_key_exchange());
+            assert_eq!(reader.read(lines.as_bytes()), b"");
+            assert!(!reader.take_new_host_key());
+            assert!(!reader.take_weak_key_exchange());
+            assert_eq!(reader.verdict(), None);
+
+            // Nobody else's, and nothing after the login.
+            for other in [
+                format!("{warning}\r\n"),
+                format!("{}{warning}\r\n", marks(WEAK_KEX, 1)[1]),
+                format!("{}{warning}\r\n", marks(NEW_KEY, PID)[1]),
+                format!("debug1: {weak}{warning}\r\nafter\r\n"),
+                format!("{success}Authenticated to h.\r\n{lines}"),
+            ] {
+                let mut reader = login();
+                assert!(!reader.read(other.as_bytes()).is_empty());
+                assert!(!reader.take_weak_key_exchange(), "{other}");
+            }
+        }
+    }
+
+    /// OpenSSH 10.7 writes four bytes for one that it escapes, of up to 1023.
+    #[test]
+    fn a_line_of_the_longest_size_is_read() {
+        let [mark, _] = marks(DENIAL, PID);
+        let name = "\\303\\251".repeat(450);
+        let line = format!("{mark}{name}@h: Permission denied (x).\r\n");
+        assert!(line.len() > 3600);
+        assert_eq!(verdict(&line), Some(Verdict::Denied));
+        let refusal = |length: usize| {
+            let end = ": Permission denied (x).\r\n";
+            let room = length - mark.len() - end.len();
+            let line = format!(
+                "{mark}{}{}{end}",
+                "\\303".repeat(room / 4),
+                "u".repeat(room % 4)
+            );
+            assert_eq!(line.len(), length);
+            line
+        };
+        for (length, expected) in [(LINE_MAX, Some(Verdict::Denied)), (LINE_MAX + 1, None)] {
+            let line = refusal(length);
+            for size in [1, crate::limits::STDERR_BUFFER, length] {
+                let mut login = login();
+                let mut shown = Vec::new();
+                for part in line.as_bytes().chunks(size) {
+                    shown.extend(login.read(part));
+                }
+                assert_eq!(login.verdict(), expected, "{length} in pieces of {size}");
+                assert_eq!(shown.starts_with(mark.as_bytes()), expected.is_none());
+                login.read(refusal(200).as_bytes());
+                assert_eq!(login.verdict(), Some(Verdict::Denied));
+            }
+        }
+    }
+
     /// What `ssh` says only because it was asked for marks is not shown.
     #[test]
     fn debugging_is_dropped_and_a_long_line_is_not() {
@@ -615,7 +715,7 @@ mod tests {
         assert_eq!(
             log_verbose(false),
             "*:verify_host_key_callback():*,*:userauth():*,*:ssh_userauth2():*,\
-             *:sshpkt_vfatal():*"
+             *:sshpkt_vfatal():*,*:warn_nonpq_kex():*"
         );
         assert!(log_verbose(true).ends_with(",*:check_host_key():*"));
     }

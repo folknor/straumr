@@ -155,7 +155,7 @@ ALPN list, and a driver of a single connection give an `io::Error` of the kind
 | `web::Concurrency::with_queue` (`timeout`) | set by the caller | Wait for a place under the limit, until one is given to this caller. If none is in time, the answer is 503, and the server reports [`Refused`](#requests-without-room). `connection_timeout` and `drain_timeout` count this wait as well. |
 | `web::Config::silence` | 60 s | Per-read silence limit for async response body sources (including filters). |
 | `web::Config::heartbeat` | 15 s | Interval for automatic SSE heartbeats on quiet async event streams (shortened to half of `silence` if smaller; `Duration::MAX` disables heartbeats). |
-| `web::Config::idle_buffer_timeout` | 1 s | Time to retain connection buffers while idle between keep-alive requests before shrinking them. |
+| `web::Config::idle_buffer_timeout` | 1 s | Time to retain connection buffers while idle between keep-alive requests before shrinking them. On HTTP/2 the buffer that input is read into goes as well while requests are open, if the connection has not used it for this long. That can take twice the time. |
 | `web::blocking::Server::worker_idle_timeout` | 10 s | How long to keep an idle worker available for reuse. |
 | `web::runtime::Server::worker_idle_timeout` | 10 s | How long to keep an idle worker for synchronous work. |
 | `web::Threads::new` | 10 s (`Threads::default`, and `Threads::shared` of the process) | The same for work that no server drives. |
@@ -1097,6 +1097,11 @@ Some events say what no error does:
   all since then, this one included, and `since` says how long ago that was. The refusals after the last
   event of a bad time are only counted in the next one, which can be days later.
 - `TlsKeyLogEnabled`: a configuration was built that [logs its keys](tls-trust.md#key-logs).
+- `SftpKeyExchangeWarned`, at `Warn`: `ssh` has warned that the connection has no post-quantum key exchange, so
+  that what is recorded of it now may be read one day. It comes at most once for a session, for its first key
+  exchange, also if the login fails after it. It says only that `ssh` warned. An older `ssh` never does, nor one for which
+  `KexAlgorithms` is set, by option or in a configuration file, or `WarnWeakCrypto` turned off. So no event proves nothing. If you
+  have to have such a key exchange, set `KexAlgorithms`.
 - `SftpShutdownTimedOut`: closing a session took longer than `shutdown_timeout`. At debug, since every
   request had its answer.
 - `ProcessOutlivesKill`, at `Warn`: a process is still there five seconds after its kill. Once for

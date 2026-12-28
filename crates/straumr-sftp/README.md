@@ -69,6 +69,26 @@ Authentication modes (`Auth`):
 - `Auth::Password` / `Auth::Key` - password or private key (with optional
   passphrase).
 
+**Host keys:** the known hosts are read as `ssh` reads them. On a port other than
+22 it looks for `[host]:port`, and if it finds no key there, a key recorded for the
+bare host counts too, with every version of OpenSSH. A key marked `@revoked` for the
+bare host is refused on every port only from OpenSSH 10.7 on: for older versions
+revoke it for each port as well. A host certificate for the ordinary name verifies on
+any port.
+`SshConfig::known_hosts` has the details, and how to keep the ports of one host apart.
+
+`ssh` can learn new host keys from a server by itself (`UpdateHostKeys`), and does so
+by default with the user's own known hosts. straumr-sftp always turns that off: permission
+to use a recorded key is not permission to rewrite the file that says whom to trust. So
+record the new keys of a server before it retires the old ones. Without a host
+certificate, a server that has retired every key recorded for its host and port is
+refused as changed, also with `HostKeyPolicy::AcceptNew`.
+
+**Key exchange:** By default OpenSSH 10.1 and later warn if a connection has no post-quantum key
+exchange. That is an event of `straumr-diagnostics`, `SftpKeyExchangeWarned`. No
+event proves nothing. To insist on such a key exchange, name the algorithms with
+`SshConfig::option("KexAlgorithms", ...)`.
+
 **Credential handling:** the built-in askpass passes a password or passphrase
 through `ssh`'s environment, where the same user and root can read it while the
 connection lasts. It is not available on Windows or together with an SSH

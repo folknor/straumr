@@ -55,6 +55,85 @@ fn hosts_cannot_carry_options_users_or_urls() {
 }
 
 #[test]
+fn the_host_in_the_question_for_a_password_is_that_of_ssh() {
+    let asked = |host: &str, options: &[(&str, &str)]| {
+        let options: Vec<_> = options
+            .iter()
+            .map(|&(name, value)| (name.to_owned(), value.to_owned()))
+            .collect();
+        asked_host(host, &options)
+    };
+    for (host, name) in [
+        ("Example.COM", "example.com"),
+        ("example.com.", "example.com."),
+        ("storage.42", "storage.42"),
+        ("1.2.3.4.5", "1.2.3.4.5"),
+        ("0xg", "0xg"),
+        ("0X", "0x"),
+        ("10.0.0.1", "10.0.0.1"),
+        ("0:0:0:0:0:0:0:1", "::1"),
+        ("FE80::0:1%Eth0", "fe80::1%eth0"),
+        ("::ffff:1.2.3.4", "::ffff:1.2.3.4"),
+    ] {
+        assert_eq!(asked(host, &[]).unwrap(), name);
+        let replaced = asked("h", &[("HOSTNAME", host)]);
+        assert_eq!(replaced.is_ok(), !host.contains('%'), "{host}");
+    }
+    for host in [
+        "127.1",
+        "1",
+        "0X7f.1",
+        "010.0.0.1",
+        "::1.2.3.4",
+        "fe80::1%2",
+    ] {
+        let open = RequiredBy::UnforeseenPrompt(Setting::Host);
+        assert_eq!(asked(host, &[]).unwrap_err(), open, "{host}");
+    }
+    // The first counts, and an alias before all others.
+    for (options, name) in [
+        (
+            [("hostkeyalias", "[H]:2222"), ("HostKeyAlias", "x")],
+            "[h]:2222",
+        ),
+        (
+            [("HostName", "a b"), ("HostKeyAlias", "[fe80::1%Eth0]:1")],
+            "[fe80::1%eth0]:1",
+        ),
+        ([("HostName", "Real"), ("HostName", "x")], "real"),
+        ([("CanonicalizeHostname", "No"), ("Port", "1")], "h"),
+    ] {
+        assert_eq!(asked("H", &options).unwrap(), name);
+    }
+    for (name, value) in [
+        ("HostKeyAlias", "a=b"),
+        ("HostKeyAlias", "\"a\""),
+        ("HostKeyAlias", ""),
+        ("HostName", "%h.example"),
+        ("HostName", "a:b"),
+        ("CanonicalizeHostname", "always"),
+    ] {
+        let open = RequiredBy::UnforeseenPrompt(Setting::OptionValue(1));
+        let options = [("Port", "1"), (name, value)];
+        assert_eq!(asked("h", &options).unwrap_err(), open, "{name}={value}");
+
+        // It is no matter where nobody has to foresee the question.
+        let own = std::env::current_exe().unwrap();
+        let config = SshConfig::new("h")
+            .program(&own)
+            .user("u")
+            .option(name, value);
+        let password = config.clone().auth(Auth::Password("x".into()));
+        password.askpass(&own).validate().unwrap();
+        let key = Auth::Key {
+            path: own,
+            passphrase: cfg!(unix).then(|| "x".into()),
+        };
+        config.auth(key).validate().unwrap();
+    }
+}
+
+#[test]
 fn users_cannot_carry_options_or_shell_syntax() {
     for user in ["alice", "svc@corp.example", "DOMAIN\\alice", "a-b", "a b"] {
         assert!(check_user(user).is_ok(), "{user}");
@@ -353,6 +432,15 @@ fn refused_settings_are_named_and_never_quoted() {
                         .option("sendenv", PASTED),
                 ),
                 needs(RequiredBy::LeakingOption(1)),
+            ),
+            (
+                refused(secret("pa55word").option("HostKeyAlias", PASTED)),
+                needs(RequiredBy::UnforeseenPrompt(Setting::OptionValue(0))),
+            ),
+            // An askpass would not help with this one.
+            (
+                refused(secret("pa55word").option("HostName", pasted_with("\n"))),
+                (Setting::OptionValue(0), Fault::LineBreakOrNul),
             ),
         ]);
     }

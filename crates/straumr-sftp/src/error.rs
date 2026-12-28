@@ -476,6 +476,10 @@ pub enum RequiredBy {
     /// A secret together with `SendEnv` or `Include` as the name of the extra
     /// option at this position, counting from 0.
     LeakingOption(usize),
+    /// A password where this setting, the host or the value of an extra option,
+    /// leaves open which host `ssh` names in its question. The built-in askpass answers
+    /// only the one that it expects.
+    UnforeseenPrompt(Setting),
 }
 
 impl fmt::Display for RequiredBy {
@@ -493,6 +497,9 @@ impl fmt::Display for RequiredBy {
                     f,
                     "a secret needs with SendEnv or Include as extra option #{index}"
                 )
+            }
+            Self::UnforeseenPrompt(setting) => {
+                write!(f, "a password needs where {setting} leaves its prompt open")
             }
         }
     }

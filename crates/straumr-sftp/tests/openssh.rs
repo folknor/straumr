@@ -15,12 +15,13 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use common::{Scratch, pattern, quick};
+use straumr_diagnostics::{Event, SftpEnd};
 use straumr_sftp::{
     Auth, Error, HostKeyPolicy, RequiredBy, SessionOptions, Setting, SettingFault as Fault, Sftp,
     SshConfig, SshConfigFile,
@@ -49,6 +50,20 @@ fn accepted_users_work_with_the_installed_ssh() {
             assert!(result.status.success(), "{user:?}: {:?}", result.stderr);
         }
     }
+}
+
+/// The events of all sessions here. The observer is one for the process.
+fn events() -> std::sync::MutexGuard<'static, Vec<Event>> {
+    static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        straumr_diagnostics::set_observer(|event| EVENTS.lock().unwrap().push(event)).unwrap();
+    });
+    EVENTS.lock().unwrap()
+}
+
+fn count(wanted: Event) -> usize {
+    events().iter().filter(|&&event| event == wanted).count()
 }
 
 /// Whether `sshd` needs a peer with an IP address. Once the user has logged in,
@@ -334,22 +349,12 @@ fn paths_with_every_special_character_are_taken_literally() {
 
 #[test]
 fn unknown_and_changed_host_keys_are_refused() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use straumr_diagnostics::{Event, SftpEnd};
-    thread_local! {
-        static ENDS: std::cell::RefCell<Vec<SftpEnd>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    static ACCEPTED: AtomicUsize = AtomicUsize::new(0);
-    straumr_diagnostics::set_observer(|event| {
-        if let Event::SftpEnded { reason, .. } = event {
-            ENDS.with_borrow_mut(|ends| ends.push(reason));
-        }
-        if let Event::SftpHostKeyAccepted { session } = event {
-            assert_ne!(session, 0);
-            ACCEPTED.fetch_add(1, Ordering::Relaxed);
-        }
-    })
-    .unwrap();
+    drop(events());
+    let ended = |error: &Error, reason| {
+        let session = error.session().unwrap();
+        assert_ne!(session, 0);
+        assert_eq!(count(Event::SftpEnded { session, reason }), 1);
+    };
     let world = World::new();
     for (known, text) in [
         ("empty", "No ED25519 host key is known"),
@@ -363,7 +368,9 @@ fn unknown_and_changed_host_keys_are_refused() {
                 .config(world.key("key", None))
                 .known_hosts(world.dir.path(known))
                 .host_key_policy(policy);
-            match connect(&config).unwrap_err() {
+            let error = connect(&config).unwrap_err();
+            ended(&error, SftpEnd::HostKey);
+            match error {
                 Error::HostKey(failure) => {
                     assert!(
                         failure.message.to_string_lossy().contains(text),
@@ -372,15 +379,15 @@ fn unknown_and_changed_host_keys_are_refused() {
                     let marked = failure.message.to_string_lossy().contains("():");
                     assert!(!marked, "{failure}");
                     assert!(failure.exit_code == Some(255));
-                    assert_eq!(ENDS.take(), [SftpEnd::HostKey]);
                 }
                 error => panic!("{known}: {error}"),
             }
         }
     }
     let stranger = world.config(world.key("stranger", None));
-    assert!(matches!(connect(&stranger), Err(Error::Authentication(_))));
-    assert_eq!(ENDS.take(), [SftpEnd::Authentication]);
+    let error = connect(&stranger).unwrap_err();
+    assert!(matches!(error, Error::Authentication(_)), "{error}");
+    ended(&error, SftpEnd::Authentication);
     // Nothing was written by the refusals.
     assert_eq!(fs::read(world.dir.path("empty")).unwrap(), b"");
 
@@ -388,27 +395,178 @@ fn unknown_and_changed_host_keys_are_refused() {
         .config(world.key("key", None))
         .known_hosts(world.dir.path("new"))
         .host_key_policy(HostKeyPolicy::AcceptNew);
-    let session = connect(&config).unwrap();
+    let accepted = |session| count(Event::SftpHostKeyAccepted { session });
+    let first = connect(&config).unwrap();
     // Standard error is read beside the session.
     straumr_test_support::eventually("the report of the new key", || {
-        ACCEPTED.load(Ordering::Relaxed) != 0
+        accepted(first.session()) != 0
     });
-    drop(session);
-    connect(&config).unwrap().close().unwrap();
-    let strict = config.host_key_policy(HostKeyPolicy::Strict);
-    connect(&strict).unwrap();
-    assert_eq!(ACCEPTED.load(Ordering::Relaxed), 1);
+    let mut sessions = vec![first.session()];
+    first.close().unwrap();
+    for policy in [HostKeyPolicy::AcceptNew, HostKeyPolicy::Strict] {
+        let again = connect(&config.clone().host_key_policy(policy)).unwrap();
+        sessions.push(again.session());
+        again.close().unwrap();
+    }
+    assert_eq!(
+        sessions.into_iter().map(accepted).collect::<Vec<_>>(),
+        [1, 0, 0]
+    );
 }
 
+/// `ssh` warns if it chose the algorithms itself, and since 10.1.
 #[test]
-fn a_port_has_its_own_host_key() {
+fn a_key_exchange_that_ssh_warns_of_is_told() {
+    drop(events());
     let world = World::new();
-    let config = world.config(world.key("key", None)).port(2222);
-    assert!(matches!(connect(&config), Err(Error::HostKey(_))));
-    let known = fs::read_to_string(world.dir.path("known")).unwrap();
-    let known = known.replace("sftp.test.invalid", "[sftp.test.invalid]:2222");
-    fs::write(world.dir.path("known"), known).unwrap();
-    connect(&config).unwrap();
+    world.serve("KexAlgorithms curve25519-sha256\n");
+    let settings = straumr_test_support::require_peer("ssh")
+        .args(["-G", "-F", "none", HOST])
+        .output()
+        .unwrap();
+    assert!(settings.status.success(), "{settings:?}");
+    let warns = String::from_utf8_lossy(&settings.stdout).contains("warnweakcrypto");
+    let warned = |session| count(Event::SftpKeyExchangeWarned { session });
+
+    // A login that is refused has heard all that `ssh` said.
+    let stranger = world.config(world.key("stranger", None));
+    let mut cases = vec![
+        (stranger.clone(), usize::from(warns)),
+        (
+            stranger
+                .clone()
+                .option("KexAlgorithms", "curve25519-sha256"),
+            0,
+        ),
+    ];
+    if warns {
+        cases.push((stranger.option("WarnWeakCrypto", "no"), 0));
+    }
+    for (config, expected) in cases {
+        let error = connect(&config).unwrap_err();
+        assert_eq!(warned(error.session().unwrap()), expected);
+        let Error::Authentication(failure) = &error else {
+            panic!("{error}");
+        };
+        let said = failure.message.to_string_lossy();
+        assert!(!said.contains("quantum") && !said.contains("():"), "{said}");
+    }
+    if warns {
+        let sftp = connect(&world.config(world.key("key", None))).unwrap();
+        let session = sftp.session();
+        straumr_test_support::eventually("the warning", || warned(session) != 0);
+        assert_eq!(warned(session), 1);
+    }
+}
+
+/// The rules of `ssh`, which the documentation of `SshConfig::known_hosts` tells.
+#[test]
+fn a_port_without_a_host_key_goes_by_the_bare_host() {
+    let world = World::new();
+    let public = |name: &str| fs::read_to_string(world.dir.path(&format!("{name}.pub"))).unwrap();
+    let (own, other) = (public("host"), public("stranger"));
+    let (bare, port) = ("sftp.test.invalid", "[sftp.test.invalid]:2222");
+    let known = world.dir.path("known");
+    let attempt = |entries: &str, policy, alias: Option<&str>| {
+        fs::write(&known, entries).unwrap();
+        let mut config = world
+            .config(world.key("key", None))
+            .port(2222)
+            .host_key_policy(policy);
+        if let Some(alias) = alias {
+            config = config.option("HostKeyAlias", alias);
+        }
+        match connect(&config) {
+            Ok(_) => true,
+            Err(Error::HostKey(_)) => false,
+            Err(error) => panic!("{error}"),
+        }
+    };
+    for policy in [HostKeyPolicy::Strict, HostKeyPolicy::AcceptNew] {
+        let new = policy == HostKeyPolicy::AcceptNew;
+        for (entries, accepted, recorded) in [
+            (format!("{bare} {own}"), true, false),
+            (format!("{port} {own}"), true, false),
+            (format!("{bare} {other}{port} {own}"), true, false),
+            // One for the port that differs decides.
+            (format!("{bare} {own}{port} {other}"), false, false),
+            // One for the bare host that differs does not.
+            (format!("{bare} {other}"), new, new),
+            (format!("@revoked {port} {own}{bare} {own}"), false, false),
+        ] {
+            assert_eq!(attempt(&entries, policy, None), accepted, "{entries}");
+            let changed = fs::read_to_string(&known).unwrap() != entries;
+            assert_eq!(changed, recorded, "{entries}");
+        }
+        // With a name of its own the port is on its own.
+        let apart = |entries: String| attempt(&entries, policy, Some(port));
+        assert_eq!(apart(format!("{bare} {own}")), new);
+        assert!(apart(format!("{port} {own}")));
+        assert!(!apart(format!("{bare} {own}{port} {other}")));
+
+        if ssh_version() >= (10, 7) {
+            let revoked = format!("@revoked {bare} {own}");
+            assert!(!attempt(&revoked, policy, None));
+            assert!(!attempt(&format!("{revoked}{port} {own}"), policy, None));
+        }
+    }
+}
+
+fn ssh_version() -> (u32, u32) {
+    let output = straumr_test_support::require_peer("ssh").arg("-V").output();
+    let text = String::from_utf8(output.unwrap().stderr).unwrap();
+    let version = text.split_once("OpenSSH_").and_then(|(_, rest)| {
+        let end = rest.find(|c: char| !c.is_ascii_digit() && c != '.')?;
+        let (major, minor) = rest[..end].split_once('.')?;
+        Some((major.parse().ok()?, minor.parse().ok()?))
+    });
+    version.unwrap_or_else(|| panic!("{text}"))
+}
+
+/// A certificate has the name of the host and no port.
+#[test]
+fn a_host_certificate_counts_on_every_port() {
+    let world = World::new();
+    world.keygen("ca", "");
+    let authority = fs::read_to_string(world.dir.path("ca.pub")).unwrap();
+    // Nothing but the authority is known, and nothing but a certificate is taken.
+    fs::write(
+        world.dir.path("known"),
+        format!("@cert-authority sftp.test.invalid {authority}"),
+    )
+    .unwrap();
+    world.serve(&format!(
+        "HostCertificate {}\n",
+        world.dir.remote("host-cert.pub")
+    ));
+    for (principal, accepted) in [("sftp.test.invalid", true), ("other.invalid", false)] {
+        let signed = straumr_test_support::require_peer("ssh-keygen")
+            .args(["-q", "-h", "-I", "test", "-n", principal, "-s"])
+            .arg(world.dir.path("ca"))
+            .arg(world.dir.path("host.pub"))
+            .status()
+            .unwrap();
+        assert!(signed.success());
+        for port in [22, 2222] {
+            let config = world
+                .config(world.key("key", None))
+                .port(port)
+                .option("HostKeyAlgorithms", "ssh-ed25519-cert-*");
+            match connect(&config) {
+                Ok(_) => assert!(accepted),
+                // On another port 10.6 goes on to stumble over its own retry with the plain
+                // key, and ends without the words of a refused host key.
+                Err(Error::HostKey(failure) | Error::Connect(failure)) => {
+                    let said = failure.message.to_string_lossy();
+                    assert!(
+                        !accepted && said.contains("not a listed principal"),
+                        "{said}"
+                    );
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
 }
 
 #[test]
@@ -542,16 +700,33 @@ fn a_script_that_becomes_ssh_is_recognised() {
 fn the_password_is_given_for_the_question_ssh_asks() {
     let world = World::new();
     let key = fs::read_to_string(world.dir.path("host.pub")).unwrap();
-    let known = format!("sftp.test.invalid {key}[sftp.test.invalid]:2222 {key}");
+    let known = format!("sftp.test.invalid,[sftp.test.invalid]:2222,::1 {key}");
     fs::write(world.dir.path("known"), known).unwrap();
     let asked = world.dir.path("asked");
     let body = format!("printf '%s' \"$1\" > '{}'; echo no", asked.display());
     let recorder = world.script("ask", &body);
-    for port in [22, 2222] {
-        let config = world.config(Auth::Password("sesame".into())).port(port);
+    let password = || world.config(Auth::Password("sesame".into()));
+    let address = SshConfig::new("0:0::0:1")
+        .program(straumr_test_support::require_path("ssh"))
+        .user(&world.user)
+        .known_hosts(world.dir.path("known"))
+        .auth(Auth::Password("sesame".into()))
+        .option("ProxyCommand", world.proxy());
+    for config in [
+        password(),
+        password().user("x".repeat(40)),
+        password().port(2222),
+        password()
+            .port(2222)
+            .option("HostKeyAlias", "[Sftp.Test.Invalid]:2222"),
+        password().option("HostName", "::1"),
+        address.clone(),
+        address.port(2222),
+    ] {
         let error = connect(&config.clone().askpass(&recorder)).unwrap_err();
         assert!(matches!(error, Error::Authentication(_)), "{error}");
         let question = fs::read_to_string(&asked).unwrap();
+        fs::remove_file(&asked).unwrap();
 
         // Run the askpass program as ssh would, in the environment of ssh.
         let command = config
@@ -577,6 +752,11 @@ fn the_password_is_given_for_the_question_ssh_asks() {
             String::from_utf8(output.stdout).unwrap()
         };
         assert_eq!(answer(&question), "sesame\n", "{question}");
+        // No supported version cuts the name, so that would be the question of another.
+        let (user, rest) = question.split_once('@').unwrap();
+        if user == "x".repeat(40) {
+            assert_eq!(answer(&format!("{}@{rest}", "x".repeat(30))), "");
+        }
         assert_eq!(
             answer("Are you sure you want to continue connecting (yes/no)? "),
             ""

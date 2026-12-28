@@ -21,8 +21,9 @@ pub(crate) const REAP_BACKOFF_MAX: Duration = Duration::from_millis(50);
 /// would ask many times more, and being late costs only the end of a session.
 pub(crate) const REAP_BACKOFF_PART: NonZeroU32 = NonZeroU32::MIN;
 
-/// `ssh` never writes a longer line, so one that is longer is not looked at.
-pub(crate) const LINE_MAX: usize = 1024;
+/// The size of the buffer from which OpenSSH log.c do_log writes a line of its log, with
+/// everything in it escaped. So a longer line is none of those, and is not looked at.
+pub(crate) const LINE_MAX: usize = 4 * 1024 + 128;
 
 /// How many ended changes, and how many atomic uploads, are kept for a caller
 /// that does not ask.

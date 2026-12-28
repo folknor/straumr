@@ -152,7 +152,10 @@ limits.
   variables you trust: some make `ssh` load code or run programs. `Secret`
   wipes its allocation on drop (see [What is wiped](#what-is-wiped)). `RemoteName::as_local`
   filters server-supplied filenames before local use. `Error::InvalidConfig`
-  omits setting values.
+  omits setting values. Known hosts follow the rules of `ssh`: a key recorded for the
+  bare host is also accepted on a port that has no key of its own. OpenSSH 10.7 and later refuse a key on
+  every port that is revoked for the bare host. For older versions revoke it for each port too.
+  `SshConfig::known_hosts` says how to keep the ports of a host apart.
 
 ### HTTP/2 negotiation and limits
 

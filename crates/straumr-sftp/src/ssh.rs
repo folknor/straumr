@@ -6,7 +6,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::net::Ipv6Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -90,8 +90,10 @@ pub enum HostKeyPolicy {
     /// Refuse it.
     #[default]
     Strict,
-    /// Accept and record it. A key that differs from a recorded one is still
-    /// refused. Without an explicit file, OpenSSH uses its configured user
+    /// Accept and record it. When the server offers a plain key, one that differs from
+    /// that recorded for this host and port is still refused. On a port other than 22 with no key of its own,
+    /// one that differs from that of the bare host can be taken as new, as `ssh`
+    /// does it. Without an explicit file, OpenSSH uses its configured user
     /// known-hosts file, normally `~/.ssh/known_hosts`.
     /// The first connection is open to an impostor.
     AcceptNew,
@@ -319,8 +321,6 @@ pub(crate) struct SshLaunch {
     pub(crate) login: Option<Login>,
 }
 
-const DEFAULT_SSH_PORT: u16 = 22;
-
 impl SshConfig {
     /// Connect to `host`: a DNS name, an address, or an alias from the
     /// configuration file.
@@ -348,8 +348,12 @@ impl SshConfig {
         self
     }
 
-    /// The remote user name. An interior backslash is allowed for domain
-    /// logins with older clients. OpenSSH 10.3 and later reject it.
+    /// The remote user name. An interior backslash, as in `DOMAIN\user`, works only
+    /// with older clients: OpenSSH 10.6 and later refuse it on their command line, and the
+    /// connect fails with [`Error::Connect`]. With those, leave this unset and put
+    /// the name as a literal `User` in an [`SshConfigFile`], with [`Auth::Default`]
+    /// or [`Auth::Key`]. [`Auth::Password`] needs a name here, so a password login
+    /// under such a name is not possible with them.
     pub fn user(mut self, user: impl Into<String>) -> Self {
         self.user = Some(user.into());
         self
@@ -364,9 +368,22 @@ impl SshConfig {
     /// Trust only the keys in this file, instead of the user's and the
     /// system's known hosts.
     ///
-    /// A port other than 22 set with [`SshConfig::port`] needs an entry for
-    /// `[host]:port`. One for the bare host will not do, as it would for `ssh`
-    /// on its own and does with an [`SshConfigFile`].
+    /// The rules of `ssh` apply. On a port other than 22 it looks for `[host]:port`.
+    /// If it finds no key there, one recorded for the bare host counts as well, so
+    /// whoever holds that key can also answer on every port without an entry of its
+    /// own. When the server offers a plain key, a different one recorded for the port
+    /// prevents that. A certificate authority of the bare host can apply even
+    /// when the port has a key of its own.
+    ///
+    /// From OpenSSH 10.7 on, a key marked `@revoked` for the bare host is refused on
+    /// every port. Older versions accept it where the port has an entry for it,
+    /// and [`HostKeyPolicy::AcceptNew`] can record it for a port that has none. For those, revoke
+    /// it for each port too, or with a pattern that covers them.
+    ///
+    /// Where different people run the services of one host, keep its ports apart with
+    /// `.option("HostKeyAlias", "[host]:port")`. That name then takes the place of the
+    /// host where keys are looked up and certificates are checked, so revoke a key under it
+    /// too. Checks of the server's address, if an option turns them on, are apart from this.
     pub fn known_hosts(mut self, path: impl Into<PathBuf>) -> Self {
         self.known_hosts = Some(path.into());
         self
@@ -411,7 +428,10 @@ impl SshConfig {
     ///
     /// The built-in way is `printenv`: `ssh` gets the secret in an environment
     /// variable named exactly like the expected prompt, so no other question
-    /// is answered. It writes nothing to disk, but the secret stays in the
+    /// is answered. The prompt for a password names the host as `ssh` sees it. Where
+    /// options such as `CanonicalizeHostname`, or an address in an unusual notation,
+    /// leave that open, validation asks for a program here
+    /// ([`RequiredBy::UnforeseenPrompt`]). It writes nothing to disk, but the secret stays in the
     /// environment of `ssh` while the connection lasts, where the same user
     /// and root can read it. It is not available on Windows or together with a
     /// configuration file.
@@ -563,16 +583,6 @@ impl SshConfig {
             set("StdinNull", "no");
             set("ForkAfterAuthentication", "no");
         }
-        // For another port, ssh looks up `[host]:port` and then accepts a key
-        // recorded for the bare host. Under an alias it looks up only that.
-        let mut name = self.host.to_ascii_lowercase();
-        if let Some(port) = self
-            .port
-            .filter(|&port| isolated && port != DEFAULT_SSH_PORT)
-        {
-            name = format!("[{name}]:{port}");
-            set("HostKeyAlias", &name);
-        }
         if let Some(path) = &self.known_hosts {
             let path = match self.host_key_policy {
                 HostKeyPolicy::Strict => paths.readable(path, Setting::KnownHosts)?,
@@ -584,6 +594,7 @@ impl SshConfig {
         }
 
         let mut prompts = Vec::new();
+        let mut asker = None;
         let secret = match &self.auth {
             Auth::Default => None,
             Auth::Password(secret) => {
@@ -592,7 +603,7 @@ impl SshConfig {
                 let Some(user) = &self.user else {
                     return Err(required(Setting::User, RequiredBy::Password));
                 };
-                prompts = password_prompts(user, &name);
+                asker = Some(user);
                 Some(secret)
             }
             Auth::Key { path, passphrase } => {
@@ -641,7 +652,7 @@ impl SshConfig {
         }
 
         args.extend(["-s", "--", &self.host, "sftp"].map(OsString::from));
-        let askpass = self.askpass_program(&mut paths, secret, &prompts, isolated)?;
+        let askpass = self.askpass_program(&mut paths, secret, asker, &mut prompts, isolated)?;
         let answers = secret
             .filter(|_| self.askpass.is_none())
             .map(|s| (prompts, s.clone()));
@@ -709,11 +720,15 @@ impl SshConfig {
     /// With `force`, `ssh` takes every answer from the askpass program and
     /// never opens the terminal. Other `ssh` processes it starts, such as for
     /// a jump host, inherit that.
+    ///
+    /// The question for the password of `asker` is added to `prompts` only if the built-in
+    /// askpass has to know it.
     fn askpass_program(
         &self,
         paths: &mut Paths<'_>,
         secret: Option<&Secret>,
-        prompts: &[String],
+        asker: Option<&String>,
+        prompts: &mut Vec<String>,
         isolated: bool,
     ) -> Result<PathBuf> {
         let Some(secret) = secret else {
@@ -733,6 +748,10 @@ impl SshConfig {
             return Err(needed(RequiredBy::ConfigFile));
         }
         let printenv = printenv_program().ok_or_else(|| needed(RequiredBy::NoBuiltInAskpass))?;
+        if let Some(user) = asker {
+            let host = asked_host(&self.host, &self.options).map_err(needed)?;
+            prompts.push(format!("{user}@{host}'s password: "));
+        }
         if prompts.iter().any(|prompt| prompt.contains('=')) {
             return Err(needed(RequiredBy::EqualsSign(asked)));
         }
@@ -748,13 +767,84 @@ impl SshConfig {
     }
 }
 
-/// Mirrors OpenSSH sshconnect2.c userauth_passwd, including its older byte cuts.
-/// `host` is the name the host key is looked up by.
-fn password_prompts(user: &str, host: &str) -> Vec<String> {
-    vec![
-        format!("{user}@{host}'s password: "),
-        format!("{}@{}'s password: ", cut(user, 30), cut(host, 128)),
-    ]
+/// The host in the question for a password: OpenSSH sshconnect2.c userauth_passwd has the
+/// alias or else the host, which main in ssh.c has replaced, lowercased and made canonical.
+///
+/// This covers what is ordinary. What is known to depend on more, such as expansion, is
+/// refused, since the login could fail with a password that is right. It does not foresee an IPv6
+/// address that `ssh` leaves as it was written, since `AddressFamily` excludes it.
+fn asked_host(host: &str, options: &[(String, String)]) -> std::result::Result<String, RequiredBy> {
+    // `ssh` keeps the first of several.
+    let option = |wanted: &str| {
+        options
+            .iter()
+            .enumerate()
+            .find(|(_, (name, _))| name.eq_ignore_ascii_case(wanted))
+            .map(|(index, (_, value))| (Setting::OptionValue(index), value.as_str()))
+    };
+    // The option parser takes such a value as it stands.
+    let literal = |value: &str, others: &[u8]| {
+        !value.is_empty()
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || others.contains(&b))
+    };
+    let unforeseen = |setting| Err(RequiredBy::UnforeseenPrompt(setting));
+    if let Some((setting, alias)) = option("HostKeyAlias") {
+        if !literal(alias, b"._-[]:%") {
+            return unforeseen(setting);
+        }
+        return Ok(alias.to_ascii_lowercase());
+    }
+    if let Some((setting, value)) = option("CanonicalizeHostname")
+        && !["no", "false"]
+            .iter()
+            .any(|no| value.eq_ignore_ascii_case(no))
+    {
+        return unforeseen(setting);
+    }
+    let (setting, host) = match option("HostName") {
+        // A `%` is expanded there.
+        Some((setting, value)) if !literal(value, b"._-:") => return unforeseen(setting),
+        Some(replaced) => replaced,
+        None => (Setting::Host, host),
+    };
+    if !host.contains(':') {
+        // `ssh` also takes the short, octal and hexadecimal forms for addresses.
+        let number = |part: &str| {
+            let hex = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X"));
+            match hex {
+                Some(digits) => !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit()),
+                None => !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()),
+            }
+        };
+        if host.parse::<Ipv4Addr>().is_err()
+            && host.split('.').count() <= 4
+            && host.split('.').all(number)
+        {
+            return unforeseen(setting);
+        }
+        return Ok(host.to_ascii_lowercase());
+    }
+    let (address, scope) = match host.split_once('%') {
+        Some((address, scope)) => (address, Some(scope)),
+        None => (host, None),
+    };
+    let Ok(address) = address.parse::<Ipv6Addr>() else {
+        return unforeseen(setting);
+    };
+    // Systems print an address with an IPv4 one at its end differently, and give the name
+    // of an interface for its number.
+    let segments = address.segments();
+    let compatible = segments[..6] == [0; 6] && segments[6] != 0;
+    let numbered = scope.is_some_and(|scope| scope.bytes().all(|b| b.is_ascii_digit()));
+    if compatible || numbered {
+        return unforeseen(setting);
+    }
+    Ok(match scope {
+        Some(scope) => format!("{address}%{}", scope.to_ascii_lowercase()),
+        None => address.to_string(),
+    })
 }
 
 /// Mirrors OpenSSH sshconnect2.c load_identity_file, including the older byte cut.
@@ -772,8 +862,7 @@ fn passphrase_prompts(path: &Path) -> Result<Vec<String>> {
     ])
 }
 
-/// The first `max` bytes of `s`, as C's `%.*s`. User and host are ASCII or
-/// cut on a boundary.
+/// The first `max` bytes of `s`, as C's `%.*s`, or less so as not to split a character.
 fn cut(s: &str, max: usize) -> &str {
     let mut end = s.len().min(max);
     while !s.is_char_boundary(end) {

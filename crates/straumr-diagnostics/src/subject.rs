@@ -130,6 +130,7 @@ impl Event {
             | Self::ServerStopping { server, .. } => Server(server),
             Self::SftpCloseRefused { session }
             | Self::SftpHostKeyAccepted { session }
+            | Self::SftpKeyExchangeWarned { session }
             | Self::SftpStarted { session }
             | Self::SftpEnded { session, .. }
             | Self::SftpProcessStopRequested { session, .. }

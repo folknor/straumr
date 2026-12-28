@@ -188,7 +188,8 @@ pub enum Length {
     #[default]
     Stat,
     /// Where the server reports the end. For files whose stated size means
-    /// nothing, such as those in `/proc`.
+    /// nothing, such as those in `/proc`. A server can refuse to open those, as
+    /// that of OpenSSH does on Linux by default from 10.7 on.
     UntilEof,
 }
 

@@ -142,6 +142,24 @@ Tests and tools, which are not in the published packages except for the first:
 Dependencies such as `rustix`, `socket2`, `tokio`, `windows-sys` and Boa have unsafe
 code of their own, which is not listed here.
 
+### Where we differ from OpenSSH
+
+Looked at on 2026-12-28, with the release of OpenSSH 10.7. All three are deliberate and stay for now. The READMEs of
+straumr-tls and straumr-sftp give the reasons. We might want to reconsider each at some point:
+
+- **X25519 on public TLS servers.** The next OpenSSH server drops ECDH below 384 bits by default, and
+  `ServerPolicy::public()` keeps X25519 as its last choice. The occasion: an attack or other evidence against curves of
+  256 bits, or knowing which groups the clients of our servers offer, if none of them needs X25519.
+  Bench: N/A
+- **Composite signatures**, ML-DSA with a classical one. OpenSSH has them, and TLS has no code points for them, so
+  `PrivateAuthentication::MlDsa` rests on ML-DSA alone. The occasion: a specification for TLS with code points, and
+  another implementation to test with.
+  Bench: NONE - there is nothing to measure before there is a specification.
+- **Automatic updates of host keys** (`UpdateHostKeys`). straumr-sftp turns them off, so a server without a host
+  certificate that retires its last recorded key is refused as changed. The occasion: users who have to record new keys by hand because servers rotate them,
+  or who are to move to host keys of a new type. It would be a choice of the caller.
+  Bench: N/A
+
 ## Only if somebody needs it
 
 - **WebSocket compression** (permessage-deflate). It saves bandwidth on JSON

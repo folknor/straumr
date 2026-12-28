@@ -105,7 +105,19 @@ fn transfers_work_up_to_the_chunk_and_window_maxima() {
 #[cfg(target_os = "linux")]
 #[test]
 fn files_without_a_meaningful_size_can_be_read() {
-    let mut sftp = connect();
+    // Newer servers open nothing there unless they are told to, and older ones do not know
+    // the option. The query ends the server once it has read its options.
+    let allowed = ["-O", "allow-procfs"];
+    let query = sftp_server()
+        .args(allowed)
+        .args(["-Q", "requests"])
+        .output()
+        .unwrap();
+    let mut server = sftp_server();
+    if query.status.success() {
+        server.args(allowed);
+    }
+    let mut sftp = Sftp::from_command(server, quick()).unwrap();
     assert_eq!(
         sftp.read(common::remote("/proc/self/status"), 1 << 20)
             .unwrap(),

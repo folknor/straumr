@@ -125,6 +125,18 @@ let client = ClientPolicy::private_with(exchange, auth);
 let server = ServerPolicy::private_with(exchange, auth);
 ```
 
+In two places these profiles differ from where OpenSSH is going:
+
+- **X25519 on servers.** OpenSSH has announced that its next server turns off
+  elliptic-curve Diffie-Hellman below 384 bits by default, over growing uncertainty about
+  classical cryptography. `ServerPolicy::public()` keeps X25519 by itself, as its last
+  choice, until there is good reason to hold it for broken: a public TLS server
+  does not know its clients. `no_256_bit_key_exchange` removes it, and leaves the
+  hybrid with ML-KEM.
+- **Composite signatures.** OpenSSH combines ML-DSA with a classical signature,
+  which holds as long as either half does. TLS has no code points for such a
+  combination, so `PrivateAuthentication::MlDsa` rests on ML-DSA alone.
+
 See [HANDSHAKE.md](HANDSHAKE.md) for the exact cipher suites, key-exchange
 groups, signature rules, STARTTLS guidance, TLS 1.2 Extended Master Secret
 handling, and record-layer limits.

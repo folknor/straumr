@@ -566,6 +566,14 @@ pub enum Event {
     SftpHostKeyAccepted {
         session: u64,
     },
+    /// `ssh` has warned that the connection has no post-quantum key exchange, so that whoever
+    /// records it may be able to read it one day.
+    ///
+    /// Without this event nothing is known: an older `ssh` does not warn, and neither does one
+    /// whose options or configuration choose the key exchange or turn the warning off.
+    SftpKeyExchangeWarned {
+        session: u64,
+    },
     /// A driver finished opening a usable session.
     SftpStarted {
         session: u64,
@@ -847,6 +855,7 @@ impl Event {
             | Self::ServerSocketCleanupFailed { .. }
             | Self::SftpCloseRefused { .. }
             | Self::SftpHostKeyAccepted { .. }
+            | Self::SftpKeyExchangeWarned { .. }
             | Self::SftpPipeFailed { .. }
             | Self::SftpUploadTemporaryRetained { .. }
             | Self::ThreadStartFailed { .. }

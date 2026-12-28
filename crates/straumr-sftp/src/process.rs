@@ -86,12 +86,17 @@ pub(crate) fn record(
     let result = result.map_err(|error| PipeFailure::new(session, PipeOp::ReadStderr, error));
     let mut state = state.lock();
     let ended = state.record_read(buf, result);
-    let new_host_key = state.login.as_mut().is_some_and(Login::take_new_host_key);
+    let (new_host_key, weak_key_exchange) = state.login.as_mut().map_or((false, false), |login| {
+        (login.take_new_host_key(), login.take_weak_key_exchange())
+    });
     #[cfg(feature = "tokio")]
     let waker = if ended { state.waker.take() } else { None };
     drop(state);
     if new_host_key {
         straumr_diagnostics::report!(straumr_diagnostics::Event::SftpHostKeyAccepted { session });
+    }
+    if weak_key_exchange {
+        straumr_diagnostics::report!(straumr_diagnostics::Event::SftpKeyExchangeWarned { session });
     }
     #[cfg(feature = "tokio")]
     if let Some(waker) = waker {

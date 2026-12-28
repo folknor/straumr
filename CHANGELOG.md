@@ -20,10 +20,25 @@ breaking: raise the requirements on all straumr crates together.
   registers for `SIGCHLD` only when it falls back to asking whether the process has ended.
 - **straumr-sftp**: A blocking session that has failed no longer asks again and again for the last words of a process that has ended,
   on any system. It is told when they are complete.
+- **straumr-sftp**: **Breaking change**: Without a configuration file too, known hosts follow the rules of `ssh` on every port. `HostKeyAlias` is no
+  longer set for ports other than 22, so host certificates for the ordinary name verify there, and from OpenSSH 10.7 on a key revoked for the bare host is refused on
+  every port. In exchange a key recorded for the bare host is accepted on a port that has none of its own, with every version of
+  `ssh`. To keep ports apart, set the option `HostKeyAlias` to `[host]:port`, which was refused for these ports.
+- **straumr-sftp**: The built-in askpass answers for the host that `ssh` asks about, also with the options `HostKeyAlias` and `HostName`
+  or an IPv6 address that is not written in its shortest form. Such a login could be refused although the password was right.
+  **Breaking change**: where the question cannot be foreseen, as with `CanonicalizeHostname` or a value in quotes, a password needs `SshConfig::askpass`, and
+  `RequiredBy::UnforeseenPrompt` says so before anything runs. Some such settings worked before.
+- **straumr-sftp**, **straumr-diagnostics**: The event `SftpKeyExchangeWarned` tells that `ssh` has warned of a connection without
+  post-quantum key exchange, as it does since 10.1.
+- **straumr-sftp**: What OpenSSH 10.7 says is understood if escaping makes it longer than 1,024 bytes. A refused login gave
+  `Error::Connect` then. `SshConfig::user` says that OpenSSH 10.6 and later refuse a backslash, so
+  that no password login as `DOMAIN\user` is possible with them, and `Length::UntilEof` that a server can refuse to open files in `/proc`.
 - **straumr-crypto**, **straumr-ws**: Memory is wiped by a fill that the compiler cannot leave out, on x86-64 and AArch64, and a
   vector or string once and not twice. Since 0.0.2 the wiping had made sending WebSocket messages of 1 MiB almost three times as slow.
 - **straumr-crypto**: Reading an RSA private key is about three times as fast, and signing with one RSA-2048 key on 8 or 16 threads
   4 to 8% faster. A private key of which two factors have a common divisor is refused with `InvalidKey`.
+- **straumr-tls**: Reading a revocation list of thousands of entries takes about a quarter less time, and reading a
+  certificate a little less. What is refused, and with which error, has not changed.
 
 - **straumr-tls**: A root that a `RootCertStore` has already is known by its bytes and not read again. That is most of the work where
   two sources share their roots, as `configured` finds them with `webpki-roots` and `native-roots`.
@@ -38,6 +53,10 @@ breaking: raise the requirements on all straumr crates together.
   TLS 1.2. A stream reads up to 16,645 bytes at a time, not 16,384, so that a full record fits. `Connection::pop_into` and `recv_into`
   still trade buffers with their caller, but each `feed` allocates one for what it is given. The connections of a `ClientConfig`
   share what they offer.
+- **straumr-tls**: A signer without a descriptor to wait for is noticed sooner. The pauses of `SignerPause` grow by an eighth each time
+  and do not double, so a signature is found late by about an eighth of the time it took, and not by up to the whole of it. With a
+  signer that takes 1 ms that is 0.04 to 0.07 ms where it was 0.8 ms. The signer is asked more often for it, nine times and not six.
+- **straumr-time**: **Breaking change**: `Backoff::new` also takes the part by which each pause is longer than the last one. 1 doubles them, as before.
 
 - **straumr-server**: Large uploads over HTTP/1.1 are read in larger pieces, by every server. A peer that sends more than 4 KiB at a time
   had them read 4 KiB at a time. Now its connection gets a buffer of up to 32 KiB.
@@ -48,6 +67,12 @@ breaking: raise the requirements on all straumr crates together.
   with the last of them. If the connection fails while more is read for it, what it was not given yet is lost.
 - **straumr-server**: Forms are searched for their boundaries many times faster. **Breaking change**: `Part::data` and `Part::data_blocking`
   lend their piece as a `&[u8]`, and copy nothing. They gave a `Vec<u8>`.
+- **straumr-server**: Pieces of an asynchronous body that are ready go out together, up to 16 KiB, over HTTP/1.1 and HTTP/2. Each was
+  sent by itself, and 64 KiB in pieces of 64 bytes took about 30 times as long. Nothing waits for a piece that is not there. Of a body of
+  known length only the last byte is held back until its source has ended.
+- **straumr-server**: Small replies over HTTP/2 take 4 to 8% less CPU. The server no longer goes through all streams of a
+  connection for each block that it sends. It keeps its input buffer until the connection has not used it for `idle_buffer_timeout`.
+- **straumr-http-core**: The head of an HTTP/2 response takes two allocations, however many fields it has.
 
 - **straumr-http**: A connection that is idle beyond `IdlePool::max_per_host` stays for a second and is not closed at once, so bursts
   of requests that come closer than that dial no more. When a connection has to make room, one of these goes first.
