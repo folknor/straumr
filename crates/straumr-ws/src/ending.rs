@@ -455,12 +455,22 @@ impl Driver {
                 // A flush is asked for only once the queue is empty.
                 self.close_out |= self.conn.state() == State::Closing;
             }
-            Err(e) => self.write_error(now, turn, e),
+            Err(e) => {
+                // Even an explicit flush of a clean queue can find transport
+                // output waiting. Keep the work alongside its write timer.
+                if turn.blocking && e.kind() == io::ErrorKind::WouldBlock {
+                    self.dirty = true;
+                }
+                self.write_error(now, turn, e);
+            }
         }
     }
 
     fn write_error(&mut self, now: Duration, turn: &mut Attempts, e: io::Error) {
         if e.kind() == io::ErrorKind::Interrupted {
+            // Retry immediately, but no bytes moved and no flush completed.
+            // Repeated interruptions must not keep restarting the write timer.
+            self.no_room(now, turn);
             return;
         }
         // Only this says that the call can be made again. A write that timed

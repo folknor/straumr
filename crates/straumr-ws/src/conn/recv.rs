@@ -20,8 +20,8 @@ struct Streaming {
     fin: bool,
     remaining: u64,
     mask: Option<[u8; 4]>,
-    /// Position of the next payload byte within the masking key (0 to 3).
-    phase: usize,
+    /// Original frame size, also used to recover the masking offset.
+    payload_len: u64,
 }
 
 /// Where the last data event's bytes are, for `detach_message`.
@@ -724,6 +724,20 @@ fn poll_inner<'r>(
     if writer.phase.state() == State::Closed {
         return Ok(Parsed::Event(Event::Closed));
     }
+    // Limits can change between polls, after the header was consumed.
+    if reader.in_message() {
+        let remaining = if let Some(frame) = reader.frame {
+            if frame.payload_len > limits.max_frame() {
+                return Err(writer.fail(WsError::FrameTooLarge));
+            }
+            frame.remaining
+        } else {
+            0
+        };
+        if (reader.message_len() as u64).saturating_add(remaining) > limits.max_message() {
+            return Err(writer.fail(WsError::MessageTooLarge));
+        }
+    }
     {
         loop {
             if let Some(mut f) = reader.frame.take() {
@@ -739,11 +753,13 @@ fn poll_inner<'r>(
                     .unwrap_or(usize::MAX)
                     .min(avail);
                 let start = reader.pos;
+                let offset = f.payload_len - f.remaining;
                 f.remaining -= n as u64;
                 let complete = f.remaining == 0 && f.fin;
                 if let Some(chunk) = reader.input.get_mut(start..start + n) {
                     if let Some(key) = f.mask {
-                        apply_mask(chunk, key, f.phase);
+                        // The key repeats every four bytes, so the low byte suffices.
+                        apply_mask(chunk, key, usize::from(offset.to_le_bytes()[0]));
                     }
                     let claim = Claim {
                         ahead: usize::try_from(f.remaining).unwrap_or(usize::MAX),
@@ -779,7 +795,6 @@ fn poll_inner<'r>(
                     }
                 }
                 reader.pos += n;
-                f.phase = (f.phase + n) % 4;
                 if f.remaining > 0 {
                     reader.frame = Some(f);
                     continue;
@@ -943,7 +958,7 @@ fn poll_inner<'r>(
                 fin: header.fin,
                 remaining: header.payload_len,
                 mask: header.mask,
-                phase: 0,
+                payload_len: header.payload_len,
             };
             // The streaming step at the top of the loop reads the payload
             // (an empty fragment completes at once there, and may end the

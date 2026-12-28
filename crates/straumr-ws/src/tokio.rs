@@ -201,9 +201,20 @@ struct Turn<'a, 'b> {
 }
 
 impl Turn<'_, '_> {
+    /// A concurrent setter can lose the clock even inside a stream or
+    /// sleep callback. Hand the core back for abort before another call.
+    fn active(&self) -> Poll<()> {
+        if self.split && self.wakers.interrupted() {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    }
+
     /// Takes one transport call from the budget. When it is spent the task goes
     /// on in another poll.
     fn spend(&mut self) -> Poll<()> {
+        ready!(self.active());
         if self.budget == 0 {
             self.again = true;
             return Poll::Pending;
@@ -275,6 +286,13 @@ struct Core<S> {
 }
 
 impl<S> Core<S> {
+    fn abort(&mut self) -> Option<Timer> {
+        self.driver.abort();
+        self.panicked = true;
+        self.wanted = [None; 2];
+        self.timer.take()
+    }
+
     fn apply_change(&mut self, wakers: &Wakers) {
         if let Some((rules, now)) = wakers.take_change() {
             self.driver.conn.set_keepalive(rules, now);
@@ -284,6 +302,9 @@ impl<S> Core<S> {
     // The clock or the transport may itself have changed the rules. Apply
     // them before a quiet read or a failed write can start or end a timer.
     fn observe(&mut self, turn: &Turn<'_, '_>) -> Duration {
+        if turn.active().is_pending() {
+            return Duration::ZERO;
+        }
         let now = self.elapsed();
         if turn.split {
             self.apply_change(turn.wakers);
@@ -322,17 +343,22 @@ impl<S> Core<S> {
             if self.timer.as_ref().is_some_and(|timer| timer.at > first) {
                 self.timer = None;
             }
-            let timer = self.timer.get_or_insert_with(|| {
+            ready!(turn.active());
+            if self.timer.is_none() {
                 // Can come before `first`.
                 let at = Deadline::at(first)
                     .wake(straumr_time::now(self.clock.as_ref()))
                     .unwrap_or(first);
-                Timer {
+                ready!(turn.active());
+                self.timer = Some(Timer {
                     at,
                     sleep: SyncWrapper::new(straumr_time::sleep_until(self.clock.as_ref(), at)),
-                }
-            });
+                });
+            }
+            ready!(turn.active());
+            let timer = self.timer.as_mut().expect("just armed");
             let pending = timer.sleep.get_mut().as_mut().poll(turn.cx).is_pending();
+            ready!(turn.active());
             let now = straumr_time::now(self.clock.as_ref());
             if pending && now < timer.at {
                 return Poll::Pending;
@@ -370,6 +396,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
         let mut attempts = Attempts::default();
         loop {
             let now = self.observe(turn);
+            ready!(turn.active());
             match step(&mut self.driver, now, &mut attempts) {
                 Ok(result) => return Poll::Ready(result),
                 Err(Request::Write) => {
@@ -418,6 +445,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                             other => result = Some(other),
                         }
                     }
+                    ready!(turn.active());
                     let result = result.unwrap_or_else(|| match stream.poll_flush(turn.cx) {
                         // Nothing is left to say to the peer, which is not there any more.
                         Poll::Pending if self.driver.handshake_done() => {
@@ -829,7 +857,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     /// # }
     /// ```
     pub fn set_keepalive(&mut self, keepalive: Keepalive) {
-        let now = Millis::from_duration(self.core.elapsed());
+        // panic: retire the transport before propagating a clock failure.
+        let now = match catch_unwind(AssertUnwindSafe(|| self.core.elapsed())) {
+            Ok(now) => Millis::from_duration(now),
+            Err(panic) => {
+                let timer = self.core.abort();
+                contain(|| self.wakers.fire());
+                discard(timer);
+                // panic: goes on in the caller, whose clock it came from.
+                resume_unwind(panic);
+            }
+        };
         self.core.driver.conn.set_keepalive(keepalive, now);
         // One that was polled and not dropped waits for what held then.
         self.wakers.fire();

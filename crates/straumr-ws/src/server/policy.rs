@@ -260,7 +260,7 @@ impl OriginPolicy {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AcceptPolicy {
     origins: OriginPolicy,
     // Opening a connection clones the policy. Share all validated lists.
@@ -272,6 +272,21 @@ pub struct AcceptPolicy {
     hosts: std::sync::Arc<[straumr_http_core::grammar::OwnedAuthority]>,
     /// Whether the endpoint is reached over TLS, when known.
     endpoint: Endpoint,
+}
+
+/// A subprotocol can carry a token, including one selected from a request.
+impl core::fmt::Debug for AcceptPolicy {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AcceptPolicy")
+            .field("origins", &self.origins)
+            .field("protocols", &self.protocols.len())
+            .field("require_protocol", &self.require_protocol)
+            .field("max_request_head", &self.max_request_head)
+            .field("settings", &self.settings)
+            .field("hosts", &self.hosts)
+            .field("endpoint", &self.endpoint)
+            .finish()
+    }
 }
 
 /// Proof that a particular opening request passed an acceptance policy.
@@ -863,6 +878,16 @@ impl AcceptPolicy {
 mod tests {
     use super::*;
     use crate::write_refusal;
+
+    #[test]
+    fn policy_and_acceptor_debug_omit_subprotocol_tokens() {
+        let policy = AcceptPolicy::new()
+            .with_required_protocols(&["private-token"])
+            .unwrap();
+        assert!(!format!("{policy:?}").contains("private-token"));
+        let acceptor = crate::Acceptor::with_policy(policy);
+        assert!(!format!("{acceptor:#?}").contains("private-token"));
+    }
 
     #[test]
     fn test_origin_allowlist_bypass_attempts_refused() {

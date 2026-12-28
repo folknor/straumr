@@ -253,6 +253,8 @@ enum Then {
     /// The same with a refusal in that read.
     LosesAndRefuses,
     BreaksInRead,
+    Overreports,
+    OverreportsAfterUpgrade,
     /// The peer was first.
     Ends,
     Opens,
@@ -326,7 +328,11 @@ impl AsyncRead for Line {
             }
             Then::BreaksInRead => return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into())),
             Then::Ends => return Poll::Ready(Ok(0)),
-            Then::Opens | Then::OpensLate => {
+            Then::Overreports => return Poll::Ready(Ok(buf.len() + 1)),
+            Then::Opens | Then::OpensLate | Then::OverreportsAfterUpgrade => {
+                if self.then == Then::OverreportsAfterUpgrade {
+                    self.then = Then::Overreports;
+                }
                 let (request, _) = ServerHandshake::from_head(&self.head).unwrap().unwrap();
                 let accepted = AcceptPolicy::new().check(&request).unwrap();
                 accepted.write_response(&mut self.reply);
@@ -358,6 +364,7 @@ impl AsyncWrite for Line {
         }
         let mut n = buf.len();
         match self.then {
+            Then::Overreports => return Poll::Ready(Ok(n + 1)),
             Then::Stalls if !self.head.is_empty() => return Poll::Pending,
             Then::Stalls => n /= 2,
             Then::BreaksAndRefuses => {
@@ -568,6 +575,7 @@ fn a_dial_that_fails_closes_only_a_stream_that_works() {
         (Then::Loses, Closing::Done, broken, &[StreamGone]),
         (Then::LosesAndRefuses, Closing::Done, refused, &[StreamGone]),
         (Then::BreaksInRead, Closing::Done, broken, &[StreamGone]),
+        (Then::Overreports, Closing::Done, broken, &[StreamGone]),
     ] {
         for on_tokio in [false, true] {
             let case = format!("{then:?} {closing:?} {on_tokio}");
@@ -584,6 +592,28 @@ fn a_dial_that_fails_closes_only_a_stream_that_works() {
             assert_eq!(*given.seen.events.lock().unwrap(), events, "{case}");
         }
     }
+}
+
+#[test]
+fn a_dialled_stream_rejects_impossible_byte_counts() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let request = ClientHandshake::template();
+    let given = given(Then::OverreportsAfterUpgrade, Closing::Done, false);
+    let invalid = |result: io::Result<usize>| {
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    };
+    let (socket, _) = blocking::dial(URL, &request, &given.dialer).unwrap();
+    let mut stream = socket.into_inner();
+    invalid(stream.read(&mut [0]));
+    invalid(stream.write(b"x"));
+
+    runtime().block_on(async {
+        let (socket, _) = ws::dial(URL, &request, &given.dialer).await.unwrap();
+        let mut stream = socket.into_inner();
+        invalid(stream.read(&mut [0]).await);
+        invalid(stream.write(b"x").await);
+    });
 }
 
 /// Another connection can try the same password once the route is gone.

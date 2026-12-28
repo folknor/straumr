@@ -262,14 +262,33 @@ impl core::fmt::Display for Refusal {
     }
 }
 
-/// Header names only: a value can be a cookie.
+/// Both names and values are peer text. Leave them to explicit access.
 impl core::fmt::Debug for Refusal {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        // budget: max_head: the names in one head
-        let names: Vec<&str> = self.headers().map(|(name, _)| name).collect();
         f.debug_struct("Refusal")
             .field("status", &self.status)
-            .field("headers", &names)
+            .field("headers", &self.headers.fields.len())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{ClientHandshake, Error, OpeningResponse};
+
+    #[test]
+    fn refusal_debug_omits_peer_field_names_and_values() {
+        let client = ClientHandshake::with_nonce([0; 16]);
+        let wire = b"HTTP/1.1 403 Forbidden\r\nx-private-name: private-value\r\n\r\n";
+        let (answer, _) = client.verify_head(wire).unwrap().unwrap();
+        let shown = format!("{answer:?}");
+        let OpeningResponse::Refused(reply) = answer else {
+            panic!("expected refusal");
+        };
+        assert_eq!(reply.header("X-Private-Name"), Some(&b"private-value"[..]));
+        for text in [shown, format!("{:#?}", Error::Refused(reply))] {
+            assert!(!text.contains("private-name"));
+            assert!(!text.contains("private-value"));
+        }
     }
 }

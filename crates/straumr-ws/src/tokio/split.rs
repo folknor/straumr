@@ -90,12 +90,43 @@ impl<S> Shared<S> {
         self.parked.try_lock().is_some()
     }
 
+    fn clock_failed(&self) {
+        let mut parked = self.parked.lock();
+        if parked.panicked {
+            return;
+        }
+        parked.panicked = true;
+        let Some(mut core) = parked.core.take() else {
+            // The poll owner publishes the abort and wakes both waiters.
+            self.wakers.interrupt();
+            return;
+        };
+        drop(parked);
+        let timer = core.abort();
+        let mut parked = self.parked.lock();
+        parked.stats = core.driver.conn.stats();
+        parked.state = core.driver.conn.state();
+        parked.core = Some(core);
+        let (recv, send) = self.wakers.signal();
+        drop(parked);
+        contain(|| wake(recv));
+        contain(|| wake(send));
+        discard(timer);
+    }
+
     fn set_keepalive(&self, rules: Keepalive) {
         if self.parked.lock().panicked {
             return;
         }
-        let now =
-            Millis::from_duration(elapsed(self.start, straumr_time::now(self.clock.as_ref())));
+        // panic: publish the failure before the setter unwinds.
+        let now = match catch_unwind(AssertUnwindSafe(|| straumr_time::now(self.clock.as_ref()))) {
+            Ok(now) => Millis::from_duration(elapsed(self.start, now)),
+            Err(panic) => {
+                self.clock_failed();
+                // panic: goes on in the caller, whose clock it came from.
+                resume_unwind(panic);
+            }
+        };
         let mut parked = self.parked.lock();
         if parked.panicked {
             return;
@@ -111,6 +142,9 @@ impl<S> Shared<S> {
     }
 
     fn reserve(&self, parked: &mut Parked<S>, message: Message) -> Result<(), Error> {
+        if parked.panicked {
+            return Err(io::Error::from(io::ErrorKind::Other).into());
+        }
         if !matches!(parked.admission, Admission::Vacant) {
             return Err(Error::Protocol(WsError::OutputFull));
         }
@@ -299,7 +333,7 @@ impl<S> Access<'_, S> {
         // panic: goes on once the peer can see the aborted connection.
         let mut caught = catch_unwind(AssertUnwindSafe(|| {
             result = run(core, &mut turn, start);
-            if core.wanted == [None, None] {
+            if core.wanted == [None, None] && !wakers.interrupted() {
                 core.timer = None;
             }
         }));
@@ -314,6 +348,7 @@ impl<S> Access<'_, S> {
             drop(parked);
             let mut admission = Admission::Vacant;
             if caught.is_ok()
+                && !wakers.interrupted()
                 && let Deferred::Waiting(message) = &*item
             {
                 // panic: a deferred send has the same fate as a direct one.
@@ -335,20 +370,15 @@ impl<S> Access<'_, S> {
         }
 
         let mut timer = None;
-        if caught.is_err() {
-            // Keep the clock out of use even while the aborted core is
-            // checked out. Hold the reservation until abort is published.
+        if caught.is_err() || wakers.interrupted() {
+            turn.again = true;
+            turn.tell_other = true;
+            // Stop setters and new reservations while the core is out.
             if let Some(place) = &mut parked {
                 place.panicked = true;
-                if matches!(place.admission, Admission::Vacant) {
-                    place.admission = Admission::Encoding;
-                }
             }
             drop(parked);
-            core.driver.abort();
-            core.panicked = true;
-            core.wanted = [None; 2];
-            timer = core.timer.take();
+            timer = core.abort();
             parked = shared.map(|s| s.parked.lock());
             if let Some(place) = &mut parked
                 && matches!(place.admission, Admission::Encoding)
@@ -369,18 +399,16 @@ impl<S> Access<'_, S> {
         if let Some(place) = &mut parked {
             place.core = owned.take();
         }
-        let (own, other) = wakers.finish(
-            side,
-            caught.is_err() || turn.again || result.is_ready(),
-            caught.is_err() || turn.tell_other,
-        );
+        let (own, other) = wakers.finish(side, turn.again || result.is_ready(), turn.tell_other);
         drop(parked);
+        if timer.is_some() {
+            discard(timer);
+        }
         if let Err(panic) = caught {
             contain(|| reports.finish());
             contain(|| wake(other));
             discard(own);
             discard(replaced);
-            discard(timer);
             discard(result);
             // panic: goes on.
             resume_unwind(panic);
@@ -450,19 +478,55 @@ mod tests {
         }
     }
 
+    struct Brittle(AtomicBool);
+    // own clock: the time is Tokio's, and nobody may sleep on it.
+    impl Clock for Brittle {
+        fn now(&self) -> Instant {
+            assert!(!self.0.load(Ordering::Relaxed), "clock retired");
+            ::tokio::time::Instant::now().into_std()
+        }
+        fn sleep_until(&self, _: Instant) -> Sleep {
+            unreachable!()
+        }
+    }
+
     #[tokio::test]
-    async fn a_panic_during_deferred_admission_releases_the_slot_and_retires_the_clock() {
-        struct Brittle(AtomicBool);
-        // own clock: the time is Tokio's, and nobody may sleep on it.
-        impl Clock for Brittle {
-            fn now(&self) -> Instant {
-                assert!(!self.0.load(Ordering::Relaxed), "clock retired");
-                ::tokio::time::Instant::now().into_std()
-            }
-            fn sleep_until(&self, _: Instant) -> Sleep {
-                unreachable!()
+    async fn a_setter_panic_interrupts_a_checked_out_receiver() {
+        struct Woken(AtomicBool);
+        impl Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
             }
         }
+
+        let clock = Arc::new(Brittle(AtomicBool::new(false)));
+        let (stream, _peer) = ::tokio::io::duplex(64);
+        let (mut recv, mut send) = WebSocket::from_upgraded_with_clock(
+            stream,
+            &[],
+            Connection::server(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        )
+        .split();
+        let woken = Arc::new(Woken(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&woken));
+        let mut cx = Context::from_waker(&waker);
+        let result = recv.access().receive(&mut cx, |core, turn| {
+            clock.0.store(true, Ordering::Relaxed);
+            let panic = catch_unwind(AssertUnwindSafe(|| send.set_keepalive(Keepalive::new())))
+                .unwrap_err();
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&"clock retired"));
+            core.poll_recv(turn)
+        });
+        assert!(result.is_pending());
+        assert!(woken.0.load(Ordering::Relaxed));
+        assert_eq!(recv.state(), State::Closed);
+        assert!(matches!(recv.recv().await, Some(Err(Error::Io(_)))));
+        assert!(matches!(send.flush().await, Err(Error::Io(_))));
+    }
+
+    #[tokio::test]
+    async fn a_panic_during_deferred_admission_releases_the_slot_and_retires_the_clock() {
         let clock = Arc::new(Brittle(AtomicBool::new(false)));
         let (stream, _peer) = ::tokio::io::duplex(64);
         let (recv, mut send) = WebSocket::from_upgraded_with_clock(

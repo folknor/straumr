@@ -529,20 +529,30 @@ impl std::task::Wake for Slot {
     fn wake_by_ref(self: &Arc<Self>) {
         let task = self.0.lock().take();
         if let Some(task) = task {
-            straumr_base::nothing_locked();
-            task.wake();
+            // The executor can run other I/O inline. Neither its report of a lost
+            // write nor its panic belongs to the stream that woke this dial.
+            straumr_time::apart(|| straumr_base::panics::wake(task));
         }
+    }
+}
+
+/// Reject impossible counts before recording a successful poll or advancing
+/// a caller's buffer. The connector supplies the stream in all three adapters.
+fn checked_count(result: Poll<io::Result<usize>>, offered: usize) -> Poll<io::Result<usize>> {
+    match result {
+        Poll::Ready(Ok(n)) if n > offered => Poll::Ready(Err(io::ErrorKind::InvalidData.into())),
+        other => other,
     }
 }
 
 impl OpeningIo for DialIo {
     fn poll_read(&mut self, cx: &mut Context<'_>, chunk: &mut [u8]) -> Poll<io::Result<usize>> {
-        self.call(|io| io.poll_read(cx, chunk))
+        self.call(|io| checked_count(io.poll_read(cx, chunk), chunk.len()))
     }
 
     fn poll_write(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
         self.request_unflushed = true;
-        self.call(|io| io.poll_write(cx, bytes))
+        self.call(|io| checked_count(io.poll_write(cx, bytes), bytes.len()))
     }
 
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

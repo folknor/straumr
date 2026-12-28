@@ -256,8 +256,12 @@ impl Connection {
         let now = ClockMillis::new(clock.now);
         clock.last_rx = Some(now);
         clock.ping_sent = false;
+        // The new baseline already accounts for bytes fed since the last tick.
+        self.reader.arrived = false;
         clock.message_timer.restart(now);
         clock.partial_timer.restart(now);
+        // Poll may have begun a new unit since the last timer observation.
+        self.start_progress(now);
     }
 
     /// Ends the connection with [`WsError::WriteTimeout`] once the transport has taken
@@ -509,6 +513,10 @@ impl Connection {
     /// may have had no room to send the rest.
     pub(crate) fn before_read(&mut self, elapsed: Duration) {
         let at = ClockMillis::new(Millis::from_duration(elapsed).max(self.clock.now));
+        self.start_progress(at);
+    }
+
+    fn start_progress(&mut self, at: ClockMillis) {
         let reader = &self.reader;
         if reader.in_message() {
             self.clock.message_timer.start(reader.messages_in, at);

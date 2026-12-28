@@ -83,6 +83,37 @@ fn test_dial_types_are_send_and_sync() {
     send(&Dialer::new().open("", &ClientHandshake::template()));
 }
 
+#[cfg(feature = "tokio")]
+#[test]
+fn a_dial_wake_keeps_other_io_and_panics_out_of_the_read() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Task(AtomicUsize);
+    impl std::task::Wake for Task {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            straumr_time::say_loss(|| io::ErrorKind::BrokenPipe.into());
+            panic!("executor failed");
+        }
+    }
+
+    let task = Arc::new(Task(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&task));
+    let relay = Relay::default();
+    let mut work = std::pin::pin!(poll_fn(|cx| {
+        cx.waker().wake_by_ref();
+        Poll::<()>::Pending
+    }));
+    for count in 1..=2 {
+        let (result, loss) = straumr_time::read_until_loss(|| {
+            relay.poll(&Context::from_waker(&waker), work.as_mut())
+        });
+        assert!(result.is_pending());
+        assert!(loss.is_none());
+        assert_eq!(task.0.load(Ordering::Relaxed), count);
+    }
+}
+
 /// A stream that fails with this in whatever is asked of it.
 struct Fails(io::ErrorKind);
 impl Fails {

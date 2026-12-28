@@ -300,7 +300,8 @@ impl Connection {
         Self::try_client_with_entropy(Arc::new(OsRng))
     }
 
-    /// Replaces the limits.
+    /// Replaces the limits. The next poll checks the new incoming budgets
+    /// against any frame and message still in progress.
     ///
     /// # Examples
     ///

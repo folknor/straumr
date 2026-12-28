@@ -15,7 +15,7 @@ all-features = true
 
 [features]
 default = ["public-suffix"]
-public-suffix = ["straumr-http?/public-suffix"]
+public-suffix = ["straumr-tls?/public-suffix", "straumr-http?/public-suffix"]
 # The async driver. It needs tokio for its traits, its timer, and to ask
 # whether a task has used its share of a turn.
 tokio = ["dep:tokio", "dep:futures-core", "dep:futures-sink", "dep:sync_wrapper", "straumr-time/tokio", "straumr-http?/tokio"]

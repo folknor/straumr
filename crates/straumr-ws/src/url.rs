@@ -124,7 +124,9 @@ impl WsUrl {
     /// # Errors
     ///
     /// [`UrlError::InvalidScheme`] for a scheme other than `ws` and `wss`,
-    /// [`UrlError::MalformedScheme`] for what is no scheme at all, and
+    /// [`UrlError::MalformedScheme`] for a malformed scheme before `://`,
+    /// [`UrlError::MissingSeparator`] if the first colon is absent or
+    /// lacks the two following slashes, and
     /// a field-specific error for other malformed URLs. With `dial`, parsing
     /// also builds the HTTP connector origin and returns [`UrlError::Connector`]
     /// if the HTTP URL parser rejects a name such as `xn--a`.
@@ -144,7 +146,8 @@ impl WsUrl {
     /// assert_eq!(WsUrl::parse("http://a/"), Err(UrlError::InvalidScheme));
     /// ```
     pub fn parse(url: &str) -> Result<Self, UrlError> {
-        let (name, rest) = url.split_once("://").ok_or(UrlError::MissingSeparator)?;
+        let (name, rest) = url.split_once(':').ok_or(UrlError::MissingSeparator)?;
+        let rest = rest.strip_prefix("//").ok_or(UrlError::MissingSeparator)?;
         let scheme = if name.eq_ignore_ascii_case("wss") {
             Scheme::Wss
         } else if name.eq_ignore_ascii_case("ws") {
@@ -362,6 +365,16 @@ mod tests {
             );
             assert!(!format!("{url:#?}").contains("s3cret"));
         }
+    }
+
+    #[test]
+    fn nested_url_does_not_supply_the_scheme_separator() {
+        assert_eq!(
+            WsUrl::parse("wss:/chat?next=https://a.example"),
+            Err(UrlError::MissingSeparator)
+        );
+        let url = WsUrl::parse("wss://chat.example/?next=https://a.example").unwrap();
+        assert_eq!(url.target(), "/?next=https://a.example");
     }
 
     #[test]

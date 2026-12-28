@@ -23,6 +23,30 @@ fn masked(opcode: u8, fin: bool, payload: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn keepalive_change_accounts_for_input_since_the_last_tick() {
+    let mut conn = Connection::server();
+    conn.feed_all(&masked(1, true, b"ready"));
+    assert!(matches!(conn.poll(), Ok(Event::Text("ready"))));
+    let rules = Keepalive::new().with_idle_timeout(Duration::from_millis(10));
+    conn.set_keepalive(rules, Millis(30));
+    assert_eq!(conn.next_deadline(), Some(Millis(40)));
+    assert_eq!(conn.on_time(Millis(40)), Err(WsError::IdleTimeout));
+}
+
+#[test]
+fn keepalive_change_starts_progress_before_the_first_tick() {
+    let rules = Keepalive::new().with_message_timeout(Duration::from_millis(10));
+    for wire in [masked(2, false, b"part"), vec![0x89]] {
+        let mut conn = Connection::server();
+        conn.feed_all(&wire);
+        assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
+        conn.set_keepalive(rules, Millis(30));
+        assert_eq!(conn.next_deadline(), Some(Millis(40)));
+        assert_eq!(conn.on_time(Millis(40)), Err(WsError::MessageTimeout));
+    }
+}
+
+#[test]
 fn test_ending_starts_once_and_rounds_up() {
     let mut conn = Connection::server()
         .with_keepalive(Keepalive::new().with_close_timeout(Duration::from_millis(100)));
@@ -119,6 +143,41 @@ fn test_write_failure_deadline_while_parsing_buffered_input() {
             ..
         }
     ));
+}
+
+#[test]
+fn replacing_limits_rechecks_the_entire_streaming_frame() {
+    let frame = masked(2, true, &[7; 200]);
+    for (limits, error) in [
+        (
+            Limits::new().try_with_max_frame(150).unwrap(),
+            WsError::FrameTooLarge,
+        ),
+        (
+            Limits::new()
+                .try_with_max_frame(200)
+                .unwrap()
+                .with_max_message(150),
+            WsError::MessageTooLarge,
+        ),
+    ] {
+        let mut conn = Connection::server();
+        conn.feed_all(&frame[..frame.len() - 100]);
+        assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
+        let mut conn = conn.with_limits(limits);
+        assert_eq!(conn.poll().unwrap_err(), error);
+        assert_eq!(conn.output(), [0x88, 2, 0x03, 0xf1]);
+        assert!(matches!(conn.poll(), Ok(Event::Closed)));
+    }
+}
+
+#[test]
+fn replacing_limits_counts_fragments_and_pending_utf8() {
+    let mut conn = Connection::server();
+    conn.feed_all(&masked(1, false, b"a\xe2\x82"));
+    assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
+    let mut conn = conn.with_limits(Limits::new().with_max_message(2));
+    assert_eq!(conn.poll().unwrap_err(), WsError::MessageTooLarge);
 }
 
 #[test]

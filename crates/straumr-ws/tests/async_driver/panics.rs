@@ -319,3 +319,38 @@ fn test_async_a_sleep_that_panics_as_it_goes_wakes_the_other_half() {
     assert_eq!(woken.0.load(Ordering::SeqCst), 1);
     assert_io(pin!(send.flush()).poll(&mut cx));
 }
+
+#[test]
+fn keepalive_clock_panic_retires_the_socket_and_wakes_the_receiver() {
+    for split in [false, true] {
+        let stream = Eager::default();
+        let clock = Brittle::new(true);
+        let conn = Connection::server()
+            .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(2)));
+        let (mut recv, mut send) = clock.split(&stream, conn);
+        let count = Arc::new(Count(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&count));
+        let mut cx = Context::from_waker(&waker);
+        let mut ws = if split {
+            assert!(pin!(recv.recv()).poll(&mut cx).is_pending());
+            clock.broken.store(true, Ordering::SeqCst);
+            let panic = catch_unwind(AssertUnwindSafe(|| send.set_keepalive(Keepalive::new())))
+                .unwrap_err();
+            assert_eq!(panic.downcast_ref(), Some(&"the clock"));
+            assert_eq!(send.state(), straumr_ws::State::Closed);
+            recv.reunite(send).unwrap()
+        } else {
+            let mut ws = recv.reunite(send).unwrap();
+            assert!(pin!(ws.recv()).poll(&mut cx).is_pending());
+            clock.broken.store(true, Ordering::SeqCst);
+            let panic =
+                catch_unwind(AssertUnwindSafe(|| ws.set_keepalive(Keepalive::new()))).unwrap_err();
+            assert_eq!(panic.downcast_ref(), Some(&"the clock"));
+            ws
+        };
+        assert_eq!(count.0.load(Ordering::SeqCst), 1);
+        ws.set_keepalive(Keepalive::new());
+        assert_io(pin!(ws.recv()).poll(&mut cx).map(Option::unwrap));
+        assert_io(pin!(ws.flush()).poll(&mut cx));
+    }
+}

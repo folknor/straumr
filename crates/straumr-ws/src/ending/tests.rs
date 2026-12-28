@@ -1055,6 +1055,61 @@ fn at_the_deadline_the_goodbye_has_one_attempt() {
 
 const WRITE_TIME: Duration = Duration::from_secs(2);
 
+#[test]
+fn a_read_resumes_a_blocked_explicit_flush_with_an_empty_queue() {
+    let mut d = Driver::new(Connection::server().with_write_timeout(WRITE_TIME), &[]);
+    let t = &mut Attempts::explicit_flush();
+    assert!(matches!(d.drain(NOW, t), Err(Request::Flush)));
+    blocked(&mut d, NOW, t, true, false);
+    assert!(d.drain(NOW, t).unwrap().unwrap_err().is_timeout());
+
+    let t = &mut Attempts::blocking();
+    assert!(matches!(
+        receive(&mut d, WRITE_TIME, t),
+        Err(Request::Flush)
+    ));
+    d.flushed(WRITE_TIME, t, Ok(()));
+    assert!(matches!(
+        receive(&mut d, WRITE_TIME, t),
+        Err(Request::Read { .. })
+    ));
+    assert_eq!(d.limit(WRITE_TIME, t, false), None);
+}
+
+#[test]
+fn interrupted_writes_and_flushes_keep_the_write_deadline() {
+    for blocking in [true, false] {
+        for flush in [false, true] {
+            let mut d = Driver::new(Connection::server().with_write_timeout(WRITE_TIME), &[]);
+            d.conn.send_text("data").unwrap();
+            let mut t = Attempts {
+                blocking,
+                ..Attempts::default()
+            };
+            if flush {
+                let n = d.conn.output().len();
+                d.wrote(NOW, &mut t, Ok(n));
+            }
+            for now in [NOW, WRITE_TIME / 2, WRITE_TIME] {
+                let request = d.drain(now, &mut t).unwrap_err();
+                t.begun = now;
+                let e = io::ErrorKind::Interrupted.into();
+                if flush {
+                    assert!(matches!(request, Request::Flush));
+                    d.flushed(now, &mut t, Err(e));
+                } else {
+                    assert!(matches!(request, Request::Write));
+                    d.wrote(now, &mut t, Err(e));
+                }
+            }
+            assert!(matches!(
+                d.drain(WRITE_TIME, &mut t),
+                Ok(Err(Error::Protocol(WsError::WriteTimeout)))
+            ));
+        }
+    }
+}
+
 /// An attempt begun at `now` finds no room, by the time of a timer if `cut`.
 fn blocked(d: &mut Driver, now: Duration, t: &mut Attempts, flush: bool, cut: bool) {
     (t.begun, t.cut) = (now, cut);

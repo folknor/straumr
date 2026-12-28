@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(super) struct Wakers {
     slots: SlotsLock<Slots>,
     changed: AtomicBool,
+    /// A setter lost the clock while a poll had the core checked out.
+    interrupted: AtomicBool,
 }
 
 #[derive(Default)]
@@ -56,6 +58,14 @@ impl Wakers {
         slots.slot(side).replace(mine)
     }
 
+    pub(super) fn interrupt(&self) {
+        self.interrupted.store(true, Ordering::Release);
+    }
+
+    pub(super) fn interrupted(&self) -> bool {
+        self.interrupted.load(Ordering::Acquire)
+    }
+
     pub(super) fn change(&self, rules: Keepalive, now: Millis) {
         let mut slots = self.lock();
         // budget: fixed: at most one pending change, only on contention
@@ -83,6 +93,9 @@ impl Wakers {
     ) -> (Option<Waker>, Option<Waker>) {
         let mut slots = self.lock();
         slots.polling = false;
+        if self.interrupted() {
+            self.interrupted.store(false, Ordering::Relaxed);
+        }
         let both = core::mem::take(&mut slots.fired) | core::mem::take(&mut slots.rearm);
         let other = other | core::mem::take(&mut slots.contended);
         let mine = (own || both).then(|| slots.slot(side).take()).flatten();
