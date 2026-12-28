@@ -8,7 +8,7 @@ fn a_connection_that_has_ended_waits_for_room_and_tries_again_if_interrupted() {
     let since = Instant::now();
     let mut conn = conn(&app, Config::default(), &info, &threads, since);
     // It has read something that it will not look at any more.
-    conn.input = vec![0];
+    conn.input = vec![0].into();
     conn.finish(Ok(()));
     let full = &mut Stuck(crate::web::drive::memory_link(), false);
     assert!(matches!(conn.turn(full, &mut cx), Turn::Wait(_)));
@@ -33,7 +33,7 @@ fn h2_farewell_deadline_survives_a_blocked_control_frame() {
     let mut cx = Context::from_waker(Waker::noop());
     let mut link = crate::web::drive::memory_link();
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
-    conn.input = client.output().to_vec();
+    conn.input = client.output().to_vec().into();
     digest(&mut conn, &mut link);
     conn.drain();
     conn.write(&mut link, &mut cx).unwrap();
@@ -43,7 +43,7 @@ fn h2_farewell_deadline_survives_a_blocked_control_frame() {
     // The client sends a PING of its own. Its ACK cannot be written.
     client.consume_output(usize::MAX);
     assert_eq!(client.ping(), Probe::Queued);
-    conn.input = client.output().to_vec();
+    conn.input = client.output().to_vec().into();
     let mut stuck = Stuck(link, false);
     assert!(conn.poll(&mut stuck, &mut cx, Conn::turn).is_pending());
     assert!(!conn.engine.output().is_empty());
@@ -163,7 +163,7 @@ fn h2_the_end_of_reset_credit_needs_confirmation() {
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
     let stream = client.send_request(&parts(Method::GET), true).unwrap();
     client.reset(stream, ErrorCode::CANCEL);
-    conn.input = client.output().to_vec();
+    conn.input = client.output().to_vec().into();
     client.consume_output(usize::MAX);
     let waits = conn.poll(&mut link, &mut cx, Conn::turn);
     assert!(waits.is_pending() && conn.last.is_none());
@@ -172,7 +172,7 @@ fn h2_the_end_of_reset_credit_needs_confirmation() {
     assert_eq!(goaway.code, ErrorCode::NO_ERROR);
     assert_eq!(goaway.last_stream, stream);
     // The ACK is in there.
-    conn.input = client.output().to_vec();
+    conn.input = client.output().to_vec().into();
     let over = conn.poll(&mut link, &mut cx, Conn::turn);
     assert!(matches!(over, Poll::Ready(Over { result: Ok(()), .. })));
 }
@@ -186,9 +186,9 @@ fn h2_what_follows_a_failure_that_was_told_is_excused() {
     let mut link = Quiet(crate::web::drive::memory_link(), Vec::new());
     let mut cx = Context::from_waker(Waker::noop());
     let client = ClientConn::new(crate::h2::conn::Config::default());
-    conn.input = client.output().to_vec();
+    conn.input = client.output().to_vec().into();
     // DATA on stream zero.
-    conn.input.extend([0, 0, 1, 0, 0, 0, 0, 0, 0, 9]);
+    conn.input.extend(&[0, 0, 1, 0, 0, 0, 0, 0, 0, 9]);
     let over = loop {
         match conn.turn(&mut link, &mut cx) {
             Turn::Again => {}
@@ -211,7 +211,7 @@ fn h2_a_stop_after_eof_sends_the_reply_without_a_probe() {
     let mut conn = conn(&app, Config::default(), &info, &threads, Instant::now());
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
     let stream = client.send_request(&parts(Method::GET), true).unwrap();
-    conn.input = client.output().to_vec();
+    conn.input = client.output().to_vec().into();
     client.consume_output(usize::MAX);
     digest(&mut conn, &mut crate::web::drive::memory_link());
     conn.end_of_input();

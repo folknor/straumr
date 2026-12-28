@@ -10,7 +10,8 @@ use std::{
 use crate::tuning::web::EMPTY_PIECES;
 
 /// Reads the pieces one after the other, and asks for the next only once it has
-/// given out the one before.
+/// given out the one before. Whoever sends them joins those that are ready, see
+/// [`Blocks`](super::blocks::Blocks), and has room for them.
 pub(super) struct Chunks<S, B> {
     /// Gone once it has ended, failed or panicked.
     stream: Option<Pin<Box<S>>>,

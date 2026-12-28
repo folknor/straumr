@@ -37,7 +37,7 @@ use std::{
     num::NonZeroUsize,
     time::{Duration, Instant},
 };
-use straumr_time::Sleeper;
+use straumr_time::{Clock, Sleeper};
 
 /// What a client that leaves before it has its answer takes along.
 ///
@@ -100,6 +100,9 @@ pub struct Config {
     /// Time to retain buffers while idle, measured from the end of the last
     /// exchange. Empty lines and a lone CR leave this deadline unchanged.
     /// The blocking [`serve_connection`] releases buffers before waiting.
+    ///
+    /// On HTTP/2 the buffer that input is read into goes as well while requests are open, if
+    /// the connection has not used it for this long. That can take twice the time.
     pub idle_buffer_timeout: Duration,
     /// Release each response buffer above this capacity. When the input
     /// buffer exceeds it, release its storage and field index too, keeping
@@ -173,6 +176,10 @@ pub(crate) trait Runs {
     /// application's, its silence included, and not the connection's.
     async fn source(&mut self, r: &mut Reader, b: &mut [u8]) -> Result<usize, Failed> {
         r.read(b).await.map_err(Failed::application)
+    }
+    /// The terms of [`source`](Self::source), and the clock they go by. None if it has none.
+    fn patience(&self) -> Option<(Patience, Arc<dyn Clock>)> {
+        None
     }
     /// Whether the driver may block, so that producers can write through it.
     fn inline(&self) -> Option<Self::Inline> {
@@ -432,6 +439,10 @@ impl<S: Stream> Socket<S> {
     }
 }
 impl<S> Socket<S> {
+    /// See [`Runs::patience`].
+    pub(super) fn terms(&self) -> (Patience, Arc<dyn Clock>) {
+        (self.patience, Arc::clone(self.io.clock()))
+    }
     /// Read from an asynchronous source on this thread, for as long as it may
     /// be silent and the connection has time. `arrived` reads the stream without
     /// a wait worth mentioning, for a look at the peer.
@@ -645,6 +656,9 @@ impl<S: Stream> Runs for &mut Socket<S> {
     type Inline = Infallible;
     async fn source(&mut self, r: &mut Reader, b: &mut [u8]) -> Result<usize, Failed> {
         self.pull(r, b, glance)
+    }
+    fn patience(&self) -> Option<(Patience, Arc<dyn Clock>)> {
+        Some(self.terms())
     }
     fn alive(&self) -> Result<(), Cancelled> {
         self.io.remaining().map(drop)
@@ -1276,7 +1290,7 @@ async fn commit<W: Wire>(
     stage: &mut Stage<W::Inline>,
     out: &mut Vec<u8>,
 ) -> Result<BodyPlan, Unsent> {
-    let prepared = prepare(c, &reply.response).map_err(Unsent::Refused)?;
+    let mut prepared = prepare(c, &reply.response).map_err(Unsent::Refused)?;
     // A response without content never runs its producer and needs no worker.
     if prepared.streams() {
         let ReplyBody::Stream(body) = &mut reply.body else {
@@ -1286,8 +1300,6 @@ async fn commit<W: Wire>(
         };
         furnish(w, site.whose, body, &reply.response, stage).await?;
     }
-    // Nothing has touched the engine since.
-    let mut prepared = prepare(c, &reply.response).map_err(Unsent::Refused)?;
     out.clear();
     let date = site.cfg.transport.clocks.date();
     // The source may have taken its time, and the head must not promise what
@@ -1487,7 +1499,8 @@ async fn answer<W: Wire>(
                 Started::Read(source) => {
                     let buf = &mut bufs.block;
                     buf.resize(BLOCK, 0);
-                    let mut blocks = Blocks::new(source, &reply.response);
+                    // Those of a chunked body have none to wait for with the last block.
+                    let mut blocks = Blocks::new(source, &reply.response, false);
                     loop {
                         let (n, last) = match blocks.next(w, buf).await? {
                             Block::More(n) => (n.get(), false),

@@ -26,6 +26,7 @@ use std::{
 };
 use straumr_base::panics::discard;
 use straumr_http_core::{UsageError, h2::conn::ResponseHead};
+use straumr_time::Clock;
 
 /// `A` is however the app is held where this runs.
 pub(super) struct Job<A> {
@@ -155,6 +156,10 @@ impl Runs for Page<'_> {
         })
         .await
     }
+    fn patience(&self) -> Option<(Patience, Arc<dyn Clock>)> {
+        let clock = self.cfg.transport.clocks.clock();
+        Some((Patience::of(self.cfg), Arc::clone(clock)))
+    }
     fn alive(&self) -> Result<(), Cancelled> {
         if self.mail.is_over() {
             return Err(gone());
@@ -227,7 +232,7 @@ async fn answer(
         ..Part::default()
     })
     .await?;
-    let mut blocks = Blocks::new(source, &reply.response);
+    let mut blocks = Blocks::new(source, &reply.response, trailers.is_some());
     loop {
         let mut block = page.mail.buffer();
         block.resize(BLOCK, 0);
@@ -429,12 +434,12 @@ mod tests {
     }
 
     #[test]
-    fn chunks_wait_for_the_previous_piece_to_pass_flow_control() {
+    fn chunks_wait_for_the_previous_block_to_pass_flow_control() {
         let polls = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&polls);
         let pieces = futures_lite::stream::poll_fn(move |_| {
             let n = count.fetch_add(1, Ordering::Relaxed);
-            Poll::Ready((n == 0).then_some(Ok(b"first")))
+            Poll::Ready((n == 0).then(|| Ok(vec![1; BLOCK])))
         });
         let mut reply = Reply::chunks(Response::new(FinalStatus::OK), None, pieces)
             .trailers(async { Ok(Trailers::new().field("grpc-status", "0")) });
@@ -461,7 +466,7 @@ mod tests {
         assert!(send.as_mut().poll(&mut cx).is_pending());
         assert!(mail.collect().unwrap().head.is_some());
         assert!(send.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(mail.collect().unwrap().block, b"first");
+        assert_eq!(mail.collect().unwrap().block, [1; BLOCK]);
         // The connection has the block but the stream window is shut.
         assert!(send.as_mut().poll(&mut cx).is_pending());
         assert_eq!(polls.load(Ordering::Relaxed), 1);
@@ -473,6 +478,50 @@ mod tests {
             mail.collect().unwrap().end,
             Some(End::Whole(Some(_)))
         ));
+    }
+
+    /// Whatever was found behind pieces that were joined waits until they are out.
+    #[test]
+    fn what_ends_a_joined_block_waits_for_flow_control() {
+        for fails in [false, true] {
+            let asked = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&asked);
+            let end = fails.then(|| Err(io::ErrorKind::InvalidData.into()));
+            let pieces = [Ok(&b"ab"[..]), Ok(b"cd")].into_iter().chain(end);
+            let pieces = futures_lite::stream::iter(pieces);
+            let mut reply =
+                Reply::chunks(Response::new(FinalStatus::OK), None, pieces).trailers(async move {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    Ok(Trailers::new().field("grpc-status", "0"))
+                });
+            let clock = crate::clock::system();
+            let state = UploadState::duplex(BodyFraming::None, Deadline::NEVER, &clock);
+            let pace = std::time::Duration::MAX;
+            let mail = Mail::new(1, Arc::default(), Arc::new(state), clock, pace);
+            let mut page = Page {
+                mail: &mail,
+                cfg: &Config::default(),
+            };
+            let (app, whose) = (App::default(), Whose::default());
+            let mut stage = Stage::default();
+            let method = Method::GET;
+            let send = answer(&mut page, &app, &whose, &method, &mut reply, &mut stage);
+            let mut send = std::pin::pin!(send);
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(send.as_mut().poll(&mut cx).is_pending());
+            assert!(mail.collect().unwrap().head.is_some());
+            assert!(send.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(mail.collect().unwrap().block, b"abcd");
+            // The connection has the block but the stream window is shut.
+            assert!(send.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(asked.load(Ordering::Relaxed), 0);
+            assert!(mail.collect().is_none());
+            let Poll::Ready(done) = send.as_mut().poll(&mut cx) else {
+                panic!("nothing else is waited for");
+            };
+            assert_eq!(done.is_err(), fails);
+            assert_eq!(asked.load(Ordering::Relaxed), usize::from(!fails));
+        }
     }
 
     #[test]

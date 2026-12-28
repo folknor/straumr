@@ -11,6 +11,7 @@ use super::fields::{self, ResponseFraming};
 use super::{RequestMarks, RequestParts, Scheme, SendError, StatusField};
 use crate::h2::hpack::{Encoder, HeaderField};
 use crate::{
+    headers::LowercaseFields,
     method::Kind,
     status::{must_be_empty, response_kind},
 };
@@ -18,14 +19,52 @@ use crate::{
 /// A field section the peer may be sent.
 ///
 /// The regular fields are read twice, to check them and to encode them. They
-/// are a borrowed slice of plain bytes, so both readings see the same
+/// are borrowed plain bytes, so both readings see the same
 /// fields; an iterator could yield others the second time.
 pub(super) struct Section<'a> {
     pseudo: Pseudo<'a>,
-    fields: &'a [HeaderField<'a>],
+    fields: Fields<'a>,
     /// Where a name with uppercase in it is lowercased, one at a time.
     name: Vec<u8>,
     end_stream: bool,
+}
+
+/// Regular fields, in order.
+#[derive(Clone, Copy)]
+pub(super) enum Fields<'a> {
+    /// With names in any case.
+    Any(&'a [HeaderField<'a>]),
+    Lowercase(&'a LowercaseFields),
+}
+
+impl<'a> From<&'a [HeaderField<'a>]> for Fields<'a> {
+    fn from(fields: &'a [HeaderField<'a>]) -> Self {
+        Self::Any(fields)
+    }
+}
+
+impl<'a> From<&'a LowercaseFields> for Fields<'a> {
+    fn from(fields: &'a LowercaseFields) -> Self {
+        Self::Lowercase(fields)
+    }
+}
+
+impl Fields<'_> {
+    /// Gives `to` each of them with its name in lowercase, for which `name` has room.
+    fn each<E>(
+        self,
+        name: &mut Vec<u8>,
+        mut to: impl FnMut(HeaderField<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        match self {
+            Self::Any(fields) => fields
+                .iter()
+                .try_for_each(|&field| to(lowered(field, name))),
+            Self::Lowercase(fields) => fields
+                .iter()
+                .try_for_each(|(name, value)| to(HeaderField::new(name.as_bytes(), value))),
+        }
+    }
 }
 
 enum Pseudo<'a> {
@@ -66,7 +105,7 @@ impl<'a> Section<'a> {
                 target,
                 marks: request.marks,
             },
-            fields: request.fields,
+            fields: request.fields.into(),
             name: Vec::new(),
             end_stream,
         };
@@ -105,7 +144,7 @@ impl<'a> Section<'a> {
     pub(super) fn response(
         method: Kind,
         field: StatusField,
-        fields: &'a [HeaderField<'a>],
+        fields: impl Into<Fields<'a>>,
         end_stream: bool,
     ) -> Result<(Self, ResponseFraming), SendError> {
         let StatusField { status, sensitive } = field;
@@ -121,7 +160,7 @@ impl<'a> Section<'a> {
                 [digit(code / 100), digit(code / 10), digit(code)],
                 sensitive,
             ),
-            fields,
+            fields: fields.into(),
             name: Vec::new(),
             end_stream,
         };
@@ -152,7 +191,7 @@ impl<'a> Section<'a> {
     pub(super) fn trailers(fields: &'a [HeaderField<'a>]) -> Result<Self, SendError> {
         let mut section = Self {
             pseudo: Pseudo::Trailers,
-            fields,
+            fields: fields.into(),
             name: Vec::new(),
             end_stream: true,
         };
@@ -168,14 +207,15 @@ impl<'a> Section<'a> {
         mut rule: impl FnMut(&HeaderField<'_>) -> Result<(), Malformed>,
     ) -> Result<Option<u64>, SendError> {
         let mut length = None;
-        for &field in self.fields {
-            let field = lowered(field, &mut self.name);
-            rule(&field).map_err(SendError::Field)?;
+        let checked = self.fields.each(&mut self.name, |field| {
+            rule(&field)?;
             if field.name == b"content-length" {
                 crate::grammar::add_content_length(&mut length, field.value)
-                    .map_err(|_| SendError::Field(Malformed::ContentLength))?;
+                    .map_err(|_| Malformed::ContentLength)?;
             }
-        }
+            Ok(())
+        });
+        checked.map_err(SendError::Field)?;
         Ok(length)
     }
 
@@ -216,9 +256,10 @@ impl<'a> Section<'a> {
             Pseudo::Response(status, sensitive) => pseudo(b":status", status, *sensitive),
             Pseudo::Trailers => {}
         }
-        for &field in self.fields {
-            block.field(lowered(field, &mut self.name));
-        }
+        let Ok(()) = self.fields.each(&mut self.name, |field| {
+            block.field(field);
+            Ok::<_, std::convert::Infallible>(())
+        });
     }
 }
 

@@ -666,6 +666,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'_, S, O> {
 }
 impl<S: AsyncRead + AsyncWrite + Unpin, O> drive::Runs for Socket<'_, S, O> {
     type Inline = Infallible;
+    fn patience(&self) -> Option<(Patience, Arc<dyn Clock>)> {
+        let clock = self.cfg.transport.clocks.clock();
+        Some((Patience::of(self.cfg), Arc::clone(clock)))
+    }
     async fn source(&mut self, r: &mut Reader, b: &mut [u8]) -> Result<usize, Failed> {
         let clock = self.cfg.transport.clocks.clock();
         let mut quiet = Patience::of(self.cfg).read(r, clock);

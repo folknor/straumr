@@ -118,6 +118,33 @@ impl fmt::Debug for FieldBlock {
     }
 }
 
+/// Fields whose names are in lowercase, as HTTP/2 sends them. Only this makes sure of that: a
+/// [`FieldBlock`] has them as they were written.
+#[derive(Clone, Debug)]
+pub(crate) struct LowercaseFields(FieldBlock);
+
+impl LowercaseFields {
+    /// Room for so many `bytes` of lines, and `fields`. More than that is no error.
+    pub(crate) fn with_capacity(bytes: usize, fields: usize) -> Self {
+        Self(FieldBlock {
+            bytes: Vec::with_capacity(bytes),
+            fields: Vec::with_capacity(fields),
+        })
+    }
+
+    /// As [`FieldBlock::push`], with whatever case the name has.
+    pub(crate) fn push(&mut self, name: &str, value: &[u8]) -> Result<(), UsageError> {
+        let start = self.0.bytes.len();
+        self.0.push(name, value, usize::MAX)?;
+        self.0.bytes[start..start + name.len()].make_ascii_lowercase();
+        Ok(())
+    }
+
+    pub(crate) fn iter(&self) -> Headers<'_> {
+        self.0.iter()
+    }
+}
+
 /// Iterator over a head's fields as `(name, value)` pairs, in arrival order.
 ///
 /// Names are returned as received (field names are case-insensitive; compare

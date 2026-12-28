@@ -1,4 +1,5 @@
 //! Server stream state and request processing.
+use super::outgoing::Fields;
 use super::*;
 
 /// What the server may send next on this stream after [`ServerConn::send_headers`].
@@ -329,11 +330,11 @@ impl Connection<Server> {
         taken.map_err(StreamError::Fields)
     }
 
-    fn send_head(
+    pub(super) fn send_head(
         &mut self,
         stream: StreamId,
         status: StatusField,
-        fields: &[HeaderField<'_>],
+        fields: Fields<'_>,
         end_stream: bool,
     ) -> Result<ResponsePlan, SendError> {
         if self.state == State::Closed {
@@ -416,7 +417,7 @@ impl Connection<Server> {
         fields: &[HeaderField<'_>],
         end_stream: bool,
     ) -> Result<ResponsePlan, SendError> {
-        self.send_head(stream, status.into(), fields, end_stream)
+        self.send_head(stream, status.into(), fields.into(), end_stream)
     }
 }
 

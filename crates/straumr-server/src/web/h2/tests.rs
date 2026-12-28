@@ -16,6 +16,18 @@ use straumr_http_core::{
     },
 };
 
+impl Input {
+    fn extend(&mut self, more: &[u8]) {
+        *self = [self.rest(), more].concat().into();
+    }
+    fn pop(&mut self) -> Option<u8> {
+        let mut rest = self.rest().to_vec();
+        let last = rest.pop();
+        *self = rest.into();
+        last
+    }
+}
+
 /// The preface is refused as before unless the application vouches for it.
 #[test]
 fn an_exchange_in_memory_speaks_what_the_input_does() {
@@ -127,7 +139,7 @@ fn a_window_opened_for_a_moment_does_not_renew_the_time() {
     }
     let mut step = |conn: &mut Conn<'_>, input: &[u8]| {
         let mut cx = Context::from_waker(Waker::noop());
-        conn.input.extend_from_slice(input);
+        conn.input.extend(input);
         loop {
             let mut moved = conn.hear(&cx);
             digest(conn, &mut link);
@@ -502,7 +514,7 @@ fn h2_reply_remains_busy_until_flushed() {
         }
         let mut client = ClientConn::new(crate::h2::conn::Config::default());
         client.send_request(&parts(Method::GET), true).unwrap();
-        conn.input = client.output().to_vec();
+        conn.input = client.output().to_vec().into();
         let mut link = Buffered(crate::web::drive::memory_link());
         digest(&mut conn, &mut link);
         conn.fill();
@@ -544,7 +556,7 @@ fn digest(conn: &mut Conn<'_>, link: &mut impl Link) {
 /// Take `input`, and answer all there is of it.
 fn answer(conn: &mut Conn<'_>, link: &mut impl Link, input: &[u8]) {
     let mut cx = Context::from_waker(Waker::noop());
-    conn.input = input.to_vec();
+    conn.input = input.to_vec().into();
     digest(conn, link);
     conn.fill();
     while conn.hear(&cx) {
@@ -590,4 +602,168 @@ fn listener_settings_preserve_dependent_engine_defaults() {
     assert!(!limits.get_auto_release());
     assert!(!limits.get_connect_protocol());
     assert_eq!(limits.get_max_output(), 2 * crate::tuning::web::OUTPUT);
+}
+
+/// The streams that the DATA in the output is of, which is taken away.
+fn served(conn: &mut Conn<'_>) -> Vec<u32> {
+    let wire = conn.engine.output().to_vec();
+    conn.engine.consume_output(wire.len());
+    let (mut rest, mut all) = (&wire[..], Vec::new());
+    while let Some((&[a, b, c, kind, _, stream @ ..], more)) = rest.split_first_chunk::<9>() {
+        if kind == 0 {
+            all.push(u32::from_be_bytes(stream));
+        }
+        let length = u32::from_be_bytes([0, a, b, c]);
+        rest = &more[usize::try_from(length).unwrap()..];
+    }
+    all
+}
+
+#[test]
+fn the_urgent_go_first_and_equals_take_turns() {
+    let mut app = App::default();
+    app.route(Method::GET, "/", BodyLimit(0), |_| async {
+        let head = Response::new(FinalStatus::OK);
+        crate::web::Reply::chunks(
+            head,
+            None,
+            futures_lite::stream::pending::<io::Result<&[u8]>>(),
+        )
+    });
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
+    let mut link = Script::open();
+    let mut client = ClientConn::new(crate::h2::conn::Config::default());
+    let urgent = [HeaderField::new(b"priority", b"u=1")];
+    for fields in [&[][..], &[], &[], &[], &[], &urgent] {
+        let parts = RequestParts {
+            fields,
+            ..parts(Method::GET)
+        };
+        client.send_request(&parts, true).unwrap();
+    }
+    answer(&mut conn, &mut link, &said(&mut client));
+    assert!(served(&mut conn).is_empty());
+    let give = |conn: &mut Conn<'_>, stream: u32, n| {
+        let block = vec![1; n];
+        conn.streams.get_mut(&stream).unwrap().block = block;
+        conn.streams.get_mut(&stream).unwrap().at = 0;
+    };
+
+    // There is no room for more than four of them at a time.
+    conn.turns[3] = 3;
+    for stream in [1, 3, 5, 7, 9, 11] {
+        give(&mut conn, stream, BLOCK);
+    }
+    assert!(conn.fill());
+    assert_eq!(conn.turns[3], 9);
+    // Nothing is looked at while there is none.
+    assert!(!conn.fill());
+    assert_eq!(served(&mut conn), [11, 5, 7, 9]);
+    for stream in [5, 7, 9] {
+        give(&mut conn, stream, BLOCK);
+    }
+    assert!(conn.fill());
+    assert_eq!(served(&mut conn), [1, 3, 5, 7]);
+
+    // One that has more at once goes behind the others.
+    give(&mut conn, 9, 0);
+    for stream in [1, 3, 11] {
+        give(&mut conn, stream, 5);
+        let part = Part {
+            block: vec![2; 5],
+            ..Part::default()
+        };
+        assert!(block_on(conn.streams[&stream].mail.publish(part)).is_ok());
+    }
+    assert!(conn.fill());
+    assert_eq!(served(&mut conn), [11, 11, 1, 3, 1, 3]);
+}
+
+/// Nor does one whose requests wait for something, once it has said nothing for a while.
+#[test]
+fn the_input_buffer_does_not_wait_for_a_handler() {
+    let mut app = App::default();
+    app.route(Method::GET, "/", BodyLimit(0), |_| async {
+        let pieces = futures_lite::stream::pending::<io::Result<&[u8]>>();
+        crate::web::Reply::chunks(Response::new(FinalStatus::OK), None, pieces)
+    });
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let cfg = clocked();
+    let mut conn = conn(&app, cfg.clone(), &info, &threads, hand::now());
+    let mut link = Script::open();
+    let mut client = ClientConn::new(crate::h2::conn::Config::default());
+    client.send_request(&parts(Method::GET), true).unwrap();
+    let first = said(&mut client);
+    for (input, held) in [
+        (&first[..], BLOCK),
+        (&PING, BLOCK),
+        (&[], 0),
+        // It may be woken for something else.
+        (&[], 0),
+        (&PING, BLOCK),
+        (&[], 0),
+    ] {
+        if !input.is_empty() {
+            link.give(input);
+        }
+        assert!(run(&mut conn, &mut link).is_pending());
+        assert_eq!(conn.input.block.capacity(), held);
+        let now = later(cfg.idle_buffer_timeout);
+        assert_eq!(conn.spare.passed(now), held > 0);
+    }
+    assert_eq!(conn.streams.len(), 1);
+
+    // It is part of how long the connection waits. Replies alone keep no buffer for input.
+    link.give(PING);
+    assert!(run(&mut conn, &mut link).is_pending());
+    for held in [true, false] {
+        let block = conn.streams.get_mut(&1).unwrap();
+        (block.block, block.at) = (vec![1; 5], 0);
+        assert!(
+            conn.fill()
+                && conn
+                    .write(&mut link, &mut Context::from_waker(Waker::noop()))
+                    .unwrap()
+        );
+        let Turn::Wait(end) = conn.settle(&mut link) else {
+            panic!("a request is open");
+        };
+        assert_eq!(conn.input.block.capacity() > 0, held);
+        assert_eq!(end.passed(later(cfg.idle_buffer_timeout)), held);
+    }
+    // There is nothing more to read behind the end of it.
+    link.give([]);
+    assert!(run(&mut conn, &mut link).is_pending());
+    assert_eq!(conn.input.block.capacity(), 0);
+}
+
+/// A connection that asks for nothing holds no buffer, whatever else it says.
+#[test]
+fn the_input_buffer_goes_with_the_others() {
+    let mut app = App::default();
+    app.route(Method::GET, "/", BodyLimit(0), |_| async {
+        Response::new(FinalStatus::OK)
+    });
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let cfg = clocked();
+    let mut conn = conn(&app, cfg.clone(), &info, &threads, hand::now());
+    let mut link = Script::open();
+    let mut client = ClientConn::new(crate::h2::conn::Config::default());
+    let held = |conn: &Conn<'_>| conn.input.block.capacity();
+    link.give(said(&mut client));
+    assert!(run(&mut conn, &mut link).is_pending());
+    assert_eq!(held(&conn), 0, "nothing was asked yet");
+    client.send_request(&parts(Method::GET), true).unwrap();
+    link.give(said(&mut client));
+    assert!(run(&mut conn, &mut link).is_pending());
+    assert_eq!(held(&conn), BLOCK, "the next request may be near");
+    later(cfg.idle_buffer_timeout);
+    for ping in [false, true] {
+        if ping {
+            link.give(PING);
+        }
+        assert!(run(&mut conn, &mut link).is_pending());
+        assert_eq!(held(&conn), 0, "{ping}");
+    }
 }

@@ -356,6 +356,7 @@ pub(super) async fn serve<L: Link>(mut link: L, start: Start<'_>) -> Result<(), 
     }
     // Whatever still runs has no connection any more, but the place of one.
     let mut left = link.release();
+    conn.input = Input::default();
     left.phase(Phase::Linger);
     std::future::poll_fn(|cx| conn.poll(&mut left, cx, Conn::outlive)).await;
     ended
@@ -438,6 +439,15 @@ struct Stream<'a> {
     end: Option<End>,
     stall: Pace,
     until: Deadline,
+    /// Behind it in its [`Queue`], if it is in one. Zero is none.
+    next: u32,
+}
+/// Streams in the order in which they get to send, linked through [`Stream::next`]. There are
+/// none if the first is zero, whatever the last is then.
+#[derive(Clone, Copy, Default)]
+struct Queue {
+    first: u32,
+    last: u32,
 }
 impl Stream<'_> {
     fn pending(&self) -> usize {
@@ -514,6 +524,52 @@ impl Drop for Stream<'_> {
     }
 }
 
+/// What was read, until the engine has taken it. The buffer stays for a while after that, see
+/// [`Conn::keep_spare`].
+#[derive(Default)]
+struct Input {
+    block: Vec<u8>,
+    /// What is left lies between these two.
+    at: usize,
+    end: usize,
+}
+impl From<Vec<u8>> for Input {
+    /// As long as it may be: the driver has read this before, by its own measure.
+    fn from(block: Vec<u8>) -> Self {
+        let end = block.len();
+        Self { block, at: 0, end }
+    }
+}
+impl Input {
+    fn rest(&self) -> &[u8] {
+        &self.block[self.at..self.end]
+    }
+    fn is_empty(&self) -> bool {
+        self.at == self.end
+    }
+    fn take(&mut self, n: usize) {
+        self.at += n;
+    }
+    /// For one read, once nothing is left of the last. Say [how much](Self::came) that has given.
+    fn room(&mut self) -> &mut [u8] {
+        debug_assert!(self.is_empty());
+        (self.at, self.end) = (0, 0);
+        if self.block.len() < BLOCK {
+            self.block.resize(BLOCK, 0);
+        }
+        &mut self.block[..BLOCK]
+    }
+    fn came(&mut self, n: usize) {
+        self.end = n;
+    }
+    /// If there is nothing in it and it is larger than that.
+    fn shrink_above(&mut self, retained: usize) {
+        if self.is_empty() && self.block.capacity() > retained {
+            *self = Self::default();
+        }
+    }
+}
+
 struct Conn<'a> {
     app: &'a App,
     #[cfg(feature = "tokio")]
@@ -530,8 +586,7 @@ struct Conn<'a> {
     streams: BTreeMap<u32, Stream<'a>>,
     /// The synchronous work of those that were cut and are gone from there.
     left: Vec<Arc<AtomicUsize>>,
-    /// Read before this began, or not taken by the engine yet.
-    input: Vec<u8>,
+    input: Input,
     /// What the socket has taken. The other is a place in the same count of all
     /// that this side ever says: up to where the client has to read before the
     /// socket is closed. That is where the replies end, or the word that no more
@@ -562,6 +617,12 @@ struct Conn<'a> {
     /// is idle.
     resumed: bool,
     shrunk: bool,
+    /// When to look if input has come since the last look, which is `used`. If not, the buffer for
+    /// it goes although requests are open, which can stay so for ever.
+    spare: Deadline,
+    used: bool,
+    /// Input has come since it went. Until then there is one for each try alone.
+    fed: bool,
     /// How long to wait for a client that has nothing under way to say that it has
     /// read everything.
     farewell: Option<Deadline>,
@@ -622,7 +683,7 @@ impl<'a> Conn<'a> {
             bell: Arc::default(),
             streams: BTreeMap::new(),
             left: Vec::new(),
-            input,
+            input: input.into(),
             written: 0,
             owed: 0,
             flushed: true,
@@ -639,6 +700,9 @@ impl<'a> Conn<'a> {
             head: None,
             resumed: false,
             shrunk: false,
+            spare: Deadline::NEVER,
+            used: false,
+            fed: false,
             farewell: None,
             dismissed: false,
             last: None,
@@ -767,16 +831,24 @@ impl<'a> Conn<'a> {
         if self.last.is_some() || self.eof || !self.input.is_empty() {
             return Found::Nothing;
         }
-        let mut buf = [0; BLOCK];
-        match link.poll_read(cx, &mut buf) {
-            Poll::Ready(Ok(0)) => Found::End,
+        match link.poll_read(cx, self.input.room()) {
+            Poll::Ready(Ok(0)) => {
+                self.input = Input::default();
+                Found::End
+            }
             Poll::Ready(Ok(n)) => {
-                self.input.extend_from_slice(&buf[..n]);
+                self.input.came(n);
+                (self.used, self.fed) = (true, true);
                 Found::Moved
             }
             Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => Found::Moved,
             Poll::Ready(Err(error)) => Found::Failed(error),
-            Poll::Pending => Found::Nothing,
+            Poll::Pending => {
+                if !self.fed {
+                    self.input.shrink_above(self.cfg.idle_buffer_bytes);
+                }
+                Found::Nothing
+            }
         }
     }
     /// Look if the server stops. From then on no more requests are taken.
@@ -846,11 +918,11 @@ impl<'a> Conn<'a> {
     /// Hand the engine what was read, and deal with what it makes of that.
     fn digest<L: Link>(&mut self, link: &mut L, cx: &mut Context<'_>) -> Result<(), ConnError> {
         let mut input = std::mem::take(&mut self.input);
-        let mut fed = 0;
         let now = self.adaptive_window.then(|| self.now());
         loop {
-            let taken = self.engine.feed(&input[fed..]);
-            fed += taken;
+            // Also with nothing: the engine may have something left to tell.
+            let taken = self.engine.feed(input.rest());
+            input.take(taken);
             while let Some(event) = match now {
                 Some(now) => self.engine.poll_at(now),
                 None => self.engine.poll(),
@@ -918,10 +990,7 @@ impl<'a> Conn<'a> {
                 break;
             }
         }
-        input.drain(..fed);
-        if !input.is_empty() {
-            self.input = input;
-        }
+        self.input = input;
         Ok(())
     }
 
@@ -1091,6 +1160,7 @@ impl<'a> Conn<'a> {
             end: None,
             stall: Pace::new(cfg.transport.write_timeout),
             until: Deadline::NEVER,
+            next: 0,
         }
     }
     fn start(&self, req: Request, mail: Arc<Mail>, whose: Whose) -> Running<'a> {
@@ -1203,31 +1273,72 @@ impl<'a> Conn<'a> {
 
     /// Put into the output what fits, one block of each stream at a time. The
     /// more urgent come first, and those of one urgency take turns.
+    ///
+    /// All of them are looked at once. Until this returns, only sending something of a stream
+    /// can give it more to send: nothing is read meanwhile, and windows only shrink.
     fn fill(&mut self) -> bool {
+        let full = |engine: &ServerConn| engine.output().len() >= OUTPUT as usize;
+        if full(&self.engine) {
+            return false;
+        }
+        // For each urgency those above the last one that was served, and then the others.
+        let mut queues = [[Queue::default(); 2]; 8];
+        for (&number, stream) in self.streams.iter_mut().rev() {
+            if stream.is_ready(number, &self.engine) {
+                let urgency = usize::from(stream.urgency);
+                let served = usize::from(number <= self.turns[urgency]);
+                let queue = &mut queues[urgency][served];
+                stream.next = queue.first;
+                queue.first = number;
+                if queue.last == 0 {
+                    queue.last = number;
+                }
+            }
+        }
         let mut any = false;
-        while self.engine.output().len() < OUTPUT as usize {
-            let room = self.engine.connection_send_window() > 0;
-            let ready = |(number, stream): (&u32, &Stream<'_>)| {
-                let ready = stream.open
-                    && if stream.head.is_some() {
-                        true
-                    } else if stream.pending() > 0 {
-                        room && self.engine.stream_send_window(id(*number)) > 0
-                    } else {
-                        stream.end.is_some()
+        for (urgency, [above, others]) in queues.into_iter().enumerate() {
+            let mut queue = self.join(above, others);
+            while !full(&self.engine)
+                && let Some(stream) = self.streams.get(&queue.first)
+            {
+                let number = queue.first;
+                queue.first = stream.next;
+                // The others may have used up the window that they share.
+                if !stream.is_ready(number, &self.engine) {
+                    continue;
+                }
+                self.turns[urgency] = number;
+                self.send(number);
+                self.owed = self.engine.output_end();
+                any = true;
+                if let Some(stream) = self.streams.get_mut(&number)
+                    && stream.is_ready(number, &self.engine)
+                {
+                    stream.next = 0;
+                    let alone = Queue {
+                        first: number,
+                        last: number,
                     };
-                let behind = *number <= self.turns[usize::from(stream.urgency)];
-                ready.then_some((stream.urgency, behind, *number))
-            };
-            let Some((urgency, _, number)) = self.streams.iter().filter_map(ready).min() else {
-                break;
-            };
-            self.turns[usize::from(urgency)] = number;
-            self.send(number);
-            self.owed = self.engine.output_end();
-            any = true;
+                    queue = self.join(queue, alone);
+                }
+            }
         }
         any
+    }
+    fn join(&mut self, front: Queue, back: Queue) -> Queue {
+        if front.first == 0 {
+            return back;
+        }
+        if back.first == 0 {
+            return front;
+        }
+        if let Some(last) = self.streams.get_mut(&front.last) {
+            last.next = back.first;
+        }
+        Queue {
+            first: front.first,
+            last: back.last,
+        }
     }
     fn send(&mut self, number: u32) {
         let Some(stream) = self.streams.get_mut(&number) else {
@@ -1473,11 +1584,40 @@ impl<'a> Conn<'a> {
                 }
             }
         }
+        // Every time: a client that asks for nothing can still say something, a PING for one.
+        if !busy && (self.shrunk || !self.served) {
+            self.release_spare();
+        }
         if !end.passed(now) {
-            return Some(end);
+            // This may be over at once, and is not the client's time.
+            let spare = if busy {
+                self.keep_spare(now)
+            } else {
+                Deadline::NEVER
+            };
+            return Some(end.min(spare));
         }
         self.head_timeout(now);
         None
+    }
+    fn release_spare(&mut self) {
+        (self.spare, self.used, self.fed) = (Deadline::NEVER, false, false);
+        self.input.shrink_above(self.cfg.idle_buffer_bytes);
+    }
+    /// Until when the buffer for input stays while requests are open. The time is not
+    /// set anew with each read, which would move a timer every time.
+    fn keep_spare(&mut self, now: Instant) -> Deadline {
+        if self.input.block.capacity() <= self.cfg.idle_buffer_bytes {
+            self.spare = Deadline::NEVER;
+        } else if self.spare == Deadline::NEVER || self.spare.passed(now) {
+            let used = std::mem::take(&mut self.used);
+            if used || self.spare == Deadline::NEVER || !self.input.is_empty() {
+                self.spare = Deadline::after(now, self.cfg.idle_buffer_timeout);
+            } else {
+                self.release_spare();
+            }
+        }
+        self.spare
     }
     /// The number of the field block that has begun and is not whole yet.
     fn block(&self) -> Option<u64> {
@@ -1590,17 +1730,18 @@ impl<'a> Conn<'a> {
     }
     /// What the connection is at: a handler, if there is still one.
     fn phase(&self) -> Phase {
-        let open = self.streams.values().filter(|stream| stream.open);
-        let phases = open.map(|stream| stream.mail.phase());
-        let pending = if self.reply_pending() {
+        let mut phase = if self.reply_pending() {
             Phase::Response
         } else {
             Phase::Head
         };
-        phases.fold(pending, |all, one| match (all, one) {
-            (Phase::Handler, _) | (_, Phase::Handler) => Phase::Handler,
-            _ => one,
-        })
+        for stream in self.streams.values().filter(|stream| stream.open) {
+            phase = stream.mail.phase();
+            if phase == Phase::Handler {
+                break;
+            }
+        }
+        phase
     }
     /// Nothing more is to come from here but what the engine has. Without a
     /// failure no request is open any more.
@@ -1726,6 +1867,17 @@ impl<'a> Conn<'a> {
 }
 
 impl Stream<'_> {
+    /// Whether it has something that can go out now.
+    fn is_ready(&self, number: u32, engine: &ServerConn) -> bool {
+        self.open
+            && if self.head.is_some() {
+                true
+            } else if self.pending() > 0 {
+                engine.connection_send_window() > 0 && engine.stream_send_window(id(number)) > 0
+            } else {
+                self.end.is_some()
+            }
+    }
     /// Bytes of the body, and whether that is all of it. False if the bytes are
     /// not wanted.
     fn take(&mut self, data: &[u8], last: bool, cfg: &Config) -> bool {

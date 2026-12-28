@@ -217,7 +217,7 @@ fn h2_a_reader_hears_of_a_failure_of_tls() {
     let mut link = crate::web::drive::memory_link();
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
     client.send_request(&parts(Method::POST), false).unwrap();
-    conn.input = client.output().to_vec();
+    conn.input = client.output().to_vec().into();
     digest(&mut conn, &mut link);
     let mail = Arc::clone(&conn.streams.values().next().unwrap().mail);
     let forged = Failed::wire(io::Error::other(tls::Error::BadRecordMac));
@@ -249,7 +249,7 @@ fn h2_an_unread_upload_is_lost_with_its_connection() {
         if cancelled {
             client.reset(stream, ErrorCode::CANCEL);
         }
-        conn.input = client.output().to_vec();
+        conn.input = client.output().to_vec().into();
         digest(&mut conn, &mut link);
         let mail = Arc::clone(&conn.streams.values().next().unwrap().mail);
         assert_eq!(mail.is_over(), cancelled);
@@ -341,7 +341,7 @@ fn h2_an_adaptive_window_grows_with_an_upload() {
         let mut link = crate::web::drive::memory_link();
         let mut client = ClientConn::new(crate::h2::conn::Config::default());
         let mut trade = |conn: &mut Conn<'_>, client: &mut ClientConn| {
-            conn.input = client.output().to_vec();
+            conn.input = client.output().to_vec().into();
             client.consume_output(usize::MAX);
             digest(conn, &mut link);
             let said = conn.engine.output().to_vec();

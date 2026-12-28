@@ -34,7 +34,7 @@ fn a_partial_head_has_its_own_deadline_across_other_replies() {
     let mut begin_next = |conn: &mut Conn<'_>| {
         client.send_request(&parts, true).unwrap();
         let n = client.output().len() - 1;
-        conn.input.extend_from_slice(&client.output()[..n]);
+        conn.input.extend(&client.output()[..n]);
         client.consume_output(n);
     };
     begin_next(&mut conn);
@@ -175,7 +175,11 @@ fn a_block_that_was_no_request_leaves_the_place_as_it_was() {
 fn refused_trailers_leave_the_next_head_its_time() {
     let app = App::default();
     let (info, threads) = (ContextInfo::default(), Threads::shared());
-    let cfg = Config::default();
+    let cfg = Config {
+        // The time of the head alone.
+        idle_buffer_timeout: Duration::MAX,
+        ..Config::default()
+    };
     let since = Instant::now();
     let mut conn = conn(&app, cfg.clone(), &info, &threads, since);
     let mut link = crate::web::drive::memory_link();
@@ -194,15 +198,15 @@ fn refused_trailers_leave_the_next_head_its_time() {
     };
     frame::encode(&trailers, 16_384, &mut wire).unwrap();
     let last = wire.pop().unwrap();
-    conn.input = wire;
+    conn.input = wire.into();
     digest(&mut conn, &mut link);
     let deadline = |start| Some(Deadline::after(start, cfg.exchange.head_timeouts.head));
     assert_eq!(conn.heads(&mut link, since), deadline(since));
 
     client.send_request(&parts(Method::GET), true).unwrap();
     let next = client.output();
-    conn.input = vec![last];
-    conn.input.extend_from_slice(&next[..next.len() - 1]);
+    conn.input = vec![last].into();
+    conn.input.extend(&next[..next.len() - 1]);
     digest(&mut conn, &mut link);
     assert!(conn.streams.values().all(|stream| !stream.open));
     let later = since + Duration::from_secs(1);
@@ -214,13 +218,17 @@ fn refused_trailers_leave_the_next_head_its_time() {
 fn late_trailers_of_a_reset_request_leave_the_next_head_its_time() {
     let app = App::default();
     let (info, threads) = (ContextInfo::default(), Threads::shared());
-    let cfg = Config::default();
+    let cfg = Config {
+        // The time of the head alone.
+        idle_buffer_timeout: Duration::MAX,
+        ..Config::default()
+    };
     let since = Instant::now();
     let mut conn = conn(&app, cfg.clone(), &info, &threads, since);
     let mut link = crate::web::drive::memory_link();
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
     let stream = client.send_request(&parts(Method::POST), false).unwrap();
-    conn.input = client.output().to_vec();
+    conn.input = client.output().to_vec().into();
     client.consume_output(usize::MAX);
     digest(&mut conn, &mut link);
     conn.engine.reset(stream, ErrorCode::CANCEL);
@@ -230,7 +238,7 @@ fn late_trailers_of_a_reset_request_leave_the_next_head_its_time() {
     let wire = client.output();
     // Empty trailers are a frame header alone.
     let (begun, rest) = wire.split_at(8);
-    conn.input = begun.to_vec();
+    conn.input = begun.to_vec().into();
     digest(&mut conn, &mut link);
     let deadline = |start| Some(Deadline::after(start, cfg.exchange.head_timeouts.head));
     assert_eq!(conn.heads(&mut link, since), deadline(since));
@@ -238,7 +246,7 @@ fn late_trailers_of_a_reset_request_leave_the_next_head_its_time() {
     let later = since + Duration::from_secs(1);
     // Still the same block.
     assert_eq!(conn.heads(&mut link, later), deadline(since));
-    conn.input = rest[..rest.len() - 1].to_vec();
+    conn.input = rest[..rest.len() - 1].to_vec().into();
     digest(&mut conn, &mut link);
     assert!(conn.block().is_some());
     assert_eq!(conn.heads(&mut link, later), deadline(later));
@@ -256,7 +264,7 @@ fn h2_head_budget_includes_idle_time_without_a_separate_idle_timeout() {
     let mut link = crate::web::drive::memory_link();
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
     client.send_request(&parts(Method::GET), true).unwrap();
-    conn.input = client.output().to_vec();
+    conn.input = client.output().to_vec().into();
     client.consume_output(usize::MAX);
     digest(&mut conn, &mut link);
     let mut cx = Context::from_waker(Waker::noop());
@@ -267,7 +275,7 @@ fn h2_head_budget_includes_idle_time_without_a_separate_idle_timeout() {
     let deadline = Some(Deadline::after(since, cfg.exchange.head_timeouts.head));
     assert_eq!(conn.heads(&mut link, since), deadline);
     client.send_request(&parts(Method::GET), true).unwrap();
-    conn.input = client.output()[..client.output().len() - 1].to_vec();
+    conn.input = client.output()[..client.output().len() - 1].to_vec().into();
     digest(&mut conn, &mut link);
     assert_eq!(
         conn.heads(&mut link, since + Duration::from_secs(1)),
@@ -284,13 +292,13 @@ fn h2_head_budget_expires_before_a_late_completion_is_dispatched() {
     let mut conn = conn(&app, cfg.clone(), &info, &threads, hand::now());
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
     client.send_request(&parts(Method::GET), true).unwrap();
-    conn.input = client.output().to_vec();
+    conn.input = client.output().to_vec().into();
     let last = conn.input.pop().unwrap();
     let mut link = Stuck(crate::web::drive::memory_link(), false);
     let mut cx = Context::from_waker(Waker::noop());
     assert!(conn.poll(&mut link, &mut cx, Conn::turn).is_pending());
     hand::pass(cfg.exchange.head_timeouts.head);
-    conn.input.push(last);
+    conn.input.extend(&[last]);
     conn.turn(&mut link, &mut cx);
     assert!(!conn.served);
     assert!(conn.last.is_some());
@@ -302,7 +310,12 @@ fn h2_head_budget_ends_when_the_peer_finishes_sending() {
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let since = Instant::now();
     for eof in [false, true] {
-        let mut conn = conn(&app, Config::default(), &info, &threads, since);
+        let cfg = Config {
+            // The time of the head alone.
+            idle_buffer_timeout: Duration::MAX,
+            ..Config::default()
+        };
+        let mut conn = conn(&app, cfg, &info, &threads, since);
         let mut client = ClientConn::new(crate::h2::conn::Config::default());
         if eof {
             // A truncated second head is reported at EOF. The first reply
@@ -312,7 +325,7 @@ fn h2_head_budget_ends_when_the_peer_finishes_sending() {
         } else {
             client.shutdown();
         }
-        conn.input = client.output().to_vec();
+        conn.input = client.output().to_vec().into();
         if eof {
             conn.input.pop().unwrap();
         }
@@ -389,7 +402,7 @@ fn h2_a_late_head_lets_an_open_request_finish() {
         let mut input = client.output().to_vec();
         client.consume_output(usize::MAX);
         let last = input.pop().unwrap();
-        conn.input = input;
+        conn.input = input.into();
         let mut link = Quiet(crate::web::drive::memory_link(), Vec::new());
         let mut turn = |conn: &mut Conn<'_>| conn.poll(&mut link, &mut cx, Conn::turn);
         assert!(turn(&mut conn).is_pending());
@@ -400,7 +413,7 @@ fn h2_a_late_head_lets_an_open_request_finish() {
         // Nothing more has a time while the request is open.
         later(cfg.exchange.head_timeouts.head * 2);
         if !stays {
-            conn.input.push(last);
+            conn.input.extend(&[last]);
         }
         assert!(turn(&mut conn).is_pending());
         assert!(conn.farewell.is_none());

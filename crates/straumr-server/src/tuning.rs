@@ -145,6 +145,12 @@ pub(crate) mod web {
     /// How many empty pieces are passed over before others get a turn. A stream may
     /// have nothing else, for ever.
     pub(crate) const EMPTY_PIECES: usize = 32;
+    /// How often a source is read for one block after it has given something, for as long as it
+    /// has more. One that gives a byte at a time would keep all others waiting.
+    pub(crate) const JOINED_READS: usize = 256;
+    /// How long that may take before what there is goes out. Bytes are in hand, and a source can
+    /// be slow without ever saying that it has nothing.
+    pub(crate) const JOINING: Duration = Duration::from_millis(1);
     /// So many waits for room in a row may come to nothing before the socket gets a pause. Part of
     /// a TLS record can go out each time, and nobody is told of that. So a few of them prove
     /// nothing.

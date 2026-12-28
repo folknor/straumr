@@ -774,6 +774,13 @@ impl Reply {
     /// A known-length source must reach EOF immediately after its last byte.
     /// The driver verifies EOF before writing the final block, so a late
     /// source error leaves the download incomplete. HEAD never reads the source.
+    ///
+    /// Small reads that find something at once go out together, in blocks of up to
+    /// [`BLOCK`](crate::BLOCK) bytes, and nothing waits for that: what there is goes out as soon as
+    /// the source has nothing, or takes long. The source is read again once the server has sent
+    /// that block. So it can wait for the recipient to have seen what it gave before, but not
+    /// for the end of a known length: the last byte of that, or all of the last block, is held
+    /// until the source has ended.
     pub fn stream(
         head: Response,
         len: Option<u64>,
@@ -787,9 +794,9 @@ impl Reply {
     /// The same from a stream of pieces, of whatever has bytes: `Vec<u8>`,
     /// `String`, `Bytes` and so on. The rules are those of a
     /// [`stream`](Self::stream), and an error cuts the body off, or gives a 500
-    /// if it was declared empty. The next piece is asked for once the server has
-    /// taken all of the last one, and sent it unless a [`BodyFilter`] keeps it
-    /// or it completes the length. An empty piece is nothing, and not the end.
+    /// if it was declared empty. So pieces that are ready go out together, a block at a
+    /// time, and only those of one block are taken ahead of what is sent, unless a
+    /// [`BodyFilter`] keeps them. An empty piece is nothing, and not the end.
     ///
     /// ```
     /// use futures_lite::{future::block_on, stream};

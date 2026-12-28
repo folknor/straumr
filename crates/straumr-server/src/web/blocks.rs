@@ -6,17 +6,21 @@
 //! client may have used the bytes by then. So whatever completes the length waits
 //! until the source has come to a good end, on both:
 //!
-//! - A driver that reads takes [`Blocks`], which give the last one only then.
+//! - A driver that reads takes [`Blocks`], which give the last one only then, or the last byte.
 //! - A producer that writes straight to the connection keeps it back in its
 //!   `Sink` until it has returned.
 //! - The pipe of a worker lets nothing join it that could go out by itself. It
 //!   does pass it on, so that the driver sees that the source is not silent.
 //!
 //! [`Owed`] tells all of them which piece that is.
-use super::{drive::Runs, stage::Running};
+use super::{
+    drive::{Runs, disagree},
+    quiet::Joining,
+    stage::Running,
+};
 use crate::{OutgoingBody, Response, UsageError, failure::Failed};
 use futures_lite::AsyncRead;
-use std::{future::poll_fn, io, num::NonZeroUsize, pin::Pin};
+use std::{future::poll_fn, io, num::NonZeroUsize, pin::Pin, task::Poll};
 use straumr_http_core::BodyLength;
 
 /// What is still to come of a body, if its length is known.
@@ -47,6 +51,12 @@ impl Owed {
     pub fn is_done(self) -> bool {
         self.ends_within(0)
     }
+    /// So many bytes may still come, of `n` that there is room for.
+    fn cap(self, n: usize) -> usize {
+        self.0.map_or(n, |left| {
+            usize::try_from(left.remaining()).map_or(n, |left| left.min(n))
+        })
+    }
     /// Whether `n` more bytes may come. Nothing is counted.
     pub fn check(mut self, n: usize) -> io::Result<()> {
         self.take(n)
@@ -75,23 +85,57 @@ pub(super) enum Block {
     /// The source has ended well, and this is all there was left, or nothing.
     End(usize),
 }
+/// Where [`Blocks`] are.
+enum At {
+    /// The source may have more.
+    Reading,
+    /// All that is left is the byte that completes the length. If the source has not `ended`
+    /// it is still to be asked whether it has.
+    Last {
+        byte: u8,
+        ended: bool,
+    },
+    /// This was found behind bytes that had to go out first.
+    Failed(Failed),
+    Ended,
+    /// It has failed, and whoever has asked was told.
+    Broken,
+}
 /// Reads the body of a reply that has been started, held to the length in its
 /// head. The reader stays on the [`Stage`](super::stage::Stage): whoever fails with it
 /// says why before it goes.
+///
+/// Pieces of an asynchronous source that are ready go out together, up to a block. Nothing
+/// waits for that, and an end or an error that is found in this way is told once the bytes
+/// before it are out. The source may be waiting for somebody to have seen them. So where
+/// a piece ends must not decide what is kept back for the end either: from the first try to
+/// join two on, that is the one byte that completes the length. The try counts even if it finds nothing,
+/// since it can have begun a read of another size.
 pub(super) struct Blocks<'a, I> {
     source: &'a mut Running<I>,
     owed: Owed,
-    ended: bool,
+    at: At,
+    /// Something else that can wait or fail comes between the end of the source and the last block.
+    follows: bool,
+    /// A read was tried behind another one for the same block.
+    joins: bool,
 }
 impl<'a, I> Blocks<'a, I> {
     /// A body with a length of zero in its head was read to its end before that went out,
-    /// and is not read again.
-    pub fn new(source: &'a mut Running<I>, response: &Response) -> Self {
+    /// and is not read again. Say whether the last block has to wait for more than the end of
+    /// the source, for its trailers that is.
+    pub fn new(source: &'a mut Running<I>, response: &Response, follows: bool) -> Self {
         let owed = Owed::of(response);
         Self {
             source,
             owed,
-            ended: owed.is_done(),
+            at: if owed.is_done() {
+                At::Ended
+            } else {
+                At::Reading
+            },
+            follows,
+            joins: false,
         }
     }
     /// Read into `buf`, which has room for a whole block whatever is still owed.
@@ -103,21 +147,108 @@ impl<'a, I> Blocks<'a, I> {
         buf: &mut [u8],
     ) -> Result<Block, Failed> {
         debug_assert!(!buf.is_empty(), "a read of nothing looks like the end");
-        if self.ended {
-            return Ok(Block::End(0));
-        }
-        let n = pull(w, self.source, buf).await?;
-        if let Some(some) = NonZeroUsize::new(n) {
-            self.owed.take(n).map_err(Failed::application)?;
-            if !self.owed.is_done() {
-                return Ok(Block::More(some));
+        let (block, at) = match std::mem::replace(&mut self.at, At::Broken) {
+            At::Reading => self.read(w, buf).await?,
+            At::Last { byte, ended } => {
+                if !ended {
+                    expect_eof(w, self.source).await?;
+                }
+                buf[0] = byte;
+                (Block::End(1), At::Ended)
             }
-            expect_eof(w, self.source).await?;
+            At::Failed(failed) => return Err(failed),
+            At::Ended => (Block::End(0), At::Ended),
+            At::Broken => return Err(disagree("a body goes on after its failure")),
+        };
+        self.at = at;
+        Ok(block)
+    }
+    async fn read(
+        &mut self,
+        w: &mut impl Runs<Inline = I>,
+        buf: &mut [u8],
+    ) -> Result<(Block, At), Failed> {
+        let room = if self.joins {
+            self.owed.cap(buf.len())
         } else {
+            buf.len()
+        };
+        let n = pull(w, self.source, &mut buf[..room]).await?;
+        let Some(first) = NonZeroUsize::new(n) else {
             self.owed.finish().map_err(Failed::application)?;
+            return Ok((Block::End(0), At::Ended));
+        };
+        self.owed.take(n).map_err(Failed::application)?;
+        let whole = self.owed.is_done();
+        self.joins |= matches!(self.source, Running::Reader(_)) && !whole && n < buf.len();
+        let source = match &mut *self.source {
+            Running::Reader(source) if self.joins => source,
+            _ if !whole => return Ok((Block::More(first), At::Reading)),
+            _ => {
+                expect_eof(w, self.source).await?;
+                return Ok((Block::End(n), At::Ended));
+            }
+        };
+        let mut joining = Joining::new(w.patience());
+        let (owed, follows) = (&mut self.owed, self.follows);
+        let found = poll_fn(|cx| {
+            let mut n = first;
+            let mut read = |out: &mut [u8]| joining.poll(source, cx, out);
+            while !owed.is_done() && n.get() < buf.len() {
+                let end = n.get() + owed.cap(buf.len() - n.get());
+                let at = match read(&mut buf[n.get()..end]) {
+                    None => At::Reading,
+                    Some(Err(failed)) => At::Failed(failed),
+                    Some(Ok(0)) => match owed.finish() {
+                        Ok(()) => At::Ended,
+                        Err(short) => At::Failed(Failed::application(short)),
+                    },
+                    Some(Ok(more)) => match owed.take(more) {
+                        Ok(()) => {
+                            n = n.saturating_add(more);
+                            continue;
+                        }
+                        Err(wrong) => At::Failed(Failed::application(wrong)),
+                    },
+                };
+                return Poll::Ready((n, at));
+            }
+            if !owed.is_done() {
+                return Poll::Ready((n, At::Reading));
+            }
+            let byte = buf[n.get() - 1];
+            let at = match read(&mut [0]) {
+                None => At::Last { byte, ended: false },
+                Some(Err(failed)) => At::Failed(failed),
+                Some(Ok(0)) if follows => At::Last { byte, ended: true },
+                Some(Ok(0)) => At::Ended,
+                Some(Ok(more)) => match Owed::NOTHING.check(more) {
+                    Ok(()) => At::Ended,
+                    Err(wrong) => At::Failed(Failed::application(wrong)),
+                },
+            };
+            Poll::Ready((n, at))
+        });
+        let (n, at) = found.await;
+        if !self.owed.is_done() {
+            // An end goes out by itself, once these have.
+            return Ok((Block::More(n), at));
         }
-        self.ended = true;
-        Ok(Block::End(n))
+        if matches!(at, At::Ended) {
+            return Ok((Block::End(n.get()), at));
+        }
+        if let Some(most) = NonZeroUsize::new(n.get() - 1) {
+            return Ok((Block::More(most), at));
+        }
+        // There is nothing to send ahead of it.
+        match at {
+            At::Failed(failed) => Err(failed),
+            At::Last { ended: false, .. } => {
+                expect_eof(w, self.source).await?;
+                Ok((Block::End(1), At::Ended))
+            }
+            _ => Ok((Block::End(1), At::Ended)),
+        }
     }
 }
 
@@ -136,7 +267,7 @@ async fn pull<W: Runs>(
             })
             .await
         }
-        Running::Reader(reader) => w.source(reader, buf).await,
+        Running::Reader(reader) | Running::Worker(reader) => w.source(reader, buf).await,
         Running::InPlace(_, reader) => loop {
             match reader.read(buf) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => w.alive()?,
@@ -157,12 +288,14 @@ pub(super) async fn expect_eof<W: Runs>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::web::{Reader, drive::BLOCK};
-    use futures_lite::future::block_on;
-    use std::{
-        collections::VecDeque,
-        task::{Context, Poll},
+    use crate::{
+        clock::hand,
+        tuning::web::{JOINED_READS, JOINING},
+        web::{Reader, drive::BLOCK, quiet::Patience},
     };
+    use futures_lite::future::block_on;
+    use std::{collections::VecDeque, sync::Arc, task::Context};
+    use straumr_time::Clock;
 
     /// Must not be asked for more than it has.
     struct Steps(VecDeque<io::Result<&'static [u8]>>);
@@ -178,7 +311,7 @@ mod tests {
             Poll::Ready(Ok(n))
         }
     }
-    /// How much room there was at each read, all of which have their own time.
+    /// How much room there was at each read that could wait, all of which have their own time.
     #[derive(Default)]
     struct Reads(Vec<usize>);
     impl Runs for Reads {
@@ -206,9 +339,9 @@ mod tests {
             (
                 Some(3),
                 vec![Ok(b"ab"), Ok(b"c"), Ok(b"")],
-                vec![more(2), Block::End(1)],
+                vec![Block::End(3)],
                 None,
-                vec![BLOCK, BLOCK, 1],
+                vec![BLOCK],
             ),
             (
                 Some(3),
@@ -230,14 +363,14 @@ mod tests {
                 vec![Ok(b"ab"), Ok(b"")],
                 vec![more(2)],
                 WRONG,
-                vec![BLOCK; 2],
+                vec![BLOCK],
             ),
             (
                 None,
                 vec![Ok(b"abc"), Ok(b"")],
                 vec![more(3), Block::End(0)],
                 None,
-                vec![BLOCK; 2],
+                vec![BLOCK],
             ),
             (None, vec![Ok(b"")], vec![Block::End(0)], None, vec![BLOCK]),
             // That was seen to before the head went out.
@@ -249,7 +382,7 @@ mod tests {
                 None => response.chunked(),
             };
             let mut source = Running::Reader(Reader::plain(Steps(steps.into())));
-            let mut body = Blocks::new(&mut source, &response);
+            let mut body = Blocks::new(&mut source, &response, false);
             let mut runs = Reads::default();
             let mut next = || block_on(body.next(&mut runs, &mut [0; BLOCK]));
             for block in blocks {
@@ -259,6 +392,268 @@ mod tests {
             let after = next().map_err(|failed| failed.error.kind());
             assert_eq!(after, error.map_or(Ok(Block::End(0)), Err));
             assert_eq!(runs.0, reads);
+        }
+    }
+
+    /// Gives what it has, piece by piece. One that is `None` is nothing for now, and for ever
+    /// if it is the last.
+    struct Script(VecDeque<Option<io::Result<Vec<u8>>>>);
+    impl AsyncRead for Script {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            out: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            let Some(mut piece) = self.0.pop_front().expect("read again").transpose()? else {
+                if self.0.is_empty() {
+                    self.0.push_front(None);
+                }
+                return Poll::Pending;
+            };
+            let n = piece.len().min(out.len());
+            out[..n].copy_from_slice(&piece[..n]);
+            piece.drain(..n);
+            if !piece.is_empty() {
+                self.0.push_front(Some(Ok(piece)));
+            }
+            Poll::Ready(Ok(n))
+        }
+    }
+    /// What each call gives until the source has nothing, is at its end or has failed.
+    fn blocks(
+        length: Option<usize>,
+        follows: bool,
+        clock: Option<(Patience, Arc<dyn Clock>)>,
+        source: impl AsyncRead + Unpin + Send + 'static,
+    ) -> Vec<Result<Block, io::ErrorKind>> {
+        struct Plain(Option<(Patience, Arc<dyn Clock>)>);
+        impl Runs for Plain {
+            type Inline = std::convert::Infallible;
+            fn patience(&self) -> Option<(Patience, Arc<dyn Clock>)> {
+                self.0.clone()
+            }
+        }
+        let response = Response::new(crate::FinalStatus::OK);
+        let response = match length {
+            Some(n) => response.content_length(n as u64),
+            None => response.chunked(),
+        };
+        let mut source = Running::Reader(Reader::plain(source));
+        let mut body = Blocks::new(&mut source, &response, follows);
+        let (mut runs, mut buf) = (Plain(clock), vec![0; BLOCK]);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut all = Vec::new();
+        loop {
+            let next = std::pin::pin!(body.next(&mut runs, &mut buf)).poll(&mut cx);
+            let Poll::Ready(next) = next else {
+                return all;
+            };
+            let next = next.map_err(|failed| failed.error.kind());
+            let over = !matches!(next, Ok(Block::More(_)));
+            all.push(next);
+            if over {
+                return all;
+            }
+        }
+    }
+    fn more(n: usize) -> Result<Block, io::ErrorKind> {
+        Ok(Block::More(NonZeroUsize::new(n).unwrap()))
+    }
+
+    #[test]
+    fn pieces_that_are_ready_go_out_together() {
+        const FAILS: io::ErrorKind = io::ErrorKind::InvalidData;
+        const WRONG: io::ErrorKind = io::ErrorKind::Other;
+        let piece = |n| Some(Ok(vec![b'x'; n]));
+        let end = || piece(0);
+        let fails = || Some(Err(FAILS.into()));
+        let last = |n| Ok(Block::End(n));
+        for (at, (length, follows, script, expected)) in [
+            // A wait ends the block, and so does a full one.
+            (None, false, vec![piece(1), piece(2), None], vec![more(3)]),
+            (
+                None,
+                false,
+                vec![piece(1), piece(BLOCK), piece(1), end()],
+                vec![more(BLOCK), more(2), last(0)],
+            ),
+            // What went wrong behind the bytes comes after them.
+            (
+                None,
+                false,
+                vec![piece(1), piece(2), fails()],
+                vec![more(3), Err(FAILS)],
+            ),
+            (
+                Some(9),
+                false,
+                vec![piece(1), piece(2), fails()],
+                vec![more(3), Err(FAILS)],
+            ),
+            (
+                Some(9),
+                false,
+                vec![piece(1), piece(2), end()],
+                vec![more(3), Err(WRONG)],
+            ),
+            // An end that is there costs no block of its own.
+            (
+                Some(3),
+                false,
+                vec![piece(1), piece(2), end()],
+                vec![last(3)],
+            ),
+            // Something else is waited for behind it.
+            (
+                Some(3),
+                true,
+                vec![piece(1), piece(2), end()],
+                vec![more(2), last(1)],
+            ),
+            // The source may be waiting for somebody to see what there is.
+            (
+                Some(3),
+                false,
+                vec![piece(1), piece(2), None],
+                vec![more(2)],
+            ),
+            (
+                Some(3),
+                false,
+                vec![piece(1), piece(2), None, end()],
+                vec![more(2), last(1)],
+            ),
+            (
+                Some(3),
+                false,
+                vec![piece(1), piece(2), fails()],
+                vec![more(2), Err(FAILS)],
+            ),
+            (
+                Some(3),
+                false,
+                vec![piece(1), piece(3)],
+                vec![more(2), Err(WRONG)],
+            ),
+            // Also if pieces have joined in another block than the last.
+            (
+                Some(BLOCK + 2),
+                false,
+                vec![piece(1), piece(BLOCK + 1), None],
+                vec![more(BLOCK), more(1)],
+            ),
+            // The end of the length is that of the buffer.
+            (
+                Some(BLOCK),
+                false,
+                vec![piece(1), piece(BLOCK - 1), None],
+                vec![more(BLOCK - 1)],
+            ),
+            (
+                Some(BLOCK),
+                false,
+                vec![piece(1), piece(BLOCK - 1), end()],
+                vec![last(BLOCK)],
+            ),
+            // Nothing was joined, and nothing goes ahead.
+            (Some(3), false, vec![piece(3), None], vec![]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                blocks(length, follows, None, Script(script.into())),
+                expected,
+                "{at}"
+            );
+        }
+    }
+
+    /// Whatever a source makes of a read that finds nothing, the last byte alone is held back
+    /// from then on.
+    #[test]
+    fn a_read_that_was_tried_moves_the_last_block_as_well() {
+        /// Reads as much as there was room for when it was first asked, once it has said that
+        /// it has nothing.
+        struct Ahead(usize, Option<usize>);
+        impl AsyncRead for Ahead {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                out: &mut [u8],
+            ) -> Poll<io::Result<usize>> {
+                if self.0 == BLOCK + 2 {
+                    self.0 -= 1;
+                    return Poll::Ready(Ok(1));
+                }
+                if self.0 == 0 {
+                    return Poll::Pending;
+                }
+                let Some(n) = self.1.take() else {
+                    self.1 = Some(out.len().min(self.0));
+                    return Poll::Pending;
+                };
+                self.0 -= n;
+                Poll::Ready(Ok(n))
+            }
+        }
+        let seen = blocks(Some(BLOCK + 2), false, None, Ahead(BLOCK + 2, None));
+        assert_eq!(seen, [more(1), more(BLOCK - 1), more(1)]);
+    }
+
+    #[test]
+    fn joining_has_its_bounds() {
+        /// Gives a byte, and takes so long for that.
+        struct Bytes(std::time::Duration);
+        impl AsyncRead for Bytes {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                out: &mut [u8],
+            ) -> Poll<io::Result<usize>> {
+                hand::pass(self.0);
+                out[0] = b'x';
+                Poll::Ready(Ok(1))
+            }
+        }
+        /// Gives a byte, and is late with whatever comes then, which can be nothing.
+        struct Late(Option<Poll<io::Result<usize>>>, bool);
+        impl AsyncRead for Late {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &mut [u8],
+            ) -> Poll<io::Result<usize>> {
+                if !std::mem::replace(&mut self.1, true) {
+                    return Poll::Ready(Ok(1));
+                }
+                hand::pass(SILENCE);
+                self.0.take().expect("read again")
+            }
+        }
+        const SILENCE: std::time::Duration = std::time::Duration::from_secs(5);
+        let clock = || {
+            let cfg = crate::web::Config {
+                silence: SILENCE,
+                ..crate::web::Config::default()
+            };
+            Some((Patience::of(&cfg), hand::clock()))
+        };
+        let long = JOINED_READS + 5;
+        let quick = blocks(Some(long), false, clock(), Bytes(std::time::Duration::ZERO));
+        assert_eq!(quick[0], more(JOINED_READS + 1));
+        let slow = blocks(Some(long), false, clock(), Bytes(JOINING));
+        assert_eq!(slow[0], more(2));
+        let own = || Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
+        for (says, length, expected) in [
+            (Poll::Ready(Ok(0)), None, io::ErrorKind::TimedOut),
+            (Poll::Ready(Ok(1)), None, io::ErrorKind::TimedOut),
+            (Poll::Ready(Ok(1)), Some(2), io::ErrorKind::TimedOut),
+            (Poll::Pending, None, io::ErrorKind::TimedOut),
+            (own(), None, io::ErrorKind::InvalidData),
+        ] {
+            let seen = blocks(length, false, clock(), Late(Some(says), false));
+            assert_eq!(seen, [more(1), Err(expected)]);
         }
     }
 }

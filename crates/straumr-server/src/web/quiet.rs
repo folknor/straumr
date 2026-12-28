@@ -14,6 +14,8 @@ use std::{
 };
 use straumr_time::Clock;
 
+use crate::tuning::web::{JOINED_READS, JOINING};
+
 /// What an application has set for its sources. Nobody else reads those settings.
 #[derive(Clone, Copy)]
 pub(crate) struct Patience {
@@ -44,6 +46,57 @@ impl Patience {
             end: Deadline::after(now, self.silence),
             every,
             tick: tick(every, now),
+        }
+    }
+}
+
+/// Reads for one block that has something in it already, none of which waits. There are only
+/// so many, and only for so long. Each is held to the silence as any other read is: a source
+/// that takes that long is late whatever it says, but for its own error.
+pub(crate) struct Joining {
+    /// None for a driver that knows no time.
+    clock: Option<(Patience, Arc<dyn Clock>)>,
+    /// When the first read began, and when the next one does.
+    times: Option<(Instant, Instant)>,
+    left: usize,
+}
+impl Joining {
+    pub fn new(clock: Option<(Patience, Arc<dyn Clock>)>) -> Self {
+        let now = clock
+            .as_ref()
+            .map(|(_, clock)| straumr_time::now(clock.as_ref()));
+        Self {
+            clock,
+            times: now.map(|now| (now, now)),
+            left: JOINED_READS,
+        }
+    }
+    /// None if the source has nothing now, or is not asked any more.
+    pub fn poll(
+        &mut self,
+        reader: &mut Reader,
+        cx: &mut Context<'_>,
+        out: &mut [u8],
+    ) -> Option<Result<usize, Failed>> {
+        let spent = self
+            .times
+            .is_some_and(|(first, next)| next.saturating_duration_since(first) >= JOINING);
+        if spent || self.left == 0 {
+            return None;
+        }
+        self.left -= 1;
+        let read = Pin::new(reader).poll_read(cx, out);
+        let mut late = false;
+        if let (Some((patience, clock)), Some((_, next))) = (&self.clock, &mut self.times) {
+            let now = straumr_time::now(clock.as_ref());
+            late = Deadline::after(*next, patience.silence).passed(now);
+            *next = now;
+        }
+        match read {
+            Poll::Ready(Err(own)) => Some(Err(Failed::application(own))),
+            _ if late => Some(Err(Silent.into())),
+            Poll::Ready(Ok(n)) => Some(Ok(n)),
+            Poll::Pending => None,
         }
     }
 }

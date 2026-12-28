@@ -24,8 +24,9 @@
 //! The Tokio server moves the synchronous sources to a worker, whose way of handing
 //! over a body the pieces and flushes are about. It joins the pieces of a reader that
 //! the connection has not taken yet, so how many chunks they make depends on
-//! timing there, and `chunks_per_reply` reports it. Everything else has one
-//! chunk for each piece, which is checked.
+//! timing there, and `chunks_per_reply` reports it. Either server joins the pieces of a
+//! stream that are there, into blocks of 16 KiB, or less if it is held up over one. That is
+//! reported as well. Everything else has one chunk for each piece, which is checked.
 //!
 //! `--headers` puts so many fields of the application's on each reply, and
 //! `--fields` so many more on each request, which the handler checks.
@@ -142,7 +143,8 @@ impl Work {
         match self.kind {
             Kind::Writer => of(BLOCK),
             Kind::ChunkedPieces if tokio => None,
-            Kind::ChunkedPieces | Kind::AsyncChunkedPieces | Kind::Flushes => of(PIECE),
+            Kind::AsyncChunkedPieces => None,
+            Kind::ChunkedPieces | Kind::Flushes => of(PIECE),
             _ => Some(0),
         }
     }

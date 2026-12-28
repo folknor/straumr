@@ -2,10 +2,10 @@
 
 use super::{ResponsePlan, SendError, ServerConn};
 use crate::h2::frame::StreamId;
-use crate::h2::hpack::HeaderField;
-use crate::headers::FieldBlock;
+use crate::headers::LowercaseFields;
 use crate::method::Kind;
 use crate::status::{ResponseKind, response_kind};
+use crate::wire::{Digits, decimal};
 use crate::write::Announced;
 use crate::{HttpDate, InvalidState, Method, Response, Status, UsageError};
 
@@ -41,7 +41,7 @@ use crate::{HttpDate, InvalidState, Method, Response, Status, UsageError};
 #[derive(Clone, Debug)]
 pub struct ResponseHead {
     status: Status,
-    fields: FieldBlock,
+    fields: LowercaseFields,
     kind: ResponseKind,
     has_body: bool,
 }
@@ -95,24 +95,28 @@ impl ResponseHead {
             return Err(UsageError::InvalidState(InvalidState::Http2HandOff));
         }
         let announced = response.outgoing_body().announce(kind, status)?;
-        let mut fields = FieldBlock::default();
+        // The longest lines that come beside those of the response, whichever do.
+        let added = "content-length: 18446744073709551615\r\n".len()
+            + "date: Sun, 06 Nov 1994 08:49:37 GMT\r\n".len();
+        let own = response.header_fields();
+        let mut fields =
+            LowercaseFields::with_capacity(response.fields().len() + added, own.size_hint().0 + 2);
         if method.is_some()
             && let Announced::Length(length) = announced
         {
-            let digits = length.to_string();
-            fields.push("content-length", digits.as_bytes(), usize::MAX)?;
+            fields.push("content-length", decimal(length, &mut Digits::default()))?;
         }
         if let Some(date) = date.filter(|_| !response.has_date()) {
-            fields.push("date", date.as_bytes(), usize::MAX)?;
+            fields.push("date", date.as_bytes())?;
         }
-        for (name, value) in response.header_fields() {
+        for (name, value) in own {
             // HTTP/2 has neither. No other field has to go with them: `connection`
             // says `upgrade` here and can name nothing else.
             if name.eq_ignore_ascii_case(b"connection") || name.eq_ignore_ascii_case(b"upgrade") {
                 continue;
             }
             let name = std::str::from_utf8(name).map_err(|_| UsageError::InvalidHeaderName)?;
-            fields.push(&name.to_ascii_lowercase(), value, usize::MAX)?;
+            fields.push(name, value)?;
         }
         Ok(Self {
             status,
@@ -158,11 +162,8 @@ impl ResponseHead {
         if opens_tunnel {
             return Err(SendError::Status);
         }
-        let fields = self.fields.iter();
-        let fields: Vec<HeaderField<'_>> = fields
-            .map(|(name, value)| HeaderField::new(name.as_bytes(), value))
-            .collect();
-        conn.send_headers(stream, self.status, &fields, !self.has_body)
+        let fields = (&self.fields).into();
+        conn.send_head(stream, self.status.into(), fields, !self.has_body)
     }
 }
 
@@ -244,7 +245,7 @@ mod tests {
     fn a_response_to_the_get_of_an_extended_connect_opens_no_tunnel() {
         use super::super::{Config, Event};
         use crate::h2::frame::{self, Frame};
-        use crate::h2::hpack::Encoder;
+        use crate::h2::hpack::{Encoder, HeaderField};
 
         let stream = StreamId::new(1).unwrap();
         let mut block = Vec::new();
@@ -351,6 +352,24 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn names_are_lowercased_and_nothing_else_changes() {
+        let response = Response::new(FinalStatus::OK)
+            .header("Set-Cookie", "A=B")
+            .header("x-low", b"\xffX")
+            .header("SET-cookie", "")
+            .content_length(u64::MAX);
+        let head = ResponseHead::new(&Method::GET, &response, None).unwrap();
+        let all: Vec<_> = head.fields.iter().collect();
+        let expected: [(&str, &[u8]); 4] = [
+            ("content-length", b"18446744073709551615"),
+            ("set-cookie", b"A=B"),
+            ("x-low", b"\xffX"),
+            ("set-cookie", b""),
+        ];
+        assert_eq!(all, expected);
     }
 
     /// RFC 9110, section 6.6.1.

@@ -444,10 +444,10 @@ fn pieces_are_held_to_their_length() {
             (Some(6), &["ab", "", "cd", "ef"][..], "abcdef", None),
             (None, &["ab", "", "cd", ""][..], "abcd", None),
             (Some(0), &["", ""][..], "", None),
-            // The last block waits for the end.
-            (Some(4), &["ab", "cd", "e"][..], "ab", mismatch),
+            // The last byte waits for the end.
+            (Some(4), &["ab", "cd", "e"][..], "abc", mismatch),
             (Some(5), &["ab", "cd"][..], "abcd", mismatch),
-            (Some(4), &["ab", "cd", "!"][..], "ab", mismatch),
+            (Some(4), &["ab", "cd", "!"][..], "abc", mismatch),
             (None, &["ab", "!"][..], "ab", mismatch),
         ] {
             let (seen, whole, how) = get(driver, Config::default(), move || {

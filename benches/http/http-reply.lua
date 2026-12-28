@@ -19,10 +19,12 @@
 -- read: the Tokio server runs it on a worker, which joins what the connection
 -- has not taken yet, while the blocking server sends every piece by itself.
 -- async-pieces and async-chunked-pieces are the same pieces from a stream, all of
--- them there from the start, so they never wait and say nothing of what it costs to
--- be woken. flushes is the control: what a writer flushes is never joined.
--- chunks_per_reply shows the joining for chunked-pieces on Tokio, where it
--- depends on timing. For the other chunked kinds the instrument checks it.
+-- them there from the start, so either server joins them into blocks of 16 KiB, or
+-- less if the system takes its thread away over one. They
+-- never wait and say nothing of what it costs to be woken. Commits from before the
+-- servers did that send each piece by itself. flushes is the control: what a writer flushes is never joined.
+-- chunks_per_reply shows the joining for async-chunked-pieces, and for chunked-pieces
+-- on Tokio, where it depends on timing. For the other chunked kinds the instrument checks it.
 --
 -- --headers puts fields of the application's on every reply, of about 45 bytes each,
 -- and --fields on every request, which the handler compares. Requests sent at a time

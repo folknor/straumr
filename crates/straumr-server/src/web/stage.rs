@@ -21,7 +21,12 @@ pub(super) enum Running<I> {
     /// It was there in memory. That is never silent, but its filters may take longer than
     /// the connection has.
     Held(Reader),
+    /// An asynchronous source of the application's, with its filters.
     Reader(Reader),
+    /// What a worker of this reply makes. It joins small pieces on its own side, and every read
+    /// asks it for more. One that comes from another reply, by
+    /// [`into_reader`](super::Reply::into_reader), is a source of the application's like any other.
+    Worker(Reader),
     /// Read on the thread of the connection.
     InPlace(I, SyncReader),
 }
@@ -71,7 +76,7 @@ impl<I> Stage<I> {
                 work,
                 chain,
                 length,
-            } => Running::Reader(sync::pipe(work, chain, length, admitted)),
+            } => Running::Worker(sync::pipe(work, chain, length, admitted)),
             Prepared::Push(may, work, chain) => return Some(Started::Push(may, work, chain)),
         };
         Some(Started::Read(self.running.insert(running)))
@@ -176,7 +181,7 @@ async fn check_empty<W: Runs>(
     let running = match source {
         Ready::Held(_) => None,
         Ready::Async(reader) => Some(Running::Reader(reader)),
-        Ready::Reserved(admitted, work) => Some(Running::Reader(check(admitted, work))),
+        Ready::Reserved(admitted, work) => Some(Running::Worker(check(admitted, work))),
         Ready::Inline(may, Work::Read(reader)) => Some(Running::InPlace(may, reader)),
         Ready::Inline(_, Work::Write(producer)) => {
             reply::run_empty(producer, &|| Ok(w.alive()?))?;

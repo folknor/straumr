@@ -148,7 +148,7 @@ fn h2_an_oversized_request_without_a_place_is_refused() {
         conn.whose.events = sink.weak();
         let mut client = ClientConn::new(crate::h2::conn::Config::default());
         let stream = client.send_request(&parts(Method::GET), true).unwrap();
-        conn.input = client.output().to_vec();
+        conn.input = client.output().to_vec().into();
         client.consume_output(usize::MAX);
         // Synchronous work that goes on for a request that is gone.
         let busy = Arc::new(AtomicUsize::new(1));

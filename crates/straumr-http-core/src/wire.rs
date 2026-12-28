@@ -69,7 +69,14 @@ pub(crate) fn push_hex<O: Output + ?Sized>(out: &mut O, n: u64) {
 
 /// Writes `n` in decimal.
 pub(crate) fn push_decimal<O: Output + ?Sized>(out: &mut O, n: u64) {
-    let mut digits = [0u8; 20];
+    out.put(decimal(n, &mut Digits::default()));
+}
+
+/// Room for any number in decimal.
+pub(crate) type Digits = [u8; u64::MAX.ilog10() as usize + 1];
+
+/// `n` in decimal, at the end of `digits`.
+pub(crate) fn decimal(n: u64, digits: &mut Digits) -> &[u8] {
     let mut i = digits.len();
     let mut v = n;
     loop {
@@ -80,7 +87,7 @@ pub(crate) fn push_decimal<O: Output + ?Sized>(out: &mut O, n: u64) {
             break;
         }
     }
-    out.put(&digits[i..]);
+    &digits[i..]
 }
 
 /// Writes the framing header line(s) for a body.

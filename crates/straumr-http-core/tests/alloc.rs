@@ -514,6 +514,54 @@ fn test_respond_head_only_allocates_nothing() {
     assert_eq!(m.allocations, 0, "respond_head_only allocated {m:?}");
 }
 
+/// The head of a response on HTTP/2 is two blocks, one for its bytes and one for where they
+/// are, however many fields it has and in whatever case their names are.
+#[test]
+fn test_an_http_2_head_has_two_blocks() {
+    use straumr_http_core::{FinalStatus, h2::conn::ResponseHead};
+    let date = HttpDate::from_unix_seconds(1_700_000_000);
+    for count in [0, 1, 40] {
+        let response = (0..count).fold(Response::text(FinalStatus::OK, "ok"), |head, n| {
+            head.header(&format!("X-Field-{n}"), "a value of some length")
+        });
+        let (head, m) = measure(|| ResponseHead::new(&Method::GET, &response, Some(&date)));
+        assert!(head.is_ok());
+        assert_eq!(m.allocations, 2, "{count}: {m:?}");
+    }
+}
+
+/// Nor does sending one take any, once the connection's own buffers are large enough.
+#[test]
+fn test_sending_an_http_2_head_allocates_nothing() {
+    use straumr_http_core::h2::conn::{
+        ClientConn, Config, RequestMarks, RequestParts, ResponseHead, Scheme, ServerConn,
+    };
+    use straumr_http_core::{Authority, FinalStatus, OriginForm};
+    let mut client = ClientConn::new(Config::default());
+    let request = RequestParts {
+        method: Method::GET,
+        scheme: Scheme::Http,
+        authority: Authority::parse("example.com").unwrap(),
+        path: OriginForm::parse("/"),
+        fields: &[],
+        marks: RequestMarks::default(),
+    };
+    let streams = [0; 4].map(|_| client.send_request(&request, true).unwrap());
+    let mut server = ServerConn::new(Config::default());
+    assert_eq!(server.feed(client.output()), client.output().len());
+    while server.poll().unwrap().is_some() {}
+    let response = Response::text(FinalStatus::OK, "ok").header("X-Mixed", "a value");
+    let head = ResponseHead::new(&Method::GET, &response, None).unwrap();
+    let [warm @ .., last] = streams;
+    for stream in warm {
+        assert!(head.send(&mut server, stream).is_ok());
+        server.consume_output(usize::MAX);
+    }
+    let (sent, m) = measure(|| head.send(&mut server, last));
+    assert!(sent.is_ok());
+    assert_eq!(m.allocations, 0, "{m:?}");
+}
+
 /// Building a standalone `ChunkedDecoder` and decoding a body with
 /// extensions and trailers both allocate nothing.
 #[test]
