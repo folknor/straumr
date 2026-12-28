@@ -93,9 +93,72 @@ fn desktop_helpers_share_one_cutoff_and_classify_exits_before_decoding() {
 #[test]
 fn active_methods_follow_profile_order() {
     let ids = ["bridge", "vpn", "wifi"];
-    assert_eq!(first_proxy(&ids, "none\n\nauto\n\nauto\n"), Some("vpn"));
-    assert_eq!(first_proxy(&ids, "\n\n--\n\nnone\n"), None);
-    assert_eq!(first_proxy(&ids, "new\n\nauto\n"), Some("bridge"));
+    assert_eq!(with_proxy(&ids, "none\n\nauto\n\nauto\n"), ["vpn", "wifi"]);
+    assert!(with_proxy(&ids, "\n\n--\n\nnone\n").is_empty());
+    assert_eq!(with_proxy(&ids, "new\n\nauto\n"), ["bridge", "vpn"]);
+}
+
+/// What each start of nmcli prints, and what comes of it. None is an exit that means nothing
+/// to read.
+#[test]
+fn nmcli_is_started_no_more_than_the_profiles_need() {
+    let mode = |found: Option<SystemSettings>| {
+        found.map(|s| match s.pac {
+            Some(PacSource::Location(url)) => url,
+            None if matches!(s.proxies.fallback, crate::ProxySlot::Unreadable) => {
+                "unreadable".into()
+            }
+            other => format!("{:?} {other:?}", s.auto_detect),
+        })
+    };
+    let b = Some("http://b/x");
+    for (case, outputs, expected) in [
+        ("none active", vec![Some("\n")], None),
+        ("one without", vec![Some("a\n"), Some("none\n\n\n")], None),
+        ("one", vec![Some("b\n"), Some("auto\nhttp://b/x\n\n")], b),
+        (
+            "no winner",
+            vec![Some("a\nlo\n"), Some("none\n\nnone\n")],
+            None,
+        ),
+        (
+            "a winner",
+            vec![
+                Some("b\nlo\n"),
+                Some("auto\n\nnone\n"),
+                Some("auto\nhttp://b/x\n\n"),
+            ],
+            b,
+        ),
+        (
+            "one that was changed meanwhile",
+            vec![
+                Some("a\nb\n"),
+                Some("auto\n\nauto\n"),
+                Some("none\n\n\n"),
+                Some("auto\nhttp://b/x\n\n"),
+            ],
+            b,
+        ),
+        (
+            "one that cannot be read",
+            vec![Some("a\nb\n"), Some("new\n\nauto\n"), Some("new\n\n\n")],
+            Some("unreadable"),
+        ),
+        (
+            "NetworkManager is stopped",
+            vec![Some("a\nb\n"), Some("auto\n\nauto\n"), None],
+            None,
+        ),
+    ] {
+        let mut left = outputs.into_iter();
+        let found = active_proxy(|_| {
+            let output = left.next().expect(case);
+            Ok(output.map(|text| Zeroizing::new(text.to_owned())))
+        });
+        assert_eq!(mode(found.unwrap()).as_deref(), expected, "{case}");
+        assert_eq!(left.len(), 0, "{case}");
+    }
 }
 
 #[test]
@@ -123,10 +186,6 @@ fn vanished_profiles_restart_from_the_active_list_once() {
                     assert_eq!(args.last(), Some(&"--active"));
                     "vpn"
                 }
-                n if n == lost + 2 => {
-                    assert_eq!(&args[4..], &["uuid", "vpn"]);
-                    "auto"
-                }
                 _ => {
                     assert_eq!(&args[4..], &["uuid", "vpn"]);
                     "auto\n--\n--"
@@ -137,7 +196,7 @@ fn vanished_profiles_restart_from_the_active_list_once() {
         .unwrap()
         .unwrap();
         assert!(settings.auto_detect);
-        assert_eq!(calls, lost + 4);
+        assert_eq!(calls, lost + 3);
     }
 }
 

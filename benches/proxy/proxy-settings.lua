@@ -15,8 +15,8 @@
 -- starts_per_read is the number to look at: a real nmcli takes far longer to
 -- start than the shell script here, so what a start saves is more than the wall
 -- says. starts_active, starts_methods and starts_profile tell the questions to
--- nmcli apart: which profiles are active, the method of all of them at once, and
--- the fields of one.
+-- nmcli apart: which profiles are active, the method of all of them at once where
+-- there are several, and the fields of one.
 --
 -- --linger-ms has every helper close its output and stay that long.
 -- overhead_ms_per_start is what a start took beyond that: the start itself, of

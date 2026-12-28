@@ -250,6 +250,80 @@ fn a_busy_reader_does_not_poison_the_settings_cache() {
     assert!(resolver.settings().is_ok());
 }
 
+/// Reads that hang take all places. From then on a lookup fails without beginning anything
+/// or waiting for them, however many there are, and nothing of that is remembered.
+#[cfg(unix)]
+#[test]
+fn lookups_do_not_pile_up_behind_readers_that_hang() {
+    use crate::{FileFailure as Failure, WorkerFailure, aside::aside};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering::SeqCst},
+        mpsc,
+    };
+    const PLACES: usize = 3;
+    static READERS: async_lock::Semaphore = async_lock::Semaphore::new(PLACES);
+    let clock = straumr_test_support::HandClock::new();
+    let begun = Arc::new(AtomicUsize::new(0));
+    let (release, hold) = mpsc::channel::<()>();
+    let hold = Arc::new(Mutex::new(hold));
+    let build = || {
+        let (time, begun, hold) = (Arc::clone(&clock), Arc::clone(&begun), Arc::clone(&hold));
+        Resolver::builder()
+            .environment([("", ""); 0])
+            .clock(clock.handle())
+            .settings(SettingsSource::reader(move |end| {
+                let (time, begun, hold) =
+                    (Arc::clone(&time), Arc::clone(&begun), Arc::clone(&hold));
+                let read = aside(end, &READERS, move |_slot| {
+                    if begun.fetch_add(1, SeqCst) < PLACES {
+                        time.advance(crate::tuning::LOOKUP_TIMEOUT);
+                        // The rest is let go at the end of the test.
+                        let _released = hold.lock().unwrap().recv();
+                    }
+                });
+                match read {
+                    Ok(()) => Ok(None),
+                    Err(why) => Err(Error::KdeSettings(why.into())),
+                }
+            }))
+            .build()
+    };
+    let resolvers = [build(), build()];
+    let target = Target::parse("http://far.x/").unwrap();
+    let failure = |resolver: &Resolver| match resolver.lookup(&target) {
+        Err(Error::SystemRead(why)) => why,
+        other => panic!("{other:?}"),
+    };
+    for hung in 1..=PLACES {
+        for _ in 0..5 {
+            let why = failure(&resolvers[0]);
+            assert!(matches!(*why, Error::KdeSettings(Failure::Deadline)));
+            assert_eq!(begun.load(SeqCst), hung);
+        }
+        clock.advance(crate::tuning::SETTINGS_FAILURE_TTL);
+    }
+    // The clock stands still, so none of these has waited for its time to run out.
+    std::thread::scope(|scope| {
+        for resolver in resolvers.iter().cycle().take(40) {
+            scope.spawn(|| {
+                let why = failure(resolver);
+                let Error::KdeSettings(Failure::Worker(why)) = &*why else {
+                    panic!("{why:?}");
+                };
+                assert!(matches!(why, WorkerFailure::Capacity));
+            });
+        }
+    });
+    assert_eq!(begun.load(SeqCst), PLACES);
+    // One place is enough for everybody.
+    release.send(()).unwrap();
+    straumr_test_support::eventually("a free place", || READERS.try_acquire().is_some());
+    for resolver in &resolvers {
+        assert_eq!(resolver.lookup(&target).unwrap(), [Route::Direct]);
+    }
+    assert_eq!(begun.load(SeqCst), PLACES + resolvers.len());
+}
+
 #[test]
 fn system_read_failure_is_shared_and_expires() {
     let clock = straumr_test_support::HandClock::new();

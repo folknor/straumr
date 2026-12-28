@@ -296,11 +296,13 @@ fn kde(values: &KdeValues, env: &KdeEnvironment) -> Option<SystemSettings> {
     Some(s)
 }
 
-fn first_proxy<'a>(ids: &[&'a str], methods: &str) -> Option<&'a str> {
+/// The profiles that have proxy settings, in the order of `ids`.
+fn with_proxy<'a>(ids: &[&'a str], methods: &str) -> Vec<&'a str> {
     ids.iter()
-        .copied()
         .zip(methods.lines().step_by(2))
-        .find_map(|(id, method)| (!matches!(method.trim(), "" | "--" | "none")).then_some(id))
+        .filter(|(_, method)| !matches!(method.trim(), "" | "--" | "none"))
+        .map(|(id, _)| *id)
+        .collect()
 }
 
 /// The three lines of `nmcli -g proxy.method,proxy.pac-url,proxy.pac-script`.
@@ -478,30 +480,42 @@ fn active_proxy(
         let Some(uuids) = query(&active)? else {
             return Ok(None);
         };
-        // Ask for methods together, in active order. Fetch the winning
-        // profile separately since an inline script can contain nmcli's
-        // blank record separator.
         let ids: Vec<_> = uuids
             .lines()
             .map(str::trim)
             .filter(|u| !u.is_empty())
             .collect();
-        let mut args = vec!["-g", "proxy.method", "connection", "show"];
-        for &id in &ids {
-            args.extend(["uuid", id]);
-        }
-        if ids.is_empty() {
-            return Ok(None);
-        }
-        let Some(methods) = query(&args)? else {
-            return Ok(None);
+        // Ask several for their methods together, in active order, and fetch the
+        // winning profile separately. That is a start of nmcli, some milliseconds,
+        // once in a refresh. All fields of all profiles in one answer would save it,
+        // but an inline script can contain nmcli's blank record separator and what
+        // looks like the next record, and the scripts of all the others would count
+        // for the limit of the output.
+        let candidates = if ids.len() > 1 {
+            let mut args = vec!["-g", "proxy.method", "connection", "show"];
+            for &id in &ids {
+                args.extend(["uuid", id]);
+            }
+            let Some(methods) = query(&args)? else {
+                return Ok(None);
+            };
+            with_proxy(&ids, &methods)
+        } else {
+            ids
         };
-        let Some(id) = first_proxy(&ids, &methods) else {
-            return Ok(None);
-        };
-        let fields = "proxy.method,proxy.pac-url,proxy.pac-script";
-        let args = ["-g", fields, "connection", "show", "uuid", id];
-        Ok(query(&args)?.and_then(|out| network_manager(&out)))
+        for id in candidates {
+            let fields = "proxy.method,proxy.pac-url,proxy.pac-script";
+            let args = ["-g", fields, "connection", "show", "uuid", id];
+            let Some(out) = query(&args)? else {
+                return Ok(None);
+            };
+            // One that has lost its settings since leaves it to the next. One that
+            // cannot be read still wins.
+            if let Some(settings) = network_manager(&out) {
+                return Ok(Some(settings));
+            }
+        }
+        Ok(None)
     };
     for _ in 0..2 {
         match lookup() {

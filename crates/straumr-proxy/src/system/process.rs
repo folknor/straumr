@@ -183,8 +183,9 @@ fn supervise(
         Unread::Failed(error) => Failure::ReadOutput(Some(error)),
     })?;
     // Whoever waits for the program is also the one to kill it, so that it is not reaped
-    // by one thread while another is about to signal its number. Back off for a helper
-    // that closed stdout early, and wake on the caller's clock even when the next exit
+    // by one thread while another is about to signal its number. gsettings and nmcli close
+    // stdout by ending, and are usually over before this thread has heard of it. Back off
+    // for one that closed it early, and wake on the caller's clock even when the next exit
     // check would come much later.
     let mut sleeper = straumr_time::Sleeper::alone(Arc::clone(end.clock()));
     let mut pauses =
@@ -198,7 +199,7 @@ fn supervise(
             Ok(Some(status)) => return Ok(Some((out, status))),
             // It can close its output and stay.
             Ok(None) => {
-                // real-time: nothing tells of the end of a process, which knows no other.
+                // real-time: a process knows no other, and its end is only looked for.
                 let look = Instant::now() + pauses.pause();
                 if !sleeper.sleep(end.end(), Some(look), |()| true) {
                     return Err(Failure::Deadline);

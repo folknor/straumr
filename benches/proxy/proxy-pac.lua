@@ -30,6 +30,8 @@ local COUNTS = {
     evaluate = { small = "1000000", large = "20000" },
 }
 
+-- What every run has to print. All that it prints is in the record, also load_us,
+-- which is there for --work load alone and is asked for below.
 local REQUIRED = {
     "setup_ms", "window_ms", "teardown_ms", "work", "count", "script_bytes",
     "questions", "us_per_operation", "first_load_us", "start_rss_kib",

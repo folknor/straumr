@@ -186,6 +186,10 @@ impl System {
             Settings::Live { .. } => None,
         }
     }
+    /// Settings that are read again can gain a script, and count as having one.
+    fn may_name_script(&self) -> bool {
+        self.given().is_none_or(SystemSettings::uses_pac)
+    }
 }
 mod inspection;
 mod news;
@@ -378,14 +382,23 @@ impl Resolver {
     /// False if all paths of this URL's origin get the same routes. Only a PAC
     /// script can tell them apart, so this asks whether its engine is given the
     /// path. That CFNetwork keeps it from the script is not relied on: each path is
-    /// looked up all the same. The answer never changes for a resolver: settings that are read
-    /// again can gain a script, and count as having one.
+    /// looked up all the same. The answer never changes for a resolver and an origin.
+    ///
+    /// It is asked for every request, so a target is made only where it is compared with
+    /// `NO_PROXY`.
     #[cfg(feature = "http-connector")]
     pub(crate) fn path_dependent(&self, url: &url::Url) -> bool {
         Engine::AVAILABLE
-            && !matches!(self.0.kind, Kind::Fixed(_) | Kind::Table(_))
-            && Target::from_url(url)
-                .is_ok_and(|target| target.shows_path() && self.0.may_ask_script(&target))
+            && Target::would_show_path(url)
+            && match &self.0.kind {
+                Kind::Fixed(_) | Kind::Table(_) => false,
+                Kind::Pac(_) => true,
+                Kind::System(system) => {
+                    system.may_name_script()
+                        && Target::of_origin(url)
+                            .is_ok_and(|target| !system.bypass.matches(&target))
+                }
+            }
     }
 
     /// Whether a proxy with TLS is configured here. One that the system's settings or a
@@ -541,10 +554,7 @@ impl Inner {
         match &self.kind {
             Kind::Fixed(_) | Kind::Table(_) => false,
             Kind::Pac(_) => true,
-            Kind::System(system) => {
-                !system.bypass.matches(target)
-                    && system.given().is_none_or(SystemSettings::uses_pac)
-            }
+            Kind::System(system) => system.may_name_script() && !system.bypass.matches(target),
         }
     }
     /// The only way to a script, so that every lookup that asks one checks what

@@ -453,8 +453,13 @@ impl Connector for HttpConnector {
         if !self.routes.resolver().path_dependent(url) {
             return None;
         }
-        let target = Target::from_url(url).ok()?;
-        Some(Box::pin(self.find(target, deadline)))
+        // The client polls this only where it knows no connection for the path, which is
+        // seldom, and the lookup is a future of some kilobytes. So nothing is made before that.
+        Some(Box::pin(async move {
+            let target = Target::from_url(url)
+                .map_err(|e| connector_error(ConnectError::without_route(e), deadline.end()))?;
+            Box::pin(self.find(target, deadline)).await
+        }))
     }
     /// Every step of `open` ends at the deadline by itself. Ended from outside
     /// it would leave no error to report, nor to say what took so long.

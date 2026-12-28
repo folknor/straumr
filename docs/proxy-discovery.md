@@ -473,6 +473,8 @@ for every target: settings of two sources are never combined.
   - If a profile disappears between calls (exit code 10), discovery retries
     once from a fresh active list within the same deadline. A second such
     failure counts as no settings.
+  - The first active profile with automatic settings counts. If it has lost
+    them by the time that they are read, the next one that had some does.
   - Supplies automatic proxy settings when `proxy.method` is `auto` (`none`,
     `--`, and empty are ignored). Its `browser-only` setting is not checked and
     does not affect this client.

@@ -32,7 +32,10 @@ pub(crate) mod helper {
 
     pub(crate) const FIRST_POLL: Duration = Duration::from_millis(1);
     pub(crate) const MAX_POLL: Duration = Duration::from_millis(100);
-    /// The pauses double: only a helper that closed its output early is asked at all.
+    /// The pauses double, so the end of a helper can be noticed late by up to as long as it
+    /// has stayed after closing its output. gsettings and nmcli do not stay: they close it by
+    /// ending. A shorter first pause made no start of a real nmcli faster, and a descriptor
+    /// that tells of the end would only serve helpers that there are none of.
     pub(crate) const POLL_PART: NonZeroU32 = NonZeroU32::MIN;
     pub(crate) const OUTPUT: usize = 1 << 20;
     pub(crate) const READERS: usize = super::BLOCKING_READERS;

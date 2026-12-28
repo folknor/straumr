@@ -60,6 +60,17 @@ impl TargetScheme {
     }
 }
 
+#[cfg(any(
+    test,
+    windows,
+    target_os = "macos",
+    feature = "pac",
+    feature = "http-connector"
+))]
+fn in_the_open(scheme: straumr_http_core::WebScheme) -> bool {
+    scheme.transport() == straumr_http_core::Transport::Plain
+}
+
 /// What a route is chosen for: a scheme, a host and a port.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Target {
@@ -71,6 +82,9 @@ pub struct Target {
 impl Target {
     /// A target with no URL, such as `("imap", "mail.example", 143)`.
     pub fn new(scheme: &str, host: &str, port: u16) -> Result<Self> {
+        Self::at_path(scheme, host, port, "/")
+    }
+    fn at_path(scheme: &str, host: &str, port: u16, path: &str) -> Result<Self> {
         let scheme = TargetScheme::parse(scheme)?;
         if port == 0 {
             return Err(Error::Invalid(crate::InvalidInput::TargetPort));
@@ -79,19 +93,26 @@ impl Target {
             scheme,
             host: parse_host(host).ok_or(Error::Invalid(crate::InvalidInput::TargetHost))?,
             port,
-            path: "/".into(),
+            path: path.into(),
         })
     }
     pub fn from_url(url: &Url) -> Result<Self> {
-        let mut target = Self::new(
+        Self::of_url(url, url.path())
+    }
+    /// The same without the path, for what goes by the rest: the path can be long.
+    #[cfg(feature = "http-connector")]
+    pub(crate) fn of_origin(url: &Url) -> Result<Self> {
+        Self::of_url(url, "/")
+    }
+    fn of_url(url: &Url, path: &str) -> Result<Self> {
+        Self::at_path(
             url.scheme(),
             url.host_str()
                 .ok_or(Error::Invalid(crate::InvalidInput::TargetHost))?,
             url.port_or_known_default()
                 .ok_or(Error::Invalid(crate::InvalidInput::TargetPort))?,
-        )?;
-        target.path = url.path().into();
-        Ok(target)
+            path,
+        )
     }
     pub fn parse(url: &str) -> Result<Self> {
         Self::from_url(
@@ -155,16 +176,14 @@ impl Target {
     }
     /// Whether the engine of a PAC script is given more of the URL than its origin. CFNetwork shows
     /// the script no more than that all the same.
-    #[cfg(any(
-        test,
-        windows,
-        target_os = "macos",
-        feature = "pac",
-        feature = "http-connector"
-    ))]
-    pub(crate) fn shows_path(&self) -> bool {
-        matches!(self.scheme, TargetScheme::Web(web)
-            if web.transport() == straumr_http_core::Transport::Plain)
+    #[cfg(any(test, windows, target_os = "macos", feature = "pac"))]
+    fn shows_path(&self) -> bool {
+        matches!(self.scheme, TargetScheme::Web(web) if in_the_open(web))
+    }
+    /// The same of the target of this URL, without making one.
+    #[cfg(feature = "http-connector")]
+    pub(crate) fn would_show_path(url: &Url) -> bool {
+        straumr_http_core::WebScheme::parse(url.scheme()).is_some_and(in_the_open)
     }
     #[cfg(any(test, windows, target_os = "macos", feature = "pac"))]
     fn shown_as(&self, scheme: &str, default_port: u16) -> String {
