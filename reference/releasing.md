@@ -71,7 +71,11 @@ out of the packages. A normal or build dependency cannot use this exception.
 2. Run `brokkr check` and commit on `main`. `git status` has to be empty. No
    other work goes into the tree until the last crate is up: Cargo refuses only changes to
    what it packs, and a commit in between would split the family.
-3. Run `brokkr check --script release`. It runs Cargo offline with the lockfile
+3. Run the release check, which ends with `release ok`:
+
+       brokkr lock run -- python3 -IB scripts/check_release.py
+
+   It runs Cargo offline with the lockfile
    frozen, so have the dependencies cached first. It selects the publishable
    workspace members and runs `cargo package` twice. Cargo verifies each crate on
    this host, once with defaults and once with all features, against the other
@@ -169,7 +173,7 @@ Take what is missing from crates.io and not from Cargo's message. Its list of wh
 "has not been published yet" leaves out the crate that was just refused, and a crate that
 timed out while waiting for the index is up.
 
-`brokkr check --script release` prints one valid dependency order. Cargo can
+The release check prints one valid dependency order. Cargo can
 choose a different order among independent crates. Versioned dev-dependencies
 count even when tests stay behind. `straumr-ws` asks for `straumr-proxy`, and
 `straumr-server` for `straumr-ws`.

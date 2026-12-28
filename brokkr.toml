@@ -869,12 +869,14 @@ expect = "fixtures ok"
 match = "last-line"
 stage = "pre-test"
 
+# The tests make directories and files to check under target/.
 [[script_check]]
 name = "script-tests"
 command = "python3 -IB scripts/tests/test_checks.py"
 expect = "script tests ok"
 match = "last-line"
 stage = "pre-test"
+writes = true
 
 [[script_check]]
 name = "tls-evidence"
@@ -895,14 +897,8 @@ name = "package-files"
 command = "python3 -IB scripts/check_package_files.py"
 expect = "package files ok"
 
-# What crates.io would get, built from its own contents: reference/releasing.md. Too slow
-# for every check, so it runs before a release, with `brokkr check --script release`.
-[[script_check]]
-name = "release"
-command = "python3 -IB scripts/check_release.py"
-expect = "release ok"
-note = "release:"
-when = "off"
+# scripts/check_release.py has no entry: it compiles, which no script check may.
+# reference/releasing.md says how to run it.
 
 [[textlint]]
 name = "test-scratch-outside-build-dir"

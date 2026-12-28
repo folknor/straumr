@@ -50,8 +50,8 @@ things to know:
   the last name alone, as in ``[`PartialWrite`](crate::Error::PartialWrite)``: a text that
   finds the item by itself makes the target redundant where the item is imported.
 
-`brokkr check --script release` builds the pages of the published crates once more, with
-every feature, and takes no exceptions.
+The release check, `scripts/check_release.py`, builds the pages of the published crates once
+more, with every feature, and takes no exceptions.
 
 ## Options of connected sockets
 
@@ -376,6 +376,6 @@ and their tools stay in the repository, by `exclude` in the manifest: they need
 are in `src/` and so in the package, where most crates' do not compile. The fuzzers live
 outside every published crate, under `devtools/`.
 
-`brokkr check --script release` makes the packages and builds each from its own
-contents. It takes minutes and is no part of the gate: see
-[Releasing](../reference/releasing.md).
+The release check, `scripts/check_release.py`, makes the packages and builds each from its
+own contents. It takes minutes and is no part of the gate. It is no script check of brokkr
+either, since those may not compile: see [Releasing](../reference/releasing.md).

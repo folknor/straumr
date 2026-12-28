@@ -5,7 +5,7 @@ Cargo builds each archive on this host, alone with default features and again
 with all features. Compare the contents with the tree (including sources for
 other targets) and build the workspace documentation with warnings denied.
 
-    brokkr check --script release
+    brokkr lock run -- python3 -IB scripts/check_release.py
 
 See reference/releasing.md for the separate clean-tree and CI requirements.
 """
@@ -22,7 +22,7 @@ import tarfile
 import tempfile
 import tomllib
 
-# Brokkr runs Python isolated. Import only from this script directory.
+# Python runs isolated (-I). Import only from this script directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check_package_files import GENERATED, check_files
 from workspace import DEPENDENCY_TABLES, ROOT, cargo, published, read, run, workspace
