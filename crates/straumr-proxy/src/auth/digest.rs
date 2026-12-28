@@ -16,7 +16,7 @@ use straumr_crypto::{
     hash::{Digest, Sha256, legacy::Md5},
     rng::EntropySource,
 };
-use straumr_http_core::grammar::trim_ows;
+use straumr_http_core::grammar::{is_field_value, trim_ows};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hash {
@@ -85,7 +85,7 @@ impl Session {
             };
             // Echoed back in our header, so each must fit in one. An offer
             // that cannot be answered is passed over like any other.
-            let echoable = |v: &str| v.bytes().all(|b| (0x20..0x7f).contains(&b) || b == b'\t');
+            let echoable = |v: &str| is_field_value(v.as_bytes());
             if !echoable(realm) || !echoable(nonce) || !c.param("opaque").is_none_or(echoable) {
                 continue;
             }
@@ -173,7 +173,11 @@ impl Session {
         uri: &str,
         entropy: &dyn EntropySource,
     ) -> Result<http::HeaderValue> {
-        let cnonce = if let Some(existing) = self.shared.cnonce.get() {
+        // The count follows the server nonce even across algorithm changes.
+        // Only a session algorithm can reuse the cached client nonce.
+        let cnonce = if self.sess
+            && let Some(existing) = self.shared.cnonce.get()
+        {
             existing.clone()
         } else {
             let mut cnonce = [0u8; 16];
@@ -339,6 +343,20 @@ mod tests {
     }
 
     #[test]
+    fn digest_echoes_utf8_challenge_values() {
+        let challenge =
+            "Digest realm=\"café\", nonce=\"été\", opaque=\"雪\", qop=auth, charset=UTF-8";
+        let (session, _) = Session::pick(&Challenges::new([challenge.as_bytes()])).unwrap();
+        let login = Credentials::new("user", "password");
+        let value = session.answer(&login, "GET", "/", 1, CNONCE).unwrap();
+        let echoed = &crate::auth::challenge::parse(value.as_bytes()).unwrap()[0];
+        assert_eq!(echoed.param("realm"), Some("café"));
+        assert_eq!(echoed.param("nonce"), Some("été"));
+        assert_eq!(echoed.param("opaque"), Some("雪"));
+        assert!(value.is_sensitive());
+    }
+
+    #[test]
     fn rfc_7616_section_3_9_1() {
         let login = Credentials::new("Mufasa", "Circle of Life");
         let (sha, stale) = Session::pick(&Challenges::new([RFC_7616])).unwrap();
@@ -454,6 +472,39 @@ mod tests {
             assert_eq!(field(&b, "nc"), "00000002");
         }
     }
+    #[test]
+    fn ordinary_digest_draws_a_client_nonce_after_a_session_algorithm() {
+        struct Fixed(u8);
+        impl EntropySource for Fixed {
+            fn try_fill(
+                &self,
+                bytes: &mut [u8],
+            ) -> std::result::Result<(), straumr_crypto::rng::RngError> {
+                bytes.fill(self.0);
+                Ok(())
+            }
+        }
+        let pick = |algorithm: &str| {
+            let c = format!("Digest realm=r, nonce=n, qop=auth, algorithm={algorithm}");
+            Session::pick(&Challenges::new([c.as_bytes()])).unwrap().0
+        };
+        let login = Credentials::new("u", "p");
+        let first = pick("SHA-256-sess");
+        let ordinary = pick("SHA-256").counting_with(&first);
+        let a = first.authorization(&login, "GET", "/", &Fixed(1)).unwrap();
+        let b = ordinary
+            .authorization(&login, "GET", "/", &Fixed(2))
+            .unwrap();
+        let c = first
+            .authorization(&login, "GET", "/", &UnexpectedDraw)
+            .unwrap();
+        assert_eq!(field(&a, "cnonce"), "01".repeat(16));
+        assert_eq!(field(&b, "cnonce"), "02".repeat(16));
+        assert_eq!(field(&c, "cnonce"), field(&a, "cnonce"));
+        assert_eq!(field(&b, "nc"), "00000002");
+        assert_eq!(field(&c, "nc"), "00000003");
+    }
+
     #[test]
     fn unusable_digest_is_not_offered() {
         for c in [

@@ -504,6 +504,17 @@ fn room_is_made_of_answers_only() {
     drop(slow.answers.send(Ok(Vec::new())));
 }
 
+#[test]
+fn a_load_that_catches_the_lookup_limit_retries_with_cached_answers() {
+    let text = "var route = 'DIRECT';
+        for (var i = 0; i < 32; i++) dnsResolve('n' + i);
+        try { if (isResolvable('office')) route = 'PROXY o:1'; } catch (e) {}
+        function FindProxyForURL() { return route; }";
+    let runtime = quick(|_| Ok(vec![OFFICE]));
+    let script = PacScript::load_inline(text, SCRIPT_TIME, runtime).unwrap();
+    assert_eq!(told(&ask(&script)), Ok("PROXY o:1"));
+}
+
 /// Who ended the call, however the exception came through the script.
 #[test]
 fn a_refusal_is_told_from_an_exception_of_the_script() -> Result<()> {

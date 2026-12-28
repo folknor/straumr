@@ -351,6 +351,11 @@ impl Network for SystemNetwork {
     fn lookup(&self, ask: Lookup) -> Looking {
         let term = ask.peer.report.part();
         Box::pin(async move {
+            // Another Network can hand us the request after waiting locally.
+            // Even the first poll of this future can be past the cutoff.
+            if ask.cutoff().expired() {
+                return Err(DialError::Expired);
+            }
             let observer = term.observer(ask.cutoff());
             let lookup = ask.context.resolve(ask.host(), ask.port(), &observer);
             let list = lookup.await?;
@@ -493,6 +498,36 @@ mod tests {
             report.pass_on(wait, &end);
             assert!(ending.lock().unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn a_deferred_lookup_does_not_start_after_its_cutoff() {
+        struct Unexpected;
+        impl straumr_http::Resolver for Unexpected {
+            fn resolve(&self, _: &str, _: u16) -> straumr_http::Resolve {
+                panic!("lookup started after the cutoff")
+            }
+        }
+        let clock = straumr_test_support::HandClock::new();
+        let delay = Duration::from_secs(1);
+        let term = Term::new(|news| panic!("unexpected report {news:?}"));
+        let ask = Lookup::new(
+            DialTarget::Proxy,
+            ("proxy.test", 80),
+            false,
+            DialContext::new(straumr_http::DialOptions {
+                resolver: Some(Arc::new(Unexpected)),
+                ..Default::default()
+            }),
+            Cutoff::after(clock.handle(), delay),
+            term.report(),
+        );
+        let lookup = SystemNetwork.lookup(ask);
+        clock.advance(delay);
+        assert!(matches!(
+            futures_lite::future::block_on(lookup),
+            Err(DialError::Expired)
+        ));
     }
 
     #[test]

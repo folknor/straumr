@@ -161,7 +161,8 @@ fn qualify(
     for line in resolv.split(|b| *b == b'\n') {
         let mut words = line
             .split(u8::is_ascii_whitespace)
-            .filter(|word| !word.is_empty());
+            .filter(|word| !word.is_empty())
+            .take_while(|word| !matches!(word.first(), Some(b'#' | b';')));
         if matches!(words.next(), Some(b"search" | b"domain")) {
             domain = words.next().or(domain);
         }
@@ -378,6 +379,16 @@ mod tests {
                 Some(WpadFailure::Domain { .. })
             ]
         ));
+    }
+
+    #[test]
+    fn comments_do_not_replace_the_last_search_domain() {
+        for line in ["search # empty", "domain ;none", "search ; another.example"] {
+            let mut bytes = format!("domain office.example.com\n{line}").into_bytes();
+            bytes.push(0xff);
+            let name = qualify("pc", || Ok(Some(bytes))).unwrap();
+            assert_eq!(name.as_deref(), Some("pc.office.example.com"), "{line}");
+        }
     }
 
     #[test]

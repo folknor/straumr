@@ -32,6 +32,7 @@ enum Rule {
     Local,
     Host(HostPattern),
     Glob(String),
+    NameGlob(String),
     /// A glob of digits, such as `10.*`. It never matches a name.
     AddressGlob(String),
     Network(IpAddr, u8),
@@ -146,6 +147,7 @@ impl Bypass {
                     Rule::Local => ip.is_none() && !host.contains('.'),
                     Rule::Host(pattern) => pattern.matches(&target.host),
                     Rule::Glob(pattern) => glob(pattern, host),
+                    Rule::NameGlob(pattern) => ip.is_none() && glob(pattern, host),
                     Rule::AddressGlob(pattern) => ip.is_some_and(|a| glob(pattern, &a.to_string())),
                     Rule::Network(network, bits) => {
                         ip.is_some_and(|a| contains(*network, *bits, a))
@@ -175,11 +177,6 @@ fn parse(entry: &str, dialect: Dialect) -> Option<Entry> {
 }
 fn parse_place(entry: &str, dialect: Dialect) -> Option<(Rule, Option<u16>)> {
     let entry = entry.to_ascii_lowercase();
-    match entry.as_str() {
-        "*" => return Some((Rule::Everything, None)),
-        "<local>" => return Some((Rule::Local, None)),
-        _ => {}
-    }
     if let Some((address, rest)) = entry.split_once('/') {
         let (bits, port) = split_port(rest)?;
         return Some((network(address, bits)?, port));
@@ -187,6 +184,13 @@ fn parse_place(entry: &str, dialect: Dialect) -> Option<(Rule, Option<u16>)> {
     let (written, port) = split_port(&entry)?;
     // A pattern of a name takes the root dot off by itself, and only one.
     let host = written.strip_suffix('.').unwrap_or(written);
+    match written {
+        "*" | "*." => return Some((Rule::Everything, port)),
+        "<local>" if port.is_none() || dialect == Dialect::NoProxy => {
+            return Some((Rule::Local, port));
+        }
+        _ => {}
+    }
     let literal = host
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
@@ -201,8 +205,6 @@ fn parse_place(entry: &str, dialect: Dialect) -> Option<(Rule, Option<u16>)> {
     }
     let below = written.strip_prefix("*.").or(written.strip_prefix('.'));
     if let Some(name) = below
-        // `*.` is every host with a root dot, and no domain.
-        && !name.is_empty()
         && !name.contains(['*', '?'])
     {
         // To Windows this is a wildcard before a dot like any other.
@@ -217,7 +219,11 @@ fn parse_place(entry: &str, dialect: Dialect) -> Option<(Rule, Option<u16>)> {
             .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'*' | b'?'));
         let rule = if numeric && host.bytes().any(|b| b.is_ascii_digit()) {
             Rule::AddressGlob(host.into())
+        } else if dialect == Dialect::NoProxy {
+            Rule::NameGlob(host.into())
         } else {
+            // Desktop lists keep their own matching against the written host.
+            // Narrowing a reversed KDE list would send more traffic direct.
             Rule::Glob(host.into())
         };
         return Some((rule, port));
@@ -540,7 +546,17 @@ mod tests {
             ("*", "http://192.0.2.1/", true),
             ("a.x,*", "http://b.x/", true),
             ("b\u{fc}cher.example", "http://b\u{fc}cher.example/", true),
+            ("a*", "http://alpha/", true),
+            ("a*", "http://[abcd::1]/", false),
+            ("*?", "http://192.0.2.1/", false),
+            ("*?", "http://[::ffff:192.0.2.1]/", false),
             // Ports.
+            ("*:80", "http://[abcd::1]/", true),
+            ("*:80", "https://[abcd::1]/", false),
+            ("http://<local>:81", "ws://printer:81/", true),
+            ("<local>:81", "http://printer/", false),
+            ("<local>:81", "http://printer.test:81/", false),
+            ("<local>:81", "http://[abcd::1]:81/", false),
             ("h.x:8443", "https://h.x:8443/", true),
             ("h.x:8443", "https://h.x/", false),
             ("h.x:443", "https://a.h.x/", true),
@@ -628,6 +644,7 @@ mod tests {
             (Kde, "a.x", "http://b.a.x/", true),
             (KdeReversed, "a.x", "http://b.a.x/", false),
             (KdeReversed, "a.x", "http://other.x/", true),
+            (KdeReversed, "a*", "http://[abcd::1]/", false),
             (KdeReversed, "a.x", "http://localhost/", true),
         ] {
             assert_eq!(

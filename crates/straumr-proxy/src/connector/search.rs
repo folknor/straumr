@@ -101,6 +101,16 @@ impl Running {
             waited,
         }
     }
+    /// Even after its turn, SOCKS can refuse one address and wait for another.
+    /// That refusal outweighs a timeout however the wait ends.
+    fn reported(&self, error: Error) -> Error {
+        let refusal = self
+            .proxy
+            .as_ref()
+            .and_then(|seen| seen.refusal.lock().take());
+        told(error, refusal)
+    }
+
     /// Tells the memory, if there is a proxy to hold it against. The result is that of
     /// [`Evidence::Unanswered`].
     fn hold_against(&self, evidence: Evidence, error: &Error) -> Option<Duration> {
@@ -375,9 +385,7 @@ impl<'a> Search<'a> {
             Vec::new()
         };
         let unanswered = running.hold_against(standing.evidence(&error), &error);
-        let refusal = running.proxy.as_ref();
-        let refusal = refusal.and_then(|seen| seen.refusal.lock().take());
-        let error = told(error, refusal);
+        let error = running.reported(error);
         // That the part of the time is over which there is after a verdict is worth less than
         // the verdict.
         let is_worth_more = self.decided.is_none() || !matches!(error, Error::Timeout { .. });
@@ -437,6 +445,7 @@ impl<'a> Search<'a> {
                 } else {
                     Evidence::Nothing
                 };
+                let error = running.reported(error);
                 over.push(Over {
                     running,
                     error,

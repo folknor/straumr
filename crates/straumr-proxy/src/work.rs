@@ -5,14 +5,12 @@ use crate::{
     locks::{Admission, OwnedLock},
     tuning::{LOOKUP_CAPACITY, LOOKUP_PLACES},
 };
-use async_lock::OnceCell;
-use futures_lite::future;
 use std::{
     ops::{
         ControlFlow::{Break, Continue},
         Deref, DerefMut,
     },
-    sync::Arc,
+    sync::{Arc, OnceLock},
     task::Poll,
     time::{Duration, Instant},
 };
@@ -230,19 +228,21 @@ impl Runner {
         Claim { place, turn: () }
     }
 
-    /// The same for work that is done one at a time.
+    fn take_turn<W>(&self, free: &mut Free, turn: &Turn<W>) -> Option<Claim<Held<W>>> {
+        // Neither is dropped here, which would lock the board again: the turn is looked
+        // at before the place is taken, and taken after that.
+        if turn.0.get(free).is_none() {
+            return None;
+        }
+        let place = self.place(free)?;
+        let turn = turn.take(free)?;
+        Some(Claim { place, turn })
+    }
+
+    /// For work that is done one at a time.
+    #[cfg(any(test, all(feature = "pac", not(target_os = "macos"))))]
     pub(crate) async fn claim_turn<W>(&self, turn: &Turn<W>) -> Claim<Held<W>> {
-        admitted(|free| {
-            // Neither is dropped here, which would lock the board again: the turn is looked
-            // at before the place is taken, and taken after that.
-            if turn.0.get(free).is_none() {
-                return None;
-            }
-            let place = self.place(free)?;
-            let turn = turn.take(free)?;
-            Some(Claim { place, turn })
-        })
-        .await
+        admitted(|free| self.take_turn(free, turn)).await
     }
 }
 
@@ -309,7 +309,7 @@ struct Done<T> {
 /// has given up. Ending it with the last caller would mean that callers with
 /// less time than the work takes never get a result, however often they ask.
 pub(crate) struct Flight<T> {
-    done: OnceCell<Done<T>>,
+    done: OnceLock<Done<T>>,
     /// If the work ends without a result, because it was dropped or panicked,
     /// the next caller has it run.
     turn: Turn,
@@ -318,7 +318,7 @@ pub(crate) struct Flight<T> {
 impl<T> Default for Flight<T> {
     fn default() -> Self {
         Self {
-            done: OnceCell::new(),
+            done: OnceLock::new(),
             turn: Turn::default(),
         }
     }
@@ -360,15 +360,17 @@ impl<T: Send + Sync + 'static> Flight<T> {
             return &done.value;
         }
         let joined = straumr_time::now(time.clock.as_ref());
-        // The result ends every wait, also the one for a place.
-        let published = async {
-            self.done.wait().await;
-            None
-        };
-        let claim = async { Some(runner.claim_turn(&self.turn).await) };
-        if let Some(claim) = future::or(published, claim).await
-            && self.done.get().is_none()
-        {
+        // One watch for both the result and the claim. Publishing while holding the
+        // turn cannot race another claim, and the board isolates each waiter's wake.
+        let claim = admitted(|free| {
+            if self.done.get().is_some() {
+                Some(None)
+            } else {
+                runner.take_turn(free, &self.turn).map(Some)
+            }
+        })
+        .await;
+        if let Some(claim) = claim {
             let (this, clock) = (Arc::clone(self), Arc::clone(&time.clock));
             let fill = move |_: &mut Held<()>, budget: &Cutoff| {
                 let started = straumr_time::now(clock.as_ref());
@@ -376,13 +378,18 @@ impl<T: Send + Sync + 'static> Flight<T> {
                 let at = straumr_time::now(clock.as_ref());
                 let more = keep(&value, more);
                 // Only the holder of the claim gets here, and only once.
-                drop(this.done.set_blocking(Done { started, at, value }));
+                drop(this.done.set(Done { started, at, value }));
+                // Also for callers still waiting for a place, before the next clock call.
+                ADMISSION.call();
                 more
             };
             // Charged below, as for everyone.
             claim.run_then(&mut time.clone(), fill, after).await;
         }
-        let done = self.done.wait().await;
+        let done = self
+            .done
+            .get()
+            .expect("published before giving up the turn");
         time.charge(done.at.saturating_duration_since(done.started.max(joined)));
         &done.value
     }
@@ -485,6 +492,39 @@ mod tests {
         assert!(broken.is_err());
         let next = async { *flight.join(&runner, &mut time.clone(), |_| 5).await };
         assert_eq!(block_on(next), 5);
+    }
+
+    #[test]
+    fn a_panicking_waiter_cannot_interrupt_publication() {
+        struct Broken;
+        impl std::task::Wake for Broken {
+            fn wake(self: Arc<Self>) {
+                panic!("a waiting task");
+            }
+        }
+
+        let flight = Arc::new(Flight::default());
+        let pool = Runner::with_places(0);
+        let mut time = Allowance::new(HandClock::new().handle(), Duration::MAX);
+        let mut other = time.clone();
+        let mut waiting = std::pin::pin!(flight.join(&pool, &mut other, |_| 1));
+        let waker = std::task::Waker::from(Arc::new(Broken));
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+
+        // A synchronous caller needs no pool place. Its result ends both waits.
+        let told = Arc::new(AtomicBool::new(false));
+        let after = Arc::clone(&told);
+        let result = block_on(flight.join_then(
+            &Runner::Caller,
+            &mut time,
+            |_| (2, ()),
+            |_, ()| (),
+            move |()| after.store(true, SeqCst),
+        ));
+        assert_eq!(*result, 2);
+        assert!(told.load(SeqCst));
+        assert_eq!(waiting.as_mut().poll(&mut cx), Poll::Ready(&2));
     }
 
     /// The clock is the application's.

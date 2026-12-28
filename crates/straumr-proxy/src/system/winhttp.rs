@@ -113,7 +113,20 @@ impl Drop for Handle {
 #[derive(Default)]
 struct Waiting {
     last: usize,
-    senders: Option<HashMap<usize, async_channel::Sender<u32>>>,
+    // A delivered callback leaves its number reserved until the wait ends.
+    senders: Option<HashMap<usize, Option<async_channel::Sender<u32>>>>,
+}
+impl Waiting {
+    fn insert(&mut self, sender: async_channel::Sender<u32>) -> usize {
+        let senders = self.senders.get_or_insert_default();
+        loop {
+            self.last = self.last.wrapping_add(1).max(1);
+            if let std::collections::hash_map::Entry::Vacant(entry) = senders.entry(self.last) {
+                entry.insert(Some(sender));
+                return self.last;
+            }
+        }
+    }
 }
 static WAITING: WinHttpLock<Waiting> = WinHttpLock::new(Waiting {
     last: 0,
@@ -122,6 +135,17 @@ static WAITING: WinHttpLock<Waiting> = WinHttpLock::new(Waiting {
 fn waiting() -> RankedGuard<'static, Waiting> {
     WAITING.lock()
 }
+/// A wait can also end by a panic in the caller's clock. Closing the
+/// resolver does not guarantee a callback to remove the sender.
+struct Registration(usize);
+impl Drop for Registration {
+    fn drop(&mut self) {
+        // Dropping a sender can wake, so release the lock first.
+        let late = waiting().senders.as_mut().and_then(|s| s.remove(&self.0));
+        drop(late);
+    }
+}
+
 /// WinHTTP calls this on a thread of its own with 0 or an error code.
 ///
 /// # Safety
@@ -141,7 +165,11 @@ unsafe extern "system" fn completed(
         }
         _ => return,
     };
-    let sender = waiting().senders.as_mut().and_then(|s| s.remove(&id));
+    let sender = waiting()
+        .senders
+        .as_mut()
+        .and_then(|s| s.get_mut(&id))
+        .and_then(Option::take);
     if let Some(sender) = sender {
         let _delivered = sender.try_send(code);
     }
@@ -202,6 +230,11 @@ impl Session {
         budget: &straumr_http::Cutoff,
     ) -> Result<Pac> {
         let url = match source {
+            // WinHTTP takes a terminated string. A prefix can name a
+            // different script, even when it is itself a valid URL.
+            Source::Location(url) if url.contains('\0') => {
+                return Err(source.native_failure(crate::NativePacFailure::ScriptLocation));
+            }
             Source::Location(url) => Some(wide(url)),
             _ => None,
         };
@@ -249,13 +282,8 @@ impl Session {
         }
 
         let (tx, rx) = async_channel::bounded(1);
-        let id = {
-            let mut waiting = waiting();
-            waiting.last = waiting.last.wrapping_add(1);
-            let id = waiting.last;
-            waiting.senders.get_or_insert_default().insert(id, tx);
-            id
-        };
+        let registration = Registration(waiting().insert(tx));
+        let id = registration.0;
         let asked = wide(&target.native_pac_url());
         // SAFETY: the resolver is open. WinHTTP copies the URL and options,
         // and both outlive this function's wait in any case.
@@ -265,9 +293,7 @@ impl Session {
             0 | ERROR_IO_PENDING => crate::answer::answer(budget, &rx),
             code => Ok(code),
         };
-        // Its drop can wake.
-        let late = waiting().senders.as_mut().and_then(|s| s.remove(&id));
-        drop(late);
+        drop(registration);
         match answer {
             Err(crate::answer::NoAnswer::Expired) => {
                 return Err(source.native_failure(crate::NativePacFailure::WinHttpWait));
@@ -311,4 +337,45 @@ unsafe fn route(entry: &WINHTTP_PROXY_RESULT_ENTRY) -> Option<Route> {
         port => port,
     };
     Proxy::new(scheme, &host, port).ok().map(Route::Proxy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{NativePacFailure, PacFailureCause};
+
+    #[test]
+    fn an_abandoned_wait_releases_its_sender() {
+        let (tx, rx) = async_channel::bounded(1);
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _registration = Registration(waiting().insert(tx));
+            panic!("clock stopped");
+        }));
+        assert!(stopped.is_err());
+        assert!(rx.is_closed());
+    }
+
+    #[test]
+    fn callback_numbers_skip_live_waits_on_wrap() {
+        let mut pending = Waiting::default();
+        let (first, rx) = async_channel::bounded(1);
+        let id = pending.insert(first);
+        pending.last = usize::MAX;
+        let (next, _rx) = async_channel::bounded(1);
+        let other = pending.insert(next);
+        assert_ne!(other, 0);
+        assert_ne!(other, id);
+        assert!(!rx.is_closed());
+    }
+
+    #[test]
+    fn a_script_location_is_never_cut_at_a_nul() {
+        let resolver = crate::Resolver::pac_url("http://127.0.0.1:1/pac\0other");
+        let target = Target::parse("https://www.example/").unwrap();
+        assert!(matches!(
+            resolver.lookup(&target),
+            Err(Error::PacLookup { cause, .. })
+                if matches!(*cause, PacFailureCause::Native(NativePacFailure::ScriptLocation))
+        ));
+    }
 }

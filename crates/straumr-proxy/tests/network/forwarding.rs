@@ -72,9 +72,16 @@ fn a_login_that_cannot_be_made_gives_up_its_turn() {
     // One clock for the login's backoff and the deadlines, which stands still.
     let clock = HandClock::new();
     let route = Route::Proxy(Proxy::parse("http://u:p@proxy.test").unwrap());
+    let failures = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&failures);
     let network: Arc<dyn Network> = Arc::<Fake>::clone(&fake);
     let routes = ProxyConnector::new_with_clock(Resolver::routes(vec![route]), clock.handle())
         .with_network(network)
+        .on_failure(move |_, e| {
+            if matches!(e.error(), Error::Entropy(_)) {
+                seen.fetch_add(1, SeqCst);
+            }
+        })
         .with_entropy(Arc::clone(&source) as Arc<dyn EntropySource>);
     let connector = HttpConnector::new(routes).forward_http();
     let error = client(connector.clone()).send(get("http://o.test/"));
@@ -106,6 +113,7 @@ fn a_login_that_cannot_be_made_gives_up_its_turn() {
     let error = authorize(turn).err().unwrap();
     assert_eq!(error.kind(), ErrorKind::Local(LocalKind::Random));
     assert!(matches!(own(&error), Error::Entropy(_)));
+    assert_eq!(failures.load(SeqCst), 1);
     let next = block_on(poll_once(&mut waiting)).expect("still waits");
     assert_eq!(fake.dialled().len(), 1);
     drop(io);
@@ -115,6 +123,58 @@ fn a_login_that_cannot_be_made_gives_up_its_turn() {
     let header = authorize(next).unwrap().header.unwrap();
     let header = header.to_str().unwrap();
     assert!(header.starts_with("Digest ") && header.contains("nc=00000001"));
+}
+
+/// A refusal on another connection can stop an already authorized head.
+#[test]
+fn a_failure_before_writing_is_reported_once() {
+    use straumr_http::{Connector, Cutoff, Dispatch, Driver, OriginHost, Protocol};
+    use straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED;
+    let (fake, _) = Fake::peers(|| Peer::new(OPEN));
+    let clock = HandClock::new();
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&told);
+    let routes = through(&["http://u:p@proxy.test"], &fake).on_failure(move |_, e| {
+        if let Error::AuthenticationRejected { remembered } = e.error() {
+            log.lock().unwrap().push(*remembered);
+        }
+    });
+    let connector = HttpConnector::new(routes).forward_http();
+    let connect = || {
+        block_on(connector.connect(straumr_http::Target {
+            origin: OriginHost::from_url("http://o.test/".parse().unwrap()).unwrap(),
+            address: None,
+            preferred_protocol: Protocol::Http1,
+            context: straumr_http::DialContext::new(Default::default()),
+            driver: Driver::Blocking,
+            deadline: Cutoff::after(clock.handle(), Duration::from_secs(10)),
+            requirement: straumr_http::RouteRequirement::Any,
+        }))
+        .unwrap()
+    };
+    let (mut one, mut other) = (connect(), connect());
+    let prepare = |route: &mut TransportRoute| authorize(request(route, &clock)).unwrap().exchange;
+    // Prove the password so that two requests can have it at once.
+    prepare(&mut one.route)
+        .response(
+            straumr_http_core::Status::new(200).unwrap(),
+            &[],
+            Dispatch::Sent,
+        )
+        .unwrap();
+    let mut ready = prepare(&mut one.route);
+    ready.before_write().unwrap();
+    let refused = prepare(&mut other.route);
+    let error = refused
+        .response(PROXY_AUTHENTICATION_REQUIRED, &[], Dispatch::Sent)
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ProxyAuthenticationRejected);
+    let error = ready.before_write().unwrap_err();
+    assert!(matches!(
+        own(&error),
+        Error::AuthenticationRejected { remembered: true }
+    ));
+    assert_eq!(*told.lock().unwrap(), [false, true]);
 }
 
 /// The next attempt with a password waits only if this one can have sent it, whatever

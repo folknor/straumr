@@ -192,8 +192,9 @@ impl Proxy {
         })
     }
     /// Reads `[scheme://][user[:password]@]host[:port]`. The scheme defaults
-    /// to http. Credentials are percent-decoded. A path is ignored for HTTP
-    /// proxies, as curl does, and refused for SOCKS, where it names a socket.
+    /// to http. Credentials are percent-decoded and malformed escapes are
+    /// refused. HTTP proxies ignore the path, as curl does. SOCKS proxies
+    /// refuse it because it names a socket.
     /// An `@` in it is refused too: that is a login with a `/`, `?` or `#` that
     /// is not percent-encoded, and its user would be taken for the proxy.
     ///
@@ -256,6 +257,16 @@ impl Proxy {
         let mut proxy = Self::new(scheme, host, port)?;
         if let Some(login) = login.filter(|s| !s.is_empty()) {
             let (user, password) = login.split_once(':').unwrap_or((login, ""));
+            // The decoder passes malformed escapes through literally. Reject a
+            // malformed authority before copying either half of the login.
+            if login.split('%').skip(1).any(|tail| {
+                !tail
+                    .as_bytes()
+                    .get(..2)
+                    .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
+            }) {
+                return Err(Error::Invalid(crate::InvalidInput::ProxyHost));
+            }
             // Decoding only shortens, so the buffer never grows, which would leave a copy.
             let decode = |s: &str| {
                 let mut bytes = Vec::with_capacity(s.len());
@@ -645,6 +656,17 @@ mod tests {
             assert!(Proxy::parse(bad).is_err(), "{bad:?}");
         }
     }
+    #[test]
+    fn every_percent_in_a_login_begins_an_escape() {
+        for login in ["u%", "u%0:p", "u%gg:p", "u:p%a", "u:p%é", "u:%25%2x"] {
+            for scheme in ["http", "socks5h"] {
+                assert!(Proxy::parse(&format!("{scheme}://{login}@proxy")).is_err());
+            }
+        }
+        let proxy = Proxy::parse("u%25:%2f%25@proxy/path%").unwrap();
+        assert_eq!(proxy.credentials, Some(Credentials::new("u%", "/%")));
+    }
+
     #[test]
     fn credentials_decode_and_stay_hidden() {
         let p = Proxy::parse("http://d%5Cuser:p%40s%C3%B8%25@proxy:3128").unwrap();

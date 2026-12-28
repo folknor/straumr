@@ -15,6 +15,8 @@ pub(super) struct Connect {
     proxy: Proxy,
     authority: straumr_http_core::grammar::OwnedAuthority,
     conn: ClientConn,
+    /// A close on any interim head also rules out reuse after a 407.
+    interim_close: bool,
     requests_left: usize,
     pub entropy: Arc<dyn EntropySource>,
     pub login: Attempt,
@@ -81,10 +83,13 @@ impl Connect {
             authority.view().as_str(),
             entropy.as_ref(),
         )?;
+        let mut conn = ClientConn::with_limits(limits.response);
+        conn.set_report_informational(true);
         let mut this = Self {
             proxy: proxy.clone(),
             authority,
-            conn: ClientConn::with_limits(limits.response),
+            conn,
+            interim_close: false,
             requests_left: limits.login_requests() - 1,
             entropy,
             login,
@@ -104,6 +109,7 @@ impl Connect {
     }
 
     fn request(&mut self, authorization: Option<&http::HeaderValue>) -> Result<SecretBuf> {
+        self.interim_close = false;
         let own = self.proxy.connect_headers.iter();
         let fields: Vec<_> = authorization
             .map(|value| (PROXY_AUTHORIZATION, value.as_bytes()))
@@ -157,11 +163,14 @@ impl Connect {
             let event = self.conn.poll().map_err(response_error)?;
             match event {
                 ClientEvent::NeedInput => return Ok(Phase::Read),
+                ClientEvent::Informational(head) => {
+                    self.interim_close |= !head.persistence().is_keep_alive();
+                }
                 ClientEvent::Response(head) => match head.status() {
                     status if status.class() == straumr_http_core::StatusClass::Success => continue, // wait for Upgraded
                     straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED => {
                         let offers = Challenges::new(head.header_all(PROXY_AUTHENTICATE));
-                        let reusable = head.persistence().is_keep_alive();
+                        let reusable = !self.interim_close && head.persistence().is_keep_alive();
                         let remaining = head.content_length();
                         // First, so that no limit of ours hides a refusal.
                         let (verdict, plan) =

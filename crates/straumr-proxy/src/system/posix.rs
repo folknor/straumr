@@ -298,11 +298,25 @@ fn kde(values: &KdeValues, env: &KdeEnvironment) -> Option<SystemSettings> {
 
 /// The profiles that have proxy settings, in the order of `ids`.
 fn with_proxy<'a>(ids: &[&'a str], methods: &str) -> Vec<&'a str> {
-    ids.iter()
-        .zip(methods.lines().step_by(2))
-        .filter(|(_, method)| !matches!(method.trim(), "" | "--" | "none"))
-        .map(|(id, _)| *id)
-        .collect()
+    // nmcli prints a blank separator between profiles. If a profile
+    // lacks the proxy setting altogether (e.g. a bridge port), it prints
+    // no field line for it. The separator alone accounts for that ID.
+    // Also accept a full set of fields with explicit empty values.
+    let mut lines = methods.lines();
+    let full = lines.clone().count() == ids.len().saturating_mul(2).saturating_sub(1);
+    let mut candidates = Vec::new();
+    for &id in ids {
+        let Some(method) = lines.next() else {
+            break;
+        };
+        if !matches!(method.trim(), "" | "--" | "none") {
+            candidates.push(id);
+        }
+        if full || !method.is_empty() {
+            lines.next();
+        }
+    }
+    candidates
 }
 
 /// The three lines of `nmcli -g proxy.method,proxy.pac-url,proxy.pac-script`.

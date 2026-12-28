@@ -212,3 +212,60 @@ fn the_latest_refusal_of_a_socks_proxy_counts() {
         assert_eq!(fake.dialled().len(), tried);
     }
 }
+
+/// The first dial lasts beyond its turn. While the next route is opening,
+/// SOCKS refuses one address and the dial for the second is still pending.
+#[test]
+fn a_socks_refusal_survives_another_route_opening() {
+    let clock = HandClock::new();
+    let count = AtomicUsize::new(0);
+    let fake = Fake::with(
+        |ask| {
+            let found = if ask.needs_address() {
+                let list = ["192.0.2.7:9", "192.0.2.8:9"].map(|a| a.parse().unwrap());
+                Found::Addresses(list.to_vec())
+            } else {
+                Found::ByName
+            };
+            Box::pin(async { Ok(found) })
+        },
+        move |ask| {
+            let socks = ask.host() == "a.test";
+            let retry = socks && count.fetch_add(1, SeqCst) > 0;
+            Box::pin(async move {
+                ask.trying(true)?;
+                if retry {
+                    return std::future::pending().await;
+                }
+                let delay = Duration::from_millis(if socks { 1001 } else { 2 });
+                let mut alarm = ask.cutoff().cap(delay).0.alarm();
+                std::future::poll_fn(|cx| alarm.poll(cx)).await;
+                if socks {
+                    socks_that_says(&Heard::default(), 4).await
+                } else {
+                    open(Peer::new(OPEN)).await
+                }
+            })
+        },
+    );
+    let routes = ["socks5://a.test", "http://b.test"];
+    let routes = routes.map(|url| Route::Proxy(Proxy::parse(url).unwrap()));
+    let connector =
+        ProxyConnector::new_with_clock(Resolver::routes(routes.to_vec()), clock.handle())
+            .with_timeout(Duration::from_secs(2))
+            .with_network(Arc::<Fake>::clone(&fake) as Arc<dyn Network>);
+    let target = origin();
+    let mut connect = Box::pin(connector.connect(&target));
+    assert!(block_on(poll_once(&mut connect)).is_none());
+    clock.advance(Duration::from_secs(1));
+    assert!(block_on(poll_once(&mut connect)).is_none());
+    clock.advance(Duration::from_millis(1));
+    assert!(block_on(poll_once(&mut connect)).is_none());
+    clock.advance(Duration::from_millis(1));
+    let tunnel = block_on(poll_once(&mut connect)).unwrap().unwrap();
+    assert_eq!(fake.dialled(), ["a.test:1080", "b.test:80", "a.test:1080"]);
+    let [first] = tunnel.earlier() else {
+        panic!("{:?}", tunnel.earlier());
+    };
+    assert!(matches!(&first.error, Error::Socks(reply) if reply.code() == 4));
+}

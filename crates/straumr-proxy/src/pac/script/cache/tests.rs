@@ -481,6 +481,8 @@ fn a_failure_in_a_hurry_is_not_kept() {
         (file(FileFailure::Worker(Worker::Start(io()))), Says::Here),
         (file(FileFailure::Worker(Worker::Stopped)), Says::Here),
         (Cause::Evaluate(ScriptFailure::WorkerCapacity), Says::Here),
+        (Cause::Evaluate(ScriptFailure::Engine), Says::Here),
+        (Cause::Evaluate(ScriptFailure::ExecutionLimit), Says::Source),
         (
             Cause::Evaluate(ScriptFailure::WorkerStart(io())),
             Says::Here,
@@ -488,6 +490,7 @@ fn a_failure_in_a_hurry_is_not_kept() {
         // Nor does a host that is out of something, or a TLS policy that cannot be used.
         (file(FileFailure::Open(short())), Says::Here),
         (domain(FileFailure::Read(short())), Says::Here),
+        (Cause::Discovery(WpadFailure::Hostname(short())), Says::Here),
         (lease(Program::Spawn(short())), Says::Here),
         (lease(Program::ReadOutput(Some(short()))), Says::Here),
         (lease(Program::ReadOutput(None)), Says::Here),

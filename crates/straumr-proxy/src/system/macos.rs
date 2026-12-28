@@ -41,12 +41,14 @@ impl Settings {
             _ => None,
         })
     }
-    /// A host or a port as it would be written. Empty for anything else.
-    fn written(&self, key: &str) -> SecretText {
+    /// An absent port allows the scheme default. A present port that
+    /// could not be read must never select that default.
+    fn written(&self, key: &str) -> Option<SecretText> {
         match self.0.get(key) {
-            Some(Value::Number(n)) => n.to_string().into(),
-            Some(Value::Text(text)) => text.clone(),
-            _ => SecretText::default(),
+            Some(Value::Number(n)) => Some(n.to_string().into()),
+            Some(Value::Text(text)) => Some(text.clone()),
+            None => Some(SecretText::default()),
+            _ => None,
         }
     }
 
@@ -81,15 +83,16 @@ pub(super) fn settings(values: &Settings) -> Option<SystemSettings> {
         ("FTP", RouteSlot::Ftp),
         ("SOCKS", RouteSlot::Fallback),
     ] {
+        if !values.on(&format!("{name}Enable")) {
+            continue;
+        }
         let written = |field: &str| values.written(&format!("{name}{field}"));
-        let endpoint = values
-            .on(&format!("{name}Enable"))
-            .then(|| (written("Proxy"), written("Port")));
-        s.set_at(
-            key,
-            endpoint.as_ref().map(|(host, port)| (&**host, &**port)),
-            Vocabulary::MacOs,
-        );
+        match (written("Proxy"), written("Port")) {
+            (Some(host), Some(port)) => {
+                s.set_at(key, Some((&host, &port)), Vocabulary::MacOs);
+            }
+            _ => s.proxies.set(key, crate::ProxySlot::Unreadable),
+        }
     }
     s.auto_detect = values.on("ProxyAutoDiscoveryEnable");
     if values.on("ProxyAutoConfigEnable") {
@@ -172,6 +175,20 @@ pub(super) mod tests {
         Value::Text(text.into())
     }
     use Value::Number;
+
+    #[test]
+    fn an_unreadable_port_is_not_a_missing_port() {
+        let read = |port: Option<Value>| {
+            let base = [("HTTPEnable", Number(1)), ("HTTPProxy", text("proxy.corp"))];
+            settings(&of(base.into_iter().chain(port.map(|v| ("HTTPPort", v))))).unwrap()
+        };
+        assert_eq!(read(None).proxies.http.expect_proxy().port(), 80);
+        for port in [Value::Other, Value::List(Vec::new())] {
+            let s = read(Some(port));
+            assert_eq!(s.proxies.http, crate::ProxySlot::Unreadable);
+            assert!(s.proxies.https.is_unset());
+        }
+    }
 
     #[test]
     fn system_configuration() {

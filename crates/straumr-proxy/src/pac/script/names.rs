@@ -310,7 +310,16 @@ fn look_up(
         }
         _ => {
             spend(|budget| {
-                budget.lookups = budget.lookups.checked_sub(1)?;
+                let Some(left) = budget.lookups.checked_sub(1) else {
+                    // The script may catch this refusal and keep a decision made
+                    // without the name. On reload earlier answers can be cached,
+                    // leaving room for this lookup.
+                    if budget.loading {
+                        NAMES.with_borrow_mut(|names| names.stale = true);
+                    }
+                    return None;
+                };
+                budget.lookups = left;
                 Some(())
             })?;
             match ask(host, deadline, runtime) {

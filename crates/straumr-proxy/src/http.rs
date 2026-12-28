@@ -310,8 +310,17 @@ struct Call {
     refusals: bool,
 }
 impl Call {
-    fn failed(&self, error: Error) -> ConnectError {
-        self.way.clone().failed(error)
+    fn report<T>(&self, result: crate::Result<T>) -> Result<T, ConnectError> {
+        let result = result.map_err(|e| self.way.clone().failed(e));
+        self.routes.report(&self.target, result)
+    }
+
+    fn ended(&self) -> HttpError {
+        http_error(
+            self.way
+                .clone()
+                .failed(Error::Misuse(crate::Misuse::NotReady)),
+        )
     }
 }
 /// A proxy that forwards, for as long as the connection.
@@ -333,7 +342,7 @@ enum Turn {
     Over(crate::Result<Box<Admitted>>),
 }
 struct Prepared {
-    login: Forwarded,
+    login: Option<Forwarded>,
     call: Call,
 }
 impl ForwardProxy for Forwarding {
@@ -395,21 +404,29 @@ impl ForwardRequest for Ready {
         };
         // On a new connection it would have been a failure to connect if it had been found
         // before the dial. It is the same for one that is used again.
-        let admitted = admitted.map_err(|e| call.failed(e));
-        let admitted = call.routes.report(&call.target, admitted);
+        let admitted = call.report(admitted);
         let login = admitted.map_err(|e| connector_error(e, limit))?;
         let authorized = login.authorize(method, uri, call.routes.entropy.as_ref());
-        let (header, login) = authorized.map_err(|e| http_error(call.failed(e)))?;
+        let (header, login) = call.report(authorized).map_err(http_error)?;
         Ok(PreparedForward {
             header,
-            exchange: Box::new(Prepared { login, call }),
+            exchange: Box::new(Prepared {
+                login: Some(login),
+                call,
+            }),
         })
     }
 }
 impl ForwardExchange for Prepared {
     fn before_write(&mut self) -> straumr_http::Result<()> {
-        let ready = self.login.before_write();
-        ready.map_err(|e| http_error(self.call.failed(e)))
+        let call = &self.call;
+        let login = self.login.as_mut().ok_or_else(|| call.ended())?;
+        if let Err(error) = login.before_write() {
+            // End the turn before the observer can ask for the same login.
+            drop(self.login.take());
+            return call.report(Err(error)).map_err(http_error);
+        }
+        Ok(())
     }
     fn response(
         self: Box<Self>,
@@ -418,6 +435,7 @@ impl ForwardExchange for Prepared {
         asked: Dispatch,
     ) -> straumr_http::Result<()> {
         let Self { login, call } = *self;
+        let login = login.ok_or_else(|| call.ended())?;
         // The turn is over before the observer is called.
         let verdict = login.response(status, challenges, asked);
         if status == straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED {
@@ -427,8 +445,7 @@ impl ForwardExchange for Prepared {
                 rejected: matches!(&verdict, Err(Error::AuthenticationRejected { .. })),
             });
         }
-        let verdict = verdict.map_err(|e| call.failed(e));
-        match call.routes.report(&call.target, verdict) {
+        match call.report(verdict) {
             Err(_)
                 if call.refusals
                     && status == straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED =>

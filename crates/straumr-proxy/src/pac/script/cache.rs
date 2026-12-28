@@ -37,6 +37,9 @@ impl Cause {
     fn says(&self) -> Says {
         use crate::{PacFetchFailure as Fetch, WpadFailure as Discovery};
         match self {
+            Self::Discovery(Discovery::Hostname(e)) if straumr_time::tcp::exhausted(e) => {
+                Says::Here
+            }
             Self::Discovery(Discovery::Hostname(_)) => Says::Source,
             Self::Discovery(Discovery::Lease(why)) => why.says(),
             Self::Discovery(Discovery::Domain { cause, .. }) | Self::Fetch(Fetch::File(cause)) => {
@@ -55,7 +58,9 @@ impl Cause {
                 Says::Here
             }
             Self::Evaluate(
-                ScriptFailure::WorkerCapacity
+                // A worker can panic during the initial load too.
+                ScriptFailure::Engine
+                | ScriptFailure::WorkerCapacity
                 | ScriptFailure::WorkerStart(_)
                 | ScriptFailure::Limit
                 | ScriptFailure::BudgetSpent
@@ -73,7 +78,6 @@ impl Cause {
                 ScriptFailure::TooLong
                 | ScriptFailure::Quarantined
                 | ScriptFailure::NoAnswer
-                | ScriptFailure::Engine
                 | ScriptFailure::ExecutionLimit
                 | ScriptFailure::DoesNotLoad { .. }
                 | ScriptFailure::Threw { .. }

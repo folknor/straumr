@@ -504,6 +504,11 @@ fn proxy_login_reuses_only_for_real_connection_options() {
 #[test]
 fn a_first_challenge_may_close_the_connection() {
     for head in [
+        "HTTP/1.1 103 Hints\r\nConnection: close\r\n\r\n\
+         HTTP/1.1 103 More\r\n\r\n\
+         HTTP/1.1 407 No\r\nProxy-Authenticate: NTLM\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 100 Continue\r\nProxy-Connection: close\r\n\r\n\
+         HTTP/1.1 407 No\r\nProxy-Authenticate: NTLM\r\nContent-Length: 9\r\n\r\n",
         "HTTP/1.1 407 No\r\nProxy-Authenticate: NTLM\r\nConnection: keep-alive\r\nProxy-Connection: x, CLOSE\r\nContent-Length: 0\r\n\r\n",
         "HTTP/1.0 407 No\r\nProxy-Authenticate: NTLM\r\nProxy-Connection: \"x, keep-alive, y\"\r\nContent-Length: 0\r\n\r\n",
         "HTTP/1.1 407 No\r\nProxy-Authenticate: NTLM\r\nConnection: close\r\nContent-Length: 9\r\n\r\n",

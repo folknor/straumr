@@ -91,6 +91,15 @@ fn desktop_helpers_share_one_cutoff_and_classify_exits_before_decoding() {
 }
 
 #[test]
+fn missing_proxy_sections_do_not_shift_later_methods() {
+    let ids = ["port", "vpn", "wifi"];
+    assert_eq!(with_proxy(&ids, "\nauto\n\nnone\n"), ["vpn"]);
+    assert_eq!(with_proxy(&ids, "none\n\n\nauto\n"), ["wifi"]);
+    assert_eq!(with_proxy(&ids, "\n\nauto\n"), ["wifi"]);
+    assert_eq!(with_proxy(&ids, "\n\nauto\n\nnone\n"), ["vpn"]);
+}
+
+#[test]
 fn active_methods_follow_profile_order() {
     let ids = ["bridge", "vpn", "wifi"];
     assert_eq!(with_proxy(&ids, "none\n\nauto\n\nauto\n"), ["vpn", "wifi"]);

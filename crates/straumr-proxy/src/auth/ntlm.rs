@@ -138,7 +138,12 @@ struct Client {
     /// NTOWFv2, the only thing kept that is derived from the password.
     key: Zeroizing<[u8; 16]>,
     negotiate: Vec<u8>,
-    done: bool,
+    state: State,
+}
+enum State {
+    Negotiating,
+    Failed,
+    ProofIssued,
 }
 impl Client {
     #[cfg(test)]
@@ -168,21 +173,20 @@ impl Client {
             user: utf16(user),
             domain: utf16(domain),
             negotiate: negotiate(),
-            done: false,
+            state: State::Negotiating,
         })
     }
 }
 impl Exchange for Client {
     fn proof(&self) -> Proof {
         // The first message is the same for every user.
-        if self.done {
-            Proof::Complete
-        } else {
-            Proof::None
+        match self.state {
+            State::ProofIssued => Proof::Complete,
+            State::Negotiating | State::Failed => Proof::None,
         }
     }
     fn step(&mut self, token: Option<&[u8]>) -> Result<Option<LoginToken>> {
-        if self.done {
+        if !matches!(self.state, State::Negotiating) {
             return Ok(None);
         }
         let Some(challenge) = token else {
@@ -195,14 +199,15 @@ impl Exchange for Client {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::EntropyUnavailable);
             })
             .map_err(Error::Entropy)?;
-        self.done = true;
-        authenticate(
+        self.state = State::Failed;
+        let token = authenticate(
             self,
             challenge,
             client,
             filetime(straumr_time::unix(self.clock.as_ref())),
-        )
-        .map(Some)
+        )?;
+        self.state = State::ProofIssued;
+        Ok(Some(token))
     }
 }
 
@@ -573,12 +578,23 @@ mod tests {
         assert!(authenticate(&c, &no_eol, [0; 8], 0).is_err());
     }
     #[test]
+    fn a_failed_challenge_gives_out_no_proof() {
+        let mut c = spec_client();
+        assert!(c.step(None).unwrap().is_some());
+        assert!(c.step(Some(&[])).is_err());
+        assert_eq!(c.proof(), Proof::None);
+        assert!(c.step(Some(&spec_challenge())).unwrap().is_none());
+        assert_eq!(c.proof(), Proof::None);
+    }
+
+    #[test]
     fn negotiate_then_authenticate_once() {
         let mut c = spec_client();
         let first = c.step(None).unwrap().unwrap();
         assert_eq!(&first[..12], b"NTLMSSP\0\x01\0\0\0");
         assert_eq!(u32::from_le_bytes(first[12..16].try_into().unwrap()), FLAGS);
         assert!(c.step(Some(&spec_challenge())).unwrap().is_some());
+        assert_eq!(c.proof(), Proof::Complete);
         assert!(c.step(Some(&spec_challenge())).unwrap().is_none());
     }
 

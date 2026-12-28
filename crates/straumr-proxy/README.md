@@ -101,7 +101,12 @@ locally resolving SOCKS 5 tunnel can try (four by default).
 | `native-roots` | no | Root certificates installed on Unix; elsewhere only `SSL_CERT_FILE` / `SSL_CERT_DIR` |
 | `system-trust` | no | `shared_system` of both connectors, and `Trust::system` for `TlsPolicy::with_trust` |
 | `tokio` | no | `ProxyConnector::connect_tokio` on Tokio sockets |
-| `pac` | no | Portable PAC script evaluation via Boa (see [PAC scripts](#pac-scripts)) |
+| `pac` | no | Enables `http-connector` and portable PAC script evaluation via Boa (see [PAC scripts](#pac-scripts)) |
+
+The portable WPAD search also uses `public-suffix` to stop before an ICANN
+public suffix. With this feature off on `straumr-proxy`, it searches only
+domains with at least three labels, even if another crate enables the list
+for TLS. That limit cannot identify every multi-label public suffix.
 
 ## Proxy discovery and `NO_PROXY`
 

@@ -153,6 +153,11 @@ fn variables() {
         ),
         (&[("HTTP_PROXY", "p:1")], "http://127.0.0.1/", "direct"),
         // What cannot be read must not turn into a direct connection.
+        (
+            &[("HTTPS_PROXY", "u:p%@p"), ("ALL_PROXY", "q:1")],
+            "https://a.x/",
+            BAD,
+        ),
         (&[("HTTPS_PROXY", "gopher://p:1")], "https://a.x/", BAD),
         (&[("HTTPS_PROXY", "http://p:bad")], "https://a.x/", BAD),
         (
