@@ -30,7 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 `TlsStream` wraps any `Read + Write`. `TimedSocket` comes from
-`straumr-time = { version = "0.0.1", features = ["socket"] }` and keeps
+`straumr-time = { version = "0.0.2", features = ["socket"] }` and keeps
 blocking timeouts accurate across signals and on Windows. Call `close()`
 explicitly before dropping the stream to send `close_notify`; transport EOF
 without `close_notify` is reported as `UnexpectedEof` with

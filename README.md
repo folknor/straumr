@@ -29,10 +29,10 @@ features enable `blocking`, `high-level-client`, `webpki-roots`, and
 
 ```toml
 # Blocking client (default features)
-straumr-http = "0.0.1"
+straumr-http = "0.0.2"
 
 # Tokio-only client (keep `public-suffix` when disabling defaults)
-straumr-http = { version = "0.0.1", default-features = false, features = ["high-level-client", "tokio", "webpki-roots", "public-suffix"] }
+straumr-http = { version = "0.0.2", default-features = false, features = ["high-level-client", "tokio", "webpki-roots", "public-suffix"] }
 ```
 
 See the [straumr-http README](crates/straumr-http/README.md),
@@ -46,10 +46,10 @@ HTTP). Enable `web` for routes, streaming, middleware, SSE, and upgrades; add
 
 ```toml
 # Plain HTTP web server on threads
-straumr-server = { version = "0.0.1", features = ["web"] }
+straumr-server = { version = "0.0.2", features = ["web"] }
 
 # With TLS (add "tokio" for Tokio listeners; "json", "files", "compression", etc. as needed)
-straumr-server = { version = "0.0.1", features = ["web", "tls"] }
+straumr-server = { version = "0.0.2", features = ["web", "tls"] }
 ```
 
 See the [straumr-server README](crates/straumr-server/README.md),
@@ -63,10 +63,10 @@ See the [straumr-server README](crates/straumr-server/README.md),
 
 ```toml
 # Blocking client for ws:// and wss:// (add "tokio" for `tokio::dial`)
-straumr-ws = { version = "0.0.1", features = ["dial", "webpki-roots"] }
+straumr-ws = { version = "0.0.2", features = ["dial", "webpki-roots"] }
 
 # Standalone blocking server (add "tokio" for `straumr_ws::tokio::WebSocket`, or pair with `straumr-server`)
-straumr-ws = "0.0.1"
+straumr-ws = "0.0.2"
 ```
 
 See the [straumr-ws README](crates/straumr-ws/README.md),
@@ -78,10 +78,10 @@ OpenSSH 8.5+, or 8.7+ for SSH config files and classified errors):
 
 ```toml
 # Blocking (default)
-straumr-sftp = "0.0.1"
+straumr-sftp = "0.0.2"
 
 # Tokio
-straumr-sftp = { version = "0.0.1", features = ["tokio"] }
+straumr-sftp = { version = "0.0.2", features = ["tokio"] }
 ```
 
 See the [straumr-sftp README](crates/straumr-sftp/README.md) and
@@ -92,7 +92,7 @@ events from all networking crates (`observer` for `set_observer`, or `log` to
 forward to the `log` crate under target `straumr`):
 
 ```toml
-straumr-diagnostics = { version = "0.0.1", features = ["observer"] }
+straumr-diagnostics = { version = "0.0.2", features = ["observer"] }
 # or features = ["log"]
 ```
 

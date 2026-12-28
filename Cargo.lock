@@ -1503,7 +1503,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "straumr-base"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "base64",
 ]
@@ -1532,7 +1532,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-crypto"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "getrandom",
  "straumr-base",
@@ -1542,7 +1542,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-diagnostics"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "log",
  "rustix",
@@ -1551,7 +1551,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-family-tests"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "futures-lite",
  "rustix",
@@ -1605,7 +1605,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-http"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-channel",
  "async-compression",
@@ -1642,7 +1642,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-http-core"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "bytes",
  "http",
@@ -1654,7 +1654,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-proxy"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-channel",
  "async-lock",
@@ -1685,7 +1685,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-server"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-channel",
  "crc32fast",
@@ -1714,7 +1714,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-sftp"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "proptest",
  "rustix",
@@ -1729,7 +1729,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-test-support"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "socket2",
  "straumr-diagnostics",
@@ -1739,7 +1739,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-test-tls"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "straumr-crypto",
  "straumr-test-support",
@@ -1748,7 +1748,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-time"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "futures-lite",
  "rustix",
@@ -1760,7 +1760,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-tls"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "futures-io",
  "icu_normalizer",
@@ -1782,7 +1782,7 @@ dependencies = [
 
 [[package]]
 name = "straumr-ws"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "futures-core",
  "futures-lite",

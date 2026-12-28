@@ -4,7 +4,7 @@ All crates of the straumr family share one version and are released together. As
 the version is 0.0.x, any release may change the public API, and Cargo treats every one as
 breaking: raise the requirements on all straumr crates together.
 
-## Unreleased
+## 0.0.2 - 2026-12-28
 
 - **straumr-server**: `files::embedded` sends a compressed variant to a client without `Accept-Encoding` if there is no
   plain one, gzip before br and zstd. It answered 406. For such a client `web::coding::ranked` gives all codings now, identity

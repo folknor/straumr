@@ -27,7 +27,7 @@ you pass a custom policy via `Dialer::with_tls`.
 To dial `wss://` with the bundled Mozilla roots:
 
 ```toml
-straumr-ws = { version = "0.0.1", features = ["dial", "webpki-roots"] }
+straumr-ws = { version = "0.0.2", features = ["dial", "webpki-roots"] }
 ```
 
 ## A client
