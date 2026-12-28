@@ -37,9 +37,9 @@ breaking: raise the requirements on all straumr crates together.
   vector or string once and not twice. Since 0.0.2 the wiping had made sending WebSocket messages of 1 MiB almost three times as slow.
 - **straumr-crypto**: Reading an RSA private key is about three times as fast, and signing with one RSA-2048 key on 8 or 16 threads
   4 to 8% faster. A private key of which two factors have a common divisor is refused with `InvalidKey`.
-- **straumr-tls**: Reading a revocation list of thousands of entries takes about a quarter less time, and reading a
-  certificate a little less. What is refused, and with which error, has not changed.
-
+- **straumr-tls**: Reading a revocation list of thousands of entries takes about a quarter less time, and about half
+  as long as before if its serial numbers are random. Reading a certificate takes a little less. What is refused, and with
+  which error, has not changed.
 - **straumr-tls**: A root that a `RootCertStore` has already is known by its bytes and not read again. That is most of the work where
   two sources share their roots, as `configured` finds them with `webpki-roots` and `native-roots`.
 - **straumr-tls**: A CRL that a server staples no longer makes the client copy its whole `CrlStore` for the connection. The certificate
@@ -57,7 +57,12 @@ breaking: raise the requirements on all straumr crates together.
   and do not double, so a signature is found late by about an eighth of the time it took, and not by up to the whole of it. With a
   signer that takes 1 ms that is 0.04 to 0.07 ms where it was 0.8 ms. The signer is asked more often for it, nine times and not six.
 - **straumr-time**: **Breaking change**: `Backoff::new` also takes the part by which each pause is longer than the last one. 1 doubles them, as before.
-
+- **straumr-tls**: `ServerConfig::with_alpn` gives the same configuration with other ALPN protocols, and builds nothing.
+- **straumr-server**: An `Acceptor` serves the configuration that it is given and no longer builds two more from it, and
+  each attempt of `set_identity` builds one and not three. With a key log each of them was reported as `TlsKeyLogEnabled`.
+- **straumr-tls**, **straumr-server**: **Breaking change**: `tls::Info::client_certificates` is an `Option<CertChain>`, `None` for a client
+  without certificates, and `as_slice()` gives what the `Vec` was. The server kept a second copy of the chain for each connection.
+  Clones of a `CertChain` share its certificates, its `Debug` tells only how many there are, and `CertChain::into_vec` is gone.
 - **straumr-server**: Large uploads over HTTP/1.1 are read in larger pieces, by every server. A peer that sends more than 4 KiB at a time
   had them read 4 KiB at a time. Now its connection gets a buffer of up to 32 KiB.
 - **straumr-server**: On `web::blocking::Server` an asynchronous read of a body takes what has arrived where it is polled.
@@ -67,13 +72,29 @@ breaking: raise the requirements on all straumr crates together.
   with the last of them. If the connection fails while more is read for it, what it was not given yet is lost.
 - **straumr-server**: Forms are searched for their boundaries many times faster. **Breaking change**: `Part::data` and `Part::data_blocking`
   lend their piece as a `&[u8]`, and copy nothing. They gave a `Vec<u8>`.
+- **straumr-server**: What is wrong with a multipart form no longer depends on how it arrives. One that was malformed ahead of
+  `Limits::total` and longer than that was answered with 413 if it came in one piece, and with 400 if not.
 - **straumr-server**: Pieces of an asynchronous body that are ready go out together, up to 16 KiB, over HTTP/1.1 and HTTP/2. Each was
   sent by itself, and 64 KiB in pieces of 64 bytes took about 30 times as long. Nothing waits for a piece that is not there. Of a body of
   known length only the last byte is held back until its source has ended.
+- **straumr-server**: Connections of `blocking::Server` that rest, or whose handler waits in `blocking::Context::wait`, cost no CPU. Each
+  woke 10 times a second, and 200 times with `cancel_on_disconnect`, where 1000 waits took more than half a core. The answer, the end of the
+  client, a stop, an abort and the clock each wake the handler at once.
+  **Breaking change**: `Context::wait` takes a `ReplyReceiver` and no `mpsc::Receiver`, which nothing but its sender can wake. Make the two ends with
+  `blocking::reply_channel`, for one answer each: `ReplySender::send` consumes the sender. An answer that comes after an abort or the end of the connection's
+  time no longer counts. `disconnect_poll_interval` is now how long a client is left alone that has sent something else than its end.
+- **straumr-server**: On systems other than Linux a word to a thread of a blocking server can no longer be lost for want of memory. If that is all that could
+  wake the accept loop, it ends with `PollWaitFatal`.
 - **straumr-server**: Small replies over HTTP/2 take 4 to 8% less CPU. The server no longer goes through all streams of a
   connection for each block that it sends. It keeps its input buffer until the connection has not used it for `idle_buffer_timeout`.
+- **straumr-server**: With compression on, a buffered reply of up to 16 KiB is compressed ahead of its head. It has a `content-length` then, also in
+  answer to HEAD, goes out in one write over HTTP/1.1 where it took four, and leaves an HTTP/1.0 connection open. If it gets no shorter it is sent
+  as it is. Trailers of such a reply are dropped over HTTP/1.1, as they are without compression.
+- **straumr-server**: A compressed stream gives what it has when its writer flushes, after each read of a synchronous reader, and when an
+  asynchronous source has nothing for now. It held back up to 64 KiB of the body with gzip and 128 KiB with zstd, whatever the source did, so a slow
+  one could end in `web::Config::silence`. `BodyFilter::flush` is new, for filters that hold something back.
+- **straumr-server**: Threads no longer keep encoders of their own, up to two for each coding. All of them share the idle ones, up to 2 MiB for each core.
 - **straumr-http-core**: The head of an HTTP/2 response takes two allocations, however many fields it has.
-
 - **straumr-http**: A connection that is idle beyond `IdlePool::max_per_host` stays for a second and is not closed at once, so bursts
   of requests that come closer than that dial no more. When a connection has to make room, one of these goes first.
 - **straumr-http**, **straumr-proxy**: With a PAC script, paths of a plain `http://` origin for which the script says the same share their
@@ -83,6 +104,10 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-http**, **straumr-proxy**: Plain HTTP that a proxy forwards uses its connection to the proxy again, for requests to the same origin.
   It sent `Connection: close` and dialled for each request. The wait for the turn with a password has the time of `ProxyConnector::with_timeout`
   for each request. **Breaking change**: a `ForwardProxy` stays with its connection and gives a `ForwardRequest` for each request, which has what was in `ForwardProxy` before.
+- **straumr-proxy**: With the settings of the system or a PAC script, a request that uses a connection again no longer prepares a lookup
+  that is not needed. For plain HTTP that was about ten allocations and 6 KB.
+- **straumr-proxy**: With a single active profile of NetworkManager its proxy settings take two starts of `nmcli` and not three. If a
+  profile loses its settings while they are read, the next profile that has some counts. The answer was that there are none.
 - **straumr-diagnostics**: **Breaking change**: `HttpRetirement::ForwardProxy` is gone, since no connection ends for that.
 
 ## 0.0.2 - 2026-12-28

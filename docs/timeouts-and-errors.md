@@ -165,13 +165,15 @@ These intervals control how often the server checks or retries something.
 
 | Interval | Default | What it controls |
 | --- | --- | --- |
-| `TransportConfig::read_slice` | 100 ms | Interval between cancellation checks on interruptible blocking reads (capped at one day). |
+| `TransportConfig::read_slice` | 100 ms | Interval at which a blocking read looks for what cannot end its wait (capped at one day): a stop of your own on a connection that you drive yourself, the calls of a stream that was taken over, and a clock that does not keep the system's time. |
 | `Admission::accept_retry` | 25 ms | Positive pause before retrying a failed accept. Zero is rejected. |
-| `blocking::Config::disconnect_poll_interval` | 5 ms | How often a waiting handler checks for a disconnect when monitoring is enabled. |
+| `blocking::Config::disconnect_poll_interval` | 5 ms | With `cancel_on_disconnect`, how long a waiting handler leaves its client alone after something has come from it that is not its end, or while TLS has something for it that finds no room, and how often it looks for that end if the system has no descriptor left to wait for the client with. Otherwise the end wakes it at once. |
 | `web::blocking::Server::poll_retry` | 25 ms | Delay before retrying a failed poll or deferred dispatch, or checking a connection the poller cannot watch. |
 
-A read that waits can hear of a stop only at the next `read_slice`. That is no bound on how long a
-stop takes: work of the application cannot be interrupted, and other waits have their own steps.
+A stop of a blocking server ends the reads of its connections that wait for a request at once, or on Windows within a tenth of a second,
+and an abort or the end of the drain time does the same with a handler in `blocking::Context::wait`. A read that has to look for a stop hears of it only at the next
+`read_slice`. Neither bounds how long a stop takes: work of the application cannot be interrupted, and other waits have
+their own steps.
 
 These are the sizes and counts.
 
@@ -444,10 +446,10 @@ system: a pause before another try for a thread, a descriptor or a socket, or fo
 path that another process has, the pauses between questions to a signer and between looks at a
 process where nothing tells of its end (those of `straumr-sftp` on Tokio go by the runtime), the end of an idle worker thread, and the looks at a Unix socket that
 has no room, since Linux does not tell a writer that there will never be any. A `web::Concurrency` limit can be
-shared by several servers, so its timeout does as well. A thread that waits for a socket,
-or for the channel of an application, cannot be woken by a clock, so on one that does not keep the system's time the blocking
-servers look up now and then: every `read_slice` in a read or for a channel, every `disconnect_poll_interval` for a channel
-if they watch for a client that leaves, and at least every tenth of a second in a write.
+shared by several servers, so its timeout does as well. A thread that reads from a socket or writes to one
+cannot be woken by a clock, so on one that does not keep the system's time the blocking
+servers look up now and then: every `read_slice` in a read, and at least every tenth of a second in a write. A handler in
+`blocking::Context::wait` is woken by the clock.
 
 A server asks its clocks from any thread and in the middle of its work, so they must
 not panic, wait for anything, or use a connection or a request's body. They may call

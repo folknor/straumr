@@ -5,7 +5,7 @@
 use super::endpoint::{Bell, Endpoint, Security, Source};
 use super::*;
 use crate::goodbye::Place;
-use crate::locks::{AcceptWakeLock, PhaseLock};
+use crate::locks::{AcceptWakeLock, BellsLock, PhaseLock};
 #[cfg(feature = "web")]
 use crate::locks::{OnEvictLock, OnStopLock};
 use crate::{
@@ -21,8 +21,8 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::task::Wake;
-use straumr_base::{RankedGuard, Signal};
+use std::task::Waker;
+use straumr_base::{RankedGuard, Signal, panics::wake_all};
 use straumr_time::{Clock, Timer, Watched};
 
 pub(crate) use crate::admission::Origin;
@@ -36,6 +36,9 @@ pub(crate) struct Entry {
     polite: bool,
     /// This server has shut both sides of the socket.
     shut: bool,
+    /// Wakes a handler that waits for an answer, on something else than the socket. It is always
+    /// one of this server's own.
+    waiting: Option<Waker>,
 }
 impl Entry {
     fn new(socket: &Endpoint) -> Self {
@@ -45,6 +48,7 @@ impl Entry {
             #[cfg(feature = "web")]
             polite: false,
             shut: false,
+            waiting: None,
         }
     }
     fn wake(&mut self, force: bool) {
@@ -62,6 +66,9 @@ pub(crate) struct Blocking {
     changed: Signal,
     counts: Arc<Counts>,
     accept_wake: AcceptWakeLock<Option<Arc<Bell>>>,
+    /// Those that no handler has at the moment. There are none before the server serves, and
+    /// none after it.
+    bells: BellsLock<Option<Vec<Arc<Bell>>>>,
     /// Told of every stop, outside the registry lock.
     #[cfg(feature = "web")]
     on_stop: OnStopLock<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -82,20 +89,38 @@ impl Blocking {
         }
     }
 }
+/// What is left to do for a connection once the registry is free.
+pub(crate) enum Call {
+    /// This one has to make room.
+    Evicted(u64),
+    /// Its handler waits for an answer, and has less time now, or none.
+    Waiting(Waker),
+}
+
 impl Reaches for Blocking {
     type Holder = Entry;
-    /// The id of one that has to make room.
-    type Call = u64;
-    fn wake(entry: &mut Entry, id: u64, why: Why) -> Option<u64> {
+    type Call = Call;
+    fn wake(entry: &mut Entry, id: u64, why: Why) -> Option<Call> {
         match why {
             // The others have the drain time.
             Why::Stop if !entry.reading_head => {}
             Why::Stop | Why::Evict => entry.wake(false),
             Why::Cut => entry.wake(true),
         }
-        (why == Why::Evict).then_some(id)
+        match why {
+            Why::Evict => Some(Call::Evicted(id)),
+            Why::Stop | Why::Cut => entry.waiting.clone().map(Call::Waiting),
+        }
     }
-    fn call(&self, evicted: Vec<u64>) {
+    fn call(&self, calls: Vec<Call>) {
+        let (mut evicted, mut waiting) = (Vec::new(), Vec::new());
+        for call in calls {
+            match call {
+                Call::Evicted(id) => evicted.push(id),
+                Call::Waiting(waker) => waiting.push(waker),
+            }
+        }
+        wake_all(waiting);
         #[cfg(feature = "web")]
         if !evicted.is_empty() {
             let hook = self.on_evict.lock().clone();
@@ -218,6 +243,24 @@ impl ShutdownHandle {
     }
     fn left(&self) -> usize {
         self.lock().places.len()
+    }
+
+    /// A bell for a handler that waits for its client too, if somebody has left one.
+    pub(super) fn spare_bell(&self) -> Option<Arc<Bell>> {
+        self.0.driver.bells.lock().as_mut()?.pop()
+    }
+    pub(super) fn keep_bell(&self, bell: Arc<Bell>) {
+        let mut bells = self.0.driver.bells.lock();
+        let left = match &mut *bells {
+            Some(kept) if kept.len() < crate::tuning::SPARE_BELLS => {
+                kept.push(bell);
+                None
+            }
+            _ => Some(bell),
+        };
+        drop(bells);
+        // Closed without the lock.
+        drop(left);
     }
 
     /// Wait without stopping. Returns remaining registered connections.
@@ -423,6 +466,19 @@ impl Slot {
         self.seat.resume();
     }
 
+    /// Whom to wake, from here on, when a stop leaves this connection less time, and when that is
+    /// over. It is for a handler, which has nothing at the socket that would end its wait. Look
+    /// behind this whether that has happened already.
+    pub(super) fn wakes(&self, waker: Option<Waker>) {
+        let mut state = self.stop().lock();
+        let before = match state.places.holder_mut(self.whose.id) {
+            Some(entry) => std::mem::replace(&mut entry.waiting, waker),
+            None => waker,
+        };
+        drop(state);
+        drop(before);
+    }
+
     pub fn reading_head(&self) -> bool {
         self.stop()
             .lock()
@@ -548,7 +604,9 @@ impl Drop for Slot {
     }
 }
 
-/// Bounded TCP listener with one thread and one descriptor per connection.
+/// Bounded TCP listener with one thread and one descriptor per connection. With
+/// [`Config::cancel_on_disconnect`] a handler in [`Context::wait`] has another descriptor on Linux and
+/// Android, and two on other systems, and the server keeps those of up to 32 handlers for the next ones.
 pub struct Server {
     listener: TcpListener,
     config: Config,
@@ -753,6 +811,7 @@ impl Ready {
         let on = on.map(|(source, bound)| bound.listens_on(first + source));
         let term = Term::begin(Arc::clone(&stop.0), sink.clone(), on.collect());
         *stop.0.driver.accept_wake.lock() = Some(Arc::clone(&wake));
+        let bells = Bells::open(&stop.0.driver);
         let mut door = Door::new(
             (Arc::clone(&stop.0), sink.clone()),
             admission,
@@ -766,10 +825,26 @@ impl Ready {
         term.stop();
         drop(behind);
         let over = stop.drained(&term);
+        drop(bells);
         // Any drop of the application's may panic. A server that has drained says so last.
         drop((threads, events));
         let survivors = term.finish(over);
         result.map(|()| survivors)
+    }
+}
+
+/// The server keeps spare bells for as long as this is there.
+struct Bells<'a>(&'a Blocking);
+impl<'a> Bells<'a> {
+    fn open(driver: &'a Blocking) -> Self {
+        *driver.bells.lock() = Some(Vec::new());
+        Self(driver)
+    }
+}
+impl Drop for Bells<'_> {
+    fn drop(&mut self) {
+        let left = self.0.bells.lock().take();
+        drop(left);
     }
 }
 
@@ -794,10 +869,7 @@ where
         wake: &Arc<Bell>,
     ) -> io::Result<()> {
         let Events { stop, sink } = &self.events;
-        let mut timer = Timer::new(
-            Arc::clone(stop.0.clock()),
-            Arc::new(Rings(Arc::clone(wake))).into(),
-        );
+        let mut timer = Timer::new(Arc::clone(stop.0.clock()), wake.waker());
         let mut waits = Failing::default();
         loop {
             let wait = match door.next() {
@@ -856,7 +928,12 @@ where
                     continue;
                 }
             }
-            wake.drain();
+            if !wake.drain() {
+                // Nobody could stop this any more, nor would a clock end its waits.
+                let kind = io::ErrorKind::BrokenPipe;
+                sink.emit(ListenerEvent::PollWaitFatal { kind });
+                return Err(kind.into());
+            }
         }
     }
 
@@ -922,17 +999,6 @@ where
             // Not past the end of anybody's wait.
             stop.pause(door.next_deadline(), self.retry_at());
         }
-    }
-}
-
-/// Has the accept loop look at its clock again.
-struct Rings(Arc<Bell>);
-impl Wake for Rings {
-    fn wake(self: Arc<Self>) {
-        self.0.ring();
-    }
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.ring();
     }
 }
 

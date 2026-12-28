@@ -1,5 +1,7 @@
 use super::*;
 use crate::admission::Stop;
+#[cfg(feature = "web")]
+use std::task::Wake;
 
 #[test]
 fn wait_resource_pressure_and_listener_context() {
@@ -237,4 +239,24 @@ fn abort_during_clock_sampling_wins() {
     HANDLE.with(|handle| handle.set(Some(stop.clone())));
     stop.shutdown();
     assert_eq!(stop.check(|| clock.now()), Err(Cancelled::Forced));
+}
+
+/// None before the server serves and none after it, however long somebody keeps a handle.
+#[cfg(test)]
+#[test]
+fn a_server_keeps_some_bells_while_it_serves() {
+    let stop = Events::default().stop;
+    let bell = || Arc::new(Bell::new().unwrap());
+    let kept = || std::iter::from_fn(|| stop.spare_bell()).count();
+    stop.keep_bell(bell());
+    assert_eq!(kept(), 0);
+    let open = Bells::open(&stop.0.driver);
+    for _ in 0..=crate::tuning::SPARE_BELLS {
+        stop.keep_bell(bell());
+    }
+    assert_eq!(kept(), crate::tuning::SPARE_BELLS);
+    stop.keep_bell(bell());
+    drop(open);
+    stop.keep_bell(bell());
+    assert_eq!(kept(), 0);
 }

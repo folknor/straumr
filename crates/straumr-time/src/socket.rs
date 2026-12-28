@@ -67,8 +67,12 @@ macro_rules! family {
     };
 }
 family!(TcpStream, STEP, no_linger);
-// Linux does not tell whoever waits for room in one of these that this side was shut
-// down, or that the peer reads no more.
+// Linux does not tell whoever waits for room in one of these that its output was shut
+// down, or that the peer reads no more: neither ends a poll, and a new poll says nothing of
+// them either, whatever it is asked for. Only another write does. That the peer has closed the
+// socket, or that this side has shut both directions, ends a poll. So the look costs a stalled
+// writer ten wakes a second, and without it one whose peer has stopped reading for good would wait for
+// all the time it has.
 #[cfg(unix)]
 family!(UnixStream, SAMPLE, |_: &UnixStream| Ok(()));
 

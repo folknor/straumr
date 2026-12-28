@@ -114,9 +114,7 @@ impl Sys {
                 Err(e) => return Err(e.into()),
             }
             let rung = !fds[0].revents().is_empty();
-            if rung {
-                self.bell.drain();
-            }
+            let sound = !rung || self.bell.drain();
             let mut waiting = Vec::new();
             for (fd, (key, (_, interest))) in fds[1..].iter().zip(watched()) {
                 match told(*interest, fd.revents()) {
@@ -126,7 +124,7 @@ impl Sys {
                 }
             }
             if waiting.is_empty() || !held.is_empty() || rung || keys.len() > before {
-                return Ok(());
+                return super::sound(sound);
             }
             drop(fds);
             held.extend(waiting);

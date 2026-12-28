@@ -46,7 +46,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::task::{Context, Poll};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use straumr_server::blocking::{self as callback, Decision, Wait};
+use straumr_server::blocking::{self as callback, Decision, ReplySender, Wait};
 use straumr_server::web::blocking::{Event, Next};
 use straumr_server::web::{App, Config, Http2, Reply, blocking, runtime};
 use straumr_server::{
@@ -85,8 +85,8 @@ const DONE: &[u8] = b"done";
 const MAX_CONNECTIONS: usize = 10_000;
 /// Where each connection has a thread.
 const MAX_THREADS: usize = 4096;
-/// Where each of them also wakes many times a second, or keeps 200 KiB in the
-/// system.
+/// Where each of them also keeps 200 KiB in the system. A watched one woke many times a second
+/// when this was set.
 const MAX_BUSY: usize = 1000;
 
 const PROTOCOL: &str = "bench-echo";
@@ -236,7 +236,7 @@ struct Shared {
     /// How much each source of a stalled reply has given.
     given: Mutex<Vec<Arc<AtomicUsize>>>,
     /// What the waits of the callback server end with.
-    replies: Mutex<Vec<mpsc::Sender<()>>>,
+    replies: Mutex<Vec<ReplySender<()>>>,
     release: tokio::sync::watch::Sender<bool>,
 }
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -550,10 +550,10 @@ impl Running {
                     if !waits {
                         return Ok(Response::new(FinalStatus::OK).body(ordinary.to_vec()));
                     }
-                    let (reply, replied) = mpsc::channel();
+                    let (reply, replied) = callback::reply_channel();
                     lock(&shared.replies).push(reply);
                     let mut inside = Inside::enter(&shared);
-                    let waited = ctx.wait(&replied, Instant::now() + DAY)?;
+                    let waited = ctx.wait(&replied, ctx.now() + DAY)?;
                     inside.good = matches!(waited, Wait::Ready(()));
                     Ok(done())
                 })

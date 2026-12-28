@@ -152,7 +152,7 @@ impl Conn {
     }
 
     /// Take one clock sample for all the deadlines on an operation.
-    fn budget(&self) -> Result<(Instant, Deadline), Cancelled> {
+    pub(super) fn budget(&self) -> Result<(Instant, Deadline), Cancelled> {
         self.life.budget().inspect_err(|reason| {
             if *reason == Cancelled::ConnectionDeadline {
                 self.phase(Phase::Connection);
@@ -287,8 +287,9 @@ impl Conn {
         let heeds = self.heeds_stop() || self.slot().is_some_and(Slot::reading_head);
         let woken = || self.stopping().then(|| crate::failure::CutShort.into());
         let stop: Option<&dyn Fn() -> Option<io::Error>> = if heeds { Some(&woken) } else { None };
-        // Without a slot whoever could stop it may be gone before the read is over.
-        let watched = || heeds && (self.slot().is_some() || self.stop.can_stop());
+        // Whoever ends one with a slot shuts its socket, and where that ends no wait, the wait is
+        // made in steps. Without a slot whoever could stop it may be gone before the read is over.
+        let watched = || heeds && self.slot().is_none() && self.stop.can_stop();
         self.read_unless(stream, deadline, stop, watched, buf)
     }
 
@@ -368,7 +369,7 @@ impl Conn {
         stream.write_within(data, if steps { left.min(self.look) } else { left })
     }
 
-    /// The longest a read may go without looking at anything else.
+    /// The longest a read may go without looking at anything else that cannot end it.
     pub(crate) fn read_slice(&self) -> Duration {
         straumr_time::wait_step(self.config.read_slice.get())
     }
@@ -597,6 +598,17 @@ impl Transport {
         }
     }
 
+    /// Whether TLS still has something for the peer. If it can never send that, a read tells.
+    fn owes(&self) -> bool {
+        match self {
+            Self::Plain(_) => false,
+            #[cfg(feature = "web")]
+            Self::Queued(..) => false,
+            #[cfg(feature = "tls")]
+            Self::Tls(stream, _) => stream.borrow_mut().offer().unwrap_or(true),
+        }
+    }
+
     fn try_read(
         &self,
         buf: &mut [u8],
@@ -614,8 +626,10 @@ impl Transport {
 }
 
 impl Conn {
+    /// Whether to come back without a word of the socket's: there may be more than this has read,
+    /// also in TLS, or TLS owes the peer something that had no room.
     // Peeking would hide FIN behind unconsumed data indefinitely.
-    pub(super) fn probe(&self, stream: &Transport) -> io::Result<()> {
+    pub(super) fn probe(&self, stream: &Transport) -> io::Result<bool> {
         let mut buf = [0; crate::tuning::DISCARD_BLOCK];
         let end = self.write_deadline();
         let mut reads = crate::tuning::PROBE_READS;
@@ -627,14 +641,15 @@ impl Conn {
             match stream.try_read(&mut buf, write, &mut reads) {
                 Ok(Some(0)) => return Err(io::ErrorKind::ConnectionAborted.into()),
                 Ok(Some(_)) => self.discarded.set(true),
-                Ok(None) => break,
+                // TLS says the same once it is out of reads.
+                Ok(None) => return Ok(reads == 0 || stream.owes()),
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
                     return Err(io::ErrorKind::ConnectionAborted.into());
                 }
                 Err(e) => return Err(e),
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 

@@ -12,7 +12,7 @@
 --   sync      in a synchronous handler, in ContextInfo::wait_stop, or on the
 --             callback server in blocking::Context::wait: a thread each
 --   watched   the same on a callback server with cancel_on_disconnect, which
---             looks at the client every few milliseconds
+--             waits for the client to leave too
 --   session   parked in Reply::session, as a WebSocket is, on the blocking server
 --   stalled   in the middle of a streamed reply of a MiB, on a Unix socket, to a
 --             client that has stopped reading. HTTP/1.1 has a thread for it on

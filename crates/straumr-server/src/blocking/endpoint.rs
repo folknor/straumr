@@ -9,10 +9,17 @@ use crate::{ListenerTransport, ListensOn, Peer};
 use rustix::event::{PollFd, PollFlags};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::{net::TcpListener, sync::Arc};
+use std::{
+    net::TcpListener,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Wake, Waker},
+};
 #[cfg(feature = "web")]
 pub(crate) use straumr_time::sockets::PACE;
-#[cfg(any(feature = "tls", feature = "web"))]
+#[cfg(any(feature = "tls", feature = "web", windows))]
 pub(crate) use straumr_time::sockets::SAMPLE;
 pub(crate) use straumr_time::sockets::{READABLE, at_once, first, no_linger, timespec, wait};
 
@@ -240,22 +247,6 @@ impl Endpoint {
         use rustix::fd::AsFd;
         each!(self, s => s.as_fd())
     }
-    #[cfg(all(
-        feature = "web",
-        any(
-            test,
-            not(any(
-                target_os = "linux",
-                target_os = "android",
-                target_os = "macos",
-                target_os = "ios",
-                target_os = "freebsd",
-                target_os = "netbsd",
-                target_os = "openbsd",
-                target_os = "dragonfly"
-            ))
-        )
-    ))]
     pub(crate) fn poll_fd(&self, flags: PollFlags) -> PollFd<'_> {
         each!(self, s => PollFd::new(s, flags))
     }
@@ -393,68 +384,158 @@ impl Source {
     }
 }
 
-/// A local datagram queue wakes the poller without depending on a loopback
-/// interface on Unix. Winsock uses a private TCP socket pair.
-#[cfg(unix)]
-pub(crate) struct Bell(
-    pub(crate) std::os::unix::net::UnixDatagram,
-    std::os::unix::net::UnixDatagram,
-);
+/// Wakes a thread that waits in a poll of the system's. It stays rung until it is drained, which
+/// one thread at a time may do. Linux has a counter for that. Elsewhere it is a pair of
+/// connected sockets, of which the bytes stay in the first: a private one over TCP on Windows, which
+/// has no other, and on the other systems one that depends on no loopback interface. A
+/// datagram queue would not do. If it is full, macOS says that with the same error as a want of memory.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) struct Bell(pub(crate) rustix::fd::OwnedFd, AtomicBool);
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+pub(crate) struct Bell(pub(crate) UnixStream, AtomicBool, UnixStream);
 #[cfg(windows)]
-pub(crate) struct Bell(pub(crate) std::net::TcpStream, std::net::TcpStream);
+pub(crate) struct Bell(pub(crate) TcpStream, AtomicBool, TcpStream);
+
 impl Bell {
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn new() -> io::Result<Self> {
-        let (read, write) = std::os::unix::net::UnixDatagram::pair()?;
+        use rustix::event::{EventfdFlags, eventfd};
+        let counter = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?;
+        Ok(Self(counter, AtomicBool::new(false)))
+    }
+
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+    pub(crate) fn new() -> io::Result<Self> {
+        let (read, write) = UnixStream::pair()?;
         read.set_nonblocking(true)?;
         write.set_nonblocking(true)?;
-        Ok(Self(read, write))
+        Ok(Self(read, AtomicBool::new(false), write))
     }
 
     #[cfg(windows)]
     pub(crate) fn new() -> io::Result<Self> {
         let (read, write) = wake_pair().map_err(WakeError::wrap)?;
-        Ok(Self(read, write))
+        Ok(Self(read, AtomicBool::new(false), write))
     }
 
+    /// A clock may keep it for longer than the bell is there.
+    pub(crate) fn waker(self: &Arc<Self>) -> Waker {
+        Waker::from(Arc::new(Rings(Arc::downgrade(self))))
+    }
+
+    /// This waits for nothing: it is done for one after the other, and under locks. The mark
+    /// orders what was done before this ahead of what the thread sees behind a
+    /// [`drain`](Self::drain), and spares nobody the write: whoever set it may not have come to
+    /// his own yet.
     pub(crate) fn ring(&self) {
-        #[cfg(unix)]
-        send_wakeup(|| self.1.send(&[0]));
-        #[cfg(windows)]
-        {
-            use std::io::Write as _;
-            send_wakeup(|| (&self.1).write(&[0]));
-        }
+        self.1.swap(true, Ordering::AcqRel);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        // It can only be full.
+        send_wakeup(
+            || Ok(rustix::io::write(&self.0, &1_u64.to_ne_bytes())?),
+            || {},
+        );
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        send_wakeup(
+            || io::Write::write(&mut &self.2, &[0]),
+            // The thread finds the end of its input, and that this rings no more.
+            || drop(self.2.shutdown(Shutdown::Both)),
+        );
     }
 
-    pub(crate) fn drain(&self) {
+    /// Whoever looks at something behind this is woken by a ring from here on. False if the bell
+    /// is broken: it could be rung for good, or never again.
+    #[must_use]
+    pub(crate) fn drain(&self) -> bool {
         let mut buf = [0; crate::tuning::WAKE_READ];
+        let mut sound = true;
         for _ in 0..crate::tuning::WAKE_READS {
-            #[cfg(not(windows))]
-            let event = self.0.recv(&mut buf);
-            #[cfg(windows)]
-            let event = std::io::Read::read(&mut &self.0, &mut buf);
-            if !matches!(event, Ok(n) if n > 0) {
-                break;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let event = rustix::io::read(&self.0, &mut buf).map_err(io::Error::from);
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let event = io::Read::read(&mut &self.0, &mut buf);
+            match event {
+                // The counter begins again with one read. Of a pair there may be more.
+                Ok(n) if n > 0 && cfg!(any(target_os = "linux", target_os = "android")) => break,
+                Ok(n) if n > 0 => {}
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                _ => {
+                    sound = false;
+                    break;
+                }
             }
+        }
+        self.1.swap(false, Ordering::AcqRel);
+        sound
+    }
+}
+
+struct Rings(Weak<Bell>);
+impl Wake for Rings {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        if let Some(bell) = self.0.upgrade() {
+            bell.ring();
         }
     }
 }
 
-/// A full wake socket is already readable. An interrupted send may
-/// have queued nothing, leaving a poll with no deadline asleep.
-fn send_wakeup(mut send: impl FnMut() -> io::Result<usize>) {
-    while matches!(send(), Err(error) if error.kind() == io::ErrorKind::Interrupted) {}
+/// A full wake socket is already readable. An interrupted send may have queued nothing, leaving a
+/// poll with no deadline asleep. So may one that fails for want of memory, and nobody rings
+/// again for the same thing, so whoever waits is to hear that the bell is `broken`.
+fn send_wakeup(mut send: impl FnMut() -> io::Result<usize>, broken: impl FnOnce()) {
+    loop {
+        match send() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() != io::ErrorKind::WouldBlock => return broken(),
+            _ => return,
+        }
+    }
 }
 
 #[cfg(test)]
 #[test]
 fn web_driver_interrupted_wakeup_is_retried_until_sent_or_full() {
-    for last in [Ok(1), Err(io::ErrorKind::WouldBlock.into())] {
+    for (last, breaks) in [
+        (Ok(1), false),
+        (Err(io::ErrorKind::WouldBlock.into()), false),
+        (Err(io::ErrorKind::OutOfMemory.into()), true),
+    ] {
         let mut attempts = [Err(io::ErrorKind::Interrupted.into()), last].into_iter();
-        send_wakeup(|| attempts.next().expect("one retry"));
-        assert_eq!(attempts.len(), 0);
+        let mut broken = false;
+        send_wakeup(|| attempts.next().expect("one retry"), || broken = true);
+        assert_eq!((attempts.len(), broken), (0, breaks));
     }
+}
+
+/// Behind a drain it is silent, however often it was rung, and its waker does not keep it.
+#[cfg(test)]
+#[test]
+fn a_bell_is_rung_until_it_is_drained() {
+    let bell = Arc::new(Bell::new().unwrap());
+    let rung = |limit| {
+        let mut fds = [PollFd::new(&bell.0, PollFlags::IN)];
+        rustix::event::poll(&mut fds, Some(&timespec(limit))).unwrap() == 1
+    };
+    let waker = bell.waker();
+    for _ in 0..2 {
+        assert!(!rung(Duration::ZERO));
+        waker.wake_by_ref();
+        // Over TCP the second can come behind the drain.
+        if !cfg!(windows) {
+            bell.ring();
+        }
+        assert!(rung(straumr_test_support::patience()));
+        assert!(bell.drain() && bell.drain());
+    }
+    assert!(!rung(Duration::ZERO));
+    let gone = Arc::downgrade(&bell);
+    drop(bell);
+    assert!(gone.upgrade().is_none());
+    waker.wake();
 }
 
 #[cfg(any(windows, test))]
@@ -506,14 +587,20 @@ fn wake_socket_error_names_the_operation_and_keeps_the_system_error() {
 }
 
 /// A pair of pollable wake sockets for Winsock. Only the private writer can
-/// enqueue bytes, and the stream retains them until the poller drains them.
+/// enqueue bytes, and the stream retains them until the poller drains them. A handler can make one
+/// while it waits, so nothing in here takes long.
 #[cfg(windows)]
 fn wake_pair() -> io::Result<(std::net::TcpStream, std::net::TcpStream)> {
     use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .or_else(|_| TcpListener::bind((Ipv6Addr::LOCALHOST, 0)))?;
-    let writer = TcpStream::connect(listener.local_addr()?)?;
+    let writer = TcpStream::connect_timeout(&listener.local_addr()?, SAMPLE)?;
+    // It should be in the queue by now, but nothing here may wait for good.
+    listener.set_nonblocking(true)?;
+    let mut fds = [PollFd::new(&listener, PollFlags::IN)];
+    // real-time: both ends are in here.
+    rustix::event::poll(&mut fds, Some(&timespec(SAMPLE)))?;
     let (reader, peer) = listener.accept()?;
     if peer != writer.local_addr()? {
         return Err(io::Error::new(

@@ -8,10 +8,10 @@
 //! Claimed work owns its reservation until it finishes.
 //!
 //! ```no_run
-//! use std::{sync::mpsc, time::{Duration, Instant}};
+//! use std::{sync::mpsc, time::Duration};
 //! use straumr_server::{BodyError, BodyLimit, Limits, Response, blocking::*};
 //!
-//! fn serve(queue: mpsc::SyncSender<(Vec<u8>, mpsc::Sender<Response>)>) -> std::io::Result<usize> {
+//! fn serve(queue: mpsc::SyncSender<(Vec<u8>, ReplySender<Response>)>) -> std::io::Result<usize> {
 //!     let config = Config {
 //!         exchange: straumr_server::ExchangeConfig {
 //!             head_timeouts: straumr_server::HeadTimeouts {
@@ -44,13 +44,13 @@
 //!                 Err(error) => return Ok(Response::new(error.status())),
 //!             };
 //!             ctx.check()?;
-//!             let (sender, receiver) = mpsc::channel();
-//!             let deadline = Instant::now() + Duration::from_secs(60);
+//!             let (reply, replied) = reply_channel();
+//!             let deadline = ctx.now() + Duration::from_secs(60);
 //!             // This example permits jobs to finish after the waiter leaves.
-//!             if queue.try_send((bytes, sender)).is_err() {
+//!             if queue.try_send((bytes, reply)).is_err() {
 //!                 return Ok(Response::new(straumr_server::FinalStatus::SERVICE_UNAVAILABLE));
 //!             }
-//!             Ok(match ctx.wait(&receiver, deadline)? {
+//!             Ok(match ctx.wait(&replied, deadline)? {
 //!                 Wait::Ready(reply) => reply,
 //!                 Wait::Closed => Response::new(straumr_server::FinalStatus::INTERNAL_SERVER_ERROR),
 //!                 Wait::Expired => Response::new(straumr_server::FinalStatus::GATEWAY_TIMEOUT),
@@ -101,8 +101,11 @@ use crate::{
 mod context;
 pub(crate) mod endpoint;
 pub(crate) mod listener;
+mod reply;
+mod rest;
 pub use context::{Context, Wait};
 use listener::Slot;
+pub use reply::{ReplyReceiver, ReplySender, reply_channel};
 #[cfg(any(feature = "tls", feature = "web"))]
 pub(crate) mod taken;
 pub(crate) mod transport;
@@ -170,8 +173,11 @@ pub struct Config {
     /// Treat EOF after successful collection as cancellation. Requires
     /// [Server::serve_with_context] and a single exchange per connection.
     pub cancel_on_disconnect: bool,
-    /// How often a waiting handler checks for disconnects while monitoring.
-    /// Without monitoring, it checks for cancellation at the transport read slice.
+    /// How long a waiting handler leaves its client alone after something has come from it that is
+    /// not its end, or while TLS has something for it that finds no room. An end that comes in this time is found late by as much.
+    /// It is also how often the handler looks for that end if the system gives it nothing to
+    /// wait for the client with, for want of descriptors. Apart from these it sleeps until there
+    /// is something, whatever this says. Without monitoring it does nothing.
     pub disconnect_poll_interval: crate::NonZeroDuration,
 }
 

@@ -270,6 +270,16 @@ impl Rung {
     }
 }
 
+/// What a wait of the system's comes to. Without its bell it is a wait that fails, now and from
+/// here on, and the pauses between those are what a word to the watcher ends.
+fn sound(bell: bool) -> io::Result<()> {
+    if bell {
+        Ok(())
+    } else {
+        Err(io::ErrorKind::BrokenPipe.into())
+    }
+}
+
 /// Has the poller's thread look at the clock again. It is woken anywhere, under a lock of the
 /// clock's for one, and takes none but that of the [`Rung`].
 struct Stir(Weak<Poller>);
@@ -695,6 +705,12 @@ impl Poller {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => {
                     self.wait_failed(waits, error);
+                    // Those that it has found all the same do not wait for the next try. If that
+                    // finds nobody, it pauses.
+                    if !keys.is_empty() {
+                        self.run_ready(keys);
+                        continue;
+                    }
                     // Even a permanent wait failure must leave this worker serving
                     // deadlines and notifications for already parked connections.
                     // Back off to avoid spinning while readiness is unavailable.
@@ -704,14 +720,19 @@ impl Poller {
                     self.rung.wait(left(next));
                 }
             }
-            // Asked before anybody is claimed. What falls due from here on is
-            // found in the next round.
-            let now = self.now();
-            for key in keys.drain(..) {
-                self.ready(key, now);
-            }
-            self.run_due(now);
+            self.run_ready(keys);
         }
+    }
+
+    /// Run these, and what is due.
+    fn run_ready(&self, keys: &mut Vec<u64>) {
+        // Asked before anybody is claimed. What falls due from here on is
+        // found in the next round.
+        let now = self.now();
+        for key in keys.drain(..) {
+            self.ready(key, now);
+        }
+        self.run_due(now);
     }
 
     fn wait_failed(&self, waits: &mut Failing, error: io::Error) {

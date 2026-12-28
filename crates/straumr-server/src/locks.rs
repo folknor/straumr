@@ -17,6 +17,10 @@ straumr_base::lock_classes! {
     Registry: RegistryLock under [#[cfg(feature = "web")] Outbox];
     /// What wakes the accept loop.
     AcceptWake: AcceptWakeLock under [];
+    /// What wakes the handlers that wait for their clients too, while none of them has it.
+    Bells: BellsLock under [];
+    /// The answer that a handler waits for.
+    Answer: AnswerLock under [];
     /// What is called at a stop.
     #[cfg(feature = "web")]
     OnStop: OnStopLock under [];

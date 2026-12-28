@@ -138,4 +138,63 @@ fn a_server_says_that_it_accepts_again_and_nothing_if_it_never_did() {
     for events in [of_web, of_small] {
         assert_eq!(events.iter().count(), 0);
     }
+
+    a_handler_finds_that_its_client_has_left();
+}
+
+/// What the socket and an answer would wake it by is a descriptor too.
+fn a_handler_finds_that_its_client_has_left() {
+    use std::io::Write;
+    use straumr_server::{BodyError, Cancelled, blocking::*};
+    let clock = straumr_test_support::HandClock::new();
+    let mut config = Config {
+        cancel_on_disconnect: true,
+        ..Config::default()
+    };
+    config.transport.clocks.monotonic = Some(clock.handle());
+    let server = Server::bind("127.0.0.1:0", config).unwrap();
+    let (addr, stop) = (server.local_addr().unwrap(), server.shutdown_handle());
+    let (enter, entered) = mpsc::sync_channel(0);
+    let (tell, told) = mpsc::channel();
+    let serving = thread::spawn(move || {
+        server.serve_with_context(move |_, _| {
+            let (enter, tell) = (enter.clone(), tell.clone());
+            Decision::ReadBody(move |_: Result<Vec<u8>, BodyError>, ctx: &Context<'_>| {
+                let (reply, replied) = reply_channel::<()>();
+                enter.send(reply).unwrap();
+                let waited = ctx.wait(&replied, ctx.now() + support::BEYOND);
+                tell.send(
+                    waited
+                        .as_ref()
+                        .map(|over| matches!(over, Wait::Ready(())))
+                        .map_err(|e| *e),
+                )
+                .unwrap();
+                waited.map(|_| straumr_server::Response::new(straumr_server::FinalStatus::OK))
+            })
+        })
+    });
+    for leaves in [false, true] {
+        let mut peer = straumr_test_support::Peer::connect(addr, patience());
+        peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+            .unwrap();
+        until_open(&stop.stats(), 1, 0);
+        without_descriptors(|| {
+            let reply = entered.recv_timeout(patience()).unwrap();
+            // It has looked by then, and has no descriptor to wait with.
+            straumr_test_support::eventually("a wait", || clock.waits(support::BEYOND));
+            if leaves {
+                peer.shutdown(std::net::Shutdown::Write).unwrap();
+            } else {
+                reply.send(()).unwrap();
+            }
+            let ended = told.recv_timeout(patience()).unwrap();
+            let left = matches!(ended, Err(Cancelled::PeerDisconnected(_)));
+            assert_eq!((left, ended == Ok(true)), (leaves, !leaves));
+        });
+        drop(peer);
+        until_open(&stop.stats(), 0, 0);
+    }
+    stop.shutdown();
+    assert_eq!(serving.join().unwrap().unwrap(), 0);
 }

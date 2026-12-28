@@ -885,7 +885,7 @@ fn truncated_upload_and_disconnects() {
                         body => body.unwrap(),
                     };
                     tx.send("started".into()).unwrap();
-                    let (_hold, rx) = mpsc::channel::<()>();
+                    let (_hold, rx) = blocking::reply_channel::<()>();
                     let end = Instant::now() + Duration::from_millis(300);
                     let result = ctx.wait(&rx, end);
                     tx.send(format!("waited {}", result.is_ok())).unwrap();

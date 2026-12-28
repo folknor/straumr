@@ -49,9 +49,10 @@ fn main() -> std::io::Result<()> {
 
 `Config` groups transport settings (`transport`), HTTP policy
 (`exchange`), listener limits (`admission`), and body collection limits
-(`collection_limit` and `body_timeout`). With `serve_with_context` and one
-exchange per connection, enable `cancel_on_disconnect` and set
-`disconnect_poll_interval` to control how often the server checks for EOF.
+(`collection_limit` and `body_timeout`). With `serve_with_context` a handler can
+give its work to other threads and wait for the answer, with `reply_channel` and
+`Context::wait`. If you enable `cancel_on_disconnect`, for one exchange per
+connection, that wait also ends when the client leaves.
 Listeners share `Admission` (256 active
 connections and 16 queued by default). Call `shutdown_handle()` before serving
 to stop a blocking listener from another thread. Throughout this crate, a

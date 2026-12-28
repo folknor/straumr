@@ -70,6 +70,9 @@ pub(crate) const PAUSE: Duration = Duration::from_millis(1);
 pub(crate) const WAKE_READS: usize = 64;
 /// Bytes that one of these reads takes.
 pub(crate) const WAKE_READ: usize = 64;
+/// The spare ones that a server keeps of what wakes a handler that waits for its client too. Making
+/// one is dear on Windows alone, and each is a descriptor or two that nobody uses.
+pub(crate) const SPARE_BELLS: usize = 32;
 /// How long a stub that is dropped waits, after its drain, before it says that it still does.
 #[cfg(feature = "stub")]
 pub(crate) const STUB_SILENCE: Duration = Duration::from_secs(10);

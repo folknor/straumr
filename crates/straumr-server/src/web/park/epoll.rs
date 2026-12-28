@@ -52,13 +52,14 @@ impl Sys {
             Ok(_) => {}
             Err(e) => return Err(e.into()),
         }
+        let mut sound = true;
         for event in &events {
             let data = event.data;
             match data.u64() {
-                BELL => self.bell.drain(),
+                BELL => sound &= self.bell.drain(),
                 key => keys.push(key),
             }
         }
-        Ok(())
+        super::sound(sound)
     }
 }

@@ -96,12 +96,13 @@ impl Sys {
             Ok(_) => {}
             Err(e) => return Err(e.into()),
         }
+        let mut sound = true;
         for event in &events {
             match event.udata().addr() {
-                RUNG => self.bell.drain(),
+                RUNG => sound &= self.bell.drain(),
                 key => keys.push(key as u64),
             }
         }
-        Ok(())
+        super::sound(sound)
     }
 }
