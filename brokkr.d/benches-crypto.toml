@@ -184,6 +184,8 @@ changelog = [
 ]
 target = "straumr-bench"
 profile = "release"
+# It counts events, see "The observer" in benches.toml.
+features = ["observer"]
 uses = ["crypto_build", "crypto_mask"]
 rustflags = [{ from_param = "build" }]
 params.op = { choices = ["sign", "verify", "keygen"], default = "sign", help = "the operation; there is no keygen for RSA, whose time is luck" }

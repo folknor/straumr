@@ -12,6 +12,9 @@
 //! subcommands through `run`, which answers `None` for a name it does not
 //! own.
 
+// Under its own name, see Cargo.toml.
+extern crate straumr_test_support_unobserved as straumr_test_support;
+
 mod alloc;
 mod common;
 mod crypto;
@@ -58,6 +61,10 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Err(e) = common::check_observer() {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
     // For as long as the process: an instrument may hand them to what outlives it.
     let markers: &'static Markers = Box::leak(Box::new(Markers::open()));
     let mut report = Report::default();

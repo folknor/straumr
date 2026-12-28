@@ -51,7 +51,7 @@ packages = [
     "straumr-ws-fuzz",
 ]
 features = [
-    "straumr-bench/pac",
+    "straumr-bench/pac", "straumr-bench/observer",
     "straumr-crypto/legacy-digests",
     "straumr-diagnostics/observer", "straumr-diagnostics/log",
     "straumr-http/blocking", "straumr-http/high-level-client", "straumr-http/webpki-roots",
@@ -66,7 +66,7 @@ features = [
     "straumr-server/files", "straumr-server/compression", "straumr-server/extract",
     "straumr-server/stub",
     "straumr-sftp/tokio",
-    "straumr-test-support/tokio",
+    "straumr-test-support/tokio", "straumr-test-support/observer",
     "straumr-time/socket", "straumr-time/tcp", "straumr-time/tokio",
     "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
@@ -109,7 +109,7 @@ packages = [
     "straumr-ws-fuzz",
 ]
 features = [
-    "straumr-bench/pac",
+    "straumr-bench/pac", "straumr-bench/observer",
     "straumr-crypto/legacy-digests",
     "straumr-diagnostics/observer", "straumr-diagnostics/log",
     "straumr-http/blocking", "straumr-http/high-level-client", "straumr-http/webpki-roots",
@@ -124,7 +124,7 @@ features = [
     "straumr-server/files", "straumr-server/compression", "straumr-server/extract",
     "straumr-server/stub",
     "straumr-sftp/tokio",
-    "straumr-test-support/tokio",
+    "straumr-test-support/tokio", "straumr-test-support/observer",
     "straumr-time/socket", "straumr-time/tcp", "straumr-time/tokio",
     "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
@@ -729,7 +729,7 @@ packages = [
     "straumr-ws-fuzz",
 ]
 features = [
-    "straumr-bench/pac",
+    "straumr-bench/pac", "straumr-bench/observer",
     "straumr-crypto/legacy-digests",
     "straumr-diagnostics/observer", "straumr-diagnostics/log",
     "straumr-http/blocking", "straumr-http/high-level-client", "straumr-http/webpki-roots",
@@ -744,7 +744,7 @@ features = [
     "straumr-server/files", "straumr-server/compression", "straumr-server/extract",
     "straumr-server/stub",
     "straumr-sftp/tokio",
-    "straumr-test-support/tokio",
+    "straumr-test-support/tokio", "straumr-test-support/observer",
     "straumr-time/socket", "straumr-time/tcp", "straumr-time/tokio",
     "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
@@ -794,7 +794,7 @@ packages = [
     "straumr-ws-fuzz",
 ]
 features = [
-    "straumr-bench/pac",
+    "straumr-bench/pac", "straumr-bench/observer",
     "straumr-crypto/legacy-digests",
     "straumr-diagnostics/observer", "straumr-diagnostics/log",
     "straumr-http/blocking", "straumr-http/high-level-client", "straumr-http/webpki-roots",
@@ -809,7 +809,7 @@ features = [
     "straumr-server/files", "straumr-server/compression", "straumr-server/extract",
     "straumr-server/stub",
     "straumr-sftp/tokio",
-    "straumr-test-support/tokio",
+    "straumr-test-support/tokio", "straumr-test-support/observer",
     "straumr-time/socket", "straumr-time/tcp", "straumr-time/tokio",
     "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",

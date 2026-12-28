@@ -236,6 +236,36 @@ impl<'a> Phases<'a> {
     }
 }
 
+/// Fails if some dependency has turned the observer on by itself. Every other bench would
+/// then time what the crates gather for it, which an application does not have.
+pub fn check_observer() -> Outcome {
+    if straumr_diagnostics::REPORTING == cfg!(feature = "observer") {
+        return Ok(());
+    }
+    Err("straumr-diagnostics has an observer, and this build did not ask for one".to_owned())
+}
+
+/// Fails in a build that cannot count events, so that no figure is without them.
+pub fn needs_observer() -> Outcome {
+    if cfg!(feature = "observer") {
+        return Ok(());
+    }
+    Err("this bench counts events, which needs the feature `observer`".to_owned())
+}
+
+/// Has `observer` hear every event of this process from now on.
+#[cfg(feature = "observer")]
+pub fn observe(observer: fn(straumr_diagnostics::Event)) -> Outcome {
+    straumr_diagnostics::set_observer(observer)
+        .map_err(|_| "there is an observer already".to_owned())
+}
+
+/// Fails, see [`needs_observer`].
+#[cfg(not(feature = "observer"))]
+pub fn observe(_observer: fn(straumr_diagnostics::Event)) -> Outcome {
+    needs_observer()
+}
+
 /// Milliseconds with three decimals.
 pub fn millis(d: Duration) -> String {
     format!("{:.3}", d.as_secs_f64() * 1e3)

@@ -40,6 +40,14 @@
 # loopback: do not compare it with a later one, and leave two minutes between runs
 # with tens of thousands of connections. The WebSocket benches have not got it.
 #
+# The observer. An application that does not turn on straumr-diagnostics/observer
+# has crates that gather nothing for events nobody can hear, and the instrument is
+# built like that. A bench that counts events names the instrument's feature of
+# that name (`features`), and is refused in a build without it. In turn the
+# instrument refuses to run if a dependency has turned the observer on unasked. A
+# revision from 2779ba1e until that feature came has the observer in every bench, so
+# that its runs also have the cost of what is gathered.
+#
 # A ranked bench measures time only. Per-phase CPU, context switches, faults
 # and I/O come from `brokkr sidecar UUID` over the WINDOW_START..WINDOW_END
 # phase (avg_cores, vol_cs_delta, nonvol_cs_delta, majflt_delta, disk_*_kb;

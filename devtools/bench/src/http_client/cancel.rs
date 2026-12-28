@@ -5,7 +5,8 @@
 //! * `early` (Tokio): the caller drops the request before there is an answer.
 //!   This goes in rounds: once the peer has read the requests of all callers it
 //!   says so, and they are dropped together. The next round begins when the last
-//!   of them is gone.
+//!   of them is gone. A request that fails before that ends the run, since its
+//!   round may never be complete.
 //! * `reset`: the peer resets the stream behind the body.
 //! * `fault`: the peer sends more than its content-length. The client resets
 //!   the stream for that and charges its reset budget.
@@ -16,6 +17,7 @@
 //! reset on the connection.
 
 use super::content::Content;
+use super::peer::give_up;
 use super::peer_h2::LATE_BYTES;
 use super::stats::Latencies;
 use super::{Agent, Bench, Driver, Files, Gate, WARMUP, Wire, count, get};
@@ -85,8 +87,9 @@ impl Caller {
             let mut gathered = pin!(self.gathered.wait_for(|n| *n >= round));
             return std::future::poll_fn(|cx| {
                 if send.as_mut().poll(cx).is_ready() {
-                    // Nothing answers it, so it failed.
-                    return std::task::Poll::Ready(Ok(false));
+                    // Nothing answers it, so it failed. If the peer has not read it, the
+                    // other callers wait for a round that never fills up.
+                    give_up("--end early: a request failed before the caller dropped it");
                 }
                 gathered
                     .as_mut()
@@ -267,6 +270,10 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         // The client still works.
         caller.complete(&mut vec![0; 16 * 1024]).await
     })?;
+    // The last round can cost the connection too, which only that exchange notices.
+    if end == End::Early && bench.dials.tally().dials != before.tally.dials {
+        return Err("--end early: the client lost its connection".to_owned());
+    }
     drop(caller);
     bench.put(report);
     report.put("end", name);

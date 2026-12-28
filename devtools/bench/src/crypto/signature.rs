@@ -11,7 +11,9 @@
 //! that runs it, so each thread count does the same work.
 
 use super::{put_kernels, seed};
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixture};
+use crate::common::{
+    Args, Failure, Markers, Outcome, Phases, Report, needs_observer, observe, read_fixture,
+};
 use std::hint::black_box;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -24,6 +26,7 @@ use straumr_crypto::keys::AnyPublicKey;
 use straumr_crypto::mldsa::{ParameterSet, PrivateKey as MlDsaPrivateKey};
 use straumr_crypto::rng::{EntropySource, HmacDrbg, OsRng, RngError};
 use straumr_crypto::rsa::RsaPrivateKey;
+use straumr_diagnostics::Event;
 use straumr_tls::signature_registry::{Use, find_by_tls_scheme};
 use straumr_tls::tls::{
     HandshakeSigner as _, LocalSigner, ProtocolVersion, SignProgress, SigningKey,
@@ -176,19 +179,10 @@ fn slot(i: u64, of: usize) -> usize {
 /// another thread, and did without it.
 static BUSY: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(target_os = "linux")]
-fn count_busy() -> Outcome {
-    straumr_diagnostics::set_observer(|event| {
-        if matches!(event, straumr_diagnostics::Event::RsaBlindingCacheBusy) {
-            BUSY.fetch_add(1, Ordering::Relaxed);
-        }
-    })
-    .map_err(|_| "an observer is installed already".to_owned())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn count_busy() -> Outcome {
-    Err("the instrument counts the use of the blinding cache on Linux alone".to_owned())
+fn count_busy(event: Event) {
+    if matches!(event, Event::RsaBlindingCacheBusy) {
+        BUSY.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// How far the workers and the thread that times them have come.
@@ -298,6 +292,8 @@ fn spread(
 }
 
 pub(super) fn signature(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+    // For every key, so that all kinds are timed in one build.
+    needs_observer()?;
     let op = args.choice("op", &["sign", "verify", "keygen"])?;
     let names: Vec<&str> = KINDS.iter().map(|(name, _)| *name).collect();
     let name = args.choice("key", &names)?;
@@ -322,7 +318,7 @@ pub(super) fn signature(args: &mut Args, report: &mut Report, markers: &Markers)
     }
     let rsa = matches!(kind, Kind::Rsa);
     if rsa {
-        count_busy()?;
+        observe(count_busy)?;
     }
     let signing = Signing::new(key)?;
     if signing.scheme.codepoint() != kind.scheme() {

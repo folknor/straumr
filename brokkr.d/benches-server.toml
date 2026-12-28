@@ -60,6 +60,8 @@ params.requests = { integer = "u64", min = 1, help = "uploads in the window, a m
 script_file = "../benches/server/server-connect.lua"
 target = "straumr-bench"
 profile = "release"
+# It counts events, see "The observer" in benches.toml.
+features = ["observer"]
 uses = ["build", "server_load", "tls_identity"]
 rustflags = [{ from_param = "build" }]
 description = "Connections with one request each: accept, admission, the end, a wait for a place or an eviction"

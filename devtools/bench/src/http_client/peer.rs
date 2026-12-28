@@ -354,7 +354,7 @@ fn say(line: &str) {
     }
 }
 
-fn give_up(why: &str) -> ! {
+pub(super) fn give_up(why: &str) -> ! {
     eprintln!("error: {why}");
     std::process::exit(1);
 }

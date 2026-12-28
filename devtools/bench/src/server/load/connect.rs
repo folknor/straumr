@@ -16,7 +16,7 @@
 use super::app::{Helper, Tally};
 use super::serving::{self, Plan};
 use super::{Common, MAX_CONNECTIONS, Shape, within};
-use crate::common::{Args, Markers, Outcome, Report};
+use crate::common::{Args, Markers, Outcome, Report, observe};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
@@ -84,8 +84,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         return Err(format!("--closer {closer}: not where nobody closes"));
     }
 
-    straumr_diagnostics::set_observer(hear)
-        .map_err(|_| "there is an observer already".to_owned())?;
+    observe(hear)?;
     let tally = Arc::new(Tally::default());
     let helper = Helper::start(Duration::from_micros(wait_us))?;
     let mut app = App::default();

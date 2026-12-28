@@ -16,6 +16,7 @@ mod head;
 mod hex;
 mod machine;
 mod net;
+#[cfg(feature = "observer")]
 mod observed;
 #[cfg(feature = "tokio")]
 pub mod paused;
@@ -31,6 +32,7 @@ pub use head::{head_so_far, read_head};
 pub use hex::{from_hex, from_hex_vec};
 pub use machine::{is_test_machine, on_test_machine};
 pub use net::ClosedPort;
+#[cfg(feature = "observer")]
 pub use observed::{observe, observed};
 pub use peer::{Peer, accept_until};
 pub use server::Server;

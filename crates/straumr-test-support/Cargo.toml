@@ -7,11 +7,16 @@ license.workspace = true
 publish = false
 
 [features]
+# On by default, since most tests that hear events need it. The benchmarks turn it
+# off: with an observer in the build, every crate gathers what it could tell.
+default = ["observer"]
+# What the diagnostics tell on one thread.
+observer = ["dep:straumr-diagnostics", "straumr-diagnostics/observer"]
 # Tests on a runtime of Tokio, with time that stands still or runs.
 tokio = ["dep:tokio"]
 
 [dependencies]
-straumr-diagnostics = { workspace = true, features = ["observer"] }
+straumr-diagnostics = { workspace = true, optional = true }
 straumr-time = { workspace = true, features = ["socket"] }
 socket2.workspace = true
 tokio = { workspace = true, optional = true, features = ["macros", "rt", "test-util", "time"] }

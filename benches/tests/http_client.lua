@@ -243,6 +243,19 @@ test("http-cancel has fewer exchanges where each takes a connection", function()
     end
 end)
 
+test("http-cancel in rounds keeps its connection and accounts for every late frame", function()
+    local params = { "--end", "early", "--driver", "tokio", "--requests", "96", "--late", "10", "--lag", "300" }
+    local function told(changed)
+        local lines = { ["end"] = "early", driver = "tokio", requests = 96, ended = 96, peer_resets = 96,
+            peer_late_sent = 0, peer_late_pending = 960 }
+        for key, value in pairs(changed) do lines[key] = value end
+        return lines
+    end
+    completes("http-cancel", params, CANCEL, { late = "10", lag = "300" }, told({}))
+    fails("http-cancel", params, CANCEL, told({ window_dials = 1 }), "lost its connection")
+    fails("http-cancel", params, CANCEL, told({ peer_late_pending = 950 }), "late frames")
+end)
+
 test("http-cancel refuses parameters that do not go together", function()
     refuses("http-cancel", { "--protocol", "h1", "--end", "reset" }, "no streams")
     refuses("http-cancel", { "--protocol", "h1", "--requests", "25001" }, "a connection each")

@@ -7,7 +7,10 @@
 --           ends, so the client resets the stream (HTTP/2) or gives up the
 --           connection (HTTP/1.1, one dial each)
 --   early   the caller drops the request, once the origin has it and before any
---           answer. In rounds of all callers. Tokio only
+--           answer. In rounds of all callers, so the run fails if a connection is
+--           lost: a round never fills up without the requests that went with it.
+--           With more than 10 --late, what a request pays for, a --lag of 256 or
+--           more can come to that. Tokio only
 --   reset   the origin resets the stream behind --size bytes of body
 --   fault   the origin sends a byte more than its content-length. The client
 --           resets the stream and charges the peer's reset budget: 200 in a
@@ -44,6 +47,7 @@
 --   brokkr bench http-cancel --late 40 --lag 0,300 --requests 100000
 --   brokkr bench http-cancel --end fault --callers 1 --complete 0,1 --requests 100000
 --   brokkr bench http-cancel --end early --driver tokio
+--   brokkr bench http-cancel --end early --driver tokio --late 10 --lag 0,300
 
 local result = require("result")
 
@@ -129,9 +133,9 @@ function bench(params, keys)
         end
     elseif child.ended < 0.8 * requests then
         fail("only " .. tostring(child.ended) .. " exchanges ended as they were meant to")
-    elseif params["end"] ~= "fault" and (late == 0 or params.lag == "0") then
+    elseif params["end"] == "early" or params["end"] ~= "fault" and (late == 0 or params.lag == "0") then
         if child.window_dials ~= 0 or child.exchanges_lost ~= 0 then
-            fail("the client lost its connection though nothing is charged to the origin: "
+            fail("the client lost its connection, which this workload cannot have: "
                 .. tostring(child.window_dials) .. " dials")
         end
         local resets = requests

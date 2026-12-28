@@ -19,6 +19,11 @@ path = "src/main.rs"
 # The engine for PAC scripts. It takes long to build, so only the benches that
 # run a script turn it on (`features` in brokkr.d/benches-proxy.toml).
 pac = ["straumr-proxy/pac"]
+# Observes the diagnostics, for the benches that count events (`features` in
+# brokkr.d). Without it straumr is built as an application gets it, which gathers
+# nothing for events that nobody can hear. That is why no dependency below may turn
+# on straumr-diagnostics/observer either.
+observer = ["straumr-diagnostics/observer"]
 
 [dependencies]
 straumr-crypto.workspace = true
@@ -41,12 +46,14 @@ futures-lite.workspace = true
 # The roots compiled into straumr-tls, for the digest that roots-load checks.
 webpki-root-certs.workspace = true
 # Finds the installed peers the SFTP workloads run (sftp-server).
-straumr-test-support.workspace = true
+# It is straumr-test-support without its defaults, which have an observer, see above.
+straumr-test-support-unobserved.workspace = true
+# The evictions a server tells of, and how often an RSA key is in use already.
+straumr-diagnostics.workspace = true
 
-# The load on the web servers: CPUs for each side, and the evictions a server tells of.
+# The load on the web servers: CPUs for each side.
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { workspace = true, features = ["thread"] }
-straumr-diagnostics = { workspace = true, features = ["observer"] }
 
 [lints]
 workspace = true
