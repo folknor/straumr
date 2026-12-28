@@ -18,7 +18,7 @@ use crate::common::{Args, Markers, Outcome, Report};
 use std::cell::Cell;
 use std::sync::Arc;
 use straumr_server::web::App;
-use straumr_server::{BodyLimit, FinalStatus, Method, Response};
+use straumr_server::{BodyLimit, FinalStatus, ListenerEvent, Method, Response};
 
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let common = Common::enter(args)?;
@@ -81,7 +81,12 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             closes: Box::new(|| {}),
             probes: false,
             // A refusal may count as the failure of an upload.
-            failures: true,
+            may_tell: |event| {
+                matches!(
+                    event,
+                    ListenerEvent::Failure { .. } | ListenerEvent::Refused { .. }
+                )
+            },
         },
         report,
         markers,

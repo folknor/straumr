@@ -31,11 +31,13 @@
 -- take --callers 1, where the whole exchange of --complete 1 is on the connection of
 -- the fault before it.
 --
--- Over HTTP/1.1 keep --requests at 25000: the client can open some 28000
--- connections a second to one port and no more.
+-- Without --requests there are 500000 of them, or 25000 over HTTP/1.1, which is also
+-- the most there: the client can open some 28000 connections a second to one port and
+-- no more.
 --
 -- The checks: all exchanges were made; the origin read a reset for each one that
--- the client had to end; without late frames and faults no connection was lost;
+-- the client had to end; without late frames and faults no connection was lost, and
+-- over HTTP/1.1 no exchange;
 -- and the client answered one more whole exchange after all.
 --
 --   brokkr bench http-cancel --late 0,16
@@ -51,8 +53,22 @@ local REQUIRED = {
     "peer_goaways_error", "peer_late_sent", "peer_late_old", "peer_late_pending",
 }
 
+-- By protocol. HTTP/1.1 has a connection for each, and as many ports as there are.
+local REQUESTS = { h1 = 25000, h2 = 500000 }
+
+local function requests_for(params)
+    if params.requests ~= nil then
+        return tonumber(params.requests)
+    end
+    return REQUESTS[params.protocol]
+end
+
 function validate(params)
     local kind, late = params["end"], tonumber(params.late)
+    if params.protocol == "h1" and requests_for(params) > REQUESTS.h1 then
+        fail("--requests " .. params.requests .. ": at most " .. REQUESTS.h1
+            .. " over HTTP/1.1, a connection each")
+    end
     if params.protocol == "h1" and (kind ~= "head" or late > 0) then
         fail("HTTP/1.1 has no streams to reset: --end head without --late")
     end
@@ -60,7 +76,7 @@ function validate(params)
         if params.driver == "blocking" then
             fail("a blocking caller cannot drop a request: --end early needs a Tokio driver")
         end
-        if tonumber(params.requests) % tonumber(params.callers) ~= 0 then
+        if requests_for(params) % tonumber(params.callers) ~= 0 then
             fail("--end early goes in rounds: --requests has to be a multiple of --callers")
         end
         if params.complete ~= "0" then
@@ -76,6 +92,7 @@ function validate(params)
 end
 
 function bench(params, keys)
+    local requests, late = requests_for(params), tonumber(params.late)
     local r = binary_with(result.options(nil), "http-cancel", {
         driver = params.driver,
         protocol = params.protocol,
@@ -89,16 +106,26 @@ function bench(params, keys)
         size = params.size,
         late = params.late,
         lag = params.lag,
-        requests = params.requests,
+        requests = string.format("%d", requests),
     }):ok()
     local child = result.parse(r, REQUIRED, keys)
-    local requests, late = tonumber(params.requests), tonumber(params.late)
     if child["end"] ~= params["end"] or child.requests ~= requests then
-        fail("the child ended " .. tostring(child.requests) .. " exchanges, not " .. params.requests)
+        fail("the child ended " .. tostring(child.requests) .. " exchanges, not " .. requests)
+    end
+    if child.protocol ~= params.protocol or child.driver ~= params.driver then
+        fail("the child ran another workload")
+    end
+    if child.ended + child.completed + child.exchanges_lost
+        ~= requests * (1 + tonumber(params.complete)) then
+        fail("some exchanges are not accounted for")
     end
     if params.protocol == "h1" then
         if child.window_dials < requests - 1 then
             fail("a connection was used again after its answer was given up")
+        end
+        if child.ended ~= requests or child.exchanges_lost ~= 0
+            or child.completed ~= requests * tonumber(params.complete) then
+            fail(tostring(child.exchanges_lost) .. " exchanges were lost, though each has a connection of its own")
         end
     elseif child.ended < 0.8 * requests then
         fail("only " .. tostring(child.ended) .. " exchanges ended as they were meant to")

@@ -27,7 +27,9 @@
 -- blocking there.
 --
 -- For either, compare with the same --client-auth on both sides, since it adds a
--- certificate and its signatures to every handshake.
+-- certificate and its signatures to every handshake. The client is then who
+-- --client-identity says, whatever --identity the server has. The default count is for
+-- P-256 at both ends, and other keys make the window longer.
 --
 -- All workers begin at the same moment, and the latency of the first handshake
 -- of each counts from there. With --concurrent equal to --count the run is a
@@ -91,7 +93,13 @@ local function count_for(params)
     return math.max(concurrent, math.floor(WINDOW_US * rate / 100) * 100)
 end
 
-function validate(params)
+function validate(params, keys)
+    if keys.identity == "mldsa65" or keys["client-identity"] == "mldsa65" then
+        fail("mldsa65 needs a private policy, which only tls-negotiation has")
+    end
+    if params["client-auth"] == "no" and keys["client-identity"] ~= "ecdsa-p256" then
+        fail("--client-identity " .. keys["client-identity"] .. " needs --client-auth yes")
+    end
     local auth = params["client-auth"] == "yes"
     if params.side == "client" and params.signer ~= "in-process" and not auth then
         fail("--signer " .. params.signer .. " at a client needs --client-auth yes")

@@ -18,17 +18,39 @@ use super::serving::{self, Plan};
 use super::{Common, MAX_CONNECTIONS, Shape, within};
 use crate::common::{Args, Markers, Outcome, Report};
 use std::cell::Cell;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use straumr_diagnostics::Event;
 use straumr_server::web::App;
-use straumr_server::{BodyLimit, FinalStatus, Method, Response};
+use straumr_server::{BodyLimit, FinalStatus, ListenerEvent, Method, Response};
 
 /// Connections that were told to go, as the server's diagnostics have it.
 static EVICTED: AtomicU64 = AtomicU64::new(0);
-/// Failures that it told of. The channel for its events has room for some alone.
-static FAILED: AtomicU64 = AtomicU64::new(0);
+/// What it told of beside that and its coming and going: how often, and the first. The
+/// channel for its events has room for some alone, and evictions fill it.
+static TROUBLES: AtomicU64 = AtomicU64::new(0);
+static TROUBLE: OnceLock<Event> = OnceLock::new();
+
+fn hear(event: Event) {
+    match event {
+        Event::ServerEvicted { .. } => {
+            EVICTED.fetch_add(1, Relaxed);
+        }
+        // The last is of an RSA key that two handshakes have at once.
+        Event::ServerListening { .. }
+        | Event::ServerAccepted { .. }
+        | Event::ServerTlsEstablished { .. }
+        | Event::ServerEventsDropped { .. }
+        | Event::ServerStopping { forced: false, .. }
+        | Event::ServerDrained { survivors: 0, .. }
+        | Event::RsaBlindingCacheBusy => {}
+        trouble => {
+            TROUBLES.fetch_add(1, Relaxed);
+            let _first = TROUBLE.set(trouble);
+        }
+    }
+}
 
 /// As many as have a source address of their own, with some to spare.
 const MOST: u64 = 8_000_000;
@@ -62,16 +84,8 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         return Err(format!("--closer {closer}: not where nobody closes"));
     }
 
-    straumr_diagnostics::set_observer(|event| match event {
-        Event::ServerEvicted { .. } => {
-            EVICTED.fetch_add(1, Relaxed);
-        }
-        Event::ServerFailed { .. } => {
-            FAILED.fetch_add(1, Relaxed);
-        }
-        _ => {}
-    })
-    .map_err(|_| "there is an observer already".to_owned())?;
+    straumr_diagnostics::set_observer(hear)
+        .map_err(|_| "there is an observer already".to_owned())?;
     let tally = Arc::new(Tally::default());
     let helper = Helper::start(Duration::from_micros(wait_us))?;
     let mut app = App::default();
@@ -119,15 +133,26 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             held: None,
             closes: Box::new(|| after.set(counts())),
             probes: true,
-            failures: false,
+            // In evict each new connection ends an old one, and in the others one that the
+            // client has ended can be taken for idle.
+            may_tell: |event| matches!(event, ListenerEvent::Evicted { .. }),
         },
         report,
         markers,
     )
-    .map_err(|error| match FAILED.load(Relaxed) {
-        0 => error,
-        failed => format!("{error}; {failed} failures told of in all"),
+    .map_err(|error| match TROUBLE.get() {
+        None => error,
+        Some(first) => format!(
+            "{error}; {} troubles, such as {first:?}",
+            TROUBLES.load(Relaxed)
+        ),
     })?;
+    if let Some(first) = TROUBLE.get() {
+        let troubles = TROUBLES.load(Relaxed);
+        return Err(format!(
+            "the server told of {troubles} troubles, such as {first:?}"
+        ));
+    }
     let handled = after.get().0 - before.get().0;
     let evicted = after.get().1 - before.get().1;
     if handled != connections || ran.count("answered")? != handled {

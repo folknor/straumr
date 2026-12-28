@@ -35,9 +35,10 @@ profile = "release"
 uses = ["build", "tls_identity", "http_client", "http_client_wire"]
 rustflags = [{ from_param = "build" }]
 description = "Large bodies one after another, down or up, by body size, read size and pace of the application"
-version = 1
-date = 2026-12-25
+version = 2
+date = 2026-12-28
 changelog = [
+  { version = 2, date = 2026-12-28, note = "In a network of its own, without the host's firewall" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
 params.direction = { choices = ["down", "up"], default = "down", help = "down: response bodies; up: request bodies" }
@@ -55,9 +56,10 @@ profile = "release"
 uses = ["build", "tls_identity", "http_client", "http_client_wire"]
 rustflags = [{ from_param = "build" }]
 description = "One megabyte of JSON after another in gzip, br, zstd or no coding, decoded by the client"
-version = 1
-date = 2026-12-25
+version = 2
+date = 2026-12-28
 changelog = [
+  { version = 2, date = 2026-12-28, note = "In a network of its own, without the host's firewall" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
 params.coding = { from = "data.http_decode", default = "gzip", help = "the content coding" }
@@ -72,9 +74,10 @@ profile = "release"
 uses = ["build", "tls_identity", "http_client", "http_client_wire"]
 rustflags = [{ from_param = "build" }]
 description = "Concurrent callers on one client, with a connection each or waiting for few places"
-version = 1
-date = 2026-12-25
+version = 2
+date = 2026-12-28
 changelog = [
+  { version = 2, date = 2026-12-28, note = "In a network of its own, without the host's firewall" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
 params.callers = { integer = "u32", min = 1, max = 1024, default = "64", help = "callers that share the client, on a thread or as a task each" }
@@ -91,9 +94,10 @@ profile = "release"
 uses = ["build", "tls_identity", "http_client", "http_client_wire"]
 rustflags = [{ from_param = "build" }]
 description = "Bursts of simultaneous requests with pauses, and the connections dialed for them"
-version = 1
-date = 2026-12-25
+version = 2
+date = 2026-12-28
 changelog = [
+  { version = 2, date = 2026-12-28, note = "In a network of its own, without the host's firewall" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
 params.callers = { integer = "u32", min = 1, max = 1024, default = "32", help = "requests in each burst" }
@@ -109,9 +113,10 @@ profile = "release"
 uses = ["build", "tls_identity", "http_client", "http_client_wire"]
 rustflags = [{ from_param = "build" }]
 description = "Exchanges given up by the caller or reset by either side, with frames that come too late"
-version = 1
-date = 2026-12-25
+version = 2
+date = 2026-12-28
 changelog = [
+  { version = 2, date = 2026-12-28, note = "In a network of its own, without the host's firewall. The number of requests goes by the protocol unless it is given" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
 params.end = { choices = ["head", "early", "reset", "fault"], default = "head", help = "head: the caller drops the answer behind its head; early (Tokio): it drops the request before any answer; reset: the origin resets the stream; fault: it sends more than its content-length" }
@@ -120,7 +125,7 @@ params.complete = { integer = "u32", min = 0, max = 1000, default = "0", help = 
 params.size = { integer = "u32", min = 1, max = 65535, default = "16384", help = "bytes of body before the end" }
 params.late = { integer = "u32", min = 0, max = 63, default = "0", help = "DATA frames of 1 KiB sent on each stream that the client has reset" }
 params.lag = { integer = "u32", min = 0, max = 100000, default = "0", help = "further resets before that; from 256 on the client has forgotten the stream" }
-params.requests = { integer = "u64", min = 1, default = "500000", help = "exchanges that are ended, all callers together; for early a multiple of callers" }
+params.requests = { integer = "u64", min = 1, help = "exchanges that are ended, all callers together; for early a multiple of callers. Unset, the script's default for the protocol" }
 
 [bench.http-fields]
 script_file = "../benches/http-client/http-fields.lua"
@@ -129,9 +134,10 @@ profile = "release"
 uses = ["build", "tls_identity", "http_client", "http_client_wire"]
 rustflags = [{ from_param = "build" }]
 description = "Small answers with many fields whose values do not repeat"
-version = 1
-date = 2026-12-25
+version = 2
+date = 2026-12-28
 changelog = [
+  { version = 2, date = 2026-12-28, note = "In a network of its own, without the host's firewall" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
 params.fields = { integer = "u32", min = 1, max = 90, default = "40", help = "fields in each answer beside the content-length" }
@@ -147,9 +153,10 @@ profile = "release"
 uses = ["build", "tls_identity", "http_client", "http_client_wire"]
 rustflags = [{ from_param = "build" }]
 description = "A new connection for every request, by lookup, TLS, protocol and client"
-version = 1
-date = 2026-12-25
+version = 2
+date = 2026-12-28
 changelog = [
+  { version = 2, date = 2026-12-28, note = "In a network of its own, without the host's firewall" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
 params.lookup = { choices = ["pinned", "custom", "system"], default = "pinned", help = "where localhost gets its address: Config::addresses, a Resolver that answers at once, or the system" }
@@ -179,9 +186,10 @@ profile = "release"
 uses = ["build", "http_client"]
 rustflags = [{ from_param = "build" }]
 description = "Requests on connections that the server has given up without a word"
-version = 1
-date = 2026-12-25
+version = 2
+date = 2026-12-28
 changelog = [
+  { version = 2, date = 2026-12-28, note = "In a network of its own, without the host's firewall" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
 params.protocol = { choices = ["h1", "h2"], default = "h1", help = "HTTP/1.1 or HTTP/2, in cleartext" }

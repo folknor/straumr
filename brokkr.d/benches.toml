@@ -30,6 +30,16 @@
 # observation time, they run one iteration, and their result is the record
 # and the window phase.
 #
+# The network. A bench whose requests go over TCP starts itself again in a
+# network namespace (devtools/bench/src/network.rs), since on the host's loopback
+# a firewall that tracks connections has its part in the figures, and runs that
+# make many connections, one after the other, can fill its table. Then the whole
+# host loses new ones.
+# The instrument of a revision does this, not the script. So a `--commit` from
+# before the version of the bench whose changelog says so still runs on the host's
+# loopback: do not compare it with a later one, and leave two minutes between runs
+# with tens of thousands of connections. The WebSocket benches have not got it.
+#
 # A ranked bench measures time only. Per-phase CPU, context switches, faults
 # and I/O come from `brokkr sidecar UUID` over the WINDOW_START..WINDOW_END
 # phase (avg_cores, vol_cs_delta, nonvol_cs_delta, majflt_delta, disk_*_kb;

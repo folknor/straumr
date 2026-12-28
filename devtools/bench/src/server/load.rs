@@ -16,7 +16,7 @@
 //! stdout: `ready`, `go`, `done`, then the generator's figures up to `end`. So
 //! what the sidecar reads is the server's, and so is the peak of its memory. Each
 //! side has CPUs of its own, see [`pin`], and the two together have a network of
-//! their own, see [`net`].
+//! their own, see [`network`].
 //!
 //! The generator writes prepared bytes and has a reader of its own for each
 //! version of HTTP, which checks every reply: its status, framing, length and
@@ -36,7 +36,6 @@ mod client;
 mod connect;
 mod h1;
 mod h2;
-mod net;
 mod pin;
 mod reply;
 mod serving;
@@ -45,6 +44,7 @@ mod upload;
 mod wire;
 
 use crate::common::{Args, Failure, Markers, Outcome, Report};
+use crate::network;
 use std::path::PathBuf;
 
 pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Option<Outcome> {
@@ -56,11 +56,7 @@ pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) 
         "server-client" => return Some(client::run(args)),
         _ => return None,
     };
-    Some(
-        net::enter()
-            .and_then(|()| net::check())
-            .and_then(|()| bench(args, report, markers)),
-    )
+    Some(network::own().and_then(|()| bench(args, report, markers)))
 }
 
 /// The most synchronous work an application has at once by default, less what

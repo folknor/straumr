@@ -16,6 +16,7 @@
 //! `unshare` says so and the run fails.
 
 use crate::common::{Args, Failure, Outcome};
+use crate::network;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use straumr_test_support::{require_path, require_peer};
@@ -45,13 +46,9 @@ exec "$exe" "$@"
 "#;
 
 fn namespaces() -> Result<String, Failure> {
-    let id = |name: &str| {
-        let link = Path::new("/proc/self/ns").join(name);
-        std::fs::read_link(&link)
-            .map(|id| id.display().to_string())
-            .map_err(|e| format!("{}: {e}", link.display()))
-    };
-    Ok(format!("{}+{}", id("net")?, id("mnt")?))
+    let link = "/proc/self/ns/mnt";
+    let mounts = std::fs::read_link(link).map_err(|e| format!("{link}: {e}"))?;
+    Ok(format!("{}+{}", network::id()?, mounts.display()))
 }
 
 fn read(path: &str) -> Result<String, Failure> {
@@ -114,16 +111,7 @@ fn check(outside: &str) -> Outcome {
     if same || outside.split('+').count() != 2 {
         return Err("the namespaces are those of the caller".to_owned());
     }
-    let devices = read("/proc/net/dev")?;
-    let names: Vec<_> = devices
-        .lines()
-        .skip(2)
-        .filter_map(|line| line.split(':').next())
-        .map(str::trim)
-        .collect();
-    if names != ["lo"] {
-        return Err(format!("there is more network than loopback: {names:?}"));
-    }
+    network::only_loopback()?;
     let mounts = read("/proc/self/mounts")?;
     let run = mounts
         .lines()

@@ -28,6 +28,10 @@ use straumr_http::{Error, ErrorKind, Method, Request};
 use straumr_http_core::h2::ErrorCode;
 use tokio::sync::watch;
 
+/// Over HTTP/1.1 each request costs its connection, and a port that is not free again
+/// for a second.
+const MOST_DIALS: u64 = 25_000;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum End {
     Head,
@@ -171,6 +175,11 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let lag = args.u64("lag")?;
     if requests == 0 {
         return Err("--requests must be positive".to_owned());
+    }
+    if !wire.h2 && requests > MOST_DIALS {
+        return Err(format!(
+            "--requests {requests}: at most {MOST_DIALS} over HTTP/1.1, a connection each"
+        ));
     }
     if !wire.h2 && (end != End::Head || late > 0) {
         return Err("HTTP/1.1 has no streams to reset: only --end head without --late".to_owned());

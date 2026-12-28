@@ -215,19 +215,37 @@ end)
 
 test("http-cancel lets a budget end connections and HTTP/1.1 dial for each", function()
     completes("http-cancel", { "--requests", "100", "--end", "fault" }, CANCEL, { ["end"] = "fault" },
-        { ["end"] = "fault", window_dials = 3, exchanges_lost = 2, peer_goaways_error = 3 })
+        { ["end"] = "fault", window_dials = 3, ended = 98, exchanges_lost = 2, peer_goaways_error = 3 })
     completes("http-cancel", { "--requests", "100", "--late", "2", "--lag", "300" }, CANCEL, { lag = "300" },
         { window_dials = 2, peer_late_sent = 10 })
     completes("http-cancel", { "--requests", "100", "--protocol", "h1" }, CANCEL, { protocol = "h1" },
         { protocol = "h1", window_dials = 99, peer_resets = 0 })
     fails("http-cancel", { "--requests", "100", "--end", "fault" }, CANCEL,
-        { ["end"] = "fault", ended = 10 }, "only 10")
+        { ["end"] = "fault", ended = 10, exchanges_lost = 90 }, "only 10")
+    fails("http-cancel", { "--requests", "100", "--end", "fault", "--complete", "1" }, CANCEL,
+        { ["end"] = "fault" }, "accounted for")
+    fails("http-cancel", { "--requests", "100", "--driver", "tokio" }, CANCEL, nil, "another workload")
     fails("http-cancel", { "--requests", "100", "--protocol", "h1" }, CANCEL,
         { protocol = "h1", window_dials = 50 }, "used again")
+    fails("http-cancel", { "--requests", "100", "--protocol", "h1" }, CANCEL,
+        { protocol = "h1", window_dials = 99, ended = 96, exchanges_lost = 4 }, "4 exchanges")
+end)
+
+test("http-cancel has fewer exchanges where each takes a connection", function()
+    for protocol, requests in pairs({ h1 = "25000", h2 = "500000" }) do
+        local n = tonumber(requests)
+        local r = go("http-cancel", { "--protocol", protocol }, CANCEL, {
+            protocol = protocol, requests = n, ended = n, peer_resets = n, peer_late_sent = 0,
+            window_dials = protocol == "h1" and n or 0,
+        })
+        assert(r.outcome == "completed", r.reason)
+        assert(flag(r.calls[1], "requests") == requests, tostring(flag(r.calls[1], "requests")))
+    end
 end)
 
 test("http-cancel refuses parameters that do not go together", function()
     refuses("http-cancel", { "--protocol", "h1", "--end", "reset" }, "no streams")
+    refuses("http-cancel", { "--protocol", "h1", "--requests", "25001" }, "a connection each")
     refuses("http-cancel", { "--end", "early" }, "Tokio driver")
     refuses("http-cancel", { "--end", "early", "--driver", "tokio", "--requests", "17" }, "multiple")
     refuses("http-cancel", { "--end", "early", "--driver", "tokio", "--complete", "1" }, "without --complete")

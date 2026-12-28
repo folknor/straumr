@@ -18,8 +18,8 @@
 # generator, one directory per kind: the CA certificate, the leaf for
 # "localhost" and its PKCS#8 key. Each file is its own file entry, bound by
 # the `root`, `leaf` and `key` params under the `identity` the run picks.
-# benches/crypto/client has a certificate for client authentication for each of
-# those keys, with its own root (benches/crypto/client/make.sh).
+# Each also has a certificate for client authentication, which the leaf is not
+# good for: client-leaf, for the same key, under client-root, a CA of its own.
 #
 # The Poly1305 of ChaCha20-Poly1305 cannot be measured by itself: nothing public
 # reaches it. tls-bulk has it together with the cipher.
@@ -30,6 +30,10 @@ file = "devtools/bench/fixtures/tls/ecdsa-p256/root.der"
 file = "devtools/bench/fixtures/tls/ecdsa-p256/leaf.der"
 [data.tls_identity.ecdsa-p256.key.p8]
 file = "devtools/bench/fixtures/tls/ecdsa-p256/leaf-key.p8"
+[data.tls_identity.ecdsa-p256.client-root.der]
+file = "devtools/bench/fixtures/tls/ecdsa-p256/client-root.der"
+[data.tls_identity.ecdsa-p256.client-leaf.der]
+file = "devtools/bench/fixtures/tls/ecdsa-p256/client-leaf.der"
 
 [data.tls_identity.rsa2048.root.der]
 file = "devtools/bench/fixtures/tls/rsa2048/root.der"
@@ -37,6 +41,10 @@ file = "devtools/bench/fixtures/tls/rsa2048/root.der"
 file = "devtools/bench/fixtures/tls/rsa2048/leaf.der"
 [data.tls_identity.rsa2048.key.p8]
 file = "devtools/bench/fixtures/tls/rsa2048/leaf-key.p8"
+[data.tls_identity.rsa2048.client-root.der]
+file = "devtools/bench/fixtures/tls/rsa2048/client-root.der"
+[data.tls_identity.rsa2048.client-leaf.der]
+file = "devtools/bench/fixtures/tls/rsa2048/client-leaf.der"
 
 [data.tls_identity.ecdsa-p384.root.der]
 file = "devtools/bench/fixtures/tls/ecdsa-p384/root.der"
@@ -44,6 +52,10 @@ file = "devtools/bench/fixtures/tls/ecdsa-p384/root.der"
 file = "devtools/bench/fixtures/tls/ecdsa-p384/leaf.der"
 [data.tls_identity.ecdsa-p384.key.p8]
 file = "devtools/bench/fixtures/tls/ecdsa-p384/leaf-key.p8"
+[data.tls_identity.ecdsa-p384.client-root.der]
+file = "devtools/bench/fixtures/tls/ecdsa-p384/client-root.der"
+[data.tls_identity.ecdsa-p384.client-leaf.der]
+file = "devtools/bench/fixtures/tls/ecdsa-p384/client-leaf.der"
 
 [data.tls_identity.rsa3072.root.der]
 file = "devtools/bench/fixtures/tls/rsa3072/root.der"
@@ -51,6 +63,10 @@ file = "devtools/bench/fixtures/tls/rsa3072/root.der"
 file = "devtools/bench/fixtures/tls/rsa3072/leaf.der"
 [data.tls_identity.rsa3072.key.p8]
 file = "devtools/bench/fixtures/tls/rsa3072/leaf-key.p8"
+[data.tls_identity.rsa3072.client-root.der]
+file = "devtools/bench/fixtures/tls/rsa3072/client-root.der"
+[data.tls_identity.rsa3072.client-leaf.der]
+file = "devtools/bench/fixtures/tls/rsa3072/client-leaf.der"
 
 [data.tls_identity.mldsa65.root.der]
 file = "devtools/bench/fixtures/tls/mldsa65/root.der"
@@ -58,31 +74,10 @@ file = "devtools/bench/fixtures/tls/mldsa65/root.der"
 file = "devtools/bench/fixtures/tls/mldsa65/leaf.der"
 [data.tls_identity.mldsa65.key.p8]
 file = "devtools/bench/fixtures/tls/mldsa65/leaf-key.p8"
-
-[data.tls_client.ecdsa-p256.root.der]
-file = "benches/crypto/client/ecdsa-p256/root.der"
-[data.tls_client.ecdsa-p256.leaf.der]
-file = "benches/crypto/client/ecdsa-p256/leaf.der"
-
-[data.tls_client.ecdsa-p384.root.der]
-file = "benches/crypto/client/ecdsa-p384/root.der"
-[data.tls_client.ecdsa-p384.leaf.der]
-file = "benches/crypto/client/ecdsa-p384/leaf.der"
-
-[data.tls_client.rsa2048.root.der]
-file = "benches/crypto/client/rsa2048/root.der"
-[data.tls_client.rsa2048.leaf.der]
-file = "benches/crypto/client/rsa2048/leaf.der"
-
-[data.tls_client.rsa3072.root.der]
-file = "benches/crypto/client/rsa3072/root.der"
-[data.tls_client.rsa3072.leaf.der]
-file = "benches/crypto/client/rsa3072/leaf.der"
-
-[data.tls_client.mldsa65.root.der]
-file = "benches/crypto/client/mldsa65/root.der"
-[data.tls_client.mldsa65.leaf.der]
-file = "benches/crypto/client/mldsa65/leaf.der"
+[data.tls_identity.mldsa65.client-root.der]
+file = "devtools/bench/fixtures/tls/mldsa65/client-root.der"
+[data.tls_identity.mldsa65.client-leaf.der]
+file = "devtools/bench/fixtures/tls/mldsa65/client-leaf.der"
 
 # The keys of the signature bench. Only the RSA ones are files: the instrument
 # makes the others from fixed bytes, which gives the same key on any revision.
@@ -161,9 +156,10 @@ params.count = { integer = "u64", min = 1, default = "50000", help = "ClientHell
 [bench.tls-negotiation]
 script_file = "../benches/crypto/tls-negotiation.lua"
 description = "Whole TLS handshakes by the versions, group and identity of the ends, with client authentication, or refused"
-version = 1
-date = 2026-12-25
+version = 2
+date = 2026-12-28
 changelog = [
+  { version = 2, date = 2026-12-28, note = "Other certificates for the client" },
   { version = 1, date = 2026-12-25, note = "Added: a fixed count of handshakes between two Connections, each held to what the first one settled" },
 ]
 target = "straumr-bench"
@@ -174,8 +170,8 @@ params.versions = { choices = ["both", "tls12", "tls13", "server-tls12", "client
 params.group = { choices = ["default", "x25519mlkem768", "p384", "x25519", "secp384r1mlkem1024"], default = "default", help = "default leaves both ends their groups; a name is all that either exchanges keys with. No server of the crate takes P-256" }
 params.client-auth = { choices = ["no", "yes"], default = "no", help = "yes: the client has a certificate too, with a key of the same kind" }
 params.outcome = { choices = ["completed", "no-group", "unknown-issuer", "no-certificate"], default = "completed", help = "how it ends: no-group (the client has P-256 alone), unknown-issuer (the client refuses the server) or no-certificate (the server refuses the client)" }
-params.client-root = { from = "data.tls_client.{identity}.root", default_only = true, help = "the CA of the client (bound from identity)" }
-params.client-leaf = { from = "data.tls_client.{identity}.leaf", default_only = true, help = "the client certificate (bound from identity)" }
+params.client-root = { from = "data.tls_identity.{identity}.client-root", default_only = true, help = "the CA of the client (bound from identity)" }
+params.client-leaf = { from = "data.tls_identity.{identity}.client-leaf", default_only = true, help = "the client certificate (bound from identity)" }
 params.count = { integer = "u64", min = 1, help = "handshakes in the window; unset, the script's default for the outcome and identity" }
 
 [bench.signature]

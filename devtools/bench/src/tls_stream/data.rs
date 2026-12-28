@@ -62,6 +62,9 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     if work.flow == Flow::Duplex && (driver != "tokio" || transport == "choppy") {
         return Err("--flow duplex needs --driver tokio and memory or tcp".to_owned());
     }
+    if transport == "tcp" {
+        crate::network::own()?;
+    }
     let mut phases = Phases::start(markers);
     let identity = Identity::from_args(args)?;
     let options = Options {

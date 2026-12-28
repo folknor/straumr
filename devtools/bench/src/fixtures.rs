@@ -28,7 +28,10 @@
 //!   2020 to 2100, since a TLS handshake checks validity against the system
 //!   clock. Root and leaf have different keys of the kind the name says. RSA
 //!   roots sign with PKCS#1 v1.5 over SHA-256, whatever their size. TLS takes
-//!   ML-DSA only under a private policy that names it, on both sides.
+//!   ML-DSA only under a private policy that names it, on both sides. Beside them
+//!   `client-leaf.der`, a certificate for client authentication, which `leaf.der`
+//!   is not good for, with the key of `leaf-key.p8`; and `client-root.der`, which
+//!   signed it and has a name and a key of its own.
 //! * `rsa/`: `rsa2048.pem`, a copy of the crate's test key A, and
 //!   `rsa3072.pem` and `rsa4096.pem`, which come from OpenSSL and not from
 //!   this generator. Create them once, before running the generator, with
@@ -344,6 +347,14 @@ fn intermediate(
     Ok((Ca { name, key }, cert))
 }
 
+fn client_extensions() -> Vec<Extension> {
+    vec![
+        extension::basic_constraints(false, None).expect("valid fixture extension"),
+        extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE).expect("valid fixture extension"),
+        extension::extended_key_usage(&[oid::ID_KP_CLIENT_AUTH]).expect("valid fixture extension"),
+    ]
+}
+
 fn leaf(issuer: &Ca, key: &Key, validity: &Validity, serial: u64) -> Result<Certificate, Failure> {
     issuer.key.issue(
         &issuer.name,
@@ -578,14 +589,35 @@ fn crl_covered_fixture(dir: &Path) -> Result<u64, Failure> {
     )
 }
 
-/// A root and a `localhost` leaf with its PKCS#8 key, valid 2020 to 2100.
+/// A root and a `localhost` leaf with its PKCS#8 key, and a root of its own for the
+/// certificate that a client has for the same key, all valid 2020 to 2100.
 fn tls_fixture(dir: &Path, kind: Kind) -> Result<u64, Failure> {
     let validity = Validity::new(time(2020, 1, 1), time(2100, 1, 1));
     let mut keys = Keys::new(&format!("straumr-bench/tls/{}", kind.name()), kind);
     let (root_ca, root_cert) = root("bench tls root", keys.draw()?, &validity, 1)?;
     let leaf_key = keys.draw()?;
     let leaf_cert = leaf(&root_ca, &leaf_key, &validity, 2)?;
+    // There are two RSA test keys, and both are taken.
+    let client_root_key = if kind == Kind::Rsa {
+        RsaPrivateKey::try_generate(2048, &mut keys.drbg)
+            .map(|key| Key::Rsa(Box::new(key)))
+            .map_err(failed("RSA key generation"))?
+    } else {
+        keys.draw()?
+    };
+    let (client_ca, client_root_cert) =
+        root("bench tls client root", client_root_key, &validity, 3)?;
+    let client_cert = client_ca.key.issue(
+        &client_ca.name,
+        &DistinguishedName::common_name("bench tls client"),
+        &leaf_key.public(),
+        &validity,
+        4,
+        &client_extensions(),
+    )?;
     let mut n = 0;
+    n += write(dir, "client-root.der", client_root_cert.to_der())?;
+    n += write(dir, "client-leaf.der", client_cert.to_der())?;
     n += write(dir, "root.der", root_cert.to_der())?;
     n += write(dir, "leaf.der", leaf_cert.to_der())?;
     n += write(dir, "leaf-key.p8", &leaf_key.pkcs8())?;

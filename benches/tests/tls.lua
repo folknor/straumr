@@ -2,18 +2,18 @@
 -- script builds, the record it keeps, and the instrument reports it refuses.
 
 local FIXTURES = project_root .. "/devtools/bench/fixtures/"
-local CLIENT = project_root .. "/benches/tls/client/"
 
-local function inputs(client, extra)
-    local files = {
-        [FIXTURES .. "tls/ecdsa-p256/root.der"] = "",
-        [FIXTURES .. "tls/ecdsa-p256/leaf.der"] = "",
-        [FIXTURES .. "tls/ecdsa-p256/leaf-key.p8"] = "",
-    }
+-- The files of a server, and of a client if `client` names one.
+local function inputs(client, extra, server)
+    local files = {}
+    local server_dir = FIXTURES .. "tls/" .. (server or "ecdsa-p256") .. "/"
+    for _, name in ipairs({ "root.der", "leaf.der", "leaf-key.p8" }) do
+        files[server_dir .. name] = ""
+    end
     if client then
-        files[CLIENT .. "root.der"] = ""
-        files[CLIENT .. "leaf.der"] = ""
-        files[CLIENT .. "leaf-key.p8"] = ""
+        for _, name in ipairs({ "client-root.der", "client-leaf.der", "leaf-key.p8" }) do
+            files[FIXTURES .. "tls/" .. client .. "/" .. name] = ""
+        end
     end
     if extra then files[extra] = "" end
     return files
@@ -189,7 +189,7 @@ local CONNECT = with(PHASES, {
 
 local function connect(params, changes)
     return run {
-        bench = "tls-connect", params = params, files = inputs(true),
+        bench = "tls-connect", params = params, files = inputs("ecdsa-p256"),
         calls = { { stderr = report(CONNECT, changes or {}) } },
     }
 end
@@ -211,7 +211,7 @@ test("tls-connect passes its params and both identities", function()
     assert(f.signer == "polled" and f.verifier == "blocking" and f["wait-us"] == "50", "wrong argv")
     assert(f.concurrent == "8" and f.count == "100" and f.abandoned == "0", "wrong argv")
     assert(f.leaf == FIXTURES .. "tls/ecdsa-p256/leaf.der", tostring(f.leaf))
-    assert(f["client-leaf"] == CLIENT .. "leaf.der", tostring(f["client-leaf"]))
+    assert(f["client-leaf"] == FIXTURES .. "tls/ecdsa-p256/client-leaf.der", tostring(f["client-leaf"]))
     assert(r.record.kv.resumes_per_handshake == 2.5, tostring(r.record.kv.resumes_per_handshake))
     assert(r.record.kv.us_per_handshake == 150000, tostring(r.record.kv.us_per_handshake))
 end)
@@ -237,7 +237,7 @@ test("tls-connect refuses waits that nobody would make", function()
         { "--abandoned", "1", "--side", "client", "--verifier", "blocking", "--driver", "blocking" },
         { "--concurrent", "8", "--count", "7" },
     }) do
-        local r = run { bench = "tls-connect", params = params, files = inputs(true) }
+        local r = run { bench = "tls-connect", params = params, files = inputs("ecdsa-p256") }
         assert(r.stage == "validate" and r.outcome == "refused", r.stage .. " " .. r.outcome)
     end
 end)
@@ -278,6 +278,41 @@ test("tls-connect accounts for handshakes beside stuck checks", function()
     end
 end)
 
+test("the client of tls-connect and tls-idle has an identity of its own", function()
+    for _, bench in ipairs({ "tls-connect", "tls-idle" }) do
+        local r = run {
+            bench = bench,
+            params = { "--client-auth", "yes", "--client-identity", "rsa3072" },
+            files = inputs("rsa3072"),
+            calls = { { stderr = "" } },
+        }
+        local f = flags(r.calls[1].argv)
+        assert(f.key == FIXTURES .. "tls/ecdsa-p256/leaf-key.p8", tostring(f.key))
+        for name, file in pairs({
+            ["client-root"] = "client-root.der", ["client-leaf"] = "client-leaf.der",
+            ["client-key"] = "leaf-key.p8",
+        }) do
+            assert(f[name] == FIXTURES .. "tls/rsa3072/" .. file, tostring(f[name]))
+        end
+        local idle = run {
+            bench = bench, params = { "--client-identity", "rsa3072" }, files = inputs("rsa3072"),
+        }
+        assert(idle.stage == "validate" and idle.outcome == "refused", "a client that is not asked")
+        local private = run {
+            bench = bench, params = { "--client-auth", "yes", "--client-identity", "mldsa65" },
+            files = inputs("mldsa65"),
+        }
+        assert(private.stage == "validate" and private.outcome == "refused", "a private client")
+    end
+    for _, bench in ipairs({ "tls-stream", "tls-connect", "tls-idle" }) do
+        local r = run {
+            bench = bench, params = { "--identity", "mldsa65" },
+            files = inputs(bench ~= "tls-stream" and "ecdsa-p256" or nil, nil, "mldsa65"),
+        }
+        assert(r.stage == "validate" and r.outcome == "refused", bench .. " " .. r.stage)
+    end
+end)
+
 -- tls-idle
 
 local IDLE = with(PHASES, {
@@ -291,7 +326,7 @@ local IDLE = with(PHASES, {
 
 local function idle(params, changes, extra)
     return run {
-        bench = "tls-idle", params = params, files = inputs(true, extra),
+        bench = "tls-idle", params = params, files = inputs("ecdsa-p256", extra),
         calls = { { stderr = report(IDLE, changes or {}) } },
     }
 end

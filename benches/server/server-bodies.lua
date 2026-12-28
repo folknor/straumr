@@ -12,12 +12,10 @@
 -- everything is sent, because a server that takes no more than it has places for may
 -- never let that happen, and is right not to.
 --
--- --route collected is a collected_route, which receives a body before it asks for a
--- place. It looks at the limit only when the head comes, when nobody has a place or
--- waits yet, so it takes all of them however short the queue, and refuses those
--- beyond places and queue once it has all of their bytes. A server that counts the
--- bodies it receives refuses those at their head, or leaves them with the client.
--- --route sync is a sync_route: a place first, then the body.
+-- --route collected is a collected_route, which counts an upload against places and
+-- queue from its head on, and refuses those beyond before it takes their bytes.
+-- Revisions before 17459dba received all of them first. --route sync is a sync_route:
+-- a place first, then the body.
 --
 -- Reading the record. At the moment of the look:
 --   held_heads, held_complete     uploads begun, and those that lack only the byte
@@ -36,22 +34,23 @@
 --
 -- late_408 counts uploads that the server gave up on because nothing had come of them
 -- for its upload timeout, half a minute. That time may have begun before the release,
--- so drain_ms is somewhat less than it then. With --route sync on HTTP/2 this
--- happens when all callers that wait for a place are of one connection, as they often
--- are on the current-thread runtime: their bodies, which nobody reads yet, use up the
--- window of the connection, and those that have the places never get the rest.
+-- so drain_ms is somewhat less than it then. There should be none. In revisions before
+-- 17459dba, --route sync on HTTP/2 has them when all callers that wait for a place are
+-- of one connection: their bodies, which nobody reads yet, use up the window of the
+-- connection, and those that have the places never get the rest.
 --
 -- snapshot_to_release_ms is the time between the two looks and the release, in which a
 -- refusal counts as one before it.
 --
--- Bodies counted against the queue should show with --queue 8: answered falls to about
--- places and queue, held_refused_503 rises to all the others, and rss_held_kib no
--- longer grows with --depth and --connections.
+-- With more uploads than places and queue, answered is about those two together,
+-- held_refused_503 all the others, and the part of rss_held_kib that goes with --size
+-- is that of so many uploads, whatever --depth and --connections are. Connections and
+-- streams have a cost of their own.
 --
 -- The checks: every upload has come to one of the three, the handler ran for each
 -- answer, and no more of them had a place at once than there are places. How the
--- refusals are spread is not judged. server_events counts what the server told of:
--- each refusal, and failures that one can cause.
+-- refusals are spread is not judged. server_events counts what the server told of,
+-- up to about 1000: each refusal, and failures that one can cause.
 --
 --   brokkr bench server-bodies --protocol h2 --connections 4 --depth 1,25,100
 --   brokkr bench server-bodies --protocol h2 --connections 4 --queue 8

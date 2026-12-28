@@ -95,7 +95,10 @@ local function bytes_for(params)
     return math.max(1, math.floor(bytes / unit)) * unit
 end
 
-function validate(params)
+function validate(params, keys)
+    if keys.identity == "mldsa65" then
+        fail("mldsa65 needs a private policy, which only tls-negotiation has")
+    end
     if params.flow == "duplex" and (params.driver ~= "tokio" or params.transport == "choppy") then
         fail("--flow duplex needs --driver tokio and --transport memory or tcp")
     end

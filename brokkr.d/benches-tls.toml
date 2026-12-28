@@ -7,15 +7,8 @@
 # how to read it is in its script's header comment.
 #
 # The server is one of the committed identities (tls_identity, in
-# benches-crypto.toml). A client that authenticates needs a certificate for it,
-# which those are not: benches/tls/client has one, made by the script beside it.
-
-[data.tls_client.root.der]
-file = "benches/tls/client/root.der"
-[data.tls_client.leaf.der]
-file = "benches/tls/client/leaf.der"
-[data.tls_client.key.p8]
-file = "benches/tls/client/leaf-key.p8"
+# benches-crypto.toml), and so is a client that authenticates, with the certificate
+# that each of them has for that.
 
 # Certificates that have nothing to do with the leaf, sent after it for their size.
 [data.tls_extra.ecdsa-5]
@@ -24,9 +17,10 @@ file = "devtools/bench/fixtures/pki/chain-linear-4-ecdsa/chain.der"
 file = "devtools/bench/fixtures/pki/chain-linear-8-rsa/chain.der"
 
 [bench_params.tls_client]
-client-root = { from = "data.tls_client.root", default_only = true, help = "the CA certificate of the client's leaf" }
-client-leaf = { from = "data.tls_client.leaf", default_only = true, help = "the client's certificate" }
-client-key = { from = "data.tls_client.key", default_only = true, help = "its PKCS#8 key" }
+client-identity = { from = "data.tls_identity", default = "ecdsa-p256", help = "the client's identity, for --client-auth yes. It does not follow --identity, so that one end can change alone" }
+client-root = { from = "data.tls_identity.{client-identity}.client-root", default_only = true, help = "the CA certificate of the client's leaf (bound from client-identity)" }
+client-leaf = { from = "data.tls_identity.{client-identity}.client-leaf", default_only = true, help = "the client's certificate (bound from client-identity)" }
+client-key = { from = "data.tls_identity.{client-identity}.key", default_only = true, help = "its PKCS#8 key (bound from client-identity)" }
 
 [bench.tls-stream]
 script_file = "../benches/tls/tls-stream.lua"
@@ -35,9 +29,10 @@ profile = "release"
 uses = ["build", "tls_identity"]
 rustflags = [{ from_param = "build" }]
 description = "Application data through a TlsStream at each end, by driver, transport, and size of the reads and writes"
-version = 1
-date = 2026-12-25
+version = 2
+date = 2026-12-28
 changelog = [
+  { version = 2, date = 2026-12-28, note = "Over tcp in a network of its own, without the host's firewall" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
 params.driver = { choices = ["blocking", "tokio", "futures-io"], default = "blocking", help = "the traits both streams are used through" }
@@ -54,9 +49,10 @@ profile = "release"
 uses = ["build", "tls_identity", "tls_client"]
 rustflags = [{ from_param = "build" }]
 description = "TLS 1.3 handshakes through the constructors of TlsStream, with signers and certificate checks that take their time"
-version = 1
-date = 2026-12-25
+version = 2
+date = 2026-12-28
 changelog = [
+  { version = 2, date = 2026-12-28, note = "The client's identity can be chosen, and is another P-256 one than before" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
 params.driver = { choices = ["blocking", "tokio", "futures-io"], default = "tokio", help = "the constructor: new, new_async or new_futures" }
@@ -79,9 +75,10 @@ rustflags = [{ from_param = "build" }]
 # the result.
 iterations = 1
 description = "Memory that one end of many established, idle TLS connections holds"
-version = 1
-date = 2026-12-25
+version = 2
+date = 2026-12-28
 changelog = [
+  { version = 2, date = 2026-12-28, note = "The client's identity can be chosen, and is another P-256 one than before" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
 params.side = { choices = ["client", "server"], default = "server", help = "the end whose memory is measured; the others are in another process" }

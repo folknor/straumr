@@ -36,6 +36,9 @@
 -- not what is kept of checking a long path. All connections share one
 -- configuration, and with it a server's own chain.
 --
+-- --client-identity is that of the client with --client-auth yes, whatever --identity
+-- the server has.
+--
 -- --driver tokio leaves a read of each connection pending, with a waker of its
 -- own. The transport keeps none, so wakers_retained are those that the
 -- streams hold, and each is an allocation of a few dozen bytes in the figures.
@@ -56,6 +59,15 @@ local REQUIRED = {
     "stream_bytes", "slot_bytes", "rss_before_kib", "rss_half_kib", "rss_all_kib",
     "rss_quiet_kib", "rss_dropped_kib", "anon_before_kib", "anon_all_kib",
 }
+
+function validate(params, keys)
+    if keys.identity == "mldsa65" or keys["client-identity"] == "mldsa65" then
+        fail("mldsa65 needs a private policy, which only tls-negotiation has")
+    end
+    if params["client-auth"] == "no" and keys["client-identity"] ~= "ecdsa-p256" then
+        fail("--client-identity " .. keys["client-identity"] .. " needs --client-auth yes")
+    end
+end
 
 function bench(params, keys)
     local seconds = tonumber(params.seconds)

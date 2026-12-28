@@ -18,6 +18,7 @@ mod crypto;
 mod fixtures;
 mod http;
 mod http_client;
+mod network;
 mod pki;
 mod proxy;
 mod server;

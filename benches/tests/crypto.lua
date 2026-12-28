@@ -248,12 +248,10 @@ end)
 
 -- tls-negotiation
 
-local CLIENT = project_root .. "/benches/crypto/client/"
-
 local function both_identities(kind)
     local files = identity_files(kind)
-    files[CLIENT .. kind .. "/root.der"] = ""
-    files[CLIENT .. kind .. "/leaf.der"] = ""
+    files[FIXTURES .. kind .. "/client-root.der"] = ""
+    files[FIXTURES .. kind .. "/client-leaf.der"] = ""
     return files
 end
 
@@ -292,8 +290,8 @@ test("tls-negotiation passes its settings and both identities", function()
     assert(f.root == FIXTURES .. "rsa3072/root.der", tostring(f.root))
     assert(f.leaf == FIXTURES .. "rsa3072/leaf.der", tostring(f.leaf))
     assert(f.key == FIXTURES .. "rsa3072/leaf-key.p8", tostring(f.key))
-    assert(f["client-root"] == CLIENT .. "rsa3072/root.der", tostring(f["client-root"]))
-    assert(f["client-leaf"] == CLIENT .. "rsa3072/leaf.der", tostring(f["client-leaf"]))
+    assert(f["client-root"] == FIXTURES .. "rsa3072/client-root.der", tostring(f["client-root"]))
+    assert(f["client-leaf"] == FIXTURES .. "rsa3072/client-leaf.der", tostring(f["client-leaf"]))
     assert(call.measured == true, "the call is not measured")
     assert(call.env.STRAUMR_TEST_CPU == "sandybridge", tostring(call.env.STRAUMR_TEST_CPU))
     assert(r.record.kv.server_bytes_per_handshake == 2100, "wrong bytes")

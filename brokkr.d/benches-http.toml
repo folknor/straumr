@@ -15,9 +15,10 @@ profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 description = "Sequential requests of one prebuilt shape over one established HTTP/1.1 or HTTP/2 session"
-version = 1
-date = 2026-12-21
+version = 2
+date = 2026-12-28
 changelog = [
+  { version = 2, date = 2026-12-28, note = "In a network of its own, without the host's firewall" },
   { version = 1, date = 2026-12-21, note = "First version" },
 ]
 params.protocol = { choices = ["h1", "h2"], default = "h2", help = "h1: HTTP/1.1 keep-alive; h2: HTTP/2 with prior knowledge over cleartext" }
@@ -35,9 +36,10 @@ rustflags = [{ from_param = "build" }]
 # the result.
 iterations = 1
 description = "Timers, CPU time and wakes of pooled idle HTTP client connections over a fixed observation"
-version = 1
-date = 2026-12-21
+version = 2
+date = 2026-12-28
 changelog = [
+  { version = 2, date = 2026-12-28, note = "In a network of its own, without the host's firewall" },
   { version = 1, date = 2026-12-21, note = "First version" },
 ]
 params.protocol = { choices = ["h1", "h2"], default = "h1", help = "h1: HTTP/1.1 keep-alive; h2: HTTP/2 with prior knowledge over cleartext" }
@@ -52,9 +54,10 @@ profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 description = "Replies of one kind from the blocking or the Tokio web server over one loopback HTTP/1.1 connection"
-version = 2
-date = 2026-12-25
+version = 3
+date = 2026-12-28
 changelog = [
+  { version = 3, date = 2026-12-28, note = "In a network of its own, without the host's firewall" },
   { version = 2, date = 2026-12-25, note = "Sizes, headers, request fields, shared and asynchronous bodies; content depends on its place and is compared there" },
   { version = 1, date = 2026-12-22, note = "First version" },
 ]
@@ -99,9 +102,10 @@ rustflags = [{ from_param = "build" }]
 # the result.
 iterations = 1
 description = "Memory, threads, CPU time and context switches of a web server whose connections all rest or wait"
-version = 1
-date = 2026-12-25
+version = 2
+date = 2026-12-28
 changelog = [
+  { version = 2, date = 2026-12-28, note = "In a network of its own, without the host's firewall" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
 params.server = { choices = ["blocking", "tokio", "callback"], default = "blocking", help = "blocking: web::blocking::Server; tokio: web::runtime::Server on a current-thread runtime; callback: blocking::Server" }

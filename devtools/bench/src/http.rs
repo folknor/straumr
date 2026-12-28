@@ -31,6 +31,7 @@ mod reply;
 mod send;
 
 use crate::common::{Args, Failure, Markers, Outcome, Report};
+use crate::network;
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -42,12 +43,12 @@ use straumr_http::{
 /// This family's subcommands.
 pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Option<Outcome> {
     Some(match name {
-        "http-send" => send::run(args, report, markers),
+        "http-send" => network::own().and_then(|()| send::run(args, report, markers)),
         "http-idle" if !cfg!(target_os = "linux") => {
             Err("http-idle requires Linux thread counters in /proc".to_owned())
         }
-        "http-idle" => idle::run(args, report, markers),
-        "http-reply" => reply::run(args, report, markers),
+        "http-idle" => network::own().and_then(|()| idle::run(args, report, markers)),
+        "http-reply" => network::own().and_then(|()| reply::run(args, report, markers)),
         "http-compress" => compress::run(args, report, markers),
         "http-peer" => peer::run(args),
         _ => return None,

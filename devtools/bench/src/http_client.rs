@@ -35,6 +35,7 @@ mod stale;
 mod stats;
 
 use crate::common::{Args, Failure, Markers, Outcome, Report, read_fixture};
+use crate::network;
 use futures_lite::{AsyncRead, AsyncWrite};
 use stats::{Snapshot, Span};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
@@ -55,19 +56,22 @@ use tokio::sync::{Semaphore, watch};
 
 /// This family's subcommands.
 pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Option<Outcome> {
-    Some(match name {
-        "http-body" => body::run(args, report, markers),
-        "http-decode" => body::decode(args, report, markers),
-        "http-callers" => callers::run(args, report, markers),
-        "http-burst" => callers::burst(args, report, markers),
-        "http-cancel" => cancel::run(args, report, markers),
-        "http-fields" => fields::run(args, report, markers),
-        "http-connect" => connect::run(args, report, markers),
-        "http-client-new" => connect::create(args, report, markers),
-        "http-stale" => stale::run(args, report, markers),
-        "http-client-peer" => peer::run(args),
+    let bench = match name {
+        "http-body" => body::run,
+        "http-decode" => body::decode,
+        "http-callers" => callers::run,
+        "http-burst" => callers::burst,
+        "http-cancel" => cancel::run,
+        "http-fields" => fields::run,
+        "http-connect" => connect::run,
+        "http-stale" => stale::run,
+        // It has no connections.
+        "http-client-new" => return Some(connect::create(args, report, markers)),
+        // It is in the network of the bench that started it.
+        "http-client-peer" => return Some(peer::run(args)),
         _ => return None,
-    })
+    };
+    Some(network::own().and_then(|()| bench(args, report, markers)))
 }
 
 /// Longer than any run.

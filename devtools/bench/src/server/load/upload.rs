@@ -156,7 +156,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             held: None,
             closes: Box::new(|| after.set(tally.handled.get())),
             probes: false,
-            failures: false,
+            may_tell: |_| false,
         },
         report,
         markers,

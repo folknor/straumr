@@ -88,10 +88,9 @@ impl Serving {
         })
     }
 
-    /// Stop, and see that the server had nothing to tell of but what may be: refusals and
-    /// what they cause, if there may be `failures`. The number of its events, as far as the
-    /// channel had room.
-    fn finish(self, failures: bool) -> Result<usize, Failure> {
+    /// Stop, and see that the server had nothing to tell of but its own coming and going
+    /// and what `may` be. The number of the latter, as far as the channel had room.
+    fn finish(self, may: fn(&ListenerEvent) -> bool) -> Result<usize, Failure> {
         (self.stop)();
         let left = self
             .thread
@@ -101,12 +100,19 @@ impl Serving {
         if left > 0 {
             return Err(format!("the server gave up on {left} connections"));
         }
-        let events: Vec<_> = self.events.try_iter().collect();
-        let allowed = |event: &ListenerEvent| {
-            use ListenerEvent::{Failure, Refused};
-            failures && matches!(event, Failure { .. } | Refused { .. })
-        };
-        if let Some(event) = events.iter().find(|event| !allowed(event)) {
+        let events: Vec<_> = self
+            .events
+            .try_iter()
+            .filter(|event| {
+                !matches!(
+                    event,
+                    ListenerEvent::Listening { .. }
+                        | ListenerEvent::Stopping { forced: false }
+                        | ListenerEvent::Drained { survivors: 0 }
+                )
+            })
+            .collect();
+        if let Some(event) = events.iter().find(|event| !may(event)) {
             return Err(format!(
                 "the server told of {} events, such as {event:?}",
                 events.len()
@@ -227,8 +233,8 @@ pub struct Plan<'a> {
     pub closes: Box<dyn FnMut() + 'a>,
     /// The generator has something left to ask for after that.
     pub probes: bool,
-    /// Whether the server may tell of failures. Nobody is ever turned away.
-    pub failures: bool,
+    /// Which events the server may tell of, beside that it listens and that it stops.
+    pub may_tell: fn(&ListenerEvent) -> bool,
 }
 
 /// What a run came to.
@@ -292,7 +298,7 @@ pub fn run(plan: Plan<'_>, report: &mut Report, markers: &Markers) -> Result<Ran
     let lines = generator.lines()?;
     generator.finish()?;
     let workers = server.workers.unwrap_or(0);
-    let events = server.finish(plan.failures)?;
+    let events = server.finish(plan.may_tell)?;
     phases.finish(report);
     common.put(report);
     report.put("server_cpus", pin::list(&cpus.server));
@@ -336,4 +342,34 @@ pub fn put_late(report: &mut Report, helper: &app::Helper) {
     report.put("waits", late.len());
     report.put("wake_late_mean_us", us(late.mean_us()));
     report.put("wake_late_p99_us", us(late.quantile_us(990)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// No gate runs a bench, and an event that is new to the server fails them all.
+    #[test]
+    fn a_server_that_only_comes_and_goes_tells_of_nothing() {
+        for driver in [Driver::Blocking, Driver::Tokio, Driver::TokioMulti] {
+            let none = PathBuf::new;
+            let common = Common {
+                cpus: pin::Split {
+                    server: Vec::new(),
+                    generator: Vec::new(),
+                },
+                driver,
+                cores: 1,
+                h2: false,
+                tls: false,
+                root: none(),
+                leaf: none(),
+                key: none(),
+            };
+            let server = Serving::start(&common, App::default(), admission(4, 4).unwrap()).unwrap();
+            drop(std::net::TcpStream::connect(server.address).unwrap());
+            assert_eq!(server.finish(|_| false), Ok(0));
+        }
+    }
 }
