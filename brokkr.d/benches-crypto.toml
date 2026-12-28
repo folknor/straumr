@@ -194,6 +194,12 @@ params.pem = { from = "data.signature_key.{key}", default_only = true, help = "t
 params.threads = { integer = "u32", min = 1, max = 256, default = "1", help = "threads that share the key and split the count evenly" }
 params.count = { integer = "u64", min = 1, help = "operations of all threads together, a multiple of threads; unset, the script's default for the key and operation, the same for every number of threads" }
 
+# The feature came with this commit. "The observer" in benches.toml says what older
+# builds have.
+[[bench.signature.before]]
+commit = "abaaf72ebe464c37ecdc19d834b44a0832d0f9ef"
+features = []
+
 [bench.key-agreement]
 script_file = "../benches/crypto/key-agreement.lua"
 description = "One end of an X25519, P-256 or P-384 key exchange: a new key, its share and the secret"

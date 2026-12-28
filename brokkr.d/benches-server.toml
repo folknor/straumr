@@ -77,6 +77,12 @@ params.places = { integer = "u32", min = 1, max = 4096, default = "256", help = 
 params.wait-us = { integer = "u32", min = 1, max = 10000000, default = "1000", help = "microseconds that a handler keeps its place in queue" }
 params.connections = { integer = "u64", min = 1, max = 8000000, help = "connections in the window; unset, the script's default for the mode, the driver and TLS" }
 
+# The feature came with this commit. "The observer" in benches.toml says what older
+# builds have.
+[[bench.server-connect.before]]
+commit = "abaaf72ebe464c37ecdc19d834b44a0832d0f9ef"
+features = []
+
 [bench.server-bodies]
 script_file = "../benches/server/server-bodies.lua"
 target = "straumr-bench"
