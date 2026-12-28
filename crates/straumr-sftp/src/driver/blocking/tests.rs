@@ -81,3 +81,134 @@ fn a_stop_ends_every_wait_on_a_pipe_that_stays_open() {
     assert_eq!(writing.join().unwrap(), io::ErrorKind::Interrupted);
     drop((far_reader, far_writer));
 }
+
+/// The process, which ends with its input, and the thread that reads what it says from
+/// `stderr`, without a session.
+fn pipes_of(stderr: Option<std::os::fd::OwnedFd>) -> (Pipes, io::PipeReader) {
+    let tail = Arc::new(KnownLock::new(ProcessFailure::new(
+        1,
+        stderr.is_some(),
+        None,
+    )));
+    let mut pipes = Pipes::new(Arc::new(SystemClock), 1);
+    let (wake, writer) = io::pipe().unwrap();
+    pipes.wake = Some(writer);
+    if let Some(stderr) = stderr {
+        let stderr = ChildPipe::new(stderr.into(), &Arc::new(wake.try_clone().unwrap())).unwrap();
+        give(&pipes.start_collector(&tail).unwrap(), stderr);
+    }
+    let mut command = straumr_test_support::require_peer("cat");
+    command.stdin(std::process::Stdio::piped());
+    pipes.process = Some(Process {
+        child: command.spawn().unwrap(),
+        stderr: tail,
+        reaper: crate::process::reaper().unwrap(),
+    });
+    (pipes, wake)
+}
+
+/// Drops `held` long after the caller has begun to wait. Asking by pauses it would look about
+/// eight times until then.
+fn drop_later<T: Send + 'static>(held: T) {
+    thread::spawn(move || {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "an end that is asked for shows by the number of looks in a time"
+        )]
+        thread::sleep(Duration::from_millis(200));
+        drop(held);
+    });
+}
+
+/// How often it looks at the process until it is `enough`, if `held` goes after the first look.
+fn looks<T: Send + 'static>(
+    pipes: &mut Pipes,
+    held: T,
+    enough: impl Fn(&ProcessFailure) -> bool,
+) -> usize {
+    let (looks, held) = (std::cell::Cell::new(0), std::cell::Cell::new(Some(held)));
+    assert!(pipes.wait_for_process(Deadline::NEVER, |known| {
+        looks.set(looks.get() + 1);
+        if let Some(held) = held.take() {
+            drop_later(held);
+        }
+        enough(known)
+    }));
+    looks.get()
+}
+
+/// The writer has nothing to write and goes on to wait for the end of the process.
+#[cfg(target_os = "linux")]
+fn end_of_input(pipes: &Pipes, wake: io::PipeReader) {
+    crate::process::require_end_of();
+    let (_, writer) = pipes.start_io::<io::Empty, io::Sink>().unwrap();
+    let process = pipes.process.as_ref().unwrap().child.id();
+    let wake = Arc::new(wake);
+    pipes.shared.lock().finish = true;
+    give(&writer, (io::sink(), Some(ProcessEnd { process, wake })));
+    straumr_test_support::eventually("the writer to wait", || pipes.shared.lock().end_is_told);
+}
+
+#[cfg(target_os = "linux")]
+fn gives_up(pipes: &Pipes) {
+    straumr_test_support::eventually("the writer to go", || !pipes.shared.lock().end_is_told);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_end_that_is_told_is_not_asked_for() {
+    watched(|| {
+        let (mut pipes, wake) = pipes_of(None);
+        end_of_input(&pipes, wake);
+        let input = pipes.process.as_mut().unwrap().child.stdin.take();
+        // At first, and when it is told.
+        assert_eq!(looks(&mut pipes, input, ProcessFailure::has_ended), 2);
+        gives_up(&pipes);
+    });
+}
+
+/// The process goes on, as one that nobody can kill would.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stop_ends_the_wait_for_a_process() {
+    watched(|| {
+        let (mut pipes, wake) = pipes_of(None);
+        end_of_input(&pipes, wake);
+        drop(pipes.wake.take());
+        gives_up(&pipes);
+        assert!(!pipes.process.as_mut().unwrap().observe().has_ended());
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_writer_of_a_session_goes_on_to_wait_for_the_process() {
+    crate::process::require_end_of();
+    watched(|| {
+        let mut command = straumr_test_support::require_peer("sh");
+        // The version packet, and nothing else for as long as it takes.
+        let version = r"printf '\000\000\000\005\002\000\000\000\003'; exec sleep 30";
+        command.args(["-c", version]);
+        let sftp = Sftp::from_command(command, SessionOptions::default()).unwrap();
+        let shared = Arc::clone(&sftp.client.transport.shared);
+        shared.lock().finish = true;
+        shared.changed.notify_all();
+        straumr_test_support::eventually("the writer to wait", || shared.lock().end_is_told);
+        drop(sftp);
+        straumr_test_support::eventually("the writer to go", || !shared.lock().end_is_told);
+    });
+}
+
+/// A descendant can keep standard error open. Nothing else is missing then, and its end is told.
+#[test]
+fn the_last_words_of_a_process_that_has_ended_are_not_asked_for() {
+    watched(|| {
+        let (stderr, mut held) = io::pipe().unwrap();
+        let (mut pipes, _wake) = pipes_of(Some(stderr.into()));
+        drop(pipes.process.as_mut().unwrap().child.stdin.take());
+        assert!(pipes.wait_for_process(Deadline::NEVER, ProcessFailure::has_ended));
+        held.write_all(b"the end").unwrap();
+        assert_eq!(looks(&mut pipes, held, ProcessFailure::is_complete), 2);
+        assert_eq!(pipes.known_failure().message, "the end");
+    });
+}

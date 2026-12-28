@@ -6,15 +6,15 @@
 -- round trips: open, stat, the data, one more stat for a download, close. With
 -- the io transport server_requests counts them, which is where a change of
 -- their number shows first; with --rtt it shows in the wall. The local file
--- adds its own calls: the path is looked at, then the open file, twice. No
+-- adds its own calls: the path is looked at, then the open file. No
 -- arm has those alone. --local memory has none of them, but nothing else of a
 -- local file either, nor for the Tokio driver the threads that do it.
 -- An atomic upload has a rename more, and a name to make up.
 --
 -- The files take turns with 256 names. What holds of --target and the disk in
 -- sftp-transfer holds here. Removing the file is one more call for each
--- transfer. Downloads to a file that ext4 starts to write out at each close
--- have the disk in their time.
+-- transfer. ext4 starts to write a file out as it is closed if it had been
+-- emptied, so downloads with --target existing have the disk in their time.
 --
 -- The result is the child's wall; record.child.window_ms is the transfers
 -- alone, and us_per_file the time for each. The same is checked as by

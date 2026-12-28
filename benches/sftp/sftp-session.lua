@@ -10,11 +10,12 @@
 -- compare there: compare each with itself.
 --
 -- --beside sessions more are there the whole time. As closing they wait in
--- close() for processes that have seen the end of their input and stay. The
--- Tokio driver has a task for each that every process that ends can wake, and
--- that also looks by itself, up to every 50 ms. The blocking driver has a
--- thread for each that only looks by itself. As idle they are open and nobody
--- waits, which is what as many sessions cost without the close. So what it costs
+-- close() for processes that have seen the end of their input and stay. On
+-- Linux each waits for a descriptor of its own process, the Tokio driver in a
+-- task and the blocking one on its writing thread. In revisions without that, and
+-- where the system refuses it, they look by themselves up to every 50 ms, and on
+-- Tokio every process that ends wakes all the tasks. As idle they are open and
+-- nobody waits, which is what as many sessions cost without the close. So what it costs
 -- that 256 sessions wait in close rather than idle is
 --   (window at --beside 256 --beside_as closing) - (the same as idle)
 -- and the sidecar's window phase has the CPU and the wake-ups (avg_cores,
@@ -23,7 +24,8 @@
 -- The result is the child's wall, which with --beside has as many starts and
 -- ends more than the window: take record.child.window_ms then. open_ms_mean and
 -- close_ms_mean are for one session as its caller sees it; close of the
--- blocking driver includes the pause before it looks at the process again. All
+-- blocking driver includes the pause before it looks at the process again, where
+-- nothing tells it of the end. All
 -- sessions beside have to be there still when the window ends (beside_after).
 --
 --   brokkr bench sftp-session --driver blocking,tokio

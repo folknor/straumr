@@ -974,13 +974,11 @@ impl Paths<'_> {
     fn readable(&mut self, path: &Path, setting: Setting) -> Result<PathBuf> {
         let path = self.absolute(path, setting)?;
         let unreadable = |source| Error::unreadable(setting, source);
-        // Opening something like a named pipe could block.
-        if !path.metadata().map_err(unreadable)?.is_file() {
-            return Err(Error::config(setting, SettingFault::NotAFile));
+        match crate::local::open_regular(&path, std::fs::OpenOptions::new().read(true)) {
+            Ok(Some(_)) => Ok(path),
+            Ok(None) => Err(Error::config(setting, SettingFault::NotAFile)),
+            Err(source) => Err(unreadable(source)),
         }
-        crate::local::open_regular(&path, std::fs::OpenOptions::new().read(true))
-            .map_err(unreadable)?;
-        Ok(path)
     }
 }
 

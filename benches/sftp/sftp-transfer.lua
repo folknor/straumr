@@ -15,8 +15,8 @@
 -- file out when it was emptied and is closed, and when it is renamed over
 -- another, and a new file escapes that. --target existing keeps it: then most
 -- of the time is the disk's, and all of --gib is written to it, so give less.
--- download_file empties the file that it has just made, which counts too, so
--- --direction download --local file has the disk in it either way. The disk
+-- In older revisions download_file emptied the file that it had just made, which
+-- counts too, so there --direction download --local file has the disk in it either way. The disk
 -- columns of the sidecar's window phase say what was written meanwhile.
 --
 -- The result is the child's wall; record.child.window_ms is the transfers

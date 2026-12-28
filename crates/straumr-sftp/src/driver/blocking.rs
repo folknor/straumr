@@ -13,6 +13,10 @@
 //! there is anything to clean up, and ending it starts none. A thread is given
 //! what it works on afterwards: what a failed start would drop must not be
 //! something whose drop waits for the session to end.
+//!
+//! The writer has nothing more to do once a session ends and it has closed its pipe. So on
+//! Linux it then waits for the end of the process and tells the caller. Where that cannot be
+//! had, or while the writer is stuck, the caller asks again and again.
 
 use std::fs::File;
 use std::future::Future;
@@ -68,6 +72,10 @@ struct State {
     /// Finish writing, then close the pipe.
     finish: bool,
     writer_gone: bool,
+    /// Whoever waits for the end of the process need not ask. As long as this is set a thread
+    /// waits for it, and takes this back, which is news, when it does not any more, for
+    /// whatever reason.
+    end_is_told: bool,
     /// Drop everything.
     stop: bool,
     /// Something changed for the caller since it last looked. Only the caller
@@ -196,7 +204,7 @@ impl Shared {
         }
     }
 
-    fn write_loop(&self, mut to: impl Write) {
+    fn write_loop(&self, mut to: impl Write, end: Option<ProcessEnd>) {
         // Trades places with `outgoing` on each batch, so the two buffers go
         // round between this thread and the session's instead of one being
         // allocated by one thread and freed by the other.
@@ -232,7 +240,18 @@ impl Shared {
         }
         // This closes the pipe, which tells the server to finish.
         drop(to);
-        self.tell(|state| state.writer_gone = true);
+        drop(buffer);
+        // Opened before anybody hears of it, who then looks at the process once more. So it is
+        // not missed if it has ended by now, and it is the right one if it has not.
+        let end = end.and_then(ProcessEnd::open);
+        self.tell(|state| {
+            state.writer_gone = true;
+            state.end_is_told = end.is_some();
+        });
+        if let Some(end) = end {
+            end.wait();
+            self.tell(|state| state.end_is_told = false);
+        }
     }
 
     fn write_batch(
@@ -270,20 +289,21 @@ impl Shared {
             .map_err(|error| PipeFailure::new(self.session, PipeOp::FlushInput, error))
     }
 
-    /// Collect the child's stderr into `tail` until it ends or the session stops.
-    /// A quiet session costs no wake-ups, however long a `ProxyCommand` descendant
+    /// Collect the child's stderr into `tail` until it ends, which is news, or the session
+    /// stops. A quiet session costs no wake-ups, however long a `ProxyCommand` descendant
     /// keeps stderr open, and one that goes on writing does not hold up the stop.
     #[cfg(unix)]
     fn collect(&self, mut stderr: Stderr, tail: &KnownLock<ProcessFailure>) {
         let mut buf = [0; crate::limits::STDERR_BUFFER];
         while let Some(read) = self.attempt(|state| state.stop, || stderr.read(&mut buf)) {
             if crate::process::record(tail, &buf, read) {
-                return;
+                return self.tell(|_| {});
             }
         }
     }
 
-    /// Collect the child's stderr into `tail` until it ends or the session stops.
+    /// Collect the child's stderr into `tail` until it ends, which is news, or the session
+    /// stops.
     ///
     /// An anonymous pipe has no overlapped reads to wait on beside a stop event,
     /// and a blocking read cannot be cancelled without a race, so this peeks and
@@ -307,7 +327,7 @@ impl Shared {
             }
             backoff = crate::process::Backoff::default();
             if crate::process::record(tail, &buf, read) {
-                return;
+                return self.tell(|_| {});
             }
         }
     }
@@ -399,7 +419,57 @@ impl<T: Write + std::os::fd::AsFd> Write for ChildPipe<T> {
     }
 }
 
+/// Waits for the end of the process on the thread of the writer.
+#[cfg(target_os = "linux")]
+struct ProcessEnd<P = u32> {
+    /// Its number, and then a descriptor that is open only while a session ends.
+    process: P,
+    /// As in [`ChildPipe`].
+    wake: Arc<io::PipeReader>,
+}
+
+#[cfg(target_os = "linux")]
+impl ProcessEnd {
+    fn open(self) -> Option<ProcessEnd<std::os::fd::OwnedFd>> {
+        Some(ProcessEnd {
+            process: crate::process::end_of(self.process)?,
+            wake: self.wake,
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ProcessEnd<std::os::fd::OwnedFd> {
+    /// Until the process has ended or the session has stopped, or this cannot be waited for.
+    fn wait(self) {
+        use rustix::event::{PollFd, PollFlags, poll};
+        let mut fds = [
+            PollFd::new(&self.process, PollFlags::IN),
+            PollFd::new(&*self.wake, PollFlags::IN),
+        ];
+        while poll(&mut fds, None) == Err(rustix::io::Errno::INTR) {}
+    }
+}
+
+/// Nothing tells of the end of a process here that a stop could end the wait for.
+#[cfg(not(target_os = "linux"))]
+enum ProcessEnd {}
+
+#[cfg(not(target_os = "linux"))]
+impl ProcessEnd {
+    fn open(self) -> Option<Self> {
+        match self {}
+    }
+
+    fn wait(self) {
+        match self {}
+    }
+}
+
 type Interrupt = Box<dyn FnOnce() + Send>;
+
+/// Where the threads that read and write expect what they work on.
+type IoThreads<R, W> = (SyncSender<R>, SyncSender<(W, Option<ProcessEnd>)>);
 
 #[cfg(unix)]
 type Stderr = ChildPipe<std::process::ChildStderr>;
@@ -456,11 +526,13 @@ impl Pipes {
     /// reader and the writer.
     fn start_io<R: Read + Send + 'static, W: Write + Send + 'static>(
         &self,
-    ) -> Result<(SyncSender<R>, SyncSender<W>)> {
+    ) -> Result<IoThreads<R, W>> {
         let (reader, writer) = (Arc::clone(&self.shared), Arc::clone(&self.shared));
         Ok((
             worker(READ_THREAD, move |read: R| reader.read_loop(read))?,
-            worker(WRITE_THREAD, move |write: W| writer.write_loop(write))?,
+            worker(WRITE_THREAD, move |(write, end): (W, _)| {
+                writer.write_loop(write, end);
+            })?,
         ))
     }
 
@@ -551,29 +623,40 @@ impl Pipes {
             }
             self.wait(deadline, None);
         }
-        Ok(self.wait_for_process(deadline, |process| process.observe().has_ended()))
+        Ok(self.wait_for_process(deadline, ProcessFailure::has_ended))
     }
 
-    /// Ask until `done` or `deadline`, once at least. Whether it is done. The standard library
-    /// cannot wait for a process with a time limit, so this asks again after a
-    /// pause, in real time like the process. Only the deadline is on the
+    /// Wait until `enough` is known of the process or `deadline` has passed, and look at it once
+    /// at least. Whether it is enough. Where nobody tells of the end of the process this asks
+    /// again after a pause, in real time like the process. Only the deadline is on the
     /// session's clock.
     fn wait_for_process(
         &mut self,
         deadline: Deadline,
-        mut done: impl FnMut(&mut Process) -> bool,
+        enough: impl Fn(&ProcessFailure) -> bool,
     ) -> bool {
         let mut backoff = crate::process::Backoff::default();
         loop {
             self.sleeper.begin();
-            self.shared.lock().news = false;
-            if self.process.as_mut().is_none_or(&mut done) {
+            let mut state = self.shared.lock();
+            state.news = false;
+            let told = state.end_is_told;
+            drop(state);
+            // Behind that, so whatever this does not see yet is told.
+            let Some(process) = &mut self.process else {
+                return true;
+            };
+            let known = process.observe();
+            if enough(&known) {
                 return true;
             }
+            // Then only the end of its standard error is missing, which is always told.
+            let ended = known.has_ended();
+            drop(known);
             if deadline.passed(self.now()) {
                 return false;
             }
-            self.wait(deadline, Some(backoff.next()));
+            self.wait(deadline, (!told && !ended).then(|| backoff.next()));
         }
     }
 
@@ -703,7 +786,7 @@ impl Transport for Pipes {
     }
 
     fn poll_failure(&mut self, _: &mut Context<'_>, deadline: Deadline) -> Poll<Failure> {
-        let _complete = self.wait_for_process(deadline, |process| process.observe().is_complete());
+        let _complete = self.wait_for_process(deadline, ProcessFailure::is_complete);
         Poll::Ready(self.known_failure())
     }
 
@@ -900,6 +983,8 @@ impl Sftp {
         let child = command
             .spawn()
             .map_err(|source| crate::process::spawn_error(source, default_program))?;
+        #[cfg(target_os = "linux")]
+        let pid = child.id();
         tail.lock().started(Some(child.id()));
         // From here `pipes` owns the child: an error below stops it.
         let child = &mut pipes
@@ -928,7 +1013,7 @@ impl Sftp {
             )));
         }
         #[cfg(unix)]
-        let (stdin, stdout, stderr) = {
+        let (stdin, stdout, stderr, wake) = {
             // Made after the spawn and close-on-exec, so no child holds it.
             let (wake, writer) = io::pipe().map_err(crate::process::pipes_error)?;
             pipes.wake = Some(writer);
@@ -940,8 +1025,16 @@ impl Sftp {
                     .map(|stderr| ChildPipe::new(stderr, &wake))
                     .transpose()
                     .map_err(crate::process::pipes_error)?,
+                wake,
             )
         };
+        #[cfg(target_os = "linux")]
+        let end = Some(ProcessEnd { process: pid, wake });
+        #[cfg(not(target_os = "linux"))]
+        let end = None;
+        // The pipes have it.
+        #[cfg(all(unix, not(target_os = "linux")))]
+        drop(wake);
         #[cfg(windows)]
         let stderr = stderr.map(|stderr| {
             let stderr = std::os::windows::io::OwnedHandle::from(stderr);
@@ -951,7 +1044,7 @@ impl Sftp {
             give(&collector, stderr);
         }
         give(&reader, stdout);
-        give(&writer, stdin);
+        give(&writer, (stdin, end));
         Self::start(pipes, options, deadline, Some(tail))
     }
 
@@ -986,7 +1079,7 @@ impl Sftp {
             drop(pipes.stop());
         })?;
         give(&reader, read);
-        give(&writer, write);
+        give(&writer, (write, None));
         Self::start(pipes, options, deadline, None)
     }
 

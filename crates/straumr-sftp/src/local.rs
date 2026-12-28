@@ -8,30 +8,21 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "tokio")]
 use std::sync::Arc;
 
-fn go_to(file: &mut File, offset: u64) -> io::Result<()> {
-    file.seek(SeekFrom::Start(offset)).map(drop)
-}
-
-fn check_length(file: &File, offset: u64) -> io::Result<()> {
-    if file.metadata()?.len() < offset {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "the local file is shorter than the checkpoint",
-        ));
-    }
-    Ok(())
-}
-
-/// Opens a local file, and refuses at once whatever is not a regular one. Opening a
-/// named pipe would wait for its other end, where no timeout of a session reaches.
+/// Opens a local file, and gives its length too. `None` at once for whatever is not a
+/// regular one: opening a named pipe would wait for its other end, where no timeout of a
+/// session reaches.
 #[expect(
     clippy::disallowed_methods,
     reason = "regular file checks surround this open"
 )]
-pub(crate) fn open_regular(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
-    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "expected a regular local file");
+pub(crate) fn open_regular(
+    path: &Path,
+    options: &mut OpenOptions,
+) -> io::Result<Option<(File, u64)>> {
+    // The look at the open file does not make up for this one: opening a device or a pipe
+    // can already do something to it or to its other end.
     match path.metadata() {
-        Ok(meta) if !meta.is_file() => return Err(invalid()),
+        Ok(meta) if !meta.is_file() => return Ok(None),
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
         _ => {}
     }
@@ -42,24 +33,39 @@ pub(crate) fn open_regular(path: &Path, options: &mut OpenOptions) -> io::Result
         options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed());
     }
     let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(invalid());
+    let meta = file.metadata()?;
+    Ok(meta.is_file().then_some((file, meta.len())))
+}
+
+/// A regular file that goes on at `offset`, and its length.
+fn open_at(path: &Path, options: &mut OpenOptions, offset: u64) -> io::Result<(File, u64)> {
+    let (mut file, length) = open_regular(path, options)?.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "expected a regular local file")
+    })?;
+    if length < offset {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the local file is shorter than the checkpoint",
+        ));
     }
-    Ok(file)
+    if offset != 0 {
+        file.seek(SeekFrom::Start(offset))?;
+    }
+    Ok((file, length))
 }
 
 fn open_source(path: &Path, offset: u64) -> io::Result<File> {
-    let mut file = open_regular(path, OpenOptions::new().read(true))?;
-    check_length(&file, offset)?;
-    go_to(&mut file, offset)?;
-    Ok(file)
+    open_at(path, OpenOptions::new().read(true), offset).map(|(file, _)| file)
 }
 
 fn open_target(path: &Path, offset: u64) -> io::Result<File> {
-    let mut file = open_regular(path, OpenOptions::new().write(true).create(offset == 0))?;
-    check_length(&file, offset)?;
-    file.set_len(offset)?;
-    go_to(&mut file, offset)?;
+    let options = &mut OpenOptions::new();
+    let (file, length) = open_at(path, options.write(true).create(offset == 0), offset)?;
+    // Only where there is something to cut off. ext4 as it is usually mounted writes a file out
+    // as it is closed if it was cut to nothing, also one that had just been made.
+    if length > offset {
+        file.set_len(offset)?;
+    }
     Ok(file)
 }
 
@@ -425,6 +431,51 @@ mod tokio {
 pub(crate) use blocking::{BlockingFile, open_upload as open_blocking_upload};
 #[cfg(feature = "tokio")]
 pub(crate) use tokio::{TokioFile, at_rest, open_upload as open_tokio_upload};
+
+#[cfg(test)]
+mod open_tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::{Duration, SystemTime};
+
+    /// Cutting a file changes its time, on Linux also to the length that it has.
+    #[test]
+    fn a_file_is_cut_only_if_it_is_too_long() {
+        let dir = straumr_test_support::Scratch::new("sftp-local");
+        let path = dir.path().join("file");
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        for (before, offset, cut, after) in [
+            ("", 0, false, "new"),
+            ("old", 3, false, "oldnew"),
+            ("older", 3, true, "oldnew"),
+            ("older", 0, true, "new"),
+        ] {
+            let mut file = File::create(&path).unwrap();
+            file.write_all(before.as_bytes()).unwrap();
+            file.set_modified(old).unwrap();
+            drop(file);
+            // Closed again, since Windows need not say before that when it was changed.
+            drop(open_target(&path, offset).unwrap());
+            let meta = path.metadata().unwrap();
+            assert_eq!(meta.modified().unwrap() != old, cut, "{before:?} {offset}");
+            assert_eq!(meta.len(), offset);
+
+            std::fs::write(&path, before).unwrap();
+            open_target(&path, offset)
+                .unwrap()
+                .write_all(b"new")
+                .unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), after);
+        }
+        let refused = |offset| open_target(&path, offset).unwrap_err().kind();
+        assert_eq!(refused(7), io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(refused(1), io::ErrorKind::NotFound);
+        open_target(&path, 0).unwrap();
+        assert!(path.exists());
+    }
+}
 
 #[cfg(all(test, feature = "tokio"))]
 mod tests {

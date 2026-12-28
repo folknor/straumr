@@ -250,6 +250,29 @@ impl ProcessFailure {
     }
 }
 
+/// A descriptor of the process with this number that is readable once it has ended, whoever
+/// reaps it. Nothing else is to be learned from that: what became of it, [`observe`] says.
+///
+/// `None` where there is no such thing: before Linux 5.3, in a sandbox that refuses the call,
+/// or with no descriptor left. The number can be that of another process by now. It was not
+/// if the process is found still running after this.
+#[cfg(target_os = "linux")]
+pub(crate) fn end_of(pid: u32) -> Option<std::os::fd::OwnedFd> {
+    let pid = rustix::process::Pid::from_raw(pid.cast_signed())?;
+    rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).ok()
+}
+
+/// For the tests of what waits for such a descriptor, which would only see the other way here.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn require_end_of() {
+    let own = rustix::process::pidfd_open(
+        rustix::process::getpid(),
+        rustix::process::PidfdFlags::empty(),
+    );
+    own.expect("this test needs process descriptors: Linux 5.3, and a sandbox that allows them");
+}
+
+/// How often to ask whether a process has ended where nothing tells of it.
 pub(crate) struct Backoff(straumr_time::Backoff);
 
 impl Default for Backoff {

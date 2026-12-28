@@ -88,12 +88,12 @@ impl Child {
 
     /// From now on the end of the process is recorded in `state`, and wakes who waits
     /// there. Only a session that is ending asks for this: an idle one is to cost no
-    /// wake-ups.
+    /// wake-ups, and no descriptor.
     pub(super) fn watch(&mut self, state: &Arc<KnownLock<ProcessFailure>>) {
         if self.watch.is_none() {
             let (process, state) = (Arc::clone(&self.process), Arc::clone(state));
             self.watch = Some(self.runtime.spawn(async move {
-                settled(|| {
+                settled(&process, || {
                     let known = crate::process::observe(&state, || look(&process));
                     known.is_settled().then_some(())
                 })
@@ -137,12 +137,62 @@ fn look(process: &ChildLock<Option<std::process::Child>>) -> io::Result<Option<E
         .map_or(Ok(None), std::process::Child::try_wait)
 }
 
+/// Wait for something about the process, which `ask` finds out.
+///
+/// On Linux a descriptor of the process says when to ask, to this task and no other,
+/// however many sessions end at once. Where that is not to be had, or it says so too early, as
+/// for a process that is being traced, this [asks again and again](asked).
+async fn settled<T>(
+    process: &ChildLock<Option<std::process::Child>>,
+    ask: impl FnMut() -> Option<T>,
+) -> T {
+    #[cfg(target_os = "linux")]
+    let mut ask = ask;
+    #[cfg(target_os = "linux")]
+    if let Some(end) = end_of(process) {
+        // Behind the opening, so it was the right process if it still runs.
+        if let Some(answer) = ask() {
+            return answer;
+        }
+        if end.readable().await.is_ok()
+            && let Some(answer) = ask()
+        {
+            return answer;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = process;
+    asked(ask).await
+}
+
+/// See [`crate::process::end_of`]. To be polled by the current runtime.
+#[cfg(target_os = "linux")]
+#[expect(unsafe_code, reason = "Tokio asks for a promise about the descriptor")]
+fn end_of(
+    process: &ChildLock<Option<std::process::Child>>,
+) -> Option<::tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>> {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    let pid = process.lock().as_ref()?.id();
+    let end = crate::process::end_of(pid)?;
+    // Tokio asks for this too, though nobody reads here. Asked for at the opening it would take
+    // Linux 5.10.
+    let flags = fcntl_getfl(&end).ok()?;
+    fcntl_setfl(&end, flags | OFlags::NONBLOCK).ok()?;
+    // SAFETY: the descriptor was opened just now and nobody else has it. An `OwnedFd` stays the
+    // same open descriptor until it is dropped, and the `AsyncFd` holds it until it has
+    // deregistered it.
+    unsafe {
+        ::tokio::io::unix::AsyncFd::register_with_interest(end, ::tokio::io::Interest::READABLE)
+    }
+    .ok()
+}
+
 /// Wait for something about the process by asking again and again.
 ///
 /// On Unix the signal that a child has ended says when to ask, at once and even while
 /// the time of the runtime is paused. The pauses are for when it does not come: it
 /// cannot be registered, or somebody else has replaced its handler.
-async fn settled<T>(mut ask: impl FnMut() -> Option<T>) -> T {
+async fn asked<T>(mut ask: impl FnMut() -> Option<T>) -> T {
     // Before the first look, so that no end falls between the two.
     #[cfg(unix)]
     let mut children = {
@@ -317,9 +367,33 @@ mod tests {
         assert_eq!(told, []);
     }
 
-    /// The time of the runtime stands still, since there is always something to do.
+    type Owned = ChildLock<Option<std::process::Child>>;
+
+    /// Ends with its input, and not before somebody waits for that.
+    fn cat() -> (Owned, Option<ChildStdin>) {
+        let mut process = straumr_test_support::require_peer("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = process.stdin.take();
+        (ChildLock::new(Some(process)), input)
+    }
+
+    /// By whatever tells of it here, and where nothing but the signal does.
     #[test]
     fn an_end_is_noticed_while_time_is_paused() {
+        noticed_while_time_is_paused(async |process| {
+            #[cfg(target_os = "linux")]
+            crate::process::require_end_of();
+            settled(process, || look(process).transpose()).await
+        });
+        noticed_while_time_is_paused(async |process| asked(|| look(process).transpose()).await);
+    }
+
+    /// The time of the runtime stands still, since there is always something to do.
+    fn noticed_while_time_is_paused(
+        wait: impl AsyncFnOnce(&Owned) -> io::Result<ExitStatus> + Send + 'static,
+    ) {
         let exit = straumr_test_support::watched(straumr_test_support::patience(), || {
             let runtime = Builder::new_current_thread()
                 .enable_all()
@@ -332,14 +406,8 @@ mod tests {
                         ::tokio::task::yield_now().await;
                     }
                 });
-                // Ends with its input, and not before somebody waits for that.
-                let mut process = straumr_test_support::require_peer("cat")
-                    .stdin(std::process::Stdio::piped())
-                    .spawn()
-                    .unwrap();
-                let input = process.stdin.take();
-                let process = ChildLock::new(Some(process));
-                let mut end = pin!(settled(|| look(&process).transpose()));
+                let (process, input) = cat();
+                let mut end = pin!(wait(&process));
                 let early = poll_fn(|cx| Poll::Ready(end.as_mut().poll(cx))).await;
                 assert!(early.is_pending());
                 drop(input);
@@ -347,5 +415,46 @@ mod tests {
             })
         });
         assert!(exit.success());
+    }
+
+    #[cfg(target_os = "linux")]
+    struct Wakes(std::sync::atomic::AtomicUsize);
+
+    #[cfg(target_os = "linux")]
+    impl std::task::Wake for Wakes {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Whoever waits for another process is not even woken.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_end_is_told_to_one_alone() {
+        use ::tokio::signal::unix::{SignalKind, signal};
+        crate::process::require_end_of();
+        straumr_test_support::watched(straumr_test_support::patience(), || {
+            let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                let (ends, stays) = (cat(), cat());
+                let wakes = Arc::new(Wakes(0.into()));
+                let waker = Waker::from(Arc::clone(&wakes));
+                let mut other = pin!(settled(&stays.0, || look(&stays.0).transpose()));
+                let polled = other.as_mut().poll(&mut Context::from_waker(&waker));
+                assert!(polled.is_pending());
+                let mut end = pin!(settled(&ends.0, || look(&ends.0).transpose()));
+                let polled = poll_fn(|cx| Poll::Ready(end.as_mut().poll(cx))).await;
+                assert!(polled.is_pending());
+
+                // Once this has heard of the end, so has everybody who listens for the signal.
+                let mut children = signal(SignalKind::child()).unwrap();
+                drop(ends.1);
+                assert!(end.await.unwrap().success());
+                children.recv().await.unwrap();
+                assert_eq!(wakes.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+                drop(stays.1);
+                assert!(other.await.unwrap().success());
+            });
+        });
     }
 }
