@@ -63,9 +63,10 @@ pub enum CertSigner<'a> {
     /// salt as long as the digest ([`PssParams::for_hash`]) under
     /// `id-RSASSA-PSS` with those `RSASSA-PSS-params` written into the
     /// signature `AlgorithmIdentifier`, and [`public_key`](Self::public_key)
-    /// is an [`AnyPublicKey::RsaPss`] pinned to exactly that parameter set,
-    /// so a self-signed CA built from it carries an `id-RSASSA-PSS` SPKI
-    /// that refuses PKCS#1 v1.5.
+    /// is an [`AnyPublicKey::RsaPss`] with the same parameters. In the
+    /// public key the salt length is a minimum ([`PssRestriction::permits_params`]).
+    /// The digest, MGF1 digest and trailer field must match exactly. A
+    /// self-signed CA built from it refuses PKCS#1 v1.5.
     ///
     /// [`PssParams::for_hash`]: straumr_crypto::keys::PssParams::for_hash
     RsaPss(&'a RsaPrivateKey, HashId),

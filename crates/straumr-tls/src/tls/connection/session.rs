@@ -62,10 +62,10 @@ impl Session {
     /// The engine is out of the session meanwhile. The caller's verifier, key log and
     /// source of randomness run in here, and if one of them panics, the engine is dropped
     /// and not left half way for whoever catches that. Nothing remains to be asked then.
-    pub(super) fn advance(
+    pub(super) fn advance<T>(
         &mut self,
-        step: impl FnOnce(Box<dyn SessionEngine>) -> (Box<dyn SessionEngine>, Result<(), Error>),
-    ) -> Result<(), Error> {
+        step: impl FnOnce(Box<dyn SessionEngine>) -> (Box<dyn SessionEngine>, Result<T, Error>),
+    ) -> Result<T, Error> {
         let engine = self.engine.take().ok_or(Error::InappropriateState)?;
         let (engine, done) = step(engine);
         if done.is_ok() {
@@ -74,6 +74,22 @@ impl Session {
             self.end(engine);
         }
         done
+    }
+
+    /// Run the device callbacks and apply the signature with the engine out of the
+    /// session. A panic in the caller's code cannot leave a half-run operation to
+    /// resume. On an ordinary error the peer gets one alert before the engine goes.
+    pub(super) fn signing<T>(
+        &mut self,
+        step: impl FnOnce(&mut dyn SessionEngine) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        self.advance(|mut engine| {
+            let result = step(engine.as_mut());
+            if result.is_err() {
+                engine.abort(AlertDescription::InternalError);
+            }
+            (engine, result)
+        })
     }
 
     /// Ends the session with a fatal alert. Nothing happens if it has ended.

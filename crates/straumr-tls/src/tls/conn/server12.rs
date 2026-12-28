@@ -370,10 +370,6 @@ fn on_client_hello<R: RngCore + CryptoRng>(
     // understand), so it is clamped rather than rejected; only a value
     // below 64 is `illegal_parameter`.
     let limit = fields.record_limit()?;
-    if limit.is_some() {
-        cx.records.peer_record_size_limit = limit;
-        cx.records.inbound_record_size_limit = common.record_size_limit;
-    }
 
     let wants = Wanted12 {
         formats,
@@ -461,13 +457,19 @@ fn on_client_hello<R: RngCore + CryptoRng>(
     };
     cx.observed.suite = Some(suite.id);
     cx.observed.group = Some(group);
-    cx.observed.alpn.clone_from(&alpn);
 
     // Emit the server flight: SH, Certificate, SKE, [CertificateRequest],
     // ServerHelloDone. Per RFC 5246 §7.3, CertificateRequest comes
     // AFTER ServerKeyExchange and BEFORE ServerHelloDone.
     let server_hello = config.server_hello(&hello, &wants, alpn.as_deref());
     send(cx.records, &mut transcript, &server_hello);
+    cx.records.check_write_error()?;
+    cx.observed.alpn = alpn;
+    // Only the queued ServerHello can acknowledge the client's offer.
+    if limit.is_some() {
+        cx.records.peer_record_size_limit = limit;
+        cx.records.inbound_record_size_limit = common.record_size_limit;
+    }
     let chain = config.identity.chain();
     let certificate = CertificateList::encode(chain, CertificateFormat::Tls12, |_| Vec::new());
     send(cx.records, &mut transcript, &certificate);

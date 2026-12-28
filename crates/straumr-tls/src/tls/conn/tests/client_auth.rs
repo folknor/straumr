@@ -523,6 +523,7 @@ fn server_rejects_client_cert_verify_scheme_it_did_not_offer() {
     let mut server_roots = RootCertStore::new();
     server_roots.add_der(client_cert_der.clone()).unwrap();
     let server_config = server_config.configure(|opts| {
+        opts.verification_time = Some(fixture_time());
         opts.client_auth = Some(crate::tls::ClientAuth::new(server_roots, true).unwrap());
     });
     let mut roots = RootCertStore::new();
@@ -553,6 +554,9 @@ fn server_rejects_client_cert_verify_scheme_it_did_not_offer() {
         client.pending_signature().is_some(),
         "client must be suspended for its CertificateVerify"
     );
+    assert!(client.client_handshake_traffic_secret().is_some());
+    assert!(client.server_handshake_traffic_secret().is_none());
+    assert!(!client.holds_key_schedule());
     let certificate = client.unsent_certificate_for_test().unwrap();
     server.handle_handshake_for_test(certificate).unwrap();
 
@@ -619,6 +623,7 @@ fn server_rejects_client_cert_verify_under_the_wrong_rsa_pss_family() {
         let mut server_roots = RootCertStore::new();
         server_roots.add_der(client_cert_der.clone()).unwrap();
         let server_config = server_config.configure(|opts| {
+            opts.verification_time = Some(fixture_time());
             opts.client_auth = Some(crate::tls::ClientAuth::new(server_roots, true).unwrap());
         });
         let mut roots = RootCertStore::new();

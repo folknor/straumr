@@ -246,6 +246,8 @@ impl ServerPlan {
         let mut suites = wanted.suites();
         suites.retain(|s| s.sig_kind.is_none_or(|needed| Some(needed) == kind));
         let versions = wanted.negotiable(&suites)?;
+        // The groups can rule out TLS 1.2 even when the key and suites allow it.
+        suites.retain(|s| versions.each().contains(&s.version()));
         Ok(Self {
             versions,
             groups: if versions == Versions::Tls12 {

@@ -855,6 +855,26 @@ fn a_blocking_handshake_ends_with_the_error_of_its_transport() {
     }
 }
 
+/// A constructor can run inside a read. Its failure ends the handshake outright,
+/// so the listener has no lost write of an open stream to wait past.
+#[test]
+fn a_loss_listener_does_not_change_a_handshake_timeout() {
+    for flush in [false, true] {
+        let (client, server) = ends(TLS13, Arc::new(Silent));
+        let mut pipe = Pipe::new(server);
+        if flush {
+            pipe.flushes.push_back(ErrorKind::TimedOut);
+        } else {
+            (pipe.room, pipe.full) = (0, ErrorKind::TimedOut);
+        }
+        let (result, lost) = straumr_time::read_until_loss(|| TlsStream::new(pipe, client));
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        assert!(transport_error(&error).is_none());
+        assert!(lost.is_none());
+    }
+}
+
 /// An end whose handshake has come as far as its signer.
 fn parked<S: Read + Write>(pipe: S, conn: Connection) -> TlsStream<S> {
     let mut stream = TlsStream::start(pipe, conn);
@@ -1345,6 +1365,38 @@ fn a_failed_read_is_repeated_and_leaves_the_output_alone() {
     assert_eq!(kind(stream.read(&mut [0])), ErrorKind::ConnectionReset);
 }
 
+/// Model the record limit at close without sending a full key's worth of records.
+/// The session has ended, so no read can ask it to process another record.
+#[test]
+fn a_goodbye_that_cannot_be_sealed_ends_input_too() {
+    for ended in [false, true] {
+        let mut s = open(TLS12);
+        s.get_mut().say(b"ab");
+        if ended {
+            say_goodbye(&mut s);
+        }
+        assert_eq!(s.read(&mut [0]).unwrap(), 1);
+        let reads = s.get_ref().reads;
+        s.ask_goodbye();
+        s.conn.forget();
+        let limit = Error::Limit(TlsLimit::WriteKeyRecords);
+        let error = s.end_output(Failure::Own(limit.clone()));
+        assert_eq!(Error::of(&error), Some(&limit));
+        let mut byte = [0];
+        assert_eq!(s.read_past_output(&mut byte).unwrap(), 1);
+        assert_eq!(byte, [b'b']);
+        for _ in 0..2 {
+            let read = s.read_past_output(&mut byte);
+            if ended {
+                assert_eq!(read.unwrap(), 0);
+            } else {
+                assert_eq!(Error::of(&read.unwrap_err()), Some(&limit));
+            }
+        }
+        assert_eq!(s.get_ref().reads, reads);
+    }
+}
+
 /// Unless an earlier write is lost with it.
 #[test]
 fn a_goodbye_that_fails_does_not_end_the_reads() {
@@ -1586,6 +1638,25 @@ fn a_stream_that_ended_well_can_still_export() {
         assert_eq!(kind(s.close()), ErrorKind::BrokenPipe);
         assert!(!remembers(&s));
         assert_eq!(s.read(&mut [0]).unwrap(), 0);
+    }
+}
+
+/// A driver can hand off the session before its first read, or partway through a record.
+#[test]
+fn into_parts_returns_all_unread_plaintext_once() {
+    for version in [TLS12, TLS13] {
+        for taken in 0..=3 {
+            let mut s = open(version);
+            s.get_mut().say(b"abc");
+            let wire = core::mem::take(&mut s.get_mut().inbox);
+            s.feed(&wire).unwrap();
+            let mut prefix = [0; 3];
+            s.read_exact(&mut prefix[..taken]).unwrap();
+            assert_eq!(&prefix[..taken], &b"abc"[..taken]);
+            let (_, mut conn, rest) = s.into_parts().unwrap();
+            assert_eq!(rest, &b"abc"[taken..]);
+            assert!(conn.recv().is_empty());
+        }
     }
 }
 

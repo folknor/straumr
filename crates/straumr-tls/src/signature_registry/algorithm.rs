@@ -244,6 +244,19 @@ impl AlgorithmId {
 }
 
 impl Operation {
+    /// Whether a handshake in either supported version can name this operation.
+    pub(super) fn in_handshake(self) -> bool {
+        use crate::tls::ProtocolVersion::{TLSv1_2, TLSv1_3};
+        // TLS 1.2 names the hash alone for every ECDSA curve.
+        let old = if let Self::Ecdsa(_, hash) = self {
+            AlgorithmId::of(Kind::EcdsaAnyCurve(hash))
+        } else {
+            self.id()
+        };
+        let usage = super::Use::Handshake;
+        old.tls_scheme(TLSv1_2, usage).is_some() || self.id().tls_scheme(TLSv1_3, usage).is_some()
+    }
+
     /// Its public name.
     pub(crate) const fn id(self) -> AlgorithmId {
         AlgorithmId::of(Kind::One(self))

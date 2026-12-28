@@ -92,10 +92,10 @@ described! {
         Repeated(message: HandshakeMessage) = "{message} came a second time",
         /// No such message may come once the handshake is over for the peer.
         AfterFinished(got: HandshakeMessage) = "{got} came behind the Finished of the peer",
-        /// The connection had ended.
-        /// The server waits for its own signature, without which it has not finished its flight.
+        /// The client began a handshake message while the server was waiting for its own
+        /// signature. The message type alone is enough to refuse it.
         BeforeServerFinished(got: HandshakeMessage) =
-            "{got} came before the server had sent its Finished",
+            "{got} began before the server had sent its Finished",
 
         /// The second hello may differ from the first in little, and this is not among it. For a
         /// list of extensions, one was added, dropped or moved.
@@ -539,6 +539,11 @@ mod tests {
                 P::KeyShare(M::ClientKeyExchange, K::Point).into(),
                 47,
                 "the key share of the ClientKeyExchange is not a valid point of its curve",
+            ),
+            (
+                P::BeforeServerFinished(M::of(20)).into(),
+                10,
+                "the Finished began before the server had sent its Finished",
             ),
             (
                 P::AfterFinished(M::of(99)).into(),

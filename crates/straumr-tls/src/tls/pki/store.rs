@@ -12,10 +12,9 @@ use straumr_crypto::keys::AnyPublicKey;
 
 /// A trust anchor: a root certificate's subject name (raw DER), its public
 /// key, and any `nameConstraints` the root declared. The name + key are the
-/// minimum needed to terminate a chain. We store the raw DER of the subject
-/// `Name` so chain-building uses RFC 5280 §7.1 byte-exact equality, immune
-/// to encoding differences (PrintableString vs UTF8String, extra attributes,
-/// multi-valued RDNs). The anchor's `nameConstraints` (parsed once, at
+/// minimum needed to terminate a chain. Chain building compares the subject
+/// and issuer names byte for byte. The same text encoded as PrintableString
+/// and UTF8String therefore gives different names. The anchor's `nameConstraints` (parsed once, at
 /// [`RootCertStore::add_der`] time) are seeded into the RFC 5280 §6.1.4
 /// constraint state so a deliberately constrained root (e.g. a corporate
 /// root limited to `.corp.example`) governs every certificate in the
@@ -97,7 +96,9 @@ impl TrustAnchor {
 }
 
 /// A set of trusted root certificates against which peer chains are verified.
-/// Adding the same certificate again succeeds and leaves the set unchanged.
+/// Adding the same certificate again succeeds and keeps one entry. Adding a
+/// bundled root explicitly also grants trust without the bundle's extra name
+/// constraints. The certificate's own constraints still apply.
 ///
 /// Roots that declare a `nameConstraints` extension keep it: the constraints
 /// are enforced over every chain that anchors at that root (RFC 5280 §6.1.4),

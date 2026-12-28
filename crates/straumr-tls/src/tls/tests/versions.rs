@@ -29,6 +29,8 @@ fn hybrid_only_groups_exclude_tls12_before_building_engines() {
         .build()
         .unwrap();
     assert_eq!(client_cfg.offer().versions, [TLSv1_3]);
+    assert_eq!(server_cfg.versions(), &[TLSv1_3]);
+    assert!(server_cfg.cipher_suites().all(|s| s.version() == TLSv1_3));
     assert!(matches!(
         server_cfg.engines.engine,
         translate::ServerEngine::Tls13(_)

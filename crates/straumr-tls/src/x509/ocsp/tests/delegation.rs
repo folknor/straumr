@@ -8,6 +8,29 @@ fn responder() -> EcdsaPrivateKey {
 }
 
 #[test]
+fn replacing_delegated_responder_omits_the_previous_certificate() {
+    let (issuer, leaf, _) = issuer_and_leaf();
+    let key = rsa_test_key_b();
+    let signer = CertSigner::Rsa(&key);
+    let builder =
+        OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None).unwrap();
+    let selected = leaf.to_der().to_vec();
+    let prepared = builder
+        .clone()
+        .delegated_responder_cert(issuer.to_der().to_vec())
+        .delegated_responder_cert(selected.clone())
+        .prepare(signer.algorithm())
+        .unwrap();
+    let signature = signer.sign(prepared.tbs()).unwrap();
+    let replaced = prepared.finish(&signature).unwrap();
+    let direct = builder
+        .delegated_responder_cert(selected)
+        .sign(&signer)
+        .unwrap();
+    assert_eq!(replaced.to_der(), direct.to_der());
+}
+
+#[test]
 fn delegated_responder_cert_extraction() {
     let (issuer, leaf, issuer_key) = issuer_and_leaf();
     let issuer_signer = CertSigner::Rsa(&issuer_key);
@@ -40,19 +63,20 @@ fn delegated_responder_cert_extraction() {
     .expect("issue responder");
 
     // Keep the responder ID but supply only an unreadable certificate.
-    let mut builder =
+    let signer = CertSigner::Ecdsa(&responder_key);
+    let mut prepared =
         OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
             .unwrap()
-            .delegated_responder_cert(responder_cert.to_der().to_vec());
-    builder.certs.clear();
+            .delegated_responder_cert(responder_cert.to_der().to_vec())
+            .prepare(signer.algorithm())
+            .unwrap();
     let bad = vec![0x30, 0];
     // A SEQUENCE is all that `from_der` asks for: the subject is what fails.
     let unreadable = Certificate::from_der(bad.clone()).unwrap();
     let expected = unreadable.subject_der().unwrap_err();
-    let resp = builder
-        .embed(bad)
-        .sign(&CertSigner::Ecdsa(&responder_key))
-        .unwrap();
+    prepared.certs = vec![bad];
+    let signature = signer.sign(prepared.tbs()).unwrap();
+    let resp = prepared.finish(&signature).unwrap();
     assert_eq!(resp.delegated_responder_cert().err(), Some(expected));
 
     let resp = OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)

@@ -62,9 +62,10 @@ make a `tls::ServerIdentity` of it first. For tests,
 (`ConfigError::NoTrust`). A `certificate_verifier` can only add restrictions.
 
 - `RootCertStore::mozilla()` loads the bundled Mozilla roots.
-- `RootCertStore::native()?` loads the installed Unix root bundle (or
+- With `native-roots` or `system-trust`, `RootCertStore::native()?` loads the installed Unix root bundle (or
   `SSL_CERT_FILE` / `SSL_CERT_DIR`).
-- `RootCertStore::configured()?` takes the union of enabled sources. It fails if
+- `RootCertStore::configured()?` combines `webpki-roots` and `native-roots`
+  as enabled. Selecting `system-trust` alone adds no roots to this store. It fails if
   none yields a usable root, and also if installed roots are asked for and cannot
   be read, even with the Mozilla roots enabled.
 - `RootCertStore::new()` starts empty; use `add_pem` / `add_der` for private
@@ -181,8 +182,10 @@ says more about that.
 
 ## Using with `ureq`
 
-Enable the `ureq` feature (which turns off `ureq`'s default features; enable
-`json`, `gzip`, etc. on your own `ureq` dependency). `TlsConnector::agent`
+Enable `ureq` alongside the default features for this example. Straumr requests
+`ureq` with `socks-proxy` and without defaults. Cargo combines that request with
+your own, so set `default-features = false` on your direct `ureq` dependency
+too and select any extras such as `json` or `gzip`. `TlsConnector::agent`
 builds a complete agent:
 
 ```rust

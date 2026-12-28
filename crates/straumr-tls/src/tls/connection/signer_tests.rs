@@ -35,6 +35,10 @@ enum Does {
     Refuses(Error),
     Waits,
     FailsLater(Error),
+    PanicsOnStart,
+    WaitsThenPanics,
+    PanicsOnResume,
+    PanicsOnReadiness,
 }
 
 struct Device {
@@ -54,6 +58,7 @@ impl HandshakeSigner for Device {
     ) -> Result<Box<dyn SignOp>, Error> {
         self.asked.fetch_add(1, Ordering::Relaxed);
         match &self.does {
+            Does::PanicsOnStart => panic!("start"),
             Does::Refuses(error) => Err(error.clone()),
             does => Ok(Box::new(Op(does.clone()))),
         }
@@ -64,10 +69,20 @@ struct Op(Does);
 impl SignOp for Op {
     fn resume(&mut self) -> Result<SignProgress, Error> {
         match &self.0 {
+            Does::WaitsThenPanics => {
+                self.0 = Does::PanicsOnResume;
+                Ok(SignProgress::Pending)
+            }
+            Does::PanicsOnResume => panic!("resume"),
             Does::Signs(bytes) => Ok(SignProgress::Done(bytes.clone())),
             Does::FailsLater(error) => Err(error.clone()),
             _ => Ok(SignProgress::Pending),
         }
+    }
+
+    fn readiness(&self) -> Option<crate::tls::Readiness> {
+        assert!(!matches!(self.0, Does::PanicsOnReadiness), "readiness");
+        None
     }
 }
 
@@ -375,6 +390,30 @@ fn a_client_that_waits_for_a_signature_has_no_key_schedule() {
     assert!(client.signature_request().is_none() && holds(&client));
     client.feed(last).unwrap();
     assert!(client.signature_request().is_some() && !holds(&client));
+}
+
+#[test]
+fn a_panicking_signer_cannot_be_resumed_or_restarted() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    for at_server in [true, false] {
+        for does in [
+            Does::PanicsOnStart,
+            Does::WaitsThenPanics,
+            Does::PanicsOnReadiness,
+        ] {
+            let waits = matches!(does, Does::WaitsThenPanics);
+            let (identity, asked) = device(does);
+            let (mut conn, _) = suspended(identity, at_server);
+            if waits {
+                assert!(matches!(conn.drive(), Ok(Step::WantSigner(None))));
+            }
+            let result = catch_unwind(AssertUnwindSafe(|| conn.drive()));
+            assert!(result.is_err());
+            assert!(conn.active_sign.is_none() && conn.signature_request().is_none());
+            assert!(matches!(conn.drive(), Err(Error::InappropriateState)));
+            assert_eq!(asked.load(Ordering::Relaxed), 1);
+        }
+    }
 }
 
 /// An operation, or a key log, whose destructor panics.

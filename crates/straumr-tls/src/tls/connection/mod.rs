@@ -341,20 +341,8 @@ impl Connection {
                 Err(Error::InappropriateState)
             };
         }
-        // Decided by what this connection has and not by an error, which a signer could
-        // return as well.
-        if self.signer.is_none() && self.signature_request().is_some() {
-            return Err(Error::ManualSignatureRequired);
-        }
-        match self.drive_signer() {
-            Ok(Some(step)) => return Ok(step),
-            Ok(None) => {}
-            // A signature that could not be started, produced or applied
-            // leaves no flight to resume.
-            Err(e) => {
-                self.abort(AlertDescription::InternalError);
-                return Err(e);
-            }
+        if let Some(step) = self.drive_signer()? {
+            return Ok(step);
         }
         // The engine marks the handshake complete when it builds its final
         // flight. Give the caller a chance to send that flight first.
@@ -383,47 +371,42 @@ impl Connection {
         drop(op);
     }
 
-    /// The signature for the flight that waits for it. Without one the handshake is over,
-    /// and the peer hears of a fault here but not what it was.
-    fn apply_signature(&mut self, signature: &[u8]) -> Result<(), Error> {
-        self.session.advance(|mut engine| {
-            let applied = engine.provide_signature(signature);
-            let result = applied.inspect_err(|_| engine.abort(AlertDescription::InternalError));
-            (engine, result)
-        })
-    }
-
-    /// Brokers the identity signature the engine is parked on, if any:
-    /// `Some(step)` while the signer is still working.
     fn drive_signer(&mut self) -> Result<Option<Step>, Error> {
-        // If the engine has parked awaiting the identity signature, broker it
-        // through the installed HandshakeSigner rather than asking the caller.
-        if self.active_sign.is_none()
-            && let Some(req) = self.signature_request()
-        {
-            let op = {
-                let signer = self.signer.as_ref().ok_or(Error::InappropriateState)?;
-                signer
-                    .start_sign(req.scheme, &req.message, &self.signer_entropy)
-                    .map_err(super::SignerFailure::of)?
+        let mut op = self.active_sign.take();
+        let start = if op.is_none() {
+            let Some(request) = self.signature_request() else {
+                return Ok(None);
             };
-            self.active_sign = Some(op);
-        }
-        if let Some(op) = self.active_sign.as_mut() {
-            match op.resume().map_err(super::SignerFailure::of)? {
+            // Only the absence of a signer means manual signing. A device
+            // returning this same error has failed.
+            let signer = self.signer.as_ref().ok_or(Error::ManualSignatureRequired)?;
+            Some((signer, request))
+        } else {
+            None
+        };
+        let pending = self.session.signing(|engine| {
+            if let Some((signer, request)) = start {
+                op = Some(
+                    signer
+                        .start_sign(request.scheme, &request.message, &self.signer_entropy)
+                        .map_err(super::SignerFailure::of)?,
+                );
+            }
+            let device = op.as_mut().ok_or(Error::InappropriateState)?;
+            match device.resume().map_err(super::SignerFailure::of)? {
                 super::signer::SignProgress::Pending => {
-                    return Ok(Some(Step::WantSigner(op.readiness())));
+                    Ok(Some(Step::WantSigner(device.readiness())))
                 }
                 super::signer::SignProgress::Done(sig) => {
-                    let op = self.active_sign.take();
-                    self.apply_signature(&sig)?;
-                    drop(op);
-                    // That drove the engine, so the
-                    // CertificateVerify + Finished records are now pending.
+                    engine.provide_signature(&sig)?;
+                    Ok(None)
                 }
             }
+        })?;
+        if pending.is_some() {
+            self.active_sign = op;
         }
-        Ok(None)
+        Ok(pending)
     }
 
     /// Returns the [`SignatureRequest`] while the handshake is suspended for
@@ -463,7 +446,9 @@ impl Connection {
         // A brokered signing operation for this flight has nothing left to
         // deliver.
         let op = self.active_sign.take();
-        let r = self.apply_signature(&signature);
+        let r = self
+            .session
+            .signing(|engine| engine.provide_signature(&signature));
         drop(op);
         r
     }

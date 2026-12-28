@@ -159,7 +159,7 @@ impl Engine<Client13> {
     }
 
     pub(crate) fn client_handshake_traffic_secret(&self) -> Option<&TrafficSecret> {
-        self.state()?.keyed().map(|keyed| &*keyed.client)
+        self.state()?.client_handshake_secret()
     }
 
     /// The body of the `CertificateRequest`, if there was one.

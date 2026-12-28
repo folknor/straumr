@@ -494,6 +494,8 @@ fn client_rejects_trailing_bytes_after_ee_extensions() {
 /// mismatched CertificateVerify scheme.
 #[test]
 fn chain_verification_without_a_clock_fails_closed() {
+    use straumr_test_support::{HandClock, VALID_FROM};
+
     let key = crate::test_util::rsa_test_key_a();
     let validity = validity();
     let der = crate::x509::Certificate::rsa_server_cert(
@@ -512,9 +514,11 @@ fn chain_verification_without_a_clock_fails_closed() {
     let verify_body = |time: Option<crate::x509::Time>, clock: bool, body: &[u8]| {
         let mut config = ClientConfig::trusting(roots());
         config.options().verification_time = time;
-        if !clock {
-            config.options().clock = straumr_test_support::HandClock::undated();
-        }
+        config.options().clock = if clock {
+            HandClock::dated(core::time::Duration::from_secs(VALID_FROM + 1))
+        } else {
+            HandClock::undated()
+        };
         let mut rng = crate::test_util::drbg(b"no-clock-13", b"nonce");
         let mut client = ClientConnection::new(config, loopback(), &mut rng).unwrap();
         let certificates = Box::new(ServerCertificates {
@@ -1520,6 +1524,16 @@ fn client_rejects_oversized_hrr_cookie() {
     client2
         .receive_hello(&raw_ok)
         .expect("a normal-sized cookie is processable");
+    let reply = client2.write_tls();
+    let record = read_record(&reply).unwrap().unwrap();
+    assert_eq!(record.content_type, ContentType::Handshake);
+    let (kind, body) = read_handshake(record.fragment).unwrap();
+    assert_eq!(kind, hs_type::CLIENT_HELLO);
+    let second = ClientHello::decode(body).unwrap();
+    assert_eq!(
+        ext::find(&second.extensions, ExtensionType::COOKIE).unwrap(),
+        &[0, 4, 0xde, 0xad, 0xbe, 0xef]
+    );
 }
 
 /// Some servers send tickets to a client that asked for none (wolfSSL

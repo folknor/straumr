@@ -17,7 +17,7 @@ use ureq::{
     unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver},
     unversioned::transport::{
         Buffers, ConnectProxyConnector, ConnectionDetails, Connector, LazyBuffers, NextTimeout,
-        SocksConnector, TcpConnector, Transport, TransportAdapter,
+        SocksConnector, TcpConnector, Transport,
         time::{Duration, Instant},
     },
 };
@@ -154,7 +154,8 @@ impl TlsConnector {
 
     /// Calls `observer` after every handshake that this connector and its later
     /// clones complete, for example to see which key-exchange group a server
-    /// chose. It runs on the thread of the request, which waits for it.
+    /// chose. It runs on the thread of the request, which waits for it. Its time
+    /// counts towards the connection deadline, checked when it returns.
     ///
     /// ureq does not tell which connection a response came over. A request over a
     /// pooled connection makes no call, and one with redirects can make several. If
@@ -255,26 +256,15 @@ impl<T: Transport> Connector<T> for TlsConnector {
         // The host is the caller's to add to an error.
         let conn = Connection::client(&cfg).map_err(tls::Error::into_io);
         let conn = conn.map_err(Failure::Stream)?;
-        let mut adapter = Wire(TransportAdapter::new(
-            t.boxed(),
-            std::sync::Arc::<
-                dyn core::ops::Fn() -> ureq::unversioned::transport::time::Instant
-                    + core::marker::Send
-                    + core::marker::Sync,
-            >::clone(&d.current_time),
-        ));
-        let mut timeout = d.timeout;
-        if let (Duration::Exact(limit), Instant::Exact(start), Instant::Exact(now)) =
-            (timeout.after, d.now, (d.current_time)())
-        {
-            let left = limit.saturating_sub(now.saturating_duration_since(start));
-            if left.is_zero() {
-                return Err(Error::Timeout(timeout.reason));
-            }
-            timeout.after = Duration::Exact(left);
-        }
-        adapter.0.set_timeout(timeout);
-        let stream = TlsStream::new(adapter, conn).map_err(reported)?;
+        let wire = Wire {
+            transport: t.boxed(),
+            clock: Arc::clone(&d.current_time),
+            started: d.now,
+            timeout: d.timeout,
+            write_failed: false,
+        };
+        wire.remaining()?;
+        let mut stream = TlsStream::new(wire, conn).map_err(reported)?;
         if let Some(observer) = &self.observer
             && let Some(handshake) = stream.connection().handshake_info()
         {
@@ -284,6 +274,9 @@ impl<T: Transport> Connector<T> for TlsConnector {
                 handshake,
             });
         }
+        // Finishing the handshake and reporting it may have taken the last
+        // of the connect budget after the final transport operation.
+        stream.get_mut().remaining()?;
         Ok(Some(Box::new(Secure {
             // unranked: as above.
             stream: Lock::new(stream),
@@ -293,7 +286,41 @@ impl<T: Transport> Connector<T> for TlsConnector {
 }
 /// ureq's transport as TLS needs it. ureq gives its timeouts the kind `Other`,
 /// and what TLS may ask for again goes by the kind.
-struct Wire(TransportAdapter);
+struct Wire {
+    transport: Box<dyn Transport>,
+    clock: Arc<dyn Fn() -> Instant + Send + Sync>,
+    started: Instant,
+    timeout: NextTimeout,
+    write_failed: bool,
+}
+
+impl Wire {
+    // During setup the start is the one supplied by ureq. Its public
+    // TransportAdapter::set_timeout would start the clock over.
+    fn remaining(&self) -> Result<NextTimeout, Error> {
+        let mut timeout = self.timeout;
+        if let Duration::Exact(limit) = timeout.after {
+            let now = (self.clock)();
+            let elapsed = match (self.started, now) {
+                (Instant::Exact(start), Instant::Exact(end)) => {
+                    end.saturating_duration_since(start)
+                }
+                _ if now > self.started => limit,
+                _ => core::time::Duration::ZERO,
+            };
+            if elapsed >= limit {
+                return Err(Error::Timeout(timeout.reason));
+            }
+            timeout.after = Duration::Exact(limit - elapsed);
+        }
+        Ok(timeout)
+    }
+
+    fn set_timeout(&mut self, timeout: NextTimeout) {
+        self.started = (self.clock)();
+        self.timeout = timeout;
+    }
+}
 
 /// The limit that ureq's `error` says has run out.
 fn timeout(error: &io::Error) -> Option<Timeout> {
@@ -307,27 +334,47 @@ impl Read for Wire {
     /// ureq goes on after some of its timeouts: it sends the body if no `100
     /// Continue` has come in time.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.read(buf).map_err(|error| match timeout(&error) {
-            Some(reason) => io::Error::new(io::ErrorKind::TimedOut, Error::Timeout(reason)),
-            None => error,
-        })
+        self.remaining()
+            .and_then(|timeout| self.transport.maybe_await_input(timeout))
+            .map_err(Error::into_io)
+            .map_err(|error| match timeout(&error) {
+                Some(reason) => io::Error::new(io::ErrorKind::TimedOut, Error::Timeout(reason)),
+                None => error,
+            })?;
+        let buffers = self.transport.buffers();
+        let input = buffers.input();
+        let n = input.len().min(buf.len());
+        buf[..n].copy_from_slice(&input[..n]);
+        buffers.input_consume(n);
+        Ok(n)
     }
 }
 impl Write for Wire {
     /// A transport of ureq is given a block whole and cannot say how much of
     /// it is gone, so no failure of its can be made up for by a second try.
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.write(buf).map_err(|error| {
-            let kind = straumr_time::lasting(error.kind());
-            if kind == error.kind() {
-                error
-            } else {
-                io::Error::new(kind, Error::Io(error))
-            }
-        })
+        if self.write_failed {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        let output = self.transport.buffers().output();
+        let n = output.len().min(buf.len());
+        output[..n].copy_from_slice(&buf[..n]);
+        self.remaining()
+            .and_then(|timeout| self.transport.transmit_output(n, timeout))
+            .map_err(|error| {
+                self.write_failed = true;
+                let error = error.into_io();
+                let kind = straumr_time::lasting(error.kind());
+                if kind == error.kind() {
+                    error
+                } else {
+                    io::Error::new(kind, Error::Io(error))
+                }
+            })?;
+        Ok(n)
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
+        Ok(())
     }
 }
 
@@ -364,7 +411,7 @@ impl Transport for Secure {
     }
     fn transmit_output(&mut self, n: usize, timeout: NextTimeout) -> Result<(), Error> {
         let s = self.stream.get_mut();
-        s.get_mut().0.set_timeout(timeout);
+        s.get_mut().set_timeout(timeout);
         s.write_all(
             self.buffers
                 .output()
@@ -378,7 +425,7 @@ impl Transport for Secure {
     }
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
         let s = self.stream.get_mut();
-        s.get_mut().0.set_timeout(timeout);
+        s.get_mut().set_timeout(timeout);
         let n = s.read(self.buffers.input_append_buf()).map_err(reported)?;
         self.buffers.input_appended(n);
         Ok(n > 0)
@@ -390,7 +437,7 @@ impl Transport for Secure {
         if !self.buffers.input().is_empty() || !s.reusable_client() {
             return false;
         }
-        let wire = s.get_mut().0.get_mut();
+        let wire = &mut s.get_mut().transport;
         wire.buffers().input().is_empty() && wire.is_open()
     }
     fn is_tls(&self) -> bool {

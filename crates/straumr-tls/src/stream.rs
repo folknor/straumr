@@ -244,16 +244,6 @@ impl<S> TlsStream<S> {
         }
     }
 
-    // Both ways and output alone. Input alone fails in `not_heard`. Each returns the first
-    // failure of its direction, which every later operation repeats.
-
-    /// TLS itself failed: a step that stopped half way leaves nothing sound to
-    /// resume, in either direction.
-    fn fail(&mut self, error: Error) -> io::Error {
-        let failure = Failure::Own(error);
-        self.end_output(failure.clone());
-        self.end_input(failure)
-    }
     /// Part of a record may be gone, so no other can follow.
     fn fail_output(&mut self, error: io::Error) -> io::Error {
         let error = self.end_output(Failure::output(error));
@@ -407,6 +397,8 @@ impl<S> TlsStream<S> {
             return Err(Error::OutputQueued.into_io());
         }
         self.plain.drain(..self.offset);
+        // A handshake can take in application data before the first stream read.
+        self.conn.recv_into(&mut self.plain);
         Ok((self.io, self.conn, self.plain))
     }
     /// Whether the transport has still to take or flush something: the rest of
@@ -483,8 +475,7 @@ impl<S> TlsStream<S> {
             return Ok(false);
         }
         if let Err(error) = self.conn.close() {
-            self.end_output(Failure::Own(error));
-            self.output.check()?;
+            return Err(self.end_output(Failure::Own(error)));
         }
         self.goodbye = Goodbye::Said;
         self.forget_if_over();

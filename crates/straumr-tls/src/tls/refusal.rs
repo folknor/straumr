@@ -275,7 +275,7 @@ pub struct VerifierUnavailable(Why);
 enum Why {
     Failed(Arc<dyn core::error::Error + Send + Sync>),
     /// A refusal that chose `internal_error`.
-    Answered(CertificateError),
+    Answered(Arc<CertificateError>),
 }
 
 impl VerifierUnavailable {
@@ -285,8 +285,9 @@ impl VerifierUnavailable {
     }
 
     pub(crate) fn answered(refusal: CertificateError) -> Self {
-        // It is the outcome of no judgement.
-        Self(Why::Answered(refusal.of_judgement(None)))
+        // A verifier may reuse a refusal across handshakes. Give each failure
+        // its own identity even when the refusal shares its detail.
+        Self(Why::Answered(Arc::new(refusal.of_judgement(None))))
     }
 
     /// What the verifier said, if it did not name a cause but refused with the
@@ -304,7 +305,7 @@ impl PartialEq for VerifierUnavailable {
     fn eq(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
             (Why::Failed(one), Why::Failed(other)) => Arc::ptr_eq(one, other),
-            (Why::Answered(one), Why::Answered(other)) => Arc::ptr_eq(&one.detail, &other.detail),
+            (Why::Answered(one), Why::Answered(other)) => Arc::ptr_eq(one, other),
             _ => false,
         }
     }
@@ -407,7 +408,9 @@ mod tests {
         let one = fail();
         assert_eq!(one, one.clone());
         assert_ne!(one, fail());
-        let answer = || VerifierUnavailable::answered(CertificateReason::Purpose.into());
+        let refusal = CertificateError::new(CertificateReason::Purpose)
+            .with_alert(AlertDescription::InternalError);
+        let answer = || VerifierUnavailable::answered(refusal.clone());
         let one = answer();
         assert_eq!(one, one.clone());
         assert_ne!(one, answer());

@@ -46,6 +46,26 @@ fn a_record_that_was_not_built_is_the_first_failure() {
     }
 }
 
+#[test]
+fn a_failed_fragment_stops_the_flight() {
+    let mut core = ConnectionCore::new_client(false);
+    core.emit_handshake(b"hello");
+    let prefix = core.io.outbuf.clone();
+    let mut key = crypter(&TrafficSecret::aes128([1; 32]));
+    key.fail_seals_for_test();
+    core.set_write(key);
+    core.emit_handshake(&alloc::vec![0; MAX_PLAINTEXT_FRAGMENT + 1]);
+    let first = core.check_write_error().unwrap_err();
+    // Only the first fragment attempted a seal.
+    assert_eq!(core.write_seq(), Some(1));
+    core.set_write(crypter(&TrafficSecret::aes128([2; 32])));
+    core.emit_ccs();
+    core.emit_handshake(b"later");
+    assert_eq!(core.write_seq(), Some(0));
+    assert_eq!(core.write_tls(), prefix);
+    assert_eq!(core.check_write_error(), Err(first));
+}
+
 /// Room under the key is asked for before room in the queue. TLS 1.2 has it the other
 /// way round.
 #[test]

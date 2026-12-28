@@ -114,6 +114,54 @@ fn system_judges_the_issuers_of_the_path() {
     }
 }
 
+#[test]
+fn system_counts_all_simple_chains_together() {
+    use crate::tls::PathLimit;
+    use crate::x509::limits::VERIFY_LIMITS;
+
+    let pki = Pki::new();
+    let leaf = pki
+        .leaf(&current(), oid::ID_KP_SERVER_AUTH)
+        .to_der()
+        .to_vec();
+    let sent = crate::tls::CertChain::new(vec![leaf.clone()]).unwrap();
+    let name = crate::tls::ReferenceName::parse("server.example").unwrap();
+    let now = wall();
+    let judge = |second| {
+        let path = AcceptedPath::Machine(vec![vec![leaf.clone()], second]);
+        super::super::judge(
+            &server(&peer(&sent, &name, false, &[], Some(&now))),
+            &path,
+            &IssuerPolicy::accept_p256(),
+            &crate::signature_registry::SignaturePolicy::modern(),
+        )
+    };
+    // At the boundary the issuer check still runs. One more entry or byte
+    // anywhere in the path must stop it before it tries to read the keys.
+    let unreadable = refused_at(Reason::DisallowedKey, None);
+    let mut entries = vec![vec![0]; VERIFY_LIMITS.certificates - 1];
+    assert_eq!(judge(entries.clone()), unreadable);
+    entries.push(vec![0]);
+    assert_eq!(
+        judge(entries),
+        refused_at(Reason::Limit(PathLimit::CertificateCount), None)
+    );
+
+    let mut bytes = vec![0; VERIFY_LIMITS.chain_bytes - leaf.len()];
+    let chunks = |bytes: &[u8]| {
+        bytes
+            .chunks(VERIFY_LIMITS.certificate_bytes)
+            .map(<[u8]>::to_vec)
+            .collect()
+    };
+    assert_eq!(judge(chunks(&bytes)), unreadable);
+    bytes.push(0);
+    assert_eq!(
+        judge(chunks(&bytes)),
+        refused_at(Reason::Limit(PathLimit::ChainBytes), None)
+    );
+}
+
 /// A revocation says more than the key of an issuer, wherever on the path it is.
 #[test]
 fn system_reports_a_revocation_before_an_issuer() {

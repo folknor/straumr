@@ -380,13 +380,20 @@ const _: () = assert!(ABANDONED_VERIFIER_THREADS < VERIFIER_THREADS);
 // A whole handshake flight (several messages, each up to the cap)
 // fits inside the driver's quiet budget.
 const _: () = assert!(MAX_QUIET_BYTES.max() >= 4 * MAX_HANDSHAKE_MESSAGE.max());
-// So does one with the longest Certificate message that can be configured, in the smallest records
-// that `record_size_limit` can ask for, and two more of the longest messages. The records are full
-// and have no padding: a peer that does otherwise can still meet the budget.
+// Count full, unpadded TLS 1.3 records, with a final partial record per message.
+// At the normal fragment size the largest Certificate and two other maximum-length
+// messages fit. At the smallest record_size_limit the Certificate still leaves
+// twice the general message limit in wire bytes, including any further framing.
 const _: () = {
-    let payload = MAX_CERTIFICATE_MESSAGE + 2 * MAX_HANDSHAKE_MESSAGE.max();
-    let certificate = MAX_CERTIFICATE_MESSAGE.div_ceil(MIN_RECORD_SIZE_LIMIT as usize - 1);
-    assert!(payload + certificate * (RECORD_HEADER_LEN + 1 + 16) < MAX_QUIET_BYTES.max());
+    const fn wire(bytes: usize, fragment: usize) -> usize {
+        let overhead = RECORD_HEADER_LEN + 1 + super::crypto::AEAD_TAG_LEN;
+        bytes + bytes.div_ceil(fragment) * overhead
+    }
+    let other = MAX_HANDSHAKE_MESSAGE.max();
+    let normal = wire(MAX_CERTIFICATE_MESSAGE, MAX_PLAINTEXT_FRAGMENT);
+    assert!(normal + 2 * wire(other, MAX_PLAINTEXT_FRAGMENT) < MAX_QUIET_BYTES.max());
+    let small = wire(MAX_CERTIFICATE_MESSAGE, MIN_RECORD_SIZE_LIMIT as usize - 1);
+    assert!(small + 2 * other < MAX_QUIET_BYTES.max());
 };
 const _: () = assert!(MIN_CERTIFICATE_MESSAGE < DEFAULT_CERTIFICATE_MESSAGE);
 const _: () = assert!(DEFAULT_CERTIFICATE_MESSAGE < MAX_CERTIFICATE_MESSAGE);

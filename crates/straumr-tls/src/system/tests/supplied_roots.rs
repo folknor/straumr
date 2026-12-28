@@ -129,7 +129,13 @@ fn a_supplied_root_vouches_for_the_whole_path() {
     let long = [&leaf, &bulky, &pki.middle, &pki.root];
     let too_big = Reason::Limit(crate::tls::PathLimit::CertificateBytes);
     let judged = judge_both(&long[..1], &[], &long, &any);
-    assert_eq!(judged.supplied, refused_at(too_big, None));
+    let expected = refused_at(too_big, None);
+    assert_eq!(judged.machine, expected);
+    assert_eq!(judged.supplied, expected);
+    // The same issuer as the anchor itself.
+    let judged = judge_both(&long[..1], &[], &long[..2], &any);
+    assert_eq!(judged.machine, expected);
+    assert_eq!(judged.supplied, expected);
     let more: Vec<_> = (10..19)
         .map(|serial| detour(serial, purpose(oid::ID_KP_SERVER_AUTH)))
         .collect();

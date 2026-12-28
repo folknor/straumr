@@ -118,26 +118,33 @@ impl<S> TlsStream<S> {
     /// call is given up and another one goes on. A failure is final, since a part of a record
     /// may be gone.
     pub(super) fn drain<P: Port<S>>(&mut self, port: &mut P) -> Result<(), Stop<P::Halt>> {
+        self.output.check()?;
         loop {
-            self.output.check()?;
-            self.restock();
-            if !self.wire.drained() {
-                match port.write(&mut self.io, self.wire.pending()) {
-                    Ok(0) => return Err(self.fail_output(ErrorKind::WriteZero.into()).into()),
-                    Ok(n) => {
-                        self.wire.advance(n);
-                        self.flush_owed = true;
-                    }
-                    Err(stop) => return Err(self.not_sent(stop)),
-                }
-            } else if self.flush_owed {
-                match port.flush(&mut self.io) {
-                    Ok(()) => self.flush_owed = false,
-                    Err(stop) => return Err(self.not_sent(stop)),
-                }
-            } else if !self.say_goodbye()? {
+            self.send_queued(port).map_err(|stop| self.not_sent(stop))?;
+            if !self.say_goodbye()? {
                 return Ok(());
             }
+        }
+    }
+
+    /// A constructor returns a transport failure directly. Only an open stream keeps
+    /// the failure and reports it to anyone listening for lost output.
+    fn send_queued<P: Port<S>>(&mut self, port: &mut P) -> Result<(), Stop<P::Halt>> {
+        loop {
+            self.restock();
+            if self.wire.drained() {
+                if self.flush_owed {
+                    port.flush(&mut self.io)?;
+                    self.flush_owed = false;
+                }
+                return Ok(());
+            }
+            let n = port.write(&mut self.io, self.wire.pending())?;
+            if n == 0 {
+                return Err(Stop::Failed(ErrorKind::WriteZero.into()));
+            }
+            self.wire.advance(n);
+            self.flush_owed = true;
         }
     }
 
@@ -375,13 +382,14 @@ impl<S> TlsStream<S> {
         step: &Step,
         storage: &mut Vec<u8>,
     ) -> Result<Next, Stop<P::Halt>> {
-        match self.drain(port) {
+        match self.send_queued(port) {
             Ok(()) if matches!(step, Step::Complete) => return Ok(Next::Done),
             Ok(()) if !matches!(step, Step::WantRead) => return Ok(Next::Again),
             Ok(()) => {}
             // If the peer has closed, reading cannot help, and only the output can still make
             // progress.
             Err(Stop::Later(_)) if !P::BLOCKS && !self.conn.received_close_notify() => {}
+            Err(Stop::Failed(error)) => return Err(unmistaken(error).into()),
             Err(stop) => return Err(stop),
         }
         storage.resize(self.read_size(), 0);

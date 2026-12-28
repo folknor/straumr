@@ -1156,3 +1156,84 @@ fn ureq_projects_transport_timeouts() {
         }
     }
 }
+
+/// Every clock reading costs a millisecond, including any between computing
+/// the time left and arming the transport. The observer spends what remains.
+#[test]
+fn ureq_connect_budget_runs_until_the_connector_returns() {
+    use ureq::unversioned::{resolver::Resolver, transport::time};
+
+    const BUDGET: u64 = 10_000;
+
+    #[derive(Debug)]
+    struct Measured<T>(T, Arc<Mutex<u64>>);
+
+    impl<T: Transport> Measured<T> {
+        fn check(&self, timeout: NextTimeout) {
+            let elapsed = *self.1.lock().unwrap();
+            assert_eq!(timeout.after, time::Duration::from_millis(BUDGET - elapsed));
+            assert_eq!(timeout.reason, Timeout::Connect);
+        }
+    }
+
+    impl<T: Transport> Transport for Measured<T> {
+        fn buffers(&mut self) -> &mut dyn Buffers {
+            self.0.buffers()
+        }
+        fn transmit_output(&mut self, n: usize, timeout: NextTimeout) -> Result<(), Error> {
+            self.check(timeout);
+            self.0.transmit_output(n, timeout)
+        }
+        fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
+            self.check(timeout);
+            self.0.await_input(timeout)
+        }
+        fn is_open(&mut self) -> bool {
+            self.0.is_open()
+        }
+    }
+
+    let (url, roots, _, task) = peer(|listener, cfg| {
+        let mut tls = secure(accept(listener), cfg).unwrap();
+        assert!(tls.read(&mut [0]).is_err());
+    });
+    let resolver = DefaultResolver::default();
+    let mut addrs = resolver.empty();
+    addrs.push(([127, 0, 0, 1], port(&url)).into());
+    let start = time::Instant::now();
+    let elapsed = Arc::new(Mutex::new(0_u64));
+    let ticks = Arc::clone(&elapsed);
+    let details = ConnectionDetails {
+        uri: &url.parse().unwrap(),
+        addrs,
+        config: &config().build(),
+        request_level: false,
+        resolver: &resolver,
+        now: start,
+        timeout: NextTimeout {
+            after: time::Duration::from_millis(BUDGET),
+            reason: Timeout::Connect,
+            ..NextTimeout::default()
+        },
+        current_time: Arc::new(move || {
+            let mut ms = ticks.lock().unwrap();
+            *ms += 1;
+            start + time::Duration::from_millis(*ms)
+        }),
+        run_connector: Arc::new(|_| unreachable!()),
+        register_shutdown: Arc::new(|_| Ok(())),
+    };
+    let tcp = TcpConnector::default()
+        .connect(&details, None::<()>)
+        .unwrap()
+        .unwrap();
+    let measured = Measured(tcp, Arc::clone(&elapsed));
+    let observer = Arc::clone(&elapsed);
+    let connector = trusting(roots).on_handshake(move |_| {
+        *observer.lock().unwrap() = BUDGET;
+    });
+    let result = connector.connect(&details, Some(measured));
+    assert!(*elapsed.lock().unwrap() > BUDGET);
+    assert!(matches!(result, Err(Error::Timeout(Timeout::Connect))));
+    task.join().unwrap();
+}

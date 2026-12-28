@@ -25,7 +25,7 @@ use straumr_crypto::keys::{AnyPublicKey, SubjectPublicKeyInfo};
 /// `value` is the **inner** DER (the body of the `extnValue OCTET STRING`),
 /// not including the outer `SEQUENCE { OID, critical?, OCTET STRING }`
 /// framing produced when the extension is serialised into a `TBSCertificate`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Extension {
     /// The extension's identifier (e.g. `2.5.29.19` for `basicConstraints`).
     pub oid: OidBuf,
@@ -33,6 +33,16 @@ pub struct Extension {
     pub critical: bool,
     /// The inner DER bytes of the extension value (no `OCTET STRING` wrapper).
     pub value: Vec<u8>,
+}
+
+// The value can contain names, and even the identifier may be peer-defined.
+impl core::fmt::Debug for Extension {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Extension")
+            .field("critical", &self.critical)
+            .field("value_len", &self.value.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Extension {

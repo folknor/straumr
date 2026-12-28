@@ -554,6 +554,8 @@ impl Certificate {
     }
 
     /// Classifies the certificate using its version and basicConstraints.
+    /// Path length limits above [`u32::MAX`] are reported as [`u32::MAX`].
+    /// Use [`Self::extensions`] for the original encoding.
     pub fn ca_status(&self) -> Result<CaStatus, Error> {
         let stated = self.read_extension(oid::BASIC_CONSTRAINTS, parse_ca_status)?;
         match stated {
@@ -607,6 +609,8 @@ impl Certificate {
     /// `(requireExplicitPolicy, inhibitPolicyMapping)` skip-counts, each
     /// `Option<u32>` (`None` when that field is absent). Returns `None` for the whole tuple if the
     /// certificate carries no `policyConstraints` extension.
+    /// Counts above [`u32::MAX`] are reported as [`u32::MAX`].
+    /// Use [`Self::extensions`] for the original encoding.
     #[allow(clippy::type_complexity)]
     pub fn policy_constraints(&self) -> Result<Option<(Option<u32>, Option<u32>)>, Error> {
         self.read_extension(oid::POLICY_CONSTRAINTS, parse_policy_constraints)
@@ -614,6 +618,8 @@ impl Certificate {
 
     /// Returns the `inhibitAnyPolicy` skip-count (RFC 5280 §4.2.1.14), or
     /// `None` if the extension is absent.
+    /// Counts above [`u32::MAX`] are reported as [`u32::MAX`].
+    /// Use [`Self::extensions`] for the original encoding.
     pub fn inhibit_any_policy(&self) -> Result<Option<u32>, Error> {
         self.read_extension(oid::INHIBIT_ANY_POLICY, parse_inhibit_any_policy)
     }

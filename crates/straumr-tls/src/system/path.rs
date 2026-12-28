@@ -5,10 +5,11 @@ use super::machine::{AcceptedPath, Server};
 use super::{PlatformError, PlatformOperation, staples};
 use crate::signature_registry::{SignaturePolicy, SignatureRefusal, Use, operation, resolve};
 use crate::tls::pki::{TrustAnchor, is_p256, supplied_path};
-use crate::tls::{CertificateError, CertificateReason, IssuerPolicy, VerifierError};
+use crate::tls::{CertificateError, CertificateReason, IssuerPolicy, PathLimit, VerifierError};
 use crate::x509::cert::parse_key_usage;
 use crate::x509::extension::Extensions;
 use crate::x509::fault::ExtensionsField;
+use crate::x509::limits::VERIFY_LIMITS;
 use crate::x509::{KeyUsage, SerialNumber, SignatureAlgorithmIdentifier, oid};
 use alloc::vec::Vec;
 use straumr_crypto::der::{Reader, tag};
@@ -50,6 +51,33 @@ pub(crate) fn judge(
     verdict
 }
 
+/// The selected path has its own pool, including the anchors and any issuers
+/// the system found elsewhere. All simple chains share the same allowance.
+fn check_path_size<'a>(
+    server: &Server<'_>,
+    certificates: impl Iterator<Item = &'a Vec<u8>>,
+) -> Result<(), CertificateError> {
+    let mut bytes = 0;
+    for (index, der) in certificates.enumerate() {
+        if index >= VERIFY_LIMITS.certificates {
+            return Err(CertificateError::new(CertificateReason::Limit(
+                PathLimit::CertificateCount,
+            )));
+        }
+        if der.len() > VERIFY_LIMITS.certificate_bytes {
+            let reason = CertificateReason::Limit(PathLimit::CertificateBytes);
+            return Err(about(server, reason, der));
+        }
+        bytes += der.len();
+    }
+    if bytes > VERIFY_LIMITS.chain_bytes {
+        return Err(CertificateError::new(CertificateReason::Limit(
+            PathLimit::ChainBytes,
+        )));
+    }
+    Ok(())
+}
+
 fn judge_supplied(
     server: &Server<'_>,
     path: &[Vec<u8>],
@@ -57,6 +85,7 @@ fn judge_supplied(
     issuers: &IssuerPolicy,
     policy: &SignaturePolicy,
 ) -> Result<(), VerifierError> {
+    check_path_size(server, path.iter())?;
     if !leads_to(path, server.chain().leaf(), anchor) {
         return Err(PlatformError::failed(PlatformOperation::ReadPath, None));
     }
@@ -72,8 +101,8 @@ fn leads_to(path: &[Vec<u8>], leaf: &[u8], anchor: &TrustAnchor) -> bool {
         && (1..path.len()).all(|i| !path[..i].contains(&path[i]))
 }
 
-/// A revocation comes first, wherever in the path, since it says more, and the rule for
-/// issuers last.
+/// Within the path limits a revocation comes first, wherever in the path,
+/// since it says more, and the rule for issuers last.
 fn judge_machine(
     server: &Server<'_>,
     path: &[Vec<Vec<u8>>],
@@ -84,6 +113,7 @@ fn judge_machine(
     if begins.is_none_or(|leaf| leaf != server.chain().leaf()) || path.iter().any(Vec::is_empty) {
         return Err(PlatformError::failed(PlatformOperation::ReadPath, None));
     }
+    check_path_size(server, path.iter().flatten())?;
     staples::refusal(server, path, policy)
         .or_else(|| refused_path(server, path, issuers, policy))
         .map_or(Ok(()), |refusal| Err(refusal.into()))

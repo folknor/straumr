@@ -1201,7 +1201,8 @@ pub struct OcspResponseBuilder {
     responder_id_by_key: bool,
     /// The certificate that is named as the signer in place of the issuer.
     responder: Option<Vec<u8>>,
-    certs: Vec<Vec<u8>>,
+    #[cfg(test)]
+    extra_certs: Vec<Vec<u8>>,
     nonce: Option<Vec<u8>>,
 }
 
@@ -1269,7 +1270,8 @@ impl OcspResponseBuilder {
             issuer_subject_tlv: issuer.subject_der()?.to_vec(),
             responder_id_by_key: true,
             responder: None,
-            certs: Vec::new(),
+            #[cfg(test)]
+            extra_certs: Vec::new(),
             nonce: None,
         })
     }
@@ -1301,8 +1303,8 @@ impl OcspResponseBuilder {
     /// certificate: the client validates the
     /// responder cert against the issuer and verifies the OCSP signature with
     /// the responder cert's public key. One that cannot be read fails at sign time.
+    /// Calling again replaces the earlier certificate.
     pub fn delegated_responder_cert(mut self, responder_cert_der: Vec<u8>) -> Self {
-        self.certs.insert(0, responder_cert_der.clone());
         self.responder = Some(responder_cert_der);
         self
     }
@@ -1310,7 +1312,7 @@ impl OcspResponseBuilder {
     /// Embeds something that the ResponderID does not speak of, before all else.
     #[cfg(test)]
     pub(crate) fn embed(mut self, der: Vec<u8>) -> Self {
-        self.certs.insert(0, der);
+        self.extra_certs.insert(0, der);
         self
     }
 
@@ -1331,15 +1333,9 @@ impl OcspResponseBuilder {
     /// Signs the response, producing a complete RFC 6960 `OCSPResponse` with
     /// `responseStatus = successful` and the BasicOCSPResponse inside.
     pub fn sign(self, signer: &CertSigner<'_>) -> Result<OcspResponse, Error> {
-        let tbs = self.build_tbs_response_data()?;
-        let algid = signer.algorithm_identifier();
-        let signature = signer.sign(&tbs)?;
-        PreparedOcsp {
-            tbs,
-            algid,
-            certs: self.certs,
-        }
-        .finish(&signature)
+        let prepared = self.prepare(signer.algorithm())?;
+        let signature = signer.sign(prepared.tbs())?;
+        prepared.finish(&signature)
     }
 
     /// Begins two-phase signing for a responder key held outside the process
@@ -1352,10 +1348,13 @@ impl OcspResponseBuilder {
     /// into the `BasicOCSPResponse.signatureAlgorithm` field.
     pub fn prepare(self, sig_alg: SignatureAlgId) -> Result<PreparedOcsp, Error> {
         let tbs = self.build_tbs_response_data()?;
+        let certs = self.responder.into_iter();
+        #[cfg(test)]
+        let certs = self.extra_certs.into_iter().chain(certs);
         Ok(PreparedOcsp {
             tbs,
             algid: sig_alg.algorithm_identifier(),
-            certs: self.certs,
+            certs: certs.collect(),
         })
     }
 

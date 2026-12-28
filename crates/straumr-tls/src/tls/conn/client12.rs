@@ -562,14 +562,15 @@ fn on_server_hello(
     // bounds what we send; the value we offered now binds what the server
     // sends under the keys this handshake establishes. An echo we never
     // solicited is an unsupported extension (RFC 5246 §7.4.1.4).
-    if let Some(rsl) = ext::find(&sh.extensions, ExtensionType::RECORD_SIZE_LIMIT) {
+    let limits = if let Some(rsl) = ext::find(&sh.extensions, ExtensionType::RECORD_SIZE_LIMIT) {
         let limit = ext::parse_record_size_limit(rsl, THIS)?;
         let Some(ours) = common.record_size_limit else {
             return unasked(ExtensionType::RECORD_SIZE_LIMIT);
         };
-        cx.records.peer_record_size_limit = Some(limit);
-        cx.records.inbound_record_size_limit = Some(ours);
-    }
+        Some((limit, ours))
+    } else {
+        None
+    };
     // RFC 6066 §8: only a server that echoes an empty `status_request`
     // here may send a `CertificateStatus` right after `Certificate`.
     let status = ext::find(&sh.extensions, ExtensionType::STATUS_REQUEST);
@@ -595,6 +596,10 @@ fn on_server_hello(
     let mut transcript = transcript.with_alg(suite.hash);
     transcript.update(message.raw);
     cx.records.hello_received();
+    if let Some((peer, ours)) = limits {
+        cx.records.peer_record_size_limit = Some(peer);
+        cx.records.inbound_record_size_limit = Some(ours);
+    }
     cx.observed.alpn = alpn;
     cx.observed.suite = Some(suite.id);
     let running = Running12 {

@@ -695,8 +695,6 @@ fn start_flight<R: RngCore + CryptoRng>(
     retried: bool,
     wants: &Wanted,
 ) -> Result<Signing, Error> {
-    cx.observed.group = Some(group);
-
     // Server random and ephemeral key share.
     let mut random: Random = [0u8; 32];
     cx.side
@@ -721,6 +719,9 @@ fn start_flight<R: RngCore + CryptoRng>(
     let mut schedule = KeySchedule::new(suite.id);
     schedule.enter_handshake(&shared);
     send(cx.records, &mut transcript, &server_hello);
+    // Until ServerHello, the group is only a candidate. The peer's share
+    // or our source of randomness can still prevent the exchange.
+    cx.observed.group = Some(group);
     cx.observed.suite = Some(suite.id);
 
     let th = transcript.current_hash();

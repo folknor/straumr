@@ -209,7 +209,8 @@ pub(crate) fn decode_peer(der: &[u8]) -> Result<ParsedCert<'_>, CertificateReaso
 /// or
 /// [`PeerCertificates::verify_client_with`](crate::tls::PeerCertificates::verify_client_with),
 /// which also check what the peer stapled. The checks here are for chains that
-/// come from elsewhere. They run no callbacks and no network I/O.
+/// come from elsewhere. They perform no network I/O and call no application
+/// verifier. A diagnostics observer may still receive details during the search.
 ///
 /// ```
 /// use straumr_tls::tls::{

@@ -90,8 +90,46 @@ impl dyn KeyLog {
 /// one `TlsKeyLogFailed` diagnostic per writer until a full line succeeds.
 pub struct WriterKeyLog<W: std::io::Write + Send> {
     // unranked: it is held for the writer, which is code of others.
-    writer: straumr_base::Lock<W>,
-    failing: core::sync::atomic::AtomicBool,
+    writer: straumr_base::Lock<Output<W>>,
+}
+
+pub(crate) struct Output<W> {
+    sink: W,
+    failing: bool,
+    partial: bool,
+}
+
+impl<W: std::io::Write> Output<W> {
+    fn write_line(&mut self, mut line: &[u8]) -> std::io::Result<()> {
+        use std::io::ErrorKind;
+        // A short write followed by an error leaves a fragment. Keep it
+        // on a line of its own even if the separator itself fails.
+        if self.partial {
+            self.sink.write_all(b"\n")?;
+            self.partial = false;
+        }
+        while !line.is_empty() {
+            match self.sink.write(line) {
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                Ok(n) => {
+                    line = &line[n..];
+                    self.partial = !line.is_empty();
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl<W> core::ops::Deref for Output<W> {
+    type Target = W;
+
+    fn deref(&self) -> &W {
+        &self.sink
+    }
 }
 
 impl<W: std::io::Write + Send> WriterKeyLog<W> {
@@ -100,15 +138,18 @@ impl<W: std::io::Write + Send> WriterKeyLog<W> {
     pub fn new(w: W) -> Self {
         Self {
             // unranked: as above.
-            writer: straumr_base::Lock::new(w),
-            failing: core::sync::atomic::AtomicBool::new(false),
+            writer: straumr_base::Lock::new(Output {
+                sink: w,
+                failing: false,
+                partial: false,
+            }),
         }
     }
 
     /// Test-only access to the inner writer. Used by loopback tests to
     /// inspect captured key material.
     #[cfg(test)]
-    pub(crate) fn writer_lock_for_test(&self) -> std::sync::MutexGuard<'_, W> {
+    pub(crate) fn writer_lock_for_test(&self) -> std::sync::MutexGuard<'_, Output<W>> {
         self.writer.lock()
     }
 }
@@ -121,13 +162,11 @@ impl<W: std::io::Write + Send> KeyLog for WriterKeyLog<W> {
         // releasing the writer lock, without the line, label or destination.
         let (results, failure) = {
             let mut writer = self.writer.lock();
-            let results = (writer.write_all(line.as_bytes()), writer.flush());
+            let results = (writer.write_line(line.as_bytes()), writer.sink.flush());
             let result = results.0.as_ref().and(results.1.as_ref());
             let failure = result.err().map(std::io::Error::kind);
             // The mutex orders updates. Report outside it so observers can reenter.
-            let was_failing = self
-                .failing
-                .swap(failure.is_some(), core::sync::atomic::Ordering::Relaxed);
+            let was_failing = core::mem::replace(&mut writer.failing, failure.is_some());
             (results, failure.filter(|_| !was_failing))
         };
         // Errors of the writer's own, which can do anything as they go, such as to log here.
@@ -189,32 +228,15 @@ fn open_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use rustix::fs::OFlags;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
-    let options = |exclusive: bool| {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.append(true);
-        if exclusive {
-            // `O_CREAT | O_EXCL`: succeeds only by creating the file (and
-            // never through a link), so the result is ours by construction.
-            opts.create_new(true);
-        } else {
-            opts.create(true);
-        }
+    // Check new and existing files alike on the open handle.
+    let uid = rustix::process::geteuid().as_raw();
+    let f = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
         // A FIFO with no reader would block before the handle check.
-        opts.mode(0o600)
-            .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed());
-        opts
-    };
-    // First try to create the file. Only when it is already there does the
-    // question of whose file it is arise. Any failure of the exclusive
-    // create falls back to the plain open - not only "already exists",
-    // since a kernel may report an existing file in an unwritable directory
-    // or on a read-only filesystem differently - and whatever that returns
-    // is treated as pre-existing (if it lost a race and created the file
-    // after all, the file is ours and passes the check).
-    let (f, created) = match options(true).open(path) {
-        Ok(f) => (f, true),
-        Err(_) => (options(false).open(path)?, false),
-    };
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed())
+        .open(path)?;
     let meta = f.metadata()?;
     if !meta.file_type().is_file() {
         return Err(std::io::Error::other(
@@ -222,21 +244,26 @@ fn open_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
         ));
     }
     same_entry(path, &meta)?;
-    if !created {
-        // Checked on the open handle (`fstat`), so the file examined is
-        // the file written to, and before the mode reset, so a refused
-        // file is left exactly as it was. The mode alone is not enough for a privileged
-        // caller: root may `chmod` a file that another user planted, and that user, still
-        // its owner, can read the secrets back.
-        check_owner(
-            meta.uid(),
-            rustix::process::geteuid().as_raw(),
-            meta.nlink(),
-        )?;
-    }
-    // The mode of the creation never applies to a file that was there.
+    // Refuse a foreign or multiply linked file before changing its mode.
+    check_owner(meta.uid(), uid, meta.nlink())?;
     f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    check_private(&f, uid)?;
     Ok(f)
+}
+
+/// Check what the filesystem actually applied, including on a fresh file.
+/// Some filesystems present fixed permissions even after a successful chmod.
+#[cfg(unix)]
+fn check_private(file: &std::fs::File, uid: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    check_owner(meta.uid(), uid, meta.nlink())?;
+    if meta.mode() & 0o7777 != 0o600 {
+        return Err(std::io::Error::other(
+            "keylog file did not take mode 0600; refusing to write secrets to it",
+        ));
+    }
+    Ok(())
 }
 
 /// Refuses the opened handle unless `path` names that same file directly:
@@ -256,7 +283,7 @@ fn same_entry(path: &std::path::Path, opened: &std::fs::Metadata) -> std::io::Re
     Ok(())
 }
 
-/// Whether a pre-existing keylog file may receive secrets: it must be owned
+/// Whether a keylog file may receive secrets: it must be owned
 /// by `process_uid` (the effective user id of this process) and be the
 /// only link to its inode. A file owned by anyone else stays readable - and
 /// re-`chmod`-able - by that owner whatever mode we set; a second hard link
@@ -265,12 +292,12 @@ fn same_entry(path: &std::path::Path, opened: &std::fs::Metadata) -> std::io::Re
 fn check_owner(file_uid: u32, process_uid: u32, nlink: u64) -> std::io::Result<()> {
     if file_uid != process_uid {
         return Err(std::io::Error::other(
-            "keylog file already exists and is owned by another user; refusing to write secrets to it",
+            "keylog file is owned by another user; refusing to write secrets to it",
         ));
     }
     if nlink != 1 {
         return Err(std::io::Error::other(
-            "keylog file already exists and has more than one hard link; refusing to write secrets to it",
+            "keylog file does not have exactly one hard link; refusing to write secrets to it",
         ));
     }
     Ok(())
@@ -335,13 +362,49 @@ mod tests {
 
         let sink = WriterKeyLog::new(Sink(true));
         for failed in [true, true, false, true] {
-            sink.writer_lock_for_test().0 = failed;
+            sink.writer_lock_for_test().sink.0 = failed;
             sink.log("CLIENT_RANDOM", &[0; 32], &[0; 48]);
-            assert_eq!(
-                sink.failing.load(core::sync::atomic::Ordering::Relaxed),
-                failed
-            );
+            assert_eq!(sink.writer_lock_for_test().failing, failed);
         }
+    }
+
+    #[test]
+    fn writer_separates_a_partial_line_from_the_next_success() {
+        struct Sink {
+            bytes: Vec<u8>,
+            remaining: usize,
+        }
+
+        impl std::io::Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let n = self.remaining.min(bytes.len());
+                self.bytes.extend_from_slice(&bytes[..n]);
+                self.remaining -= n;
+                Ok(n)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let sink = WriterKeyLog::new(Sink {
+            bytes: Vec::new(),
+            remaining: 6,
+        });
+        for _ in 0..2 {
+            sink.log("CLIENT_RANDOM", &[1; 32], &[2; 48]);
+            assert!(sink.writer_lock_for_test().failing);
+        }
+        sink.writer_lock_for_test().sink.remaining = usize::MAX;
+        sink.log("CLIENT_RANDOM", &[3; 32], &[4; 48]);
+        let output = sink.writer_lock_for_test();
+        let line = keylog_line("CLIENT_RANDOM", &[3; 32], &[4; 48]);
+        assert_eq!(
+            output.bytes.strip_prefix(b"CLIENT\n"),
+            Some(line.as_bytes())
+        );
+        assert!(!output.failing);
     }
 
     /// An error is a value of the writer's own, and what its drop does is not
@@ -491,6 +554,22 @@ mod tests {
         sink.log("CLIENT_RANDOM", &[0x01; 32], &[0x02; 48]);
         drop(sink);
         assert_eq!(std::fs::metadata(&fresh).unwrap().len(), 2 * len, "appends");
+    }
+
+    /// Exercise the readback independently of whether the test filesystem
+    /// can ignore a successful permission change.
+    #[cfg(unix)]
+    #[test]
+    fn keylog_checks_the_mode_reported_by_the_open_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = straumr_test_support::Scratch::new("keylog");
+        let file = std::fs::File::create(scratch.path().join("keys.log")).unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        for mode in [0o644, 0o660, 0o400, 0o600] {
+            file.set_permissions(std::fs::Permissions::from_mode(mode))
+                .unwrap();
+            assert_eq!(check_private(&file, uid).is_ok(), mode == 0o600);
+        }
     }
 
     /// The post-open guard alone, without the pre-check or `O_NOFOLLOW`.

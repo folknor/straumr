@@ -269,9 +269,10 @@ impl<S: Read + Write> TlsStream<S> {
         })
     }
     /// Shut down the write side. Reading remaining peer records is still
-    /// possible, also if the goodbye cannot be delivered. After a
-    /// [`WouldBlock`](ErrorKind::WouldBlock) nothing more can be written, and
-    /// another call goes on.
+    /// possible, also if the transport cannot deliver the goodbye. If TLS itself
+    /// cannot seal it, the session has failed and only already decrypted data
+    /// can still be read. After a [`WouldBlock`](ErrorKind::WouldBlock)
+    /// nothing more can be written, and another call goes on.
     pub fn close(&mut self) -> io::Result<()> {
         self.call(Self::finish)
     }

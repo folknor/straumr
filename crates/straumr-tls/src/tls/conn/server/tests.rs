@@ -522,6 +522,7 @@ fn a_bad_share_for_the_best_group_ends_the_handshake() {
     let point = ProtocolFault::KeyShare(Message::ClientHello, KeyShareRule::Point);
     assert_eq!(result, Err(point.into()));
     assert!(!server.hello_retry_request_sent());
+    assert_eq!(server.negotiated_group(), None);
 }
 
 /// A client without a group of ours cannot be served (`handshake_failure`,

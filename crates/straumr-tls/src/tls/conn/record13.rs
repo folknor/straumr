@@ -580,7 +580,9 @@ impl ConnectionCore {
     /// after installing the handshake write key, and RFC 8446 §5 wants it
     /// unprotected.
     pub(crate) fn emit_ccs(&mut self) {
-        self.emit_plaintext_record(ContentType::ChangeCipherSpec, &[1]);
+        if self.write_error.is_none() {
+            self.emit_plaintext_record(ContentType::ChangeCipherSpec, &[1]);
+        }
     }
 
     /// Test hook: emits `data` as a single protected `application_data`
@@ -757,13 +759,13 @@ impl ConnectionCore {
     /// and the message would never reach the wire. Alerts are two bytes and
     /// never split.
     pub(crate) fn emit_record(&mut self, ct: ContentType, payload: &[u8]) {
-        let cap = self.outbound_fragment_cap();
-        if payload.len() <= cap {
-            self.emit_one_record(ct, payload);
-        } else {
-            for chunk in fragments(payload, cap) {
-                self.emit_one_record(ct, chunk);
+        // A flight checks its result only at the end. Stop at the first
+        // gap, even if the next message would use a fresh key.
+        for chunk in fragments(payload, self.outbound_fragment_cap()) {
+            if self.write_error.is_some() {
+                break;
             }
+            self.emit_one_record(ct, chunk);
         }
     }
 

@@ -657,6 +657,24 @@ fn server12_rejects_oversized_session_id() {
     assert_eq!(s.process_new_packets(), Err(id.breaks(FormRule::TooLong)));
 }
 
+#[test]
+fn server12_does_not_report_a_limit_without_a_server_hello() {
+    let mut config = test_rsa_server_config().configure(|opts| {
+        opts.record_size_limit = Some(crate::tls::RecordSizeLimit::new(256).unwrap());
+    });
+    config
+        .cipher_suites
+        .retain(|p| p.suite != CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256);
+    let rng = crate::test_util::drbg(b"s12-no-suite", b"nonce");
+    let mut server = ServerConnection12::new(config, rng);
+    let hello = rsa_hello(Some(ext::record_size_limit(512)));
+    assert_eq!(
+        server.handle_handshake_for_test(&hello),
+        Err(Error::NothingInCommon(Negotiated::CipherSuite))
+    );
+    assert!(!server.record_size_limit_negotiated());
+}
+
 /// RFC 8449 §4: "A server MUST NOT enforce this restriction" - a client
 /// advertising a `record_size_limit` above the protocol maximum is
 /// clamped, not refused, while a value below 64 stays `illegal_parameter`.

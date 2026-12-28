@@ -297,6 +297,9 @@ mod policy {
 
         fn insert(&mut self, id: AlgorithmId, usage: Use) {
             for operation in super::operations(id) {
+                if usage == Use::Handshake && !operation.in_handshake() {
+                    continue;
+                }
                 if let Err(index) = self.position(usage, operation) {
                     self.permitted.insert(index, (operation, usage));
                 }
@@ -338,8 +341,9 @@ mod policy {
             floor.max(self.min_rsa_bits)..=Self::MAX_RSA_BITS
         }
 
-        /// Permit this algorithm for both handshake and chain signatures. ECDSA with any
-        /// curve permits its hash with each of them, as the pairs do together.
+        /// Permit this algorithm for chains and, if a supported TLS version has a
+        /// handshake scheme for it, for handshakes. ECDSA with any curve permits
+        /// its hash with each of them, as the pairs do together.
         pub fn permit(mut self, id: AlgorithmId) -> Self {
             self.insert(id, Use::Handshake);
             self.insert(id, Use::Chain);
@@ -905,6 +909,24 @@ mod tests {
             &wide,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn chain_only_algorithms_cannot_admit_a_handshake_key() {
+        use AlgorithmId as Id;
+        let key = AnyPublicKey::Rsa(rsa_key_of(2048));
+        let spki = key.to_spki_der();
+        for id in [Id::Pkcs1Sha1, Id::PssShake128, Id::PssShake256] {
+            let policy = SignaturePolicy::empty().permit(id);
+            assert!(policy.permits(Use::Chain, id, &key));
+            policy.key_from_spki(Use::Chain, &spki).unwrap();
+            assert!(!policy.permits_some(Use::Handshake, id));
+            assert!(!policy.permits(Use::Handshake, id, &key));
+            assert_eq!(
+                policy.key_from_spki(Use::Handshake, &spki).err(),
+                Some(Error::DisallowedKey)
+            );
+        }
     }
 
     #[test]

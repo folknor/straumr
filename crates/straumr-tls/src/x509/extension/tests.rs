@@ -2,6 +2,17 @@ use super::*;
 use alloc::vec;
 
 #[test]
+fn extension_debug_omits_identifier_and_contents() {
+    let first = subject_alt_name(&[GeneralName::Dns("one.example".into())]).unwrap();
+    let mut other = subject_alt_name(&[GeneralName::Dns("two.example".into())]).unwrap();
+    assert_ne!(first.value, other.value);
+    assert_eq!(alloc::format!("{first:?}"), alloc::format!("{other:?}"));
+
+    other.oid = OidBuf::from_static(straumr_crypto::oid!(1, 2, 3));
+    assert_eq!(alloc::format!("{first:#?}"), alloc::format!("{other:#?}"));
+}
+
+#[test]
 fn certificate_counts_saturate_only_after_der_validation() {
     assert_eq!(certificate_count(&[1, 0, 0, 0, 0]), Ok(u32::MAX));
     assert!(certificate_count(&[0, 1, 0, 0, 0, 0]).is_err());

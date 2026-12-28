@@ -54,10 +54,20 @@ fn client_discards_ephemeral_keys_after_server_hello() {
     assert!(client.holds_ephemeral_keys());
     server.read_tls(&client.write_tls());
     server.process_new_packets().unwrap();
-    client.read_tls(&server.write_tls());
+    let flight = server.write_tls();
+    let hello = read_record(&flight).unwrap().unwrap();
+    client.read_tls(&flight[..hello.len]);
+    client.process_new_packets().unwrap();
+    assert!(!client.holds_ephemeral_keys());
+    assert!(client.holds_key_schedule());
+    assert!(client.client_handshake_traffic_secret().is_some());
+    assert!(client.server_handshake_traffic_secret().is_some());
+
+    client.read_tls(&flight[hello.len..]);
     client.process_new_packets().unwrap();
     assert!(client.is_handshake_complete());
     assert!(!client.holds_ephemeral_keys() && !client.holds_key_schedule());
+    assert!(client.client_handshake_traffic_secret().is_none());
     assert!(client.server_handshake_traffic_secret().is_none());
 }
 

@@ -14,6 +14,7 @@ fn mutual12(seed: &[u8]) -> (ClientConnection12, ServerConnection12<HmacDrbg<Sha
     roots.add_der(server_cert).unwrap();
     server_roots.add_der(client_cert.clone()).unwrap();
     let server_config = server_config.configure(|opts| {
+        opts.verification_time = Some(fixture_time());
         opts.client_auth = Some(ClientAuth::new(server_roots, true).unwrap());
     });
     let identity = EngineIdentity::with_ecdsa(alloc::vec![client_cert], client_key);

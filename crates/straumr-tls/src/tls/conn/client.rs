@@ -126,6 +126,15 @@ pub(crate) enum ClientState {
 
 impl ClientState {
     #[cfg(test)]
+    pub(super) fn client_handshake_secret(&self) -> Option<&TrafficSecret> {
+        match self {
+            // Our Finished still needs this while the signer is working.
+            Self::Signature(flight) => Some(&flight.tail.handshake),
+            _ => self.keyed().map(|keyed| keyed.client.as_ref()),
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn keyed(&self) -> Option<&Keyed> {
         match self {
             Self::ServerHello(_) | Self::Signature(_) => None,

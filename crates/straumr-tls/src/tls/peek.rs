@@ -22,7 +22,9 @@ use crate::tls::codec::{
 use crate::tls::conn::Opening;
 
 /// SNI and offered ALPN extracted from a ClientHello by [`peek_client_hello`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+///
+/// `Debug` reports only whether SNI was present and how many protocols were offered.
+#[derive(Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ClientHelloInfo {
     /// The `server_name` (SNI host_name, RFC 6066 §3), if the client sent one.
@@ -31,6 +33,15 @@ pub struct ClientHelloInfo {
     /// `[b"h2".to_vec(), b"acme-tls/1".to_vec()]`. Empty when no ALPN extension
     /// was offered.
     pub alpn_protocols: Vec<Vec<u8>>,
+}
+
+impl core::fmt::Debug for ClientHelloInfo {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ClientHelloInfo")
+            .field("has_server_name", &self.server_name.is_some())
+            .field("alpn_count", &self.alpn_protocols.len())
+            .finish()
+    }
 }
 
 /// Inspects the start of a TLS stream - a (possibly still-incomplete) buffer of
@@ -230,6 +241,17 @@ mod tests {
     }
 
     #[test]
+    fn debug_omits_peer_names_and_protocol_bytes() {
+        let info = peek_client_hello(&records(&sample_client_hello(), 4096))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            alloc::format!("{info:?}"),
+            "ClientHelloInfo { has_server_name: true, alpn_count: 2 }"
+        );
+    }
+
+    #[test]
     fn reassembles_client_hello_split_across_records() {
         // Tiny fragments force the ClientHello to span many handshake records.
         let buf = records(&sample_client_hello(), 7);
@@ -267,32 +289,28 @@ mod tests {
         assert!(info.alpn_protocols.is_empty());
     }
 
-    /// The incomplete-buffer path must not re-copy every buffered fragment on
-    /// each call, which is quadratic. Feeding a long prefix of a
-    /// heavily-fragmented ClientHello one record at a time - the pattern the
-    /// version-auto server front end produces - has to stay fast; before the
-    /// pre-scan this loop copied O(n²) bytes.
+    /// Repeated calls at the same record boundary must do no extra record work.
     #[test]
     fn incremental_peek_of_a_fragmented_client_hello_is_not_quadratic() {
-        // ~1,200 six-byte fragments: enough that a quadratic implementation
-        // does hundreds of megabytes of copying and a linear one is instant.
-        let mut msg = sample_client_hello();
-        msg.resize(7000, 0);
-        // Fix up the declared body length so the message stays self-consistent
-        // (the trailing zeros are never decoded - we only ever ask for
-        // "more bytes" here).
-        let body_len = msg.len() - 4;
-        msg[1] = body_len.to_le_bytes()[2];
-        msg[2] = body_len.to_le_bytes()[1];
-        msg[3] = body_len.to_le_bytes()[0];
-        let full = records(&msg, 6);
-        // Every record boundary is a "need more bytes" call. Only strict
-        // prefixes are fed: the padded body is not a decodable ClientHello,
-        // and the point of the test is the incomplete path.
-        let mut offset = 11usize; // 5-byte record header + 6-byte fragment
-        while offset < full.len() {
-            assert_eq!(peek_client_hello(&full[..offset]).unwrap(), None);
-            offset += 11;
+        let mut hello = ClientHello::decode(&sample_client_hello()[4..]).unwrap();
+        hello
+            .extensions
+            .push((ExtensionType::PADDING, alloc::vec![0; 7000]));
+        let full = records(&hello.encode(), 6);
+        let mut peeker = ClientHelloPeeker::default();
+        let mut end = 0;
+        for (i, record) in full.chunks(11).enumerate() {
+            end += record.len();
+            let prefix = &full[..end];
+            if end == full.len() {
+                let info = peeker.feed(prefix).unwrap().unwrap();
+                assert_eq!(info.server_name.as_deref(), Some("example.com"));
+            } else {
+                assert_eq!(peeker.feed(prefix), Ok(None));
+                assert_eq!(peeker.feed(prefix), Ok(None));
+            }
+            assert_eq!(peeker.opening.records, i + 1);
+            assert_eq!(peeker.opening.at(), end);
         }
     }
 

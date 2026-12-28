@@ -191,6 +191,13 @@ impl Latch {
 }
 
 impl<S> TlsStream<S> {
+    /// TLS itself failed: a step that stopped half way leaves nothing sound to
+    /// resume, in either direction.
+    pub(super) fn fail(&mut self, error: Error) -> io::Error {
+        let failure = Failure::Own(error);
+        self.output.set(failure.clone());
+        self.end_input(failure)
+    }
     /// No more input is taken in. The first failure stays, and is what this gives and every
     /// later operation repeats.
     pub(super) fn end_input(&mut self, failure: Failure) -> io::Error {
@@ -201,6 +208,12 @@ impl<S> TlsStream<S> {
     /// The caller can send no more. The first failure stays, and is what this gives and every
     /// later operation repeats.
     pub(super) fn end_output(&mut self, failure: Failure) -> io::Error {
+        // Only a transport failure can leave the engine reading. In particular,
+        // failing to seal a close_notify ends the session, even though failing
+        // to deliver it leaves the read keys in place.
+        if !failure.of_transport() && !self.conn.received_close_notify() {
+            self.input.set(failure.clone());
+        }
         let error = self.output.set(failure).error();
         self.forget_if_over();
         error
@@ -210,9 +223,6 @@ impl<S> TlsStream<S> {
     /// before it.
     pub(super) fn end_after_panic(&mut self) {
         self.end_output(Failure::Panicked);
-        if !self.conn.received_close_notify() {
-            self.end_input(Failure::Panicked);
-        }
     }
     /// Runs one call of an open blocking stream. If it panics, the stream has failed before
     /// the panic goes on: a write may have passed on a part of a record, and a read may have

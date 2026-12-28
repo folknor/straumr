@@ -300,8 +300,9 @@ extension_types! {
     SERVER_CERTIFICATE_TYPE = 0x0014 => "server_certificate_type",
     /// key_share.
     KEY_SHARE = 0x0033 => "key_share",
-    /// renegotiation_info (RFC 5746). In TLS 1.2 ClientHello/ServerHello,
-    /// an empty body advertises support for secure renegotiation.
+    /// renegotiation_info (RFC 5746). In an initial TLS 1.2 ClientHello or
+    /// ServerHello, the body is one zero byte encoding the length of the
+    /// empty `renegotiated_connection` vector.
     RENEGOTIATION_INFO = 0xff01 => "renegotiation_info",
     /// CRL stapling, an extension of this crate alone, under a code point
     /// from IANA's private-use range (0xff00 to 0xffff): nothing keeps

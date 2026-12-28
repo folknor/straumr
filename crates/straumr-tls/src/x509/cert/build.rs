@@ -33,7 +33,12 @@ pub(in crate::x509) fn names_from_strings(
         let name = ReferenceName::parse(value).ok_or(Error::Malformed(Fault::HostName))?;
         let san = match name {
             ReferenceName::Dns(dns) if wildcard => {
-                GeneralName::Dns(alloc::format!("*.{}", dns.as_str()))
+                // Even a one-byte label needs room for itself and the dot.
+                let pattern = alloc::format!("*.{}", dns.as_str());
+                if !idna::uts46::verify_dns_length(&pattern, false) {
+                    return Err(Error::Malformed(Fault::HostName));
+                }
+                GeneralName::Dns(pattern)
             }
             ReferenceName::Dns(dns) => GeneralName::Dns(dns.into()),
             ReferenceName::Ip(_) if wildcard => {
@@ -72,6 +77,26 @@ fn normalized_certificate_names() {
     assert_eq!(
         refused(&["*.127.0.0.1"], true),
         Some(Error::Malformed(Fault::WildcardAddress))
+    );
+}
+
+#[test]
+fn wildcard_counts_towards_the_normalized_dns_length() {
+    let label = "a".repeat(62);
+    let suffix = alloc::format!("{label}.{label}.{label}.{label}");
+    let pattern = alloc::format!("*.{suffix}");
+    assert_eq!(pattern.len(), 253);
+    let rooted = alloc::format!("{pattern}.");
+    assert_eq!(
+        names_from_strings(&[&rooted], true).unwrap(),
+        [GeneralName::Dns(pattern)]
+    );
+    // One more byte still fits the last label and the suffix alone.
+    let longer = alloc::format!("{suffix}b");
+    assert!(names_from_strings(&[&longer], true).is_ok());
+    assert_eq!(
+        names_from_strings(&[&alloc::format!("*.{longer}")], true),
+        Err(Error::Malformed(Fault::HostName))
     );
 }
 

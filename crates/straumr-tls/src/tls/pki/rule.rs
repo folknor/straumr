@@ -147,28 +147,68 @@ fn of_der(error: &der::Error) -> &'static str {
 fn of_rsa(error: &rsa::Error) -> &'static str {
     use rsa::Error as Rsa;
     name!(error, "Rsa.", Rsa [
-        UnexpectedAlgorithm EvenModulus Exponent PrimeCount InvalidLength InvalidKey
+        UnexpectedAlgorithm EvenModulus Exponent PrimeCount MessageTooLong InvalidLength
+        Verification InvalidKey SelfCheck
     ]
         Rsa::Der(error) => of_der(error),
         Rsa::ModulusBits { .. } => "Rsa.ModulusBits",
+        Rsa::Entropy(_) => "Rsa.Entropy",
+        Rsa::Decryption(_) => "Rsa.Decryption",
         _ => "Rsa.Other",
     )
 }
 
 fn of_ec(error: &ec::Error) -> &'static str {
     use ec::Error as Ec;
-    name!(error, "Ec.", Ec [InvalidPoint InvalidKey Malformed UnsupportedCurve UnexpectedAlgorithm]
+    name!(error, "Ec.", Ec [
+        InvalidPoint InvalidKey CurveMismatch Verification Malformed UnsupportedCurve
+        UnexpectedAlgorithm
+    ]
         Ec::Der(error) => of_der(error),
+        Ec::Decryption(_) => "Ec.Decryption",
         _ => "Ec.Other",
     )
 }
 
 fn of_mldsa(error: &mldsa::Error) -> &'static str {
     use mldsa::Error as MlDsa;
-    name!(error, "MlDsa.", MlDsa [UnexpectedAlgorithm InvalidKey]
+    name!(error, "MlDsa.", MlDsa [UnexpectedAlgorithm InvalidKey MalformedSignature Verification]
         MlDsa::Der(error) => of_der(error),
         _ => "MlDsa.Other",
     )
+}
+
+/// An application verifier can supply any X.509 cause, including ones that
+/// the built-in verifier would classify separately from malformed certificates.
+#[test]
+fn a_verifiers_known_crypto_faults_keep_their_names() {
+    use super::CertificateReason;
+    use Error::{Ec, MlDsa, Rsa};
+    use straumr_crypto::{der::pkcs8::pbes2, rng::RngError};
+    use straumr_diagnostics::CertificateRejection;
+
+    let encrypted = pbes2::Error::Decryption;
+    for (cause, rule) in [
+        (Rsa(rsa::Error::MessageTooLong), "Rsa.MessageTooLong"),
+        (Rsa(rsa::Error::Verification), "Rsa.Verification"),
+        (Rsa(rsa::Error::SelfCheck), "Rsa.SelfCheck"),
+        (Rsa(rsa::Error::Entropy(RngError::Os(5))), "Rsa.Entropy"),
+        (Rsa(rsa::Error::Decryption(encrypted)), "Rsa.Decryption"),
+        (Ec(ec::Error::CurveMismatch), "Ec.CurveMismatch"),
+        (Ec(ec::Error::Verification), "Ec.Verification"),
+        (Ec(ec::Error::Decryption(encrypted)), "Ec.Decryption"),
+        (
+            MlDsa(mldsa::Error::MalformedSignature),
+            "MlDsa.MalformedSignature",
+        ),
+        (MlDsa(mldsa::Error::Verification), "MlDsa.Verification"),
+    ] {
+        let reason = CertificateReason::Malformed(Some(cause));
+        assert_eq!(
+            reason.diagnostic(),
+            CertificateRejection::Malformed(CertificateFault { field: None, rule })
+        );
+    }
 }
 
 /// A rule of a family says which, since several have an `Empty` or a `Control`.

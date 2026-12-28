@@ -12,6 +12,31 @@ fn pem() -> alloc::string::String {
 }
 
 #[test]
+fn aborted_load_reports_all_skips_once() {
+    use straumr_diagnostics::Event::TlsInstalledRootsSkipped;
+    use straumr_test_support::observed;
+
+    let scratch = straumr_test_support::Scratch::new("aborted-roots");
+    let missing = scratch.path().join("missing");
+    let mut store = RootCertStore::new();
+    let (report, events) = observed(|| store.add_native_roots_from(Some(&missing), Some(&[])));
+    assert!(report.source_error.is_some());
+    assert_eq!(report.skipped.len(), 1);
+    assert_eq!(events, [TlsInstalledRootsSkipped { count: 1 }]);
+
+    let bundle = scratch.path().join("bundle.pem");
+    let bad = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+    std::fs::write(&bundle, pem() + bad).unwrap();
+    let (report, events) =
+        observed(|| store.add_native_roots_from(Some(&bundle), Some(&[missing])));
+    assert!(report.source_error.is_some());
+    assert_eq!(report.loaded, 0);
+    assert!(store.is_empty());
+    assert_eq!(report.skipped.len(), 2);
+    assert_eq!(events, [TlsInstalledRootsSkipped { count: 2 }]);
+}
+
+#[test]
 fn explicitly_named_directory_needs_hash_names() {
     let scratch = straumr_test_support::Scratch::new("unhashed");
     let dir = scratch.path();

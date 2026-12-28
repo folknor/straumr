@@ -113,6 +113,16 @@ pub(super) fn add_if_expected(
 }
 
 pub(super) fn load(store: &mut RootCertStore, sources: &Sources) -> NativeRoots {
+    let out = load_sources(store, sources);
+    if !out.skipped.is_empty() {
+        straumr_diagnostics::report!(straumr_diagnostics::Event::TlsInstalledRootsSkipped {
+            count: out.skipped.len()
+        });
+    }
+    out
+}
+
+fn load_sources(store: &mut RootCertStore, sources: &Sources) -> NativeRoots {
     let mut out = NativeRoots::default();
     let mut staged = store.clone();
     let skip = |out: &mut NativeRoots, path: &Path, reason: SkipReason| {
@@ -184,13 +194,6 @@ pub(super) fn load(store: &mut RootCertStore, sources: &Sources) -> NativeRoots 
         }
     }
     *store = staged;
-    // A source that was named and cannot be read is the caller's error, and has
-    // returned above.
-    if !out.skipped.is_empty() {
-        straumr_diagnostics::report!(straumr_diagnostics::Event::TlsInstalledRootsSkipped {
-            count: out.skipped.len()
-        });
-    }
     out
 }
 
@@ -222,7 +225,7 @@ fn read_root_file(path: &Path, limit: u64) -> Result<Vec<u8>, SkipReason> {
 }
 
 /// `c_rehash` names: eight hex digits, a dot, a decimal counter. An `r`
-/// before the dot names a CRL, which is no root.
+/// after the dot names a CRL, which is no root.
 fn hashed(name: &str) -> bool {
     let Some((hash, n)) = name.split_once('.') else {
         return false;
