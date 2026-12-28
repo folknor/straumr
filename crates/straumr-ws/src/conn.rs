@@ -462,7 +462,7 @@ impl Connection {
     /// freed or regrew earlier were zeroed first, so no earlier copy is
     /// left behind.
     ///
-    /// The writes are volatile, so the compiler cannot leave them out. It does not reach
+    /// The compiler cannot leave the writes out. It does not reach
     /// what left the connection: messages that were delivered as values, bytes lent to
     /// the caller and copied there, and what the transport, TLS or the system still hold.
     ///

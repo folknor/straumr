@@ -463,8 +463,9 @@ message = "read the list as crate::x509::extension::Extensions and go through it
 # which knows a dropped error from text, as `ec` and `pbes2` of straumr-crypto do.
 
 # A plain store and `black_box` promise nothing, so secrets are wiped with
-# volatile stores. The one exception is measured: `wipe_block` in
-# cipher/chacha20.rs, which runs for each block of the scalar path.
+# the stores of `straumr_base::wipe` and `cpu::wipe`, which the compiler has to
+# keep. The one exception is measured: `wipe_block` in cipher/chacha20.rs, which
+# runs for each block of the scalar path.
 [[textlint]]
 name = "crypto-wipe-owner"
 pattern = '\bblack_box\('

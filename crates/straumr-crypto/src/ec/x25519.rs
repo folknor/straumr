@@ -121,8 +121,8 @@ fn x25519(scalar: &X25519PrivateKey, point: &X25519PublicKey) -> [u8; 32] {
 
     // Wipe the clamped scalar copy and the ladder state: the projective
     // coordinates are a function of the secret scalar, and (x2, z2, x3, z3)
-    // at the end of the ladder disclose it directly. `Zeroize` issues
-    // volatile stores, so LLVM cannot elide them as dead.
+    // at the end of the ladder disclose it directly. LLVM cannot
+    // elide the stores of `Zeroize` as dead.
     drop(k);
     for v in [&mut x2, &mut z2] {
         v.zeroize();
@@ -226,8 +226,7 @@ pub struct X25519PrivateKey {
 
 // Best-effort zeroize on drop: the 32-byte scalar is full secret material
 // and would otherwise be returned to the allocator/stack frame intact.
-// `Zeroize` overwrites it with volatile stores plus a compiler fence, so LLVM
-// cannot eliminate the writes as dead stores.
+// `Zeroize` overwrites it in a way that LLVM cannot eliminate as dead stores.
 impl Drop for X25519PrivateKey {
     fn drop(&mut self) {
         self.scalar.zeroize();

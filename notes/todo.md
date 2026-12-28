@@ -70,7 +70,7 @@ straumr-crypto, CPU instructions and constant time:
 
 straumr-base, wiping secrets:
 
-- [ ] `straumr-base/src/wipe.rs`: volatile writes, spare capacity of vectors, strings as bytes.
+- [ ] `straumr-base/src/wipe.rs`: volatile writes, a fill with a barrier of assembly behind it, spare capacity of vectors, strings as bytes.
   The `zeroize` crate would move it into a dependency.
   Bench: PARTLY - `brokkr bench tls-bulk --suite tls13-chacha20 --record-bytes 200,16384` and `brokkr bench key-agreement --group x25519` (wall). The wipes of vectors and strings are not told apart in any bench. See straumr#181.
 

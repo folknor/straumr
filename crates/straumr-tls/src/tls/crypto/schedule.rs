@@ -45,7 +45,7 @@ use straumr_crypto::kdf::{Prk, hkdf_expand, hkdf_extract, try_hkdf_expand};
 /// transcript hash. It is never of another length, so there is no empty one either: a secret
 /// that is gone is an `Option` or a state of its own.
 ///
-/// Deliberately NOT `Copy`: the buffer is wiped on drop (the volatile stores of
+/// Deliberately NOT `Copy`: the buffer is wiped on drop (by
 /// [`Zeroizing`]), so long-lived holders do not retain key material after teardown. (Like
 /// every drop-wipe, this scrubs the final resting place; intermediate moves can still leave
 /// transient stack copies behind.)

@@ -78,9 +78,8 @@ impl ChaCha20Poly1305 {
     /// doesn't linger on the stack.
     ///
     /// Wiped through [`crate::zeroize::Zeroize`]. This runs once per AEAD
-    /// record; the word-at-a-time volatile wipe makes it free (a per-byte
-    /// version measured ~3% slower on a 1 KiB record, which is why this was
-    /// once a plain store plus a `black_box` barrier).
+    /// record, where a wipe by volatile bytes measured ~3% slower for 1 KiB.
+    /// One range is one fill.
     fn poly_key(&self, nonce: &[u8; 12]) -> OneTimeKey {
         let block0 = Zeroizing::new(self.cipher.block(nonce, 0));
         let mut otk = Zeroizing::new([0u8; 32]);

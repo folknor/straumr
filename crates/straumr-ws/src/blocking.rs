@@ -525,6 +525,11 @@ impl<S: Read + Write> WebSocket<S> {
         let read = ReadFeedback::of(read);
         match read {
             ReadFeedback::Bytes(n) => self.driver.conn.commit(n),
+            // Each read that finds nothing gives the buffer back, and the next one makes another.
+            // That is bounded by the calls of the stream, and costs little beside one that goes to
+            // the system. To read onto the stack first, as the Tokio driver does, would save the
+            // allocation alone: `Read` wants memory that is initialized, and it would have to be
+            // wiped as well.
             ReadFeedback::Timeout(_) | ReadFeedback::Recalled(_) => {
                 self.driver.conn.release_buffers();
             }

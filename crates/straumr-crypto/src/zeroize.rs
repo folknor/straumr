@@ -8,10 +8,10 @@
 //!
 //! # Contract
 //!
-//! [`Zeroize::zeroize`] overwrites a value with zeros using **volatile stores**
-//! followed by a [`compiler_fence`](core::sync::atomic::compiler_fence), so the
-//! optimizer cannot treat the writes as dead stores and drop them, even when the
-//! value is never read again (the usual situation in a destructor).
+//! [`Zeroize::zeroize`] overwrites the memory that holds a secret with zeros, even when it is
+//! never read again (the usual situation in a destructor): the optimizer cannot treat the
+//! writes as dead stores and drop them. `straumr_base::wipe` says how. Plain values are zero
+//! afterwards. A container stays valid, empty if it can be, and keeps its allocation.
 //!
 //! What it does *not* do, and honestly cannot: reach copies of the secret the
 //! compiler or operating system made elsewhere. Values that lived in registers,
@@ -31,14 +31,13 @@ use straumr_base::wipe;
 
 /// Types whose contents can be overwritten with zeros.
 ///
-/// The stores are volatile, so the compiler cannot leave them out. Copies that it or
+/// The compiler cannot leave the overwriting out. Copies that it or
 /// the system made elsewhere, in registers, by a move or in swap, are not reached.
 /// Implementations must leave the value in a valid state (an
 /// all-zero one for plain data; an empty one for containers such as `Vec`), so
 /// that a zeroized value can still be dropped or reused normally.
 pub trait Zeroize {
-    /// Overwrites `self` with zeros using volatile stores that the compiler
-    /// cannot elide.
+    /// Overwrites `self` with zeros, which the compiler cannot elide.
     fn zeroize(&mut self);
 
     /// Slice dispatch stays on the element trait so downstream types can
@@ -55,6 +54,18 @@ pub trait Zeroize {
             z.zeroize();
         }
     }
+
+    /// Whether a container may drop a value without a call of `zeroize`, if it then overwrites
+    /// all the memory that the value was in. Not so for anything that owns or refers to other
+    /// memory, or whose destructor looks at the secret. To say no is always right.
+    #[doc(hidden)]
+    #[inline]
+    fn is_only_bytes() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
 }
 
 /// Marker for types that wipe their secrets when dropped.
@@ -70,7 +81,7 @@ pub trait ZeroizeOnDrop {}
 /// Implemented for every primitive integer, `bool`, `char`, `f32` and `f64`.
 /// This marker is private to the crate. Its slice hook lets primitives
 /// and fixed-width integers share the blanket implementation while each
-/// is wiped a machine word at a time.
+/// is wiped as one range of bytes.
 pub trait DefaultIsZeroes: Copy + Default {
     /// Stores a valid default for each element. The primitives and what is made of
     /// them wipe whole slices of `straumr_base::wipe::Plain` instead.
@@ -108,12 +119,22 @@ impl<Z: DefaultIsZeroes> Zeroize for Z {
     fn zeroize_slice(slice: &mut [Self]) {
         Z::zeroize_slice_impl(slice);
     }
+
+    #[inline]
+    fn is_only_bytes() -> bool {
+        true
+    }
 }
 
 impl<Z: Zeroize, const N: usize> Zeroize for [Z; N] {
     #[inline]
     fn zeroize(&mut self) {
         self.as_mut_slice().zeroize();
+    }
+
+    #[inline]
+    fn is_only_bytes() -> bool {
+        Z::is_only_bytes()
     }
 }
 
@@ -140,8 +161,8 @@ impl<Z: Zeroize> Zeroize for Option<Z> {
 }
 
 impl<Z: Zeroize> Zeroize for Vec<Z> {
-    /// Wipes every live element, empties the vector, then zeroes the **whole
-    /// capacity** as raw bytes - so elements that were previously popped,
+    /// Wipes every live element that has more to it than its bytes, empties the vector, then
+    /// zeroes the **whole capacity** as raw bytes - so elements that were previously popped,
     /// truncated or drained do not survive in the spare capacity.
     ///
     /// The capacity is kept, so the buffer can be reused without reallocating.
@@ -150,7 +171,9 @@ impl<Z: Zeroize> Zeroize for Vec<Z> {
     /// unwiped); reserve the final capacity up front for buffers that will hold
     /// secrets.
     fn zeroize(&mut self) {
-        self.as_mut_slice().zeroize();
+        if !Z::is_only_bytes() || core::mem::needs_drop::<Z>() {
+            self.as_mut_slice().zeroize();
+        }
         self.clear();
         // After clear the entire allocation is spare. MaybeUninit accepts zeros.
         wipe::spare(self.spare_capacity_mut());
@@ -171,7 +194,7 @@ impl Zeroize for String {
 // Callers wipe a `Box<Z>` through `DerefMut` (`(**b).zeroize()`).
 impl<Z: Zeroize> Zeroize for Box<[Z]> {
     /// Wipes the boxed slice through the `[Z]` impl, so plain-data element
-    /// types get the word-at-a-time, single-fence path rather than one
+    /// types are wiped as one range rather than by one
     /// volatile store and fence per element.
     #[inline]
     fn zeroize(&mut self) {
@@ -549,6 +572,20 @@ mod tests {
         fn zeroize(&mut self) {
             self.0.set(self.0.get() + 1);
         }
+    }
+
+    /// Elements with a wipe of their own get it while they are alive, also within arrays.
+    #[test]
+    fn a_vector_wipes_elements_that_are_more_than_bytes() {
+        assert!(<[[u8; 4]; 3]>::is_only_bytes());
+        assert!(!Option::<u8>::is_only_bytes());
+        assert!(!Vec::<u8>::is_only_bytes());
+        assert!(!<[Zeroizing<u8>; 2]>::is_only_bytes());
+        let wipes = Cell::new(0);
+        let mut spies = alloc::vec![[Spy(&wipes), Spy(&wipes)], [Spy(&wipes), Spy(&wipes)]];
+        spies.zeroize();
+        assert!(spies.is_empty());
+        assert_eq!(wipes.get(), 4);
     }
 
     #[test]

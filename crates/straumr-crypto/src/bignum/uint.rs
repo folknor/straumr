@@ -42,7 +42,7 @@ impl<const LIMBS: usize> core::fmt::Debug for Uint<LIMBS> {
 /// A fixed-width big integer is a plain array of limbs whose `Default` is
 /// zero, so it wipes through the blanket `Zeroize` impl. Secret scalars (EC
 /// private keys, ECDSA nonces) are `Uint`s, and their `Drop` impls want a
-/// volatile wipe rather than a plain assignment.
+/// wipe that stays rather than a plain assignment.
 impl<const LIMBS: usize> DefaultIsZeroes for Uint<LIMBS> {
     #[inline]
     fn zeroize_slice_impl(slice: &mut [Self]) {

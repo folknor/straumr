@@ -37,11 +37,10 @@ use crate::zeroize::{ZeroizeOnDrop, Zeroizing};
 /// dead stack frame for a later caller to read.
 ///
 /// This is deliberately **not** [`crate::zeroize::Zeroize`]: it runs once
-/// per 64 bytes on the scalar path, and volatile stores are never merged into
-/// the vector stores the plain assignment compiles to - measured for the
-/// matrices at ~7% of that kernel's throughput. `Zeroize`'s word-at-a-time path
-/// narrows the gap but cannot close it, since this is per-block rather than
-/// per-operation.
+/// per 64 bytes on the scalar path, and with volatile stores, which are never merged into
+/// the vector stores the plain assignment compiles to, it was measured for the
+/// matrices at ~7% of that kernel's throughput. `Zeroize` no longer goes by volatile
+/// stores for an array, and has not been measured here since.
 ///
 /// That is the whole of the exception, and `brokkr.toml` holds the crate's
 /// symmetric code to it. A plain store and `black_box` promise nothing, so

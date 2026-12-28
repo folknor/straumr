@@ -232,10 +232,10 @@ its `SAFETY` comments: CPU instructions, assembly, wiping memory, and calls into
 the operating system that have no safe wrapper. [Security](security.md) says which
 crate has which. A new exception is as narrow as those, never crate-wide.
 
-Wiping memory needs none of its own. `straumr_base::wipe` has the volatile stores as safe
-functions, and `Zeroizing` of `straumr-crypto` is a guard on top of them. The rule `wipe-owner`
-refuses `write_volatile` and `black_box` anywhere else in the sources, but for the few files that
-use them for another reason and one line with a comment `// opaque:` above it.
+Wiping memory needs none of its own. `straumr_base::wipe` has safe functions whose stores the
+compiler cannot leave out, and `Zeroizing` of `straumr-crypto` is a guard on top of them. The
+rule `wipe-owner` refuses `write_volatile`, `write_bytes` and `black_box` anywhere else in the
+sources, but for the few files that use them for another reason and one line with a comment `// opaque:` above it.
 
 ## Writing an exception
 

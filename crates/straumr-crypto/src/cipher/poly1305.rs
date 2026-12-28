@@ -230,10 +230,8 @@ impl Drop for Poly1305 {
     fn drop(&mut self) {
         // Wipe every field derived from the one-time key. ChaCha20-Poly1305
         // builds and drops a fresh `Poly1305` per record, so this is on the
-        // per-record path: with the word-at-a-time volatile wipe it costs
-        // nothing measurable (an earlier per-limb version cost ~7% on a 1 KiB
-        // record, which is why this used to be a plain store plus a
-        // `black_box` barrier).
+        // per-record path, where a volatile store and a fence for each limb cost
+        // ~7% on a 1 KiB record. So each field is wiped as one range.
         self.st.wipe();
         self.pad.zeroize();
         self.buffer.zeroize();

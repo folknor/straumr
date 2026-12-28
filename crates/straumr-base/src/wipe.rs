@@ -1,6 +1,12 @@
-//! Overwriting memory with zeros by volatile stores, which the compiler cannot leave out even
-//! where nothing reads the memory again. This is the one place in the family for that, but for the
+//! Overwriting memory with zeros in a way that the compiler cannot leave out, even where nothing
+//! reads the memory again. This is the one place in the family for that, but for the
 //! vector registers of `straumr-crypto`. Every function here is safe to call.
+//!
+//! One value is overwritten by a volatile store. A range is filled with the `memset` of the
+//! platform, and then an empty block of assembly is given its address and length. The compiler has
+//! to take that block for one that reads the range, so the zeros must be there by then. Volatile
+//! stores would do for a range too, but they are never merged, and by words they made the sending of
+//! large WebSocket messages almost three times as slow. They are what is left where there is no such block.
 //!
 //! What was copied elsewhere before, by a move, a growing `Vec`, the compiler or the system, is
 //! not reached.
@@ -65,8 +71,8 @@ pub fn spare<T>(slice: &mut [MaybeUninit<T>]) {
 pub fn string(text: &mut String) {
     // SAFETY: the vector is empty when the borrow ends, which is valid UTF-8.
     let bytes = unsafe { text.as_mut_vec() };
-    slice(bytes);
     bytes.clear();
+    // Emptied first, so that all of the allocation is spare and is written once.
     spare(bytes.spare_capacity_mut());
 }
 
@@ -77,38 +83,75 @@ pub fn text(text: &mut str) {
     slice(unsafe { text.as_bytes_mut() });
 }
 
-/// Zeros over every byte, a machine word at a time where the alignment allows it. A volatile
-/// store is never merged with another, so going by bytes would take one for each of them.
+/// Zeros over every byte.
 ///
 /// # Safety
 ///
 /// Zero bytes must be a valid value of `T`, and the values that they replace need no drop.
 #[inline]
 unsafe fn zero_bytes_of<T>(slice: &mut [T]) {
-    const W: usize = size_of::<usize>();
-
     let len = size_of_val(slice);
     let ptr = slice.as_mut_ptr().cast::<u8>();
+    if len == 0 {
+        return;
+    }
+    // SAFETY: `slice` is an exclusive borrow of `len` bytes from `ptr`, and the caller allows
+    // zeros in them.
+    unsafe {
+        #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri)))]
+        fill(ptr, len);
+        #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri))))]
+        volatile_words(ptr, len);
+    }
+    fence();
+}
+
+/// A plain fill, and then assembly that may read all of it.
+///
+/// # Safety
+///
+/// `ptr` must be valid for writes of `len` bytes.
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri)))]
+#[inline]
+unsafe fn fill(ptr: *mut u8, len: usize) {
+    // SAFETY: the caller vouches for the range. The template is a comment and executes nothing.
+    // As neither `pure` nor `nomem` is said, the compiler may not drop the block, and has to
+    // assume that it reads what `ptr` leads to.
+    unsafe {
+        ptr.write_bytes(0, len);
+        core::arch::asm!(
+            "/* {0} {1} */",
+            in(reg) ptr,
+            in(reg) len,
+            options(readonly, nostack, preserves_flags)
+        );
+    }
+}
+
+/// Volatile stores, a machine word at a time where the alignment allows it. One is never merged
+/// with another, so going by bytes would take one for each of them.
+///
+/// # Safety
+///
+/// `ptr` must be valid for writes of `len` bytes.
+#[cfg(any(test, miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+unsafe fn volatile_words(ptr: *mut u8, len: usize) {
+    const W: usize = size_of::<usize>();
+
     let mut i = 0usize;
 
-    // Single bytes until the cursor is aligned. For a `T` that is aligned like a word this is
-    // known when it is compiled, and the whole part goes away.
-    let misalign = if align_of::<T>() >= W {
-        0
-    } else {
-        ptr.addr() % W
-    };
+    // Single bytes until the cursor is aligned.
+    let misalign = ptr.addr() % W;
     if misalign != 0 {
         let head = (W - misalign).min(len);
         while i < head {
-            // SAFETY: `i < len`, and `slice` is an exclusive borrow of `len` bytes from `ptr`.
-            // The caller allows zero bytes.
+            // SAFETY: `i < len`, and the caller vouches for `len` bytes from `ptr`.
             unsafe { write_volatile(ptr.add(i), 0u8) };
             i += 1;
         }
     }
     while i + W <= len {
-        // SAFETY: the whole word is within the slice, and the cursor is aligned by now.
+        // SAFETY: the whole word is within the range, and the cursor is aligned by now.
         unsafe { write_volatile(ptr.add(i).cast::<usize>(), 0usize) };
         i += W;
     }
@@ -117,12 +160,29 @@ unsafe fn zero_bytes_of<T>(slice: &mut [T]) {
         unsafe { write_volatile(ptr.add(i), 0u8) };
         i += 1;
     }
-    fence();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The way of the platforms without the other, which the tests below go by.
+    #[test]
+    fn volatile_words_wipe_exactly_the_range() {
+        for start in 0..16usize {
+            for len in 0..40usize {
+                let mut buf = [0xA5u8; 72];
+                let range = &mut buf[8 + start..8 + start + len];
+                // SAFETY: the range is borrowed exclusively.
+                unsafe { volatile_words(range.as_mut_ptr(), len) };
+                let wiped = 8 + start..8 + start + len;
+                for (i, &b) in buf.iter().enumerate() {
+                    let expected = if wiped.contains(&i) { 0 } else { 0xA5 };
+                    assert_eq!(b, expected, "{start} {len} {i}");
+                }
+            }
+        }
+    }
 
     /// Every start within a word and every length around it: all of the range is wiped, and
     /// nothing on either side of it.

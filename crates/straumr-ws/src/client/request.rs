@@ -374,6 +374,10 @@ impl ClientHandshake {
             }
         }
 
+        // The same code counts and writes, so the two cannot differ, and the second pass fails for
+        // nothing that the first let through. That checks each field twice, which is a small part
+        // of an opening. One pass would have to undo what it wrote when it fails, and could let the
+        // destination grow with the credentials of this request in it.
         let mut size = Size(0);
         self.emit_request(host, path, key, &mut size)?;
         if size.0 > self.max_request_head {

@@ -82,8 +82,7 @@ impl Cbc {
 impl Drop for Cbc {
     fn drop(&mut self) {
         // Best-effort wipe of the residual chaining block, through
-        // `Zeroize` (volatile stores plus a compiler fence, so LLVM cannot
-        // elide them as dead stores). The key itself lives in `cipher`,
+        // `Zeroize` (whose stores LLVM cannot elide as dead). The key itself lives in `cipher`,
         // whose own `Drop` wipes it.
         self.chain.zeroize();
     }
