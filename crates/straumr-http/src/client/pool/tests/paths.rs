@@ -1,0 +1,308 @@
+use super::*;
+
+/// What a client does with the route of a path, on connections without a peer.
+struct Ways {
+    pool: Arc<Pool>,
+    key: Arc<url::Origin>,
+    home: Home,
+    cfg: Config,
+    clock: Arc<straumr_test_support::HandClock>,
+    end: Cutoff,
+}
+impl Ways {
+    fn new(cfg: Config) -> Self {
+        let clock = straumr_test_support::HandClock::new();
+        Self {
+            pool: Pool::new(&cfg, ClientPurpose::Application),
+            key: key("a.test"),
+            home: home(),
+            end: Cutoff::after(clock.handle(), Duration::MAX),
+            clock,
+            cfg,
+        }
+    }
+    fn recall(&self, path: &str, after: Option<Stamp>) -> Recalled {
+        let (key, home, end) = (&self.key, &self.home, &self.end);
+        let recalled = self
+            .pool
+            .recall(key, Protocol::Http1, path.into(), home, after, end);
+        recalled.unwrap()
+    }
+    fn ask(&self, path: &str) -> Asked {
+        let Recalled::Ask(asked) = self.recall(path, None) else {
+            panic!("it is known")
+        };
+        asked
+    }
+    fn is_known(&self, path: &str) -> bool {
+        matches!(self.recall(path, None), Recalled::Reused(_))
+    }
+    fn learn(&self, asked: Asked, way: &RouteId) {
+        let mut origins = self.pool.lock();
+        let used = self.pool.number(&mut origins);
+        let origin = origins.get_mut(&self.key).unwrap();
+        self.pool.learn(origin, asked, way, used, self.clock.now());
+    }
+    /// A connection that goes this way, and is idle from then on.
+    async fn open(&self, way: &RouteId) {
+        let route = Chosen(way.clone());
+        let checkout = self.pool.test_checkout(
+            &self.key,
+            Protocol::Http1,
+            route,
+            &self.home,
+            None,
+            &self.end,
+        );
+        let Checkout::Dial(ticket) = checkout.await.unwrap() else {
+            panic!()
+        };
+        let io = futures_lite::io::Cursor::new(Vec::new());
+        let transport = Transport::origin(io, Protocol::Http1);
+        let settings = settings(&self.cfg);
+        drop(ticket.connected(transport, &settings, self.end.clock()));
+    }
+    fn known_way(&self, path: &str) -> Option<RouteId> {
+        let origins = self.pool.lock();
+        let known = origins
+            .get(&self.key)?
+            .paths
+            .get(&(self.home.id(), path.into()));
+        known?.route.upgrade()
+    }
+}
+
+/// The paths that go the same way have their connections in common.
+#[tokio::test]
+async fn a_path_goes_the_way_that_was_found_for_it() {
+    let ways = Ways::new(Config::default());
+    let [one, two] = two_ways();
+    let asked = ways.ask("/a");
+    ways.open(&one).await;
+    ways.learn(asked, &one);
+    assert!(ways.is_known("/a"));
+    ways.learn(ways.ask("/b"), &one);
+    assert!(ways.is_known("/b") && ways.is_known("/a"));
+    // One that is found to go elsewhere uses none of those.
+    ways.learn(ways.ask("/c"), &two);
+    assert!(!ways.is_known("/c"));
+    // Nor does whoever comes back from a connection that was lost after all of them.
+    let after = ways.pool.lost();
+    assert!(matches!(ways.recall("/a", Some(after)), Recalled::Ask(_)));
+    // The way is known for as long as anybody has it.
+    let Recalled::Reused(held) = ways.recall("/a", None) else {
+        panic!()
+    };
+    drop(one);
+    assert!(ways.known_way("/a").is_some());
+    assert!(
+        matches!(ways.recall("/a", None), Recalled::Ask(_)),
+        "in use"
+    );
+    drop(held);
+    ways.pool
+        .lock()
+        .get_mut(&ways.key)
+        .unwrap()
+        .connections
+        .clear();
+    // Its pump has it too, and the pool until the next connection.
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    ways.open(&two).await;
+    assert!(ways.known_way("/a").is_none());
+}
+
+/// A script can say something else for the same path at any time. Lookups run side by side and
+/// end in any order.
+#[tokio::test]
+async fn the_answer_to_the_last_question_counts() {
+    let ways = Ways::new(Config::default());
+    let [one, two] = two_ways();
+    let (first, second) = (ways.ask("/a"), ways.ask("/a"));
+    ways.open(&one).await;
+    ways.learn(second, &two);
+    ways.learn(first, &one);
+    assert!(ways.known_way("/a") == Some(two));
+    ways.learn(ways.ask("/a"), &one);
+    assert!(ways.known_way("/a") == Some(one));
+}
+
+/// Though the request that asked gets no connection, the paths go the new way, and no earlier
+/// answer comes after it.
+#[tokio::test]
+async fn an_answer_counts_without_a_connection_for_it() {
+    let checkout = async |ways: &Ways, asked, way: &RouteId| {
+        let way = Way::Answer(asked, way.clone());
+        let (key, home, end) = (&ways.key, &ways.home, &ways.end);
+        let checkout = ways
+            .pool
+            .test_checkout(key, Protocol::Http1, way, home, None, end);
+        checkout.await.err().map(|e| e.kind())
+    };
+    let [one, two] = two_ways();
+    let ways = Ways::new(Config {
+        max_connections_per_host: 1,
+        ..Config::default()
+    });
+    let first = ways.ask("/a");
+    ways.open(&one).await;
+    ways.learn(first, &one);
+    let Recalled::Reused(busy) = ways.recall("/a", None) else {
+        panic!()
+    };
+    let (old, new) = (ways.ask("/a"), ways.ask("/a"));
+    let full = Some(ErrorKind::PoolFull(PoolLimit::ConnectionsPerHost));
+    assert_eq!(checkout(&ways, new, &two).await, full);
+    drop(busy);
+    assert!(!ways.is_known("/a"));
+    ways.learn(old, &one);
+    assert!(ways.known_way("/a") == Some(two.clone()));
+    // Nor has the request any time for one.
+    let last = ways.ask("/a");
+    let way = Way::Answer(last, one.clone());
+    let late = ways.end.within(Duration::ZERO);
+    let late = ways
+        .pool
+        .test_checkout(&ways.key, Protocol::Http1, way, &ways.home, None, &late);
+    assert_eq!(late.await.err().unwrap().kind(), ErrorKind::ConnectTimeout);
+    assert!(ways.known_way("/a") == Some(one.clone()));
+
+    // There is not even room for the origin.
+    let mut cfg = Config::default();
+    cfg.limits.origins.0 = 1;
+    let ways = Ways::new(cfg);
+    let other = key("b.test");
+    let dial =
+        ways.pool
+            .test_checkout(&other, Protocol::Http1, Shared, &ways.home, None, &ways.end);
+    let dial = dial.await.unwrap();
+    let (old, new) = (ways.ask("/a"), ways.ask("/a"));
+    let full = Some(ErrorKind::PoolFull(PoolLimit::Origins));
+    assert_eq!(checkout(&ways, new, &two).await, full);
+    drop(dial);
+    ways.open(&one).await;
+    ways.learn(old, &one);
+    assert!(ways.known_way("/a").is_none());
+}
+
+/// Otherwise an old answer would pass for the only one, once the newer is forgotten.
+#[tokio::test]
+async fn an_answer_that_is_older_than_what_was_forgotten_is_not_kept() {
+    for whole_origin in [false, true] {
+        let mut cfg = Config::default();
+        cfg.limits.origins.0 = 1;
+        let ways = Ways::new(cfg);
+        let [one, two] = two_ways();
+        let old = ways.ask("/a");
+        ways.open(&one).await;
+        ways.learn(ways.ask("/a"), &two);
+        if whole_origin {
+            let other = key("b.test");
+            let dial = ways.pool.test_checkout(
+                &other,
+                Protocol::Http1,
+                Shared,
+                &ways.home,
+                None,
+                &ways.end,
+            );
+            drop(dial.await.unwrap());
+            ways.open(&one).await;
+        } else {
+            for i in 1..KNOWN_PATHS {
+                ways.learn(ways.ask(&format!("/{i}")), &two);
+            }
+            assert!(ways.known_way("/a").is_some());
+            ways.learn(ways.ask("/last"), &two);
+        }
+        assert!(ways.known_way("/a").is_none());
+        ways.learn(old, &one);
+        assert!(ways.known_way("/a").is_none());
+        ways.learn(ways.ask("/a"), &one);
+        assert!(ways.known_way("/a") == Some(one));
+    }
+}
+
+/// What was used last stays longest, among all that there is room for and in time.
+#[tokio::test]
+async fn a_route_is_remembered_from_its_last_use() {
+    let ways = Ways::new(Config::default());
+    let timeout = ways.cfg.idle_pool.unwrap().timeout.get();
+    let [way, other] = two_ways();
+    let asked = ways.ask("/a");
+    ways.open(&way).await;
+    ways.learn(asked, &way);
+    for i in 0..KNOWN_PATHS * 2 {
+        assert!(ways.is_known("/a"), "{i}");
+        ways.learn(ways.ask(&format!("/{i}")), &other);
+    }
+    assert_eq!(ways.pool.lock()[&ways.key].paths.len(), KNOWN_PATHS);
+    for _ in 0..3 {
+        ways.clock.advance(timeout * 2 / 3);
+        assert!(ways.is_known("/a"));
+    }
+    ways.clock.advance(timeout);
+    // The pump has not run, so the connection is still there.
+    assert!(!ways.is_known("/a"));
+    ways.learn(ways.ask("/a"), &way);
+    assert!(ways.is_known("/a"));
+}
+
+#[tokio::test]
+async fn no_route_is_remembered_that_is_of_no_use() {
+    let long = "/".repeat(KNOWN_PATH_BYTES + 1);
+    let single = Config {
+        idle_pool: None,
+        ..Config::default()
+    };
+    for (cfg, path) in [(Config::default(), &*long), (single, "/a")] {
+        let ways = Ways::new(cfg);
+        let way = RouteId::new();
+        let asked = ways.ask(path);
+        ways.open(&way).await;
+        ways.learn(asked, &way);
+        assert!(ways.known_way(path).is_none());
+    }
+}
+
+#[tokio::test]
+async fn eviction_in_another_origin_can_require_a_fresh_lookup() {
+    let ways = Ways::new(Config::default());
+    let other = Ways {
+        key: key("b.test"),
+        pool: ways.pool.clone(),
+        ..Ways::new(Config::default())
+    };
+    let [one, two] = two_ways();
+    ways.open(&one).await;
+    other.open(&two).await;
+    let old = ways.ask("/unseen");
+    for i in 0..=KNOWN_PATHS {
+        other.learn(other.ask(&format!("/{i}")), &two);
+    }
+    ways.learn(old, &one);
+    assert!(ways.known_way("/unseen").is_none());
+    ways.learn(ways.ask("/unseen"), &one);
+    assert!(ways.known_way("/unseen") == Some(one));
+}
+
+#[cfg(feature = "blocking")]
+#[tokio::test]
+async fn settings_path_budget_counts_both_homes() {
+    let mut ways = Ways::new(Config::default());
+    let [one, two] = two_ways();
+    ways.open(&one).await;
+    ways.learn(ways.ask("/same"), &one);
+    for i in 1..KNOWN_PATHS {
+        ways.learn(ways.ask(&format!("/{i}")), &one);
+    }
+    assert!(ways.known_way("/same").as_ref() == Some(&one));
+    ways.home = Home::Thread;
+    ways.learn(ways.ask("/same"), &two);
+    assert!(ways.known_way("/same").as_ref() == Some(&two));
+    ways.home = home();
+    assert!(ways.known_way("/same").is_none());
+    assert_eq!(ways.pool.lock()[&ways.key].paths.len(), KNOWN_PATHS);
+}

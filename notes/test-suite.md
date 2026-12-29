@@ -53,10 +53,6 @@ The client and server test roots each own a peer harness and cover much more tha
 
 Most useful additions would be a table of terminal transitions asserting code, event sequence, retained credit, slot ownership and response evidence together, paired trailer precedence cases, response preparation across different stream methods, and boundary tests distinguishing queued from consumed probe positions. Preserve the existing differential HTTP/1 response test, the HPACK long-name and oversize synchronization cases, and tests for reverse retirement, settings extrema and tunnel half-close. Agreement tests remain useful external checks after the duplicated production decisions are gone.
 
-## TST-085 - Tests of the client are arranged by files
-
-Split client/pool/tests.rs by path learning, scheduling, eviction, runtime isolation and hostile wake/drop behavior.
-
 # Proxies
 
 # Server
