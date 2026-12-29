@@ -38,7 +38,7 @@ use straumr_crypto::rsa::RsaPrivateKey;
 ///
 /// ```
 /// use straumr_crypto::{ec::{EcdsaPrivateKey, CurveId}, rng::EntropySource};
-/// use straumr_tls::x509::{CertSigner, Certificate, DistinguishedName, Error, Validity};
+/// use straumr_tls::x509::{CertSigner, Certificate, DeclaredRole, DistinguishedName, Error, Issue, Validity};
 ///
 /// fn root(mut source: &dyn EntropySource, validity: &Validity) -> Result<Certificate, Error> {
 ///     let key = EcdsaPrivateKey::try_generate(CurveId::P384, &mut source)
@@ -46,7 +46,15 @@ use straumr_crypto::rsa::RsaPrivateKey;
 ///     let signer = CertSigner::Ecdsa(&key);
 ///     let name = DistinguishedName::common_name("My root");
 ///     let prepared = Certificate::prepare_general(
-///         signer.algorithm(), &name, &name, &signer.public_key(), validity, 1, true, &[],
+///         signer.algorithm(), Issue {
+///             issuer: &name,
+///             subject: &name,
+///             subject_key: &signer.public_key(),
+///             validity,
+///             serial: 1,
+///             role: DeclaredRole::Ca { path_len: None },
+///             dns_names: &[],
+///         },
 ///     )?;
 ///     prepared.sign_with_rng(&signer, &mut source)
 /// }

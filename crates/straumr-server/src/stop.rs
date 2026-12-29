@@ -124,15 +124,15 @@ impl Drop for Owner {
 ///
 /// ```
 /// # #[cfg(all(feature = "web", feature = "tokio"))] {
-/// use straumr_server::{StopSource, web::{App, runtime::Server}};
+/// use straumr_server::{DrainReport, StopSource, web::{App, runtime::Server}};
 /// use tokio::net::TcpListener;
 ///
-/// async fn both(a: TcpListener, b: TcpListener, stop: &StopSource) -> std::io::Result<()> {
+/// async fn both(a: TcpListener, b: TcpListener, stop: &StopSource) -> std::io::Result<(DrainReport, DrainReport)> {
 ///     let (a, b) = tokio::join!(
 ///         Server::new(App::default()).tcp(a, stop.token().stopped()),
 ///         Server::new(App::default()).tcp(b, stop.token().stopped()),
 ///     );
-///     a.and(b)
+///     Ok((a?, b?))
 /// }
 /// # }
 /// ```

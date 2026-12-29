@@ -140,7 +140,7 @@ fn main() -> io::Result<()> {
   route with `.any_content_coding()`. `Request::json` and its kin refuse them there too.
 - **Listeners:** Add as many listeners as needed with `tcp`, `tls`, `unix`, and
   `bind_unix`. They share admission and shutdown (`shutdown()` drains within
-  `drain_timeout`; `abort()` stops immediately). `request.info.listener`
+  `drain_timeout`; `abort()` stops immediately). `request.info().listener`
   identifies which listener accepted the connection.
 - **Streaming, SSE, and filters:** Stream responses with `Reply::stream`,
   `Reply::chunks`, `Reply::reader`, or `Reply::writer`, and server-sent events
@@ -374,7 +374,7 @@ and P-384 certificates (matching `straumr_tls::tls::ClientPolicy::private()`, wh
 a client with the public profile cannot connect),
 and `Acceptor::with_config` accepts a custom `ServerConfig` for client
 certificates or custom policies. Handlers read negotiated TLS details from
-`request.info.tls` or `Context::tls()`.
+`request.info().tls` or `Context::tls()`.
 
 ## HTTP/2 and gRPC
 
@@ -430,7 +430,7 @@ stream is reset and the client gets no trailers. A reply that is known to have
 no body ends with its headers and drops its trailers. If a call fails before its
 first message, answer without a body and put `grpc-status` among the headers.
 
-On success, the Tokio server returns a `DrainReport`. Its `reason` tells
+On success, the blocking and Tokio servers return a `DrainReport`. Its `reason` tells
 why the drain ended. Its `survivors` counts the connections still present
 at that instant, before the runtime can cancel lingering work.
 
@@ -459,7 +459,7 @@ use straumr_ws::{AcceptPolicy, Endpoint, Transport, tokio::WebSocket};
 let mut app = App::default();
 app.route(straumr_server::Method::GET, "/ws", BodyLimit(0), |req| async move {
     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
-    let (head, connection) = match policy.upgrade(&req.head.view(), core::num::NonZeroU64::new(req.info.id)) {
+    let (head, connection) = match policy.upgrade(&req.head.view(), core::num::NonZeroU64::new(req.info().id)) {
         Ok(upgrade) => upgrade.into_parts(),
         Err(refused) => return refused.response().into(),
     };

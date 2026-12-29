@@ -11,7 +11,7 @@
 //! use std::{sync::mpsc, time::Duration};
 //! use straumr_server::{BodyError, BodyLimit, Limits, Response, blocking::*};
 //!
-//! fn serve(queue: mpsc::SyncSender<(Vec<u8>, ReplySender<Response>)>) -> std::io::Result<usize> {
+//! fn serve(queue: mpsc::SyncSender<(Vec<u8>, ReplySender<Response>)>) -> std::io::Result<straumr_server::DrainReport> {
 //!     let config = Config {
 //!         exchange: straumr_server::ExchangeConfig {
 //!             head_timeouts: straumr_server::HeadTimeouts {
