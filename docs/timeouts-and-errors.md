@@ -361,7 +361,7 @@ opening:
 | `connect_timeout` | 30 s | From `connect` until the SFTP session is usable (network connect, key exchange, login; also sets `ssh`'s own `ConnectTimeout`). |
 | `idle_timeout` | 60 s | Wait without progress once connected (a complete reply or output accepted by the transport; local file I/O and idle time between calls do not count). |
 | `shutdown_timeout` | 5 s | Flushing output and waiting for the peer or process to finish after settling outstanding requests in `close`. The session deadline can shorten this wait. On expiry the driver asks any remaining process to stop. That alone is no failure of `close`, since every request had its answer before. |
-| `last_words_timeout` | 2 s | Collecting process exit status and stderr after the pipe closes. |
+| `last_words_timeout` | 2 s | Collecting process exit status and stderr after the pipe closes. A successful shutdown gives the collector at most this long within the remaining shutdown budget. |
 
 `Sftp::set_deadline(timeout)` sets a deadline from now on the session clock, in addition
 to `idle_timeout`. Time between calls counts, but an unused session only notices expiry
@@ -795,10 +795,10 @@ How each crate separates its own time limits from a broken connection:
   `Error::NotReady` means you can call `drive` again with the same stream and handshake.
   It covers `WouldBlock` and a read that returned `TimedOut`. A write or flush that
   returns `TimedOut` ends the handshake.
-- **`straumr-sftp`:** `Error::TimedOut { limit, duration, failure }` names
-  `Timeout::Connect`, `Timeout::Deadline`, or `Timeout::Idle`, separate from
-  `Error::Closed(failure)`. `duration` is the configured time, or `None` for an
-  overall deadline. The first session-ending error is returned once;
+- **`straumr-sftp`** reports `Error::TimedOut { limit, failure }` with
+  `Expired::Connect(timeout)`, `Expired::Deadline` or `Expired::Idle(timeout)`.
+  `limit.duration()` returns the configured time or `None` for an overall
+  deadline. The first session-ending error is returned once and
   later calls return `Error::Disconnected`.
 
 ## Telling whether a request may be sent again
@@ -1020,7 +1020,11 @@ during the handshake has only the end, with the same SSH verdict or connect time
 error. If you drop the future of a connect on Tokio during the handshake, the end is `Dropped`,
 or what had ended the opening by then. A session that opened can end while a call still has a successful answer to return.
 The first end counts, even if somebody closes or drops the client later. A close that runs
-out of time also has `SftpShutdownTimedOut`.
+out of time also has `SftpShutdownTimedOut`. An unsuccessful process exit after
+confirmed replies produces `SftpUnsuccessfulExit`. Use `close_with_report` to
+inspect exit and stderr collection separately. A lost interrupt callback
+produces `SftpWorkerLost`. A failed copy of the retained tail to a caller's
+sink produces `SftpPipeFailed` with `PipeOp::WriteDiagnostics`.
 
 `SftpPipeFailed` gives the operation and the I/O error kind for each read, write, flush or shutdown
 of a pipe, and for each failed look at whether the process has ended while the session lives. It is a
