@@ -115,12 +115,6 @@ Move the raw compression optimizations behind a prepared-MAC implementation. Tod
 
 `Hmac::finalize`, `mac` and `mac_parts` return the digest's raw array. `Prk<D>` and `HmacKey<D>` already carry identity, but a SHA-256 MAC and a SHA3-256 digest become interchangeable at this point. Give a MAC a digest-indexed result with verification and explicit byte access. Provide a consuming path into zeroizing storage for secret uses. Preserve length-strict verification. The Wycheproof prefix comparison in `wycheproof/mac_kdf.rs` implements a separate vector convention.
 
-## ALG-022 - How the last block of a digest is padded is worked out in three places
-
-*Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`hash/block.rs::MdBuffer::finalize` owns ordinary padding. `hmac_iterate` checks the output against `LENGTH_START` and supplies a pre-encoded length to `hmac_iterate_with`. `hmac_short` passes a maximum and a length writer to `hmac_short_with`. Both helpers in `hash/hmac.rs` independently position the marker and form the padded block. They agree for the enabled implementations. Let the block module supply a one-block finalization template from a prefix length, tail and compression descriptor. Preserve the reusable prebuilt block in the iteration loop. The tests' independently calculated 55 and 111 byte boundaries are useful oracles.
-
 ## ALG-026 - CPU detection, the choice of kernels and the evidence of tests share one module
 
 *Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*

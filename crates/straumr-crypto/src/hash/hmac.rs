@@ -158,128 +158,12 @@ impl<D: Digest> Hmac<D> {
     }
 }
 
-/// The shared raw-compression loop behind the `hmac_iterate` fast
-/// paths of the Merkle-Damgård hashes.
-///
-/// `inner_h` / `outer_h` are the chaining values after absorbing exactly the
-/// `K ⊕ ipad` / `K ⊕ opad` block. Every message hashed in the loop is one
-/// digest (`u.len()` bytes) after that block, so both the inner and the outer
-/// hash are a single compression of the same pre-padded block template:
-/// `u ‖ 0x80 ‖ 0... ‖ len_field`, where `len_field` is the encoded bit length
-/// of `B + u.len()` bytes. Each round compresses it under the inner state,
-/// writes the inner digest over its head (`out`), compresses it under the
-/// outer state, and writes the new `u` back over the head. The template and
-/// the working state hold key-derived values and are wiped once at the end.
-pub(super) fn hmac_iterate_with<H, const B: usize>(
-    (inner_h, outer_h): (&H, &H),
-    len_field: &[u8],
-    u: &mut [u8],
-    acc: &mut [u8],
-    rounds: u32,
-    compress: impl Fn(&mut H, &[u8; B]),
-    out: impl Fn(&H, &mut [u8]),
-) where
-    H: Copy + crate::zeroize::Zeroize,
-{
-    let n = u.len();
-    let mut block = Zeroizing::new([0u8; B]);
-    block[..n].copy_from_slice(u);
-    block[n] = 0x80;
-    block[B - len_field.len()..].copy_from_slice(len_field);
-    let mut h = Zeroizing::new(*inner_h);
-    for _ in 0..rounds {
-        *h = *inner_h;
-        compress(&mut h, &block);
-        out(&h, &mut block[..n]);
-        *h = *outer_h;
-        compress(&mut h, &block);
-        out(&h, &mut block[..n]);
-        for (a, b) in acc.iter_mut().zip(&block[..n]) {
-            *a ^= *b;
-        }
-    }
-    u.copy_from_slice(&block[..n]);
-}
-
-// Parts may alias, so their total can exceed usize even though every
-// slice is individually addressable (in particular on 32-bit targets).
-fn short_len(
-    buffered: usize,
-    mut lengths: impl Iterator<Item = usize>,
-    max: usize,
-) -> Option<usize> {
-    let total = lengths.try_fold(buffered, usize::checked_add)?;
-    (total <= max).then_some(total)
-}
-
-/// The shared raw-compression path behind the `hmac_short` fast
-/// paths of the Merkle-Damgård hashes.
-///
-/// `inner_h` / `outer_h` are the chaining values after absorbing exactly the
-/// `K ⊕ ipad` / `K ⊕ opad` block; `buffered` is whatever message the inner
-/// hasher already holds in its partial block, and `parts` the rest. When the
-/// whole message (`buffered ‖ parts...`) is at most `max_msg` bytes, the inner
-/// hash is one compression of `msg ‖ 0x80 ‖ 0... ‖ len(B + |msg|)` and the
-/// outer one compression of `digest ‖ 0x80 ‖ 0... ‖ len(B + N)`, so both run
-/// on one `B`-byte block template and one working state, wiped once at the
-/// end. `put_len` writes the encoded bit length into the template's tail (the
-/// hashes differ in its width and endianness); `out` serialises the leading
-/// bytes of a state. Returns `None` when the message does not fit.
-pub(super) fn hmac_short_with<H, const B: usize, const N: usize>(
-    (inner_h, outer_h): (&H, &H),
-    buffered: &[u8],
-    parts: &[&[u8]],
-    max_msg: usize,
-    compress: impl Fn(&mut H, &[u8; B]),
-    out: impl Fn(&H, &mut [u8]),
-    put_len: impl Fn(u64, &mut [u8; B]),
-) -> Option<[u8; N]>
-where
-    H: Copy + crate::zeroize::Zeroize,
-{
-    let total = short_len(buffered.len(), parts.iter().map(|p| p.len()), max_msg)?;
-    if N > max_msg {
-        return None;
-    }
-    let mut block = Zeroizing::new([0u8; B]);
-    block[..buffered.len()].copy_from_slice(buffered);
-    let mut off = buffered.len();
-    for part in parts {
-        block[off..off + part.len()].copy_from_slice(part);
-        off += part.len();
-    }
-    block[total] = 0x80;
-    put_len(((B + total) * 8) as u64, &mut block);
-    let mut h = Zeroizing::new(*inner_h);
-    compress(&mut h, &block);
-
-    // The inner digest over its own padding, under the outer state.
-    out(&h, &mut block[..N]);
-    block[N..].fill(0);
-    block[N] = 0x80;
-    put_len(((B + N) * 8) as u64, &mut block);
-    *h = *outer_h;
-    compress(&mut h, &block);
-    let mut tag = [0u8; N];
-    out(&h, &mut tag);
-
-    Some(tag)
-}
-
 /// HMAC-SHA-256.
 pub type HmacSha256 = Hmac<super::Sha256>;
 #[cfg(test)]
 mod tests {
     use super::*;
     use straumr_test_support::from_hex;
-
-    #[test]
-    fn request_boundary_oversized_parts_fall_back_to_streaming() {
-        let half = usize::MAX / 2;
-        assert_eq!(short_len(0, [half, half, 2].into_iter(), 55), None);
-        assert_eq!(short_len(2, [half, half].into_iter(), 55), None);
-        assert_eq!(short_len(2, [50, 3].into_iter(), 55), Some(55));
-    }
 
     /// The raw-compression `hmac_iterate` fast paths must equal repeated
     /// one-shot HMACs bit for bit, for short and over-long keys,

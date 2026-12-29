@@ -1,6 +1,17 @@
 //! Shared streaming and padding for Merkle-Damgård digests.
 
-use crate::zeroize::Zeroize;
+use crate::{Zeroize, Zeroizing};
+
+// Parts may alias, so their total can exceed usize even though every
+// slice is individually addressable (in particular on 32-bit targets).
+fn short_len(
+    buffered: usize,
+    mut lengths: impl Iterator<Item = usize>,
+    max: usize,
+) -> Option<usize> {
+    let total = lengths.try_fold(buffered, usize::checked_add)?;
+    (total <= max).then_some(total)
+}
 
 pub(super) trait Compress<const B: usize>: Clone {
     type State: Copy + Zeroize;
@@ -75,16 +86,23 @@ impl<const B: usize, S: Compress<B>> MdBuffer<B, S> {
         }
     }
 
+    // On overflow the caller must compress this block and append a length block.
+    fn pad(block: &mut [u8; B], tail: usize, bytes: u128) -> bool {
+        block[tail] = 0x80;
+        block[tail + 1..].fill(0);
+        if tail >= Self::LENGTH_START {
+            return false;
+        }
+        Self::put_length(bytes.wrapping_mul(8), block);
+        true
+    }
+
     pub(super) fn finalize<const N: usize>(mut self) -> [u8; N] {
-        let bits = self.msg_len.wrapping_mul(8);
-        let pad_end = self.block_len + 1;
-        self.block[self.block_len] = 0x80;
-        self.block[pad_end..].fill(0);
-        if pad_end > Self::LENGTH_START {
+        if !Self::pad(&mut self.block, self.block_len, self.msg_len) {
             S::block(&mut self.state, &self.block);
             self.block[..Self::LENGTH_START].fill(0);
+            Self::put_length(self.msg_len.wrapping_mul(8), &mut self.block);
         }
-        Self::put_length(bits, &mut self.block);
         S::block(&mut self.state, &self.block);
         let mut out = [0; N];
         S::output(&self.state, &mut out);
@@ -110,17 +128,22 @@ impl<const B: usize, S: Compress<B>> MdBuffer<B, S> {
         if !self.has_pad_only() || !outer.has_pad_only() || N >= Self::LENGTH_START {
             return false;
         }
-        let mut block = [0; B];
-        Self::put_length((B + N) as u128 * 8, &mut block);
-        super::hmac::hmac_iterate_with(
-            (&self.state, &outer.state),
-            &block[Self::LENGTH_START..],
-            u,
-            acc,
-            rounds,
-            S::block,
-            S::output,
-        );
+        // Both compressions use the same template for every round.
+        let mut block = Zeroizing::new([0; B]);
+        block[..N].copy_from_slice(u);
+        Self::pad(&mut block, N, (B + N) as u128);
+        let mut state = Zeroizing::new(self.state);
+        for _ in 0..rounds {
+            for initial in [&self.state, &outer.state] {
+                *state = *initial;
+                S::block(&mut state, &block);
+                S::output(&state, &mut block[..N]);
+            }
+            for (a, b) in acc.iter_mut().zip(&block[..N]) {
+                *a ^= *b;
+            }
+        }
+        u.copy_from_slice(&block[..N]);
         true
     }
 
@@ -132,21 +155,44 @@ impl<const B: usize, S: Compress<B>> MdBuffer<B, S> {
         if !self.has_pad_and_tail() || !outer.has_pad_only() {
             return None;
         }
-        super::hmac::hmac_short_with(
-            (&self.state, &outer.state),
-            &self.block[..self.block_len],
-            parts,
+        let total = short_len(
+            self.block_len,
+            parts.iter().map(|p| p.len()),
             Self::LENGTH_START - 1,
-            S::block,
-            S::output,
-            |bits, block| Self::put_length(u128::from(bits), block),
-        )
+        )?;
+        if N >= Self::LENGTH_START {
+            return None;
+        }
+        let mut block = Zeroizing::new(self.block);
+        let mut off = self.block_len;
+        for part in parts {
+            block[off..off + part.len()].copy_from_slice(part);
+            off += part.len();
+        }
+        Self::pad(&mut block, total, (B + total) as u128);
+        let mut state = Zeroizing::new(self.state);
+        S::block(&mut state, &block);
+        S::output(&state, &mut block[..N]);
+        Self::pad(&mut block, N, (B + N) as u128);
+        *state = outer.state;
+        S::block(&mut state, &block);
+        let mut tag = [0; N];
+        S::output(&state, &mut tag);
+        Some(tag)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_boundary_oversized_parts_fall_back_to_streaming() {
+        let half = usize::MAX / 2;
+        assert_eq!(short_len(0, [half, half, 2].into_iter(), 55), None);
+        assert_eq!(short_len(2, [half, half].into_iter(), 55), None);
+        assert_eq!(short_len(2, [50, 3].into_iter(), 55), Some(55));
+    }
 
     // Return the last padded block so the length field can be observed directly.
     #[derive(Clone)]
