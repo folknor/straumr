@@ -20,7 +20,8 @@ fn an_upload_checkpoint_stops_at_the_first_failed_write() {
         })
     });
     let mut checkpoint = UploadCheckpoint::default();
-    let source = pattern(1_000_000);
+    let chunk = sftp.transfer_limits().write_bytes;
+    let source = pattern((8 * chunk).max(1_000_000));
     let error = sftp
         .upload_with(
             common::remote("/a"),
@@ -30,7 +31,7 @@ fn an_upload_checkpoint_stops_at_the_first_failed_write() {
         )
         .unwrap_err();
     assert_eq!(error.status(), Some(StatusCode::Failure));
-    assert_eq!(checkpoint.offset(), 3 * 32 * 1024);
+    assert_eq!(checkpoint.offset(), 3 * chunk as u64);
     assert_eq!(handles.recv().unwrap(), b"h", "the file was closed");
     assert!(sftp.is_usable());
 }
@@ -256,7 +257,7 @@ fn chunks_are_sent_while_the_source_blocks() {
     let sent = sftp
         .upload(common::remote("/a"), InStep(arrived, 20))
         .unwrap();
-    assert_eq!(sent, 20 * 32 * 1024);
+    assert_eq!(sent, 20 * sftp.transfer_limits().write_bytes as u64);
 }
 
 #[test]

@@ -30,9 +30,22 @@ fn short_reads_are_completed() {
 
 #[test]
 fn replies_out_of_order_are_put_in_order() {
-    let content = pattern(500_000);
+    // A full window in reverse order, including a short final request.
+    for (chunk, window, size) in [(32_768, 16, 500_000), (997, 3, 2 * 997 + 11)] {
+        reverse_window(chunk, window, size);
+    }
+}
+
+fn reverse_window(chunk: u32, window: usize, size: usize) {
+    let options = SessionOptions {
+        chunk_size: straumr_sftp::ChunkSize::new(chunk).unwrap(),
+        window: straumr_sftp::TransferWindow::new(window).unwrap(),
+        ..quick()
+    };
+    assert_eq!(size.div_ceil(chunk as usize), window);
+    let content = pattern(size);
     let served = content.clone();
-    let mut sftp = scripted(quick(), move |read, write| {
+    let mut sftp = scripted(options, move |read, write| {
         write.write_all(&version(&[]))?;
         let mut answer = file(served.clone(), usize::MAX);
         let mut held = Vec::new();
@@ -45,8 +58,8 @@ fn replies_out_of_order_are_put_in_order() {
             }
             held.push(reply);
             reads += 1;
-            // 500 000 bytes are sixteen reads, all asked for at once.
-            if reads == 16 {
+            assert!(reads <= window);
+            if reads == window {
                 for reply in held.drain(..).rev() {
                     write.write_all(&reply)?;
                 }
@@ -55,7 +68,10 @@ fn replies_out_of_order_are_put_in_order() {
         Ok(())
     })
     .unwrap();
-    assert_eq!(sftp.read(common::remote("/a"), 500_000).unwrap(), content);
+    assert_eq!(
+        sftp.read(common::remote("/a"), size as u64).unwrap(),
+        content
+    );
 }
 
 #[test]

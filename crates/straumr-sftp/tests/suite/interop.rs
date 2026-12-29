@@ -22,7 +22,11 @@ fn connect() -> Sftp {
 #[test]
 fn the_server_offers_what_we_use() {
     let sftp = connect();
-    assert!(sftp.limits().read.is_some_and(|n| n >= 32 * 1024));
+    assert!(
+        sftp.limits()
+            .read
+            .is_some_and(|n| n >= u64::from(quick().chunk_size.get()))
+    );
     for extension in [
         Extension::POSIX_RENAME,
         Extension::FSYNC,
@@ -31,7 +35,7 @@ fn the_server_offers_what_we_use() {
         Extension::LIMITS,
     ] {
         let name = extension.name;
-        assert!(sftp.extensions().get(name.as_bytes()).is_some(), "{name}");
+        assert!(sftp.extensions().supports(extension), "{name}");
     }
     sftp.close().unwrap();
 }
@@ -40,17 +44,30 @@ fn the_server_offers_what_we_use() {
 fn files_of_every_awkward_size_survive_the_round_trip() {
     let dir = Scratch::new();
     let mut sftp = connect();
-    let chunk = 32 * 1024;
-    for size in [
+    let limits = sftp.transfer_limits();
+    let chunk = limits.write_bytes;
+    let window = limits.requests;
+    let mut sizes = vec![
         0,
         1,
         chunk - 1,
         chunk,
         chunk + 1,
-        chunk * 64,
-        chunk * 65 + 7,
+        chunk * window,
+        chunk * (window + 1) + 7,
         10_000_000,
-    ] {
+    ];
+    let read = limits.read_bytes as usize;
+    sizes.extend([
+        read - 1,
+        read,
+        read + 1,
+        read * window,
+        read * (window + 1) + 7,
+    ]);
+    sizes.sort_unstable();
+    sizes.dedup();
+    for size in sizes {
         let content = pattern(size);
         let path = dir.remote("file");
         assert_eq!(sftp.upload(&path, content.as_slice()).unwrap(), size as u64);

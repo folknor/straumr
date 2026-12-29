@@ -171,7 +171,10 @@ fn chunks_are_sent_while_the_source_waits() {
         let upload = sftp.upload(common::remote("/a"), InStep(arrived, 5));
         let sent =
             straumr_test_support::woken_within(straumr_test_support::patience(), upload).await;
-        assert_eq!(sent.unwrap().unwrap(), 5 * 32 * 1024);
+        assert_eq!(
+            sent.unwrap().unwrap(),
+            5 * sftp.transfer_limits().write_bytes as u64
+        );
     });
 }
 
