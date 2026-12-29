@@ -106,13 +106,26 @@ impl Crew {
                 idle.push(hand);
             }
             // real-time: the threads are those of the process, and no connection's clock is theirs.
-            next = match queue.recv_timeout(self.patience) {
-                Ok(next) => Some(next),
-                Err(_) if self.retire(thread) => None,
-                // It was reserved as its time ran out.
-                Err(_) => queue.recv().ok(),
-            };
+            next = self.after_wait(thread, queue.recv_timeout(self.patience).ok(), || {
+                queue.recv().ok()
+            });
         }
+    }
+
+    fn after_wait(
+        &self,
+        thread: ThreadId,
+        job: Option<(Job, Hand)>,
+        reserved: impl FnOnce() -> Option<(Job, Hand)>,
+    ) -> Option<(Job, Hand)> {
+        job.or_else(|| {
+            // The hand can be reserved as its time runs out.
+            if self.retire(thread) {
+                None
+            } else {
+                reserved()
+            }
+        })
     }
 
     /// Whether the thread was idle still, and is not any more.
@@ -137,6 +150,58 @@ impl Hand {
 mod tests {
     use super::*;
     use straumr_test_support::{eventually, patience};
+
+    #[test]
+    fn a_reserved_thread_outlasts_its_time_and_an_idle_one_ends() {
+        for give in [true, false] {
+            let pool = std::sync::Arc::new(Crew::new(patience()));
+            let crew = pool.clone();
+            let (jobs, queue) = mpsc::channel();
+            let (entered, ready) = mpsc::channel();
+            let (start, reserved) = mpsc::channel();
+            let (waiting, ack) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let thread = std::thread::current().id();
+                crew.idle().push(Hand { thread, jobs });
+                entered.send(()).unwrap();
+                reserved.recv_timeout(patience()).unwrap();
+                // Inject timeout after the parent took the hand. Acknowledge
+                // the retirement decision before the job can be submitted.
+                if let Some((job, _hand)) = crew.after_wait(thread, None, || {
+                    waiting.send(()).unwrap();
+                    queue.recv_timeout(patience()).ok()
+                }) {
+                    job();
+                    true
+                } else {
+                    false
+                }
+            });
+            ready.recv_timeout(patience()).unwrap();
+            let hand = pool.idle().pop().unwrap();
+            start.send(()).unwrap();
+            ack.recv_timeout(patience()).unwrap();
+            if give {
+                let expected = hand.thread;
+                hand.give(Box::new(move || {
+                    assert_eq!(std::thread::current().id(), expected)
+                }));
+            } else {
+                drop(hand);
+            }
+            assert_eq!(
+                straumr_test_support::joined("reserved worker", patience(), worker),
+                give
+            );
+        }
+        // Smoke test the real receive timeout on a genuinely idle thread.
+        static IDLE: Crew = Crew::new(Duration::from_millis(20));
+        IDLE.reserve().unwrap().give(Box::new(|| ()));
+        eventually("idle worker exit", || {
+            IDLE.live.load(Ordering::Relaxed) == 0
+        });
+        assert!(IDLE.idle().is_empty());
+    }
 
     #[test]
     fn capacity_is_held_until_the_worker_exits() {

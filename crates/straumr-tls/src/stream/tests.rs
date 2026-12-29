@@ -52,6 +52,7 @@ struct Pipe {
     silence: ErrorKind,
     ended: bool,
     reads: usize,
+    bytes_read: usize,
     /// The most that one read gives.
     piece: usize,
     write_piece: usize,
@@ -164,6 +165,7 @@ impl Pipe {
             silence: ErrorKind::WouldBlock,
             ended: false,
             reads: 0,
+            bytes_read: 0,
             piece: usize::MAX,
             write_piece: usize::MAX,
             #[cfg(any(feature = "tokio", feature = "futures-io"))]
@@ -295,6 +297,7 @@ impl Read for Pipe {
         let n = out.len().min(self.inbox.len()).min(self.piece);
         out[..n].copy_from_slice(&self.inbox[..n]);
         self.inbox.drain(..n);
+        self.bytes_read += n;
         self.room = self.room_after_read.take().unwrap_or(self.room);
         self.full = self.full_after_read.take().unwrap_or(self.full);
         self.give_way();

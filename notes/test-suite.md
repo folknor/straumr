@@ -90,14 +90,6 @@ Keep selector transition and same-read ownership tests in `connection/opening_te
 
 `tests/ureq_projects.rs::agent`, `tests/system.rs::http::get` and the public agent assemble different chains. The first omits SOCKS and the named wrappers, the second uses TCP alone. Custom-chain tests are valuable, but tests intended to cover the shipped agent should call it. Name the custom fixtures for the missing stages and check both paths for the documented lookup and dial distinction. Keep the ignored public-host test separate from local trust tests, since its two domains, internet access and HTML assumption are host dependencies.
 
-## TST-059 - Waits of the stream tests measure the scheduler
-
-*Hygiene hunt, `tls-streams`; paths relative to `crates/straumr-tls/`.*
-
-* `src/stream/tests/sides/handshake.rs::finish` loops 10,000 times with a 1 ms sleep outside the shared patience setting. `a_server_that_goes_on_is_held_back_until_the_client_has_signed` takes 50 unchanged observations after half the threshold as evidence of backpressure. A delayed verifier can satisfy that condition. Use wake-driven polling with `patience()` and signal the exact no-more-room transition. Keep the bound on bytes and verify the pending read count is stable across controlled polls. A lint can flag sleeps in bounded test loops even with a real-time marker.
-* `crew.rs::a_reserved_thread_outlasts_its_time_and_an_idle_one_ends` spins up to five times 20 ms and sleeps three times 20 ms. The worker can still be unscheduled when the sleep ends. Inject the idle timeout notification and acknowledge the retirement decision before giving the reserved hand work. Keep a separate real `recv_timeout` smoke test guarded by shared patience.
-* `Checks::take` reads `Instant::now` while holding the load lock. `Refusals::add` already accepts an instant, but the event test asserts it ran in under a minute. Pass an instant into the accounting operation, sampling outside the lock if a caller clock is used. Test the emitted events at the exact boundary with synthetic time. Preserve monotonic accounting if samples arrive out of order.
-
 ## TST-065 - The stream tests should run the same events through both drivers
 
 *Design hunt, `tls-streams`; paths relative to `crates/straumr-tls/src/`.*

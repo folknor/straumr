@@ -3,23 +3,29 @@ use super::*;
 use crate::stream::asynchronous::Turn;
 use core::{future::poll_fn, pin::pin};
 
-/// Polls whenever it is woken until it is done, and has `meanwhile` look now and then.
+/// Coalesce wakes but never poll just because time passed.
 fn finish<T>(shaking: impl Future<Output = T>, mut meanwhile: impl FnMut()) -> T {
+    struct Ready(std::sync::mpsc::SyncSender<()>);
+    impl Wake for Ready {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.try_send(());
+        }
+    }
     let mut shaking = core::pin::pin!(shaking);
-    let task = Arc::new(Task(AtomicUsize::new(1)));
-    let waker = Waker::from(Arc::clone(&task));
+    let (send, wakes) = std::sync::mpsc::sync_channel(1);
+    let waker = Waker::from(Arc::new(Ready(send)));
     let mut cx = Context::from_waker(&waker);
-    for _ in 0..10_000 {
-        if task.0.swap(0, Ordering::Relaxed) > 0
-            && let Poll::Ready(result) = shaking.as_mut().poll(&mut cx)
-        {
+    // real-time: a hang guard for the executor, independent of the device.
+    let end = std::time::Instant::now() + straumr_test_support::patience();
+    loop {
+        if let Poll::Ready(result) = shaking.as_mut().poll(&mut cx) {
             return result;
         }
         meanwhile();
-        // real-time: the timer of a signer and the verifier have threads of their own.
-        std::thread::sleep(core::time::Duration::from_millis(1));
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        assert!(!left.is_zero(), "handshake did not finish");
+        wakes.recv_timeout(left).expect("handshake lost a wake");
     }
-    panic!("it goes on");
 }
 
 /// The transport tells whoever read last.
@@ -72,7 +78,8 @@ fn a_server_that_goes_on_is_held_back_until_the_client_has_signed() {
         let (conn, pipe) = watched(Fault::Waits, false, blocks, &watch);
         let pipe = Lent(Rc::new(RefCell::new(pipe)));
         let shaking = TlsStream::handshake::<Lone>(pipe.clone(), conn);
-        let (mut all, mut left, mut still) = (0, 0, 0);
+        let (mut all, mut left) = (0, 0);
+        let mut stopped = None;
         let mut s = finish(shaking, || {
             if watch.resumed.load(Ordering::Relaxed) == 0 {
                 return;
@@ -83,12 +90,18 @@ fn a_server_that_goes_on_is_held_back_until_the_client_has_signed() {
                 left = all;
                 return arrived(&pipe);
             }
-            let now = pipe.0.borrow().inbox.len();
-            still = if now == left { still + 1 } else { 0 };
-            left = now;
-            // The verifier's thread may take its time over any piece.
-            if all - left >= SIGNER_LISTEN_BYTES / 2 && still >= 50 {
-                watch.go.store(true, Ordering::Relaxed);
+            let pipe = pipe.0.borrow();
+            if watch.go.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Some((reads, resumed)) = stopped {
+                assert_eq!((pipe.reads, pipe.inbox.len()), (reads, left));
+                if watch.resumed.load(Ordering::Relaxed) > resumed {
+                    watch.go.store(true, Ordering::Relaxed);
+                }
+            } else if pipe.bytes_read == SIGNER_LISTEN_BYTES {
+                left = pipe.inbox.len();
+                stopped = Some((pipe.reads, watch.resumed.load(Ordering::Relaxed)));
             }
         })
         .unwrap();
@@ -96,17 +109,23 @@ fn a_server_that_goes_on_is_held_back_until_the_client_has_signed() {
         assert!(taken >= SIGNER_LISTEN_BYTES / 2, "{taken}");
         assert!(taken <= SIGNER_LISTEN_BYTES, "{taken}");
         let mut got = 0;
-        let mut cx = Context::from_waker(Waker::noop());
-        for _ in 0..10_000 {
-            let read = s.poll_plain::<Lone>(&mut cx, |data| {
-                got += data.len();
-                data.len()
-            });
-            assert!(matches!(read, Poll::Ready(Ok(())) | Poll::Pending));
-            if got == EARLY {
-                break;
-            }
-        }
+        finish(
+            poll_fn(|cx| {
+                loop {
+                    let before = got;
+                    match s.poll_plain::<Lone>(cx, |data| {
+                        got += data.len();
+                        data.len()
+                    }) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Ok(())) if got == EARLY => return Poll::Ready(()),
+                        Poll::Ready(Ok(())) => assert!(got > before && got < EARLY),
+                        Poll::Ready(Err(error)) => panic!("{error}"),
+                    }
+                }
+            }),
+            || (),
+        );
         assert_eq!(got, EARLY);
     }
 }

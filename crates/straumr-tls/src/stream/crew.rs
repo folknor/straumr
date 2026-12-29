@@ -138,6 +138,11 @@ impl Checks {
     }
 
     fn take(&'static self) -> Result<Place, VerifierLimit> {
+        // real-time: for how often a warning is repeated.
+        self.take_at(Instant::now())
+    }
+
+    fn take_at(&'static self, now: Instant) -> Result<Place, VerifierLimit> {
         let mut load = self.load();
         // It says more than the other one: to wait a little will not help.
         let (limit, refusals) = if load.abandoned >= self.abandoned {
@@ -153,8 +158,8 @@ impl Checks {
                 abandoned: false,
             });
         };
-        // real-time: for how often a warning is repeated.
-        let tell = refusals.add(Instant::now());
+        // Refusals::add saturates elapsed time if a later sample took the lock first.
+        let tell = refusals.add(now);
         // Whoever hears of it can be a logger that has a handshake of its own.
         drop(load);
         if let Some((refused, since)) = tell {
@@ -303,7 +308,6 @@ mod tests {
     use super::*;
     use alloc::sync::Weak;
     use alloc::vec::Vec;
-    use core::cell::RefCell;
     use core::pin::{Pin, pin};
     use core::task::{Context, Poll, Waker};
     use std::error::Error as _;
@@ -459,7 +463,7 @@ mod tests {
             let begun = Instant::now();
             let ((), events) = observed(|| {
                 let mut places: Vec<_> = (0..3).map(|_| checks.take().unwrap()).collect();
-                let refused = || checks.take().err().unwrap();
+                let refused = || checks.take_at(begun).err().unwrap();
                 for _ in 0..3 {
                     assert_eq!(refused(), VerifierLimit::AtOnce);
                 }
@@ -474,13 +478,16 @@ mod tests {
                 places.clear();
                 places.extend((0..3).map(|_| checks.take().unwrap()));
                 assert_eq!(refused(), VerifierLimit::AtOnce);
+                let boundary = begun + VERIFIER_REFUSALS_QUIET;
+                for now in [boundary - Duration::from_nanos(1), begun, boundary] {
+                    assert_eq!(checks.take_at(now).err(), Some(VerifierLimit::AtOnce));
+                }
             });
             let snapshot = checks.stats();
             assert_eq!((snapshot.taken, snapshot.abandoned), (0, 0));
-            assert_eq!((snapshot.refused_at_once, snapshot.refused_abandoned), (4, 3));
-            assert!(
-                begun.elapsed() < VERIFIER_REFUSALS_QUIET,
-                "too slow to tell"
+            assert_eq!(
+                (snapshot.refused_at_once, snapshot.refused_abandoned),
+                (7, 3)
             );
             let first = |limit| Event::TlsVerifierLimitReached {
                 limit,
@@ -488,7 +495,18 @@ mod tests {
                 since: None,
             };
             let [at_once, abandoned] = [TlsVerifierLimit::AtOnce, TlsVerifierLimit::Abandoned];
-            assert_eq!(events, [first(at_once), first(abandoned)]);
+            assert_eq!(
+                events,
+                [
+                    first(at_once),
+                    first(abandoned),
+                    Event::TlsVerifierLimitReached {
+                        limit: at_once,
+                        refused: 6,
+                        since: Some(VERIFIER_REFUSALS_QUIET),
+                    }
+                ]
+            );
         });
     }
 
@@ -733,55 +751,6 @@ mod tests {
                 assert_eq!(thread(), only);
                 eventually("the place", || counts(checks) == (0, 0));
             }
-        });
-    }
-
-    /// Taken just before its time runs out, a thread waits for what it was taken for. Nothing
-    /// may come of that, and then it ends.
-    #[test]
-    fn a_reserved_thread_outlasts_its_time_and_an_idle_one_ends() {
-        const TIME: Duration = Duration::from_millis(20);
-        std::thread_local! {
-            /// Hung up as the thread ends.
-            static LIVES: RefCell<Option<mpsc::Sender<()>>> = const { RefCell::new(None) };
-        }
-        /// A thread that was idle, and how to hear of its end.
-        fn used(crew: &'static Crew) -> (Hand, mpsc::Receiver<()>) {
-            loop {
-                let hand = crew.reserve().unwrap();
-                let thread = hand.thread;
-                let (lives, end) = mpsc::channel();
-                hand.give(Box::new(move || LIVES.set(Some(lives))));
-                let begun = Instant::now();
-                // This one can be too late as well, and the thread has ended.
-                while begun.elapsed() < 5 * TIME {
-                    let idle = crew.idle().pop();
-                    if let Some(hand) = idle {
-                        assert_eq!(hand.thread, thread);
-                        return (hand, end);
-                    }
-                    thread::yield_now();
-                }
-                // So there is never a second one.
-                assert!(end.recv().is_err());
-            }
-        }
-        watched(patience(), || {
-            let crew: &'static Crew = Box::leak(Box::new(Crew::new(TIME)));
-            let (hand, end) = used(crew);
-            // real-time: the threads of a crew go by the system's, and this is past their time.
-            thread::sleep(3 * TIME);
-            assert_eq!(end.try_recv(), Err(mpsc::TryRecvError::Empty));
-            let (ran, runs) = mpsc::channel();
-            let reserved = hand.thread;
-            hand.give(Box::new(move || ran.send(thread::current().id()).unwrap()));
-            assert_eq!(runs.recv().unwrap(), reserved);
-            assert!(end.recv().is_err());
-            assert!(crew.idle().is_empty());
-
-            let (hand, end) = used(crew);
-            drop(hand);
-            assert!(end.recv().is_err());
         });
     }
 
