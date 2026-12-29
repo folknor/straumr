@@ -1,5 +1,4 @@
 use super::*;
-use std::time::Instant;
 
 /// The TLS of a proxy is under that of the origin, and the connector has judged it.
 #[test]
@@ -93,7 +92,7 @@ fn own_agent(config: ureq::config::Config, tls: TlsConnector) -> Agent {
 }
 
 /// The proxy of this scheme at the address in `url`.
-fn proxy(scheme: &str, url: &str) -> ureq::Proxy {
+pub(super) fn proxy(scheme: &str, url: &str) -> ureq::Proxy {
     let (_, authority) = url.split_once("://").unwrap();
     ureq::Proxy::new(&format!("{scheme}://{authority}")).unwrap()
 }
@@ -466,13 +465,17 @@ fn ureq_tells_what_becomes_of_a_forwarded_request() {
 /// The handshake with the server has what the proxy left of the time to connect.
 #[test]
 fn ureq_has_one_limit_for_the_proxy_and_the_server_behind_it() {
-    const CONNECT_TIME: Duration = Duration::from_millis(1600);
-    const TAKEN: Duration = Duration::from_millis(800);
-    let (url, roots, _, task) = peer(|listener, _| {
-        let mut socket = accept(listener);
+    measured_connect(true);
+}
+
+/// real-time: the agent owns this clock. Check which timeout it reports
+/// when the tunnel opens but the origin never answers the ClientHello.
+#[test]
+fn ureq_connect_times_out_inside_the_tunnel() {
+    let guard = DEADLINE + patience();
+    let (url, roots, _, task) = peer(move |listener, _| {
+        let mut socket = Peer::accept_within(listener, guard);
         read_head(&mut socket);
-        // real-time: ureq goes by the system's clock, and this is a part of its limit.
-        thread::sleep(TAKEN);
         socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
         // Takes the hello and says nothing, until the client goes away.
         let mut hello = [0; 5];
@@ -483,18 +486,16 @@ fn ureq_has_one_limit_for_the_proxy_and_the_server_behind_it() {
     // By its address: a name can have several, and ureq shares the time out among them. Windows
     // tries one that refuses for longer than there is.
     let url = url.replace("localhost", "127.0.0.1");
-    let limited = config().timeout_connect(Some(CONNECT_TIME));
+    let limited = config()
+        .timeout_connect(Some(DEADLINE))
+        .timeout_global(Some(guard));
     let client = trusting(roots).agent(limited.proxy(Some(proxy("http", &url))).build());
-    let start = Instant::now();
     let error = client.get("https://localhost/").call().unwrap_err();
-    let took = start.elapsed();
     task.join().unwrap();
     assert!(
         matches!(error, Error::Timeout(Timeout::Connect)),
         "{error:?}"
     );
-    // A limit that began anew would end this after both.
-    assert!(took < CONNECT_TIME + TAKEN, "{took:?}");
 }
 
 #[test]

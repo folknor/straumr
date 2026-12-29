@@ -1,11 +1,14 @@
 //! SystemTrust in real handshakes. The same tests run on every platform.
 #![cfg(feature = "system-trust")]
+#[cfg(feature = "ureq")]
+#[path = "ureq_projects/loopback.rs"]
+mod loopback;
 #[path = "support/trust.rs"]
 mod trust;
 
 use std::{
     io::{self, Read, Write},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     thread,
     time::Duration,
 };
@@ -19,6 +22,10 @@ use straumr_tls::{
     x509::{Certificate, Time, Validity},
 };
 use trust::test_trust;
+
+fn system_limit() -> Duration {
+    6 * patience()
+}
 
 /// A server for one connection, with a fresh self-signed certificate.
 fn serve() -> (u16, Vec<u8>, thread::JoinHandle<()>) {
@@ -41,7 +48,7 @@ fn serve_on(address: &str) -> (u16, Vec<u8>, thread::JoinHandle<()>) {
     let listener = TcpListener::bind((address, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let peer = thread::spawn(move || {
-        let socket = Peer::accept(&listener, 6 * patience());
+        let socket = Peer::accept_within(&listener, system_limit());
         // The client may refuse.
         let Ok(mut tls) = TlsStream::new(socket, Connection::server(&config)) else {
             return;
@@ -90,7 +97,9 @@ fn system_handshakes() {
                 let policy = ClientPolicy::public().versions(&[version]);
                 let config = ClientConfig::builder(policy, trust);
                 let config = config.server_name(name).build().unwrap();
-                let socket = Peer::connect(("127.0.0.1", port), 6 * patience());
+                let address = ([127, 0, 0, 1], port).into();
+                let limit = system_limit();
+                let socket = Peer::new(TcpStream::connect_timeout(&address, limit).unwrap(), limit);
                 match TlsStream::new(socket, Connection::client(&config).unwrap()) {
                     Ok(mut tls) => {
                         assert_eq!(refusal, None);
@@ -128,7 +137,7 @@ mod http {
     use ureq::{
         Agent,
         unversioned::{
-            resolver::DefaultResolver,
+            resolver::{DefaultResolver, Resolver},
             transport::{Connector, TcpConnector},
         },
     };
@@ -140,12 +149,19 @@ mod http {
         TlsConnector::new(&config.build().unwrap()).unwrap()
     }
     fn get(connector: TlsConnector, url: &str) -> Result<String, ureq::Error> {
+        get_with(connector, url, loopback::Loopback)
+    }
+    fn get_with(
+        connector: TlsConnector,
+        url: &str,
+        resolver: impl Resolver,
+    ) -> Result<String, ureq::Error> {
         let config = Agent::config_builder()
             .proxy(None)
-            .timeout_global(Some(Duration::from_secs(60)))
+            .timeout_global(Some(system_limit()))
             .build();
         let chain = ().chain(TcpConnector::default()).chain(connector);
-        Agent::with_parts(config, chain, DefaultResolver::default())
+        Agent::with_parts(config, chain, resolver)
             .get(url)
             .call()?
             .body_mut()
@@ -244,7 +260,11 @@ mod http {
     fn system_public_hosts() {
         let trust = SystemTrust::new().unwrap(); // machine trust
         for host in ["example.com", "www.rust-lang.org"] {
-            let body = get(connector(trusting(&trust)), &format!("https://{host}/"));
+            let body = get_with(
+                connector(trusting(&trust)),
+                &format!("https://{host}/"),
+                DefaultResolver::default(),
+            );
             assert!(body.unwrap().contains('<'), "{host}");
         }
     }

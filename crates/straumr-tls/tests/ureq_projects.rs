@@ -1,5 +1,7 @@
 #![cfg(feature = "ureq")]
 
+#[path = "ureq_projects/loopback.rs"]
+mod loopback;
 #[path = "ureq_projects/proxies.rs"]
 mod proxies;
 mod support;
@@ -22,12 +24,9 @@ use straumr_tls::{
 use ureq::{
     Agent, Error, SendBody, Timeout,
     config::ConfigBuilder,
-    unversioned::{
-        resolver::DefaultResolver,
-        transport::{
-            Buffers, ConnectProxyConnector, ConnectionDetails, Connector, NextTimeout,
-            TcpConnector, Transport,
-        },
+    unversioned::transport::{
+        Buffers, ConnectProxyConnector, ConnectionDetails, Connector, NextTimeout, TcpConnector,
+        Transport,
     },
 };
 
@@ -53,7 +52,7 @@ fn agent(config: ureq::config::Config, tls: TlsConnector) -> Agent {
         ().chain(ConnectProxyConnector::default())
             .chain(TcpConnector::default())
             .chain(tls),
-        DefaultResolver::default(),
+        loopback::Loopback,
     )
 }
 
@@ -458,7 +457,7 @@ fn ureq_projects_hear_of_a_record_that_was_not_sent() {
             ().chain(TcpConnector::default())
                 .chain(Sticky(std::sync::Arc::clone(&told)))
                 .chain(trusting(roots)),
-            DefaultResolver::default(),
+            loopback::Loopback,
         );
         let mut response = client.get(&url).call().unwrap();
         assert_eq!(response.body_mut().read_to_string().unwrap(), "ok");
@@ -513,7 +512,7 @@ fn ureq_sends_no_body_over_a_stream_that_ended_in_the_wait_for_a_100() {
         ().chain(TcpConnector::default())
             .chain(Sticky(told))
             .chain(trusting(roots)),
-        DefaultResolver::default(),
+        loopback::Loopback,
     );
     let mut body = Cursor::new(b"body");
     let error = client
@@ -713,7 +712,7 @@ fn ureq_does_not_take_a_cut_for_the_end_of_a_body() {
                 ().chain(TcpConnector::default())
                     .chain(EndsWith(end))
                     .chain(trusting(roots)),
-                DefaultResolver::default(),
+                loopback::Loopback,
             );
             let body = client.get(&url).call().unwrap().body_mut().read_to_string();
             task.join().unwrap();
@@ -1088,26 +1087,31 @@ impl<T: Transport> Transport for WithIdle<T> {
 
 #[test]
 fn ureq_projects_transport_timeouts() {
+    // real-time: ureq sets the socket deadlines. Keep the hang guard
+    // beyond the limit under test even at the shortest patience.
+    let guard = DEADLINE + patience();
     for handshake in [true, false] {
         for reason in [Timeout::Connect, Timeout::PerRead, Timeout::Global] {
             let (release, stalled) = mpsc::channel::<()>();
+            // Give the client longer than its global guard to signal or drop release.
             let (url, roots, _, task) = peer(move |listener, cfg| {
-                let mut socket = accept(listener);
+                let mut socket = Peer::accept_within(listener, guard);
                 if handshake {
                     socket.read_exact(&mut [0; 5]).unwrap();
-                    let _recv_timeout_result = stalled.recv_timeout(patience());
+                    let _recv_timeout_result = stalled.recv_timeout(2 * patience());
                 } else {
                     let mut tls = secure(socket, cfg).unwrap();
                     read_head(&mut tls);
                     tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\no")
                         .unwrap();
                     if reason == Timeout::Connect {
-                        // real-time: a connection deadline of ureq must stop applying after TLS setup.
-                        thread::sleep(DEADLINE * 2);
+                        // Force a separate body read. The measured tunnel test
+                        // advances the clock past the connect deadline.
+                        stalled.recv_timeout(2 * patience()).unwrap();
                         tls.write_all(b"k").unwrap();
                         tls.close().unwrap();
                     } else {
-                        let _recv_timeout_result = stalled.recv_timeout(patience());
+                        let _recv_timeout_result = stalled.recv_timeout(2 * patience());
                     }
                 }
             });
@@ -1118,7 +1122,7 @@ fn ureq_projects_transport_timeouts() {
                 .timeout_global(Some(if reason == Timeout::Global {
                     DEADLINE
                 } else {
-                    patience()
+                    guard
                 }))
                 .build();
             let client = Agent::with_parts(
@@ -1126,7 +1130,7 @@ fn ureq_projects_transport_timeouts() {
                 ().chain(TcpConnector::default())
                     .chain(IdleTransport)
                     .chain(trusting(roots)),
-                DefaultResolver::default(),
+                loopback::Loopback,
             );
             let response = client.get(&url).call();
             if handshake {
@@ -1137,13 +1141,16 @@ fn ureq_projects_transport_timeouts() {
                 );
             } else {
                 let mut response = response.unwrap();
+                let mut reader = response.body_mut().as_reader();
+                let mut byte = [0];
+                reader.read_exact(&mut byte).unwrap();
+                assert_eq!(byte, [b'o']);
                 if reason == Timeout::Connect {
-                    assert_eq!(response.body_mut().read_to_string().unwrap(), "ok");
-                } else {
-                    let mut reader = response.body_mut().as_reader();
-                    let mut byte = [0];
+                    release.send(()).unwrap();
                     reader.read_exact(&mut byte).unwrap();
-                    assert_eq!(byte, [b'o']);
+                    assert_eq!(byte, [b'k']);
+                    assert_eq!(reader.read(&mut byte).unwrap(), 0);
+                } else {
                     let error = Error::from(reader.read_exact(&mut byte).unwrap_err());
                     assert!(
                         matches!(error, Error::Timeout(actual) if actual == reason),
@@ -1161,6 +1168,10 @@ fn ureq_projects_transport_timeouts() {
 /// the time left and arming the transport. The observer spends what remains.
 #[test]
 fn ureq_connect_budget_runs_until_the_connector_returns() {
+    measured_connect(false);
+}
+
+fn measured_connect(tunnel: bool) {
     use ureq::unversioned::{resolver::Resolver, transport::time};
 
     const BUDGET: u64 = 10_000;
@@ -1171,6 +1182,10 @@ fn ureq_connect_budget_runs_until_the_connector_returns() {
     impl<T: Transport> Measured<T> {
         fn check(&self, timeout: NextTimeout) {
             let elapsed = *self.1.lock().unwrap();
+            if elapsed > BUDGET {
+                assert_eq!(timeout.reason, Timeout::Global);
+                return;
+            }
             assert_eq!(timeout.after, time::Duration::from_millis(BUDGET - elapsed));
             assert_eq!(timeout.reason, Timeout::Connect);
         }
@@ -1193,20 +1208,41 @@ fn ureq_connect_budget_runs_until_the_connector_returns() {
         }
     }
 
-    let (url, roots, _, task) = peer(|listener, cfg| {
-        let mut tls = secure(accept(listener), cfg).unwrap();
-        assert!(tls.read(&mut [0]).is_err());
+    let (url, roots, _, task) = peer(move |listener, cfg| {
+        let mut socket = accept(listener);
+        if tunnel {
+            assert!(read_head(&mut socket).starts_with("CONNECT localhost:443 "));
+            socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+        }
+        let mut tls = secure(socket, cfg).unwrap();
+        if tunnel {
+            let mut byte = [0];
+            tls.read_exact(&mut byte).unwrap();
+            assert_eq!(byte, [b'o']);
+            tls.write_all(b"k").unwrap();
+            tls.close().unwrap();
+        } else {
+            assert!(tls.read(&mut [0]).is_err());
+        }
     });
-    let resolver = DefaultResolver::default();
+    let resolver = loopback::Loopback;
     let mut addrs = resolver.empty();
-    addrs.push(([127, 0, 0, 1], port(&url)).into());
+    let mut cfg = config();
+    let target = if tunnel {
+        cfg = cfg.proxy(Some(proxies::proxy("http", &url)));
+        "https://localhost/"
+    } else {
+        addrs.push(([127, 0, 0, 1], port(&url)).into());
+        &url
+    };
     let start = time::Instant::now();
     let elapsed = Arc::new(Mutex::new(0_u64));
     let ticks = Arc::clone(&elapsed);
+    let proxy_time = Arc::clone(&elapsed);
     let details = ConnectionDetails {
-        uri: &url.parse().unwrap(),
+        uri: &target.parse().unwrap(),
         addrs,
-        config: &config().build(),
+        config: &cfg.build(),
         request_level: false,
         resolver: &resolver,
         now: start,
@@ -1220,20 +1256,48 @@ fn ureq_connect_budget_runs_until_the_connector_returns() {
             *ms += 1;
             start + time::Duration::from_millis(*ms)
         }),
-        run_connector: Arc::new(|_| unreachable!()),
+        run_connector: Arc::new(move |proxy| {
+            let tcp = TcpConnector::default().connect(proxy, None::<()>)?.unwrap();
+            // Connecting to the proxy costs half the original budget.
+            *proxy_time.lock().unwrap() += BUDGET / 2;
+            Ok(tcp.boxed())
+        }),
         register_shutdown: Arc::new(|_| Ok(())),
     };
-    let tcp = TcpConnector::default()
-        .connect(&details, None::<()>)
-        .unwrap()
-        .unwrap();
-    let measured = Measured(tcp, Arc::clone(&elapsed));
-    let observer = Arc::clone(&elapsed);
-    let connector = trusting(roots).on_handshake(move |_| {
-        *observer.lock().unwrap() = BUDGET;
-    });
-    let result = connector.connect(&details, Some(measured));
-    assert!(*elapsed.lock().unwrap() > BUDGET);
-    assert!(matches!(result, Err(Error::Timeout(Timeout::Connect))));
+    let transport =
+        ().chain(ConnectProxyConnector::default())
+            .chain(TcpConnector::default())
+            .connect(&details, None::<()>)
+            .unwrap()
+            .unwrap();
+    let measured = Measured(transport, Arc::clone(&elapsed));
+    let connector = trusting(roots);
+    if tunnel {
+        assert!(*elapsed.lock().unwrap() >= BUDGET / 2);
+        let mut tls = connector
+            .connect(&details, Some(measured))
+            .unwrap()
+            .unwrap();
+        // Force both a write and a fresh read after the connect deadline.
+        // The peer cannot send the reply during the handshake.
+        *elapsed.lock().unwrap() = BUDGET + 1;
+        let request = NextTimeout {
+            after: time::Duration::from_millis(BUDGET),
+            reason: Timeout::Global,
+            ..NextTimeout::default()
+        };
+        tls.buffers().output()[0] = b'o';
+        tls.transmit_output(1, request).unwrap();
+        assert!(tls.await_input(request).unwrap());
+        assert_eq!(tls.buffers().input(), b"k");
+    } else {
+        let observer = Arc::clone(&elapsed);
+        let connector = connector.on_handshake(move |_| {
+            *observer.lock().unwrap() = BUDGET;
+        });
+        let result = connector.connect(&details, Some(measured));
+        assert!(*elapsed.lock().unwrap() > BUDGET);
+        assert!(matches!(result, Err(Error::Timeout(Timeout::Connect))));
+    }
     task.join().unwrap();
 }
