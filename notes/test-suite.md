@@ -61,10 +61,6 @@ place is said in the hygiene accounts.
 
 # Cryptography
 
-## TST-015 - A bench that never asks for the CPU does not check its mask
-
-`devtools/bench/src/main.rs` does not check `STRAUMR_TEST_CPU` before it starts. The process settings are parsed when something first asks what the CPU has, and `ct-eq` of `devtools/bench/src/crypto.rs` never does, so a wrong value that it inherits passes unnoticed. In `main`, beside `common::check_observer()` and before the markers are opened, call `straumr_crypto::bench::check_environment()` under `#[cfg(straumr_bench)]` and exit with its error. The function is there.
-
 ## TST-018 - Reports of coverage call a kernel run that could have run
 
 *Hygiene hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
@@ -245,12 +241,6 @@ One low-cost cleanup is to retire the test-only `Verifier::new` policy shortcut 
 * `src/stream/tests/sides/handshake.rs::finish` loops 10,000 times with a 1 ms sleep outside the shared patience setting. `a_server_that_goes_on_is_held_back_until_the_client_has_signed` takes 50 unchanged observations after half the threshold as evidence of backpressure. A delayed verifier can satisfy that condition. Use wake-driven polling with `patience()` and signal the exact no-more-room transition. Keep the bound on bytes and verify the pending read count is stable across controlled polls. A lint can flag sleeps in bounded test loops even with a real-time marker.
 * `crew.rs::a_reserved_thread_outlasts_its_time_and_an_idle_one_ends` spins up to five times 20 ms and sleeps three times 20 ms. The worker can still be unscheduled when the sleep ends. Inject the idle timeout notification and acknowledge the retirement decision before giving the reserved hand work. Keep a separate real `recv_timeout` smoke test guarded by shared patience.
 * `Checks::take` reads `Instant::now` while holding the load lock. `Refusals::add` already accepts an instant, but the event test asserts it ran in under a minute. Pass an instant into the accounting operation, sampling outside the lock if a caller clock is used. Test the emitted events at the exact boundary with synthetic time. Preserve monotonic accounting if samples arrive out of order.
-
-## TST-060 - A test of error codes takes every system but Linux for one
-
-*Hygiene hunt, `tls-streams`; paths relative to `crates/straumr-tls/`.*
-
-`src/stream/failure.rs::a_code_is_repeated_and_survives_a_conversion` assumes Unix timeout errno 110 on Linux and 60 everywhere else. On a target with a different mapping it tests the wrong error. The value 104 called reset is only tested for round-trip identity. Use the existing Unix `rustix::io::Errno` constants for named cases and label arbitrary round-trip codes as such. Assert the initial kind and retain raw-code checks in platform CI.
 
 ## TST-064 - Two tests of key updates leave room for several answers
 

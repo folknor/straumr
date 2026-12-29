@@ -65,6 +65,12 @@ fn main() -> ExitCode {
         eprintln!("error: {e}");
         return ExitCode::FAILURE;
     }
+    // Some instruments never query the CPU during their measured work.
+    #[cfg(straumr_bench)]
+    if let Err(e) = straumr_crypto::bench::check_environment() {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
     // For as long as the process: an instrument may hand them to what outlives it.
     let markers: &'static Markers = Box::leak(Box::new(Markers::open()));
     let mut report = Report::default();

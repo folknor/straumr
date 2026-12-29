@@ -332,15 +332,17 @@ mod tests {
 
     #[test]
     fn a_code_is_repeated_and_survives_a_conversion() {
-        let reset = io::Error::from_raw_os_error(104);
-        let kind = reset.kind();
-        let error = Failure::terminal(reset).error();
+        // An arbitrary code for the round trip on every platform.
+        let original = io::Error::from_raw_os_error(104);
+        let kind = original.kind();
+        let error = Failure::terminal(original).error();
         assert_eq!((error.kind(), error.raw_os_error()), (kind, Some(104)));
         #[cfg(unix)]
         {
-            // ETIMEDOUT.
-            let code = if cfg!(target_os = "linux") { 110 } else { 60 };
-            let error = Failure::terminal(io::Error::from_raw_os_error(code)).error();
+            let code = rustix::io::Errno::TIMEDOUT.raw_os_error();
+            let timeout = io::Error::from_raw_os_error(code);
+            assert_eq!(timeout.kind(), ErrorKind::TimedOut);
+            let error = Failure::terminal(timeout).error();
             assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
             let said = transport_error(&error).unwrap();
             assert_eq!(said.raw_os_error(), Some(code));
