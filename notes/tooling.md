@@ -29,9 +29,7 @@ place is said in the hygiene accounts.
 
 ## KIT-001 - Each error of the instruments has an exit code of its own choosing
 
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-The documented exit contract in `main.rs` gives usage 2. Pair syntax, duplicate flags and unknown commands get 2, but missing required flags, bad choices, bad numbers and leftover flags get 1 along with runtime failures. Both this binary and the fuzz engine collect `env::args()`, which can panic on an OS path that is valid but not Unicode. Use OS strings for paths, typed usage errors for text and ranges, and one exit mapping per CLI. Assert the codes for each class, including Unix non-UTF-8 paths.
+The bench argument reader now classifies missing, non-Unicode text, malformed numbers, choices and leftover flags as usage, and keeps paths in OS strings. Workload-specific range checks and some optional numeric conversions still return runtime failures. Complete the typed usage classification there. The fuzz CLI still collects Unicode arguments.
 
 ## KIT-002 - Parameters of the benches are described several times
 

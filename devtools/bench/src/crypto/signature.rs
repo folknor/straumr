@@ -302,7 +302,7 @@ pub(super) fn signature(args: &mut Args, report: &mut Report, markers: &Markers)
         .find(|(n, _)| *n == name)
         .map(|(_, kind)| *kind)
         .ok_or("unknown key")?;
-    let pem = args.optional("pem");
+    let pem = args.raw("pem");
     let threads = args.u64("threads")?;
     let count = args.u64("count")?;
     if threads == 0 || count == 0 || !count.is_multiple_of(threads) {

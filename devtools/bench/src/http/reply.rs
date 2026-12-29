@@ -387,7 +387,7 @@ fn count(
     otherwise: u64,
     allowed: std::ops::RangeInclusive<u64>,
 ) -> Result<u64, Failure> {
-    let Some(text) = args.optional(name) else {
+    let Some(text) = args.optional(name)? else {
         return Ok(otherwise);
     };
     let value = text

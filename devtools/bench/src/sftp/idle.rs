@@ -195,7 +195,7 @@ fn started_late(start: Instant, holders: &[TcpStream], count: u64) -> Outcome {
 pub(super) fn holder(args: &mut Args) -> Outcome {
     let address = args.string("address")?;
     let hold = args.u64("hold")?;
-    let barrier = match args.optional("start").as_deref() {
+    let barrier = match args.optional("start")?.as_deref() {
         Some("barrier") => true,
         None => false, // The sessions workload starts its holder after stdin closes.
         Some(_) => return Err("unknown holder start mode".to_owned()),

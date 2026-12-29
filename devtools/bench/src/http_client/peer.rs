@@ -121,14 +121,14 @@ pub struct Script {
 
 impl Script {
     fn from_args(args: &mut Args) -> Result<Self, Failure> {
-        let number = |args: &mut Args, name: &str, default: u64| match args.optional(name) {
+        let number = |args: &mut Args, name: &str, default: u64| match args.optional(name)? {
             Some(text) => text
                 .parse::<u64>()
                 .map_err(|e| format!("--{name} {text:?}: {e}")),
             None => Ok(default),
         };
         let h2 = args.choice("protocol", &["h1", "h2"])? == "h2";
-        let content = match args.optional("file") {
+        let content = match args.raw("file") {
             Some(path) => Content::file(&PathBuf::from(path))?,
             None => Content::pattern(number(args, "body", 2)?),
         };
@@ -137,7 +137,7 @@ impl Script {
         if window == 0 {
             return Err("--window 0 never lets an upload begin".to_owned());
         }
-        let fields = match args.optional("fields") {
+        let fields = match args.optional("fields")? {
             None => None,
             Some(count) => Some(Fields {
                 count: count.parse().map_err(|e| format!("--fields: {e}"))?,
@@ -146,7 +146,7 @@ impl Script {
                 index: args.choice("index", &["yes", "no"])? == "yes",
             }),
         };
-        let closes = match args.optional("close").as_deref() {
+        let closes = match args.optional("close")?.as_deref() {
             None => Closes::Never,
             Some("behind") => Closes::Behind(number(args, "after", 1)?),
             Some(_) => Closes::Unanswered(number(args, "after", 1)?),
@@ -155,9 +155,9 @@ impl Script {
             h2,
             content,
             upload: Content::pattern(number(args, "upload", 0)?),
-            coding: args.optional("coding"),
-            unsized_body: args.optional("unsized").is_some(),
-            ends: Ends::parse(&args.optional("ends").unwrap_or_else(|| "whole".to_owned()))?,
+            coding: args.optional("coding")?,
+            unsized_body: args.optional("unsized")?.is_some(),
+            ends: Ends::parse(&args.optional("ends")?.unwrap_or_else(|| "whole".to_owned()))?,
             window,
             unit: small("unit", number(args, "unit", 0)?)?,
             late: small("late", number(args, "late", 0)?)?,
@@ -371,7 +371,7 @@ pub(super) fn give_up(why: &str) -> ! {
 
 /// Serves until stdin closes.
 pub fn run(args: &mut Args) -> Outcome {
-    let tls = match args.optional("root") {
+    let tls = match args.raw("root") {
         Some(root) => {
             let (own, _) = identity(
                 &PathBuf::from(root),

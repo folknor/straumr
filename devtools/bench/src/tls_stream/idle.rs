@@ -294,7 +294,7 @@ struct Peer {
 }
 
 impl Peer {
-    fn start(words: &[(&str, String)]) -> Result<(Self, Shares), Failure> {
+    fn start(words: &[(&str, std::ffi::OsString)]) -> Result<(Self, Shares), Failure> {
         let (near, far) = UnixStream::pair().map_err(|e| e.to_string())?;
         let exe = std::env::current_exe().map_err(|e| format!("cannot find this binary: {e}"))?;
         let mut command = Command::new(exe);
@@ -448,7 +448,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     }
     let mut words = Vec::new();
     for name in SHARED.into_iter().chain(["extra"]) {
-        if let Some(value) = args.optional(name) {
+        if let Some(value) = args.raw(name) {
             words.push((name, value));
         }
     }
@@ -456,7 +456,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let shared = Shared::take(&mut Args::parse(
         &words
             .iter()
-            .flat_map(|(name, value)| [format!("--{name}"), value.clone()])
+            .flat_map(|(name, value)| [format!("--{name}").into(), value.clone()])
             .collect::<Vec<_>>(),
     )?)?;
     let (peer, link) = Peer::start(&words)?;
@@ -523,7 +523,10 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
 
     for (name, value) in &words {
         if matches!(*name, "side" | "protocol" | "client-auth" | "history") {
-            report.put(&name.replace('-', "_"), value);
+            report.put(
+                &name.replace('-', "_"),
+                value.to_str().ok_or("non-Unicode TLS option")?,
+            );
         }
     }
     report.put("driver", driver_name);

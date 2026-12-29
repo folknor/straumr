@@ -51,9 +51,13 @@ const FAMILIES: &[Family] = &[
 ];
 
 fn main() -> ExitCode {
-    let words: Vec<String> = std::env::args().skip(1).collect();
+    let words: Vec<_> = std::env::args_os().skip(1).collect();
     let Some((name, rest)) = words.split_first() else {
         eprintln!("usage: straumr-bench SUBCOMMAND --NAME VALUE ...");
+        return ExitCode::from(2);
+    };
+    let Some(name) = name.to_str() else {
+        eprintln!("error: subcommand must be Unicode");
         return ExitCode::from(2);
     };
     let mut args = match Args::parse(rest) {
@@ -90,7 +94,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
-            ExitCode::FAILURE
+            args.failure_code()
         }
     }
 }

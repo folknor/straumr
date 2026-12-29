@@ -45,7 +45,7 @@ pub fn run(args: &mut Args) -> Outcome {
 fn target(args: &mut Args) -> Result<Target, Failure> {
     let port = u16::try_from(within(args, "port", 1, 65535)?).map_err(|e| e.to_string())?;
     let h2 = args.choice("protocol", &["h1", "h2"])? == "h2";
-    let tls = match args.optional("root") {
+    let tls = match args.raw("root") {
         None => None,
         Some(root) => {
             let mut roots = RootCertStore::new();

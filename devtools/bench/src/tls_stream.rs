@@ -106,14 +106,14 @@ impl Identity {
     fn from_args(args: &mut Args) -> Result<Self, Failure> {
         let (root, leaf, key) = (args.path("root")?, args.path("leaf")?, args.path("key")?);
         let mut server = Party::load(&root, &leaf, &key)?;
-        let mut client = match args.optional("client-root") {
+        let mut client = match args.raw("client-root") {
             None => None,
             Some(root) => {
                 let (leaf, key) = (args.path("client-leaf")?, args.path("client-key")?);
                 Some(Party::load(Path::new(&root), &leaf, &key)?)
             }
         };
-        if let Some(extra) = args.optional("extra") {
+        if let Some(extra) = args.raw("extra") {
             let extra = certificates(&read_fixture(Path::new(&extra))?)?;
             server.chain.extend(extra.iter().cloned());
             if let Some(client) = &mut client {

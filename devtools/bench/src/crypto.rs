@@ -600,7 +600,7 @@ fn mlkem(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         return Err("--count must be positive".to_owned());
     }
     // Without --set it is the one that this instrument had before it had two.
-    match args.optional("set").as_deref() {
+    match args.optional("set")?.as_deref() {
         None => mlkem_768(&op, count, report, markers),
         Some("1024") => mlkem_1024(&op, count, report, markers),
         Some(other) => Err(format!("--set {other:?}: expected 1024 or nothing")),

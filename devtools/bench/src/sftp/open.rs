@@ -62,7 +62,7 @@ pub(super) fn runtime() -> Result<Runtime, Failure> {
 /// The `sftp-server` that was named, or the one that the repository's own tests
 /// find.
 pub(super) fn sftp_server(args: &mut Args) -> Result<PathBuf, Failure> {
-    if let Some(path) = args.optional("sftp-server") {
+    if let Some(path) = args.raw("sftp-server") {
         let path = std::path::absolute(path).map_err(say)?;
         straumr_test_support::executable(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         return Ok(path);

@@ -62,10 +62,10 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     if requests == 0 {
         return Err("--requests must be positive".to_owned());
     }
-    let length = args.optional("bytes");
+    let length = args.optional("bytes")?;
     let mut optional = |name: &str, choices: &[&str]| -> Result<String, Failure> {
         let first = choices.first().copied().unwrap_or_default();
-        let value = args.optional(name).unwrap_or_else(|| first.to_owned());
+        let value = args.optional(name)?.unwrap_or_else(|| first.to_owned());
         if choices.contains(&value.as_str()) {
             Ok(value)
         } else {
