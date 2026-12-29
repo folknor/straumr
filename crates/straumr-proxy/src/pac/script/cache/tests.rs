@@ -292,19 +292,12 @@ fn a_file_that_cannot_be_read_in_time_is_left_behind() {
             .success()
     );
     let source = Source::Location(url::Url::from_file_path(&path).unwrap().into());
-    // Lets go of whoever still waits for a writer. For reading as well, or
-    // it would wait for a reader itself.
-    let (done, wait) = mpsc::channel::<()>();
-    let writer = thread::spawn(move || {
-        let _released = wait.recv_timeout(straumr_test_support::patience());
-        let both = std::fs::File::options().read(true).write(true).open(path);
-        drop(both.unwrap());
+    let time = Duration::from_secs(2);
+    let loaded = straumr_test_support::expire_fifo(&path, time, |clock| {
+        let runtime = Runtime::configured(clock.handle(), Default::default());
+        load_from(&source, &Cutoff::after(clock.handle(), time), &runtime)
     });
-    let (budget, runtime) = within(Duration::from_millis(50));
-    let loaded = load_from(&source, &budget, &runtime);
     assert_eq!(verdict(&loaded), "Fetch(File(Deadline))");
-    drop(done);
-    writer.join().unwrap();
 }
 
 /// The time runs out behind each of the first readings of the clock in turn,

@@ -61,6 +61,8 @@ pub(super) struct Worker {
     text: Arc<str>,
     runtime: Runtime,
     pub(super) state: State,
+    #[cfg(test)]
+    pub(super) starts: usize,
 }
 
 impl Worker {
@@ -72,6 +74,8 @@ impl Worker {
             text,
             runtime,
             state: State::Running(started),
+            #[cfg(test)]
+            starts: 1,
         })
     }
 
@@ -88,6 +92,10 @@ impl Worker {
                 return Err(Error::Script(ScriptFailure::Quarantined));
             }
             State::Stuck(_) | State::Lost => {
+                #[cfg(test)]
+                {
+                    self.starts += 1;
+                }
                 let tx = start(Arc::clone(&self.text), budget, self.runtime.clone())?;
                 self.state = State::Running(tx.clone());
                 tx

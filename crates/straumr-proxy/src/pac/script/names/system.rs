@@ -196,8 +196,13 @@ mod tests {
     /// Asked directly, so that no clock ends the wait.
     #[test]
     fn the_resolver_of_the_system_knows_this_host() {
+        straumr_test_support::require_loopback_lookup();
         let found = lookup("localhost").unwrap();
         assert!(found.iter().any(IpAddr::is_loopback), "{found:?}");
+    }
+
+    #[test]
+    fn literals_and_invalid_names() {
         assert_eq!(lookup("192.0.2.7"), Ok(vec![[192, 0, 2, 7].into()]));
         let v6: std::net::Ipv6Addr = "2001:db8::1:2".parse().unwrap();
         assert_eq!(lookup("2001:db8::1:2"), Ok(vec![v6.into()]));

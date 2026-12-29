@@ -93,12 +93,6 @@ The highest-value new cross-crate cases are resolver port choice on the two dire
 
 Use the same scenario data for custom, anonymous, Basic, Digest, late challenge, write failure and refusal across CONNECT and forwarding. Assert the request, remembered state, next admission time and observer outcome separately. Preserve independent wire tests and the intentional difference in replay. Add a provider that changes its answer between calls with a remembered winner, and assert one selection per candidate. Exercise route policy with resolver order different from launch and completion order, including duplicate endpoints, through the existing fake network and hand clock. Current coverage is divided among `tests/logins.rs`, `tests/http/forwarding.rs`, `tests/network/forwarding.rs`, `tests/network/failover.rs`, `tests/tunnel/socks.rs`, `down/tests.rs` and inline tests. Keep socket, TLS and cancellation cases at those boundaries. Move the policy matrices to the owners so each row specifies the external outcome independently of adapter layout.
 
-## TST-094 - Tests of the proxy search depend on time and host
-
-*Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-**Timing and host assumptions remain in tests.** `pac/script/cache/tests/execution.rs` starts a real engine within 200 ms, uses an elapsed three-second assertion as evidence of quarantine and waits 20 ms on a held turn. The FIFO tests in cache and POSIX settings use real 50 ms budgets. The Unix DNS adapter test assumes localhost and both literal families work on the host. Use a manual clock and worker-start counter to prove quarantine and turn expiry, synchronize file entry before advancing time, and isolate actual host probes under the project's host-dependency conventions. Keep real process polls and native run-loop slices where only the OS can tell of completion. Text rules can flag new elapsed assertions, but correct synchronization still needs review.
-
 ## TST-095 - Tests of plans should be independent of the build
 
 *Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*

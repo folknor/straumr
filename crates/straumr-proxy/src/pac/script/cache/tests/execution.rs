@@ -131,32 +131,56 @@ fn functions() {
 
 #[test]
 fn runaway_scripts_are_left_behind() {
-    let target = Target::parse("http://a.x/").unwrap();
     let text = "function FindProxyForURL(u, h) { while (true) {} }";
-    let script = PacScript::new(text, Duration::from_millis(200)).unwrap();
-    let start = crate::testing::monotonic_now();
-    assert!(script.find_proxy(&target).is_err());
-    // The second call does not start another thread.
-    assert!(script.find_proxy(&target).is_err());
-    assert!(start.elapsed() < Duration::from_secs(3));
+    let script = PacScript::new(text, SCRIPT_TIME).unwrap();
+    assert!(
+        script
+            .find_proxy(&Target::parse("http://a.x/").unwrap())
+            .is_err()
+    );
     let deep = "function f() { return f(); } return f();";
     assert!(run(deep, "http://a.x/").is_err());
 }
-/// The calls before it can each take as long as it has.
 #[test]
 fn a_call_waits_for_its_turn_no_longer_than_its_time() {
-    let target = Target::parse("http://a.x/").unwrap();
-    let text = "function FindProxyForURL(u, h) { return 'DIRECT'; }";
-    let mut script = PacScript::new(text, SCRIPT_TIME).unwrap();
-    let held = block_on(script.shared.worker.enter());
-    script.timeout = Duration::from_millis(20);
-    assert!(matches!(
-        script.find_proxy(&target),
-        Err(Error::Script(ScriptFailure::BudgetSpent))
-    ));
-    drop(held);
-    script.timeout = SCRIPT_TIME;
-    assert_eq!(script.find_proxy(&target).unwrap(), "DIRECT");
+    use straumr_test_support::{eventually, patience, watched};
+    watched(patience(), || {
+        let target = Target::parse("http://a.x/").unwrap();
+        let clock = HandClock::new();
+        let text = "function FindProxyForURL(u, h) { return 'DIRECT'; }";
+        let script =
+            PacScript::with_runtime(text, SCRIPT_TIME, clock.handle(), Default::default()).unwrap();
+        let mut held = block_on(script.shared.worker.enter());
+        thread::scope(|scope| {
+            let call = scope.spawn(|| script.find_proxy(&target));
+            eventually("queued turn deadline", || clock.waits(SCRIPT_TIME));
+            clock.advance(SCRIPT_TIME);
+            assert!(matches!(
+                call.join().unwrap(),
+                Err(Error::Script(ScriptFailure::BudgetSpent))
+            ));
+        });
+        let (hung, questions) = mpsc::channel();
+        held.state = State::Running(hung);
+        drop(held);
+        thread::scope(|scope| {
+            let call = scope.spawn(|| script.find_proxy(&target));
+            let _question = questions.recv_timeout(patience()).unwrap();
+            clock.advance(SCRIPT_TIME);
+            assert!(matches!(
+                call.join().unwrap(),
+                Err(Error::Script(ScriptFailure::NoAnswer))
+            ));
+        });
+        assert!(matches!(
+            script.find_proxy(&target),
+            Err(Error::Script(ScriptFailure::Quarantined))
+        ));
+        assert_eq!(block_on(script.shared.worker.enter()).starts, 1);
+        clock.advance(crate::PacScriptTuning::default().quarantine);
+        assert_eq!(script.find_proxy(&target).unwrap(), "DIRECT");
+        assert_eq!(block_on(script.shared.worker.enter()).starts, 2);
+    });
 }
 #[test]
 fn script_limits_can_be_off_or_huge() {
@@ -281,14 +305,12 @@ fn a_pathological_glob_throws_promptly() {
     // A literal segment is a linear search: the exact answer, at once.
     let body = "var t = 'a'.repeat(7000000), p = '*' + 'a'.repeat(900000) + 'b*';
         return shExpMatch(t, p) ? 'PROXY a:1' : 'DIRECT';";
-    let start = crate::testing::monotonic_now();
     assert_eq!(run(body, "http://a.x/").unwrap(), "DIRECT");
     // One with `?` is hours of work unbounded. Running out is an error,
     // never false, so padding a URL cannot turn a rule off.
     let body = "var t = 'a'.repeat(7000000), p = '*' + 'a'.repeat(900000) + '?b*';
         return shExpMatch(t, p) ? 'PROXY a:1' : 'DIRECT';";
     assert!(run(body, "http://a.x/").is_err());
-    assert!(start.elapsed() < Duration::from_secs(4));
 }
 #[test]
 fn a_loop_at_load_hits_a_cacheable_execution_limit() {

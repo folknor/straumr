@@ -290,27 +290,23 @@ fn a_kioslaverc_that_cannot_be_read_in_time_is_left_behind() {
             .unwrap()
             .success()
     );
-    // Lets go of whoever still waits for a writer. For reading as well, or
-    // it would wait for a reader itself.
-    let (done, wait) = std::sync::mpsc::channel::<()>();
-    let writer = std::thread::spawn(move || {
-        let _released = wait.recv_timeout(straumr_test_support::patience());
-        let both = std::fs::File::options().read(true).write(true).open(file);
-        drop(both.unwrap());
+    let budget = Duration::from_secs(2);
+    let result = straumr_test_support::expire_fifo(&file, budget, |clock| {
+        let resolver = Resolver::builder()
+            .environment([
+                ("XDG_CURRENT_DESKTOP".into(), "KDE".into()),
+                ("XDG_CONFIG_DIRS".into(), "relative".into()),
+                (
+                    "XDG_CONFIG_HOME".into(),
+                    scratch.path().as_os_str().to_owned(),
+                ),
+            ] as [(std::ffi::OsString, std::ffi::OsString); 3])
+            .clock(clock.handle())
+            .lookup_timeout(budget)
+            .build();
+        resolver.lookup(&Target::parse("http://a.x/").unwrap())
     });
-    let resolver = Resolver::builder()
-        .environment([
-            ("XDG_CURRENT_DESKTOP".into(), "KDE".into()),
-            ("XDG_CONFIG_DIRS".into(), "relative".into()),
-            (
-                "XDG_CONFIG_HOME".into(),
-                scratch.path().as_os_str().to_owned(),
-            ),
-        ] as [(std::ffi::OsString, std::ffi::OsString); 3])
-        .lookup_timeout(Duration::from_millis(50))
-        .build();
-    let Err(Error::SystemRead(why)) = resolver.lookup(&Target::parse("http://a.x/").unwrap())
-    else {
+    let Err(Error::SystemRead(why)) = result else {
         panic!("a pipe without a writer has no settings");
     };
     assert!(
@@ -323,8 +319,6 @@ fn a_kioslaverc_that_cannot_be_read_in_time_is_left_behind() {
         ),
         "{why:?}"
     );
-    drop(done);
-    writer.join().unwrap();
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]

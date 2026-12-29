@@ -641,3 +641,52 @@ fn scratch_rejects_ambiguous_roots_and_exhaustion() {
         assert!(scratch_root(&long).is_err());
     }
 }
+
+/// Keep a FIFO open and empty until its reader's deadline passes. Opening
+/// for writing without blocking succeeds only once the reader has arrived.
+#[cfg(unix)]
+pub fn expire_fifo<T>(
+    path: &std::path::Path,
+    duration: std::time::Duration,
+    work: impl FnOnce(&std::sync::Arc<HandClock>) -> T,
+) -> T {
+    use rustix::fs::{Mode, OFlags, open};
+    let clock = HandClock::new();
+    std::thread::scope(|scope| {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let time = clock.clone();
+        let timer = scope.spawn(move || {
+            let writer =
+                straumr_test_wait::look_until(straumr_test_wait::until(patience()), || {
+                    open(
+                        path,
+                        OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    )
+                    .ok()
+                });
+            time.advance(duration);
+            let _writer = writer.expect("the reader never opened the FIFO");
+            assert!(
+                wait.recv_timeout(patience()).is_ok(),
+                "the empty read did not expire"
+            );
+        });
+        let answer = work(&clock);
+        release.send(()).unwrap();
+        timer.join().unwrap();
+        answer
+    })
+}
+
+/// Check the host independently of a resolver adapter under test.
+pub fn require_loopback_lookup() {
+    use std::net::ToSocketAddrs;
+    assert!(
+        ("localhost", 0)
+            .to_socket_addrs()
+            .expect("test host must resolve localhost")
+            .any(|a| a.ip().is_loopback()),
+        "test host needs a loopback address for localhost"
+    );
+}
