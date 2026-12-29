@@ -1,5 +1,6 @@
 //! Issue complete CRLs.
 use super::*;
+use crate::x509::serial::IssuableNumber;
 /// Builder for a [`CertificateRevocationList`].
 pub struct CrlBuilder {
     issuer: Name,
@@ -7,7 +8,7 @@ pub struct CrlBuilder {
     next_update: Option<Time>,
     entries: Vec<RevokedCertificate>,
     /// The number allocated by the issuer.
-    crl_number: CrlNumber,
+    crl_number: IssuableNumber,
 }
 
 impl CrlBuilder {
@@ -20,7 +21,7 @@ impl CrlBuilder {
     /// RFC 5280 §5.2.3 requires conforming CRL issuers to include a
     /// `cRLNumber` extension, and the chain validator refuses a CRL without
     /// one. Allocate the next number from the issuer's persistent sequence
-    /// before construction. Signing and preparation refuse numbers wider
+    /// before construction. Construction refuses numbers wider
     /// than 159 bits. The issuer coordinates allocation across processes.
     ///
     /// §5.1.2.5 requires a `nextUpdate` as well: by then there is a newer
@@ -42,7 +43,7 @@ impl CrlBuilder {
             this_update,
             next_update: Some(next_update),
             entries: Vec::new(),
-            crl_number,
+            crl_number: crl_number.for_issuance()?,
         })
     }
 
@@ -205,7 +206,7 @@ pub(super) fn encode_tbs_cert_list(
     this_update: &Time,
     next_update: Option<&Time>,
     entries: &[RevokedCertificate],
-    crl_number: Option<&CrlNumber>,
+    crl_number: Option<&IssuableNumber>,
     algid: &[u8],
 ) -> Result<Vec<u8>, Error> {
     // A serial listed twice makes a CRL no parser here accepts: refused
@@ -230,9 +231,6 @@ pub(super) fn encode_tbs_cert_list(
     }
     // `crlExtensions [0] EXPLICIT Extensions OPTIONAL`.
     if let Some(number) = crl_number {
-        if !number.issuable() {
-            return Err(Error::Malformed(Fault::CrlNumberTooWide));
-        }
         let exts =
             crate::x509::extension::encode_extensions(&[crl_number_extension(number.magnitude())]);
         body.extend_from_slice(&encode_context(0, &exts));

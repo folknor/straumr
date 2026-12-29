@@ -497,7 +497,11 @@ fn a_received_serial_is_minimal_and_unsigned() {
     let read = |body: &[u8]| CertificateRevocationList::from_der(wire_crl(&[body]));
     let malformed = Error::Der(straumr_crypto::der::Error::Malformed);
     for body in [&[][..], &[0x80], &[0xff, 0x7f], &[0, 0x7f], &[0, 0]] {
-        assert_eq!(read(body), Err(CrlError::Invalid(malformed)), "{body:02x?}");
+        assert_eq!(
+            read(body),
+            Err(CrlError::Entry(0, malformed)),
+            "{body:02x?}"
+        );
     }
     for body in [&[0][..], &[0x7f], &[0, 0x80], &[0x7f; 40]] {
         let serial = SerialNumber::from_magnitude(body);
@@ -1159,14 +1163,13 @@ fn wide_numbers_and_external_serials() {
             Time::from_unix(1),
             Time::from_unix(100),
         )
-        .unwrap()
     };
     let number = CrlNumber::from_magnitude(&[0xff; 19]);
     let next = number.successor();
     assert!(next > number);
     assert_eq!(next.magnitude(), &[&[1][..], &[0; 19]].concat());
     let serial = SerialNumber::from_magnitude(&[0xff; 21]);
-    let mut builder = make(next.clone());
+    let mut builder = make(next.clone()).unwrap();
     builder.revoke(serial.clone(), Time::from_unix(1), None);
     let list = builder.sign_with_rng(&signer, &mut signing_rng()).unwrap();
     assert_eq!(list.crl_number(), Ok(Some(&next)));
@@ -1179,11 +1182,8 @@ fn wide_numbers_and_external_serials() {
         Ok(wide.clone())
     );
     for n in [CrlNumber::from_magnitude(&[0x80; 20]), wide] {
-        let b = make(n);
         assert!(matches!(
-            b.prepare(SignatureAlgId::RsaPkcs1(
-                straumr_crypto::hash::HashId::Sha256
-            )),
+            make(n),
             Err(Error::Malformed(Fault::CrlNumberTooWide))
         ));
     }

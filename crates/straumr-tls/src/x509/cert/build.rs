@@ -130,10 +130,54 @@ pub(crate) fn legacy_extensions(is_ca: bool, sans: &[&str]) -> Vec<Extension> {
     basic_extensions(is_ca, &names_from_strings(sans, true).unwrap()).unwrap()
 }
 
+struct SigningWindow(Vec<u8>);
+impl SigningWindow {
+    fn new(validity: &Validity) -> Result<Self, Error> {
+        let bytes = validity.to_der()?;
+        if !validity.is_ordered() {
+            return Err(Error::Malformed(Fault::ValidityOrder));
+        }
+        Ok(Self(bytes))
+    }
+}
+
+struct Issuance<'a> {
+    issuer: &'a Name,
+    subject: &'a Name,
+    key: &'a AnyPublicKey,
+    validity: SigningWindow,
+    serial: crate::x509::serial::IssuableSerial,
+    extensions: &'a [Extension],
+}
+
+struct TbsInput<'a> {
+    serial: &'a [u8],
+    issuer: &'a [u8],
+    subject: &'a [u8],
+    validity: &'a [u8],
+    spki: &'a [u8],
+    algorithm: &'a [u8],
+    extensions: &'a [Extension],
+}
+
+impl Issuance<'_> {
+    fn encode(&self, algorithm: &[u8]) -> Vec<u8> {
+        encode_tbs(TbsInput {
+            serial: self.serial.magnitude(),
+            issuer: self.issuer.to_der(),
+            subject: self.subject.to_der(),
+            validity: &self.validity.0,
+            spki: &self.key.to_spki_der(),
+            algorithm,
+            extensions: self.extensions,
+        })
+    }
+}
+
 /// Builds the DER `TBSCertificate` from pre-encoded issuer and subject names,
 /// `SubjectPublicKeyInfo`, inner `signature` AlgorithmIdentifier, and an
 /// arbitrary slice of v3 extensions.
-#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn build_tbs_raw(
     serial: impl Into<SerialNumber>,
     issuer_der: &[u8],
@@ -143,17 +187,38 @@ pub(crate) fn build_tbs_raw(
     sig_algid: &[u8],
     extensions: &[Extension],
 ) -> Result<Vec<u8>, Error> {
+    Ok(encode_tbs(TbsInput {
+        serial: serial.into().magnitude(),
+        issuer: issuer_der,
+        subject: subject_der,
+        validity: &validity.to_der()?,
+        spki: spki_der,
+        algorithm: sig_algid,
+        extensions,
+    }))
+}
+
+fn encode_tbs(input: TbsInput<'_>) -> Vec<u8> {
+    let TbsInput {
+        serial,
+        issuer,
+        subject,
+        validity,
+        spki,
+        algorithm,
+        extensions,
+    } = input;
     let mut body = Vec::new();
     body.extend_from_slice(&encode_context(
         0,
         &encode_integer(&[super::Version::V3 as u8]),
     )); // version v3
-    body.extend_from_slice(&encode_integer(serial.into().magnitude()));
-    body.extend_from_slice(sig_algid);
-    body.extend_from_slice(issuer_der);
-    body.extend_from_slice(&validity.to_der()?);
-    body.extend_from_slice(subject_der);
-    body.extend_from_slice(spki_der);
+    body.extend_from_slice(&encode_integer(serial));
+    body.extend_from_slice(algorithm);
+    body.extend_from_slice(issuer);
+    body.extend_from_slice(validity);
+    body.extend_from_slice(subject);
+    body.extend_from_slice(spki);
     // RFC 5280 §4.1.2.9: `Extensions ::= SEQUENCE SIZE (1..MAX)` - a
     // present-but-empty extensions block is malformed (and the parser
     // rejects it), so omit the OPTIONAL `[3]` field entirely when the
@@ -161,7 +226,7 @@ pub(crate) fn build_tbs_raw(
     if !extensions.is_empty() {
         body.extend_from_slice(&extension::encode_extensions_field(extensions));
     }
-    Ok(encode_sequence(&body))
+    encode_sequence(&body)
 }
 
 /// Refuses to sign, in a certificate or a request, an extension that comes twice
@@ -235,19 +300,19 @@ impl PreparedCertificate {
         extensions: &[Extension],
     ) -> Result<Self, Error> {
         let algid = algorithm.algorithm_identifier();
-        serial.check_for_issuing()?;
+        let serial = serial.for_issuance()?;
         issuer.check_for_signing(NameField::Issuer)?;
         subject.check_for_signing(NameField::Subject)?;
         check_extensions(ExtensionsField::Certificate, extensions)?;
-        let tbs = build_tbs_raw(
+        let request = Issuance {
             serial,
-            issuer.to_der(),
-            subject.to_der(),
-            validity,
-            &subject_key.to_spki_der(),
-            &algid,
+            issuer,
+            subject,
+            key: subject_key,
+            validity: SigningWindow::new(validity)?,
             extensions,
-        )?;
+        };
+        let tbs = request.encode(&algid);
         check_tbs_for_signing(&tbs, &algid)?;
         Ok(Self { tbs, algorithm })
     }

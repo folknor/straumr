@@ -89,14 +89,6 @@ Certificate clones share one immutable owner including both caches. The offset p
 
 # Issuing
 
-## CERT-026 - A serial number, a validity or a CRL number that cannot be issued has the type of one that can
-
-*Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-Current representation: `SerialNumber` covers wide external values and zero as well as positive issuable values. `CrlNumber::successor` can exceed the issuance bound. `Validity::new` can be reversed and `Time::from_unix` admits clock readings beyond encodable years.
-
-Proposed contract: Refine once to an issuable serial, CRL number and ordered encodable validity at the issuance boundary. Retain the wider inspection and clock types. Certificate reading counts magnitude, issuance counts the sign pad, and CRL lookup must preserve external serials.
-
 ## CERT-027 - The issuing functions take booleans and long lists of arguments
 
 *Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*

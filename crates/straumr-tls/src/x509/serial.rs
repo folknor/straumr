@@ -62,20 +62,27 @@ impl From<u64> for SerialNumber {
     }
 }
 
+pub(super) struct IssuableSerial(SerialNumber);
+impl IssuableSerial {
+    pub(super) fn magnitude(&self) -> &[u8] {
+        self.0.magnitude()
+    }
+}
+
 impl SerialNumber {
     /// Unsigned big-endian magnitude. Leading zeros are ignored and empty means zero.
     pub fn from_magnitude(bytes: &[u8]) -> Self {
         Self(Magnitude::new(bytes))
     }
 
-    pub(super) fn check_for_issuing(&self) -> Result<(), Error> {
+    pub(super) fn for_issuance(self) -> Result<IssuableSerial, Error> {
         if !self.is_positive() {
             return Err(Error::Malformed(Fault::SerialZero));
         }
         if !self.0.fits_integer() {
             return Err(Error::Malformed(Fault::SerialTooWide));
         }
-        Ok(())
+        Ok(IssuableSerial(self))
     }
 
     pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Error> {
@@ -117,6 +124,13 @@ impl From<u64> for CrlNumber {
     }
 }
 
+pub(super) struct IssuableNumber(CrlNumber);
+impl IssuableNumber {
+    pub(super) fn magnitude(&self) -> &[u8] {
+        self.0.magnitude()
+    }
+}
+
 impl CrlNumber {
     /// Unsigned big-endian magnitude. Leading zeros are ignored and empty means zero.
     pub fn from_magnitude(bytes: &[u8]) -> Self {
@@ -141,8 +155,11 @@ impl CrlNumber {
         Self::from_magnitude(&bytes)
     }
 
-    pub(super) fn issuable(&self) -> bool {
-        self.0.fits_integer()
+    pub(super) fn for_issuance(self) -> Result<IssuableNumber, Error> {
+        if !self.0.fits_integer() {
+            return Err(Error::Malformed(Fault::CrlNumberTooWide));
+        }
+        Ok(IssuableNumber(self))
     }
 }
 
