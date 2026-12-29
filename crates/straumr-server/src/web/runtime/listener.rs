@@ -38,10 +38,9 @@ pub(super) trait Listen {
 impl Listen for TcpListener {
     type Stream = TcpStream;
     fn listens_on(&self, listener: usize, security: Security) -> ListensOn {
-        let address = self.local_addr().ok();
         ListensOn {
             listener,
-            transport: ListenerTransport::Tcp { address },
+            transport: ListenerTransport::tcp(self.local_addr()),
             security,
         }
     }

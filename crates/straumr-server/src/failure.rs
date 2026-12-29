@@ -585,12 +585,36 @@ impl From<ConnectionError> for io::Error {
 /// The original, with the code of the operating system, is its source.
 pub struct ListenerError {
     listener: usize,
-    operation: &'static str,
-    error: io::Error,
+    operation: ListenerOperation,
+    error: Arc<io::Error>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListenerOperation {
+    Prepare,
+    Accept,
+}
+
+impl fmt::Display for ListenerOperation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Prepare => "get ready",
+            Self::Accept => "accept",
+        })
+    }
+}
+
 impl ListenerError {
+    pub fn operation(&self) -> ListenerOperation {
+        self.operation
+    }
+
     /// `operation` completes "could not".
-    pub(crate) fn wrap(listener: usize, operation: &'static str, error: io::Error) -> io::Error {
+    pub(crate) fn wrap(
+        listener: usize,
+        operation: ListenerOperation,
+        error: Arc<io::Error>,
+    ) -> io::Error {
         io::Error::new(
             error.kind(),
             Self {
@@ -614,7 +638,7 @@ impl fmt::Debug for ListenerError {
         f.debug_struct("ListenerError")
             .field("listener", &self.listener)
             .field("operation", &self.operation)
-            .field("error", &shown(&self.error))
+            .field("error", &shown(&*self.error))
             .finish()
     }
 }
@@ -628,7 +652,7 @@ where
     Self: Send + Sync + 'static,
 {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(&self.error)
+        Some(&*self.error)
     }
 }
 

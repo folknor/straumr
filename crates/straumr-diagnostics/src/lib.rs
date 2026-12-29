@@ -63,8 +63,9 @@ pub use proxy::{
     RoutePosition,
 };
 pub use server::{
-    HandlerWaitFailure, ServerCause, ServerConnection, ServerIdentityStage, ServerPhase,
-    ServerRefusal, ServerSecurity, ServerStreak, ServerTransport, ServerWaitsFor, StubPhase,
+    AdmissionRejection, HandlerWaitFailure, ServerCause, ServerConnection, ServerIdentityStage,
+    ServerPhase, ServerRefusal, ServerSecurity, ServerStreak, ServerTransport, ServerWaitsFor,
+    StubPhase,
 };
 pub use sftp::{SftpEnd, SftpPipeOp, SftpTimeout};
 #[doc(hidden)]

@@ -290,7 +290,7 @@ fn the_listeners_take_turns_and_one_that_has_failed_has_none() {
     let told: Vec<_> = server.events.try_iter().collect();
     assert!(matches!(
         told[..],
-        [ListenerEvent::AcceptFailed { listener: 7, .. }]
+        [ListenerEvent::AcceptFailed { listener: 7, ref error }] if error.raw_os_error() == broken().raw_os_error()
     ));
     let now = wait(&mut door);
     assert_eq!(open(&door, &now), [1, 2]);
@@ -381,7 +381,11 @@ fn whoever_has_come_is_counted_however_the_server_ends() {
         told[..],
         [
             ListenerEvent::Rejected { total: 1, .. },
-            ListenerEvent::Rejected { total: 2, .. },
+            ListenerEvent::Rejected {
+                total: 2,
+                reason: Reason::DriverDropped,
+                ..
+            },
             ListenerEvent::Stopping { forced: true }
         ]
     ));

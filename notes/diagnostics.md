@@ -165,28 +165,6 @@ Keep the stable tag for aggregation and carry the actual maximum with the error 
 
 Two more distinctions matter for callers. `Sct::verify_signature` collapses unsupported hash, unsupported signature scheme and every registry failure into false, which becomes `BadSignature`. `Sct::verify` reduces signed-input construction errors to `Malformed`. Return a typed scheme refusal, verification cause or input fault alongside the per-entry verdict.
 
-## DIAG-043 - The errors of the listeners lose their cause
-
-*Hygiene hunt, `server-core`; paths relative to `crates/straumr-server/`.*
-
-**Retiring one of several listeners loses the system error.** `admission/door.rs::Door::retire` keeps the original in `ListenerError` only for the last listener. For every earlier failure only listener number and kind survive in `ListenerEvent::AcceptFailed`. A recoverable `AcceptRetry` carries the entire IO error. This is a real difference in what the operator can inspect, especially for several OS errors classified alike. Carry the source in the local event, using a shared error for the last one if necessary. Keep the global diagnostic compact. Extend the multi-listener door tests to inspect the raw OS code on the first retirement as well as the last.
-
-**Listener address discovery silently becomes absence.** `Source::listens_on` uses `local_addr().ok()`. The listening event can therefore lose even the port of an ephemeral bind. The optional address accurately expresses uncertainty but gives no cause. Keep a typed address lookup outcome in the local event and project only a port into global diagnostics. Test lookup failure with a supplied lookup function and retain the existing address privacy boundary.
-
-*Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Listener address lookup loses its cause.** The same two listener implementations call `local_addr().ok()`. A TCP Listening event can consequently omit the actual port, especially unhelpful for an ephemeral bind. Keep serving if desired, but carry the lookup error kind alongside an unavailable address. Share the listener description constructor and test an unavailable address in both event representations. Preserve the process-wide port-only representation.
-
-*Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-`ListenerError.operation` is private prose supplied as "get ready" and "accept". Give it an operation enum and accessor. The final listener's original error survives, earlier retired listeners have only kind in their events. Keep operation and OS code available without formatting a foreign source.
-
-## DIAG-044 - A rejected connection does not say why
-
-*Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-`AdmissionQueue::push` returns the peer alone on refusal. Capacity zero, full, elapsed wait, expiry while queued, loss of the enter race and clearing at shutdown or listener failure all end in the same `EventSink::reject`. Emit a reason at the decision point and carry it to Rejected while retaining the aggregate counter. Mark unwind cleanup separately where no ordinary decision completed. Do not infer a reason from queue length after a callback has run.
-
 ## DIAG-045 - A failed dial does not say at which step
 
 *Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*

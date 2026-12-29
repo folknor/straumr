@@ -88,7 +88,7 @@ fn on_threads(shared: &Arc<App>, first: usize) -> (u64, Vec<(u64, usize)>, [Sock
         .map(|on| (on.listener, on.transport, on.security))
         .collect();
     let tcp = |at: usize| ListenerTransport::Tcp {
-        address: Some(addrs[at]),
+        address: Ok(addrs[at]),
     };
     let expected = [
         (first, tcp(0), Security::Plain),
@@ -169,7 +169,7 @@ fn servers_that_share_an_app_can_be_told_apart() {
             _ => None,
         });
         let tcp = |at: usize| ServerTransport::Tcp {
-            port: Some(addrs[at].port()),
+            port: Ok(addrs[at].port()),
         };
         let expected = [
             (first, tcp(0), ServerSecurity::Plain),

@@ -16,6 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_base::panics::contain;
+use straumr_diagnostics::AdmissionRejection as Reason;
 
 /// Where a connection came from.
 pub(crate) struct Origin {
@@ -198,16 +199,21 @@ impl<L, S, D: Driver> Door<L, S, D> {
 
     /// One broken socket does not take down the others. The event says that it is gone.
     fn retire(&mut self, index: usize, error: io::Error) {
-        let (listener, kind) = (self.first + index, error.kind());
+        let listener = self.first + index;
+        let error = Arc::new(error);
         // Closed before the report. A test on Linux forces EINVAL by shutting down a clone, which
         // itself stops connects even if the server keeps its descriptor, so a refused connect
         // alone cannot test this drop.
         self.listeners[index] = None;
         if self.listeners.iter().all(Option::is_none) {
-            self.failed = Some(ListenerError::wrap(listener, "accept", error));
+            self.failed = Some(ListenerError::wrap(
+                listener,
+                crate::ListenerOperation::Accept,
+                Arc::clone(&error),
+            ));
         }
         self.sink
-            .emit(ListenerEvent::AcceptFailed { listener, kind });
+            .emit(ListenerEvent::AcceptFailed { listener, error });
     }
 
     /// The last listener has failed. There is nothing more to do but to [close](Self::close).
@@ -254,7 +260,10 @@ impl<L, S, D: Driver> Door<L, S, D> {
             queue, hall, sink, ..
         } = self;
         let now = loop {
-            let now = queue.expire(|| hall.now(), |peer| reject(sink, &peer));
+            let now = queue.expire(
+                || hall.now(),
+                |peer| reject(sink, &peer, Reason::ExpiredInQueue),
+            );
             if free > 0 {
                 break now;
             }
@@ -273,9 +282,9 @@ impl<L, S, D: Driver> Door<L, S, D> {
             }
         }
         if let Some(fresh) = self.take_fresh(start)
-            && let Err(fresh) = self.queue.push(fresh.origin.start, now, fresh)
+            && let Err((fresh, reason)) = self.queue.push(fresh.origin.start, now, fresh)
         {
-            reject(&self.sink, &fresh);
+            reject(&self.sink, &fresh, reason);
         }
         (admitted, now)
     }
@@ -298,7 +307,7 @@ impl<L, S, D: Driver> Door<L, S, D> {
         let (id, listener) = (arrival.id, arrival.origin.listener);
         let holder = (self.holder)(&arrival.socket);
         let Some(seat) = self.hall.enter((id, listener), now, holder) else {
-            reject(&self.sink, &arrival);
+            reject(&self.sink, &arrival, Reason::StoppedBeforeEntry);
             return None;
         };
         self.sink.accepted(id, listener);
@@ -313,7 +322,15 @@ impl<L, S, D: Driver> Door<L, S, D> {
         self.listeners.clear();
         // One at a time: if telling of one panics, the others are still there for the drop.
         while let Some(peer) = self.queue.pop() {
-            reject(&self.sink, &peer);
+            reject(
+                &self.sink,
+                &peer,
+                if self.failed.is_some() {
+                    Reason::ListenersFailed
+                } else {
+                    Reason::Shutdown
+                },
+            );
         }
         self.failed.take().map_or(Ok(()), Err)
     }
@@ -327,16 +344,19 @@ impl<L, S, D: Driver> Drop for Door<L, S, D> {
             contain(|| drop(listener));
         }
         while let Some(peer) = self.queue.pop() {
-            contain(|| reject(&self.sink, &peer));
+            contain(|| reject(&self.sink, &peer, Reason::DriverDropped));
         }
         if let Some(fresh) = self.fresh.take() {
-            contain(|| self.sink.reject(fresh.id, fresh.peer, fresh.listener));
+            contain(|| {
+                self.sink
+                    .reject(fresh.id, fresh.peer, fresh.listener, Reason::DriverDropped)
+            });
         }
     }
 }
 
-fn reject<S>(sink: &EventSink, peer: &Arrival<S>) {
-    sink.reject(peer.id, peer.origin.peer, peer.origin.listener);
+fn reject<S>(sink: &EventSink, peer: &Arrival<S>, reason: Reason) {
+    sink.reject(peer.id, peer.origin.peer, peer.origin.listener, reason);
 }
 
 pub(super) fn retryable_accept(error: &io::Error) -> bool {

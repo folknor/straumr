@@ -21,7 +21,7 @@ fn wait_resource_pressure_and_listener_context() {
     assert!(retryable_wait(&io::ErrorKind::WouldBlock.into()));
     assert!(!retryable_wait(&io::ErrorKind::InvalidInput.into()));
     let system = || io::Error::from_raw_os_error(13);
-    let error = ListenerError::wrap(3, "accept", system());
+    let error = ListenerError::wrap(3, crate::ListenerOperation::Accept, system().into());
     assert_eq!(error.kind(), system().kind());
     assert_eq!(error.to_string(), "listener 3 could not accept");
     let payload = error.get_ref().unwrap();

@@ -74,7 +74,7 @@ pub use exchange::{BLOCK, HandoffRefused, HeadErrors};
 pub use failure::Http2Error;
 pub use failure::{
     BodyError, Cancelled, ConnectionError, ContentError, FailureCause, Format, ListenerError,
-    Phase, UploadLimit,
+    ListenerOperation, Phase, UploadLimit,
 };
 mod setting;
 pub use setting::InvalidSetting;

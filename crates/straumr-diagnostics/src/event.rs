@@ -459,6 +459,7 @@ events! {
     },
     /// There was no place for this peer.
     ServerRejected {
+        reason: AdmissionRejection,
         connection: ServerConnection,
         /// So many were turned away by this server, this one included.
         total: u64,

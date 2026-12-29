@@ -17,8 +17,7 @@ pub struct ServerConnection {
 #[non_exhaustive]
 pub enum ServerTransport {
     Tcp {
-        /// `None` if the system does not say.
-        port: Option<u16>,
+        port: Result<u16, std::io::ErrorKind>,
     },
     Unix,
 }
@@ -145,4 +144,18 @@ pub enum HandlerWaitFailure {
     Poll(std::io::ErrorKind),
     Descriptor,
     Drain(std::io::ErrorKind),
+}
+
+/// Why a newly accepted connection did not receive a place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AdmissionRejection {
+    QueueDisabled,
+    QueueFull,
+    AlreadyExpired,
+    ExpiredInQueue,
+    StoppedBeforeEntry,
+    Shutdown,
+    ListenersFailed,
+    DriverDropped,
 }

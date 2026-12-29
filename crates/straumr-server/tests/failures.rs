@@ -806,8 +806,8 @@ fn a_fatal_accept_error_is_told_before_the_drain_ends() {
                 event,
                 ListenerEvent::AcceptFailed {
                     listener: 0,
-                    kind: ErrorKind::InvalidInput,
-                }
+                    ref error,
+                } if error.kind() == ErrorKind::InvalidInput
             ),
             "{event:?}"
         );

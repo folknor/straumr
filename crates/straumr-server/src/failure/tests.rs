@@ -342,7 +342,7 @@ fn what_is_copied_is_the_payload_on_both_sides() {
 #[cfg(feature = "web")]
 #[test]
 fn what_cannot_be_copied_is_the_cause_and_shown() {
-    let whole = || ListenerError::wrap(3, "accept", foreign());
+    let whole = || ListenerError::wrap(3, crate::ListenerOperation::Accept, foreign().into());
     let [told, reported] = both_sides(whole());
     let [again, _] = both_sides(told);
     for side in [reported, again] {

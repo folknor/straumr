@@ -69,6 +69,7 @@ pub(crate) struct AdmissionQueue<T> {
     joined: u64,
 }
 
+use straumr_diagnostics::AdmissionRejection;
 impl<T> AdmissionQueue<T> {
     /// Both budgets count from acceptance, so whichever is shorter ends the
     /// wait, and the oldest waiter is always the next to expire.
@@ -88,10 +89,21 @@ impl<T> AdmissionQueue<T> {
     }
 
     /// One that has come at `start` waits from then on, unless that is over by `now`.
-    pub(crate) fn push(&mut self, start: Instant, now: Instant, peer: T) -> Result<(), T> {
+    pub(crate) fn push(
+        &mut self,
+        start: Instant,
+        now: Instant,
+        peer: T,
+    ) -> Result<(), (T, AdmissionRejection)> {
         let end = Deadline::after(start, self.timeout);
-        if self.waiting.len() >= self.capacity || end.passed(now) {
-            return Err(peer);
+        if self.capacity == 0 {
+            return Err((peer, AdmissionRejection::QueueDisabled));
+        }
+        if self.waiting.len() >= self.capacity {
+            return Err((peer, AdmissionRejection::QueueFull));
+        }
+        if end.passed(now) {
+            return Err((peer, AdmissionRejection::AlreadyExpired));
         }
         self.waiting.push_back((end, peer));
         self.joined += 1;
@@ -418,7 +430,10 @@ mod tests {
             let mut queue = AdmissionQueue::new(config, connection);
             assert_eq!(queue.push(now, now, 1), Ok(()));
             assert_eq!(queue.push(now + step, now + step, 2), Ok(()));
-            assert_eq!(queue.push(now + step, now + step, 3), Err(3));
+            assert_eq!(
+                queue.push(now + step, now + step, 3),
+                Err((3, AdmissionRejection::QueueFull))
+            );
             assert_eq!(queue.expire(|| now, |_| panic!()), now);
             assert_eq!(queue.next_deadline(), Deadline::at(now + step * 2));
             let mut rejected = Vec::new();
@@ -426,10 +441,16 @@ mod tests {
             assert_eq!(rejected, [1]);
             assert_eq!(next, Some(2));
             // There is room, and one that was told of too late has no time left.
-            assert_eq!(queue.push(now, now + step * 2, 4), Err(4));
+            assert_eq!(
+                queue.push(now, now + step * 2, 4),
+                Err((4, AdmissionRejection::AlreadyExpired))
+            );
         }
         let mut queue = AdmissionQueue::new(Admission::default(), Duration::ZERO);
-        assert_eq!(queue.push(now, now, 1), Err(1));
+        assert_eq!(
+            queue.push(now, now, 1),
+            Err((1, AdmissionRejection::QueueDisabled))
+        );
     }
 
     #[test]

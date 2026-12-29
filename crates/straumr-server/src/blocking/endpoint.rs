@@ -352,8 +352,7 @@ impl Source {
     pub(super) fn listens_on(&self, listener: usize) -> ListensOn {
         let (transport, security) = match self {
             Self::Tcp(socket, security) => {
-                let address = socket.local_addr().ok();
-                (ListenerTransport::Tcp { address }, security.told())
+                (ListenerTransport::tcp(socket.local_addr()), security.told())
             }
             #[cfg(unix)]
             Self::Unix(_) => (ListenerTransport::Unix, crate::Security::Plain),

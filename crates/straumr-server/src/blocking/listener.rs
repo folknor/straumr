@@ -770,9 +770,13 @@ impl Listen {
     pub(crate) fn ready_with(self, open: impl FnOnce() -> io::Result<Bell>) -> io::Result<Ready> {
         let prepared = || {
             for (source, bound) in self.sources.iter().enumerate() {
-                bound
-                    .prepare()
-                    .map_err(|e| ListenerError::wrap(self.first + source, "get ready", e))?;
+                bound.prepare().map_err(|e| {
+                    ListenerError::wrap(
+                        self.first + source,
+                        crate::ListenerOperation::Prepare,
+                        e.into(),
+                    )
+                })?;
             }
             open()
         };

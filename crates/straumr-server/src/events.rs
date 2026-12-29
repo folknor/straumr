@@ -52,6 +52,7 @@ pub fn next_connection_id() -> u64 {
 #[non_exhaustive]
 pub enum ListenerEvent {
     Rejected {
+        reason: straumr_diagnostics::AdmissionRejection,
         id: u64,
         peer: Peer,
         listener: usize,
@@ -61,7 +62,7 @@ pub enum ListenerEvent {
     /// ends with the last one.
     AcceptFailed {
         listener: usize,
-        kind: io::ErrorKind,
+        error: Arc<io::Error>,
     },
     /// Once per listener and streak until a successful accept, which is told as
     /// [`Recovered`](Self::Recovered).
@@ -187,10 +188,16 @@ pub struct ListensOn {
 #[non_exhaustive]
 pub enum ListenerTransport {
     Tcp {
-        /// `None` if the system does not say.
-        address: Option<SocketAddr>,
+        address: Result<SocketAddr, io::ErrorKind>,
     },
     Unix,
+}
+impl ListenerTransport {
+    pub(crate) fn tcp(address: io::Result<SocketAddr>) -> Self {
+        Self::Tcp {
+            address: address.map_err(|e| e.kind()),
+        }
+    }
 }
 impl ListensOn {
     fn diagnostic(&self, server: u64) -> straumr_diagnostics::Event {
@@ -212,21 +219,23 @@ impl fmt::Debug for ListenerEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Rejected {
+                reason,
                 id,
                 peer,
                 listener,
                 total,
             } => f
                 .debug_struct("Rejected")
+                .field("reason", reason)
                 .field("id", id)
                 .field("peer", peer)
                 .field("listener", listener)
                 .field("total", total)
                 .finish(),
-            Self::AcceptFailed { listener, kind } => f
+            Self::AcceptFailed { listener, error } => f
                 .debug_struct("AcceptFailed")
                 .field("listener", listener)
-                .field("kind", kind)
+                .field("error", &shown(&**error))
                 .finish(),
             Self::AcceptRetry { listener, error } => f
                 .debug_struct("AcceptRetry")
@@ -377,18 +386,20 @@ impl ListenerEvent {
             },
             Self::HandlerRecovered => Event::ServerHandlerRecovered { server },
             Self::Rejected {
+                reason,
                 id,
                 listener,
                 total,
                 ..
             } => Event::ServerRejected {
+                reason: *reason,
                 connection: connection(id, listener),
                 total: *total,
             },
-            Self::AcceptFailed { listener, kind } => Event::ServerAcceptFailed {
+            Self::AcceptFailed { listener, error } => Event::ServerAcceptFailed {
                 server,
                 listener: *listener,
-                kind: *kind,
+                kind: error.kind(),
             },
             Self::AcceptRetry { listener, error } => Event::ServerAcceptRetry {
                 server,
@@ -708,9 +719,16 @@ impl EventSink {
         }
     }
     /// A peer that got no place on the server.
-    pub(crate) fn reject(&self, id: u64, peer: Peer, listener: usize) {
+    pub(crate) fn reject(
+        &self,
+        id: u64,
+        peer: Peer,
+        listener: usize,
+        reason: straumr_diagnostics::AdmissionRejection,
+    ) {
         let total = count(&self.counts.rejected);
         self.emit(ListenerEvent::Rejected {
+            reason,
             id,
             peer,
             listener,
@@ -955,7 +973,7 @@ fn dropped_events_counts_each_send_after_receiver_drop() {
     for id in 1..=2 {
         sink.emit(ListenerEvent::AcceptFailed {
             listener: 0,
-            kind: io::ErrorKind::Other,
+            error: Arc::new(io::ErrorKind::Other.into()),
         });
         assert_eq!(sink.dropped_events(), id);
     }
@@ -966,7 +984,7 @@ fn fatal_accept_keeps_listener_and_kind() {
     use straumr_diagnostics::{Event, Level};
     let event = ListenerEvent::AcceptFailed {
         listener: 3,
-        kind: io::ErrorKind::InvalidInput,
+        error: Arc::new(io::ErrorKind::InvalidInput.into()),
     };
     let told = event.diagnostic(7).unwrap();
     assert!(matches!(
@@ -1028,4 +1046,21 @@ fn only_a_streak_has_an_end() {
         let ended = failing.succeeded(from);
         assert!(matches!(ended, Some(ListenerEvent::Recovered { from: told, .. }) if told == from));
     }
+}
+
+#[test]
+fn listener_address_failure_survives_projection() {
+    let kind = io::ErrorKind::NotConnected;
+    let transport = ListenerTransport::tcp(Err(kind.into()));
+    assert_eq!(transport, ListenerTransport::Tcp { address: Err(kind) });
+    let local = ListensOn {
+        listener: 1,
+        transport,
+        security: Security::Plain,
+    };
+    assert!(
+        matches!(local.diagnostic(2), straumr_diagnostics::Event::ServerListening {
+        transport: straumr_diagnostics::ServerTransport::Tcp { port: Err(k) }, ..
+    } if k == kind)
+    );
 }
