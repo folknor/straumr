@@ -51,7 +51,7 @@ impl Home {
             #[cfg(feature = "blocking")]
             Self::Thread => Driver::Blocking.clock(),
             #[cfg(feature = "tokio")]
-            Self::Runtime(runtime) => Arc::new(straumr_time::TokioClock::from(runtime.clone())),
+            Self::Runtime(runtime) => crate::clock::runtime_clock(runtime),
         }
     }
 

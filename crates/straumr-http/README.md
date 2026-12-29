@@ -110,7 +110,7 @@ on invalid settings.
   timeout to `Duration::MAX` disables it without arming a timer, and there is no
   other way to say so. Those that cannot be zero take a `NonZeroDuration`. Pass a caller
   deadline with `BlockingClient::send_within` or `Client::send_within` on Tokio.
-  For Tokio, set `Config::clock` to a clone of the cutoff's clock.
+  For Tokio, use `Driver::Tokio.clock()` in the same runtime or share an explicit clock.
 - **Threads for blocking calls**: Every name lookup by the system and every load of the
   roots of a default `TlsPolicy` runs on a thread of its own, `straumr-offload`, with either
   driver and whatever features other crates enable. So neither needs a thread of Tokio's

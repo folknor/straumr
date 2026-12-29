@@ -97,18 +97,6 @@ Make session expose an attempt snapshot and put the fold in a call history with 
 
 # Time and errors of a call
 
-## CLI-015 - Cutoffs of the client's own clock can be refused, by driver and by handle
-
-*Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**Default clock identity differs by driver.** `clock.rs` caches one blocking clock, while both `Driver::Tokio.clock` and `session/home.rs::Home::clock` allocate a fresh handle. `send_until` checks Arc identity. Even a cutoff made on the same runtime fails on a default Tokio client. This is documented and the test for a spent Tokio cutoff supplies the same Arc explicitly. Give a bound client or runtime handle a cutoff constructor that uses its actual clock and share the driver clock selection implementation. Preserve strict identity for injected clocks. Test default same-runtime use, two runtimes, and different manual clocks. Runtime absence is a typed send error but direct Tokio clock acquisition panics, and send documents possible panic without time or I/O drivers. Provide fallible runtime binding where detectable and test those host configurations. A runtime existing does not prove both drivers are enabled.
-
-*Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`clock.rs::Driver::Blocking.clock` has a private static SystemClock. `straumr-time/src/system.rs::SystemClock::shared` has another. `session/home.rs::Home::clock` delegates for blocking and constructs a runtime clock for Tokio. `Driver::Tokio.clock` independently constructs one for the current runtime. `Client::send_until` uses Arc identity. A cutoff from SystemClock::shared therefore fails with InvalidRequest::Clock against the default blocking client even though `straumr_time::same_time` accepts the pair. The time crate's waits use that predicate. The HTTP documentation explicitly promises the narrower identity rule, so this is an API inconsistency, not an unexpected violation of that rule.
-
-Use the shared blocking handle. Separate permission to compare instants from ownership of the timer driver. For compatible clocks, use `Cutoff::until` with the client's clock and the outer absolute end, then cap it. Simply accepting the outer handle can leave sleeps on another runtime. Keep rejecting independent pausable clocks. Test both distinct system handles and unrelated manual clocks.
-
 ## CLI-016 - Which timeout owns a result is worked out in several ways
 
 *Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*

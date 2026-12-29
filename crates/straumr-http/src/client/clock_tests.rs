@@ -169,7 +169,14 @@ fn a_request_within_a_cutoff_ends_with_it() {
 
     // Without a clock of its own the client is on its driver's.
     let client = BlockingClient::default();
-    let spent = Cutoff::after(Driver::Blocking.clock(), Duration::ZERO);
+    assert!(Arc::ptr_eq(
+        &Driver::Blocking.clock(),
+        straumr_time::SystemClock::shared()
+    ));
+    let spent = Cutoff::after(
+        Arc::new(straumr_time::SystemClock::default()),
+        Duration::ZERO,
+    );
     let mut request = Request::get("http://127.0.0.1/").unwrap();
     request.body = Body::stream(Unread, Some(0));
     let error = client.send_within(request, &spent).err().unwrap();

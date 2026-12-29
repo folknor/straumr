@@ -764,9 +764,8 @@ impl Client {
 
     /// Like [`Self::send`], with an outer deadline through the last body read.
     /// A timeout preserves the request's dispatch and processing evidence.
-    /// Set [`Config::clock`] to a clone of the cutoff's clock. Tokio creates a
-    /// fresh clock handle per call by default, so the identity check otherwise
-    /// fails with [`InvalidRequest::Clock`].
+    /// Use [`Driver::clock`] in the same runtime, or clone the configured
+    /// clock. Independent pausable clocks give [`InvalidRequest::Clock`].
     ///
     /// # Panics
     /// Tokio can panic if its runtime lacks the time or I/O driver.
@@ -795,7 +794,9 @@ impl Client {
             None => Cutoff::after(clock, timeout),
             // Connections are pooled on the client's clock, and are given the
             // end of the request without one.
-            Some(outer) if Arc::ptr_eq(outer.clock(), &clock) => outer.within(timeout),
+            Some(outer) if straumr_time::same_time(outer.clock(), &clock) => {
+                Cutoff::until(clock, outer.end()).within(timeout)
+            }
             Some(_) => return Err(call.hop.failure(Error::invalid(InvalidRequest::Clock))),
         };
         let result = total
@@ -1125,9 +1126,8 @@ impl BlockingClient {
     /// first. A timeout worked out from the time left would count again what
     /// passes until the request begins.
     ///
-    /// The cutoff has to be on this client's own clock, the same `Arc`:
-    /// [`Config::clock`], or that of [`Driver::Blocking`] without one. Any other
-    /// is [`ErrorKind::Invalid`], since pooled connections run on that clock.
+    /// The clocks must share a time base according to [`straumr_time::same_time`].
+    /// Timers always run on the client's clock.
     pub fn send_within(&self, r: Request, cutoff: &Cutoff) -> Result<BlockingResponse> {
         block_on(self.0.send_within(r, cutoff)).map(BlockingResponse)
     }
@@ -1205,11 +1205,7 @@ mod clock_tests;
 async fn spent_outer_cutoff_preserves_dispatch() {
     let clock = Driver::Tokio.clock();
     let spent = Cutoff::after(Arc::clone(&clock), Duration::ZERO);
-    let client = Client::try_tokio(Config {
-        clock: Some(clock),
-        ..Config::default()
-    })
-    .unwrap();
+    let client = Client::try_tokio(Config::default()).unwrap();
     let request = Request::get("http://127.0.0.1/").unwrap();
     let error = client.send_within(request, &spent).await.err().unwrap();
     assert_eq!(error.kind(), ErrorKind::TotalTimeout);
