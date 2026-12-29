@@ -40,9 +40,11 @@ fn an_exchange_in_memory_speaks_what_the_input_does() {
     let mut ask = |path: &str| {
         let parts = RequestParts {
             method: Method::GET,
-            scheme: Scheme::Http,
-            authority: Authority::parse("example.com").unwrap(),
-            path: OriginForm::parse(path),
+            target: straumr_http_core::h2::conn::RequestTarget::origin(
+                Scheme::Http,
+                Authority::parse("example.com").unwrap(),
+                OriginForm::parse(path).unwrap(),
+            ),
             fields: &[],
             marks: RequestMarks::default(),
         };
@@ -105,9 +107,11 @@ fn conn<'a>(
 fn parts(method: Method) -> RequestParts<'static> {
     RequestParts {
         method,
-        scheme: Scheme::Http,
-        authority: Authority::parse("example.com").unwrap(),
-        path: OriginForm::parse("/"),
+        target: straumr_http_core::h2::conn::RequestTarget::origin(
+            Scheme::Http,
+            Authority::parse("example.com").unwrap(),
+            OriginForm::parse("/").unwrap(),
+        ),
         fields: &[],
         marks: RequestMarks::default(),
     }

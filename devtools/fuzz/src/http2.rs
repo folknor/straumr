@@ -108,9 +108,11 @@ fn h2_client(data: &[u8], marks: &mut Marks) {
     let mut c = ClientConn::new(small);
     let get = RequestParts {
         method: straumr_http_core::Method::GET,
-        scheme: Scheme::Https,
-        authority: straumr_http_core::Authority::parse("example.com").unwrap(),
-        path: straumr_http_core::OriginForm::parse("/"),
+        target: straumr_http_core::h2::conn::RequestTarget::origin(
+            Scheme::Https,
+            straumr_http_core::Authority::parse("example.com").unwrap(),
+            straumr_http_core::OriginForm::parse("/").unwrap(),
+        ),
         fields: &[],
         marks: RequestMarks::default(),
     };

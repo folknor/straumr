@@ -15,9 +15,11 @@ fn plain(name: &'static [u8], value: &'static [u8]) -> HeaderField<'static> {
 fn get<'a>(fields: &'a [HeaderField<'a>]) -> RequestParts<'a> {
     RequestParts {
         method: crate::Method::GET,
-        scheme: Scheme::Https,
-        authority: crate::Authority::parse("a.example").unwrap(),
-        path: crate::OriginForm::parse("/"),
+        target: crate::h2::conn::RequestTarget::origin(
+            Scheme::Https,
+            crate::Authority::parse("a.example").unwrap(),
+            crate::OriginForm::parse("/").unwrap(),
+        ),
         fields,
         marks: RequestMarks::default(),
     }
@@ -475,7 +477,11 @@ fn the_first_fault_is_the_one_reported() {
     // The path is refused before the fields are looked at.
     let bad = [plain(b"a b", b"1")];
     let star = RequestParts {
-        path: crate::OriginForm::parse("*"),
+        target: crate::h2::conn::RequestTarget::origin(
+            Scheme::Https,
+            crate::Authority::parse("a").unwrap(),
+            crate::OriginForm::parse("*").unwrap(),
+        ),
         ..get(&bad)
     };
     assert_eq!(Section::request(&star, true).err(), field(Malformed::Path));

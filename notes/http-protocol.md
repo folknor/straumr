@@ -93,19 +93,6 @@ Put the pinned body range, decoder and trailer scanner behind one receive operat
 
 # Requests and responses in HTTP/2
 
-## MSG-047 - The form of a request, CONNECT above all, is lost on the way in and out
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-* `conn/client.rs::RequestParts` admits a method, mandatory scheme, authority, optional path and four independent marks. A classic CONNECT has to invent a scheme, omit a path and remember a port. A normal request can lose its path just because `OriginForm::parse` failed. The two meanings of None meet in `conn/outgoing.rs::Section::request`. Introduce checked forms for ordinary requests (including an OPTIONS-only asterisk) and classic CONNECT with a port-bearing authority. Keep the existing Authority, OriginForm, Method and Scheme as ingredients. An invalid path should fail construction. A classic CONNECT should have no scheme or path slots.
-* On input `conn/fields.rs::map` changes extended CONNECT to GET for the HTTP/1 projection. `Mapped` carries the wire kind, optional scheme and optional protocol separately. `server.rs::request_block` saves the kind on Stream, protocol on ServerStream and passes the projection and scheme through Step to ReceivedRequest. The latter's own comment asks callers to look in the raw fields before authorizing by method. Expose a request enum with an explicit extended CONNECT arm containing a checked protocol token, scheme, authority and path. Make obtaining the GET projection an explicit operation on that arm. Carry the same form into stream response policy. The current web driver forces connect_protocol(false) in `straumr-server/src/web/h2.rs`, so its extraction of just request.head is currently consistent with that choice.
-
-## MSG-049 - That a field is never to be indexed is a mark apart from the field
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-Model never-indexing as a property of the value that moves. `RequestMarks::received` has to recover four booleans, including the union of host and :authority marks, and callers have to pair these with the correct values again. Use marked pseudo-values as StatusField already does for status. Provide a forwarding projection that selects regular fields, removes host and preserves the marks and repeated fields together. Keep explicit policy for newly generated fields. The forwarding tests in `conn/client/tests/forwarding.rs` demonstrate both the required semantics and the manual assembly cost.
-
 ## MSG-055 - An incomplete field list looks like a complete one
 
 *Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*

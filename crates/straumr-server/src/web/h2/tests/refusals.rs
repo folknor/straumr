@@ -8,9 +8,11 @@ fn a_431_also_needs_confirmation() {
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
     let parts = RequestParts {
         method: Method::GET,
-        scheme: Scheme::Http,
-        authority: Authority::parse("example.com").unwrap(),
-        path: OriginForm::parse("/"),
+        target: straumr_http_core::h2::conn::RequestTarget::origin(
+            Scheme::Http,
+            Authority::parse("example.com").unwrap(),
+            OriginForm::parse("/").unwrap(),
+        ),
         fields: &[],
         marks: RequestMarks::default(),
     };

@@ -192,6 +192,38 @@ impl Connection<Client> {
     }
 }
 
+/// A checked target. Classic CONNECT has a port and no scheme or path.
+#[derive(Clone, Copy, Debug)]
+pub struct RequestTarget<'a> {
+    pub(super) authority: crate::Authority<'a>,
+    pub(super) origin: Option<(Scheme, crate::OriginForm<'a>)>,
+}
+impl<'a> RequestTarget<'a> {
+    #[must_use]
+    pub fn origin(
+        scheme: Scheme,
+        authority: crate::Authority<'a>,
+        path: crate::OriginForm<'a>,
+    ) -> Self {
+        Self {
+            authority,
+            origin: Some((scheme, path)),
+        }
+    }
+    /// # Errors
+    /// An authority without a port cannot open a tunnel.
+    pub fn connect(authority: crate::Authority<'a>) -> Result<Self, SendError> {
+        authority
+            .endpoint()
+            .port()
+            .ok_or(SendError::Field(Malformed::Authority))?;
+        Ok(Self {
+            authority,
+            origin: None,
+        })
+    }
+}
+
 /// A request head for [`ClientConn::send_request`].
 ///
 /// # Examples
@@ -201,24 +233,18 @@ impl Connection<Client> {
 ///
 /// let head = RequestParts {
 ///     method: straumr_http_core::Method::GET,
-///     scheme: Scheme::Https,
-///     authority: straumr_http_core::Authority::parse("example.com").unwrap(),
-///     path: straumr_http_core::OriginForm::parse("/index.html"),
+///     target:straumr_http_core::h2::conn::RequestTarget::origin(Scheme::Https,straumr_http_core::Authority::parse("example.com").unwrap(),straumr_http_core::OriginForm::parse("/index.html").unwrap()),
 ///     fields: &[HeaderField::new(b"accept", b"text/html")],
 ///     marks: RequestMarks::default(),
 /// };
-/// assert_eq!(head.path.unwrap().as_str(), "/index.html");
+/// assert_eq!(head.method, straumr_http_core::Method::GET);
 /// ```
 #[derive(Clone)]
 pub struct RequestParts<'a> {
     /// The method (`CONNECT` sends no `:scheme` or `:path`).
     pub method: crate::Method,
-    /// The scheme.
-    pub scheme: Scheme,
-    /// The authority (`host[:port]`, no userinfo).
-    pub authority: crate::Authority<'a>,
-    /// The path and query, starting with `/` (`*` for `OPTIONS`).
-    pub path: Option<crate::OriginForm<'a>>,
+    /// The target with its authority and form.
+    pub target: RequestTarget<'a>,
     /// Regular fields. [`HeaderField::sensitive`] forces never-indexed HPACK encoding.
     pub fields: &'a [HeaderField<'a>],
     /// Which of the pseudo-fields to send never-indexed.
@@ -231,17 +257,13 @@ impl std::fmt::Debug for RequestParts<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self {
             method,
-            scheme,
-            authority,
-            path,
+            target,
             fields,
             marks,
         } = self;
         f.debug_struct("RequestParts")
             .field("method", &crate::redact::Method(method))
-            .field("scheme", scheme)
-            .field("authority", &Hidden(authority.as_str().as_bytes()))
-            .field("path", path)
+            .field("target", target)
             .field(
                 "fields",
                 &std::fmt::from_fn(|f| crate::redact::preview(f, fields.iter())),

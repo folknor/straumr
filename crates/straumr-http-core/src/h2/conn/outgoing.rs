@@ -87,17 +87,10 @@ impl<'a> Section<'a> {
         let kind = Kind::from(&request.method);
         let connect =
             fields::Form::of(request.method.as_str().as_bytes(), false) == fields::Form::Connect;
-        if connect && request.authority.endpoint().port().is_none() {
-            return Err(SendError::Field(Malformed::Authority));
-        }
-        let target = match request.path {
-            None if connect => None,
-            Some(path)
-                if !connect && crate::TargetForm::allows_path(kind, path.as_str().as_bytes()) =>
-            {
-                Some((request.scheme, path.as_str()))
-            }
-            _ => return Err(SendError::Field(Malformed::Path)),
+        let target=match request.target.origin{
+            None if connect=>None,
+            Some((scheme,path)) if !connect && crate::TargetForm::allows_path(kind,path.as_str().as_bytes())=>Some((scheme,path.as_str())),
+            _=>return Err(SendError::Field(Malformed::Path)),
         };
         let marks = request.marks;
         let mut section = Self {
@@ -109,7 +102,7 @@ impl<'a> Section<'a> {
                 },
                 authority: HeaderField {
                     name: b":authority",
-                    value: request.authority.as_str().as_bytes(),
+                    value: request.target.authority.as_str().as_bytes(),
                     sensitive: marks.authority,
                 },
                 target: target.map(|(scheme, path)| {

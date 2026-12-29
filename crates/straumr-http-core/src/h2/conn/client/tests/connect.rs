@@ -5,9 +5,12 @@ fn test_connect_success_keeps_data_open_in_both_directions() {
     let (mut c, mut s) = pair(Config::new());
     let request = RequestParts {
         method: crate::Method::CONNECT,
-        authority: crate::Authority::parse("example.com:443").unwrap(),
+        target: crate::h2::conn::RequestTarget::connect(
+            crate::Authority::parse("example.com:443").unwrap(),
+        )
+        .unwrap(),
         fields: &[HeaderField::new(b"content-length", b"0")],
-        ..get("")
+        ..get("/")
     };
     let bad = RequestParts {
         fields: &[HeaderField::new(b"content-length", b"1")],
@@ -61,8 +64,11 @@ fn test_connect_success_keeps_data_open_in_both_directions() {
 fn tunnel_request() -> RequestParts<'static> {
     RequestParts {
         method: crate::Method::CONNECT,
-        authority: crate::Authority::parse("example.com:443").unwrap(),
-        ..get("")
+        target: crate::h2::conn::RequestTarget::connect(
+            crate::Authority::parse("example.com:443").unwrap(),
+        )
+        .unwrap(),
+        ..get("/")
     }
 }
 

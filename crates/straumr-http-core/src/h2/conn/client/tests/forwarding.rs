@@ -56,8 +56,15 @@ fn forward(wire: &[u8], proxy: &mut ServerConn) -> [RequestMarks; 2] {
     let (mut onward, mut origin) = pair(Config::new());
     let request = RequestParts {
         method: view.method(),
-        authority: crate::Authority::parse(view.host().unwrap()).unwrap(),
-        path: crate::OriginForm::parse(view.target()).filter(|_| !connect),
+        target: if connect {
+            RequestTarget::connect(view.authority().unwrap()).unwrap()
+        } else {
+            RequestTarget::origin(
+                Scheme::Https,
+                view.authority().unwrap(),
+                crate::OriginForm::parse(view.target()).unwrap(),
+            )
+        },
         marks,
         ..get("/")
     };
@@ -100,8 +107,10 @@ fn pseudo_field_marks_survive_forwarding() {
         let (mut client, mut proxy) = pair(Config::new());
         let connect = RequestParts {
             method: crate::Method::CONNECT,
-            path: None,
-            authority: crate::Authority::parse("example.com:443").unwrap(),
+            target: crate::h2::conn::RequestTarget::connect(
+                crate::Authority::parse("example.com:443").unwrap(),
+            )
+            .unwrap(),
             marks,
             ..get("/")
         };

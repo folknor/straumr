@@ -276,9 +276,11 @@ impl Client {
             .collect();
         let parts = RequestParts {
             method,
-            scheme: Scheme::Https,
-            authority: Authority::parse("localhost").unwrap(),
-            path: OriginForm::parse(path),
+            target: straumr_http_core::h2::conn::RequestTarget::origin(
+                Scheme::Https,
+                Authority::parse("localhost").unwrap(),
+                OriginForm::parse(path).unwrap(),
+            ),
             fields: &fields,
             marks: RequestMarks::default(),
         };
@@ -624,9 +626,11 @@ fn a_late_head_ends_no_other_request() {
         client.send(call, b"he", false);
         let parts = RequestParts {
             method: Method::GET,
-            scheme: Scheme::Https,
-            authority: Authority::parse("localhost").unwrap(),
-            path: OriginForm::parse("/"),
+            target: straumr_http_core::h2::conn::RequestTarget::origin(
+                Scheme::Https,
+                Authority::parse("localhost").unwrap(),
+                OriginForm::parse("/").unwrap(),
+            ),
             fields: &[],
             marks: RequestMarks::default(),
         };

@@ -136,9 +136,12 @@ impl Engine for H2Engine {
             .send_request(
                 &conn::RequestParts {
                     method: r.method.clone(),
-                    scheme: host.scheme(),
-                    authority: host.authority(),
-                    path: straumr_http_core::OriginForm::parse(path),
+                    target: straumr_http_core::h2::conn::RequestTarget::origin(
+                        host.scheme(),
+                        host.authority(),
+                        straumr_http_core::OriginForm::parse(path)
+                            .ok_or_else(crate::Error::invariant)?,
+                    ),
                     fields: &fields,
                     marks: conn::RequestMarks {
                         authority: r.never_index_target,

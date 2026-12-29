@@ -12,9 +12,11 @@ fn a_stop_refuses_a_late_request_while_an_earlier_one_finishes() {
         client.until(|client| client.on(call).body.len() == 6);
         let parts = RequestParts {
             method: Method::GET,
-            scheme: Scheme::Https,
-            authority: Authority::parse("localhost").unwrap(),
-            path: OriginForm::parse("/large"),
+            target: straumr_http_core::h2::conn::RequestTarget::origin(
+                Scheme::Https,
+                Authority::parse("localhost").unwrap(),
+                OriginForm::parse("/large").unwrap(),
+            ),
             fields: &[],
             marks: RequestMarks::default(),
         };

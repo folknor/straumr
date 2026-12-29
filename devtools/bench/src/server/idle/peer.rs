@@ -73,9 +73,11 @@ impl Connection {
         };
         let parts = RequestParts {
             method: Method::GET,
-            scheme: Scheme::Http,
-            authority: Authority::parse("localhost").ok_or("no authority")?,
-            path: OriginForm::parse(path),
+            target: straumr_http_core::h2::conn::RequestTarget::origin(
+                Scheme::Http,
+                Authority::parse("localhost").ok_or("no authority")?,
+                OriginForm::parse(path).ok_or("bad path")?,
+            ),
             fields: &[],
             marks: RequestMarks::default(),
         };

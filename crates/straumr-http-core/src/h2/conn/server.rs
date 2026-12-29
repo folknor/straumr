@@ -124,22 +124,20 @@ impl<'a> ReceivedRequest<'a> {
         regular: &'b mut Vec<HeaderField<'a>>,
     ) -> Result<RequestParts<'b>, SendError> {
         let view = self.projection().view();
-        let (scheme, path) = match self.form {
-            RequestForm::ExtendedConnect { .. } => {
-                return Err(SendError::Field(Malformed::Protocol));
-            }
-            RequestForm::Connect { .. } => (Scheme::Https, None),
-            RequestForm::Ordinary { scheme, .. } => (
-                scheme,
-                Some(
-                    crate::OriginForm::parse(view.target())
-                        .ok_or(SendError::Field(Malformed::Path))?,
-                ),
-            ),
-        };
         let authority = view
             .authority()
             .ok_or(SendError::Field(Malformed::Authority))?;
+        let target = match self.form {
+            RequestForm::ExtendedConnect { .. } => {
+                return Err(SendError::Field(Malformed::Protocol));
+            }
+            RequestForm::Connect { .. } => RequestTarget::connect(authority)?,
+            RequestForm::Ordinary { scheme, .. } => RequestTarget::origin(
+                scheme,
+                authority,
+                crate::OriginForm::parse(view.target()).ok_or(SendError::Field(Malformed::Path))?,
+            ),
+        };
         regular.clear();
         regular.extend(
             self.fields
@@ -148,9 +146,7 @@ impl<'a> ReceivedRequest<'a> {
         );
         Ok(RequestParts {
             method: view.method(),
-            authority,
-            scheme,
-            path,
+            target,
             fields: regular,
             marks: RequestMarks::received(self.fields),
         })

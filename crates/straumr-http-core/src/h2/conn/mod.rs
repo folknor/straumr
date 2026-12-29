@@ -83,7 +83,7 @@ mod bdp;
 mod budget;
 mod client;
 mod server;
-pub use client::{RequestMarks, RequestParts};
+pub use client::{RequestMarks, RequestParts, RequestTarget};
 use sealed::Step;
 pub use server::{OversizedHead, Protocol, ReceivedRequest, RequestForm, ResponsePlan};
 mod error;

@@ -258,9 +258,11 @@ fn pair(server: Config) -> (ClientConn, ServerConn) {
 fn get(path: &str) -> RequestParts<'_> {
     RequestParts {
         method: crate::Method::GET,
-        scheme: Scheme::Https,
-        authority: crate::Authority::parse("example.com").unwrap(),
-        path: crate::OriginForm::parse(path),
+        target: crate::h2::conn::RequestTarget::origin(
+            Scheme::Https,
+            crate::Authority::parse("example.com").unwrap(),
+            crate::OriginForm::parse(path).unwrap(),
+        ),
         fields: &[],
         marks: RequestMarks::default(),
     }
@@ -344,9 +346,11 @@ fn test_request_body_informational_and_trailers() {
     let (mut c, mut s) = pair(Config::new());
     let head = RequestParts {
         method: crate::Method::POST,
-        scheme: Scheme::Https,
-        authority: crate::Authority::parse("example.com").unwrap(),
-        path: crate::OriginForm::parse("/upload"),
+        target: crate::h2::conn::RequestTarget::origin(
+            Scheme::Https,
+            crate::Authority::parse("example.com").unwrap(),
+            crate::OriginForm::parse("/upload").unwrap(),
+        ),
         fields: &[HeaderField::new(b"Content-Length", b"5")],
         marks: RequestMarks::default(),
     };
@@ -588,8 +592,10 @@ fn test_request_head_checks() {
     // CONNECT carries no :scheme or :path.
     let connect = RequestParts {
         method: crate::Method::CONNECT,
-        path: None,
-        authority: crate::Authority::parse("example.com:443").unwrap(),
+        target: crate::h2::conn::RequestTarget::connect(
+            crate::Authority::parse("example.com:443").unwrap(),
+        )
+        .unwrap(),
         ..get("/")
     };
     assert!(c.send_request(&connect, false).is_ok());
@@ -852,8 +858,8 @@ fn client_with_stream(method: &str) -> ClientConn {
     let mut request = get("/");
     request.method = method.parse().unwrap();
     if request.method == crate::Method::CONNECT {
-        request.authority = crate::Authority::parse("example.com:443").unwrap();
-        request.path = None;
+        request.target =
+            RequestTarget::connect(crate::Authority::parse("example.com:443").unwrap()).unwrap();
     }
     c.send_request(&request, true).unwrap();
     c

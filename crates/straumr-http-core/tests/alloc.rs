@@ -538,9 +538,11 @@ fn test_sending_an_http_2_head_allocates_nothing() {
     let mut client = ClientConn::new(Config::default());
     let request = RequestParts {
         method: Method::GET,
-        scheme: Scheme::Http,
-        authority: Authority::parse("example.com").unwrap(),
-        path: OriginForm::parse("/"),
+        target: straumr_http_core::h2::conn::RequestTarget::origin(
+            Scheme::Http,
+            Authority::parse("example.com").unwrap(),
+            OriginForm::parse("/").unwrap(),
+        ),
         fields: &[],
         marks: RequestMarks::default(),
     };

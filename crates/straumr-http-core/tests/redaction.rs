@@ -201,14 +201,16 @@ fn http2_connections_and_events_show_no_text() {
         ];
         let request = RequestParts {
             method: Method::POST,
-            scheme: Scheme::Https,
-            authority: straumr_http_core::Authority::parse(mark).unwrap(),
-            path: OriginForm::parse(&path),
+            target: straumr_http_core::h2::conn::RequestTarget::origin(
+                Scheme::Https,
+                straumr_http_core::Authority::parse(mark).unwrap(),
+                OriginForm::parse(&path).unwrap(),
+            ),
             fields: &fields,
             marks: RequestMarks::default(),
         };
         shown.extend(both(&request));
-        shown.extend(both(&request.path));
+        shown.extend(both(&request.target));
         // The client may send requests once it has seen the settings.
         client.feed(server.output());
         server.consume_output(server.output().len());

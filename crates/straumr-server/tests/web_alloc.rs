@@ -264,9 +264,11 @@ mod drive {
             };
             let get = RequestParts {
                 method: Method::GET,
-                scheme: Scheme::Http,
-                authority: Authority::parse("a").unwrap(),
-                path: OriginForm::parse("/"),
+                target: straumr_http_core::h2::conn::RequestTarget::origin(
+                    Scheme::Http,
+                    Authority::parse("a").unwrap(),
+                    OriginForm::parse("/").unwrap(),
+                ),
                 fields: &[],
                 marks: RequestMarks::default(),
             };
@@ -316,9 +318,11 @@ mod drive {
         fn get(client: &mut ClientConn) -> Vec<u8> {
             let get = RequestParts {
                 method: Method::GET,
-                scheme: Scheme::Http,
-                authority: Authority::parse("a").unwrap(),
-                path: OriginForm::parse("/"),
+                target: straumr_http_core::h2::conn::RequestTarget::origin(
+                    Scheme::Http,
+                    Authority::parse("a").unwrap(),
+                    OriginForm::parse("/").unwrap(),
+                ),
                 fields: &[],
                 marks: RequestMarks::default(),
             };

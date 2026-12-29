@@ -647,9 +647,11 @@ async fn no_http2_request_is_taken_once_the_stop_is_there() {
         let mut ask = || {
             let parts = RequestParts {
                 method: Method::GET,
-                scheme: Scheme::Http,
-                authority: Authority::parse("a").unwrap(),
-                path: OriginForm::parse("/"),
+                target: straumr_http_core::h2::conn::RequestTarget::origin(
+                    Scheme::Http,
+                    Authority::parse("a").unwrap(),
+                    OriginForm::parse("/").unwrap(),
+                ),
                 fields: &[],
                 marks: RequestMarks::default(),
             };
