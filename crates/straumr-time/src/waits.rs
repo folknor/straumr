@@ -1,4 +1,4 @@
-use crate::{Clock, Deadline, same_time};
+use crate::{Clock, Cutoff, Deadline};
 use std::{
     cell::RefCell,
     fmt,
@@ -128,35 +128,26 @@ pub enum Way {
     Write,
 }
 
-/// How long the calls of an [`Operation`] may wait, for a driver that has timers of its
-/// own.
-#[derive(Clone)]
-pub struct Bound {
-    /// The end, on `clock`. With [`Deadline::NEVER`] no call is ended, and only `alone`
-    /// means something.
-    pub end: Deadline,
-    /// The clock of the driver. If the transport goes by the [same time](same_time), `end`
-    /// is the end of its wait too. Otherwise what is left is worked out when the transport is
-    /// about to wait, and then counted on the transport's own clock, which has to go on as fast. That
-    /// may end late by as long as the thread is held up in between.
-    pub clock: Arc<dyn Clock>,
-    /// Whether a write may try once more when it has waited until `end`. Without it none
-    /// is begun once the transport has seen that `end` has passed, also if something else
-    /// ended the wait: see [`Until::bar`].
-    pub last_look: bool,
-    /// Whether the timeouts that are set on the transport are left out. A bound around this
-    /// one still holds, and so does a deadline that the call itself was given.
-    pub alone: bool,
+/// Whether a write may start at the bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WritePolicy {
+    FinalAttempt,
+    HardStop,
+}
+/// Ignore suppresses only the transport setting, including with an infinite cutoff.
+/// Other bounds and explicit call deadlines still apply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransportTimeout {
+    Keep,
+    Ignore,
 }
 
-impl fmt::Debug for Bound {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Bound")
-            .field("end", &self.end)
-            .field("last_look", &self.last_look)
-            .field("alone", &self.alone)
-            .finish_non_exhaustive()
-    }
+/// How long the calls of an [`Operation`] may wait.
+#[derive(Clone, Debug)]
+pub struct Bound {
+    pub cutoff: Cutoff,
+    pub write: WritePolicy,
+    pub transport: TransportTimeout,
 }
 
 /// When a call ends without any bound.
@@ -214,10 +205,9 @@ struct Active {
 /// let mut socket = TimedSocket::new(TcpStream::connect(listener.local_addr()?)?)?;
 /// let mut read = Operation::default();
 /// let bound = Bound {
-///     end: Deadline::after(Instant::now(), Duration::from_millis(10)),
-///     clock: Arc::new(SystemClock),
-///     last_look: true,
-///     alone: false,
+///     cutoff: straumr_time::Cutoff::after(Arc::new(SystemClock),Duration::from_millis(10)),
+///     write: straumr_time::WritePolicy::FinalAttempt,
+///     transport: straumr_time::TransportTimeout::Keep,
 /// };
 /// let error = read.within_io(Some(bound), || socket.read(&mut [0])).unwrap_err();
 /// assert!(read.resume(&error));
@@ -375,7 +365,7 @@ impl Until {
     /// A write, a flush or the end of the output begins nothing once it has seen that this
     /// has passed, on the clock of the transport. Until then it may try once more when it has
     /// waited until [`end`](Self::end). It is the first end of the bounds without a
-    /// [`last_look`](Bound::last_look), and never before `end`. It can matter although
+    /// [`WritePolicy::FinalAttempt`], and never before `end`. It can matter although
     /// something else ended the wait, if the thread was held up behind that.
     ///
     /// A read looks once more in any case. So does a call that may not wait now, see
@@ -538,23 +528,15 @@ impl TransportWaits {
             let Ok(Some((bound, mark))) = active else {
                 continue;
             };
-            if bound.alone {
+            if bound.transport == TransportTimeout::Ignore {
                 until.end = Deadline::NEVER;
             }
             // One without an end leaves no mark, since nothing can have ended by it.
-            let Some(at) = bound.end.instant() else {
+            if bound.cutoff.end() == Deadline::NEVER {
                 continue;
-            };
-            let end = if same_time(&bound.clock, clock) {
-                bound.end
-            } else {
-                // In this order, so that the wait does not end before the bound does. Nobody
-                // knows how the two clocks stand to each other at one moment, so a pause of the
-                // thread between the readings makes it end later.
-                let left = at.saturating_duration_since(crate::now(bound.clock.as_ref()));
-                Deadline::after_finite(crate::now(clock.as_ref()), left)
-            };
-            if !bound.last_look {
+            }
+            let end = bound.cutoff.project(clock).end();
+            if bound.write == WritePolicy::HardStop {
                 until.bar = until.bar.min(end);
             }
             if first.as_ref().is_none_or(|(first, _)| end < *first) {
@@ -905,8 +887,7 @@ fn expired_bound() -> Option<Mark> {
             })
             .ok()??;
         if let Some(bound) = bound
-            && bound.end != Deadline::NEVER
-            && bound.end.passed(crate::now(bound.clock.as_ref()))
+            && bound.cutoff.expired()
         {
             return Some(Mark {
                 call: mark,

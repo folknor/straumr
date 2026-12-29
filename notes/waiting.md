@@ -27,18 +27,6 @@ place is said in the hygiene accounts.
 
 # Clocks, deadlines and sleeps
 
-## WAIT-001 - Any deadline can be paired with any clock
-
-*Hygiene hunt, `time`; paths relative to `crates/straumr-time/src/`.*
-
-The rustdoc on `Cutoff` says the sole exception to constructing from a timeout is `Alarm::set`. Public `Cutoff::until` pairs any bare deadline with any clock. `Bound` has independently writable fields as well. Even the exact Arc check in HTTP `send_within` cannot tell that a timestamp came from another epoch once it has been paired with the expected Arc. This is distinct from `same_time`, which deliberately accepts two system-time clocks for transport waits.
-
-Have driver APIs carry a cutoff, derive new ends from a clock-bound handle, and confine raw pairing to named adapters for timestamp-fed engines. Check the adapters with offset clocks and add a lint restricting raw construction. With public arbitrary `Instant` inputs, provenance cannot be proved by a runtime identity test. Correct the rustdoc even if that escape remains.
-
-*Design hunt, `time`; paths relative to `crates/straumr-time/src/`.*
-
-`Cutoff` already binds a deadline to a clock. `Bound` reopens that pair as two independently writable fields beside `last_look` and `alone`. Use a Cutoff and two independent policies, e.g. `WritePolicy::{FinalAttempt,HardStop}` and `TransportTimeout::{Keep,Ignore}`. All four combinations have meaning. A never-ending bound can still suppress configured timeouts. Move the same-clock shortcut and ordered source-then-target sampling from `until_by` to a Cutoff projection method. Preserve `after_finite` for a measured full span. The projection assumes comparable rates and can finish late between samples. `straumr-ws/src/blocking.rs::too_early` even handles a faster transport clock. A converted instant cannot guarantee simultaneous expiry on independently moving clocks.
-
 ## WAIT-002 - A time on a clock and a time of the system have one type
 
 *Design hunt, `time`; paths relative to `crates/straumr-time/src/`.*

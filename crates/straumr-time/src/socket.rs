@@ -650,10 +650,12 @@ mod tests {
         let mut took = |given: bool| {
             let start = Instant::now();
             let bound = crate::Bound {
-                end: Deadline::after(start, MS * 30),
-                clock: Arc::clone(SystemClock::shared()),
-                last_look: true,
-                alone: true,
+                cutoff: crate::Cutoff::from_engine(
+                    Arc::clone(SystemClock::shared()),
+                    Deadline::after(start, MS * 30),
+                ),
+                write: crate::WritePolicy::FinalAttempt,
+                transport: crate::TransportTimeout::Ignore,
             };
             let mut read = crate::Operation::default();
             let error = read

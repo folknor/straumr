@@ -89,9 +89,9 @@ pub trait WallClock: Send + Sync {
     fn unix(&self) -> Option<Duration>;
 }
 
-/// A deadline and the clock it is judged by. It is made from a timeout and not
-/// from an instant, whose clock nobody could know. The one exception is
-/// [`Alarm::set`], for a driver that does know.
+/// A deadline and the clock it is judged by. Derive it from a timeout.
+/// Timestamp-fed drivers alone should use [`Cutoff::from_engine`] or
+/// [`Alarm::set`], which cannot verify the origin of an instant.
 ///
 /// ```
 /// use std::{sync::Arc, time::{Duration, Instant}};
@@ -152,8 +152,27 @@ impl Cutoff {
     /// An end that was found before, on this clock. Unlike the time that was left of it, it
     /// does not move with a second reading.
     #[must_use]
-    pub fn until(clock: Arc<dyn Clock>, end: Deadline) -> Self {
+    pub fn from_engine(clock: Arc<dyn Clock>, end: Deadline) -> Self {
         Self { end, clock }
+    }
+
+    #[must_use]
+    /// Project a wait onto a transport clock. The source is sampled first, so
+    /// a pause between readings can extend the wait. Independent clocks must
+    /// advance at comparable rates. Only a shared time base preserves the instant.
+    pub fn project(&self, clock: &Arc<dyn Clock>) -> Self {
+        let end = if let Some(at) = self.end.instant()
+            && !same_time(&self.clock, clock)
+        {
+            let left = at.saturating_duration_since(now(self.clock.as_ref()));
+            Deadline::after_finite(now(clock.as_ref()), left)
+        } else {
+            self.end
+        };
+        Self {
+            clock: clock.clone(),
+            end,
+        }
     }
 
     #[must_use]

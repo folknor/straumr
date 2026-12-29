@@ -346,20 +346,26 @@ impl Timed {
 fn bound(left: Duration) -> Bound {
     let begun = Instant::now();
     Bound {
-        end: Deadline::at(begun + left),
-        clock: asked(move || begun),
-        last_look: true,
-        alone: false,
+        cutoff: crate::Cutoff::from_engine(asked(move || begun), Deadline::at(begun + left)),
+        write: crate::WritePolicy::FinalAttempt,
+        transport: crate::TransportTimeout::Keep,
     }
 }
 
 const HARD: bool = false;
 fn bounded(end: Instant, clock: &Arc<dyn Clock>, last_look: bool, alone: bool) -> Bound {
     Bound {
-        end: Deadline::at(end),
-        clock: Arc::clone(clock),
-        last_look,
-        alone,
+        cutoff: crate::Cutoff::from_engine(Arc::clone(clock), Deadline::at(end)),
+        write: if last_look {
+            crate::WritePolicy::FinalAttempt
+        } else {
+            crate::WritePolicy::HardStop
+        },
+        transport: if alone {
+            crate::TransportTimeout::Ignore
+        } else {
+            crate::TransportTimeout::Keep
+        },
     }
 }
 
@@ -476,7 +482,7 @@ fn a_deadline_that_a_call_was_given_holds_in_every_bound() {
     let clock = asked(move || start);
     let at = |n: u32| start + PACE * n;
     let never = || Bound {
-        end: Deadline::NEVER,
+        cutoff: crate::Cutoff::after(clock.clone(), Duration::MAX),
         ..bounded(start, &clock, true, true)
     };
     let set = |end: u32| waits.until(Way::Write, Deadline::at(at(end)), &clock);
@@ -491,7 +497,10 @@ fn a_deadline_that_a_call_was_given_holds_in_every_bound() {
         let until = Operation::default()
             .within(Some(bound()), || set(10))
             .unwrap();
-        assert_eq!([until.end(), until.bar()], [bound().end, Deadline::NEVER]);
+        assert_eq!(
+            [until.end(), until.bar()],
+            [bound().cutoff.end(), Deadline::NEVER]
+        );
     }
 
     // Of a call that goes on the first one holds, or a later one that is shorter.
@@ -569,7 +578,7 @@ fn a_bound_can_leave_the_own_timeout_out() {
     let begun = timed.now.get();
     let mut read = Operation::default();
     let mut alone = bound(PACE);
-    alone.alone = true;
+    alone.transport = TransportTimeout::Ignore;
     let error = read.within(Some(alone), || timed.read()).unwrap();
     assert!(read.resume(&error));
     assert!(timed.now.get() > begun);
@@ -579,7 +588,7 @@ fn a_bound_can_leave_the_own_timeout_out() {
     let error = outer
         .within(Some(bound(Duration::ZERO)), || {
             let mut alone = bound(PACE);
-            alone.alone = true;
+            alone.transport = TransportTimeout::Ignore;
             let error = read.within(Some(alone), || timed.read()).unwrap();
             assert!(!read.resume(&error));
             error
@@ -596,16 +605,24 @@ fn a_bound_without_an_end_has_no_mark() {
     let (waits, start) = (TransportWaits::default(), Instant::now());
     let own = Deadline::at(start + PACE * 5);
     let finite = |length: u32| Bound {
-        end: Deadline::at(start + PACE * length),
-        clock: asked(move || start),
-        last_look: true,
-        alone: false,
+        cutoff: crate::Cutoff::from_engine(
+            asked(move || start),
+            Deadline::at(start + PACE * length),
+        ),
+        write: crate::WritePolicy::FinalAttempt,
+        transport: crate::TransportTimeout::Keep,
     };
     let never = |alone| Bound {
-        end: Deadline::NEVER,
-        clock: asked(|| panic!("there is nothing to ask it for")),
-        last_look: false,
-        alone,
+        cutoff: crate::Cutoff::from_engine(
+            asked(|| panic!("there is nothing to ask it for")),
+            Deadline::NEVER,
+        ),
+        write: crate::WritePolicy::HardStop,
+        transport: if alone {
+            crate::TransportTimeout::Ignore
+        } else {
+            crate::TransportTimeout::Keep
+        },
     };
     let until = || waits.until(Way::Read, own, &asked(move || start));
     let (mut outer, mut inner) = (Operation::default(), Operation::default());

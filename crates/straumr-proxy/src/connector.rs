@@ -910,7 +910,7 @@ mod tests {
         }
         let start = Instant::now();
         let clock = Arc::new(Tick(start, Default::default()));
-        let outer = Cutoff::until(
+        let outer = Cutoff::from_engine(
             clock,
             straumr_time::Deadline::after(start, Duration::from_millis(1500)),
         );

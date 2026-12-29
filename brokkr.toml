@@ -1030,6 +1030,15 @@ allow_marker_above = 1
 message = "use contain, discard, run_both or to_each of straumr_base::panics, or say with // panic: on the line above what becomes of the panic"
 
 [[textlint]]
+name = "cutoff-engine"
+pattern = '\bCutoff\s*::\s*from_engine\b'
+paths = ["crates/*/src/**/*.rs"]
+exclude = ["crates/straumr-time/src/clock.rs", "crates/straumr-http/src/session/http1.rs", "crates/straumr-ws/src/blocking.rs", "crates/straumr-ws/src/blocking/handshake.rs"]
+region = "code"
+test_code = "skip"
+message = "derive a Cutoff from the caller's cutoff or a timeout, pairing raw deadlines only at timestamp-fed engines"
+
+[[textlint]]
 name = "isolated-repoll"
 pattern = '\.\s*wake_by_ref\s*\(\s*\)'
 except = ['self\.wake_by_ref\(\)']

@@ -772,10 +772,9 @@ fn a_bound_that_bars_writes_bars_no_read() {
     use io::{ErrorKind, Read, Write};
     let clock = Driver::Blocking.clock();
     let passed = straumr_time::Bound {
-        end: Deadline::at(clock.now()),
-        clock,
-        last_look: false,
-        alone: false,
+        cutoff: straumr_time::Cutoff::after(clock, Duration::ZERO),
+        write: straumr_time::WritePolicy::HardStop,
+        transport: straumr_time::TransportTimeout::Keep,
     };
     // budget: fixed: one byte of a test
     let mut stream = stream(futures_lite::io::Cursor::new(vec![42]));

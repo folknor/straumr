@@ -158,10 +158,12 @@ fn a_panic_in_a_read_without_room_leaves_no_wait_suspended() {
 /// It is over in ten seconds.
 fn bound(pipe: &Pipe) -> Bound {
     Bound {
-        end: Deadline::after(pipe.clock.time(), Duration::from_secs(10)),
-        clock: pipe.clock.handle(),
-        last_look: true,
-        alone: false,
+        cutoff: straumr_time::Cutoff::from_engine(
+            pipe.clock.handle(),
+            Deadline::after(pipe.clock.time(), Duration::from_secs(10)),
+        ),
+        write: straumr_time::WritePolicy::FinalAttempt,
+        transport: straumr_time::TransportTimeout::Keep,
     }
 }
 

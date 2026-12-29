@@ -67,10 +67,16 @@ impl<'a, S> By<'a, S> {
         loop {
             before(self.end)?;
             let bound = Bound {
-                end: self.end,
-                clock: Arc::clone(SystemClock::shared()),
-                last_look: false,
-                alone: matches!(self.mode, Mode::Override(_)),
+                cutoff: straumr_time::Cutoff::from_engine(
+                    Arc::clone(SystemClock::shared()),
+                    self.end,
+                ),
+                write: straumr_time::WritePolicy::HardStop,
+                transport: if matches!(self.mode, Mode::Override(_)) {
+                    straumr_time::TransportTimeout::Ignore
+                } else {
+                    straumr_time::TransportTimeout::Keep
+                },
             };
             let operation = match way {
                 Way::Read => &mut self.read,

@@ -270,7 +270,7 @@ impl Engine for H1Engine {
             return Poll::Ready(());
         };
         let (_, request) = through.next.get_or_insert_with(|| {
-            let deadline = Cutoff::until(Arc::clone(clock), next.connect_end);
+            let deadline = Cutoff::from_engine(Arc::clone(clock), next.connect_end);
             (next.number, through.proxy.request(&next.host, &deadline))
         });
         request.poll_ready(cx)

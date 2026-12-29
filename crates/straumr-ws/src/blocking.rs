@@ -407,7 +407,7 @@ impl<S: Read + Write> WebSocket<S> {
                 Err(Request::Shutdown) => {
                     let bound = self.bound(&mut calls, turn, now, false);
                     let bound = bound.map(|bound| Bound {
-                        last_look: true,
+                        write: straumr_time::WritePolicy::FinalAttempt,
                         ..bound
                     });
                     let result = calls
@@ -460,10 +460,16 @@ impl<S: Read + Write> WebSocket<S> {
             at = at.max(now.saturating_add(PACE));
         }
         Some(Bound {
-            end: self.start.deadline(at),
-            clock: Arc::clone(&self.clock),
-            last_look: !close,
-            alone: false,
+            cutoff: straumr_time::Cutoff::from_engine(
+                Arc::clone(&self.clock),
+                self.start.deadline(at),
+            ),
+            write: if !close {
+                straumr_time::WritePolicy::FinalAttempt
+            } else {
+                straumr_time::WritePolicy::HardStop
+            },
+            transport: straumr_time::TransportTimeout::Keep,
         })
     }
 
