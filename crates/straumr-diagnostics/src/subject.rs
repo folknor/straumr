@@ -382,7 +382,8 @@ impl ProxyRouteFailure {
             | Self::Timeout
             | Self::Authentication
             | Self::HttpRefusal(_)
-            | Self::SocksRefusal { .. }
+            | Self::Socks4Refusal(_)
+            | Self::Socks5Refusal(_)
             | Self::Closed
             | Self::Protocol
             | Self::Invalid
@@ -419,7 +420,12 @@ mod tests {
     fn a_failed_connection_leads_to_the_judgement_behind_it() {
         let cause = CertificateRejection::Expired;
         let judgement = Some(7);
-        let failure = TlsFailure::Certificate { judgement, cause };
+        let failure = TlsFailure::Certificate {
+            judgement,
+            cause,
+            index: None,
+            ocsp_index: None,
+        };
         let retired = |end| Event::HttpConnectionRetired {
             connection: client(3),
             protocol: HttpRetiredProtocol::Http2 { last_goaway: None },
@@ -442,7 +448,7 @@ mod tests {
             judgement: 7,
             role: TlsRole::Client,
             cause,
-            alert: 45,
+            alert: crate::TlsAlertCode(45),
             index: None,
             ocsp_index: None,
         };
@@ -539,6 +545,8 @@ mod tests {
         check(
             TlsFailure::Certificate {
                 judgement: Some(4),
+                index: None,
+                ocsp_index: None,
                 cause: CertificateRejection::Expired,
             },
             Level::Debug,
@@ -552,6 +560,7 @@ mod tests {
         assert_eq!(request(0).subject(), None);
         assert_eq!(request(2).subject(), Some(EventSubject::Connection(2)));
         let late = |owner| Event::ProcessOutlivesKill {
+            refused: None,
             owner,
             pid: 1,
             count: 1,
@@ -565,9 +574,9 @@ mod tests {
     #[test]
     fn every_established_tls_gives_its_handshake() {
         let handshake = TlsHandshake {
-            version: 0x0303,
-            cipher_suite: 0xc02f,
-            group: 0x0017,
+            version: crate::TlsVersionCode(0x0303),
+            cipher_suite: crate::TlsSuiteCode(0xc02f),
+            group: crate::TlsGroupCode(0x0017),
             retried: false,
         };
         let server = |id| Event::ServerTlsEstablished {

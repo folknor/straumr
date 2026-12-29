@@ -403,16 +403,18 @@ pub(crate) fn reaper() -> crate::Result<Reaper> {
 pub(crate) fn stop(reaper: Reaper, child: Child, session: u64) -> Option<StopFailure> {
     let pid = child.id();
     let stopped = reaper.stop(child, None, ProcessOwner::SftpSession(session));
-    if stopped.killed {
+    if stopped.attempted() {
         straumr_diagnostics::report!(straumr_diagnostics::Event::SftpProcessStopRequested {
             session,
             pid
         });
     }
-    stopped.failure.map(|(operation, error)| StopFailure {
-        operation,
-        source: error.into(),
-    })
+    stopped
+        .first_failure()
+        .map(|(operation, error)| StopFailure {
+            operation,
+            source: error.into(),
+        })
 }
 
 pub(crate) fn pipe_stdio(command: &mut std::process::Command) {

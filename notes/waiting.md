@@ -220,24 +220,6 @@ Bundle state and signal in a waitable object with a mutation API that releases t
 
 # Threads and processes
 
-## WAIT-046 - What an error of a wait means depends on when it comes
-
-*Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
-
-**The wait error policy depends on when the error arrives.** `look` retries Interrupted immediately without limit on the stopping thread. `look_at_all` backs it off. A non-CHILD error after kill queues another look, but the same error on the worker ends all tracking and releases the permit. Those cases are pinned by separate Script tests. Define a transition table for interrupted, gone, retryable and terminal outcomes, with a bounded synchronous effort and deferred retries. Test the same sequence on both sides of transfer. Preserve the special Unix CHILD handling and document the consequence of assuming exclusive child ownership. An external reaper can take the exit status and defeat PID ownership between the check and kill. No local lint can ensure host-wide cooperation.
-
-## WAIT-047 - The result of stopping a process says that it was killed when that was only tried
-
-*Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
-
-**A request and a successful kill share a name.** `Stopped.killed` is true even on refusal and `mark` is set from before the kill call. SFTP correctly says `SftpProcessStopRequested`. A later `ProcessOutlivesKill` cannot say if the request failed, especially if the first failure was lost. Rename the flag to describe the attempt and carry the outcome into the delayed event. Test refused kill followed by a still-running process. Keep the first error for the caller but retain a structured summary of the other operations when reporting is disabled.
-
-*Design hunt, `shared`; paths are below `crates/`, with the prefix `straumr-` left out.*
-
-In diagnostics/src/process.rs Desk::stop sets Stopped.killed even when kill returned an error. It means an attempt. A false value means either an observed exit or a failed wait that established loss of ownership. A true value hides whether the child is now reaped, gone or queued. The first failure tuple cannot recover this, particularly when a failed initial probe precedes a failed kill. sftp/src/process.rs stop correctly uses the flag for SftpProcessStopRequested. proxy/src/system/process.rs gives the reaper a slot to hold.
-
-Return AlreadyExited, OwnershipLost(error) or Attempted { before, kill, disposition }, with the latter distinguishing Reaped, Gone and HandedOff including any probe error. Derive the first failure and the ordered failure events from these fields. Preserve the handoff before calling observers. Give the asynchronous side a separate terminal outcome for a wait that failed and was abandoned. ProcessStopFailed { op: Reap, kind } currently looks the same for an initial error followed by success and a final error after which nobody waits again.
-
 ## WAIT-048 - Threads are named by any text
 
 *Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
@@ -250,21 +232,9 @@ Return AlreadyExited, OwnershipLost(error) or Attempted { before, kill, disposit
 
 NamedThread accepts any static string, checks its length only in debug, and drops its optional ID from ThreadStartFailed. Use a closed ThreadRole with a const-checked short spelling, unique within the family, and a typed instance when relevant. http/src/session/home.rs already supplies the connection number. Carry the role in a start error with its io::Error so the caller and event can use the same identity. Keep reporting deferred for starts under the process locks.
 
-## WAIT-049 - Supervision of processes, reporting and events are one crate
+## WAIT-049 - Packaging the process and thread services
 
-*Design hunt, `shared`; paths are below `crates/`, with the prefix `straumr-` left out.*
-
-**Separate supervision from delivery.** Move NamedThread and the process service into a runtime support crate above diagnostics. Only process users should need the Unix errno dependency. Split process.rs into child observation and disposition, timed waiting, and reporter mailbox. Keep one reaper shared by SFTP and proxy. The synchronous look loops on Interrupted, the background turn reschedules it, and an ordinary wait error after a kill queues the child while an ordinary error on a background probe ends observation. These are phase-specific policies. Represent a probe once as Running, Exited, Interrupted, Gone or Failed and match it exhaustively in each phase. Keep is_gone as the sole platform rule. Reaper is already a useful proof of startup. Kept = Box<dyn Send> gives no indication that its destructor runs on the shared reaper. Prefer a concrete capacity lease with a bounded release operation. Contained handles a panic but cannot make a blocking destructor return.
-
-*Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
-
-**Default-feature process behavior has no local suite.** D/process.rs gates the entire test module on observer, including polling, timing and startup tests. With neither feature, `look_at_all` still builds late and error events before `post` discards them. Split lifecycle tests from delivery tests and use a disabled sink that avoids collection. Require both feature combinations to run the lifecycle cases. The disabled macro payload test alone cannot cover this eager work.
-
-*Design hunt, `shared`; paths are below `crates/`, with the prefix `straumr-` left out.*
-
-**Split feature-independent tests from adapter tests.** diagnostics/src/process.rs gates its entire test module on observer, including fake process scheduling and ownership behaviour that runs without reporting. Exercise the state machine against returned outcomes and event batches in the default build. Reserve observer tests for callback ordering, lock release and slow observers. Keep the process-wide logger in its own integration binary. Add tests of real producer-to-projection paths for search identity, inherited WebSocket IDs and nested failures. The current hand-built subject examples remain useful for the public API. Compile-time completeness should do the work of ensuring every new case has a classification.
-
-Desk::post checks the compile-time REPORTING flag after look_at_all has collected late processes and constructed events. A build with no observer still expresses that work. Separate scheduling from optional event collection so it can skip the late list and count when unused. I did not measure generated code or runtime cost.
+Lifecycle tests now run without observer support and the disabled sink avoids collecting events. The remaining decision is whether to publish another crate for thread and process supervision or keep one diagnostics package with an optional process feature. The family currently publishes diagnostics as the owner of both.
 
 ## WAIT-051 - Every limit with a queue has a thread and a clock of its own
 

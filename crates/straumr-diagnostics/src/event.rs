@@ -171,6 +171,8 @@ events! {
     /// [`ProcessStopFailed`](Self::ProcessStopFailed) do. At most 256 reports wait for it, including failures to start the reporter. One
     /// more, and the oldest is left out.
     ProcessOutlivesKill {
+        /// The kill was refused with this error, if any.
+        refused: Option<std::io::ErrorKind>,
         owner: ProcessOwner,
         /// The number that the system gave the process.
         pid: u32,
@@ -649,7 +651,7 @@ events! {
         role: TlsRole,
         cause: CertificateRejection,
         /// The alert that tells the peer.
-        alert: u8,
+        alert: TlsAlertCode,
         /// The certificate that the failed check was about, in the chain as the peer sent it, if
         /// it was one of those. It need not be the one to replace: a signature can fail for the
         /// issuer that was tried.

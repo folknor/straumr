@@ -82,6 +82,7 @@ fn each_event_level_can_enable_diagnostics() {
         (
             log::Level::Warn,
             Event::ProcessOutlivesKill {
+                refused: None,
                 owner: ProcessOwner::ProxyHelper,
                 pid: 7,
                 count: 1,
