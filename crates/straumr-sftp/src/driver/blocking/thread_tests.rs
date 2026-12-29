@@ -132,7 +132,7 @@ fn the_interrupt_is_called_however_few_threads_there_are_left() {
                 .collect();
             assert_eq!(ended, [(id, straumr_diagnostics::SftpEnd::Local)]);
             assert!(
-                matches!(&result, Err(Error::WorkerSpawn { name, .. }) if *name == refused),
+                matches!(&result, Err(Error::WorkerSpawn { role, .. }) if role.name() == refused),
                 "{result:?}"
             );
             ends.called.recv().unwrap();
@@ -173,7 +173,7 @@ fn nothing_is_used_if_the_interrupt_has_no_thread() {
             SessionOptions::default(),
         );
         assert!(
-            matches!(&result, Err(Error::WorkerSpawn { name, .. }) if *name == INTERRUPT_THREAD),
+            matches!(&result, Err(Error::WorkerSpawn { role, .. }) if role.name() == INTERRUPT_THREAD),
             "{result:?}"
         );
         assert!(called.recv().is_err(), "dropped and not called");

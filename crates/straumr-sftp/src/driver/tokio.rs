@@ -17,6 +17,7 @@ mod child;
 mod stderr;
 
 use crate::locks::KnownLock;
+use crate::{PipeStage, Stream};
 use std::future::Future;
 use std::io;
 use std::path::Path;
@@ -603,7 +604,7 @@ impl Sftp {
             let permit = STARTS
                 .acquire()
                 .await
-                .map_err(|e| crate::process::pipes_error(io::Error::other(e)))?;
+                .map_err(|e| PipeStage::Launch.error(io::Error::other(e)))?;
             ::tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let Prepared {
@@ -620,7 +621,7 @@ impl Sftp {
                     // Tokio's Windows process stderr uses a blocking thread. Own
                     // the parent pipe directly so the reader can be cancelled.
                     let (reader, writer) = crate::windows_pipe::ProcessStderr::pair()
-                        .map_err(crate::process::pipes_error)?;
+                        .map_err(|e| PipeStage::Create(Stream::Stderr).error(e))?;
                     command.stderr(writer);
                     Some(stderr::Polled::new(reader))
                 } else {
@@ -638,7 +639,7 @@ impl Sftp {
                 Ok((child, stdio, collects, login, stderr))
             })
             .await
-            .map_err(|e| crate::process::pipes_error(io::Error::other(e)))?
+            .map_err(|e| PipeStage::Launch.error(io::Error::other(e)))?
         };
         let mut start = std::pin::pin!(start);
         let (child, stdio, collects, login, stderr) = std::future::poll_fn(|cx| {
@@ -655,23 +656,26 @@ impl Sftp {
         let () = stderr;
         #[cfg(test)]
         child::faults::started();
-        let (Some(stdin), Some(stdout)) = (stdio.stdin, stdio.stdout) else {
-            return Err(crate::process::pipes_error(io::Error::other(
-                "the pipes are missing",
-            )));
-        };
-        let stdin = ChildStdin::from_std(stdin).map_err(crate::process::pipes_error)?;
-        let stdout = ChildStdout::from_std(stdout).map_err(crate::process::pipes_error)?;
+        let stdin = stdio.stdin.ok_or_else(|| {
+            PipeStage::Missing(Stream::Stdin).error(io::Error::other("pipe missing"))
+        })?;
+        let stdout = stdio.stdout.ok_or_else(|| {
+            PipeStage::Missing(Stream::Stdout).error(io::Error::other("pipe missing"))
+        })?;
+
+        let stdin =
+            ChildStdin::from_std(stdin).map_err(|e| PipeStage::Register(Stream::Stdin).error(e))?;
+        let stdout = ChildStdout::from_std(stdout)
+            .map_err(|e| PipeStage::Register(Stream::Stdout).error(e))?;
         #[cfg(not(windows))]
         let stderr = stdio
             .stderr
             .map(::tokio::process::ChildStderr::from_std)
             .transpose()
-            .map_err(crate::process::pipes_error)?;
+            .map_err(|e| PipeStage::Register(Stream::Stderr).error(e))?;
         if collects != stderr.is_some() {
-            return Err(crate::process::pipes_error(io::Error::other(
-                "the stderr pipe is missing",
-            )));
+            return Err(PipeStage::Missing(Stream::Stderr)
+                .error(io::Error::other("the stderr pipe is missing")));
         }
         let state = ProcessFailure::new(
             session.get(),

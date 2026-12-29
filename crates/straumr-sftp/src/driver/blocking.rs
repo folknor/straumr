@@ -18,6 +18,7 @@
 //! Linux it then waits for the end of the process and tells the caller. Where that cannot be
 //! had, or while the writer is stuck, the caller asks again and again.
 
+use crate::{PipeStage, Stream};
 use std::fs::File;
 use std::future::Future;
 use std::io::{self, Read, Write};
@@ -776,7 +777,7 @@ fn worker<T: Send + 'static>(
 fn give<T>(worker: &SyncSender<T>, given: T) -> Result<()> {
     worker.send(given).map_err(|lost| {
         straumr_base::panics::discard(lost.0);
-        crate::process::pipes_error(io::Error::new(
+        PipeStage::Handoff.error(io::Error::new(
             io::ErrorKind::BrokenPipe,
             "SFTP worker exited before handoff",
         ))
@@ -784,6 +785,7 @@ fn give<T>(worker: &SyncSender<T>, given: T) -> Result<()> {
 }
 
 fn spawn(role: ThreadRole, body: impl FnOnce() + Send + 'static) -> Result<()> {
+    #[cfg(test)]
     let name = role.name();
     #[cfg(test)]
     let refused = faults::refuses(name);
@@ -805,7 +807,7 @@ fn spawn(role: ThreadRole, body: impl FnOnce() + Send + 'static) -> Result<()> {
         })
     };
     started.map(drop).map_err(|error| Error::WorkerSpawn {
-        name,
+        role,
         source: error.into(),
     })
 }
@@ -964,29 +966,32 @@ impl Sftp {
         // Release the rendered environment and redirected handles before login.
         // A caller's captures can panic on drop, so the child is already guarded.
         drop(command);
-        let (Some(stdin), Some(stdout)) = (stdin, stdout) else {
-            return Err(crate::process::pipes_error(io::Error::other(
-                "the pipes are missing",
-            )));
-        };
+        let stdin = stdin.ok_or_else(|| {
+            PipeStage::Missing(Stream::Stdin).error(io::Error::other("pipe missing"))
+        })?;
+        let stdout = stdout.ok_or_else(|| {
+            PipeStage::Missing(Stream::Stdout).error(io::Error::other("pipe missing"))
+        })?;
+
         if collects != stderr.is_some() {
-            return Err(crate::process::pipes_error(io::Error::other(
-                "the stderr pipe is missing",
-            )));
+            return Err(PipeStage::Missing(Stream::Stderr)
+                .error(io::Error::other("the stderr pipe is missing")));
         }
         #[cfg(unix)]
         let (stdin, stdout, stderr, wake) = {
             // Made after the spawn and close-on-exec, so no child holds it.
-            let (wake, writer) = io::pipe().map_err(crate::process::pipes_error)?;
+            let (wake, writer) = io::pipe().map_err(|e| PipeStage::Wake.error(e))?;
             pipes.wake = Some(writer);
             let wake = Arc::new(wake);
             (
-                ChildPipe::new(stdin, &wake).map_err(crate::process::pipes_error)?,
-                ChildPipe::new(stdout, &wake).map_err(crate::process::pipes_error)?,
+                ChildPipe::new(stdin, &wake)
+                    .map_err(|e| PipeStage::Nonblocking(Stream::Stdin).error(e))?,
+                ChildPipe::new(stdout, &wake)
+                    .map_err(|e| PipeStage::Nonblocking(Stream::Stdout).error(e))?,
                 stderr
                     .map(|stderr| ChildPipe::new(stderr, &wake))
                     .transpose()
-                    .map_err(crate::process::pipes_error)?,
+                    .map_err(|e| PipeStage::Nonblocking(Stream::Stderr).error(e))?,
                 wake,
             )
         };

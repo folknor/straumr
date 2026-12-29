@@ -39,9 +39,12 @@ fn a_message_is_one_line_and_does_not_repeat_its_source() {
             default_program: false,
             source: cause(),
         },
-        Error::Pipes { source: cause() },
+        Error::Pipes {
+            stage: crate::PipeStage::Wake,
+            source: cause(),
+        },
         Error::WorkerSpawn {
-            name: "x",
+            role: straumr_diagnostics::ThreadRole::Read,
             source: cause(),
         },
         Error::Local {
@@ -135,4 +138,38 @@ fn no_kind_asks_for_a_retry_of_what_cannot_work_or_may_have_happened() {
         };
         assert_eq!(io::Error::from(error).kind(), kind);
     }
+}
+
+#[test]
+fn setup_and_cleanup_retain_separate_causes() {
+    for stream in [crate::Stream::Stdout, crate::Stream::Stderr] {
+        let stage = crate::PipeStage::Nonblocking(stream);
+        assert!(
+            matches!(stage.error(io::ErrorKind::Other.into()),Error::Pipes{stage:s,..} if s==stage)
+        );
+    }
+    let f = Failure {
+        io: Some(PipeFailure::untold(
+            PipeOp::ReadOutput,
+            io::ErrorKind::BrokenPipe.into(),
+        )),
+        cleanup: Some(StopFailure {
+            operation: StopOp::Kill,
+            source: io::Error::from(io::ErrorKind::PermissionDenied).into(),
+        }),
+        ..Failure::default()
+    };
+    assert_eq!(
+        f.secondary_cause().unwrap().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        Error::Closed(f)
+            .source()
+            .unwrap()
+            .downcast_ref::<io::Error>()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::BrokenPipe
+    );
 }

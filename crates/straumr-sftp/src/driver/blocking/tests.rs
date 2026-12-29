@@ -18,7 +18,7 @@ fn reaped_without_another_thread() {
             SessionOptions::default(),
         );
         assert!(
-            matches!(&result, Err(Error::WorkerSpawn { name: refused, .. }) if *refused == name),
+            matches!(&result, Err(Error::WorkerSpawn { role, .. }) if role.name() == name),
             "{result:?}"
         );
     }

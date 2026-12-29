@@ -40,7 +40,7 @@ enum Observation {
 }
 
 #[derive(Default)]
-enum Stream {
+enum CaptureState {
     Redirected,
     #[default]
     Reading,
@@ -74,7 +74,7 @@ pub(crate) struct ProcessFailure {
     tail: Tail,
     /// Reads what an `ssh` that was started here says, on its way to `tail`.
     login: Option<Login>,
-    stream: Stream,
+    stream: CaptureState,
     phase: Phase,
     /// Whom to wake when the stream or the process ends.
     #[cfg(feature = "tokio")]
@@ -239,9 +239,9 @@ impl ProcessFailure {
             #[cfg(all(test, unix, feature = "tokio"))]
             collected: collection::NEXT.take(),
             stream: if collects_stderr {
-                Stream::Reading
+                CaptureState::Reading
             } else {
-                Stream::Redirected
+                CaptureState::Redirected
             },
             login,
             ..Self::default()
@@ -258,16 +258,16 @@ impl ProcessFailure {
     }
 
     fn record_read(&mut self, buf: &[u8], result: Result<usize, PipeFailure>) -> bool {
-        if self.phase != Phase::Running || !matches!(self.stream, Stream::Reading) {
+        if self.phase != Phase::Running || !matches!(self.stream, CaptureState::Reading) {
             return true;
         }
         match result {
-            Ok(0) => self.stream = Stream::Eof,
+            Ok(0) => self.stream = CaptureState::Eof,
             Ok(n) => {
                 self.push(&buf[..n]);
                 return false;
             }
-            Err(error) => self.stream = Stream::Failed(error),
+            Err(error) => self.stream = CaptureState::Failed(error),
         }
         true
     }
@@ -294,7 +294,7 @@ impl ProcessFailure {
     }
 
     pub(crate) fn is_complete(&self) -> bool {
-        self.has_ended() && !matches!(self.stream, Stream::Reading)
+        self.has_ended() && !matches!(self.stream, CaptureState::Reading)
     }
 
     /// What is known now, and nothing that comes later counts.
@@ -316,10 +316,10 @@ impl ProcessFailure {
             Observation::Failed(error) => (None, Some(error.clone())),
         };
         let (capture, read) = match &self.stream {
-            Stream::Redirected => (Capture::Redirected, None),
-            Stream::Reading => (Capture::Incomplete, None),
-            Stream::Eof => (Capture::Complete, None),
-            Stream::Failed(error) => (Capture::Failed, Some(error.clone())),
+            CaptureState::Redirected => (Capture::Redirected, None),
+            CaptureState::Reading => (Capture::Incomplete, None),
+            CaptureState::Eof => (Capture::Complete, None),
+            CaptureState::Failed(error) => (Capture::Failed, Some(error.clone())),
         };
         Failure {
             session: self.session,
@@ -392,7 +392,7 @@ impl StderrPoll {
 /// started, so that ending a session needs no thread.
 pub(crate) fn reaper() -> crate::Result<Reaper> {
     straumr_diagnostics::process::reaper().map_err(|source| crate::Error::WorkerSpawn {
-        name: straumr_diagnostics::process::REAPER_ROLE,
+        role: straumr_diagnostics::ThreadRole::Reaper,
         source: source.into(),
     })
 }
@@ -437,12 +437,42 @@ pub(crate) fn spawn_error(source: std::io::Error, default_program: bool) -> crat
     }
 }
 
-pub(crate) fn pipes_error(source: std::io::Error) -> crate::Error {
-    crate::Error::Pipes {
-        source: source.into(),
+/// Child stream, named from the child's side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stream {
+    /// Child input.
+    Stdin,
+    /// Child output.
+    Stdout,
+    /// Child diagnostics.
+    Stderr,
+}
+/// The failed step of driver setup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PipeStage {
+    /// Preparing the process on a blocking worker.
+    Launch,
+    /// Giving a worker its pipe.
+    Handoff,
+    /// Creating the cancellation pipe.
+    Wake,
+    /// Creating a child pipe.
+    Create(Stream),
+    /// Expected pipe absent or unexpected pipe present.
+    Missing(Stream),
+    /// Preparing nonblocking operations.
+    Nonblocking(Stream),
+    /// Registering a child stream with the runtime.
+    Register(Stream),
+}
+impl PipeStage {
+    pub(crate) fn error(self, source: std::io::Error) -> crate::Error {
+        crate::Error::Pipes {
+            stage: self,
+            source: source.into(),
+        }
     }
 }
-
 /// The operations on the pipes and those on the process that failed, of what a test was told.
 #[cfg(test)]
 pub(crate) fn failed_ops(

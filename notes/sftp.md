@@ -95,18 +95,3 @@ The blocking reader and writer publish loss during unwind and setup reports a cl
 
 **External stderr is an explicit unbounded output channel.** Both from_command_with_stderr methods let the child write raw bytes directly to a supplied file, without a quota, rotation, write error reporting or a stop guarantee for descendants. A pipe without a reader stalls the child. Keep that choice explicit and caller-owned, offer a bounded collected sink with a separate sink failure event, and test full and closed sinks and surviving writers. The file belongs in the application's log area or a test's Scratch. The library cannot enforce retention on an inherited handle.
 
-## SFT-074 - Failures of the setup say neither the stage nor the pipe
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**Pipe setup and observation lose different context.** `pipes_error` maps wake-pipe creation, nonblocking setup, missing handles and individual Tokio conversions to the same Pipes variant. `Failure::cause` gives the first I/O cause priority over cleanup, so WithCauses cannot explain both even when Display names both operations. The secondary source is available in the field. Add setup stage and stream enums, and a structured secondary-cause accessor or deliberate detailed formatter. Test distinguishable equal-kind errors on two stages and a combined I/O and cleanup failure. Keep the normal error chain single and avoid repeated text.
-
-*Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-`Error::WorkerSpawn` uses arbitrary static names, including the separate reaper literal. Give it a worker role and derive the existing thread names, including the stderr name used by instrumentation. `Error::Pipes` conflates missing handles, wake-pipe creation, nonblocking setup and Tokio stream registration. Both drivers manufacture Other errors with prose for missing pipes. Unix `ChildPipe::call` also turns terminal readiness followed by WouldBlock into prose. `transport::checked_read/checked_write` describe impossible counts only in strings. Give setup errors a stage and stream, and contract failures a typed cause with offered and returned counts. Keep OS errors as sources. The current tests for over-reported counts and a failed Tokio registration can assert the precise reason.
-
-## SFT-080 - Errors are far from the facts that they report
-
-*Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-Move `Op` and protocol violations beside protocol operation and reply rules, settings faults beside preparation, and process outcomes beside observation. Keep a single public error surface with explicit projections. `Error::session` and `std::error::Error::source` independently enumerate the same failure-carrying cases and recursive wrappers, both with fallbacks. A shared exhaustive view of the payload would force a new wrapper to declare its cause and session behavior. Give status forwarding and I/O retry semantics separate policies. Do not blindly recurse through every wrapper.

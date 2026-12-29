@@ -308,7 +308,13 @@ mod tests {
             result.is_ready()
         });
         assert!(
-            matches!(result, Poll::Ready(Err(Error::Pipes { .. }))),
+            matches!(
+                result,
+                Poll::Ready(Err(Error::Pipes {
+                    stage: crate::PipeStage::Register(crate::Stream::Stdin),
+                    ..
+                }))
+            ),
             "{result:?}"
         );
         is_reaped_soon(pid.get().expect("the process has run"));

@@ -40,7 +40,7 @@ impl<T: std::os::fd::AsFd> ChildPipe<T> {
             }
             // It would wake poll again at once: end instead of spinning.
             if broken {
-                return Err(io::Error::other("the pipe failed without saying why"));
+                return Err(io::Error::other(crate::LocalFault::TerminalReadiness));
             }
             let mut fds = [
                 PollFd::new(&self.pipe, wanted),
