@@ -275,7 +275,7 @@ struct Timer {
 struct Core<S> {
     stream: S,
     driver: Driver,
-    admission: split::Admission,
+    refusal: Option<Error>,
     /// The stream says that it is shut down: the peer closed first. TLS can
     /// mean its goodbye by that, and then its flush says so too.
     shut_already: bool,
@@ -785,7 +785,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
                 stream,
                 start: crate::keepalive::Epoch::new(&connection, straumr_time::now(clock.as_ref())),
                 driver: Driver::new(connection, leftover),
-                admission: split::Admission::Vacant,
+                refusal: None,
                 shut_already: false,
                 panicked: None,
 

@@ -25,22 +25,28 @@ struct Parked<S> {
 // reservation until publication, including while a mask source runs.
 // The sender must see any refusal even during a subsequent receive.
 #[derive(Default)]
-pub(super) enum Admission {
+enum Admission {
     #[default]
     Vacant,
     Encoding,
+    Completed(Error),
     Deferred(Box<Deferred>),
 }
 
 // Reuse the reservation to report a failure. In particular, telling the
 // sender that allocation failed must not require a second allocation.
-pub(super) enum Deferred {
+enum Deferred {
     Waiting(Message),
     Failed(Error),
 }
 
 impl Admission {
     fn take_failure(&mut self) -> Option<Error> {
+        if matches!(self, Self::Completed(_))
+            && let Self::Completed(e) = core::mem::take(self)
+        {
+            return Some(e);
+        }
         if let Self::Deferred(item) = self
             && matches!(**item, Deferred::Failed(_))
             && let Self::Deferred(item) = core::mem::take(self)
@@ -62,12 +68,80 @@ impl Admission {
     }
 }
 
+/// Exclusive ownership from removal under Parked through publication.
+/// A concurrent setter can interrupt the owner but cannot retire its core.
+struct Checkout<'a, S> {
+    shared: &'a Shared<S>,
+    owned: Option<Box<Core<S>>>,
+}
+impl<'a, S> Checkout<'a, S> {
+    fn new(shared: &'a Shared<S>, core: Box<Core<S>>) -> Self {
+        Self {
+            shared,
+            owned: Some(core),
+        }
+    }
+    fn core(&mut self) -> &mut Core<S> {
+        self.owned
+            .as_deref_mut()
+            .expect("checked out until publication")
+    }
+    fn publish(&mut self, place: &mut Parked<S>) {
+        let shared = self.shared;
+        let core = self.core();
+        if core.panicked.is_none() {
+            core.apply_change(&shared.wakers);
+        }
+        let core = self.core();
+        place.stats = core.driver.conn.stats();
+        place.state = core.driver.conn.state();
+        place.panicked = core.panicked;
+        if matches!(place.admission, Admission::Encoding) {
+            place.admission = Admission::Vacant;
+        }
+        place.core = self.owned.take();
+    }
+}
+impl<S> Drop for Checkout<'_, S> {
+    fn drop(&mut self) {
+        if self.owned.is_none() {
+            return;
+        }
+        // Last resort for unwinding outside a callback. Stop new reservations
+        // before retiring the timer. No foreign drop or wake runs under Parked.
+        let shared = self.shared;
+        let cause = *shared
+            .parked
+            .lock()
+            .panicked
+            .get_or_insert(crate::DriverAborted::Poll);
+        let timer = self.core().abort(cause);
+        let mut place = shared.parked.lock();
+        let cancelled = if matches!(place.admission,Admission::Deferred(ref item) if matches!(**item, Deferred::Waiting(_)))
+        {
+            Some(core::mem::take(&mut place.admission))
+        } else {
+            None
+        };
+        self.publish(&mut place);
+        let (own, other) = shared.wakers.finish(Side::Recv, true, true);
+        drop(place);
+        discard(cancelled);
+        discard(timer);
+        straumr_time::foreign(|| wake_all(own.into_iter().chain(other)));
+    }
+}
+
 impl<S> Shared<S> {
     pub(super) fn new(ws: WebSocket<S>) -> Self {
         let mut core = ws.core;
         // While split, the sender needs access to a refusal even when the
         // receiver owns the core. Only a completed refusal can cross here.
-        let admission = core::mem::take(&mut core.admission);
+        // budget: fixed: only a completed refusal can cross a split
+        let admission = core
+            .refusal
+            .take()
+            .map_or(Admission::Vacant, Admission::Completed);
         let conn = &core.driver.conn;
         Self {
             clock: Arc::clone(&core.clock),
@@ -96,17 +170,16 @@ impl<S> Shared<S> {
             return;
         }
         parked.panicked = Some(crate::DriverAborted::KeepaliveClock);
-        let Some(mut core) = parked.core.take() else {
+        let Some(core) = parked.core.take() else {
             // The poll owner publishes the abort and wakes both waiters.
             self.wakers.interrupt();
             return;
         };
         drop(parked);
-        let timer = core.abort(crate::DriverAborted::KeepaliveClock);
+        let mut checkout = Checkout::new(self, core);
+        let timer = checkout.core().abort(crate::DriverAborted::KeepaliveClock);
         let mut parked = self.parked.lock();
-        parked.stats = core.driver.conn.stats();
-        parked.state = core.driver.conn.state();
-        parked.core = Some(core);
+        checkout.publish(&mut parked);
         let waiting = self.wakers.signal();
         drop(parked);
         straumr_time::foreign(|| wake_all(waiting.into_iter().flatten()));
@@ -216,7 +289,8 @@ impl<S> RecvHalf<S> {
         let mut parked = shared.parked.into_inner();
         let mut core = parked.core.take().expect("both halves are idle");
         core.wanted = [None; 2];
-        core.admission = parked.admission;
+        core.refusal = parked.admission.take_failure();
+        debug_assert!(matches!(parked.admission, Admission::Vacant));
         Ok(WebSocket {
             core,
             wakers: shared.wakers,
@@ -229,13 +303,47 @@ pub(super) enum Access<'a, S> {
     Split(&'a Shared<S>),
 }
 
+trait Job<S, R>: Sized {
+    const SIDE: Side;
+    fn reservation(&mut self) -> Option<Message> {
+        None
+    }
+    fn run(self, core: &mut Core<S>, turn: &mut Turn<'_, '_>) -> Poll<R>;
+}
+struct Receive<F>(F);
+struct SendTurn<F>(F);
+struct Reserve(Message);
+impl<S, R, F: FnOnce(&mut Core<S>, &mut Turn<'_, '_>) -> Poll<R>> Job<S, R> for Receive<F> {
+    const SIDE: Side = Side::Recv;
+    fn run(self, core: &mut Core<S>, turn: &mut Turn<'_, '_>) -> Poll<R> {
+        (self.0)(core, turn)
+    }
+}
+impl<S, F: FnOnce(&mut Core<S>, &mut Turn<'_, '_>) -> Poll<Result<(), Error>>>
+    Job<S, Result<(), Error>> for SendTurn<F>
+{
+    const SIDE: Side = Side::Send;
+    fn run(self, core: &mut Core<S>, turn: &mut Turn<'_, '_>) -> Poll<Result<(), Error>> {
+        (self.0)(core, turn)
+    }
+}
+impl<S> Job<S, Result<(), Error>> for Reserve {
+    const SIDE: Side = Side::Send;
+    fn reservation(&mut self) -> Option<Message> {
+        Some(core::mem::replace(&mut self.0, Message::Close(None)))
+    }
+    fn run(self, core: &mut Core<S>, turn: &mut Turn<'_, '_>) -> Poll<Result<(), Error>> {
+        Poll::Ready(core.enqueue(&self.0, turn))
+    }
+}
+
 impl<S> Access<'_, S> {
     pub(super) fn receive<R>(
         self,
         cx: &mut Context<'_>,
         run: impl FnOnce(&mut Core<S>, &mut Turn<'_, '_>) -> Poll<R>,
     ) -> Poll<R> {
-        self.poll(Side::Recv, cx, None, |core, turn, _| run(core, turn))
+        self.poll(cx, Receive(run))
             .expect("only a sender can be refused")
     }
 
@@ -244,7 +352,7 @@ impl<S> Access<'_, S> {
         cx: &mut Context<'_>,
         run: impl FnOnce(&mut Core<S>, &mut Turn<'_, '_>) -> Poll<Result<(), Error>>,
     ) -> Poll<Result<(), Error>> {
-        self.poll(Side::Send, cx, None, |core, turn, _| run(core, turn))?
+        self.poll(cx, SendTurn(run))?
     }
 
     pub(super) fn start_send(self, mut item: Message) -> Result<(), Error> {
@@ -264,27 +372,20 @@ impl<S> Access<'_, S> {
             }
         }
         let mut cx = Context::from_waker(Waker::noop());
-        match self.poll(Side::Send, &mut cx, Some(item), |core, turn, item| {
-            Poll::Ready(core.enqueue(&item.expect("start_send has one item"), turn))
-        })? {
+        match self.poll(&mut cx, Reserve(item))? {
             Poll::Ready(result) => result,
             Poll::Pending => Ok(()), // reserved by the receiving turn
         }
     }
 
-    fn poll<R>(
-        self,
-        side: Side,
-        cx: &mut Context<'_>,
-        start: Option<Message>,
-        run: impl FnOnce(&mut Core<S>, &mut Turn<'_, '_>, Option<Message>) -> Poll<R>,
-    ) -> Result<Poll<R>, Error> {
+    fn poll<R, J: Job<S, R>>(self, cx: &mut Context<'_>, mut job: J) -> Result<Poll<R>, Error> {
+        let side = J::SIDE;
         let mine = CallerWaker::new(cx.waker());
-        let mut owned = None;
+        let mut checkout = None;
         let (core, shared, wakers, registration) = match self {
             Self::Whole(ws) => {
                 if side == Side::Send
-                    && let Some(error) = ws.core.admission.take_failure()
+                    && let Some(error) = ws.core.refusal.take()
                 {
                     return Err(error);
                 }
@@ -301,7 +402,7 @@ impl<S> Access<'_, S> {
                 // budget: fixed: at most one reservation and one existing
                 // boxed connection moved into the local Option.
                 let Some(boxed) = parked.core.take() else {
-                    if let Some(message) = start {
+                    if let Some(message) = job.reservation() {
                         if let Err(error) = shared.check_reservation(&parked, &message) {
                             drop(parked);
                             return Err(error);
@@ -317,7 +418,7 @@ impl<S> Access<'_, S> {
                     return Ok(Poll::Pending);
                 };
                 (
-                    &mut **owned.insert(boxed),
+                    checkout.insert(Checkout::new(shared, boxed)).core(),
                     Some(shared),
                     wakers,
                     wakers.begin(side, mine),
@@ -344,7 +445,7 @@ impl<S> Access<'_, S> {
         let mut result = Poll::Pending;
         // panic: goes on once the peer can see the aborted connection.
         let mut caught = catch_unwind(AssertUnwindSafe(|| {
-            result = run(core, &mut turn, start);
+            result = job.run(core, &mut turn);
             if core.wanted == [None, None] && !wakers.interrupted() {
                 core.timer = None;
             }
@@ -358,7 +459,7 @@ impl<S> Access<'_, S> {
             && let Some(mut item) = place.admission.take_waiting()
         {
             drop(parked);
-            let mut admission = Admission::Vacant;
+            let mut failed = false;
             if caught.is_ok()
                 && !wakers.interrupted()
                 && let Deferred::Waiting(message) = &*item
@@ -368,15 +469,19 @@ impl<S> Access<'_, S> {
                     Ok(Ok(())) => turn.again = true,
                     Ok(Err(error)) => {
                         *item = Deferred::Failed(error);
-                        admission = Admission::Deferred(item);
+                        failed = true;
                     }
                     Err(panic) => caught = Err(panic),
                 }
             }
+            let admission = if failed {
+                Admission::Deferred(item)
+            } else {
+                drop(item);
+                Admission::Vacant
+            };
             let mut place = shared.parked.lock();
-            if caught.is_ok() {
-                place.admission = admission;
-            }
+            place.admission = admission;
             turn.tell_other = true;
             parked = Some(place);
         }
@@ -392,24 +497,14 @@ impl<S> Access<'_, S> {
             drop(parked);
             timer = core.abort(cause);
             parked = shared.map(|s| s.parked.lock());
-            if let Some(place) = &mut parked
-                && matches!(place.admission, Admission::Encoding)
-            {
-                place.admission = Admission::Vacant;
-            }
         }
 
-        if let Some(place) = &mut parked {
-            core.apply_change(wakers);
-            place.stats = core.driver.conn.stats();
-            place.state = core.driver.conn.state();
-        }
         // The peer may need to arm a timer this poll used up.
         turn.tell_other |= state != core.driver.conn.state()
             || abandoned != core.driver.output_abandoned()
             || (core.timer.is_none() && core.wanted[side.other().index()].is_some());
-        if let Some(place) = &mut parked {
-            place.core = owned.take();
+        if let (Some(owner), Some(place)) = (&mut checkout, &mut parked) {
+            owner.publish(place);
         }
         let (own, other) = wakers.finish(side, turn.again || result.is_ready(), turn.tell_other);
         drop(parked);

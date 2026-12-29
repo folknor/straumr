@@ -63,14 +63,4 @@ Error::is_timeout is a test of two I/O kinds. It covers a resumable blocking ope
 
 Error::Io and DialError::Io still omit the transport operation (read, write, flush or shutdown). Preserve the original io::Error for TLS inspection, traversal and redaction.
 
-## WSK-053 - Splitting relies on a sequence spread over three types
-
-*Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-**The split handoff relies on a sequence spread over three types.** `Access::poll` takes the core, begins waker registration, runs outside locks, resolves deferred admission, restores the core and calls finish. `Shared::clock_failed` has a separate retirement and publication sequence. Parked and Core both carry panic state, admission moves between them across split and reunite, and Slots tracks polling separately. Ranked locks check ordering but cannot prove that all exits publish, clear Encoding and wake both sides. Use one checkout guard with explicit retirement and publication, moving callbacks and destructor work outside the lock. Exercise the existing panic, reentrant setter, resplit and wake model tests against every transition. I did not find a ranked guard held over await or a blocking transport call.
-
-*Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-**Separate Tokio checkout from the protocol turn.** Access::poll currently checks out the box, registers a waker, consumes a deferred error, runs user code, encodes another task's reservation, handles panic, applies settings, publishes observations, retires timers, releases wakers and delivers diagnostics. Shared::clock_failed repeats part of abort and publication. Core and Parked each hold an Admission, although only a completed refusal should cross reunite and split. Use a checkout object with one publication path for normal return, interruption and unwind. Store only an optional completed refusal on the whole socket. Keep Vacant, Waiting, Encoding and Failed in the shared reservation owner, retaining allocation reuse for a failed encoding. Replace the side plus Option<Message> plus arbitrary closure convention with explicit receive, send and reserve operations. Preserve the Parked then Slots lock order, and run clocks, sleeps, entropy, drops, wakes and reports outside locks. Preserve the distinction between contention, a transport wake during a read, and a keepalive rearm in tokio/wakers.
-
 # Dialing
