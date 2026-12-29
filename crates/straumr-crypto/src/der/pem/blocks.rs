@@ -45,7 +45,7 @@ pub struct PemBlock<'a> {
     /// What the closing one says, if that is something else.
     closed_as: Option<&'a str>,
     /// If it is sound, `body` is Base64.
-    verdict: Result<(), PemError>,
+    verdict: Result<usize, PemError>,
     body: &'a str,
 }
 
@@ -77,6 +77,11 @@ impl<'a> PemBlock<'a> {
     /// Whether the block is sound: its boundaries, and the Base64 between them. What that
     /// encodes is not looked at.
     pub fn validate(&self) -> Result<(), PemError> {
+        self.verdict.map(|_| ())
+    }
+
+    /// Exact size after Base64 decoding, available without allocating.
+    pub fn decoded_len(&self) -> Result<usize, PemError> {
         self.verdict
     }
 
@@ -101,8 +106,7 @@ impl<'a> PemBlock<'a> {
     }
 
     fn guarded(&self) -> Result<Zeroizing<Vec<u8>>, PemError> {
-        self.verdict?;
-        base64_decode_into(self.body)
+        base64_decode_into(self.body, self.verdict?)
     }
 
     /// Why this block will not do for somebody who has no use for its label.
@@ -126,7 +130,7 @@ impl core::fmt::Debug for PemBlock<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("PemBlock")
             .field("known", &self.known())
-            .field("verdict", &self.verdict)
+            .field("verdict", &self.validate())
             .finish_non_exhaustive()
     }
 }
@@ -171,6 +175,9 @@ pub(crate) struct PrivateBlock<'a> {
 }
 
 impl PrivateBlock<'_> {
+    pub(crate) fn decoded_len(&self) -> Result<usize, PemError> {
+        self.block.decoded_len()
+    }
     pub(crate) fn decode_secret(&self) -> Result<SecretBytes, PemError> {
         self.block.decode_secret()
     }

@@ -84,6 +84,8 @@ impl AsRef<str> for PemLabel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PemError {
+    /// Storage for the decoded body could not be reserved.
+    Capacity,
     /// No line of the text begins with a PEM boundary.
     NoBlock,
     /// There is a sound block, and it is of another kind than the one that was asked for.
@@ -108,6 +110,7 @@ pub enum PemError {
 impl core::fmt::Display for PemError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
+            Self::Capacity => "cannot reserve decoded PEM storage",
             Self::NoBlock => "no line begins with a PEM boundary",
             Self::OtherLabel { found: Some(found) } => {
                 return write!(
@@ -160,20 +163,27 @@ pub fn base64_decode_secret(s: &str) -> Result<SecretBytes, Error> {
 }
 
 fn decode(s: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
-    Ok(base64_decode_into(s)?)
+    Ok(base64_decode_into(s, decoded_len(s)?)?)
 }
 
 /// The buffer is as large as the bytes can become, so it never grows. It is
 /// guarded for everybody: what fails here can be a private key all the same.
-fn base64_decode_into(s: &str) -> Result<Zeroizing<Vec<u8>>, PemError> {
-    let mut out = Zeroizing::new(Vec::with_capacity(s.len().div_ceil(4) * 3));
+fn base64_decode_into(s: &str, len: usize) -> Result<Zeroizing<Vec<u8>>, PemError> {
+    let mut out = Zeroizing::new(Vec::new());
+    out.try_reserve_exact(len).map_err(|_| PemError::Capacity)?;
     run_base64(s, |byte| out.push(byte))?;
     Ok(out)
 }
 
 /// Whether the contents of a block can be decoded. Nothing is copied.
-fn check_base64(s: &str) -> Result<(), PemError> {
-    run_base64(s, |_| ()).map_err(|error| {
+fn decoded_len(s: &str) -> Result<usize, PemError> {
+    let mut len = 0;
+    run_base64(s, |_| len += 1)?;
+    Ok(len)
+}
+
+fn check_base64(s: &str) -> Result<usize, PemError> {
+    decoded_len(s).map_err(|error| {
         if has_headers(s) {
             PemError::Headers
         } else {
@@ -400,6 +410,19 @@ mod tests {
                 assert_eq!(pem_decode(&pem_encode(label, der), label), Ok(der.to_vec()));
             }
         }
+    }
+
+    #[test]
+    fn whitespace_is_not_reserved_as_decoded_storage() {
+        let text = alloc::format!(
+            "-----BEGIN PRIVATE KEY-----\n{}AA==\n-----END PRIVATE KEY-----",
+            " ".repeat(65536)
+        );
+        let block = pem_blocks(&text).next().unwrap();
+        assert_eq!(block.decoded_len(), Ok(1));
+        let bytes = block.decode().unwrap();
+        assert_eq!(bytes, [0]);
+        assert!(bytes.capacity() < 64);
     }
 
     #[test]

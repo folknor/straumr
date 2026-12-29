@@ -286,6 +286,8 @@ impl Default for Pbes2Limits {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
+    /// Storage for the payload could not be reserved.
+    Capacity,
     /// The configured reader bounds are impossible.
     InvalidLimits,
     /// The generator could not supply the salt or initialization vector.
@@ -337,6 +339,7 @@ impl core::fmt::Display for Error {
             Error::Der(_) => f.write_str("the encrypted private key cannot be read"),
             Error::Encryption(_) => f.write_str("PBES2 encryption failed"),
             Error::Kdf(_) => f.write_str("PBES2 key derivation failed"),
+            Error::Capacity => f.write_str("cannot reserve PBES2 payload storage"),
             Error::InvalidLimits => f.write_str("invalid PBES2 reader limits"),
             Error::BadEncoding => f.write_str("malformed EncryptedPrivateKeyInfo"),
             Error::UnsupportedAlgorithm => f.write_str("unsupported PBES2 algorithm"),
@@ -375,6 +378,14 @@ where
 /// PEM label for `EncryptedPrivateKeyInfo` (RFC 7468 §11).
 const PEM_LABEL: PemLabel = crate::der::PrivateFormat::Encrypted.label();
 
+fn payload(bytes: &[u8], extra: usize) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let mut buf = Zeroizing::new(Vec::new());
+    buf.try_reserve_exact(bytes.len().checked_add(extra).ok_or(Error::Capacity)?)
+        .map_err(|_| Error::Capacity)?;
+    buf.extend_from_slice(bytes);
+    Ok(buf)
+}
+
 // ---- Public API ---------------------------------------------------------
 
 /// Encrypts `pkcs8_der` with `password`. Generates random salt + IV.
@@ -405,7 +416,7 @@ pub fn encrypt(
             let mut iv = [0u8; Nonce96::LEN];
             rng.try_fill_bytes(&mut iv).map_err(Error::Entropy)?;
             let gcm = Gcm::new(Aes256::new(&key));
-            let mut buf = Zeroizing::new(pkcs8_der.to_vec());
+            let mut buf = payload(pkcs8_der, AeadTag::LEN)?;
             let tag = gcm
                 .try_encrypt(Nonce96(iv), &[], &mut buf)
                 .map_err(Error::Encryption)?;
@@ -416,8 +427,7 @@ pub fn encrypt(
             let mut iv = [0u8; 16];
             rng.try_fill_bytes(&mut iv).map_err(Error::Entropy)?;
             let pad_len = 16 - (pkcs8_der.len() % 16);
-            let mut buf = Zeroizing::new(Vec::with_capacity(pkcs8_der.len() + pad_len));
-            buf.extend_from_slice(pkcs8_der);
+            let mut buf = payload(pkcs8_der, pad_len)?;
             // Between 1 and 16, so this does not fail.
             let Ok(pad) = u8::try_from(pad_len) else {
                 return Err(Error::BadEncoding);
@@ -501,7 +511,7 @@ pub fn decrypt_with_limits(
             }
             let split = ciphertext.len() - AeadTag::LEN;
             let (ct, tag) = ciphertext.split_at(split);
-            let mut buf = Zeroizing::new(ct.to_vec());
+            let mut buf = payload(ct, 0)?;
             let tag = AeadTag(tag.try_into().map_err(|_| Error::Decryption)?);
             let mut key = Zeroizing::new([0u8; KEY_LEN]);
             derive_key(password, salt, &kdf, &mut key)?;
@@ -515,7 +525,7 @@ pub fn decrypt_with_limits(
             if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
                 return Err(Error::Decryption);
             }
-            let mut buf = Zeroizing::new(ciphertext.to_vec());
+            let mut buf = payload(ciphertext, 0)?;
             let mut key = Zeroizing::new([0u8; KEY_LEN]);
             derive_key(password, salt, &kdf, &mut key)?;
             let mut cbc = Cbc::new(Aes256::new(&key), &iv);

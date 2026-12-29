@@ -29,6 +29,11 @@ use crate::zeroize::SecretBytes;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PrivateKeyError {
+    /// Input text or decoded DER exceeds its configured byte budget.
+    TooLarge {
+        /// Maximum bytes for this representation.
+        limit: usize,
+    },
     /// It is not valid DER or not a PKCS#8 structure (see
     /// [`der::pkcs8`](crate::der::pkcs8)), or the text does not have exactly one private key in a
     /// PEM format that is read here.
@@ -83,6 +88,9 @@ impl From<crate::mldsa::Error> for PrivateKeyError {
 impl core::fmt::Display for PrivateKeyError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
+            Self::TooLarge { limit } => {
+                return write!(f, "private key exceeds the {limit}-byte limit");
+            }
             Self::Der(_) => "the private key cannot be read",
             Self::Rsa(_) => "the RSA private key cannot be used",
             Self::Ec(_) => "the elliptic curve private key cannot be used",
@@ -111,7 +119,8 @@ where
             Self::X25519(cause) => Some(cause),
             Self::MlDsa(cause) => Some(cause),
             Self::Decryption(cause) => Some(cause),
-            Self::UnsupportedAlgorithm
+            Self::TooLarge { .. }
+            | Self::UnsupportedAlgorithm
             | Self::PemLabelMismatch
             | Self::Pkcs8FirstTag
             | Self::PasswordRequired => None,
@@ -155,12 +164,34 @@ impl core::fmt::Debug for AnyPrivateKey {
     }
 }
 
+#[derive(Clone, Copy)]
+struct KeyBudget {
+    input: usize,
+    decoded: usize,
+}
+impl Default for KeyBudget {
+    fn default() -> Self {
+        Self {
+            input: 16 * 1024 * 1024,
+            decoded: 8 * 1024 * 1024,
+        }
+    }
+}
+fn check_size(len: usize, limit: usize) -> Result<(), PrivateKeyError> {
+    if len > limit {
+        Err(PrivateKeyError::TooLarge { limit })
+    } else {
+        Ok(())
+    }
+}
+
 /// Options controlling how a private key is read: the limits for an RSA key, the password used to
 /// decrypt a PBES2 `EncryptedPrivateKeyInfo`, and what such an envelope may
 /// ask for. Build with [`PrivateKeyReadOptions::new`] and the chained setters.
 #[derive(Clone, Default)]
 pub struct PrivateKeyReadOptions<'a> {
     password: Option<&'a [u8]>,
+    budget: KeyBudget,
     limits: Pbes2Limits,
     rsa_policy: crate::rsa::RsaPolicy,
 }
@@ -169,6 +200,14 @@ impl<'a> PrivateKeyReadOptions<'a> {
     /// Default options: no password (plaintext keys only).
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Limit input bytes (default 16 MiB) and DER bytes (default 8 MiB).
+    /// DER input must fit both. PEM decoding checks the selected block
+    /// before reserving memory. An encrypted envelope includes its headers.
+    pub fn byte_limits(mut self, input: usize, decoded: usize) -> Self {
+        self.budget = KeyBudget { input, decoded };
+        self
     }
 
     /// Sets the RSA key limits, whatever the format of the key. Other key
@@ -225,6 +264,7 @@ impl AnyPrivateKey {
         der: &[u8],
         opts: PrivateKeyReadOptions,
     ) -> Result<Self, PrivateKeyError> {
+        check_size(der.len(), opts.budget.input.min(opts.budget.decoded))?;
         Self::load(der, is_encrypted_pkcs8(der)?, &opts)
     }
 
@@ -290,8 +330,10 @@ impl AnyPrivateKey {
         reason = "The public parser takes its options by value like the DER entry point"
     )]
     pub fn from_pem(pem: &str, opts: PrivateKeyReadOptions) -> Result<Self, PrivateKeyError> {
+        check_size(pem.len(), opts.budget.input)?;
         let der_error = crate::der::Error::from;
         let block = only_private_key(pem).map_err(der_error)?;
+        check_size(block.decoded_len().map_err(der_error)?, opts.budget.decoded)?;
         let der = || block.decode_secret().map_err(der_error);
         let (der, encrypted) = match block.format {
             crate::der::PrivateFormat::Pkcs8 => (der()?, false),
@@ -413,6 +455,25 @@ mod tests {
                 assert_eq!(result.unwrap_err(), PrivateKeyError::Pkcs8FirstTag);
             }
         }
+    }
+
+    #[test]
+    fn budgets_precede_parsing_and_decryption() {
+        let pem = crate::der::pem_encode(PemLabel::EncryptedPrivateKey, &[1, 2, 3]);
+        let options = || PrivateKeyReadOptions::new().byte_limits(pem.len(), 2);
+        assert_eq!(
+            AnyPrivateKey::from_pem(&pem, options()).unwrap_err(),
+            PrivateKeyError::TooLarge { limit: 2 }
+        );
+        assert_eq!(
+            AnyPrivateKey::from_pkcs8_der(&[1, 2, 3], options()).unwrap_err(),
+            PrivateKeyError::TooLarge { limit: 2 }
+        );
+        let short = options().byte_limits(1, 100);
+        assert_eq!(
+            AnyPrivateKey::from_pem(&pem, short).unwrap_err(),
+            PrivateKeyError::TooLarge { limit: 1 }
+        );
     }
 
     /// Whatever private key it is, and only if there is one.

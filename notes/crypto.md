@@ -302,14 +302,6 @@ In `der/pkcs8/pbes2.rs` the PBKDF2 parameter reader maps two OIDs to `KdfChoice`
 * In `der/pkcs8/pbes2.rs`, `parse_kdf` and `encode_pbkdf2_algid` each map the two HMAC OIDs, `derive_key` maps the variants to digest types, and `encrypt` extracts the same count from both variants. They agree. Put OID, inverse and digest dispatch on one closed PRF inventory. Preserve acceptance of absent or NULL parameters and emission of NULL.
 * `CipherChoice`, `CipherParams`, `encrypt`, `parse_cipher`, both `encode_aes256_*_algid` functions and `decrypt_with_limits` describe the same two suites. GCM's encoded and accepted tag length is independently 16 while the ciphertext split uses `AeadTag::LEN`. Optional PBKDF2 key length is compared with 32 separately from the derived key buffers. CBC's block width appears in padding, the ciphertext check, `ct/pkcs7.rs` and `cipher/cbc.rs`. These agree. Make generation and parsing produce the same parameterized suite, with encoding and opening on that value. Derive widths from the cipher types. Keep the omitted GCM ICV default of 12 distinct from the supported length. The CBC shape check before derivation and later primitive validation serve different purposes.
 
-## ALG-068 - The size of a key file and of what is decoded from it has no budget
-
-*Hygiene hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`.*
-
-`der/pem.rs::base64_decode_into` reserves three bytes per rounded group of four raw input bytes, including whitespace. The spare capacity is eventually wiped too. `pem_blocks` already validates a body without copying it, then the selected block traverses it again to decode. PBES2 bounds the KDF but copies the ciphertext into a vector without an envelope byte limit. Encryption also builds multiple full-sized intermediate vectors. These costs scale with a slice the caller already holds. I found no accumulating background queue here.
-
-Give the key reader explicit input and decoded byte budgets, checked before allocating, including for encrypted envelopes. Carry the decoded length from validation into the selected block. Keep general DER and Base64 helpers usable for callers with different budgets. Use checked length arithmetic and fallible reservation for fallible APIs, including the combined label and body calculation in `document_len`. Test allocation counts for whitespace-heavy bodies and early refusal with a counting entropy source or derivation hook. A build rule can require key entry points to go through the configured reader.
-
 ## ALG-069 - Containers of keys live in the generic DER code
 
 *Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*
