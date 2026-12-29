@@ -118,23 +118,11 @@ place is said in the hygiene accounts.
 
 **Reproducibility.** `../../tests/pki.rs::key` generates fresh P-256 fixtures. `pki_alternate_paths_and_mutations` draws another 1024 bytes from OsRng and reports only the byte index on a failed assertion. Neither the certificate nor the selected bit is reproducible from that report. Use deterministic fixture generation and the shared fixed stream for choices, reporting case and bit. Reserve real entropy for explicit system-source coverage. The direct OsRng arguments in CSR tests with ECDSA currently draw nothing, whereas RSA signing in `crl/tests.rs` really does ask for blinding randomness. Pass test sources explicitly. A test-only lint can catch direct OsRng use, while a failing/counting source is needed to catch indirect calls.
 
-## TST-028 - ML-KEM fixtures are embedded and read more than once
-
-*Hygiene hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-**ML-KEM fixtures.** `mlkem/tests.rs` embeds the 768 OpenSSL ciphertext twice and the 1024 key-generation file both in the vector invocation and in `acvp_seed`. The latter reads two fields across file whitespace while the main test parses rows. Both key-check loops repeat verdict parsing. Define each fixture once, use one typed row reader per format and include file, record number and field in failures. Keep the independent record counts, strict trailing-field checks and external expected outputs. A duplicate-path check and malformed fixture unit cases can enforce this.
-
 ## TST-030 - Generated tables are checked, and their generators print
 
 *Hygiene hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
 
 **Generated tables are live duplicates.** P-256, P-384 and Edwards base tables trade checked-in data for runtime construction. The ignored generators print Rust source deliberately. `gen_table_matches_computed`, `table_and_every_signed_gather` and `base_table_matches_computed` check the data against computations. Keep those independent tests in the gate and restrict stdout exceptions to generator functions. The ignored ML-DSA mutation and exhaustive arithmetic tests also have explicit consumers in `reference/releasing.md`. I found no evidence warranting a dead-code deletion.
-
-## TST-031 - Failed comparisons of keys print all bytes
-
-*Hygiene hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-I found no production environment resolution, wall-clock dependency, filesystem write, direct operator output or growing global collection in these modules. CPU dispatch and system entropy already have owner rules in `brokkr.toml`. The peer tests use test-owned scratch directories. I found no misplaced write requiring relocation. The compact public-key Debug implementations vary in whether they identify a curve, widths or a digest prefix. I found no private-key bytes in those production renderings. Public vector assertions can produce very large byte dumps on failure. For the ML-KEM vector and peer comparisons above, use a test helper that reports the case, field, lengths and first differing offset while comparing every byte. A helper test can bound the message and ensure it excludes the compared buffers.
 
 ## TST-032 - Tests of public keys do not follow the contracts
 

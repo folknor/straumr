@@ -1,6 +1,119 @@
 use super::*;
 use straumr_test_support::{from_hex, from_hex_vec};
 
+#[track_caller]
+fn equal(case: impl core::fmt::Display, field: &str, actual: &[u8], expected: &[u8]) {
+    if actual != expected {
+        let offset = actual
+            .iter()
+            .zip(expected)
+            .position(|(a, b)| a != b)
+            .unwrap_or(actual.len().min(expected.len()));
+        panic!(
+            "{case} {field}: lengths {} and {}, first difference at {offset}",
+            actual.len(),
+            expected.len()
+        );
+    }
+}
+
+#[test]
+fn a_failed_comparison_names_only_the_position() {
+    let panic =
+        std::panic::catch_unwind(|| equal("case", "secret", &[88; 3168], &[89; 3168])).unwrap_err();
+    let text = panic.downcast_ref::<alloc::string::String>().unwrap();
+    assert_eq!(
+        text,
+        "case secret: lengths 3168 and 3168, first difference at 0"
+    );
+}
+
+#[derive(Clone, Copy)]
+struct Fixture(&'static str, &'static str);
+
+macro_rules! fixture {
+    ($path:literal) => {
+        Fixture($path, include_str!($path))
+    };
+}
+
+const KEYGEN_1024: Fixture = fixture!("../../testdata/mlkem1024_keygen.kat");
+
+struct Row {
+    file: &'static str,
+    number: usize,
+    fields: core::str::SplitWhitespace<'static>,
+}
+
+impl core::fmt::Display for Row {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{} record {}", self.file, self.number)
+    }
+}
+
+impl Fixture {
+    fn rows(self, count: usize) -> impl Iterator<Item = Row> {
+        assert_eq!(self.1.lines().count(), count, "{}", self.0);
+        self.1.lines().enumerate().map(move |(i, line)| Row {
+            file: self.0,
+            number: i + 1,
+            fields: line.split_whitespace(),
+        })
+    }
+}
+
+impl Row {
+    fn hex<const N: usize>(&mut self, name: &str) -> [u8; N] {
+        let text = self.fields.next().unwrap_or_default();
+        assert!(
+            text.len() == 2 * N && text.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{self}: invalid {name}"
+        );
+        from_hex(text)
+    }
+
+    fn end(&mut self) {
+        assert!(self.fields.next().is_none(), "{self}: trailing field");
+    }
+
+    fn keygen<const E: usize, const D: usize>(&mut self) -> ([u8; 32], [u8; 32], [u8; E], [u8; D]) {
+        let data = (self.hex("d"), self.hex("z"), self.hex("ek"), self.hex("dk"));
+        self.end();
+        data
+    }
+
+    fn check<const N: usize>(&mut self, field: &str) -> ([u8; N], bool) {
+        let key = self.hex(field);
+        let want = match self.fields.next() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => panic!("{self}: invalid verdict"),
+        };
+        self.end();
+        (key, want)
+    }
+}
+
+#[test]
+fn malformed_vectors_do_not_cross_rows() {
+    for text in ["aa 0 extra", "aa 2", "aa", "ag 1", "a 1"] {
+        assert!(
+            std::panic::catch_unwind(|| Fixture("sample", text)
+                .rows(1)
+                .next()
+                .unwrap()
+                .check::<1>("ek"))
+            .is_err()
+        );
+    }
+}
+
+fn openssl_ciphertext() -> [u8; MlKem768Ciphertext::BYTES] {
+    from_hex_vec(include_str!("../../testdata/mlkem768_openssl_ct.hex"))
+        .try_into()
+        .unwrap_or_else(|_| panic!("wrong OpenSSL ciphertext width"))
+}
+
 // NIST ACVP FIPS 203 known-answer tests for ML-KEM (keyGen, deterministic
 // encapsulation, decapsulation). Vectors are a bounded subset (at most the
 // first 20 records per file) extracted from the NIST ACVP-Server corpus at
@@ -12,54 +125,40 @@ macro_rules! acvp_mlkem_tests {
         // keyGen: d z ek dk
         #[test]
         fn $kg() {
-            let lines = include_str!($kgf).lines();
-            assert_eq!(lines.clone().count(), 20);
-            for line in lines {
-                let mut it = line.split_whitespace();
-                let d: [u8; 32] = from_hex(it.next().unwrap());
-                let z: [u8; 32] = from_hex(it.next().unwrap());
-                let ek_exp = from_hex_vec(it.next().unwrap());
-                let dk_exp = from_hex_vec(it.next().unwrap());
+            for mut row in $kgf.rows(20) {
+                let (d, z, ek_exp, dk_exp) =
+                    row.keygen::<{ <$ek_ty>::BYTES }, { <$dk_ty>::BYTES }>();
                 let (dk, ek) = <$dk_ty>::from_seeds(&d, &z);
-                assert_eq!(ek.to_bytes()[..], ek_exp[..], "ek");
-                assert_eq!(dk.as_bytes()[..], dk_exp[..], "dk");
-                assert!(it.next().is_none());
+                equal(&row, "ek", &ek.to_bytes(), &ek_exp);
+                equal(&row, "dk", dk.as_bytes(), &dk_exp);
             }
         }
 
-        // encap (AFT): ek m c k
         #[test]
         fn $en() {
-            let lines = include_str!($enf).lines();
-            assert_eq!(lines.clone().count(), 20);
-            for line in lines {
-                let mut it = line.split_whitespace();
-                let ek_bytes = from_hex_vec(it.next().unwrap());
-                let m: [u8; 32] = from_hex(it.next().unwrap());
-                let c_exp = from_hex_vec(it.next().unwrap());
-                let k_exp = from_hex_vec(it.next().unwrap());
-                let ek = <$ek_ty>::from_bytes_validated(ek_bytes.try_into().unwrap()).unwrap();
+            for mut row in $enf.rows(20) {
+                let ek = <$ek_ty>::from_bytes_validated(row.hex("ek"))
+                    .unwrap_or_else(|_| panic!("{row}: invalid ek"));
+                let m = row.hex("m");
+                let c = row.hex::<{ <$ct_ty>::BYTES }>("c");
+                let expected = row.hex::<32>("k");
+                row.end();
                 let (ct, k) = ek.encapsulate_deterministic(&m);
-                assert_eq!(ct.to_bytes()[..], c_exp[..], "ciphertext");
-                assert_eq!(k[..], k_exp[..], "shared secret");
-                assert!(it.next().is_none());
+                equal(&row, "ciphertext", &ct.to_bytes(), &c);
+                equal(&row, "shared secret", &k[..], &expected);
             }
         }
 
-        // decap (VAL): dk c k
         #[test]
         fn $de() {
-            let lines = include_str!($def).lines();
-            assert_eq!(lines.clone().count(), 10);
-            for line in lines {
-                let mut it = line.split_whitespace();
-                let dk_bytes = from_hex_vec(it.next().unwrap());
-                let ct_bytes = from_hex_vec(it.next().unwrap());
-                let k_exp = from_hex_vec(it.next().unwrap());
-                let dk = <$dk_ty>::from_bytes_validated(&dk_bytes.try_into().unwrap()).unwrap();
-                let k = dk.decapsulate(&<$ct_ty>::from_bytes(ct_bytes.try_into().unwrap()));
-                assert_eq!(k[..], k_exp[..], "shared secret");
-                assert!(it.next().is_none());
+            for mut row in $def.rows(10) {
+                let dk = <$dk_ty>::from_bytes_validated(&row.hex("dk"))
+                    .unwrap_or_else(|_| panic!("{row}: invalid dk"));
+                let ct = <$ct_ty>::from_bytes(row.hex("c"));
+                let expected = row.hex::<32>("k");
+                row.end();
+                let k = dk.decapsulate(&ct);
+                equal(&row, "shared secret", &k[..], &expected);
             }
         }
     };
@@ -72,9 +171,9 @@ acvp_mlkem_tests!(
     MlKem768DecapsKey,
     MlKem768EncapsKey,
     MlKem768Ciphertext,
-    "../../testdata/mlkem768_keygen.kat",
-    "../../testdata/mlkem768_encap.kat",
-    "../../testdata/mlkem768_decap.kat"
+    fixture!("../../testdata/mlkem768_keygen.kat"),
+    fixture!("../../testdata/mlkem768_encap.kat"),
+    fixture!("../../testdata/mlkem768_decap.kat")
 );
 
 acvp_mlkem_tests!(
@@ -84,9 +183,9 @@ acvp_mlkem_tests!(
     MlKem1024DecapsKey,
     MlKem1024EncapsKey,
     MlKem1024Ciphertext,
-    "../../testdata/mlkem1024_keygen.kat",
-    "../../testdata/mlkem1024_encap.kat",
-    "../../testdata/mlkem1024_decap.kat"
+    KEYGEN_1024,
+    fixture!("../../testdata/mlkem1024_encap.kat"),
+    fixture!("../../testdata/mlkem1024_decap.kat")
 );
 
 // ACVP FIPS 203 `encapsulationKeyCheck` / `decapsulationKeyCheck` vectors
@@ -99,36 +198,22 @@ macro_rules! acvp_mlkem_keycheck_tests {
     ($name:ident, $dk_ty:ty, $ek_ty:ty, $ekf:expr, $dkf:expr) => {
         #[test]
         fn $name() {
-            let mut seen = (0usize, 0usize);
-            for line in include_str!($ekf).lines() {
-                let mut it = line.split_whitespace();
-                let ek: [u8; <$ek_ty>::BYTES] = from_hex(it.next().unwrap());
-                let want = match it.next() {
-                    Some("1") => true,
-                    Some("0") => false,
-                    _ => panic!("bad verdict"),
-                };
-                assert_eq!(<$ek_ty>::from_bytes_validated(ek).is_ok(), want, "ek check");
-                seen.0 += 1;
-                assert!(it.next().is_none());
+            for mut row in $ekf.rows(10) {
+                let (ek, want) = row.check("ek");
+                assert_eq!(
+                    <$ek_ty>::from_bytes_validated(ek).is_ok(),
+                    want,
+                    "{row}: ek"
+                );
             }
-            for line in include_str!($dkf).lines() {
-                let mut it = line.split_whitespace();
-                let dk: [u8; <$dk_ty>::BYTES] = from_hex(it.next().unwrap());
-                let want = match it.next() {
-                    Some("1") => true,
-                    Some("0") => false,
-                    _ => panic!("bad verdict"),
-                };
+            for mut row in $dkf.rows(4) {
+                let (dk, want) = row.check("dk");
                 assert_eq!(
                     <$dk_ty>::from_bytes_validated(&dk).is_ok(),
                     want,
-                    "dk check"
+                    "{row}: dk"
                 );
-                seen.1 += 1;
-                assert!(it.next().is_none());
             }
-            assert_eq!(seen, (10, 4), "every fixture line must run");
         }
     };
 }
@@ -137,16 +222,16 @@ acvp_mlkem_keycheck_tests!(
     acvp_mlkem768_keycheck,
     MlKem768DecapsKey,
     MlKem768EncapsKey,
-    "../../testdata/mlkem768_ekcheck.kat",
-    "../../testdata/mlkem768_dkcheck.kat"
+    fixture!("../../testdata/mlkem768_ekcheck.kat"),
+    fixture!("../../testdata/mlkem768_dkcheck.kat")
 );
 
 acvp_mlkem_keycheck_tests!(
     acvp_mlkem1024_keycheck,
     MlKem1024DecapsKey,
     MlKem1024EncapsKey,
-    "../../testdata/mlkem1024_ekcheck.kat",
-    "../../testdata/mlkem1024_dkcheck.kat"
+    fixture!("../../testdata/mlkem1024_ekcheck.kat"),
+    fixture!("../../testdata/mlkem1024_dkcheck.kat")
 );
 
 /// The implicit-rejection secret `K̄ = J(z ‖ c)` against an independent
@@ -158,10 +243,7 @@ acvp_mlkem_keycheck_tests!(
 #[test]
 fn implicit_rejection_matches_openssl_768() {
     let (dk, _ek) = MlKem768DecapsKey::from_seeds(&[0u8; 32], &[0u8; 32]);
-    let ct: [u8; MlKem768Ciphertext::BYTES] =
-        from_hex_vec(include_str!("../../testdata/mlkem768_openssl_ct.hex"))
-            .try_into()
-            .unwrap();
+    let ct = openssl_ciphertext();
     for (idx, mask, want) in [
         (
             0usize,
@@ -181,10 +263,11 @@ fn implicit_rejection_matches_openssl_768() {
     ] {
         let mut bad = ct;
         bad[idx] ^= mask;
-        assert_eq!(
-            dk.decapsulate(&MlKem768Ciphertext::from_bytes(bad))[..],
-            from_hex::<32>(want),
-            "tampered byte {idx}"
+        equal(
+            idx,
+            "implicit rejection",
+            &dk.decapsulate(&MlKem768Ciphertext::from_bytes(bad))[..],
+            &from_hex::<32>(want),
         );
     }
 }
@@ -216,7 +299,7 @@ fn roundtrip_768() {
     let (dk, ek) = MlKem768DecapsKey::try_generate(&mut rng).unwrap();
     let (ct, ss_a) = ek.try_encapsulate(&mut rng).unwrap();
     let ss_b = dk.decapsulate(&ct);
-    assert_eq!(ss_a[..], ss_b[..]);
+    equal("ML-KEM", "round trip", &ss_a[..], &ss_b[..]);
 }
 
 /// ML-KEM-768 byte-compat with OpenSSL 3.5 (deterministic keygen with
@@ -226,19 +309,26 @@ fn openssl_interop_768_unchanged_after_refactor() {
     let (dk, ek) = MlKem768DecapsKey::from_seeds(&[0u8; 32], &[0u8; 32]);
 
     let e = ek.to_bytes();
-    assert_eq!(e[..16], from_hex::<16>("254a797885c63b1440aa389c65340ef3"));
-    assert_eq!(
-        e[e.len() - 32..],
-        from_hex::<32>("6d3ae406763c50457d1481402aafc7e23f43f9d1d7c0af7060ac1daa9ecb0e67")
+    equal(
+        "OpenSSL",
+        "answer",
+        &e[..16],
+        &from_hex::<16>("254a797885c63b1440aa389c65340ef3"),
+    );
+    equal(
+        "OpenSSL",
+        "answer",
+        &e[e.len() - 32..],
+        &from_hex::<32>("6d3ae406763c50457d1481402aafc7e23f43f9d1d7c0af7060ac1daa9ecb0e67"),
     );
 
-    let ct_bytes = from_hex_vec(include_str!("../../testdata/mlkem768_openssl_ct.hex"));
-    let mut ct = [0u8; MlKem768Ciphertext::BYTES];
-    ct.copy_from_slice(&ct_bytes);
+    let ct = openssl_ciphertext();
     let ss = dk.decapsulate(&MlKem768Ciphertext::from_bytes(ct));
-    assert_eq!(
-        ss[..],
-        from_hex::<32>("2b59302b878ffc5eae9e4f5d4ddc8a73cea97ef10af90d7945b331d288683066")
+    equal(
+        "OpenSSL",
+        "answer",
+        &ss[..],
+        &from_hex::<32>("2b59302b878ffc5eae9e4f5d4ddc8a73cea97ef10af90d7945b331d288683066"),
     );
 }
 
@@ -301,12 +391,22 @@ fn mlkem1024_checked_imports() {
     let mut bytes = *dk.as_bytes();
     bytes[3167] ^= 1; // z affects rejection only.
     let changed = Dk::from_bytes_validated(&bytes).unwrap();
-    assert_eq!(changed.encapsulation_key(), ek);
-    assert_eq!(changed.decapsulate(&ct)[..], shared[..]);
+    equal(
+        "changed key",
+        "ek",
+        &changed.encapsulation_key().to_bytes(),
+        &ek.to_bytes(),
+    );
+    equal(
+        "ML-KEM",
+        "changed key",
+        &changed.decapsulate(&ct)[..],
+        &shared[..],
+    );
     let mut bad = ct.to_bytes();
     bad[0] ^= 1;
     let bad = MlKem1024Ciphertext::from_bytes(bad);
-    assert_ne!(dk.decapsulate(&bad)[..], changed.decapsulate(&bad)[..]);
+    assert!(dk.decapsulate(&bad)[..] != changed.decapsulate(&bad)[..]);
     bytes[3104] ^= 1;
     assert!(Dk::from_bytes_validated(&bytes).is_err());
 
@@ -345,10 +445,16 @@ fn mlkem1024_checked_imports() {
         assert_eq!(private.is_ok(), valid);
         if valid {
             let loaded = private.unwrap().encapsulation_key();
-            assert_eq!(loaded.to_bytes(), ek);
-            assert_eq!(
-                loaded.encapsulate_deterministic(&[7; 32]).0,
-                public.unwrap().encapsulate_deterministic(&[7; 32]).0
+            equal("ML-KEM", "import", &loaded.to_bytes(), &ek);
+            equal(
+                "import",
+                "ciphertext",
+                &loaded.encapsulate_deterministic(&[7; 32]).0.to_bytes(),
+                &public
+                    .unwrap()
+                    .encapsulate_deterministic(&[7; 32])
+                    .0
+                    .to_bytes(),
             );
         }
     }
@@ -380,11 +486,12 @@ fn mlkem1024_rng_errors() {
 }
 
 fn acvp_seed() -> ([u8; 32], [u8; 32]) {
-    let mut fields = include_str!("../../testdata/mlkem1024_keygen.kat").split_whitespace();
-    (
-        from_hex(fields.next().unwrap()),
-        from_hex(fields.next().unwrap()),
-    )
+    let (d, z, _, _) = KEYGEN_1024
+        .rows(20)
+        .next()
+        .unwrap()
+        .keygen::<{ MlKem1024EncapsKey::BYTES }, { MlKem1024DecapsKey::BYTES }>();
+    (d, z)
 }
 
 // OpenSSL 3.6.5 genpkey -algorithm ML-KEM-1024 -pkeyopt hexseed:<d||z>,
@@ -395,15 +502,19 @@ fn mlkem1024_openssl_answers() {
     let (d, z) = acvp_seed();
     let (dk, ek) = MlKem1024DecapsKey::from_seeds(&d, &z);
     let (ct, k) = ek.encapsulate_deterministic(&core::array::from_fn(|i| i as u8));
-    assert_eq!(
-        crate::hash::sha256(&ct.to_bytes()),
-        from_hex("be3db31a45790c2846c04533ba09c6615dcc5fd30f29392af567b67020bda8e0")
+    equal(
+        "OpenSSL",
+        "answer",
+        &crate::hash::sha256(&ct.to_bytes()),
+        &from_hex::<32>("be3db31a45790c2846c04533ba09c6615dcc5fd30f29392af567b67020bda8e0"),
     );
-    assert_eq!(
-        k[..],
-        from_hex::<32>("64ee20b237ac23b0da94d7eb5942e00de8fc6993aece93cf6160507d19e04ae8")
+    equal(
+        "OpenSSL",
+        "answer",
+        &k[..],
+        &from_hex::<32>("64ee20b237ac23b0da94d7eb5942e00de8fc6993aece93cf6160507d19e04ae8"),
     );
-    assert_eq!(dk.decapsulate(&ct)[..], k[..]);
+    equal("ML-KEM", "decapsulation", &dk.decapsulate(&ct)[..], &k[..]);
     for (i, expected) in [
         (
             0,
@@ -428,9 +539,11 @@ fn mlkem1024_openssl_answers() {
     ] {
         let mut bad = ct.to_bytes();
         bad[i] ^= 1;
-        assert_eq!(
-            dk.decapsulate(&MlKem1024Ciphertext::from_bytes(bad))[..],
-            from_hex::<32>(expected)
+        equal(
+            i,
+            "implicit rejection",
+            &dk.decapsulate(&MlKem1024Ciphertext::from_bytes(bad))[..],
+            &from_hex::<32>(expected),
         );
     }
 }
@@ -469,7 +582,12 @@ fn mlkem1024_openssl_both_directions() {
     run(&[
         "pkey", "-in", "key.der", "-pubout", "-outform", "DER", "-out", "peer.der",
     ]);
-    assert_eq!(fs::read(dir.join("peer.der")).unwrap(), public);
+    equal(
+        "ML-KEM",
+        "public DER",
+        &fs::read(dir.join("peer.der")).unwrap(),
+        &public,
+    );
     run(&[
         "pkeyutl",
         "-encap",
@@ -481,14 +599,29 @@ fn mlkem1024_openssl_both_directions() {
         "-secret",
         "ss",
     ]);
-    let ct = MlKem1024Ciphertext::from_bytes(fs::read(dir.join("ct")).unwrap().try_into().unwrap());
-    assert_eq!(dk.decapsulate(&ct)[..], fs::read(dir.join("ss")).unwrap());
+    let ct = MlKem1024Ciphertext::from_bytes(
+        fs::read(dir.join("ct"))
+            .unwrap()
+            .try_into()
+            .unwrap_or_else(|_| panic!("peer ciphertext width")),
+    );
+    equal(
+        "ML-KEM",
+        "peer encapsulation",
+        &dk.decapsulate(&ct)[..],
+        &fs::read(dir.join("ss")).unwrap(),
+    );
     let (ct, k) = ek.encapsulate_deterministic(&[0x42; 32]);
     fs::write(dir.join("ours"), ct.to_bytes()).unwrap();
     run(&[
         "pkeyutl", "-decap", "-inkey", "key.der", "-in", "ours", "-out", "peer-ss",
     ]);
-    assert_eq!(k[..], fs::read(dir.join("peer-ss")).unwrap());
+    equal(
+        "ML-KEM",
+        "peer decapsulation",
+        &k[..],
+        &fs::read(dir.join("peer-ss")).unwrap(),
+    );
 }
 
 #[test]
