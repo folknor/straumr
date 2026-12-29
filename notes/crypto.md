@@ -163,18 +163,6 @@ Move the raw compression optimizations behind a prepared-MAC implementation. Tod
 
 `hash/block.rs::MdBuffer::finalize` owns ordinary padding. `hmac_iterate` checks the output against `LENGTH_START` and supplies a pre-encoded length to `hmac_iterate_with`. `hmac_short` passes a maximum and a length writer to `hmac_short_with`. Both helpers in `hash/hmac.rs` independently position the marker and form the padded block. They agree for the enabled implementations. Let the block module supply a one-block finalization template from a prefix length, tail and compression descriptor. Preserve the reusable prebuilt block in the iteration loop. The tests' independently calculated 55 and 111 byte boundaries are useful oracles.
 
-## ALG-023 - Which SHAKE batches run is decided in ML-KEM and again in the report
-
-*Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`hash/keccak_x4.rs::kernels` returns two optional proofs. `mlkem/indcpa.rs::{gen_matrix,fill_noise}` each schedule groups of eight, then four, then singles. `hash/mod.rs::bench_kernels` separately chooses a widest name. They agree as a preference. The reported name describes availability, not every workload. Six noise streams on an eight-way capable host take four plus two singles. Have a hash-owned batch planner consume the stream count and visit typed batches, with scalar as a real case. Use the same planner for reporting and distinguish widest available from the actual batch mix.
-
-## ALG-024 - The scalar and the batched sponge have two boundaries, and the batched one writes less than its buffer
-
-*Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-Put scalar and batched SHAKE behind the same hash module. `KeccakXn<K,L>` already relates lane count to capability through `Permute<L>`. Carry the SHAKE variant through to the output shape as well. Today `squeeze_blocks` takes `MAX_RATE` buffers and only writes the rate prefix. SHAKE256 leaves 32 bytes outside that prefix. Current noise consumers read only 128 bytes. Return exact rate arrays or views, with short-input validation at construction. Let a shared padding operation own domain and terminal-bit placement for `Keccak::finalize` and `KeccakXn::new`. The latter already reuses the SHAKE domain and rates. Keep scalar arbitrary-length absorption and batched single-block admission distinct. Rename the four-way module when it becomes the batch implementation for both widths.
-
 ## ALG-026 - CPU detection, the choice of kernels and the evidence of tests share one module
 
 *Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
@@ -342,16 +330,6 @@ Split `rsa/private_op.rs` into factor preparation and recombination, blinding st
 
 `mldsa/mod.rs::PrivateKey::prepare` accepts `rho` and `key` as slices and concatenated noise whose split is implicit. `PublicKey::representative`, `sign_mu`, `verify_mu` and sampling exchange 64-byte arrays for unrelated quantities. Name the expansion inputs, message representative and mask seed. Use typed views over existing buffers. A public ML-DSA signature can carry its parameter set and exact encoding length on creation, with a separate parsing step for structural checks. Keep mathematical verification distinct from successful parsing.
 
-## ALG-057 - The scalar and the batched kernels each build their inputs
-
-*Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-The two matrix paths `gen_matrix_batched` and `gen_matrix` also choose the order of the two coordinate bytes independently. `getnoise` and `getnoise_xn` assemble the same seed and nonce separately. They agree. Keep those input constructors in ML-KEM, shared by the scalar and batch consumers. Preserve the public matrix's per-lane rejection loop there.
-
-*Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-**Agree in source.** `mlkem/indcpa.rs::gen_matrix` and `gen_matrix_batched` both convert a flat index to a row and column and independently decide their order from `transposed: bool`. `gen_matrix_entry` absorbs the suffix separately and the batch builds complete messages. `fill_noise` assigns consecutive streams, `getnoise` writes the scalar nonce, and `getnoise_xn` reconstructs the lane nonce from a base. Give a matrix orientation and index one suffix constructor. Give each noise stream an index and a single input writer. The scalar and batched consumers should decide how many inputs they can process. The tests `gen_matrix_matches_scalar_oracle`, `matrix_transpose_consistency` and `noise_matches_scalar` remain valuable independent expectations.
-
 ## ALG-058 - The import errors of ML-KEM and ML-DSA have one answer for several faults
 
 *Hygiene hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
@@ -361,12 +339,6 @@ The two matrix paths `gen_matrix_batched` and `gen_matrix` also choose the order
 *Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
 
 `mlkem/kem.rs::{check_ek,check_dk}` have distinct import checks but one unit error. If import tooling needs to distinguish bad embedded key encoding from a digest mismatch, expose those as local import errors only. Keep `decapsulate` returning the secret alone. The implicit rejection test in `mlkem/tests.rs` belongs to a different contract.
-
-## ALG-059 - Bit packing, containers and key layouts of the lattice schemes are mixed
-
-*Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-`mldsa/encoding.rs` joins polynomial bit packing and ASN.1 containers, while the actual packed key and signature layouts live in `mod.rs` and `sign.rs`. Split into parameter definitions, packed formats, prepared keys, signing and DER containers. In ML-KEM, move matrix and noise stream generation out of `indcpa.rs` behind the same input constructors used by both kernel widths. Leave the PKE equations there. Keep the KEM transform and implicit rejection together in `kem.rs`.
 
 # Private keys and their envelopes
 

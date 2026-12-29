@@ -16,168 +16,13 @@
 )]
 
 use super::Params;
-use super::poly::{self, N, POLYBYTES, Poly};
+#[cfg(test)]
+use super::poly::N;
+use super::poly::{self, POLYBYTES, Poly};
+#[cfg(test)]
+use super::sampling::gen_matrix_entry;
+use super::sampling::{Orientation, fill_noise, gen_matrix, getnoise};
 use crate::Zeroizing;
-#[cfg(target_arch = "x86_64")]
-use crate::hash::keccak_x4::{self, KeccakXn, LANES, LANES8, MAX_RATE, Permute};
-use crate::hash::{ExtendableOutput, Shake128, XofReader, shake256};
-
-/// SHAKE128 rate, the matrix-XOF squeeze block (divisible by 3).
-const XOF_BLOCK: usize = Shake128::BLOCK_LEN;
-
-/// Rejection-samples one matrix entry from `SHAKE128(seed ‖ x ‖ y)`.
-fn gen_matrix_entry(seed: &[u8; 32], x: u8, y: u8, out: &mut Poly) {
-    let mut xof = Shake128::new();
-    xof.update(seed);
-    xof.update(&[x, y]);
-    let mut reader = xof.finalize_xof();
-    let mut ctr = 0;
-    let mut block = [0u8; XOF_BLOCK];
-    while ctr < N {
-        reader.read(&mut block);
-        ctr += poly::rej_uniform(&mut out.c[ctr..], &block);
-    }
-}
-
-/// Fills `L` matrix entries at a time from the `L`-way Keccak kernel, starting
-/// at `done`, and returns the new `done`. Generic over the lane count so one
-/// body serves both the AVX2 (4) and AVX-512 (8) kernels.
-#[cfg(target_arch = "x86_64")]
-fn gen_matrix_batched<P: Permute<L>, const K: usize, const L: usize>(
-    kernel: P,
-    seed: &[u8; 32],
-    transposed: bool,
-    a: &mut [[Poly; K]; K],
-    mut done: usize,
-) -> usize {
-    while done + L <= K * K {
-        let mut msgs = [[0u8; 34]; L];
-        for (l, msg) in msgs.iter_mut().enumerate() {
-            let (i, j) = ((done + l) / K, (done + l) % K);
-            msg[..32].copy_from_slice(seed);
-            let (x, y) = if transposed {
-                (i as u8, j as u8)
-            } else {
-                (j as u8, i as u8)
-            };
-            msg[32] = x;
-            msg[33] = y;
-        }
-        let msgs_ref: [&[u8]; L] = core::array::from_fn(|l| &msgs[l][..]);
-        let mut xof = KeccakXn::shake128(kernel, msgs_ref);
-        let mut blocks = [[0u8; MAX_RATE]; L];
-        let mut ctrs = [0usize; L];
-        while ctrs.iter().any(|&c| c < N) {
-            xof.squeeze_blocks(&mut blocks);
-            for (l, ctr) in ctrs.iter_mut().enumerate() {
-                if *ctr < N {
-                    let (i, j) = ((done + l) / K, (done + l) % K);
-                    *ctr += poly::rej_uniform(&mut a[i][j].c[*ctr..], &blocks[l][..XOF_BLOCK]);
-                }
-            }
-        }
-        done += L;
-    }
-    done
-}
-
-/// Generates the public matrix `Â` (or its transpose) by rejection sampling a
-/// SHAKE128 stream per entry. `Â[i][j]` absorbs `ρ ‖ j ‖ i` (or `ρ ‖ i ‖ j`
-/// when transposed), matching the FIPS 203 / pq-crystals ordering.
-///
-/// On x86_64 the K² independent streams are squeezed through the widest
-/// available Keccak kernel - eight at a time on AVX-512, then four on AVX2,
-/// then a scalar remainder (byte-identical output). The seed and the
-/// rejection-sampling control flow are public (`ρ` is serialized into `ek`).
-fn gen_matrix<const K: usize>(seed: &[u8; 32], transposed: bool) -> [[Poly; K]; K] {
-    let mut a = [[Poly::zero(); K]; K];
-    let mut done = 0;
-
-    #[cfg(target_arch = "x86_64")]
-    {
-        // Widest kernel first, then the narrower one mops up what is left; the
-        // scalar loop below takes the final `K² mod L` entries.
-        let (eight, four) = keccak_x4::kernels();
-        if let Some(kernel) = eight {
-            done = gen_matrix_batched::<_, K, LANES8>(kernel, seed, transposed, &mut a, done);
-        }
-        if let Some(kernel) = four {
-            done = gen_matrix_batched::<_, K, LANES>(kernel, seed, transposed, &mut a, done);
-        }
-    }
-
-    // Scalar path: all entries when no batched kernel is available, or the
-    // remainder after the batched groups.
-    while done < K * K {
-        let (i, j) = (done / K, done % K);
-        let (x, y) = if transposed {
-            (i as u8, j as u8)
-        } else {
-            (j as u8, i as u8)
-        };
-        gen_matrix_entry(seed, x, y, &mut a[i][j]);
-        done += 1;
-    }
-    a
-}
-
-// Both parameter sets use η₁ = η₂ = 2. The required 128 bytes fit in
-// one SHAKE256 rate block (136 bytes).
-fn getnoise(seed: &[u8; 32], nonce: u8) -> Poly {
-    let mut input = Zeroizing::new([0; 33]);
-    input[..32].copy_from_slice(seed);
-    input[32] = nonce;
-    let mut buf = Zeroizing::new([0; 128]);
-    shake256(&input[..], &mut buf[..]);
-    poly::cbd2(&buf)
-}
-
-#[cfg(target_arch = "x86_64")]
-fn getnoise_xn<P: Permute<L>, const L: usize>(
-    kernel: P,
-    seed: &[u8; 32],
-    base: u8,
-    out: &mut [Poly; L],
-) {
-    let mut msgs = Zeroizing::new([[0; 33]; L]);
-    for (l, msg) in msgs.iter_mut().enumerate() {
-        msg[..32].copy_from_slice(seed);
-        msg[32] = base + l as u8;
-    }
-    let refs: [&[u8]; L] = core::array::from_fn(|l| &msgs[l][..]);
-    let mut xof = KeccakXn::shake256(kernel, refs);
-    let mut blocks = Zeroizing::new([[0; MAX_RATE]; L]);
-    xof.squeeze_blocks(&mut blocks);
-    for (p, block) in out.iter_mut().zip(blocks.iter()) {
-        *p = poly::cbd2(block.first_chunk().unwrap());
-    }
-}
-
-/// Both key generation and encryption start with 2K consecutive PRF streams.
-/// Encryption also needs one final scalar stream, with nonce 2K.
-fn fill_noise(seed: &[u8; 32], out: &mut [Poly]) {
-    let mut idx = 0;
-    #[cfg(target_arch = "x86_64")]
-    {
-        let (eight, four) = keccak_x4::kernels();
-        if let Some(kernel) = eight {
-            while let Some(batch) = out[idx..].first_chunk_mut::<LANES8>() {
-                getnoise_xn(kernel, seed, idx as u8, batch);
-                idx += LANES8;
-            }
-        }
-        if let Some(kernel) = four {
-            while let Some(batch) = out[idx..].first_chunk_mut::<LANES>() {
-                getnoise_xn(kernel, seed, idx as u8, batch);
-                idx += LANES;
-            }
-        }
-    }
-    while idx < out.len() {
-        out[idx] = getnoise(seed, idx as u8);
-        idx += 1;
-    }
-}
 
 /// Forward NTT on every component of a module vector.
 fn vec_ntt<const K: usize>(v: &mut [Poly; K]) {
@@ -231,7 +76,7 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
         // ρ is public: it is serialized into `ek` (FIPS 203 Algorithm 13), so
         // the rejection sampling of Â from it may branch on it.
         crate::ct::declassify_mut(&mut rho);
-        let a = gen_matrix::<K>(&rho, false);
+        let a = gen_matrix::<K>(&rho, Orientation::Normal);
         let [s, e] = &mut *se;
         vec_ntt(s);
         vec_ntt(e);
@@ -273,7 +118,7 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
         rho.copy_from_slice(&ek[Self::RHO]);
 
         let mu = Zeroizing::new(poly::from_msg(m));
-        let at = gen_matrix::<K>(&rho, true);
+        let at = gen_matrix::<K>(&rho, Orientation::Transposed);
 
         let mut noise = Zeroizing::new([[Poly::zero(); K]; 2]);
         fill_noise(coins, noise.as_flattened_mut());
@@ -408,8 +253,8 @@ mod tests {
 
     fn check_cancellation<const K: usize>() {
         let rho = [5u8; 32];
-        let a = gen_matrix::<K>(&rho, false);
-        let at = gen_matrix::<K>(&rho, true);
+        let a = gen_matrix::<K>(&rho, Orientation::Normal);
+        let at = gen_matrix::<K>(&rho, Orientation::Transposed);
 
         let mut s = [Poly::zero(); K];
         let mut sp = [Poly::zero(); K];
@@ -462,7 +307,14 @@ mod tests {
     fn gen_matrix_matches_scalar_oracle_rank<const K: usize>() {
         let seed = [0xa7u8; 32];
         for transposed in [false, true] {
-            let a = gen_matrix::<K>(&seed, transposed);
+            let a = gen_matrix::<K>(
+                &seed,
+                if transposed {
+                    Orientation::Transposed
+                } else {
+                    Orientation::Normal
+                },
+            );
             for (i, row) in a.iter().enumerate() {
                 for (j, entry) in row.iter().enumerate() {
                     let (x, y) = if transposed {
@@ -488,8 +340,8 @@ mod tests {
 
     fn matrix_transpose_consistency_rank<const K: usize>() {
         let seed = [3u8; 32];
-        let a = gen_matrix::<K>(&seed, false);
-        let at = gen_matrix::<K>(&seed, true);
+        let a = gen_matrix::<K>(&seed, Orientation::Normal);
+        let at = gen_matrix::<K>(&seed, Orientation::Transposed);
         for i in 0..K {
             for j in 0..K {
                 assert_eq!(a[i][j].c, at[j][i].c, "a[{i}][{j}] != at[{j}][{i}]");
@@ -534,8 +386,8 @@ mod tests {
 
     fn expect_keccak(ran: &crate::cpu::levels::Coverage) {
         #[cfg(target_arch = "x86_64")]
-        ran.expect("haswell", "keccak_x4::avx2::keccak_p_x4")
-            .expect("avx512f-only", "keccak_x4::avx512::keccak_p_x8");
+        ran.expect("haswell", "keccak_batch::avx2::keccak_p_x4")
+            .expect("avx512f-only", "keccak_batch::avx512::keccak_p_x8");
         #[cfg(not(target_arch = "x86_64"))]
         let _ = ran;
     }

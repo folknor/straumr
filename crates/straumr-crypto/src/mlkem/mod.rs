@@ -18,6 +18,7 @@ mod kem;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod memcheck;
 mod poly;
+mod sampling;
 
 use crate::rng::{CryptoRng, RngCore, RngError};
 use crate::{SharedSecret, Zeroizing};

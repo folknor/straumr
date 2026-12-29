@@ -1,11 +1,12 @@
 //! Digest algorithms, SHAKE and HMAC.
 use crate::der::Oid;
 
+pub(crate) mod batches;
 mod block;
 mod hmac;
 pub(crate) mod keccak;
 #[cfg(target_arch = "x86_64")]
-pub(crate) mod keccak_x4;
+pub(crate) mod keccak_batch;
 #[cfg(feature = "legacy-digests")]
 pub mod legacy;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
@@ -46,16 +47,7 @@ pub(crate) fn selected_kernels() -> [(&'static str, &'static str); 5] {
     };
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let sha1 = "scalar";
-    // The multi-lane sponges ML-KEM's matrix and noise sampling use: the
-    // widest first, as `mlkem::indcpa` tries them.
-    #[cfg(target_arch = "x86_64")]
-    let keccak = match keccak_x4::kernels() {
-        (Some(_), _) => "avx512-8way",
-        (None, Some(_)) => "avx2-4way",
-        (None, None) => "scalar",
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let keccak = "scalar";
+    let keccak = batches::widest();
     [
         ("sha1", sha1),
         ("sha256", sha256::selected_kernel()),

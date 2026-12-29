@@ -155,6 +155,13 @@ impl Drop for Keccak {
     }
 }
 
+/// Both callers supply a partial rate block with the message in its prefix.
+pub(super) fn pad_block(block: &mut [u8], used: usize, domain: u8) {
+    block[used..].fill(0);
+    block[used] = domain;
+    block[block.len() - 1] ^= 0x80;
+}
+
 impl Keccak {
     pub(super) fn new(rate: usize) -> Self {
         Keccak {
@@ -207,12 +214,7 @@ impl Keccak {
     /// Applies the `pad10*1` padding with domain byte `pad` and permutes, after
     /// which [`squeeze`](Keccak::squeeze) yields the output stream.
     pub(super) fn finalize(&mut self, pad: u8) {
-        let len = self.buf_len;
-        for b in &mut self.buf[len..self.rate] {
-            *b = 0;
-        }
-        self.buf[len] ^= pad;
-        self.buf[self.rate - 1] ^= 0x80;
+        pad_block(&mut self.buf[..self.rate], self.buf_len, pad);
         self.absorb_buf();
         self.buf_len = 0;
         self.squeeze_offset = 0;

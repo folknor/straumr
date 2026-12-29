@@ -132,8 +132,8 @@ fn kem_keygen<S: Kem>(name: &'static str) {
         check_eq(&S::dk_bytes(&dk), &case.hex("dk"), "decapsulation key")
     });
     #[cfg(target_arch = "x86_64")]
-    ran.expect("haswell", "keccak_x4::avx2::keccak_p_x4")
-        .expect("avx512f-only", "keccak_x4::avx512::keccak_p_x8");
+    ran.expect("haswell", "keccak_batch::avx2::keccak_p_x4")
+        .expect("avx512f-only", "keccak_batch::avx512::keccak_p_x8");
     #[cfg(not(target_arch = "x86_64"))]
     let _ = ran;
 }
