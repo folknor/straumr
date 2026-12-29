@@ -245,7 +245,7 @@ pub(in crate::system) fn verdict(
     if let Some(code) = code.filter(|code| OPERATIONAL.iter().any(|(_, value)| value == code)) {
         return Err(PlatformError::failed(
             PlatformOperation::SecTrustEvaluateWithError,
-            i64::try_from(code).ok(),
+            Some(crate::PlatformCode::MacEvaluation(code)),
         ));
     }
     let raw = code.and_then(|code| i64::try_from(code).ok());

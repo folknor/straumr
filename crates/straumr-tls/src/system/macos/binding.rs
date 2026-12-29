@@ -101,7 +101,10 @@ fn succeeded(operation: PlatformOperation, status: i32) -> Result<(), VerifierEr
     if status == 0 {
         Ok(())
     } else {
-        Err(PlatformError::failed(operation, Some(status.into())))
+        Err(PlatformError::failed(
+            operation,
+            Some(crate::PlatformCode::MacStatus(status)),
+        ))
     }
 }
 

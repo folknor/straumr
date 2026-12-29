@@ -280,7 +280,10 @@ fn system_rejections_read_the_same_everywhere() {
 /// A call that failed says which, and is no refusal.
 #[test]
 fn system_failures_name_the_operation() {
-    let error = crate::PlatformError::failed(super::PlatformOperation::CertOpenStore, Some(5));
+    let error = crate::PlatformError::failed(
+        super::PlatformOperation::CertOpenStore,
+        Some(crate::PlatformCode::Windows(5)),
+    );
     let VerifierError::Unavailable(cause) = &error else {
         panic!("{error:?}");
     };
@@ -288,7 +291,10 @@ fn system_failures_name_the_operation() {
     let cause = cause.downcast_ref::<crate::PlatformError>().unwrap();
     assert_eq!(
         (cause.operation(), cause.code()),
-        (super::PlatformOperation::CertOpenStore, Some(5))
+        (
+            super::PlatformOperation::CertOpenStore,
+            Some(crate::PlatformCode::Windows(5))
+        )
     );
     // Nothing foreign in it, so `Debug` may show it.
     assert!(std::format!("{error:?}").contains("CertOpenStore"));

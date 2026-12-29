@@ -94,6 +94,16 @@ impl core::fmt::Display for PlatformOperation {
     }
 }
 
+/// Native code together with its source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PlatformCode {
+    Windows(u32),
+    MacStatus(i32),
+    MacEvaluation(isize),
+    OtherDomain(isize),
+}
+
 /// The machine's own certificate verification could not be asked: a call to
 /// Windows or macOS failed, or could not be made. It is the cause of a
 /// [`VerifierUnavailable`](crate::tls::VerifierUnavailable) and says nothing
@@ -101,14 +111,14 @@ impl core::fmt::Display for PlatformOperation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlatformError {
     operation: PlatformOperation,
-    code: Option<i64>,
+    code: Option<PlatformCode>,
 }
 
 impl PlatformError {
     #[cfg(any(windows, target_os = "macos", test))]
     pub(super) fn failed(
         operation: PlatformOperation,
-        code: Option<i64>,
+        code: Option<PlatformCode>,
     ) -> crate::tls::VerifierError {
         crate::tls::VerifierError::unavailable(Self { operation, code })
     }
@@ -120,7 +130,7 @@ impl PlatformError {
 
     /// The system's own code: an `OSStatus` of macOS, a `GetLastError` of
     /// Windows. `None` where it gives none.
-    pub fn code(&self) -> Option<i64> {
+    pub fn code(&self) -> Option<PlatformCode> {
         self.code
     }
 }
@@ -139,7 +149,7 @@ impl core::fmt::Display for PlatformError {
             }
             op => write!(f, "could not verify the certificate chain at {op}")?,
         }
-        self.code.map_or(Ok(()), |code| write!(f, " (code {code})"))
+        self.code.map_or(Ok(()), |code| write!(f, " ({code:?})"))
     }
 }
 

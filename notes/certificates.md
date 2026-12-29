@@ -247,23 +247,11 @@ macOS `Owned` represents strings, data, policies, dates, certificates, arrays an
 
 Use a raw platform result and private constructors for a bounded, nonempty set of nonempty simple chains beginning at the peer leaf, or a single supplied path with the matching anchor and no repeats. Preserve the different repeat rules. Expose leaf, anchor and child/issuer iteration directly. Have `supplied_path` consume the checked supplied type. It currently depends on a comment for the preconditions behind indexing in `check_chosen`. Distinguish an extra that matches the leaf from an extra on which the OS actually relied. `Machine::supplied` answers the former before the OS is called. Windows requires an actual root relaxation and macOS checks the last certificate against the anchors actually offered. Those are different facts.
 
-## CERT-092 - The answers of CryptoAPI are untyped numbers
-
-*Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*
-
-Windows `Answer` has an untyped policy code and optional pair of equally typed indices. `Report` adds a status bitmask of the same integer type as the policy code. Use distinct policy status, trust bits, simple-chain index and element index. Decode acceptance separately from a nonzero refusal. Replace the nested result with optional extra in `decide::verdict` by a verdict enum for machine, supplied and refused, inside the existing operational result. Preserve the one-retry-per-fault rule and the exact raw codes.
-
 ## CERT-093 - The exceptions of macOS are read as counts and optional flags
 
 *Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*
 
 `macos::faults` reduces the exception list to counts, optional bytes, an optional boolean and two flags. `only_the_name` knows the entry count implied by keys read elsewhere. Decode recognized entries and account explicitly for unknown or wrongly typed ones in one place. Produce a checked name-only exception tied to the original blob and leaf for the retry. Keep evidence of an untrusted anchor available independently for diagnosis. The existing malformed-shape tests in `macos_decide.rs` should exercise the conversion as well as the verdict.
-
-## CERT-094 - Codes of different origin are one optional number
-
-*Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*
-
-`PlatformError` preserves an operation but flattens Windows last errors, macOS statuses and evaluation codes into `Option<i64>`. Distinguish their origins at capture. Likewise, the wide name and Windows keylog path are both plain UTF-16 vectors passed to APIs expecting termination. Use separate private checked types at the respective boundaries.
 
 ## CERT-096 - The system's verifier and the path validation depend on each other
 

@@ -1,7 +1,7 @@
 use super::*;
 
 fn says(code: u32) -> Answer {
-    Answer { code, place: None }
+    Answer::new(code, -1, -1)
 }
 
 fn unavailable() -> VerifierError {
@@ -11,7 +11,7 @@ fn unavailable() -> VerifierError {
 fn report(policy: u32, status: u32, length: usize, last: &[u8]) -> Report {
     Report {
         policy: says(policy),
-        status,
+        status: decide::TrustBits(status),
         chains: 1,
         length,
         last: last.to_vec(),
@@ -26,7 +26,11 @@ fn verdict(
     again: impl FnMut(Allowed) -> Result<Answer, VerifierError>,
 ) -> Result<Result<Option<u8>, Answer>, VerifierError> {
     let verdict = decide::verdict(report, extras, exempt, again)?;
-    Ok(verdict.map(|extra| extra.map(|extra| extra.der[0])))
+    Ok(match verdict {
+        decide::Verdict::Machine => Ok(None),
+        decide::Verdict::Supplied(extra) => Ok(Some(extra.der[0])),
+        decide::Verdict::Refused(cause) => Err(Answer::Refused(cause)),
+    })
 }
 
 #[test]
@@ -138,7 +142,13 @@ fn system_verdict_forgives_the_name_only_if_exempt() {
             questions.set(questions.get() + 1);
             Ok(says(answer(allowed)))
         });
-        (result.unwrap().map_err(|a| a.code), questions.get())
+        (
+            result.unwrap().map_err(|a| match a {
+                Answer::Refused(cause) => cause.code.get(),
+                Answer::Accepted => panic!("expected refusal"),
+            }),
+            questions.get(),
+        )
     };
     let unknown = trust::UNTRUSTED_ROOT;
     assert_eq!(ask(&[], 0, 9, true), (Ok(None), 0));
@@ -219,7 +229,10 @@ fn system_codes_names_and_sizes() {
         (-1, -1, None),
         (-1, 0, None),
     ] {
-        assert_eq!(Answer::new(1, chain, element).place, place);
+        let Answer::Refused(failure) = Answer::new(1, chain, element) else {
+            panic!("expected refusal")
+        };
+        assert_eq!(failure.place.map(|(c, e)| (c.0, e.0)), place);
     }
     assert!(decide::malformed(0x8009_310B) && decide::malformed(0x8009_3202));
     for code in [0x8009_3100, 0x8009_3102, 0x8009_33fe, 0x8009_33ff] {
@@ -228,8 +241,8 @@ fn system_codes_names_and_sizes() {
     for code in [0x8009_30ff, 0x8009_3400, 0x8009_3101, 0x8009_3106, 14, 5] {
         assert!(!decide::malformed(code));
     }
-    assert_eq!(decide::wide("a.b").unwrap(), [97, 46, 98, 0]);
-    assert_eq!(decide::wide("::1").unwrap().len(), 4);
+    assert_eq!(decide::wide("a.b").unwrap().units(), [97, 46, 98, 0]);
+    assert_eq!(decide::wide("::1").unwrap().units().len(), 4);
     for name in ["", "a.b.", "a\0b"] {
         // Our own name and our own fault.
         assert!(matches!(

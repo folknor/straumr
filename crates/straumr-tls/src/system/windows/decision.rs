@@ -36,22 +36,42 @@ pub(in crate::system) mod trust {
     pub const REVOCATION_OFFLINE: u32 = 0x0100_0000;
 }
 
-/// What the SSL policy says about a path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::system) struct Answer {
-    /// `dwError`. Zero accepts.
-    pub code: u32,
-    /// The simple chain and the element in it that it is about, if it is about
-    /// a single one. Within the path of Windows, not the chain the server sent.
-    pub place: Option<(u32, u32)>,
+pub(in crate::system) struct ChainIndex(pub u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::system) struct ElementIndex(pub u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::system) struct TrustBits(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::system) struct Refusal {
+    pub code: core::num::NonZeroU32,
+    pub place: Option<(ChainIndex, ElementIndex)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::system) enum Answer {
+    Accepted,
+    Refused(Refusal),
 }
 
 impl Answer {
-    /// `lChainIndex` and `lElementIndex`, where -1 stands for no single one.
     pub(in crate::system) fn new(code: u32, chain: i32, element: i32) -> Self {
-        let place = u32::try_from(chain).ok().zip(u32::try_from(element).ok());
-        Self { code, place }
+        let Some(code) = core::num::NonZeroU32::new(code) else {
+            return Self::Accepted;
+        };
+        let place = u32::try_from(chain)
+            .ok()
+            .map(ChainIndex)
+            .zip(u32::try_from(element).ok().map(ElementIndex));
+        Self::Refused(Refusal { code, place })
     }
+}
+
+pub(in crate::system) enum Verdict<'a> {
+    Machine,
+    Supplied(&'a Extra),
+    Refused(Refusal),
 }
 
 /// The path Windows chose, and what it thinks of it.
@@ -59,7 +79,7 @@ pub(in crate::system) struct Report {
     /// The SSL policy, asked with nothing allowed.
     pub policy: Answer,
     /// Everything found wrong with the path.
-    pub status: u32,
+    pub status: TrustBits,
     /// Simple chains in the context. More than one means a trust list.
     pub chains: usize,
     /// Certificates on the path, leaf and root included.
@@ -103,12 +123,12 @@ pub(in crate::system) fn verdict<'a>(
     extras: &'a [Extra],
     name_exempt: bool,
     mut again: impl FnMut(Allowed) -> Result<Answer, VerifierError>,
-) -> Result<Result<Option<&'a Extra>, Answer>, VerifierError> {
+) -> Result<Verdict<'a>, VerifierError> {
     let forgivable = trust::UNTRUSTED_ROOT | trust::REVOCATION_UNKNOWN | trust::REVOCATION_OFFLINE;
     // Relax unknown-root policy only for one simple chain. The last
     // certificate cannot authorize a second chain in the same report.
-    let single = report.status & trust::UNTRUSTED_ROOT != 0
-        && report.status & !forgivable == 0
+    let single = report.status.0 & trust::UNTRUSTED_ROOT != 0
+        && report.status.0 & !forgivable == 0
         && report.chains == 1;
     let supplied = extras.iter().find(|e| {
         single
@@ -118,11 +138,16 @@ pub(in crate::system) fn verdict<'a>(
     let mut allowed = Allowed::default();
     let mut answer = report.policy;
     loop {
-        match answer.code {
-            0 => return Ok(Ok(supplied.filter(|_| allowed.root))),
+        let Answer::Refused(failure) = answer else {
+            return Ok(match supplied.filter(|_| allowed.root) {
+                Some(extra) => Verdict::Supplied(extra),
+                None => Verdict::Machine,
+            });
+        };
+        match failure.code.get() {
             code::UNTRUSTED_ROOT if supplied.is_some() && !allowed.root => allowed.root = true,
             code::NAME_MISMATCH if name_exempt && !allowed.name => allowed.name = true,
-            _ => return Ok(Err(answer)),
+            _ => return Ok(Verdict::Refused(failure)),
         }
         answer = again(allowed)?;
     }
@@ -182,11 +207,24 @@ pub(in crate::system) fn filetime(time: CheckedTime<'_>) -> (u32, u32) {
     (u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes(high))
 }
 
+#[derive(Debug)]
+pub(in crate::system) struct WideName(Vec<u16>);
+impl WideName {
+    #[cfg(windows)]
+    pub(in crate::system) fn as_mut_ptr(&mut self) -> *mut u16 {
+        self.0.as_mut_ptr()
+    }
+    #[cfg(test)]
+    pub(in crate::system) fn units(&self) -> &[u16] {
+        &self.0
+    }
+}
+
 /// The name as a NUL-terminated wide string. It arrives normalised, so a
 /// final dot or a NUL in it is a mistake.
-pub(in crate::system) fn wide(name: &str) -> Result<Vec<u16>, VerifierError> {
+pub(in crate::system) fn wide(name: &str) -> Result<WideName, VerifierError> {
     if name.is_empty() || name.ends_with('.') || name.contains('\0') {
         return Err(PlatformError::failed(PlatformOperation::ServerName, None));
     }
-    Ok(name.encode_utf16().chain([0]).collect())
+    Ok(WideName(name.encode_utf16().chain([0]).collect()))
 }

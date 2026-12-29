@@ -15,7 +15,7 @@ mod failure;
 use extra::Extra;
 use extra::collect_extras;
 pub use extra::{ExtraRootError, ExtraRootFault};
-pub use failure::{PlatformError, PlatformOperation};
+pub use failure::{PlatformCode, PlatformError, PlatformOperation};
 #[cfg(any(windows, target_os = "macos", test))]
 mod machine;
 #[cfg(any(target_os = "macos", test))]

@@ -97,7 +97,9 @@ pub use roots::{SkippedRoot, WebpkiRoots};
 #[cfg(feature = "system-trust")]
 mod system;
 #[cfg(feature = "system-trust")]
-pub use system::{ExtraRootError, ExtraRootFault, PlatformError, PlatformOperation, SystemTrust};
+pub use system::{
+    ExtraRootError, ExtraRootFault, PlatformCode, PlatformError, PlatformOperation, SystemTrust,
+};
 
 #[cfg(test)]
 mod test_dates;

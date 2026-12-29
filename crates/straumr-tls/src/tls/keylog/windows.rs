@@ -76,9 +76,11 @@ fn size<T>() -> io::Result<u32> {
     u32::try_from(size_of::<T>()).map_err(io::Error::other)
 }
 
+struct VerbatimPath(Vec<u16>);
+
 /// `path` as `CreateFileW` takes one of any length, ending in a NUL. The standard library does
 /// this only inside its own functions.
-fn verbatim(path: &Path) -> io::Result<Vec<u16>> {
+fn verbatim(path: &Path) -> io::Result<VerbatimPath> {
     const COLON: u16 = b':' as u16;
     let path = std::path::absolute(path)?;
     // A colon there names another stream of a file, whose permissions are those of the file.
@@ -109,7 +111,7 @@ fn verbatim(path: &Path) -> io::Result<Vec<u16>> {
     let mut whole: Vec<u16> = start.encode_utf16().collect();
     whole.extend_from_slice(rest);
     whole.push(0);
-    Ok(whole)
+    Ok(VerbatimPath(whole))
 }
 
 const USER_SIZE: usize = size_of::<TOKEN_USER>() + SECURITY_MAX_SID_SIZE as usize;
@@ -159,7 +161,7 @@ const ACL_SIZE: usize =
     size_of::<ACL>() + size_of::<ACCESS_ALLOWED_ACE>() + SECURITY_MAX_SID_SIZE as usize;
 
 /// The descriptor is only for a file that is created. One that is there keeps its own.
-fn open_or_create(path: &[u16], user: &User, mode: KeyLogMode) -> io::Result<File> {
+fn open_or_create(path: &VerbatimPath, user: &User, mode: KeyLogMode) -> io::Result<File> {
     let mut acl = [0_u32; ACL_SIZE.div_ceil(size_of::<u32>())];
     let acl_size = u32::try_from(size_of_val(&acl)).map_err(io::Error::other)?;
     let acl = acl.as_mut_ptr().cast::<ACL>();
@@ -198,7 +200,7 @@ fn open_or_create(path: &[u16], user: &User, mode: KeyLogMode) -> io::Result<Fil
     // for the call.
     let handle = unsafe {
         CreateFileW(
-            path.as_ptr(),
+            path.0.as_ptr(),
             // Without FILE_WRITE_DATA every write goes to the end.
             FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
             // As the standard library opens files, for whoever reads the log as it grows.
@@ -504,7 +506,7 @@ mod tests {
     fn a_path_is_made_verbatim() {
         let made = |path: &str| {
             let path = verbatim(Path::new(path)).ok()?;
-            let (nul, path) = path.split_last().unwrap();
+            let (nul, path) = path.0.split_last().unwrap();
             assert_eq!(*nul, 0);
             Some(alloc::string::String::from_utf16(path).unwrap())
         };

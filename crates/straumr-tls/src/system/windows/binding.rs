@@ -73,7 +73,7 @@ fn failed(operation: PlatformOperation) -> VerifierError {
 fn last_error(operation: PlatformOperation) -> VerifierError {
     // SAFETY: reads a thread-local value.
     let code = unsafe { error::GetLastError() };
-    PlatformError::failed(operation, Some(code.into()))
+    PlatformError::failed(operation, Some(crate::PlatformCode::Windows(code)))
 }
 
 pub(in crate::system) struct Verifier;
@@ -124,18 +124,23 @@ fn check<'a>(server: &Server<'_>, extras: &'a [Extra]) -> Result<AcceptedPath<'a
     let verdict = decide::verdict(&report, extras, server.name_exempt(), |allowed| {
         path.policy(&mut name, allowed)
     })?;
-    let supplied = verdict.map_err(|answer| {
-        // The answer that decided, which need not be the first one.
-        server.judgement().system(TlsSystemVerdict::WindowsRefused {
-            policy: answer.code,
-            status: report.status,
-        });
-        let refusal = decide::refusal(answer.code);
-        match path.position(answer, chain) {
-            Some(position) => refusal.at(position),
-            None => refusal,
+    let supplied = match verdict {
+        decide::Verdict::Machine => None,
+        decide::Verdict::Supplied(extra) => Some(extra),
+        decide::Verdict::Refused(answer) => {
+            // The answer that decided, which need not be the first one.
+            server.judgement().system(TlsSystemVerdict::WindowsRefused {
+                policy: answer.code.get(),
+                status: report.status.0,
+            });
+            let refusal = decide::refusal(answer.code.get());
+            return Err(match path.position(answer, chain) {
+                Some(position) => refusal.at(position),
+                None => refusal,
+            }
+            .into());
         }
-    })?;
+    };
     let chains = path.certificates()?;
     let Some(extra) = supplied else {
         return Ok(AcceptedPath::Machine(chains));
@@ -202,7 +207,10 @@ impl Store {
             return if decide::malformed(code) {
                 Ok(None)
             } else {
-                Err(PlatformError::failed(CALL, Some(code.into())))
+                Err(PlatformError::failed(
+                    CALL,
+                    Some(crate::PlatformCode::Windows(code)),
+                ))
             };
         }
         NonNull::new(cert)
@@ -304,10 +312,11 @@ impl Path {
     }
 
     /// The SSL policy for a NUL-terminated name.
-    fn policy(&self, name: &mut [u16], allowed: Allowed) -> Result<Answer, VerifierError> {
-        if name.last() != Some(&0) {
-            return Err(failed(PlatformOperation::ServerName));
-        }
+    fn policy(
+        &self,
+        name: &mut decide::WideName,
+        allowed: Allowed,
+    ) -> Result<Answer, VerifierError> {
         let mut server = HTTPSPolicyCallbackData {
             Anonymous: HTTPSPolicyCallbackData_0 {
                 cbSize: size_u32::<HTTPSPolicyCallbackData>(),
@@ -374,14 +383,14 @@ impl Path {
     /// Where the server sent the certificate `answer` is about. `None` if that is
     /// the path as a whole or a certificate Windows had from elsewhere, or if it
     /// cannot be told: the refusal stands without it.
-    fn position(&self, answer: Answer, sent: &[Vec<u8>]) -> Option<usize> {
+    fn position(&self, answer: decide::Refusal, sent: &[Vec<u8>]) -> Option<usize> {
         let (chain, element) = answer.place?;
         // SAFETY: as in `certificates`. Both indices are checked against the
         // counts beside the arrays.
         let cert = unsafe {
             let context = self.0.as_ref();
-            let simple = nth(context.rgpChain, context.cChain, chain).ok()?;
-            encoded(nth(simple.rgpElement, simple.cElement, element).ok()?).ok()?
+            let simple = nth(context.rgpChain, context.cChain, chain.0).ok()?;
+            encoded(nth(simple.rgpElement, simple.cElement, element.0).ok()?).ok()?
         };
         staples::position(sent, &cert)
     }
@@ -396,7 +405,7 @@ impl Path {
             let element = last(simple.rgpElement, simple.cElement)?;
             Ok(Report {
                 policy,
-                status: context.TrustStatus.dwErrorStatus,
+                status: decide::TrustBits(context.TrustStatus.dwErrorStatus),
                 chains: context.cChain as usize,
                 length: simple.cElement as usize,
                 last: encoded(element)?,
