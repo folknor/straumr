@@ -75,15 +75,6 @@ pub(super) struct Way {
     pub partition: RoutePartition,
     pub asked: Option<Asked>,
 }
-impl From<RoutePartition> for Way {
-    fn from(partition: RoutePartition) -> Self {
-        Self {
-            partition,
-            asked: None,
-        }
-    }
-}
-
 pub(super) enum Recalled {
     Reused(Reservation),
     /// No connection that is free is known to go the way of the path.
@@ -153,9 +144,17 @@ struct Origin {
     gates: HashMap<RouteKey, Weak<Gate>>,
     waiting: HashMap<RouteKey, Weak<Waiting>>,
     paths: HashMap<PathKey, Known>,
-    // One clone per outstanding dial. Clones are minted only under the
-    // topology lock. Dropping a cancelled dial needs no lock or cleanup task.
-    pending: Arc<()>,
+    pending: Arc<AtomicUsize>,
+}
+
+/// Only admission mints a permit. Cancellation and successful publication
+/// both release exactly one, regardless of references to the counter.
+struct PendingDial(Arc<AtomicUsize>);
+
+impl Drop for PendingDial {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, SeqCst);
+    }
 }
 
 impl Origin {
@@ -221,8 +220,12 @@ impl Origin {
         hidden || !waiter.resign()
     }
 
+    fn begin_dial(&mut self) -> PendingDial {
+        self.pending.fetch_add(1, SeqCst);
+        PendingDial(Arc::clone(&self.pending))
+    }
     fn dialing(&self) -> usize {
-        Arc::strong_count(&self.pending) - 1
+        self.pending.load(SeqCst)
     }
 
     fn evictable(&self) -> bool {
@@ -296,7 +299,7 @@ pub(super) struct DialTicket {
     route: RouteKey,
     preferred: Protocol,
     home: Home,
-    pending: Arc<()>,
+    pending: PendingDial,
     slot: Slot,
     // Whoever waits at the gate goes on when it is dropped, and must find
     // the host's and the client's room given back by then.
@@ -761,12 +764,12 @@ impl Pool {
         self: &Arc<Self>,
         key: &Arc<url::Origin>,
         preferred: Protocol,
-        way: impl Into<Way>,
+        way: Way,
         home: &Home,
         after: u64,
         deadline: &Cutoff,
     ) -> Result<Checkout> {
-        let Way { partition, asked } = way.into();
+        let Way { partition, asked } = way;
         let timeout = || Error::timeout(ConnectStage::Pool, deadline.end());
         // The clock is the caller's own code, so it is not asked with the
         // lock held.
@@ -824,7 +827,7 @@ impl Pool {
         {
             return Err(full(PoolLimit::ConnectionsPerHost));
         }
-        let pending = Arc::clone(&origin.pending);
+        let pending = origin.begin_dial();
         // Every slot that is on its way back is good for one waiting caller.
         // If they are all spoken for, an eviction sends another one back.
         let slot = loop {

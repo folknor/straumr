@@ -204,8 +204,8 @@ impl Sent {
 
 pub(super) struct RedirectPolicy {
     mode: Redirect,
-    pub followed: usize,
-    pub left_origin: bool,
+    followed: usize,
+    left_origin: bool,
 }
 
 #[expect(

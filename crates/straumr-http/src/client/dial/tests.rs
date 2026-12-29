@@ -245,7 +245,7 @@ fn a_wake_during_the_last_poll_is_heard() {
             pool.checkout(
                 &key,
                 Protocol::Http2,
-                RoutePartition::Shared,
+                RoutePartition::Shared.into(),
                 &home,
                 0,
                 &end,
@@ -579,7 +579,7 @@ fn a_runtime_that_is_gone_strands_nobody() {
     let end = Cutoff::after(clock.handle(), Duration::MAX);
     let checkout = || {
         let shared = RoutePartition::Shared;
-        Box::pin(pool.checkout(&key, Protocol::Http2, shared, &home, 0, &end))
+        Box::pin(pool.checkout(&key, Protocol::Http2, shared.into(), &home, 0, &end))
     };
     let Ok(Checkout::Dial(ticket)) = block_on(checkout()) else {
         panic!()

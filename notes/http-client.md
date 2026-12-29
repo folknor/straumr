@@ -213,16 +213,6 @@ Give these events a shared sequencer and a typed eligibility predicate used at a
 
 `forgotten` is a pool-wide high-water mark. Eviction in one origin can suppress learning an older outstanding answer for an unrelated absent path. This is conservative and can cause another lookup. Document the trade in the cache owner and test cross-origin eviction.
 
-## CLI-032 - The number of dials is a count of references
-
-*Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**Host occupancy is an Arc ownership convention.** `Origin::dialing` subtracts one from the strong count of `pending`. Every extra clone counts as a dial and `DialTicket::connected` drops its clone after inserting the entry under the pool lock. A bookkeeping clone would change admission. Use a non-cloneable pending permit minted by the origin and consumed by publication or cancellation. Assert occupancy across cancellation, handover, failed spawn and success. The existing pending-dial test is a useful base.
-
-*Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`Origin.pending` counts tickets by strong references minus one. Replace the freely cloneable unit Arc with a non-cloneable pending lease whose lifetime covers handoff and session startup.
-
 ## CLI-033 - The safety of a lock depends on the order of declarations
 
 *Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
@@ -254,12 +244,6 @@ Give these events a shared sequencer and a typed eligibility predicate used at a
 *Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
 
 **Separate route memory from pool scheduling.** Extract the bounded cache with its lookup and forgetting protocol, keeping origin eviction and cache changes atomic under the pool lock. Group gate and waiting references with the route they coordinate. Preserve shared per-origin capacity and global slots. Make route selection produce one typed demand consumed by recall, checkout and admission. Leave transport polling outside the pool.
-
-## CLI-037 - Test conveniences reach production signatures
-
-*Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**Test convenience reaches production signatures.** `From<RoutePartition> for Way` and the generic `impl Into<Way>` on checkout support tests supplying a bare partition. The only production caller in acquire constructs Way explicitly. Move the shorthand into the test harness and accept Way directly. Similarly `RedirectPolicy::followed` and `left_origin` are accessed only inside their module and its child tests. Make them private. Signatures and module privacy enforce both. The tests themselves are live.
 
 # Sessions
 
