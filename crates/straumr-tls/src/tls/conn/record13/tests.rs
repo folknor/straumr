@@ -42,6 +42,10 @@ fn a_record_that_was_not_built_is_the_first_failure() {
         assert_eq!(core.check_write_error().as_ref(), Err(first));
         assert_eq!(core.send_application_data(b"y").as_ref(), Err(first));
         assert_eq!(core.send_close_notify().as_ref(), Err(first));
+        assert_eq!(
+            core.send_alert(AlertDescription::InternalError),
+            AlertOutcome::Failed
+        );
         assert_eq!(core.pending_output(), 0);
     }
 }

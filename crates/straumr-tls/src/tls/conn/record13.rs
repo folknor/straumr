@@ -7,6 +7,7 @@
 use super::completion::PeerFinished;
 use super::engine::{Inbound, Incoming, KeyUpdates, RecordLayer, refuse_begun};
 use super::records::RecordBuffers;
+use crate::tls::AlertOutcome;
 use crate::tls::codec::{
     AlertAction, InboundAlertPolicy, KeyUpdate, MAX_PLAINTEXT_FRAGMENT, ParsedRecord,
     RECORD_HEADER_LEN, RecordHeader, fragments, read_record, write_record,
@@ -1019,13 +1020,18 @@ impl RecordLayer for ConnectionCore {
         self.check_write_error()
     }
 
-    fn send_alert(&mut self, description: AlertDescription) {
-        // Nothing follows our goodbye, nor a gap.
-        if self.sent_close_notify || self.check_write_error().is_err() {
-            return;
+    fn send_alert(&mut self, description: AlertDescription) -> AlertOutcome {
+        if self.sent_close_notify {
+            return AlertOutcome::Suppressed;
         }
-        let body = Alert::fatal(description).encode();
-        self.emit_record(ContentType::Alert, &body);
+        let result = {
+            self.emit_record(ContentType::Alert, &Alert::fatal(description).encode());
+            self.check_write_error()
+        };
+        match result {
+            Ok(()) => AlertOutcome::Queued,
+            Err(_) => AlertOutcome::Failed,
+        }
     }
 
     fn alert_for(error: &Error) -> AlertDescription {

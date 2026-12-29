@@ -6,6 +6,7 @@
 //! client's 1.2 engine has the server's bytes replayed into it.
 
 use crate::signature_registry::SignatureScheme;
+use crate::tls::AlertOutcome;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -52,6 +53,7 @@ pub(super) struct ServerSelector {
     /// A fatal alert or close_notify queued before any engine existed: a
     /// plaintext record.
     early_out: Vec<u8>,
+    alert_outcome: AlertOutcome,
     sent_close_notify: bool,
 }
 
@@ -63,6 +65,7 @@ impl ServerSelector {
             pending: Some(pending),
             resolved: None,
             early_out: Vec::new(),
+            alert_outcome: AlertOutcome::None,
             sent_close_notify: false,
         }
     }
@@ -121,12 +124,15 @@ impl ServerSelector {
     /// The same, with `alert` queued as a plaintext record.
     fn end_with(&mut self, alert: &super::super::Alert) {
         self.end();
-        drop(super::super::codec::write_record(
-            &mut self.early_out,
+        let payload: [u8; 2] = alert.encode();
+        const _: () = assert!(2 <= crate::tls::codec::MAX_PLAINTEXT_FRAGMENT);
+        let header = crate::tls::codec::encode_header(
             super::super::ContentType::Alert,
             ProtocolVersion::TLSv1_2,
-            &alert.encode(),
-        ));
+            2,
+        );
+        self.early_out.extend_from_slice(&header);
+        self.early_out.extend_from_slice(&payload);
     }
 }
 
@@ -145,6 +151,9 @@ impl Observed for ServerSelector {
     }
     fn is_handshake_complete(&self) -> bool {
         false
+    }
+    fn fatal_alert_outcome(&self) -> AlertOutcome {
+        self.alert_outcome
     }
     fn sent_close_notify(&self) -> bool {
         self.sent_close_notify
@@ -198,8 +207,12 @@ impl SessionEngine for ServerSelector {
     fn abort(&mut self, description: AlertDescription) {
         // Nothing may follow a goodbye.
         if self.pending.is_none() {
+            if self.sent_close_notify {
+                self.alert_outcome = AlertOutcome::Suppressed;
+            }
             return;
         }
+        self.alert_outcome = AlertOutcome::Queued;
         self.end_with(&super::super::Alert::fatal(description));
     }
     fn is_handshaking(&self) -> bool {
@@ -284,6 +297,9 @@ impl Observed for ClientSelector {
     }
     fn is_handshake_complete(&self) -> bool {
         self.live().is_handshake_complete()
+    }
+    fn fatal_alert_outcome(&self) -> AlertOutcome {
+        self.live().fatal_alert_outcome()
     }
     fn sent_close_notify(&self) -> bool {
         self.live().sent_close_notify()

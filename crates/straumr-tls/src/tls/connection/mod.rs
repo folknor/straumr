@@ -21,6 +21,21 @@ use super::groups::NamedGroup;
 use super::version::ProtocolVersion;
 use alloc::sync::Arc;
 
+/// Disposition of a local fatal alert. Queueing does not imply delivery.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[must_use]
+pub enum AlertOutcome {
+    /// No local fatal alert was requested.
+    #[default]
+    None,
+    /// The alert was added to the outgoing records.
+    Queued,
+    /// Our write side was already closed.
+    Suppressed,
+    /// A record write failed here or earlier in the flight.
+    Failed,
+}
+
 mod engine;
 #[cfg(test)]
 mod opening_tests;
@@ -644,6 +659,11 @@ impl Connection {
         drop(op);
     }
 
+    /// The outcome of the first local fatal alert, retained after draining output.
+    pub fn fatal_alert_outcome(&self) -> AlertOutcome {
+        self.session.seen().fatal_alert_outcome()
+    }
+
     /// Aborts the connection with a fatal alert of `description` - e.g.
     /// [`AlertDescription::UnknownCa`], [`BadCertificate`] or
     /// [`CertificateExpired`] after the caller's own check of
@@ -655,8 +675,9 @@ impl Connection {
     /// cannot signal failure and are replaced with `internal_error`.
     ///
     /// Works in either role, during the handshake or after it, though
-    /// `peer_certificates` has nothing to check before the end. The alert is
-    /// queued in the outgoing buffer - protected under the current write key
+    /// `peer_certificates` has nothing to check before the end. Check
+    /// [`fatal_alert_outcome`](Self::fatal_alert_outcome) for failures. On success
+    /// the alert is queued in the outgoing buffer - protected under the current write key
     /// once one is installed, in a plaintext record before that - so the
     /// caller must still [`pop`](Self::pop) and send it before closing the
     /// transport ([`drive`](Self::drive) reports

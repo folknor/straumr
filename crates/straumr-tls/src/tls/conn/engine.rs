@@ -10,6 +10,7 @@
 use super::completion::Established;
 use super::records::{HandshakeReassembly, RecordBuffers};
 use crate::signature_registry::SignatureScheme;
+use crate::tls::AlertOutcome;
 use crate::tls::codec::{AlertAction, NamedGroup, read_handshake};
 use crate::tls::crypto::Transcript;
 use crate::tls::{
@@ -63,7 +64,7 @@ pub(crate) trait RecordLayer {
     fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error>;
     fn send_close_notify(&mut self) -> Result<(), Error>;
     /// Queues a fatal alert, unless we have said goodbye.
-    fn send_alert(&mut self, description: AlertDescription);
+    fn send_alert(&mut self, description: AlertDescription) -> AlertOutcome;
     /// By which alert this version tells the peer of `error`.
     fn alert_for(error: &Error) -> AlertDescription;
     fn sent_close_notify(&self) -> bool;
@@ -265,6 +266,7 @@ pub(crate) struct Engine<S: Side> {
     pub(super) side: S,
     pub(super) records: S::Records,
     observed: Observations,
+    pub(crate) alert_outcome: AlertOutcome,
     pub(super) phase: Phase<S>,
 }
 
@@ -274,6 +276,7 @@ impl<S: Side> Engine<S> {
             side,
             records,
             observed: Observations::default(),
+            alert_outcome: AlertOutcome::None,
             phase: Phase::Handshaking(Box::new(state)),
         }
     }
@@ -385,7 +388,7 @@ impl<S: Side> Engine<S> {
     /// Queues a fatal alert with `description` and ends the connection
     /// (see [`crate::tls::Connection::abort_with_alert`]).
     pub(crate) fn abort(&mut self, description: AlertDescription) {
-        self.records.send_alert(description);
+        self.try_alert(description);
         self.end();
     }
 
@@ -461,9 +464,15 @@ impl<S: Side> Engine<S> {
         }
     }
 
-    /// Queues the fatal alert for `error` and ends the connection.
+    fn try_alert(&mut self, description: AlertDescription) {
+        if self.alert_outcome == AlertOutcome::None {
+            self.alert_outcome = self.records.send_alert(description);
+        }
+    }
+
+    /// Attempts the fatal alert for `error` and ends the connection.
     fn fail(&mut self, error: Error) -> Error {
-        self.records.send_alert(S::Records::alert_for(&error));
+        self.try_alert(S::Records::alert_for(&error));
         self.end();
         error
     }

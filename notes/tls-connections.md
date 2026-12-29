@@ -226,12 +226,6 @@ Represent opening, choosing on the client, running and ended as owned states. Ma
 
 Separate copyable observations from owned or borrowed variable-size evidence. `Remains::of` currently fills an `EngineReport<'static>` with empty placeholders and `Remains::negotiated` patches the borrowed fields back in. Share one observation structure between live and ended views and own only the evidence allowed to survive. Keep the engine and traffic secrets out of that snapshot.
 
-## HND-036 - An early alert discards a result that can fail
-
-*Hygiene hunt, `tls-config`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`connection/select.rs::ServerSelector::end_with` drops the result of `codec::write_record`. Today's two-byte alert fits both length checks in `codec/record.rs`, so this loses no reachable encoding error today. Use an infallible fixed-size plaintext alert encoder with a compile-time size check, or make the failure explicit without replacing the original handshake error. Keep the one-alert and early-close assertions in `connection/opening_tests.rs`. A narrow text rule can flag discarded record-write results.
-
 ## HND-037 - The client's opening is read into parts that the caller must keep together
 
 *Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
@@ -374,12 +368,6 @@ Separately, TLS `crypto/aead12.rs::fixed_iv_len` and `RecordCrypter12::new` inde
 **Let the state describe its next input.** The four `Side::on_message` matches, `certificate_due`, `hears`, `unsigned` and the manually paired `Received::require(kind, due)` encode parts of the same turn. A new state can compile with the generic message limit and the default permission to hear a message. Give each state an exhaustive input description with its allowed kinds, diagnostic expectation, certificate bound and signing suspension. Project reassembly policy and diagnostics from it. Keep state-specific precedence, including TLS 1.2 HelloRequest, optional status, a first CertificateRequest, and the saved certificate bound on cancellation. A complete message and the first byte of a forbidden message both matter.
 
 # Records
-
-## HND-063 - Nobody learns whether a fatal alert was queued
-
-*Hygiene hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-**A fatal alert request has no outcome.** `Records12::send_alert` drops the result of `emit_alert`. The 1.3 implementation can return early after close or a prior error and otherwise can retain an emission failure. `Engine::abort` and `fail` cannot distinguish queued, suppressed and failed. Their comments say the alert is queued. Keeping the original failure primary is right. Make the secondary outcome available to the connection owner, including for explicit abort, and qualify the API documentation. A small must-use outcome plus tests for successful queueing, already closed and writer failure can enforce this. Keep reporting at the existing connection or driver boundary with role and failure class. Avoid a second engine log, payloads and names.
 
 ## HND-065 - The two directions of protection share their keys through options
 

@@ -10,6 +10,7 @@
 
 use super::engine::{Inbound, Incoming, RecordLayer};
 use super::records::RecordBuffers;
+use crate::tls::AlertOutcome;
 use crate::tls::codec::{
     AlertAction, Framing, InboundAlertPolicy, MAX_PLAINTEXT_FRAGMENT, ParsedRecord,
     RECORD_HEADER_LEN, RecordHeader, fragments, is_legal_record_version, read_record_with,
@@ -383,8 +384,15 @@ impl RecordLayer for Records12 {
         Ok(())
     }
 
-    fn send_alert(&mut self, description: AlertDescription) {
-        drop(self.emit_alert(Alert::fatal(description)));
+    fn send_alert(&mut self, description: AlertDescription) -> AlertOutcome {
+        if self.sent_close_notify {
+            return AlertOutcome::Suppressed;
+        }
+        let result = self.emit_alert(Alert::fatal(description));
+        match result {
+            Ok(()) => AlertOutcome::Queued,
+            Err(_) => AlertOutcome::Failed,
+        }
     }
 
     fn alert_for(error: &Error) -> AlertDescription {

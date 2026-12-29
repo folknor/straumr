@@ -5,6 +5,7 @@
 //! the rest. Nothing here knows what the secrets are, and none can be forgotten when an
 //! engine gets another one.
 
+use crate::tls::AlertOutcome;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -128,6 +129,7 @@ struct Remains {
     peer_ocsp_responses: Vec<Option<Vec<u8>>>,
     peer_server_name: Option<String>,
     complete: bool,
+    alert_outcome: AlertOutcome,
     sent_close_notify: bool,
     received_close_notify: bool,
 }
@@ -136,6 +138,7 @@ impl Remains {
     fn of(engine: &mut dyn SessionEngine) -> Self {
         let mut remains = Self {
             complete: engine.is_handshake_complete(),
+            alert_outcome: engine.fatal_alert_outcome(),
             sent_close_notify: engine.sent_close_notify(),
             received_close_notify: engine.received_close_notify(),
             peer_server_name: engine.peer_server_name().map(String::from),
@@ -193,6 +196,9 @@ impl Observed for Remains {
     }
     fn is_handshake_complete(&self) -> bool {
         self.complete
+    }
+    fn fatal_alert_outcome(&self) -> AlertOutcome {
+        self.alert_outcome
     }
     fn sent_close_notify(&self) -> bool {
         self.sent_close_notify

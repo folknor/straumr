@@ -6,6 +6,7 @@
 //! (`session`), and the signing broker.
 
 use crate::signature_registry::SignatureScheme;
+use crate::tls::AlertOutcome;
 use crate::tls::SupportedCipherSuite;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -57,6 +58,7 @@ pub(super) trait Observed: Send {
     fn wants_write(&self) -> bool;
     /// Only a handshake that really finished, never one that closed first.
     fn is_handshake_complete(&self) -> bool;
+    fn fatal_alert_outcome(&self) -> AlertOutcome;
     fn sent_close_notify(&self) -> bool;
     fn received_close_notify(&self) -> bool;
     fn negotiated(&self) -> EngineReport<'_>;
@@ -135,6 +137,9 @@ where
     }
     fn is_handshake_complete(&self) -> bool {
         Engine::is_handshake_complete(self)
+    }
+    fn fatal_alert_outcome(&self) -> AlertOutcome {
+        self.alert_outcome
     }
     fn sent_close_notify(&self) -> bool {
         self.records().sent_close_notify()
