@@ -208,7 +208,7 @@ fn every_connector_asks_the_clients_resolver_and_keeps_its_delay() {
             );
         }
     }
-    task.join().unwrap().unwrap();
+    task.finish().unwrap();
 }
 
 /// This is a build of straumr-http with both of its drivers, whichever a client uses. Lookups and the roots have threads of their own all the same. Here the only

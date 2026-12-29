@@ -171,16 +171,6 @@ Environment ownership is partly enforced. `test-environment-owners` and `environ
 
 Keep `brokkr.toml` as assembly and separate dependency/feature policy, platform execution, test-environment ownership and crate-specific source rules. The payoff comes from generating repeated decisions, beyond splitting files. For example `test-environment-owners` excludes five files as a group. `environment_errors` unions their string literals using another copy of the same character pattern. Moving a variable into the wrong excluded file or declaring it in two owners leaves the union unchanged. Declare variable, exact owner and value domain together, generate the ownership rules and check declarations individually. Use textlint for lexical bans and actual typed or execution evidence for semantic requirements.
 
-## KIT-047 - The test server and the family's own end in different ways
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-Test Server::concurrent starts one scoped thread per connection. Stop is effective only when accept returns WouldBlock, so more connections can extend drop forever. A handler can keep making progress within per-read budgets indefinitely. Family common::serve has a separate count-limited accept loop and raw join handle. Provide one harness with counted, serial and bounded concurrent modes, a finite drain policy and checked completion. Test continuous arrivals, a stuck handler and concurrent panic, preserving service to connections known to be queued at normal shutdown.
-
-*Design hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench; names of test crates are folders under `crates/`.*
-
-`tests/common/mod.rs::serve` returns an address and a detachable join handle with an I/O result. `straumr-test-support::Server` instead drains pending connections on drop and propagates panics. These are different completion contracts. Add an exact-count server handle with an explicit finish that joins and propagates errors, and bounded cleanup on abandonment. Keep exact-count and drain-until-empty policies distinct. The existing test for serving everyone queued belongs to the latter. A socket operation timeout alone does not bound an entire handler or a join.
-
 ## KIT-054 - Private defaults are checked by searching the source
 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*

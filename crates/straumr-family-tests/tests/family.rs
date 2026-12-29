@@ -20,7 +20,8 @@ use straumr_tls::{
 use straumr_ws as ws;
 
 mod common;
-use common::{accept_until, tunnel};
+use common::tunnel;
+use straumr_test_support::accept_until;
 static PAYLOAD: &[u8] = &[b'x'; 96 * 1024];
 
 fn ureq_agent(roots: RootCertStore) -> ureq::Agent {
@@ -205,7 +206,7 @@ fn family_blocking_http1_and_connect() {
         drop(client);
         server.join().unwrap();
         if let Some((_, task)) = proxy {
-            task.join().unwrap().expect("CONNECT tunnel failed");
+            task.finish().expect("CONNECT tunnel failed");
         }
     }
 }
@@ -322,7 +323,7 @@ mod asynchronous {
             drop(client);
             server.await.unwrap();
             if let Some((_, task)) = proxy {
-                task.join().unwrap().unwrap();
+                task.finish().unwrap();
             }
         }
     }

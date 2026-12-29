@@ -4,11 +4,8 @@ use std::{
     io::{self, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     thread,
-    time::Instant,
 };
 use straumr_test_support::{Peer, patience};
-
-pub use straumr_test_support::accept_until;
 
 fn allow_disconnect(result: io::Result<()>) -> io::Result<()> {
     match result {
@@ -27,23 +24,16 @@ fn allow_disconnect(result: io::Result<()>) -> io::Result<()> {
     }
 }
 
-pub type Served = thread::JoinHandle<io::Result<()>>;
+pub use straumr_test_support::Server as Served;
 
 /// The clients make their attempts in order. Each gets its own bound.
 pub fn serve(
     count: usize,
-    mut handle: impl FnMut(TcpStream) -> io::Result<()> + Send + 'static,
+    handle: impl FnMut(TcpStream) -> io::Result<()> + Send + 'static,
 ) -> (SocketAddr, Served) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let task = thread::spawn(move || {
-        for _ in 0..count {
-            let socket = accept_until(&listener, Instant::now() + patience())?;
-            handle(socket)?;
-        }
-        Ok(())
-    });
-    (address, task)
+    let server = Served::counted(listener, count, handle);
+    (server.address(), server)
 }
 
 pub fn tunnel(origin: SocketAddr, count: usize) -> (SocketAddr, Served) {

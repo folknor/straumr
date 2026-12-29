@@ -31,7 +31,7 @@ fn the_test_tunnel_checks_its_destination_and_returns_the_failure() {
     client
         .write_all(b"CONNECT localhost:0 HTTP/1.1\r\n\r\n")
         .unwrap();
-    let error = task.join().unwrap().unwrap_err();
+    let error = task.finish().unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }
 
@@ -498,8 +498,8 @@ fn a_certificate_that_is_not_trusted() {
         assert_eq!(dialled.tls(), failure.tls(), "{way}");
         is_final(failure);
     }
-    tunnels.join().unwrap().unwrap();
-    server.join().unwrap().unwrap();
+    tunnels.finish().unwrap();
+    server.finish().unwrap();
 }
 
 #[test]
@@ -554,8 +554,8 @@ fn an_answer_that_does_not_come() {
         }
         is_final(failure);
     }
-    tunnels.join().unwrap().unwrap();
-    server.join().unwrap().unwrap();
+    tunnels.finish().unwrap();
+    server.finish().unwrap();
 }
 
 /// The proxy says the same either way, and it is one event with one kind. Only the
@@ -596,7 +596,7 @@ fn connect_refusals_reach_the_client_with_the_proxy_cause() {
             straumr_proxy::Error::Refused { status: code } => assert_eq!(code.as_u16(), status),
             other => panic!("unexpected proxy cause {other:?}"),
         }
-        peer.join().unwrap().unwrap();
+        peer.finish().unwrap();
     }
 }
 
@@ -644,7 +644,7 @@ fn a_proxy_that_wants_a_login() {
         assert_eq!(failure.connection_reused(), reused, "{way}");
         assert_eq!(failure.unprocessed(), !forward, "{way}");
         is_final(failure);
-        peer.join().unwrap().unwrap();
+        peer.finish().unwrap();
     }
 }
 
