@@ -484,13 +484,19 @@ impl ServerHandshake {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn accept(
-        &self,
+        self,
         policy: &AcceptPolicy,
         out: &mut Vec<u8>,
-    ) -> Result<Connection, RequestRefusal> {
-        let decision = policy.check(self)?;
+    ) -> Result<(Connection, crate::Negotiated), RequestRefusal> {
+        let decision = policy.check(&self)?;
+        let selected = decision
+            .protocol()
+            .and_then(|name| self.protocols().position(|p| p == name));
         decision.write_response(out);
-        Ok(decision.into_connection())
+        Ok((
+            decision.into_connection(),
+            crate::Negotiated::new(self, selected),
+        ))
     }
 }
 

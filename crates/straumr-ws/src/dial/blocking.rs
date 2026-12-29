@@ -50,7 +50,7 @@ pub fn dial(
     url: &str,
     handshake: &crate::ClientOptions,
     dialer: &Dialer,
-) -> Result<(WebSocket<Stream>, Option<String>), DialError> {
+) -> Result<(WebSocket<Stream>, Option<crate::SelectedProtocol>), DialError> {
     let opened = dialer.open_blocking(url, handshake)?;
     let stream = Stream {
         io: opened.io,

@@ -598,7 +598,7 @@ struct Opened {
     /// The one it was opened on.
     clock: Arc<dyn Clock>,
     connection: Connection,
-    protocol: Option<String>,
+    protocol: Option<crate::SelectedProtocol>,
 }
 
 /// The operation that timed out. A connector may omit its stage.

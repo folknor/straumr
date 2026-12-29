@@ -37,6 +37,32 @@ pub fn write_refusal(
     out.extend_from_slice(b"\r\n");
 }
 
+/// An authorized request and the subprotocol chosen in the response.
+/// The selection indexes the packed offer, so no second string is needed.
+#[derive(Debug)]
+pub struct Negotiated {
+    request: ServerHandshake,
+    selected: Option<usize>,
+}
+
+impl Negotiated {
+    /// The selected protocol in server preference order, if any.
+    #[must_use]
+    pub fn selected_protocol(&self) -> Option<&str> {
+        self.request.protocols().nth(self.selected?)
+    }
+
+    pub(super) fn new(request: ServerHandshake, selected: Option<usize>) -> Self {
+        Self { request, selected }
+    }
+}
+impl core::ops::Deref for Negotiated {
+    type Target = ServerHandshake;
+    fn deref(&self) -> &Self::Target {
+        &self.request
+    }
+}
+
 /// An accepted connection: write [`response`](Self::response) to the
 /// transport, then drive [`connection`](Self::connection), after feeding
 /// the bytes in [`leftover`](Self::leftover).
@@ -49,7 +75,7 @@ pub struct Accepted<'a> {
     /// The server end, ready for the first frame.
     pub connection: Connection,
     /// The request, for routing on its target.
-    pub handshake: ServerHandshake,
+    pub handshake: Negotiated,
 }
 
 impl Accepted<'_> {
@@ -263,7 +289,7 @@ impl Acceptor {
         };
         // budget: max_head: the 101 response (`write_response`)
         let mut response = Vec::with_capacity(crate::tuning::RESPONSE_RESERVE);
-        let connection = handshake.accept(&self.policy, &mut response)?;
+        let (connection, handshake) = handshake.accept(&self.policy, &mut response)?;
         let rest = bytes.get(head_len..).unwrap_or(&[]);
         Ok(Some(Accepted {
             leftover: rest,

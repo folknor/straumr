@@ -1,5 +1,5 @@
 use super::*;
-use crate::ServerHandshake;
+use crate::Negotiated;
 use crate::opening::{self, OpeningIo, RefusingIo, Unopened};
 use std::task::Context;
 use straumr_time::{Cutoff, Way, over};
@@ -213,7 +213,7 @@ pub fn accept<S: Punctual>(stream: S) -> Result<WebSocket<S>, Error> {
 pub fn accept_with<S: Punctual>(
     stream: S,
     policy: &AcceptPolicy,
-) -> Result<(WebSocket<S>, ServerHandshake), Error> {
+) -> Result<(WebSocket<S>, Negotiated), Error> {
     accept_by(stream, policy, by_default(), Mode::Punctual(S::bounded))
 }
 
@@ -255,7 +255,7 @@ pub fn accept_until<S: Punctual>(
     stream: S,
     policy: &AcceptPolicy,
     deadline: Deadline,
-) -> Result<(WebSocket<S>, ServerHandshake), Error> {
+) -> Result<(WebSocket<S>, Negotiated), Error> {
     accept_by(stream, policy, deadline, Mode::Override(S::bounded))
 }
 
@@ -264,7 +264,7 @@ fn accept_by<S: Punctual>(
     policy: &AcceptPolicy,
     end: Deadline,
     mode: Mode<S>,
-) -> Result<(WebSocket<S>, ServerHandshake), Error> {
+) -> Result<(WebSocket<S>, Negotiated), Error> {
     let mut opening = By::new(&mut stream, end, &mode);
     let connection = crate::conn::fresh_id();
     let accepted = match complete(opening::accept(&mut opening, policy, connection)) {
@@ -381,7 +381,7 @@ pub fn connect_with<S: Punctual>(
     host: &str,
     path: &str,
     handshake: &crate::ClientOptions,
-) -> Result<(WebSocket<S>, Option<String>), Error> {
+) -> Result<(WebSocket<S>, Option<crate::SelectedProtocol>), Error> {
     connect_by(
         stream,
         host,
@@ -408,7 +408,7 @@ pub fn connect_until<S: Punctual>(
     path: &str,
     handshake: &crate::ClientOptions,
     deadline: Deadline,
-) -> Result<(WebSocket<S>, Option<String>), Error> {
+) -> Result<(WebSocket<S>, Option<crate::SelectedProtocol>), Error> {
     connect_by(
         stream,
         host,
@@ -461,7 +461,7 @@ pub fn connect_over<S: Read + Write>(
     path: &str,
     handshake: &crate::ClientOptions,
     deadline: Deadline,
-) -> Result<(WebSocket<S>, Option<String>), Error> {
+) -> Result<(WebSocket<S>, Option<crate::SelectedProtocol>), Error> {
     connect_by(stream, host, path, handshake, deadline, Mode::BestEffort)
 }
 
@@ -472,7 +472,7 @@ fn connect_by<S: Read + Write>(
     handshake: &crate::ClientOptions,
     end: Deadline,
     mode: Mode<S>,
-) -> Result<(WebSocket<S>, Option<String>), Error> {
+) -> Result<(WebSocket<S>, Option<crate::SelectedProtocol>), Error> {
     let (connection, protocol) = by(&mut stream, end, &mode, |opening| {
         complete(opening::connect(opening, host, path, handshake))
     })?;

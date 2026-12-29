@@ -288,7 +288,7 @@ pub(crate) async fn connect(
     host: &str,
     path: &str,
     handshake: &ClientOptions,
-) -> Result<(Connection, Option<String>), Error> {
+) -> Result<(Connection, Option<crate::SelectedProtocol>), Error> {
     drive_client(
         io,
         ClientOpening::with_entropy(
@@ -314,7 +314,7 @@ pub(crate) async fn connect(
 pub(crate) async fn drive_client(
     io: &mut impl OpeningIo,
     mut opening: ClientOpening,
-) -> Result<(Connection, Option<String>), Error> {
+) -> Result<(Connection, Option<crate::SelectedProtocol>), Error> {
     let whole = io.cutoff().cloned();
     let sent = send(io, opening.request()).await;
     let mut parse = |chunk: &[u8]| {

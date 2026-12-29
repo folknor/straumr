@@ -1,5 +1,5 @@
 use super::*;
-use crate::ServerHandshake;
+use crate::Negotiated;
 use crate::opening::{self, OpeningIo, RefusingIo, Unopened};
 use straumr_time::{Cutoff, over};
 
@@ -106,7 +106,7 @@ where
 pub async fn accept_with<S>(
     stream: S,
     policy: &AcceptPolicy,
-) -> Result<(WebSocket<S>, ServerHandshake), Error>
+) -> Result<(WebSocket<S>, Negotiated), Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -139,7 +139,7 @@ pub async fn accept_until<S>(
     mut stream: S,
     policy: &AcceptPolicy,
     deadline: &Cutoff,
-) -> Result<(WebSocket<S>, ServerHandshake), Error>
+) -> Result<(WebSocket<S>, Negotiated), Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -219,7 +219,7 @@ pub async fn connect_with<S>(
     host: &str,
     path: &str,
     handshake: &crate::ClientOptions,
-) -> Result<(WebSocket<S>, Option<String>), Error>
+) -> Result<(WebSocket<S>, Option<crate::SelectedProtocol>), Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -232,7 +232,7 @@ async fn connect_on<S>(
     path: &str,
     handshake: &crate::ClientOptions,
     deadline: &Cutoff,
-) -> Result<(WebSocket<S>, Option<String>), Error>
+) -> Result<(WebSocket<S>, Option<crate::SelectedProtocol>), Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -259,7 +259,7 @@ pub async fn connect_until<S>(
     path: &str,
     handshake: &crate::ClientOptions,
     deadline: &Cutoff,
-) -> Result<(WebSocket<S>, Option<String>), Error>
+) -> Result<(WebSocket<S>, Option<crate::SelectedProtocol>), Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {

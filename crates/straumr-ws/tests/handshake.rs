@@ -1130,6 +1130,7 @@ fn test_driver_opening_debug_omits_wire_values() {
         .accept(opening.request())
         .unwrap()
         .unwrap();
+    assert_eq!(accepted.handshake.selected_protocol(), Some("token42"));
     let decision = policy.check(&accepted.handshake).unwrap();
     let (answer, _) = client.verify_head(&accepted.response).unwrap().unwrap();
     let opened = opening.feed(&accepted.response).unwrap().unwrap();
@@ -1146,6 +1147,7 @@ fn test_driver_opening_debug_omits_wire_values() {
         format!("{:?}", decision.response_fields()),
         format!("{answer:?}"),
         format!("{opened:?}"),
+        format!("{:?}", opened.protocol),
     ] {
         for value in [
             "private.example",
@@ -1164,4 +1166,21 @@ fn test_driver_opening_debug_omits_wire_values() {
             "{text}"
         );
     }
+}
+
+#[test]
+fn test_accepted_request_preserves_server_preference() {
+    let mut wire = Vec::new();
+    ClientHandshake::with_nonce([0; 16])
+        .with_protocols(&["a", "b"])
+        .unwrap()
+        .write_request("a", "/", &mut wire)
+        .unwrap();
+    let policy = AcceptPolicy::new().with_protocols(&["b", "a"]).unwrap();
+    let accepted = straumr_ws::Acceptor::with_policy(policy)
+        .accept(&wire)
+        .unwrap()
+        .unwrap();
+    assert_eq!(accepted.handshake.protocols().next(), Some("a"));
+    assert_eq!(accepted.handshake.selected_protocol(), Some("b"));
 }

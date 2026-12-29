@@ -108,6 +108,13 @@ impl core::fmt::Display for WrongUpgradeState {
 impl std::error::Error for WrongUpgradeState {}
 
 impl Upgrade {
+    /// The subprotocol authorized by the policy and written into this response.
+    #[must_use]
+    pub fn selected_protocol(&self) -> Option<&str> {
+        let value = self.response.header_value(fields::PROTOCOL_FIELD)?;
+        core::str::from_utf8(value).ok()
+    }
+
     /// Pass these two values directly to straumr-server's `Reply::upgrade`.
     /// The opaque state can only be recovered with [`Self::recover`].
     #[must_use]

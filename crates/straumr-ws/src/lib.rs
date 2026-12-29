@@ -142,7 +142,7 @@ pub use straumr_http_core::{Method, PeerError, RefusalStatus, Status};
 
 pub use client::{
     Challenge, ClientHandshake, ClientOpening, ClientOptions, ClientRequest, Opened,
-    OpeningResponse, ResponseReader,
+    OpeningResponse, ResponseReader, SelectedProtocol,
 };
 pub use close::{CloseCode, CloseFrame, OwnedCloseFrame};
 pub use conn::{Connection, Event, Sender, State};
@@ -167,7 +167,8 @@ pub use straumr_time::{Clock, Cutoff, Deadline, Sleep};
 
 pub use server::ServerHandshake;
 pub use server::{
-    AcceptPolicy, Accepted, Acceptor, Decision, OriginPolicy, ResponseFields, accept, write_refusal,
+    AcceptPolicy, Accepted, Acceptor, Decision, Negotiated, OriginPolicy, ResponseFields, accept,
+    write_refusal,
 };
 #[cfg(feature = "dial")]
 pub use straumr_http::{Connector, Direct, TlsPolicy};

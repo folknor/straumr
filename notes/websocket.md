@@ -27,16 +27,6 @@ place is said in the hygiene accounts.
 
 # Openings
 
-## WSK-002 - The protocol that the server chose is thrown away after the answer
-
-*Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-In `server/policy.rs`, `AcceptPolicy::judge` picks a protocol in server preference order and returns a borrowed `Decision`. That is the last place the chosen protocol exists as a distinct fact on the server. `ServerHandshake::accept` writes the decision and returns only a connection. `Acceptor::finish` returns the response bytes, connection and original request. Both driver accept paths return the socket and original request. `AcceptPolicy::upgrade` returns a response and connection. The original request describes what was offered. For offers "a, b" and preferences "b, a", its first protocol is "a" while the wire says "b". A caller has to inspect the response or repeat selection with the same preferences. Even `tests/handshake.rs::test_driver_opening_debug_omits_wire_values` obtains a decision again after accepting.
-
-*Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-client/verify finds a member of the offered grammar::Subprotocol list and immediately projects to &str. ClientOpening::feed copies it to String. opening::drive_client, dial::Opened and both drivers then pass Option<String> and public tuples. Carry a SelectedProtocol minted by verification and expose it on a named opening result. Give it redacted Debug. The existing internal Subprotocol derives Debug over the string. Do not expose that representation by accident.
-
 ## WSK-009 - Schemes are parsed twice, and dialing changes what a URL may be
 
 WsUrl still rescans invalid target and authority input to distinguish escape and port errors. A shared typed error in HTTP core would remove these diagnostic rescans. No differing acceptance was established for the rescans.

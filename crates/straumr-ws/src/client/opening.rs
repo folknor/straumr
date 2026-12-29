@@ -121,13 +121,31 @@ pub struct ClientOpening {
     response: ResponseBuffer,
 }
 
+/// A server selection verified against the client offer. May contain a credential.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SelectedProtocol(String);
+
+impl core::ops::Deref for SelectedProtocol {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+impl core::fmt::Debug for SelectedProtocol {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SelectedProtocol")
+            .field("bytes", &self.len())
+            .finish()
+    }
+}
+
 /// A verified protocol switch. Feed [`Self::leftover`] to the connection
 /// before reading any more bytes from the transport.
 pub struct Opened<'a> {
     /// Client connection configured by the handshake.
     pub connection: Connection,
     /// Selected subprotocol, if any.
-    pub protocol: Option<String>,
+    pub protocol: Option<crate::SelectedProtocol>,
     /// Bytes following the response in the final input chunk.
     pub leftover: &'a [u8],
 }
@@ -228,7 +246,7 @@ impl ClientOpening {
         match answer {
             OpeningResponse::Opened { protocol } => Ok(Some(Opened {
                 connection,
-                protocol: protocol.map(str::to_owned),
+                protocol: protocol.map(|s| SelectedProtocol(s.to_owned())),
                 leftover,
             })),
             OpeningResponse::Refused(reply) => Err(Error::Refused(reply)),
