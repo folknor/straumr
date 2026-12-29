@@ -762,7 +762,7 @@ fn retry_binders() {
     set(&mut changed, kept);
     let mut conn = retry(&answer);
     conn.feed(&wire(&changed)).unwrap();
-    assert_eq!(conn.negotiated_group(), Some(Group::X25519));
+    assert_eq!(conn.negotiated_group(), Some(crate::tls::NamedGroup::X25519));
 }
 
 /// RFC 8446 §§4.1.4, 4.2.8, 4.2.11. On retry the requested share
