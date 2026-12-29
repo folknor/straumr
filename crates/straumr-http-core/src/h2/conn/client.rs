@@ -80,10 +80,12 @@ impl Connection<Client> {
             Ok(v) => v,
             Err(m) => return reject(self, Rejection::Malformed(m)),
         };
+        if let Err(reason) = ResponseFraming::status(status.status, end_stream)
+            .and_then(|()| framing.check_end(end_stream))
+        {
+            return reject(self, Rejection::Malformed(reason));
+        }
         if status.status.is_informational() {
-            if end_stream {
-                return reject(self, Rejection::Malformed(Malformed::Status));
-            }
             if s.role.interim == self.config.max_interim {
                 self.events.push_back(Queued::Rejected {
                     stream,
@@ -99,10 +101,6 @@ impl Connection<Client> {
             s.role.interim_size = size;
             let step = Step::Informational { stream, status };
             return Ok((step, Paid::by(Bound::Stream)));
-        }
-        let content_length = framing.data_length();
-        if end_stream && content_length.is_some_and(|n| n > 0) {
-            return reject(self, Rejection::Malformed(Malformed::ContentLength));
         }
         if let Some(s) = self.streams.get_mut(&id) {
             s.response = Some(framing);

@@ -150,25 +150,42 @@ pub(super) const fn refusal(error: PeerError) -> Rejection {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Form {
+    Ordinary,
+    Connect,
+    Extended,
+}
+impl Form {
+    pub(super) fn of(method: &[u8], protocol: bool) -> Self {
+        match (method, protocol) {
+            (b"CONNECT", true) => Self::Extended,
+            (b"CONNECT", false) => Self::Connect,
+            _ => Self::Ordinary,
+        }
+    }
+    fn projection(self) -> (Measured, Option<&'static [u8]>) {
+        match self {
+            Self::Ordinary => (Measured::Path, None),
+            Self::Connect => (Measured::Authority, None),
+            Self::Extended => (Measured::Path, Some(b"GET")),
+        }
+    }
+}
+
 /// Which limit a head breaks whose list is over its budget `most`, as far as the
 /// request line tells: HTTP/1.1 judges that first. A `CONNECT` with a `:protocol` is
 /// an extended one here even if this side does not take those. It is refused either
 /// way, and has no other form in HTTP/1.1 to be measured by.
 pub(super) fn over_budget(list: &HeaderList, limits: &Limits, most: u32) -> Rejection {
     let method = list.method();
-    let connect = method.and_then(|m| m.bytes) == Some(b"CONNECT");
-    let extended = connect && list.len_of(Measured::Protocol).is_some();
-    let target = list.len_of(if connect && !extended {
-        Measured::Authority
-    } else {
-        Measured::Path
-    });
-    let method = if extended {
-        b"GET".len()
-    } else {
-        // The shortest there is, if there is none.
-        method.map_or(1, |m| m.len)
-    };
+    let form = Form::of(
+        method.and_then(|m| m.bytes).unwrap_or_default(),
+        list.len_of(Measured::Protocol).is_some(),
+    );
+    let (which, replacement) = form.projection();
+    let target = list.len_of(which);
+    let method = replacement.map_or_else(|| method.map_or(1, |m| m.len), <[u8]>::len);
     let line = target.map_or(0, |n| crate::wire::request_line_len(method, n));
     let budget = crate::parse::scanner::start_budget(limits, 0, true);
     if line > budget.left && budget.error.limit() == Some(crate::LimitKind::StartLine) {
@@ -307,10 +324,12 @@ fn map(
             return Err(Malformed::MissingPseudo);
         }
     }
-    let extended_connect = p.protocol.is_some();
-    let tunnel = method == b"CONNECT";
-    let connect = tunnel && !extended_connect;
-    let method: &[u8] = if extended_connect { b"GET" } else { method };
+    let form = Form::of(method, p.protocol.is_some());
+    let (which, replacement) = form.projection();
+    let extended_connect = form == Form::Extended;
+    let tunnel = form != Form::Ordinary;
+    let connect = matches!(which, Measured::Authority);
+    let method = replacement.unwrap_or(method);
     let scheme = if connect {
         if p.scheme.is_some() || p.path.is_some() || p.authority.is_none() {
             return Err(Malformed::MissingPseudo);
@@ -449,6 +468,21 @@ pub(super) enum ResponseFraming {
 }
 
 impl ResponseFraming {
+    pub(super) fn status(status: crate::Status, end: bool) -> Result<(), Malformed> {
+        if status == 101 || (status.is_informational() && end) {
+            Err(Malformed::Status)
+        } else {
+            Ok(())
+        }
+    }
+    pub(super) fn check_end(self, end: bool) -> Result<(), Malformed> {
+        if end && self.data_length().is_some_and(|n| n > 0) {
+            Err(Malformed::ContentLength)
+        } else {
+            Ok(())
+        }
+    }
+
     pub(super) fn new(kind: ResponseKind, length: Option<u64>) -> Self {
         match kind {
             ResponseKind::Body => Self::Body(length),
@@ -511,9 +545,10 @@ pub(super) fn check_response(
             let value = std::str::from_utf8(f.value)
                 .ok()
                 .and_then(|v| v.parse::<u16>().ok())
-                .filter(|v| digits && *v != 101)
+                .filter(|_| digits)
                 .and_then(crate::Status::new);
             let code = value.ok_or(Malformed::Status)?;
+            ResponseFraming::status(code, false)?;
             let field = StatusField {
                 status: code,
                 sensitive: f.sensitive,

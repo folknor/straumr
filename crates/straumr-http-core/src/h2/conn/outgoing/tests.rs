@@ -1,5 +1,6 @@
 use super::super::{
-    Client, ClientConn, Config, Connection, ResponsePlan, Role, Server, ServerConn,
+    Client, ClientConn, Config, Connection, RequestMarks, ResponsePlan, Role, Scheme, Server,
+    ServerConn,
 };
 use super::*;
 use crate::h2::frame::{self, Decoded, Frame, SettingId};

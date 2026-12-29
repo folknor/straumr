@@ -8,7 +8,7 @@
 
 use super::error::Malformed;
 use super::fields::{self, ResponseFraming};
-use super::{RequestMarks, RequestParts, Scheme, SendError, StatusField};
+use super::{RequestParts, SendError, StatusField};
 use crate::h2::hpack::{Encoder, HeaderField};
 use crate::{
     headers::LowercaseFields,
@@ -69,11 +69,9 @@ impl Fields<'_> {
 
 enum Pseudo<'a> {
     Request {
-        method: &'a str,
-        authority: &'a str,
-        /// The scheme and path, which `CONNECT` does not have.
-        target: Option<(Scheme, &'a str)>,
-        marks: RequestMarks,
+        method: HeaderField<'a>,
+        authority: HeaderField<'a>,
+        target: Option<(HeaderField<'a>, HeaderField<'a>)>,
     },
     /// The status, in digits, and whether it is never indexed.
     Response([u8; 3], bool),
@@ -87,7 +85,8 @@ impl<'a> Section<'a> {
         end_stream: bool,
     ) -> Result<(Self, Option<u64>), SendError> {
         let kind = Kind::from(&request.method);
-        let connect = kind == Kind::Connect;
+        let connect =
+            fields::Form::of(request.method.as_str().as_bytes(), false) == fields::Form::Connect;
         if connect && request.authority.endpoint().port().is_none() {
             return Err(SendError::Field(Malformed::Authority));
         }
@@ -100,12 +99,33 @@ impl<'a> Section<'a> {
             }
             _ => return Err(SendError::Field(Malformed::Path)),
         };
+        let marks = request.marks;
         let mut section = Self {
             pseudo: Pseudo::Request {
-                method: request.method.as_str(),
-                authority: request.authority.as_str(),
-                target,
-                marks: request.marks,
+                method: HeaderField {
+                    name: b":method",
+                    value: request.method.as_str().as_bytes(),
+                    sensitive: marks.method,
+                },
+                authority: HeaderField {
+                    name: b":authority",
+                    value: request.authority.as_str().as_bytes(),
+                    sensitive: marks.authority,
+                },
+                target: target.map(|(scheme, path)| {
+                    (
+                        HeaderField {
+                            name: b":scheme",
+                            value: scheme.as_str().as_bytes(),
+                            sensitive: marks.scheme,
+                        },
+                        HeaderField {
+                            name: b":path",
+                            value: path.as_bytes(),
+                            sensitive: marks.path,
+                        },
+                    )
+                }),
             },
             fields: request.fields.into(),
             name: Vec::new(),
@@ -149,7 +169,7 @@ impl<'a> Section<'a> {
     ) -> Result<(Self, ResponseFraming), SendError> {
         let StatusField { status, sensitive } = field;
         let informational = status.is_informational();
-        if status == 101 || (informational && end_stream) {
+        if ResponseFraming::status(status, end_stream).is_err() {
             return Err(SendError::Status);
         }
         let kind = response_kind(method, status);
@@ -181,7 +201,7 @@ impl<'a> Section<'a> {
             ResponseFraming::new(kind, length)
         };
         section.end_stream |= !informational && framing == ResponseFraming::Empty;
-        if section.end_stream && framing.data_length().is_some_and(|n| n > 0) {
+        if framing.check_end(section.end_stream).is_err() {
             return Err(SendError::Body);
         }
         Ok((section, framing))
@@ -243,30 +263,26 @@ impl<'a> Section<'a> {
     }
 
     fn visit(&mut self, mut visit: impl FnMut(HeaderField<'_>)) {
-        let mut pseudo = |name, value, sensitive| {
-            visit(HeaderField {
-                name,
-                value,
-                sensitive,
-            });
-        };
         match &self.pseudo {
             Pseudo::Request {
                 method,
                 authority,
                 target,
-                marks,
             } => {
-                pseudo(b":method", method.as_bytes(), marks.method);
+                visit(*method);
                 if let Some((scheme, _)) = target {
-                    pseudo(b":scheme", scheme.as_str().as_bytes(), marks.scheme);
+                    visit(*scheme);
                 }
-                pseudo(b":authority", authority.as_bytes(), marks.authority);
+                visit(*authority);
                 if let Some((_, path)) = target {
-                    pseudo(b":path", path.as_bytes(), marks.path);
+                    visit(*path);
                 }
             }
-            Pseudo::Response(status, sensitive) => pseudo(b":status", status, *sensitive),
+            Pseudo::Response(status, sensitive) => visit(HeaderField {
+                name: b":status",
+                value: status,
+                sensitive: *sensitive,
+            }),
             Pseudo::Trailers => {}
         }
         let Ok(()) = self.fields.each(&mut self.name, |field| {

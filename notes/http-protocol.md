@@ -106,18 +106,6 @@ Put the pinned body range, decoder and trailer scanner behind one receive operat
 
 Model never-indexing as a property of the value that moves. `RequestMarks::received` has to recover four booleans, including the union of host and :authority marks, and callers have to pair these with the correct values again. Use marked pseudo-values as StatusField already does for status. Provide a forwarding projection that selects regular fields, removes host and preserves the marks and repeated fields together. Keep explicit policy for newly generated fields. The forwarding tests in `conn/client/tests/forwarding.rs` demonstrate both the required semantics and the manual assembly cost.
 
-## MSG-050 - Which target goes with which form of CONNECT is decided in several places
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-`fields::map`, `fields::over_budget` and `outgoing::Section::request` each decide which target goes with CONNECT. The first two separately choose GET length and path for extended CONNECT. The latter sends only ordinary and classic forms. The ordinary asterisk restriction is also in `../parse/interpret.rs::check_target`. Share a form descriptor that can project both exact bytes and a measured line from incomplete evidence. Preserve the deliberate use of the extended form for measurement even when negotiation is off. Keep HTTP/1 grammar validation of the projection.
-
-## MSG-051 - What a head may say about its end and length is decided on each side
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-`fields::check_response` and `Section::response` independently exclude 101. Client response_block and Section::response independently forbid informational END_STREAM and a final end with a positive required body. `../status.rs::response_kind`, must_be_empty, `../write.rs::OutgoingBody::announce` and ResponseFraming::new already own useful parts. Put HTTP/2 status eligibility and the final framing decision around those owners in one typed head plan. Make direction explicit. Outgoing 204 refuses Content-Length, incoming 204 parses a valid length but requires zero content. Successful CONNECT ignores received length and forbids sending one. The 205 empty-content restriction is deliberately sender-only in status.rs. These are real asymmetries to preserve, not evidence that one side should blindly adopt the other's checks.
-
 ## MSG-055 - An incomplete field list looks like a complete one
 
 *Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
