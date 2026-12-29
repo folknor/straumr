@@ -345,7 +345,7 @@ impl Directory {
             let parsed = EntityTag::parse(tag.as_bytes()).ok_or_else(|| {
                 attempt.error(FileOperation::Validate, io::ErrorKind::InvalidData.into())
             })?;
-            let (r, span) = Meta {
+            let delivery = Meta {
                 len: meta.len(),
                 tag: &tag,
                 parsed,
@@ -354,21 +354,19 @@ impl Directory {
                 mime,
             }
             .plan(h, now);
-            return Ok(Some(match span {
-                None => r.into(),
-                Some(ByteRange { start, count }) => {
-                    file.seek(io::SeekFrom::Start(start))
-                        .map_err(|e| attempt.error(FileOperation::Seek, e))?;
-                    Reply::reader(
-                        r,
-                        Some(count),
-                        Body {
-                            source: file.take(count),
-                            attempt,
-                        },
-                    )
+            return Ok(Some(delivery.send(|r, start, count| {
+                if let Err(e) = file.seek(io::SeekFrom::Start(start)) {
+                    return attempt.error(FileOperation::Seek, e).into();
                 }
-            }));
+                Reply::reader(
+                    r,
+                    Some(count),
+                    Body {
+                        source: file.take(count),
+                        attempt,
+                    },
+                )
+            })));
         }
         Ok(Some(unavailable()))
     }

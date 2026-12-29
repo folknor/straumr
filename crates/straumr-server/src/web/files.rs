@@ -22,6 +22,20 @@ fn method_refusal(h: &RequestHead<'_>) -> Option<Reply> {
     Some(crate::router::method_not_allowed(&methods).into())
 }
 
+enum Delivery {
+    Empty(Response),
+    Whole(Response, u64),
+    Partial(Response, ByteRange),
+}
+impl Delivery {
+    fn send(self, body: impl FnOnce(Response, u64, u64) -> Reply) -> Reply {
+        match self {
+            Self::Empty(r) => r.into(),
+            Self::Whole(r, len) => body(r, 0, len),
+            Self::Partial(r, span) => body(r, span.start(), span.count()),
+        }
+    }
+}
 struct Meta<'a> {
     len: u64,
     tag: &'a str,
@@ -31,7 +45,7 @@ struct Meta<'a> {
     mime: &'a str,
 }
 impl Meta<'_> {
-    fn plan(&self, h: &RequestHead<'_>, now: Option<SystemTime>) -> (Response, Option<ByteRange>) {
+    fn plan(&self, h: &RequestHead<'_>, now: Option<SystemTime>) -> Delivery {
         use straumr_http_core::HttpDate;
         let m = self
             .modified
@@ -51,46 +65,42 @@ impl Meta<'_> {
             }
             r
         };
-        let (mut r, span) = match conditional::plan(h, Some(self.parsed), m, Some(self.len), now) {
-            Plan::NotModified => return (response(crate::FinalStatus::NOT_MODIFIED), None),
-            Plan::PreconditionFailed => {
-                return (response(crate::FinalStatus::PRECONDITION_FAILED), None);
+        let selected = conditional::Selected {
+            tag: Some(self.parsed),
+            modified: m.map(conditional::Modified),
+            extent: Some(conditional::Extent(self.len)),
+        };
+        let content = |code| {
+            let mut r = response(code)
+                .header("accept-ranges", "bytes")
+                .header("content-type", self.mime);
+            if self.encoding != ContentCoding::Identity {
+                r = r.header("content-encoding", self.encoding.token());
             }
-            Plan::Unsatisfiable => {
-                return (
-                    response(crate::FinalStatus::RANGE_NOT_SATISFIABLE)
-                        .header("content-range", format!("bytes */{}", self.len)),
-                    None,
-                );
-            }
-            Plan::Full => (
-                response(crate::FinalStatus::OK),
-                ByteRange {
-                    start: 0,
-                    count: self.len,
-                },
+            r
+        };
+        use crate::FinalStatus as Status;
+        match conditional::plan(h, selected, now) {
+            Plan::NotModified => Delivery::Empty(response(Status::NOT_MODIFIED)),
+            Plan::PreconditionFailed => Delivery::Empty(response(Status::PRECONDITION_FAILED)),
+            Plan::Unsatisfiable => Delivery::Empty(
+                response(Status::RANGE_NOT_SATISFIABLE)
+                    .header("content-range", format!("bytes */{}", self.len)),
             ),
-            Plan::Partial(span) => (
-                response(crate::FinalStatus::PARTIAL_CONTENT).header(
+            Plan::Full => Delivery::Whole(content(Status::OK), self.len),
+            Plan::Partial(span) => Delivery::Partial(
+                content(Status::PARTIAL_CONTENT).header(
                     "content-range",
                     format!(
                         "bytes {}-{}/{}",
-                        span.start,
-                        span.start + span.count - 1,
+                        span.start(),
+                        span.end_inclusive(),
                         self.len
                     ),
                 ),
                 span,
             ),
-        };
-        if self.encoding != ContentCoding::Identity {
-            r = r.header("content-encoding", self.encoding.token());
         }
-        (
-            r.header("accept-ranges", "bytes")
-                .header("content-type", self.mime),
-            Some(span),
-        )
     }
 }
 /// Supply a distinct, quoted strong entity tag for each immutable variant.
@@ -175,19 +185,14 @@ impl<'a> Embedded<'a> {
             mime: self.mime,
         };
         // An asset has no modification time, so no date is compared with one.
-        let (r, span) = meta.plan(h, Some(UNIX_EPOCH));
-        match span {
-            None => r.into(),
-            Some(ByteRange { start: s, count: n }) => {
-                #[expect(
-                    clippy::expect_used,
-                    reason = "the range was cut to the length of the asset, which is a `usize`"
-                )]
-                let [start, end] =
-                    [s, s + n].map(|at| usize::try_from(at).expect("within the asset"));
-                r.body(&asset.data[start..end]).into()
-            }
-        }
+        meta.plan(h, None).send(|r, s, n| {
+            #[expect(
+                clippy::expect_used,
+                reason = "the range was cut to the length of the asset, which is a `usize`"
+            )]
+            let [start, end] = [s, s + n].map(|at| usize::try_from(at).expect("within the asset"));
+            r.body(&asset.data[start..end]).into()
+        })
     }
 }
 

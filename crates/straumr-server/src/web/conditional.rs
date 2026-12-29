@@ -8,8 +8,29 @@ use straumr_http_core::{EntityTag, HttpDate};
 /// A satisfiable byte range in the selected representation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ByteRange {
-    pub start: u64,
-    pub count: u64,
+    start: u64,
+    count: u64,
+}
+impl ByteRange {
+    pub fn start(self) -> u64 {
+        self.start
+    }
+    pub fn count(self) -> u64 {
+        self.count
+    }
+    pub fn end_inclusive(self) -> u64 {
+        self.start + (self.count - 1)
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Extent(pub u64);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Modified(pub u64);
+/// Metadata of one selected representation. Times are in Unix seconds.
+pub struct Selected<'a> {
+    pub tag: Option<EntityTag<'a>>,
+    pub modified: Option<Modified>,
+    pub extent: Option<Extent>,
 }
 
 /// The result of evaluating conditions after selecting a representation.
@@ -30,13 +51,14 @@ pub enum Plan {
 /// that form is no date.
 /// A malformed tag list cannot authorize a change or validate a cached copy.
 /// Callers handle routing, representation selection, and response headers.
-pub fn plan(
-    h: &RequestHead<'_>,
-    tag: Option<EntityTag<'_>>,
-    modified: Option<u64>,
-    len: Option<u64>,
-    now: Option<SystemTime>,
-) -> Plan {
+pub fn plan(h: &RequestHead<'_>, selected: Selected<'_>, now: Option<SystemTime>) -> Plan {
+    let Selected {
+        tag,
+        modified,
+        extent,
+    } = selected;
+    let modified = modified.map(|t| t.0);
+    let len = extent.map(|n| n.0);
     let now = now
         .and_then(|now| now.duration_since(SystemTime::UNIX_EPOCH).ok())
         .map(|since| since.as_secs());
@@ -50,7 +72,7 @@ pub fn plan(
         tags(h, Condition::Match, tag) != Some(true)
     } else {
         modified
-            .zip(date("if-unmodified-since"))
+            .and_then(|m| Some((m, date("if-unmodified-since")?)))
             .is_some_and(|(a, b)| a > b)
     };
     if precondition_failed {
@@ -66,7 +88,7 @@ pub fn plan(
         }
     } else if retrieval
         && modified
-            .zip(date("if-modified-since"))
+            .and_then(|m| Some((m, date("if-modified-since")?)))
             .is_some_and(|(a, b)| a <= b)
     {
         return Plan::NotModified;
@@ -86,15 +108,11 @@ pub fn plan(
             return Plan::Full;
         }
     }
-    match unique(h, "range")
+    unique(h, "range")
         .ok()
         .flatten()
         .and_then(|v| range(v, len))
-    {
-        None => Plan::Full,
-        Some(Err(())) => Plan::Unsatisfiable,
-        Some(Ok(span)) => Plan::Partial(span),
-    }
+        .unwrap_or(Plan::Full)
 }
 
 fn number(s: &str) -> Option<u64> {
@@ -105,7 +123,7 @@ fn number(s: &str) -> Option<u64> {
         n.saturating_mul(10).saturating_add(u64::from(b - b'0'))
     }))
 }
-fn range(value: &str, len: u64) -> Option<Result<ByteRange, ()>> {
+fn range(value: &str, len: u64) -> Option<Plan> {
     let (unit, span) = value.split_once('=')?;
     if !unit.eq_ignore_ascii_case("bytes") {
         return None;
@@ -135,9 +153,9 @@ fn range(value: &str, len: u64) -> Option<Result<ByteRange, ()>> {
         (n, m)
     };
     Some(if start >= len {
-        Err(())
+        Plan::Unsatisfiable
     } else {
-        Ok(ByteRange {
+        Plan::Partial(ByteRange {
             start,
             count: end - start + 1,
         })
@@ -197,20 +215,26 @@ mod tests {
 
     #[test]
     fn compares_range_bounds_at_full_precision() {
+        assert_eq!(range("bytes=0-", 0), Some(Plan::Unsatisfiable));
+        let Some(Plan::Partial(span)) = range("bytes=0-", u64::MAX) else {
+            panic!()
+        };
+        assert_eq!(span.end_inclusive(), u64::MAX - 1);
+        assert_eq!(span.count(), u64::MAX);
         for (value, expected) in [
             ("bytes=18446744073709551617-18446744073709551616", None),
             ("bytes=100000000000000000000-99999999999999999999", None),
             (
                 "bytes=18446744073709551616-18446744073709551617",
-                Some(Err(())),
+                Some(Plan::Unsatisfiable),
             ),
             (
                 "bytes=00018446744073709551616-18446744073709551616",
-                Some(Err(())),
+                Some(Plan::Unsatisfiable),
             ),
             (
                 "bytes=0002-18446744073709551616",
-                Some(Ok(ByteRange { start: 2, count: 8 })),
+                Some(Plan::Partial(ByteRange { start: 2, count: 8 })),
             ),
         ] {
             assert_eq!(range(value, 10), expected, "{value}");
@@ -262,7 +286,19 @@ mod tests {
                 panic!("expected a request");
             };
             let now = Some(SystemTime::UNIX_EPOCH);
-            assert_eq!(plan(&req, tag, None, Some(3), now), expected, "{wire:?}");
+            assert_eq!(
+                plan(
+                    &req,
+                    Selected {
+                        tag,
+                        modified: None,
+                        extent: Some(Extent(3))
+                    },
+                    now
+                ),
+                expected,
+                "{wire:?}"
+            );
         }
     }
 
@@ -282,7 +318,18 @@ mod tests {
                 panic!("expected a request");
             };
             let now = now.map(|now| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(now));
-            assert_eq!(plan(&req, None, Some(784_111_777), None, now), expected);
+            assert_eq!(
+                plan(
+                    &req,
+                    Selected {
+                        tag: None,
+                        modified: Some(Modified(784_111_777)),
+                        extent: None
+                    },
+                    now
+                ),
+                expected
+            );
         }
     }
 }

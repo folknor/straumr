@@ -338,14 +338,6 @@ Move Reader, Streamed, Home, Work, filter adapters and the shared length checks 
 
 # Compression and files
 
-## SRV-079 - Times and lengths of a condition can be swapped, and a range can be impossible
-
-*Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-`conditional::plan` takes adjacent `Option<u64>` values for modification seconds and representation length. Swapping them compiles. Give it a selected representation with typed modification time, extent and validator plus a clock observation. Derive the Last-Modified field and comparisons from one bounded timestamp as `Meta::plan` already does. An embedded asset has no modified time and currently passes a made-up `Some(UNIX_EPOCH)` as the clock. Pass absence and skip date work where it cannot affect a decision.
-
-`ByteRange { start, count }` is publicly constructible, including zero and overflow, despite promising a satisfiable range. `Meta::plan` also uses it for a whole zero-byte file. Use a private checked partial span with positive count and a bounded inclusive end. Return a delivery enum for no content, whole or partial in place of `(Response, Option<ByteRange>)`. A whole empty representation remains valid. Put Content-Range formatting, the checked slice and the seek/take parameters on that selection. Keep malformed/ignored, unsatisfiable and satisfiable distinct in `range`, currently `Option<Result<ByteRange, ()>>`. Keep the significant-digit comparison before saturation.
-
 ## SRV-081 - Choosing a representation, storing it and coding it share modules
 
 *Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*

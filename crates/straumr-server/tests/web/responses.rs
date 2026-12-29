@@ -210,9 +210,11 @@ fn web_contract_conditional_fields_are_one_list() {
     let evaluate = |fields: &str| {
         plan(
             &head(fields).view(),
-            EntityTag::parse(b"\"v,1\""),
-            None,
-            None,
+            conditional::Selected {
+                tag: EntityTag::parse(b"\"v,1\""),
+                modified: None,
+                extent: None,
+            },
             Some(std::time::SystemTime::UNIX_EPOCH),
         )
     };
