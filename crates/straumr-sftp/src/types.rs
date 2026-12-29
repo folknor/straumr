@@ -579,20 +579,7 @@ impl DirEntry {
     /// Retained storage excluding spare capacity, allocator overhead and the decoded batch.
     pub(crate) fn retained_bytes(&self) -> usize {
         let Self { name, attrs } = self;
-        let Attrs {
-            size: _,
-            owner: _,
-            permissions: _,
-            file_type: _,
-            times: _,
-            extended,
-        } = attrs;
-        let mut bytes = size_of::<Self>() + name.as_bytes().len();
-        for record in extended.iter() {
-            let crate::ExtensionRecord { name, data } = record;
-            bytes += size_of_val(record) + name.len() + data.len();
-        }
-        bytes
+        size_of::<Self>() + name.as_bytes().len() + attrs.extended_bytes()
     }
 }
 

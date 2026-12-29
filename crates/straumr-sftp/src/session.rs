@@ -7,8 +7,8 @@
 //! nobody has collected.
 
 use crate::error::protocol;
-pub use crate::limits::MAX_OUTSTANDING;
 use crate::limits::{CLOSE_RESERVE, OUTPUT_COMPACT_AT};
+pub use crate::limits::{MAX_OPEN_FILES, MAX_OUTSTANDING, REPLY_BYTES};
 use crate::model::{Attrs, Handle, Limits, StatVfs};
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
@@ -289,6 +289,29 @@ struct Completion {
     outcome: std::result::Result<Answer, Status>,
 }
 
+impl Completion {
+    fn bytes(&self) -> usize {
+        size_of::<Self>()
+            + match &self.outcome {
+                Err(status) => status.message.len(),
+                Ok(Answer::Handle(handle)) => handle.as_bytes().len(),
+                Ok(Answer::Data(Some(data)) | Answer::OneName(data)) => data.len(),
+                Ok(Answer::Name(Some(names))) => names
+                    .iter()
+                    .map(|n| size_of_val(n) + n.filename.len() + n.attrs.extended_bytes())
+                    .sum(),
+                Ok(Answer::Attrs(attrs)) => attrs.extended_bytes(),
+                Ok(
+                    Answer::Done
+                    | Answer::Data(None)
+                    | Answer::Name(None)
+                    | Answer::StatVfs(_)
+                    | Answer::Limits(_),
+                ) => 0,
+            }
+    }
+}
+
 /// The client side of one SFTP connection.
 pub struct Session {
     id: u64,
@@ -302,6 +325,7 @@ pub struct Session {
     next_id: u32,
     pending: HashMap<u32, Pending>,
     replies: HashMap<u32, Completion>,
+    reply_bytes: usize,
     extensions: Option<Extensions>,
     completed: u64,
     ended: bool,
@@ -366,6 +390,7 @@ impl Session {
             next_id: 0,
             pending: HashMap::new(),
             replies: HashMap::new(),
+            reply_bytes: 0,
             extensions: None,
             completed: 0,
             ended: false,
@@ -646,6 +671,13 @@ impl Session {
                 session: self.id
             });
         }
+        if !abandoned {
+            let bytes = completion.bytes();
+            if bytes > REPLY_BYTES - self.reply_bytes {
+                return Err(Error::LimitExceeded(Limit::ReplyBytes));
+            }
+            self.reply_bytes += bytes;
+        }
         self.pending.remove(&id);
         if abandoned {
             self.discard(completion)?;
@@ -672,7 +704,9 @@ impl Session {
         if id.session != self.id || self.replies.get(&id.number)?.end != id.end {
             return None;
         }
-        self.replies.remove(&id.number).map(|reply| reply.outcome)
+        let reply = self.replies.remove(&id.number)?;
+        self.reply_bytes -= reply.bytes();
+        Some(reply.outcome)
     }
 
     /// An erased change keeps the entire answer, including any refusal.
@@ -738,6 +772,7 @@ impl Session {
         for pending in self.pending.values_mut() {
             pending.abandoned = true;
         }
+        self.reply_bytes = 0;
         for (_, reply) in std::mem::take(&mut self.replies) {
             self.discard(reply)?;
         }
@@ -748,6 +783,29 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reply_storage_is_charged_until_collection() {
+        let mut session = Session::new();
+        session.take_output();
+        session.receive(&[0, 0, 0, 5, 2, 0, 0, 0, 3]).unwrap();
+        let path = crate::RemotePath::new("p").unwrap();
+        let ticket = session.request(calls::remove(&path)).unwrap();
+        session.take_output();
+        let mut reply = [0, 0, 0, 9, 101, 0, 0, 0, 0, 0, 0, 0, 0];
+        session.receive(&reply).unwrap();
+        assert!(session.reply_bytes > 0);
+        assert_eq!(session.take_reply(ticket).unwrap(), Some(Ok(())));
+        assert_eq!(session.reply_bytes, 0);
+        let _ticket = session.request(calls::remove(&path)).unwrap();
+        session.take_output();
+        session.reply_bytes = REPLY_BYTES;
+        reply[8] = 1;
+        assert!(matches!(
+            session.receive(&reply),
+            Err(Error::LimitExceeded(Limit::ReplyBytes))
+        ));
+    }
 
     #[test]
     fn sending_between_fragments_cannot_make_an_early_reply_valid() {

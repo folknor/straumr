@@ -294,6 +294,26 @@ fn a_close_batch_straddles_the_last_byte_sent() {
 }
 
 #[test]
+fn file_capacity_returns_after_queued_closes_settle() {
+    with_peers(async |peers| {
+        let mut sftp = closing(peers, |id, _| Some(status(id, 0))).await;
+        let mut files = Vec::new();
+        for _ in 0..straumr_sftp::session::MAX_OPEN_FILES {
+            files.push(open_named(&mut sftp, "/held").await);
+        }
+        assert!(matches!(
+            sftp.open(remote("/more"), OpenOptions::write(), &Attrs::default())
+                .await,
+            Err(Error::LimitExceeded(straumr_sftp::Limit::OpenFiles))
+        ));
+        drop(files.pop());
+        drop(open_named(&mut sftp, "/again").await);
+        drop(files);
+        sftp.close().await.unwrap();
+    });
+}
+
+#[test]
 fn many_files_that_close_well_hide_no_refusal_and_are_no_failure() {
     with_peers(async |peers| {
         for refuses in [true, false] {

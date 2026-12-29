@@ -46,6 +46,12 @@ pub(crate) const OVERHEAD: u64 = 1024;
 
 /// How many requests may await a reply.
 pub const MAX_OUTSTANDING: usize = 1024;
+
+/// Maximum high-level file handles awaiting release per session.
+pub const MAX_OPEN_FILES: usize = 4096;
+/// Aggregate size of checked replies waiting for collection.
+pub const REPLY_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const HISTORY_BYTES: usize = 8 * 1024 * 1024;
 /// How many more may be outstanding to close handles during cleanup.
 pub(crate) const CLOSE_RESERVE: usize = 1024;
 /// Compact the consumed prefix when another maximum-size frame would cross this threshold.

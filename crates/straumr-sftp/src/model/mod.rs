@@ -232,6 +232,13 @@ pub struct Attrs {
 }
 
 impl Attrs {
+    pub(crate) fn extended_bytes(&self) -> usize {
+        self.extended
+            .iter()
+            .map(|record| size_of_val(record) + record.name.len() + record.data.len())
+            .sum()
+    }
+
     /// Attributes holding only these permission bits.
     pub fn with_permissions(mode: Mode) -> Self {
         Self {

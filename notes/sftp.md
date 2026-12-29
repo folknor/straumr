@@ -127,24 +127,6 @@ Keep one operation coordinator over that driver. It owns begin, settlement, admi
 
 # What is kept of changes
 
-## SFT-030 - Decoded replies and ended records have no budget in bytes
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**Request count, retained bytes and lifetime are different budgets.** `MAX_OUTSTANDING` bounds protocol slots. A low-level session can hold that many decoded NAME or ATTRS replies, whose Vecs of structs can cost much more than their wire size. The listing budget is charged later by the high-level client only. `MOST_KEPT` bounds ended records at sweep time, with no charge for long paths, boxed attributes or full refusal messages. A clipped Display does not free those bytes. `Changes::take` clones entries before draining final ones. Budget decoded and retained bytes separately, account for structural expansion as the listing code already does, move final records out, and count any evictions in forgotten. Test small byte budgets with empty extended records, large messages and many small entries. These sets are count-bounded, not unlimited by themselves.
-
-## SFT-031 - One call can keep more than the history may
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**One call can exceed the history limit by design.** `Changes::sweep` runs on begin and take. `a_running_call_keeps_all_of_its_own` explicitly retains twice the limit. `create_dir_all` can keep an entry per missing component, including refusals later excused by a successful probe. Ancestors share storage, but every prefix is sent and a deep chain has quadratic total path traffic. A large batch of dropped writable files can likewise accrue refusals until the next sweep. `sweep` repeatedly searches and removes from the middle, and calls `outcome()` merely to test Done, cloning refusal text during the search. Separate active tickets from completed history, retain compact summaries for the running call, bound recursive work explicitly and compact history in one pass using state predicates. Check deep paths, mixed successes and failures, cancellation and exact forgotten counts with small injected limits. Preserve every still-actionable ticket.
-
-## SFT-032 - Dropped files queue their closes without a limit
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**Dropped handles have no independent admission budget.** Each returned RemoteFile can later enqueue a cloned handle and path in `DroppedFiles`. Neither that Vec nor queued entries in `Changes` are limited by the number of requests currently on the wire. Tokio `close_file` even queues synchronously before its future is polled. Growth requires the application to accumulate files, and the server to keep granting opens. Give each opened file a session permit that survives through queued cleanup, and drain in bounded batches. Test many held files, simultaneous drops, never-polled closes, and shutdown with outstanding permits. Avoid dropping evidence merely because the queue is full.
-
 ## SFT-034 - The ledger of changes relies on calls in the right order
 
 *Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*

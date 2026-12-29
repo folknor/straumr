@@ -289,6 +289,12 @@ pub enum Limit {
     },
     /// The listing cannot fit in local memory.
     Collection,
+    /// Decoded replies waiting for collection.
+    ReplyBytes,
+    /// Open handles, including those waiting for cleanup.
+    OpenFiles,
+    /// Recursive directory creation exceeded the component or path traffic budget.
+    DirectoryDepth,
     /// Ordinary request slots.
     Outstanding,
     /// Abandoned handle close reserve.
@@ -310,6 +316,9 @@ impl fmt::Display for Limit {
                 write!(f, "directory listing exceeds {limit} bytes")
             }
             Self::Collection => f.write_str("cannot allocate the directory listing"),
+            Self::ReplyBytes => f.write_str("decoded replies exceed the session byte budget"),
+            Self::OpenFiles => f.write_str("too many open files"),
+            Self::DirectoryDepth => f.write_str("too many directory ancestors or path bytes"),
             Self::Outstanding => f.write_str("too many outstanding requests"),
             Self::Cleanup => f.write_str("too many handles to clean up"),
             Self::RequestTooLong => f.write_str("the request is too long"),

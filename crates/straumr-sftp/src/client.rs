@@ -145,6 +145,7 @@ pub(crate) struct Client<T: Transport> {
     options: SessionOptions,
     limits: crate::LimitNegotiation,
     dropped_files: Arc<DroppedFiles>,
+    issued: usize,
     /// Handles opened by an operation for its own use.
     transient: Vec<Handle>,
     /// The changes asked for, those of dropped calls and files included.
@@ -211,6 +212,7 @@ impl<T: Transport> Client<T> {
             limits: crate::LimitNegotiation::Absent,
             evidence: None,
             dropped_files: Arc::default(),
+            issued: 0,
             transient: Vec::new(),
             changes: Changes::default(),
             atomic: None,
@@ -643,6 +645,7 @@ impl<T: Transport> Client<T> {
     fn adopt_dropped_files(&mut self) {
         let dropped = std::mem::take(&mut *self.dropped_files.lock());
         let usable = self.is_usable();
+        self.issued -= dropped.len();
         for file in dropped {
             self.changes.file_dropped(file, usable);
         }
@@ -971,6 +974,11 @@ impl<T: Transport> Client<T> {
         attrs: &Attrs,
     ) -> Res<RemoteFile> {
         self.settle().await?;
+        // Settlement above drains previously surrendered permits before
+        // another open can use one. A concurrent drop stays charged until adoption.
+        if self.issued >= crate::session::MAX_OPEN_FILES {
+            return Err(Error::LimitExceeded(Limit::OpenFiles).into());
+        }
         let handle = if options.changes() {
             self.open_changing(path, options, attrs, None).await?;
             // From here on it is the caller's, in the poll that returns it.
@@ -981,6 +989,7 @@ impl<T: Transport> Client<T> {
                 (op, Err(status)) => return Err(refused(op, status, path)),
             }
         };
+        self.issued += 1;
         Ok(RemoteFile {
             handle,
             dropped_files: Some(Arc::downgrade(&self.dropped_files)),
@@ -1054,6 +1063,7 @@ impl<T: Transport> Client<T> {
         self.begin();
         self.check_file(&file)?;
         file.dropped_files = None;
+        self.issued -= 1;
         let change = Mutation::CloseFile {
             path: file.path.clone(),
         };

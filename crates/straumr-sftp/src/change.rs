@@ -418,6 +418,45 @@ impl Entry {
         matches!(self.purpose, Purpose::DroppedFile { .. })
     }
 
+    fn history(&self) -> Option<(bool, usize)> {
+        let State::Final(fate) = &self.state else {
+            return None;
+        };
+        let extra = match &self.change {
+            Mutation::Open { attrs, .. }
+            | Mutation::SetAttrs { attrs, .. }
+            | Mutation::SetFileAttrs { attrs, .. } => size_of::<Attrs>() + attrs.extended_bytes(),
+            Mutation::Rename { to, .. }
+            | Mutation::PosixRename { to, .. }
+            | Mutation::HardLink { to, .. } => to.storage(),
+            Mutation::Symlink { target, .. } => target.as_bytes().len(),
+            _ => 0,
+        };
+        let text = if let Fate::Refused(_, message) = fate {
+            message.as_bytes().len()
+        } else {
+            0
+        };
+        let harmless = matches!(fate, Fate::Done)
+            && !matches!(self.change,Mutation::Write{progress,..} if progress.confirmed!=progress.length);
+        Some((
+            harmless,
+            size_of::<Self>() + self.change.path().storage() + extra + text,
+        ))
+    }
+
+    fn into_report(self) -> DroppedChange {
+        let outcome = match self.state {
+            State::Final(Fate::Refused(code, message)) => Outcome::Refused { code, message },
+            _ => self.outcome(),
+        };
+        DroppedChange {
+            id: self.id,
+            change: self.change,
+            outcome,
+        }
+    }
+
     /// The next part of a write is asked for.
     fn write_on(&mut self, upto: u64, ticket: Ticket<Answer>) {
         assert!(matches!(self.state, State::Final(Fate::Done)));
@@ -480,6 +519,35 @@ pub(crate) struct Changes {
     forgotten: u64,
 }
 
+// Keep the newest failures first, then successes. Active entries have
+// no charge here because they cannot be evicted. Compact in original order.
+fn compact<T>(
+    entries: &mut VecDeque<T>,
+    mut bytes: usize,
+    charge: impl Fn(&T) -> Option<(bool, usize)>,
+) -> u64 {
+    let mut slots = MOST_KEPT;
+    let mut keep = vec![true; entries.len()];
+    for harmless in [false, true] {
+        for (index, item) in entries.iter().enumerate().rev() {
+            if let Some((class, cost)) = charge(item)
+                && class == harmless
+            {
+                if slots == 0 || cost > bytes {
+                    keep[index] = false;
+                } else {
+                    slots -= 1;
+                    bytes -= cost;
+                }
+            }
+        }
+    }
+    let before = entries.len();
+    let mut keep = keep.into_iter();
+    entries.retain(|_| keep.next().expect("one decision per entry"));
+    (before - entries.len()) as u64
+}
+
 impl Changes {
     /// A call begins, so all there is belongs to dropped ones.
     pub(crate) fn begin(&mut self) {
@@ -501,37 +569,42 @@ impl Changes {
     fn sweep(&mut self) {
         self.entries
             .retain(|entry| entry.is_listed() || !entry.is_final());
-        let ended = self.entries.iter().filter(|entry| entry.is_final()).count();
-        for _ in MOST_KEPT..ended {
-            let done = |entry: &Entry| entry.is_final() && entry.outcome() == Outcome::Done;
-            let at = self
-                .entries
-                .iter()
-                .position(done)
-                .or_else(|| self.entries.iter().position(Entry::is_final));
-            if let Some(at) = at {
-                self.entries.remove(at);
-                self.forgotten += 1;
-            }
-        }
-        while self.uploads.len() > MOST_KEPT {
-            let harmless = |(_, upload): &(u64, InterruptedUpload)| upload.is_settled();
-            let at = self.uploads.iter().position(harmless);
-            self.uploads.remove(at.unwrap_or(0));
-            self.forgotten += 1;
-        }
+        self.forgotten += compact(
+            &mut self.entries,
+            crate::limits::HISTORY_BYTES,
+            Entry::history,
+        );
+        self.forgotten += compact(
+            &mut self.uploads,
+            crate::limits::HISTORY_BYTES,
+            |(_, record)| {
+                let text = match &record.cleanup {
+                    Some(Outcome::Refused { message, .. }) => message.as_bytes().len(),
+                    _ => 0,
+                };
+                Some((
+                    record.is_settled(),
+                    size_of_val(record) + record.path.storage() + record.temporary.storage() + text,
+                ))
+            },
+        );
     }
 
     /// Take what is known. An entry without an answer stays as well.
     pub(crate) fn take(&mut self) -> DroppedChanges {
         self.sweep();
-        let changes = self
-            .entries
-            .iter()
-            .filter(|entry| entry.is_listed())
-            .map(Entry::told)
-            .collect();
-        self.entries.retain(|entry| !entry.is_final());
+        let mut changes = Vec::new();
+        for _ in 0..self.entries.len() {
+            let entry = self.entries.pop_front().expect("original length");
+            if entry.is_final() {
+                changes.push(entry.into_report());
+            } else {
+                if entry.is_listed() {
+                    changes.push(entry.told());
+                }
+                self.entries.push_back(entry);
+            }
+        }
         DroppedChanges {
             changes,
             uploads: self.uploads.drain(..).map(|(_, upload)| upload).collect(),
@@ -761,6 +834,19 @@ mod tests {
         }
         let dropped = changes.take();
         assert_eq!((dropped.uploads.len(), dropped.forgotten), (MOST_KEPT, 2));
+    }
+
+    #[test]
+    fn history_preserves_active_and_prefers_failures_with_a_byte_limit() {
+        let mut entries = VecDeque::from([
+            None,
+            Some((true, 2)),
+            Some((false, 4)),
+            Some((false, 2)),
+            Some((true, 1)),
+        ]);
+        assert_eq!(compact(&mut entries, 4, |entry| *entry), 2);
+        assert_eq!(entries, [None, Some((false, 2)), Some((true, 1))]);
     }
 
     #[test]

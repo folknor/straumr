@@ -23,6 +23,11 @@ impl PartialEq for RemotePath {
 impl Eq for RemotePath {}
 
 impl RemotePath {
+    // A short prefix can keep the whole original path alive.
+    pub(crate) fn storage(&self) -> usize {
+        self.bytes.len()
+    }
+
     /// Validate a path before starting an operation.
     pub fn new(bytes: impl AsRef<[u8]>) -> Result<Self> {
         let bytes = bytes.as_ref();
