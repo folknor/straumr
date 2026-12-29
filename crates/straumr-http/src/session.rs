@@ -47,28 +47,13 @@ mod pipe;
 mod submission;
 pub(crate) use submission::{Prepared, Submission};
 
-enum FinalByte {
-    Producing,
-    HeadOnly(usize),
-    Queued(usize),
-    Written,
-}
-impl FinalByte {
-    fn pending(&self) -> Option<usize> {
-        match self {
-            Self::HeadOnly(n) | Self::Queued(n) => Some(*n),
-            _ => None,
-        }
-    }
-}
-
 /// How much of one request the transport took, and the record that hears of it.
 ///
 /// Byte positions relative to the shared output queue. Bytes preceding
 /// this request (including HTTP/2 control frames) never count for it.
 struct WriteSpan {
     ahead: usize,
-    end: FinalByte,
+    end: Option<usize>,
     started: bool,
     progress: Arc<Progress>,
 }
@@ -77,17 +62,17 @@ impl WriteSpan {
     fn advance(&mut self, n: usize) {
         self.started |= n > self.ahead;
         self.ahead = self.ahead.saturating_sub(n);
-        if let FinalByte::HeadOnly(end) | FinalByte::Queued(end) = &mut self.end {
+        if let Some(end) = &mut self.end {
             *end = end.saturating_sub(n);
             if *end == 0 {
-                self.end = FinalByte::Written;
+                self.end = None;
                 self.progress.complete();
             }
         }
     }
     /// Whether the next bytes to go out can tell more of the request.
     fn open(&self) -> bool {
-        !self.started || self.end.pending().is_some()
+        !self.started || self.end.is_some()
     }
 }
 
@@ -103,26 +88,6 @@ enum Expectation {
     Released,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum UploadStop {
-    Active,
-    WriterFailed,
-    Declined,
-    EarlyResponse,
-    EarlyAfterFailure,
-}
-impl UploadStop {
-    fn stopped(self) -> bool {
-        matches!(
-            self,
-            Self::Declined | Self::EarlyResponse | Self::EarlyAfterFailure
-        )
-    }
-    fn cut(self) -> bool {
-        matches!(self, Self::WriterFailed | Self::EarlyAfterFailure)
-    }
-}
-
 struct Exchange<Upload> {
     span: WriteSpan,
     job: Job,
@@ -130,7 +95,7 @@ struct Exchange<Upload> {
     // Distance through the shared queue to the last pending byte of an
     // upload, including its head while the reader or window holds up DATA.
     tail: usize,
-    final_status: Option<straumr_http_core::StatusClass>,
+    success: bool,
     chunk: Vec<u8>,
     pos: usize,
     /// The reader has given its end, and is not asked again.
@@ -141,7 +106,11 @@ struct Exchange<Upload> {
     /// Once the connection takes no more bytes: how long the answer is still waited for.
     /// See [`Session::die`].
     last_wait: Deadline,
-    stop: UploadStop,
+    answered: bool,
+    stopped: bool,
+    /// The upload was not over when the connection stopped taking bytes, which
+    /// is why it never will be.
+    cut: bool,
 }
 impl<Upload: Copy> Exchange<Upload> {
     fn new(
@@ -153,11 +122,7 @@ impl<Upload: Copy> Exchange<Upload> {
     ) -> Self {
         let span = WriteSpan {
             ahead: head.start,
-            end: if upload.is_none() {
-                FinalByte::HeadOnly(head.end)
-            } else {
-                FinalByte::Producing
-            },
+            end: upload.is_none().then_some(head.end),
             started: false,
             progress: Arc::clone(&job.pipe().progress),
         };
@@ -180,7 +145,7 @@ impl<Upload: Copy> Exchange<Upload> {
             job,
             span,
             tail: if upload.is_some() { head.end } else { 0 },
-            final_status: None,
+            success: false,
             upload,
             chunk: Vec::new(),
             pos: 0,
@@ -189,12 +154,10 @@ impl<Upload: Copy> Exchange<Upload> {
             head_end,
             idle_end: Deadline::after(now, cfg.idle_timeout),
             last_wait: Deadline::NEVER,
-            stop: UploadStop::Active,
+            answered: false,
+            stopped: false,
+            cut: false,
         }
-    }
-
-    fn success(&self) -> bool {
-        self.final_status == Some(straumr_http_core::StatusClass::Success)
     }
 
     /// Some of the upload has not gone out: it is not all read, or its last
@@ -222,7 +185,7 @@ impl<Upload: Copy> Exchange<Upload> {
         {
             return Poll::Pending;
         }
-        let end = if self.final_status.is_some() {
+        let end = if self.answered {
             self.job.end
         } else {
             self.job.end.min(self.head_end)
@@ -279,7 +242,7 @@ impl<Upload: Copy> Exchange<Upload> {
         self.tail = wire.output().len();
         if last && n == len {
             self.upload = None;
-            self.span.end = FinalByte::Queued(self.tail);
+            self.span.end = Some(self.tail);
         }
         Poll::Ready(Ok(n))
     }
@@ -302,24 +265,20 @@ impl<Upload: Copy> Exchange<Upload> {
         head_waits: bool,
     ) -> Result<Head> {
         // At most one head per exchange.
-        if status.is_informational() || self.final_status.is_some() {
+        if status.is_informational() || self.answered {
             return Err(Error::invariant());
         }
-        self.final_status = Some(status.class());
+        self.answered = true;
+        self.success = status.class() == straumr_http_core::StatusClass::Success;
         // The peer has decided without the body, and is not sent one that it did
         // not ask for, however late the reader is with it.
         let unasked = self.expect != Expectation::Released;
         // A request that is answered before its head is out stays unsent, body
         // and all.
-        if head_waits || self.uploading() && (unasked || !self.success()) {
+        if head_waits || self.uploading() && (unasked || !self.success) {
             self.upload = None;
-            self.stop = if unasked {
-                UploadStop::Declined
-            } else if self.stop.cut() {
-                UploadStop::EarlyAfterFailure
-            } else {
-                UploadStop::EarlyResponse
-            };
+            self.stopped = true;
+            self.cut &= !unasked;
             self.expect = Expectation::Released;
         }
         Ok(Head {
@@ -336,14 +295,14 @@ impl<Upload: Copy> Exchange<Upload> {
     /// each time that it goes on.
     fn heard(&mut self, now: Instant, idle: Duration, searching: bool) {
         self.idle_end = Deadline::after(now, idle);
-        if searching && self.final_status.is_some() {
+        if searching && self.answered {
             self.last_wait = Deadline::after(now, LAST_ANSWER_TIME);
         }
     }
     /// How long the exchange may go on without progress.
     fn patience(&self) -> Timed {
         let head = Timed {
-            end: if self.final_status.is_some() {
+            end: if self.answered {
                 Deadline::NEVER
             } else {
                 self.head_end
@@ -351,7 +310,7 @@ impl<Upload: Copy> Exchange<Upload> {
             kind: ErrorKind::HeadTimeout,
         };
         // Credit since the last tick starts the idle time again there.
-        if (self.final_status.is_some() || self.uploading()) && self.job.pipe().idle_eligible() {
+        if (self.answered || self.uploading()) && self.job.pipe().idle_eligible() {
             head.earlier(Timed {
                 end: self.idle_end,
                 kind: ErrorKind::IdleTimeout,
@@ -423,10 +382,11 @@ enum ExchangeEvent<'a> {
         end: bool,
     },
     End,
-    Rejected(Error),
-    Reset(Error),
-    /// Only a peer reset or GOAWAY can give this assurance.
-    Unprocessed(Error),
+    Failed {
+        error: Error,
+        /// The peer gave its word that it did nothing with the request.
+        refused: bool,
+    },
 }
 
 enum Step<'a, K> {
@@ -743,15 +703,13 @@ impl<E: Engine> Session<E> {
     /// learns of the end.
     fn end(&mut self, key: E::Key, head: Option<Head>, result: Result<()>) {
         if let Some(x) = self.active.remove(&key) {
-            let result =
-                if result.is_ok() && x.success() && !x.job.pipe().progress.upload_complete() {
-                    Err(Error::cut_short(
-                        self.dead.as_ref().filter(|_| x.stop.cut()),
-                    ))
-                } else {
-                    result
-                };
-            if result.is_err() || x.stop.stopped() || x.upload.is_some() {
+            let result = if result.is_ok() && x.success && !x.job.pipe().progress.upload_complete()
+            {
+                Err(Error::cut_short(self.dead.as_ref().filter(|_| x.cut)))
+            } else {
+                result
+            };
+            if result.is_err() || x.stopped || x.upload.is_some() {
                 self.wire.reset(key);
                 if let Some(reason) = E::RESET {
                     self.cap.drain(reason);
@@ -794,7 +752,7 @@ impl<E: Engine> Session<E> {
                 && let Some(x) = self.active.get_mut(&key)
             {
                 x.heard(now, self.cfg.idle_timeout, self.dead.is_some());
-                x.job.pipe().progress.partial_input();
+                x.job.pipe().progress.answering();
             }
             if n == bytes.len() {
                 return Ok(());
@@ -811,7 +769,7 @@ impl<E: Engine> Session<E> {
             let active = &self.active;
             let mut seen = |key: E::Key| {
                 if let Some(x) = active.get(&key) {
-                    x.job.pipe().progress.observed_head();
+                    x.job.pipe().progress.answered();
                 }
             };
             let (key, event) = match self.wire.poll(active.is_empty(), now, &mut seen)? {
@@ -846,7 +804,7 @@ impl<E: Engine> Session<E> {
                     let mut head = x.head(E::PROTOCOL, status, headers, waits)?;
                     x.heard(now, self.cfg.idle_timeout, self.dead.is_some());
                     head.handshake = self.handshake;
-                    if x.stop.stopped() {
+                    if x.stopped {
                         self.wire.stop_upload();
                     }
                     if !end {
@@ -865,12 +823,10 @@ impl<E: Engine> Session<E> {
                     None
                 }
                 ExchangeEvent::End => None,
-                ExchangeEvent::Rejected(error) | ExchangeEvent::Reset(error) => {
-                    self.end(key, None, Err(error));
-                    continue;
-                }
-                ExchangeEvent::Unprocessed(error) => {
-                    x.job.pipe().progress.refused();
+                ExchangeEvent::Failed { error, refused } => {
+                    if refused {
+                        x.job.pipe().progress.refused();
+                    }
                     self.end(key, None, Err(error));
                     continue;
                 }
@@ -1178,9 +1134,7 @@ impl<E: Engine> Session<E> {
         self.broken = true;
         self.silence_ruled_out |= !is_reset(&error);
         for x in self.active.values_mut() {
-            if x.uploading() && !x.stop.stopped() {
-                x.stop = UploadStop::WriterFailed;
-            }
+            x.cut = x.uploading() && !x.stopped;
             x.last_wait = Deadline::after(now, LAST_ANSWER_TIME);
         }
         self.search_end = Deadline::after(now, LAST_ANSWER_TIME);
