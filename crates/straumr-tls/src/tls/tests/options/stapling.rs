@@ -177,7 +177,12 @@ fn an_unreadable_stapled_crl_is_refused() {
 #[test]
 fn an_undated_stapled_crl_vouches_for_nobody() {
     let s = Stapling::new(b"undated-crl-ca");
-    let undetermined = || Fault::at(Reason::RevocationUndetermined, 0);
+    let undetermined = || {
+        Fault::at(Reason::RevocationUndetermined, 0).with_skips([(
+            straumr_diagnostics::TlsCrl::Stapled,
+            straumr_diagnostics::CrlRejection::MissingNextUpdate,
+        )])
+    };
     let revoked = || Fault::at(Reason::Revoked, 0);
     for (stapled, own, expected) in [
         (s.undated_crl(9), None, Some(undetermined())),

@@ -6,6 +6,13 @@ use crate::tls::refusal::expect::*;
 use crate::x509::oid;
 use crate::x509::{Certificate, DistinguishedName, Time};
 use straumr_crypto::algorithm_oid;
+use straumr_diagnostics::CrlRejection as Skip;
+
+fn unknown_status(cause: Skip, count: usize) -> Fault {
+    Fault::at(Reason::RevocationUndetermined, 0)
+        .with_skips((0..count).map(|i| (straumr_diagnostics::TlsCrl::Configured(i), cause)))
+}
+
 /// A CRL signed by the CA that revokes the leaf serial → chain
 /// validation refuses the leaf; a sibling leaf with a different serial
 /// validates normally.
@@ -176,7 +183,6 @@ fn a_crl_counts_by_its_number() {
         });
         (verdict, skipped.collect::<Vec<_>>())
     };
-    let unknown = || Some(Fault::at(Reason::RevocationUndetermined, 0));
 
     // 21 octets of magnitude, and 22 with the sign pad.
     let mut wide = [0xab; 21];
@@ -193,7 +199,10 @@ fn a_crl_counts_by_its_number() {
     assert_eq!(verify(&good, &listed), (revoked, vec![]));
     let forged = list(Some(&number), true);
     let skipped = vec![CrlRejection::InvalidSignature];
-    assert_eq!(verify(&forged, &unlisted), (unknown(), skipped));
+    assert_eq!(
+        verify(&forged, &unlisted),
+        (Some(unknown_status(Skip::InvalidSignature, 1)), skipped)
+    );
 
     let integer = |body: &[u8]| encode_tlv(tag::INTEGER, body);
     let octets = encode_tlv(tag::OCTET_STRING, &[1]);
@@ -221,7 +230,14 @@ fn a_crl_counts_by_its_number() {
         // Not even what it does list is taken from it.
         for chain in [&unlisted, &listed] {
             let skipped = vec![CrlRejection::MissingOrInvalidNumber];
-            assert_eq!(verify(&crl, chain), (unknown(), skipped), "{number:02x?}");
+            assert_eq!(
+                verify(&crl, chain),
+                (
+                    Some(unknown_status(Skip::MissingOrInvalidNumber, 1)),
+                    skipped
+                ),
+                "{number:02x?}"
+            );
         }
     }
 }
@@ -260,7 +276,7 @@ fn a_crl_counts_however_it_spells_its_issuer() {
             "crl  test ca",
             &other,
             43,
-            at_leaf(Reason::RevocationUndetermined),
+            Some(unknown_status(Skip::InvalidSignature, 1)),
         ),
         // Another name asks for nothing.
         ("CRL Test CB", &ca, 42, None),
@@ -320,19 +336,26 @@ fn an_undated_crl_revokes_and_never_vouches() {
     let clean = || build(43, &now).sign(&ca).unwrap();
     let undated = |serial| build(serial, &now).undated().sign(&ca).unwrap();
     let revoked = || Some(Fault::at(Reason::Revoked, 0));
-    let unknown = || Some(Fault::at(Reason::RevocationUndetermined, 0));
     for (case, lists, expected) in [
         ("names it", vec![undated(42)], revoked()),
-        ("does not", vec![undated(43)], unknown()),
+        (
+            "does not",
+            vec![undated(43)],
+            Some(unknown_status(Skip::MissingNextUpdate, 1)),
+        ),
         ("beside a dated one", vec![undated(43), clean()], None),
         ("the other way round", vec![clean(), undated(43)], None),
         ("against a dated one", vec![undated(42), clean()], revoked()),
         ("and behind it", vec![clean(), undated(42)], revoked()),
-        ("two of them", vec![undated(43), undated(44)], unknown()),
+        (
+            "two of them",
+            vec![undated(43), undated(44)],
+            Some(unknown_status(Skip::MissingNextUpdate, 2)),
+        ),
         (
             "not issued yet",
             vec![build(42, &later).undated().sign(&ca).unwrap()],
-            unknown(),
+            Some(unknown_status(Skip::OutsideValidity, 1)),
         ),
         (
             "of somebody else",
@@ -405,7 +428,7 @@ fn expired_crl_fails_closed() {
                 .err()
                 .unwrap()
         ),
-        Fault::at(Reason::RevocationUndetermined, 0)
+        unknown_status(Skip::OutsideValidity, 1)
     );
     // Inside its window the same CRL revokes.
     assert_eq!(
@@ -485,7 +508,7 @@ fn crl_signed_by_wrong_key_fails_closed() {
             .err()
             .unwrap()
         ),
-        Fault::at(Reason::RevocationUndetermined, 0)
+        unknown_status(Skip::InvalidSignature, 1)
     );
 }
 
@@ -810,7 +833,7 @@ fn crl_verification_budget_is_bounded_but_not_tight() {
     flood.add_der(junk(fits)).unwrap();
     assert_eq!(
         why(Verifier::new(&store, &flood, &now, &policy(), ChainPurpose::Server).verify(&chain)),
-        Fault::at(Reason::RevocationUndetermined, 0)
+        unknown_status(Skip::InvalidSignature, fits)
     );
     flood.add_der(junk(fits + 1)).unwrap();
     assert_eq!(
@@ -910,7 +933,7 @@ fn a_crl_is_signed_with_what_the_policy_permits() {
                 let expected = match (counts, revoked) {
                     (true, false) => Ok(()),
                     (true, true) => Err(Fault::at(Reason::Revoked, 0)),
-                    (false, _) => Err(Fault::at(Reason::RevocationUndetermined, 0)),
+                    (false, _) => Err(unknown_status(Skip::DisallowedAlgorithm, 1)),
                 };
                 assert_eq!(said, expected);
                 // Nor is the signature of one that cannot count checked.
@@ -1007,7 +1030,7 @@ fn crl_signed_with_sha1_rejected_under_modern_policy() {
             .err()
             .unwrap()
         ),
-        Fault::at(Reason::RevocationUndetermined, 0)
+        unknown_status(Skip::DisallowedAlgorithm, 1)
     );
 
     // Sanity: under an explicit SHA-1 opt-in, the same CRL revokes the leaf.

@@ -58,8 +58,8 @@ pub use keylog::{KeyLog, KeyLogRecord};
 pub use keylog::{KeyLogMode, KeyLogRefusal, KeyLogStatus, WriterKeyLog, file_keylog};
 pub use peek::{ClientHelloInfo, ClientHelloPeeker, peek_client_hello};
 pub use pki::{
-    CertChain, CertificatePolicy, CertificateReason, CrlLimits, CrlRefreshError, CrlStore,
-    IssuerPolicy, NameForm, OcspRefusal, PathLimit, PemCrls, RootCertStore, StoreError,
+    CertChain, CertificatePolicy, CertificateReason, CrlLimits, CrlRefreshError, CrlSkips,
+    CrlStore, IssuerPolicy, NameForm, OcspRefusal, PathLimit, PemCrls, RootCertStore, StoreError,
     registry_suffix,
 };
 pub use policy::{ClientPolicy, Offer, PolicySetting, PrivateAuthentication, ServerPolicy};

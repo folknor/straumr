@@ -9,7 +9,8 @@ impl From<SignatureRefusal> for CrlRejection {
     fn from(reason: SignatureRefusal) -> Self {
         match reason {
             SignatureRefusal::UnsupportedAlgorithm => Self::UnsupportedAlgorithm,
-            // The key that may not sign a certificate may not sign a CRL.
+            // The diagnostics vocabulary combines key and algorithm refusals.
+            // Both mean that the signature lies outside the selected policy.
             SignatureRefusal::DisallowedAlgorithm | SignatureRefusal::DisallowedKey => {
                 Self::DisallowedAlgorithm
             }
@@ -486,11 +487,40 @@ pub(super) enum SignatureFault {
     Invalid(crate::x509::Error),
 }
 
+/// Why the attempted path could not establish revocation status.
+/// A policy rejection includes refusals of the signing key.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CrlSkips {
+    details: alloc::vec::Vec<(straumr_diagnostics::TlsCrl, CrlRejection)>,
+    omitted: usize,
+}
+
+impl CrlSkips {
+    /// The first skipped lists and their reasons in evaluation order.
+    pub fn details(&self) -> &[(straumr_diagnostics::TlsCrl, CrlRejection)] {
+        &self.details
+    }
+
+    /// How many further skips exceeded the diagnostic bound.
+    pub fn omitted(&self) -> usize {
+        self.omitted
+    }
+
+    pub(super) fn record(&mut self, id: straumr_diagnostics::TlsCrl, reason: CrlRejection) {
+        if self.details.len() < crate::x509::limits::DETAILS {
+            self.details.push((id, reason));
+        } else {
+            self.omitted += 1;
+        }
+    }
+}
+
 /// A reason with the evidence for it. Whatever check finds the fault says which
 /// certificate it is about: that need not be the one the search is at.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Fault {
     pub(crate) reason: CertificateReason,
+    pub(crate) skips: Option<alloc::sync::Arc<CrlSkips>>,
     /// In the chain as the peer sent it, where a certificate sent twice counts
     /// where it came first.
     pub(crate) position: Option<usize>,
@@ -504,12 +534,26 @@ impl From<CertificateReason> for Fault {
         Self {
             reason,
             position: None,
+            skips: None,
             ocsp_position: None,
         }
     }
 }
 
 impl Fault {
+    #[cfg(test)]
+    pub(crate) fn with_skips(
+        mut self,
+        items: impl IntoIterator<Item = (straumr_diagnostics::TlsCrl, CrlRejection)>,
+    ) -> Self {
+        let mut skips = CrlSkips::default();
+        for (id, reason) in items {
+            skips.record(id, reason);
+        }
+        self.skips = Some(skips.into());
+        self
+    }
+
     /// A fault of the certificate at `position`, `None` for a local anchor.
     pub(crate) fn at(reason: CertificateReason, position: impl Into<Option<usize>>) -> Self {
         let position = position

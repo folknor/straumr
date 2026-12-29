@@ -57,7 +57,7 @@ mod verify;
 pub(crate) use crls::StapledCrl;
 pub use crls::{CrlLimits, CrlRefreshError, CrlStore, PemCrls};
 pub(crate) use error::Fault;
-pub use error::{CertificateReason, NameForm, OcspRefusal, PathLimit, StoreError};
+pub use error::{CertificateReason, CrlSkips, NameForm, OcspRefusal, PathLimit, StoreError};
 pub use identity::registry_suffix;
 pub use issuers::IssuerPolicy;
 #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]

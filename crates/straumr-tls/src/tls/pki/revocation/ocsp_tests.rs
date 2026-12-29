@@ -683,10 +683,15 @@ fn delegated_responder_revocation_follows_crls_unless_nocheck() {
     for ocsp in [&checked, &exempt, &direct] {
         run(&CrlStore::new(), ocsp).unwrap();
         run(&clean, ocsp).unwrap();
-        for crls in [&stale, &forged] {
+        use straumr_diagnostics::{CrlRejection, TlsCrl};
+        for (crls, cause) in [
+            (&stale, CrlRejection::OutsideValidity),
+            (&forged, CrlRejection::InvalidSignature),
+        ] {
             assert_eq!(
                 why(run(crls, ocsp)),
                 Fault::at(Reason::RevocationUndetermined, 0)
+                    .with_skips([(TlsCrl::Configured(0), cause)])
             );
         }
     }

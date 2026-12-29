@@ -27,6 +27,7 @@ impl Eq for CertificateError {}
 #[derive(Clone, PartialEq, Eq)]
 struct Detail {
     reason: CertificateReason,
+    skips: Option<Arc<super::CrlSkips>>,
     position: Option<usize>,
     ocsp_position: Option<usize>,
     /// As chosen. What goes out is [`CertificateError::alert`].
@@ -66,6 +67,12 @@ impl CertificateError {
     pub fn with_ocsp_position(mut self, entry: usize) -> Self {
         Arc::make_mut(&mut self.detail).ocsp_position = Some(entry);
         self
+    }
+
+    /// Which lists failed to establish status, when a CRL check was
+    /// requested and none vouched for this certificate.
+    pub fn crl_skips(&self) -> Option<&super::CrlSkips> {
+        self.detail.skips.as_deref()
     }
 
     /// Why.
@@ -172,6 +179,7 @@ impl From<Fault> for CertificateError {
         Self {
             detail: Arc::new(Detail {
                 reason: fault.reason,
+                skips: fault.skips,
                 position: fault.position,
                 ocsp_position: fault.ocsp_position,
                 alert,
@@ -600,6 +608,7 @@ pub(crate) mod expect {
         let refusal = refusal.unwrap_or_else(|| panic!("no refusal: {error:?}"));
         Fault {
             reason: refusal.reason().clone(),
+            skips: refusal.crl_skips().cloned().map(Into::into),
             position: refusal.position(),
             ocsp_position: refusal.ocsp_position(),
         }

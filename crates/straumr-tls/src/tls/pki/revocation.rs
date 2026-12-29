@@ -491,36 +491,40 @@ pub(super) fn check_revocation(
     };
     let policy = rules.policy;
     let (issuer_key, issuer_digest) = (issuer.key.key(), issuer.key.digest());
-    let undetermined = || Fault::at(CertificateReason::RevocationUndetermined, position);
+    let mut skips = super::CrlSkips::default();
     let mut usable = false;
     use straumr_diagnostics::CrlRejection;
     for (id, crl) in candidates {
+        let mut skipped = |work: &mut super::search::SignatureWork, cause| {
+            skips.record(id, cause);
+            work.skipped(id, cause);
+        };
         // RFC 5280 §5.1.1.2: the CRL's `signatureAlgorithm` must be one we
         // accept under `policy` - the same whitelist that gates cert-chain
         // signatures.
         let admitted = match crl.admit_signature(issuer_key, policy) {
             Ok(admitted) => admitted,
             Err(crate::x509::AdmissionFailure::Policy(reason)) => {
-                work.skipped(id, reason.into());
+                skipped(work, reason.into());
                 continue;
             }
             Err(crate::x509::AdmissionFailure::Algorithm(_)) => {
-                work.skipped(id, CrlRejection::InvalidAlgorithm);
+                skipped(work, CrlRejection::InvalidAlgorithm);
                 continue;
             }
         };
         if crl.required_number().is_err() {
-            work.skipped(id, CrlRejection::MissingOrInvalidNumber);
+            skipped(work, CrlRejection::MissingOrInvalidNumber);
             continue;
         }
         let next_update = crl.next_update();
         let this_update = crl.this_update();
         if !this_update.current_through(next_update.as_ref(), rules.time) {
-            work.skipped(id, CrlRejection::OutsideValidity);
+            skipped(work, CrlRejection::OutsideValidity);
             continue;
         }
         if !work.check_crl(id, admitted, issuer_digest)? {
-            work.skipped(id, CrlRejection::InvalidSignature);
+            skipped(work, CrlRejection::InvalidSignature);
             continue;
         }
         // A list whose entries cannot be read is never constructed, so the
@@ -529,12 +533,19 @@ pub(super) fn check_revocation(
             return Err(Fault::at(CertificateReason::Revoked, position));
         }
         if next_update.is_none() {
-            work.skipped(id, CrlRejection::MissingNextUpdate);
+            skipped(work, CrlRejection::MissingNextUpdate);
             continue;
         }
         usable = true;
     }
-    if usable { Ok(()) } else { Err(undetermined()) }
+    if usable {
+        Ok(())
+    } else {
+        Err(Fault {
+            skips: Some(skips.into()),
+            ..Fault::at(CertificateReason::RevocationUndetermined, position)
+        })
+    }
 }
 
 #[cfg(test)]
