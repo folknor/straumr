@@ -8,12 +8,12 @@ use crate::{
 };
 use futures_lite::future::block_on;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     fmt,
     future::Future,
     io,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -78,12 +78,12 @@ struct Line {
     /// In the order they came. All have the same time, so the first is also
     /// the next to run out of it.
     waiting: BTreeMap<u64, Waiter>,
-    /// What became of those who have yet to hear of it.
-    settled: HashMap<u64, Outcome>,
     /// The keeper is there, and looks at the line again before it goes.
     kept: bool,
 }
 struct Waiter {
+    // Once removed from the line, only the waiting future retains the outcome.
+    outcome: Arc<OnceLock<Outcome>>,
     end: Deadline,
     waker: CallerWaker,
 }
@@ -110,8 +110,8 @@ impl Line {
         while let Some(first) = self.waiting.first_entry()
             && first.get().end.passed(now)
         {
-            let (id, waiter) = first.remove_entry();
-            self.settled.insert(id, Outcome::Late);
+            let waiter = first.remove();
+            assert!(waiter.outcome.set(Outcome::Late).is_ok());
             wakes.push(waiter.waker);
         }
         Some(now)
@@ -119,8 +119,8 @@ impl Line {
     /// A place is given back, and goes to the first who waits.
     fn release(&mut self, wakes: &mut Vec<CallerWaker>) {
         self.expire(wakes);
-        if let Some((id, waiter)) = self.waiting.pop_first() {
-            self.settled.insert(id, Outcome::Granted);
+        if let Some((_, waiter)) = self.waiting.pop_first() {
+            assert!(waiter.outcome.set(Outcome::Granted).is_ok());
             wakes.push(waiter.waker);
         } else {
             self.taken -= 1;
@@ -320,7 +320,7 @@ pub(super) struct Held {
 /// One caller, who is in the line while it has a number.
 pub(super) struct Turn<'a> {
     limit: &'a Concurrency,
-    id: Option<u64>,
+    id: Option<(u64, Arc<OnceLock<Outcome>>)>,
     stake: Stake,
 }
 impl Turn<'_> {
@@ -379,8 +379,8 @@ impl Future for Turn<'_> {
             shared.tell(line, wakes);
             reservation = Some(shared.threads.reserve());
         };
-        let done = if let Some(id) = self.id {
-            match line.settled.remove(&id) {
+        let done = if let Some((id, outcome)) = &self.id {
+            match outcome.get() {
                 Some(Outcome::Granted) => Poll::Ready(Ok(self.granted())),
                 Some(Outcome::Late) => Poll::Ready(Err(NoPlace::TimedOut)),
                 None => {
@@ -389,7 +389,7 @@ impl Future for Turn<'_> {
                         reason = "whoever takes a waiter off the line settles it under the \
                                   same lock, and a wait that nobody ends is worse than a panic"
                     )]
-                    let waiter = line.waiting.get_mut(&id).expect("neither settled nor gone");
+                    let waiter = line.waiting.get_mut(id).expect("neither settled nor gone");
                     std::mem::swap(&mut waiter.waker, &mut waker);
                     Poll::Pending
                 }
@@ -430,8 +430,16 @@ impl Future for Turn<'_> {
                     arriving: false,
                 });
             }
-            line.waiting.insert(id, Waiter { end, waker });
-            self.id = Some(id);
+            let outcome = Arc::new(OnceLock::new());
+            line.waiting.insert(
+                id,
+                Waiter {
+                    end,
+                    waker,
+                    outcome: outcome.clone(),
+                },
+            );
+            self.id = Some((id, outcome));
             Poll::Pending
         };
         if done.is_ready() {
@@ -443,14 +451,14 @@ impl Future for Turn<'_> {
 }
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
-        let Some(id) = self.id else {
+        let Some((id, outcome)) = self.id.take() else {
             return;
         };
         let shared = &self.limit.0;
         let mut wakes = Vec::new();
         let mut line = shared.line();
         let waiter = line.waiting.remove(&id);
-        if let Some(Outcome::Granted) = line.settled.remove(&id) {
+        if let Some(Outcome::Granted) = outcome.get() {
             line.release(&mut wakes);
         }
         shared.tell(line, wakes);
@@ -560,7 +568,14 @@ mod tests {
     }
     fn counts(limit: &Concurrency) -> (usize, usize, usize) {
         let line = limit.0.line();
-        (line.taken, line.waiting.len(), line.settled.len())
+        (
+            line.taken,
+            line.waiting.len(),
+            line.waiting
+                .values()
+                .filter(|w| w.outcome.get().is_some())
+                .count(),
+        )
     }
 
     #[test]
@@ -613,6 +628,32 @@ mod tests {
     }
 
     /// The last to poll it is woken.
+    #[test]
+    fn waiting_turns_keep_their_own_expired_outcomes() {
+        let limit = Concurrency::with_queue(1, 1, Duration::MAX);
+        let place = limit.acquire_blocking().unwrap();
+        let bell = Arc::default();
+        let mut old = Vec::new();
+        for _ in 0..128 {
+            old.push(join(&limit, &bell));
+            let mut line = limit.0.line();
+            line.waiting.first_entry().unwrap().get_mut().end = Deadline::at(Instant::now());
+            let mut wakes = Vec::new();
+            line.expire(&mut wakes);
+            limit.0.tell(line, wakes);
+            assert_eq!(counts(&limit), (1, 0, 0));
+        }
+        drop(place);
+        while let Some(mut turn) = old.pop() {
+            assert!(matches!(
+                poll(&mut turn, &bell),
+                Poll::Ready(Err(NoPlace::TimedOut))
+            ));
+            drop(old.pop());
+        }
+        assert_eq!(counts(&limit), (0, 0, 0));
+    }
+
     #[test]
     fn a_caller_that_moves_is_woken_where_it_is() {
         let limit = Concurrency::with_queue(1, 1, Duration::MAX);
