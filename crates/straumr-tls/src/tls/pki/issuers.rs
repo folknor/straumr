@@ -48,7 +48,28 @@ impl core::fmt::Debug for P256 {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct BoundIssuers {
+    pub(super) unrestricted: bool,
+}
+
+impl BoundIssuers {
+    pub(crate) fn refuses(self, key: &AnyPublicKey) -> bool {
+        !self.unrestricted && is_p256(key)
+    }
+}
+
 impl IssuerPolicy {
+    pub(crate) fn below(&self, anchor: &crate::CertSha256) -> BoundIssuers {
+        BoundIssuers {
+            unrestricted: self.permits_p256_below(anchor),
+        }
+    }
+
+    pub(super) fn needs_exception(&self, key: &AnyPublicKey) -> bool {
+        self.restricts() && is_p256(key)
+    }
+
     /// Derive a default only if the caller left the choice open.
     pub(crate) fn resolve<'a>(
         signatures: &crate::signature_registry::SignaturePolicy,

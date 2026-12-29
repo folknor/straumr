@@ -115,7 +115,30 @@ impl<'a> RootInput<'a> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Grant {
+    Issue,
+    SelfIssuedPin,
+    ExternalPin,
+}
+
 impl TrustAnchor {
+    /// Only the grant for an exact leaf depends on who issued it.
+    pub(crate) fn grant(&self, exact: bool, self_issued: bool) -> Option<Grant> {
+        match (exact, self_issued, self.issues()) {
+            (false, _, true) => Some(Grant::Issue),
+            (true, true, _) => Some(Grant::SelfIssuedPin),
+            (true, false, false) => Some(Grant::ExternalPin),
+            _ => None,
+        }
+    }
+
+    /// Platform extras are checked for self-issuance on admission.
+    #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+    pub(crate) fn allows_extra(&self, exact: bool) -> bool {
+        self.grant(exact, true).is_some()
+    }
+
     /// The one check of whether a certificate can be a trust anchor, whoever
     /// builds the paths that end at it. The anchors handed to a platform's verifier
     /// pass it too.

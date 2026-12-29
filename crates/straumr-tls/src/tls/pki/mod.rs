@@ -62,8 +62,6 @@ pub(crate) use error::Fault;
 pub use error::{CertificateReason, CrlSkips, NameForm, OcspRefusal, PathLimit, StoreError};
 pub use identity::registry_suffix;
 pub use issuers::IssuerPolicy;
-#[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
-pub(crate) use issuers::is_p256;
 pub(crate) use judgement::Judgement;
 pub(crate) const MAX_CERTIFICATE_ENTRIES: usize = VERIFY_LIMITS.certificates;
 #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]

@@ -144,24 +144,6 @@ Proposed contract: An issuance constraint set with named permitted and excluded 
 
 The cache keys should state the evidence each verdict depends on. A certificate signature uses child identity and issuer key identity. A rejected staple edge uses child and issuer certificate identity. An authenticated responder uses the staple entry, direct or embedded signer and issuer key within a fixed verification context. Preserve these different equivalence relations. Give the caches methods taking an edge or a signer candidate instead of independent IDs and objects. In particular `check_crl` currently takes the key and its digest separately, although `IssuerKey` already binds them.
 
-## CERT-045 - Which keys are prohibited as issuers on a path is reconstructed three times
-
-*Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*
-
-`pki/issuers.rs` owns the exemption set and curve predicate. `search_anchors` combines them separately for discovery, the permitted route, direct pins, longer routes and the explanatory pass. `refused_issuer` reconstructs the completed path rule. `system/path.rs::refused_path` reconstructs it again with an index test for the peer and a fresh anchor hash per applicable issuer. They agree for the common roles inspected. The platform additionally handles separate chains with their own anchors. Rechecking a completed path is appropriate. The duplication is in deriving which roles and keys the check covers.
-
-Have `IssuerPolicy` classify a key once and bind a policy to each anchor. The bound policy should answer for a typed issuer or pin and return the offending role. Discovery needs a projection of that same classification for paths whose anchor is still unknown. Keep the two reachability sets and the separate explanation pass. Replace `Route.explains` with an explicit search phase whose completion rules prevent an explanatory route from returning an accepted path. Preserve the issuer tests for order, work, exemptions and revocation priority.
-
-## CERT-046 - Whether a leaf is trusted as itself is decided in many places
-
-*Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*
-
-`TrustAnchor::issues()`, `LeafKind::ExactAnchor`, `platform_leaf(supplied: bool)`, `start(exact: bool)` and `anchor_allows_path(issues, exact_leaf)` express different parts of one relationship. Model the possible uses as issuing for a child, an exact self-issued leaf, or an exact externally issued pin. Construct these cases from the anchor and checked candidate. An exact self-issued leaf still needs its signature checked. An external pin has no issuer for OCSP. Neither consumes an issuer-policy exception. An externally issued certificate capable of issuing is admitted as an authority only. Keep the distinction between self-issued and self-signed.
-
-`search_anchors` decides eligibility through the direct and pins iterators, `try_anchor` recomputes exactness, `start` combines it with issuance and leaf kind, `check_chosen` infers it from path length, `check_completed` reconstructs lack of an issuer and `refused_issuer` exempts the same case. `platform_leaf` uses prior local supply. The Windows and macOS selectors in `system/windows/decision.rs` and `system/macos/decision.rs` share `anchor_allows_path`, which alone does not capture the external-pin rule.
-
-I found no demonstrated conflict on reachable supplied roots. `system/mod.rs::parse_extra` rejects a non-self-issued extra before these selectors run, and `system/path.rs::leads_to` checks the endpoints and uniqueness before replay. Make the grant-use constructor above the owner. Pass a checked path with its endpoints bound through the platform boundary. Preserve both the preflight test for local supply and the final check of the selected path.
-
 ## CERT-051 - Search, preparation and evaluation of a path are one piece
 
 *Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*

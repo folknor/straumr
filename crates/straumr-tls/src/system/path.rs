@@ -5,7 +5,7 @@ use super::machine::{PlatformPath, Server};
 use super::{PlatformError, PlatformOperation, staples};
 use crate::signature_registry::{SignaturePolicy, SignatureRefusal};
 use crate::tls::pki::Collection;
-use crate::tls::pki::{TrustAnchor, is_p256, supplied_path};
+use crate::tls::pki::{TrustAnchor, supplied_path};
 use crate::tls::{CertificateError, CertificateReason, IssuerPolicy, VerifierError};
 use crate::x509::SignatureAlgorithmIdentifier;
 #[cfg(test)]
@@ -144,6 +144,7 @@ fn refused_path(
     let mut signature = None;
     let mut issuer = None;
     for (index, (chain, anchor)) in path.chains().enumerate() {
+        let bound = issuers.below(&crate::CertSha256(straumr_crypto::hash::sha256(anchor)));
         let mut child = None;
         for cert in chain {
             let parts = Parts::of(cert);
@@ -154,12 +155,7 @@ fn refused_path(
                 let Some(key) = parts.as_ref().and_then(|p| p.key(policy)) else {
                     return Some(about(server, CertificateReason::DisallowedKey, cert));
                 };
-                if issuer.is_none()
-                    && is_p256(&key)
-                    && !issuers.permits_p256_below(&crate::CertSha256(
-                        straumr_crypto::hash::sha256(anchor),
-                    ))
-                {
+                if issuer.is_none() && bound.refuses(&key) {
                     issuer = Some(about(server, CertificateReason::P256Issuer, cert));
                 }
                 if signature.is_none()

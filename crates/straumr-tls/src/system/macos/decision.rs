@@ -36,7 +36,7 @@ pub(in crate::system) fn anchors<'a, T>(
     let mut anchors = Vec::new();
     for extra in extras {
         let exact = extra.der == leaf;
-        if !crate::x509::cert::anchor_allows_path(extra.anchor.issues(), exact) {
+        if !extra.anchor.allows_extra(exact) {
             continue;
         }
         let anchor = certificate(&extra.der)?;

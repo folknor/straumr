@@ -170,9 +170,3 @@ impl CaStatus {
         matches!(self, Self::Ca { .. }) || usage.is_set(KeyCertSign) || usage.is_set(CrlSign)
     }
 }
-
-/// A configured anchor may terminate a path if it can issue certificates
-/// or the path consists of the exact configured leaf certificate.
-pub(crate) fn anchor_allows_path(issues: bool, exact_leaf: bool) -> bool {
-    issues || exact_leaf
-}
