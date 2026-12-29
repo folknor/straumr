@@ -233,7 +233,9 @@ impl Acceptor {
             .map(|a| a.map(Accepted::buffered))
             .map_err(|error| {
                 let mut response = Vec::new();
-                error.write_response(&mut response);
+                if error != RequestRefusal::AllocationFailed {
+                    error.write_response(&mut response);
+                }
                 (error, response)
             })
     }

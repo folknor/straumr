@@ -347,4 +347,28 @@ fn test_memory_per_connection_matches_formula() {
         assert!(conn.is_open() && conn.output().is_empty());
         send(&mut conn, &prepared).unwrap();
     }
+
+    // A preferred doubling can fail while the exact response still fits.
+    let open = || {
+        straumr_ws::ClientOpening::new(straumr_ws::ClientHandshake::with_nonce([0; 16]), "a", "/")
+            .unwrap()
+    };
+    let mut opening = open();
+    let mut first = b"HTTP/1.1 403 Forbidden\r\nX-Pad: ".to_vec();
+    first.resize(300, b'a');
+    assert!(opening.feed(&first).unwrap().is_none());
+    GLOBAL.fail_above(400);
+    let retry = opening.feed(&[b'x'; 50]);
+    GLOBAL.fail_above(usize::MAX);
+    assert!(retry.unwrap().is_none());
+    GLOBAL.fail_above(400);
+    let failed = opening.feed(&[b'x'; 100]);
+    GLOBAL.fail_above(usize::MAX);
+    assert!(matches!(
+        failed,
+        Err(straumr_ws::Error::Response(
+            straumr_ws::ResponseRejected::AllocationFailed
+        ))
+    ));
+    assert!(matches!(opening.feed(b""), Err(straumr_ws::Error::Closed)));
 }

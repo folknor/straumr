@@ -169,7 +169,7 @@ pub struct Refusal {
     status: straumr_http_core::Status,
     // Error is also carried by established connections. Only a refusal
     // should pay for the header index.
-    headers: Box<RefusalHeaders>,
+    headers: Box<[RefusalHeaders; 1]>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -184,12 +184,24 @@ impl Refusal {
     pub(crate) fn new<'a>(
         status: straumr_http_core::Status,
         headers: impl Iterator<Item = (&'a str, &'a [u8])> + Clone,
-    ) -> Self {
+    ) -> Result<Self, ResponseRejected> {
+        let failed = |_| ResponseRejected::AllocationFailed;
         let size = headers.clone().map(|(_, value)| value.len()).sum();
         let mut names = String::new();
-        // budget: max_head: as below, at its full size at once, so that no copy is left behind.
-        let mut values = WipedVec::from(Vec::with_capacity(size));
+        // budget: max_head: reserve every part before copying any credentials
+        names
+            .try_reserve_exact(headers.clone().map(|(name, _)| name.len()).sum())
+            .map_err(failed)?;
+        let mut values = WipedVec::from(
+            crate::conn::memory::replacement(size, size)
+                .map_err(|_| ResponseRejected::AllocationFailed)?,
+        );
+        let mut stored = Vec::new();
+        stored.try_reserve_exact(1).map_err(failed)?;
         let mut fields = Vec::new();
+        fields
+            .try_reserve_exact(headers.clone().count())
+            .map_err(failed)?;
         // budget: max_head: final head only, or fields that HTTP core has held to its ceilings.
         for (name, value) in headers {
             let start_name = names.len();
@@ -198,14 +210,18 @@ impl Refusal {
             values.extend_from_slice(value);
             fields.push((start_name..names.len(), start_value..values.len()));
         }
-        Self {
+        stored.push(RefusalHeaders {
+            names,
+            values,
+            fields,
+        });
+        Ok(Self {
             status,
-            headers: Box::new(RefusalHeaders {
-                names,
-                values,
-                fields,
-            }),
-        }
+            headers: stored
+                .into_boxed_slice()
+                .try_into()
+                .map_err(|_| ResponseRejected::AllocationFailed)?,
+        })
     }
 
     /// The HTTP status.
@@ -224,7 +240,7 @@ impl Refusal {
     ///
     /// See [`Refusal`].
     pub fn headers(&self) -> impl Iterator<Item = (&str, &[u8])> {
-        let headers = &self.headers;
+        let headers = &self.headers[0];
         headers
             .fields
             .iter()
@@ -260,7 +276,7 @@ impl core::fmt::Debug for Refusal {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Refusal")
             .field("status", &self.status)
-            .field("headers", &self.headers.fields.len())
+            .field("headers", &self.headers[0].fields.len())
             .finish()
     }
 }

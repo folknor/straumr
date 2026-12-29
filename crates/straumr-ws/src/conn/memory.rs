@@ -35,6 +35,23 @@ impl DerefMut for WipedVec {
 }
 
 impl WipedVec {
+    /// Keep an opening buffer bounded by the direction's cumulative head
+    /// allowance, including at most one trailing server read.
+    pub(crate) fn append_head(&mut self, bytes: &[u8], limit: usize) -> Result<(), WsError> {
+        let need = self
+            .len()
+            .checked_add(bytes.len())
+            .filter(|&n| n <= limit)
+            .ok_or(WsError::AllocationFailed)?;
+        if need > self.capacity() {
+            let target = self.capacity().saturating_mul(2).clamp(need, limit);
+            self.move_to(replacement(need, target)?);
+        }
+        // budget: max_head
+        self.extend_from_slice(bytes);
+        Ok(())
+    }
+
     pub(crate) fn capacity(&self) -> usize {
         self.0.capacity()
     }
@@ -117,9 +134,12 @@ impl Deref for WipedText {
 }
 
 impl WipedText {
-    pub(crate) fn with_room(capacity: usize) -> Self {
+    pub(crate) fn with_room(capacity: usize) -> Result<Self, WsError> {
         // budget: caller
-        Self(Zeroizing::new(String::with_capacity(capacity)))
+        let mut text = String::new();
+        text.try_reserve_exact(capacity)
+            .map_err(|_| WsError::AllocationFailed)?;
+        Ok(Self(Zeroizing::new(text)))
     }
 
     pub(super) fn capacity(&self) -> usize {
@@ -226,7 +246,7 @@ fn room(
 }
 
 /// A speculative growth policy must never decide whether the required bytes fit.
-pub(super) fn replacement(wanted: usize, target: usize) -> Result<Vec<u8>, WsError> {
+pub(crate) fn replacement(wanted: usize, target: usize) -> Result<Vec<u8>, WsError> {
     debug_assert!(wanted <= target);
     let mut fresh = Vec::new();
     // budget: caller: bounded by the respective queue, window or message limit

@@ -86,7 +86,7 @@ impl ClientHandshake {
             Disposition::Final(_) => {
                 return Ok(Some(OpeningResponse::Refused(Refusal::new(
                     status, headers,
-                ))));
+                )?)));
             }
             Disposition::Switch => {}
         }

@@ -295,6 +295,8 @@ where
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RequestRefusal {
+    /// The server could not retain the request.
+    AllocationFailed,
     /// The request method is not `GET`.
     NotGet,
     /// The HTTP version, target form or extension offer violates opening rules.
@@ -336,6 +338,7 @@ impl fmt::Display for RequestRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotGet => f.write_str("the opening handshake must be a GET request"),
+            Self::AllocationFailed => f.write_str("cannot allocate opening storage"),
             Self::HttpHead(error) => error.fmt(f),
             Self::MalformedHead => {
                 f.write_str("the HTTP version, target form or extension offer is not acceptable")
@@ -395,6 +398,7 @@ impl RequestRefusal {
     #[must_use]
     pub const fn status(&self) -> straumr_http_core::RefusalStatus {
         match self {
+            Self::AllocationFailed => straumr_http_core::RefusalStatus::SERVICE_UNAVAILABLE,
             Self::UnsupportedVersion => straumr_http_core::RefusalStatus::UPGRADE_REQUIRED,
             Self::HttpHead(error) if crate::head::exceeds_budget(*error) => {
                 straumr_http_core::RefusalStatus::REQUEST_HEADER_FIELDS_TOO_LARGE
@@ -451,6 +455,8 @@ impl RequestRefusal {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ResponseRejected {
+    /// The client could not retain the answer.
+    AllocationFailed,
     /// The response version is not exactly HTTP/1.1.
     MalformedHead,
     /// HTTP parsing failed before the WebSocket rules could be checked.
@@ -477,6 +483,7 @@ pub enum ResponseRejected {
 impl fmt::Display for ResponseRejected {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::AllocationFailed => f.write_str("cannot allocate opening storage"),
             Self::HttpHead(error) => error.fmt(f),
             Self::MalformedHead => f.write_str("the response is not HTTP/1.1"),
             Self::HeadTooLarge => f.write_str("the HTTP head exceeds the opening byte budget"),
@@ -835,9 +842,10 @@ pub(crate) fn said_by_peer(error: &io::Error) -> bool {
 }
 
 /// What a client says of an answer that it could not verify. The peer is not to blame for a limit
-/// of this end or a call without a nonce.
+/// or allocation failure at this end.
 pub(crate) fn unverified(why: &ResponseRejected) -> &'static str {
     match why {
+        ResponseRejected::AllocationFailed => "cannot allocate opening storage",
         ResponseRejected::HeadTooLarge => TOO_LARGE,
         ResponseRejected::HttpHead(error) if crate::head::exceeds_budget(*error) => TOO_LARGE,
         _ => "the server's answer breaks the rules",

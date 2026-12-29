@@ -195,14 +195,12 @@ pub(crate) async fn accept(
     let mut bytes = crate::conn::memory::WipedVec::default();
     let answer = receive(io, Listen::No, |chunk| {
         // budget: max_head: at most one read beyond the head.
-        let needed = bytes.len() + chunk.len();
-        if needed > bytes.capacity() {
-            let cap = (bytes.capacity() * 2)
-                .min(policy.max_request_head() + crate::tuning::STACK_READ)
-                .max(needed);
-            bytes.move_to(Vec::with_capacity(cap));
+        if bytes
+            .append_head(chunk, policy.max_request_head() + crate::tuning::STACK_READ)
+            .is_err()
+        {
+            return Some(Err((RequestRefusal::AllocationFailed, Vec::new())));
         }
-        bytes.extend_from_slice(chunk);
         acceptor.reply(&bytes).transpose()
     });
     let answer = match answer.await {
@@ -213,6 +211,9 @@ pub(crate) async fn accept(
         Ok(accepted) => {
             send(io, &accepted.response).await?;
             Ok(accepted)
+        }
+        Err((RequestRefusal::AllocationFailed, _)) => {
+            Err(io::Error::from(io::ErrorKind::OutOfMemory).into())
         }
         Err((refused, response)) => Err(Unopened::Refused(refused, response)),
     }

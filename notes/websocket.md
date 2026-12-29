@@ -37,12 +37,6 @@ WsUrl still rescans invalid target and authority input to distinguish escape and
 
 **Errors omit useful configuration context.** Empty required list, duplicate, invalid token and excessive client offer all yield InvalidProtocol. Bad host and origin lists lack an entry index. check_extra merges reserved names and rejected syntax. `head::request_error` and response_error collapse byte, start-line and field-line limits into HeadTooLarge while a field-count limit retains the HTTP error. Preserve reason, index, budget and observed length where available, with stable broad classifications for status and diagnostics. Follow InvalidLimit's existing model. Assert classification and printable context without including field contents, tokens or host names.
 
-## WSK-014 - Buffers of the opening grow by two copies of one rule
-
-*Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
-
-**Opening buffers duplicate capacity and allocation policy.** `opening::accept` and `client/opening.rs::ResponseBuffer::feed` both double a WipedVec by allocating a Vec and moving into it. The server allows a read beyond the budget to keep following frames, the client caps copying and borrows the suffix. Preserve those different ownership requirements in a shared bounded, fallible grow operation. Both currently use infallible with_capacity. Refusal::new and the handshake WipedText also allocate infallibly. A bounded size still permits process termination on allocator exhaustion. Test fallible growth and cleanup with the existing allocator harness, including the case where the preferred capacity alone fails. A growth lint can constrain constructors but cannot verify the correct bound by itself.
-
 ## WSK-016 - Host and path travel as two strings
 
 *Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*

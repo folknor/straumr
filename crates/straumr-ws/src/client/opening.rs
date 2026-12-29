@@ -270,12 +270,9 @@ impl ResponseBuffer {
         // budget: max_head: never copy an unbounded tail of frames or refusal body.
         let budget = handshake.max_response_head();
         let take = chunk.len().min(budget.saturating_sub(before));
-        let needed = before + take;
-        if needed > self.bytes.capacity() {
-            let cap = (self.bytes.capacity() * 2).min(budget).max(needed);
-            self.bytes.move_to(Vec::with_capacity(cap));
-        }
-        self.bytes.extend_from_slice(&chunk[..take]);
+        self.bytes
+            .append_head(&chunk[..take], budget)
+            .map_err(|_| ResponseRejected::AllocationFailed)?;
         let Some((answer, len)) = self.reader.read_client(handshake, &self.bytes)? else {
             return Ok(None);
         };

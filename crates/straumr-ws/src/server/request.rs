@@ -287,7 +287,8 @@ impl ServerHandshake {
             + protocols.iter().map(|p| p.len()).sum::<usize>();
         // It is a part of a head that whoever read it has held to a limit already.
         // budget: max_head: one allocation for all the retained text and a comma per protocol.
-        let mut buf = WipedText::with_room(len + protocols.len());
+        let mut buf = WipedText::with_room(len + protocols.len())
+            .map_err(|_| RequestRefusal::AllocationFailed)?;
         let mut push = |bytes: &[u8]| -> Result<Range<usize>, RequestRefusal> {
             let start = buf.len();
             let text = core::str::from_utf8(bytes).map_err(|_| RequestRefusal::MalformedHead)?;
