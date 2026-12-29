@@ -39,7 +39,7 @@ use crate::client::Client;
 use crate::error::{Failure, PipeFailure, PipeOp, Result, StopFailure};
 use crate::local::{TokioFile, open_tokio_upload};
 use crate::process::ProcessFailure;
-use crate::session::{Session, next_id};
+use crate::session::Session;
 use crate::ssh::{SshConfig, ValidatedSshConfig};
 use crate::transport::{Sink, Source, StepError, Transport, TransportEnd};
 use crate::{DownloadCheckpoint, DownloadOptions, SessionOptions, UploadCheckpoint, UploadOptions};
@@ -438,6 +438,44 @@ impl Drop for Pipes {
     }
 }
 
+/// Resolution and spawning share the same bound, including work left
+/// behind after cancellation. Only spawning belongs to a numbered attempt.
+async fn launch_step<T: Send + 'static>(
+    timer: &mut Timer,
+    deadline: Deadline,
+    timeout: crate::SessionTimeout,
+    session: Option<crate::session::SessionId>,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    static STARTS: ::tokio::sync::Semaphore = ::tokio::sync::Semaphore::const_new(32);
+    ::tokio::runtime::Handle::try_current()
+        .map_err(|e| PipeStage::Launch.error(io::Error::other(e)))?;
+    let start = async move {
+        let permit = STARTS
+            .acquire()
+            .await
+            .map_err(|e| PipeStage::Launch.error(io::Error::other(e)))?;
+        ::tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            work()
+        })
+        .await
+        .map_err(|e| PipeStage::Launch.error(io::Error::other(e)))?
+    };
+    let mut start = std::pin::pin!(start);
+    let result = std::future::poll_fn(|cx| {
+        if let Poll::Ready(done) = start.as_mut().poll(cx) {
+            return Poll::Ready(done);
+        }
+        timer
+            .poll(cx, deadline)
+            .map(|()| Err(connect_expired(session, timeout)))
+    })
+    .await;
+    timer.disarm();
+    result
+}
+
 /// The clock of a new session and the end of its connect timeout, from before
 /// anything else is done.
 fn begin(options: &SessionOptions) -> Result<(Timer, Deadline)> {
@@ -534,16 +572,14 @@ impl Sftp {
 
     /// Connect with `ssh`.
     pub async fn connect_with(config: &SshConfig, options: SessionOptions) -> Result<Self> {
-        let (timer, deadline) = begin(&options)?;
+        let (mut timer, deadline) = begin(&options)?;
         let config = config.clone();
         let timeout = options.connect_timeout;
-        Self::from_process(
-            move || Ok(Launch::Ssh(config.command(timeout)?.launch())),
-            options,
-            timer,
-            deadline,
-        )
-        .await
+        let launch = launch_step(&mut timer, deadline, timeout, None, move || {
+            Launch::resolve(&config, timeout)
+        })
+        .await?;
+        Self::from_process(launch, options, timer, deadline).await
     }
 
     /// Connect using settings resolved by [`SshConfig::validate`].
@@ -553,13 +589,7 @@ impl Sftp {
     ) -> Result<Self> {
         let (timer, deadline) = begin(&options)?;
         let command = config.command(options.connect_timeout);
-        Self::from_process(
-            move || Ok(Launch::Ssh(command.launch())),
-            options,
-            timer,
-            deadline,
-        )
-        .await
+        Self::from_process(Launch::Ssh(command.launch()), options, timer, deadline).await
     }
 
     /// Run `command` and speak SFTP over its standard input and output, as
@@ -569,13 +599,7 @@ impl Sftp {
     /// what it has started.
     pub async fn from_command(command: Command, options: SessionOptions) -> Result<Self> {
         let (timer, deadline) = begin(&options)?;
-        Self::from_process(
-            move || Ok(Launch::Custom(command, None)),
-            options,
-            timer,
-            deadline,
-        )
-        .await
+        Self::from_process(Launch::Custom(command, None), options, timer, deadline).await
     }
 
     /// As [`Sftp::from_command`], with the standard error of the process going to
@@ -599,7 +623,7 @@ impl Sftp {
     ) -> Result<Self> {
         let (timer, deadline) = begin(&options)?;
         Self::from_process(
-            move || Ok(Launch::Custom(command, Some(stderr))),
+            Launch::Custom(command, Some(stderr)),
             options,
             timer,
             deadline,
@@ -608,25 +632,23 @@ impl Sftp {
     }
 
     async fn from_process(
-        launch: impl FnOnce() -> Result<Launch> + Send + 'static,
+        launch: Launch,
         options: SessionOptions,
         timer: Timer,
         deadline: Deadline,
     ) -> Result<Self> {
-        let session = next_id();
-        ::tokio::runtime::Handle::try_current()
-            .map_err(|e| PipeStage::Launch.error(io::Error::other(e)))?;
-        let opening = super::Opening::new(session);
+        let attempt = super::Attempt::new(deadline);
+        let session = attempt.id;
         let mut timer = timer;
         let setup = Self::prepare_process(
             launch,
             options.connect_timeout,
             &mut timer,
-            deadline,
+            attempt.deadline,
             session,
         )
         .await;
-        let (stdout, stdin, process) = opening.ready(setup)?;
+        let ((stdout, stdin, process), deadline) = attempt.ready(setup)?;
         Self::start(
             Box::pin(stdout),
             Box::pin(stdin),
@@ -640,68 +662,48 @@ impl Sftp {
     }
 
     async fn prepare_process(
-        launch: impl FnOnce() -> Result<Launch> + Send + 'static,
+        launch: Launch,
         timeout: crate::SessionTimeout,
         timer: &mut Timer,
         deadline: Deadline,
         session: crate::session::SessionId,
     ) -> Result<(ChildStdout, ChildStdin, Process)> {
-        static STARTS: ::tokio::sync::Semaphore = ::tokio::sync::Semaphore::const_new(32);
         let clock = Arc::clone(timer.0.cutoff().clock());
         let interested = Arc::new(());
         let caller = Arc::downgrade(&interested);
-        let start = async move {
-            let permit = STARTS
-                .acquire()
-                .await
-                .map_err(|e| PipeStage::Launch.error(io::Error::other(e)))?;
-            ::tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                let Prepared {
-                    command,
-                    collects,
-                    default_program,
-                    login,
-                } = launch()?.prepare();
-                let reaper = crate::process::reaper()?;
-                #[cfg(windows)]
-                let mut command = command;
-                #[cfg(windows)]
-                let stderr = if collects {
-                    // Tokio's Windows process stderr uses a blocking thread. Own
-                    // the parent pipe directly so the reader can be cancelled.
-                    let (reader, writer) = crate::windows_pipe::ProcessStderr::pair()
-                        .map_err(|e| PipeStage::Create(Stream::Stderr).error(e))?;
-                    command.stderr(writer);
-                    Some(stderr::Polled::new(reader))
-                } else {
-                    None
-                };
+        let spawn = move || {
+            let Prepared {
+                command,
+                collects,
+                default_program,
+                login,
+            } = launch.prepare();
+            let reaper = crate::process::reaper()?;
+            #[cfg(windows)]
+            let mut command = command;
+            #[cfg(windows)]
+            let stderr = if collects {
+                // Tokio's Windows process stderr uses a blocking thread. Own
+                // the parent pipe directly so the reader can be cancelled.
+                let (reader, writer) = crate::windows_pipe::ProcessStderr::pair()
+                    .map_err(|e| PipeStage::Create(Stream::Stderr).error(e))?;
+                command.stderr(writer);
+                Some(stderr::Polled::new(reader))
+            } else {
+                None
+            };
 
-                if caller.strong_count() == 0 || deadline.passed(straumr_time::now(clock.as_ref()))
-                {
-                    return Err(connect_expired(session, timeout));
-                }
-                let (child, stdio) = child::Child::spawn(reaper, command, session)
-                    .map_err(|source| crate::process::spawn_error(source, default_program))?;
-                #[cfg(not(windows))]
-                let stderr = ();
-                Ok((child, stdio, collects, login, stderr))
-            })
-            .await
-            .map_err(|e| PipeStage::Launch.error(io::Error::other(e)))?
-        };
-        let mut start = std::pin::pin!(start);
-        let (child, stdio, collects, login, stderr) = std::future::poll_fn(|cx| {
-            if let Poll::Ready(done) = start.as_mut().poll(cx) {
-                return Poll::Ready(done);
+            if caller.strong_count() == 0 || deadline.passed(straumr_time::now(clock.as_ref())) {
+                return Err(connect_expired(Some(session), timeout));
             }
-            timer
-                .poll(cx, deadline)
-                .map(|()| Err(connect_expired(session, timeout)))
-        })
-        .await?;
-        timer.disarm();
+            let (child, stdio) = child::Child::spawn(reaper, command, session)
+                .map_err(|source| crate::process::spawn_error(source, default_program))?;
+            #[cfg(not(windows))]
+            let stderr = ();
+            Ok((child, stdio, collects, login, stderr))
+        };
+        let (child, stdio, collects, login, stderr) =
+            launch_step(timer, deadline, timeout, Some(session), spawn).await?;
         #[cfg(not(windows))]
         let () = stderr;
         #[cfg(test)]
@@ -756,6 +758,7 @@ impl Sftp {
         options: SessionOptions,
     ) -> Result<Self> {
         let (timer, deadline) = begin(&options)?;
+        let (session, deadline) = super::Attempt::new(deadline).handoff();
         Self::start(
             Box::pin(read),
             Box::pin(write),
@@ -763,7 +766,7 @@ impl Sftp {
             options,
             timer,
             deadline,
-            next_id(),
+            session,
         )
         .await
     }
@@ -932,20 +935,20 @@ mod tests {
             clock: Some(clock.handle()),
             ..SessionOptions::default()
         };
-        let (timer, deadline) = begin(&options).unwrap();
+        let (mut timer, deadline) = begin(&options).unwrap();
         let budget = options.connect_timeout.get();
         let polling = std::thread::current().id();
-        let result = Sftp::from_process(
-            move || {
-                assert_ne!(polling, std::thread::current().id());
-                clock.advance(budget + Duration::from_secs(1));
-                Ok(Launch::Custom(Command::new(""), None))
-            },
-            options,
-            timer,
-            deadline,
-        )
+        let timeout = options.connect_timeout;
+        let launch = launch_step(&mut timer, deadline, timeout, None, move || {
+            assert_ne!(polling, std::thread::current().id());
+            clock.advance(budget + Duration::from_secs(1));
+            Ok(Launch::Custom(Command::new(""), None))
+        })
         .await;
+        let result = match launch {
+            Ok(launch) => Sftp::from_process(launch, options, timer, deadline).await,
+            Err(error) => Err(error),
+        };
         assert!(
             matches!(
                 result,

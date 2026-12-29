@@ -324,8 +324,8 @@ fn a_short_path_is_judged_as_by_the_tree() {
 /// Longer paths over three policies with all that enters into them, picked at random.
 #[test]
 fn a_path_with_limits_and_rollovers_is_judged_as_by_the_tree() {
-    let mut x = 0x5280_5937_u64;
-    let mut below = move |n: u64| straumr_test_support::random::xorshift(&mut x) % n;
+    let mut x = straumr_test_support::random::Stream::seeded(0x5280_5937_u64);
+    let mut below = move |n: u64| x.word() % n;
     let mut verdicts = [0; 2];
     for _ in 0..40_000 {
         let mut some = || {

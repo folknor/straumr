@@ -310,7 +310,8 @@ impl Request {
 
     /// Adds a header field, validated as for [`crate::Response::header`].
     /// TE requires a Connection option the serializer does not emit.
-    /// TRACE refuses a field whose name says that it carries credentials, see
+    /// TRACE refuses a sensitive [`http::HeaderValue`] or a field whose name
+    /// says that it carries credentials. Pass the value with its mark intact, see
     /// [`trace_credential`](crate::fields::trace_credential). Leave out any other
     /// sensitive fields too (RFC 9110 section 9.3.8).
     /// A second `host`, or a `host` value
@@ -323,24 +324,26 @@ impl Request {
     /// assert_eq!(r.header_value("accept"), Some(&b"*/*"[..]));
     /// ```
     #[must_use]
-    pub fn header(self, name: &str, value: impl AsRef<[u8]>) -> Self {
+    pub fn header(self, name: &str, value: impl crate::HeaderInput) -> Self {
         let section = if self.method == Method::CONNECT {
             crate::FieldSection::Connect
         } else {
             crate::FieldSection::Request
         };
-        self.add_field(section, name, value.as_ref())
+        self.add_field(section, name, value)
     }
     /// Add a driver-generated field. These fields are numbered separately
     /// from application fields and undergo the same validation.
     #[must_use]
-    pub fn generated_header(self, name: &str, value: impl AsRef<[u8]>) -> Self {
-        self.add_field(crate::FieldSection::Generated, name, value.as_ref())
+    pub fn generated_header(self, name: &str, value: impl crate::HeaderInput) -> Self {
+        self.add_field(crate::FieldSection::Generated, name, value)
     }
 
-    fn check_field(&self, name: &str, value: &[u8]) -> Result<bool, UsageError> {
+    fn check_field(&self, name: &str, value: &[u8], sensitive: bool) -> Result<bool, UsageError> {
         let host = check_request_field(name, value, self.has_host)?;
-        if self.method == Method::TRACE && crate::fields::trace_credential(name.as_bytes(), false) {
+        if self.method == Method::TRACE
+            && crate::fields::trace_credential(name.as_bytes(), sensitive)
+        {
             return Err(UsageError::TraceCredential);
         }
         Ok(host)
@@ -348,7 +351,7 @@ impl Request {
 
     pub(crate) fn check_proxy_authorization(&self, value: &[u8]) -> Result<usize, UsageError> {
         let name = crate::fields::PROXY_AUTHORIZATION;
-        self.check_field(name, value)
+        self.check_field(name, value, true)
             .and_then(|_| {
                 crate::wire::field_layout(self.fields().len(), name.len(), value.len(), usize::MAX)
             })
@@ -356,9 +359,15 @@ impl Request {
             .map_err(|error| error.at(crate::FieldSection::Generated, self.generated as usize))
     }
 
-    fn add_field(mut self, section: crate::FieldSection, name: &str, value: &[u8]) -> Self {
+    fn add_field(
+        mut self,
+        section: crate::FieldSection,
+        name: &str,
+        input: impl crate::HeaderInput,
+    ) -> Self {
         if self.error.is_none() {
-            match self.check_field(name, value) {
+            let value = input.as_ref();
+            match self.check_field(name, value, input.is_sensitive()) {
                 Err(e) => self.error = Some(e),
                 Ok(host) => {
                     self.error = self.fields.push(name, value).err();
@@ -614,6 +623,35 @@ impl fmt::Debug for Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trace_checks_sensitive_values_before_writing_any_bytes() {
+        use crate::{ClientConn, FieldSection};
+        let trace = Request::new(Method::TRACE, "/").header("host", "a");
+        let mut value = http::HeaderValue::from_static("private");
+        assert_eq!(trace.clone().header("x-ref", &value).validate(), Ok(()));
+        value.set_sensitive(true);
+        assert_eq!(Request::get("/").header("x-ref", &value).validate(), Ok(()));
+        for (request, section, index) in [
+            (
+                trace.clone().header("x-ref", &value),
+                FieldSection::Request,
+                1,
+            ),
+            (
+                trace.generated_header("x-ref", value),
+                FieldSection::Generated,
+                0,
+            ),
+        ] {
+            let mut out = Vec::new();
+            assert_eq!(
+                ClientConn::new().send_request(&request, &mut out),
+                Err(UsageError::TraceCredential.at(section, index))
+            );
+            assert!(out.is_empty());
+        }
+    }
 
     #[test]
     fn borrowed_proxy_authorization_obeys_generated_field_checks() {

@@ -60,7 +60,7 @@ mod forward;
 pub mod grammar;
 mod headers;
 mod http_types;
-pub use http_types::HeaderMapError;
+pub use http_types::{HeaderInput, HeaderMapError};
 mod limits;
 mod memchr;
 mod message;

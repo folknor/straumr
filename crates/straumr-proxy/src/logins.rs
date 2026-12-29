@@ -23,8 +23,8 @@ struct Key {
     address: ProxyAddress,
     login: Credentials,
 }
-/// Decided here, from memory.
 
+/// What previous attempts established for this proxy and login.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum State {
     /// Never seen to work. Attempts go one at a time.

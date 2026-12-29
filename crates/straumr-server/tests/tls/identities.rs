@@ -26,6 +26,14 @@ fn a_local_signer_serves_every_listener() {
     }
 }
 
+#[derive(Debug)]
+enum DeviceEvent {
+    Asked,
+    Finished,
+    #[cfg(unix)]
+    Writer(thread::JoinHandle<io::Result<()>>),
+}
+
 /// A key in a device, which signs after a while or never.
 struct Device {
     key: straumr_tls::tls::LocalSigner,
@@ -34,28 +42,30 @@ struct Device {
     #[cfg_attr(not(unix), expect(dead_code))]
     descriptor: bool,
     /// Told when it is asked, and when nobody wants the signature any more.
-    said: mpsc::Sender<bool>,
+    said: mpsc::Sender<DeviceEvent>,
 }
 struct Signing {
     signature: Option<Box<dyn straumr_tls::tls::SignOp>>,
     at: Option<Instant>,
     #[cfg(unix)]
     ends: Option<(straumr_tls::tls::Readiness, std::os::unix::net::UnixStream)>,
-    said: mpsc::Sender<bool>,
+    said: mpsc::Sender<DeviceEvent>,
 }
 /// A descriptor and the device's end of it.
 #[cfg(unix)]
 fn ready_after(
+    said: &mpsc::Sender<DeviceEvent>,
     wait: Option<Duration>,
 ) -> (straumr_tls::tls::Readiness, std::os::unix::net::UnixStream) {
     let (near, far) = std::os::unix::net::UnixStream::pair().unwrap();
     if let Some(wait) = wait {
         let mut device = far.try_clone().unwrap();
-        thread::spawn(move || {
+        let writer = thread::spawn(move || {
             // real-time: the device takes so long.
             thread::sleep(wait);
             device.write_all(b"x")
         });
+        said.send(DeviceEvent::Writer(writer)).unwrap();
     }
     (straumr_tls::tls::Readiness::new(near.into()), far)
 }
@@ -74,8 +84,8 @@ impl straumr_tls::tls::HandshakeSigner for Device {
         #[cfg(unix)]
         let ends = self
             .descriptor
-            .then(|| ready_after(self.signs.then_some(wait)));
-        let _heard = self.said.send(true);
+            .then(|| ready_after(&self.said, self.signs.then_some(wait)));
+        let _heard = self.said.send(DeviceEvent::Asked);
         Ok(Box::new(Signing {
             signature,
             at: self.signs.then(|| Instant::now() + wait),
@@ -101,12 +111,12 @@ impl straumr_tls::tls::SignOp for Signing {
 }
 impl Drop for Signing {
     fn drop(&mut self) {
-        let _heard = self.said.send(false);
+        let _heard = self.said.send(DeviceEvent::Finished);
     }
 }
 
 /// An acceptor whose key is in a device, and what its clients have to trust.
-fn with_device(signs: bool, descriptor: bool) -> (Acceptor, Identity, mpsc::Receiver<bool>) {
+fn with_device(signs: bool, descriptor: bool) -> (Acceptor, Identity, mpsc::Receiver<DeviceEvent>) {
     let (own, id, heard) = device(signs, descriptor);
     let config = ServerConfig::builder(ServerPolicy::public(), own);
     let acceptor = Acceptor::with_config(&config.build().unwrap()).unwrap();
@@ -117,7 +127,11 @@ fn with_device(signs: bool, descriptor: bool) -> (Acceptor, Identity, mpsc::Rece
 fn device(
     signs: bool,
     descriptor: bool,
-) -> (straumr_tls::tls::Identity, Identity, mpsc::Receiver<bool>) {
+) -> (
+    straumr_tls::tls::Identity,
+    Identity,
+    mpsc::Receiver<DeviceEvent>,
+) {
     use straumr_tls::x509::Certificate;
     let validity = straumr_test_tls::validity();
     let (leaf, key) = Certificate::loopback_server(&validity, &["localhost"]).unwrap();
@@ -138,9 +152,17 @@ fn device(
 fn a_device_signs_on_every_listener() {
     for kind in ALL {
         for descriptor in [false, true] {
-            let (acceptor, id, _heard) = with_device(true, descriptor);
+            let (acceptor, id, heard) = with_device(true, descriptor);
             let server = start(kind, acceptor, BEYOND, 8);
             ask(&mut connect(server.addr, trust(&id)).unwrap());
+            #[cfg(unix)]
+            if descriptor {
+                let DeviceEvent::Writer(writer) = heard.recv_timeout(patience()).unwrap() else {
+                    panic!("missing device writer");
+                };
+                straumr_test_support::joined("device writer", patience(), writer).unwrap();
+            }
+            signed_once(&heard);
             server.finish();
         }
     }
@@ -169,7 +191,10 @@ fn a_device_that_does_not_sign_holds_no_listener() {
                 let mut peer = tcp(server.addr);
                 let mut client = Connection::client(&trust(&id).build().unwrap()).unwrap();
                 peer.write_all(&client.pop()).unwrap();
-                assert!(heard.recv_timeout(patience()).unwrap());
+                assert!(matches!(
+                    heard.recv_timeout(patience()),
+                    Ok(DeviceEvent::Asked)
+                ));
                 let since = Instant::now();
                 let mut server = Some(server);
                 match over {
@@ -180,14 +205,20 @@ fn a_device_that_does_not_sign_holds_no_listener() {
                 }
                 let what = format!("{kind:?} {descriptor} {over:?}");
                 let left = heard.recv_timeout(patience());
-                assert_eq!(left, Ok(false), "{what}");
+                assert!(
+                    matches!(left, Ok(DeviceEvent::Finished)),
+                    "{what}: {left:?}"
+                );
                 assert!(since.elapsed() < PROMPT, "{what}");
                 if over != Over::Stop {
                     // The only place is another client's now.
                     let mut next = tcp(server.as_ref().unwrap().addr);
                     let mut client = Connection::client(&trust(&id).build().unwrap()).unwrap();
                     next.write_all(&client.pop()).unwrap();
-                    assert!(heard.recv_timeout(patience()).unwrap(), "{what}");
+                    assert!(
+                        matches!(heard.recv_timeout(patience()), Ok(DeviceEvent::Asked)),
+                        "{what}"
+                    );
                     drop(next);
                 }
                 server.take().unwrap().finish();
@@ -212,10 +243,15 @@ fn swap_affects_only_later_handshakes() {
     }
 }
 
-fn signed_once(heard: &mpsc::Receiver<bool>) {
-    for asked in [true, false] {
-        assert_eq!(heard.recv_timeout(patience()), Ok(asked));
-    }
+fn signed_once(heard: &mpsc::Receiver<DeviceEvent>) {
+    assert!(matches!(
+        heard.recv_timeout(patience()),
+        Ok(DeviceEvent::Asked)
+    ));
+    assert!(matches!(
+        heard.recv_timeout(patience()),
+        Ok(DeviceEvent::Finished)
+    ));
 }
 
 /// From a key in memory to one in a device, and to another device.

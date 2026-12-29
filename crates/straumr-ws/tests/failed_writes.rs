@@ -411,7 +411,7 @@ fn a_failure_of_tls_has_the_kind_of_no_broken_connection() {
         let session = Connection::server(&server);
         let far = thread::spawn(move || TlsStream::new(far, session).unwrap());
         let mut near = TlsStream::new(near, Connection::client(&client).unwrap()).unwrap();
-        let mut far = far.join().unwrap();
+        let mut far = straumr_test_support::joined("the far", patience(), far);
         if expected.peer_alert().is_some() {
             near.get_mut().write_all(&FORGED).unwrap();
         }

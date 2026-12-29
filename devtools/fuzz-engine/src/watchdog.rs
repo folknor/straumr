@@ -103,6 +103,43 @@ impl Watch {
     }
 }
 
+// A coverage worker must be single-threaded, even when a target hangs.
+// Ask Linux to kill it when the spawning thread exits. Compare the parent
+// *after* arming the signal to catch a death between spawn and prctl.
+#[cfg(target_os = "linux")]
+fn follow_supervisor(parent: u32) -> io::Result<()> {
+    use std::ffi::{c_int, c_ulong};
+
+    unsafe extern "C" {
+        fn prctl(option: c_int, ...) -> c_int;
+        fn getppid() -> c_int;
+    }
+    const PR_SET_PDEATHSIG: c_int = 1;
+    const SIGKILL: c_ulong = 9;
+    const UNUSED: c_ulong = 0;
+    // SAFETY: This Linux operation takes the signal number and three
+    // unused machine words. Neither call takes any pointers.
+    if unsafe { prctl(PR_SET_PDEATHSIG, SIGKILL, UNUSED, UNUSED, UNUSED) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: getppid takes no arguments and has no preconditions.
+    if u32::try_from(unsafe { getppid() }) != Ok(parent) {
+        return Err(io::Error::other("fuzz supervisor exited during startup"));
+    }
+    Ok(())
+}
+
+// Elsewhere only uninstrumented replay runs. The supervisor owns the
+// sole writer of the worker's stdin pipe. EOF must stop even a stuck input.
+#[cfg(not(target_os = "linux"))]
+fn follow_supervisor(_: u32) -> io::Result<()> {
+    let _watcher = thread::Builder::new().spawn(|| {
+        let _closed = io::stdin().read_exact(&mut [0]);
+        std::process::exit(1);
+    })?;
+    Ok(())
+}
+
 /// Re-execute the same binary with a private checkpoint, including in libtest.
 /// Only the worker calls the supplied function.
 pub(crate) fn supervise(
@@ -112,7 +149,19 @@ pub(crate) fn supervise(
     run: impl FnOnce(&mut Watch) -> io::Result<()>,
 ) -> io::Result<()> {
     if let Some(path) = env::var_os(WORKER) {
+        let path = Path::new(&path);
+        let parent = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix(".worker-"))
+            .and_then(|name| name.split_once('-'))
+            .and_then(|(pid, _)| pid.parse().ok())
+            .ok_or_else(|| io::Error::other("invalid worker checkpoint"))?;
         let mut file = File::options().write(true).open(path)?;
+        // Both processes now have independent cursors. Neither needs the
+        // name again, even for recovery after killing the worker.
+        fs::remove_file(path)?;
+        follow_supervisor(parent)?;
         file.seek(SeekFrom::Start(8))?;
         let mut watch = Watch {
             file: Some(file),
@@ -150,6 +199,8 @@ fn launch(
     let mut file = File::create_new(&path)?;
     let result = (|| {
         Checkpoint::Idle.write(&mut file)?;
+        #[cfg(not(target_os = "linux"))]
+        command.stdin(std::process::Stdio::piped());
         let mut child = command.env(WORKER, &path).spawn()?;
         let result = monitor(&mut child, &mut file, &dir, timed, limit, Instant::now);
         if result.is_err() {
@@ -160,8 +211,11 @@ fn launch(
         result
     })();
     drop(file);
-    let cleanup = fs::remove_file(path);
-    result.and(cleanup)
+    // Also clean up if spawn failed or the worker never opened the file.
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => result.and(Err(error)),
+        _ => result,
+    }
 }
 
 fn monitor(
@@ -285,6 +339,50 @@ mod tests {
     }
 
     #[test]
+    fn supervisor_death_releases_a_wedged_workers_lock() {
+        use straumr_test_support::{Scratch, eventually, patience};
+
+        const ROOT: &str = "STRAUMR_ORPHAN_TEST_ROOT";
+        const TEST: &str = "watchdog::tests::supervisor_death_releases_a_wedged_workers_lock";
+        if let Some(root) = env::var_os(ROOT) {
+            let root = Path::new(&root);
+            supervise(root, &["--exact", TEST], None, |_| {
+                let _guard = crate::corpus::guard(root)?;
+                fs::write(root.join("locked"), [])?;
+                // No checkpoint is active. Even a broken implementation
+                // must eventually let the test worker go.
+                // real-time: fail-safe for an orphan if the supervisor link breaks.
+                thread::sleep(patience().saturating_mul(3));
+                Ok(())
+            })
+            .unwrap();
+            return;
+        }
+
+        let root = Scratch::new("supervisor-death");
+        let root = root.path();
+        let mut supervisor = Command::new(env::current_exe().unwrap())
+            .args(["--exact", TEST])
+            .env(ROOT, root)
+            .spawn()
+            .unwrap();
+        eventually("worker to acquire the corpus lock", || {
+            root.join("locked").exists()
+        });
+        let lock = File::options()
+            .write(true)
+            .open(root.join("corpus/.lock"))
+            .unwrap();
+        assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+        supervisor.kill().unwrap();
+        supervisor.wait().unwrap();
+        eventually("worker to release the corpus lock", || {
+            lock.try_lock().is_ok()
+        });
+        assert_eq!(fs::read_dir(root.join("artifacts")).unwrap().count(), 0);
+    }
+
+    #[test]
     fn wedged_seed_is_reaped_and_saved() {
         if env::var_os(WORKER).is_some() {
             let target = Target {
@@ -307,7 +405,7 @@ mod tests {
                 mutate: None,
             };
             supervise(Path::new("."), &[], None, |watch| {
-                check_seeds(watch, &target, &(target.seeds)())?;
+                check_seeds(watch, &target, &target.checked_seeds()?)?;
                 Ok(())
             })
             .unwrap();

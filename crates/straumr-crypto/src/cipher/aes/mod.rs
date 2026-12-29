@@ -371,7 +371,7 @@ mod tests {
         assert_eq!(block, from_hex::<16>("00112233445566778899aabbccddeeff"));
     }
 
-    use straumr_test_support::random::fill;
+    use straumr_test_support::random::Stream;
 
     /// The published answers and the backend comparison at every capability
     /// level, AES instructions without the wide baseline included.
@@ -437,13 +437,13 @@ mod tests {
         macro_rules! check {
             ($ty:ident, $kb:literal) => {{
                 let mut key = [0u8; $kb];
-                fill(0xA5A5_0000 + $kb, &mut key);
+                Stream::seeded(0xA5A5_0000 + $kb).fill(&mut key);
                 let hw = AesKey::from($ty::new(&crate::Zeroizing::new(key)));
                 let sw = AesKey::from($ty::new_software(&crate::Zeroizing::new(key)));
 
                 // Single block.
                 let mut a = [0u8; 16];
-                fill(1, &mut a);
+                Stream::seeded(1).fill(&mut a);
                 let (mut h1, mut s1) = (a, a);
                 hw.encrypt_block(&mut h1);
                 sw.encrypt_block(&mut s1);
@@ -453,7 +453,7 @@ mod tests {
 
                 // Batched: 23 blocks, two groups of eight and seven left over.
                 let mut data = [0u8; 16 * 23];
-                fill(0xDEAD_BEEF, &mut data);
+                Stream::seeded(0xDEAD_BEEF).fill(&mut data);
                 let (mut hb, mut sb) = (data, data);
                 hw.encrypt_blocks(
                     crate::cipher::aes::whole_blocks(&mut hb)
@@ -527,8 +527,8 @@ mod tests {
         let mut st = [0u8; 16];
         let mut rk = [0u8; 16];
         for seed in 0..512u64 {
-            fill(seed, &mut st);
-            fill(seed ^ 0xA5A5, &mut rk);
+            Stream::seeded(seed).fill(&mut st);
+            Stream::seeded(seed ^ 0xA5A5).fill(&mut rk);
             if seed < 256 {
                 st = [seed as u8; 16]; // every byte value in every lane
             }
@@ -571,8 +571,8 @@ mod tests {
         let mut st = [0u8; 16];
         let mut rk = [0u8; 16];
         for seed in 0..256u64 {
-            fill(seed, &mut st);
-            fill(seed ^ 0x5555, &mut rk);
+            Stream::seeded(seed).fill(&mut st);
+            Stream::seeded(seed ^ 0x5555).fill(&mut rk);
             assert_eq!(
                 AesRounds::detect().round(st, rk),
                 aes_round_soft(st, rk),

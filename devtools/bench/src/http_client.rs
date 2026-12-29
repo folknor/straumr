@@ -139,8 +139,14 @@ struct Engine {
     runtime: Option<tokio::runtime::Runtime>,
 }
 
-/// Callers that have been started.
-enum Crew<T> {
+/// Callers that have been started, and room for what they return. Most are joined in the
+/// window, which should not have to make any.
+struct Crew<T> {
+    callers: Callers<T>,
+    done: Vec<T>,
+}
+
+enum Callers<T> {
     Threads(Vec<std::thread::JoinHandle<T>>),
     Tasks(Vec<tokio::task::JoinHandle<T>>),
 }
@@ -177,35 +183,39 @@ impl Engine {
         T: Send + 'static,
         F: Future<Output = T> + Send + 'static,
     {
-        let Some(runtime) = &self.runtime else {
-            let start = |i| {
-                let work = work(i);
-                std::thread::Builder::new()
-                    .name(format!("caller-{i}"))
-                    .spawn(move || ready(work))
-                    .map_err(|e| format!("a caller's thread: {e}"))
-            };
-            return Ok(Crew::Threads((0..n).map(start).collect::<Result<_, _>>()?));
+        let done = Vec::with_capacity(n);
+        let callers = match &self.runtime {
+            None => {
+                let start = |i| {
+                    let work = work(i);
+                    std::thread::Builder::new()
+                        .name(format!("caller-{i}"))
+                        .spawn(move || ready(work))
+                        .map_err(|e| format!("a caller's thread: {e}"))
+                };
+                Callers::Threads((0..n).map(start).collect::<Result<_, _>>()?)
+            }
+            Some(runtime) => Callers::Tasks((0..n).map(|i| runtime.spawn(work(i))).collect()),
         };
-        Ok(Crew::Tasks(
-            (0..n).map(|i| runtime.spawn(work(i))).collect(),
-        ))
+        Ok(Crew { callers, done })
     }
 
     fn join<T>(&self, crew: Crew<T>) -> Result<Vec<T>, Failure> {
-        match crew {
-            Crew::Threads(all) => all
-                .into_iter()
-                .map(|caller| caller.join().map_err(|_| "a caller panicked".to_owned()))
-                .collect(),
-            Crew::Tasks(all) => self.run(async {
-                let mut done = Vec::with_capacity(all.len());
+        let Crew { callers, mut done } = crew;
+        match callers {
+            Callers::Threads(all) => {
+                for caller in all {
+                    done.push(caller.join().map_err(|_| "a caller panicked".to_owned())?);
+                }
+            }
+            Callers::Tasks(all) => self.run(async {
                 for caller in all {
                     done.push(caller.await.map_err(|e| format!("a caller: {e}"))?);
                 }
-                Ok(done)
-            }),
+                Ok::<(), Failure>(())
+            })?,
         }
+        Ok(done)
     }
 }
 
@@ -359,7 +369,7 @@ impl Wire {
 
     fn put(self, report: &mut Report) {
         report.text("protocol", if self.h2 { "h2" } else { "h1" });
-        report.put("tls", if self.tls { "yes" } else { "no" });
+        report.text("tls", if self.tls { "yes" } else { "no" });
     }
 }
 
@@ -685,6 +695,7 @@ impl Bench {
         let policy = if self.wire.tls {
             let (_, roots) = identity(&files.root, &files.leaf, &files.key)?;
             TlsPolicy::with_trust(Trust::roots(roots).map_err(|e| format!("roots: {e:?}"))?)
+                .with_client_policy(crate::pki::load_client_policy())
         } else {
             TlsPolicy::default()
         };
@@ -722,7 +733,7 @@ impl Bench {
     }
 
     fn put(&self, report: &mut Report) {
-        report.put("driver", self.engine.driver.name());
+        report.text("driver", self.engine.driver.name());
         self.wire.put(report);
     }
 }

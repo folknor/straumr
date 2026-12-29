@@ -52,10 +52,15 @@ fn breaking(replies: &'static [&'static [u8]], origin: Option<ServerConfig>, end
         say(&mut inner, PART);
         break_off(inner.get_mut().get_mut(), end);
     });
-    let url = format!("https://localhost:{}", addr.port());
-    Route { url, policy }
+    let url = format!("https://localhost:{}", addr.address().port());
+    Route {
+        url,
+        policy,
+        _server: addr,
+    }
 }
 struct Route {
+    _server: straumr_test_support::Server,
     url: String,
     policy: TlsPolicy,
 }
@@ -191,6 +196,7 @@ fn what_a_login_provider_meets_elsewhere_is_not_about_this_proxy() {
         let refusal = b"HTTP/1.1 407 No\r\nProxy-Authenticate: NTLM\r\nContent-Length: 0\r\n\r\n";
         say(&mut s, refusal);
     });
+    let addr = addr.address();
     for host in ["localhost", "127.0.0.1"] {
         let route = format!("http://u:p@{host}:{}", addr.port());
         let c = client(ProxyConnector::new(explicit(&route)).with_login(Arc::new(Elsewhere)));
@@ -200,7 +206,8 @@ fn what_a_login_provider_meets_elsewhere_is_not_about_this_proxy() {
                 .send(Request::get("http://o.test/").unwrap())
                 .err()
                 .unwrap();
-            assert_eq!(error.kind(), ErrorKind::Proxy, "{error:?}");
+            let ours = ErrorKind::Local(straumr_http::LocalKind::LoginProvider);
+            assert_eq!(error.kind(), ours, "{error:?}");
             assert_eq!(error.tls(), None);
             let own = own(&error).unwrap();
             let Error::LoginProvider(cause) = own else {

@@ -1,8 +1,9 @@
 //! `hpack-decode`: one field block decoded over and over, without a connection.
 
 use crate::common::{Args, Markers, Outcome, Phases, Report};
+use crate::hpack::{integer, string};
 use std::hint::black_box;
-use straumr_http_core::h2::hpack::{Decoder, HeaderList, huffman};
+use straumr_http_core::h2::hpack::{Decoder, HeaderList};
 
 /// The dynamic table that a peer may use unless it is told otherwise.
 const TABLE: usize = 4096;
@@ -10,33 +11,6 @@ const TABLE: usize = 4096;
 const BUDGET: usize = 1 << 20;
 /// What the values are made of. Their codes are of 5 to 7 bits.
 const ASCII: &[u8; 40] = b"abcdefghijklmnopqrstuvwxyz0123456789-/=.";
-
-/// A string literal (RFC 7541 section 5.2).
-fn string(out: &mut Vec<u8>, text: &[u8], coded: bool) {
-    let mut len = if coded {
-        huffman::encoded_len(text)
-    } else {
-        text.len()
-    };
-    let kind = if coded { 0x80 } else { 0 };
-    let byte = |n: usize| u8::try_from(n).unwrap_or(u8::MAX);
-    if len < 127 {
-        out.push(kind | byte(len));
-    } else {
-        out.push(kind | 127);
-        len -= 127;
-        while len >= 128 {
-            out.push(byte(len % 128) | 0x80);
-            len /= 128;
-        }
-        out.push(byte(len));
-    }
-    if coded {
-        huffman::encode(text, out);
-    } else {
-        out.extend_from_slice(text);
-    }
-}
 
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let names = args.choice("names", &["spelled", "static", "dynamic"])?;
@@ -63,7 +37,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let mut block = Vec::new();
     let mut values = Vec::new();
     for field in 0..fields {
-        let (kind, most) = if index == "yes" { (0x40, 63) } else { (0, 15) };
+        let (kind, bits) = if index == "yes" { (0x40, 6) } else { (0, 4) };
         match names.as_str() {
             "spelled" => {
                 block.push(kind);
@@ -71,12 +45,8 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             }
             // `content-type`, or the newest entry of the dynamic table.
             at => {
-                let at = if at == "static" { 31 } else { 62u8 };
-                if at < most {
-                    block.push(kind | at);
-                } else {
-                    block.extend_from_slice(&[kind | most, at - most]);
-                }
+                let at = if at == "static" { 31 } else { 62 };
+                integer(&mut block, kind, bits, at);
             }
         }
         let value: Vec<u8> = (0..len)

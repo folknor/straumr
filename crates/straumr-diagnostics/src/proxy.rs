@@ -87,6 +87,33 @@ pub enum ProxyBypassList {
     System(ProxySettingsOrigin),
 }
 
+/// What the system reader returned, without addresses or script contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxySettingsState {
+    /// No source supplied settings.
+    Absent,
+    /// The source supplied no proxy or script.
+    Direct(ProxySettingsOrigin),
+    /// The source itself could not be interpreted.
+    Unreadable(ProxySettingsOrigin, ProxySourceProblem),
+    /// Which settings are present, including unreadable individual entries.
+    Configured {
+        origin: ProxySettingsOrigin,
+        detect: bool,
+        script: bool,
+        proxies: bool,
+    },
+}
+
+/// Redacted reason the source could not be interpreted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxySourceProblem {
+    Encoding,
+    Malformed,
+    Invalid,
+    Unsupported,
+}
+
 /// What is new about the settings of the system.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]

@@ -136,7 +136,7 @@ fn driver_timeouts_can_be_off_or_huge() {
             let response = client.send(Request::get(&url).unwrap()).unwrap();
             assert_eq!(response.bytes().unwrap(), b"again");
             drop(client);
-            peer.join().unwrap();
+            straumr_test_support::joined("the peer", patience(), peer);
             clock.check(timeout);
         }
     }
@@ -173,7 +173,7 @@ fn tokio_timeouts_can_be_off_or_huge() {
                 .await
                 .expect("waiting for the peer to see shutdown");
             });
-            peer.join().unwrap();
+            straumr_test_support::joined("the peer", patience(), peer);
             clock.check(timeout);
         }
     }
@@ -489,7 +489,7 @@ fn driver_admission_to_the_pool_counts_against_the_deadlines() {
     }
     assert_eq!(route.dials.load(Ordering::SeqCst), 1);
     drop(client);
-    peer.join().unwrap();
+    straumr_test_support::joined("the peer", patience(), peer);
 }
 /// Each byte is within the idle timeout of the one before, all of them are
 /// not within the total. Nothing here depends on how long anything takes.
@@ -514,7 +514,7 @@ fn driver_total_deadline_holds_while_the_peer_goes_on() {
     .unwrap()
     .send(Request::get(&url).unwrap())
     .unwrap();
-    let mut peer = peer.join().unwrap();
+    let mut peer = straumr_test_support::joined("the peer", patience(), peer);
     for _ in 0..5 {
         clock.advance(T / 3);
         peer.write_all(b".").unwrap();
@@ -558,7 +558,7 @@ fn driver_deadlines() {
     clock.advance(T);
     assert_eq!(response.bytes().unwrap_err().kind(), ErrorKind::IdleTimeout);
     drop(client);
-    peer.join().unwrap();
+    straumr_test_support::joined("the peer", patience(), peer);
 
     let clock = HandClock::new();
     let timer = Arc::clone(&clock);
@@ -620,7 +620,7 @@ fn driver_head_and_idle_are_separate() {
         client.send(req).err().map(|e| e.kind()),
         Some(ErrorKind::HeadTimeout)
     );
-    t.join().unwrap();
+    straumr_test_support::joined("the peer", patience(), t);
 }
 
 #[test]

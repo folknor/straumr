@@ -5,7 +5,7 @@ use std::{
     io,
 };
 
-use crate::mutation::Rng;
+use crate::mutation::{MAX_INPUT, Rng};
 
 /// What one input arrived at. A target reports a mark after it has checked what the mark
 /// stands for, and only for something that a target reading nothing could not say.
@@ -21,7 +21,7 @@ impl Marks {
 
 /// An input that a target is known to read, built in and the same in every run.
 pub struct Seed {
-    pub(crate) name: &'static str,
+    pub(crate) name: String,
     pub(crate) input: Vec<u8>,
     pub(crate) reaches: &'static [&'static str],
 }
@@ -30,15 +30,28 @@ impl Seed {
     /// `input` reaches the marks in `reaches`, all of them and no others. There can be none,
     /// for an input that is refused on purpose.
     pub fn new(
-        name: &'static str,
+        name: impl Into<String>,
         input: impl Into<Vec<u8>>,
         reaches: &'static [&'static str],
     ) -> Self {
-        Self {
-            name,
+        let seed = Self {
+            name: name.into(),
             input: input.into(),
             reaches,
+        };
+        seed.check_length().expect("invalid built-in seed");
+        seed
+    }
+
+    fn check_length(&self) -> io::Result<()> {
+        if self.input.len() > MAX_INPUT {
+            return Err(io::Error::other(format!(
+                "seed {} has {} bytes, mutation limit is {MAX_INPUT}",
+                self.name,
+                self.input.len()
+            )));
         }
+        Ok(())
     }
 
     /// The marks it states.
@@ -68,7 +81,7 @@ pub struct Target {
 }
 
 // The CLI and the regression directories both identify a target by name alone.
-pub(crate) fn check_targets(targets: &[Target]) -> io::Result<()> {
+pub(crate) fn check_names(targets: &[Target]) -> io::Result<()> {
     if targets.is_empty() {
         return Err(io::Error::other("no fuzz targets"));
     }
@@ -91,4 +104,75 @@ pub(crate) fn check_targets(targets: &[Target]) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+impl Target {
+    // Validate the same inputs the worker will use. Constructing unrelated
+    // targets' seeds can require recording entire TLS conversations.
+    pub(crate) fn checked_seeds(&self) -> io::Result<Vec<Seed>> {
+        let seeds = (self.seeds)();
+        let mut names = HashSet::new();
+        for seed in &seeds {
+            seed.check_length()?;
+            if !names.insert(&seed.name) {
+                return Err(io::Error::other(format!(
+                    "{}: duplicate seed {}",
+                    self.name, seed.name
+                )));
+            }
+        }
+        Ok(seeds)
+    }
+}
+
+pub(crate) fn check_targets(targets: &[Target]) -> io::Result<Vec<(&Target, Vec<Seed>)>> {
+    check_names(targets)?;
+    targets
+        .iter()
+        .map(|target| Ok((target, target.checked_seeds()?)))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "mutation limit")]
+    fn a_seed_must_fit_a_mutation() {
+        let _seed = Seed::new("long", vec![0; MAX_INPUT + 1], &[]);
+    }
+
+    #[test]
+    fn inventory_checks_names_and_lengths_within_each_target() {
+        let target = Target {
+            name: "a",
+            run: |_, _| {},
+            words: &[],
+            seeds: || vec![Seed::new("same", vec![0; MAX_INPUT], &[])],
+            mutate: None,
+        };
+        check_targets(&[
+            target,
+            Target {
+                name: "b",
+                ..target
+            },
+        ])
+        .unwrap();
+        let duplicate = Target {
+            seeds: || vec![Seed::new("same", [], &[]), Seed::new("same", [1], &[])],
+            ..target
+        };
+        assert!(check_targets(&[duplicate]).is_err());
+        let long = Target {
+            seeds: || {
+                let mut seed = Seed::new("long", [], &[]);
+                seed.input.resize(MAX_INPUT + 1, 0);
+                vec![seed]
+            },
+            ..target
+        };
+        assert!(check_targets(&[long]).is_err());
+    }
 }

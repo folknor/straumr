@@ -422,12 +422,6 @@ mod tests {
 
     #[test]
     fn a_waker_that_panics_keeps_nobody_asleep() {
-        struct Bad;
-        impl std::task::Wake for Bad {
-            fn wake(self: Arc<Self>) {
-                panic!("a waker that panics");
-            }
-        }
         #[derive(Default)]
         struct Woken(AtomicBool);
         impl std::task::Wake for Woken {
@@ -441,8 +435,11 @@ mod tests {
         let others = [(); 2].map(|()| entry.reserve().unwrap());
         let waiters = [(); 3].map(|()| route.join());
         let woken = Arc::new(Woken::default());
-        waiters[0].watch(&Arc::new(Bad).into());
-        waiters[1].watch(&Arc::new(Bad).into());
+        let seen = [0, 1].map(|index| {
+            let (waker, counts) = straumr_test_support::hostile::waker();
+            waiters[index].watch(&waker);
+            counts
+        });
         waiters[2].watch(&Arc::clone(&woken).into());
         let pump = Arc::new(Woken::default());
         for held in others.into_iter().chain([held]) {
@@ -453,9 +450,10 @@ mod tests {
             assert!(pump.0.swap(false, SeqCst));
         }
         assert!(entry.idle() && woken.0.load(SeqCst));
+        assert_eq!(seen.map(|counter| counter.counts()), [(1, 1); 2]);
 
         // One that takes no part any more panics as well, and is gone.
-        waiters[1].watch(&Arc::new(Bad).into());
+        waiters[1].watch(&straumr_test_support::hostile::waker().0);
         let [first, second, third] = waiters;
         let taken = [&second, &third].map(|w| look(&entry, w));
         assert!(taken.iter().all(Option::is_some));

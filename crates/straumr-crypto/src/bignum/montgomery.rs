@@ -458,6 +458,7 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
 mod tests {
     use super::*;
     use crate::ct::{ConstantTimeEq, ConstantTimeGreater};
+    use straumr_test_support::random::Stream;
 
     // --- independent reference modular arithmetic (comparison-based) ---
 
@@ -524,14 +525,13 @@ mod tests {
     /// modulus that leaves its top limb empty.
     #[test]
     fn mulmod_matches_reference_192bit() {
-        let mut rng: u64 = 0x3A5C_96E1_0F7B_2D48;
+        let mut rng = Stream::seeded(0x3A5C_96E1_0F7B_2D48);
         for top in [0, 1, u64::MAX >> 1] {
-            let n =
-                Uint::<3>::from_limbs([splitmix64(&mut rng) | 1, splitmix64(&mut rng) >> 1, top]);
+            let n = Uint::<3>::from_limbs([rng.word() | 1, rng.word() >> 1, top]);
             let m = MontModulus::new(n);
             for _ in 0..20 {
                 let [a, b] = [(); 2].map(|()| {
-                    let limbs = [(); 3].map(|()| splitmix64(&mut rng));
+                    let limbs = [(); 3].map(|()| rng.word());
                     reduce(&Uint::from_limbs(limbs), &n)
                 });
                 assert_eq!(m.mul_mod(&a, &b), mulmod_ref(&a, &b, &n), "top={top:x}");
@@ -586,8 +586,6 @@ mod tests {
         r
     }
 
-    use straumr_test_support::random::splitmix64;
-
     /// The textbook `R²` loop `new` replaced: `2·64·L` doublings of 1.
     fn r2_by_doubling<const L: usize>(n: &Uint<L>) -> Uint<L> {
         let mut r2 = Uint::ONE;
@@ -597,11 +595,11 @@ mod tests {
         r2
     }
 
-    fn r2_matches_width<const L: usize>(rng: &mut u64) {
+    fn r2_matches_width<const L: usize>(rng: &mut Stream) {
         for k in 0..8 {
             let mut v = [0 as Limb; L];
             for l in &mut v {
-                *l = splitmix64(rng);
+                *l = rng.word();
             }
             // Full-width, short (leading zero limbs), and a single-limb top.
             let top = if k < 3 { L } else { 1 + (k % L) };
@@ -622,7 +620,7 @@ mod tests {
 
     #[test]
     fn r2_matches_doubling_oracle() {
-        let mut rng: u64 = 0x5151_7E57_0DD5_EED5;
+        let mut rng = Stream::seeded(0x5151_7E57_0DD5_EED5);
         for v in [3u64, 5, 97, 0xFFFF_FFFF_FFFF_FFC5, u64::MAX] {
             let n = Uint::<1>::from_u64(v);
             assert_eq!(MontModulus::new(n).r2, r2_by_doubling(&n));

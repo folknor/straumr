@@ -48,7 +48,12 @@ pub fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
     if let Some(Over(source)) = error.downcast_ref() {
         return Some(Known::Around("Over", source));
     }
+    #[cfg(feature = "socket")]
+    if let Some(setup) = error.downcast_ref::<crate::sockets::SetupError>() {
+        return Some(Known::At("SetupError", &setup.stage, &setup.cause));
+    }
     straumr_base::plain!(error; Deferred, News, NoRoom, Nothing, Recalled)
+        .or_else(|| straumr_base::known(error))
 }
 
 /// Replacement kind when a timeout ends a stream for good. The wrapper

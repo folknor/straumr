@@ -667,7 +667,7 @@ mod tests {
     }
 
     #[cfg(target_arch = "x86_64")]
-    use crate::cipher::wide_x86::{Tier, fill};
+    use crate::cipher::wide_x86::{Stream, Tier};
 
     /// The level changes between expansion, mode construction and use.
     /// Only the selection at expansion may affect the keyed context.
@@ -717,7 +717,7 @@ mod tests {
                 for &n in &[1usize, 3, 15, 16, 17, 31, 32, 33, 63, 64, 65, 300] {
                     for encrypt in [true, false] {
                         let mut buf = std::vec![0u8; 16 * n];
-                        fill(n as u64 ^ lo as u64, &mut buf);
+                        Stream::seeded(n as u64 ^ lo as u64).fill(&mut buf);
                         let input = buf.clone();
                         let mut want = input.clone();
                         for (i, blk) in want.as_chunks_mut::<16>().0.iter_mut().enumerate() {
@@ -749,7 +749,7 @@ mod tests {
             }
         }
         let mut k = [0u8; 32];
-        fill(9, &mut k);
+        Stream::seeded(9).fill(&mut k);
         for t in Tier::all("gcm kernel") {
             run(
                 &AesKey::from(Aes128::new(&crate::Zeroizing::new(
@@ -777,10 +777,10 @@ mod tests {
             for &len in &lens {
                 let aad_len = [0usize, 1, 13, 16, 31, 33, 100][len % 7];
                 let mut aad = std::vec![0u8; aad_len];
-                fill(aad_len as u64 + 1000, &mut aad);
+                Stream::seeded(aad_len as u64 + 1000).fill(&mut aad);
                 let n: &[u8] = if len % 5 == 4 { &long_nonce } else { &nonce };
                 let mut buf = std::vec![0u8; len + 7];
-                fill(len as u64, &mut buf);
+                Stream::seeded(len as u64).fill(&mut buf);
                 let pt = buf[7..].to_vec();
                 let mut want = pt.clone();
                 let want_tag = sw.encrypt_with_variable_nonce(n, &aad, &mut want).unwrap();
@@ -802,7 +802,7 @@ mod tests {
             }
         }
         let mut k = [0u8; 32];
-        fill(11, &mut k);
+        Stream::seeded(11).fill(&mut k);
         let k16: [u8; 16] = k[..16].try_into().unwrap();
         // The reference is portable end to end (software AES and GHASH).
         let s128 = Gcm::new(Aes128::new_software(&crate::Zeroizing::new(k16)));

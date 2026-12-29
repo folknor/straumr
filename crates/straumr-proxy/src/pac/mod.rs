@@ -26,6 +26,24 @@ pub(crate) struct Generation {
     pub(crate) missed: Option<(DiscoveryStage, usize)>,
 }
 impl Generation {
+    /// Native engines evaluate per target and supply no shared cache entry.
+    /// Use the settings snapshot's notice for this stage. Portable loads
+    /// can expire independently of settings and own their notice.
+    pub(crate) fn for_failure<'a>(
+        &'a self,
+        why: &crate::PacUnreachable,
+        load: &'a Self,
+    ) -> &'a Self {
+        match why {
+            #[cfg(feature = "pac")]
+            crate::PacUnreachable::Http(_) => load,
+            crate::PacUnreachable::WinHttp(_) | crate::PacUnreachable::CfNetwork { .. } => {
+                let _ = load;
+                self
+            }
+        }
+    }
+
     pub(crate) fn tell(
         &self,
         origin: Option<ProxySettingsOrigin>,
@@ -49,13 +67,46 @@ impl Generation {
     }
 }
 
-pub(crate) fn unreachable_cause(why: &crate::PacUnreachable) -> DiscoveryCause {
+pub(crate) fn unreachable_cause(
+    why: &crate::PacUnreachable,
+    stage: DiscoveryStage,
+) -> DiscoveryCause {
     match why {
         #[cfg(feature = "pac")]
         crate::PacUnreachable::Http(_) => DiscoveryCause::Unreachable,
+        // ERROR_WINHTTP_AUTODETECTION_FAILED identifies an empty search.
+        // A download failure can also mean a named server answered with 404.
+        crate::PacUnreachable::WinHttp(12180) if stage == DiscoveryStage::Automatic => {
+            DiscoveryCause::Empty
+        }
         crate::PacUnreachable::WinHttp(_) => DiscoveryCause::WinHttp,
         crate::PacUnreachable::CfNetwork { .. } => DiscoveryCause::CfNetwork,
     }
+}
+
+#[test]
+fn native_notices_follow_the_snapshot_and_stage() {
+    let why = crate::PacUnreachable::WinHttp(12180);
+    let automatic = DiscoveryStage::Automatic;
+    let named = DiscoveryStage::Named;
+    assert_eq!(unreachable_cause(&why, automatic), DiscoveryCause::Empty);
+    assert_eq!(unreachable_cause(&why, named), DiscoveryCause::WinHttp);
+    let first = Generation::default();
+    let script = Generation::default();
+    let (_, events) = straumr_diagnostics::gather(|| {
+        for (notice, stage) in [(&first, automatic), (&script, named), (&first, automatic)] {
+            notice.for_failure(&why, &Generation::default()).tell(
+                None,
+                stage,
+                None,
+                unreachable_cause(&why, stage),
+                DiscoveryAction::UseManualSettings,
+            );
+        }
+    });
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].level(), straumr_diagnostics::Level::Debug);
+    assert_eq!(events[1].level(), straumr_diagnostics::Level::Warn);
 }
 
 #[test]

@@ -16,6 +16,12 @@ pub fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
     straumr_base::plain!(error;
         tls::Error,
         tls::ConfigError,
+        tls::ReferenceNameError,
+        tls::NotSigningKey,
+        crate::signature_registry::UnknownAlgorithm,
+        tls::KeyLogRefusal,
+        tls::PemCrlsError,
+        tls::CrlRefreshError,
         tls::CertificateError,
         tls::CertificateReason,
         tls::OcspRefusal,
@@ -24,6 +30,7 @@ pub fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
         tls::VerifierError,
         tls::VerifierUnavailable,
         x509::Error,
+        x509::Unverified,
         x509::CrlError,
         x509::CtLogError,
         x509::OcspError,
@@ -42,4 +49,31 @@ pub fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
     )
     .or_else(|| straumr_crypto::known(error))
     .or_else(|| straumr_time::known(error))
+}
+
+#[test]
+fn configuration_and_verification_errors_keep_their_reasons() {
+    use crate::{signature_registry::UnknownAlgorithm, tls, x509};
+    use alloc::string::ToString as _;
+    use straumr_base::{OperatorError, Shown};
+
+    let name = tls::ReferenceNameError::InvalidDns;
+    let config = tls::ConfigError::InvalidServerName(name);
+    let line = OperatorError::new(&config, known).to_string();
+    assert!(line.ends_with(": InvalidDns"), "{line}");
+
+    let errors: [&dyn Error; 6] = [
+        &tls::NotSigningKey,
+        &UnknownAlgorithm,
+        &tls::KeyLogRefusal::Owner,
+        &tls::PemCrlsError { skipped: vec![] },
+        &tls::CrlRefreshError::Count { index: 3 },
+        &x509::Unverified::Unchecked(x509::Error::UnsupportedAlgorithm),
+    ];
+    for error in errors {
+        assert_eq!(
+            format!("{:?}", Shown::new(error, known)),
+            format!("{error:?}")
+        );
+    }
 }

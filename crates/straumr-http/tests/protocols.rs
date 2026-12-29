@@ -87,7 +87,7 @@ fn an_http_server_is_spoken_to_in_http1_unless_http2_is_known() {
             let response = client.send(request).unwrap();
             assert_eq!(response.protocol, Protocol::Http1);
             assert_eq!(response.text().unwrap(), "ok");
-            peer.join().unwrap();
+            straumr_test_support::joined("the peer", patience(), peer);
         }
         let (listener, address) = listen();
         let peer = thread::spawn(move || {
@@ -103,7 +103,7 @@ fn an_http_server_is_spoken_to_in_http1_unless_http2_is_known() {
         let request = Request::get(&format!("http://{address}/")).unwrap();
         assert_eq!(client.send(request).unwrap().protocol, Protocol::Http2);
         drop(client);
-        peer.join().unwrap();
+        straumr_test_support::joined("the peer", patience(), peer);
     }
 }
 
@@ -169,7 +169,7 @@ fn an_https_server_selects_from_the_offer() {
             assert_eq!(response.protocol, protocol, "{policy:?} {known:?}");
             assert_eq!(*offered.lock().unwrap(), [offer]);
             drop((response, client));
-            peer.join().unwrap();
+            straumr_test_support::joined("the peer", patience(), peer);
         }
     }
 }
@@ -249,9 +249,15 @@ fn one_client_changes_the_version_with_the_scheme() {
     expected.push(("last.test".to_owned(), Protocol::Http1));
     assert_eq!(*asked.1.lock().unwrap(), expected);
     drop((response, client));
-    assert_eq!(first.join().unwrap(), "GET / HTTP/1.1");
-    assert_eq!(last.join().unwrap(), "GET /down HTTP/1.1");
-    secure.join().unwrap();
+    assert_eq!(
+        straumr_test_support::joined("the first server", patience(), first),
+        "GET / HTTP/1.1"
+    );
+    assert_eq!(
+        straumr_test_support::joined("the last server", patience(), last),
+        "GET /down HTTP/1.1"
+    );
+    straumr_test_support::joined("the secure server", patience(), secure);
 }
 
 /// Goes on once two dials are under way, which they never are if one waits for the other.
@@ -295,5 +301,5 @@ fn requests_to_an_http_server_dial_at_once() {
             });
         }
     });
-    peer.join().unwrap();
+    straumr_test_support::joined("the peer", patience(), peer);
 }

@@ -59,6 +59,19 @@ pub struct Reaper(Lease);
 #[derive(Debug)]
 pub struct Capacity(std::sync::atomic::AtomicUsize, usize);
 
+/// Every place in this pool is in use.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Full {
+    pub limit: usize,
+}
+
+/// Why a child cannot be entrusted to the reaper.
+#[derive(Debug)]
+pub enum ReaperRefused {
+    Full(Full),
+    Thread(io::Error),
+}
+
 /// Held until the last owner (worker or reaper) is finished.
 #[derive(Debug, Clone)]
 pub struct Lease {
@@ -75,18 +88,13 @@ impl Capacity {
     pub const fn new(limit: usize) -> Self {
         Self(std::sync::atomic::AtomicUsize::new(0), limit)
     }
-    pub fn reserve(&'static self) -> io::Result<Lease> {
+    pub fn reserve(&'static self) -> Result<Lease, Full> {
         use std::sync::atomic::Ordering::Relaxed;
         self.0
             .try_update(Relaxed, Relaxed, |used| {
                 if used < self.1 { Some(used + 1) } else { None }
             })
-            .map_err(|used| {
-                io::Error::new(
-                    io::ErrorKind::QuotaExceeded,
-                    format!("all {used} places in use"),
-                )
-            })?;
+            .map_err(|_| Full { limit: self.1 })?;
         Ok(Lease {
             _charge: std::sync::Arc::new(Charge(self)),
         })
@@ -140,11 +148,24 @@ impl Stopped {
     }
 }
 
-/// Start the thread unless it is there. A refusal is told, and no process should be started then.
-pub fn reaper() -> io::Result<Reaper> {
-    let place = CHILDREN.reserve()?;
-    DESK.start(|run| REAPER.spawn_untold(run).map(drop))
-        .inspect_err(|error| REAPER.report_refusal(error))?;
+/// Reserve a place before starting a child. Either refusal is told here, and no process should be
+/// started then.
+pub fn reaper() -> Result<Reaper, ReaperRefused> {
+    reserve_reaper(&CHILDREN, || {
+        DESK.start(|run| REAPER.spawn_untold(run).map(drop))
+            .inspect_err(|error| REAPER.report_refusal(error))
+    })
+}
+
+fn reserve_reaper(
+    children: &'static Capacity,
+    start: impl FnOnce() -> io::Result<()>,
+) -> Result<Reaper, ReaperRefused> {
+    let place = children.reserve().map_err(|full| {
+        crate::report!(Event::ProcessCapacity { limit: full.limit });
+        ReaperRefused::Full(full)
+    })?;
+    start().map_err(ReaperRefused::Thread)?;
     Ok(Reaper(place))
 }
 
@@ -541,6 +562,57 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn a_failed_probe_after_interrupts_allows_one_kill_but_does_not_prove_liveness() {
+        let desk = Desk::new(PRODUCTION);
+        let script = Script::new(&[INTERRUPTED, INTERRUPTED, UNKNOWN, UNKNOWN, RUNS, ENDED]);
+        let kills = Arc::clone(&script.kills);
+        assert!(matches!(
+            desk.stop(script, None, SESSION),
+            Stopped::Deferred
+        ));
+        let mut all = std::mem::take(&mut desk.arrivals.lock().new);
+        let first = all[0].next;
+        assert!(matches!(
+            look_at_all(PRODUCTION, &mut all, || first).as_slice(),
+            [Event::ProcessStopFailed {
+                op: ProcessStopOp::Reap,
+                ..
+            }]
+        ));
+        assert_eq!(kills.load(SeqCst), 1);
+        let mark = first + PRODUCTION.warn;
+        assert!(look_at_all(PRODUCTION, &mut all, || mark).is_empty());
+        let next = all[0].next;
+        assert!(matches!(
+            look_at_all(PRODUCTION, &mut all, || next).as_slice(),
+            [Event::ProcessOutlivesKill { count: 1, .. }]
+        ));
+        let next = all[0].next;
+        assert!(look_at_all(PRODUCTION, &mut all, || next).is_empty());
+        assert!(all.is_empty());
+        assert_eq!(kills.load(SeqCst), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_deferred_kill_never_signals_after_loss_of_ownership() {
+        let desk = Desk::new(PRODUCTION);
+        let script = Script::new(&[INTERRUPTED, INTERRUPTED, INTERRUPTED, GONE]);
+        let kills = Arc::clone(&script.kills);
+        assert!(matches!(
+            desk.stop(script, None, SESSION),
+            Stopped::Deferred
+        ));
+        let mut all = std::mem::take(&mut desk.arrivals.lock().new);
+        for _ in 0..2 {
+            let next = all[0].next;
+            let _ = look_at_all(PRODUCTION, &mut all, || next);
+        }
+        assert_eq!(kills.load(SeqCst), 0);
+        assert!(all.is_empty());
+    }
+
     fn waiting(answers: &[Answer], owner: ProcessOwner, asked: Instant) -> Waiting<Script> {
         Waiting {
             process: Script::new(answers),
@@ -640,6 +712,28 @@ mod tests {
         }
         assert_eq!(told, [start + PRODUCTION.warn]);
         assert_eq!(looks[19] - looks[18], PRODUCTION.ceiling);
+    }
+
+    #[test]
+    fn a_full_pool_and_a_system_quota_have_different_refusals() {
+        static ONE: Capacity = Capacity::new(1);
+        let held = ONE.reserve().unwrap();
+        let (refused, events) =
+            crate::gather(|| reserve_reaper(&ONE, || panic!("no thread needed")));
+        assert!(matches!(
+            refused,
+            Err(ReaperRefused::Full(Full { limit: 1 }))
+        ));
+        if crate::REPORTING {
+            assert_eq!(events, [Event::ProcessCapacity { limit: 1 }]);
+            assert_eq!(events[0].level(), crate::Level::Warn);
+        }
+        drop(held);
+        assert!(matches!(
+            reserve_reaper(&ONE, || Err(io::ErrorKind::QuotaExceeded.into())),
+            Err(ReaperRefused::Thread(e)) if e.kind() == io::ErrorKind::QuotaExceeded
+        ));
+        drop(ONE.reserve().unwrap());
     }
 
     #[test]
@@ -856,10 +950,7 @@ mod tests {
         eventually("the second event", || CALLS.load(SeqCst) == 2);
         // The observer hangs.
         let (third, last) = kill();
-        assert_eq!(
-            POOL.reserve().unwrap_err().kind(),
-            io::ErrorKind::QuotaExceeded
-        );
+        assert_eq!(POOL.reserve().unwrap_err(), Full { limit: 3 });
         for end in [&first, &second, &third] {
             end.store(true, SeqCst);
         }

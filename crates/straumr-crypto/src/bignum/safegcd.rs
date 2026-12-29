@@ -458,7 +458,7 @@ mod tests {
     /// `m − 1`.
     #[test]
     fn a_run_time_width_matches_euclid() {
-        let mut rng = SplitMix64(0x9E37_79B9_7F4A_7C15);
+        let mut rng = Stream::seeded(0x9E37_79B9_7F4A_7C15);
         for m in (3..200).step_by(2) {
             for a in 0..m {
                 check_odd(&BoxedUint::from_u64(a), &BoxedUint::from_u64(m));
@@ -467,7 +467,7 @@ mod tests {
         // Thirty limbs leave the least room above the modulus.
         for limbs in (1..=17usize).chain([30, 31, 32]) {
             for k in 0..5 {
-                let mut ml: Vec<u64> = (0..limbs).map(|_| rng.next()).collect();
+                let mut ml: Vec<u64> = (0..limbs).map(|_| rng.word()).collect();
                 match k {
                     0 => ml = alloc::vec![u64::MAX; limbs],
                     1 => ml[limbs - 1] = (ml[limbs - 1] >> 37).max(1),
@@ -483,8 +483,8 @@ mod tests {
                 if k == 2 {
                     m = m.mul(&BoxedUint::from_u64(3));
                 }
-                let random = |rng: &mut SplitMix64| {
-                    BoxedUint::from_limbs((0..limbs).map(|_| rng.next()).collect())
+                let random = |rng: &mut Stream| {
+                    BoxedUint::from_limbs((0..limbs).map(|_| rng.word()).collect())
                 };
                 let small = [0, 1, 2].map(BoxedUint::from_u64);
                 for a in small.iter().chain([
@@ -507,9 +507,9 @@ mod tests {
     /// product with the inverse is 1, and nothing that shares a factor has one.
     #[test]
     fn the_widths_of_rsa_have_inverses() {
-        let mut rng = SplitMix64(0x5a3e_16384);
+        let mut rng = Stream::seeded(0x5a3e_16384);
         for bits in [1024usize, 1025, 1536, 2048, 3072, 4096, 8192, 16384] {
-            let mut ml: Vec<u64> = (0..bits.div_ceil(64)).map(|_| rng.next()).collect();
+            let mut ml: Vec<u64> = (0..bits.div_ceil(64)).map(|_| rng.word()).collect();
             let top = (bits - 1) % 64;
             let last = ml.len() - 1;
             ml[last] = ml[last] & ((1 << top) - 1) | 1 << top;
@@ -558,21 +558,17 @@ mod tests {
         crate::bignum::Uint::from_be_hex_const(s)
     }
 
-    struct SplitMix64(u64);
-    impl SplitMix64 {
-        fn next(&mut self) -> u64 {
-            straumr_test_support::random::splitmix64(&mut self.0)
+    use straumr_test_support::random::Stream;
+
+    fn sample_below(rng: &mut Stream, m: &Uint<4>) -> Uint<4> {
+        // Uniform-enough draws, plus sparse / run-heavy shapes.
+        let mut l = [rng.word(), rng.word(), rng.word(), rng.word()];
+        match rng.word() % 4 {
+            0 => l = l.map(|x| x & rng.word() & rng.word()),
+            1 => l = l.map(|x| x | rng.word() | rng.word()),
+            _ => {}
         }
-        fn below(&mut self, m: &Uint<4>) -> Uint<4> {
-            // Uniform-enough draws, plus sparse / run-heavy shapes.
-            let mut l = [self.next(), self.next(), self.next(), self.next()];
-            match self.next() % 4 {
-                0 => l = l.map(|x| x & self.next() & self.next()),
-                1 => l = l.map(|x| x | self.next() | self.next()),
-                _ => {}
-            }
-            Uint::from_limbs(l).reduce(m)
-        }
+        Uint::from_limbs(l).reduce(m)
     }
 
     /// Full-precision half-delta divstep count until `g = 0` (320-bit two's
@@ -664,12 +660,7 @@ mod tests {
     /// Wider moduli: the P-384 and P-521 field primes and group orders,
     /// against Fermat, on edges, powers of two and random residues; the
     /// signed-62 conversions round-trip; the round counts match the bound.
-    fn wide_matches_fermat<const L: usize>(
-        name: &str,
-        h: &str,
-        rounds: usize,
-        rng: &mut SplitMix64,
-    ) {
+    fn wide_matches_fermat<const L: usize>(name: &str, h: &str, rounds: usize, rng: &mut Stream) {
         let m = hex_wide::<L>(h);
         let sg = SafegcdModulus::<L, { limbs62(9) }>::new(&m);
         assert_eq!(sg.rounds, rounds, "{name}");
@@ -702,7 +693,7 @@ mod tests {
         for _ in 0..300 {
             let mut l = [0u64; L];
             for w in &mut l {
-                *w = rng.next();
+                *w = rng.word();
             }
             chk(&Uint::from_limbs(l).reduce(&m));
         }
@@ -710,7 +701,7 @@ mod tests {
 
     #[test]
     fn matches_fermat_384_and_521() {
-        let mut rng = SplitMix64(0x5a3e_9cd1_0384_0521);
+        let mut rng = Stream::seeded(0x5a3e_9cd1_0384_0521);
         wide_matches_fermat::<6>(
             "P-384 p",
             "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff",
@@ -746,7 +737,7 @@ mod tests {
 
     #[test]
     fn matches_fermat_on_edges_and_random() {
-        let mut rng = SplitMix64(0x5afe_9cd0);
+        let mut rng = Stream::seeded(0x5afe_9cd0);
         for (name, h) in MODULI {
             let m = hex(h);
             let sg = SafegcdModulus::<4>::new(&m);
@@ -797,7 +788,7 @@ mod tests {
             // The structured inputs above reach every path; random ones
             // are a spot check, and `long_divstep_chains` hunts the worst.
             for _ in 0..2_000 {
-                let a = rng.below(&m);
+                let a = sample_below(&mut rng, &m);
                 check(name, &sg, &mm, &a);
             }
         }
@@ -807,18 +798,18 @@ mod tests {
     /// fixed 590 count must cover) and checks they still invert correctly.
     #[test]
     fn long_divstep_chains() {
-        let mut rng = SplitMix64(0xd157_7e95);
+        let mut rng = Stream::seeded(0xd157_7e95);
         for (name, h) in MODULI {
             let m = hex(h);
             let sg = SafegcdModulus::<4>::new(&m);
             let mm = MontModulus::new(m);
             for _ in 0..8 {
-                let mut a = rng.below(&m);
+                let mut a = sample_below(&mut rng, &m);
                 let mut best = divstep_count(&m, &a);
                 for _ in 0..400 {
                     let mut l = *a.as_limbs();
-                    for _ in 0..(1 + rng.next() % 3) {
-                        let b = (rng.next() % 256) as usize;
+                    for _ in 0..(1 + rng.word() % 3) {
+                        let b = (rng.word() % 256) as usize;
                         l[b / 64] ^= 1 << (b % 64);
                     }
                     let c = Uint::from_limbs(l).reduce(&m);

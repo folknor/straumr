@@ -16,7 +16,7 @@ pub enum InvalidSetting {
     /// The handler has no way to hear that the client has left. That takes
     /// [`serve_with_context`](crate::blocking::Server::serve_with_context).
     CancelWithoutContext,
-    /// `web::App::request_timeout` needs the timers of a Tokio server.
+    /// `web::App::request_timeout` cannot interrupt work on a blocking driver.
     RequestTimeoutWithoutTokio,
     /// The server was given no listener.
     NoListener,
@@ -63,9 +63,7 @@ impl fmt::Display for InvalidSetting {
                 "cancel_on_disconnect requires exchange.keep_alive to be false"
             }
             Self::CancelWithoutContext => "cancel_on_disconnect requires a handler with a context",
-            Self::RequestTimeoutWithoutTokio => {
-                "an App with a request_timeout requires the Tokio server"
-            }
+            Self::RequestTimeoutWithoutTokio => "request_timeout cannot run on a blocking driver",
             Self::NoListener => "the server needs at least one listener",
             Self::ListenerNumbers => {
                 "the number of the first listener leaves too few for the others"

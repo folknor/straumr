@@ -25,9 +25,8 @@ struct BodyIdentities(std::sync::atomic::AtomicU64);
 impl BodyIdentities {
     fn next(&self) -> Option<BodyToken> {
         use std::sync::atomic::Ordering::Relaxed;
-        #[allow(deprecated)] // fetch_update is available on the minimum compiler.
         self.0
-            .fetch_update(Relaxed, Relaxed, |id| id.checked_add(1))
+            .try_update(Relaxed, Relaxed, |id| id.checked_add(1))
             .ok()
             .map(BodyToken)
     }

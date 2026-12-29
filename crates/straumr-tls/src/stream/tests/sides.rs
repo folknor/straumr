@@ -1,14 +1,12 @@
 use super::*;
-use crate::stream::{
-    asynchronous::{Both, Wire},
-    reactorless::tests::Worst,
-};
+use crate::stream::asynchronous::{Both, Wire};
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     task::Wake,
 };
 use straumr_base::panics::discard;
+use straumr_test_support::hostile;
 
 /// One waker per direction, as sockets and pipes have.
 enum Lone {}
@@ -76,7 +74,7 @@ impl Wire<Lent> for Lone {
 /// of a task that is long gone.
 #[test]
 fn a_waker_that_panics_does_not_keep_the_other_side_asleep() {
-    let (broken, seen) = Worst::counted();
+    let (broken, seen) = hostile::waker();
     let (tasks, mut s) = (Tasks::new(), open(TLS13));
     room(&mut s, 0);
     assert!(tasks.write(&mut s, b"x").is_ready());
@@ -86,7 +84,7 @@ fn a_waker_that_panics_does_not_keep_the_other_side_asleep() {
     assert!(tasks.flush(&mut s).is_pending());
     tasks.woken();
     room(&mut s, 1);
-    assert_eq!(seen(), [1, 0]);
+    assert_eq!(seen.counts(), (1, 0));
     assert_eq!(tasks.woken(), (false, true));
     discard(broken);
 }
@@ -95,17 +93,17 @@ fn a_waker_that_panics_does_not_keep_the_other_side_asleep() {
 #[test]
 fn both_wakers_can_panic_in_every_way() {
     for wakes in [false, true] {
-        let ((first, one), (second, other)) = (Worst::counted(), Worst::counted());
+        let ((first, one), (second, other)) = (hostile::waker(), hostile::waker());
         let both = Both::of(&first, &second);
         drop((first, second));
-        assert_eq!((one(), other()), ([0, 0], [0, 0]));
+        assert_eq!((one.counts(), other.counts()), ((0, 0), (0, 0)));
         if wakes {
             both.wake();
         } else {
             drop(both);
         }
-        let seen = [usize::from(wakes), 1];
-        assert_eq!((one(), other()), (seen, seen));
+        let seen = (usize::from(wakes), 1);
+        assert_eq!((one.counts(), other.counts()), (seen, seen));
     }
 }
 
@@ -120,7 +118,7 @@ fn the_wakers_that_a_stream_keeps_can_panic_in_every_way() {
         Broken,
     }
     for then in [Then::Dropped, Then::Flushed, Then::Broken] {
-        let ((reader, read), (writer, written)) = (Worst::counted(), Worst::counted());
+        let ((reader, read), (writer, written)) = (hostile::waker(), hostile::waker());
         let (tasks, mut s) = (Tasks::new(), open(TLS13));
         room(&mut s, 0);
         assert!(tasks.write(&mut s, b"x").is_ready());
@@ -130,21 +128,21 @@ fn the_wakers_that_a_stream_keeps_can_panic_in_every_way() {
         assert!(s.poll_flush_all::<Lone>(&mut cx).is_pending());
         s.get_mut().wakers = [None, None];
         drop((reader, writer));
-        assert_eq!((read(), written()), ([0, 0], [0, 0]));
+        assert_eq!((read.counts(), written.counts()), ((0, 0), (0, 0)));
         match then {
             Then::Dropped => {
                 drop(s);
-                assert_eq!((read(), written()), ([0, 1], [0, 1]));
+                assert_eq!((read.counts(), written.counts()), ((0, 1), (0, 1)));
             }
             Then::Flushed => {
                 s.get_mut().room = usize::MAX;
                 assert!(tasks.flush(&mut s).is_ready());
-                assert_eq!((read(), written()), ([1, 1], [0, 1]));
+                assert_eq!((read.counts(), written.counts()), ((1, 1), (0, 1)));
             }
             Then::Broken => {
                 s.get_mut().broken = true;
                 panics(|| tasks.flush(&mut s));
-                assert_eq!((read(), written()), ([1, 1], [0, 1]));
+                assert_eq!((read.counts(), written.counts()), ((1, 1), (0, 1)));
             }
         }
     }

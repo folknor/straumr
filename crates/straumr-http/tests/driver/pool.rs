@@ -43,7 +43,7 @@ fn driver_pool_expiry_and_unread_drop() {
             c.send(Request::get(&url).unwrap()).unwrap().text().unwrap(),
             "b"
         );
-        t.join().unwrap();
+        straumr_test_support::joined("the peer", patience(), t);
     }
 }
 
@@ -75,7 +75,7 @@ fn driver_reuses_the_only_connection_as_soon_as_a_response_ends() {
         let r = c.send(Request::get(&url).unwrap()).unwrap();
         assert_eq!(r.text().unwrap(), "a");
     }
-    t.join().unwrap();
+    straumr_test_support::joined("the peer", patience(), t);
 }
 
 /// The client drops the body of a redirect it follows and sends again at once.
@@ -110,7 +110,7 @@ fn driver_an_abandoned_response_makes_room_for_the_next_request() {
             let r = c.send(Request::get(&url).unwrap()).unwrap();
             assert_eq!(r.status, 204);
         }
-        t.join().unwrap();
+        straumr_test_support::joined("the peer", patience(), t);
     }
 
     // HTTP/2 keeps the connection, and the stream's place is free.
@@ -141,7 +141,7 @@ fn driver_an_abandoned_response_makes_room_for_the_next_request() {
         assert_eq!(r.status, 204);
     }
     drop(c);
-    t.join().unwrap();
+    straumr_test_support::joined("the peer", patience(), t);
 }
 
 /// A connection that has ended holds its slot until its socket is gone. A
@@ -263,7 +263,7 @@ fn driver_a_response_outlives_its_client() {
     let r = c.send(Request::get(&url).unwrap()).unwrap();
     drop(c);
     assert_eq!(r.bytes().unwrap().len(), LEN);
-    t.join().unwrap();
+    straumr_test_support::joined("the peer", patience(), t);
 }
 
 /// Goes by the first part of the path.

@@ -183,7 +183,7 @@ fn a_refused_interim_response_is_not_the_connections_failure() {
             threads: &Threads::shared(),
             cfg: &cfg,
         }
-        .prepare(req.head, &crate::web::Whose::default());
+        .prepare(req.head, &crate::web::Whose::default(), None, true);
         // The application has it on another thread.
         let (reading, writing) = crate::exchange::Reading::new(Some(Arc::clone(&state)));
         let cell = ParkCell::default();
@@ -592,25 +592,46 @@ fn a_connection_that_is_dropped_with_a_request_is_told_whatever_it_was_at() {
 }
 
 #[test]
+fn only_socket_readiness_counts_against_the_room_wait() {
+    let now = Instant::now();
+    for reason in [
+        Reason::Notified,
+        Reason::Looked,
+        Reason::Expired,
+        Reason::Stopping,
+    ] {
+        let mut crowd = Crowd::default();
+        assert!(crowd.waits(now, None));
+        for _ in 0..=VAIN_WAITS {
+            assert!(crowd.waits(now, Some(reason)));
+        }
+        for _ in 0..VAIN_WAITS {
+            assert!(crowd.waits(now, Some(Reason::Ready)));
+        }
+        assert!(!crowd.waits(now, Some(Reason::Ready)));
+    }
+}
+
+#[test]
 fn a_socket_that_only_says_it_has_room_is_given_time() {
     let mut now = Instant::now();
     let mut crowd = Crowd::default();
     // The first wait, and as many as may have sent part of a record.
     for _ in 0..=crate::tuning::web::VAIN_WAITS {
-        assert!(crowd.waits(now));
+        assert!(crowd.waits(now, Some(Reason::Ready)));
     }
     // Then every other time, for as long as nothing changes.
     for _ in 0..3 {
-        assert!(!crowd.waits(now));
+        assert!(!crowd.waits(now, Some(Reason::Ready)));
         now += endpoint::PACE;
-        assert!(crowd.waits(now));
+        assert!(crowd.waits(now, Some(Reason::Ready)));
     }
     // It was full in earnest.
     now += endpoint::PACE;
     for _ in 0..=crate::tuning::web::VAIN_WAITS {
-        assert!(crowd.waits(now));
+        assert!(crowd.waits(now, Some(Reason::Ready)));
     }
-    assert!(!crowd.waits(now));
+    assert!(!crowd.waits(now, Some(Reason::Ready)));
 }
 
 /// Only a look after a turn of the application's in which it could see what

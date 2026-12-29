@@ -25,8 +25,6 @@ fn rfc8439_tag() {
     );
 }
 
-use straumr_test_support::random::xorshift;
-
 /// Independent reference: schoolbook Poly1305 over the crate's
 /// `Uint`-free arithmetic - `u128` limbs are not enough for 2¹³⁰, so
 /// this evaluates with a tiny 192-bit (three `u64`) big integer. Slow,
@@ -156,7 +154,7 @@ fn vector_thresholds_select_the_expected_kernel() {
 
 fn lengths_match_reference() {
     use alloc::vec::Vec;
-    let mut state = 0x243f_6a88_85a3_08d3u64;
+    let mut state = straumr_test_support::random::Stream::seeded(0x243f_6a88_85a3_08d3);
     let mut data = Vec::new();
     let lengths = (0usize..=1024).chain([1500, 4096 + 17]);
     #[cfg(target_arch = "x86_64")]
@@ -164,11 +162,11 @@ fn lengths_match_reference() {
     for len in lengths {
         let mut key = [0u8; 32];
         for b in &mut key {
-            *b = xorshift(&mut state) as u8;
+            *b = state.byte();
         }
         data.resize(len, 0);
         for b in &mut data {
-            *b = xorshift(&mut state) as u8;
+            *b = state.byte();
         }
         let expected = reference_tag(&key, &data);
 
@@ -262,10 +260,10 @@ fn simd_matches_scalar() {
         crate::cpu::report_kernel("poly1305", &format_args!("{name} kernel vs scalar"), on);
     }
 
-    let mut state = 0x243f_6a88_85a3_08d3u64;
+    let mut state = straumr_test_support::random::Stream::seeded(0x243f_6a88_85a3_08d3);
     let mut fill = |buf: &mut [u8]| {
         for b in buf.iter_mut() {
-            *b = xorshift(&mut state) as u8;
+            *b = state.byte();
         }
     };
 

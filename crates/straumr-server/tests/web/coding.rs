@@ -95,7 +95,7 @@ fn independent_codecs() {
             let mut stdin = cmd.stdin.take().unwrap();
             let sender = std::thread::spawn(move || stdin.write_all(&out).unwrap());
             let got = cmd.wait_with_output().unwrap();
-            sender.join().unwrap();
+            straumr_test_support::joined("sender", straumr_test_support::patience(), sender);
             assert!(got.status.success());
             assert!(got.stdout == data);
         }

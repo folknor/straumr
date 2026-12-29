@@ -3,6 +3,7 @@ use super::*;
 #[test]
 fn logins() {
     let origin = greeter();
+    let origin = origin.address();
     for (scheme, login) in [("http", "Basic dTpw"), ("socks5h", "u\0p")] {
         let (addr, log) = proxy(Rules {
             login: Some(login.into()),
@@ -52,6 +53,7 @@ fn connect_password_verdict_matches_the_blocking_handshake() {
         head_so_far(&mut stream);
         stream.write_all(reply).unwrap();
     });
+    let addr = addr.address();
     let target = Target::parse("https://example.invalid/").unwrap();
     let address = format!("http://alice:secret@{addr}");
     let proxy = Proxy::parse(&address).unwrap();
@@ -92,6 +94,7 @@ fn half_a_reply_to_a_password_slows_the_next_attempt() {
         count.fetch_add(1, SeqCst);
         drop(s.write_all(b"H"));
     });
+    let addr = addr.address();
     let clock = HandClock::new();
     let half = Duration::from_millis(500);
     let c = through_on(&clock, &[&format!("http://u:p@{addr}")]).with_timeout(half);
@@ -134,6 +137,7 @@ fn a_refusal_counts_whatever_limit_it_meets() {
             seen.fetch_add(1, SeqCst);
             drop(s.write_all(reply.as_bytes()));
         });
+        let addr = addr.address();
         let limits = straumr_proxy::Limits::new(straumr_proxy::HandshakeBudget {
             head_bytes: 1024,
             total_bytes: total,
@@ -168,6 +172,7 @@ fn a_login_is_judged_only_by_answers_to_a_proof() {
             ));
         }
     });
+    let addr = addr.address();
     let ntlm = Ntlm::new(LoginPolicy::new(["127.0.0.1"]).unwrap());
     let c = through(&[&format!("http://u:p@{addr}")]).with_login(Arc::new(ntlm));
     for _ in 0..2 {
@@ -223,6 +228,7 @@ fn an_exchange_without_an_answer_refuses_only_what_was_sent() {
             drop(s.write_all(reply.as_bytes()));
         }
     });
+    let addr = addr.address();
     for (proof, kept) in [(Proof::None, false), (Proof::Partial, true)] {
         let c = through(&[&format!("http://u:p@{addr}")]).with_login(Arc::new(Mute(proof)));
         for again in [false, true] {
@@ -296,6 +302,7 @@ fn a_login_as_somebody_else_leaves_the_password_alone() {
             drop(s.write_all(reply.as_bytes()));
         }
     });
+    let addr = addr.address();
     let target = Target::new("x", "o.x", 1).unwrap();
     let plain = through(&[&format!("http://u:p@{addr}")]);
     let other = plain.clone().with_login(Arc::new(Other));
@@ -335,6 +342,7 @@ fn a_challenge_is_kept_when_the_login_ends_behind_it() {
         log.lock().unwrap().push(head_so_far(&mut s));
         drop(s.write_all(CHALLENGE));
     });
+    let addr = addr.address();
     // The last byte of the head is the last that is read.
     let limits = straumr_proxy::Limits::new(straumr_proxy::HandshakeBudget {
         head_bytes: 1024,
@@ -405,6 +413,7 @@ fn a_provider_does_not_make_the_nonces_forgotten() {
                 drop(s.write_all(reply.as_bytes()));
             }
         });
+        let addr = addr.address();
         // One request without a login and one with.
         let limits = straumr_proxy::Limits::new(straumr_proxy::HandshakeBudget {
             head_bytes: 1024,
@@ -453,6 +462,7 @@ fn a_provider_does_not_make_the_nonces_forgotten() {
         log.lock().unwrap().push(head_so_far(&mut s));
         drop(s.write_all(b"HTTP/1.1 407 No\r\nProxy-Authenticate: Digest realm=r, nonce=n, qop=auth\r\nContent-Length: 0\r\n\r\n"));
     });
+    let addr = addr.address();
     let limits = straumr_proxy::Limits::new(straumr_proxy::HandshakeBudget {
         head_bytes: 1024,
         total_bytes: 1 << 17,
@@ -553,6 +563,7 @@ fn a_provider_that_fails_here_is_not_a_proxy_that_refuses() {
             drop(s.write_all(reply.as_bytes()));
         }
     });
+    let addr = addr.address();
     let target = Target::new("x", "o.x", 1).unwrap();
     for at in [Fails::Start, Fails::First, Fails::Later, Fails::Done] {
         for denied in [false, true] {
@@ -601,6 +612,7 @@ fn the_step_goes_back_to_the_proxy_after_a_login() {
         s.write_all(b"HTTP/1.1 407 No\r\nProxy-Authenticate: Digest realm=r, nonce=n, qop=auth\r\nContent-Length: 1\r\n\r\n")
             .unwrap();
     });
+    let challenge = challenge.address();
     let clock = HandClock::new();
     let prepared = Asked::default();
     let c = through_on(&clock, &[&format!("http://u:p@{challenge}")])
@@ -642,6 +654,7 @@ fn provider_selection_and_password_admission_use_one_decision() {
             b"HTTP/1.1 407 No\r\nProxy-Authenticate: Basic\r\nContent-Length: 0\r\n\r\n",
         ));
     });
+    let addr = addr.address();
     let target = Target::new("x", "o.x", 1).unwrap();
     let plain = through(&[&format!("http://u:p@{addr}")]);
     let changing = plain
@@ -674,6 +687,7 @@ fn a_proxy_that_wants_no_password_keeps_nobody_waiting() {
             s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
         }
     });
+    let addr = addr.address();
     let c = through(&[&format!("socks5://u:p@{addr}")]);
     let target = Target::new("x", "192.0.2.1", 1).unwrap();
     let mut slow = Attempt::new(c.connect(&target));

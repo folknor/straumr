@@ -231,6 +231,48 @@ fn a_client_sends_no_chain_that_the_server_cannot_take() {
     }
 }
 
+/// The server lists only what the key can sign the handshake with, and pins the leaf. That
+/// the leaf signed itself with something else keeps nobody from showing it, neither where the
+/// key has a second hash nor where RSA has a second padding.
+///
+/// A server of ours holds a self-signed pin to its list as well. So what it says of the leaf is
+/// the proof that it was shown.
+#[test]
+fn tls12_shows_a_self_signed_leaf_whatever_it_signed_itself_with() {
+    let v = ProtocolVersion::TLSv1_2;
+    let ends = Ends::new();
+    let ecdsa = crate::test_util::p384_key(b"self-signed client");
+    let rsa = crate::test_util::rsa_test_key_a().to_pkcs1_der();
+    let rsa = straumr_crypto::rsa::RsaPrivateKey::from_pkcs1_der(&rsa).unwrap();
+    let ec_leaf = self_signed(&CertSigner::Ecdsa(&ecdsa), &validity());
+    let rsa_leaf = self_signed(&CertSigner::Rsa(&rsa), &validity());
+    let server_side = SignaturePolicy::empty().permit(AlgorithmId::EcdsaP256Sha256);
+    for (leaf, key, listed) in [
+        (
+            ec_leaf,
+            SigningKey::Ecdsa(ecdsa),
+            AlgorithmId::EcdsaP384Sha256,
+        ),
+        (rsa_leaf, SigningKey::Rsa(rsa), AlgorithmId::Pkcs1Sha384),
+    ] {
+        let identity = Identity::new(vec![leaf.clone()], key).unwrap();
+        let client = unverifying_client(v, v).identity(identity).build().unwrap();
+        for required in [false, true] {
+            let server = ends
+                .server(v)
+                .client_auth(ClientAuth::new(roots_of(&leaf), required).unwrap())
+                .verification_time(now())
+                .policy(|p| p.with_signatures(server_side.clone().permit(listed)))
+                .build()
+                .unwrap();
+            let mut server = Connection::server(&server);
+            let out = run(&mut Connection::client(&client).unwrap(), &mut server);
+            let unlisted = Fault::at(Reason::DisallowedAlgorithm, 0).into();
+            assert_eq!(out.server, Err(unlisted), "{listed:?} {required}");
+        }
+    }
+}
+
 /// The only chain is signed with SHA-256. The server advertises SHA-384
 /// alone but trusts the leaf directly, so its issuer signature is immaterial.
 #[test]

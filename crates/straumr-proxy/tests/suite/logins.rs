@@ -3,7 +3,6 @@ use crate::support;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
     io::{Read, Write},
-    net::SocketAddr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering::SeqCst},
@@ -69,7 +68,7 @@ struct DigestProxy {
     log: Mutex<Vec<String>>,
 }
 impl DigestProxy {
-    fn start(password: &'static str, rotate: bool) -> (SocketAddr, Arc<Self>) {
+    fn start(password: &'static str, rotate: bool) -> (straumr_test_support::Server, Arc<Self>) {
         let this = Arc::new(Self {
             password,
             nonce: Mutex::new(1),
@@ -161,6 +160,7 @@ impl DigestProxy {
 #[test]
 fn digest_tunnels_resume_and_renew_stale_nonces() {
     let (addr, proxy) = DigestProxy::start("Circle of Life", true);
+    let addr = addr.address();
     let c = through(&format!("http://Mufasa:Circle%20of%20Life@{addr}"));
     greet(&mut c.connect_blocking(&at(25)).unwrap());
     let heads = proxy.heads();
@@ -187,6 +187,7 @@ fn digest_tunnels_resume_and_renew_stale_nonces() {
 #[test]
 fn a_refused_digest_password_is_not_sent_again() {
     let (addr, proxy) = DigestProxy::start("right", false);
+    let addr = addr.address();
     let c = through(&format!("http://u:wrong@{addr}"));
     for i in 0..3 {
         assert!(matches!(
@@ -212,6 +213,7 @@ fn digest_on_forwarded_requests() {
         .unwrap()
     };
     let (addr, proxy) = DigestProxy::start("pw", false);
+    let addr = addr.address();
     let c = client(through(&format!("http://u:pw@{addr}")));
     let get = || c.send(Request::get("http://example.invalid/x?y").unwrap());
     // The first request learns the nonce. Retries are the caller's.
@@ -231,6 +233,7 @@ fn digest_on_forwarded_requests() {
     assert!(heads[2].contains("nc=00000002"));
 
     let (addr, proxy) = DigestProxy::start("pw", false);
+    let addr = addr.address();
     let c = client(through(&format!("http://u:bad@{addr}")));
     let get = || {
         c.send(Request::get("http://example.invalid/").unwrap())
@@ -265,6 +268,7 @@ fn forwarding_reports_a_login_basic_cannot_encode() {
         s.write_all(b"HTTP/1.1 407 Login\r\nProxy-Authenticate: Basic realm=proxy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .unwrap();
     });
+    let addr = addr.address();
     let routes = through(&format!("http://u%3Av:pw@{addr}"));
     let client = BlockingClient::try_new(Config {
         connector: Arc::new(HttpConnector::new(routes).forward_http()),
@@ -341,6 +345,7 @@ fn ntlm_on_one_connection() {
             .unwrap();
         be_target(&mut s);
     });
+    let addr = addr.address();
     let ntlm = Arc::new(Ntlm::new(LoginPolicy::new(["127.0.0.1"]).unwrap()));
     let c = through(&format!("http://Domain%5CUser:Password@{addr}")).with_login(ntlm);
     greet(&mut c.connect_blocking(&at(25)).unwrap());
@@ -368,6 +373,7 @@ fn digest_without_random_numbers_sends_no_answer() {
             asks("Digest realm=r, nonce=n, qop=auth, algorithm=SHA-256")
         }
     });
+    let addr = addr.address();
     let source = Arc::new(Halting::default());
     let c = through(&format!("http://u:p@{addr}"))
         .with_entropy(Arc::clone(&source) as Arc<dyn EntropySource>);
@@ -398,6 +404,7 @@ fn ntlm_without_random_numbers_sends_no_answer() {
             asks("NTLM")
         }
     });
+    let addr = addr.address();
     let source = Arc::new(Halting::default());
     let ntlm = Ntlm::new(LoginPolicy::new(["127.0.0.1"]).unwrap()).with_sources(
         Arc::clone(&source) as Arc<dyn EntropySource>,

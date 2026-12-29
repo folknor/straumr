@@ -35,7 +35,8 @@ fn test_blocking_keepalive_runs_while_a_read_waits() {
             .get_ref()
             .shutdown(std::net::Shutdown::Write)
             .unwrap();
-        let heard = peer.join().unwrap();
+        let heard =
+            straumr_test_support::joined("the peer", straumr_test_support::patience(), peer);
         assert_eq!(heard[..2], [0x89, 8], "a Ping");
         assert_eq!(heard[10..], server_frame(8, true, &close_payload(1001, "")));
     });

@@ -187,7 +187,10 @@ fn a_server_over_tls_hears_that_the_end_is_meant() {
                     | (End::Dropped, None)
             );
             assert!(expected, "{case}: {failure:?}");
-            assert!(peer.join().unwrap(), "{case}: cut off");
+            assert!(
+                straumr_test_support::joined("the peer", patience(), peer),
+                "{case}: cut off"
+            );
         }
     }
 }
@@ -238,7 +241,10 @@ fn both_ends_of_a_tunnel_hear_that_the_end_is_meant() {
         matches!(failure.reason, DialError::Refused(_)),
         "{failure:?}"
     );
-    assert_eq!(peer.join().unwrap(), [(true, true); 2]);
+    assert_eq!(
+        straumr_test_support::joined("the peer", patience(), peer),
+        [(true, true); 2]
+    );
 }
 
 /// What a stream does with the request and what follows it.

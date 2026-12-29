@@ -406,7 +406,7 @@ fn silence_until_the_clients_deadline_counts() {
         let (asked, waits) = std::sync::mpsc::channel();
         let hand = Arc::clone(&clock);
         // Ends with the network, which has the sender.
-        std::thread::spawn(move || {
+        let ticker = std::thread::spawn(move || {
             while waits.recv().is_ok() {
                 while !hand.waits(share) {
                     std::thread::yield_now();
@@ -442,6 +442,8 @@ fn silence_until_the_clients_deadline_counts() {
             assert_eq!(error.kind(), ErrorKind::ProxyAuthenticationRequired);
             assert_eq!(fake.dialled(), order);
         }
+        drop((c, fake));
+        straumr_test_support::joined("clock driver", straumr_test_support::patience(), ticker);
     }
 }
 
@@ -682,7 +684,8 @@ fn a_request_can_be_passed_on_to_the_system() {
             })
         }
     }
-    let at = support::greeter();
+    let greeter = support::greeter();
+    let at = greeter.address();
     let target = Target::new("x", &at.ip().to_string(), at.port()).unwrap();
     let c = ProxyConnector::new(Resolver::routes(vec![Route::Direct]));
     let mut tunnel = c

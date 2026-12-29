@@ -5,21 +5,23 @@ use crate::target::Target;
 /// Maximum byte length produced by mutation.
 pub const MAX_INPUT: usize = 4096;
 
-/// xorshift64*.
+/// SplitMix64, as in the `Stream` of straumr-test-support. That crate stays out of the
+/// fuzzers' instrumented builds unless a target needs it. No replay goes by these numbers:
+/// a corpus and the regressions are kept as bytes.
 pub struct Rng(u64);
 
 impl Rng {
-    /// Zero selects the same stream as u64::MAX.
+    /// Each seed has a stream of its own, zero too.
     pub fn from_seed(seed: u64) -> Self {
-        // Xorshift has one fewer usable state than there are seeds.
-        Self(if seed == 0 { u64::MAX } else { seed })
+        Self(seed)
     }
 
     fn next_word(&mut self) -> u64 {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
     }
 
     /// A number under `n`, or 0 if there is none.
@@ -123,21 +125,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn starred_stream_uses_low_bytes() {
-        let mut rng = Rng::from_seed(1);
-        assert_eq!([rng.byte(), rng.byte(), rng.byte()], [0x1d, 0x1d, 0x57]);
-        assert_eq!(
-            Rng::from_seed(0).next_word(),
-            Rng::from_seed(u64::MAX).next_word()
-        );
+    fn a_stream_is_splitmix64_and_gives_its_low_bytes() {
+        assert_eq!(Rng::from_seed(0).next_word(), 0xE220_A839_7B1D_CDAF);
+        let mut rng = Rng::from_seed(0);
+        assert_eq!([rng.byte(), rng.byte(), rng.byte()], [0xaf, 0xf4, 0x4f]);
     }
 
     #[test]
-    fn consecutive_seeds_give_distinct_nonzero_words() {
+    fn neighbouring_seeds_give_distinct_words() {
         let mut words = HashSet::new();
-        for seed in 0..=100 {
+        for seed in (0..=100).chain([u64::MAX - 1, u64::MAX]) {
             let word = Rng::from_seed(seed).next_word();
-            assert_ne!(word, 0);
             assert!(words.insert(word), "duplicate at seed {seed}");
         }
     }

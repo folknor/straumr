@@ -7,7 +7,7 @@ use crate::{
     corpus::{guard, minimise, read},
     execution::{RunError, check_seeds, replay_input},
     run::{End, Progress, Report, fuzz},
-    target::{Target, check_targets},
+    target::{Target, check_names},
     watchdog,
 };
 
@@ -98,7 +98,7 @@ fn finish(name: &str, random: u64, report: Result<Report, RunError>) {
 /// `BINARY TARGET SECONDS [SEED]`, `BINARY minimise TARGET`, or
 /// `BINARY replay TARGET FILE`.
 pub fn main(targets: &[Target], root: &Path) -> io::Result<()> {
-    check_targets(targets)?;
+    check_names(targets)?;
     let args: Vec<String> = std::env::args_os()
         .skip(1)
         .map(|arg| {
@@ -131,7 +131,7 @@ pub fn main(targets: &[Target], root: &Path) -> io::Result<()> {
         ["replay", name, file] => {
             let target = find(name)?;
             watchdog::supervise(root, &args, None, |watch| {
-                let stated = check_seeds(watch, target, &(target.seeds)())?;
+                let stated = check_seeds(watch, target, &target.checked_seeds()?)?;
                 let input = read(Path::new(file))?;
                 let ran = replay_input(watch, target, &stated, &input)?
                     .map_err(|failed| io::Error::other(format!("{name}: {file} {failed}")))?;

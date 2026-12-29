@@ -428,7 +428,7 @@ fn slow_clients() {
         assert!(read_head(&mut peer).starts_with("HTTP/1.1 408"));
         assert!(clock.time() >= start + SHORT);
         drop(peer);
-        drop(drip.join());
+        straumr_test_support::joined("drip", patience(), drip);
     }
     assert_eq!(reads.recv().unwrap(), Some(ErrorKind::TimedOut));
 
@@ -686,7 +686,14 @@ fn a_body_does_not_outlive_its_handler() {
     let reply = read_head(&mut peer);
     assert!(reply.starts_with("HTTP/1.1 403") && reply.contains("connection: close"));
     assert!(start.elapsed() < PROMPT);
-    assert!(reads.recv().unwrap().join().unwrap().is_err());
+    assert!(
+        straumr_test_support::joined(
+            "body reader",
+            patience(),
+            reads.recv_timeout(patience()).unwrap()
+        )
+        .is_err()
+    );
     drop(peer);
     server.finish();
 }

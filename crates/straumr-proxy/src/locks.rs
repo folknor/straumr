@@ -30,7 +30,6 @@ straumr_base::lock_classes! {
     Term: TermLock under [];
     /// What an attempt waits on.
     Waiting: WaitingLock under [Term];
-    /// When an attempt is given up.
     /// How far an attempt has come.
     Reached: ReachedLock under [];
     /// How the proxy has refused an address.

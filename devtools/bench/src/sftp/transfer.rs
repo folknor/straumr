@@ -281,15 +281,19 @@ fn check_written(work: &Work) -> Outcome {
 
 /// A file in memory, as a source that ends after its size, or as a sink that
 /// keeps nothing and looks whether the ends of what it is given are right.
-struct Memory {
+pub(super) struct Memory {
     file: u64,
     at: u64,
     size: u64,
 }
 
 impl Memory {
-    fn new(file: u64, size: u64) -> Self {
+    pub(super) fn new(file: u64, size: u64) -> Self {
         Self { file, at: 0, size }
+    }
+
+    pub(super) fn position(&self) -> u64 {
+        self.at
     }
 
     fn next(&mut self, room: usize) -> &'static [u8] {

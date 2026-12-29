@@ -267,7 +267,7 @@ fn a_client_waits_for_a_late_refusal_through_tls_and_not_for_ever() {
                 // It is what the write said, below one TLS or two.
                 assert!(format!("{error:?}").contains("BrokenPipe"), "{error:?}");
             }
-            server.join().unwrap();
+            straumr_test_support::joined("server", patience(), server);
             told.unwrap();
         }
     }

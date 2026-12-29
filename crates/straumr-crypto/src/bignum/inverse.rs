@@ -63,11 +63,10 @@ mod tests {
     use super::*;
     use crate::bignum::test_support::inverse_oracle::inv_mod_boxed;
     use alloc::vec::Vec;
+    use straumr_test_support::random::Stream;
 
-    use straumr_test_support::random::lcg;
-
-    fn random(state: &mut u64, limbs: usize) -> Vec<u64> {
-        (0..limbs).map(|_| lcg(state)).collect()
+    fn random(state: &mut Stream, limbs: usize) -> Vec<u64> {
+        (0..limbs).map(|_| state.word()).collect()
     }
 
     fn public((value, present): (BoxedUint, Choice)) -> Option<BoxedUint> {
@@ -78,7 +77,7 @@ mod tests {
     /// may have, and with `φ` in more limbs than it needs.
     #[test]
     fn inverse_of_a_public_exponent_matches_euclid() {
-        let mut state = 0xdead_beef_0bad_f00du64;
+        let mut state = Stream::seeded(0xdead_beef_0bad_f00d);
         let small = [3, 5, 17, 257, 65537, 0x1_0000_0001, (1u64 << 63) | 12345];
         let mut exponents = small.map(BoxedUint::from_u64).to_vec();
         exponents.push(BoxedUint::from_limbs(alloc::vec![

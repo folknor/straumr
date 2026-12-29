@@ -73,7 +73,7 @@ fn drivers_close_and_truncation() {
             } else {
                 assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
             }
-            peer.join().unwrap();
+            straumr_test_support::joined("the peer", patience(), peer);
         }
     }
 }
@@ -106,7 +106,7 @@ fn drivers_close_notify_mid_handshake_fails_the_constructor() {
     .expect_err("an injected close_notify must fail the handshake");
     assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err:?}");
     done.send(()).unwrap();
-    attacker.join().unwrap();
+    straumr_test_support::joined("the attacker", patience(), attacker);
 }
 #[test]
 fn drivers_reject_bad_name_and_dates() {
@@ -175,7 +175,7 @@ fn drivers_untrusted_peer_gets_fatal_alert() {
                 .is_some_and(|e| e.certificate().is_some()),
             "{err:?}"
         );
-        peer.join().unwrap();
+        straumr_test_support::joined("the peer", patience(), peer);
     }
 }
 
@@ -902,7 +902,7 @@ fn drivers_end_at_close_notify_when_the_peer_is_gone() {
             gone: Arc::clone(&gone),
         };
         let mut s = TlsStream::new(transport, Connection::client(&cfg).unwrap()).unwrap();
-        peer.join().unwrap();
+        straumr_test_support::joined("the peer", patience(), peer);
         gone.store(true, Ordering::SeqCst);
         let mut out = Vec::new();
         assert_eq!(s.read_to_end(&mut out).unwrap(), 1000, "{version:?}");
@@ -1042,7 +1042,10 @@ fn drivers_count_accepted_bytes_when_the_flush_fails() {
     let mut s = TlsStream::new(io, Connection::client(&cfg).unwrap()).unwrap();
     fail.store(true, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(s.write(b"hello").unwrap(), 5);
-    assert_eq!(&peer.join().unwrap(), b"hello");
+    assert_eq!(
+        &straumr_test_support::joined("the peer", patience(), peer),
+        b"hello"
+    );
     let again = s.write(b"more").unwrap_err();
     assert_eq!(again.kind(), io::ErrorKind::ConnectionReset, "{again:?}");
     assert_eq!(

@@ -1,7 +1,7 @@
 //! Text that this crate did not write, and how it is printed.
 
 use std::borrow::Cow;
-use std::fmt::{self, Write as _};
+use std::fmt;
 
 use crate::limits::QUOTED_TEXT;
 
@@ -126,23 +126,7 @@ impl fmt::Display for WholeLine<'_> {
 }
 
 fn escaped(text: &str, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    for c in text.chars() {
-        if c.is_control() || breaks_or_turns(c) {
-            write!(f, "{}", c.escape_default())?;
-        } else {
-            f.write_char(c)?;
-        }
-    }
-    Ok(())
-}
-
-/// The separators of lines and paragraphs, and what sets the direction of the
-/// text after it. None of them is a control character to Unicode.
-fn breaks_or_turns(c: char) -> bool {
-    matches!(
-        c,
-        '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-    )
+    straumr_base::write_escaped(text, |piece| f.write_str(piece))
 }
 
 #[cfg(test)]
@@ -188,6 +172,14 @@ mod tests {
             Line(text.as_bytes()).to_string(),
             format!("{side}...[8 bytes omitted]...{side}")
         );
+    }
+
+    #[test]
+    fn both_displays_escape_direction_marks() {
+        let text = ForeignText::new("\u{61c}\u{200e}\u{200f}");
+        let expected = r"\u{61c}\u{200e}\u{200f}";
+        assert_eq!(text.to_string(), expected);
+        assert_eq!(WholeLine(text.as_bytes()).to_string(), expected);
     }
 
     #[test]

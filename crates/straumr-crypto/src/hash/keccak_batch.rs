@@ -405,20 +405,18 @@ mod tests {
     use crate::cpu::report_kernel;
     use crate::hash::keccak::keccak_p;
 
-    use straumr_test_support::random::xorshift;
-
     /// Each multi-way kernel must match as many independent scalar
     /// permutations, over random states.
     #[test]
     fn multi_way_permutations_match_scalar() {
         fn check<K: Permute<L>, const L: usize>(kernel: K) {
-            let mut seed = 0x1234_5678_9abc_def0u64;
+            let mut seed = straumr_test_support::random::Stream::seeded(0x1234_5678_9abc_def0);
             for trial in 0..50 {
                 let mut scalar = [[0u64; 25]; L];
                 let mut interleaved = [0u64; MAX_STATE];
                 for (l, st) in scalar.iter_mut().enumerate() {
                     for (i, w) in st.iter_mut().enumerate() {
-                        *w = xorshift(&mut seed);
+                        *w = seed.word();
                         interleaved[L * i + l] = *w;
                     }
                 }

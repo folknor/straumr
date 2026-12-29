@@ -276,7 +276,15 @@ impl Event {
             | Self::HttpRedirect { connection, .. } => {
                 parts(Some(Client(connection)), (Debug, None))
             }
-            Self::ServerRequestTimeout { id, .. } => parts(connection_subject(id), (Debug, None)),
+            // The one event of a connection whose server is worth naming without it: the
+            // layer can sit in an app that several servers share.
+            Self::ServerRequestTimeout { connection, .. } => {
+                let about = match connection_subject(connection.id) {
+                    Some(about) => Some(about),
+                    None => server_subject(connection.server),
+                };
+                parts(about, (Debug, None))
+            }
             Self::WsCleanupIncomplete { connection, .. }
             | Self::WsCloseTimeout { connection }
             | Self::WsFailed { connection, .. }
@@ -366,7 +374,11 @@ impl Event {
                 Some(Other(EventSubject::ProxyHelper(helper.number))),
                 (Warn, None),
             ),
-            Self::EntropyUnavailable
+            Self::ProxySettingsRead {
+                state: crate::ProxySettingsState::Unreadable(..),
+                ..
+            }
+            | Self::EntropyUnavailable
             | Self::HttpRootJoinRefused { .. }
             | Self::ProxyClockUnavailable
             | Self::ProxyBypassEntrySkipped { .. }
@@ -375,6 +387,7 @@ impl Event {
             | Self::ProxyPacWorkerQuarantined { .. }
             | Self::ProxySspiCleanupFailed { .. }
             | Self::ProxySettingsReadFailed { .. }
+            | Self::ProcessCapacity { .. }
             | Self::ProcessReportsDropped { .. }
             | Self::ThreadStartFailed { .. }
             | Self::TlsBundledRootsSkipped { .. }
@@ -621,16 +634,26 @@ mod tests {
 
     #[test]
     fn a_zero_is_no_subject() {
-        let request = |id| Event::ServerRequestTimeout {
-            id: crate::ConnectionId::inherited(id),
-            listener: 0,
+        let request = |server, id| Event::ServerRequestTimeout {
+            connection: ServerConnection {
+                server,
+                id: crate::ConnectionId::inherited(id),
+                listener: 0,
+            },
             stream: None,
         };
-        assert_eq!(request(0).subject(), None);
+        let server = crate::ServerId::next();
+        assert_eq!(request(None, 0).subject(), None);
         assert_eq!(
-            request(2).subject(),
-            Some(EventSubject::Connection(client(2).id))
+            request(Some(server), 0).subject(),
+            Some(EventSubject::Server(server))
         );
+        for server in [None, Some(server)] {
+            assert_eq!(
+                request(server, 2).subject(),
+                Some(EventSubject::Connection(client(2).id))
+            );
+        }
         let late = |owner| Event::ProcessOutlivesKill {
             refused: None,
             owner,

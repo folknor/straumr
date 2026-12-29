@@ -35,14 +35,18 @@ devtools/fuzz-runner/fuzz_runner.py general run --all
   `artifacts/TARGET`. Timed runs report the random seed and count the input as
   failed. During seed checks they report `seeds` instead, which gives no result.
   Checkpoint write errors during seed checks report `error`. The timed budget
-  starts after seed checks.
+  starts after seed checks. If the supervisor dies, the worker exits and
+  releases the corpus lock. There is then no supervisor to save the input.
+  An artifact has no recorded state and once resolved is either copied to
+  `regressions/TARGET` or deleted.
 
 ## Add a target
 
 1. Add a `Target` to a module's `TARGETS`. For a new module also declare it and include
    its slice in `src/main.rs`'s `targets()`. Pick a unique ASCII name using letters,
    digits and underscores. The binary supplies the runner's inventory.
-2. Put the property, dictionary words and named seeds together. Join all workers
+2. Put the property, dictionary words and seeds together. Give each seed a unique
+   name within its target and keep it within the mutation limit (`MAX_INPUT`). Join all workers
    before returning. Call `marks.reached` only after checking the property it names.
    Give each `Seed::new` the exact marks expected, including none for deliberate
    rejection. Every possible mark needs a seed witness. Supply a custom mutator

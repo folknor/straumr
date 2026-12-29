@@ -100,7 +100,7 @@ fn exercise() {
     let serving = thread::spawn(move || server.serve().unwrap());
     recovers(&events, &stop.stats(), addr, 4);
     stop.shutdown();
-    serving.join().unwrap();
+    straumr_test_support::joined("server", patience(), serving);
 
     let (listener, addr) = bound();
     listener.set_nonblocking(true).unwrap();
@@ -199,5 +199,10 @@ fn a_handler_finds_that_its_client_has_left() {
         until_open(&stop.stats(), 0, 0);
     }
     stop.shutdown();
-    assert_eq!(serving.join().unwrap().unwrap().survivors, 0);
+    assert_eq!(
+        straumr_test_support::joined("server", patience(), serving)
+            .unwrap()
+            .survivors,
+        0
+    );
 }

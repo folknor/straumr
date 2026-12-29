@@ -26,7 +26,10 @@ use straumr_time::{Clock, Timer};
 /// Why a parked connection runs again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reason {
+    /// The system reported socket readiness.
     Ready,
+    /// Time to try again, without a readiness report.
+    Looked,
     Expired,
     Notified,
     Stopping,
@@ -999,7 +1002,7 @@ impl Poller {
                 let (due, reason) = if let Some(due) = first(&mut table.timers, now.clock) {
                     (due, Reason::Expired)
                 } else if let Some(due) = first(&mut table.looks, now.system) {
-                    (due, Reason::Ready)
+                    (due, Reason::Looked)
                 } else {
                     break;
                 };

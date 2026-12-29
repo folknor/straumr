@@ -9,6 +9,7 @@ fn socks_tries_the_other_addresses() {
 }
 fn refusal_before_silence(code: u8) {
     let origin = greeter();
+    let origin = origin.address();
     let clock = HandClock::new();
     let tried = Arc::new(std::sync::Mutex::new(Vec::new()));
     let tries = Arc::clone(&tried);
@@ -30,6 +31,7 @@ fn refusal_before_silence(code: u8) {
             s.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
         }
     });
+    let addr = addr.address();
     let c = through_on(&clock, &[&format!("socks5://u:p@{addr}"), "direct"]);
     let target = at(origin);
     let mut attempt = Attempt::new(c.connect(&target));
@@ -88,6 +90,7 @@ fn socks_skips_an_unsupported_family_without_spending_the_address_limit() {
             let code = [8, second, 0][seen.len() - 1];
             s.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
         });
+        let addr = addr.address();
         let c = through(&[&format!("socks5://{addr}")])
             .with_network(Arc::new(DualStack))
             .with_socks_addresses(std::num::NonZeroUsize::new(limit).unwrap());
@@ -145,6 +148,7 @@ fn a_mapped_address_is_of_the_family_that_it_is_sent_as() {
             let code = if seen.len() == 1 { 8 } else { 0 };
             s.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
         });
+        let addr = addr.address();
         let c = through(&[&format!("socks5://{addr}")])
             .with_network(Arc::new(Mapped(list.map(|a| a.parse().unwrap()).into())))
             .with_socks_addresses(std::num::NonZeroUsize::new(2).unwrap());
@@ -158,6 +162,7 @@ fn a_mapped_address_is_of_the_family_that_it_is_sent_as() {
         assert_eq!(request, [4, 1, 0, 25, 192, 0, 2, 1, 0]);
         s.write_all(&[0, 90, 0, 0, 0, 0, 0, 0]).unwrap();
     });
+    let addr = addr.address();
     let list = [V6, V4].map(|a| a.parse().unwrap()).into();
     let c = through(&[&format!("socks4://{addr}")]).with_network(Arc::new(Mapped(list)));
     c.connect_blocking(&Target::new("x", "dual.test", 25).unwrap())
@@ -218,6 +223,7 @@ fn a_socks_code_is_read_by_its_version() {
             let version = if greeting.is_empty() { 0 } else { 5 };
             drop(s.write_all(&[version, code]));
         });
+        let addr = addr.address();
         // `localhost` has two addresses, one of which SOCKS 4 can take.
         let c = through(&[&format!("{scheme}://{addr}")]);
         let e = why(c.connect_blocking(&Target::new("x", "localhost", 9).unwrap()));

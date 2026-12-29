@@ -91,7 +91,7 @@ fn an_expired_connection_says_goodbye_over_tls() {
         drop(client.send(request).unwrap());
         eventually("the wait for the idle time", || clock.waits(IDLE));
         clock.advance(IDLE);
-        let rest = peer.join().unwrap();
+        let rest = straumr_test_support::joined("the peer", patience(), peer);
         // Over HTTP/2 the acknowledgement of the SETTINGS and no GOAWAY.
         let acknowledged: &[u8] = &[0, 0, 0, 4, 1, 0, 0, 0, 0];
         assert_eq!(rest, if http2 { acknowledged } else { b"" });

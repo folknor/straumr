@@ -247,10 +247,14 @@ pub enum Stage {
     Blocking,
 }
 
-#[derive(Debug)]
 pub struct SetupError {
     pub stage: Stage,
     pub cause: io::Error,
+}
+impl std::fmt::Debug for SetupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        straumr_base::Shown::new(self, crate::known).fmt(f)
+    }
 }
 impl std::fmt::Display for SetupError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -269,6 +273,28 @@ impl Stage {
     pub fn check<T>(self, result: io::Result<T>) -> io::Result<T> {
         result.map_err(|cause| io::Error::new(cause.kind(), SetupError { stage: self, cause }))
     }
+}
+
+#[test]
+fn setup_shows_the_stage_and_only_known_causes() {
+    let setup = |cause| {
+        Stage::Set(OptionName::Linger)
+            .check::<()>(Err(cause))
+            .unwrap_err()
+    };
+    let error = setup(io::Error::other("foreign text"));
+    for text in [
+        format!("{error:?}"),
+        format!("{:?}", straumr_base::Shown::new(&error, crate::known)),
+    ] {
+        assert!(text.contains("stage: Set(Linger)"), "{text}");
+        assert!(text.contains("Other"), "{text}");
+        assert!(!text.contains("foreign text"), "{text}");
+    }
+    let count = straumr_base::Transfer::Write.check(1, 2).unwrap_err();
+    assert!(format!("{:?}", setup(count.into())).contains("BadCount"));
+    let deep = (0..20).fold(error, |cause, _| setup(cause));
+    assert!(format!("{deep:?}").contains("..."));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

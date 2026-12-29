@@ -1,5 +1,64 @@
 use super::*;
 
+#[test]
+fn a_deadline_checks_the_driver_even_in_a_nested_app() {
+    use straumr_server::InvalidSetting;
+
+    let request = || {
+        Request::build(Method::GET, "/ok")
+            .header("host", "a")
+            .body("")
+            .unwrap()
+    };
+    let check = |reply: &Reply| {
+        assert_eq!(reply.response().status(), 500);
+        assert!(!reply.timed_out());
+        assert_eq!(
+            reply.error().and_then(InvalidSetting::of),
+            Some(InvalidSetting::RequestTimeoutWithoutTokio)
+        );
+    };
+    for budget in [Duration::ZERO, Duration::MAX] {
+        let mut inner = App::default();
+        inner.request_timeout(budget);
+        inner.route(Method::GET, "/ok", BodyLimit(0), |_| async { ok() });
+        check(&inner.call_blocking(request()));
+        let inner = Arc::new(inner);
+        let mut outer = App::default();
+        outer.layer(move |req, _| {
+            let inner = Arc::clone(&inner);
+            async move { inner.call(req).await }
+        });
+        check(&outer.call_blocking(request()));
+        let reply = block_on(outer.call(request()));
+        assert_eq!(reply.timed_out(), budget.is_zero());
+        assert_eq!(
+            reply.response().status().as_u16(),
+            if budget.is_zero() { 503 } else { 200 }
+        );
+
+        let stream = Memory::new(GET.as_bytes());
+        let output = Arc::clone(&stream.out);
+        let served = web::serve_connection(
+            stream,
+            &outer,
+            Config::default(),
+            ContextInfo::default(),
+            Default::default(),
+        );
+        assert!(served.unwrap().is_none());
+        assert!(
+            output
+                .lock()
+                .unwrap()
+                .concat()
+                .starts_with(b"HTTP/1.1 500 ")
+        );
+        let (response, _) = serve(false, outer, |_| {}, |addr| ask(addr, GET.as_bytes(), true));
+        assert!(response.starts_with("HTTP/1.1 500 "));
+    }
+}
+
 /// The error of another connection, whose budget has run out.
 fn spent() -> io::Error {
     let mut config = Config::default();

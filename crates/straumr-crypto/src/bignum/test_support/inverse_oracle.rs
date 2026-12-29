@@ -207,8 +207,8 @@ mod tests {
         use crate::bignum::BoxedMontModulus;
         use alloc::vec::Vec;
 
-        let mut s = 0x5EED_1234_ABCD_EF01u64;
-        let mut next = || straumr_test_support::random::xorshift(&mut s);
+        let mut s = straumr_test_support::random::Stream::seeded(0x5EED_1234_ABCD_EF01);
+        let mut next = || s.word();
 
         // 1024-bit odd modulus, random residue: Montgomery check.
         for _ in 0..3 {

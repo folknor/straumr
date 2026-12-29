@@ -166,8 +166,8 @@ mod tests {
             isa.is_some(),
         );
         let Some(isa) = isa else { return };
-        let mut s = 0x1234_5678_9abc_def0u64;
-        let mut next = || straumr_test_support::random::xorshift(&mut s);
+        let mut s = straumr_test_support::random::Stream::seeded(0x1234_5678_9abc_def0);
+        let mut next = || s.word();
         // Edge cases plus randomized coverage.
         let edges: [u128; 4] = [0, 1, u128::MAX, 1u128 << 127];
         for &x in &edges {
@@ -215,12 +215,12 @@ mod tests {
     #[test]
     fn wide_ghash_tiers_match_serial() {
         use super::{clmul_x86, load_block};
-        use crate::cipher::wide_x86::{Tier, fill};
+        use crate::cipher::wide_x86::{Stream, Tier};
         let mut hb = [0u8; 16];
-        fill(5, &mut hb);
+        Stream::seeded(5).fill(&mut hb);
         let h = u128::from_be_bytes(hb);
         let mut data = std::vec![0u8; 16 * 4200];
-        fill(6, &mut data);
+        Stream::seeded(6).fill(&mut data);
         let mut counts: std::vec::Vec<usize> = (0..=100).collect();
         counts.extend([127, 128, 129, 4096 + 9]);
         for t in Tier::all("ghash") {

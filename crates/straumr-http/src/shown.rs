@@ -54,6 +54,7 @@ pub fn known<'a>(error: &'a (dyn StdError + 'static)) -> Option<Known<'a>> {
             straumr_base::plain!(error;
                 crate::Error,
                 crate::InvalidRequest,
+                crate::InvalidOrigin,
                 crate::TransportFailure,
                 http::header::InvalidHeaderName,
                 http::header::InvalidHeaderValue,
@@ -70,6 +71,18 @@ mod tests {
     use straumr_tls::tls;
 
     const MARKER: &str = "hunter2";
+
+    #[cfg(feature = "connector")]
+    #[test]
+    fn socket_setup_uses_the_http_list_for_its_cause() {
+        let cause = io::Error::other(crate::InvalidOrigin::Credentials);
+        let error = straumr_time::sockets::Stage::Nonblocking
+            .check::<()>(Err(cause))
+            .unwrap_err();
+        let text = format!("{:?}", SafeDebug(&error));
+        assert!(text.contains("Nonblocking"), "{text}");
+        assert!(text.contains("Credentials"), "{text}");
+    }
 
     #[test]
     fn only_what_is_known_is_shown() {

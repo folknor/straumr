@@ -127,10 +127,7 @@ fn get_seen(
             served.err().map(|ended| (ended.cause, ended.error.kind()))
         });
         read(&mut peer);
-        straumr_test_support::eventually("the end of the connection driver", || {
-            serving.is_finished()
-        });
-        serving.join().unwrap()
+        straumr_test_support::joined("server", patience(), serving)
     };
     let (body, whole) = body(&out);
     (body, whole, ended)
@@ -283,9 +280,10 @@ fn heartbeats_go_through_the_filters() {
 #[cfg(feature = "tokio")]
 #[test]
 fn a_pipe_has_heartbeats_between_events_only() {
-    let body = led_by_heartbeats(Driver::Tokio, config(BEYOND, SHORT), |rx| {
+    let (worker, started) = mpsc::channel();
+    let body = led_by_heartbeats(Driver::Tokio, config(BEYOND, SHORT), move |rx| {
         let (mut tx, reply) = runtime::sse();
-        tokio::spawn(async move {
+        let writer = tokio::spawn(async move {
             while let Ok(event) = rx.recv().await {
                 for byte in event.bytes() {
                     tx.write_all(&[byte]).await.unwrap();
@@ -296,8 +294,12 @@ fn a_pipe_has_heartbeats_between_events_only() {
                 }
             }
         });
+        worker.send(writer).unwrap();
         reply
     });
+    // The runtime has ended, so the writer must be complete.
+    let writer = started.recv_timeout(patience()).unwrap();
+    futures_lite::future::block_on(writer).unwrap();
     assert!(beaten(&body, &EVENTS), "{body:?}");
 }
 

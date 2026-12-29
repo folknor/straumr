@@ -74,9 +74,10 @@ profile = "release"
 uses = ["build", "tls_identity", "http_client", "http_client_wire"]
 rustflags = [{ from_param = "build" }]
 description = "Concurrent callers on one client, with a connection each or waiting for few places"
-version = 2
-date = 2026-12-28
+version = 3
+date = 2026-12-29
 changelog = [
+  { version = 3, date = 2026-12-29, note = "Reserve one shared sample buffer before the window and sort it in place" },
   { version = 2, date = 2026-12-28, note = "In a network of its own, without the host's firewall" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
@@ -94,9 +95,10 @@ profile = "release"
 uses = ["build", "tls_identity", "http_client", "http_client_wire"]
 rustflags = [{ from_param = "build" }]
 description = "Bursts of simultaneous requests with pauses, and the connections dialed for them"
-version = 2
-date = 2026-12-28
+version = 3
+date = 2026-12-29
 changelog = [
+  { version = 3, date = 2026-12-29, note = "Reserve request and round samples before the window and sort each series in place" },
   { version = 2, date = 2026-12-28, note = "In a network of its own, without the host's firewall" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
@@ -113,9 +115,10 @@ profile = "release"
 uses = ["build", "tls_identity", "http_client", "http_client_wire"]
 rustflags = [{ from_param = "build" }]
 description = "Exchanges given up by the caller or reset by either side, with frames that come too late"
-version = 2
-date = 2026-12-28
+version = 3
+date = 2026-12-29
 changelog = [
+  { version = 3, date = 2026-12-29, note = "Reserve one shared sample buffer before the window and sort it in place" },
   { version = 2, date = 2026-12-28, note = "In a network of its own, without the host's firewall. The number of requests goes by the protocol unless it is given" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
@@ -153,9 +156,10 @@ profile = "release"
 uses = ["build", "tls_identity", "http_client", "http_client_wire"]
 rustflags = [{ from_param = "build" }]
 description = "A new connection for every request, by lookup, TLS, protocol and client"
-version = 2
-date = 2026-12-28
+version = 3
+date = 2026-12-29
 changelog = [
+  { version = 3, date = 2026-12-29, note = "Reserve one shared sample buffer before the window and sort it in place" },
   { version = 2, date = 2026-12-28, note = "In a network of its own, without the host's firewall" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
@@ -186,9 +190,10 @@ profile = "release"
 uses = ["build", "http_client"]
 rustflags = [{ from_param = "build" }]
 description = "Requests on connections that the server has given up without a word"
-version = 2
-date = 2026-12-28
+version = 3
+date = 2026-12-29
 changelog = [
+  { version = 3, date = 2026-12-29, note = "Reserve one shared sample buffer before the window and sort it in place" },
   { version = 2, date = 2026-12-28, note = "In a network of its own, without the host's firewall" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]

@@ -294,8 +294,10 @@ impl EngineIdentity {
 
     /// Whether a TLS 1.2 server listed what every certificate is signed with (RFC 5246
     /// §7.4.4). One that cannot be read or named is not listed. Those that signed
-    /// themselves are exempt: such a signature vouches for nothing, and servers with a
-    /// pin on one accept it without having listed it.
+    /// themselves are exempt, whatever the key signs the handshake with: such a signature
+    /// vouches for nothing, and servers with a pin on one accept it without having listed it.
+    /// A server that holds to its list for that one too refuses us, as it does one that it
+    /// has no pin on.
     pub(crate) fn chain_is_listed(&self, listed: &[SignatureScheme]) -> bool {
         self.needed
             .as_ref()

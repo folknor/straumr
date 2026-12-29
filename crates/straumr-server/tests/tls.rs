@@ -704,7 +704,7 @@ fn handshakes_hold_an_admission_slot() {
         eventually("the grace of the first", || clock.waits(grace));
         gone.store(true, Ordering::SeqCst);
         drop(stalled);
-        asking.join().unwrap();
+        straumr_test_support::joined("asking", patience(), asking);
         server.finish();
     }
 
@@ -752,7 +752,12 @@ fn handshakes_hold_an_admission_slot() {
         other => panic!("{other:?}"),
     }
     stop.shutdown();
-    assert_eq!(join.join().unwrap().unwrap().survivors, 0);
+    assert_eq!(
+        straumr_test_support::joined("server", patience(), join)
+            .unwrap()
+            .survivors,
+        0
+    );
 }
 
 /// The first peer has shaken hands and holds the only slot. The next one waits
@@ -826,7 +831,12 @@ fn a_connection_budget_that_ends_a_handshake_is_named() {
             other => panic!("{other:?}"),
         }
         stop.shutdown();
-        assert_eq!(join.join().unwrap().unwrap().survivors, 0);
+        assert_eq!(
+            straumr_test_support::joined("server", patience(), join)
+                .unwrap()
+                .survivors,
+            0
+        );
     }
 }
 
@@ -950,7 +960,12 @@ fn truncated_upload_and_disconnects() {
     assert_eq!(seen.recv_timeout(patience()).unwrap(), "waited true");
     assert!(out.ends_with(b"\r\n\r\nabc"));
     stop.shutdown();
-    assert_eq!(join.join().unwrap().unwrap().survivors, 0);
+    assert_eq!(
+        straumr_test_support::joined("server", patience(), join)
+            .unwrap()
+            .survivors,
+        0
+    );
 }
 
 #[test]

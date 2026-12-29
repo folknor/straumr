@@ -23,6 +23,7 @@ fn a_deadline_is_judged_by_what_it_interrupted() {
         }
     }
     let origin = greeter();
+    let origin = origin.address();
     let (server, _) = identity(&[]);
     let (secure, _) = proxy(Rules {
         tls: Some(server),
@@ -64,6 +65,7 @@ fn a_deadline_is_judged_by_what_it_interrupted() {
     assert!(whole, "{e:?}");
 
     let (silent, asked) = silent_after(client_hello);
+    let silent = silent.address();
     let (_, policy) = identity(&[]);
     let c = through_on(&clock, &[&format!("https://{silent}"), "direct"]).with_proxy_tls(policy);
     let mut attempt = Attempt::new(c.connect(&target));
@@ -77,6 +79,7 @@ fn a_deadline_is_judged_by_what_it_interrupted() {
 #[test]
 fn timeouts() {
     let origin = greeter();
+    let origin = origin.address();
     let target = at(origin);
     // Roots of the test's own, so no host trust store (Windows has no root
     // bundle file) decides the outcome before the proxy is reached.
@@ -100,6 +103,7 @@ fn timeouts() {
         ("https", client_hello, ConnectStep::ProxyTls),
     ] {
         let (silent, asked) = silent_after(hear);
+        let silent = silent.address();
         let c =
             through_on(&clock, &[&format!("{scheme}://{silent}")]).with_proxy_tls(policy.clone());
         let mut attempt = Attempt::new(c.connect(&target));
@@ -121,6 +125,7 @@ fn timeouts() {
             s.write_all(&[*b]).unwrap();
         }
     });
+    let slow = slow.address();
     let c = through_on(&clock, &[&format!("http://{slow}")]);
     let mut attempt = Attempt::new(c.connect(&target));
     attempt.waits_after(|| asked.load(SeqCst) == 1);
@@ -135,6 +140,7 @@ fn timeouts() {
 
     // A silent proxy leaves time for the next route.
     let (silent, asked) = silent_after(whole_head);
+    let silent = silent.address();
     let c = through_on(&clock, &[&format!("http://{silent}"), "direct"]);
     let mut attempt = Attempt::new(c.connect(&target));
     attempt.waits_after(|| asked.load(SeqCst) == 1);
@@ -161,6 +167,7 @@ fn timeouts() {
 #[test]
 fn a_route_without_time_is_neither_dialled_nor_blamed() {
     let origin = greeter();
+    let origin = origin.address();
     let clock = HandClock::new();
     let jump = Arc::clone(&clock);
     let first = serve(move |mut s| {
@@ -168,6 +175,7 @@ fn a_route_without_time_is_neither_dialled_nor_blamed() {
         jump.slip(Duration::from_secs(60));
         drop(s);
     });
+    let first = first.address();
     let second = TcpListener::bind("127.0.0.1:0").unwrap();
     second.set_nonblocking(true).unwrap();
     let second_addr = second.local_addr().unwrap();
@@ -198,6 +206,7 @@ fn a_proxy_reached_too_late_is_not_blamed() {
         }
     }
     let origin = greeter();
+    let origin = origin.address();
     let (server, _) = identity(&[]);
     let (first, seen) = proxy(Rules {
         tls: Some(server),
@@ -286,6 +295,7 @@ fn an_answer_that_comes_too_late_is_not_followed_up() {
         drop(s.read_to_end(&mut rest));
         tx.send((answered, rest)).unwrap();
     });
+    let addr = addr.address();
     let c = through_on(&clock, &[&format!("socks5h://u:p@{addr}")]);
     let target = Target::new("x", "o.x", 1).unwrap();
     let mut attempt = Attempt::new(c.connect(&target));
@@ -328,9 +338,10 @@ fn a_lookup_that_hangs_leaves_places_for_other_connectors() {
     let other =
         with(Resolver::builder().settings(straumr_proxy::SettingsSource::reader(|_| Ok(None))));
     let (tx, found) = mpsc::channel();
-    thread::spawn(move || tx.send(block_on(other.check(&target))));
+    let lookup = thread::spawn(move || tx.send(block_on(other.check(&target))).unwrap());
     let found = found.recv_timeout(straumr_test_support::patience());
     release.send(()).unwrap();
+    straumr_test_support::joined("lookup", straumr_test_support::patience(), lookup);
     found.expect("no place for the lookup").unwrap();
 }
 /// With no limit, or the longest finite one, the peers are still waited for,
@@ -338,6 +349,7 @@ fn a_lookup_that_hangs_leaves_places_for_other_connectors() {
 #[test]
 fn a_timeout_can_be_off_or_huge() {
     let origin = greeter();
+    let origin = origin.address();
     let slow = serve(|mut s| {
         head_so_far(&mut s);
         // real-time: the client goes by the system's clock, and has to wait.
@@ -345,6 +357,7 @@ fn a_timeout_can_be_off_or_huge() {
         drop(s.write_all(b"HTTP/1.1 200 OK\r\n\r\nhello\n"));
         drop(s.read(&mut [0]));
     });
+    let slow = slow.address();
     let closed = ClosedPort::new();
     for timeout in [Duration::MAX, Duration::MAX - Duration::from_nanos(1)] {
         let routes = [closed.address(), slow].map(|a| format!("http://{a}"));
@@ -380,6 +393,7 @@ fn a_timeout_can_be_off_or_huge() {
                 s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
                     .unwrap();
             });
+            let proxy = proxy.address();
             let c = through(&[&routes[0], &format!("http://{proxy}")]).with_timeout(timeout);
             let client = BlockingClient::try_new(Config {
                 connector: Arc::new(straumr_proxy::HttpConnector::new(c)),
@@ -408,6 +422,7 @@ fn a_late_read_does_not_start_more_reads_to_finish_a_head() {
         // The outstanding read takes only the first four bytes.
         s.write_all(b"HTTP/1.1 403 Refused\r\n\r\n").unwrap();
     });
+    let addr = addr.address();
     let c = through_on(&clock, &[&format!("http://{addr}")]);
     let target = Target::new("x", "o.x", 1).unwrap();
     let mut attempt = Attempt::new(c.connect(&target));

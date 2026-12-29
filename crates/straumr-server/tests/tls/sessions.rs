@@ -117,7 +117,12 @@ fn a_parked_session_over_tls_leaves_its_output_to_the_server() {
         assert!(peer.connection().received_close_notify());
     }
     stop.shutdown();
-    assert_eq!(join.join().unwrap().unwrap().survivors, 0);
+    assert_eq!(
+        straumr_test_support::joined("server", patience(), join)
+            .unwrap()
+            .survivors,
+        0
+    );
 }
 
 /// TLS has taken the plaintext by then, so the write itself succeeds. Nobody
@@ -175,7 +180,12 @@ fn a_record_that_is_not_sent_in_time_ends_a_parked_session() {
     }
     drop(stream);
     stop.shutdown();
-    assert_eq!(join.join().unwrap().unwrap().survivors, 0);
+    assert_eq!(
+        straumr_test_support::joined("server", patience(), join)
+            .unwrap()
+            .survivors,
+        0
+    );
 }
 
 /// The failure of the output comes back to the session through TLS, and is known
@@ -226,7 +236,12 @@ fn a_parked_session_over_tls_passes_on_why_its_output_failed() {
         other => panic!("{other:?}"),
     }
     stop.shutdown();
-    assert_eq!(join.join().unwrap().unwrap().survivors, 0);
+    assert_eq!(
+        straumr_test_support::joined("server", patience(), join)
+            .unwrap()
+            .survivors,
+        0
+    );
     assert!(support::without_the_end(events).is_empty());
 }
 
@@ -293,6 +308,6 @@ fn websocket_over_a_blocking_stream() {
     assert_eq!(ws.read().unwrap().as_text(), Some("echo hello"));
     ws.close(straumr_ws::CloseCode::NORMAL, "").unwrap();
     assert!(matches!(ws.read().unwrap(), straumr_ws::Message::Close(_)));
-    peer.join().unwrap();
+    straumr_test_support::joined("peer", patience(), peer);
     assert_eq!(ws.get_mut().read(&mut [0; 8]).unwrap(), 0);
 }

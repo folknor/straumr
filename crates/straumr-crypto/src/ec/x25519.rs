@@ -645,8 +645,8 @@ mod tests {
     /// set) and a deterministic random sweep.
     #[test]
     fn base_comb_matches_ladder() {
-        let mut st = 0x25519_u64;
-        let mut next = || straumr_test_support::random::splitmix64(&mut st);
+        let mut st = straumr_test_support::random::Stream::seeded(0x25519);
+        let mut next = || st.word();
         let mut cases = [[0u8; 32]; 68];
         cases[1] = [0xff; 32];
         cases[2][0] = 7;

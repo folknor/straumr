@@ -52,7 +52,7 @@ fn driver_a_failed_body_never_reads_as_complete() {
         .unwrap()
         .send(ask(&url))
         .unwrap();
-        t.join().unwrap();
+        straumr_test_support::joined("the peer", patience(), t);
         let first = loop {
             match response.chunk() {
                 Ok(chunk) => assert!(chunk.is_some(), "a clean end instead of {kind:?}"),
@@ -101,7 +101,7 @@ fn driver_a_complete_body_stays_complete() {
     .unwrap()
     .send(Request::get(&url).unwrap())
     .unwrap();
-    t.join().unwrap();
+    straumr_test_support::joined("the peer", patience(), t);
     let mut body = Vec::new();
     response.read_to_end(&mut body).unwrap();
     assert_eq!(body, b"ok");
@@ -151,7 +151,7 @@ fn tokio_byte_stream_gives_a_failure_once() {
             assert_eq!(failure.kind(), ErrorKind::Truncated);
             assert!(stream.next().await.is_none());
         });
-        t.join().unwrap();
+        straumr_test_support::joined("the peer", patience(), t);
     }
 }
 
@@ -172,7 +172,7 @@ fn driver_bad_upload() {
         assert_eq!(error.kind(), ErrorKind::RequestBody);
         let source = std::error::Error::source(&error).unwrap();
         assert_eq!(source.downcast_ref::<BodyMismatch>(), Some(&mismatch));
-        t.join().unwrap();
+        straumr_test_support::joined("the peer", patience(), t);
     }
 }
 
@@ -252,7 +252,7 @@ fn driver_continue_exact_length_and_late_excess() {
             .body(Body::stream(reader, Some(4))),
     );
     assert!(matches!(result, Err(e) if e.kind() == ErrorKind::RequestBody));
-    t.join().unwrap();
+    straumr_test_support::joined("the peer", patience(), t);
 }
 
 #[test]
@@ -352,7 +352,7 @@ fn early_success_preserves_status_and_reports_unsent_upload() {
             response.bytes().unwrap_err().kind(),
             ErrorKind::UploadCutShort
         );
-        t.join().unwrap();
+        straumr_test_support::joined("the peer", patience(), t);
     }
 }
 
@@ -392,7 +392,7 @@ fn buffered_helpers_have_a_separate_limit() {
         total += n;
     }
     assert_eq!(total, 3);
-    peer.join().unwrap();
+    straumr_test_support::joined("the peer", patience(), peer);
 }
 
 /// Where the fault is, and nothing of what is there.
@@ -429,7 +429,7 @@ fn driver_a_body_that_cannot_be_read_says_where() {
             (json.fault(), json.line(), json.column()),
             (fault, line, column)
         );
-        t.join().unwrap();
+        straumr_test_support::joined("the peer", patience(), t);
     }
     let (url, t) = reply(b"ab\xffcd");
     let error = get(&url).text().unwrap_err();
@@ -439,5 +439,5 @@ fn driver_a_body_that_cannot_be_read_says_where() {
         source.downcast_ref::<DecodeError>(),
         Some(&DecodeError::NotUtf8 { valid_up_to: 2 })
     );
-    t.join().unwrap();
+    straumr_test_support::joined("the peer", patience(), t);
 }

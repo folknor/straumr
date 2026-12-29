@@ -117,7 +117,7 @@ fn system_handshakes() {
                         assert_eq!(refused.position().map(|i| i.0), Some(0));
                     }
                 }
-                peer.join().unwrap();
+                straumr_test_support::joined("the peer", patience(), peer);
             }
         }
     });
@@ -165,7 +165,7 @@ mod http {
             let url = format!("https://localhost:{port}/");
             let body = get(connector(trusting(&trust)), &url);
             assert_eq!(body.unwrap(), "hello");
-            peer.join().unwrap();
+            straumr_test_support::joined("the peer", patience(), peer);
 
             let (port, _, peer) = serve();
             let trust = straumr_test_support::test_trust!([]);
@@ -177,7 +177,7 @@ mod http {
                     .map(straumr_tls::tls::CertificateError::alert),
                 Some(AlertDescription::UnknownCa)
             );
-            peer.join().unwrap();
+            straumr_test_support::joined("the peer", patience(), peer);
         });
     }
 
@@ -212,8 +212,8 @@ mod http {
                     refusal(refused).certificate().unwrap().reason(),
                     &CertificateReason::NameMismatch
                 );
-                peer.join().unwrap();
-                peer2.join().unwrap();
+                straumr_test_support::joined("the peer", patience(), peer);
+                straumr_test_support::joined("the peer", patience(), peer2);
             }
         });
     }
@@ -234,7 +234,7 @@ mod http {
         let error = refusal(get(broken, &url));
         assert!(matches!(error, Error::VerifierUnavailable(_)), "{error:?}");
         assert_eq!(error.certificate(), None);
-        peer.join().unwrap();
+        straumr_test_support::joined("the peer", patience(), peer);
     }
 
     #[test]

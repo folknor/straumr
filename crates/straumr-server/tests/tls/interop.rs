@@ -1,41 +1,10 @@
 use super::*;
 use std::{
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus},
+    process::{Child, Command},
 };
 
-// Never format a Command, Output or UTF-8 conversion error here. Even a failed
-// key conversion can have written a PEM prefix to either pipe.
-struct ReplyFromPeer {
-    status: ExitStatus,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-}
-
-impl ReplyFromPeer {
-    fn summary(&self) -> String {
-        format!(
-            "{}, stdout {} bytes, stderr {} bytes",
-            self.status,
-            self.stdout.len(),
-            self.stderr.len()
-        )
-    }
-
-    fn console_contains(&self, needle: &str) -> bool {
-        [&self.stdout, &self.stderr]
-            .into_iter()
-            .any(|pipe| String::from_utf8_lossy(pipe).contains(needle))
-    }
-
-    fn success(&self) -> Result<(), String> {
-        if self.status.success() {
-            Ok(())
-        } else {
-            Err(self.summary())
-        }
-    }
-}
+use straumr_test_support::child::PeerOutput;
 
 struct RunningPeer(Child);
 
@@ -73,7 +42,7 @@ fn capture(pipe: impl Read) -> io::Result<Vec<u8>> {
 
 // Drain both pipes while writing the request. Include the workers in the
 // deadline, since even a peer that exits can leave a pipe open in a descendant.
-fn exchange(command: &mut Command, input: &[u8], limit: Duration) -> io::Result<ReplyFromPeer> {
+fn exchange(command: &mut Command, input: &[u8], limit: Duration) -> io::Result<PeerOutput> {
     let mut peer = RunningPeer(
         command
             .stdin(Stdio::piped())
@@ -97,18 +66,14 @@ fn exchange(command: &mut Command, input: &[u8], limit: Duration) -> io::Result<
             && errors.is_finished()
         {
             // A rejected handshake can close stdin before reading the request.
-            let failed = |_| io::Error::other("peer pipe worker panicked");
-            let written = writer.join().map_err(failed)?;
-            let stdout = output.join().map_err(failed)??;
-            let stderr = errors.join().map_err(failed)??;
+            let left = || limit.saturating_sub(start.elapsed());
+            let written = straumr_test_support::joined("peer stdin", left(), writer);
+            let stdout = straumr_test_support::joined("peer stdout", left(), output)?;
+            let stderr = straumr_test_support::joined("peer stderr", left(), errors)?;
             if status.success() {
                 written?;
             }
-            return Ok(ReplyFromPeer {
-                status,
-                stdout,
-                stderr,
-            });
+            return Ok(PeerOutput::new(status, stdout, stderr));
         }
         if start.elapsed() >= limit {
             peer.stop()?;
@@ -122,7 +87,7 @@ fn exchange(command: &mut Command, input: &[u8], limit: Duration) -> io::Result<
 fn openssl_pem(command: &mut Command) -> Result<String, String> {
     let out = exchange(command, &[], patience()).map_err(|error| error.to_string())?;
     out.success()?;
-    String::from_utf8(out.stdout).map_err(|_| "OpenSSL emitted invalid PEM text".to_owned())
+    String::from_utf8(out.into_stdout()).map_err(|_| "OpenSSL emitted invalid PEM text".to_owned())
 }
 
 fn pem_file(root: &Path, name: &str, id: &Identity) -> PathBuf {
@@ -133,7 +98,7 @@ fn pem_file(root: &Path, name: &str, id: &Identity) -> PathBuf {
 
 // These diagnostics describe s_client's console format. Keep them separate
 // from the HTTP response, which must be on stdout.
-fn check_console(out: &ReplyFromPeer, required: &str, clean_close: bool) {
+fn check_console(out: &PeerOutput, required: &str, clean_close: bool) {
     assert!(
         out.console_contains(required),
         "missing {required}: {}",
@@ -175,7 +140,7 @@ fn openssl_s_client() {
             let offer = if web { "http/1.1" } else { "h2,http/1.1" };
             let out = run(flag, offer, LAST);
             out.success().unwrap();
-            let text = String::from_utf8_lossy(&out.stdout);
+            let text = String::from_utf8_lossy(out.stdout());
             let body = format!("sni=localhost alpn=http/1.1 certs=0 {version}");
             assert!(
                 text.contains("HTTP/1.1 200") && text.contains(&body),
@@ -189,7 +154,7 @@ fn openssl_s_client() {
                 check_console(&out, "ALPN protocol: h2", false);
                 continue;
             }
-            assert!(!out.status.success(), "accepted h2: {}", out.summary());
+            assert!(out.success().is_err(), "accepted h2: {}", out.summary());
             assert!(
                 !out.console_contains("HTTP/1.1 200"),
                 "served HTTP/1.1: {}",
@@ -241,7 +206,7 @@ const get = () => new Promise((ok, fail) => https.get(
         .unwrap();
         out.success().unwrap();
         assert!(
-            String::from_utf8_lossy(&out.stdout).contains("sni=localhost alpn=http/1.1"),
+            String::from_utf8_lossy(out.stdout()).contains("sni=localhost alpn=http/1.1"),
             "wrong HTTPS response: {}",
             out.summary()
         );

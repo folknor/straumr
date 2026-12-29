@@ -78,8 +78,8 @@ fn the_readers_agree() {
             );
         }
     };
-    let mut x = 0x9e37_79b9_7f4a_7c15u64;
-    let mut next = move || straumr_test_support::random::xorshift(&mut x);
+    let mut x = straumr_test_support::random::Stream::seeded(0x9e37_79b9_7f4a_7c15u64);
+    let mut next = move || x.word();
     for der in &names {
         agree(der);
         for i in 0..der.len() {

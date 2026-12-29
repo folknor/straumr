@@ -42,7 +42,9 @@ use crate::limits::{RECEIVE_BUFFER, SEND_BUFFER};
 use crate::local::{BlockingFile, open_blocking_upload};
 use crate::locks::{KnownLock, PipesLock};
 use crate::process::ProcessFailure;
-use crate::session::{Arrival, Session, next_id};
+#[cfg(test)]
+use crate::session::next_id;
+use crate::session::{Arrival, Session};
 use crate::ssh::{SshConfig, ValidatedSshConfig};
 use crate::transport::{Blocking, StepError, Transport, TransportEnd, checked_read, checked_write};
 use crate::{DownloadCheckpoint, DownloadOptions, SessionOptions, UploadCheckpoint, UploadOptions};
@@ -907,11 +909,12 @@ fn spawn(role: ThreadRole, body: impl FnOnce() + Send + 'static) -> Result<()> {
         // Descendants and foreign readers can hold a pipe indefinitely.
         static WORKERS: straumr_diagnostics::process::Capacity =
             straumr_diagnostics::process::Capacity::new(1024);
-        WORKERS.reserve().and_then(|place| {
-            straumr_diagnostics::NamedThread::new(role).spawn(move || {
-                let _place = place;
-                body();
-            })
+        let place = WORKERS
+            .reserve()
+            .map_err(|full| Error::worker_capacity(role, full))?;
+        straumr_diagnostics::NamedThread::new(role).spawn(move || {
+            let _place = place;
+            body();
         })
     };
     started.map(drop).map_err(|error| Error::WorkerSpawn {
@@ -968,7 +971,7 @@ impl Sftp {
     /// Connect with `ssh`.
     pub fn connect_with(config: &SshConfig, options: SessionOptions) -> Result<Self> {
         let (clock, deadline) = begin(&options);
-        let launch = Launch::Ssh(config.command(options.connect_timeout)?.launch());
+        let launch = Launch::resolve(config, options.connect_timeout)?;
         Self::from_process(launch, options, clock, deadline)
     }
 
@@ -1024,11 +1027,10 @@ impl Sftp {
         clock: Arc<dyn Clock>,
         deadline: Deadline,
     ) -> Result<Self> {
-        let session = next_id();
-        let opening = super::Opening::new(session);
-        let pipes = opening.ready(Self::prepare_process(
-            launch, &options, clock, deadline, session,
-        ))?;
+        let attempt = super::Attempt::new(deadline);
+        let session = attempt.id;
+        let setup = Self::prepare_process(launch, &options, clock, attempt.deadline, session);
+        let (pipes, deadline) = attempt.ready(setup)?;
         Self::start(pipes, options, deadline)
     }
 
@@ -1051,7 +1053,7 @@ impl Sftp {
         let collector = collects.then(|| pipes.start_collector(&tail)).transpose()?;
         let (reader, writer) = pipes.start_io()?;
         if deadline.passed(pipes.sleeper.now()) {
-            return Err(connect_expired(session, options.connect_timeout));
+            return Err(connect_expired(Some(session), options.connect_timeout));
         }
         let child = command
             .spawn()
@@ -1131,7 +1133,8 @@ impl Sftp {
     /// left behind, with what it holds.
     ///
     /// If its thread cannot be started, `interrupt` is not called: that is
-    /// [`Error::WorkerSpawn`], and the reader and the writer have not been used.
+    /// [`Error::WorkerSpawn`] or [`Error::WorkerCapacity`], and the reader and
+    /// the writer have not been used.
     /// Whenever a thread cannot be started, those two are dropped before this
     /// returns.
     pub fn from_io(
@@ -1141,8 +1144,8 @@ impl Sftp {
         options: SessionOptions,
     ) -> Result<Self> {
         let (clock, deadline) = begin(&options);
-        let session = next_id();
-        let opening = super::Opening::new(session);
+        let attempt = super::Attempt::new(deadline);
+        let session = attempt.id;
         let setup = || {
             let mut pipes = Pipes::new(clock, session);
             if let Some(interrupt) = interrupt {
@@ -1177,7 +1180,8 @@ impl Sftp {
             give(&writer, (write, None))?;
             Ok(pipes)
         };
-        Self::start(opening.ready(setup())?, options, deadline)
+        let (pipes, deadline) = attempt.ready(setup())?;
+        Self::start(pipes, options, deadline)
     }
 
     fn start(pipes: Pipes, options: SessionOptions, deadline: Deadline) -> Result<Self> {

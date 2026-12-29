@@ -1109,26 +1109,22 @@ mod tests {
     /// A reader waits on whatever polls it, and the connection must hear of the end all the same.
     #[test]
     fn a_waker_that_panics_keeps_the_other_side_no_longer() {
-        struct Bad;
-        impl Wake for Bad {
-            fn wake(self: Arc<Self>) {
-                panic!("a waker that panics");
-            }
-        }
         let state = UploadState::wire(
             BodyFraming::Chunked,
             Deadline::NEVER,
             &crate::clock::system(),
         );
         let driver = Arc::new(Count::default());
+        let (hostile, seen) = straumr_test_support::hostile::waker();
         for (who, waker) in [
-            (Waiting::Reader, Arc::new(Bad).into()),
+            (Waiting::Reader, hostile),
             (Waiting::Driver, Waker::from(Arc::clone(&driver))),
         ] {
             let poll = state.poll_closed(who, &Context::from_waker(&waker));
             assert!(poll.is_pending());
         }
         state.close();
+        assert_eq!(seen.counts(), (1, 1));
         assert_eq!(driver.0.load(Ordering::Relaxed), 1);
     }
 }

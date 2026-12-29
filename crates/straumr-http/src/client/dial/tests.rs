@@ -1,6 +1,6 @@
 //! Callers that are kept and not polled, at each point where others wait for them.
 use super::*;
-use crate::{OriginHost, socket::tuning::OFFER_TIME, testing::Bomb};
+use crate::{OriginHost, socket::tuning::OFFER_TIME};
 use futures_lite::future::{block_on, poll_once};
 use std::sync::atomic::AtomicUsize;
 use straumr_base::Lock;
@@ -90,7 +90,9 @@ impl Connector for Steps {
             }
             match ends {
                 Ends::Fails => return Err(Error::new(ErrorKind::Connect)),
-                Ends::Panics => std::panic::panic_any(Bomb::new()),
+                Ends::Panics => {
+                    std::panic::panic_any(straumr_test_support::hostile::Payload::depth(2))
+                }
                 Ends::Connects | Ends::Forwards => {}
             }
             let (io, peer) = tokio::io::duplex(4096);

@@ -79,5 +79,10 @@ fn scale_idle_blocking() {
     let mut extra = straumr_test_support::Peer::loopback(addr);
     exchange(&mut extra);
     stop.shutdown();
-    assert_eq!(running.join().unwrap().unwrap().survivors, 0);
+    assert_eq!(
+        straumr_test_support::joined("running", straumr_test_support::patience(), running)
+            .unwrap()
+            .survivors,
+        0
+    );
 }

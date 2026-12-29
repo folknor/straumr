@@ -1,56 +1,62 @@
-//! Streams of numbers that are the same in every run, for test inputs that no one has to write
-//! out. None of them is random to anybody who knows the seed.
+//! Reproducible inputs for workspace tests. Anyone with the seed can predict them.
 
-pub fn splitmix64(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
+use std::num::NonZeroUsize;
+
+pub struct Stream {
+    state: u64,
 }
 
-/// The state must not be zero, which it would stay.
-pub fn xorshift(state: &mut u64) -> u64 {
-    *state ^= *state << 13;
-    *state ^= *state >> 7;
-    *state ^= *state << 17;
-    *state
-}
+impl Stream {
+    /// SplitMix64 accepts every state, including zero. Its first step is a
+    /// permutation, so distinct seeds always give distinct first words.
+    pub fn seeded(seed: u64) -> Self {
+        Self { state: seed }
+    }
 
-/// xorshift64*. The multiplication scrambles the result, not the next state.
-pub fn xorshift64_star(state: &mut u64) -> u64 {
-    *state ^= *state >> 12;
-    *state ^= *state << 25;
-    *state ^= *state >> 27;
-    state.wrapping_mul(0x2545_F491_4F6C_DD1D)
-}
+    pub fn word(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
 
-pub fn fill(seed: u64, out: &mut [u8]) {
-    let mut x = seed | 1;
-    for b in out {
-        *b = xorshift64_star(&mut x).to_be_bytes()[0];
+    /// For test choices. Reduction modulo the bound can introduce bias.
+    pub fn below(&mut self, bound: NonZeroUsize) -> usize {
+        usize::try_from(self.word() % bound.get() as u64).unwrap()
+    }
+
+    pub fn index(&mut self, len: usize) -> usize {
+        self.below(NonZeroUsize::new(len).expect("empty choice"))
+    }
+
+    pub fn byte(&mut self) -> u8 {
+        self.word().to_be_bytes()[0]
+    }
+
+    pub fn fill(&mut self, out: &mut [u8]) {
+        for byte in out {
+            *byte = self.byte();
+        }
     }
 }
 
 #[test]
-fn starred_stream_and_its_high_bytes() {
-    let mut state = 1;
-    let words = [
-        0x47e4_ce4b_896c_dd1d,
-        0xabcf_a6a8_e079_651d,
-        0xb9d1_0d8f_eb73_1f57,
-    ];
-    for word in words {
-        assert_eq!(xorshift64_star(&mut state), word);
+fn consecutive_seeds_give_distinct_blocks() {
+    let mut blocks = std::collections::BTreeSet::new();
+    for seed in 0..512 {
+        let mut block = [0; 16];
+        Stream::seeded(seed).fill(&mut block);
+        assert!(blocks.insert(block), "seed {seed}");
     }
-    let mut bytes = [0; 3];
-    fill(0, &mut bytes);
-    assert_eq!(bytes, [0x47, 0xab, 0xb9]);
 }
 
-pub fn lcg(state: &mut u64) -> u64 {
-    *state = state
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(1442695040888963407);
-    *state ^ (*state >> 29)
+#[test]
+fn zero_seed_and_stream_position() {
+    let mut stream = Stream::seeded(0);
+    assert_eq!(stream.word(), 0xe220_a839_7b1d_cdaf);
+    let mut bytes = [0; 2];
+    stream.fill(&mut bytes);
+    assert_eq!(bytes, [0x6e, 0x06]);
+    assert_eq!(stream.index(1), 0);
 }

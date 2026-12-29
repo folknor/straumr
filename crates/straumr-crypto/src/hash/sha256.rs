@@ -495,8 +495,8 @@ mod tests {
             #[cfg(target_arch = "x86_64")]
             kernel!("avx", crate::cpu::Avx, xmm::compress_blocks_avx),
         ];
-        let mut s = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = || straumr_test_support::random::xorshift(&mut s);
+        let mut s = straumr_test_support::random::Stream::seeded(0x9e37_79b9_7f4a_7c15);
+        let mut next = || s.word();
         for &(name, supported, kernel) in kernels {
             if !crate::cpu::report_kernel(
                 "sha256",

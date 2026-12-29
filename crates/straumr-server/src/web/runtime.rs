@@ -1037,27 +1037,32 @@ impl App {
     /// Both `web::blocking::Server` and `web::serve_connection` reject this
     /// app before serving, even for a zero budget: there the thread that would hear of
     /// the end of the time may be the one that waits for the upload, or runs a handler.
+    /// If this layer is reached by a nested call on either blocking driver,
+    /// or by [`App::call_blocking`], it returns a 500 with
+    /// [`crate::InvalidSetting::RequestTimeoutWithoutTokio`] in [`super::Reply::error`].
     /// Futures must yield. An interim Continue write has its own write deadline
     /// and can delay the timeout response. A running sync handler keeps its
     /// slot until it returns.
     pub fn request_timeout(&mut self, budget: Duration) {
         self.has_deadline = true;
         self.layer(move |req, next| async move {
+            if next.blocking {
+                return io::Error::from(crate::InvalidSetting::RequestTimeoutWithoutTokio).into();
+            }
             let clock = Arc::clone(&next.clock);
             let deadline = Deadline::after(straumr_time::now(clock.as_ref()), budget);
-            let (id, listener) = (req.info().id, req.info().listener);
-            let stream = req.stream_id();
+            let connection = next.offload.whose.connection();
+            let stream = next.offload.whose.stream;
             if !deadline.passed(straumr_time::now(clock.as_ref()))
                 && let Some(reply) = within(&clock, deadline, next.run(req)).await
                 && !deadline.passed(straumr_time::now(clock.as_ref()))
             {
                 return reply;
             }
-            // diagnostics only: a layer has no server, and `Reply::timed_out` tells the others.
+            // diagnostics only: the layer answers for it, and `Reply::timed_out` tells the others.
             straumr_diagnostics::report!(straumr_diagnostics::Event::ServerRequestTimeout {
                 stream,
-                id: straumr_diagnostics::ConnectionId::inherited(id),
-                listener
+                connection
             });
             super::Reply::late()
         });

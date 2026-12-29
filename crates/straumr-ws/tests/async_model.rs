@@ -25,18 +25,7 @@ use straumr_ws::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-/// xorshift64*.
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        straumr_test_support::random::xorshift64_star(&mut self.0)
-    }
-
-    fn below(&mut self, n: usize) -> usize {
-        usize::try_from((self.next() >> 33) % n.max(1) as u64).unwrap()
-    }
-}
+use straumr_test_support::random::Stream as RandomStream;
 
 #[derive(Default)]
 struct Pipe {
@@ -165,26 +154,26 @@ fn step(recv: &mut RecvHalf<Stream>, waker: &Waker) -> Poll<Option<Message>> {
 }
 
 fn run(seed: u64, constrained: bool) -> bool {
-    let mut rng = Rng(seed | 1);
-    let text = |rng: &mut Rng| {
-        let n = [0, 3, 130, 5000][rng.below(4)];
-        Message::Text("x".repeat(rng.below(n + 1)))
+    let mut rng = RandomStream::seeded(seed);
+    let text = |rng: &mut RandomStream| {
+        let n = [0, 3, 130, 5000][rng.index(4)];
+        Message::Text("x".repeat(rng.index(n + 1)))
     };
     let pipe = Arc::new(Mutex::new(Pipe {
-        capacity: [1, 7, 64, 4096][rng.below(4)],
-        strict_flush: rng.below(2) == 0,
+        capacity: [1, 7, 64, 4096][rng.index(4)],
+        strict_flush: rng.index(2) == 0,
         ..Pipe::default()
     }));
-    let mut outgoing: Vec<Message> = (0..rng.below(8)).map(|_| text(&mut rng)).collect();
-    let mut script: VecDeque<Message> = (0..rng.below(10))
-        .map(|i| match rng.below(2) {
+    let mut outgoing: Vec<Message> = (0..rng.index(8)).map(|_| text(&mut rng)).collect();
+    let mut script: VecDeque<Message> = (0..rng.index(10))
+        .map(|i| match rng.index(2) {
             0 => Message::Ping(
-                ControlPayload::new(&[i.to_le_bytes()[0]; 125][..rng.below(126)]).unwrap(),
+                ControlPayload::new(&[i.to_le_bytes()[0]; 125][..rng.index(126)]).unwrap(),
             ),
             _ => text(&mut rng),
         })
         .collect();
-    let server_closes = constrained || rng.below(2) == 0;
+    let server_closes = constrained || rng.index(2) == 0;
     let mut connection = Connection::server();
     if constrained {
         script.push_front(Message::text("before close"));
@@ -217,7 +206,7 @@ fn run(seed: u64, constrained: bool) -> bool {
     }
     let (recv_flag, recv_waker) = flag();
     let (send_flag, send_waker) = flag();
-    let flush = !constrained && rng.below(2) == 0;
+    let flush = !constrained && rng.index(2) == 0;
     let mut waited = false;
     let mut sender = Some(Box::pin(send_all(
         send,
@@ -268,7 +257,7 @@ fn run(seed: u64, constrained: bool) -> bool {
         if next.is_empty() {
             break;
         }
-        match next[rng.below(next.len())] {
+        match next[rng.index(next.len())] {
             0 => {
                 recv_flag.0.store(false, Ordering::SeqCst);
                 match step(&mut recv, &recv_waker) {
@@ -292,7 +281,7 @@ fn run(seed: u64, constrained: bool) -> bool {
             2 => {
                 let (bytes, waker) = {
                     let mut p = pipe.lock().unwrap();
-                    let n = 1 + rng.below(p.output.len());
+                    let n = 1 + rng.index(p.output.len());
                     (p.output.drain(..n).collect::<Vec<u8>>(), p.writer.take())
                 };
                 peer.feed_all(&bytes);
@@ -308,7 +297,7 @@ fn run(seed: u64, constrained: bool) -> bool {
                 }
             }
             3 => {
-                let n = 1 + rng.below(peer.buffered_output());
+                let n = 1 + rng.index(peer.buffered_output());
                 let waker = {
                     let mut p = pipe.lock().unwrap();
                     p.input.extend(&peer.output()[..n]);

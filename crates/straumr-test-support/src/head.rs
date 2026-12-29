@@ -85,14 +85,22 @@ pub fn next_head(stream: &mut impl Read) -> Option<String> {
     Some(head.text())
 }
 
-/// Tests of deliberate disconnects may need only the prefix.
+/// Return a complete head or the prefix before a disconnect.
+/// A deadline or any other read failure still fails the test.
 pub fn head_so_far(stream: &mut impl Read) -> Vec<u8> {
     let head = receive_head(stream);
-    assert!(
-        head.bytes.len() < MAX_HEAD || head.error.is_none(),
-        "HTTP head too large"
-    );
-    head.bytes
+    if head.error.as_ref().is_some_and(|error| {
+        matches!(
+            error.kind(),
+            io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::BrokenPipe
+        )
+    }) {
+        return head.bytes;
+    }
+    head.complete().unwrap()
 }
 
 /// Like read_head for a byte reader that can wait asynchronously.
@@ -146,4 +154,22 @@ fn a_head_takes_nothing_of_what_follows() {
 #[should_panic(expected = "after 3 bytes")]
 fn a_head_that_is_cut_off_fails_the_test() {
     read_head(&mut &b"GET"[..]);
+}
+
+#[test]
+fn a_deadline_is_never_a_disconnect() {
+    struct Deadline(io::ErrorKind);
+    impl Read for Deadline {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(self.0.into())
+        }
+    }
+    for kind in [io::ErrorKind::TimedOut, io::ErrorKind::WouldBlock] {
+        for prefix in [&b""[..], &b"GET"[..]] {
+            assert!(
+                std::panic::catch_unwind(|| { head_so_far(&mut prefix.chain(Deadline(kind))) })
+                    .is_err()
+            );
+        }
+    }
 }

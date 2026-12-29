@@ -6,25 +6,14 @@ use straumr_tls::tls::{
 /// The payload of its panic can do the same, and stays here too.
 #[test]
 fn a_cause_that_panics_when_it_is_dropped_costs_nobody_anything() {
-    #[derive(Debug)]
-    struct Bomb(usize);
-    impl fmt::Display for Bomb {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("bomb")
-        }
-    }
-    impl StdError for Bomb {}
-    impl Drop for Bomb {
-        fn drop(&mut self) {
-            if let Some(left) = self.0.checked_sub(1) {
-                std::panic::panic_any(Self(left));
-            }
-        }
-    }
+    use straumr_test_support::hostile::Payload;
     for panics in 0..4 {
-        drop(Error::with_source(ErrorKind::Connect, Bomb(panics)));
+        drop(Error::with_source(
+            ErrorKind::Connect,
+            Payload::depth(panics),
+        ));
         // The TLS error is there twice, or only beside the source.
-        let failed = || TlsError::from(tls::SignerFailure::new(Bomb(panics)));
+        let failed = || TlsError::from(tls::SignerFailure::new(Payload::depth(panics)));
         drop(Error::from_tls(
             crate::TlsPeer::Origin,
             io::Error::other(failed()),

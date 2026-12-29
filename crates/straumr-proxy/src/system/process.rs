@@ -18,7 +18,7 @@ use super::HelperEnvironment;
 use straumr_crypto::Zeroizing;
 use straumr_diagnostics::{
     Event, HelperInvocation, ProcessOwner,
-    process::{Capacity, Lease, Reaper, is_gone},
+    process::{Capacity, Lease, Reaper, ReaperRefused, is_gone},
     report,
 };
 use straumr_time::Cutoff;
@@ -156,13 +156,19 @@ fn unread(why: Unanswered) -> Failure {
     }
 }
 
+fn reaper_failure(reason: ReaperRefused) -> Failure {
+    Failure::Worker(match reason {
+        ReaperRefused::Full(_) => WorkerFailure::Capacity,
+        ReaperRefused::Thread(error) => WorkerFailure::Start(error),
+    })
+}
+
 /// What the program printed and how it ended. None if there is no such program.
 fn supervise(helper: HelperInvocation, mut command: Command, slot: Lease, end: &Cutoff) -> Output {
     // Held until the program is over and its output is read. Either can take longer than
     // this does.
 
-    let reaper = straumr_diagnostics::process::reaper()
-        .map_err(|error| Failure::Worker(WorkerFailure::Start(error)))?;
+    let reaper = straumr_diagnostics::process::reaper().map_err(reaper_failure)?;
     let child = match command.spawn() {
         Ok(child) => child,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -238,6 +244,20 @@ mod tests {
     use std::{thread, time::Duration};
     use straumr_test_support::{HandClock, eventually};
     use straumr_time::SystemClock;
+
+    #[test]
+    fn reaper_capacity_is_distinct_from_thread_quota() {
+        use straumr_diagnostics::process::Full;
+        assert!(matches!(
+            reaper_failure(ReaperRefused::Full(Full { limit: 1 })),
+            Failure::Worker(WorkerFailure::Capacity)
+        ));
+        let quota = io::ErrorKind::QuotaExceeded;
+        assert!(matches!(
+            reaper_failure(ReaperRefused::Thread(quota.into())),
+            Failure::Worker(WorkerFailure::Start(e)) if e.kind() == quota
+        ));
+    }
 
     /// Real time does not end a helper that has begun. That of the caller does,
     /// also where the helper has closed its output.

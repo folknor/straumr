@@ -77,12 +77,12 @@ struct Told<W> {
     mark: AtomicBool,
 }
 
-/// What the wakers hold. A clock may keep one for longer than its sleep.
-/// Only Expired proves logical expiry. A cap, signal or spurious wake
-/// all require a fresh observation.
+/// What [`Sleeper::sleep`] established about the deadline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SleepOutcome {
+    /// The clock showed that the deadline had passed before waiting.
     Expired,
+    /// Check the state and clock again. A cap, signal or spurious wake can end the wait.
     Recheck,
 }
 impl SleepOutcome {
@@ -96,6 +96,7 @@ thread_local! {
     static CHECKING:std::cell::Cell<*const Signal>=const {std::cell::Cell::new(std::ptr::null())};
 }
 
+/// What the wakers hold. A clock may keep one for longer than its sleep.
 struct Wakes<W>(Weak<Told<W>>);
 
 impl<W: Watched> Wake for Wakes<W> {

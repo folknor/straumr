@@ -106,7 +106,9 @@ impl<T, F: Future<Output = Result<T, ConnectError>>> Attempt<F> {
 }
 /// Takes what `hear` reads from each connection, and then says nothing more until
 /// the client goes. It counts those it has heard out.
-fn silent_after(hear: impl Fn(&mut Peer) + Send + Sync + 'static) -> (SocketAddr, Asked) {
+fn silent_after(
+    hear: impl Fn(&mut Peer) + Send + Sync + 'static,
+) -> (straumr_test_support::Server, Asked) {
     let asked = Asked::default();
     let count = Arc::clone(&asked);
     let addr = serve(move |mut s| {
@@ -171,6 +173,7 @@ async fn talk_async(s: &mut straumr_proxy::Tunnel) {
 #[test]
 fn every_scheme() {
     let origin = greeter();
+    let origin = origin.address();
     let (server, policy) = identity(&[]);
     let (plain, log) = proxy(Rules::default());
     let (secure, _) = proxy(Rules {
@@ -209,6 +212,7 @@ fn every_scheme() {
 #[tokio::test(flavor = "multi_thread")]
 async fn tokio_sockets() {
     let origin = greeter();
+    let origin = origin.address();
     let (server, policy) = identity(&[]);
     let (secure, _) = proxy(Rules {
         tls: Some(server),
@@ -224,6 +228,7 @@ async fn tokio_sockets() {
 #[test]
 fn proxy_certificates() {
     let origin = greeter();
+    let origin = origin.address();
     let (server, policy) = identity(&[]);
     let (_, other) = identity(&[]);
     let (addr, log) = proxy(Rules {
@@ -261,6 +266,7 @@ fn proxy_certificates() {
 #[test]
 fn an_unusable_proxy_tls_policy_never_falls_through() {
     let origin = greeter();
+    let origin = origin.address();
     // Never accepted from while the connector runs: the kernel completes a
     // dial into the backlog anyway, so an empty queue after it means none.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -287,14 +293,17 @@ fn an_unusable_proxy_tls_policy_never_falls_through() {
 #[test]
 fn a_proxy_that_closes_before_answering_falls_through() {
     let origin = greeter();
+    let origin = origin.address();
     let (_, policy) = identity(&[]);
     let addr = serve(drop);
+    let addr = addr.address();
     let c = through(&[&format!("https://{addr}"), "direct"]).with_proxy_tls(policy);
     talk(&mut c.connect_blocking(&at(origin)).unwrap());
 }
 #[test]
 fn failover() {
     let origin = greeter();
+    let origin = origin.address();
     let (live, _) = proxy(Rules::default());
     let closed = ClosedPort::new();
     let (live, down) = (
@@ -309,10 +318,11 @@ fn failover() {
             head_so_far(&mut s);
             drop(s.write_all(reply));
         });
-        (format!("http://{addr}"), count)
+        let url = format!("http://{}", addr.address());
+        (addr, url, count)
     };
     // Nobody there, and somebody who hangs up without a word.
-    let (mute, count) = counted(b"");
+    let (_mute, mute, count) = counted(b"");
     let c = through(&[&down, &mute, &live]);
     talk(&mut c.connect_blocking(&at(origin)).unwrap());
     assert_eq!(count.load(SeqCst), 1);
@@ -331,14 +341,16 @@ fn failover() {
         b"H",
         b"garbage\r\n\r\n",
     ] {
-        let (addr, _) = counted(reply);
+        let (_server, addr, count) = counted(reply);
         let c = through(&[&addr, "direct"]);
         assert!(c.connect_blocking(&at(origin)).is_err(), "{reply:?}");
+        assert_eq!(count.load(SeqCst), 1, "{reply:?}");
     }
 }
 #[test]
 fn a_proxy_that_is_down_goes_last_but_not_behind_direct() {
     let origin = greeter();
+    let origin = origin.address();
     let (server, policy) = identity(&[]);
     // With TLS, so that one that hangs up at once is down.
     let [first, second] = [(); 2].map(|()| {
@@ -380,6 +392,7 @@ fn bytes_after_the_reply_belong_to_the_tunnel() {
         head_so_far(&mut s);
         drop(s.write_all(REPLY));
     });
+    let plain = plain.address();
     let (server, policy) = identity(&[]);
     let secure = serve(move |s| {
         use straumr_proxy::straumr_tls::{TlsStream, tls::Connection};
@@ -389,6 +402,7 @@ fn bytes_after_the_reply_belong_to_the_tunnel() {
         s.write_all(REPLY).unwrap();
         s.close().unwrap();
     });
+    let secure = secure.address();
     for route in [
         format!("http://{plain}"),
         format!("https://localhost:{}", secure.port()),
@@ -414,6 +428,7 @@ fn bytes_after_the_reply_belong_to_the_tunnel() {
 #[test]
 fn a_proxy_that_fails_tls_after_answering_is_final() {
     let origin = greeter();
+    let origin = origin.address();
     // As in `timeouts`: the handshake must be what fails, not the host's roots.
     let (_, policy) = identity(&[]);
     for reply in [
@@ -433,6 +448,7 @@ fn a_proxy_that_fails_tls_after_answering_is_final() {
             s.read_exact(&mut hello).unwrap();
             drop(s.write_all(reply));
         });
+        let addr = addr.address();
         let c = through(&[&format!("https://{addr}"), "direct"]).with_proxy_tls(policy.clone());
         let e = why(c.connect_blocking(&at(origin)));
         let expected = matches!(
@@ -521,6 +537,7 @@ fn tls_traffic_without_data_comes_to_an_end() {
             }
         }
     });
+    let addr = addr.address();
     // Its time does not pass, so nothing but a limit on such traffic ends it.
     let route = format!("https://localhost:{}", addr.port());
     let c = through_on(&HandClock::new(), &[&route]).with_proxy_tls(policy);
@@ -550,6 +567,7 @@ fn a_failure_names_its_route_and_those_before_it() {
         head_so_far(&mut s);
         drop(s.write_all(b"HTTP/1.1 403 No\r\n\r\n"));
     });
+    let refusing = refusing.address();
     let first = format!("http://u:hunter2@{}", closed.address());
     let target = at(gone.address());
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -608,4 +626,13 @@ fn a_failure_names_its_route_and_those_before_it() {
         .connect_blocking(&Target::parse("https://a.x/").unwrap())
         .unwrap_err();
     assert!(e.route().is_none() && e.others().is_empty(), "{e:?}");
+}
+
+#[test]
+#[should_panic(expected = "failed proxy handler")]
+fn a_peer_panic_reaches_the_test_even_when_the_client_expects_eof() {
+    let server = serve(|_| panic!("failed proxy handler"));
+    let mut client = Peer::loopback(server.address());
+    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    drop(server);
 }

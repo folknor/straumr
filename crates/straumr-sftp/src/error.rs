@@ -91,7 +91,7 @@ impl fmt::Debug for IoCause {
 ///
 /// [`Error`] is not among them: it holds paths, and what the server and `ssh` said.
 fn known<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<Known<'a>> {
-    Known::plain::<InvalidConfig>(error)
+    straumr_base::plain!(error; InvalidConfig, LocalFault)
         .or_else(|| straumr_crypto::known(error))
         .or_else(|| straumr_time::known(error))
 }
@@ -439,7 +439,6 @@ impl fmt::Display for RequiredBy {
 /// end up in any setting by mistake.
 #[derive(Clone, Debug)]
 pub struct InvalidConfig {
-    session: Option<straumr_diagnostics::SessionId>,
     candidate: Option<Box<(usize, InvalidConfig)>>,
     setting: Setting,
     fault: SettingFault,
@@ -890,6 +889,15 @@ pub enum Error {
         /// What the system said.
         source: IoCause,
     },
+    /// All places for child processes or blocking workers are in use.
+    WorkerCapacity {
+        /// The role that needed a place. The reaper holds one per child.
+        role: straumr_diagnostics::ThreadRole,
+        /// Number of places in the shared pool.
+        limit: usize,
+        /// The attempt that needed the place.
+        session: Option<straumr_diagnostics::SessionId>,
+    },
     /// A named SFTP driver thread could not be started.
     WorkerSpawn {
         /// Role of the driver thread.
@@ -1077,7 +1085,6 @@ impl Error {
 
     pub(crate) fn config(setting: Setting, fault: SettingFault) -> Self {
         Self::InvalidConfig(InvalidConfig {
-            session: None,
             candidate: None,
             setting,
             fault,
@@ -1087,7 +1094,6 @@ impl Error {
 
     pub(crate) fn unresolved(setting: Setting, source: io::Error) -> Self {
         Self::InvalidConfig(InvalidConfig {
-            session: None,
             candidate: None,
             setting,
             fault: SettingFault::Unresolved,
@@ -1097,7 +1103,6 @@ impl Error {
 
     pub(crate) fn unreadable(setting: Setting, source: io::Error) -> Self {
         Self::InvalidConfig(InvalidConfig {
-            session: None,
             candidate: None,
             setting,
             fault: SettingFault::Unreadable,
@@ -1110,6 +1115,17 @@ impl Error {
     /// counts the file as its own: see [`UploadCheckpoint`](crate::UploadCheckpoint).
     pub fn invalidates_checkpoint(&self) -> bool {
         matches!(self, Self::Changed(..) | Self::SizeMismatch { .. })
+    }
+
+    pub(crate) fn worker_capacity(
+        role: straumr_diagnostics::ThreadRole,
+        full: straumr_diagnostics::process::Full,
+    ) -> Self {
+        Self::WorkerCapacity {
+            role,
+            limit: full.limit,
+            session: None,
+        }
     }
 
     pub(crate) fn target_error(source: io::Error, path: &std::path::Path) -> Self {
@@ -1165,6 +1181,7 @@ impl Error {
             Self::TemporaryNameCollision => "TemporaryNameCollision",
             Self::Spawn { .. } => "Spawn",
             Self::Pipes { .. } => "Pipes",
+            Self::WorkerCapacity { .. } => "WorkerCapacity",
             Self::WorkerSpawn { .. } => "WorkerSpawn",
             Self::Connect(..) => "Connect",
             Self::HostKey(..) => "HostKey",
@@ -1205,7 +1222,7 @@ impl Error {
 
     /// The number of the session that this error ended or kept from opening, as the diagnostic
     /// events about it have it. `None` for one that is about a single call or its arguments,
-    /// that came before a transport setup attempt, or that only repeats that
+    /// that came before transport setup (including SSH settings resolution), or that only repeats that
     /// the session is over.
     pub fn session(&self) -> Option<straumr_diagnostics::SessionId> {
         self.details().0
@@ -1226,8 +1243,10 @@ impl Error {
             | Self::Authentication(f)
             | Self::TimedOut { failure: f, .. }
             | Self::Closed(f) => (f.session(), f.cause()),
-            Self::Protocol { session, .. } => (*session, None),
-            Self::InvalidConfig(e) => (e.session, e.source()),
+            Self::Protocol { session, .. } | Self::WorkerCapacity { session, .. } => {
+                (*session, None)
+            }
+            Self::InvalidConfig(e) => (None, e.source()),
             Self::WorkerSpawn { source, .. }
             | Self::Spawn { source, .. }
             | Self::Pipes { source, .. } => (source.1, Some(&**source)),
@@ -1264,10 +1283,9 @@ impl Error {
     /// Say whose this is, if that was not known where it was made.
     pub(crate) fn in_session(mut self, id: straumr_diagnostics::SessionId) -> Self {
         match &mut self {
-            Self::Protocol { session, .. } => {
+            Self::Protocol { session, .. } | Self::WorkerCapacity { session, .. } => {
                 session.get_or_insert(id);
             }
-            Self::InvalidConfig(invalid) => invalid.session = Some(id),
             Self::WorkerSpawn { source, .. }
             | Self::Spawn { source, .. }
             | Self::Pipes { source, .. } => source.1 = Some(id),
@@ -1300,6 +1318,14 @@ impl fmt::Display for Error {
                 f.write_str("temporary upload name collides with its destination")
             }
             Error::InvalidPath(text) => write!(f, "invalid remote path: {text}"),
+            Error::WorkerCapacity { role, limit, .. } => {
+                let pool = if *role == straumr_diagnostics::ThreadRole::Reaper {
+                    "child process"
+                } else {
+                    "blocking worker"
+                };
+                write!(f, "all {limit} {pool} places in use")
+            }
             Error::WorkerSpawn { role, .. } => write!(f, "cannot start the {} thread", role.name()),
             Error::HandleKind => f.write_str("wrong file or directory handle kind"),
             Error::ForeignHandle => f.write_str("the handle was not opened by this session"),
@@ -1444,7 +1470,7 @@ where
 /// No kind here makes whoever gets it repeat the call by itself, which could do
 /// something twice or go on for ever: what is not known, and why `ssh` got no
 /// session, are `Other`, and so is a local `Interrupted` or `WouldBlock`. A
-/// `TimedOut` has ended the session.
+/// `TimedOut` has ended the session or prevented it from opening.
 impl From<Error> for io::Error {
     fn from(error: Error) -> Self {
         let kind = match &error {
@@ -1454,6 +1480,7 @@ impl From<Error> for io::Error {
             | Error::ForeignHandle
             | Error::CheckpointMismatch
             | Error::NotReady => io::ErrorKind::InvalidInput,
+            Error::WorkerCapacity { .. } => io::ErrorKind::QuotaExceeded,
             Error::WorkerSpawn { source, .. }
             | Error::Spawn { source, .. }
             | Error::Pipes { source, .. }

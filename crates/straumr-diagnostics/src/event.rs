@@ -189,6 +189,12 @@ events! {
         connection: ClientConnection,
         handshake: TlsHandshake,
     },
+    /// No process was started, since as many of the family's are there as may be, or are
+    /// waited for after a kill. Whoever wanted it has an error that says the same. This comes for
+    /// each refusal.
+    ProcessCapacity {
+        limit: usize,
+    },
     /// A process was told to end five seconds ago and is still there, as when it hangs in a file
     /// system whose server is away. Told once for each, and it is still waited for.
     ///
@@ -243,8 +249,8 @@ events! {
         /// Among the entries that are not empty, from 0.
         index: usize,
     },
-    /// Once per cached outcome. An independent WPAD load knows its search
-    /// stage but may serve several settings sources.
+    /// Once per cached outcome, or per settings snapshot and stage for native engines.
+    /// An independent WPAD load knows its search stage but may serve several settings sources.
     ProxyDiscovery {
         generation: std::num::NonZeroU64,
         origin: Option<ProxySettingsOrigin>,
@@ -337,18 +343,11 @@ events! {
         cause: ProxyRouteFailure,
     },
     /// The settings of the system were read, and there is something new about them. The
-    /// fields say what kind of settings they are, and all can be the same after a change.
-    /// With none of them set, connections are direct.
+    /// state says what kind of settings they are, and can be the same after a change.
+    /// A source that could not be interpreted is a warning.
     ProxySettingsRead {
         news: ProxySettingsNews,
-        /// `None` if there are no settings.
-        origin: Option<ProxySettingsOrigin>,
-        /// They ask for a search for a PAC script in the network.
-        detect: bool,
-        /// A PAC script is named, readable or not.
-        script: bool,
-        /// Proxies are named, readable or not.
-        proxies: bool,
+        state: ProxySettingsState,
     },
     /// The settings of the system could not be read. Each way to fail is told once
     /// until they are read again.
@@ -519,13 +518,12 @@ events! {
         /// So many were turned away by this server, this one included.
         total: u64,
     },
-    /// A request took longer than `App::request_timeout` gives it. It has the numbers of its
-    /// connection and listener. An in-process request can lack a connection number. The layer that
-    /// found it out does not know the server.
+    /// A request took longer than `App::request_timeout` gives it. The connection is that on
+    /// which the server got the request, also if a layer has put another request in its place.
+    /// One that was made in the process has neither a server nor, mostly, a connection number.
     ServerRequestTimeout {
         stream: Option<u32>,
-        id: Option<ConnectionId>,
-        listener: usize,
+        connection: ServerConnection,
     },
     /// The file of a Unix socket is still there although its server has ended.
     ServerSocketCleanupFailed {

@@ -189,7 +189,7 @@ mod tests {
     use crate::cipher::{Aes128, Aes256, Cbc};
     use crate::cpu::levels::at_every_level;
     use std::vec::Vec;
-    use straumr_test_support::random::fill;
+    use straumr_test_support::random::Stream;
 
     /// Every remainder of the eight-block pipeline and the CBC window, plus large buffers.
     fn block_counts() -> Vec<usize> {
@@ -214,8 +214,8 @@ mod tests {
         ($body:ident) => {{
             let mut k16 = [0u8; 16];
             let mut k32 = [0u8; 32];
-            fill(16, &mut k16);
-            fill(32, &mut k32);
+            Stream::seeded(16).fill(&mut k16);
+            Stream::seeded(32).fill(&mut k32);
             $body(
                 &AesKey::from(Aes128::new(&crate::Zeroizing::new(k16))),
                 &AesKey::from(Aes128::new_software(&crate::Zeroizing::new(k16))),
@@ -235,7 +235,7 @@ mod tests {
             for n in block_counts() {
                 // Offset 3: unaligned for every vector width.
                 let mut buf = std::vec![0u8; 16 * n + 3];
-                fill(n as u64, &mut buf);
+                Stream::seeded(n as u64).fill(&mut buf);
                 let data = buf[3..].to_vec();
                 let mut a = data.clone();
                 sw.encrypt_blocks(
@@ -271,10 +271,10 @@ mod tests {
     fn cbc_matches_portable() {
         fn run(hw: &AesKey, sw: &AesKey, name: &str) {
             let mut iv = [0u8; 16];
-            fill(3, &mut iv);
+            Stream::seeded(3).fill(&mut iv);
             for n in block_counts() {
                 let mut buf = std::vec![0u8; 16 * n + 1];
-                fill(n as u64 ^ 0xc0, &mut buf);
+                Stream::seeded(n as u64 ^ 0xc0).fill(&mut buf);
                 let pt = buf[1..].to_vec();
                 // Reference: the generic serial encryptor of the portable AES.
                 let mut want = pt.clone();
@@ -287,7 +287,7 @@ mod tests {
             // The chain continues across calls of uneven block counts, and
             // agrees with the portable decryptor.
             let mut data = std::vec![0u8; 16 * 300];
-            fill(77, &mut data);
+            Stream::seeded(77).fill(&mut data);
             let pt = data.clone();
             let mut enc = Cbc::new(hw.clone(), &iv);
             let mut dec = Cbc::new(hw.clone(), &iv);

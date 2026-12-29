@@ -70,7 +70,7 @@ fn under_signals<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -
         false
     });
     drop(release);
-    worker.join().unwrap()
+    straumr_test_support::joined("worker", patience(), worker)
 }
 
 /// Connected to a listener that never accepts.
@@ -203,7 +203,7 @@ fn the_keepalive_of_a_websocket_ticks_over_tls() {
         matches!(error, straumr_ws::Error::Protocol(WsError::IdleTimeout)),
         "{error:?}"
     );
-    let (heard, end) = server.join().unwrap();
+    let (heard, end) = straumr_test_support::joined("server", patience(), server);
     end.unwrap();
     // A masked frame of eight bytes, and one of two or more.
     assert_eq!(heard[0], 0x89, "a Ping");
@@ -265,7 +265,7 @@ fn a_write_goes_on_after_its_timeout_without_loss_or_repetition() {
         tls.close().unwrap();
         sent + data.len()
     });
-    let heard = server.join().unwrap();
+    let heard = straumr_test_support::joined("server", patience(), server);
     assert_eq!(heard.len(), sent);
     assert!(
         heard
@@ -482,6 +482,6 @@ fn an_opening_over_tls_gets_its_deadline() {
         assert!(error.is_timeout(), "{error:?}");
         assert!(took >= TIMEOUT, "{took:?}");
         drop(done);
-        server.join().unwrap();
+        straumr_test_support::joined("server", patience(), server);
     }
 }

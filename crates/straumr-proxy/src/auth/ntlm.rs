@@ -587,7 +587,9 @@ mod tests {
         oem[20] &= !1;
         assert!(matches!(
             authenticate(&c, &oem, [0; 8], Some(0)),
-            Err(Error::Unsupported(_))
+            Err(Error::Unsupported(
+                crate::UnsupportedFeature::NtlmWithoutUnicode
+            ))
         ));
         let mut long = ch.clone();
         long[40] = 0xff;

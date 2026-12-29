@@ -133,13 +133,13 @@ fn run_on(runtime: &tokio::runtime::Handle, task: impl Future<Output = ()> + Sen
 #[cfg(all(test, feature = "tokio"))]
 mod tests {
     use super::*;
-    use crate::testing::Bomb;
+    use straumr_test_support::hostile::Payload;
 
     /// Neither as it runs nor as it is taken down. Tokio would end the process over the second
     /// one, which the first throws when it is dropped.
     #[test]
     fn what_a_task_panics_with_stays_with_it() {
-        fn throw(bomb: Bomb) {
+        fn throw(bomb: Payload) {
             std::panic::panic_any(bomb)
         }
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -147,7 +147,7 @@ mod tests {
             .unwrap();
         let home = Home::Runtime(runtime.handle().clone());
         let tasks = [false, true].map(|waits| {
-            let (bomb, dropped) = Bomb::counted();
+            let (bomb, dropped) = Payload::counted();
             let (begun, begins) = tokio::sync::oneshot::channel();
             let task = async move {
                 begun.send(()).unwrap();
@@ -169,12 +169,16 @@ mod tests {
             dropped
         });
         assert_eq!(
-            dropped.each_ref().map(crate::testing::Dropped::count),
+            dropped
+                .each_ref()
+                .map(straumr_test_support::hostile::Dropped::count),
             [1, 0]
         );
         drop(runtime);
         assert_eq!(
-            dropped.each_ref().map(crate::testing::Dropped::count),
+            dropped
+                .each_ref()
+                .map(straumr_test_support::hostile::Dropped::count),
             [1, 1]
         );
     }

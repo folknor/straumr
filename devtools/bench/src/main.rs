@@ -17,6 +17,7 @@ extern crate straumr_test_support_unobserved as straumr_test_support;
 
 use straumr_bench::{alloc, common, manifest};
 mod crypto;
+mod hpack;
 mod http;
 mod http_client;
 mod network;

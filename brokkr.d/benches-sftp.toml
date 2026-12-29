@@ -52,11 +52,12 @@ profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 description = "SFTP reply decoding: the Decoder on a built stream, or a whole in-process download"
-version = 2
-date = 2026-12-21
+version = 3
+date = 2026-12-29
 changelog = [
     { version = 1, date = 2026-12-21, note = "First version" },
     { version = 2, date = 2026-12-21, note = "The decoder takes the feed itself and joins only cut bodies: planned_bodies_* and planned_bytes_* replace the compaction plan" },
+    { version = 3, date = 2026-12-29, note = "Check both ends of each session write against the prime-period file used by sftp-transfer" },
 ]
 params.arm = { choices = ["decoder", "session"], default = "decoder", help = "decoder: feed the Decoder a built stream; session: download through Sftp::from_io" }
 params.feed = { integer = "u32", min = 64, max = 1048576, help = "decoder arm: bytes per feed (default 65536, the driver's read)" }
@@ -132,7 +133,7 @@ version = 2
 date = 2026-12-29
 changelog = [
     { version = 1, date = 2026-12-25, note = "First version" },
-    { version = 2, date = 2026-12-29, note = "Use explicit iteration scratch and synthetic names for memory transfers" },
+    { version = 2, date = 2026-12-29, note = "Use the explicit iteration scratch directory" },
 ]
 params.op = { choices = ["stat", "chmod", "rename"], default = "stat", help = "stat asks; chmod and rename are changes, which the session accounts for" }
 params.count = { integer = "u32", min = 1, help = "how many (default 5000000)" }
@@ -149,7 +150,7 @@ version = 2
 date = 2026-12-29
 changelog = [
     { version = 1, date = 2026-12-25, note = "First version" },
-    { version = 2, date = 2026-12-29, note = "Use explicit iteration scratch and synthetic names for memory transfers" },
+    { version = 2, date = 2026-12-29, note = "Use the explicit iteration scratch directory" },
 ]
 params.entries = { integer = "u32", min = 1, max = 1000000, default = "10000", help = "files in the directory" }
 params.lists = { integer = "u32", min = 1, help = "how many listings (default 5000)" }
@@ -166,7 +167,7 @@ version = 2
 date = 2026-12-29
 changelog = [
     { version = 1, date = 2026-12-25, note = "First version" },
-    { version = 2, date = 2026-12-29, note = "Use explicit iteration scratch and synthetic names for memory transfers" },
+    { version = 2, date = 2026-12-29, note = "Use the explicit iteration scratch directory" },
 ]
 params.how = { choices = ["close", "drop"], default = "drop", help = "close_file for each, or drop them and leave the closes to the next call" }
 params.held = { integer = "u32", min = 1, max = 512, default = "64", help = "files open at once, all let go together" }

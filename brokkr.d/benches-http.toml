@@ -15,16 +15,17 @@ profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 description = "Sequential requests of one prebuilt shape over one established HTTP/1.1 or HTTP/2 session"
-version = 2
-date = 2026-12-28
+version = 3
+date = 2026-12-29
 changelog = [
+  { version = 3, date = 2026-12-29, note = "Use the independent HTTP origin for regular and 100 Continue exchanges" },
   { version = 2, date = 2026-12-28, note = "In a network of its own, without the host's firewall" },
   { version = 1, date = 2026-12-21, note = "First version" },
 ]
 params.protocol = { choices = ["h1", "h2"], default = "h2", help = "h1: HTTP/1.1 keep-alive; h2: HTTP/2 with prior knowledge over cleartext" }
 params.headers = { integer = "u32", min = 0, max = 64, default = "8", help = "request fields beyond the client's own" }
 params.body = { choices = ["none", "sized", "expect"], default = "none", help = "none: GET; sized: a 256-byte POST with content-length; expect: the same with expect: 100-continue" }
-params.requests = { integer = "u64", min = 1, default = "4000000", help = "requests in the window (about a minute at the 15 to 17 us a request took in calibration)" }
+params.requests = { integer = "u64", min = 1, default = "4000000", help = "requests in the window" }
 
 [bench.http-idle]
 script_file = "../benches/http/http-idle.lua"
@@ -36,9 +37,10 @@ rustflags = [{ from_param = "build" }]
 # the result.
 iterations = 1
 description = "Timers, CPU time and wakes of pooled idle HTTP client connections over a fixed observation"
-version = 2
-date = 2026-12-28
+version = 3
+date = 2026-12-29
 changelog = [
+  { version = 3, date = 2026-12-29, note = "Gather the setup connections at the independent HTTP origin and hold subsequent requests" },
   { version = 2, date = 2026-12-28, note = "In a network of its own, without the host's firewall" },
   { version = 1, date = 2026-12-21, note = "First version" },
 ]

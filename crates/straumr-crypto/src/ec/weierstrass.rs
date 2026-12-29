@@ -830,13 +830,12 @@ mod tests {
     use crate::ec::curves::{CurveId, for_each_engine};
     use alloc::vec;
     use alloc::vec::Vec;
-
-    use straumr_test_support::random::splitmix64;
+    use straumr_test_support::random::Stream;
 
     /// A random non-zero residue below `m`.
-    fn rand_below(m: &BoxedUint, st: &mut u64) -> BoxedUint {
+    fn rand_below(m: &BoxedUint, st: &mut Stream) -> BoxedUint {
         loop {
-            let limbs = (0..m.limbs()).map(|_| splitmix64(st)).collect();
+            let limbs = (0..m.limbs()).map(|_| st.word()).collect();
             let v = BoxedUint::from_limbs(limbs).reduce(m);
             if !v.is_zero() {
                 return v;
@@ -848,7 +847,7 @@ mod tests {
     fn rescale<C: CurveParams<L>, const L: usize>(
         c: &Engine<C, L>,
         p: &Point<L>,
-        st: &mut u64,
+        st: &mut Stream,
     ) -> Point<L> {
         let l = c.to_mont(&narrow(&rand_below(&widen(&C::P), st)));
         Point {
@@ -862,12 +861,12 @@ mod tests {
     #[test]
     fn ct_lookup_selects_the_entry() {
         let f = Engine::<crate::ec::curves::P384Params, 6>::new();
-        let mut st = 0x100c_u64;
+        let mut st = Stream::seeded(0x100c);
         let mut table = [f.identity(); 16];
         let mut acc = f.generator();
         for entry in table.iter_mut().skip(1) {
             acc = f.point_add(&acc, &f.generator());
-            let l = Uint::from_limbs([splitmix64(&mut st); 6]);
+            let l = Uint::from_limbs([st.word(); 6]);
             *entry = Point {
                 x: f.mul(&acc.x, &l),
                 y: f.mul(&acc.y, &l),
@@ -886,10 +885,14 @@ mod tests {
     /// field the Montgomery form itself.
     #[test]
     fn field_and_scalar_ops_match_the_heap_arithmetic() {
-        let mut st = 0xf1e1_u64;
+        let mut st = Stream::seeded(0xf1e1);
         for_each_engine!(check, &mut st);
 
-        fn check<C: CurveParams<L>, const L: usize>(id: CurveId, c: &Engine<C, L>, st: &mut u64) {
+        fn check<C: CurveParams<L>, const L: usize>(
+            id: CurveId,
+            c: &Engine<C, L>,
+            st: &mut Stream,
+        ) {
             let one = BoxedUint::from_u64(1);
             let two = BoxedUint::from_u64(2);
             let mut residues = |m: &BoxedUint| {
@@ -979,10 +982,14 @@ mod tests {
     /// against `to_affine`, on every curve with edge and random scalars.
     #[test]
     fn vartime_double_mul_matches_constant_time() {
-        let mut st = 0xd0b1_u64;
+        let mut st = Stream::seeded(0xd0b1);
         for_each_engine!(check, &mut st);
 
-        fn check<C: CurveParams<L>, const L: usize>(id: CurveId, c: &Engine<C, L>, st: &mut u64) {
+        fn check<C: CurveParams<L>, const L: usize>(
+            id: CurveId,
+            c: &Engine<C, L>,
+            st: &mut Stream,
+        ) {
             let n = widen(&C::N);
             let one = BoxedUint::from_u64(1);
             let q = c.scalar_mul(&narrow(&rand_below(&n, st)), &c.generator());
@@ -1023,10 +1030,14 @@ mod tests {
     /// stored with zero limbs on top is narrowed without loss.
     #[test]
     fn scalars_from_the_order_up_are_multiplied_exactly() {
-        let mut st = 0x5ca1_u64;
+        let mut st = Stream::seeded(0x5ca1);
         for_each_engine!(check, &mut st);
 
-        fn check<C: CurveParams<L>, const L: usize>(id: CurveId, c: &Engine<C, L>, st: &mut u64) {
+        fn check<C: CurveParams<L>, const L: usize>(
+            id: CurveId,
+            c: &Engine<C, L>,
+            st: &mut Stream,
+        ) {
             let n = widen(&C::N);
             let g = c.generator();
             let q = c.scalar_mul(&narrow(&rand_below(&n, st)), &g);
@@ -1063,18 +1074,18 @@ mod tests {
     /// wNAF digits reconstruct the scalar and respect the window rules.
     #[test]
     fn wnaf5_reconstructs() {
-        let mut st = 0x7a7a_u64;
+        let mut st = Stream::seeded(0x7a7a);
         for _ in 0..40 {
             let k = Uint::<9>::from_limbs([
-                splitmix64(&mut st),
-                splitmix64(&mut st),
-                splitmix64(&mut st),
-                splitmix64(&mut st),
-                splitmix64(&mut st),
-                splitmix64(&mut st),
-                splitmix64(&mut st),
-                splitmix64(&mut st),
-                splitmix64(&mut st) >> 8,
+                st.word(),
+                st.word(),
+                st.word(),
+                st.word(),
+                st.word(),
+                st.word(),
+                st.word(),
+                st.word(),
+                st.word() >> 8,
             ]);
             let (naf, len) = wnaf5(&k);
             assert!(naf[len..].iter().all(|&d| d == 0));
@@ -1109,10 +1120,14 @@ mod tests {
     /// representatives.
     #[test]
     fn specialised_formulas_match_general_addition() {
-        let mut st = 0xadd5_u64;
+        let mut st = Stream::seeded(0xadd5);
         for_each_engine!(check, &mut st);
 
-        fn check<C: CurveParams<L>, const L: usize>(id: CurveId, c: &Engine<C, L>, st: &mut u64) {
+        fn check<C: CurveParams<L>, const L: usize>(
+            id: CurveId,
+            c: &Engine<C, L>,
+            st: &mut Stream,
+        ) {
             let g = c.generator();
             let mut pts = vec![c.identity(), g];
             let mut acc = g;

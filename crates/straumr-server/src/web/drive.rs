@@ -233,6 +233,8 @@ impl Cut {
 /// request body or let go of it: whoever has a wire has the socket. A driver that keeps its
 /// own hands in a `&mut` of it.
 pub(crate) trait Wire: Runs + Sized {
+    /// A request on this driver cannot rely on interruptible polls.
+    const BLOCKING: bool = false;
     /// What becomes of a connection that this driver can hand over.
     type Handoff;
     fn cut(&self) -> Cut;
@@ -601,6 +603,7 @@ fn glance<S: Stream>(
     }
 }
 impl<S: Stream> Wire for &mut Socket<S> {
+    const BLOCKING: bool = true;
     type Handoff = Box<dyn Any + Send>;
     fn takes(&self, upgrade: Upgrade) -> Result<Self::Handoff, Upgrade> {
         match upgrade {
@@ -1779,7 +1782,7 @@ fn request<W: Wire>(
     let method = head.view().method();
     let connection = request::Connection { info, threads, cfg };
     let (state, whose) = connection.start(framing, request::Mode::Sequential, site.whose);
-    let req = connection.prepare(head, &whose);
+    let req = connection.prepare(head, &whose, None, W::BLOCKING);
     async move {
         let site = Site {
             whose: &whose,

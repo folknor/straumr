@@ -511,7 +511,7 @@ fn pki_alternate_paths_and_mutations() {
     // One random bit in a signed certificate. Any accepted mutation would
     // need the original signature to authenticate the changed encoding.
     let mut random = [0u8; 1024];
-    straumr_test_support::random::fill(0x504b_4921, &mut random);
+    straumr_test_support::random::Stream::seeded(0x504b_4921).fill(&mut random);
     for (case, bytes) in random.as_chunks::<4>().0.iter().enumerate() {
         let n = u32::from_le_bytes(*bytes) as usize;
         let index = n % leaf.len();

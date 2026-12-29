@@ -55,10 +55,10 @@ mod count;
 pub use causes::WithCauses;
 pub use count::{BadCount, Transfer};
 #[doc(hidden)]
-pub use line::Line;
+pub use line::{Line, write_escaped};
 #[doc(hidden)]
 pub use lock::{Lock, Locks, Rank, Ranked, RankedGuard, Signal, nothing_locked};
 pub use peer::SaidByPeer;
 pub use shown::OperatorError;
 #[doc(hidden)]
-pub use shown::{Known, Recogniser, Shown};
+pub use shown::{Known, Recogniser, Shown, known};

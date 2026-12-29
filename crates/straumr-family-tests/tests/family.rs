@@ -202,7 +202,7 @@ fn family_blocking_http1_and_connect() {
         assert_eq!(response.status, 200);
         assert_eq!(response.text().unwrap(), "family");
         drop(client);
-        server.join().unwrap();
+        straumr_test_support::joined("server", patience(), server);
         if let Some((_, task)) = proxy {
             task.finish().expect("CONNECT tunnel failed");
         }
@@ -225,7 +225,7 @@ fn family_blocking_streaming() {
     }
     assert!(response.upload_complete());
     assert_eq!(data, PAYLOAD);
-    server.join().unwrap();
+    straumr_test_support::joined("server", patience(), server);
 }
 
 #[test]
@@ -237,7 +237,7 @@ fn family_blocking_websocket_tls() {
         ws::blocking::connect(stream, &format!("localhost:{}", address.port()), "/ws").unwrap();
     ws.send_text("family").unwrap();
     assert_eq!(ws.read().unwrap().as_text(), Some("family"));
-    server.join().unwrap();
+    straumr_test_support::joined("server", patience(), server);
 }
 
 #[test]
@@ -246,7 +246,7 @@ fn family_ureq_tls() {
     let agent = ureq_agent(roots);
     let mut response = agent.get(url(address)).call().unwrap();
     assert_eq!(response.body_mut().read_to_string().unwrap(), "family");
-    server.join().unwrap();
+    straumr_test_support::joined("server", patience(), server);
 }
 
 mod asynchronous {
@@ -533,7 +533,7 @@ fn client_consumes_server_framing() {
             }
             assert_eq!(response.bytes().unwrap(), b"payload");
         }
-        peer.join().unwrap();
+        straumr_test_support::joined("peer", patience(), peer);
     }
 }
 
@@ -578,7 +578,9 @@ fn family_http2_without_a_runtime() {
         }
         // A client that nobody polls would keep the server until its `write_timeout`.
         stop.shutdown();
-        let left = tokio::task::spawn_blocking(move || task.join().unwrap());
+        let left = tokio::task::spawn_blocking(move || {
+            straumr_test_support::joined("task", patience(), task)
+        });
         assert_eq!(left.await.unwrap().survivors, 0);
         drop(client);
     });

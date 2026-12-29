@@ -65,7 +65,7 @@ pub(crate) fn fuzz(
 ) -> Result<Report, RunError> {
     let now = watch.now;
     let edges = counters.edges();
-    let seeds = (target.seeds)();
+    let seeds = target.checked_seeds()?;
     let stated = check_seeds(watch, target, &seeds)?;
     let corpus_dir = root.join("corpus").join(target.name);
     // Preserve the original stack order without loading every file up front.
@@ -197,10 +197,9 @@ fn replay(
     milestones: &str,
     regressions: &str,
 ) -> io::Result<()> {
-    check_targets(targets)?;
     let mut stated = BTreeMap::new();
-    for target in targets {
-        let _other = stated.insert(target.name, check_seeds(watch, target, &(target.seeds)())?);
+    for (target, seeds) in check_targets(targets)? {
+        let _other = stated.insert(target.name, check_seeds(watch, target, &seeds)?);
     }
     // Keep the declared vocabulary independent of both the run and the
     // seed expectations. Deleting a witness and its mark together must fail.

@@ -50,8 +50,8 @@ fn driver_override_redirect() {
             .unwrap(),
         "ok"
     );
-    t.join().unwrap();
-    peer.join().unwrap();
+    straumr_test_support::joined("the peer", patience(), t);
+    straumr_test_support::joined("the peer", patience(), peer);
 }
 
 #[test]
@@ -108,7 +108,7 @@ fn driver_manual_redirect_and_cross_origin_secrets() {
         assert_eq!(r.status, 307);
         assert_eq!(r.redirect_refused, refusal);
         assert_eq!(r.text().unwrap(), "stay");
-        t.join().unwrap();
+        straumr_test_support::joined("the peer", patience(), t);
     }
 }
 
@@ -147,7 +147,7 @@ fn driver_duplicate_locations_are_refused_only_for_followed_statuses() {
         })
         .unwrap();
         let result = client.send(Request::get(&url).unwrap());
-        peer.join().unwrap();
+        straumr_test_support::joined("the peer", patience(), peer);
         let response = result.unwrap();
         assert_eq!(response.status, status);
         assert_eq!(
@@ -195,7 +195,7 @@ fn driver_a_redirect_that_cannot_be_followed_is_the_response() {
         };
         assert_eq!(response.redirect_refused, Some(reason), "{location}");
         assert_eq!(response.text().unwrap(), "stay");
-        t.join().unwrap();
+        straumr_test_support::joined("the peer", patience(), t);
     }
     // Somebody appends what a download gives. No redirect gets that far.
     let (url, t) = server(|mut s| {
@@ -212,7 +212,7 @@ fn driver_a_redirect_that_cannot_be_followed_is_the_response() {
     assert_eq!(error.kind(), ErrorKind::Resume);
     assert_eq!(error.dispatch(), Some(Dispatch::Sent));
     assert!(!error.unprocessed());
-    t.join().unwrap();
+    straumr_test_support::joined("the peer", patience(), t);
 }
 
 /// The POST was acted on. That the lookup after it sent nothing must not make
@@ -252,7 +252,7 @@ fn driver_a_failure_behind_a_redirect_is_about_the_whole_call() {
     assert_eq!(error.dispatch(), Some(Dispatch::Sent));
     assert!(error.redirected() && !error.unprocessed());
     assert_eq!(error.connection_reused(), None);
-    t.join().unwrap();
+    straumr_test_support::joined("the peer", patience(), t);
 
     // The same failure of a first request.
     let error = c
@@ -359,7 +359,7 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
         assert_eq!(error.dispatch(), Some(dispatch));
         assert_eq!(error.unprocessed(), unprocessed);
         if let Some(t) = t {
-            t.join().unwrap();
+            straumr_test_support::joined("the peer", patience(), t);
         }
     }
     // From where the answer is copied to.
@@ -393,7 +393,7 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
         assert_eq!((error.kind(), error.dispatch()), (ErrorKind::Io, None));
         assert!(error.origin().is_none() && error.stream().is_none());
         assert!(!error.unprocessed());
-        t.join().unwrap();
+        straumr_test_support::joined("the peer", patience(), t);
     }
     // As the reader of a body, once some of the request is out.
     let (url, t) = server(|mut s| drop(io::copy(&mut s, &mut io::sink())));
@@ -412,7 +412,7 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
     assert_eq!(error.kind(), ErrorKind::RequestBody);
     assert_eq!(error.dispatch(), Some(Dispatch::MaybeSent));
     assert!(!error.unprocessed());
-    t.join().unwrap();
+    straumr_test_support::joined("the peer", patience(), t);
 }
 
 /// The dial that a redirect led to is shared, and what came before it is not.
@@ -484,7 +484,7 @@ fn tokio_a_shared_dial_failure_says_of_each_request_what_is_its_own() {
             assert_eq!(waiter.dispatch(), Some(Dispatch::NotSent));
             assert!(waiter.unprocessed() && !waiter.redirected());
         });
-    peer.join().unwrap();
+    straumr_test_support::joined("the peer", patience(), peer);
 }
 
 #[test]
@@ -552,7 +552,7 @@ fn driver_redirect_proxy_setup_failure_reports_prior_dispatch() {
         if staged {
             assert!(std::error::Error::source(&error).unwrap().is::<io::Error>());
         }
-        peer.join().unwrap();
+        straumr_test_support::joined("the peer", patience(), peer);
     }
 }
 
@@ -678,6 +678,6 @@ fn driver_redirect_forward_failure_depends_on_bytes_written() {
         assert_eq!(error.connect_stage(), None);
         assert!(error.redirected() && !error.unprocessed());
         assert_eq!(error.dispatch(), Some(Dispatch::Sent));
-        peer.join().unwrap();
+        straumr_test_support::joined("the peer", patience(), peer);
     }
 }

@@ -457,6 +457,8 @@ mod tests {
     use super::*;
     use crate::bignum::MontModulus;
 
+    use straumr_test_support::random::Stream;
+
     /// Generic-Montgomery differential oracle over the same prime.
     struct Oracle {
         fp: MontModulus<4>,
@@ -491,24 +493,9 @@ mod tests {
         }
     }
 
-    /// Deterministic SplitMix64 PRNG seeded from a literal - reproducible, no
-    /// system randomness, so a failure always reprints the same offending case.
-    struct SplitMix64(u64);
-
-    impl SplitMix64 {
-        fn next_u64(&mut self) -> u64 {
-            straumr_test_support::random::splitmix64(&mut self.0)
-        }
-    }
-
     /// A pseudo-random 256-bit value reduced into `[0, p)`.
-    fn rand_fe(rng: &mut SplitMix64) -> Fe {
-        let limbs = [
-            rng.next_u64(),
-            rng.next_u64(),
-            rng.next_u64(),
-            rng.next_u64(),
-        ];
+    fn rand_fe(rng: &mut Stream) -> Fe {
+        let limbs = [rng.word(), rng.word(), rng.word(), rng.word()];
         Fe::from_limbs(limbs).reduce(&P)
     }
 
@@ -647,7 +634,7 @@ mod tests {
     #[test]
     fn native_matches_generic_random_batch() {
         let g = Oracle::new();
-        let mut rng = SplitMix64(0x0123_4567_89AB_CDEF);
+        let mut rng = Stream::seeded(0x0123_4567_89AB_CDEF);
         // 100k random operands; each iteration exercises every binary op
         // plus the dedicated squaring.
         for _ in 0..100_000 {
@@ -661,7 +648,7 @@ mod tests {
     #[test]
     fn native_matches_generic_random_unary() {
         let g = Oracle::new();
-        let mut rng = SplitMix64(0xDEAD_BEEF_CAFE_F00D);
+        let mut rng = Stream::seeded(0xDEAD_BEEF_CAFE_F00D);
         // Inversion is the expensive one; a smaller but still large batch.
         for _ in 0..2_000 {
             let a = rand_fe(&mut rng);
@@ -671,7 +658,7 @@ mod tests {
 
     #[test]
     fn invert_roundtrips_and_handles_zero() {
-        let mut rng = SplitMix64(0xA5A5_5A5A_F0F0_0F0F);
+        let mut rng = Stream::seeded(0xA5A5_5A5A_F0F0_0F0F);
         for _ in 0..1_000 {
             let a = rand_fe(&mut rng);
             if bool::from(a.is_zero()) {

@@ -262,30 +262,6 @@ fn test_async_a_panic_leaves_what_is_held_for_the_receiver() {
     }
 }
 
-/// It panics when it is woken and when it is dropped, and counts both.
-struct Worst(Arc<[AtomicUsize; 2]>);
-impl Wake for Worst {
-    fn wake(self: Arc<Self>) {
-        self.0[0].fetch_add(1, Ordering::SeqCst);
-        panic_any("the waker");
-    }
-}
-impl Drop for Worst {
-    fn drop(&mut self) {
-        self.0[1].fetch_add(1, Ordering::SeqCst);
-        panic_any("the end of the waker");
-    }
-}
-
-struct Panics(AtomicUsize);
-
-impl Wake for Panics {
-    fn wake(self: Arc<Self>) {
-        let _ = self.0.fetch_add(1, Ordering::SeqCst);
-        panic_any("the waker");
-    }
-}
-
 /// The stream wakes both halves at once and will not do so again. The receive was given
 /// up, and its waker, the first to be called, is of no use to anybody. The stream has no part in
 /// the panics of it, of which the second comes with its last handle.
@@ -294,12 +270,9 @@ fn test_async_a_waker_that_panics_does_not_keep_the_other_half_asleep() {
     let stream = Eager::default();
     stream.set(|s| s.stuck_write = true);
     let (mut recv, mut send) = Brittle::new(false).split(&stream, Connection::server());
-    let stale = Arc::new([0, 0].map(AtomicUsize::new));
+    let (reader, stale) = straumr_test_support::hostile::waker();
     let waits = Arc::new(Count(AtomicUsize::new(0)));
-    let (reader, writer) = (
-        Waker::from(Arc::new(Worst(Arc::clone(&stale)))),
-        Waker::from(Arc::clone(&waits)),
-    );
+    let writer = Waker::from(Arc::clone(&waits));
     let mut rx = Context::from_waker(&reader);
     let mut tx = Context::from_waker(&writer);
     assert!(pin!(recv.recv()).poll(&mut rx).is_pending());
@@ -307,8 +280,7 @@ fn test_async_a_waker_that_panics_does_not_keep_the_other_half_asleep() {
     let woken = stream.0.lock().unwrap().waker.take().unwrap();
     drop(reader);
     woken.wake();
-    let counts = stale.each_ref().map(|n| n.load(Ordering::SeqCst));
-    assert_eq!(counts, [1, 1]);
+    assert_eq!(stale.counts(), (1, 1));
     assert_eq!(waits.0.load(Ordering::SeqCst), 1);
 }
 
@@ -327,16 +299,16 @@ fn test_async_a_sleep_that_panics_as_it_goes_wakes_the_other_half() {
     assert!(pin!(recv.recv()).poll(&mut cx).is_pending());
     // Not through `set`, which would wake.
     stream.0.lock().unwrap().input = client_frame(0x1, true, b"hello");
-    let woken = Arc::new(Panics(AtomicUsize::new(0)));
-    let waker = Waker::from(Arc::clone(&woken));
+    let (waker, seen) = straumr_test_support::hostile::waker();
     assert!(
         pin!(send.send("x"))
             .poll(&mut Context::from_waker(&waker))
             .is_pending()
     );
+    drop(waker);
     let received = panic_of(|| pin!(recv.recv()).poll(&mut cx));
     assert_eq!(received, "the sleep");
-    assert_eq!(woken.0.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.counts(), (1, 1));
     assert_io(pin!(send.flush()).poll(&mut cx));
 }
 

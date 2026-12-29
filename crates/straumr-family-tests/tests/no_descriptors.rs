@@ -41,7 +41,7 @@ fn start_the_reactor() {
         .unwrap()
         .send(request);
     assert_eq!(response.unwrap().status, 204);
-    served.join().unwrap();
+    straumr_test_support::joined("served", patience(), served);
 }
 
 fn is_local(error: &Error) -> bool {

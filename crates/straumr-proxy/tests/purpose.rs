@@ -13,7 +13,6 @@ mod support;
 
 use std::{
     io::Write,
-    net::SocketAddr,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -70,7 +69,7 @@ fn reply(body: &str) -> String {
     let length = body.len();
     format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}")
 }
-fn secure_script(config: ServerConfig) -> SocketAddr {
+fn secure_script(config: ServerConfig) -> straumr_test_support::Server {
     serve(move |socket| {
         if let Ok(mut tls) = TlsStream::new(socket, Connection::server(&config)) {
             head_so_far(&mut tls);
@@ -104,8 +103,10 @@ fn the_server_of_a_script_is_told_from_the_origins_of_the_application() {
 /// The script comes after a redirect to a server with TLS 1.2, and the origin has TLS 1.3.
 fn each_handshake_says_whose_it_is() {
     let (origin, _, origin_trust) = https_origin();
+    let origin = origin.address();
     let (config, script_trust) = identity(&[b"http/1.1"]);
-    let secure = format!("https://localhost:{}/", secure_script(config).port());
+    let script = secure_script(config);
+    let secure = format!("https://localhost:{}/", script.address().port());
     let first = serve(move |mut socket| {
         head_so_far(&mut socket);
         let moved = format!(
@@ -114,6 +115,7 @@ fn each_handshake_says_whose_it_is() {
         );
         drop(socket.write_all(moved.as_bytes()));
     });
+    let first = first.address();
     let resolver = Resolver::pac_url(&format!("http://{first}/"))
         .with_pac_tls(only(ProtocolVersion::TLSv1_2, &script_trust));
     let connector = ProxyConnector::new(resolver)
@@ -181,7 +183,8 @@ fn each_handshake_says_whose_it_is() {
 fn a_refused_server_of_a_script() {
     let (config, _) = identity(&[b"http/1.1"]);
     let (_, stranger) = identity(&[]);
-    let url = format!("https://localhost:{}/", secure_script(config).port());
+    let script = secure_script(config);
+    let url = format!("https://localhost:{}/", script.address().port());
     let resolver = Resolver::pac_url(&url).with_pac_tls(stranger);
     let sent = client(ProxyConnector::new(resolver)).send(Request::get("https://o.test/").unwrap());
     let error = sent.err().unwrap();
@@ -267,6 +270,7 @@ fn a_script_that_nobody_serves() {
 /// application's all the same.
 fn a_client_in_a_reader_of_settings() {
     let (origin, _) = http_origin();
+    let origin = origin.address();
     let resolver = Resolver::builder()
         .environment([("", ""); 0])
         .lookup_timeout(Duration::from_secs(20))

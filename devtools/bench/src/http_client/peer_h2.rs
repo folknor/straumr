@@ -149,7 +149,10 @@ impl H2 {
         };
         let ends = if stream.get { script.ends } else { Ends::Whole };
         let round = if ends == script.ends {
-            shared.arrived()
+            let Some(round) = shared.arrived() else {
+                return;
+            };
+            round
         } else {
             0
         };
@@ -163,6 +166,21 @@ impl H2 {
             left: script.content.len() + u64::from(ends == Ends::Fault),
             ends,
         });
+    }
+
+    fn head(&mut self, id: u32, end: bool, shared: &Shared, counts: &mut Counts) -> Outcome {
+        if end {
+            if shared.script.upload.len() > 0 {
+                return Err("upload ended at the request head".to_owned());
+            }
+            self.complete(id, shared, counts);
+        } else if shared.script.send_continue {
+            // Literal without indexing, static name 8 (:status), raw "100".
+            let block = b"\x08\x03100";
+            header(&mut self.control, block.len(), HEADERS, END_HEADERS, id);
+            self.control.extend_from_slice(block);
+        }
+        Ok(())
     }
 
     fn frame(
@@ -192,15 +210,15 @@ impl H2 {
                 let end = flags & END_STREAM != 0;
                 if flags & END_HEADERS == 0 {
                     self.block = Some((id, end));
-                } else if end {
-                    self.complete(id, shared, counts);
+                } else {
+                    self.head(id, end, shared, counts)?;
                 }
             }
             CONTINUATION => {
                 if flags & END_HEADERS != 0
-                    && let Some((id, true)) = self.block.take()
+                    && let Some((id, end)) = self.block.take()
                 {
-                    self.complete(id, shared, counts);
+                    self.head(id, end, shared, counts)?;
                 }
             }
             DATA => self.data(flags, id, payload, shared, counts)?,

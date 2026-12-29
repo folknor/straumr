@@ -13,7 +13,7 @@ use std::{
     task::{Context, Poll, Wake, Waker},
     time::Duration,
 };
-use straumr_test_support::{HandClock, patience, woken_within};
+use straumr_test_support::{HandClock, Supervised, with_peers};
 use straumr_test_tls::ServerCertificate;
 use straumr_time::Cutoff;
 use straumr_tls::{
@@ -271,35 +271,6 @@ async fn websockets_go_on() {
     assert_eq!(heard, Message::text("two"));
 }
 
-#[derive(Clone, Default)]
-struct Peers(Arc<std::sync::Mutex<tokio::task::JoinSet<()>>>);
-
-impl Peers {
-    fn start(&self, peer: impl Future<Output = ()> + Send + 'static) {
-        self.0.lock().unwrap().spawn(peer);
-    }
-
-    async fn finish(self) {
-        let mut tasks = std::mem::take(&mut *self.0.lock().unwrap());
-        assert!(!tasks.is_empty());
-        woken_within(patience(), async {
-            while let Some(result) = tasks.join_next().await {
-                result.unwrap();
-            }
-        })
-        .await
-        .expect("peer did not finish");
-    }
-}
-
-#[tokio::test]
-#[should_panic(expected = "late peer failure")]
-async fn a_peer_failure_reaches_the_test() {
-    let peers = Peers::default();
-    peers.start(async { panic!("late peer failure") });
-    peers.finish().await;
-}
-
 /// Speaks for a server on `io`: `answer` gives what follows one request of the length that
 /// `whole` finds.
 async fn answers(
@@ -337,26 +308,27 @@ async fn sftp_goes_on() {
     goes_on_until_its_time_is_up("connect", &calls, opening);
 
     let (near, far) = tokio::io::duplex(1024);
-    let peers = Peers::default();
-    peers.start(answers(far, sftp_message, |request| {
-        if request[4] == 1 {
-            return b"\0\0\0\x05\x02\0\0\0\x03".to_vec();
-        }
-        // The attributes, which are a size of 9.
-        let mut reply = b"\0\0\0\x11\x69".to_vec();
-        reply.extend_from_slice(&request[5..9]);
-        reply.extend_from_slice(b"\0\0\0\x01\0\0\0\0\0\0\0\x09");
-        reply
-    }));
-    let (near, calls) = Cut::new(near);
-    let (read, write) = tokio::io::split(near);
-    let mut sftp = Sftp::from_io(read, write, options(&clock)).await.unwrap();
-    let place = || RemotePath::new("/a").unwrap();
-    assert_eq!(sftp.stat(place()).await.unwrap().size, Some(9));
-    calls.all.store(true, SeqCst);
-    goes_on_until_its_time_is_up("request", &calls, sftp.stat(place()));
-    drop(sftp);
-    peers.finish().await;
+    with_peers(async |peers| {
+        peers.start(answers(far, sftp_message, |request| {
+            if request[4] == 1 {
+                return b"\0\0\0\x05\x02\0\0\0\x03".to_vec();
+            }
+            // The attributes, which are a size of 9.
+            let mut reply = b"\0\0\0\x11\x69".to_vec();
+            reply.extend_from_slice(&request[5..9]);
+            reply.extend_from_slice(b"\0\0\0\x01\0\0\0\0\0\0\0\x09");
+            reply
+        }));
+        let (near, calls) = Cut::new(near);
+        let (read, write) = tokio::io::split(near);
+        let mut sftp = Sftp::from_io(read, write, options(&clock)).await.unwrap();
+        let place = || RemotePath::new("/a").unwrap();
+        assert_eq!(sftp.stat(place()).await.unwrap().size, Some(9));
+        calls.all.store(true, SeqCst);
+        goes_on_until_its_time_is_up("request", &calls, sftp.stat(place()));
+        drop(sftp);
+    })
+    .await;
 }
 
 fn http_head(heard: &[u8]) -> Option<usize> {
@@ -400,39 +372,40 @@ async fn proxies_go_on() {
     }
 
     let (near, mut far) = tokio::io::duplex(1024);
-    let peers = Peers::default();
-    peers.start(async move {
-        let mut heard = Vec::new();
-        while http_head(&heard).is_none() {
-            assert!(far.read_buf(&mut heard).await.unwrap() > 0);
-        }
-        far.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
-        let mut asked = [0; 4];
-        far.read_exact(&mut asked).await.unwrap();
-        far.write_all(&asked).await.unwrap();
-        assert_eq!(far.read_buf(&mut heard).await.unwrap(), 0);
-    });
-    let (near, calls) = Cut::new(near);
-    let near = std::sync::Mutex::new(Some(Lite(near)));
-    let open = Arc::new(move || near.lock().unwrap().take().unwrap());
-    let routes = through("http://proxy.test", open);
-    let mut tunnel = routes.connect_tokio(&origin).await.unwrap();
-    let mut heard = [0; 4];
-    futures_lite::AsyncWriteExt::write_all(&mut tunnel, b"echo")
-        .await
-        .unwrap();
-    futures_lite::AsyncWriteExt::flush(&mut tunnel)
-        .await
-        .unwrap();
-    futures_lite::AsyncReadExt::read_exact(&mut tunnel, &mut heard)
-        .await
-        .unwrap();
-    assert_eq!(&heard, b"echo");
-    calls.all.store(true, SeqCst);
-    let reading = futures_lite::AsyncReadExt::read(&mut tunnel, &mut heard);
-    goes_on_until_its_time_is_up("tunnel", &calls, reading);
-    drop(tunnel);
-    peers.finish().await;
+    with_peers(async |peers| {
+        peers.start(async move {
+            let mut heard = Vec::new();
+            while http_head(&heard).is_none() {
+                assert!(far.read_buf(&mut heard).await.unwrap() > 0);
+            }
+            far.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+            let mut asked = [0; 4];
+            far.read_exact(&mut asked).await.unwrap();
+            far.write_all(&asked).await.unwrap();
+            assert_eq!(far.read_buf(&mut heard).await.unwrap(), 0);
+        });
+        let (near, calls) = Cut::new(near);
+        let near = std::sync::Mutex::new(Some(Lite(near)));
+        let open = Arc::new(move || near.lock().unwrap().take().unwrap());
+        let routes = through("http://proxy.test", open);
+        let mut tunnel = routes.connect_tokio(&origin).await.unwrap();
+        let mut heard = [0; 4];
+        futures_lite::AsyncWriteExt::write_all(&mut tunnel, b"echo")
+            .await
+            .unwrap();
+        futures_lite::AsyncWriteExt::flush(&mut tunnel)
+            .await
+            .unwrap();
+        futures_lite::AsyncReadExt::read_exact(&mut tunnel, &mut heard)
+            .await
+            .unwrap();
+        assert_eq!(&heard, b"echo");
+        calls.all.store(true, SeqCst);
+        let reading = futures_lite::AsyncReadExt::read(&mut tunnel, &mut heard);
+        goes_on_until_its_time_is_up("tunnel", &calls, reading);
+        drop(tunnel);
+    })
+    .await;
 }
 
 struct Connector(
@@ -493,23 +466,24 @@ async fn http_goes_on() {
         assert_eq!(answer.err().unwrap().kind(), ErrorKind::TotalTimeout);
     }
 
-    let peers = Peers::default();
-    let servers = peers.clone();
-    let open = Arc::new(move || {
-        let (near, far) = tokio::io::duplex(1024);
-        servers.start(answers(far, http_head, |_| {
-            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec()
-        }));
-        Cut::new(near).0
-    });
-    let client = client(Protocol::Http1, &HandClock::new(), open);
-    for _ in 0..2 {
-        let request = Request::get("http://o.test/").unwrap();
-        let response = client.send(request).await.unwrap();
-        assert_eq!(response.text().await.unwrap(), "ok");
-    }
-    drop(client);
-    peers.finish().await;
+    with_peers(async |peers| {
+        let servers = peers.clone();
+        let open = Arc::new(move || {
+            let (near, far) = tokio::io::duplex(1024);
+            servers.start(answers(far, http_head, |_| {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec()
+            }));
+            Cut::new(near).0
+        });
+        let client = client(Protocol::Http1, &HandClock::new(), open);
+        for _ in 0..2 {
+            let request = Request::get("http://o.test/").unwrap();
+            let response = client.send(request).await.unwrap();
+            assert_eq!(response.text().await.unwrap(), "ok");
+        }
+        drop(client);
+    })
+    .await;
 }
 
 /// Reads of `io` are put off while `hold` is set, as our sockets do with an interruption.
@@ -562,7 +536,7 @@ struct Layered {
     bare: bool,
     hold: Arc<AtomicBool>,
     held: Arc<AtomicUsize>,
-    peers: Peers,
+    peers: Supervised,
     stray: std::sync::Mutex<Option<Stray>>,
 }
 impl straumr_http::Connector for Layered {
@@ -652,50 +626,52 @@ async fn a_stray_response_behind_a_read_that_was_put_off_answers_nothing() {
             let hold = Arc::<AtomicBool>::default();
             let held = Arc::<AtomicUsize>::default();
             let stray = Stray::default();
-            let peers = Peers::default();
-            let client = Client::try_tokio(Config {
-                protocol: ProtocolPolicy::Http1,
-                connector: Arc::new(Layered {
-                    layers,
-                    bare,
-                    hold: Arc::clone(&hold),
-                    held: Arc::clone(&held),
-                    peers: peers.clone(),
-                    stray: std::sync::Mutex::new(Some(stray.clone())),
-                }),
-                ..Config::default()
-            })
-            .unwrap();
-            let request = || Request::get("http://o.test/").unwrap();
-            let first = client.send(request()).await.unwrap();
-            assert_eq!(first.text().await.unwrap(), "ok");
-            hold.store(true, SeqCst);
-            stray.send.notify_one();
-            // Runs after the request is on its way, and has the connection look for more than
-            // one poll with the response there.
-            let release = async {
-                stray.sent.notified().await;
-                let before = held.load(SeqCst);
-                for around in 0.. {
-                    if held.load(SeqCst) > before + 100 {
-                        break;
+            with_peers(async |peers| {
+                let client = Client::try_tokio(Config {
+                    protocol: ProtocolPolicy::Http1,
+                    connector: Arc::new(Layered {
+                        layers,
+                        bare,
+                        hold: Arc::clone(&hold),
+                        held: Arc::clone(&held),
+                        peers: peers.clone(),
+                        stray: std::sync::Mutex::new(Some(stray.clone())),
+                    }),
+                    ..Config::default()
+                })
+                .unwrap();
+                let request = || Request::get("http://o.test/").unwrap();
+                let first = client.send(request()).await.unwrap();
+                assert_eq!(first.text().await.unwrap(), "ok");
+                hold.store(true, SeqCst);
+                stray.send.notify_one();
+                // Runs after the request is on its way, and has the connection look for more than
+                // one poll with the response there.
+                let release = async {
+                    stray.sent.notified().await;
+                    let before = held.load(SeqCst);
+                    for around in 0.. {
+                        if held.load(SeqCst) > before + 100 {
+                            break;
+                        }
+                        assert!(around < FAR_TOO_MANY, "the connection sleeps");
+                        yield_now().await;
                     }
-                    assert!(around < FAR_TOO_MANY, "the connection sleeps");
-                    yield_now().await;
-                }
-                hold.store(false, SeqCst);
-            };
-            let (second, ()) = straumr_test_support::join_woken!(client.send(request()), release);
-            // It fails with the connection that it waited for.
-            let refused = match second {
-                Ok(response) => panic!("{layers} {bare}: {:?}", response.text().await),
-                Err(error) => error,
-            };
-            assert_eq!(refused.dispatch(), Some(straumr_http::Dispatch::NotSent));
-            let third = client.send(request()).await.unwrap();
-            assert_eq!(third.text().await.unwrap(), "ok");
-            drop(client);
-            peers.finish().await;
+                    hold.store(false, SeqCst);
+                };
+                let (second, ()) =
+                    straumr_test_support::join_woken!(client.send(request()), release);
+                // It fails with the connection that it waited for.
+                let refused = match second {
+                    Ok(response) => panic!("{layers} {bare}: {:?}", response.text().await),
+                    Err(error) => error,
+                };
+                assert_eq!(refused.dispatch(), Some(straumr_http::Dispatch::NotSent));
+                let third = client.send(request()).await.unwrap();
+                assert_eq!(third.text().await.unwrap(), "ok");
+                drop(client);
+            })
+            .await;
         }
     }
 }

@@ -86,6 +86,8 @@ pub struct Next {
     /// to the request, which a layer may replace, or give to another app with
     /// a limit of its own.
     pub(in crate::web) leave: sync::Leave,
+    /// A replacement request must not upgrade the driver's capabilities.
+    pub(in crate::web) blocking: bool,
     /// That of the driver, whatever a layer has made of the request's.
     #[cfg(feature = "tokio")]
     pub(in crate::web) clock: Arc<dyn straumr_time::Clock>,
@@ -130,6 +132,7 @@ impl Next {
             }
         };
         Self {
+            blocking: req.blocking(),
             layers: Cursor::new(app),
             endpoint,
             leave,
@@ -150,6 +153,10 @@ impl Next {
     pub fn run(mut self, mut req: Request) -> impl Future<Output = Reply> + Send {
         // The request moves into the boxed task now, so the returned future
         // holds a pointer rather than a second copy of the request.
+        self.blocking |= req.blocking();
+        if self.blocking {
+            req.restrict_to_blocking();
+        }
         let upload = Arc::clone(&req.body.state);
         // The only way in for any body, be it the first or one that a layer has
         // put in its place. One that was let in before is so again.

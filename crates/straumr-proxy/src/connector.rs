@@ -88,7 +88,11 @@ impl Shared {
 /// [`Self::new`] has a memory of its own. There is no `Default`, which would not say
 /// which of the two it is.
 ///
-/// The next route is tried only when a proxy has not answered: no connection or
+/// If SOCKS 4 or 4a cannot carry the target's IPv6 address, the next configured
+/// route may be tried without dialing that proxy. This includes a SOCKS 4 lookup
+/// that found only IPv6 addresses. IPv4-mapped addresses count as IPv4.
+///
+/// Otherwise the next route is tried only when a proxy has not answered: no connection or
 /// not a byte, TLS included. One that is only silent when its part of the time is over is
 /// still waited for beside the next, and the first to open is used. A refusal, a broken
 /// reply and a proxy that fails to authenticate itself are final. Only a proxy that was
@@ -458,7 +462,10 @@ impl ProxyConnector {
     /// what keeps a request from being forwarded, a refusal included, even one that reaches the
     /// caller as a response.
     ///
-    /// This includes connect timeouts detected by the connector. The HTTP
+    /// Observation begins once the request has a valid [`Target`]. A URL that cannot
+    /// form one fails before lookup, dialing or forwarding, even on a reused connection.
+    ///
+    /// The observer hears of connect timeouts detected by the connector. The HTTP
     /// request's total timeout can cancel it before it has an error to report. A
     /// route that was given up for another is told of only in
     /// [`ConnectError::others`], or by [`Tunnel::earlier`] if the other worked. That can
@@ -923,6 +930,50 @@ mod tests {
             let (end, first) = c.within(&Cutoff::after(clock.handle(), outer));
             assert!(first == limit, "{own:?} {outer:?}");
             assert_eq!(end.left(), own.min(outer));
+        }
+    }
+
+    #[test]
+    fn socks4_without_an_ipv4_destination_leaves_the_configured_direct_route() {
+        use network::{Dial, Dialling, Found, Looking, Lookup, NetworkStream};
+
+        struct V6;
+        impl Network for V6 {
+            fn lookup(&self, ask: Lookup) -> Looking {
+                assert_eq!(ask.target(), DialTarget::Origin);
+                assert_eq!(ask.host(), "only.test");
+                let address = "[2001:db8::1]:80".parse().unwrap();
+                Box::pin(async move { Ok(Found::Addresses(vec![address])) })
+            }
+
+            fn connect(&self, ask: Dial) -> Dialling {
+                assert_eq!(ask.target(), DialTarget::Origin);
+                let stream = futures_lite::io::Cursor::new(Vec::<u8>::new());
+                Box::pin(async move { Ok(NetworkStream::new(stream)) })
+            }
+        }
+
+        for (scheme, host) in [
+            ("socks4", "2001:db8::1"),
+            ("socks4a", "2001:db8::1"),
+            ("socks4", "only.test"),
+        ] {
+            let proxy = Proxy::parse(&format!("{scheme}://p.test")).unwrap();
+            let target = Target::new("http", host, 80).unwrap();
+            let routes = vec![Route::Proxy(proxy.clone()), Route::Direct];
+            let connector =
+                ProxyConnector::new(Resolver::routes(routes)).with_network(Arc::new(V6));
+            let tunnel = future::block_on(connector.connect(&target)).unwrap();
+            assert_eq!(tunnel.route(), &RouteTaken::Direct);
+            let [failed] = tunnel.earlier() else {
+                panic!("expected just the SOCKS route before DIRECT");
+            };
+            assert_eq!(failed.route, RouteTaken::Proxy(proxy.address().clone()));
+            assert!(matches!(
+                failed.error,
+                Error::Unsupported(crate::UnsupportedFeature::Ipv6ThroughSocks4)
+            ));
+            assert!(!connector.shared.down.holds(&proxy));
         }
     }
 

@@ -698,7 +698,7 @@ fn answered(
 
 fn seeds() -> Vec<Seed> {
     let mut seeds = Vec::new();
-    let mut add = |name, input, marks| seeds.push(Seed::new(name, input, marks));
+    let mut add = |name: &str, input, marks| seeds.push(Seed::new(name, input, marks));
     let eof = [0, 0, 0, 0, 1, 9, 0, 0, 0, 0];
     let silent = [0; FAULTS];
     let cut = [2, 0, 0, 0, 1, 90, 0, 0, 0, 0];
@@ -731,37 +731,76 @@ fn seeds() -> Vec<Seed> {
     );
     for (mode, name) in ["connect", "dial", "blocking dial"].into_iter().enumerate() {
         let mode = u8::try_from(mode).unwrap();
+        let mut add = |case: &str, input, marks: &'static [&'static str]| {
+            add(&format!("{name}, {case}"), input, marks);
+        };
         let refusal = &[(20, EARLY), (70, REFUSAL)];
-        add(name, seed(mode, 0, cut, refusal), &["explained"]);
-        add(name, seed(mode, 0, says, refusal), &["explained"]);
-        add(name, seed(mode, 0, alert, &[(20, EARLY)]), &["explained"]);
-        add(name, seed(mode, 0, cut, &[(20, SWITCH)]), &["loss stays"]);
+        add(
+            "refusal after cut",
+            seed(mode, 0, cut, refusal),
+            &["explained"],
+        );
+        add(
+            "refusal with loss",
+            seed(mode, 0, says, refusal),
+            &["explained"],
+        );
+        add(
+            "alert",
+            seed(mode, 0, alert, &[(20, EARLY)]),
+            &["explained"],
+        );
+        add(
+            "switch after cut",
+            seed(mode, 0, cut, &[(20, SWITCH)]),
+            &["loss stays"],
+        );
         // The end of the stream, though it calls that a timeout or says that it would block.
-        for kind in [2, 5] {
+        for (kind, description) in [(2, "loss called timeout"), (5, "loss called would block")] {
             let named = [2 + 4 * kind, 0, 0, 0, 1, 90, 0, 0, 0, 0];
-            add(name, seed(mode, 0, named, &[(20, SWITCH)]), &["loss stays"]);
+            add(
+                description,
+                seed(mode, 0, named, &[(20, SWITCH)]),
+                &["loss stays"],
+            );
         }
         // The answer is good, and the read that brings it says that the output is lost.
         add(
-            name,
+            "switch with loss on read",
             answered(mode, 0, says, &[], &[(0, SWITCH)]),
             &["loss stays"],
         );
         add(
-            name,
+            "late refusal",
             seed(mode, 0, says, &[(90, EARLY), (20, REFUSAL)]),
             &["answer time"],
         );
-        add(name, seed(mode, 1, says, &[(90, EARLY)]), &["timeout"]);
-        add(name, seed(mode, 1, silent, &[(60, EARLY)]), &["timeout"]);
         add(
-            name,
+            "timeout with loss",
+            seed(mode, 1, says, &[(90, EARLY)]),
+            &["timeout"],
+        );
+        add(
+            "silent timeout",
+            seed(mode, 1, silent, &[(60, EARLY)]),
+            &["timeout"],
+        );
+        add(
+            "refused",
             seed(mode, 0, silent, &[(60, REFUSAL)]),
             &["not opened"],
         );
-        add(name, seed(mode, 0, silent, &[(60, WRONG)]), &["not opened"]);
+        add(
+            "wrong answer",
+            seed(mode, 0, silent, &[(60, WRONG)]),
+            &["not opened"],
+        );
     }
-    add("over", seed(3, 0, cut, &[(0, REFUSAL)]), &["lost at once"]);
+    add(
+        "over, cut",
+        seed(3, 0, cut, &[(0, REFUSAL)]),
+        &["lost at once"],
+    );
     add(
         "no room",
         seed(1, 0, [3, 9, 9, 200, 0, 0, 0, 0, 0, 0], &[(0, REFUSAL)]),
@@ -784,10 +823,26 @@ fn seeds() -> Vec<Seed> {
     );
     for (how, name) in [(2, "until a time"), (3, "with the default time")] {
         let opened = &["opened", "opened over a stream with a time", "bytes behind"];
-        add(name, seed(0, how, eof, &[(9, EARLY), (9, SWITCH)]), opened);
-        add(name, seed(4, how, eof, &[(9, REQUEST)]), opened);
-        add(name, seed(0, how, eof, &[(9, REFUSAL)]), &["not opened"]);
-        add(name, seed(4, how, eof, &[(9, BAD_REQUEST)]), &["goodbye"]);
+        add(
+            &format!("connect, {name}"),
+            seed(0, how, eof, &[(9, EARLY), (9, SWITCH)]),
+            opened,
+        );
+        add(
+            &format!("accept, {name}"),
+            seed(4, how, eof, &[(9, REQUEST)]),
+            opened,
+        );
+        add(
+            &format!("connect refused, {name}"),
+            seed(0, how, eof, &[(9, REFUSAL)]),
+            &["not opened"],
+        );
+        add(
+            &format!("accept refused, {name}"),
+            seed(4, how, eof, &[(9, BAD_REQUEST)]),
+            &["goodbye"],
+        );
     }
     add(
         "no request",

@@ -22,7 +22,6 @@ const ATTEMPTS: u32 = 16;
 
 #[derive(Default)]
 struct Found {
-    latencies: Latencies,
     failures: u64,
     not_sent: u64,
     unprocessed: u64,
@@ -35,16 +34,21 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         h2: args.choice("protocol", &["h1", "h2"])? == "h2",
         tls: false,
     };
-    let close = args.choice("close", &["unanswered", "behind"])?;
+    let close = args.choice("close", super::peer::Closes::CHOICES)?;
     let replay = args.choice("replay", &["no", "yes"])?;
     let after = args.u64("after")?;
     let requests = args.u64("requests")?;
     args.finish()?;
     crate::common::sample_budget::<u64>(args, requests, 1)?;
-    crate::network::own(report)?;
     if after == 0 || requests == 0 {
         return Err(args.reject("--after and --requests must be positive"));
     }
+    // Whole connections: the first request of the window finds one that is
+    // used up, as every `after`-th one after it does.
+    let warm = after
+        .checked_mul(10u64.div_ceil(after).max(2))
+        .ok_or_else(|| args.reject("--after overflows the warmup request count"))?;
+    crate::network::own(report)?;
     // Nobody reads them without TLS.
     let files = Files {
         root: "".into(),
@@ -65,10 +69,10 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     })?;
     let url = bench.url.clone();
     let content = Content::pattern(2);
-    let work = async |n: u64| {
+    let work = async |n: u64, samples: Option<&Latencies>| {
         let mut found = Found::default();
         let mut buf = [0; 64];
-        for _ in 0..n {
+        for index in 0..n {
             let begun = Instant::now();
             let mut attempts = 0;
             let mut answer = loop {
@@ -86,18 +90,18 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             answer.check(wire)?;
             found.replays += answer.response().lost_attempts().len() as u64;
             answer.finish(&content, &mut buf).await?;
-            found.latencies.add(begun.elapsed());
+            if let Some(samples) = samples {
+                samples.record(index, begun.elapsed());
+            }
         }
         Ok::<Found, Failure>(found)
     };
-    // Whole connections: the first request of the window finds one that is
-    // used up, as every `after`-th one after it does.
-    let warm = after * 10u64.div_ceil(after).max(2);
-    bench.engine.run(work(warm))?;
+    bench.engine.run(work(warm, None))?;
     let before = bench.edge(0)?;
 
+    let latencies = Latencies::new(requests);
     phases.open_window();
-    let found = bench.engine.run(work(requests))?;
+    let found = bench.engine.run(work(requests, Some(&latencies)))?;
     let window = phases.close_window();
 
     let end = bench.edge(0)?;
@@ -114,7 +118,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.put("connections_used_up", requests.div_ceil(after));
     let each = window.as_secs_f64() * 1e6 / requests as f64;
     report.put("us_per_request", format!("{each:.3}"));
-    found.latencies.put(report, "");
+    latencies.put(report, "")?;
     let span = bench.span(before, end, report)?;
     span.put(report, &["accepted", "requests", "responses"]);
     bench.finish()?;

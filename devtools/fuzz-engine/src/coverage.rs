@@ -20,6 +20,9 @@ extern "C" fn __sanitizer_cov_8bit_counters_init(start: *mut u8, end: *mut u8) {
 // The coverage CLI runs alone in its process. Registration's mutex cannot
 // stop instrumentation in a detached thread. Refuse counter access if a
 // target or its executor has left another task running.
+// No target starts threads today. On Linux a join can return before
+// /proc/self/task drops the exiting thread, so even a target that joins
+// every thread could occasionally trip this check.
 fn quiescent() {
     #[cfg(all(target_os = "linux", not(test)))]
     {

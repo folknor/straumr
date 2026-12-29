@@ -1,20 +1,17 @@
 //! The HTTP client's send path and idle connections, and the server's replies.
 //!
 //! Two workloads drive `straumr_http::BlockingClient` against a loopback
-//! peer that runs in a process of its own (`http-peer`, this binary started
-//! again), so the instrument's process holds only the client: the timers it
-//! reports, and the CPU time and context switches the sidecar reads over
-//! its window, are the client's alone, never the server's. The peer prints `port N` on its
-//! stdout once it listens and exits when its stdin closes, which the
-//! instrument does in teardown (and which happens anyway if the instrument
-//! dies), so it never outlives the measured child.
+//! peer in a separate process (`http-client-peer`, this binary started
+//! again). The timers, CPU time and context switches observed in the
+//! instrument belong to the client alone. The peer prints
+//! `port N heads DIGEST` when it starts listening. It exits when stdin
+//! closes in teardown or when the measured child dies.
 //!
 //! * `http-send` (`send`): a fixed number of sequential requests of one
 //!   prebuilt shape over one established session.
 //! * `http-idle` (`idle`): pooled connections held idle for a fixed
 //!   observation time, with the timers they arm counted through the
 //!   client's `Clock`.
-//! * `http-peer` (`peer`): the loopback server both drive; not a bench.
 //!
 //! Two are about the server and run it in the instrument's process:
 //!
@@ -29,7 +26,6 @@ mod clock;
 mod compress;
 mod hpack;
 mod idle;
-mod peer;
 mod reply;
 mod send;
 
@@ -54,17 +50,18 @@ pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) 
         "http-reply" => reply::run(args, report, markers),
         "http-compress" => compress::run(args, report, markers),
         "hpack-decode" => hpack::run(args, report, markers),
-        "http-peer" => peer::run(args),
         _ => return None,
     })
 }
 
 /// The body every answered request gets.
-const ANSWER: &[u8] = b"ok";
+pub(crate) const ANSWER: &[u8] = b"ok";
 
-/// A request to this path is never answered: the idle workload's one
-/// genuine pending deadline.
-const HOLD_PATH: &str = "/hold";
+/// Request shapes understood by the sender and the origin.
+pub(crate) const SEND_BODIES: &[&str] = &["none", "sized", "expect"];
+
+/// Both sides of the sized and Expect arms use this same upload.
+pub(crate) const PAYLOAD: [u8; 256] = [b'x'; 256];
 
 /// The HTTP version a workload speaks: HTTP/1.1, or HTTP/2 with prior
 /// knowledge over cleartext.
@@ -112,14 +109,12 @@ struct Peer {
 }
 
 impl Peer {
-    /// Starts `http-peer` and waits until it listens. `send_continue` has an
-    /// HTTP/2 peer answer every request that has a body with `100 Continue`
-    /// first (an HTTP/1.1 peer answers `expect: 100-continue` on its own).
-    fn start(wire: Wire, send_continue: bool) -> Result<Self, Failure> {
+    /// The origin uses the same independent wire machines as the other
+    /// client workloads. These two need only the greeting and EOF.
+    fn start(wire: Wire, option: &str, value: &str) -> Result<Self, Failure> {
         let exe = std::env::current_exe().map_err(|e| format!("cannot find this binary: {e}"))?;
         let mut child = Command::new(exe)
-            .args(["http-peer", "--protocol", wire.name(), "--continue"])
-            .arg(if send_continue { "yes" } else { "no" })
+            .args(["http-client-peer", "--protocol", wire.name(), option, value])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -134,7 +129,8 @@ impl Peer {
         let line = stdout.next("HTTP peer port", straumr_test_support::patience() * 6)?;
         line.trim()
             .strip_prefix("port ")
-            .and_then(|port| port.parse().ok())
+            .and_then(|rest| rest.split_once(" heads "))
+            .and_then(|(port, _)| port.parse().ok())
             .ok_or_else(|| format!("the peer said {line:?}, not its port"))
     }
 

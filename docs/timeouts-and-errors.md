@@ -152,7 +152,7 @@ ALPN list, and a driver of a single connection give an `io::Error` of the kind
 | `blocking::Config::body_timeout` | 30 s | Total time to collect an admitted request body, including interim responses. |
 | `web::Config::upload_timeout` | 30 s | Wait for each `straumr_server::BLOCK` bytes (16 KiB) of decoded request body progress. It runs from a read that finds nothing until the next bytes or the end of the body come, also if that read was given up, for example by a `select`. It is checked when something comes or the body is read again. On HTTP/2 it no longer counts once the handler has answered. |
 | `web::Config::upload_total` | off | Total time to read a request body. |
-| `web::App::request_timeout` | not installed | The rest of the layers, the upload and the handler of one request, from where it is registered. On expiry the layer returns a 503 marked by `Reply::timed_out()`. Futures must yield. A running synchronous handler keeps its worker slot until it returns. A reply that streams and an upgraded connection have their own time. Only the Tokio server and requests made in the process can keep it: `web::blocking::Server` and `web::serve_connection` refuse an app that has it, also one with `Duration::MAX`. |
+| `web::App::request_timeout` | not installed | The rest of the layers, the upload and the handler of one request, from where it is registered. On expiry the layer returns a 503 marked by `Reply::timed_out()`. Futures must yield. A running synchronous handler keeps its worker slot until it returns. A reply that streams and an upgraded connection have their own time. Only the Tokio server and `App::call` in the process can keep it. `web::blocking::Server` and `web::serve_connection` refuse to serve an app that has it, also one with `Duration::MAX`. An app that is called by a handler or layer of another one is not seen then: if the request came by one of those two, or by `App::call_blocking`, the layer answers with a 500 and runs nothing behind it. `Reply::error()` has `InvalidSetting::RequestTimeoutWithoutTokio`. |
 | `web::blocking::Stream::set_read_timeout` | 1 day | Each read of a connection that was taken over with `Reply::takeover`. Zero only looks for input. The reads of a parked session (`Reply::session`) do not wait. For both kinds of stream, `set_write_timeout` defaults to `TransportConfig::write_timeout`. It bounds writes and close on a takeover. For parked output it bounds how long the peer can take nothing before the session ends. Output already waiting keeps its previous deadline. |
 | `tls::Stream` (`set_read_timeout`, `set_write_timeout`) | 1 day | Each read, and each write or the close, of a stream from `tls::Acceptor::accept`. |
 | `web::Concurrency::with_queue` (`timeout`) | set by the caller | Wait for a place under the limit, until one is given to this caller. If none is in time, the answer is 503, and the server reports [`Refused`](#requests-without-room). `connection_timeout` and `drain_timeout` count this wait as well. |
@@ -811,8 +811,10 @@ How each crate separates its own time limits from a broken connection:
   Connection failures have separate errors such as `Error::Closed`, `Error::Io` and
   `Error::Dial`. When driving a blocking handshake yourself,
   `Error::NotReady` means you can call `drive` again with the same stream and handshake.
-  It covers `WouldBlock` and a read that returned `TimedOut`. A write or flush that
-  returns `TimedOut` ends the handshake.
+  It covers `WouldBlock`, a read that returned `TimedOut`, and a read, write or flush that the
+  stream has put off (`straumr_time::is_deferred`), as a `TimedSocket` does after a full turn of
+  interruptions. After the last of these, call `drive` on a later turn and not at once. A write or
+  flush that returns `TimedOut` ends the handshake.
 - **`straumr-sftp`** reports `Error::TimedOut { limit, failure }` with
   `Expired::Connect(timeout)`, `Expired::Deadline` or `Expired::Idle(timeout)`.
   `limit.duration()` returns the configured time or `None` for an overall
@@ -887,8 +889,8 @@ setting that asks.
   closed by the next operation, and a refusal of that close is reported in the
   same two places, with its path. It can mean that data was not stored.
 - **`straumr-proxy`:** `ProxyConnector` fails over to the next route only when a
-  proxy never sent a byte (unreachable, dial failure, or silent before
-  answering), or to one that was [passed over](proxy-discovery.md#failover-between-routes)
+  proxy never sent a byte (unreachable, dial failure, silent before
+  answering, or not dialled since SOCKS 4 cannot carry an IPv6 target), or to one that was [passed over](proxy-discovery.md#failover-between-routes)
   before. Refused credentials stay blocked until `clear_refusal(&proxy)`
   or `clear_refusals()` so retries do not lock accounts.
 
@@ -1027,7 +1029,8 @@ error of your own connection. `TlsFailure::class()` says of either what it is ev
 not work out with the peer, that this side could not do its part, or that the connection was cut. A failure of this side, such as a signer that did not answer, makes
 the event a warning, and one of its key or of the TLS engine an error.
 Local TLS limits warn, as do HTTP local and TLS setup failures and proxy local socket,
-login capacity and entropy failures. Each affected connection reports its own failure,
+login capacity and entropy failures. Settings of the system that were read and cannot be made
+sense of are a `ProxySettingsRead` at warning level. Each affected connection reports its own failure,
 even when the underlying resource emitted a separate warning. Proxy and server invariant
 failures are errors. A proxy being marked down always warns.
 
@@ -1037,8 +1040,9 @@ known. An observer gets the complete event.
 An SFTP driver reports `SftpStarted` when the session is ready for use and `SftpEnded` once
 when it ends. Every event of a session has its number, `session`, which is unique in the process.
 `Sftp::session()` gives it, and `straumr_sftp::Error::session()` for an error that ended a session or
-kept one from opening once the driver began transport setup. Validation before setup
-has no session. A failure to start a worker, spawn the child or register its pipes
+kept one from opening once the driver began transport setup. Both drivers resolve and check the
+settings of an `SshConfig` before that, within the connect timeout. A wrong setting has no session and no
+`SftpEnded`, and neither has a connect timeout that ends the wait for this on Tokio. A failure to start a worker, spawn the child or register its pipes
 ends the numbered attempt even before the first handshake byte. An opening that fails
 during the handshake has only the end, with the same SSH verdict or connect timeout as the
 error. If you drop the future of a connect on Tokio during the handshake, the end is `Dropped`,
@@ -1160,7 +1164,8 @@ Some events say what no error does:
   [failover](proxy-discovery.md#failover-between-routes) does. An HTTP client that got through does
   not say otherwise that a proxy had failed before.
 - `ProxySettingsRead` and `ProxyBypassEntrySkipped`: which kind of settings the system has, and what
-  cannot be read of a [bypass list](proxy-discovery.md#checking-startup-settings).
+  cannot be read of a [bypass list](proxy-discovery.md#checking-startup-settings). The first is at `Debug`, and
+  at `Warn` if its `state` is `Unreadable`, since then every proxied target is refused.
 - `ProxyPasswordBackoff` and `ProxyPacWorkerQuarantined`: a password or a PAC script is not used
   again for so long (`wait`).
 - `ProxyPasswordBackoffSkipped` means the login clock panicked while setting
@@ -1206,6 +1211,9 @@ Some events say what no error does:
   deadline when that wait began. It logs at Debug since every request had its answer.
 - `ProcessOutlivesKill`, at `Warn`: a process is still there five seconds after its kill. Once for
   each, with its `pid` and the `count` of all that are waited for and were seen to outlive theirs. At most 256 reports wait to be told, including late reap failures. When another arrives, the oldest is left out.
+- `ProcessCapacity`, at `Warn`: no `ssh` and no settings helper was started, since as many processes as the
+  `limit` are there or are still waited for after a kill. It comes for each refusal. The error of whoever
+  wanted one is `Error::WorkerCapacity` in straumr-sftp and `WorkerFailure::Capacity` in straumr-proxy.
 - `ProcessReportsDropped` at `Warn` counts those omissions by kind and earlier refusals to
   start the reporter. The latest refusal comes as `ThreadStartFailed`. Refusals take no
   queue space. Counts saturate and start over when the reporter takes them.
@@ -1292,7 +1300,8 @@ place, and in a small channel would take the room of the failures. The same goes
 comes once the server has done the TLS handshake of a connection in time, before it handles a request. There is none for
 a handshake of the application's own, in the hook of `tcp_with` or with `Acceptor::accept`. Your code finds the same in
 `tls::Info::handshake`. `ServerRequestTimeout` comes from
-the layer of `App::request_timeout`, which knows the connection and the listener but no server. `ServerEventsDropped` is above, and
+the layer of `App::request_timeout`, with the numbers of the server, the listener and the connection on which the request came,
+also if a layer has put another request in its place. A request made in the process has no server. `ServerEventsDropped` is above, and
 `ServerIdentityAges` [below](#a-certificate-that-ages). `ServerPathLockUnavailable` and
 `ServerSocketCleanupFailed` are about a path, and `EntropyUnavailable` can come before there is a
 server.

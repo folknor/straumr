@@ -245,9 +245,8 @@ impl Identity {
         static LAST: AtomicU64 = AtomicU64::new(0);
         match self.0.load(Ordering::Relaxed) {
             0 => {
-                #[allow(deprecated)] // try_update is newer than the minimum Rust version.
                 let before = LAST
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                     .unwrap_or_else(|_| std::process::abort());
                 self.settle(before + 1)
             }

@@ -170,3 +170,43 @@ impl fmt::Display for NativeSettingsFailure {
         })
     }
 }
+
+impl fmt::Display for crate::SystemProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use crate::{Origin, SettingCause, SettingField};
+
+        f.write_str(match self.origin {
+            Origin::Windows => "Windows Internet Options",
+            Origin::MacOs => "macOS",
+            Origin::Gnome => "GNOME",
+            Origin::Kde => "KDE",
+            Origin::NetworkManager => "NetworkManager",
+            Origin::Application => "application",
+        })?;
+        match self.field {
+            SettingField::Source => f.write_str(", settings source")?,
+            SettingField::Pac => f.write_str(", PAC script")?,
+            SettingField::Slot(slot) => write!(f, ", {} proxy", slot.field())?,
+        }
+        if let Some(index) = self.index {
+            write!(f, " at index {index}")?;
+        }
+        match self.cause {
+            SettingCause::Encoding => f.write_str(", invalid text encoding"),
+            SettingCause::Malformed => f.write_str(", malformed setting"),
+            SettingCause::Invalid(input) => write!(f, ", invalid {input}"),
+            SettingCause::Unsupported(feature) => write!(f, ", unsupported {feature}"),
+        }
+    }
+}
+
+impl fmt::Display for crate::DesktopRoot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DefaultShared => f.write_str("default shared configuration"),
+            Self::Shared(index) => write!(f, "XDG_CONFIG_DIRS entry at index {index}"),
+            Self::ConfigHome => f.write_str("XDG_CONFIG_HOME"),
+            Self::Home => f.write_str("HOME"),
+        }
+    }
+}

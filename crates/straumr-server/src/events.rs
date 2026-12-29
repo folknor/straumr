@@ -977,7 +977,11 @@ impl Whose {
     }
 
     /// For an event of the diagnostics.
-    #[cfg(any(feature = "stub", feature = "tls"))]
+    #[cfg(any(
+        feature = "stub",
+        feature = "tls",
+        all(feature = "web", feature = "tokio")
+    ))]
     pub fn connection(&self) -> straumr_diagnostics::ServerConnection {
         let counts = self.events.counts.as_ref();
         straumr_diagnostics::ServerConnection {

@@ -236,9 +236,11 @@ impl Drop for Served {
     fn drop(&mut self) {
         let running = self.running.take().unwrap();
         running.stop();
-        let done = running.join.join();
-        if !std::thread::panicking() {
-            done.unwrap();
+        if std::thread::panicking() {
+            let _done =
+                straumr_test_support::end_of(running.join, straumr_test_support::patience());
+        } else {
+            running.ended();
         }
     }
 }
@@ -371,30 +373,56 @@ enum Does {
     SpinsAfterRead,
 }
 
-/// Give the body to `read`, elsewhere and a little later. It is kept there.
-fn elsewhere<F: Future<Output = ()> + Send + 'static>(
+/// The test lets the body go only after seeing the handler cancelled.
+/// The reader runs on a different runtime or thread from the test.
+type FinishReader = Box<dyn FnOnce() + Send>;
+
+fn elsewhere<F: Future<Output = web::Body> + Send + 'static>(
     driver: Driver,
     body: web::Body,
+    readers: &std_mpsc::Sender<FinishReader>,
     read: impl FnOnce(web::Body) -> F + Send + 'static,
 ) {
     let after = Duration::from_millis(200);
-    if driver == Driver::Tokio {
-        tokio::spawn(async move {
-            // If the driver has not read as much as it keeps by then, this reads what is there.
-            // real-time: nothing tells when it has.
+    let (release, released) = oneshot::channel::<()>();
+    let work = async move {
+        let held = read(body).await;
+        let _released = released.await;
+        drop(held);
+    };
+    let finish: FinishReader = if driver == Driver::Tokio {
+        let task = tokio::spawn(async move {
+            // real-time: the driver has had time to read ahead.
             tokio::time::sleep(after).await;
-            read(body).await;
+            work.await;
         });
+        Box::new(move || {
+            drop(release);
+            straumr_test_support::watched(patience(), move || {
+                futures_lite::future::block_on(task).unwrap();
+            });
+        })
     } else {
-        std::thread::spawn(move || {
+        let thread = std::thread::spawn(move || {
             // real-time: as above.
             std::thread::sleep(after);
-            futures_lite::future::block_on(read(body));
+            futures_lite::future::block_on(work);
         });
-    }
+        Box::new(move || {
+            drop(release);
+            straumr_test_support::joined("body reader", patience(), thread);
+        })
+    };
+    assert!(readers.send(finish).is_ok());
 }
 
-async fn work(driver: Driver, does: Does, mut req: Request, enter: std_mpsc::Sender<()>) {
+async fn work(
+    driver: Driver,
+    does: Does,
+    mut req: Request,
+    enter: std_mpsc::Sender<()>,
+    readers: std_mpsc::Sender<FinishReader>,
+) {
     let mut byte = [0];
     match does {
         Does::Nothing | Does::Holds | Does::Spins => {}
@@ -402,22 +430,22 @@ async fn work(driver: Driver, does: Does, mut req: Request, enter: std_mpsc::Sen
         Does::Reads => assert_eq!(req.body.read(&mut byte).await.unwrap(), 1),
         Does::ReadsElsewhere => {
             let body = std::mem::replace(&mut req.body, Vec::new().into());
-            elsewhere(driver, body, |mut body| async move {
+            elsewhere(driver, body, &readers, |mut body| async move {
                 // Unless the client has left before that.
                 if let Ok(n) = body.read(&mut [0]).await {
                     assert_eq!(n, 1);
                 }
-                std::future::pending::<()>().await;
+                body
             });
         }
         Does::FailsElsewhere => {
             let body = std::mem::replace(&mut req.body, Vec::new().into());
-            elsewhere(driver, body, |mut body| async move {
+            elsewhere(driver, body, &readers, |mut body| async move {
                 if let Ok(n) = body.read(&mut [0; 20]).await {
                     assert_eq!(n, 10);
                 }
                 body.read(&mut [0]).await.unwrap_err();
-                std::future::pending::<()>().await;
+                body
             });
         }
         Does::SpinsAfterRead => {
@@ -471,10 +499,13 @@ fn a_pending_handler_is_dropped_when_the_client_leaves() {
             }
             let (tx, mut dropped) = mpsc::unbounded_channel();
             let (enter, entered) = std_mpsc::channel();
+            let (readers, spawned) = std_mpsc::channel();
             let mut app = App::default();
             for method in [Method::GET, Method::POST] {
                 let (tx, enter) = (tx.clone(), enter.clone());
+                let readers = readers.clone();
                 app.route(method, "/", BodyLimit(10), move |req| {
+                    let readers = readers.clone();
                     let guard = Guard(tx.clone());
                     let enter = enter.clone();
                     if does != Does::SpinsAfterRead {
@@ -482,7 +513,7 @@ fn a_pending_handler_is_dropped_when_the_client_leaves() {
                     }
                     async move {
                         let _guard = guard;
-                        work(driver, does, req, enter).await;
+                        work(driver, does, req, enter, readers).await;
                         Response::new(FinalStatus::OK)
                     }
                 });
@@ -509,6 +540,10 @@ fn a_pending_handler_is_dropped_when_the_client_leaves() {
                 event = support::next(&server.events);
             }
             has_left(&event, Phase::Handler, end);
+            // Cancellation can precede the first poll of the handler.
+            for finish in spawned.try_iter() {
+                finish();
+            }
         }
     }
 }
@@ -640,7 +675,7 @@ fn a_handler_that_waits_finds_its_body_and_the_next_request_after_it() {
         let mut back = vec![0; LEN];
         peer.read_exact(&mut back).unwrap();
         assert!(back == body, "{driver:?}: another body");
-        sending.join().unwrap();
+        straumr_test_support::joined("sending", patience(), sending);
         assert!(
             read_head(&mut peer).starts_with("HTTP/1.1 200"),
             "{driver:?}"
@@ -905,7 +940,7 @@ fn the_blocking_drivers_drop_a_quiet_source_as_well() {
             if let Some(stop) = stop {
                 stop.shutdown();
             }
-            serving.join().unwrap();
+            straumr_test_support::joined("server", patience(), serving);
         }
     }
 }
@@ -1103,20 +1138,23 @@ fn a_client_that_leaves_tls_ends_its_request() {
             let client = support::trusting(policy, &identity).build().unwrap();
             let (tx, mut dropped) = mpsc::unbounded_channel();
             let (enter, entered) = std_mpsc::channel();
+            let (readers, spawned) = std_mpsc::channel();
             let mut app = App::default();
             for method in [Method::GET, Method::POST] {
                 let (tx, enter) = (tx.clone(), enter.clone());
+                let readers = readers.clone();
                 app.route(method, "/", BodyLimit(9), move |mut req: Request| {
                     let guard = Guard(tx.clone());
                     let enter = enter.clone();
                     if body == Body::Read {
                         let body = std::mem::replace(&mut req.body, Vec::new().into());
-                        std::thread::spawn(move || {
+                        let reader = std::thread::spawn(move || {
                             let mut body = body.blocking();
                             assert!(matches!(body.read(&mut [0; 9]), Ok(1..)));
                             enter.send(()).unwrap();
                             while matches!(body.read(&mut [0; 9]), Ok(1..)) {}
                         });
+                        readers.send(reader).unwrap();
                     } else {
                         enter.send(()).unwrap();
                     }
@@ -1159,6 +1197,10 @@ fn a_client_that_leaves_tls_ends_its_request() {
             );
             server.stop();
             server.ended();
+            if body == Body::Read {
+                let reader = spawned.recv_timeout(patience()).unwrap();
+                straumr_test_support::joined("TLS body reader", patience(), reader);
+            }
         }
     }
 }

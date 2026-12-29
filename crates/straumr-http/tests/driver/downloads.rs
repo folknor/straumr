@@ -21,7 +21,7 @@ fn manual_if_range_allows_a_full_response() {
         .unwrap();
     assert_eq!(response.status, StatusCode::OK);
     assert_eq!(&response.bytes().unwrap()[..], b"abcdef");
-    t.join().unwrap();
+    straumr_test_support::joined("the peer", patience(), t);
 }
 
 #[test]
@@ -45,7 +45,7 @@ fn driver_resume_rejects_unverified_responses() {
             .send(resume::download(&url, 3, "\"one\"").unwrap())
             .and_then(BlockingResponse::bytes);
         assert_eq!(result.unwrap_err().kind(), ErrorKind::Resume);
-        t.join().unwrap();
+        straumr_test_support::joined("the peer", patience(), t);
     }
 }
 
@@ -68,7 +68,7 @@ fn driver_resume_pins_size_and_representation() {
                 .map(|e| e.kind()),
             Some(ErrorKind::Resume)
         );
-        t.join().unwrap();
+        straumr_test_support::joined("the peer", patience(), t);
     }
 }
 
@@ -135,6 +135,6 @@ fn driver_a_range_that_goes_on_is_no_limit() {
             .and_then(|e| e.downcast_ref::<ResumeError>())
             .copied();
         assert_eq!(given, reason);
-        t.join().unwrap();
+        straumr_test_support::joined("the peer", patience(), t);
     }
 }

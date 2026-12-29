@@ -208,7 +208,14 @@ impl Served {
         self.client_with(conn::Config::default().auto_release(true))
     }
     fn client_with(&self, config: conn::Config) -> Client {
-        Client::new(self.stream(&[b"h2", b"http/1.1"]), config)
+        self.client_on(self.stream(&[b"h2", b"http/1.1"]), config)
+    }
+    fn client_on(&self, stream: Box<dyn Stream>, config: conn::Config) -> Client {
+        let mut client = Client::new(stream, config);
+        if self.identity.is_some() {
+            client.scheme = Scheme::Https;
+        }
+        client
     }
     fn event(&self) -> ListenerEvent {
         let events = self.events.lock().unwrap();
@@ -255,6 +262,7 @@ impl Got {
 }
 
 struct Client {
+    scheme: Scheme,
     io: Box<dyn Stream>,
     conn: ClientConn,
     got: BTreeMap<u32, Got>,
@@ -264,6 +272,7 @@ struct Client {
 impl Client {
     fn new(io: Box<dyn Stream>, config: conn::Config) -> Self {
         Self {
+            scheme: Scheme::Http,
             io,
             conn: ClientConn::new(config),
             got: BTreeMap::new(),
@@ -279,7 +288,7 @@ impl Client {
         let parts = RequestParts {
             method,
             target: straumr_http_core::h2::conn::RequestTarget::origin(
-                Scheme::Https,
+                self.scheme,
                 Authority::parse("localhost").unwrap(),
                 OriginForm::parse(path).unwrap(),
             ),
@@ -432,7 +441,7 @@ impl Client {
 fn slow_client(server: &Served, config: conn::Config) -> Client {
     let socket = Peer::connect_with_buffer(server.addr, 1 << 14, patience());
     let stream = server.stream_on(socket, &[b"h2", b"http/1.1"]);
-    Client::new(stream, config.auto_release(true))
+    server.client_on(stream, config.auto_release(true))
 }
 
 fn ok() -> Response {
@@ -511,6 +520,62 @@ fn failures(events: &[ListenerEvent]) -> Vec<(Phase, FailureCause)> {
         _ => None,
     });
     events.collect()
+}
+
+/// A proxy in front can have ended TLS or added it, so the two need not agree, and the app
+/// sees both.
+#[test]
+fn the_scheme_reaches_the_app_beside_the_transport() {
+    everywhere(|at| {
+        let mut app = App::default();
+        app.route(Method::GET, "/", BodyLimit(0), |req| async move {
+            let scheme = req.http2_scheme().unwrap().as_str();
+            ok().body(format!("{scheme} {}", req.info().tls.is_some()).into_bytes())
+        });
+        let server = start(at, app);
+        let mut client = server.client();
+        for scheme in [Scheme::Http, Scheme::Https] {
+            client.scheme = scheme;
+            let get = client.get("/");
+            let expected = format!("{} {}", scheme.as_str(), at.1);
+            assert_eq!(client.wait(get).body, expected.as_bytes());
+        }
+        server.stop();
+        client.dismissed();
+        assert_eq!(failures(&server.finish()), []);
+    });
+}
+
+#[test]
+fn a_nested_deadline_uses_the_http2_driver_even_after_request_replacement() {
+    everywhere(|at| {
+        let mut inner = App::default();
+        inner.request_timeout(Duration::ZERO);
+        let inner = Arc::new(inner);
+        let mut outer = App::default();
+        outer.layer(|_, next| async move {
+            let replacement = straumr_server::web::Request::build(Method::GET, "/")
+                .header("host", "localhost")
+                .body("")
+                .unwrap();
+            next.run(replacement).await
+        });
+        outer.layer(move |req, _| {
+            let inner = Arc::clone(&inner);
+            async move { inner.call(req).await }
+        });
+        let server = start(at, outer);
+        let mut client = server.client();
+        let stream = client.get("/");
+        let status = match at.0 {
+            Kind::Threads => 500,
+            Kind::Tokio => 503,
+        };
+        assert_eq!(client.wait(stream).status, status);
+        server.stop();
+        client.dismissed();
+        server.finish();
+    });
 }
 
 #[test]
@@ -640,7 +705,7 @@ fn a_late_head_ends_no_other_request() {
         let parts = RequestParts {
             method: Method::GET,
             target: straumr_http_core::h2::conn::RequestTarget::origin(
-                Scheme::Https,
+                client.scheme,
                 Authority::parse("localhost").unwrap(),
                 OriginForm::parse("/").unwrap(),
             ),

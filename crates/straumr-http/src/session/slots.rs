@@ -215,12 +215,6 @@ mod tests {
     /// This can run while a connection unwinds, where another panic would end the process.
     #[test]
     fn a_waker_that_panics_is_not_heard_of_where_the_slot_goes() {
-        struct Bad;
-        impl std::task::Wake for Bad {
-            fn wake(self: Arc<Self>) {
-                panic!("a waker that panics");
-            }
-        }
         let slots = Slots::new(1, ClientPurpose::Application);
         let held = slots.claim().unwrap();
         // Its connection takes no more requests.
@@ -228,13 +222,15 @@ mod tests {
         let held = held.grant().unwrap().serve(entry.capacity());
         drop(entry);
         let next = slots.claim().unwrap();
+        let (waker, counts) = straumr_test_support::hostile::waker();
         {
             let mut wait = std::pin::pin!(next.wait());
-            let waker = Arc::new(Bad).into();
             let first = wait.as_mut().poll(&mut Context::from_waker(&waker));
             assert!(first.is_pending());
         }
+        drop(waker);
         drop(held);
+        assert_eq!(counts.counts(), (1, 1));
         assert!(next.granted());
     }
 

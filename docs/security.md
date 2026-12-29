@@ -201,6 +201,13 @@ The web listeners in `straumr-server` enable HTTP/2 by default. Set
 - **A stream of your own** in `web::runtime::serve_connection` is treated as
   cleartext too, unless `ContextInfo::tls` has the `Info` of its TLS handshake.
   Then the protocol negotiated there applies.
+- **The scheme that a request names** (`:scheme` in HTTP/2, an absolute target in HTTP/1.1)
+  is the client's word, and the server compares it with nothing. A proxy that ends TLS
+  forwards `https` requests in clear text, and one that adds TLS forwards `http` requests
+  over it. So do not take the scheme for proof that a client came over TLS. The handler
+  finds that of an HTTP/2 request in `Request::http2_scheme`, and what is known of the
+  connection itself in `ContextInfo::tls`. If no proxy stands before the server, a layer can
+  refuse a request where the two disagree.
 - **The pooled client** (`straumr-http`) speaks HTTP/1.1 by default. With
   `ProtocolPolicy::NegotiateHttp2OverTls` it offers `h2` and `http/1.1` by ALPN over
   TLS, and still speaks HTTP/1.1 over cleartext. Only

@@ -41,8 +41,9 @@ impl Moved {
     /// The runtime gets to its other tasks.
     fn runs(&self) {
         let (tx, rx) = std::sync::mpsc::channel();
-        self.runtime.spawn(async move { tx.send(()) });
+        let probe = self.runtime.spawn(async move { tx.send(()) });
         rx.recv_timeout(patience()).expect("the runtime is held up");
+        futures_lite::future::block_on(probe).unwrap().unwrap();
     }
     fn send(&mut self, bytes: &[u8]) {
         std::io::Write::write_all(&mut self.peer, bytes).unwrap();
@@ -62,9 +63,14 @@ impl Moved {
     }
     fn finish(self) {
         self.stop.shutdown();
-        assert_eq!(self.serving.join().unwrap().unwrap().survivors, 0);
+        assert_eq!(
+            straumr_test_support::joined("server", patience(), self.serving)
+                .unwrap()
+                .survivors,
+            0
+        );
         drop(self.driven);
-        self.driver.join().unwrap();
+        straumr_test_support::joined("driver", patience(), self.driver);
     }
 }
 /// `task`, and word of it once it waits for something for the first time.
@@ -538,7 +544,12 @@ fn a_connection_does_not_outlive_a_panic_in_a_read() {
     );
     assert!(!ARMED.load(Ordering::SeqCst));
     stop.shutdown();
-    assert_eq!(serving.join().unwrap().unwrap().survivors, 0);
+    assert_eq!(
+        straumr_test_support::joined("server", patience(), serving)
+            .unwrap()
+            .survivors,
+        0
+    );
 }
 
 /// A synchronous layer runs on a worker, which may block. An asynchronous one
@@ -589,5 +600,10 @@ async fn a_request_that_leaves_its_worker_takes_no_leave_to_block_along() {
     assert_eq!(&status, b"HTTP/1.1 204");
     assert_ne!(ran_on.try_recv().unwrap(), executor);
     stop.shutdown();
-    assert_eq!(task.join().unwrap().unwrap().survivors, 0);
+    assert_eq!(
+        straumr_test_support::joined("task", patience(), task)
+            .unwrap()
+            .survivors,
+        0
+    );
 }

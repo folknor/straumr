@@ -47,6 +47,7 @@ type Talk = Box<dyn FnOnce(&mut Session) + Send>;
 /// An `https` proxy that deals with one connection after another as each of `talks` says.
 /// Then it reads to the end, and hands over whether that was announced.
 struct Watching {
+    _server: straumr_test_support::Server,
     route: String,
     policy: TlsPolicy,
     ends: mpsc::Receiver<bool>,
@@ -57,20 +58,20 @@ impl Watching {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, ends) = mpsc::channel();
-        thread::spawn(move || {
-            for talk in talks {
-                let socket = Peer::accept_within(&listener, patience());
-                let mut session = TlsStream::new(socket, Connection::server(&server)).unwrap();
-                talk(&mut session);
-                let rest = session.read_to_end(&mut Vec::new());
-                let announced = session.connection().received_close_notify();
-                assert_eq!(rest.is_ok(), announced);
-                let waited = [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut];
-                assert!(!rest.is_err_and(|e| waited.contains(&e.kind())), "no end");
-                tx.send(announced).unwrap();
-            }
+        let mut talks = talks.into_iter();
+        let worker = straumr_test_support::Server::serial(listener, move |socket| {
+            let talk = talks.next().expect("unexpected connection");
+            let mut session = TlsStream::new(socket, Connection::server(&server)).unwrap();
+            talk(&mut session);
+            let rest = session.read_to_end(&mut Vec::new());
+            let announced = session.connection().received_close_notify();
+            assert_eq!(rest.is_ok(), announced);
+            let waited = [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut];
+            assert!(!rest.is_err_and(|e| waited.contains(&e.kind())), "no end");
+            tx.send(announced).unwrap();
         });
         Self {
+            _server: worker,
             route: format!("https://u:p@localhost:{port}"),
             policy,
             ends,
@@ -221,7 +222,7 @@ fn a_tunnel_without_tls_is_closed_for_writing() {
     let mut late = Vec::new();
     tunnel.read_to_end(&mut late).unwrap();
     assert_eq!(late, b"late");
-    proxy.join().unwrap();
+    straumr_test_support::joined("proxy", patience(), proxy);
     tunnel.close().unwrap();
 }
 

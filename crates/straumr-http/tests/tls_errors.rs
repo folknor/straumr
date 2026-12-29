@@ -83,7 +83,7 @@ fn an_answer_cut_off_is_truncated_with_and_without_tls() {
             assert_eq!(error.kind(), ErrorKind::Truncated);
             let cause = secure.then_some((TlsPeer::Origin, &TlsError::Truncated));
             assert_eq!(error.tls(), cause);
-            peer.join().unwrap();
+            straumr_test_support::joined("the peer", patience(), peer);
         }
     }
 }
@@ -134,7 +134,7 @@ fn a_refused_client_certificate_is_the_same_failure_in_both_versions() {
             assert_eq!(owner, TlsPeer::Origin);
             assert!(matches!(cause, TlsError::AlertReceived(_)), "{cause:?}");
             drop(client);
-            peer.join().unwrap();
+            straumr_test_support::joined("the peer", patience(), peer);
         }
     }
 }
@@ -159,5 +159,5 @@ fn an_upload_brings_no_tls_error_of_another_connection() {
     assert_eq!(error.kind(), ErrorKind::RequestBody);
     assert_eq!(error.tls(), None);
     drop(client);
-    peer.join().unwrap();
+    straumr_test_support::joined("the peer", patience(), peer);
 }

@@ -81,7 +81,7 @@ fn exchange(cfg: Config, serve: impl FnOnce(&mut Peer) + Send + 'static) -> Resu
         .unwrap()
         .send(Request::get(&url).unwrap())
         .and_then(BlockingResponse::bytes);
-    t.join().unwrap();
+    straumr_test_support::joined("the peer", patience(), t);
     result
 }
 
@@ -162,7 +162,7 @@ fn driver_expect() {
         let r = c.send(req).unwrap();
         assert_eq!(r.status, if mode == 1 { 417 } else { 200 });
         r.bytes().unwrap();
-        t.join().unwrap();
+        straumr_test_support::joined("the peer", patience(), t);
     }
 }
 /// What makes a client speak this to the `http` servers here.
@@ -221,7 +221,7 @@ fn debug_output_has_header_names_and_no_values() {
         .unwrap()
         .send(Request::get(&url).unwrap())
         .unwrap();
-    t.join().unwrap();
+    straumr_test_support::joined("the peer", patience(), t);
     for shown in [
         format!("{request:?}"),
         format!("{request:#?}"),
@@ -345,7 +345,7 @@ fn h2_result(data: Vec<u8>) -> Result<Vec<u8>> {
     .unwrap()
     .send(Request::get(&url).unwrap())
     .and_then(BlockingResponse::bytes);
-    t.join().unwrap();
+    straumr_test_support::joined("the peer", patience(), t);
     if let Err(e) = &result {
         assert_eq!(e.dispatch(), Some(Dispatch::Sent));
         assert!(!e.redirected());
@@ -371,7 +371,7 @@ fn driver_trust_boundary_and_deadline_after_headers() {
     .unwrap()
     .send(request)
     .unwrap();
-    t.join().unwrap();
+    straumr_test_support::joined("the peer", patience(), t);
     clock.advance(T * 3);
     assert_eq!(
         response.bytes().unwrap_err().kind(),
@@ -414,7 +414,7 @@ fn driver_auth_and_form() {
             .json::<bool>()
             .unwrap()
     );
-    t.join().unwrap();
+    straumr_test_support::joined("the peer", patience(), t);
 }
 
 #[test]
@@ -439,7 +439,7 @@ fn driver_loopback_is_direct_and_cannot_be_overridden_off_host() {
             .unwrap();
     });
     assert_eq!(c.send(Request::get(&url).unwrap()).unwrap().status, 407);
-    t.join().unwrap();
+    straumr_test_support::joined("the peer", patience(), t);
     assert_eq!(never.0.load(Ordering::SeqCst), 0);
 }
 
@@ -509,7 +509,7 @@ fn forwarding_checks_credentials_only_while_writing_the_head() {
     let r = c.send(req).unwrap();
     assert!(r.upload_complete());
     assert_eq!(r.text().unwrap(), "ok");
-    t.join().unwrap();
+    straumr_test_support::joined("the peer", patience(), t);
 }
 
 #[test]

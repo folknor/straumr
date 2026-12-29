@@ -37,6 +37,8 @@ pub enum Known<'a> {
     /// A wrapper of this name around an I/O error that can be anybody's. Its own `Debug` knows
     /// only the errors that its own crate vouches for. This has the error shown by whoever asks.
     Around(&'static str, &'a io::Error),
+    /// As with Around, with a stage whose Debug quotes nobody.
+    At(&'static str, &'a dyn fmt::Debug, &'a io::Error),
 }
 
 impl<'a> Known<'a> {
@@ -59,6 +61,12 @@ macro_rules! plain {
         )*
         known
     }};
+}
+
+/// Errors of this crate that show only counts and names of our own.
+#[doc(hidden)]
+pub fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
+    crate::plain!(error; crate::BadCount, crate::SaidByPeer)
 }
 
 /// What is there to show of an error.
@@ -85,13 +93,17 @@ impl<'a> Part<'a> {
         };
         let error = match self {
             Self::Known(Known::Plain(error)) => return error.fmt(f),
-            Self::Known(Known::Around(name, source)) => {
+            Self::Known(Known::Around(name, source)) | Self::Known(Known::At(name, _, source)) => {
+                let mut out = f.debug_struct(name);
+                if let Self::Known(Known::At(_, stage, _)) = self {
+                    out.field("stage", stage);
+                }
                 let source = Shown {
                     error: source,
                     known,
                     remaining,
                 };
-                return f.debug_struct(name).field("source", &source).finish();
+                return out.field("source", &source).finish();
             }
             Self::Io(error) => error,
         };
@@ -179,6 +191,18 @@ mod tests {
         fn source(&self) -> Option<&(dyn Error + 'static)> {
             Some(self)
         }
+    }
+
+    #[test]
+    fn base_counts_and_peer_marks_are_known() {
+        let error: io::Error = crate::Transfer::Read.check(3, 4).unwrap_err().into();
+        let shown = format!("{:?}", Shown::new(&error, super::known));
+        assert!(shown.contains("BadCount { transfer: Read, offered: 3, reported: 4 }"));
+        let mark = crate::SaidByPeer::by::<Foreign>();
+        assert_eq!(
+            format!("{:?}", Shown::new(mark, super::known)),
+            "SaidByPeer"
+        );
     }
 
     #[test]

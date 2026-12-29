@@ -5,33 +5,7 @@ use std::time::{Duration, SystemTime};
 use straumr_base::base64;
 use straumr_crypto::Zeroizing;
 
-/// A field value for [`Request::header`] and [`RequestBuilder::header`].
-/// Text and byte buffers are checked as HTTP field bytes. An existing
-/// [`HeaderValue`] keeps its storage and its sensitivity.
-pub trait HeaderInput: AsRef<[u8]> {
-    fn header_value(&self) -> std::result::Result<HeaderValue, InvalidHeaderValue> {
-        HeaderValue::from_bytes(self.as_ref())
-    }
-}
-
-impl HeaderInput for str {}
-impl HeaderInput for String {}
-impl HeaderInput for [u8] {}
-impl HeaderInput for Vec<u8> {}
-impl HeaderInput for Bytes {}
-impl<const N: usize> HeaderInput for [u8; N] {}
-
-impl HeaderInput for HeaderValue {
-    fn header_value(&self) -> std::result::Result<HeaderValue, InvalidHeaderValue> {
-        Ok(self.clone())
-    }
-}
-
-impl<T: HeaderInput + ?Sized> HeaderInput for &T {
-    fn header_value(&self) -> std::result::Result<HeaderValue, InvalidHeaderValue> {
-        T::header_value(*self)
-    }
-}
+pub use straumr_http_core::HeaderInput;
 
 /// Request framing and authority come exclusively from the body and URL.
 ///

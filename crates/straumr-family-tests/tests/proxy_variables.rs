@@ -201,7 +201,7 @@ fn asks_the_proxy_of_the_environment(test: &str, name: &str, others: &[(&str, &s
     // It fails here if the proxy was not asked, and nobody waits for the thread then.
     run_again(test, "agent", &variables);
     assert_eq!(
-        proxy.join().unwrap(),
+        straumr_test_support::joined("proxy", patience(), proxy),
         [
             "GET http://origin.test/ HTTP/1.1",
             "CONNECT origin.test:443 HTTP/1.1"

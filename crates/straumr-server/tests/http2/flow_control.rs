@@ -59,7 +59,7 @@ fn a_client_that_takes_nothing_is_cut_off() {
         let (server, stream) = small_buffers(at, |setup| {
             setup.config.transport.write_timeout = MOMENT;
         });
-        let mut client = Client::new(
+        let mut client = server.client_on(
             stream,
             conn::Config::default()
                 .try_stream_window(1 << 30)
@@ -91,7 +91,7 @@ fn a_slow_client_gets_all_of_it() {
             .try_connection_window(1 << 30)
             .unwrap()
             .auto_release(true);
-        let mut client = Client::new(stream, config);
+        let mut client = server.client_on(stream, config);
         let large: Vec<_> = (0..8).map(|_| client.get("/large")).collect();
         // The client takes nothing for a while.
         // real-time: the system runs out of room, and nothing tells when.
@@ -166,7 +166,7 @@ fn a_slow_client_gets_all_of_it_before_it_makes_room() {
         });
         read_slowly(&mut old, &large);
         old.dismissed();
-        next.join().unwrap();
+        straumr_test_support::joined("next", patience(), next);
         server.finish();
     });
 }

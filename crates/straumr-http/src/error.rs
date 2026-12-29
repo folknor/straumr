@@ -163,6 +163,13 @@ pub enum LocalKind {
     Invariant,
     /// The decoder of a body could not allocate memory.
     DecoderAllocation,
+    /// What makes the logins for a proxy failed by itself. The proxy has refused
+    /// nothing. The source has the reason, which can concern another connection.
+    LoginProvider,
+    /// A connector for proxies has used up what it has: places for logins or for
+    /// lookups of a route, or the count of a Digest nonce. Neither the proxy nor
+    /// its settings are at fault. The source says which.
+    ProxyCapacity,
 }
 
 /// What happened. No kind says whether to retry: see `Error::unprocessed`, and
@@ -197,7 +204,8 @@ pub enum ErrorKind {
     ProxyCertificate,
     /// TLS with the proxy failed otherwise.
     ProxyTls,
-    /// The proxy failed in another way than those here, or its settings did.
+    /// The proxy failed in another way than those here, or its settings did. What failed
+    /// on this side is [`LocalKind::LoginProvider`] or [`LocalKind::ProxyCapacity`].
     Proxy,
     /// The proxy asks for a login, and there is none for it.
     ProxyAuthenticationRequired,
@@ -298,6 +306,7 @@ impl ErrorKind {
             }
             Self::PingTimeout => (Fallback(F::PingTimeout), Some(Io::ConnectionAborted), true),
             Self::Local(LocalKind::Socket | LocalKind::ReaderAdmission) => (Local, None, false),
+            Self::Local(LocalKind::ProxyCapacity) => (Local, Some(Io::QuotaExceeded), false),
             Self::Local(_) => (Local, Some(Io::Other), false),
             Self::OriginCertificate | Self::OriginTls => (Tls(TlsPeer::Origin), None, false),
             Self::ProxyCertificate | Self::ProxyTls => (Tls(TlsPeer::Proxy), None, false),
@@ -840,6 +849,10 @@ impl fmt::Display for ErrorKind {
             Self::Local(LocalKind::Socket) => "this host could not set up a connection",
             Self::Local(LocalKind::DecoderAllocation) => {
                 "the decoder of the body could not allocate memory"
+            }
+            Self::Local(LocalKind::LoginProvider) => "what makes the logins for the proxy failed",
+            Self::Local(LocalKind::ProxyCapacity) => {
+                "the connector for proxies has used up its capacity"
             }
             Self::Local(LocalKind::Invariant) => "the HTTP client broke an invariant of its own",
             Self::TlsSetup => "the TLS policy cannot be used",

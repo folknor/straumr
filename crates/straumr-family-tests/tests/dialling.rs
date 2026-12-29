@@ -378,5 +378,5 @@ fn every_connector_waits_for_the_clients_pool() {
         assert_eq!(error.connect_stage(), Some(ConnectStage::Resolve));
     }
     drop(release);
-    holder.join().unwrap();
+    straumr_test_support::joined("holder", patience(), holder);
 }

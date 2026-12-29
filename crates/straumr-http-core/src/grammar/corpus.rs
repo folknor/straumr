@@ -1,6 +1,7 @@
 //! Exhaustive byte and boundary checks against the syntax rules.
 
 use super::*;
+use straumr_test_support::random::Stream;
 
 fn expected_field(bytes: &[u8]) -> Result<(), PeerError> {
     for &byte in bytes {
@@ -18,27 +19,6 @@ fn decimal(bytes: &[u8]) -> Option<u64> {
         return None;
     }
     std::str::from_utf8(bytes).ok()?.parse().ok()
-}
-
-/// A small deterministic generator (xorshift64*), so the corpus is the
-/// same on every run and needs no dependency.
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
-    }
-
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the remainder is below `n`"
-    )]
-    fn below(&mut self, n: usize) -> usize {
-        (self.next() % n as u64) as usize
-    }
 }
 
 #[test]
@@ -201,16 +181,16 @@ fn test_parse_decimal_on_edge_cases() {
 fn test_parse_decimal_on_a_generated_corpus() {
     // Mostly digits, with the bytes a Content-Length attack uses mixed in.
     const ALPHABET: &[u8] = b"0123456789012345678901234567890123456789+- \t,.x\x00\xff";
-    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let mut rng = Stream::seeded(0x9e37_79b9_7f4a_7c15);
     for _ in 0..200_000 {
-        let len = rng.below(26);
+        let len = rng.index(26);
         let s: Vec<u8> = (0..len)
-            .map(|_| ALPHABET[rng.below(ALPHABET.len())])
+            .map(|_| ALPHABET[rng.index(ALPHABET.len())])
             .collect();
         assert_eq!(parse_decimal(&s), decimal(&s), "{s:?}");
     }
     for _ in 0..200_000 {
-        let n = rng.next() >> rng.below(64);
+        let n = rng.word() >> rng.index(64);
         let s = format!("{n}").into_bytes();
         assert_eq!(parse_decimal(&s), Some(n));
         assert_eq!(parse_decimal(&s), decimal(&s));

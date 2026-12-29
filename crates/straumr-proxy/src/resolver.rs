@@ -188,6 +188,7 @@ impl Named {
 #[derive(Clone)]
 struct Snapshot {
     generation: crate::pac::Generation,
+    named_generation: crate::pac::Generation,
     settings: SystemSettings,
     named: Option<std::result::Result<Named, crate::Origin>>,
 }
@@ -202,6 +203,7 @@ impl Snapshot {
             settings,
             named,
             generation: Default::default(),
+            named_generation: Default::default(),
         }
     }
 }
@@ -733,6 +735,7 @@ impl Inner {
             settings: s,
             named,
             generation,
+            named_generation,
         }: Snapshot,
         target: &Target,
         failure: PacFailure,
@@ -754,11 +757,11 @@ impl Inner {
                 Err(Error::MissingEngine) => {
                     generation.tell(origin, Stage::Automatic, None, Why::MissingEngine, action);
                 }
-                Ok(Pac::Unreachable(why, load)) => load.tell(
+                Ok(Pac::Unreachable(why, load)) => generation.for_failure(&why, &load).tell(
                     origin,
                     Stage::Automatic,
                     None,
-                    crate::pac::unreachable_cause(&why),
+                    crate::pac::unreachable_cause(&why, Stage::Automatic),
                     action,
                 ),
                 #[cfg(all(feature = "pac", any(test, not(any(windows, target_os = "macos")))))]
@@ -783,11 +786,11 @@ impl Inner {
                 Err((source, why, _)) if failure == PacFailure::Error => {
                     return Err(source.failure(crate::PacFailureCause::Unreachable(why)));
                 }
-                Err((_, why, load)) => load.tell(
+                Err((_, why, load)) => named_generation.for_failure(&why, &load).tell(
                     origin,
                     Stage::Named,
                     None,
-                    crate::pac::unreachable_cause(&why),
+                    crate::pac::unreachable_cause(&why, Stage::Named),
                     Action::UseManualSettings,
                 ),
             }

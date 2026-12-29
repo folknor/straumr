@@ -384,12 +384,15 @@ fn stage(error: &Error) -> ConnectStage {
 }
 /// A failure on the forward path, where the HTTP client owns the request.
 pub(crate) fn http_error(error: ConnectError) -> HttpError {
+    let mut told = None;
     let kind = match error.error() {
         Error::BlockingSetup(_) => ErrorKind::Local(LocalKind::Socket),
         Error::Entropy(_) => ErrorKind::Local(LocalKind::Random),
         Error::Misuse(_) | Error::Internal(_) => ErrorKind::Local(LocalKind::Invariant),
         Error::ProxyTlsSetup(_) | Error::OriginTlsSetup(_) => ErrorKind::TlsSetup,
         Error::Timeout { .. } => ErrorKind::ConnectTimeout,
+        // Only the challenge tells us whether the proxy speaks Unicode.
+        Error::Unsupported(crate::UnsupportedFeature::NtlmWithoutUnicode) => ErrorKind::Proxy,
         Error::Invalid(_)
         | Error::InvalidConnect(_)
         | Error::InvalidLimit(_)
@@ -409,21 +412,26 @@ pub(crate) fn http_error(error: ConnectError) -> HttpError {
         }
         Error::Refused { status } => ErrorKind::ProxyRefused((*status).into()),
         Error::Socks(reply) => ErrorKind::Socks(*reply),
-        Error::Dial { source, .. } => ErrorKind::of_dial(source),
+        Error::Dial { source, .. } => {
+            told = Some(source.diagnostic());
+            ErrorKind::of_dial(source)
+        }
+        // ConnectError stays the direct source: a provider's own cause can concern
+        // another connection.
+        Error::LoginProvider(_) => ErrorKind::Local(LocalKind::LoginProvider),
+        Error::DigestCountExhausted | Error::LoginCapacity | Error::LookupCapacity => {
+            ErrorKind::Local(LocalKind::ProxyCapacity)
+        }
         // The proxy broke, went over a limit, or its settings or script
         // failed: all before the request, all the proxy's business.
         Error::Io(_)
         | Error::NotReady(_)
         | Error::Closed
         | Error::Protocol(_)
-        | Error::LoginProvider(_)
-        | Error::DigestCountExhausted
-        | Error::LoginCapacity
         | Error::SettingsProgram { .. }
         | Error::KdeSettings { .. }
         | Error::MacOsSettings(_)
         | Error::SystemRead(_)
-        | Error::LookupCapacity
         | Error::SettingsThread(_)
         | Error::WinHttpSettings(_)
         | Error::Script(_)
@@ -431,10 +439,6 @@ pub(crate) fn http_error(error: ConnectError) -> HttpError {
         | Error::MissingEngine => ErrorKind::Proxy,
     };
     let tls = error.tls().map(|(peer, tls)| (peer, tls.clone()));
-    let told = match error.error() {
-        Error::Dial { source, .. } => Some(source.diagnostic()),
-        _ => None,
-    };
     // The `Debug` of this crate's errors quotes nobody.
     let failure = HttpError::with_plain_source(kind, error);
     let failure = match told {
@@ -450,6 +454,48 @@ pub(crate) fn http_error(error: ConnectError) -> HttpError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsupported_challenge_and_unsupported_configuration_have_different_causes() {
+        use crate::UnsupportedFeature::{NtlmWithoutUnicode, SocksHeaders};
+
+        for (feature, kind) in [
+            (NtlmWithoutUnicode, ErrorKind::Proxy),
+            (SocksHeaders, ErrorKind::Invalid),
+        ] {
+            let error = ConnectError::without_route(Error::Unsupported(feature));
+            assert_eq!(http_error(error).kind(), kind);
+        }
+    }
+
+    #[test]
+    fn local_login_and_lookup_failures_keep_the_connection_as_their_source() {
+        use std::error::Error as _;
+        use straumr_diagnostics::HttpFailure;
+
+        use std::io;
+        let provider =
+            Error::LoginProvider(Box::new(Error::OriginTls(io::Error::other("private"))));
+        for (error, kind) in [
+            (provider, LocalKind::LoginProvider),
+            (Error::DigestCountExhausted, LocalKind::ProxyCapacity),
+            (Error::LoginCapacity, LocalKind::ProxyCapacity),
+            (Error::LookupCapacity, LocalKind::ProxyCapacity),
+        ] {
+            let reader = error.io_kind();
+            let failure = http_error(ConnectError::without_route(error));
+            assert_eq!(failure.kind(), ErrorKind::Local(kind));
+            assert_eq!(failure.diagnostic(), HttpFailure::Local(None));
+            assert!(failure.source().unwrap().is::<ConnectError>());
+            assert!(failure.tls().is_none());
+            assert!(!format!("{failure:?}").contains("private"));
+            assert_eq!(io::Error::from(failure).kind(), reader);
+        }
+        let renewal = Error::DigestRenewalExhausted { remembered: false };
+        let failure = http_error(ConnectError::without_route(renewal));
+        assert_eq!(failure.kind(), ErrorKind::ProxyDigestRenewalExhausted);
+        assert_eq!(failure.diagnostic(), HttpFailure::Proxy);
+    }
 
     #[test]
     fn only_plain_http_is_pooled_by_path() {

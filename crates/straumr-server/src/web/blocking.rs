@@ -687,9 +687,12 @@ impl Default for Crowd {
 impl Crowd {
     /// Whether to wait for room, or else for [`PACE`](endpoint::PACE) at most.
     /// After a pause the socket gets another chance.
-    fn waits(&mut self, now: Instant) -> bool {
+    fn waits(&mut self, now: Instant, reason: Option<Reason>) -> bool {
         if let Some(since) = self.since.take() {
-            self.vain.waited(true, now.saturating_duration_since(since));
+            self.vain.waited(
+                reason == Some(Reason::Ready),
+                now.saturating_duration_since(since),
+            );
             if self.vain.failed_after(VAIN_WAITS) {
                 return false;
             }
@@ -742,31 +745,28 @@ impl Exec {
     /// The connection owns the thread for as long as this takes, so its
     /// synchronous code may run in place.
     fn run(self) {
-        self.go(false);
+        self.go(None);
     }
     /// Once the poller has ended it cannot wait any more, so this is the last time.
     fn resume(self, reason: Reason) {
-        self.go(reason == Reason::Finished);
-    }
-    fn go(self, last: bool) {
-        self.advance(last);
+        self.go(Some(reason));
     }
     /// What to wait for, and until when at most, if the socket may be one that
     /// only says it has room.
-    fn pace(&mut self, interest: Interest, times: &mut Times) -> Interest {
+    fn pace(&mut self, interest: Interest, times: &mut Times, reason: Option<Reason>) -> Interest {
         let Interest::Duplex { input, room: true } = interest else {
             self.crowd = Crowd::default();
             return interest;
         };
         // real-time: it is about a system without memory, and a thread that would spin.
         let now = Instant::now();
-        if self.crowd.waits(now) {
+        if self.crowd.waits(now, reason) {
             return interest;
         }
         times.look_at(Some(super::park::SystemInstant(now + endpoint::PACE)));
         Interest::Duplex { input, room: false }
     }
-    fn advance(mut self, last: bool) {
+    fn go(mut self, reason: Option<Reason>) {
         let waker = Waker::from(Arc::clone(&self.call));
         let mut cx = Context::from_waker(&waker);
         loop {
@@ -809,7 +809,7 @@ impl Exec {
                     return;
                 }
                 // The server has cut it off, and that was the time to say so.
-                _ if last => return,
+                _ if reason == Some(Reason::Finished) => return,
                 Some(Ask::Input {
                     mut times,
                     session,
@@ -821,7 +821,7 @@ impl Exec {
                     } else {
                         Interest::Input
                     };
-                    let interest = self.pace(interest, &mut times);
+                    let interest = self.pace(interest, &mut times, reason);
                     let poller = std::sync::Arc::<_>::clone(&self.poller);
                     let (id, handle) = (self.slot.whose.id, self.slot.handle());
                     poller.park(
@@ -859,7 +859,7 @@ impl Exec {
                     (Interest::Called, true)
                 }
             };
-            let interest = self.pace(interest, &mut times);
+            let interest = self.pace(interest, &mut times, reason);
             let (poller, call) = (Arc::clone(&self.poller), Arc::clone(&self.call));
             let handle = self.slot.handle();
             poller.park(
@@ -974,6 +974,7 @@ enum Handoff {
 /// The thread of the connection may block. Only [`Direct`] says so.
 struct InPlace(());
 impl Wire for Direct<'_> {
+    const BLOCKING: bool = true;
     type Handoff = Handoff;
     fn cut(&self) -> Cut {
         Cut::Life(self.link.io.life().clone())

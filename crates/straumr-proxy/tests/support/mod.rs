@@ -18,8 +18,8 @@ use straumr_proxy::{
         tls::{Connection, ServerConfig, ServerPolicy},
     },
 };
-use straumr_test_support::Peer;
 pub use straumr_test_support::head_so_far;
+use straumr_test_support::{Peer, Server};
 use straumr_test_tls::ServerCertificate;
 
 /// A server certificate for localhost and the policy that trusts only it.
@@ -39,19 +39,13 @@ pub fn certified(alpn: &[&[u8]]) -> (ServerConfig, ServerCertificate) {
 
 pub type Log = Arc<Mutex<Vec<Vec<u8>>>>;
 
-/// Serve every connection on its own thread.
-pub fn serve(f: impl Fn(Peer) + Send + Sync + 'static) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let f = Arc::new(f);
-    thread::spawn(move || {
-        for socket in listener.incoming().flatten() {
-            let f = Arc::clone(&f);
-            thread::spawn(move || f(Peer::new(socket, straumr_test_support::patience())));
-        }
-    });
-    addr
+/// Keep the handle until the clients are gone. Its drop drains the
+/// listener and joins every handler, including those that panicked.
+#[must_use]
+pub fn serve(f: impl Fn(Peer) + Send + Sync + 'static) -> Server {
+    Server::concurrent(TcpListener::bind("127.0.0.1:0").unwrap(), f)
 }
+
 /// Stops halfway through the buffer until it is repaired.
 #[derive(Default)]
 pub struct Halting(pub AtomicBool);
@@ -70,7 +64,7 @@ impl EntropySource for Halting {
 /// head counts as one, and a connection that breaks is never handed over.
 pub fn until_gone(
     reply: impl Fn(&str) -> String + Send + Sync + 'static,
-) -> (SocketAddr, mpsc::Receiver<Vec<String>>) {
+) -> (Server, mpsc::Receiver<Vec<String>>) {
     let (gone, heads) = mpsc::channel();
     let addr = serve(move |mut s| {
         // Only the client ends it, not the time.
@@ -98,7 +92,7 @@ pub fn asks(challenge: &str) -> String {
 }
 
 /// Says hello first, then echoes, as mail servers speak before the client.
-pub fn greeter() -> SocketAddr {
+pub fn greeter() -> Server {
     serve(|mut s| {
         drop(s.write_all(b"hello\n"));
         let mut buf = [0; 4096];
@@ -125,19 +119,19 @@ fn http(io: &mut (impl Read + Write), log: &Log) {
     }
 }
 #[cfg(feature = "http-connector")]
-pub fn http_origin() -> (SocketAddr, Log) {
+pub fn http_origin() -> (Server, Log) {
     let log = Log::default();
     let seen = std::sync::Arc::<_>::clone(&log);
     (serve(move |mut s| http(&mut s, &seen)), log)
 }
 #[cfg(feature = "http-connector")]
-pub fn https_origin() -> (SocketAddr, Log, TlsPolicy) {
+pub fn https_origin() -> (Server, Log, TlsPolicy) {
     let (config, policy) = identity(&[b"http/1.1"]);
     let (addr, log) = https_origin_as(config);
     (addr, log, policy)
 }
 #[cfg(feature = "http-connector")]
-pub fn https_origin_as(config: ServerConfig) -> (SocketAddr, Log) {
+pub fn https_origin_as(config: ServerConfig) -> (Server, Log) {
     let log = Log::default();
     let seen = std::sync::Arc::<_>::clone(&log);
     let addr = serve(move |s| {

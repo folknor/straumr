@@ -25,7 +25,7 @@
 //! thread (`Engine::begin`, encoding, decoding the response head) and the
 //! async-io reactor.
 
-use super::{ANSWER, Peer, Wire, config, finish};
+use super::{ANSWER, PAYLOAD, Peer, Wire, config, finish};
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -37,9 +37,6 @@ const WARMUP: u64 = 1000;
 
 /// The most fields `--headers` takes.
 const MAX_HEADERS: u64 = 64;
-
-/// The sized body.
-const PAYLOAD: [u8; 256] = [b'x'; 256];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BodyKind {
@@ -105,7 +102,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     if fields > MAX_HEADERS {
         return Err(args.reject(format!("--headers {fields}: at most {MAX_HEADERS}")));
     }
-    let body = match args.choice("body", &["none", "sized", "expect"])?.as_str() {
+    let body = match args.choice("body", super::SEND_BODIES)?.as_str() {
         "sized" => BodyKind::Sized,
         "expect" => BodyKind::Expect,
         _ => BodyKind::None,
@@ -118,7 +115,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     }
 
     let mut phases = Phases::start(markers);
-    let peer = Peer::start(wire, body == BodyKind::Expect)?;
+    let peer = Peer::start(wire, "--send", body.name())?;
     let shape = Shape::new(peer.url("/"), fields, body)?;
     let dialed = Arc::new(AtomicU64::new(0));
     let client =

@@ -49,9 +49,10 @@ profile = "release"
 uses = ["build", "tls_identity", "tls_client"]
 rustflags = [{ from_param = "build" }]
 description = "TLS 1.3 handshakes through the constructors of TlsStream, with signers and certificate checks that take their time"
-version = 3
-date = 2026-12-28
+version = 4
+date = 2026-12-29
 changelog = [
+  { version = 4, date = 2026-12-29, note = "Prepare latency storage before release and count verifier threads without a per-handshake reservation" },
   { version = 3, date = 2026-12-28, note = "More handshakes by default with --signer polled, whose pauses grow more slowly now" },
   { version = 2, date = 2026-12-28, note = "The client's identity can be chosen, and is another P-256 one than before" },
   { version = 1, date = 2026-12-25, note = "First version" },

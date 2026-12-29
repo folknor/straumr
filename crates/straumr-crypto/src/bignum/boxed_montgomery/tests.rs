@@ -2,6 +2,7 @@ use super::*;
 use crate::bignum::{MontModulus, Uint};
 use alloc::vec;
 use alloc::vec::Vec;
+use straumr_test_support::random::Stream;
 
 /// The modulus is a secret whenever it is an RSA prime factor (the CRT
 /// path builds one context per prime), so `Debug` must not print the
@@ -215,8 +216,6 @@ fn pow_does_not_truncate_overwide_exponent() {
     assert_ne!(got, [0, 0, 0, 0, 0, 0, 0, 1]);
 }
 
-use straumr_test_support::random::splitmix64;
-
 #[test]
 fn mont_sqr_matches_mont_mul() {
     // Differential: the dedicated squaring must produce bit-identical
@@ -224,13 +223,13 @@ fn mont_sqr_matches_mont_mul() {
     // every limb width the RSA paths use, random odd moduli, random
     // residues, and the edge values 0, 1, n-1, and all-limbs-set
     // (reduced). Both routines require inputs < n.
-    let mut rng: u64 = 0x5EED_CAFE_F00D_D00D;
+    let mut rng = Stream::seeded(0x5EED_CAFE_F00D_D00D);
     for limbs in 1..=64usize {
         // More modulus/value samples at the small widths where edge
         // cases concentrate; keep the total runtime sane at width 64.
         let moduli_per_width = if limbs <= 8 { 4 } else { 2 };
         for shape in 0..moduli_per_width {
-            let mut n_limbs: Vec<Limb> = (0..limbs).map(|_| splitmix64(&mut rng)).collect();
+            let mut n_limbs: Vec<Limb> = (0..limbs).map(|_| rng.word()).collect();
             n_limbs[0] |= 1; // odd
             if shape % 2 == 0 {
                 n_limbs[limbs - 1] |= 1 << 63; // full width
@@ -256,7 +255,7 @@ fn mont_sqr_matches_mont_mul() {
                         if k >= 4 && j < limbs / 2 {
                             0 // top-heavy value
                         } else {
-                            splitmix64(&mut rng)
+                            rng.word()
                         }
                     })
                     .collect();
@@ -290,7 +289,7 @@ fn r2_by_doubling(n: &[Limb]) -> Limbs {
 
 #[test]
 fn r2_matches_doubling_oracle() {
-    let mut rng: u64 = 0x0123_4567_89AB_CDEF;
+    let mut rng = Stream::seeded(0x0123_4567_89AB_CDEF);
     let check = |n: BoxedUint| {
         let m = BoxedMontModulus::new(&n);
         let expected = r2_by_doubling(&n.limbs_resized(m.limbs()));
@@ -306,7 +305,7 @@ fn r2_matches_doubling_oracle() {
     check(BoxedUint::from_limbs(vec![u64::MAX; 5]));
     for limbs in 1..=40usize {
         for k in 0..3 {
-            let mut v: Vec<Limb> = (0..limbs).map(|_| splitmix64(&mut rng)).collect();
+            let mut v: Vec<Limb> = (0..limbs).map(|_| rng.word()).collect();
             // Full-width, small top limb, and top limb = 1.
             match k {
                 0 => v[limbs - 1] |= 1 << 63,
@@ -324,10 +323,10 @@ fn r2_matches_doubling_oracle() {
 
 #[test]
 fn mont_reduce_matches_long_division() {
-    let mut rng: u64 = 0xA076_1D64_78BD_642F;
+    let mut rng = Stream::seeded(0xA076_1D64_78BD_642F);
     for nl in 1..=20usize {
         for k in 0..2 {
-            let mut v: Vec<Limb> = (0..nl).map(|_| splitmix64(&mut rng)).collect();
+            let mut v: Vec<Limb> = (0..nl).map(|_| rng.word()).collect();
             if k == 0 {
                 v[nl - 1] |= 1 << 63;
             } else {
@@ -355,9 +354,7 @@ fn mont_reduce_matches_long_division() {
                 2 * nl,
                 3 * nl + 1,
             ] {
-                xs.push(BoxedUint::from_limbs(
-                    (0..xl).map(|_| splitmix64(&mut rng)).collect(),
-                ));
+                xs.push(BoxedUint::from_limbs((0..xl).map(|_| rng.word()).collect()));
             }
             for x in &xs {
                 let got = m.reduce(x);
@@ -385,15 +382,15 @@ fn pow_reference(m: &BoxedMontModulus, base: &BoxedUint, exp: &BoxedUint) -> Box
 
 #[test]
 fn pow_variants_match_reference() {
-    let mut rng: u64 = 0x7A3C_91E5_0B2D_F468;
+    let mut rng = Stream::seeded(0x7A3C_91E5_0B2D_F468);
     for nl in [1usize, 2, 3, 5, 8, 16] {
-        let mut v: Vec<Limb> = (0..nl).map(|_| splitmix64(&mut rng)).collect();
+        let mut v: Vec<Limb> = (0..nl).map(|_| rng.word()).collect();
         v[0] |= 1;
         v[nl - 1] |= 1 << 63;
         let n = BoxedUint::from_limbs(v);
         let m = BoxedMontModulus::new(&n);
-        let rand = |rng: &mut u64, limbs: usize| {
-            BoxedUint::from_limbs((0..limbs).map(|_| splitmix64(rng)).collect())
+        let rand = |rng: &mut Stream, limbs: usize| {
+            BoxedUint::from_limbs((0..limbs).map(|_| rng.word()).collect())
         };
         let mut exps = vec![
             BoxedUint::zero(1),
@@ -410,7 +407,7 @@ fn pow_variants_match_reference() {
         // Exponents with a sparse top: bit lengths 65..=68 exercise the
         // public window's partial top nibble.
         for top in 0..4u32 {
-            exps.push(BoxedUint::from_limbs(vec![splitmix64(&mut rng), 1 << top]));
+            exps.push(BoxedUint::from_limbs(vec![rng.word(), 1 << top]));
         }
         let bases = [
             BoxedUint::zero(1),
@@ -473,14 +470,14 @@ fn matches_const_generic_256bit() {
 /// A random `bits`-bit odd modulus; `shape` picks the top limbs: random,
 /// all ones (stresses the `< 2n` bound of the almost-Montgomery
 /// kernels), or `2^(bits−1) + small` (the smallest modulus of the width).
-fn random_modulus(rng: &mut u64, bits: usize, shape: usize) -> BoxedUint {
+fn random_modulus(rng: &mut Stream, bits: usize, shape: usize) -> BoxedUint {
     let l = bits.div_ceil(64);
-    let mut n: Vec<Limb> = (0..l).map(|_| splitmix64(rng)).collect();
+    let mut n: Vec<Limb> = (0..l).map(|_| rng.word()).collect();
     match shape {
         1 => n.iter_mut().for_each(|w| *w = u64::MAX),
         2 => {
             n.iter_mut().for_each(|w| *w = 0);
-            n[0] = splitmix64(rng) & 0xffff;
+            n[0] = rng.word() & 0xffff;
         }
         _ => {}
     }
@@ -494,8 +491,8 @@ fn random_modulus(rng: &mut u64, bits: usize, shape: usize) -> BoxedUint {
 }
 
 /// A random value below `n` (same limb width).
-fn random_below(rng: &mut u64, n: &BoxedUint) -> BoxedUint {
-    let x: Vec<Limb> = (0..n.limbs()).map(|_| splitmix64(rng)).collect();
+fn random_below(rng: &mut Stream, n: &BoxedUint) -> BoxedUint {
+    let x: Vec<Limb> = (0..n.limbs()).map(|_| rng.word()).collect();
     BoxedUint::from_limbs(x).reduce(n)
 }
 
@@ -531,7 +528,7 @@ fn dispatched_pow_matches_portable_to_6655() {
     dispatched_pow_matches_portable(23..25);
 }
 fn dispatched_pow_matches_portable(range: core::ops::Range<usize>) {
-    let mut rng = 0x1f3a_9b2c_77d1_0e45u64 ^ range.start as u64;
+    let mut rng = Stream::seeded(0x1f3a_9b2c_77d1_0e45u64 ^ range.start as u64);
     for si in range {
         let bits = DISPATCHED_POW_SIZES[si];
         let shape = si % 3;
@@ -571,7 +568,7 @@ fn dispatched_pow_matches_portable(range: core::ops::Range<usize>) {
                     "pow_bits bits={bits} eb={eb} t={t}"
                 );
             }
-            for e in [0u64, 1, 2, 3, 65537, splitmix64(&mut rng), u64::MAX] {
+            for e in [0u64, 1, 2, 3, 65537, rng.word(), u64::MAX] {
                 let e = BoxedUint::from_u64(e);
                 assert_eq!(
                     m.pow_public(&base, PublicExponent(&e)),
@@ -588,7 +585,7 @@ fn dispatched_pow_matches_portable(range: core::ops::Range<usize>) {
 /// for some that are too wide for a pair (one after the other).
 #[test]
 fn pow_pairs_match_portable() {
-    let mut rng = 0x5eed_0fba_1100_u64;
+    let mut rng = Stream::seeded(0x5eed_0fba_1100);
     for &(ba, bb) in &[
         (256usize, 256usize),
         (512, 512),

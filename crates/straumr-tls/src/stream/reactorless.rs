@@ -149,7 +149,6 @@ pub(super) mod tests {
     use super::*;
     use alloc::boxed::Box;
     use core::pin::{Pin, pin};
-    use core::sync::atomic::{AtomicUsize, Ordering};
     use core::task::{Context, Waker};
     use std::sync::mpsc;
     use std::task::Wake;
@@ -193,7 +192,7 @@ pub(super) mod tests {
         fn drop(&mut self) {
             self.0.send(()).unwrap();
             if !std::thread::panicking() {
-                panic!("dropped");
+                std::panic::panic_any(straumr_test_support::hostile::Payload::depth(2));
             }
         }
     }
@@ -204,30 +203,6 @@ pub(super) mod tests {
         fn wake(self: Arc<Self>) {
             self.0.send(()).unwrap();
             std::panic::panic_any(Bomb(self.0.clone()));
-        }
-    }
-
-    /// It panics when it is woken and when it is dropped, and counts both.
-    pub(in crate::stream) struct Worst(Arc<[AtomicUsize; 2]>);
-    impl Worst {
-        /// It, and how often it was woken and dropped.
-        pub(in crate::stream) fn counted() -> (Waker, impl Fn() -> [usize; 2]) {
-            let counts = Arc::new([0, 0].map(AtomicUsize::new));
-            let waker = Arc::new(Self(Arc::clone(&counts))).into();
-            let seen = move || counts.each_ref().map(|n| n.load(Ordering::Relaxed));
-            (waker, seen)
-        }
-    }
-    impl Wake for Worst {
-        fn wake(self: Arc<Self>) {
-            self.0[0].fetch_add(1, Ordering::Relaxed);
-            panic!("woken");
-        }
-    }
-    impl Drop for Worst {
-        fn drop(&mut self) {
-            self.0[1].fetch_add(1, Ordering::Relaxed);
-            panic!("dropped");
         }
     }
 
@@ -274,12 +249,12 @@ pub(super) mod tests {
     fn a_promise_is_kept_though_the_waker_panics_in_every_way() {
         let (kept, over) = promise(None);
         let mut wait = pin!(over.wait());
-        let (waker, seen) = Worst::counted();
+        let (waker, seen) = straumr_test_support::hostile::waker();
         let polled = wait.as_mut().poll(&mut Context::from_waker(&waker));
         assert!(polled.is_pending());
         drop(waker);
         kept.fulfil(|| 1);
-        assert_eq!(seen(), [1, 1]);
+        assert_eq!(seen.counts(), (1, 1));
         let polled = wait.poll(&mut Context::from_waker(Waker::noop()));
         assert!(matches!(polled, Poll::Ready(Ok(1))));
     }

@@ -204,8 +204,8 @@ impl Socket for Polled<'_> {
     }
 }
 
-struct Dialled(blocking::WebSocket<blocking::Stream>);
-impl Dialled {
+struct Dialled<'a>(blocking::WebSocket<blocking::Stream>, &'a mut Marks);
+impl Dialled<'_> {
     /// A call that was only ever put off gives control back, and goes on with `again`. That is no
     /// result, so nobody writes it down.
     fn resumed<T>(
@@ -223,11 +223,14 @@ impl Dialled {
                 _ => return result,
             }
             result = again(&mut self.0);
+            if how == Interruption::ResumeTeardown {
+                self.1.reached("shutdown resumed");
+            }
         }
         panic!("it is put off for ever")
     }
 }
-impl Socket for Dialled {
+impl Socket for Dialled<'_> {
     async fn receive(&mut self) -> Result<Option<Message>, Error> {
         let read = self.0.read();
         match self.resumed(Interruption::RetryRead, read, blocking::WebSocket::read) {
@@ -1200,7 +1203,7 @@ fn run(data: &[u8], marks: &mut Marks, dialled: bool) {
         let stream = socket.get_mut();
         stream.set_write_timeout(Some(ms(WRITE_TIMEOUT)));
         stream.set_read_timeout(plan.timeout.then_some(ms(READ_TIMEOUT)));
-        futures_lite::future::block_on(application(&log, Dialled(socket), plan, waits));
+        futures_lite::future::block_on(application(&log, Dialled(socket, marks), plan, waits));
     } else {
         let clock_of = Arc::<Virtual>::clone(&clock);
         let conn = plan.connection();
@@ -1439,7 +1442,13 @@ fn polled_seeds() -> Vec<Seed> {
 
 fn blocking_seeds() -> Vec<Seed> {
     let of = |(name, input, _, marks)| Seed::new(name, input, marks);
-    cases().into_iter().map(of).collect()
+    let mut seeds: Vec<_> = cases().into_iter().map(of).collect();
+    seeds.push(Seed::new(
+        "resume a deferred shutdown",
+        include_bytes!("../regressions/blocking_losses/a-shutdown-that-is-put-off-for-a-turn"),
+        &["shutdown resumed"],
+    ));
+    seeds
 }
 
 pub const TARGETS: &[Target] = &[

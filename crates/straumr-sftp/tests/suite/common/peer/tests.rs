@@ -150,7 +150,7 @@ fn what_nobody_reads_the_answer_to_is_looked_at() {
 /// It is waited for otherwise, for as long as a test has patience.
 #[test]
 fn a_test_that_fails_does_not_wait_for_its_server() {
-    let (release, held) = mpsc::channel::<()>();
+    let (release, held) = std::sync::mpsc::channel::<()>();
     let begun = std::time::Instant::now();
     let said = failure(|| {
         let _peer = Peer::start(move || {

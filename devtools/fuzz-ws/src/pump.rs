@@ -1104,11 +1104,23 @@ impl Case<'_> {
             }
             ErrorKind::IdleTimeout => {
                 let mut verdicts = self.verdicts(heard, &all);
-                let late = verdicts.find_map(|calls| self.stood_still(x, heard, calls));
-                if late == Some(true) {
-                    marks.reached("idle timeout told late");
+                let verdict = verdicts
+                    .find_map(|then| self.stood_still(x, heard, then).map(|late| (then, late)));
+                if let Some((then, late)) = verdict {
+                    if late {
+                        marks.reached("idle timeout told late");
+                    }
+                    // The connection kept reading for another stream before
+                    // the caller heard the timeout. Only bytes belonging to
+                    // this stream would have invalidated the earlier verdict.
+                    if self.plan.h2
+                        && self.plan.second
+                        && self.script.owner[self.read(then)..read].contains(&Some(x))
+                    {
+                        marks.reached("stream data after idle timeout");
+                    }
                 }
-                late.is_some()
+                verdict.is_some()
             }
             ErrorKind::OriginTls => ended(&[Last::Alert]),
             ErrorKind::Truncated => ended(&[Last::Eof, eof]),
@@ -1651,7 +1663,13 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked)> {
 
 fn seeds() -> Vec<Seed> {
     let of = |(name, input, marks)| Seed::new(name, input, marks);
-    cases().into_iter().map(of).collect()
+    let mut seeds: Vec<_> = cases().into_iter().map(of).collect();
+    seeds.push(Seed::new(
+        "stream data after idle timeout",
+        include_bytes!("../regressions/http_pump/more-of-a-stream-behind-its-idle-timeout"),
+        &["stream data after idle timeout"],
+    ));
+    seeds
 }
 
 pub const TARGETS: &[straumr_fuzz_engine::Target] = &[straumr_fuzz_engine::Target {

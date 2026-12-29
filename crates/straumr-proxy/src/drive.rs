@@ -103,6 +103,9 @@ impl<S> Plain<S> {
     /// The outer kind counts. TLS names a timeout that has ended it by another
     /// kind, with the timeout below.
     fn failed(error: io::Error, during: During) -> Error {
+        if straumr_time::is_deferred(&error) {
+            return Error::NotReady(error);
+        }
         match (error.kind(), during) {
             (io::ErrorKind::WouldBlock, _) | (io::ErrorKind::TimedOut, During::Read) => {
                 Error::NotReady(error)
@@ -137,9 +140,11 @@ impl<S: Read + Write> Line for Plain<&mut S> {
 ///
 /// Time limits are the stream's. If that for a read runs out, or a non-blocking
 /// stream is not ready, that is [`Error::NotReady`], and the next call goes on where
-/// this one stopped. A write or flush says so with `WouldBlock` alone, as a
+/// this one stopped. A write or flush signals a timeout with `WouldBlock` alone, as a
 /// [`TlsStream`](straumr_tls::TlsStream) does, and its `output_owed` tells whether it
-/// waits to write while it is read from. Every other error ends the handshake.
+/// waits to write while it is read from. If the stream defers any of these operations
+/// ([`straumr_time::is_deferred`]), `drive` also returns [`Error::NotReady`]. Resume
+/// on a later turn. Every other error except an interruption ends the handshake.
 ///
 /// A call that is interrupted is made again at once, so the stream has to keep the time
 /// across that. A `TcpStream` with timeouts does not: signals that come more often put
@@ -149,5 +154,78 @@ pub fn drive(io: &mut (impl Read + Write), handshake: &mut Handshake) -> Result<
     match poll_drive(handshake, &mut Plain(io)) {
         Poll::Ready(result) => result,
         Poll::Pending => unreachable!("blocking IO always returns Ready"),
+    }
+}
+
+#[test]
+fn a_deferred_operation_returns_control_and_keeps_its_step() {
+    struct Stream {
+        attempt: u8,
+        reply: &'static [u8],
+    }
+
+    impl Stream {
+        fn next_attempt(&mut self) -> u8 {
+            self.attempt += 1;
+            self.attempt
+        }
+    }
+
+    impl Write for Stream {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            match self.next_attempt() {
+                1 => Err(straumr_time::deferred()),
+                2 => Ok(bytes.len()),
+                _ => panic!("repeated a completed write"),
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            match self.next_attempt() {
+                3 => Err(straumr_time::deferred()),
+                4 => Ok(()),
+                _ => panic!("flush out of turn"),
+            }
+        }
+    }
+
+    impl Read for Stream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.next_attempt() {
+                5 => Err(straumr_time::deferred()),
+                6.. => self.reply.read(buf),
+                _ => panic!("read out of turn"),
+            }
+        }
+    }
+
+    let proxy = crate::Proxy::parse("http://p").unwrap();
+    let target = crate::Target::parse("https://o.x/").unwrap();
+    let mut handshake = Handshake::new(&proxy, &target).unwrap();
+    let mut stream = Stream {
+        attempt: 0,
+        reply: b"HTTP/1.1 200 OK\r\n\r\n",
+    };
+    for attempt in [1, 3, 5] {
+        assert!(matches!(
+            drive(&mut stream, &mut handshake),
+            Err(Error::NotReady(e)) if straumr_time::is_deferred(&e)
+        ));
+        assert_eq!(stream.attempt, attempt);
+    }
+    assert_eq!(drive(&mut stream, &mut handshake).unwrap(), Progress::Open);
+}
+
+#[test]
+fn other_errors_and_write_timeouts_still_end_the_handshake() {
+    for error in [
+        io::ErrorKind::Other.into(),
+        io::Error::other(straumr_time::deferred()),
+        io::ErrorKind::TimedOut.into(),
+    ] {
+        assert!(matches!(
+            Plain::<()>::failed(error, During::Write),
+            Error::Io(_)
+        ));
     }
 }

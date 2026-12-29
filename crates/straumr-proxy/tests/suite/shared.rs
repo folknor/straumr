@@ -165,6 +165,7 @@ fn the_trust_of_the_machine_is_for_its_script_too() {
                 drop(sent.and_then(|()| s.close()));
             }
         });
+        let server = server.address();
         let script = format!("https://localhost:{}/proxy.pac", server.port());
         let settings = format!("[Proxy Settings]\nProxyType=2\nProxy Config Script={script}\n");
         files::settings(&scratch, &settings);
@@ -213,7 +214,9 @@ fn the_trust_of_the_machine_or_none() {
         let path = |name: &str| scratch.path().join(name).to_str().unwrap().to_owned();
         let (config, own) = certified(&[b"http/1.1"]);
         let (plain, _) = http_origin();
+        let plain = plain.address();
         let (secure, _) = https_origin_as(config.clone());
+        let secure = secure.address();
         let (addr, tunnels) = proxy(Rules {
             tls: Some(config),
             ..Rules::default()

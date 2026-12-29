@@ -275,6 +275,38 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-proxy**: A forwarded request fails with `InvalidInput::DigestCredentials` at the first challenge if its username cannot be sent. Only the next request said so.
 - **straumr-sftp**: The Tokio driver looks for the end of the connection before each call but `close`, which the blocking one always knew. A change could be sent to a server that had hung up, and was `Error::Unconfirmed` then where it is `Error::Closed` now.
 - **straumr-sftp**: The text of a refused `symlink` names its target. `create_dir_all` has limits of its own, which are those it had: 1,024 missing directories, and 8 MiB for all their paths.
+- **straumr-http-core**: **Breaking change**: `Request::header` and `Request::generated_header` take a `HeaderInput`, which was a trait of straumr-http, so that an `http::HeaderValue`
+  keeps its mark as sensitive. A `TRACE` with such a value is refused, as over HTTP/2. For a type of your own that is `AsRef<[u8]>` implement `HeaderInput`. `HeaderInput::is_sensitive` is new.
+- **straumr-http**, **straumr-proxy**: **Breaking change**: A failure of this side on the way through a proxy is `ErrorKind::Local`: with the new `LocalKind::LoginProvider` if a login provider failed for a reason
+  of its own, and with `LocalKind::ProxyCapacity` for `Error::LoginCapacity`, `Error::LookupCapacity` and `Error::DigestCountExhausted`. They were `ErrorKind::Proxy`, as if the proxy were at fault. An NTLM proxy without
+  Unicode is `ErrorKind::Proxy` and no longer `ErrorKind::Invalid`.
+- **straumr-proxy**: **Breaking change**: A SOCKS 4 proxy is passed over for an IPv6 target, and the next route of the list is tried, a direct one included. That holds for an IPv6 address, and with `socks4` for
+  a name that has only such addresses. The request failed, although the proxy had not even been dialled.
+- **straumr-proxy**: **Breaking change**: `Proxy::with_header` refuses a SOCKS proxy with the new `UnsupportedFeature::SocksHeaders`. It took the field and never sent it, a `Proxy-Authorization` among them.
+- **straumr-proxy**: **Breaking change**: A malformed login in a proxy URL is the new `InvalidInput::ProxyLogin`. It was `ProxyHost`.
+- **straumr-proxy**: An asynchronous lookup joins a read of settings or a load of a script that is under way also if the process has no place for another. It failed with `Error::LookupCapacity`. A settings reader whose own
+  thread asks for the settings that it reads fails at once with that error, where it could wait for two minutes.
+- **straumr-proxy**: `drive` returns `Error::NotReady` if its stream puts off a read, write or flush (`straumr_time::is_deferred`), and can be called again. That ended the handshake.
+- **straumr-proxy**: `ProxyTlsSetup` and `OriginTlsSetup` become an `io::Error` of the kind `InvalidInput`, where it was `Other`. `on_failure` is not called for a forwarded request whose URL makes no `Target`. It was told of
+  the target of another request on that connection. `Error::InvalidSystemSettings` and `Error::KdeSettings` print words and no `Debug` text, and `SystemProblem` and `DesktopRoot` have a `Display`.
+- **straumr-proxy**, **straumr-diagnostics**: **Breaking change**: `Event::ProxySettingsRead` has a `state`, a `ProxySettingsState`, in place of `origin`, `detect`, `script` and `proxies`. Settings that cannot be made sense of are
+  `Unreadable` with a `ProxySourceProblem`, at `Warn`. They looked like settings without a proxy, although every proxied target is refused.
+- **straumr-proxy**: On Windows and macOS a script that cannot be reached is reported once for each read of the settings, and not at every lookup. A search on Windows that finds no script is `DiscoveryCause::Empty`, at `Debug`, as
+  on other systems.
+- **straumr-server**, **straumr-diagnostics**: **Breaking change**: `Event::ServerRequestTimeout` has a `connection`, a `ServerConnection` with the server, in place of `id` and `listener`. The numbers are those of the request
+  that the server got, also if a layer has replaced it.
+- **straumr-server**: **Breaking change**: `App::request_timeout` answers with a 500 and `InvalidSetting::RequestTimeoutWithoutTokio` where nothing can interrupt the work: in `App::call_blocking`, and in an app that another one calls on
+  `web::blocking::Server` or in `web::serve_connection`. The time was not kept there.
+- **straumr-server**: `web::Request::http2_scheme` gives the `:scheme` of an HTTP/2 request. The server compares it with nothing, since a proxy that ends or adds TLS forwards another one than that of the connection.
+- **straumr-server**: On `web::blocking::Server` an HTTP/2 connection that waits for room is no longer put off for 10 ms at a time because its handlers have woken it often. Only a socket that says it has room and takes nothing counts.
+- **straumr-sftp**, **straumr-proxy**, **straumr-diagnostics**: **Breaking change**: If all places for child processes or blocking workers are in use, that is `Error::WorkerCapacity` in straumr-sftp, with the `limit`, and
+  `WorkerFailure::Capacity` in straumr-proxy. It was a thread that could not be started. The event `ProcessCapacity` is new and tells of each process that was not started for this.
+- **straumr-sftp**: The Tokio driver resolves the settings of an `SshConfig` before the session has a number, as the blocking one does. A wrong setting has no `Error::session` and no event `SftpEnded` there any more.
+- **straumr-diagnostics**: A process that has to be ended is killed also if the system first interrupts and then fails to answer whether it still runs. It could stay for ever then, with its place. One is reported by
+  `ProcessOutlivesKill` only if it was seen to run.
+- **straumr-base**: The marks U+061C, U+200E and U+200F, which turn the direction of text, are escaped in the lines of `Event::line` and `OperatorError`, as straumr-sftp did already.
+- **straumr-tls**, **straumr-http**, **straumr-server**, **straumr-sftp**, **straumr-time**: `Debug` and `OperatorError` show the reasons of more errors inside others, such as the name that a configuration refuses, why a CRL could not be
+  refreshed, and at which step the setup of a socket failed. That last one no longer shows the text of an error of somebody else.
 
 ## 0.0.2 - 2026-12-28
 

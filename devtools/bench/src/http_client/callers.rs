@@ -18,7 +18,6 @@ use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
 use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use straumr_http::Config;
 
@@ -32,7 +31,7 @@ const UNDECIDED: std::ops::RangeInclusive<u64> = 800..=1200;
 /// What a caller found.
 #[derive(Default)]
 struct Found {
-    latencies: Latencies,
+    requests: usize,
     /// Polls of the futures that send, on Tokio.
     polls: u64,
 }
@@ -58,18 +57,20 @@ impl Caller {
         Ok(())
     }
 
-    /// Sends until `left` runs out.
-    async fn work(self, left: Arc<AtomicU64>, gate: Arc<Gate>) -> Result<Found, Failure> {
+    /// Sends until every sample is claimed.
+    async fn work(
+        self,
+        latencies: Arc<Latencies>,
+        gate: Arc<Gate>,
+        mut buf: Vec<u8>,
+    ) -> Result<Found, Failure> {
         let mut found = Found::default();
-        let mut buf = vec![0; 16 * 1024];
         gate.pass().await;
-        while left
-            .try_update(Relaxed, Relaxed, |n| n.checked_sub(1))
-            .is_ok()
-        {
+        while let Some(index) = latencies.claim() {
             let begun = Instant::now();
             self.exchange(&mut buf, &mut found.polls).await?;
-            found.latencies.add(begun.elapsed());
+            latencies.record(index, begun.elapsed());
+            found.requests += 1;
         }
         Ok(found)
     }
@@ -130,19 +131,19 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         url: bench.url.clone(),
         content: Content::pattern(size),
     };
-    let warm = Arc::new(AtomicU64::new(if stalled {
-        WARMUP
-    } else {
-        callers as u64
-    }));
+    let warm = Latencies::new(if stalled { WARMUP } else { callers as u64 });
     let crew_size = if stalled { 1 } else { callers };
     let gate = Gate::new(driver, crew_size);
     let warming = bench.engine.crew(crew_size, |_| {
-        caller.clone().work(Arc::clone(&warm), Arc::clone(&gate))
+        caller
+            .clone()
+            .work(Arc::clone(&warm), Arc::clone(&gate), vec![0; 16 * 1024])
     })?;
     for found in bench.engine.join(warming)? {
         found?;
     }
+
+    drop(warm);
 
     // Every place is taken, and somebody has to dial.
     let mut held = Vec::new();
@@ -167,10 +168,14 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         }
     }
 
-    let left = Arc::new(AtomicU64::new(requests));
+    let latencies = Latencies::new(requests);
     let gate = Gate::new(driver, callers + 1);
     let crew = bench.engine.crew(callers, |_| {
-        caller.clone().work(Arc::clone(&left), Arc::clone(&gate))
+        caller.clone().work(
+            Arc::clone(&latencies),
+            Arc::clone(&gate),
+            vec![0; 16 * 1024],
+        )
     })?;
     let before = bench.edge(0)?;
 
@@ -190,14 +195,12 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     }
     drop((caller, agent));
 
-    let mut latencies = Latencies::default();
     let (mut polls, mut least, mut most) = (0, usize::MAX, 0);
     for found in found {
         let found = found?;
         polls += found.polls;
-        least = least.min(found.latencies.len());
-        most = most.max(found.latencies.len());
-        latencies.append(found.latencies);
+        least = least.min(found.requests);
+        most = most.max(found.requests);
     }
     bench.put(report);
     report.put("callers", callers);
@@ -216,7 +219,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         report.put("polls_per_send", per(polls, requests));
     }
     report.put("dials_held", parked);
-    latencies.put(report, "");
+    latencies.put(report, "")?;
     let span = bench.span(before, after, report)?;
     span.put(
         report,
@@ -272,10 +275,11 @@ pub fn burst(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
         content: Content::pattern(2),
     };
     let gate = Gate::new(driver, callers + 1);
-    let crew = bench.engine.crew(callers, |_| {
+    let latencies = Latencies::new(bursts * callers as u64);
+    let crew = bench.engine.crew(callers, |i| {
         let (caller, gate) = (caller.clone(), Arc::clone(&gate));
+        let latencies = Arc::clone(&latencies);
         async move {
-            let mut latencies = Latencies::default();
             let mut result = Ok(());
             let mut buf = [0; 64];
             // The first round is setup's. After a failure the others are not
@@ -287,11 +291,11 @@ pub fn burst(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
                     result = caller.exchange(&mut buf, &mut 0).await;
                 }
                 if round > 0 {
-                    latencies.add(begun.elapsed());
+                    latencies.record(i as u64 * bursts + (round - 1), begun.elapsed());
                 }
                 gate.pass().await;
             }
-            result.map(|()| latencies)
+            result
         }
     })?;
     bench.engine.run(gate.pass());
@@ -299,7 +303,7 @@ pub fn burst(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     let first = bench.dials.tally().dials;
     let before = bench.edge(0)?;
 
-    let mut rounds = Latencies::default();
+    let rounds = Latencies::new(bursts);
     phases.open_window();
     bench.engine.run(async {
         for round in 0..bursts {
@@ -309,7 +313,7 @@ pub fn burst(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
             let begun = Instant::now();
             gate.pass().await;
             gate.pass().await;
-            rounds.add(begun.elapsed());
+            rounds.record(round, begun.elapsed());
         }
     });
     let window = phases.close_window();
@@ -317,9 +321,8 @@ pub fn burst(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     let found = bench.engine.join(crew)?;
     let after = bench.edge(0)?;
     drop(caller);
-    let mut latencies = Latencies::default();
     for found in found {
-        latencies.append(found?);
+        found?;
     }
     bench.put(report);
     report.put("callers", callers);
@@ -349,8 +352,8 @@ pub fn burst(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
         "busy_share",
         format!("{:.3}", rounds.total().as_secs_f64() / window.as_secs_f64()),
     );
-    rounds.put(report, "burst_");
-    latencies.put(report, "");
+    rounds.put(report, "burst_")?;
+    latencies.put(report, "")?;
     let span = bench.span(before, after, report)?;
     span.put(report, &["accepted", "closed", "requests"]);
     bench.finish()?;

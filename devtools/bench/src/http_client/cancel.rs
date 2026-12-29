@@ -24,7 +24,6 @@ use super::{Agent, Bench, Driver, Files, Gate, WARMUP, Wire, count, get};
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
 use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 use straumr_http::{Error, ErrorKind, Method, Request};
 use straumr_http_core::h2::ErrorCode;
@@ -62,7 +61,6 @@ struct Caller {
 
 #[derive(Default)]
 struct Found {
-    latencies: Latencies,
     ended: u64,
     completed: u64,
     /// Exchanges that ended in another way than they were meant to.
@@ -136,18 +134,16 @@ impl Caller {
 
     async fn work(
         mut self,
-        left: Arc<AtomicU64>,
+        latencies: Arc<Latencies>,
         gate: Arc<Gate>,
-        first: u64,
+        start: Arc<Gate>,
+        mut buf: Vec<u8>,
     ) -> Result<Found, Failure> {
         let mut found = Found::default();
-        let mut buf = vec![0; 16 * 1024];
-        let mut round = first;
+        let mut round = 0;
+        start.pass().await;
         gate.pass().await;
-        while left
-            .try_update(Relaxed, Relaxed, |n| n.checked_sub(1))
-            .is_ok()
-        {
+        while let Some(index) = latencies.claim() {
             round += 1;
             let begun = Instant::now();
             if self.end(&mut buf, round).await? {
@@ -155,7 +151,7 @@ impl Caller {
             } else {
                 found.lost += 1;
             }
-            found.latencies.add(begun.elapsed());
+            latencies.record(index, begun.elapsed());
             for _ in 0..self.complete {
                 match self.complete(&mut buf).await {
                     Ok(()) => found.completed += 1,
@@ -210,7 +206,10 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         return Err(args.reject("--late goes with --end head or early"));
     }
     // The credit of a stream has to cover its body and what comes late.
-    if size == 0 || size + late * u64::from(LATE_BYTES) > 65_535 {
+    let most = late
+        .checked_mul(LATE_BYTES.into())
+        .and_then(|late| late.checked_add(size));
+    if size == 0 || most.is_none_or(|most| most > 65_535) {
         return Err(args.reject("--size and 1 KiB for each of --late have to fit in 65535 bytes"));
     }
     if end == End::Early && complete > 0 {
@@ -246,18 +245,18 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         }
         Ok::<(), Failure>(())
     })?;
-    let left = Arc::new(AtomicU64::new(requests));
+    let latencies = Latencies::new(requests);
     // The opening of the window is one of its passes. In rounds the callers
     // alone meet again.
     let start = Gate::new(driver, callers + 1);
     let rounds = Gate::new(driver, callers);
     let crew = bench.engine.crew(callers, |_| {
-        let (caller, left) = (caller.clone(), Arc::clone(&left));
-        let (start, rounds) = (Arc::clone(&start), Arc::clone(&rounds));
-        async move {
-            start.pass().await;
-            caller.work(left, rounds, 0).await
-        }
+        caller.clone().work(
+            Arc::clone(&latencies),
+            Arc::clone(&rounds),
+            Arc::clone(&start),
+            vec![0; 16 * 1024],
+        )
     })?;
     let before = bench.edge(0)?;
 
@@ -266,14 +265,12 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let found = bench.engine.join(crew)?;
     let window = phases.close_window();
 
-    let mut latencies = Latencies::default();
     let (mut ended, mut completed, mut lost) = (0, 0, 0);
     for found in found {
         let found = found?;
         ended += found.ended;
         completed += found.completed;
         lost += found.lost;
-        latencies.append(found.latencies);
     }
     // With a connection lost its resets are too, and cannot be waited for.
     let whole = wire.h2 && lost == 0 && bench.dials.tally().dials == before.tally.dials;
@@ -301,7 +298,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.put("exchanges_lost", lost);
     let each = window.as_secs_f64() * 1e6 / requests as f64;
     report.put("us_per_request", format!("{each:.3}"));
-    latencies.put(report, "");
+    latencies.put(report, "")?;
     let span = bench.span(before, after, report)?;
     span.put(
         report,

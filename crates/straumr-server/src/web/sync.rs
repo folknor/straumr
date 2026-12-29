@@ -848,7 +848,10 @@ impl App {
     /// layers that are synchronous run on it too and need no worker, as with
     /// [`SyncNext::run`]. [`Request::build`] makes a request for it, and
     /// [`Reply::write_to`] gets the body of the reply on the same terms.
-    pub fn call_blocking(&self, req: Request) -> Reply {
+    /// A request timeout layer cannot interrupt inline work. It returns
+    /// a 500 with [`crate::InvalidSetting::RequestTimeoutWithoutTokio`].
+    pub fn call_blocking(&self, mut req: Request) -> Reply {
+        req.restrict_to_blocking();
         scoped(|leave| block_on(self.serve(req, leave)))
     }
 }

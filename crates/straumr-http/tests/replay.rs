@@ -48,7 +48,7 @@ impl Origin {
                 .collect();
             drop(listener);
             for peer in peers {
-                peer.join().unwrap();
+                straumr_test_support::joined("the peer", patience(), peer);
             }
         });
         Self {
@@ -71,7 +71,7 @@ impl Origin {
     /// Every script ran to its end, and there was a connection for each.
     fn done(self, client: BlockingClient, dials: usize) {
         drop(client);
-        self.peers.join().unwrap();
+        straumr_test_support::joined("the peers", patience(), self.peers);
         assert_eq!(self.dials.load(SeqCst), dials);
     }
 }
@@ -547,7 +547,7 @@ fn a_probed_empty_reader_is_not_retried_on_a_stale_connection() {
         .unwrap()
         .body(Body::stream(futures_lite::io::empty(), Some(0)));
     let error = client.send(request).err().unwrap();
-    peer.join().unwrap();
+    straumr_test_support::joined("the peer", patience(), peer);
     assert!(matches!(
         error.kind(),
         ErrorKind::Truncated | ErrorKind::Transport

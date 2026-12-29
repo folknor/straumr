@@ -1,7 +1,6 @@
 use super::*;
 use crate::ct::ConstantTimeLess;
 use crate::ec::curves::P384_ENGINE as F;
-use straumr_test_support::random::splitmix64;
 
 const MAX: Fe = Fe::from_limbs([u64::MAX; 6]);
 
@@ -40,11 +39,9 @@ fn matches_general_ladder() {
     for byte in [0x55, 0xaa, 0x80, 0x01] {
         check(Fe::from_le_bytes(&[byte; 48]));
     }
-    let mut seed = 0x384;
+    let mut seed = straumr_test_support::random::Stream::seeded(0x384);
     for _ in 0..64 {
-        check(Fe::from_limbs(core::array::from_fn(|_| {
-            splitmix64(&mut seed)
-        })));
+        check(Fe::from_limbs(core::array::from_fn(|_| seed.word())));
     }
 }
 
@@ -84,12 +81,12 @@ fn all_scalar_bits() {
 
 #[test]
 fn complete_mixed_addition() {
-    let mut seed = 384;
+    let mut seed = straumr_test_support::random::Stream::seeded(384);
     for row in &ROWS {
         let q = &row[0];
         let affine = q.projective();
         for p in [F.identity(), affine, F.negate(&affine), row[1].projective()] {
-            let l = F.to_mont(&Fe::from_u64(splitmix64(&mut seed)));
+            let l = F.to_mont(&Fe::from_u64(seed.word()));
             let p = Point {
                 x: F.mul(&p.x, &l),
                 y: F.mul(&p.y, &l),

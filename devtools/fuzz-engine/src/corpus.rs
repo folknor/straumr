@@ -51,8 +51,10 @@ pub(crate) fn guard(root: &Path) -> io::Result<fs::File> {
     let dir = root.join("corpus");
     fs::create_dir_all(&dir)?;
     let file = fs::OpenOptions::new()
-        .append(true)
+        // Windows needs write access for locking an append-only handle.
+        .write(true)
         .create(true)
+        .truncate(false)
         .open(dir.join(".lock"))?;
     file.lock()?;
     Ok(file)
@@ -152,7 +154,7 @@ pub(crate) struct Minimised {
 /// Prunes the corpus of `target`. All files are run before the first is removed.
 pub(crate) fn minimise(watch: &mut Watch, root: &Path, target: &Target) -> io::Result<Minimised> {
     let mut counters = Counters::new()?;
-    let stated = check_seeds(watch, target, &(target.seeds)())?;
+    let stated = check_seeds(watch, target, &target.checked_seeds()?)?;
     let files = inputs(&root.join("corpus").join(target.name))?;
     let mut features = Vec::new();
     let mut remaining = BYTE_LIMIT;

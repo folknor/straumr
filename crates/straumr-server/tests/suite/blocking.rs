@@ -119,7 +119,7 @@ fn test_expect_keep_alive_and_curl() {
         assert_eq!(&output.stdout, b"curl-body");
     }
     stop.shutdown();
-    join.join().unwrap();
+    straumr_test_support::joined("server", patience(), join);
 }
 
 /// A client that has sent some of its request at once, and says one more byte at a time. Each
@@ -236,7 +236,7 @@ fn test_early_refusal_reaches_a_client_uploading_a_large_body() {
     stream.read_to_end(&mut response).unwrap();
     assert!(response.starts_with(b"HTTP/1.1 403 "));
     assert!(response.ends_with(b"\r\n\r\ndenied"));
-    sender.join().unwrap();
+    straumr_test_support::joined("sender", patience(), sender);
 
     // A client may finish its entire upload before it looks for a refusal.
     let mut late = connect(addr);
@@ -256,7 +256,7 @@ fn test_early_refusal_reaches_a_client_uploading_a_large_body() {
     assert!(response.starts_with(b"HTTP/1.1 403 "));
     assert!(response.ends_with(b"\r\n\r\ndenied"));
     stop.shutdown();
-    join.join().unwrap();
+    straumr_test_support::joined("server", patience(), join);
 }
 
 #[test]
@@ -300,7 +300,7 @@ fn test_connection_cap_and_shutdown_drain_deadline_under_load() {
     }
     let start = Instant::now();
     stop.shutdown();
-    join.join().unwrap();
+    straumr_test_support::joined("server", patience(), join);
     assert!(start.elapsed() >= config.admission.drain_timeout);
     assert!(start.elapsed() < support::PROMPT);
     assert_eq!(active.read(&mut [0]).unwrap(), 0);
@@ -388,7 +388,7 @@ fn test_shutdown_drains_an_admitted_request() {
     let mut body = Vec::new();
     stream.read_to_end(&mut body).unwrap();
     assert_eq!(body, b"one");
-    join.join().unwrap();
+    straumr_test_support::joined("server", patience(), join);
 }
 
 #[test]
@@ -414,7 +414,7 @@ fn test_unaccepted_expectation_and_oversize_never_send_continue() {
         assert!(read_head(&mut stream).starts_with(&format!("HTTP/1.1 {status} ")));
     }
     stop.shutdown();
-    join.join().unwrap();
+    straumr_test_support::joined("server", patience(), join);
 }
 
 /// Whichever way a setting comes in, the reason is found in the same way.
@@ -503,7 +503,7 @@ fn test_tcp_backpressure_ends_the_response_write() {
         ListenerEvent::Failure {phase: straumr_server::Phase::Response,error,..} if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
     ));
     stop.shutdown();
-    join.join().unwrap();
+    straumr_test_support::joined("server", patience(), join);
 }
 
 #[test]
@@ -598,7 +598,7 @@ fn large_declared_length_and_unknown_expectation_can_reach_application_policy() 
         assert!(reply.ends_with("\r\n\r\nevidence"));
     }
     stop.shutdown();
-    join.join().unwrap();
+    straumr_test_support::joined("server", patience(), join);
 }
 
 #[test]
@@ -636,7 +636,10 @@ fn shutdown_during_active_response_never_dispatches_pipeline_or_waits_for_idle()
         c.read_to_end(&mut tail).unwrap();
         assert!(tail.is_empty());
         drop(c);
-        assert_eq!(join.join().unwrap().survivors, 0);
+        assert_eq!(
+            straumr_test_support::joined("server", patience(), join).survivors,
+            0
+        );
         assert_eq!(rx.iter().count(), 1);
         assert_eq!(stop.stats().connections().open, 0);
     }
@@ -697,7 +700,7 @@ fn idle_partial_and_keep_alive_readers_wake_without_dispatch() {
             assert_eq!(support::until_over(&mut c), b"");
         }
         assert_eq!(stop.wait(patience()), 0);
-        let left = join.join().unwrap();
+        let left = straumr_test_support::joined("server", patience(), join);
         assert!(left.survivors == 0 || abort || drain.is_zero());
         assert_eq!(rx.iter().count(), 1);
         // The server closed them itself, which is no failure of theirs.
@@ -736,7 +739,7 @@ fn aborted_body_drops_completion_and_stuck_handler_is_counted() {
             .unwrap();
         assert!(!rx.recv_timeout(patience()).unwrap());
         stop.abort();
-        let survivors = join.join().unwrap();
+        let survivors = straumr_test_support::joined("server", patience(), join);
         if stuck {
             assert_eq!(survivors.survivors, 1);
             assert_eq!(stop.wait(Duration::ZERO), 1);
@@ -800,7 +803,7 @@ fn panic_and_invalid_output_are_observable_and_release_capacity() {
         assert_eq!(stop.wait(patience()), 0);
     }
     stop.shutdown();
-    join.join().unwrap();
+    straumr_test_support::joined("server", patience(), join);
     // Two failures, and that the server stops and has drained.
     assert_eq!(stop.stats().dropped_events(), 4);
     assert!(
@@ -851,7 +854,7 @@ fn early_close_signals_cap_after_half_close_and_bounds_slow_uploads() {
     ));
     assert_eq!(stop.wait(patience()), 0);
     stop.shutdown();
-    join.join().unwrap();
+    straumr_test_support::joined("server", patience(), join);
 }
 
 #[test]
@@ -892,7 +895,7 @@ fn force_ends_an_in_progress_write() {
     c.read_exact(&mut [0; 4096]).unwrap();
     stop.abort();
     assert_eq!(stop.wait(patience()), 0);
-    join.join().unwrap();
+    straumr_test_support::joined("server", patience(), join);
     let mut failures = support::without_the_end(rx);
     assert!(
         matches!(failures.remove(0), ListenerEvent::Failure{phase:straumr_server::Phase::Response,cause:straumr_server::FailureCause::Cancelled(straumr_server::Cancelled::Forced),error,..} if error.kind()==io::ErrorKind::ConnectionAborted)
@@ -957,7 +960,7 @@ fn late_reader_after_upload_over_discard_limit() {
         }
     }
     stop.shutdown();
-    join.join().unwrap();
+    straumr_test_support::joined("server", patience(), join);
 }
 
 #[test]
@@ -998,7 +1001,7 @@ fn listener_classifies_head_failures_even_with_empty_responses() {
         }
     }
     stop.shutdown();
-    join.join().unwrap();
+    straumr_test_support::joined("server", patience(), join);
 }
 
 /// The system waits for the peer, and no clock can end that. So the driver looks at it.
@@ -1041,7 +1044,7 @@ fn a_write_ends_by_a_clock_that_is_moved_by_hand() {
             thread::sleep(Duration::from_millis(20));
             clock.advance(HOUR);
         }
-        let error = serving.join().unwrap().unwrap_err();
+        let error = straumr_test_support::joined("server", patience(), serving).unwrap_err();
         assert_eq!(error.phase, straumr_server::Phase::Response);
         assert_eq!(error.cause, straumr_server::FailureCause::Timeout);
         drop(peer);

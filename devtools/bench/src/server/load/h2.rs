@@ -10,7 +10,8 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::task::Poll;
 use std::time::Instant;
 use straumr_http_core::H2_PREFACE;
-use straumr_http_core::h2::hpack::{Decoder, HeaderList};
+use straumr_http_core::h2::frame::INITIAL_HEADER_TABLE_SIZE;
+use straumr_http_core::h2::hpack::{Decoder, FIELD_OVERHEAD, HeaderList};
 use tokio::io::{AsyncWriteExt as _, ReadBuf};
 
 /// What a connection has for the replies: of one stream, and of all together. As
@@ -157,25 +158,34 @@ impl H2 {
     /// The field block of a request. The first puts what never changes into the
     /// server's table, and all others refer to that, as those of a client do that
     /// asks for one thing again and again.
-    fn request_block(&mut self, what: &Prepared) -> Vec<u8> {
+    fn request_block(&mut self, what: &Prepared) -> Result<Vec<u8>, Failure> {
         if let Some(block) = &self.block {
-            return block.clone();
+            return Ok(block.clone());
         }
         let get = what.body.is_empty();
         let length = what.body.len().to_string();
         // Names by their places in the static table.
-        let mut literal: Vec<(u8, &str)> = vec![(1, "localhost"), (19, "*/*")];
+        let mut literal = vec![(1u8, ":authority", "localhost"), (19, "accept", "*/*")];
         if what.shape.path != "/" {
-            literal.push((4, &what.shape.path));
+            literal.push((4, ":path", &what.shape.path));
         }
         if !get && what.shape.sized {
-            literal.push((28, &length));
+            literal.push((28, "content-length", &length));
         }
         if let Some(form) = &what.form {
-            literal.push((31, form));
+            literal.push((31, "content-type", form));
+        }
+        // This generator indexes the entire first request for reuse. If
+        // even one of these entries is evicted, the next block is invalid.
+        let table: usize = literal
+            .iter()
+            .map(|(_, name, value)| FIELD_OVERHEAD + name.len() + value.len())
+            .sum();
+        if table as u64 > u64::from(INITIAL_HEADER_TABLE_SIZE) {
+            return Err(format!("request needs {table} bytes of HPACK table space"));
         }
         // Pseudo-fields come first.
-        literal.sort_by_key(|(name, _)| (*name > 14, *name));
+        literal.sort_by_key(|(index, ..)| (*index > 14, *index));
         let method = if get { 0x82 } else { 0x83 };
         let scheme = if what.tls { 0x87 } else { 0x86 };
         let mut first = vec![method, scheme];
@@ -184,16 +194,13 @@ impl H2 {
         }
         let mut later = first.clone();
         // The newest entry of the table is the 62nd.
-        let mut place = 0xbe + u8::try_from(literal.len()).unwrap_or(0);
-        for (name, value) in literal {
-            first.push(0x40 | name);
-            first.push(u8::try_from(value.len()).unwrap_or(0x7f));
-            first.extend_from_slice(value.as_bytes());
-            place -= 1;
-            later.push(place);
+        for (place, (index, _, value)) in (62..62 + literal.len()).rev().zip(literal) {
+            crate::hpack::integer(&mut first, 0x40, 6, usize::from(index));
+            crate::hpack::string(&mut first, value.as_bytes(), false);
+            crate::hpack::integer(&mut later, 0x80, 7, place);
         }
         self.block = Some(later);
-        first
+        Ok(first)
     }
 
     fn open(&mut self, run: &mut Run<'_>, depth: usize) -> Result<(), Failure> {
@@ -203,7 +210,7 @@ impl H2 {
             }
             let id = self.next;
             self.next = id.checked_add(2).ok_or("out of streams")?;
-            let block = self.request_block(run.what);
+            let block = self.request_block(run.what)?;
             let ends = if run.what.body.is_empty() {
                 END_STREAM
             } else {
@@ -434,6 +441,11 @@ impl H2 {
         for [a, b, value @ ..] in settings {
             let value = u32::from_be_bytes(*value);
             match u16::from_be_bytes([*a, *b]) {
+                1 if value < INITIAL_HEADER_TABLE_SIZE => {
+                    return Err(format!(
+                        "prepared requests need the initial HPACK table, got {value}"
+                    ));
+                }
                 3 => self.max_streams = super::size(value.into())?,
                 4 => {
                     let grown = i64::from(value) - self.first_credit;
@@ -631,4 +643,30 @@ fn unpadded(flags: u8, payload: &[u8]) -> Result<&[u8], Failure> {
         .checked_sub(usize::from(*padding))
         .and_then(|n| rest.get(..n))
         .ok_or_else(|| "more padding than frame".to_owned())
+}
+
+#[test]
+fn prepared_paths_decode_on_first_and_repeated_requests() {
+    use super::Shape;
+    for len in [126, 127, 128, 255, 256] {
+        let mut shape = Shape::get(0);
+        shape.path = format!("/{}", "p".repeat(len - 1));
+        let what = Prepared::new(shape, false);
+        let mut h2 = H2::new(Box::new(tokio::io::duplex(64).0));
+        for _ in 0..2 {
+            let block = h2.request_block(&what).unwrap();
+            h2.decoder.decode(&block, &mut h2.fields).unwrap();
+            assert_eq!(h2.fields.get(":path"), Some(what.shape.path.as_bytes()));
+            assert_eq!(h2.fields.get(":authority"), Some(&b"localhost"[..]));
+        }
+    }
+}
+
+#[test]
+fn prepared_request_cannot_evict_its_own_entries() {
+    let mut shape = super::Shape::get(0);
+    shape.path = "/".repeat(usize::try_from(INITIAL_HEADER_TABLE_SIZE).unwrap());
+    let mut h2 = H2::new(Box::new(tokio::io::duplex(64).0));
+    assert!(h2.request_block(&Prepared::new(shape, false)).is_err());
+    assert!(h2.block.is_none());
 }

@@ -7,12 +7,11 @@
 //! that gives up the connection in the middle of a request brings pipes of its own.
 
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
-use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
 use straumr_sftp::proto::{MAX_PACKET, kinds as kind};
 use straumr_sftp::{Result, SessionOptions, Sftp};
-use straumr_test_support::patience;
+use straumr_test_support::{joined, patience};
 
 #[cfg(feature = "tokio")]
 use super::quick;
@@ -140,23 +139,11 @@ pub fn send(to: &mut impl Write, bytes: &[u8]) -> io::Result<bool> {
 /// The server, or some other end of a connection, on a thread of its own. Dropping this waits
 /// for its end, and passes its panic on. So what it waits for has to be gone or done before.
 /// While the test fails already nothing is waited for, and the thread can go on.
-pub struct Peer {
-    /// Nothing is sent, but it is closed as the thread ends.
-    running: mpsc::Receiver<()>,
-    thread: Option<JoinHandle<()>>,
-}
+pub struct Peer(Option<JoinHandle<()>>);
 
 impl Peer {
     pub fn start(server: impl FnOnce() -> io::Result<()> + Send + 'static) -> Self {
-        let (ends, running) = mpsc::channel();
-        let thread = thread::spawn(move || {
-            let _ends = ends;
-            finish(server());
-        });
-        Self {
-            running,
-            thread: Some(thread),
-        }
+        Self(Some(thread::spawn(move || finish(server()))))
     }
 }
 
@@ -169,17 +156,10 @@ fn finish(result: io::Result<()>) {
 
 impl Drop for Peer {
     fn drop(&mut self) {
-        if thread::panicking() {
-            return;
-        }
-        let end = self.running.recv_timeout(patience());
-        assert_ne!(
-            end,
-            Err(mpsc::RecvTimeoutError::Timeout),
-            "the server of this test does not end"
-        );
-        if let Some(Err(panic)) = self.thread.take().map(JoinHandle::join) {
-            std::panic::resume_unwind(panic);
+        if !thread::panicking()
+            && let Some(thread) = self.0.take()
+        {
+            joined("the server of this test", patience(), thread);
         }
     }
 }
@@ -298,60 +278,40 @@ fn answers(
 /// The same on Tokio, where the servers of a test are tasks of its runtime.
 #[cfg(feature = "tokio")]
 mod on_tokio {
-    use std::cell::RefCell;
-
     use straumr_sftp::tokio::Sftp;
-    use straumr_test_support::{paused, woken_within};
+    use straumr_test_support::{Supervised, paused, supervised};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
-    use tokio::task::JoinHandle;
 
     use super::{
-        Seen, SessionOptions, body_length, check_opening, finish, io, patience, quick, unless_gone,
-        version,
+        Seen, SessionOptions, body_length, check_opening, finish, io, quick, unless_gone, version,
     };
 
     /// The servers of one test. Only [`with_peers`] and [`with_peers_paused`] make this, and they
     /// wait for the end of every one once the test is done and its clients are gone.
-    pub struct Peers(RefCell<Vec<JoinHandle<()>>>);
+    pub struct Peers(Supervised);
 
     impl Peers {
         pub fn start(&self, server: impl Future<Output = io::Result<()>> + Send + 'static) {
-            let task = tokio::spawn(async { finish(server.await) });
-            self.0.borrow_mut().push(task);
+            self.0.start(async { finish(server.await) });
         }
-
-        async fn settle(self) {
-            for task in self.0.into_inner() {
-                if let Err(error) = task.await {
-                    std::panic::resume_unwind(error.into_panic());
-                }
-            }
-        }
-    }
-
-    async fn supervised<T>(test: impl AsyncFnOnce(&Peers) -> T) -> T {
-        let peers = Peers(RefCell::default());
-        let result = test(&peers).await;
-        peers.settle().await;
-        result
     }
 
     /// Runs a test on a runtime of its own. A server that does not end is a hang as well: if it
     /// waits for something, the test has to give it that.
     pub fn with_peers<T>(test: impl AsyncFnOnce(&Peers) -> T) -> T {
+        let test = async |peers| test(&Peers(peers)).await;
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
-            .block_on(async { woken_within(patience(), supervised(test)).await })
-            .expect("the test or a server of it hangs")
+            .block_on(straumr_test_support::with_peers(test))
     }
 
     /// The same where the time of the runtime stands still.
     pub fn with_peers_paused<T: Send + 'static>(
         test: impl AsyncFnOnce(&Peers) -> T + Send + 'static,
     ) -> T {
-        paused::run(|| supervised(test))
+        paused::run(|| supervised(async |peers| test(&Peers(peers)).await))
     }
 
     /// As [`read_request`](super::read_request).

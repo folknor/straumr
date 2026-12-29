@@ -3,7 +3,7 @@
 //! a block means the same on any stream and as often as it is sent.
 
 use super::peer::Script;
-use straumr_http_core::h2::hpack::huffman;
+use crate::hpack::{integer, string};
 
 /// How many different heads there are with [`Fields`]. Even one field in each
 /// outgrows the client's dynamic table before the first comes again.
@@ -45,33 +45,6 @@ pub fn value(head: u64, field: usize, len: usize) -> String {
     }
     text.truncate(len);
     text
-}
-
-/// An integer of HPACK behind `bits` bits that are taken (RFC 7541 section 5.1).
-fn integer(out: &mut Vec<u8>, taken: u8, bits: u32, n: usize) {
-    let most = (1usize << bits) - 1;
-    let byte = |n: usize| u8::try_from(n).unwrap_or(u8::MAX);
-    if n < most {
-        out.push(taken | byte(n));
-        return;
-    }
-    out.push(taken | byte(most));
-    let mut rest = n - most;
-    while rest >= 128 {
-        out.push(byte(rest % 128) | 0x80);
-        rest /= 128;
-    }
-    out.push(byte(rest));
-}
-
-fn string(out: &mut Vec<u8>, text: &str, coded: bool) {
-    if coded {
-        integer(out, 0x80, 7, huffman::encoded_len(text.as_bytes()));
-        huffman::encode(text.as_bytes(), out);
-    } else {
-        integer(out, 0, 7, text.len());
-        out.extend_from_slice(text.as_bytes());
-    }
 }
 
 impl Heads {
@@ -118,17 +91,21 @@ fn h2(script: &Script, head: u64) -> Vec<u8> {
     let mut out = vec![0x88];
     if !script.unsized_body {
         integer(&mut out, 0, 4, 28);
-        string(&mut out, &script.content.len().to_string(), false);
+        string(&mut out, script.content.len().to_string().as_bytes(), false);
     }
     if let Some(coding) = &script.coding {
         integer(&mut out, 0, 4, 26);
-        string(&mut out, coding, false);
+        string(&mut out, coding.as_bytes(), false);
     }
     if let Some(fields) = script.fields {
         for field in 0..fields.count {
             out.push(if fields.index { 0x40 } else { 0 });
-            string(&mut out, &name(field), fields.huffman);
-            string(&mut out, &value(head, field, fields.value), fields.huffman);
+            string(&mut out, name(field).as_bytes(), fields.huffman);
+            string(
+                &mut out,
+                value(head, field, fields.value).as_bytes(),
+                fields.huffman,
+            );
         }
     }
     out

@@ -9,7 +9,7 @@ ALIASES = {"sftp-files": "sftp-transfer"}
 FEATURES = {"proxy-pac": ["pac"], "proxy-http": ["pac"],
             "signature": ["observer"], "server-connect": ["observer"]}
 PEERS = {
-    "http": {"http-peer"}, "http_client": {"http-client-peer"},
+    "http_client": {"http-client-peer"},
     "proxy": {"proxy-peer"}, "server/idle": {"server-idle-peer"},
     "server/load": {"server-client"}, "sftp": {"stderr-holder"},
     "tls_stream": {"tls-idle-peer"},

@@ -206,7 +206,8 @@ says more about that.
 
 Failover tries the next route only when a proxy never sends a byte (unreachable,
 dial failure, or silent before answering). Refusals, malformed replies, failed
-proxy TLS after a reply, and local errors are final. Clones of `ProxyConnector`
+proxy TLS after a reply, and local errors are final. A SOCKS 4 proxy, which cannot
+carry an IPv6 address, is passed over for a target that has no other. Clones of `ProxyConnector`
 share what is known of refused logins and of proxies that did not answer. Such a proxy goes
 behind the others for a while (`with_down_ttl`), and is still asked if one of those refuses.
 

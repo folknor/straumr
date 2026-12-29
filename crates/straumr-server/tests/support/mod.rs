@@ -72,10 +72,7 @@ impl<S: Stop> Running<S> {
     /// the server is one of the test.
     #[track_caller]
     pub fn ended(self) -> usize {
-        eventually("the end of the server", || self.join.is_finished());
-        self.join
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        straumr_test_support::joined("server", patience(), self.join)
     }
 
     pub fn connect(&self) -> Peer {

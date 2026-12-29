@@ -11,9 +11,13 @@
 //!   see what the server keeps of them.
 //! * `server-client` (`client`): the load generator, not a bench.
 //!
-//! The instrument's process is the server alone. It starts this binary again as
-//! `server-client`, and the two speak in lines over the generator's stdin and
-//! stdout: `ready`, `go`, `done`, then the generator's figures up to `end`. So
+//! `server-cancel` (`cancel`) instead drives one completed request and one
+//! cancelled handler in memory, with both ends on the same thread.
+//!
+//! For the four load benches the instrument's process is the server alone.
+//! It starts this binary again as `server-client`. The two speak in lines
+//! over the generator's stdin and stdout. They exchange `ready`, `go`,
+//! `done`, then the generator's figures up to `end`. So
 //! what the sidecar reads is the server's, and so is the peak of its memory. Each
 //! side has CPUs of its own, see [`pin`], and the two together have a network of
 //! their own, see [`network`].

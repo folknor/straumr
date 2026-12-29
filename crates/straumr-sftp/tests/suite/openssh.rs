@@ -57,7 +57,6 @@ fn default_and_fixture_ssh_programs_accept_the_test_host() {
         );
         straumr_test_support::child::checked(
             Command::new(program).args(["-G", "-F", "/dev/null", HOST]),
-            "ssh configuration",
             64 * 1024,
         );
     }
@@ -313,7 +312,6 @@ impl World {
         let dir = Scratch::new();
         let user = straumr_test_support::child::checked(
             straumr_test_support::require_peer("id").arg("-un"),
-            "id -un",
             4096,
         );
         let user = String::from_utf8(user).unwrap().trim().to_owned();

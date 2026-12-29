@@ -621,20 +621,6 @@ mod tests {
     async fn a_waker_that_panics_leaves_its_poll_and_the_other_half_alone() {
         use std::sync::atomic::AtomicUsize;
 
-        /// It counts, and panics when it is woken and when it is dropped.
-        struct Worst(Arc<[AtomicUsize; 2]>);
-        impl Wake for Worst {
-            fn wake(self: Arc<Self>) {
-                self.0[0].fetch_add(1, Ordering::Relaxed);
-                panic!("woken");
-            }
-        }
-        impl Drop for Worst {
-            fn drop(&mut self) {
-                self.0[1].fetch_add(1, Ordering::Relaxed);
-                panic!("dropped");
-            }
-        }
         struct Count(AtomicUsize);
         impl Wake for Count {
             fn wake(self: Arc<Self>) {
@@ -644,18 +630,16 @@ mod tests {
 
         let (stream, _peer) = ::tokio::io::duplex(64);
         let (recv, mut send) = WebSocket::from_upgraded(stream, &[], Connection::server()).split();
-        let [first, second] = [(); 2].map(|()| Arc::new([0, 0].map(AtomicUsize::new)));
-        let seen = |counts: &[AtomicUsize; 2]| counts.each_ref().map(|n| n.load(Ordering::Relaxed));
-        let waker = Waker::from(Arc::new(Worst(Arc::clone(&first))));
+        let (waker, first) = straumr_test_support::hostile::waker();
         let polled = recv
             .access()
             .receive(&mut Context::from_waker(&waker), |_, _| Poll::<()>::Pending);
         assert!(polled.is_pending());
         drop(waker);
-        assert_eq!(seen(&first), [0, 0]);
+        assert_eq!(first.counts(), (0, 0));
 
         let sender = Arc::new(Count(AtomicUsize::new(0)));
-        let waker = Waker::from(Arc::new(Worst(Arc::clone(&second))));
+        let (waker, second) = straumr_test_support::hostile::waker();
         let polled = recv
             .access()
             .receive(&mut Context::from_waker(&waker), |_, _| {
@@ -668,10 +652,11 @@ mod tests {
                 Poll::<()>::Pending
             });
         assert!(polled.is_pending());
-        assert_eq!(seen(&first), [0, 1]);
-        assert_eq!(seen(&second), [1, 0]);
+        assert_eq!(first.counts(), (0, 1));
+        assert_eq!(second.counts(), (1, 0));
         assert_eq!(sender.0.load(Ordering::Relaxed), 1);
         discard(waker);
+        assert_eq!(second.counts(), (1, 1));
     }
 
     struct Brittle(AtomicBool);

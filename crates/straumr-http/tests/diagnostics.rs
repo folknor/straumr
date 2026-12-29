@@ -39,7 +39,7 @@ fn fetch(coding: &str, content: &[u8]) -> Option<(ErrorKind, ClientConnection)> 
         .send(Request::get(&url).unwrap())
         .and_then(BlockingResponse::bytes);
     drop(client);
-    server.join().unwrap();
+    straumr_test_support::joined("the server", patience(), server);
     read.err()
         .map(|error| (error.kind(), error.connection().unwrap()))
 }

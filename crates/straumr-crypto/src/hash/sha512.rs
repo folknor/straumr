@@ -822,10 +822,8 @@ mod tests {
 
     /// Deterministic test bytes.
     fn test_bytes(len: usize, seed: u64) -> alloc::vec::Vec<u8> {
-        let mut s = seed | 1;
-        (0..len)
-            .map(|_| (straumr_test_support::random::xorshift(&mut s) >> 24) as u8)
-            .collect()
+        let mut s = straumr_test_support::random::Stream::seeded(seed);
+        (0..len).map(|_| s.byte()).collect()
     }
 
     /// One-shot and streamed digests of `data` through the dispatched path
@@ -968,8 +966,8 @@ mod tests {
                 xmm::compress_blocks_avx(Avx::get().unwrap(), h, data);
             }),
         ];
-        let mut s = 0x0123_4567_89ab_cdefu64;
-        let mut next = || straumr_test_support::random::xorshift(&mut s);
+        let mut s = straumr_test_support::random::Stream::seeded(0x0123_4567_89ab_cdef);
+        let mut next = || s.word();
         for &(name, supported, kernel) in kernels {
             if !crate::cpu::report_kernel(
                 "sha512",

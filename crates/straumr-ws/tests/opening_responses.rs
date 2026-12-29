@@ -380,7 +380,11 @@ fn an_opening_by_a_deadline_passes_over_the_timeouts() {
         blocking::connect_until(client, "localhost", "/", &handshake, Deadline::NEVER).unwrap();
     assert!(ws.read().unwrap_err().is_timeout());
     assert_eq!(ws.get_ref().write_timeout(), Some(Duration::ZERO));
-    drop(server.join().unwrap());
+    drop(straumr_test_support::joined(
+        "the server",
+        straumr_test_support::patience(),
+        server,
+    ));
 }
 
 /// The last instants of the clock, in both drivers. The opening is late, so
@@ -421,7 +425,7 @@ fn test_opening_deadline_can_be_the_last_instant() {
                 .await
                 .unwrap();
         });
-    peer.join().unwrap();
+    straumr_test_support::joined("the peer", straumr_test_support::patience(), peer);
 }
 
 /// A deadline days away is waited for in steps, without starting over.
@@ -539,7 +543,10 @@ fn a_server_reads_a_large_request_if_it_is_told_to() {
         });
         let stream = TimedSocket::new(listener.accept().unwrap().0).unwrap();
         let accepted = blocking::accept_with(stream, &policy).map(drop);
-        (accepted, client.join().unwrap())
+        (
+            accepted,
+            straumr_test_support::joined("the client", straumr_test_support::patience(), client),
+        )
     };
     let raised = AcceptPolicy::new()
         .try_with_max_request_head(50_000)
@@ -605,7 +612,8 @@ fn an_opening_by_a_deadline_leaves_the_options_of_the_socket_alone() {
             .unwrap();
             assert_refused(error);
         }
-        let (observer, _peer) = peer.join().unwrap();
+        let (observer, _peer) =
+            straumr_test_support::joined("the peer", straumr_test_support::patience(), peer);
         assert_eq!(observer.read_timeout().unwrap(), changed);
         assert_eq!(
             observer.write_timeout().unwrap(),

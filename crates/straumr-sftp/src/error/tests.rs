@@ -88,6 +88,20 @@ fn a_message_is_one_line_and_does_not_repeat_its_source() {
     }
 }
 
+/// It holds numbers and names of ours alone.
+#[test]
+fn a_local_fault_inside_an_io_error_is_shown() {
+    let fault = LocalFault::Count {
+        offered: 3,
+        claimed: 4,
+    };
+    let error = Error::Local {
+        operation: LocalOp::ReadSource,
+        source: io::Error::other(fault).into(),
+    };
+    assert!(format!("{error:?}").contains(&format!("{fault:?}")));
+}
+
 /// The end of a connection is no limit that ran out. A process is no connection.
 #[test]
 fn a_timeout_of_the_connection_is_its_end() {

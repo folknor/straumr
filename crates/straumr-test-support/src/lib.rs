@@ -1,6 +1,7 @@
 //! Host dependencies, filesystem isolation, connected peers and servers of them, heads of HTTP,
 //! closed ports, a clock moved by hand, Tokio time that stands still, the dates of certificates, hang
-//! guards, allocation counts, a look at what is freed, the diagnostics that one thread hears, hex and streams of numbers for workspace tests.
+//! guards, allocation counts, a look at what is freed, the diagnostics that one thread hears, hex
+//! and streams of numbers for workspace tests.
 #![deny(unsafe_code)]
 
 #[allow(unsafe_code)]
@@ -49,11 +50,13 @@ pub use peer::{Peer, accept_until};
 pub use server::Server;
 // How a test waits, for every crate that can use this one.
 pub use straumr_test_wait::{
-    Guard, Progress, Unfinished, WhenWoken, child, end_of, eventually, guarded, joined, patience,
-    watched, when_woken,
+    Guard, Progress, Unfinished, WhenWoken, child, end_of, eventually, guarded, hostile, joined,
+    patience, watched, when_woken,
 };
 #[cfg(feature = "tokio")]
-pub use straumr_test_wait::{eventually_async, join_woken, paused, woken_within};
+pub use straumr_test_wait::{
+    Supervised, eventually_async, join_woken, paused, supervised, with_peers, woken_within,
+};
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -222,11 +225,7 @@ pub struct HostProgram(PathBuf);
 
 impl HostProgram {
     pub fn checked(&self, dir: &Path, args: &[&str], max_stdout: usize) -> Vec<u8> {
-        straumr_test_wait::child::checked(
-            self.command().current_dir(dir).args(args),
-            &format!("{} {args:?}", self.0.display()),
-            max_stdout,
-        )
+        straumr_test_wait::child::checked(self.command().current_dir(dir).args(args), max_stdout)
     }
 
     pub fn command(&self) -> Command {
@@ -269,11 +268,7 @@ pub fn require_peer(tool: &str) -> Command {
 }
 
 fn check_openssl(path: &Path) {
-    let bytes = straumr_test_wait::child::checked(
-        Command::new(path).arg("version"),
-        &format!("{} version", path.display()),
-        4096,
-    );
+    let bytes = straumr_test_wait::child::checked(Command::new(path).arg("version"), 4096);
     let said = String::from_utf8_lossy(&bytes);
     if let Some(why) = refuse_openssl_version(path, said.trim()) {
         panic!("{why}");

@@ -91,9 +91,20 @@ pub enum Closes {
     Unanswered(u64),
 }
 
+impl Closes {
+    pub const CHOICES: &[&str] = &["behind", "unanswered"];
+}
+
 /// What the peer does.
 pub struct Script {
     pub h2: bool,
+    /// Send the interim response before reading the upload.
+    pub send_continue: bool,
+    /// These workloads never deliberately break an exchange.
+    strict: bool,
+    /// The idle workload has exactly one answered round. Its deadline
+    /// request comes afterwards, so no path decoding is needed.
+    idle: bool,
     /// The body of an answer.
     pub content: Content,
     /// The body of a request that has one.
@@ -116,7 +127,7 @@ pub struct Script {
     pub fields: Option<Fields>,
     /// Requests are answered once this many are open.
     pub gather: u64,
-    /// How often that happens. After that each is answered at once.
+    /// How often that happens. Only idle holds requests after the last round.
     pub rounds: u64,
 }
 
@@ -127,9 +138,33 @@ impl Script {
                 .map(|value| value.unwrap_or(default))
         };
         let h2 = args.choice("protocol", &["h1", "h2"])? == "h2";
-        let content = match args.raw("file") {
-            Some(path) => Content::file(&PathBuf::from(path))?,
-            None => Content::pattern(number(args, "body", 2)?),
+        let send = args.optional_choice("send", crate::http::SEND_BODIES)?;
+        let idle = if send.is_none() {
+            args.optional_u64("idle")?
+        } else {
+            None
+        };
+        if idle == Some(0) {
+            return Err(args.reject("--idle needs at least one connection"));
+        }
+        let strict = send.is_some() || idle.is_some();
+        let (content, upload) = if strict {
+            // These presets fully specify the peer. Reject overrides.
+            args.finish()?;
+            let bytes = match send.as_deref() {
+                Some("sized" | "expect") => &crate::http::PAYLOAD[..],
+                _ => &[],
+            };
+            (
+                Content::File(crate::http::ANSWER.into()),
+                Content::File(bytes.into()),
+            )
+        } else {
+            let content = match args.raw("file") {
+                Some(path) => Content::file(&PathBuf::from(path))?,
+                None => Content::pattern(number(args, "body", 2)?),
+            };
+            (content, Content::pattern(number(args, "upload", 0)?))
         };
         let small = |args: &mut Args, name: &str, default: u64| {
             u32::try_from(number(args, name, default)?)
@@ -150,7 +185,8 @@ impl Script {
                 index: args.choice("index", &["yes", "no"])? == "yes",
             }),
         };
-        let closes = match args.optional("close")?.as_deref() {
+        let close = args.optional_choice("close", Closes::CHOICES)?;
+        let closes = match close.as_deref() {
             None => Closes::Never,
             Some("behind") => Closes::Behind(number(args, "after", 1)?),
             Some(_) => Closes::Unanswered(number(args, "after", 1)?),
@@ -158,9 +194,13 @@ impl Script {
         Ok(Self {
             h2,
             content,
-            upload: Content::pattern(number(args, "upload", 0)?),
+            upload,
+            strict,
+            send_continue: send.as_deref() == Some("expect"),
+            idle: idle.is_some(),
             coding: args.optional("coding")?,
-            unsized_body: args.optional("unsized")?.is_some(),
+            unsized_body: args.optional_choice("unsized", &["yes", "no"])?.as_deref()
+                == Some("yes"),
             ends: Ends::parse(&args.optional("ends")?.unwrap_or_else(|| "whole".to_owned()))
                 .map_err(|e| args.reject(e))?,
             window,
@@ -169,8 +209,15 @@ impl Script {
             lag: number(args, "lag", 0)?,
             closes,
             fields,
-            gather: number(args, "gather", 0)?,
-            rounds: number(args, "rounds", 0)?,
+            gather: match idle {
+                Some(opened) => opened,
+                None => number(args, "gather", 0)?,
+            },
+            rounds: if idle.is_some() {
+                1
+            } else {
+                number(args, "rounds", 0)?
+            },
         })
     }
 }
@@ -238,21 +285,32 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
+    fn new(script: Script) -> Self {
+        Self {
+            heads: Heads::new(&script),
+            script,
+            connections: Mutex::default(),
+            gathering: Mutex::default(),
+            round: AtomicU64::new(0),
+            gathered: AtomicBool::new(false),
+        }
+    }
+
     /// How many gatherings are complete.
     pub fn round(&self) -> u64 {
         self.round.load(SeqCst)
     }
 
     /// A request is complete. Returns the round it is answered in, and 0 for at
-    /// once.
-    pub fn arrived(&self) -> u64 {
+    /// once. None holds the request until the client gives up.
+    pub fn arrived(&self) -> Option<u64> {
         if self.script.gather == 0 {
-            return 0;
+            return Some(0);
         }
         let mut gathering = lock(&self.gathering);
         let round = self.round.load(SeqCst);
         if round >= self.script.rounds {
-            return 0;
+            return (!self.script.idle).then_some(0);
         }
         gathering.open += 1;
         gathering.since.get_or_insert_with(Instant::now);
@@ -262,7 +320,7 @@ impl Shared {
             drop(gathering);
             self.gathered.store(true, SeqCst);
         }
-        round + 1
+        Some(round + 1)
     }
 
     /// Wakes every connection if a gathering has become complete. Apart from
@@ -402,14 +460,7 @@ pub fn run(args: &mut Args) -> Outcome {
                 .map_err(|e| format!("server config: {e:?}"))
         })
         .transpose()?;
-    let shared = Arc::new(Shared {
-        heads: Heads::new(&script),
-        script,
-        connections: Mutex::default(),
-        gathering: Mutex::default(),
-        round: AtomicU64::new(0),
-        gathered: AtomicBool::new(false),
-    });
+    let shared = Arc::new(Shared::new(script));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(8)
         .enable_all()
@@ -420,15 +471,19 @@ pub fn run(args: &mut Args) -> Outcome {
     for listener in [Some(v4), v6].into_iter().flatten() {
         runtime.spawn(serve(listener, Arc::clone(&shared), tls.clone()));
     }
-    let watched = Arc::clone(&shared);
-    runtime.spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            if watched.overdue() {
-                give_up("fewer requests came at once than the workload has callers");
+    // Idle setup has its own client timeout. Keep the origin asleep
+    // through the observation, including when no deadline is requested.
+    if !shared.script.strict {
+        let watched = Arc::clone(&shared);
+        runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if watched.overdue() {
+                    give_up("fewer requests came at once than the workload has callers");
+                }
             }
-        }
-    });
+        });
+    }
     say(&format!("port {port} heads {}", shared.heads.digest()));
     let mut fences = 0;
     for line in std::io::stdin().lock().lines() {
@@ -481,6 +536,9 @@ async fn serve(listener: TcpListener, shared: Arc<Shared>, tls: Option<ServerCon
         let tls = tls.clone();
         tokio::spawn(async move {
             if let Err(e) = connection(stream, &shared, tls).await {
+                if shared.script.strict {
+                    give_up(&format!("HTTP peer connection: {e}"));
+                }
                 // In one write: the instrument's report goes to the same place.
                 let note = format!("note: a connection of the peer ended early: {e}\n");
                 if std::io::stderr().write_all(note.as_bytes()).is_err() {
@@ -514,6 +572,24 @@ async fn connection(
     };
     shared.close(id);
     result
+}
+
+// The client closes pooled and held connections at the end of the run.
+// Its response checks distinguish a premature close.
+fn disconnected(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        error.kind(),
+        ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+    )
+}
+
+#[test]
+fn peer_disconnects_do_not_hide_protocol_errors() {
+    use std::io;
+    assert!(disconnected(&io::ErrorKind::ConnectionReset.into()));
+    assert!(!disconnected(&io::Error::other("connection reset")));
+    assert!(!disconnected(&io::ErrorKind::TimedOut.into()));
 }
 
 /// Reads and writes in turns, so that credit is seen while an answer goes out
@@ -623,6 +699,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Link<S> {
         let mut progress = false;
         if !self.broken {
             let written = self.write(cx, shared, slot);
+            if let Err(error) = &written
+                && shared.script.strict
+                && !disconnected(error)
+            {
+                return Err(error.to_string());
+            }
             self.broken = written.is_err();
             progress = written.unwrap_or(false);
             if self.machine.over() && self.sent == self.out.len() && !self.flush {
@@ -637,6 +719,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Link<S> {
                 shared.announce();
                 slot.fenced.fetch_max(self.machine.fenced(), SeqCst);
                 progress = true;
+            }
+            Poll::Ready(Err(error)) if shared.script.strict && !disconnected(&error) => {
+                return Err(error.to_string());
             }
             Poll::Ready(_) => return Ok(Turn::Over),
             Poll::Pending => {}
@@ -656,4 +741,140 @@ fn peer_waker_can_register_again() {
     let slot = Arc::new(Slot::default());
     *lock(&slot.waker) = Some(Waker::from(Arc::new(Register(Arc::clone(&slot)))));
     slot.wake();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn script(words: &[&str]) -> Result<Script, Failure> {
+        let words: Vec<_> = words
+            .iter()
+            .copied()
+            .map(std::ffi::OsString::from)
+            .collect();
+        let mut args = Args::parse(&words)?;
+        let script = Script::from_args(&mut args)?;
+        args.finish()?;
+        Ok(script)
+    }
+
+    #[test]
+    fn peer_switches_validate_values_and_defaults() {
+        let default = script(&["--protocol", "h1"]).unwrap();
+        assert!(!default.unsized_body);
+        assert_eq!(default.closes, Closes::Never);
+        for (value, expected) in [("yes", true), ("no", false)] {
+            let peer = script(&["--protocol", "h1", "--unsized", value]).unwrap();
+            assert_eq!(peer.unsized_body, expected);
+        }
+        for (value, expected) in [
+            ("behind", Closes::Behind(3)),
+            ("unanswered", Closes::Unanswered(3)),
+        ] {
+            let peer = script(&["--protocol", "h2", "--close", value, "--after", "3"]).unwrap();
+            assert_eq!(peer.closes, expected);
+        }
+        for option in ["--close", "--unsized", "--send"] {
+            assert!(script(&["--protocol", "h2", option, "typo"]).is_err());
+        }
+        assert!(script(&["--protocol", "h2", "--idle", "0"]).is_err());
+        assert!(script(&["--protocol", "h2", "--idle", "1", "--send", "none"]).is_err());
+        for (body, bytes) in [("none", 0), ("sized", 256)] {
+            let peer = script(&["--protocol", "h1", "--send", body]).unwrap();
+            assert!(!peer.send_continue);
+            assert_eq!(peer.upload.len(), bytes);
+        }
+    }
+
+    #[test]
+    fn peer_idle_answers_only_the_full_setup_round() {
+        for protocol in ["h1", "h2"] {
+            let shared = Shared::new(script(&["--protocol", protocol, "--idle", "2"]).unwrap());
+            let mut counts = Counts::default();
+            let mut out = Vec::new();
+            let mut machines: Vec<Box<dyn Machine>> = Vec::new();
+            for _ in 0..2 {
+                let mut machine: Box<dyn Machine> = if shared.script.h2 {
+                    let mut h2 = H2::new(&shared.script);
+                    h2.feed(straumr_http_core::H2_PREFACE, &shared, &mut counts)
+                        .unwrap();
+                    h2.fill(&mut Vec::new(), OUTPUT, &shared, &mut counts);
+                    Box::new(h2)
+                } else {
+                    Box::new(H1::new())
+                };
+                let request: &[u8] = if shared.script.h2 {
+                    &[0, 0, 1, 1, 5, 0, 0, 0, 1, 0x82]
+                } else {
+                    b"GET / HTTP/1.1\r\n\r\n"
+                };
+                machine.feed(request, &shared, &mut counts).unwrap();
+                if machines.is_empty() {
+                    machine.fill(&mut out, OUTPUT, &shared, &mut counts);
+                    assert!(out.is_empty());
+                }
+                machines.push(machine);
+            }
+            for machine in &mut machines {
+                out.clear();
+                machine.fill(&mut out, OUTPUT, &shared, &mut counts);
+                assert!(out.ends_with(b"ok"));
+            }
+            let hold: &[u8] = if shared.script.h2 {
+                &[0, 0, 1, 1, 5, 0, 0, 0, 3, 0x82]
+            } else {
+                b"GET /hold HTTP/1.1\r\n\r\n"
+            };
+            out.clear();
+            let machine = machines.first_mut().unwrap();
+            machine.feed(hold, &shared, &mut counts).unwrap();
+            machine.fill(&mut out, OUTPUT, &shared, &mut counts);
+            assert!(out.is_empty());
+            assert_eq!((counts.requests, counts.responses), (3, 2));
+        }
+    }
+
+    #[test]
+    fn peer_continue_precedes_upload_and_final_response() {
+        for protocol in ["h1", "h2"] {
+            let shared =
+                Shared::new(script(&["--protocol", protocol, "--send", "expect"]).unwrap());
+            let mut counts = Counts::default();
+            let mut out = Vec::new();
+            let mut machine: Box<dyn Machine> = if shared.script.h2 {
+                let mut h2 = H2::new(&shared.script);
+                h2.feed(straumr_http_core::H2_PREFACE, &shared, &mut counts)
+                    .unwrap();
+                h2.fill(&mut Vec::new(), OUTPUT, &shared, &mut counts);
+                h2.feed(&[0, 0, 1, 1, 0, 0, 0, 0, 1, 0x83], &shared, &mut counts)
+                    .unwrap();
+                h2.fill(&mut out, OUTPUT, &shared, &mut counts);
+                assert!(out.is_empty());
+                h2.feed(&[0, 0, 1, 9, 4, 0, 0, 0, 1, 0x84], &shared, &mut counts)
+                    .unwrap();
+                h2.fill(&mut out, OUTPUT, &shared, &mut counts);
+                assert_eq!(out, b"\x00\x00\x05\x01\x04\x00\x00\x00\x01\x08\x03100");
+                h2.feed(&[0, 1, 0, 0, 1, 0, 0, 0, 1], &shared, &mut counts)
+                    .unwrap();
+                Box::new(h2)
+            } else {
+                let mut h1 = H1::new();
+                let head =
+                    b"POST / HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 256\r\n\r\n";
+                h1.feed(head, &shared, &mut counts).unwrap();
+                h1.fill(&mut out, OUTPUT, &shared, &mut counts);
+                assert_eq!(out, b"HTTP/1.1 100 Continue\r\n\r\n");
+                Box::new(h1)
+            };
+            assert_eq!(counts.responses, 0);
+            out.clear();
+            machine
+                .feed(&crate::http::PAYLOAD, &shared, &mut counts)
+                .unwrap();
+            machine.fill(&mut out, OUTPUT, &shared, &mut counts);
+            assert!(out.ends_with(b"ok"));
+            assert_eq!((counts.received, counts.responses), (256, 1));
+        }
+    }
 }

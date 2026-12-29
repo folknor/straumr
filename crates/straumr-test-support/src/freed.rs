@@ -45,8 +45,8 @@ impl Drop for Registration {
 }
 
 /// The system's allocator, which looks at every block that is freed while a [`search`]
-/// runs, and hands out none meanwhile with old bytes in it. It leaves `realloc` as it is by default: an allocation, a copy, and a free of the
-/// old block, which is looked at like any other.
+/// runs, and hands out none meanwhile with old bytes in it. It leaves `realloc` as it is by default:
+/// an allocation, a copy, and a free of the old block, which is looked at like any other.
 ///
 /// It is for a test binary with one test, since it sees the blocks of every thread.
 pub struct Freed;
@@ -71,7 +71,8 @@ unsafe impl GlobalAlloc for Freed {
         let markers = MARKERS.load(SeqCst);
         if !markers.is_null() {
             // SAFETY: registration waits for this reader before freeing markers.
-            // the caller's to read until it is freed below.
+            // The caller supplied a live allocation of layout.size() bytes.
+            // We retain exclusive access until System.dealloc below.
             let found = unsafe { find(&*markers, block, layout.size()) };
             if let Some(index) = found {
                 let _first = FOUND.compare_exchange(NOTHING, index, SeqCst, SeqCst);

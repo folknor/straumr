@@ -287,9 +287,9 @@ pub fn run(plan: Plan<'_>, report: &mut Report, markers: &Markers) -> Result<Ran
     let events = server.finish(plan.may_tell)?;
     phases.finish(report);
     common.put(report);
-    report.put("server_cpus", pin::list(&cpus.server));
-    report.put("client_cpus", pin::list(&cpus.generator));
-    report.put("excluded_partial_cpus", pin::list(&cpus.partial));
+    report.text("server_cpus", pin::list(&cpus.server));
+    report.text("client_cpus", pin::list(&cpus.generator));
+    report.text("excluded_partial_cpus", pin::list(&cpus.partial));
     report.put("runtime_workers", workers);
     let answered: u64 = lines
         .iter()

@@ -715,7 +715,7 @@ fn a_socket_nobody_watches_is_looked_at_in_turn() {
         task,
     );
     let (why, after) = rx.recv_timeout(patience()).unwrap();
-    assert!(why == Reason::Ready && after >= RETRY, "{why:?} {after:?}");
+    assert!(why == Reason::Looked && after >= RETRY, "{why:?} {after:?}");
     drop(watcher);
 
     let (poller, watcher) =
@@ -857,7 +857,7 @@ fn a_poller_on_a_clock_that_stands_still_looks_and_expires() {
         };
         poller.park(key, socket, Interest::Input, times, Box::new(task));
     }
-    assert_eq!(rx.recv_timeout(patience()).unwrap(), (1, Reason::Ready));
+    assert_eq!(rx.recv_timeout(patience()).unwrap(), (1, Reason::Looked));
     eventually("a sleep of the watcher", || clock.waits(HOUR));
     assert_eq!(poller.parked(), 1);
     clock.advance(HOUR);
@@ -958,6 +958,13 @@ fn web_diagnostics_reach_the_observer() {
     #[cfg(feature = "tokio")]
     let expected = {
         let mut app = crate::web::App::default();
+        app.layer(|_, next| async move {
+            let replacement = crate::web::Request::build(crate::Method::GET, "/")
+                .header("host", "a")
+                .body("")
+                .unwrap();
+            next.run(replacement).await
+        });
         app.request_timeout(Duration::ZERO);
         let request = crate::web::Request::build(crate::Method::GET, "/")
             .header("host", "a")
@@ -975,13 +982,54 @@ fn web_diagnostics_reach_the_observer() {
             .block_on(app.call(request));
         assert!(reply.timed_out());
         assert_eq!(reply.response().status(), 503);
-        crate::web::runtime::evict_idle_connection();
         let mut events = expected;
         events.push(Event::ServerRequestTimeout {
-            id: straumr_diagnostics::ConnectionId::inherited(7),
-            listener: 2,
+            connection: connection(7, 2),
             stream: None,
         });
+        // Even with the same listener number and no connection id, the
+        // owning server is known. A replacement request cannot change it.
+        for _ in 0..2 {
+            let counts = Arc::new(crate::events::Counts::of_server());
+            let server = counts.server();
+            let sink = crate::EventSink::counting(counts);
+            let owner = crate::web::Whose {
+                events: sink.weak(),
+                ..Default::default()
+            };
+            let info = crate::web::ContextInfo {
+                listener: 2,
+                ..Default::default()
+            };
+            let driver = crate::web::request::Connection {
+                info: &info,
+                threads: &Threads::shared(),
+                cfg: &crate::web::Config::default(),
+            };
+            let head = crate::web::Request::build(crate::Method::GET, "/")
+                .header("host", "a")
+                .body("")
+                .unwrap()
+                .head;
+            let (state, mut whose) = driver.start(
+                crate::BodyFraming::None,
+                crate::web::request::Mode::Duplex(Arc::default()),
+                &owner,
+            );
+            whose.stream = Some(3);
+            let request = driver
+                .prepare(head, &whose, Some(straumr_http_core::Scheme::Http), false)
+                .attach(crate::web::Body::empty(state));
+            assert!(futures_lite::future::block_on(app.call(request)).timed_out());
+            events.push(Event::ServerRequestTimeout {
+                connection: straumr_diagnostics::ServerConnection {
+                    server,
+                    ..connection(0, 2)
+                },
+                stream: Some(3),
+            });
+        }
+        crate::web::runtime::evict_idle_connection();
         events.push(Event::ServerEvicted {
             connection: connection(1, 3),
         });

@@ -425,6 +425,10 @@ open is used, and a proxy that begins to answer after its share stops nobody by 
 that was given up then has failed with a timeout of its share. One that still had its share is in no
 list of failures.
 
+That a route has no form for the address of the target, as SOCKS 4 has none for IPv6, is neither a
+failure of its proxy nor a refusal. It is found before the proxy is dialled, the next route is
+tried, and nothing is held against the proxy.
+
 What is remembered of a proxy orders the routes. It never decides about one, since it can be wrong.
 A final failure ends the search for the routes behind it in the resolver's order. A route before
 it that was passed over is still tried, or goes on if its share is not over, and the failure is what is told if that one neither opens

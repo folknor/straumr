@@ -5,6 +5,53 @@ use http::{
     header::{InvalidHeaderName, InvalidHeaderValue},
 };
 
+/// A field value for an outgoing request.
+/// Text and byte buffers are checked as HTTP field bytes. An existing
+/// [`HeaderValue`] keeps its storage and its sensitivity.
+pub trait HeaderInput: AsRef<[u8]> {
+    /// Whether TRACE must refuse this value regardless of the field name.
+    fn is_sensitive(&self) -> bool {
+        false
+    }
+
+    /// Build the owned value with the same bytes and sensitivity.
+    ///
+    /// # Errors
+    /// Returns an error if the bytes are invalid for an HTTP field value.
+    fn header_value(&self) -> Result<HeaderValue, InvalidHeaderValue> {
+        let mut value = HeaderValue::from_bytes(self.as_ref())?;
+        value.set_sensitive(self.is_sensitive());
+        Ok(value)
+    }
+}
+
+impl HeaderInput for str {}
+impl HeaderInput for String {}
+impl HeaderInput for [u8] {}
+impl HeaderInput for Vec<u8> {}
+impl HeaderInput for bytes::Bytes {}
+impl<const N: usize> HeaderInput for [u8; N] {}
+
+impl HeaderInput for HeaderValue {
+    fn is_sensitive(&self) -> bool {
+        HeaderValue::is_sensitive(self)
+    }
+
+    fn header_value(&self) -> Result<HeaderValue, InvalidHeaderValue> {
+        Ok(self.clone())
+    }
+}
+
+impl<T: HeaderInput + ?Sized> HeaderInput for &T {
+    fn is_sensitive(&self) -> bool {
+        T::is_sensitive(*self)
+    }
+
+    fn header_value(&self) -> Result<HeaderValue, InvalidHeaderValue> {
+        T::header_value(*self)
+    }
+}
+
 impl From<Status> for http::StatusCode {
     fn from(status: Status) -> Self {
         Self::from_u16(status.as_u16()).expect("HTTP status in 100..=599")
@@ -142,7 +189,7 @@ mod tests {
         assert_eq!(map.len(), 3);
         let cookies = map.get_all("set-cookie").iter().collect::<Vec<_>>();
         assert_eq!(cookies, ["a=1", "b=2"]);
-        assert!(cookies.iter().all(|v| v.is_sensitive()));
+        assert!(cookies.iter().copied().all(HeaderValue::is_sensitive));
         let custom = map.iter().find(|(name, _)| *name == "x-custom").unwrap();
         assert!(HeaderField::from(custom).sensitive);
         assert!(!list.push(HeaderField::new(b"x", &[0; 256])));

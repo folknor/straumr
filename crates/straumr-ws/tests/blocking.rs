@@ -62,7 +62,7 @@ fn test_blocking_echo_round_trip_and_close() {
         Message::Close(Some(OwnedCloseFrame::new(CloseCode::NORMAL, "").unwrap()))
     );
     assert!(matches!(ws.read(), Err(Error::Closed)));
-    let seen = server.join().unwrap();
+    let seen = straumr_test_support::joined("the server", straumr_test_support::patience(), server);
     assert!(seen.contains(&Message::Ping(ControlPayload::new(b"p").unwrap())));
     assert!(seen.contains(&Message::Close(Some(
         OwnedCloseFrame::new(CloseCode::NORMAL, "done").unwrap()
@@ -86,7 +86,7 @@ fn test_blocking_foreign_origin_refused_403() {
         "{e}"
     );
     assert!(matches!(
-        server.join().unwrap(),
+        straumr_test_support::joined("the server", straumr_test_support::patience(), server),
         Err(Error::Request(RequestRefusal::Policy(
             straumr_ws::PolicyRefusal::Origin
         )))
@@ -114,7 +114,10 @@ fn test_blocking_policy_selects_protocol() {
         .unwrap();
     let (_ws, protocol) = blocking::connect_with(stream, &addr, "/rpc?x=1", &hs).unwrap();
     assert_eq!(protocol.as_deref(), Some("rpc.v2"));
-    assert_eq!(server.join().unwrap(), "/rpc?x=1");
+    assert_eq!(
+        straumr_test_support::joined("the server", straumr_test_support::patience(), server),
+        "/rpc?x=1"
+    );
 }
 
 #[test]
@@ -138,7 +141,7 @@ fn test_blocking_idle_timeout_through_read_timeout() {
     let stream = TimedSocket::new(TcpStream::connect(&addr).unwrap()).unwrap();
     let mut ws = blocking::connect(stream, &addr, "/").unwrap();
     // Say nothing; the server gives up and sends 1001.
-    let got = server.join().unwrap();
+    let got = straumr_test_support::joined("the server", straumr_test_support::patience(), server);
     assert!(
         matches!(got, Err(Error::Protocol(WsError::IdleTimeout))),
         "{got:?}"

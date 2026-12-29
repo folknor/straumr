@@ -7,6 +7,7 @@ use crate::{
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
+    cell::RefCell,
     io,
     ops::{
         ControlFlow::{Break, Continue},
@@ -166,7 +167,7 @@ impl Allowance {
             if let Poll::Ready(value) = work.as_mut().poll(cx) {
                 return Poll::Ready(Ok(value));
             }
-            if matches!(runner, Runner::Apart(_)) && ADMISSION.with(|free| free.0 == 0) {
+            if ADMISSION.with(|free| runner.saturated(free)) {
                 return Poll::Ready(Err(NotRun::NoPlace));
             }
             if alarm.is_some() {
@@ -339,6 +340,10 @@ impl<T: Taken> Drop for Claim<T> {
 }
 
 impl Runner {
+    fn saturated(&self, free: &Free) -> bool {
+        matches!(self, Self::Apart(_)) && free.0 == 0
+    }
+
     pub(crate) fn apart() -> Self {
         Self::Apart(Places::new(LOOKUP_PLACES))
     }
@@ -482,6 +487,61 @@ pub(crate) struct Flight<T> {
     turn: Turn,
 }
 
+thread_local! {
+    /// The flights whose work this thread is in the middle of, by address.
+    static AT_WORK: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// This thread does the work of a flight for as long as this is there.
+struct AtWork;
+impl AtWork {
+    fn on<T>(flight: &Flight<T>) -> Self {
+        AT_WORK.with_borrow_mut(|flights| flights.push(flight.address()));
+        Self
+    }
+}
+impl Drop for AtWork {
+    fn drop(&mut self) {
+        AT_WORK.with_borrow_mut(Vec::pop);
+    }
+}
+
+impl<T> Flight<T> {
+    fn address(&self) -> usize {
+        std::ptr::from_ref(self).addr()
+    }
+
+    /// Whether whoever polls does so from within the work of this flight, which could not
+    /// end before that. A reader of settings whose own request asks for them is one. One that
+    /// waits for another thread which asks is not seen, and has the alarm of [`Allowance::admit`].
+    fn asks_itself(&self) -> bool {
+        AT_WORK
+            .try_with(|flights| flights.borrow().contains(&self.address()))
+            .unwrap_or(false)
+    }
+
+    /// A held turn means another caller already obtained everything needed.
+    /// If it gives up without publishing, the next poll needs a fresh claim.
+    fn try_join(
+        &self,
+        runner: &Runner,
+        free: &mut Free,
+    ) -> Option<Result<Option<Claim<Held<()>>>, NotRun>> {
+        if self.done.get().is_some() {
+            return Some(Ok(None));
+        }
+        if self.turn.0.get(free).is_none() {
+            return self.asks_itself().then_some(Err(NotRun::NoPlace));
+        }
+        if runner.saturated(free) {
+            return Some(Err(NotRun::NoPlace));
+        }
+        runner
+            .take_turn(free, &self.turn)
+            .map(|claim| Ok(Some(claim)))
+    }
+}
+
 impl<T> Default for Flight<T> {
     fn default() -> Self {
         Self {
@@ -532,23 +592,21 @@ impl<T: Send + Sync + 'static> Flight<T> {
         let joined = straumr_time::now(time.clock.as_ref());
         // One watch for both the result and the claim. Publishing while holding the
         // turn cannot race another claim, and the board isolates each waiter's wake.
+        // The flight checks saturation under the board lock. A second check
+        // after polling would reject a joiner when the last place is taken.
         let claim = time
             .admit(
-                runner,
-                admitted(|free| {
-                    if self.done.get().is_some() {
-                        Some(None)
-                    } else {
-                        runner.take_turn(free, &self.turn).map(Some)
-                    }
-                }),
+                &Runner::Caller,
+                admitted(|free| self.try_join(runner, free)),
             )
-            .await?;
+            .await??;
         if let Some(claim) = claim {
             let (this, own) = (Arc::clone(self), time.clone());
             let fill = move |_: &mut Held<()>| {
                 let started = straumr_time::now(own.clock.as_ref());
+                let working = AtWork::on(&this);
                 let (value, more) = work(&own.budget());
+                drop(working);
                 let at = straumr_time::now(own.clock.as_ref());
                 // From here to `after` no clock is asked, which can panic: what is kept would
                 // not be told.
@@ -699,19 +757,12 @@ mod tests {
 
     #[test]
     fn a_panicking_waiter_cannot_interrupt_publication() {
-        struct Broken;
-        impl std::task::Wake for Broken {
-            fn wake(self: Arc<Self>) {
-                panic!("a waiting task");
-            }
-        }
-
         let flight = Arc::new(Flight::default());
         let pool = Runner::with_places(0);
         let mut time = Allowance::new(HandClock::new().handle(), Duration::MAX);
         let mut other = time.clone();
         let mut waiting = std::pin::pin!(flight.join(&pool, &mut other, |_| 1));
-        let waker = std::task::Waker::from(Arc::new(Broken));
+        let (waker, seen) = straumr_test_support::hostile::waker();
         let mut cx = std::task::Context::from_waker(&waker);
         assert!(waiting.as_mut().poll(&mut cx).is_pending());
 
@@ -727,7 +778,9 @@ mod tests {
         ));
         assert_eq!(*result.unwrap(), 2);
         assert!(told.load(SeqCst));
+        assert!(seen.counts().0 > 0);
         assert!(matches!(waiting.as_mut().poll(&mut cx), Poll::Ready(Ok(2))));
+        straumr_base::panics::discard(waker);
     }
 
     /// No pool of others has a part in it, whose threads can all wait for this very work.
@@ -976,6 +1029,50 @@ mod tests {
         assert!(other.try_take().is_none() && one.try_take().is_some());
         drop(own);
         assert!(other.try_take().is_some());
+    }
+
+    #[test]
+    fn saturation_refuses_only_a_new_claim() {
+        let flight = Flight::<()>::default();
+        let runner = Runner::apart();
+        let running = block_on(Runner::Caller.claim_turn(&flight.turn));
+        // Model a full process without occupying other tests' places.
+        let check = || ADMISSION.with(|_| flight.try_join(&runner, &mut Free(0)));
+        assert!(check().is_none());
+        drop(running);
+        assert!(matches!(check(), Some(Err(NotRun::NoPlace))));
+    }
+
+    /// It could only wait for its own end. The clock stands still, so the alarm does not help.
+    #[test]
+    fn work_that_asks_for_its_own_result_is_refused_at_once() {
+        for apart in [false, true] {
+            straumr_test_support::watched(patience(), move || {
+                let runner = || {
+                    if apart {
+                        Runner::apart()
+                    } else {
+                        Runner::Caller
+                    }
+                };
+                let time = Allowance::new(HandClock::new().handle(), Duration::MAX);
+                let flight = Arc::new(Flight::default());
+                let (own, mut nested) = (Arc::clone(&flight), time.clone());
+                let inner = runner();
+                let work = move |_: &Cutoff| {
+                    let refused = block_on(own.join(&inner, &mut nested, |_| false));
+                    assert!(matches!(refused, Err(NotRun::NoPlace)));
+                    // Nothing keeps it from the result of another flight.
+                    let other = Arc::new(Flight::default());
+                    *block_on(other.join(&inner, &mut nested, |_| true)).unwrap()
+                };
+                let outer = runner();
+                let mut first = time.clone();
+                assert!(*block_on(flight.join(&outer, &mut first, work)).unwrap());
+                let mut later = time.clone();
+                assert!(*block_on(flight.join(&outer, &mut later, |_| false)).unwrap());
+            });
+        }
     }
 
     /// Work that a caller runs on its own thread takes no place meanwhile, and

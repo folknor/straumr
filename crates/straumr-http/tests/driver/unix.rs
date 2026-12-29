@@ -69,7 +69,7 @@ fn unix_socket_carries_host_and_keeps_deadlines() {
         Some(ErrorKind::HeadTimeout)
     );
     drop(c);
-    let heads = serve.join().unwrap();
+    let heads = straumr_test_support::joined("the server", patience(), serve);
     assert!(
         heads[0].starts_with("get /localapi/v0/status http/1.1\r\n"),
         "{}",
@@ -201,7 +201,10 @@ fn unix_socket_on_tokio() {
         r.bytes().await
     });
     assert_eq!(body.unwrap(), b"hello");
-    assert!(serve.join().unwrap().contains("\r\nhost: daemon\r\n"));
+    assert!(
+        straumr_test_support::joined("the server", patience(), serve)
+            .contains("\r\nhost: daemon\r\n")
+    );
 }
 
 /// Linux tells nobody who waits for room in a Unix socket that the peer has shut down reading.
@@ -280,7 +283,7 @@ fn an_upload_ends_if_a_unix_server_reads_no_more() {
         let cause = cause.downcast_ref::<io::Error>().unwrap();
         assert_eq!(cause.kind(), io::ErrorKind::BrokenPipe);
         drop(done);
-        serve.join().unwrap();
+        straumr_test_support::joined("the server", patience(), serve);
     }
 }
 
@@ -337,6 +340,6 @@ fn a_refusal_that_comes_after_a_failed_write_is_the_answer() {
         });
         assert_eq!(status, 413);
         assert_eq!(body, b"no");
-        serve.join().unwrap();
+        straumr_test_support::joined("the server", patience(), serve);
     }
 }

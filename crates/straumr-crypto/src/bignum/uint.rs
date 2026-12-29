@@ -514,8 +514,8 @@ mod tests {
                 "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141",
             ),
         ];
-        let mut st = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = || straumr_test_support::random::xorshift(&mut st);
+        let mut st = straumr_test_support::random::Stream::seeded(0x9e37_79b9_7f4a_7c15);
+        let mut next = || st.word();
         for n in &orders {
             let one = Uint::<4>::ONE;
             let edges = [

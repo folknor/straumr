@@ -97,6 +97,6 @@ fn no_wait_for_a_socket_is_missed() {
         });
     }
     progress.at(ROUNDS, "peer drain");
-    peer.join().unwrap();
+    straumr_test_support::joined("the peer", straumr_test_support::patience(), peer);
     progress.disarm();
 }

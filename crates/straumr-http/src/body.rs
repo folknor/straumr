@@ -771,9 +771,9 @@ mod stream_tests {
 #[cfg(all(test, feature = "blocking"))]
 mod tests {
     use super::*;
-    use crate::testing::{Bomb, Dropped, Worst};
     use futures_lite::future::{block_on, poll_once};
     use std::sync::mpsc;
+    use straumr_test_support::hostile::{Dropped, Payload};
 
     #[test]
     fn a_blocking_upload_reuses_the_buffer_across_partial_reads() {
@@ -829,7 +829,10 @@ mod tests {
                         buf[0] = 7;
                         Ok(1)
                     }
-                    2 => Err(io::Error::new(io::ErrorKind::Interrupted, Bomb::new())),
+                    2 => Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        Payload::depth(2),
+                    )),
                     _ => Ok(0),
                 }
             }
@@ -899,15 +902,15 @@ mod tests {
         reads: mpsc::Sender<()>,
         go_on: mpsc::Receiver<()>,
         ends: Ends,
-        carries: Option<Bomb>,
-        _own: Bomb,
+        carries: Option<Payload>,
+        _own: Payload,
     }
     impl Held {
         /// With the number of drops: the reader, and what the read gives if that is a failure.
         fn new(ends: Ends) -> (Self, mpsc::Receiver<()>, mpsc::Sender<()>, Dropped) {
             let (reads, reading) = mpsc::channel();
             let (release, go_on) = mpsc::channel();
-            let (own, dropped) = Bomb::counted();
+            let (own, dropped) = Payload::counted();
             let held = Self {
                 reads,
                 go_on,
@@ -1035,11 +1038,11 @@ mod tests {
                 Ok(read) => {
                     let error = read.unwrap_err();
                     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{ends:?}");
-                    error.downcast::<Bomb>().unwrap()
+                    error.downcast::<Payload>().unwrap()
                 }
                 Err(payload) => {
                     assert!(matches!(ends, Ends::Panics));
-                    *payload.downcast::<Bomb>().unwrap()
+                    *payload.downcast::<Payload>().unwrap()
                 }
             };
             assert_eq!(dropped.count(), 0);
@@ -1054,7 +1057,7 @@ mod tests {
     fn a_blocking_read_wakes_a_task_whose_waker_panics() {
         let (held, reading, release, dropped) = Held::new(Ends::Reads);
         let mut reader = Body::reader(held, None).open();
-        let (waker, worst) = Worst::new();
+        let (waker, worst) = straumr_test_support::hostile::waker();
         let polled = Pin::new(&mut reader).poll_read(&mut Context::from_waker(&waker), &mut [0]);
         assert!(polled.is_pending());
         reading

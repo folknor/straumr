@@ -1,7 +1,7 @@
 //! `sftp-decode --arm session`: one download of `--bytes` through
 //! `Sftp::from_io` and the public `download`, from a scripted server on a
 //! thread of this process over two `std::io::pipe` pairs. The file is
-//! served from memory, so no disk is touched, and the sink only counts.
+//! served from memory, so no disk is touched, and the sink checks both ends of each write.
 //!
 //! The window is the download call: it opens the file, reads it with the
 //! driver's default chunk and window, and returns once the last byte has
@@ -15,10 +15,10 @@ use std::thread;
 use straumr_sftp::proto::kinds;
 use straumr_sftp::{RemotePath, SessionOptions, SessionTimeout, Sftp};
 
+use super::server::contents;
+use super::transfer::Memory;
 use crate::common::{Args, Markers, Outcome, Phases, Report};
 
-/// The file's contents repeat with this period.
-const PERIOD: usize = 1024 * 1024;
 /// The most a READ can ask of the server in one reply.
 const MOST_READ: usize = straumr_sftp::proto::MAX_PACKET;
 
@@ -45,7 +45,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let mut sftp = Sftp::from_io(client_read, client_write, None, options)
         .map_err(|e| format!("connect: {e}"))?;
     let path = RemotePath::new("/bench/file").map_err(|e| e.to_string())?;
-    let mut sink = Counting(0);
+    let mut sink = Memory::new(0, bytes);
 
     phases.open_window();
     let size = sftp
@@ -53,10 +53,10 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         .map_err(|e| format!("download: {e}"))?;
     let window = phases.close_window();
 
-    if size != bytes || sink.0 != bytes {
+    if size != bytes || sink.position() != bytes {
         return Err(format!(
             "downloaded {size} bytes, the sink took {}, the file has {bytes}",
-            sink.0
+            sink.position()
         ));
     }
     report.put("bytes", bytes);
@@ -74,27 +74,26 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     Ok(())
 }
 
-/// A sink that keeps only the count.
-struct Counting(u64);
-
-impl Write for Counting {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0 += buf.len() as u64;
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
+#[test]
+fn session_sink_checks_offsets_across_writes() {
+    let mut sink = Memory::new(0, 1 << 22);
+    let data = contents(0, 0, 32768);
+    assert!(sink.write_all(contents(0, 1 << 20, data.len())).is_err());
+    let mut damaged = data.to_vec();
+    *damaged.last_mut().unwrap() ^= 1;
+    assert!(sink.write_all(&damaged).is_err());
+    sink.write_all(data).unwrap();
+    assert!(sink.write_all(data).is_err());
+    sink.write_all(contents(0, 32768, 7)).unwrap();
+    assert_eq!(sink.position(), 32775);
 }
 
 /// Answers the client until it closes its end: one file of `size` bytes,
 /// whatever path it opens, and a refusal for anything a download does not
 /// ask.
 fn serve(mut from: PipeReader, mut to: PipeWriter, size: u64) -> io::Result<()> {
-    let contents: Vec<u8> = (0..PERIOD + MOST_READ)
-        .map(|i| i.wrapping_mul(0x9E37_79B9).to_le_bytes()[3])
-        .collect();
+    // Build the shared pattern before the client finishes setup.
+    let _ = contents(0, 0, 0);
     let mut request = Vec::new();
     if !next_request(&mut from, &mut request)? || request.first() != Some(&kinds::INIT) {
         return Err(io::Error::other("the client did not open with INIT"));
@@ -136,8 +135,7 @@ fn serve(mut from: PipeReader, mut to: PipeWriter, size: u64) -> io::Result<()> 
                 }
                 let len = u64::from(len).min(size - offset).min(MOST_READ as u64);
                 let len = usize::try_from(len).map_err(io::Error::other)?;
-                let start = usize::try_from(offset % PERIOD as u64).map_err(io::Error::other)?;
-                let data = &contents[start..start + len];
+                let data = contents(0, offset, len);
                 // DATA: the header, then the bytes straight from the file.
                 let length = u32::try_from(9 + len).map_err(io::Error::other)?;
                 reply.extend_from_slice(&length.to_be_bytes());

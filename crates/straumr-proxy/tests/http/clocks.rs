@@ -9,7 +9,7 @@ fn ahead() -> Arc<HandClock> {
     HandClock::at(SystemClock.now() + Duration::from_secs(3600))
 }
 /// Lets `time` pass on this clock once it has been asked, and does not answer.
-fn silent(clock: &Arc<HandClock>, time: Duration) -> std::net::SocketAddr {
+fn silent(clock: &Arc<HandClock>, time: Duration) -> straumr_test_support::Server {
     let clock = Arc::clone(clock);
     serve(move |mut s| {
         s.set_read_timeout(None);
@@ -30,6 +30,7 @@ fn config(resolver: Resolver, timeout: Duration) -> Config {
 #[test]
 fn a_fresh_deadline_is_not_taken_for_a_late_one() {
     let (origin, _) = http_origin();
+    let origin = origin.address();
     let (addr, _) = proxy(Rules::default());
     let timeout = Duration::from_millis(50);
     // Stands still, so on the system's clock its deadlines are soon past.
@@ -51,11 +52,13 @@ fn a_fresh_deadline_is_not_taken_for_a_late_one() {
 #[test]
 fn a_silent_proxy_leaves_time_on_the_clients_clock() {
     let (origin, _) = http_origin();
+    let origin = origin.address();
     let (live, _) = proxy(Rules::default());
     let clock = ahead();
     let begun = clock.time();
     let second = Duration::from_secs(1);
-    let routes = [silent(&clock, second), live.address()]
+    let quiet = silent(&clock, second);
+    let routes = [quiet.address(), live.address()]
         .map(|a| Route::Proxy(Proxy::parse(&format!("http://{a}")).unwrap()))
         .to_vec();
     let c = BlockingClient::try_new(Config {
@@ -76,6 +79,7 @@ fn a_deadline_of_the_client_is_reported_with_its_cause() {
     let clock = ahead();
     let second = Duration::from_secs(1);
     let silent = silent(&clock, second);
+    let silent = silent.address();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&seen);
     let routes = ProxyConnector::new(explicit(&format!("http://{silent}")))
@@ -111,6 +115,7 @@ fn only_the_connectors_own_limit_ends_the_wait_of_others() {
         let held = Arc::new(Mutex::new(Vec::new()));
         let keep = Arc::clone(&held);
         let silent = serve(move |s| keep.lock().unwrap().push(s));
+        let silent = silent.address();
         let until = |done: &dyn Fn() -> bool| {
             let give_up = SystemClock.now() + patience();
             while !done() {
@@ -163,12 +168,13 @@ fn only_the_connectors_own_limit_ends_the_wait_of_others() {
 #[tokio::test]
 async fn the_runtimes_clock_need_not_be_the_systems() {
     let (origin, _) = http_origin();
+    let origin = origin.address();
     let (addr, _) = proxy(Rules::default());
     let timeout = Duration::from_millis(50);
     // Paused time goes on by itself when all are idle, but not while there is
     // blocking work. It ends with the sender, also if the test fails.
-    let (_held, hold) = std::sync::mpsc::channel::<()>();
-    drop(tokio::task::spawn_blocking(move || hold.recv()));
+    let (held, hold) = std::sync::mpsc::channel::<()>();
+    let blocker = tokio::task::spawn_blocking(move || hold.recv());
     tokio::time::pause();
     // real-time: this has to pass there.
     std::thread::sleep(timeout * 2);
@@ -177,4 +183,6 @@ async fn the_runtimes_clock_need_not_be_the_systems() {
     let url = format!("http://localhost:{}/", origin.port());
     let page = c.send(Request::get(&url).unwrap()).await.unwrap();
     assert_eq!(page.text().await.unwrap(), "origin");
+    drop(held);
+    assert!(blocker.await.unwrap().is_err());
 }

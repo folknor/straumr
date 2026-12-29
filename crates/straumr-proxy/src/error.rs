@@ -70,9 +70,11 @@ pub enum Error {
     DigestRenewalExhausted {
         remembered: bool,
     },
-    /// The stream given to [`drive`](crate::drive) is not ready, or its own time
-    /// limit for one call ran out. Nothing has failed: call `drive` again with the
-    /// same stream and handshake. Until then there is no tunnel.
+    /// The stream given to [`drive`](crate::drive) is not ready, its own time
+    /// limit for one call ran out, or it has put the operation off
+    /// ([`straumr_time::is_deferred`] tells). Nothing has failed: call `drive` again with the
+    /// same stream and handshake, on a later turn if the operation was put off. Until
+    /// then there is no tunnel.
     NotReady(io::Error),
     /// The time ran out in `step`, the last one that began in time.
     Timeout {
@@ -194,7 +196,9 @@ impl Error {
     pub(crate) fn unreachable(&self) -> bool {
         match self {
             Self::Timeout { .. } | Self::Closed | Self::Io(_) => true,
-            // What is not known to be the peer's or the network's is final.
+            // Attempt::undialled turns Expired into a Timeout if the cutoff passed,
+            // or a local failure otherwise. A bare Expired has no cutoff evidence
+            // to justify another route or count against the proxy.
             Self::Dial { source, .. } => matches!(
                 source,
                 DialError::Unreachable(_) | DialError::Silent(_) | DialError::NoRoute(_)
@@ -251,6 +255,8 @@ impl Error {
             Self::SettingsThread(_)
             | Self::LookupCapacity
             | Self::LoginCapacity
+            | Self::LoginProvider(_)
+            | Self::DigestCountExhausted
             | Self::Entropy(_)
             | Self::BlockingSetup(_)
             | Self::ProxyTlsSetup(_)
@@ -274,12 +280,10 @@ impl Error {
             | Self::InvalidEnvironment(_)
             | Self::InvalidSystemSettings(_)
             | Self::OriginTls(_)
-            | Self::LoginProvider(_)
             | Self::AuthenticationRequired
             | Self::AuthenticationRejected { .. }
             | Self::LoginDenied(_)
             | Self::DigestRenewalExhausted { .. }
-            | Self::DigestCountExhausted
             | Self::Refused { .. }
             | Self::Socks(_)
             | Self::Protocol(_)
@@ -420,6 +424,7 @@ reasons! {
     InvalidInput {
         ProxyPort => "proxy port",
         ProxyHost => "proxy host",
+        ProxyLogin => "proxy URL login",
         ProxyScheme => "proxy scheme",
         BasicCredentials => "Basic credentials",
         SocksCredentials => "SOCKS credentials",
@@ -456,6 +461,7 @@ reasons! {
 pub enum UnsupportedFeature {
     Socks4Password,
     SocksPath,
+    SocksHeaders,
     Ipv6ThroughSocks4,
     /// A `LoginProvider` was asked for a scheme it does not offer.
     ProviderScheme,
@@ -468,6 +474,7 @@ impl fmt::Display for UnsupportedFeature {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Socks4Password => "a password for a SOCKS 4 proxy",
+            Self::SocksHeaders => "HTTP header fields for a SOCKS proxy",
             Self::SocksPath => "a SOCKS proxy with a path",
             Self::Ipv6ThroughSocks4 => "an IPv6 target through SOCKS 4",
             Self::ProviderScheme => "a login scheme the provider does not offer",
@@ -500,7 +507,7 @@ impl fmt::Debug for Error {
                 .field("source", source)
                 .finish(),
             Self::InvalidEnvironment(variable) => one(f, "InvalidEnvironment", variable),
-            Self::InvalidSystemSettings(origin) => one(f, "InvalidSystemSettings", origin),
+            Self::InvalidSystemSettings(problem) => one(f, "InvalidSystemSettings", problem),
             Self::SettingsProgram { program, cause } => f
                 .debug_struct("SettingsProgram")
                 .field("program", program)
@@ -575,15 +582,16 @@ impl fmt::Display for Error {
                 f.write_str("there was no thread to read the proxy settings of the system")
             }
             Self::KdeSettings { root, cause } => {
+                f.write_str("kioslaverc")?;
                 if let Some(root) = root {
-                    write!(f, "{root:?} ")?;
+                    write!(f, " ({root})")?;
                 }
-                write!(f, "kioslaverc: {cause}")
+                write!(f, ": {cause}")
             }
             Self::MacOsSettings(cause) => write!(f, "the proxy settings of macOS: {cause}"),
             Self::WinHttpSettings(cause) => write!(f, "Windows Internet Options: {cause}"),
-            Self::InvalidSystemSettings(origin) => {
-                write!(f, "invalid system proxy settings ({origin:?})")
+            Self::InvalidSystemSettings(problem) => {
+                write!(f, "invalid system proxy settings ({problem})")
             }
             Self::InvalidLimit(_) => f.write_str("a limit on the proxy's replies cannot be used"),
             Self::InvalidConnect(_) => f.write_str("the CONNECT request cannot be written"),
@@ -734,6 +742,8 @@ impl Error {
             | Self::InvalidLimit(_)
             | Self::InvalidEnvironment(_)
             | Self::InvalidSystemSettings(_)
+            | Self::ProxyTlsSetup(_)
+            | Self::OriginTlsSetup(_)
             | Self::Misuse(_) => io::ErrorKind::InvalidInput,
             Self::Unsupported(_) | Self::MissingEngine => io::ErrorKind::Unsupported,
             Self::Protocol(_) => io::ErrorKind::InvalidData,
@@ -753,9 +763,7 @@ impl Error {
             | Self::SystemRead(_)
             | Self::SettingsThread(_)
             | Self::ProxyTls { .. }
-            | Self::ProxyTlsSetup(_)
             | Self::OriginTls(_)
-            | Self::OriginTlsSetup(_)
             | Self::LoginProvider(_)
             | Self::Entropy(_)
             | Self::Internal(_)

@@ -234,6 +234,43 @@ fn both_drivers_report_session_and_pipe_events() {
         .enable_all()
         .build()
         .unwrap();
+    let invalid = straumr_sftp::SshConfig::new("");
+    let options = SessionOptions::default();
+    for error in [
+        Sftp::connect_with(&invalid, options.clone()).unwrap_err(),
+        runtime
+            .block_on(straumr_sftp::tokio::Sftp::connect_with(
+                &invalid,
+                options.clone(),
+            ))
+            .unwrap_err(),
+    ] {
+        assert!(matches!(error, Error::InvalidConfig(_)));
+        assert_eq!(error.session(), None);
+    }
+    assert!(events().is_empty());
+
+    // A resolved command whose spawn fails is already a transport attempt.
+    let scratch = straumr_test_support::Scratch::new("sftp-missing");
+    let missing = || std::process::Command::new(scratch.path().join("missing"));
+    let check_spawn = |error: Error| {
+        assert!(matches!(error, Error::Spawn { .. }));
+        let id = error.session().unwrap();
+        assert_eq!(
+            events(),
+            [Event::SftpEnded {
+                session: id,
+                reason: SftpEnd::Local,
+            }]
+        );
+    };
+    check_spawn(Sftp::from_command(missing(), options.clone()).unwrap_err());
+    check_spawn(
+        runtime
+            .block_on(straumr_sftp::tokio::Sftp::from_command(missing(), options))
+            .unwrap_err(),
+    );
+
     runtime.block_on(async {
         for interrupted in [false, true] {
             let result = straumr_sftp::tokio::Sftp::from_io(

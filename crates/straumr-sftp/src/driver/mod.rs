@@ -8,6 +8,7 @@ pub mod tokio;
 use crate::ssh::SshLaunch;
 use crate::{Error, Expired, Failure, SessionTimeout};
 use std::process::Command;
+use straumr_time::Deadline;
 
 enum Launch {
     Ssh(SshLaunch),
@@ -22,6 +23,11 @@ struct Prepared {
 }
 
 impl Launch {
+    /// Resolve settings before either driver begins a transport attempt.
+    fn resolve(config: &crate::SshConfig, timeout: SessionTimeout) -> crate::Result<Self> {
+        Ok(Self::Ssh(config.command(timeout)?.launch()))
+    }
+
     fn prepare(self) -> Prepared {
         let (mut command, stderr, default_program, login) = match self {
             Self::Ssh(plan) => (plan.command, None, plan.default_program, Some(plan.login)),
@@ -38,34 +44,42 @@ impl Launch {
     }
 }
 
-fn connect_expired(session: straumr_diagnostics::SessionId, timeout: SessionTimeout) -> Error {
+fn connect_expired(
+    session: Option<straumr_diagnostics::SessionId>,
+    timeout: SessionTimeout,
+) -> Error {
     Error::TimedOut {
         limit: Expired::Connect(timeout),
-        failure: Failure::of(session),
+        failure: session.map_or_else(Failure::default, Failure::of),
     }
 }
 
 /// Owns the one terminal report until the transport passes to the client.
 /// Dropping a pending Tokio launch also ends the attempt.
-struct Opening {
+struct Attempt {
     id: crate::session::SessionId,
+    deadline: Deadline,
     reason: Option<straumr_diagnostics::SftpEnd>,
 }
 
-impl Opening {
-    fn new(id: crate::session::SessionId) -> Self {
+impl Attempt {
+    /// Settings resolution spends the connect budget without taking a number.
+    fn new(deadline: Deadline) -> Self {
         Self {
-            id,
+            id: crate::session::next_id(),
+            deadline,
             reason: Some(straumr_diagnostics::SftpEnd::Dropped),
         }
     }
 
-    fn ready<T>(mut self, setup: crate::Result<T>) -> crate::Result<T> {
+    fn handoff(mut self) -> (crate::session::SessionId, Deadline) {
+        self.reason = None;
+        (self.id, self.deadline)
+    }
+
+    fn ready<T>(mut self, setup: crate::Result<T>) -> crate::Result<(T, Deadline)> {
         match setup {
-            Ok(value) => {
-                self.reason = None;
-                Ok(value)
-            }
+            Ok(value) => Ok((value, self.handoff().1)),
             Err(error) => {
                 self.reason = Some(match &error {
                     Error::TimedOut { limit, .. } => {
@@ -78,7 +92,7 @@ impl Opening {
         }
     }
 }
-impl Drop for Opening {
+impl Drop for Attempt {
     fn drop(&mut self) {
         if let Some(reason) = self.reason {
             straumr_diagnostics::report!(straumr_diagnostics::Event::SftpEnded {

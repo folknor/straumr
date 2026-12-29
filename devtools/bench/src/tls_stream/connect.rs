@@ -11,14 +11,13 @@
 use super::transport::{Adapter, Counted, Counts, Raw};
 use super::{Identity, Options, client_config, failed, server_config};
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, millis};
-use std::collections::HashSet;
+use std::cell::Cell;
 use std::future::{Future, poll_fn};
 use std::io;
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll, Waker};
-use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 use straumr_bench::procfs::threads_with_prefix;
 use straumr_crypto::rng::EntropySource;
@@ -70,6 +69,19 @@ struct Setup {
     wait: Duration,
 }
 
+impl Setup {
+    fn device(self) -> bool {
+        self.signer != Signer::InProcess
+    }
+
+    /// Multiple slots keep their samples until the combined vectors have
+    /// been reserved for sorting. A single slot sorts in place.
+    fn samples(self, concurrent: u64) -> u64 {
+        let series = 1 + u64::from(self.blocks) + u64::from(self.device());
+        series * if concurrent == 1 { 1 } else { 2 }
+    }
+}
+
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let driver = args.choice("driver", &["blocking", "tokio", "futures-io"])?;
     let side = args.choice("side", &["client", "server"])?;
@@ -79,7 +91,6 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let wait_us = args.u64("wait-us")?;
     let concurrent = args.u64("concurrent")?;
     let count = args.bounded("count", 1, u64::from(u32::MAX))?;
-    crate::common::sample_budget::<Duration>(args, count, 1)?;
     let abandoned = args.u64("abandoned")?;
     let setup = Setup {
         driver: match driver.as_str() {
@@ -101,7 +112,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             "--concurrent {concurrent}: 1 to {MAX_CONCURRENT}, and no more than --count"
         )));
     }
-    if setup.client && setup.signer != Signer::InProcess && !client_auth {
+    if setup.client && setup.device() && !client_auth {
         return Err(args.reject("a client signs only with --client-auth yes"));
     }
     if !setup.client && setup.blocks && !client_auth {
@@ -111,6 +122,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         return Err(args.reject("--abandoned needs an asynchronous driver and a blocking verifier"));
     }
 
+    crate::common::sample_budget::<Duration>(args, count, setup.samples(concurrent))?;
     let mut phases = Phases::start(markers);
     let identity = Identity::from_args(args)?;
     args.finish()?;
@@ -123,14 +135,8 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         group: Some(GROUP),
         client_auth,
     };
-    let checks = Arc::new(Checks::new(count));
-    let mut slots = Vec::new();
-    for i in 0..concurrent {
-        let share = count / concurrent + u64::from(i < count % concurrent);
-        slots.push(Slot::new(&identity, &options, setup, share, &checks)?);
-    }
     // One that is not measured, so that the first is no different from the rest.
-    let warm = Slot::new(&identity, &options, setup, 1, &Arc::new(Checks::new(1)))?;
+    let warm = Slot::new(&identity, &options, setup, 1, &Arc::new(Checks::new()))?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(usize::try_from(concurrent.min(WORKERS)).map_err(|e| e.to_string())?)
         .enable_all()
@@ -138,6 +144,13 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         .map_err(|e| e.to_string())?;
     let warm = all(&runtime, vec![warm], None, |_| {})?;
     warm.expect_all(1)?;
+    drop(warm);
+    let checks = Arc::new(Checks::new());
+    let mut slots = Vec::new();
+    for i in 0..concurrent {
+        let share = count / concurrent + u64::from(i < count % concurrent);
+        slots.push(Slot::new(&identity, &options, setup, share, &checks)?);
+    }
     let threads_before = threads_with_prefix("")?;
     let mut stuck = (abandoned > 0)
         .then(|| Stuck::start(&runtime, &identity, &options, setup, abandoned))
@@ -249,19 +262,31 @@ struct Checks {
     calls: AtomicU64,
     active: AtomicU64,
     most: AtomicU64,
-    threads: Mutex<HashSet<ThreadId>>,
+    run: u64,
+    threads: AtomicU64,
 }
 
 impl Checks {
-    fn new(count: u64) -> Self {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         Self {
             calls: AtomicU64::new(0),
             active: AtomicU64::new(0),
             most: AtomicU64::new(0),
-            // The window should not have to make room.
-            threads: Mutex::new(HashSet::with_capacity(
-                usize::try_from(count).unwrap_or(usize::MAX),
-            )),
+            run: NEXT.fetch_add(1, Relaxed),
+            threads: AtomicU64::new(0),
+        }
+    }
+
+    fn count_thread(&self) {
+        // This process runs one warmup followed by one measured group.
+        // A verifier worker can serve both. Count it once in each group,
+        // even if other workers retire and are replaced during a long run.
+        thread_local! {
+            static LAST: Cell<u64> = const { Cell::new(0) };
+        }
+        if LAST.replace(self.run) != self.run {
+            self.threads.fetch_add(1, Relaxed);
         }
     }
 }
@@ -281,7 +306,7 @@ impl CertificateVerifier for Check {
         self.shared.calls.fetch_add(1, Relaxed);
         let active = self.shared.active.fetch_add(1, Relaxed) + 1;
         self.shared.most.fetch_max(active, Relaxed);
-        lock(&self.shared.threads).insert(std::thread::current().id());
+        self.shared.count_thread();
         if !self.wait.is_zero() {
             std::thread::sleep(self.wait);
         }
@@ -494,9 +519,10 @@ impl Slot {
     ) -> Result<Self, Failure> {
         let room = usize::try_from(count).map_err(|e| e.to_string())?;
         let last_read = Arc::new(Mutex::new(Instant::now()));
-        let entries = Arc::new(Mutex::new(Vec::with_capacity(room)));
+        let checks_room = if setup.blocks { room } else { 0 };
+        let entries = Arc::new(Mutex::new(Vec::with_capacity(checks_room)));
         let asked = Arc::new(Mutex::new(Asked {
-            late: Vec::with_capacity(room),
+            late: Vec::with_capacity(if setup.device() { room } else { 0 }),
             ..Asked::default()
         }));
         let party = if setup.client {
@@ -533,6 +559,11 @@ impl Slot {
         })
     }
 
+    /// Allocate before this worker signals readiness.
+    fn tally(&self) -> Tally {
+        Tally::new(usize::try_from(self.count).expect("bounded sample count"))
+    }
+
     fn found(self, tally: Tally) -> Ended {
         Ended {
             tally,
@@ -541,8 +572,7 @@ impl Slot {
         }
     }
 
-    fn on_a_thread(&self, released: Instant) -> Result<Tally, Failure> {
-        let mut tally = Tally::new(self.count);
+    fn on_a_thread(&self, released: Instant, mut tally: Tally) -> Result<Tally, Failure> {
         let mut started = released;
         for _ in 0..self.count {
             let (own, io) = self.ends.sessions(&self.last_read).map_err(failed)?;
@@ -556,9 +586,9 @@ impl Slot {
     async fn on_a_task(
         &self,
         released: Instant,
+        mut tally: Tally,
         patience: Option<Duration>,
     ) -> Result<Tally, Failure> {
-        let mut tally = Tally::new(self.count);
         let mut started = released;
         for done in 0..self.count {
             let (own, io) = self.ends.sessions(&self.last_read).map_err(failed)?;
@@ -635,9 +665,9 @@ struct Tally {
 }
 
 impl Tally {
-    fn new(count: u64) -> Self {
+    fn new(count: usize) -> Self {
         Self {
-            latencies: Vec::with_capacity(usize::try_from(count).unwrap_or(0)),
+            latencies: Vec::with_capacity(count),
             counts: Counts::default(),
             polls: 0,
             refused: 0,
@@ -683,8 +713,8 @@ fn all(
     mut window: impl FnMut(bool),
 ) -> Result<Ended, Failure> {
     let blocking = slots.first().is_some_and(|s| s.driver == Driver::Blocking);
-    let mut results = Vec::with_capacity(slots.len());
     if blocking {
+        let mut results = Vec::with_capacity(slots.len());
         let ready = std::sync::Barrier::new(slots.len() + 1);
         let go = std::sync::Barrier::new(slots.len() + 1);
         let release = OnceLock::new();
@@ -694,9 +724,10 @@ fn all(
                 .iter()
                 .map(|slot| {
                     scope.spawn(|| {
+                        let tally = slot.tally();
                         ready.wait();
                         go.wait();
-                        slot.on_a_thread(release_at())
+                        slot.on_a_thread(release_at(), tally)
                     })
                 })
                 .collect();
@@ -722,21 +753,22 @@ fn all(
             .map(|slot| {
                 let (ready, mut released) = (Arc::clone(&ready), released.clone());
                 tokio::spawn(async move {
+                    let tally = slot.tally();
                     ready.wait().await;
                     let at = *released
                         .wait_for(Option::is_some)
                         .await
                         .map_err(|e| e.to_string())?;
                     let at = at.ok_or("not released")?;
-                    let tally = slot.on_a_task(at, patience).await?;
+                    let tally = slot.on_a_task(at, tally, patience).await?;
                     Ok::<_, Failure>(slot.found(tally))
                 })
             })
             .collect();
+        let mut ended = Vec::with_capacity(workers.len());
         ready.wait().await;
         window(true);
         release.send_replace(Some(Instant::now()));
-        let mut ended = Vec::with_capacity(workers.len());
         for worker in workers {
             ended.push(worker.await);
         }
@@ -752,10 +784,25 @@ fn all(
 
 impl Ended {
     fn sum(slots: Vec<Self>) -> Self {
+        let mut sum = if slots.len() == 1 {
+            slots.into_iter().next().expect("one slot")
+        } else {
+            Self::merge(slots)
+        };
+        sum.tally.latencies.sort_unstable();
+        sum.entries.sort_unstable();
+        sum.asked.late.sort_unstable();
+        sum
+    }
+
+    fn merge(slots: Vec<Self>) -> Self {
         let mut sum = Self {
-            tally: Tally::new(0),
-            entries: Vec::new(),
-            asked: Asked::default(),
+            tally: Tally::new(slots.iter().map(|s| s.tally.latencies.len()).sum()),
+            entries: Vec::with_capacity(slots.iter().map(|s| s.entries.len()).sum()),
+            asked: Asked {
+                late: Vec::with_capacity(slots.iter().map(|s| s.asked.late.len()).sum()),
+                ..Asked::default()
+            },
         };
         for slot in slots {
             sum.tally.latencies.extend(slot.tally.latencies);
@@ -769,9 +816,6 @@ impl Ended {
             sum.asked.resumes += slot.asked.resumes;
             sum.asked.late.extend(slot.asked.late);
         }
-        sum.tally.latencies.sort_unstable();
-        sum.entries.sort_unstable();
-        sum.asked.late.sort_unstable();
         sum
     }
 
@@ -831,7 +875,7 @@ impl Ended {
             ("signer_resumes", self.asked.resumes),
             ("verifier_calls", checks.calls.load(Relaxed)),
             ("verifier_most_at_once", checks.most.load(Relaxed)),
-            ("verifier_threads", lock(&checks.threads).len() as u64),
+            ("verifier_threads", checks.threads.load(Relaxed)),
         ] {
             report.put(name, value);
         }
@@ -1032,6 +1076,36 @@ fn peer_tls_conflicting_choices_are_usage_errors() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sample_budget_includes_callbacks_and_merge() {
+        let mut setup = Setup {
+            driver: Driver::Blocking,
+            client: false,
+            signer: Signer::InProcess,
+            blocks: false,
+            wait: Duration::ZERO,
+        };
+        assert_eq!(setup.samples(1), 1);
+        setup.blocks = true;
+        assert_eq!(setup.samples(2), 4);
+        setup.signer = Signer::Polled;
+        assert_eq!(setup.samples(1), 3);
+        assert_eq!(setup.samples(4), 6);
+    }
+
+    #[test]
+    fn verifier_threads_count_once_per_group() {
+        for _ in 0..2 {
+            let checks = Checks::new();
+            checks.count_thread();
+            checks.count_thread();
+            std::thread::scope(|scope| {
+                scope.spawn(|| checks.count_thread());
+            });
+            assert_eq!(checks.threads.load(Relaxed), 2);
+        }
+    }
 
     #[test]
     fn percentiles_are_entries_of_the_list() {

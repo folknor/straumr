@@ -119,9 +119,15 @@ a direct route. Lists can differ from target to target, so the same place can be
 What else is told of the settings:
 
 - `ProxySettingsRead`: the settings of the system were read for the first time, are not what
-  they were, or can be read again. Reading them again with the same result is no event. The fields
-  say where they are from and whether they have a search for a script, a named script or proxies. A
-  change of an address or of the exceptions leaves them as they were.
+  they were, or can be read again. Reading them again with the same result is no event. Its `state` is
+  one of these. A change of an address or of the exceptions is news with the same state as before.
+  - `Absent`: no source has settings.
+  - `Direct(origin)`: the source has neither a proxy nor a script, nor asks for a search.
+  - `Configured`: with the `origin`, and whether there is a search for a script (`detect`), a named
+    `script` or `proxies`. One entry that cannot be read counts as being there.
+  - `Unreadable(origin, problem)`, at `Warn`: the source was read and cannot be made sense of as a whole, as with an
+    unknown proxy mode. Every target that goes by the settings fails with `Error::InvalidSystemSettings`, and
+    none of them goes direct. `ProxySourceProblem` has the kind of fault.
 - `ProxySettingsReadFailed`, at `Warn`: whose settings could not be read, and the kind of failure.
   Each kind comes once until the settings can be read again.
 - `ProxyBypassEntrySkipped`, at `Warn`: an entry of a [bypass list](#environment-variables-and-no_proxy)
@@ -303,7 +309,8 @@ PAC answers use a keyword followed by a host and optional port. For example,
 
 Credentials in a proxy URL are percent-decoded. In a username or password:
 
-- `/`, `?`, `#`, and `%` must be percent-encoded.
+- `/`, `?`, `#`, and `%` must be percent-encoded. A login where one of them is not, as far as
+  that can be told, is refused with `InvalidInput::ProxyLogin`.
 - `Proxy::parse` ignores the path, query and fragment of an HTTP or HTTPS
   proxy URL unless one contains `@`. It rejects that URL because an unencoded
   `/`, `?` or `#` in a password could turn the username into the proxy host.
@@ -323,8 +330,14 @@ its place after the caller gives up.
   use the script timeout for the turn and evaluation together. A new asynchronous claim
   that would wait when all 16 process places are occupied fails immediately. This also
   applies to an HTTP request made inside a settings reader, so nested readers cannot
-  wait indefinitely for the places they hold. Avoid using a resolver to read its own settings.
+  wait indefinitely for the places they hold. Joining a read or a script load that is
+  under way needs no place, so it does not fail for want of one.
   Caller exhaustion and settings admission refusal return `Error::LookupCapacity`.
+- A settings reader cannot ask its own resolver for a route, since that lookup would wait for the very read.
+  A lookup from the thread of the reader fails at once with `Error::LookupCapacity`. That also goes
+  for a task of somebody else that an executor in the reader polls on that thread: it could go on only once the reader has
+  returned, and the next lookup finds the result. If the reader waits for another thread that asks,
+  nobody can see that, and that lookup fails after the two minutes or at its own deadline.
 - Asynchronous lookups wait for admission to work on threads of their own, with 16 places per
   process and 4 per resolver. Waiting uses the connection deadline but leaves
   the lookup allowance intact. Synchronous work on the calling thread takes
@@ -844,7 +857,8 @@ The WebSocket dialer requires a tunnel through a proxy for both `ws` and `wss`,
 even with `forward_http()`.
 `Proxy::with_header` rejects framing, hop-by-hop, `Host`, and `Expect` fields; a
 single `Proxy-Authorization` header overrides built-in logins for both `CONNECT`
-and forwarding. It goes out unchanged with every request that is forwarded, so its value has to be good for
+and forwarding. A SOCKS proxy has no place for header fields, so there it refuses each of them with
+`UnsupportedFeature::SocksHeaders`. The field goes out unchanged with every request that is forwarded, so its value has to be good for
 more than one: that of a Digest login is not. Call `HttpConnector::refusals_as_responses()` to receive a forwarded `407` as an HTTP
 response instead of an error (the login is still judged and `on_failure` is
 still called).
@@ -983,6 +997,13 @@ parts, and nothing begins beside a silent route.
   unreachable dial, silent dial, no route, connection closed or I/O error
   before the first byte, a proxy-TLS transport error before the proxy sent a
   byte, or a network timeout before the proxy answered.
+- **A SOCKS 4 proxy is passed over for an IPv6 target.** The protocol has no form for such an address, so
+  this route is out before the proxy is dialled, and nothing is held against the proxy. The next one is
+  tried, `Route::Direct` only if the list has it. That is so with `socks4://` and `socks4a://` if the
+  target is an IPv6 address, and with `socks4://` if the lookup of its name finds nothing but IPv6
+  addresses. IPv4-mapped addresses count as IPv4. With `socks4a://` the proxy looks a name up, so a name is
+  never a reason. The route is reported as any that failed, with
+  `UnsupportedFeature::Ipv6ThroughSocks4`, which is the error if no route is left.
 - **Failures that are final (no failover to a later route)**:
   - Any proxy refusal (`407`, non-2xx `CONNECT`, SOCKS refusal), malformed
     reply, or proxy TLS handshake/certificate failure (or any TLS failure after
@@ -1056,6 +1077,15 @@ The events of `straumr-diagnostics` about this, each with the `ProxyRoute`:
 
 See [timeouts and errors](timeouts-and-errors.md) for how deadlines are split
 across routes and how `ConnectError` reports the other routes that failed.
+
+Under an HTTP client, a failure of this side is `ErrorKind::Local` and not `ErrorKind::Proxy`, since
+neither the proxy nor its settings are at fault:
+
+- `LocalKind::LoginProvider`: a `LoginProvider` failed for a reason of its own (`Error::LoginProvider`).
+- `LocalKind::ProxyCapacity`: there was no place for another login or lookup, or the count of a Digest
+  nonce is used up (`Error::LoginCapacity`, `Error::LookupCapacity`, `Error::DigestCountExhausted`).
+
+The source of either is the `ConnectError`.
 
 ## Logins
 

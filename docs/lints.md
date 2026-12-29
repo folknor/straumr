@@ -159,9 +159,11 @@ the function, whatever its name in the file, but see only what is compiled on th
 expectation of its own with the reason, and `sftp-bans-have-no-module-wide-exception` finds one that
 covers a module or a whole test.
 
-A thread or task that a test starts and lets go can panic, or fail, and the test passes. In the
-tests of `straumr-sftp` the server that a test plays therefore belongs to a `Peer`, or on Tokio to
-the `Peers` of `with_peers`, and the test ends only once that has ended and was well.
+A thread or task that a test starts and lets go can panic, or fail, and the test passes. So `joined`
+waits for a thread, within `patience()`, and passes its panic on. The peers of a Tokio test are started
+in `with_peers`, which ends only once every one of them has ended and was well. `supervised` does the
+same without a time limit, for time that stands still. In the tests of `straumr-sftp` the server that a
+test plays belongs to a `Peer`, or on Tokio to the `Peers` of its own `with_peers`, which rest on these.
 `sftp-test-spawn-owner` finds every other thread and task there. One that is joined by hand says
 where in a comment `// joined:` on the line above.
 
@@ -172,7 +174,11 @@ slow machine would test something else. `test-patience-owner` knows such waits b
 before, and `test-agent-patience` finds a time that is written out for a whole request of ureq. The tests of the
 server also have `PROMPT`, and `test-prompt-owner` keeps that name to them.
 
-`patience`, the guards and `paused` are in `straumr-test-wait`, which depends on no crate of the workspace.
+What a panicking caller can do is in `hostile` of `straumr-test-support`: a waker that panics as it wakes and as it
+is dropped, with payloads that panic when they are dropped. A test of code that runs the wakers or the
+payloads of others uses these, since one that throws plain text does not find a payload that is let go carelessly.
+
+`patience`, the guards, `with_peers`, `hostile` and `paused` are in `straumr-test-wait`, which depends on no crate of the workspace.
 `check_workspace.py` holds it to that. So the unit tests of the crates that `straumr-test-support` is built on use it
 as well: with `straumr-test-support` itself they would be linked with a second build of their own crate, whose
 types are not theirs. All others get it through `straumr-test-support`.

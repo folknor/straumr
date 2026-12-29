@@ -65,7 +65,7 @@ fn a_refused_handshake_is_a_failure_of_tls() {
                 let serving = thread::spawn(move || server.serve().unwrap());
                 let failed = greet();
                 stop.shutdown();
-                serving.join().unwrap();
+                straumr_test_support::joined("server", straumr_test_support::patience(), serving);
                 failed
             };
             assert_eq!(

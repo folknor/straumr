@@ -357,7 +357,7 @@ impl Engine for H1Engine {
         let mut head = h1::Request::new(r.method.clone(), target)
             .generated_header("host", host.authority().as_str());
         for (k, v) in &r.headers {
-            head = head.header(k.as_str(), v.as_bytes());
+            head = head.header(k.as_str(), v);
         }
         if let Some(plan) = r.upload {
             // HTTP/1 can omit framing for an empty request body.

@@ -197,6 +197,18 @@ impl Report {
 }
 
 #[test]
+fn explicit_labels_keep_their_type_for_every_cpu_count_and_float_spelling() {
+    for label in ["", "3", "0,12", "inf", "nan"] {
+        let mut report = Report::default();
+        report.text("label", label);
+        assert_eq!(
+            report.frame().unwrap(),
+            format!("@straumr-v1 begin\n@straumr-v1 s label={label}\n@straumr-v1 end 1\n")
+        );
+    }
+}
+
+#[test]
 fn peer_report_rejects_invalid_fields_before_printing() {
     for (key, value) in [
         ("", "x"),

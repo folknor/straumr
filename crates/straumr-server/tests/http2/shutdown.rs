@@ -13,7 +13,7 @@ fn a_stop_refuses_a_late_request_while_an_earlier_one_finishes() {
         let parts = RequestParts {
             method: Method::GET,
             target: straumr_http_core::h2::conn::RequestTarget::origin(
-                Scheme::Https,
+                client.scheme,
                 Authority::parse("localhost").unwrap(),
                 OriginForm::parse("/large").unwrap(),
             ),
@@ -148,7 +148,7 @@ fn an_idle_connection_makes_room_and_says_so() {
         old.dismissed();
         drop(old);
         let next = server.stream_on(next, &[b"h2", b"http/1.1"]);
-        let mut new = Client::new(next, conn::Config::default().auto_release(true));
+        let mut new = server.client_on(next, conn::Config::default().auto_release(true));
         let second = new.get("/");
         assert_eq!(new.wait(second).status, 200);
         // One with a request does not.
@@ -165,7 +165,7 @@ fn an_idle_connection_makes_room_and_says_so() {
         new.dismissed();
         drop(new);
         let next = server.stream_on(next, &[b"h2", b"http/1.1"]);
-        let mut last = Client::new(next, conn::Config::default().auto_release(true));
+        let mut last = server.client_on(next, conn::Config::default().auto_release(true));
         let third = last.get("/");
         assert_eq!(last.wait(third).status, 200);
         drop(last);
@@ -505,7 +505,10 @@ fn whoever_drives_a_stream_hears_why_it_ended() {
         panic!("{ended:?}");
     };
     assert_eq!(error.code(), ErrorCode::PROTOCOL_ERROR);
-    assert_eq!(client.join().unwrap(), Some(ErrorCode::PROTOCOL_ERROR));
+    assert_eq!(
+        straumr_test_support::joined("client", straumr_test_support::patience(), client),
+        Some(ErrorCode::PROTOCOL_ERROR)
+    );
     assert_eq!(dropped.load(Ordering::SeqCst), 1);
 }
 

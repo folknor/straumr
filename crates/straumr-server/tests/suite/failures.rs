@@ -577,7 +577,10 @@ fn a_producer_does_not_hide_that_the_client_left() {
                 ErrorKind::ConnectionReset | ErrorKind::BrokenPipe | ErrorKind::ConnectionAborted
             ));
             stop.shutdown();
-            assert_eq!(serving.join().unwrap().survivors, 0);
+            assert_eq!(
+                straumr_test_support::joined("server", patience(), serving).survivors,
+                0
+            );
             assert!(without_the_end(events).is_empty());
         }
     }
@@ -758,7 +761,10 @@ fn a_panic_of_an_upgrade_is_reported_wherever_its_stream_is() {
         ));
         drop(stream);
         stop.shutdown();
-        assert_eq!(serving.join().unwrap().survivors, 0);
+        assert_eq!(
+            straumr_test_support::joined("server", patience(), serving).survivors,
+            0
+        );
         assert!(without_the_end(events).is_empty(), "reported twice");
     }
 }
@@ -824,7 +830,7 @@ fn a_fatal_accept_error_is_told_before_the_drain_ends() {
         );
         assert!(!serving.is_finished());
         finish.send(()).unwrap();
-        let ended = serving.join().unwrap().unwrap_err();
+        let ended = straumr_test_support::joined("server", patience(), serving).unwrap_err();
         assert_eq!(ended.kind(), ErrorKind::InvalidInput);
     }
 }
@@ -884,7 +890,7 @@ fn a_broken_listener_leaves_the_others_serving() {
                 "{event:?}"
             );
         }
-        let ended = serving.join().unwrap().unwrap_err();
+        let ended = straumr_test_support::joined("server", patience(), serving).unwrap_err();
         let failure = straumr_server::blocking::ServeFailure::of(&ended).unwrap();
         assert_eq!(failure.error.kind(), ended.kind());
         assert_eq!(failure.drain.reason, straumr_server::DrainReason::Clean);
@@ -944,7 +950,7 @@ fn what_ends_an_upload_names_its_phase() {
             let ended =
                 web::serve_connection(stream, &app, config, info, EventSink::new(tx).into());
             let ended = ended.err().unwrap();
-            ends.join().unwrap();
+            straumr_test_support::joined("ends", patience(), ends);
             (ended.phase, ended.cause)
         } else {
             let server = web::blocking::Server::new(app)
@@ -957,7 +963,7 @@ fn what_ends_an_upload_names_its_phase() {
             // real-time: nothing tells when it has.
             thread::sleep(SHORT);
             stop.abort();
-            serving.join().unwrap();
+            straumr_test_support::joined("server", patience(), serving);
             let (failed, end) = split(events.iter());
             assert_eq!(end, [End::Forced, End::Drained]);
             let failed = failures(failed);
@@ -1188,7 +1194,11 @@ fn a_listener_that_panics_takes_no_parked_session_along() {
     PANIC.store(true, Ordering::SeqCst);
     // It wakes the listener, which asks for the time.
     let _another = connect(address);
-    assert!(serving.join().is_err());
+    assert!(
+        straumr_test_support::end_of(serving, straumr_test_support::patience())
+            .unwrap()
+            .is_err()
+    );
     assert_eq!(stop.wait(patience()), 0);
     let (told, end) = split(events.try_iter());
     assert_eq!(end, [End::Forced]);

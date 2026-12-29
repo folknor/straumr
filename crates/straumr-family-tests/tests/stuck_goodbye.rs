@@ -12,6 +12,7 @@ use std::{
     task::{Context, Poll},
 };
 use straumr_http::{Client, Config, ProtocolPolicy, Request, TlsPolicy};
+use straumr_test_support::{Supervised, with_peers};
 use straumr_test_tls::ServerCertificate;
 use straumr_tls::{
     TlsStream,
@@ -24,6 +25,7 @@ const ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
 /// What the client writes, and what becomes of it.
 #[derive(Default)]
 struct Room {
+    release: Arc<tokio::sync::Notify>,
     full: AtomicBool,
     /// Told when a write has found no room.
     stuck: tokio::sync::Notify,
@@ -72,6 +74,8 @@ fn server() -> Connection {
 
 /// TLS with the origin, or that within TLS with a proxy, which is then the one that ends.
 struct Connector {
+    peers: Supervised,
+    release: Arc<tokio::sync::Notify>,
     proxied: bool,
     dials: AtomicUsize,
     /// That of the first connection.
@@ -84,6 +88,7 @@ impl straumr_http::Connector for Connector {
             let policy = TlsPolicy::with_trust(Trust::dangerously_accept_invalid_certificates());
             let (near, far) = tokio::io::duplex(1 << 16);
             let room = Arc::new(Room {
+                release: Arc::clone(&self.release),
                 ended: Arc::clone(&self.ended),
                 ..Room::default()
             });
@@ -98,10 +103,12 @@ impl straumr_http::Connector for Connector {
                     policy.connect(near, "localhost", &[]),
                     TlsStream::new_async(far, server())
                 );
-                tokio::spawn(serve(far.unwrap(), first.then(|| Arc::clone(&room))));
+                self.peers
+                    .start(serve(far.unwrap(), first.then(|| Arc::clone(&room))));
                 Box::new(near.unwrap())
             } else {
-                tokio::spawn(serve(far, first.then(|| Arc::clone(&room))));
+                self.peers
+                    .start(serve(far, first.then(|| Arc::clone(&room))));
                 Box::new(near)
             };
             room.full.store(first, SeqCst);
@@ -138,7 +145,7 @@ async fn serve(mut io: impl Ends, stuck: Option<Arc<Room>>) {
         io.outermost().await.unwrap();
         room.ended.store(true, SeqCst);
         // The connection stays, and nothing is read from it.
-        return std::future::pending().await;
+        return room.release.notified().await;
     }
     let mut heard = Vec::new();
     while !heard.ends_with(b"\r\n\r\n") {
@@ -155,23 +162,29 @@ async fn serve(mut io: impl Ends, stuck: Option<Arc<Room>>) {
 #[tokio::test]
 async fn no_request_begins_behind_a_goodbye_whose_answer_is_stuck() {
     for proxied in [false, true] {
-        let connector = Arc::new(Connector {
-            proxied,
-            dials: AtomicUsize::new(0),
-            ended: Arc::default(),
-        });
-        let client = Client::try_tokio(Config {
-            protocol: ProtocolPolicy::Http1,
-            connector: Arc::<Connector>::clone(&connector),
-            ..Config::default()
+        with_peers(async |peers| {
+            let connector = Arc::new(Connector {
+                peers,
+                release: Arc::default(),
+                proxied,
+                dials: AtomicUsize::new(0),
+                ended: Arc::default(),
+            });
+            let client = Client::try_tokio(Config {
+                protocol: ProtocolPolicy::Http1,
+                connector: Arc::<Connector>::clone(&connector),
+                ..Config::default()
+            })
+            .unwrap();
+            for dials in 1..=2 {
+                let request = Request::get("http://o.test/").unwrap();
+                let response = client.send(request).await.unwrap();
+                assert_eq!(response.text().await.unwrap(), "ok");
+                assert_eq!(connector.dials.load(SeqCst), dials, "proxied: {proxied}");
+                assert!(connector.ended.load(SeqCst), "proxied: {proxied}");
+            }
+            connector.release.notify_one();
         })
-        .unwrap();
-        for dials in 1..=2 {
-            let request = Request::get("http://o.test/").unwrap();
-            let response = client.send(request).await.unwrap();
-            assert_eq!(response.text().await.unwrap(), "ok");
-            assert_eq!(connector.dials.load(SeqCst), dials, "proxied: {proxied}");
-            assert!(connector.ended.load(SeqCst), "proxied: {proxied}");
-        }
+        .await;
     }
 }

@@ -492,7 +492,7 @@ fn whoever_reads_a_body_hears_of_an_abort() {
     let serving = thread::spawn(move || server.serve().unwrap());
     let client = hold(addr, &begun);
     stop.abort();
-    serving.join().unwrap();
+    straumr_test_support::joined("server", patience(), serving);
     assert_eq!(payload(&lost(&told)), forced);
     drop(client);
 
@@ -874,11 +874,12 @@ fn whoever_reads_a_body_hears_that_its_reply_was_given_up() {
         let mut app = app();
         let (tx, told) = mpsc::channel();
         app.route(Method::POST, "/both", BodyLimit(100), move |req| {
-            let (tx, mut body) = (tx.clone(), req.body.blocking());
-            thread::spawn(move || {
+            let mut body = req.body.blocking();
+            let reader = thread::spawn(move || {
                 let error = body.read(&mut [0; 4]).unwrap_err();
-                tx.send(BodyError::of(&error).unwrap().clone()).unwrap();
+                BodyError::of(&error).unwrap().clone()
             });
+            tx.send(reader).unwrap();
             async { ok().body(vec![7; LARGE]) }
         });
         let server = start_with(at, app, |setup| {
@@ -894,7 +895,12 @@ fn whoever_reads_a_body_hears_that_its_reply_was_given_up() {
         let both = client.post("/both");
         let cause = client.wait(both).reset.unwrap();
         assert!(matches!(cause, ResetCause::Peer(ErrorCode::CANCEL)));
-        assert_eq!(lost(&told).kind(), io::ErrorKind::TimedOut);
+        let reader = told.recv_timeout(patience()).unwrap();
+        let error = straumr_test_support::joined("body reader", patience(), reader);
+        let BodyError::Io(error) = error else {
+            panic!("{error:?}")
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         let get = client.get("/");
         assert_eq!(client.wait(get).status, 200);
         server.stop();

@@ -139,5 +139,5 @@ pub(super) fn measured_connect(tunnel: bool) {
         assert!(*elapsed.lock().unwrap() > BUDGET);
         assert!(matches!(result, Err(Error::Timeout(Timeout::Connect))));
     }
-    task.join().unwrap();
+    straumr_test_support::joined("the task", straumr_test_support::patience(), task);
 }

@@ -193,7 +193,10 @@ fn test_echo_localhost_socket_round_trip() {
     // After the closing handshake the server closes the transport.
     let mut tail = [0u8; 8];
     assert_eq!(stream.read(&mut tail).unwrap(), 0);
-    assert_eq!(server.join().unwrap(), Some(Got::Close(Some(1000))));
+    assert_eq!(
+        straumr_test_support::joined("the server", patience(), server),
+        Some(Got::Close(Some(1000)))
+    );
 }
 
 #[test]
@@ -207,7 +210,7 @@ fn test_echo_protocol_error_close_reaches_peer() {
     stream.write_all(&[0x81, 0x81, 0, 0, 0, 0, 0xFF]).unwrap();
     assert_eq!(next(&mut conn, &mut stream), Got::Close(Some(1007)));
     assert_eq!(
-        server.join().unwrap(),
+        straumr_test_support::joined("the server", patience(), server),
         Some(Got::Failed(WsError::InvalidUtf8))
     );
 }
@@ -226,7 +229,10 @@ fn test_echo_localhost_refusal_written() {
     stream.read_to_string(&mut reply).unwrap();
     assert!(reply.starts_with("HTTP/1.1 426 Upgrade Required\r\n"));
     assert!(reply.contains("sec-websocket-version: 13"));
-    assert_eq!(server.join().unwrap(), None);
+    assert_eq!(
+        straumr_test_support::joined("the server", patience(), server),
+        None
+    );
 }
 
 #[test]
@@ -244,5 +250,8 @@ fn test_echo_foreign_origin_refused_by_policy() {
     let mut reply = String::new();
     stream.read_to_string(&mut reply).unwrap();
     assert!(reply.starts_with("HTTP/1.1 403 Forbidden\r\n"));
-    assert_eq!(server.join().unwrap(), None);
+    assert_eq!(
+        straumr_test_support::joined("the server", patience(), server),
+        None
+    );
 }

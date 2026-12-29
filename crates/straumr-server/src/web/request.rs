@@ -38,13 +38,26 @@ impl Connection<'_> {
         };
         (state, whose)
     }
-    pub fn prepare(&self, head: OwnedRequestHead, whose: &Whose) -> Pending {
+    pub fn prepare(
+        &self,
+        head: OwnedRequestHead,
+        whose: &Whose,
+        scheme: Option<straumr_http_core::Scheme>,
+        blocking: bool,
+    ) -> Pending {
         Pending {
             head,
             info: self.info.clone(),
             threads: self.threads.clone(),
             route_unknown_expectations: self.cfg.exchange.route_unknown_expectations,
-            reporting: whose.into(),
+            driver: Driver {
+                scheme,
+                blocking,
+                stream: whose.stream,
+                events: whose.events.clone(),
+                busy: whose.busy.clone(),
+                exchange: whose.exchange.clone(),
+            },
         }
     }
 }
@@ -55,7 +68,7 @@ pub(crate) struct Pending {
     pub threads: Threads,
     info: ContextInfo,
     route_unknown_expectations: bool,
-    reporting: Reporting,
+    driver: Driver,
 }
 impl Pending {
     pub fn attach(self, body: Body) -> Request {
@@ -65,7 +78,7 @@ impl Pending {
             info: self.info,
             threads: Some(self.threads),
             route_unknown_expectations: self.route_unknown_expectations,
-            reporting: self.reporting,
+            driver: self.driver,
             values: Values::new(),
             params: Params::default(),
         }
@@ -139,27 +152,19 @@ pub struct Request {
     /// caller. None means those of the chain of layers it is given to, or the
     /// process-wide default.
     pub(super) threads: Option<Threads>,
-    reporting: Reporting,
+    driver: Driver,
 }
 
-/// The driver supplies the destinations and the exchange guard. All connection
-/// coordinates come from the same immutable context that the handler reads.
+/// What the driver supplies beyond the public connection context. Keeping
+/// this on the request preserves it when a layer calls another app.
 #[derive(Default)]
-struct Reporting {
+struct Driver {
+    scheme: Option<straumr_http_core::Scheme>,
+    blocking: bool,
     stream: Option<u32>,
     events: crate::events::WeakSink,
     busy: Option<Arc<std::sync::atomic::AtomicUsize>>,
     exchange: Option<Arc<crate::exchange::UploadState>>,
-}
-impl From<&Whose> for Reporting {
-    fn from(whose: &Whose) -> Self {
-        Self {
-            stream: whose.stream,
-            events: whose.events.clone(),
-            busy: whose.busy.clone(),
-            exchange: whose.exchange.clone(),
-        }
-    }
 }
 pub(super) fn uncoded_token() -> &'static str {
     straumr_http_core::ContentCoding::Identity.token()
@@ -189,6 +194,15 @@ impl Request {
         Self::with_info(head, data, ContextInfo::default())
     }
 
+    /// Keep the constraint through nested calls, even on another thread.
+    pub(super) fn blocking(&self) -> bool {
+        self.driver.blocking
+    }
+
+    pub(super) fn restrict_to_blocking(&mut self) {
+        self.driver.blocking = true;
+    }
+
     /// The connection context assigned at construction, including for nested calls.
     pub fn info(&self) -> &ContextInfo {
         &self.info
@@ -196,7 +210,18 @@ impl Request {
 
     /// HTTP/2 stream number for this request, absent for HTTP/1 and synthetic requests.
     pub fn stream_id(&self) -> Option<u32> {
-        self.reporting.stream
+        self.driver.stream
+    }
+
+    /// The `:scheme` of an HTTP/2 request, as the client has it. Absent for ordinary
+    /// CONNECT, HTTP/1 and in-process requests. Replacing the projected head does not change it.
+    ///
+    /// Nothing compares it with the connection. A proxy that ends TLS and goes on in clear text
+    /// says `https` without TLS here, and one that adds TLS says `http` with it. So it is no
+    /// evidence of how the client is connected: the `tls` of [`ContextInfo`] is, for this connection.
+    /// A server that no proxy stands before can refuse a request where the two differ.
+    pub fn http2_scheme(&self) -> Option<straumr_http_core::Scheme> {
+        self.driver.scheme
     }
 
     /// Construct an in-process request with an explicit connection context.
@@ -209,17 +234,17 @@ impl Request {
             values: Values::new(),
             route_unknown_expectations: false,
             threads: None,
-            reporting: Reporting::default(),
+            driver: Driver::default(),
         }
     }
     /// What goes wrong with a request that no driver has made reaches the diagnostics
     /// alone. That it was refused is for its caller to see, in the reply.
     pub(super) fn whose(&self) -> Whose {
         Whose {
-            stream: self.reporting.stream,
-            events: self.reporting.events.clone(),
-            busy: self.reporting.busy.clone(),
-            exchange: self.reporting.exchange.clone(),
+            stream: self.driver.stream,
+            events: self.driver.events.clone(),
+            busy: self.driver.busy.clone(),
+            exchange: self.driver.exchange.clone(),
             ..self.info.whose()
         }
     }
@@ -408,7 +433,7 @@ mod tests {
                 .unwrap()
                 .head;
             let req = connection
-                .prepare(head, &whose)
+                .prepare(head, &whose, None, false)
                 .attach(Body::empty(Arc::clone(&state)));
             assert_eq!((req.info().id, req.info().listener), (19, 3));
             assert_eq!(req.stream_id(), stream);

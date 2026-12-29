@@ -10,7 +10,7 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
-use straumr_tls::tls::{ClientConfig, ClientPolicy, RootCertStore, Trust};
+use straumr_tls::tls::{ClientConfig, RootCertStore, Trust};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -57,7 +57,7 @@ fn target(args: &mut Args) -> Result<Target, Failure> {
                 .add_der(read_fixture(root.as_ref())?)
                 .map_err(|e| format!("root certificate: {e:?}"))?;
             let config = ClientConfig::builder(
-                ClientPolicy::public().tls13_only(),
+                crate::pki::load_client_policy().tls13_only(),
                 Trust::roots(roots).map_err(|e| format!("roots: {e:?}"))?,
             )
             .server_name("localhost")

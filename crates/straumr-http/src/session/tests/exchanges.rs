@@ -336,7 +336,7 @@ fn a_task_whose_waker_panics_costs_nobody_the_connection() {
     let second = w.entry.reserve().unwrap();
     let mut calls = [first, second].map(|r| w.sent(r, Body::empty()));
     w.received(&SETTINGS).unwrap();
-    let (waker, worst) = Worst::new();
+    let (waker, worst) = straumr_test_support::hostile::waker();
     let polled = calls[0]
         .sending
         .as_mut()
@@ -348,7 +348,7 @@ fn a_task_whose_waker_panics_costs_nobody_the_connection() {
     }
     assert_eq!(worst.counts(), (1, 1));
     let mut readers = calls.each_mut().map(|call| call.answer().unwrap().1);
-    let (waker, worst) = Worst::new();
+    let (waker, worst) = straumr_test_support::hostile::waker();
     let mut cx = Context::from_waker(&waker);
     assert!(
         Pin::new(&mut readers[0])
@@ -374,7 +374,7 @@ fn a_call_that_is_given_up_leaves_no_waker() {
         let (mut w, first) = wired(h2);
         let mut call = w.sent(first, Body::empty());
         let mut reader = None;
-        let (waker, worst) = Worst::new();
+        let (waker, worst) = straumr_test_support::hostile::waker();
         let mut cx = Context::from_waker(&waker);
         if answered {
             w.received(&SETTINGS).unwrap();
@@ -405,7 +405,7 @@ fn a_reader_that_panics_fails_its_own_request() {
         ) -> Poll<io::Result<usize>> {
             self.0.fetch_add(1, SeqCst);
             out.fill(b'~');
-            std::panic::panic_any(Bomb::new());
+            std::panic::panic_any(straumr_test_support::hostile::Payload::depth(2));
         }
     }
     let asked = Arc::default();

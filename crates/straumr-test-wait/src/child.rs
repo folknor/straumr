@@ -116,7 +116,7 @@ pub fn observe(
     limit: Duration,
     completes: bool,
 ) -> Output {
-    supervise(cmd, test, case, limit, Some(completes), &[])
+    supervise(cmd, test, case, limit, Some(completes), &[]).into_test_output()
 }
 
 /// Synchronize one change of a fixture with a child blocked on stdin.
@@ -131,23 +131,86 @@ pub fn step() {
 }
 
 pub fn run_steps(cmd: &mut Command, test: &str, case: &str, steps: &[&dyn Fn()]) {
-    let result = supervise(cmd, test, case, patience(), Some(true), steps);
+    let result = supervise(cmd, test, case, patience(), Some(true), steps).into_test_output();
     assert!(result.status.success(), "{test}: {result:?}");
 }
 
-/// A peer may emit private binary material. Never format its stdout.
-pub fn checked(cmd: &mut Command, label: &str, max: usize) -> Vec<u8> {
+// Never format a Command, Output or UTF-8 conversion error here. Even a failed
+// key conversion can have written a PEM prefix to either pipe.
+pub struct PeerOutput {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+impl std::fmt::Debug for PeerOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.summary())
+    }
+}
+
+impl PeerOutput {
+    pub fn new(status: std::process::ExitStatus, stdout: Vec<u8>, stderr: Vec<u8>) -> Self {
+        Self {
+            status,
+            stdout,
+            stderr,
+        }
+    }
+
+    // Only a re-run of our own tests can show both pipes on failure.
+    fn into_test_output(self) -> Output {
+        Output {
+            status: self.status,
+            stdout: self.stdout,
+            stderr: self.stderr,
+        }
+    }
+
+    pub fn stdout(&self) -> &[u8] {
+        &self.stdout
+    }
+
+    pub fn into_stdout(self) -> Vec<u8> {
+        self.stdout
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "{}, stdout {} bytes, stderr {} bytes",
+            self.status,
+            self.stdout.len(),
+            self.stderr.len()
+        )
+    }
+
+    pub fn console_contains(&self, needle: &str) -> bool {
+        [&self.stdout, &self.stderr]
+            .into_iter()
+            .any(|pipe| String::from_utf8_lossy(pipe).contains(needle))
+    }
+
+    pub fn success(&self) -> Result<(), String> {
+        if self.status.success() {
+            Ok(())
+        } else {
+            Err(self.summary())
+        }
+    }
+}
+
+/// Both pipes and even the arguments can contain private material, so a failure
+/// names the program alone.
+pub fn checked(cmd: &mut Command, max: usize) -> Vec<u8> {
     // A truncated tail always exceeds the caller's maximum.
     assert!(max < CAP);
-    let output = supervise(cmd, label, "", patience(), None, &[]);
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let output = supervise(cmd, &program, "", patience(), None, &[]);
     assert!(
         output.status.success() && output.stdout.len() <= max,
-        "{label}: {}, stdout length {} (limit {max}), stderr: {}",
-        output.status,
-        output.stdout.len(),
-        String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(1024)])
+        "{program}: {output:?} (stdout limit {max})"
     );
-    output.stdout
+    output.into_stdout()
 }
 
 fn supervise(
@@ -157,7 +220,7 @@ fn supervise(
     limit: Duration,
     completes: Option<bool>,
     steps: &[&dyn Fn()],
-) -> Output {
+) -> PeerOutput {
     let mut child = cmd
         .stdin(if steps.is_empty() {
             Stdio::null()
@@ -201,17 +264,16 @@ fn supervise(
     let status = status
         .unwrap_or_else(|| panic!("{test} timed out after {limit:?}"))
         .unwrap();
-    let result = Output {
-        status,
-        stdout,
-        stderr,
-    };
+    let result = PeerOutput::new(status, stdout, stderr);
     assert!(
         changes.as_slice().is_empty(),
         "{test}: missed fixture change"
     );
-    if let Some(completes) = completes {
-        assert_eq!(seen, [true, completes], "{test}: {result:?}");
+    if let Some(completes) = completes
+        && seen != [true, completes]
+    {
+        let output = result.into_test_output();
+        panic!("{test}: expected start and completion={completes}, saw {seen:?}: {output:?}");
     }
     result
 }
@@ -241,7 +303,8 @@ mod tests {
                 }
                 "failure" => {
                     complete(NAME, &id);
-                    panic!("after completion");
+                    println!("private stdout");
+                    panic!("private stderr");
                 }
                 _ => unreachable!(),
             }
@@ -255,11 +318,15 @@ mod tests {
             std::panic::catch_unwind(|| run(&mut command(NAME, "loud"), NAME, "steps")).is_err()
         );
         for id in ["failure", "loud"] {
-            assert!(
-                std::panic::catch_unwind(|| checked(&mut command(NAME, id), id, 1024)).is_err()
-            );
+            let failure = std::panic::catch_unwind(|| {
+                checked(command(NAME, id).arg("private argument"), 1024)
+            })
+            .unwrap_err();
+            let message = failure.downcast_ref::<String>().unwrap();
+            assert!(message.contains("stdout") && message.contains("stderr"));
+            assert!(!message.contains("private"));
         }
-        assert!(!checked(&mut command(NAME, "early"), "short", 1024).is_empty());
+        assert!(!checked(&mut command(NAME, "early"), 1024).is_empty());
         let calls = std::cell::Cell::new(0);
         let count = || calls.set(calls.get() + 1);
         run_steps(

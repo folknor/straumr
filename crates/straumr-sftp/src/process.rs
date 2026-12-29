@@ -7,7 +7,7 @@ use std::time::Duration;
 use straumr_base::wakers::{CallerWaker, wake_all};
 use straumr_base::{RankedGuard, panics::run_both};
 use straumr_diagnostics::ProcessOwner;
-use straumr_diagnostics::process::{Reaper, is_gone};
+use straumr_diagnostics::process::{Reaper, ReaperRefused, is_gone};
 
 use crate::ForeignText;
 use crate::error::{Failure, PipeFailure, PipeOp, StopFailure};
@@ -503,10 +503,18 @@ impl StderrPoll {
 /// There is a thread that waits for the end of a process that was killed. Asked before one is
 /// started, so that ending a session needs no thread.
 pub(crate) fn reaper() -> crate::Result<Reaper> {
-    straumr_diagnostics::process::reaper().map_err(|source| crate::Error::WorkerSpawn {
-        role: straumr_diagnostics::ThreadRole::Reaper,
-        source: source.into(),
-    })
+    straumr_diagnostics::process::reaper().map_err(reaper_failure)
+}
+
+fn reaper_failure(reason: ReaperRefused) -> crate::Error {
+    let role = straumr_diagnostics::ThreadRole::Reaper;
+    match reason {
+        ReaperRefused::Full(full) => crate::Error::worker_capacity(role, full),
+        ReaperRefused::Thread(source) => crate::Error::WorkerSpawn {
+            role,
+            source: source.into(),
+        },
+    }
 }
 
 /// Kill the process unless it has ended, and have it reaped. Returns the first error.
@@ -612,6 +620,38 @@ mod collection;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_reaper_identifies_the_attempt_without_a_thread_error() {
+        use straumr_diagnostics::process::Full;
+        let id = crate::session::next_id();
+        let error = reaper_failure(ReaperRefused::Full(Full { limit: 7 })).in_session(id);
+        assert_eq!(error.session(), Some(id));
+        assert_eq!(error.to_string(), "all 7 child process places in use");
+        assert!(std::error::Error::source(&error).is_none());
+        assert_eq!(io::Error::from(error).kind(), io::ErrorKind::QuotaExceeded);
+        let quota = io::ErrorKind::QuotaExceeded;
+        assert!(matches!(
+            reaper_failure(ReaperRefused::Thread(quota.into())),
+            crate::Error::WorkerSpawn { source, .. } if source.kind() == quota
+        ));
+    }
+
+    #[test]
+    fn a_full_worker_pool_is_not_a_child_limit() {
+        use straumr_diagnostics::{ThreadRole, process::Full};
+        let error = crate::Error::worker_capacity(ThreadRole::Read, Full { limit: 3 });
+        assert_eq!(error.to_string(), "all 3 blocking worker places in use");
+        assert!(matches!(
+            error,
+            crate::Error::WorkerCapacity {
+                role: ThreadRole::Read,
+                limit: 3,
+                ..
+            }
+        ));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn descriptor_failures_select_a_reason_without_a_host_prerequisite() {
@@ -849,44 +889,27 @@ mod tests {
     fn whoever_waits_is_woken_unlocked_and_whatever_panics() {
         use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::task::{Wake, Waker};
+        use std::sync::atomic::{AtomicBool, Ordering};
 
-        struct Worst {
-            state: Arc<KnownLock<ProcessFailure>>,
-            counts: Arc<[AtomicUsize; 2]>,
-        }
-        impl Wake for Worst {
-            fn wake(self: Arc<Self>) {
-                if self.state.try_lock().is_some() {
-                    self.counts[0].fetch_add(1, Ordering::Relaxed);
-                }
-                panic_any("woken");
-            }
-        }
-        impl Drop for Worst {
-            fn drop(&mut self) {
-                self.counts[1].fetch_add(1, Ordering::Relaxed);
-                panic_any("dropped");
-            }
-        }
         let waited_for = || {
             let state = Arc::new(KnownLock::new(ProcessFailure::default()));
-            let counts = Arc::new([0, 0].map(AtomicUsize::new));
-            let waker = Waker::from(Arc::new(Worst {
-                state: Arc::clone(&state),
-                counts: Arc::clone(&counts),
-            }));
+            let unlocked = Arc::new(AtomicBool::new(false));
+            let (asked, found) = (Arc::clone(&state), Arc::clone(&unlocked));
+            let (waker, counts) = straumr_test_support::hostile::waker_that(move || {
+                found.store(asked.try_lock().is_some(), Ordering::Relaxed);
+            });
             state.lock().waker = Some(waker.into());
-            (state, counts)
+            let seen = move || (counts.counts(), unlocked.load(Ordering::Relaxed));
+            (state, seen)
         };
-        let seen = |counts: &[AtomicUsize; 2]| counts.each_ref().map(|n| n.load(Ordering::Relaxed));
+        // Woken once with the state free, and dropped.
+        const RELEASED: ((usize, usize), bool) = ((1, 1), true);
 
-        let (state, counts) = waited_for();
+        let (state, seen) = waited_for();
         assert!(record(&state, &[], Ok(0)));
-        assert_eq!(seen(&counts), [1, 1]);
+        assert_eq!(seen(), RELEASED);
 
-        let (state, counts) = waited_for();
+        let (state, seen) = waited_for();
         let panic = straumr_test_support::observe(
             |_| panic_any("wait observer"),
             || {
@@ -896,13 +919,13 @@ mod tests {
         );
         assert_eq!(panic.downcast_ref(), Some(&"wait observer"));
         assert!(state.lock().has_ended());
-        assert_eq!(seen(&counts), [1, 1]);
+        assert_eq!(seen(), RELEASED);
 
-        let (state, counts) = waited_for();
+        let (state, seen) = waited_for();
         wake(&state);
-        assert_eq!(seen(&counts), [1, 1]);
+        assert_eq!(seen(), RELEASED);
 
-        let (state, counts) = waited_for();
+        let (state, seen) = waited_for();
         let panic = straumr_test_support::observe(
             |_| panic_any("the observer"),
             || {
@@ -911,7 +934,7 @@ mod tests {
             },
         );
         assert_eq!(panic.downcast_ref(), Some(&"the observer"));
-        assert_eq!(seen(&counts), [1, 1]);
+        assert_eq!(seen(), RELEASED);
     }
 
     #[test]

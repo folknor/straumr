@@ -410,7 +410,7 @@ fn an_upload_that_is_cut_off_names_what_was_waited_for() {
         // A read that begins after the drain time fails like one that waits.
         assert_eq!(seen.blocking_recv(), Some(Mark::Begun));
         stop.shutdown();
-        serving.join().unwrap();
+        straumr_test_support::joined("server", patience(), serving);
         let failed = failures(without_the_end(events));
         assert_eq!(failed.len(), 1, "{path}: {failed:?}");
         assert_eq!(failed[0].0, Phase::Body, "{path}");
@@ -515,7 +515,7 @@ fn a_blocking_server_says_why_it_has_cut_off_what_is_left() {
                 clock.advance(drain);
             }
         }
-        match serving.join() {
+        match straumr_test_support::end_of(serving, patience()).expect("server did not end") {
             Ok(left) => assert!(left.survivors == 1 && cut != Cut::Unwound, "{at}: {left:?}"),
             Err(panic) => {
                 let said = panic.downcast_ref::<&str>();

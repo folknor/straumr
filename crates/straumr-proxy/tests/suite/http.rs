@@ -53,7 +53,9 @@ fn contains(log: &Log, text: &str) -> bool {
 #[test]
 fn requests_through_every_proxy() {
     let (http, http_log) = http_origin();
+    let http = http.address();
     let (https, https_log, origin_tls) = https_origin();
+    let https = https.address();
     let (server, proxy_tls) = identity(&[b"http/1.1"]);
     let rules = |login: &str| Rules {
         login: Some(login.into()),
@@ -138,6 +140,7 @@ fn errors_hold_no_secrets() {
 #[test]
 fn origin_certificates_and_address_overrides() {
     let (https, log, policy) = https_origin();
+    let https = https.address();
     let (addr, proxy_log) = proxy(Rules::default());
     let route = format!("http://{addr}");
     let url = format!("https://localhost:{}/", https.port());
@@ -213,6 +216,7 @@ fn origin_certificates_and_address_overrides() {
 fn system_trust_refuses_a_private_origin() {
     straumr_test_support::on_test_machine("http::system_trust_refuses_a_private_origin", || {
         let (https, log, _) = https_origin();
+        let https = https.address();
         let (addr, _) = proxy(Rules::default());
         let trust = straumr_test_support::test_trust!([]);
         let c = client(
@@ -233,6 +237,7 @@ fn http2_is_negotiated_with_the_origin() {
     // This server offers only HTTP/1.1, which a client that prefers version 2
     // has to fall back to.
     let (https, _, policy) = https_origin();
+    let https = https.address();
     let (addr, _) = proxy(Rules::default());
     let connector =
         ProxyConnector::new(explicit(&format!("http://{addr}"))).with_origin_tls(policy);
@@ -253,6 +258,7 @@ fn http2_is_negotiated_with_the_origin() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_tokio_client() {
     let (https, _, policy) = https_origin();
+    let https = https.address();
     let (addr, _) = proxy(Rules::default());
     let connector =
         ProxyConnector::new(explicit(&format!("http://{addr}"))).with_origin_tls(policy);
@@ -278,6 +284,7 @@ fn forward(routes: ProxyConnector) -> BlockingClient {
 #[test]
 fn pac_path_changes_do_not_reuse_direct_connections() {
     let (origin, seen) = http_origin();
+    let origin = origin.address();
     let (proxy, log) = proxy(Rules::default());
     let script = format!(
         "function FindProxyForURL(url,host) {{ return url.endsWith('/direct') ? 'DIRECT' : 'PROXY {proxy}'; }}"
@@ -305,6 +312,7 @@ fn pac_path_changes_do_not_reuse_direct_connections() {
 #[test]
 fn paths_with_the_same_answer_of_a_script_share_a_tunnel() {
     let (origin, _) = http_origin();
+    let origin = origin.address();
     let (proxy, log) = proxy(Rules::default());
     let script = format!(
         "function FindProxyForURL(url,host) {{ return url.endsWith('/direct') ? 'DIRECT' : 'PROXY {proxy}'; }}"
@@ -330,6 +338,7 @@ fn paths_with_the_same_answer_of_a_script_share_a_tunnel() {
 fn a_script_of_the_system_is_asked_for_each_path() {
     use straumr_proxy::{Origin, PacSource, SystemSettings};
     let (origin, _) = http_origin();
+    let origin = origin.address();
     let ((one, one_log), (other, other_log)) = (proxy(Rules::default()), proxy(Rules::default()));
     let script = format!(
         "function FindProxyForURL(url,host) {{ return url.endsWith('/one') ? 'PROXY {one}' : 'PROXY {other}'; }}"
@@ -407,6 +416,7 @@ fn one_connection_serves_every_path_without_a_script() {
                 write!(s, "HTTP/1.1 {reply}\r\nContent-Length: 0\r\n\r\n").unwrap();
             }
         });
+        let origin = origin.address();
         let c = client(ProxyConnector::new(resolver));
         for path in ["a", "b", "moved"] {
             let mut request = Request::get(&format!("http://{origin}/{path}")).unwrap();
@@ -597,7 +607,9 @@ fn plain_http_never_runs_out_of_time_in_tls() {
 fn a_response_has_the_handshake_of_its_origin() {
     use straumr_http::Direct;
     let (plain, _) = http_origin();
+    let plain = plain.address();
     let (secure, _, trust) = https_origin();
+    let secure = secure.address();
     let (server, proxy_trust) = identity(&[b"http/1.1"]);
     let (outer, _) = proxy(Rules {
         tls: Some(server),

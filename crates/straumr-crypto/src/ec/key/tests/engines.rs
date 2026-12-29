@@ -1,8 +1,8 @@
 use super::*;
-use straumr_test_support::random::splitmix64;
+use straumr_test_support::random::Stream;
 
-fn rand_bytes(state: &mut u64, len: usize) -> Vec<u8> {
-    (0..len).map(|_| splitmix64(state) as u8).collect()
+fn rand_bytes(state: &mut Stream, len: usize) -> Vec<u8> {
+    (0..len).map(|_| state.byte()).collect()
 }
 
 /// The P-256 fixed backend behind the runtime-curve API must be
@@ -13,7 +13,7 @@ fn fixed_backends_match_generic() {
     let curve = CurveId::P256;
     let one = BoxedUint::from_u64(1);
     let n = hex(curve.params().n);
-    let mut st = 0x5eed_0000 ^ curve as u64;
+    let mut st = Stream::seeded(0x5eed_0000 ^ curve as u64);
     let mut scalars = vec![
         one.clone(),
         BoxedUint::from_u64(2),
@@ -123,10 +123,10 @@ fn fixed_backends_match_generic() {
 /// than the modulus, as a 64-byte digest is).
 #[test]
 fn reduce_once_matches_long_division() {
-    let mut st = 0xd1ff_u64;
+    let mut st = Stream::seeded(0xd1ff);
     for_each_engine!(check, &mut st);
 
-    fn check<C: CurveParams<L>, const L: usize>(curve: CurveId, _: &Engine<C, L>, st: &mut u64) {
+    fn check<C: CurveParams<L>, const L: usize>(curve: CurveId, _: &Engine<C, L>, st: &mut Stream) {
         let (p, n) = (widen(&C::P), widen(&C::N));
         // Both ECDSA x-coordinate reductions rely on this bound.
         assert!(p.lt(&n.add(&n)), "{curve:?}");

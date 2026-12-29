@@ -1229,9 +1229,7 @@ ours! {
         #[cfg(feature = "extract")]
         crate::web::extract::PathError,
         #[cfg(feature = "tls")]
-        crate::tls::GenerationError,
-        #[cfg(feature="tls")]
-        straumr_tls::tls::NotSigningKey;
+        crate::tls::GenerationError;
     whole:
         ConnectionError,
         ListenerError,
@@ -1250,7 +1248,9 @@ ours! {
         #[cfg(feature = "web")]
         ResetCause,
         #[cfg(feature = "tls")]
-        straumr_tls::tls::Error;
+        straumr_tls::tls::Error,
+        #[cfg(feature = "tls")]
+        straumr_tls::tls::NotSigningKey;
 }
 
 /// A copy for whoever shares the error, see [`ours!`]. That of a wrapper holds the same

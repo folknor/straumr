@@ -713,7 +713,21 @@ fn mutate_scts(input: &mut Vec<u8>, other: &[u8], rng: &mut Rng) {
         }
     }
     let list: Vec<u8> = list.iter().flat_map(|entry| framed(entry)).collect();
-    if list.len() < MAX_INPUT {
-        *input = framed(&list);
+    replace_sct_list(input, &list);
+}
+
+fn replace_sct_list(input: &mut Vec<u8>, list: &[u8]) {
+    if list.len() <= MAX_INPUT - size_of::<u16>() {
+        *input = framed(list);
     }
+}
+
+#[test]
+fn sct_list_budget_includes_its_length() {
+    let mut input = Vec::new();
+    replace_sct_list(&mut input, &[1; MAX_INPUT - 2]);
+    assert_eq!(input.len(), MAX_INPUT);
+    let full = input.clone();
+    replace_sct_list(&mut input, &[2; MAX_INPUT - 1]);
+    assert_eq!(input, full);
 }

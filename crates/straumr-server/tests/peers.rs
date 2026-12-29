@@ -98,7 +98,7 @@ fn curl_posts() {
         .unwrap();
     assert!(curl.status.success(), "{curl:?}");
     assert_eq!(curl.stdout, b"abc");
-    server.join().unwrap();
+    straumr_test_support::joined("server", straumr_test_support::patience(), server);
 }
 #[test]
 fn node_posts() {
@@ -119,7 +119,7 @@ fn node_posts() {
         .unwrap();
     assert!(node.status.success(), "{node:?}");
     assert_eq!(node.stdout, b"onetwo");
-    server.join().unwrap();
+    straumr_test_support::joined("server", straumr_test_support::patience(), server);
 }
 #[test]
 fn websocket() {
@@ -268,5 +268,5 @@ fn tls_callback() {
     let mut out = String::new();
     s.read_to_string(&mut out).unwrap();
     assert!(out.ends_with("done"));
-    task.join().unwrap();
+    straumr_test_support::joined("task", straumr_test_support::patience(), task);
 }

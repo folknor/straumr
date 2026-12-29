@@ -30,6 +30,7 @@ pub struct H1 {
     expect: Expect,
     received: u64,
     answer: Option<Answer>,
+    interim: bool,
     answered: u64,
     /// The request at hand is a `GET`.
     get: bool,
@@ -43,6 +44,7 @@ impl H1 {
             expect: Expect::Head,
             received: 0,
             answer: None,
+            interim: false,
             answered: 0,
             get: false,
             over: false,
@@ -53,6 +55,7 @@ impl H1 {
         if self.answer.is_some() {
             return Err("a request before the last one was answered".to_owned());
         }
+        self.whole(shared)?;
         self.expect = Expect::Head;
         counts.requests += 1;
         counts.used = 1;
@@ -63,9 +66,12 @@ impl H1 {
             self.over = true;
             return Ok(());
         }
+        let Some(round) = shared.arrived() else {
+            return Ok(());
+        };
         self.answer = Some(Answer {
             open: self.get && shared.script.ends == Ends::Open,
-            round: shared.arrived(),
+            round,
             begun: false,
             at: 0,
             left: shared.script.content.len(),
@@ -109,6 +115,12 @@ impl H1 {
                         .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
                         .map(str::trim)
                 };
+                if shared.script.send_continue {
+                    if field("expect") != Some("100-continue") {
+                        return Err("missing Expect: 100-continue".to_owned());
+                    }
+                    self.interim = true;
+                }
                 if field("transfer-encoding") == Some("chunked") {
                     self.expect = Expect::ChunkSize;
                 } else {
@@ -126,7 +138,6 @@ impl H1 {
                 counts.data_in += 1;
                 self.expect = Expect::Length(left - n as u64);
                 if left == n as u64 {
-                    self.whole(shared)?;
                     self.complete(shared, counts)?;
                 }
                 Ok(n)
@@ -162,7 +173,6 @@ impl H1 {
                 if rest.len() < 2 {
                     return Ok(0);
                 }
-                self.whole(shared)?;
                 self.complete(shared, counts)?;
                 Ok(2)
             }
@@ -195,6 +205,9 @@ impl Machine for H1 {
     }
 
     fn fill(&mut self, out: &mut Vec<u8>, room: usize, shared: &Shared, counts: &mut Counts) {
+        if std::mem::take(&mut self.interim) {
+            out.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
+        }
         let script = &shared.script;
         let round = shared.round();
         let Some(answer) = self.answer.as_mut().filter(|a| a.round <= round) else {

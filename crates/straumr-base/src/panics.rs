@@ -152,29 +152,21 @@ mod tests {
         fn drop(&mut self) {
             self.dropped.set(self.dropped.get() + 1);
             if let Some(left) = self.left.checked_sub(1) {
-                panic_any(Bomb(left));
+                panic_any(Payload::depth(left));
             }
         }
     }
-    /// The same as the payload of a panic, which has to be `'static`.
-    struct Bomb(usize);
-    impl Drop for Bomb {
-        fn drop(&mut self) {
-            if let Some(left) = self.0.checked_sub(1) {
-                panic_any(Bomb(left));
-            }
-        }
-    }
+    use straumr_test_wait::hostile::{Payload, waker};
 
     #[test]
     fn a_payload_that_panics_when_dropped_stays_here() {
         for left in 0..4 {
             let before = retained_payloads();
-            contain(|| panic_any(Bomb(left)));
+            contain(|| panic_any(Payload::depth(left)));
             if left > 0 {
                 assert_ne!(before, retained_payloads());
             }
-            discard(Bomb(left));
+            discard(Payload::depth(left));
             let dropped = Cell::new(0);
             discard(Again {
                 dropped: &dropped,
@@ -208,7 +200,7 @@ mod tests {
         impl Wake for Counts {
             fn wake(self: Arc<Self>) {
                 let left = self.0.fetch_add(1, Ordering::Relaxed);
-                panic_any(Bomb(left));
+                panic_any(Payload::depth(left));
             }
         }
         let counts = Arc::new(Counts(AtomicUsize::new(0)));
@@ -216,61 +208,33 @@ mod tests {
         assert_eq!(counts.0.load(Ordering::Relaxed), 3);
     }
 
-    /// It counts, and panics when it is woken and when it is dropped.
-    struct Worst {
-        woken: Arc<AtomicUsize>,
-        dropped: Arc<AtomicUsize>,
-    }
-    impl Wake for Worst {
-        fn wake(self: Arc<Self>) {
-            self.woken.fetch_add(1, Ordering::Relaxed);
-            panic_any(Bomb(2));
-        }
-    }
-    impl Drop for Worst {
-        fn drop(&mut self) {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-            panic_any(Bomb(2));
-        }
-    }
-    fn worst() -> (Waker, impl Fn() -> (usize, usize)) {
-        let [woken, dropped] = [(); 2].map(|()| Arc::new(AtomicUsize::new(0)));
-        let counts = [&woken, &dropped].map(Arc::clone);
-        let waker = Arc::new(Worst { woken, dropped }).into();
-        let counted = move || {
-            let [woken, dropped] = counts.each_ref().map(|n| n.load(Ordering::Relaxed));
-            (woken, dropped)
-        };
-        (waker, counted)
-    }
-
     /// Nobody else has it, so that the wake would drop it as it unwinds.
     #[test]
     fn a_waker_can_panic_as_it_wakes_and_as_it_is_dropped() {
-        let (waker, counted) = worst();
+        let (waker, counted) = waker();
         wake(waker);
-        assert_eq!(counted(), (1, 1));
+        assert_eq!(counted.counts(), (1, 1));
     }
 
     #[test]
     fn a_quiet_waker_wakes_its_task_and_keeps_its_panics() {
-        let (waker, counted) = worst();
+        let (waker, counted) = waker();
         let mut quiet = QuietWaker::new();
         let first = quiet.of(&waker).clone();
         assert!(quiet.of(&waker).will_wake(&first), "it is the same task");
         first.wake_by_ref();
         first.wake();
-        assert_eq!(counted(), (2, 0));
+        assert_eq!(counted.counts(), (2, 0));
         discard(waker);
         // With another task the one before goes.
         let last = quiet.of(Waker::noop()).clone();
-        assert_eq!(counted(), (2, 1));
+        assert_eq!(counted.counts(), (2, 1));
         last.wake();
     }
 
     #[test]
     fn work_that_is_waited_for_quietly_has_such_a_waker() {
-        let (waker, counted) = worst();
+        let (waker, counted) = waker();
         let kept = Cell::new(None);
         let mut work = Box::pin(quietly(std::future::poll_fn(|cx| {
             kept.set(Some(cx.waker().clone()));
@@ -281,7 +245,7 @@ mod tests {
         drop(work);
         discard(waker);
         kept.take().unwrap().wake();
-        assert_eq!(counted(), (1, 1));
+        assert_eq!(counted.counts(), (1, 1));
     }
 
     #[test]
@@ -300,7 +264,7 @@ mod tests {
                     || {
                         ran.set(ran.get() + 2);
                         if let Some(left) = second {
-                            panic_any(Bomb(left));
+                            panic_any(Payload::depth(left));
                         }
                     },
                 );
@@ -313,7 +277,7 @@ mod tests {
             assert_eq!(panic.downcast_ref(), Some(&"first"));
             assert_eq!(ran.get(), 3);
         }
-        assert!(run(None, Some(0)).unwrap_err().is::<Bomb>());
+        assert!(run(None, Some(0)).unwrap_err().is::<Payload>());
         assert_eq!(ran.get(), 3);
     }
 
@@ -327,7 +291,7 @@ mod tests {
                     seen.set(seen.get() + 1);
                     if let Some(left) = panics {
                         assert_ne!(left, 0, "number {at}");
-                        panic_any(Bomb(left));
+                        panic_any(Payload::depth(left));
                     }
                 });
             }))
@@ -370,7 +334,7 @@ mod tests {
             fn drop(&mut self) {
                 to_each(0..3, |left| {
                     self.0.set(self.0.get() + 1);
-                    panic_any(Bomb(left));
+                    panic_any(Payload::depth(left));
                 });
             }
         }

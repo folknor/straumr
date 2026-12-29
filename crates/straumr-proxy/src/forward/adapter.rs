@@ -54,6 +54,9 @@ struct Ready {
     pub(crate) call: Call,
 }
 enum Turn {
+    /// No request target exists for the observer. The connection's original
+    /// target may belong to a different request and must never stand in for it.
+    InvalidTarget(Error),
     Waits(Pin<Box<dyn Future<Output = crate::Result<Admitted>> + Send>>),
     Over(crate::Result<Box<Admitted>>),
 }
@@ -72,7 +75,7 @@ impl ForwardProxy for Forwarding {
                 let (end, limit) = call.routes.within(deadline);
                 Turn::Waits(Box::pin(in_turn(turn, end, limit)))
             }
-            Err(error) => Turn::Over(Err(error)),
+            Err(error) => Turn::InvalidTarget(error),
         };
         Box::new(Ready {
             turn,
@@ -115,6 +118,9 @@ impl ForwardRequest for Ready {
     ) -> straumr_http::Result<PreparedForward> {
         let Self { turn, limit, call } = *self;
         let admitted = match turn {
+            Turn::InvalidTarget(error) => {
+                return Err(connector_error(ConnectError::without_route(error), limit));
+            }
             Turn::Over(admitted) => admitted,
             Turn::Waits(_) => Err(Error::Misuse(crate::Misuse::NotReady)),
         };
@@ -168,6 +174,64 @@ impl ForwardExchange for Prepared {
                 Ok(())
             }
             verdict => verdict.map_err(http_error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_invalid_request_target_is_never_reported_against_the_connection() {
+        use straumr_http::{Connector, DialContext, Driver, Protocol, RouteRequirement};
+
+        let routes = ProxyConnector::new(crate::Resolver::direct())
+            .on_failure(|_, _| panic!("no target to report"));
+        let connector = crate::HttpConnector::new(routes.clone()).forward_http();
+        let proxy = crate::Proxy::parse("http://p.test").unwrap();
+        let way = Way {
+            route: crate::RouteTaken::Proxy(proxy.address().clone()),
+            place: crate::logins::test_route(),
+            others: Arc::default(),
+        };
+        let mut forwarding = Forwarding {
+            login: Forward { proxy },
+            taken: Arc::default(),
+            call: Call {
+                routes,
+                target: Target::parse("http://first.test/").unwrap(),
+                way,
+                refusals: false,
+            },
+        };
+        // HTTP admits this authority, but the first label is too long for DNS.
+        let url = format!("http://{}.test/", "a".repeat(64));
+        let origin = OriginHost::from_url(url.parse().unwrap()).unwrap();
+        let clock = straumr_test_support::HandClock::new();
+        let deadline = Cutoff::after(clock.handle(), std::time::Duration::MAX);
+        let fresh = futures_lite::future::block_on(connector.connect(straumr_http::Target {
+            origin: origin.clone(),
+            address: None,
+            preferred_protocol: Protocol::Http1,
+            context: DialContext::new(Default::default()),
+            driver: Driver::Blocking,
+            deadline: deadline.clone(),
+            requirement: RouteRequirement::Any,
+        }));
+        let mut request = forwarding.request(&origin, &deadline);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(request.poll_ready(&mut cx).is_ready());
+        let reused = request.authorize(&http::Method::GET, &url);
+        for error in [fresh.err().unwrap(), reused.err().unwrap()] {
+            assert_eq!(error.kind(), straumr_http::ErrorKind::Invalid);
+            let source = std::error::Error::source(&error).unwrap();
+            let failure = source.downcast_ref::<ConnectError>().unwrap();
+            assert!(matches!(
+                failure.error(),
+                Error::Invalid(crate::InvalidInput::TargetHost)
+            ));
+            assert!(failure.route().is_none());
         }
     }
 }

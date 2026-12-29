@@ -108,7 +108,7 @@ where
         let end = Instant::now();
         assert!(matches!(ws.read(), Err(Error::Closed)));
         drop(ws);
-        let (loss, _open) = peer.join().unwrap();
+        let (loss, _open) = straumr_test_support::joined("the peer", patience(), peer);
         if !answers {
             assert!(end.duration_since(loss.unwrap_or(start)) >= LAST_ANSWER_TIME);
         }
@@ -138,7 +138,7 @@ fn a_blocking_receive_hears_a_late_close_through_tls() {
             let (server, client) = tls::configs();
             let far = thread::spawn(move || TlsStream::new(far, Session::server(&server)).unwrap());
             let near = TlsStream::new(near, Session::client(&client).unwrap()).unwrap();
-            let mut far = far.join().unwrap();
+            let mut far = straumr_test_support::joined("the far", patience(), far);
             mute(&near.get_ref().socket);
             if reading {
                 far.request_key_update().unwrap();
@@ -226,7 +226,7 @@ fn a_blocking_opening_hears_a_late_refusal() {
         let handshake = ClientHandshake::template();
         let (ws, _) = blocking::dial(&url, &handshake, &dialer).unwrap();
         let mut near = ws.into_inner();
-        let mut far = peer.join().unwrap();
+        let mut far = straumr_test_support::joined("the peer", patience(), peer);
         near.shutdown().unwrap();
         let before = clock.made();
         let peer = thread::spawn(move || {
@@ -244,6 +244,6 @@ fn a_blocking_opening_hears_a_late_refusal() {
             matches!(&error, Error::Refused(reply) if reply.status() == 503),
             "{error:?}"
         );
-        drop(peer.join().unwrap());
+        drop(straumr_test_support::joined("the peer", patience(), peer));
     });
 }

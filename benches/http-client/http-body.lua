@@ -8,9 +8,11 @@
 -- wall is then given by the pause. Read the counts, and the window's CPU from
 -- `brokkr sidecar UUID`, WINDOW_START..WINDOW_END.
 --
--- HTTP/2 returns credit once a third of a window is read (up to 0.0.2 half), or
--- earlier if the origin has no more left than that gives back. A slow application that reads little at a time can thus send
--- an update for every read and get as small a DATA frame for it. That shows in
+-- HTTP/2 gathers the credit for what is read and returns it once there is enough of
+-- it, or earlier if the origin has little left to send with. How much is enough is the
+-- client's choice and not part of this bench. A slow application that reads little at a
+-- time can thus send an update for every read and get as small a DATA frame for it. That
+-- shows in
 --
 --   updates_per_mib, writes_per_mib, data_frames_per_mib
 --   peer_updates_unit             updates of a stream by no more than one read

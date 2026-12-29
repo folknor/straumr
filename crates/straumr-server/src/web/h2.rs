@@ -62,12 +62,12 @@ use std::{
 };
 use straumr_base::panics::discard;
 use straumr_http_core::{
-    HeaderField, OwnedRequestHead,
+    HeaderField, OwnedRequestHead, Scheme,
     h2::{
         ErrorCode,
         conn::{
-            BlockId, Event, OversizedHead, PriorityParams, Probe, Receiving, ResetCause,
-            ResponseHead, ResponsePlan, SendError, ServerConn, Urgency,
+            BlockId, Event, OversizedHead, PriorityParams, Probe, Receiving, RequestForm,
+            ResetCause, ResponseHead, ResponsePlan, SendError, ServerConn, Urgency,
         },
         frame::StreamId,
     },
@@ -77,6 +77,8 @@ use straumr_http_core::{
 /// it, on TLS 1.3 alone, and with [`prior_knowledge`](Self::prior_knowledge) to
 /// others. The same application serves both versions. What is different:
 ///
+/// - A request says its scheme, which need not be that of this connection:
+///   see [`Request::http2_scheme`].
 /// - A connection carries many requests at a time, as many as
 ///   [`max_concurrent_streams`](Self::try_max_concurrent_streams). Work that goes on although its client has
 ///   cancelled it counts too: that of a request which
@@ -1013,8 +1015,15 @@ impl<'a> Conn<'a> {
                         end_stream,
                     } => {
                         let on = (&mut *link, &mut *cx);
-                        let head = request
-                            .map(straumr_http_core::h2::conn::ReceivedRequest::into_projection);
+                        let head = request.map(|request| match request.form {
+                            RequestForm::Ordinary { head, scheme }
+                            | RequestForm::ExtendedConnect {
+                                projection: head,
+                                scheme,
+                                ..
+                            } => (head, Some(scheme)),
+                            RequestForm::Connect { head } => (head, None),
+                        });
                         self.request(on, stream, head, priority, end_stream);
                     }
                     Event::Data {
@@ -1130,7 +1139,7 @@ impl<'a> Conn<'a> {
         &mut self,
         on: (&mut L, &mut Context<'_>),
         stream: StreamId,
-        head: Result<OwnedRequestHead, OversizedHead>,
+        head: Result<(OwnedRequestHead, Option<Scheme>), OversizedHead>,
         priority: PriorityParams,
         complete: bool,
     ) {
@@ -1138,7 +1147,8 @@ impl<'a> Conn<'a> {
         // the head. Only lack of stream capacity replaces that report.
         let limit = self.cfg.exchange.limits.max_body();
         let decision = match head {
-            Ok(head) if matches!(head.view().framing(), BodyFraming::Length(n) if n > limit.0) => {
+            Ok((head, _)) if matches!(head.view().framing(), BodyFraming::Length(n) if n > limit.0) =>
+            {
                 let error = limit.exceeded();
                 Err((
                     error,
@@ -1146,7 +1156,7 @@ impl<'a> Conn<'a> {
                     HeadFailure::Parse(error).failed(),
                 ))
             }
-            Ok(head) => Ok(head),
+            Ok(request) => Ok(request),
             Err(head) => Err((
                 head.error(),
                 head.method().cloned(),
@@ -1175,7 +1185,7 @@ impl<'a> Conn<'a> {
                 self.refuse(&mut known, error, method.as_ref());
                 known
             }
-            (Room::Yes, Ok(head)) => {
+            (Room::Yes, Ok((head, scheme))) => {
                 let framing = head.view().framing();
                 let mut known = self.track(stream, framing, priority, complete);
                 known.expects = head.view().expects_continue();
@@ -1186,7 +1196,10 @@ impl<'a> Conn<'a> {
                 } else {
                     Body::new(Box::new(Incoming(Arc::clone(&mail))), state)
                 };
-                let req = self.connection().prepare(head, &known.whose).attach(body);
+                let req = self
+                    .connection()
+                    .prepare(head, &known.whose, scheme, L::Wire::BLOCKING)
+                    .attach(body);
                 known.work = Some(self.start(req, mail, known.whose.clone()));
                 known
             }

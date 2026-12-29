@@ -130,6 +130,18 @@ impl Args {
         }
     }
 
+    pub fn optional_choice(
+        &mut self,
+        name: &str,
+        choices: &[&str],
+    ) -> Result<Option<String>, Failure> {
+        if self.values.contains_key(name) {
+            self.choice(name, choices).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
     /// One of `choices`.
     pub fn choice(&mut self, name: &str, choices: &[&str]) -> Result<String, Failure> {
         let value = self.string(name)?;

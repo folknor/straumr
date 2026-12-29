@@ -5,7 +5,7 @@ use super::{
 use crate::{
     ForwardExchange, ForwardProxy, ForwardRequest, PreparedForward,
     error::Evidence,
-    testing::{Bomb, Worst, forwards, forwards_one},
+    testing::{forwards, forwards_one},
 };
 use straumr_tls::tls::{AlertDescription, Error as TlsError};
 
@@ -122,14 +122,7 @@ fn body_bomb() -> Body {
     }
     impl Drop for Bomb {
         fn drop(&mut self) {
-            std::panic::panic_any(Again);
-        }
-    }
-    /// What it was thrown with does the same.
-    struct Again;
-    impl Drop for Again {
-        fn drop(&mut self) {
-            panic!("a payload that panics when it is dropped");
+            std::panic::panic_any(straumr_test_support::hostile::Payload::depth(2));
         }
     }
     Body::stream(Bomb, None)
@@ -304,7 +297,10 @@ impl Scripted {
         *way(&mut self.interrupted) += 1;
         assert!(*way(&mut self.interrupted) < 100_000, "one poll never ends");
         Err(if self.bombs {
-            io::Error::new(io::ErrorKind::Interrupted, Bomb::new())
+            io::Error::new(
+                io::ErrorKind::Interrupted,
+                straumr_test_support::hostile::Payload::depth(2),
+            )
         } else {
             io::ErrorKind::Interrupted.into()
         })

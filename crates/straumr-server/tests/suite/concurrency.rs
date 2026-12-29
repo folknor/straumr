@@ -392,13 +392,17 @@ fn an_async_handler_that_never_ends_goes_with_its_connection() {
 fn an_async_wait_goes_on_when_it_is_woken() {
     let mut app = App::default();
     app.max_workers(0);
-    app.layer(|req, next| async move {
-        for wait in 0..20 {
-            let (tx, rx) = async_channel(wait);
-            rx.await;
-            drop(tx);
+    let (workers, spawned) = mpsc::channel();
+    app.layer(move |req, next| {
+        let workers = workers.clone();
+        async move {
+            for wait in 0..20 {
+                let (worker, rx) = async_channel(wait);
+                workers.send(worker).unwrap();
+                rx.await;
+            }
+            next.run(req).await
         }
-        next.run(req).await
     });
     app.blocking_route(Method::POST, "/", BodyLimit(9), |req: Request| {
         let body = req.body.blocking().collect(BodyLimit(9)).unwrap();
@@ -410,6 +414,10 @@ fn an_async_wait_goes_on_when_it_is_woken() {
         assert!(status(peer, 200).ends_with("abc"));
     }
     server.finish();
+    // Joining inside the layer would block the poller under test.
+    for worker in spawned.try_iter() {
+        straumr_test_support::joined("waker", patience(), worker);
+    }
 }
 /// A wait that another thread ends, at once or a little later.
 fn async_channel(wait: u64) -> (JoinHandle<()>, impl Future<Output = ()> + Send) {

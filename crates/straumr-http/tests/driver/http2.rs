@@ -92,7 +92,7 @@ fn driver_h2_a_server_is_told_why_the_connection_ends() {
     .unwrap();
     let error = client.send(Request::get(&url).unwrap()).err().unwrap();
     assert_eq!(error.kind(), ErrorKind::Protocol);
-    peer.join().unwrap();
+    straumr_test_support::joined("the peer", patience(), peer);
 }
 
 #[test]
@@ -131,7 +131,7 @@ fn driver_h2_redirect_distinguishes_refusal_from_response_limit() {
         assert!(error.redirected() && !error.unprocessed());
         assert_eq!(error.dispatch(), Some(Dispatch::Sent));
         drop(client);
-        peer.join().unwrap();
+        straumr_test_support::joined("the peer", patience(), peer);
     }
 }
 
@@ -168,7 +168,7 @@ fn driver_h2_total_deadline_keeps_the_assigned_stream() {
         assert_eq!(error.stream(), h2::frame::StreamId::new(1));
         assert!(!format!("{error:?}").contains("secret"));
         drop(client);
-        peer.join().unwrap();
+        straumr_test_support::joined("the peer", patience(), peer);
     }
 }
 
@@ -206,7 +206,7 @@ fn driver_h2_ping_timeout() {
     assert_eq!(error.kind(), ErrorKind::PingTimeout);
     assert_eq!(error.origin(), Some(&Url::parse(&url).unwrap().origin()));
     assert_eq!(error.stream(), h2::frame::StreamId::new(1));
-    t.join().unwrap();
+    straumr_test_support::joined("the peer", patience(), t);
 }
 #[test]
 fn driver_h2_expect_rejected_and_cancel() {
@@ -233,7 +233,7 @@ fn driver_h2_expect_rejected_and_cancel() {
     let response = c.send(r).unwrap();
     assert_eq!(response.status, 417);
     response.bytes().unwrap();
-    t.join().unwrap();
+    straumr_test_support::joined("the peer", patience(), t);
 }
 
 #[test]
@@ -309,7 +309,7 @@ fn driver_h2_a_reset_keeps_the_code_of_the_goaway() {
         .send(Request::get(&url).unwrap())
         .and_then(BlockingResponse::bytes)
         .unwrap_err();
-        t.join().unwrap();
+        straumr_test_support::joined("the peer", patience(), t);
         assert_eq!(error.kind(), ErrorKind::Transport);
         let source = std::error::Error::source(&error).unwrap();
         let source = source.downcast_ref::<io::Error>().unwrap();

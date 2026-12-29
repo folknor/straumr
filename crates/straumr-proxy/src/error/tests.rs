@@ -17,6 +17,7 @@ fn reachability_for_route_selection_and_pac_fetches() {
         (proxy_dial(DialError::Silent(broken())), true),
         (proxy_dial(DialError::NoRoute(broken())), true),
         (origin_dial(DialError::NoRoute(broken())), true),
+        (proxy_dial(DialError::Expired), false),
         (proxy_dial(DialError::Local(broken())), false),
         (origin_dial(DialError::Local(broken())), false),
         (Error::Io(broken()), true),
@@ -288,4 +289,61 @@ fn a_provider_failure_keeps_its_own_stage_even_with_a_nested_connection_error() 
     assert!(provider.tls().is_none());
     assert!(!format!("{provider:?} {provider}").contains("private"));
     assert_eq!(Error::MissingEngine.step(), Some(ConnectStep::Routes));
+}
+
+#[test]
+fn settings_messages_name_the_source_field_and_reason() {
+    use crate::{DesktopRoot, Origin, RouteSlot, SettingCause, SettingField, SystemProblem};
+
+    let problem = SystemProblem {
+        origin: Origin::Windows,
+        field: SettingField::Slot(RouteSlot::Https),
+        cause: SettingCause::Invalid(InvalidInput::ProxyLogin),
+        index: Some(0),
+    };
+    assert_eq!(
+        Error::InvalidSystemSettings(problem).to_string(),
+        "invalid system proxy settings (Windows Internet Options, https proxy at index 0, invalid proxy URL login)"
+    );
+    assert_eq!(
+        SystemProblem::new(Origin::MacOs, SettingField::Pac).to_string(),
+        "macOS, PAC script, malformed setting"
+    );
+    for (root, label) in [
+        (DesktopRoot::DefaultShared, "default shared configuration"),
+        (DesktopRoot::Shared(2), "XDG_CONFIG_DIRS entry at index 2"),
+        (DesktopRoot::ConfigHome, "XDG_CONFIG_HOME"),
+        (DesktopRoot::Home, "HOME"),
+    ] {
+        let error = Error::KdeSettings {
+            root: Some(root),
+            cause: FileFailure::InvalidUtf8,
+        };
+        assert_eq!(
+            error.to_string(),
+            format!("kioslaverc ({label}): is not UTF-8")
+        );
+    }
+}
+
+#[test]
+fn tls_setup_is_invalid_input_for_either_peer() {
+    for error in [
+        Error::OriginTlsSetup(io::Error::other("policy")),
+        Error::ProxyTlsSetup(io::Error::other("policy")),
+    ] {
+        assert_eq!(io::Error::from(error).kind(), io::ErrorKind::InvalidInput);
+    }
+}
+
+#[test]
+fn a_reader_cannot_attribute_local_login_failures_to_the_settings() {
+    for error in [
+        Error::LoginProvider(io::Error::other("provider").into()),
+        Error::DigestCountExhausted,
+        Error::LoginCapacity,
+        Error::LookupCapacity,
+    ] {
+        assert_eq!(Error::SystemRead(Arc::new(error)).says(), Says::Here);
+    }
 }

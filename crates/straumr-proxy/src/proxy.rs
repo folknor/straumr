@@ -254,7 +254,10 @@ impl Proxy {
         let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
         // `user:12#34@proxy` would name port 12 of the host `user`, and the
         // address of a proxy is shown in errors.
-        if path.contains('@') || separate_port.is_some() && !matches!(path, "" | "/") {
+        if path.contains('@') {
+            return Err(Error::Invalid(crate::InvalidInput::ProxyLogin));
+        }
+        if separate_port.is_some() && !matches!(path, "" | "/") {
             return Err(Error::Invalid(crate::InvalidInput::ProxyHost));
         }
         if scheme.is_socks() && !matches!(path, "" | "/") {
@@ -283,7 +286,7 @@ impl Proxy {
                     .get(..2)
                     .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
             }) {
-                return Err(Error::Invalid(crate::InvalidInput::ProxyHost));
+                return Err(Error::Invalid(crate::InvalidInput::ProxyLogin));
             }
             // Decoding only shortens, so the buffer never grows, which would leave a copy.
             let decode = |s: &str| {
@@ -302,6 +305,7 @@ impl Proxy {
         self.credentials = Some(credentials);
         Ok(self)
     }
+    /// Only HTTP and HTTPS proxies accept header fields.
     /// Extra fields require CONNECT and are never sent into the tunnel.
     /// A single `Proxy-Authorization` replaces the built-in login and can
     /// also be used when forwarding. CONNECT owns the authority, framing,
@@ -312,6 +316,9 @@ impl Proxy {
             fields::{ReservedHeader, validate_field},
         };
 
+        if self.scheme().is_socks() {
+            return Err(Error::Unsupported(crate::UnsupportedFeature::SocksHeaders));
+        }
         let value = value.as_ref();
         validate_field(name, value).map_err(Error::InvalidConnect)?;
         let name = http::HeaderName::from_bytes(name.as_bytes())
@@ -348,7 +355,7 @@ impl Proxy {
         self.address.port()
     }
     pub(crate) fn has_custom_authorization(&self) -> bool {
-        !self.address.scheme.is_socks() && self.authorization.is_some()
+        self.authorization.is_some()
     }
     pub fn has_credentials(&self) -> bool {
         self.credentials.is_some()
@@ -385,6 +392,36 @@ pub enum Route {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_http_proxies_accept_headers() {
+        for name in ["Proxy-Authorization", "X-Proxy"] {
+            for scheme in [
+                Scheme::Socks4,
+                Scheme::Socks4a,
+                Scheme::Socks5,
+                Scheme::Socks5h,
+            ] {
+                let proxy = Proxy::new(scheme, "p", 1080).unwrap();
+                assert!(matches!(
+                    proxy.with_header(name, "Bearer token"),
+                    Err(Error::Unsupported(crate::UnsupportedFeature::SocksHeaders))
+                ));
+            }
+            for scheme in [Scheme::Http, Scheme::Https] {
+                let proxy = Proxy::new(scheme, "p", 3128).unwrap();
+                let proxy = proxy.with_header(name, "Bearer token").unwrap();
+                assert_eq!(
+                    proxy.has_custom_authorization(),
+                    name == "Proxy-Authorization"
+                );
+                assert_eq!(
+                    proxy.connect_headers.is_empty(),
+                    name == "Proxy-Authorization"
+                );
+            }
+        }
+    }
 
     #[test]
     fn connect_fields_reserve_routing_framing_and_connection_control() {
@@ -492,12 +529,28 @@ mod tests {
         for delimiter in ['/', '?', '#'] {
             for scheme in ["", "http://", "https://", "socks5h://"] {
                 let text = format!("{scheme}user:12{delimiter}34@proxy:3128");
-                assert!(Proxy::parse(&text).is_err(), "{text}");
+                assert!(matches!(
+                    Proxy::parse(&text),
+                    Err(Error::Invalid(crate::InvalidInput::ProxyLogin))
+                ));
             }
         }
         let escaped = Proxy::parse("http://user:12%2F34@proxy:3128").unwrap();
         assert_eq!(escaped.to_string(), "http://proxy:3128");
         assert_eq!(escaped.credentials, Some(Credentials::new("user", "12/34")));
+    }
+
+    #[test]
+    fn a_separate_port_still_requires_a_host_without_a_path() {
+        for (text, reason) in [
+            ("proxy/path", crate::InvalidInput::ProxyHost),
+            ("user:12/34@proxy", crate::InvalidInput::ProxyLogin),
+        ] {
+            assert!(matches!(
+                Proxy::parse_endpoint(text, Scheme::Http, Vocabulary::ProxyUrl, Some("3128")),
+                Err(Error::Invalid(input)) if input == reason
+            ));
+        }
     }
 
     #[test]
@@ -534,7 +587,10 @@ mod tests {
     fn every_percent_in_a_login_begins_an_escape() {
         for login in ["u%", "u%0:p", "u%gg:p", "u:p%a", "u:p%é", "u:%25%2x"] {
             for scheme in ["http", "socks5h"] {
-                assert!(Proxy::parse(&format!("{scheme}://{login}@proxy")).is_err());
+                assert!(matches!(
+                    Proxy::parse(&format!("{scheme}://{login}@proxy")),
+                    Err(Error::Invalid(crate::InvalidInput::ProxyLogin))
+                ));
             }
         }
         let proxy = Proxy::parse("u%25:%2f%25@proxy/path%").unwrap();

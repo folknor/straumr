@@ -379,6 +379,11 @@ impl CheckedHeader {
         role: crate::Role,
         limits: &crate::Limits,
     ) -> Result<Option<(Self, usize)>, WsError> {
+        // Two bytes suffice to reject reserved opcodes, fragmented controls and
+        // control frames with extended lengths. FrameHeader waits for the whole
+        // header (including any mask key, at most 14 bytes in all) to check length
+        // encoding. We then check reserved bits, masking direction and frame size.
+        // The connection's message timeout, when enabled, bounds that wait.
         let Some((raw, n)) = FrameHeader::decode(bytes)? else {
             return Ok(None);
         };
@@ -913,6 +918,27 @@ mod tests {
         assert_eq!(FrameHeader::decode(&[0x82, 0x80, 1, 2, 3]), Ok(None));
         let (h, _) = FrameHeader::decode(&[0xF1, 0x00]).unwrap().unwrap();
         assert_eq!(h.rsv, 0x7);
+    }
+
+    #[test]
+    fn violations_before_and_after_the_mask_key_arrives() {
+        let limits = crate::Limits::new();
+        let decode = |bytes: &[u8]| CheckedHeader::decode(bytes, crate::Role::Client, &limits);
+        for (first, error) in [
+            (0x83, WsError::ReservedOpcode),
+            (0x09, WsError::FragmentedControl),
+            (0x89, WsError::ControlTooLong),
+        ] {
+            assert!(decode(&[first]).unwrap().is_none());
+            assert_eq!(decode(&[first, 0xff]).err(), Some(error));
+        }
+        for (first, error) in [(0xc2, WsError::ReservedBits), (0x82, WsError::MaskedFrame)] {
+            let header = [first, 0xff, 0, 0, 0, 0, 0, 1, 0, 0, 1, 2, 3, 4];
+            for end in 2..header.len() {
+                assert!(decode(&header[..end]).unwrap().is_none());
+            }
+            assert_eq!(decode(&header).err(), Some(error));
+        }
     }
 
     #[test]

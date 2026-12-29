@@ -720,7 +720,9 @@ fn answer_to(
     // RFC 5246 §7.4.4: the list is for our certificates as well. To send others
     // would reveal in the clear who we are, and can end a handshake that goes on
     // without a certificate. A server that accepts more than it lists loses by
-    // this, but nothing tells it from the other kind.
+    // this, but nothing tells it from the other kind. A self-signed certificate
+    // is of use only to a server that knows it already. The signature on it
+    // vouches for nothing there, so that one is not held to the list.
     if !request.cert_types.contains(&cert_type) || !own.chain_is_listed(&request.sig_schemes) {
         return Ok(CertificateAnswer12::Without);
     }

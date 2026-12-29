@@ -1,10 +1,13 @@
 # -- server: the web servers under load and at rest
 #
-# The four benches here load web::blocking::Server and web::runtime::Server
+# The first four benches load web::blocking::Server and web::runtime::Server
 # (devtools/bench/src/server/load). The measured child is the server alone, and the
 # load generator is a process of its own on other CPUs, so what the sidecar reads
 # and the peak of the memory are the server's. They need Linux. How to read each is
 # in its script's header.
+#
+# server-cancel runs both ends of an in-memory HTTP/2 connection on one
+# thread. It has no load generator or CPU split.
 
 [bench_params.server_load]
 driver = { choices = ["blocking", "tokio", "tokio-multi"], default = "blocking", help = "blocking: web::blocking::Server; tokio: web::runtime::Server on a current-thread runtime; tokio-multi: the same on a runtime with a thread for each CPU of --cores" }

@@ -650,16 +650,13 @@ mod tests {
 
     #[test]
     fn matches_rekeying_reference() {
-        let mut x = 0x0123_4567_89ab_cdefu64;
-        let mut next = move |bound: u64| {
-            usize::try_from(straumr_test_support::random::xorshift(&mut x) % bound).unwrap()
-        };
+        let mut x = straumr_test_support::random::Stream::seeded(0x0123_4567_89ab_cdef);
         let mut bytes = [0u8; 200];
         for (i, b) in bytes.iter_mut().enumerate() {
             *b = i.to_le_bytes()[0].wrapping_mul(37) ^ 0x5c;
         }
         for _ in 0..40 {
-            let (e, n, p) = (1 + next(64), next(32), next(80));
+            let (e, n, p) = (1 + x.index(64), x.index(32), x.index(80));
             let mut d = HmacDrbg::<Sha256>::new(DrbgInput {
                 seed: &bytes[..e],
                 nonce: &bytes[50..50 + n],
@@ -668,14 +665,14 @@ mod tests {
             .unwrap();
             let mut r = Ref::<Sha256>::new(&bytes[..e], &bytes[50..50 + n], &bytes[100..100 + p]);
             for _ in 0..4 {
-                let len = next(130);
-                let add = &bytes[next(100)..][..next(3) * 17];
+                let len = x.index(130);
+                let add = &bytes[x.index(100)..][..x.index(3) * 17];
                 let (mut a, mut b) = ([0u8; 130], [0u8; 130]);
                 d.generate(&mut a[..len], add).unwrap();
                 r.generate(&mut b[..len], add);
                 assert_eq!(a[..len], b[..len]);
-                if next(3) == 0 {
-                    let ent = &bytes[next(100)..][..1 + next(40)];
+                if x.index(3) == 0 {
+                    let ent = &bytes[x.index(100)..][..1 + x.index(40)];
                     d.reseed(ent, add).unwrap();
                     r.update(&[ent, add]);
                 }

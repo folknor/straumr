@@ -13,19 +13,20 @@ impl Process for Child {
 }
 
 enum Probe {
-    Running,
+    /// A wait failure other than interruption or loss of ownership does
+    /// not revoke the right to signal, but only Ok(None) confirms liveness.
+    Ours(Option<io::Error>),
     Exited,
     Interrupted,
     Gone(io::Error),
-    Failed(io::Error),
 }
 fn probe(process: &mut impl Process) -> Probe {
     match process.try_wait() {
-        Ok(None) => Probe::Running,
+        Ok(None) => Probe::Ours(None),
         Ok(Some(_)) => Probe::Exited,
         Err(e) if e.kind() == io::ErrorKind::Interrupted => Probe::Interrupted,
         Err(e) if is_gone(&e) => Probe::Gone(e),
-        Err(e) => Probe::Failed(e),
+        Err(e) => Probe::Ours(Some(e)),
     }
 }
 /// Allow one immediate retry before transferring the observation to the reaper.
@@ -36,14 +37,6 @@ fn look(process: &mut impl Process) -> Probe {
     }
 }
 
-impl Probe {
-    fn failure(self) -> Option<io::Error> {
-        match self {
-            Self::Failed(e) | Self::Gone(e) => Some(e),
-            Self::Interrupted | Self::Running | Self::Exited => None,
-        }
-    }
-}
 /// Look at those whose turn it is, and let go of the ones that are over. Returns what is to be
 /// told.
 pub(super) fn observe_all<const REPORT: bool, P: Process>(
@@ -59,9 +52,23 @@ pub(super) fn observe_all<const REPORT: bool, P: Process>(
         if at < one.next {
             return true;
         }
-        match probe(&mut one.process) {
-            Probe::Exited => return false,
-            Probe::Running => {
+        let result = probe(&mut one.process);
+        if let Probe::Gone(error) | Probe::Ours(Some(error)) = &result
+            && REPORT
+            && one.reported != Some(error.kind())
+        {
+            one.reported = Some(error.kind());
+            events.push(Event::ProcessStopFailed {
+                owner: one.owner,
+                pid: one.process.id(),
+                op: ProcessStopOp::Reap,
+                kind: error.kind(),
+            });
+        }
+        match result {
+            Probe::Exited | Probe::Gone(_) => return false,
+            Probe::Interrupted => {}
+            Probe::Ours(error) => {
                 if one.pending_kill {
                     one.pending_kill = false;
                     one.refused = one.process.kill().err().map(|e| e.kind());
@@ -75,28 +82,13 @@ pub(super) fn observe_all<const REPORT: bool, P: Process>(
                         });
                     }
                 }
-                one.reported = None;
-                if REPORT && !one.outlives && at >= one.mark {
-                    one.outlives = true;
-                    late.push((one.owner, one.process.id(), one.refused));
-                }
-            }
-            Probe::Interrupted => {}
-            // Only loss of ownership ends the obligation to wait. An
-            // interruption is silent and every other failure backs off.
-            ref result @ (Probe::Failed(ref error) | Probe::Gone(ref error)) => {
-                let gone = matches!(result, Probe::Gone(_));
-                if REPORT && one.reported != Some(error.kind()) {
-                    one.reported = Some(error.kind());
-                    events.push(Event::ProcessStopFailed {
-                        owner: one.owner,
-                        pid: one.process.id(),
-                        op: ProcessStopOp::Reap,
-                        kind: error.kind(),
-                    });
-                }
-                if gone {
-                    return false;
+                // An unobservable exit must not be reported as a live process.
+                if error.is_none() {
+                    one.reported = None;
+                    if REPORT && !one.outlives && at >= one.mark {
+                        one.outlives = true;
+                        late.push((one.owner, one.process.id(), one.refused));
+                    }
                 }
             }
         }
@@ -151,22 +143,25 @@ impl<P: Process + Send + 'static> Desk<P> {
                 transfer(process, true, None);
                 Stopped::Deferred
             }
-            before @ (Probe::Running | Probe::Failed(_)) => {
+            Probe::Ours(before) => {
                 let kill = process.kill();
                 let disposition = match look(&mut process) {
                     Probe::Exited => Disposition::Reaped,
                     Probe::Gone(e) => Disposition::Gone(e),
-                    other @ (Probe::Interrupted | Probe::Running | Probe::Failed(_)) => {
+                    other @ (Probe::Interrupted | Probe::Ours(_)) => {
                         transfer(
                             process,
                             false,
                             kill.as_ref().err().map(std::io::Error::kind),
                         );
-                        Disposition::HandedOff(other.failure())
+                        Disposition::HandedOff(match other {
+                            Probe::Ours(error) => error,
+                            _ => None,
+                        })
                     }
                 };
                 Stopped::Attempted {
-                    before: before.failure(),
+                    before,
                     kill,
                     disposition,
                 }

@@ -68,11 +68,19 @@ pub(super) struct Standing {
 impl Standing {
     /// Whether the next route may be tried after this.
     ///
-    /// Only if the proxy never sent a byte: it could not be reached, there is no route to it, the
-    /// connection ended or failed before the first byte, also under its TLS, or it was silent. An
-    /// answer of any kind is final, a refusal or a malformed one too, and so is whatever failed
-    /// on this side: a socket, the setup of TLS, or time that went on a wait for something here.
+    /// Before dialing, SOCKS 4 can turn out to have no way to address this target.
+    /// That rules out this route alone and says nothing about the proxy's health.
+    /// Otherwise the proxy must have been unreachable, silent or disconnected
+    /// before its first byte, including during TLS. Any answer is final, even
+    /// a refusal or a malformed reply. Local failures in socket setup, TLS
+    /// setup or a wait on this side are final too.
     pub fn leaves_next(&self, error: &Error) -> bool {
+        if matches!(
+            error,
+            Error::Unsupported(crate::UnsupportedFeature::Ipv6ThroughSocks4)
+        ) {
+            return self.reach == Reach::NotStarted && !self.refused;
+        }
         let here = is_timeout(error) && self.phase == Phase::Local;
         error.unreachable()
             && !self.refused
@@ -196,6 +204,20 @@ mod tests {
             let refused = Error::AuthenticationRejected { remembered: false };
             assert_eq!(standing.evidence(&refused), Nothing);
             assert!(!standing.leaves_next(&refused));
+        }
+    }
+
+    #[test]
+    fn only_the_undialled_address_mismatch_leaves_another_route() {
+        use crate::UnsupportedFeature::{Ipv6ThroughSocks4, Socks4Password};
+        let mismatch = Error::Unsupported(Ipv6ThroughSocks4);
+        for reach in REACHES {
+            let mut standing = at(reach, Phase::Local);
+            assert_eq!(standing.leaves_next(&mismatch), reach == Reach::NotStarted);
+            assert_eq!(standing.evidence(&mismatch), Evidence::Nothing);
+            assert!(!standing.leaves_next(&Error::Unsupported(Socks4Password)));
+            standing.refused = true;
+            assert!(!standing.leaves_next(&mismatch));
         }
     }
 

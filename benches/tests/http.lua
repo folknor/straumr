@@ -485,6 +485,25 @@ test("ws-idle keeps the fixed observation and five broadcasts", function()
     assert(r.record.child.broadcast_5_ms == 5)
 end)
 
+test("ws-idle requires allocation counters even when every count is zero", function()
+    local counters = {
+        "window_allocations=0", "window_reallocations=0", "window_allocated_bytes=0",
+        "window_peak_bytes=0", "window_retained_bytes=0",
+    }
+    for missing = 0, #counters do
+        local report = ws_idle(80)
+        for i, line in ipairs(counters) do
+            if i ~= missing then report = report .. "\n" .. line .. "\n" end
+        end
+        local r = run {
+            bench = "ws-idle",
+            params = { "--connections", "80", "--build", "allocations" },
+            calls = { { exit = 0, stderr = report } },
+        }
+        assert(r.outcome == (missing == 0 and "completed" or "failed"), r.reason)
+    end
+end)
+
 test("ws-idle rejects a different connection count", function()
     local r = run {
         bench = "ws-idle",

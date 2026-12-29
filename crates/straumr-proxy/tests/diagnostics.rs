@@ -264,7 +264,7 @@ fn failures_before_and_after_route_attempts() {
     ];
     assert_eq!(all(), told);
     drop(c);
-    server.join().unwrap();
+    straumr_test_support::joined("server", patience(), server);
     // What the dialler said gets through the connector's own error too.
     let gone = straumr_test_support::ClosedPort::new().address();
     let proxy = Proxy::parse(&format!("http://{gone}")).unwrap();
@@ -290,6 +290,7 @@ fn failures_before_and_after_route_attempts() {
         peer.write_all(b"HTTP/1.1 407 Login\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
             .unwrap();
     });
+    let proxy = proxy.address();
     for (login, rejected) in [("", false), ("u:p@", true)] {
         let p = Proxy::parse(&format!("http://{login}{proxy}")).unwrap();
         let routes = ProxyConnector::new(Resolver::routes(vec![Route::Proxy(p.clone())]));
@@ -363,10 +364,16 @@ fn settings_that_change(target: &Target, events: impl Fn() -> Vec<Event>) {
     };
     let read = |news, some: bool| Event::ProxySettingsRead {
         news,
-        origin: some.then_some(ProxySettingsOrigin::Gnome),
-        detect: false,
-        script: false,
-        proxies: some,
+        state: if some {
+            straumr_diagnostics::ProxySettingsState::Configured {
+                origin: ProxySettingsOrigin::Gnome,
+                detect: false,
+                script: false,
+                proxies: true,
+            }
+        } else {
+            straumr_diagnostics::ProxySettingsState::Absent
+        },
     };
     let skipped = |index| Event::ProxyBypassEntrySkipped {
         list: ProxyBypassList::System(ProxySettingsOrigin::Gnome),
@@ -704,6 +711,7 @@ fn shortages_of_a_script(target: &Target, events: impl Fn() -> Vec<Event>) {
         };
         peer.write_all(reply.as_bytes()).unwrap();
     });
+    let server = server.address();
     let moved = Resolver::pac_url(&format!("http://{server}/moved"));
     reentry::check(moved, target);
     assert_eq!(events(), []);
@@ -761,10 +769,7 @@ fn helpers_without_an_answer(target: &Target, events: impl Fn() -> Vec<Event>) {
         // Once for each resolver, after what the programs have to do with.
         let read = Event::ProxySettingsRead {
             news: ProxySettingsNews::First,
-            origin: None,
-            detect: false,
-            script: false,
-            proxies: false,
+            state: straumr_diagnostics::ProxySettingsState::Absent,
         };
         assert_eq!(events.pop(), Some(read));
         events
@@ -921,10 +926,7 @@ fn a_reader_of_the_application_can_read_the_system() {
     };
     let read = Event::ProxySettingsRead {
         news: ProxySettingsNews::First,
-        origin: None,
-        detect: false,
-        script: false,
-        proxies: false,
+        state: straumr_diagnostics::ProxySettingsState::Absent,
     };
     let expected = [
         missing(GnomeSettings),

@@ -524,21 +524,17 @@ mod tests {
 
     #[test]
     fn a_waker_that_panics_keeps_nobody_from_the_value() {
-        struct Panics;
-        impl Wake for Panics {
-            fn wake(self: Arc<Self>) {
-                panic!("a waker")
-            }
-        }
         let (sender, later) = shared::<u8>();
         let mut broken = Box::pin(later.wait());
-        let waker = Arc::new(Panics).into();
+        let (waker, seen) = straumr_test_support::hostile::waker();
         let poll = broken.as_mut().poll(&mut Context::from_waker(&waker));
         assert!(poll.is_pending());
         let (tell, told) = mpsc::channel();
         let own = Arc::clone(&later);
         inside(async move { tell.send(*own.wait().await.unwrap().unwrap()).unwrap() });
+        drop(waker);
         sender.put(Arc::new(7));
+        assert_eq!(seen.counts(), (1, 1));
         assert_eq!(told.try_recv(), Ok(7));
         assert_eq!(*block_on(broken).unwrap().unwrap(), 7);
     }
@@ -565,17 +561,6 @@ mod tests {
         assert_eq!(tasks.each_ref().map(Arc::strong_count), [1, 1]);
     }
 
-    /// It panics when it is dropped, and says that it was.
-    struct Bomb(Arc<AtomicUsize>);
-    impl Drop for Bomb {
-        fn drop(&mut self) {
-            self.0.fetch_add(1, SeqCst);
-            if !thread::panicking() {
-                panic!("dropped")
-            }
-        }
-    }
-
     /// It goes to whoever waits, and otherwise nowhere: neither if it is thrown after everybody
     /// has gone, nor if it is there already and nobody has looked.
     #[test]
@@ -589,8 +574,7 @@ mod tests {
             let panic: Result<io::Result<()>, _> = caught;
             assert_eq!(panic.unwrap_err().downcast_ref(), Some(&"the work"));
             for late in [false, true] {
-                let dropped = Arc::new(AtomicUsize::new(0));
-                let bomb = Bomb(Arc::clone(&dropped));
+                let (bomb, dropped) = straumr_test_support::hostile::Payload::counted();
                 let (release, hold) = mpsc::channel::<()>();
                 block_on(async {
                     let place = places.take().await.unwrap();
@@ -611,8 +595,8 @@ mod tests {
                         drop(wait);
                     }
                 });
-                eventually("the payload", || dropped.load(SeqCst) != 0);
-                assert_eq!(dropped.load(SeqCst), 1);
+                eventually("the payload", || dropped.count() != 0);
+                assert_eq!(dropped.count(), 1);
             }
         });
     }

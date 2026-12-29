@@ -41,10 +41,16 @@ use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey, PrivateKeyReadOptions};
 use straumr_crypto::mldsa::ParameterSet;
 use straumr_crypto::rsa::RsaPrivateKey;
 use straumr_tls::tls::{
-    CertificatePolicy, CertificateReason, CrlStore, Error, IssuerPolicy, ReferenceName,
-    RootCertStore,
+    CertificatePolicy, CertificateReason, ClientPolicy, CrlStore, Error, IssuerPolicy,
+    ReferenceName, RootCertStore,
 };
 use straumr_tls::x509::{Certificate, CertificateRevocationList, Time};
+
+/// The load fixtures include a P-256 issuer. Keep runs comparable across
+/// changes to the TLS default while preserving each driver's version choices.
+pub(crate) fn load_client_policy() -> ClientPolicy {
+    ClientPolicy::public().issuers(IssuerPolicy::accept_p256())
+}
 
 mod load;
 mod parse;
@@ -244,17 +250,17 @@ fn crl_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
     phases.close_window();
     phases.finish(report);
     report.put("count", count);
-    report.put(
+    report.text(
         "case",
         match case {
             Case::Absent => "absent",
             Case::Revoked => "revoked",
         },
     );
-    report.put("outcome", case.name());
+    report.text("outcome", case.name());
     report.put("crl_entries", entries);
     report.put("crl_bytes", crl.len());
-    report.put("leaf_listed", listed);
+    report.text("leaf_listed", listed);
     report.put("verification_time", verification_time);
     Ok(())
 }
@@ -320,7 +326,7 @@ fn chain_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outc
     phases.finish(report);
     report.put("count", count);
     report.text("fixture", fixture);
-    report.put("outcome", "verified");
+    report.text("outcome", "verified");
     report.put("roots", roots_der.len());
     report.put("chain_certs", chain.len());
     report.put("crls", crls_der.len());

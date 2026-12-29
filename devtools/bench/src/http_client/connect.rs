@@ -29,7 +29,6 @@ impl Resolver for Known {
 
 #[derive(Default)]
 struct Found {
-    latencies: Latencies,
     making: Duration,
 }
 
@@ -49,7 +48,7 @@ struct Caller {
 }
 
 impl Caller {
-    async fn connect(&self, found: &mut Found) -> Outcome {
+    async fn connect(&self, found: &mut Found) -> Result<Duration, Failure> {
         let fresh;
         let agent = match &self.source {
             Source::Shared(agent) => agent,
@@ -65,18 +64,14 @@ impl Caller {
         let mut answer = answer.map_err(|e| format!("send: {e}"))?;
         answer.check(self.wire)?;
         answer.finish(&Content::pattern(2), &mut [0; 64]).await?;
-        found.latencies.add(begun.elapsed());
-        Ok(())
+        Ok(begun.elapsed())
     }
 
-    async fn work(self, left: Arc<AtomicU64>, gate: Arc<Gate>) -> Result<Found, Failure> {
+    async fn work(self, latencies: Arc<Latencies>, gate: Arc<Gate>) -> Result<Found, Failure> {
         let mut found = Found::default();
         gate.pass().await;
-        while left
-            .try_update(Relaxed, Relaxed, |n| n.checked_sub(1))
-            .is_ok()
-        {
-            self.connect(&mut found).await?;
+        while let Some(index) = latencies.claim() {
+            latencies.record(index, self.connect(&mut found).await?);
         }
         Ok(found)
     }
@@ -129,10 +124,12 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         }
         Ok::<(), Failure>(())
     })?;
-    let left = Arc::new(AtomicU64::new(connections));
+    let latencies = Latencies::new(connections);
     let gate = Gate::new(driver, callers + 1);
     let crew = bench.engine.crew(callers, |_| {
-        caller.clone().work(Arc::clone(&left), Arc::clone(&gate))
+        caller
+            .clone()
+            .work(Arc::clone(&latencies), Arc::clone(&gate))
     })?;
     let before = bench.edge(0)?;
     let resolved = known.0.load(Relaxed);
@@ -145,11 +142,9 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let resolved = known.0.load(Relaxed) - resolved;
     let after = bench.edge(0)?;
     drop(caller);
-    let mut latencies = Latencies::default();
     let mut making = Duration::ZERO;
     for found in found {
         let found = found?;
-        latencies.append(found.latencies);
         making += found.making;
     }
     bench.put(report);
@@ -162,7 +157,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.put("connections_per_s", format!("{rate:.0}"));
     let each = making.as_secs_f64() * 1e6 / connections as f64;
     report.put("client_new_us", format!("{each:.3}"));
-    latencies.put(report, "");
+    latencies.put(report, "")?;
     let span = bench.span(before, after, report)?;
     span.put(report, &["accepted", "requests"]);
     bench.finish()?;

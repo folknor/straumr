@@ -2,6 +2,8 @@
 
 use crate::common::{Failure, Report};
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 /// Sizes by power of two: bucket `i` holds those of `i` bits.
@@ -211,41 +213,85 @@ impl Span {
     }
 }
 
-/// Latencies in nanoseconds.
-#[derive(Default)]
-pub struct Latencies(Vec<u64>);
+/// One slot per request, including when one caller wins all the work.
+/// The existing work counter assigns distinct indices. A worker writes
+/// its own sample, and joining the workers precedes reading or sorting.
+pub struct Latencies {
+    left: AtomicU64,
+    samples: Vec<AtomicU64>,
+}
 
 impl Latencies {
-    pub fn add(&mut self, taken: Duration) {
-        self.0
-            .push(u64::try_from(taken.as_nanos()).unwrap_or(u64::MAX));
+    /// Call after checking the combined sample budget of the workload.
+    pub fn new(count: u64) -> Arc<Self> {
+        Arc::new(Self {
+            left: AtomicU64::new(count),
+            // Distinguish an unwritten slot from a real zero-duration sample.
+            samples: (0..count).map(|_| AtomicU64::new(u64::MAX)).collect(),
+        })
+    }
+
+    pub fn claim(&self) -> Option<u64> {
+        self.left
+            .try_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+            .ok()
+            .map(|n| n - 1)
+    }
+
+    pub fn record(&self, index: u64, taken: Duration) {
+        let index = usize::try_from(index).expect("sample index within budget");
+        self.samples[index].store(u64::try_from(taken.as_nanos()).unwrap_or(u64::MAX), Relaxed);
     }
 
     pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub fn append(&mut self, mut other: Self) {
-        self.0.append(&mut other.0);
+        self.samples.len()
     }
 
     pub fn total(&self) -> Duration {
-        Duration::from_nanos(self.0.iter().sum())
+        self.samples
+            .iter()
+            .map(|ns| Duration::from_nanos(ns.load(Relaxed)))
+            .sum()
     }
 
     /// Puts `p50_us`, `p99_us` and `max_us`, by nearest rank.
-    pub fn put(mut self, report: &mut Report, prefix: &str) {
-        self.0.sort_unstable();
+    pub fn put(self: Arc<Self>, report: &mut Report, prefix: &str) -> crate::common::Outcome {
+        let mut values = Arc::into_inner(self)
+            .ok_or("latency sample writers still active")?
+            .samples;
+        values.sort_unstable_by_key(|ns| ns.load(Relaxed));
+        if values.last().is_some_and(|ns| ns.load(Relaxed) == u64::MAX) {
+            return Err("missing or overflowing latency sample".to_owned());
+        }
         for (name, q) in [("p50", 500), ("p99", 990), ("max", 1000)] {
-            let Some(ns) = crate::common::quantile(&self.0, q) else {
-                return;
-            };
+            let ns = crate::common::quantile(&values, q).ok_or("no latency samples")?;
+            let ns = ns.load(Relaxed);
             report.put(
                 &format!("{prefix}{name}_us"),
                 format!("{}.{:03}", ns / 1000, ns % 1000),
             );
         }
+        Ok(())
     }
+}
+
+#[test]
+fn callers_share_one_fixed_sample_per_claim() {
+    let samples = Latencies::new(3);
+    let other = Arc::clone(&samples);
+    let first = samples.claim().unwrap();
+    for ns in [5, 7] {
+        other.record(other.claim().unwrap(), Duration::from_nanos(ns));
+    }
+    samples.record(first, Duration::from_nanos(2));
+    assert_eq!(samples.claim(), None);
+    assert_eq!(samples.len(), 3);
+    assert_eq!(samples.total(), Duration::from_nanos(14));
+    drop(other);
+    samples.put(&mut Report::default(), "").unwrap();
+    let incomplete = Latencies::new(2);
+    incomplete.record(0, Duration::ZERO);
+    assert!(incomplete.put(&mut Report::default(), "").is_err());
 }
 
 /// `part / whole` with `digits` decimals, 0 for nothing.

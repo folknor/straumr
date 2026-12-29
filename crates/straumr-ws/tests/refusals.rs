@@ -83,7 +83,7 @@ fn a_blocking_refusal_arrives_in_front_of_unread_input() {
         });
         read_refusal(&mut client, status);
         drop(client);
-        let error = server.join().unwrap().unwrap_err();
+        let error = straumr_test_support::joined("the server", patience(), server).unwrap_err();
         assert!(matches!(error, Error::Request(got) if got == refusal));
     }
 }
@@ -134,7 +134,7 @@ fn a_refusal_over_tls_arrives_in_front_of_unread_input() {
         let stream = TlsStream::new(socket.into_timed(), Connection::server(&server)).unwrap();
         let error = blocking::accept(stream).unwrap_err();
         assert!(matches!(error, Error::Request(got) if got == refusal));
-        client.join().unwrap();
+        straumr_test_support::joined("the client", patience(), client);
     }
 }
 

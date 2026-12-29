@@ -63,6 +63,7 @@ fn with_proxy(events: &[Event]) -> Vec<(ProxyRoute, TlsHandshake)> {
 #[test]
 fn each_version_is_told_and_nothing_of_a_proxy_without_tls() {
     let origin = greeter();
+    let origin = origin.address();
     let (server, trust) = identity(&[]);
     let (plain, _) = proxy(Rules::default());
     let (secure, _) = proxy(Rules {
@@ -91,7 +92,7 @@ fn each_version_is_told_and_nothing_of_a_proxy_without_tls() {
 }
 
 /// Asks for a login, and takes the next request, on the same connection or on a new one.
-fn asks_once(server: ServerConfig, hangs_up: bool) -> SocketAddr {
+fn asks_once(server: ServerConfig, hangs_up: bool) -> straumr_test_support::Server {
     let asked = AtomicUsize::new(0);
     serve(move |socket| {
         let mut tls = TlsStream::new(socket, Connection::server(&server)).unwrap();
@@ -121,6 +122,7 @@ fn a_login_that_needs_another_connection_tells_another_time() {
     for hangs_up in [false, true] {
         let (server, trust) = identity(&[]);
         let proxy = asks_once(server, hangs_up);
+        let proxy = proxy.address();
         let connector = through(&format!("https://u:p@localhost:{}", proxy.port()), &trust);
         let target = Target::new("x", "o.test", 1).unwrap();
         let (tunnel, told) = observed(|| connector.connect_blocking(&target));
@@ -147,6 +149,7 @@ fn a_route_that_fails_has_told_of_a_handshake_that_did_not() {
             }
         })
     };
+    let refusing = refusing.address();
     // It wants a certificate, which this client has not. With TLS 1.3 the client has done its
     // part before it can hear of that.
     let roots = straumr_test_tls::ServerCertificate::localhost().roots();
@@ -155,6 +158,7 @@ fn a_route_that_fails_has_told_of_a_handshake_that_did_not() {
     let wanting = serve(move |socket| {
         assert!(TlsStream::new(socket, Connection::server(&wants)).is_err());
     });
+    let wanting = wanting.address();
     let (old, new) = (ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3);
     for (proxy, trust, versions) in [
         (refusing, only(new, &trust), &[0x0304][..]),
@@ -177,7 +181,9 @@ fn a_route_that_fails_has_told_of_a_handshake_that_did_not() {
 #[test]
 fn the_proxy_and_the_origin_are_told_apart() {
     let (origin, _, origin_trust) = https_origin();
+    let origin = origin.address();
     let (plain, _) = http_origin();
+    let plain = plain.address();
     let (server, trust) = identity(&[]);
     let (outer, _) = proxy(Rules {
         tls: Some(server.clone()),
@@ -185,6 +191,7 @@ fn the_proxy_and_the_origin_are_told_apart() {
     });
     // A request that is forwarded goes to the proxy itself.
     let (forwarding, _) = https_origin_as(server);
+    let forwarding = forwarding.address();
     let run = |proxy: SocketAddr, url: String| {
         let route = format!("https://localhost:{}", proxy.port());
         let connector = through(&route, &only(ProtocolVersion::TLSv1_2, &trust))
@@ -301,6 +308,7 @@ fn a_handshake_is_told_if_the_time_ends_with_it() {
             head_so_far(&mut tls);
         }
     });
+    let proxy = proxy.address();
     for observer_is_slow in [false, true] {
         let clock = HandClock::new();
         let net = Net {

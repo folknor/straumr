@@ -4,6 +4,7 @@ use super::*;
 fn forward_absolute_form_and_redirect_isolation() {
     use std::io::Write;
     let (origin, seen) = http_origin();
+    let origin = origin.address();
     let log = Log::default();
     let requests = std::sync::Arc::<_>::clone(&log);
     let proxy = serve(move |mut s| {
@@ -14,6 +15,7 @@ fn forward_absolute_form_and_redirect_isolation() {
         )
         .unwrap();
     });
+    let proxy = proxy.address();
     let resolver = Resolver::explicit(&ProxyConfig {
         all: format!("http://u:p@{proxy}").into(),
         no_proxy: "127.0.0.1".into(),
@@ -69,6 +71,7 @@ fn only_prior_knowledge_keeps_plain_http_in_a_tunnel() {
                     .unwrap();
             }
         });
+        let addr = addr.address();
         let routes = ProxyConnector::new(explicit(&format!("http://{addr}")));
         let c = BlockingClient::try_new(Config {
             protocol: policy,
@@ -109,6 +112,7 @@ fn forward_health_tracks_establishing_the_proxy_connection() {
             .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok")
             .unwrap();
     });
+    let second = second.address();
     let routes = [
         format!("https://localhost:{}", first.port()),
         format!("http://{second}"),
@@ -142,6 +146,7 @@ fn redirect_distinguishes_connect_and_forward_challenges() {
                 .unwrap();
             }
         });
+        let proxy = proxy.address();
         let client = forward(ProxyConnector::new(explicit(&format!("http://{proxy}"))));
         let mut request = Request::get("http://first.invalid/").unwrap();
         request.redirects = Some(Redirect::Follow(std::num::NonZeroUsize::new(1).unwrap()));
@@ -165,7 +170,10 @@ fn redirect_distinguishes_connect_and_forward_challenges() {
 
 /// Both paths see the same sequence of heads. CONNECT answers 407s on
 /// the same socket, while forwarding leaves every retry to the caller.
-fn scripted_login(user: &str, replies: &'static [(u16, bool)]) -> (ProxyConnector, Log) {
+fn scripted_login(
+    user: &str,
+    replies: &'static [(u16, bool)],
+) -> (ProxyConnector, Log, straumr_test_support::Server) {
     use std::io::Write;
     let log = Log::default();
     let requests = Arc::clone(&log);
@@ -200,8 +208,9 @@ fn scripted_login(user: &str, replies: &'static [(u16, bool)]) -> (ProxyConnecto
         }
     });
     (
-        ProxyConnector::new(explicit(&format!("http://{user}:p@{address}"))),
+        ProxyConnector::new(explicit(&format!("http://{user}:p@{}", address.address()))),
         log,
+        address,
     )
 }
 
@@ -212,7 +221,7 @@ fn only_success_proves_digest_and_only_one_stale_retry_is_allowed() {
     const STALE: &[(u16, bool)] = &[(407, false), (407, true), (407, true)];
     for replies in [ERRORS, STALE] {
         for forwarded in [false, true] {
-            let (routes, log) = scripted_login("u", replies);
+            let (routes, log, _server) = scripted_login("u", replies);
             let c = if forwarded {
                 forward(routes)
             } else {
@@ -254,7 +263,7 @@ fn only_success_proves_digest_and_only_one_stale_retry_is_allowed() {
 #[test]
 fn forward_waits_for_digest_if_basic_cannot_carry_the_user() {
     use straumr_http::ErrorKind;
-    let (routes, log) = scripted_login("a%3Ab", &[(407, false), (200, false)]);
+    let (routes, log, _server) = scripted_login("a%3Ab", &[(407, false), (200, false)]);
     let c = forward(routes);
     let send = || c.send(Request::get("http://example.invalid/").unwrap());
     assert_eq!(
@@ -278,6 +287,7 @@ fn a_forwarded_request_without_random_numbers_is_not_sent() {
             asks("Digest realm=r, nonce=n, qop=auth")
         }
     });
+    let addr = addr.address();
     let source = Arc::new(Halting::default());
     let c = forward(
         ProxyConnector::new(explicit(&format!("http://u:p@{addr}")))
@@ -320,7 +330,7 @@ fn a_forwarded_request_without_random_numbers_is_not_sent() {
 #[test]
 fn success_restores_the_digest_renewal_allowance() {
     use straumr_http::{ErrorKind, StatusCode};
-    let (routes, log) = scripted_login(
+    let (routes, log, _server) = scripted_login(
         "u",
         &[
             (407, false),
@@ -360,6 +370,7 @@ fn forward_407_is_terminal_and_remembered() {
             s.write_all(b"HTTP/1.1 407 Login\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
                 .unwrap();
         });
+        let proxy = proxy.address();
         let route = ProxyConnector::new(explicit(&format!("http://{login}{proxy}")));
         let c = forward(route.clone());
         let send = || {
@@ -403,6 +414,7 @@ fn direct_tls_and_tunnel_refusals_keep_their_meaning() {
         head_so_far(&mut s);
         s.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").unwrap();
     });
+    let proxy = proxy.address();
     let c = forward(ProxyConnector::new(explicit(&format!("http://{proxy}"))));
     let error = c
         .send(Request::get("https://example.invalid/").unwrap())
@@ -438,6 +450,7 @@ fn a_forwarded_407_can_be_the_response() {
             s.write_all(b"HTTP/1.1 407 Login\r\nProxy-Authenticate: Basic realm=p\r\nX-Why: this\r\nConnection: close\r\nContent-Length: 4\r\n\r\npage")
                 .unwrap();
         });
+        let proxy = proxy.address();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let told = Arc::clone(&seen);
         let routes = ProxyConnector::new(explicit(&format!("http://{login}{proxy}")))
@@ -482,6 +495,7 @@ fn forwarded_requests_use_their_connection_again() {
             asks("Digest realm=r, nonce=n, qop=auth")
         }
     });
+    let addr = addr.address();
     let routes = ProxyConnector::new(explicit(&format!("http://u:p@{addr}")));
     let connector = HttpConnector::new(routes).forward_http();
     let c = BlockingClient::try_new(Config {

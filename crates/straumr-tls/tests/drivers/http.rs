@@ -137,7 +137,7 @@ fn drivers_ureq() {
                 ));
             }
         }
-        peer.join().unwrap();
+        straumr_test_support::joined("the peer", straumr_test_support::patience(), peer);
     }
 }
 #[cfg(feature = "webpki-roots")]

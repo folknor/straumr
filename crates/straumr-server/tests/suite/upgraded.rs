@@ -411,7 +411,7 @@ fn a_websocket_over_an_accepted_tls_stream_keeps_its_timers() {
             "{case}: {error:?}"
         );
         drop(client);
-        session.join().unwrap();
+        straumr_test_support::joined("session", patience(), session);
     }
 }
 

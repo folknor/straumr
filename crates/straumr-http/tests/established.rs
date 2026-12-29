@@ -67,7 +67,7 @@ fn two_requests(policy: ServerPolicy, trusted: bool) {
         }
         assert!(response.unwrap().bytes().unwrap().is_empty());
     }
-    peer.join().unwrap();
+    straumr_test_support::joined("the peer", patience(), peer);
 }
 
 /// So whoever wants to know which servers still have TLS 1.2 only counts these.

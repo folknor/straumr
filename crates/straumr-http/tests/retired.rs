@@ -137,7 +137,7 @@ fn a_connection_that_fails_while_idle_tells_why() {
         };
         assert!(event == expected, "{event:?}, expected {expected:?}");
         drop(seen);
-        server.join().unwrap();
+        straumr_test_support::joined("the server", patience(), server);
     }
 
     // A head that is refused is told here too, and not only to its caller. This one
@@ -170,7 +170,7 @@ fn a_connection_that_fails_while_idle_tells_why() {
             end: failed(HttpFailure::Protocol),
         }
     );
-    server.join().unwrap();
+    straumr_test_support::joined("the server", patience(), server);
 
     a_failed_write_that_nobody_waits_for();
 }

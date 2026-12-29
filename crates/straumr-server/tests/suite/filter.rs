@@ -740,8 +740,7 @@ fn serve(app: App, server: bool, config: Config) -> (Peer, Box<dyn FnOnce()>) {
         ));
     });
     let finish = move || {
-        eventually("the end of the connection driver", || task.is_finished());
-        task.join().unwrap();
+        straumr_test_support::joined("task", patience(), task);
     };
     (peer, Box::new(finish))
 }

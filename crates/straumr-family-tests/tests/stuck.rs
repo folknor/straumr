@@ -67,7 +67,10 @@ where
     let server =
         thread::spawn(move || TlsStream::new(server, Connection::server(&server_config)).unwrap());
     let client = TlsStream::new(client, Connection::client(&client_config).unwrap()).unwrap();
-    (client, server.join().unwrap())
+    (
+        client,
+        straumr_test_support::joined("server", straumr_test_support::patience(), server),
+    )
 }
 
 /// Sends blocks until the peer has no room for more, and says how many. A message whose
@@ -135,7 +138,7 @@ fn talk<C, P>(
     while let Err(error) = ws.finish() {
         assert!(error.is_timeout(), "{error}");
     }
-    reader.join().unwrap();
+    straumr_test_support::joined("reader", straumr_test_support::patience(), reader);
 }
 
 #[test]
@@ -174,7 +177,7 @@ fn two_ends_that_are_stuck_get_each_other_going() {
             assert_eq!(near.read().unwrap(), Message::Binary(vec![7; BLOCK]));
         }
         assert!(near.read().unwrap().is_close());
-        other.join().unwrap();
+        straumr_test_support::joined("other", straumr_test_support::patience(), other);
     });
 }
 

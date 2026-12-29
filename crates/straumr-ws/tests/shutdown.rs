@@ -43,7 +43,10 @@ fn secured(
     let (server, client) = tls::configs();
     let far = thread::spawn(move || TlsStream::new(far, Tls::server(&server)).unwrap());
     let near = TlsStream::new(near, Tls::client(&client).unwrap()).unwrap();
-    (near, far.join().unwrap())
+    (
+        near,
+        straumr_test_support::joined("the far", patience(), far),
+    )
 }
 
 fn server() -> Connection {
@@ -82,7 +85,7 @@ where
     assert_eq!(heard, expected.concat());
     far.write_all(b"more that nobody wants").unwrap();
     end(&mut far);
-    ending.join().unwrap().unwrap();
+    straumr_test_support::joined("the ending", patience(), ending).unwrap();
     // It has waited for the client's end, or these would still be there.
     drop(far);
     let mut left = Vec::new();
@@ -126,7 +129,7 @@ fn a_client_ends_its_stream_behind_the_server() {
     ws.finish().unwrap();
     ws.shutdown().unwrap();
     ws.shutdown().unwrap();
-    peer.join().unwrap();
+    straumr_test_support::joined("the peer", patience(), peer);
 }
 
 /// The Close came through `read`, which has answered it.
@@ -143,7 +146,7 @@ fn a_server_ends_its_stream_after_it_has_read_the_close() {
         far
     });
     ws.shutdown().unwrap();
-    peer.join().unwrap();
+    straumr_test_support::joined("the peer", patience(), peer);
 }
 
 /// It keeps the stream open for ever, in either role.
@@ -208,7 +211,7 @@ fn a_violation_is_told_to_both_ends() {
         ws.shutdown().unwrap();
         // Without a read before it, the normal Close was out first.
         let code = if read_first { 1002 } else { 1000 };
-        let (heard, _far) = peer.join().unwrap();
+        let (heard, _far) = straumr_test_support::joined("the peer", patience(), peer);
         assert_eq!(heard, server_frame(8, true, &close_payload(code, "")));
     }
 }

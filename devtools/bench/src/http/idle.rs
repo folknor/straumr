@@ -35,7 +35,7 @@
 //! observation, not a ranked wall.
 
 use super::clock::{CountingClock, Timers};
-use super::{HOLD_PATH, Peer, Wire, config, finish};
+use super::{Peer, Wire, config, finish};
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, millis};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -86,7 +86,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let opened_usize = usize::try_from(opened).map_err(|e| e.to_string())?;
 
     let mut phases = Phases::start(markers);
-    let peer = Peer::start(wire, false)?;
+    let peer = Peer::start(wire, "--idle", &opened.to_string())?;
     let timers = Arc::new(Timers::default());
     let dialed = Arc::new(AtomicU64::new(0));
     let beyond = observation + BEYOND;
@@ -129,7 +129,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         ));
     }
     let hold = if deadline {
-        Some(Hold::start(&client, &peer.url(HOLD_PATH), observation)?)
+        Some(Hold::start(&client, &peer.url("/hold"), observation)?)
     } else {
         None
     };
@@ -232,7 +232,7 @@ fn open(client: &BlockingClient, url: &str, count: usize, wire: Wire) -> Outcome
     })
 }
 
-/// The `--deadline yes` request: sent to the path the peer never answers,
+/// The `--deadline yes` request arrives after the peer's only setup round,
 /// with a head timeout of half the observation.
 struct Hold {
     thread: std::thread::JoinHandle<(Duration, Result<(), straumr_http::Error>)>,

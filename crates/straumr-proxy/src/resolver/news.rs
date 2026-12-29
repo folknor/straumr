@@ -54,6 +54,36 @@ fn enqueue(queue: &mut VecDeque<(u64, Event)>, read: u64, event: Event) {
     }
 }
 
+fn summary(settings: Option<&SystemSettings>) -> straumr_diagnostics::ProxySettingsState {
+    use straumr_diagnostics::{ProxySettingsState as State, ProxySourceProblem as Problem};
+    let Some(s) = settings else {
+        return State::Absent;
+    };
+    let origin = s.origin.into();
+    if let Some(cause) = s.source_problem {
+        let problem = match cause {
+            crate::SettingCause::Encoding => Problem::Encoding,
+            crate::SettingCause::Malformed => Problem::Malformed,
+            crate::SettingCause::Invalid(_) => Problem::Invalid,
+            crate::SettingCause::Unsupported(_) => Problem::Unsupported,
+        };
+        return State::Unreadable(origin, problem);
+    }
+    let detect = s.auto_detect;
+    let script = s.pac.is_some();
+    let proxies = !s.proxies.is_empty();
+    if detect || script || proxies {
+        State::Configured {
+            origin,
+            detect,
+            script,
+            proxies,
+        }
+    } else {
+        State::Direct(origin)
+    }
+}
+
 impl News {
     /// By whoever has the turn to read, before anybody else can read again. Nothing is
     /// reported here: that can take long or ask for these settings, as when a logger uses
@@ -99,10 +129,7 @@ impl News {
         };
         let event = Event::ProxySettingsRead {
             news,
-            origin: settings.map(|s| s.origin.into()),
-            detect: settings.is_some_and(|s| s.auto_detect),
-            script: settings.is_some_and(|s| s.pac.is_some()),
-            proxies: settings.is_some_and(|s| !s.proxies.is_empty()),
+            state: summary(settings),
         };
         enqueue(&mut known.queue, read, event);
         if same {
@@ -229,6 +256,31 @@ fn of_worker(why: &WorkerFailure) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unreadable_source_warns_once_until_it_changes() {
+        use straumr_diagnostics::{Level, ProxySettingsState as State, ProxySourceProblem};
+        let news = News::default();
+        let mut s = SystemSettings::new(Origin::Application);
+        let origin = s.origin.into();
+        assert_eq!(summary(None), State::Absent);
+        assert_eq!(summary(Some(&s)), State::Direct(origin));
+        s.source_problem = Some(crate::SettingCause::Malformed);
+        for _ in 0..2 {
+            news.read(&Default::default(), Ok(Some(&s)));
+        }
+        let known = news.known.lock();
+        assert_eq!(known.queue.len(), 1);
+        let event = known.queue[0].1;
+        assert_eq!(event.level(), Level::Warn);
+        assert_eq!(
+            event,
+            Event::ProxySettingsRead {
+                news: ProxySettingsNews::First,
+                state: State::Unreadable(origin, ProxySourceProblem::Malformed),
+            }
+        );
+    }
 
     #[test]
     fn nested_read_failures_keep_their_settings_summary() {

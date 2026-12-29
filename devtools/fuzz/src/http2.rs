@@ -122,7 +122,26 @@ fn h2_client(data: &[u8], marks: &mut Marks) {
     };
     let _outcome = c.send_request(&get, true);
     let _outcome = c.send_request(&get, false);
-    drive(&mut c, data, marks);
+    let expanded = expand_data(data);
+    drive(&mut c, expanded.as_deref().unwrap_or(data), marks);
+}
+
+// An optional prefix inserts up to seven full DATA frames between two
+// literal frame sequences. Keep the same cuts, drains and clock ticks as
+// the ordinary script, including the short first piece before the ACK.
+const REPEAT_DATA: &[u8] = b"DATA";
+
+fn expand_data(data: &[u8]) -> Option<Vec<u8>> {
+    let [count, fill, split, frames @ ..] = data.strip_prefix(REPEAT_DATA)? else {
+        return None;
+    };
+    let (before, after) = frames.split_at_checked(usize::from(*split))?;
+    let block = frame(0, 0, 3, &[*fill; 16_384]);
+    Some(h2_script(&[
+        before.to_vec(),
+        block.repeat(usize::from(*count & 7)),
+        after.to_vec(),
+    ]))
 }
 
 fn h2_server(data: &[u8], marks: &mut Marks) {
@@ -260,22 +279,38 @@ fn h2_script(frames: &[Vec<u8>]) -> Vec<u8> {
         .collect()
 }
 
+fn growing_window() -> Vec<u8> {
+    let heads = [frame(4, 1, 0, &[]), frame(1, 4, 3, &[0x88])].concat();
+    let ping = frame(6, 1, 0, b"straum\x00\x02");
+    let split = u8::try_from(heads.len()).unwrap();
+    [REPEAT_DATA, &[3, 0, split], &heads, &ping].concat()
+}
+
+#[test]
+fn repeated_data_keeps_the_window_script_mutable() {
+    let mut seed = growing_window();
+    assert!(seed.len() <= straumr_fuzz_engine::MAX_INPUT);
+    for fill in [0, 1] {
+        seed[REPEAT_DATA.len() + 1] = fill;
+        let expected = h2_script(&[
+            frame(4, 1, 0, &[]),
+            frame(1, 4, 3, &[0x88]),
+            frame(0, 0, 3, &[fill; 16_384]).repeat(3),
+            frame(6, 1, 0, b"straum\x00\x02"),
+        ]);
+        assert_eq!(expand_data(&seed).unwrap(), expected);
+    }
+}
+
 fn h2_responses() -> Vec<Seed> {
     let empty = frame(1, 5, 1, &[0x88]);
     let whole = [frame(1, 4, 3, &[0x88]), frame(0, 1, 3, b"hello")];
-    let block = frame(0, 0, 3, &[0; 16_384]);
-    let large = [
-        frame(4, 1, 0, &[]),
-        frame(1, 4, 3, &[0x88]),
-        block.repeat(3),
-        frame(6, 1, 0, b"straum\x00\x02"),
-    ];
     vec![
         Seed::new("without a body", h2_script(&[empty]), &["response"]),
         Seed::new("with a body", h2_script(&whole), &["response", "data"]),
         Seed::new(
             "a window that grows",
-            h2_script(&large),
+            growing_window(),
             &["response", "data", "grown"],
         ),
     ]

@@ -2,12 +2,13 @@ use super::*;
 use std::{io::Write, time::Duration};
 use straumr_proxy::{Error, Origin, PacFailure, Route, SystemSettings, Target};
 
-fn script_server(reply: String) -> String {
+fn script_server(reply: String) -> (straumr_test_support::Server, String) {
     let addr = serve(move |mut s| {
         head_so_far(&mut s);
         drop(s.write_all(reply.as_bytes()));
     });
-    format!("http://{addr}/proxy.pac")
+    let url = format!("http://{}/proxy.pac", addr.address());
+    (addr, url)
 }
 fn ok(body: &str) -> String {
     format!(
@@ -30,6 +31,7 @@ fn system(url: &str, failure: PacFailure) -> Resolver {
 #[test]
 fn a_script_picks_the_proxy() {
     let (https, _, policy) = https_origin();
+    let https = https.address();
     let (addr, log) = proxy(Rules::default());
     let body = format!(
         "function FindProxyForURL(url, host) {{
@@ -37,7 +39,8 @@ fn a_script_picks_the_proxy() {
                 return host == 'localhost' ? 'PROXY {addr}' : 'DIRECT';
             }}"
     );
-    let resolver = Resolver::pac_url(&script_server(ok(&body)));
+    let (_script, url) = script_server(ok(&body));
+    let resolver = Resolver::pac_url(&url);
     let c = client(ProxyConnector::new(resolver).with_origin_tls(policy));
     let url = format!("https://localhost:{}/secret", https.port());
     let page = c.send(Request::get(&url).unwrap()).unwrap();
@@ -63,11 +66,11 @@ fn scripts_that_cannot_be_had() {
         ok("function FindProxyForURL() { throw 1; }"),
         ok(&" ".repeat(2 << 20)),
     ] {
-        let url = script_server(reply);
+        let (_script, url) = script_server(reply);
         let result = system(&url, PacFailure::NextSource).lookup(&target);
         assert!(matches!(result, Err(Error::PacLookup { .. })), "{result:?}");
     }
-    let url = script_server(format!(
+    let (_script, url) = script_server(format!(
         "HTTP/1.1 302 Found\r\nLocation: http://{}/private-pac-token\r\nContent-Length: 0\r\n\r\n",
         closed.address(),
     ));
@@ -81,8 +84,9 @@ fn scripts_that_cannot_be_had() {
     no_place(&error, closed.address().port());
     // Nor is one whose server cannot prove who it is, whoever sent us there.
     let (https, _, _) = https_origin();
+    let https = https.address();
     let secure = format!("https://localhost:{}/private-pac-token", https.port());
-    let sent = script_server(format!(
+    let (_script, sent) = script_server(format!(
         "HTTP/1.1 302 Found\r\nLocation: {secure}\r\nContent-Length: 0\r\n\r\n"
     ));
     for (url, redirected) in [(secure, false), (sent, true)] {
@@ -123,8 +127,9 @@ fn a_script_from_a_server_that_the_application_trusts() {
             drop(s.close());
         }
     });
+    let server = server.address();
     let secure = format!("https://localhost:{}/proxy.pac", server.port());
-    let sent = script_server(format!(
+    let (_script, sent) = script_server(format!(
         "HTTP/1.1 302 Found\r\nLocation: {secure}\r\nContent-Length: 0\r\n\r\n"
     ));
     let picks = |resolver: &Resolver| {
@@ -223,13 +228,14 @@ fn a_pinned_environment_reaches_the_lease() {
             .build()
     };
     let ask = |leased: &str| resolver(leased).lookup(&target);
-    let leased = script_server(ok(
+    let (_script, leased) = script_server(ok(
         "function FindProxyForURL() { return 'PROXY leased:1'; }",
     ));
     let routes = ask(&leased).unwrap();
     assert!(matches!(&routes[..], [Route::Proxy(p)] if p.host() == "leased"));
     // The trust for scripts is that for a leased one too.
     let (secure, _, policy) = https_origin();
+    let secure = secure.address();
     let secure = format!("https://localhost:{}/proxy.pac", secure.port());
     let kind = |resolver: Resolver| match resolver.lookup(&target).unwrap_err() {
         Error::PacLookup { cause, .. } => cause.http().map(straumr_http::Error::kind),
@@ -280,13 +286,13 @@ fn no_place(error: &Error, port: u16) {
 #[test]
 fn pac_connection_closed_before_the_response() {
     let target = Target::parse("https://a.x/").unwrap();
-    let url = script_server(String::new());
+    let (_script, url) = script_server(String::new());
     let routes = system(&url, PacFailure::NextSource)
         .lookup(&target)
         .unwrap();
     assert!(matches!(&routes[..], [Route::Proxy(p)] if p.host() == "manual"));
 
-    let url = script_server(String::new());
+    let (_script, url) = script_server(String::new());
     assert!(matches!(
         system(&url, PacFailure::Error).lookup(&target),
         Err(Error::PacLookup { cause, .. }) if matches!(
@@ -297,7 +303,7 @@ fn pac_connection_closed_before_the_response() {
         )
     ));
 
-    let url = script_server("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nx".into());
+    let (_script, url) = script_server("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nx".into());
     assert!(matches!(
         system(&url, PacFailure::NextSource).lookup(&target),
         Err(Error::PacLookup { cause, .. })

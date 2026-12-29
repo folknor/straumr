@@ -17,23 +17,12 @@ use straumr_ws::{
     WsError,
 };
 
-/// xorshift64*: a small deterministic generator for the workload.
-struct Rng(u64);
+use straumr_test_support::random::Stream;
 
-impl Rng {
-    fn next(&mut self) -> u64 {
-        straumr_test_support::random::xorshift64_star(&mut self.0)
-    }
-
-    fn below(&mut self, n: usize) -> usize {
-        usize::try_from(self.next() % n as u64).unwrap()
-    }
-
-    /// Heavy-tailed sizes: mostly small, sometimes up to [`MAX_MESSAGE`].
-    fn size(&mut self) -> usize {
-        let bits = self.below(18);
-        self.below((1 << bits).min(MAX_MESSAGE))
-    }
+/// Heavy-tailed sizes, mostly small, sometimes up to MAX_MESSAGE.
+fn size(rng: &mut Stream) -> usize {
+    let bits = rng.index(18);
+    rng.index((1 << bits).min(MAX_MESSAGE))
 }
 
 const MAX_MESSAGE: usize = 128 * 1024;
@@ -259,7 +248,7 @@ impl Pair {
 }
 
 pub struct Soak {
-    rng: Rng,
+    rng: Stream,
     pairs: Vec<Pair>,
     /// How many there have been, for their seeds.
     born: u64,
@@ -271,7 +260,7 @@ impl Soak {
     pub fn new(pairs: usize) -> Self {
         assert!(pairs > 0);
         Self {
-            rng: Rng(0x9E37_79B9_7F4A_7C15),
+            rng: Stream::seeded(0x9E37_79B9_7F4A_7C15),
             pairs: (0..pairs as u64).map(Pair::new).collect(),
             born: pairs as u64,
             payload: "x".repeat(MAX_MESSAGE),
@@ -294,12 +283,12 @@ impl Soak {
         let Self {
             rng, pairs, seen, ..
         } = self;
-        let i = rng.below(pairs.len());
+        let i = rng.index(pairs.len());
         let pair = &mut pairs[i];
-        match rng.below(100) {
+        match rng.index(100) {
             0..=39 => {
-                let text = &self.payload[..rng.size()];
-                if rng.below(2) == 0 {
+                let text = &self.payload[..size(rng)];
+                if rng.index(2) == 0 {
                     pair.client.queue(text.len(), |c| c.send_text(text));
                 } else {
                     let bytes = text.as_bytes();
@@ -307,13 +296,13 @@ impl Soak {
                 }
             }
             40..=49 => {
-                let bytes = &self.payload.as_bytes()[..rng.size()];
+                let bytes = &self.payload.as_bytes()[..size(rng)];
                 pair.server.queue(bytes.len(), |c| c.send_binary(bytes));
             }
             50..=54 => pair.client.queue(4, |c| c.send_ping(b"soak")),
             55..=79 => {
                 // Slow readers take a little; fast ones take it all.
-                let budget = if rng.below(4) == 0 { 512 } else { usize::MAX };
+                let budget = if rng.index(4) == 0 { 512 } else { usize::MAX };
                 pair.exchange(budget, seen);
             }
             80..=89 => {
@@ -324,8 +313,8 @@ impl Soak {
             }
             90..=94 => {
                 // Within the ping interval, past it, and past every timeout.
-                let most = [5_000, 60_000, 700_000][rng.below(3)];
-                pair.clock += rng.below(most) as u64;
+                let most = [5_000, 60_000, 700_000][rng.index(3)];
+                pair.clock += rng.index(most) as u64;
                 pair.look_at_clock(seen);
             }
             95..=96 => {
@@ -333,7 +322,7 @@ impl Soak {
                 pair.exchange(usize::MAX, seen);
             }
             _ => {
-                if pair.server.conn.state() == State::Closed || rng.below(8) == 0 {
+                if pair.server.conn.state() == State::Closed || rng.index(8) == 0 {
                     *pair = Pair::new(self.born);
                     self.born += 1;
                     seen.replaced += 1;
