@@ -210,12 +210,6 @@ The split WebSocket in `crates/straumr-ws/src/tokio/split.rs` wakes the other ha
 
 Bundle state and signal in a waitable object with a mutation API that releases the guard before notifying. Make beginning a check return a token consumed by sleep. Document the synchronous wake restriction and keep arbitrary callbacks outside the guard. Test wake before and during the transition, two sleepers and a clock waking under its own lock. Ranked checks can catch some violations. No lint can prove a foreign callback never waits for this lock.
 
-## WAIT-032 - A panic of an observer has another effect by the way it was called
-
-*Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
-
-**Callback panic policy changes with delivery route.** Direct `emit` calls the observer before the logger. A panic skips the logger and escapes. D/process.rs `tell` contains the combined call and moves on, while synchronous `Desk::stop` can lose subsequent failures and its return value. The handover test deliberately exercises a panicking observer. The documented callback contract forbids this, but the two delivery paths still have different effects on cleanup. Choose one containment policy per sink, including logger probes, and test a throwing first sink, a recording second sink and multiple stop failures. Avoid recursively logging a sink failure to itself.
-
 # Locks
 
 # Threads and processes

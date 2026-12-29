@@ -186,7 +186,14 @@ fn each_event_level_can_enable_diagnostics() {
     log::set_max_level(log::LevelFilter::Debug);
     assert!(Event::judgement_enabled());
     assert!(!Event::identity_enabled());
-    straumr_diagnostics::set_observer(|_| {}).unwrap();
+    straumr_diagnostics::set_observer(|event| {
+        if event == Event::EntropyUnavailable {
+            panic!("observer");
+        }
+    })
+    .unwrap();
+    assert!(std::panic::catch_unwind(|| emit(Event::EntropyUnavailable)).is_err());
+    assert_eq!(LOGGER.0.lock().unwrap().take(), Some(log::Level::Warn));
     let before = ASKED.load(std::sync::atomic::Ordering::SeqCst);
     assert!(enabled_for(Level::Warn));
     assert_eq!(ASKED.load(std::sync::atomic::Ordering::SeqCst), before);

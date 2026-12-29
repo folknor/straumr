@@ -179,6 +179,9 @@ static OBSERVER: std::sync::OnceLock<Observer> = std::sync::OnceLock::new();
 /// Installs the process-wide callback, which can be done once. The callback must be quick, must not
 /// panic, and must not have straumr do any work, with one exception: see [what an observer may
 /// do](crate#what-an-observer-may-do). Calls may arrive concurrently.
+/// A synchronous caller sees the first panic after both sinks have been tried.
+/// Logger probes also propagate panics. A detached reporter contains the panic
+/// at its task boundary so the next report can still run.
 ///
 /// It stays until the process ends, with all that it holds. So whoever receives from a channel whose
 /// sender is in there never finds that channel closed. One that comes too late is dropped at once.
@@ -253,11 +256,17 @@ pub fn emit(event: Event) {
         return;
     }
     #[cfg(feature = "observer")]
-    if let Some(observer) = OBSERVER.get() {
-        observer(event);
-    }
-    #[cfg(feature = "log")]
-    log::log!(target: LOG_TARGET, event.level().of_log(), "{}", event.line());
+    straumr_base::panics::run_both(
+        || {
+            if let Some(observer) = OBSERVER.get() {
+                observer(event);
+            }
+        },
+        || {
+            #[cfg(feature = "log")]
+            log::log!(target: LOG_TARGET, event.level().of_log(), "{}", event.line());
+        },
+    );
     #[cfg(not(feature = "observer"))]
     let _ = event;
 }
