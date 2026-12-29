@@ -455,6 +455,11 @@ events! {
         server: u64,
         forced: bool,
     },
+    ServerStubWaiting {
+        server: u64,
+        phase: StubPhase,
+        active: u32,
+    },
     ServerStubFailed {
         connection: ServerConnection,
         phase: ServerPhase,

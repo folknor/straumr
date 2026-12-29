@@ -650,3 +650,71 @@ fn stub_captures_before_matching_and_reserves_afterwards() {
     assert_eq!(snapshot[0].selection(), Some(Selection::Rule(2)));
     assert_eq!(stub.calls()[1].selection(), Some(Selection::Rule(1)));
 }
+
+#[test]
+fn stub_finish_returns_ownership_of_a_held_callback() {
+    use std::{
+        sync::{Mutex, mpsc},
+        time::Duration,
+    };
+    let (entered, ready) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let gate = Mutex::new(gate);
+    let mut config = straumr_server::blocking::Config::default();
+    config.transport.clocks.monotonic = Some(HandClock::new().handle());
+    config.admission.drain_timeout = Duration::MAX;
+    let rule = Rule::new(
+        1,
+        |_| true,
+        move |_| {
+            entered.send(()).unwrap();
+            gate.lock().unwrap().recv_timeout(patience()).unwrap();
+            Response::new(straumr_server::FinalStatus::NO_CONTENT)
+        },
+    );
+    let stub = Stub::start_with_config(vec![rule], config).unwrap();
+    let mut client = connect(stub.addr);
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: stub\r\n\r\n")
+        .unwrap();
+    ready.recv_timeout(patience()).unwrap();
+    assert_eq!(stub.verification().running, 1);
+    let pending = stub.finish(Duration::ZERO).unwrap_err();
+    assert_eq!(pending.active, 1);
+    assert!(pending.start_error.is_none());
+    release.send(()).unwrap();
+    drop(support::until_over(&mut client));
+    let result = pending.wait();
+    result.listener.unwrap();
+    assert_eq!(result.verification.running, 0);
+    assert_eq!(result.verification.incomplete, 0);
+    assert_eq!(result.verification.deliveries.sent, 1);
+}
+
+#[test]
+fn stub_finish_reports_a_bad_stream_length_without_a_drop_panic() {
+    let stub = Stub::start(vec![Rule::scripted(
+        1,
+        |_| true,
+        |_| {
+            Reply::new(Response::new(straumr_server::FinalStatus::OK))
+                .stream(Some(5), [b"abc".to_vec()])
+        },
+    )])
+    .unwrap();
+    let mut client = connect(stub.addr);
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: stub\r\n\r\n")
+        .unwrap();
+    drop(support::until_over(&mut client));
+    let result = stub
+        .finish(patience())
+        .unwrap_or_else(|_| panic!("fixture failed to finish"));
+    result.listener.unwrap();
+    assert_eq!(result.verification.outstanding_rules, 0);
+    assert_eq!(result.verification.deliveries.failed, 1);
+    assert_eq!(
+        result.verification.deliveries.first_failure.unwrap().cause,
+        straumr_diagnostics::ServerCause::Application
+    );
+}

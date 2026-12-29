@@ -808,24 +808,6 @@ Move the choice between caller-polled work and spawned Tokio work behind a job r
 
 # The test stub
 
-## SRV-109 - Verification can wait for ever before it warns
-
-*Hygiene hunt, `server-core`; paths relative to `crates/straumr-server/`.*
-
-**Verification can hang before it can warn.** `Stub::drop` asks for shutdown, waits by system time for the configured drain, aborts if necessary, joins the listener and only then arms `STUB_SILENCE`. With drain off and a callback that never returns, the first wait can last forever without that message. A stalled join is also outside the warning. After warning, the last wait explicitly uses `Duration::MAX`. Keeping fixture state alive until callbacks finish is intentional. Give callers an explicit bounded finish operation returning the outstanding count and an owner for unfinished work. Start a separate host-time warning before the first wait and cover joining too. Exercise every phase with a held callback, a frozen application clock and controlled host time. No timeout can safely terminate arbitrary Rust callback code.
-
-## SRV-110 - The late warning goes to stderr
-
-*Hygiene hunt, `server-core`; paths relative to `crates/straumr-server/`.*
-
-**The one late warning bypasses diagnostics.** The same drop path uses `eprintln!` from a shipped feature. It lacks the stub or server number, and a stderr failure can itself panic during teardown. The event-owner rule exempts `stub.rs`, although it already uses structured stub events elsewhere. Add a typed waiting event with server number, phase and active count. If tests need an unconditional message without an observer, use a single fallible fixture reporter and ignore only its write failure. Enforce the exception narrowly with the print lint or a text rule and test a failing sink during unwind.
-
-## SRV-116 - The outcome of a stub is one bit
-
-*Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-`Stub::verified` exposes one bit. Drop alone assembles remaining one-based rule numbers, first unmatched method and incomplete cause into a panic. Expose a structured snapshot and a consuming finish result including listener failure, with Drop retaining its assertion behavior. Distinguish a call still running from a failed call. `Incomplete` defaults to UnexpectedEof even when a completion was skipped for other reasons and maps panic to Other. Rule selection decrements before the reply callback and completion ends before sending. A matched call can therefore be verified despite output failure or a substituted 500. This is consistent with `../tests/stub.rs::close_delimited_stream_and_invalid_head_use_only_the_selected_body`. Retain exact matching semantics and expose send outcomes separately. Retention is independent and cannot reconstruct verification.
-
 # Other
 
 ## SRV-117 - What TCP options took effect cannot be asked

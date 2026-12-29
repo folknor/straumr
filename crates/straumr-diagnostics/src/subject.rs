@@ -257,7 +257,8 @@ impl Event {
             Self::ServerAcceptFailed { server, .. } | Self::ServerPollWaitFatal { server, .. } => {
                 parts(Some(Other(Server(server))), (Error, None))
             }
-            Self::ServerAcceptRetry { server, .. }
+            Self::ServerStubWaiting { server, .. }
+            | Self::ServerAcceptRetry { server, .. }
             | Self::ServerEventsDropped { server, .. }
             | Self::ServerPollWaitFailed { server, .. }
             | Self::ServerRecovered { server, .. } => {

@@ -37,8 +37,10 @@ use crate::{
     events::Whose,
     failure::Failed,
 };
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::{io, net::SocketAddr, ops::ControlFlow, sync::Arc, thread, time::Duration};
 use straumr_base::panics::discard;
+use straumr_diagnostics::StubPhase;
 /// A complete request, including its decoded body.
 #[derive(Clone)]
 pub struct Call {
@@ -420,7 +422,8 @@ struct Counts {
     // Increment before invoking any fixture code and remove only on success.
     // This also covers callbacks that unwind on the connection thread.
     incomplete: usize,
-    incomplete_cause: Option<io::ErrorKind>,
+    running: usize,
+    incomplete_cause: Option<IncompleteCause>,
     unmatched: usize,
     first_unmatched: Option<Unmatched>,
 }
@@ -453,8 +456,10 @@ fn method_name(method: &crate::Method) -> &'static str {
 #[derive(Debug)]
 pub struct Verification {
     pub deliveries: Deliveries,
+    /// Includes calls still running.
     pub incomplete: usize,
-    pub incomplete_cause: Option<io::ErrorKind>,
+    pub running: usize,
+    pub incomplete_cause: Option<IncompleteCause>,
     pub unmatched: usize,
     pub first_unmatched: Option<Unmatched>,
     pub outstanding_rules: usize,
@@ -473,6 +478,7 @@ impl Counts {
         Verification {
             deliveries: self.deliveries,
             incomplete: self.incomplete,
+            running: self.running,
             incomplete_cause: self.incomplete_cause,
             unmatched: self.unmatched,
             first_unmatched: self.first_unmatched,
@@ -572,6 +578,7 @@ impl Stub {
             deliveries: Deliveries::default(),
             remaining: rules.iter().map(|r| r.times).collect(),
             incomplete: 0,
+            running: 0,
             incomplete_cause: None,
             unmatched: 0,
             first_unmatched: None,
@@ -645,36 +652,212 @@ fn listener_setup_failure_reaches_the_stub_caller() {
     assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::OutOfMemory));
 }
 
-impl Drop for Stub {
-    fn drop(&mut self) {
+/// What prevented a call from reaching its reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncompleteCause {
+    Skipped,
+    Panicked,
+    Body(io::ErrorKind),
+}
+
+/// The final listener result and matching and delivery counts.
+#[derive(Debug)]
+pub struct Finished {
+    pub listener: io::Result<()>,
+    pub verification: Verification,
+}
+
+impl Finished {
+    fn check(self) {
+        if thread::panicking() {
+            return;
+        }
+        if let Err(error) = self.listener {
+            panic!("HTTP stub listener failed {error}");
+        }
+        let summary = self.verification;
+        if summary.incomplete != 0 || summary.unmatched != 0 || summary.outstanding_rules != 0 {
+            panic!("HTTP stub verification failed {summary:?}");
+        }
+    }
+}
+
+struct Shutdown {
+    stop: ShutdownHandle,
+    drain: Duration,
+    worker: straumr_diagnostics::ThreadHandle<io::Result<()>>,
+    counts: Arc<CountsLock<Counts>>,
+}
+impl Shutdown {
+    fn run(self, phase: impl Fn(StubPhase)) -> Finished {
         self.stop.shutdown();
-        // A clock that nobody moves any more ends no drain.
         if self.stop.wait_really(self.drain) != 0 {
             self.stop.abort();
         }
-        let worker = self.worker.take().unwrap().join().map_err(discard);
-        // Even a fixture that outlasted drain must finish before verification.
-        let active = self.stop.wait_really(crate::tuning::STUB_SILENCE);
-        if active != 0 {
-            eprintln!(
-                "HTTP stub still waiting for {active} connections. Check for blocked fixture callbacks."
-            );
-            self.stop.wait_really(Duration::MAX);
+        phase(StubPhase::Join);
+        let listener = self.worker.join().unwrap_or_else(|panic| {
+            discard(panic);
+            Err(io::Error::other("stub listener panicked"))
+        });
+        phase(StubPhase::Callbacks);
+        self.stop.wait_really(Duration::MAX);
+        let verification = self.counts.lock().snapshot();
+        Finished {
+            listener,
+            verification,
         }
-        if !thread::panicking() {
-            match worker {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => panic!("HTTP stub listener failed: {error}"),
-                Err(()) => panic!("HTTP stub listener panicked"),
+    }
+}
+
+enum Progress {
+    Waiting(StubPhase),
+    Done(Finished),
+}
+
+/// Owns the outstanding shutdown. Dropping this waits and checks the
+/// fixture. Release any blocked callbacks before dropping or waiting.
+#[must_use]
+pub struct Unfinished {
+    pub active: u32,
+    pub phase: StubPhase,
+    /// If there was no thread for the join, the owner retains the work.
+    pub start_error: Option<io::Error>,
+    local: Option<Shutdown>,
+    progress: Option<Receiver<Progress>>,
+    stats: crate::ServerStats,
+    since: std::time::Instant,
+    warned: bool,
+}
+
+impl Stub {
+    /// Ask for shutdown and wait up to `timeout` by host time, including
+    /// the listener join. Returns the final result without asserting it,
+    /// or ownership of the rest. No callback is killed on timeout.
+    pub fn finish(mut self, timeout: Duration) -> Result<Finished, Box<Unfinished>> {
+        let mut owner = self.begin();
+        match owner.poll_for(timeout) {
+            Some(done) => Ok(done),
+            None => Err(Box::new(owner)),
+        }
+    }
+
+    fn begin(&mut self) -> Unfinished {
+        // real-time: fixture shutdown must progress even with a frozen clock.
+        let since = std::time::Instant::now();
+        let job = Shutdown {
+            stop: self.stop.clone(),
+            drain: self.drain,
+            worker: self.worker.take().unwrap(),
+            counts: Arc::clone(&self.counts),
+        };
+        let stats = self.stop.stats();
+        let mut owner = Unfinished {
+            active: stats.connections().open,
+            stats,
+            phase: StubPhase::Drain,
+            start_error: None,
+            local: None,
+            progress: None,
+            since,
+            warned: false,
+        };
+        // Transfer ownership only once the join thread exists. Two phase
+        // changes and the final result fit even if nobody waits yet.
+        let (give, take) = mpsc::sync_channel::<Shutdown>(1);
+        let (send, receive) = mpsc::sync_channel(3);
+        match straumr_diagnostics::NamedThread::new("stub-finish").spawn(move || {
+            if let Ok(job) = take.recv() {
+                let done = job.run(|phase| {
+                    drop(send.send(Progress::Waiting(phase)));
+                });
+                drop(send.send(Progress::Done(done)));
             }
-            let failed = {
-                let counts = self.counts.lock();
-                (!counts.verified()).then(|| counts.snapshot())
+        }) {
+            Ok(_) => {
+                give.send(job).unwrap();
+                owner.progress = Some(receive);
+            }
+            Err(error) => {
+                owner.start_error = Some(error);
+                owner.local = Some(job);
+            }
+        }
+        owner
+    }
+}
+
+impl Unfinished {
+    fn warn(&mut self) {
+        self.warned = true;
+        self.active = self.stats.connections().open;
+        straumr_diagnostics::report!(straumr_diagnostics::Event::ServerStubWaiting {
+            server: self.stats.server(),
+            phase: self.phase,
+            active: self.active,
+        });
+    }
+
+    fn poll_for(&mut self, timeout: Duration) -> Option<Finished> {
+        loop {
+            // real-time: one host deadline covers every phase of shutdown.
+            let elapsed = self.since.elapsed();
+            let warning = crate::tuning::STUB_SILENCE;
+            if !self.warned && elapsed >= warning {
+                self.warn();
+            }
+            let end = if self.warned {
+                timeout
+            } else {
+                timeout.min(warning)
             };
-            // Formatting and the panic hook both run after unlocking.
-            if let Some(summary) = failed {
-                panic!("HTTP stub verification failed {summary:?}");
+            match self
+                .progress
+                .as_ref()?
+                .recv_timeout(end.saturating_sub(elapsed))
+            {
+                Ok(Progress::Waiting(phase)) => self.phase = phase,
+                Ok(Progress::Done(done)) => {
+                    self.progress = None;
+                    return Some(done);
+                }
+                Err(RecvTimeoutError::Timeout) if end < timeout => continue,
+                Err(RecvTimeoutError::Timeout) => {
+                    self.active = self.stats.connections().open;
+                    return None;
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.progress = None;
+                    panic!("stub shutdown thread ended without a result");
+                }
             }
+        }
+    }
+
+    /// Wait for the remaining callbacks and collect the result without asserting.
+    pub fn wait(mut self) -> Finished {
+        self.complete()
+    }
+
+    fn complete(&mut self) -> Finished {
+        if let Some(job) = self.local.take() {
+            // No timer thread could be started. Report before blocking.
+            self.warn();
+            return job.run(|_| {});
+        }
+        self.poll_for(Duration::MAX).unwrap()
+    }
+}
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if self.local.is_some() || self.progress.is_some() {
+            self.complete().check();
+        }
+    }
+}
+impl Drop for Stub {
+    fn drop(&mut self) {
+        if self.worker.is_some() {
+            drop(self.begin());
         }
     }
 }
@@ -682,17 +865,18 @@ impl Drop for Stub {
 struct Incomplete<'a> {
     counts: &'a Arc<CountsLock<Counts>>,
     active: bool,
-    cause: io::ErrorKind,
+    cause: IncompleteCause,
 }
 
 impl Drop for Incomplete<'_> {
     fn drop(&mut self) {
         if self.active {
             let mut counts = self.counts.lock();
+            counts.running -= 1;
             counts
                 .incomplete_cause
                 .get_or_insert(if thread::panicking() {
-                    io::ErrorKind::Other
+                    IncompleteCause::Panicked
                 } else {
                     self.cause
                 });
@@ -702,11 +886,15 @@ impl Drop for Incomplete<'_> {
 
 impl<'a> Incomplete<'a> {
     fn start(counts: &'a Arc<CountsLock<Counts>>) -> Self {
-        counts.lock().incomplete += 1;
+        {
+            let mut state = counts.lock();
+            state.incomplete += 1;
+            state.running += 1;
+        }
         Self {
             counts,
             active: true,
-            cause: io::ErrorKind::UnexpectedEof,
+            cause: IncompleteCause::Skipped,
         }
     }
 
@@ -722,7 +910,7 @@ impl<'a> Incomplete<'a> {
         let body = match body {
             Ok(body) => body,
             Err(error) => {
-                self.cause = error.io_kind();
+                self.cause = IncompleteCause::Body(error.io_kind());
                 return Response::new(error.status()).into();
             }
         };
@@ -761,6 +949,7 @@ impl<'a> Incomplete<'a> {
         );
         {
             let mut counts = counts.lock();
+            counts.running -= 1;
             counts.incomplete -= 1;
             counts.deliveries.pending += 1;
             self.active = false;

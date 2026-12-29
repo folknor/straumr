@@ -120,3 +120,11 @@ pub enum ServerPhase {
     /// A callback that took the connection over.
     Upgrade,
 }
+
+/// What a test fixture is waiting for during shutdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StubPhase {
+    Drain,
+    Join,
+    Callbacks,
+}
