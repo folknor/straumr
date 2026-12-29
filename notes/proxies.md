@@ -114,12 +114,6 @@ Replace `Selected.configured`, the copied exchange flag and the boolean `uses_cr
 
 Give `Auth` transitions ownership of the state they consume. `Plan::Start` requires a selected anonymous attempt, Step requires an exchange, and `carry_out` has an internal LoginPlan error for mismatches. `Connect.due`, `retry`, `Phase::Login { last }` and the active attempt encode one continuation in several places. A pending final token should itself identify the operation allowed at zero remaining bytes. A retry should carry either a fresh connection requirement or a body to drain. This removes the duplicate last flag and the possibility of Login without work.
 
-## PXY-048 - Failed cleanup of SSPI is not reported
-
-*Hygiene hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-**SSPI cleanup status disappears.** `auth/sspi.rs` ignores the returns of `FreeContextBuffer`, `DeleteSecurityContext` and `FreeCredentialsHandle`, unlike the typed operation/status for acquire and step. A platform cleanup failure has no observable indication. Centralize resource release in owners and report operation and numeric status through diagnostics without replacing the primary result. Check simulated cleanup failures and single release with a Windows call adapter. The best-effort final write in `unclaimed.rs` has a different contract. It runs on abandonment with no further poll and deliberately preserves the original failure. Keep that distinction.
-
 # Connecting through a proxy
 
 ## PXY-056 - Three outcomes of reaching a proxy are pairs and flags

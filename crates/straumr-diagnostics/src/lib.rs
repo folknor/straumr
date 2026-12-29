@@ -64,7 +64,7 @@ pub use proxy::{
     ForwardDispatch, ForwardLogin, HttpStatusCode, ProxyBypassList, ProxyHelperExit,
     ProxyHelperQuery, ProxyLookupFailure, ProxyOriginTlsFailure, ProxyPacShortage, ProxyRoute,
     ProxyRouteFailure, ProxyScheme, ProxySettingsFailure, ProxySettingsNews, ProxySettingsOrigin,
-    RoutePosition,
+    RoutePosition, SspiCleanup,
 };
 pub use server::{
     AdmissionRejection, HandlerWaitFailure, PathOperation, ServerCause, ServerConnection,

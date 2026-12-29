@@ -330,6 +330,7 @@ events! {
         route: ProxyRoute,
         handshake: TlsHandshake,
     },
+    ProxySspiCleanupFailed { operation:SspiCleanup, status:i32, },
     ProxyWpadCandidateFailed,
     /// No qualified host name was available for a domain search.
     ProxyWpadHostUnknown,

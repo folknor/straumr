@@ -356,6 +356,7 @@ impl Event {
             | Self::ProxyPacFallback
             | Self::ProxyPacShortage { .. }
             | Self::ProxyPacWorkerQuarantined { .. }
+            | Self::ProxySspiCleanupFailed { .. }
             | Self::ProxySettingsReadFailed { .. }
             | Self::ThreadStartFailed { .. }
             | Self::TlsBundledRootsSkipped { .. }

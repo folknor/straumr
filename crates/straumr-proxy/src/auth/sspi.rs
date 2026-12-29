@@ -7,6 +7,7 @@ use crate::{
 };
 use std::{fmt, ptr};
 use straumr_crypto::Zeroizing;
+use straumr_diagnostics::SspiCleanup;
 use windows_sys::Win32::{
     Foundation::{SEC_E_LOGON_DENIED, SEC_E_OK, SEC_I_CONTINUE_NEEDED},
     Security::{Authentication::Identity::*, Credentials::SecHandle},
@@ -236,7 +237,9 @@ impl Exchange for Client {
                     output.cbBuffer as usize,
                 );
                 reply = (!bytes.is_empty()).then(|| LoginToken::from(bytes.to_vec()));
-                FreeContextBuffer(output.pvBuffer);
+                super::release(SspiCleanup::FreeContextBuffer, || {
+                    FreeContextBuffer(output.pvBuffer)
+                });
             }
         }
         if self.context.is_none() && (created.dwLower != 0 || created.dwUpper != 0) {
@@ -266,9 +269,13 @@ impl Drop for Client {
         // SAFETY: both handles are live and released only here.
         unsafe {
             if let Some(context) = &self.context {
-                DeleteSecurityContext(context);
+                super::release(SspiCleanup::DeleteSecurityContext, || {
+                    DeleteSecurityContext(context)
+                });
             }
-            FreeCredentialsHandle(&self.credential);
+            super::release(SspiCleanup::FreeCredentialsHandle, || {
+                FreeCredentialsHandle(&self.credential)
+            });
         }
     }
 }

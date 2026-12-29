@@ -286,3 +286,44 @@ mod tests {
         }
     }
 }
+
+/// Always release the resource, including when diagnostics are disabled.
+/// A cleanup status cannot change the outcome of an exchange.
+#[cfg(any(windows, test))]
+fn release(operation: straumr_diagnostics::SspiCleanup, call: impl FnOnce() -> i32) {
+    let status = call();
+    if status != 0 {
+        straumr_diagnostics::report!(straumr_diagnostics::Event::ProxySspiCleanupFailed {
+            operation,
+            status
+        });
+    }
+}
+
+#[test]
+fn each_cleanup_runs_once_and_only_failures_are_reported() {
+    use straumr_diagnostics::{Event, SspiCleanup::*};
+    for operation in [
+        FreeContextBuffer,
+        DeleteSecurityContext,
+        FreeCredentialsHandle,
+    ] {
+        let mut calls = 0;
+        let (_, events) = straumr_diagnostics::gather(|| {
+            for status in [0, -1] {
+                release(operation, || {
+                    calls += 1;
+                    status
+                });
+            }
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(
+            &*events,
+            &[Event::ProxySspiCleanupFailed {
+                operation,
+                status: -1
+            }]
+        );
+    }
+}

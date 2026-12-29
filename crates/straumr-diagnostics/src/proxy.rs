@@ -140,6 +140,14 @@ pub enum ProxySettingsOrigin {
     Application,
 }
 
+/// A resource released by Windows integrated proxy login.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SspiCleanup {
+    FreeContextBuffer,
+    DeleteSecurityContext,
+    FreeCredentialsHandle,
+}
+
 /// What a program of the system was asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
