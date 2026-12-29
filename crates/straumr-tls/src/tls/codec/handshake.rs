@@ -192,6 +192,54 @@ pub(crate) fn encode_certificate_request(extensions: &[RawExtension]) -> Vec<u8>
     })
 }
 
+/// What a TLS 1.3 client takes from a `CertificateRequest` (RFC 8446
+/// §4.3.2), as parsed by [`parse_certificate_request_13`].
+pub(crate) struct CertificateRequest13 {
+    /// The `signature_algorithms` the client's `CertificateVerify` scheme is
+    /// chosen from (§4.4.3).
+    pub(crate) signature_algorithms: Vec<crate::tls::codec::SignatureScheme>,
+}
+
+/// Parses a TLS 1.3 `CertificateRequest` body received during the
+/// handshake (RFC 8446 §4.3.2).
+///
+/// `certificate_request_context` MUST be empty in handshake authentication
+/// (a non-empty one belongs to post-handshake authentication, which no
+/// client of this crate opts into via `post_handshake_auth`), and "the
+/// signature_algorithms extension MUST be specified"; a missing list is
+/// [`ExtensionRule::Missing`]. "There MUST NOT be more than one extension
+/// of the same type" (§4.2): a duplicated `signature_algorithms` or
+/// `compress_certificate` is [`ExtensionRule::Twice`], and an
+/// extension we know that does not belong here is [`ExtensionRule::Misplaced`]. Others that ask for something
+/// we do not do (`status_request`, `compress_certificate`, `oid_filters`, ...)
+/// are skipped, whatever their body.
+pub(crate) fn parse_certificate_request_13(body: &[u8]) -> Result<CertificateRequest13, Error> {
+    const THIS: Message = Message::CertificateRequest;
+    let mut c = Cursor::new(body);
+    if !c.vec_u8(THIS.field(Field::RequestContext))?.is_empty() {
+        return Err(ProtocolFault::RequestContext(THIS).into());
+    }
+    let exts = c.vec_u16(THIS.field(Field::Extensions))?;
+    c.end(THIS.field(Field::Body))?;
+    let mut sig_algs = None;
+    for (ty, body) in crate::tls::codec::parse_extensions(exts, THIS)? {
+        ext::check_request(ty, THIS)?;
+        if ty == ExtensionType::SIGNATURE_ALGORITHMS {
+            sig_algs = Some(ext::parse_signature_algorithms(&body, THIS.extension(ty))?);
+        } else if ty == ExtensionType::SIGNATURE_ALGORITHMS_CERT {
+            ext::parse_signature_algorithms(&body, THIS.extension(ty))?;
+        }
+    }
+    let missing = ProtocolFault::Extension(
+        THIS,
+        ExtensionType::SIGNATURE_ALGORITHMS,
+        ExtensionRule::Missing,
+    );
+    Ok(CertificateRequest13 {
+        signature_algorithms: sig_algs.ok_or(missing)?,
+    })
+}
+
 pub(super) fn encode_extensions(out: &mut Vec<u8>, extensions: &[RawExtension]) {
     with_len_u16(out, |b| {
         for (ty, data) in extensions {

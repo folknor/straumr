@@ -19,13 +19,10 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 /// What a peer showed of itself, for whoever asks once the handshake is complete.
-#[derive(Default)]
-pub(super) struct Shown {
-    pub(super) certificates: Option<CertChain>,
-    /// The OCSP response stapled to each certificate, by position in the chain.
-    pub(super) ocsp: Vec<Option<Vec<u8>>>,
-    #[cfg(test)]
-    pub(super) crl: Option<Vec<u8>>,
+pub(super) enum Shown {
+    None,
+    Client(CertChain),
+    Server(super::peer::ServerCertificates),
 }
 
 /// The evidence of who a peer is.
@@ -169,18 +166,28 @@ impl Established {
     }
 
     pub(crate) fn peer_certificates(&self) -> Option<&CertChain> {
-        self.shown.certificates.as_ref()
+        match &self.shown {
+            Shown::None => None,
+            Shown::Client(chain) => Some(chain),
+            Shown::Server(server) => Some(server.chain()),
+        }
     }
 
     /// By position in [`peer_certificates`](Self::peer_certificates). A certificate past the
     /// end has none.
     pub(crate) fn peer_ocsp_responses(&self) -> &[Option<Vec<u8>>] {
-        &self.shown.ocsp
+        match &self.shown {
+            Shown::Server(server) => server.responses(),
+            _ => &[],
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn peer_stapled_crl(&self) -> Option<&[u8]> {
-        self.shown.crl.as_deref()
+        match &self.shown {
+            Shown::Server(server) => server.stapled().crl,
+            _ => None,
+        }
     }
 
     /// Whether RFC 7627 was negotiated, in TLS 1.2.

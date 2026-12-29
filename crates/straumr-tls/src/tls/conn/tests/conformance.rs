@@ -124,7 +124,7 @@ fn signature_lists_have_distinct_scopes() {
         ExtensionRule::Twice,
     );
     assert_eq!(
-        crate::tls::conn::peer::parse_certificate_request_13(&[
+        crate::tls::codec::parse_certificate_request_13(&[
             0, 0, 16, 0, 13, 0, 4, 0, 2, 4, 3, 0xff, 5, 0, 0, 0xff, 5, 0, 0
         ])
         .err(),

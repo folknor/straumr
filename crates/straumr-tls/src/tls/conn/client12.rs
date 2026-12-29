@@ -421,11 +421,7 @@ impl Side for Client12 {
                 // Kept unjudged. The chain, the staple that may follow and the
                 // caller's verifier are judged together at `ServerKeyExchange`, whose
                 // signature is the first use of the leaf key.
-                let certificates = Box::new(ServerCertificates {
-                    chain: super::peer::server_chain12(message.body())?,
-                    ocsp: Vec::new(),
-                    crl: None,
-                });
+                let certificates = Box::new(ServerCertificates::tls12(message.body())?);
                 running.transcript.update(message.raw());
                 Ok(Progress::Continue(if status {
                     ClientState12::CertificateStatus(running, certificates)
@@ -433,12 +429,11 @@ impl Side for Client12 {
                     ClientState12::ServerKeyExchange(running, certificates)
                 }))
             }
-            ClientState12::CertificateStatus(mut running, mut certificates) => match message.kind()
-            {
+            ClientState12::CertificateStatus(mut running, certificates) => match message.kind() {
                 hs_type::CERTIFICATE_STATUS => {
                     let whole = Message::CertificateStatus.field(Field::Body);
                     let response = ext::parse_certificate_status(message.body(), whole)?;
-                    certificates.ocsp.push(Some(response));
+                    let certificates = Box::new(certificates.with_leaf_status(response));
                     running.transcript.update(message.raw());
                     let next = ClientState12::ServerKeyExchange(running, certificates);
                     Ok(Progress::Continue(next))

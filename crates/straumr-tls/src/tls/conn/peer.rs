@@ -23,8 +23,8 @@ use crate::tls::opts::{ClientCommon, ServerCommon};
 use crate::tls::pki::{CertificateReason, Fault, Judgement, RootCertStore, decode_peer};
 use crate::tls::pki::{ServerIdentityCheck, Stapled, Trust, verify_client, verify_server};
 use crate::tls::{
-    CertChain, CertificateMessageLimit, ClientAuth, Due, Error, ExtensionRule, HandshakeField,
-    HandshakeMessage, ProtocolFault, ProtocolVersion, VerifierError,
+    CertChain, CertificateMessageLimit, ClientAuth, Due, Error, HandshakeMessage, ProtocolFault,
+    ProtocolVersion, VerifierError,
 };
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -32,44 +32,11 @@ use alloc::vec::Vec;
 use straumr_crypto::keys::AnyPublicKey;
 use straumr_diagnostics::TlsRole;
 
-/// The certificates that the peer sent, at the side that is `role`. The list alone can be
-/// refused, for its length, and that is a judgement like any other. A list that breaks the
-/// rules of TLS is none.
-///
-/// Whatever refuses the list, it is told here and nowhere else.
-pub(super) fn certificate_list(
-    body: &[u8],
-    format: CertificateFormat,
-    role: TlsRole,
-) -> Result<CertificateList<'_>, Error> {
-    refused_unread(role, CertificateList::decode(body, format))
-}
-
-/// The chain of a TLS 1.2 server, which has to have one. That version lets the list be empty,
-/// so to have sent none is a refusal of the certificate and no fault of the message.
-pub(crate) fn server_chain12(body: &[u8]) -> Result<crate::tls::CertChain, Error> {
-    let list = certificate_list(body, CertificateFormat::Tls12, TlsRole::Client)?;
-    let chain = crate::tls::CertChain::new(list.into_chain());
-    let missing = || Fault::from(CertificateReason::Missing).into();
-    refused_unread(TlsRole::Client, chain.ok_or_else(missing))
-}
-
-/// A judgement that ends before anything is looked at. One that goes on is begun by
-/// [`judge_server`] or [`judge_client`], so nothing is numbered here if there is no refusal.
-fn refused_unread<T>(role: TlsRole, result: Result<T, Error>) -> Result<T, Error> {
-    match result {
-        Err(refused @ Error::Certificate(_)) => Judgement::handshake().1.settle(role, Err(refused)),
-        other => other,
-    }
-}
-
-/// What a server identified itself with in a handshake, unjudged, and as it sent it.
-pub(crate) struct ServerCertificates {
-    pub(super) chain: CertChain,
-    /// By position in the chain. A certificate past the end has none.
-    pub(super) ocsp: Vec<Option<Vec<u8>>>,
-    pub(super) crl: Option<Vec<u8>>,
-}
+mod evaluate;
+mod presented;
+pub(super) use evaluate::{judge_client, judge_server};
+pub(crate) use presented::ServerCertificates;
+use presented::certificate_list;
 
 /// The chain of a server for which the configured checks have passed, whatever they are, and
 /// which has proved that it holds the key of the leaf.
@@ -91,11 +58,7 @@ impl VerifiedServer {
     pub(super) fn for_test() -> Self {
         let chain = CertChain::new(alloc::vec![alloc::vec![0x30, 0]]).unwrap();
         Self {
-            certificates: ServerCertificates {
-                chain,
-                ocsp: Vec::new(),
-                crl: None,
-            },
+            certificates: ServerCertificates::bare(chain),
             scheme: SignatureScheme::ECDSA_SECP256R1_SHA256,
         }
     }
@@ -105,16 +68,7 @@ impl PeerEvidence for VerifiedServer {
     const FINISHED12: Sender = Sender::Server;
 
     fn into_shown(self) -> Shown {
-        let ServerCertificates { chain, ocsp, crl } = self.certificates;
-        // Judged, and nobody can ask for it.
-        #[cfg(not(test))]
-        drop(crl);
-        Shown {
-            certificates: Some(chain),
-            ocsp,
-            #[cfg(test)]
-            crl,
-        }
+        Shown::Server(self.certificates.for_reporting())
     }
 }
 
@@ -264,10 +218,8 @@ impl PeerEvidence for ClientIdentity {
     const FINISHED12: Sender = Sender::Client;
 
     fn into_shown(self) -> Shown {
-        Shown {
-            certificates: self.0.map(|client| client.chain),
-            ..Shown::default()
-        }
+        self.0
+            .map_or(Shown::None, |client| Shown::Client(client.chain))
     }
 }
 
@@ -410,193 +362,4 @@ impl JudgedClient {
             scheme,
         }))
     }
-}
-
-/// The one judgement of a server in a live handshake, for both versions, and
-/// the only source of the key its handshake signature is checked under.
-///
-/// The certificate chain, its staple and the caller's verifier are all judged
-/// at one reading of the clock, so there is a moment at which everything held.
-/// `admit` refuses a key the negotiated parameters cannot use, before the
-/// verifier is asked. That is a fault of the handshake, and nothing is said against
-/// the certificate.
-///
-/// Whatever refuses the certificate once its list was taken, it is told here and nowhere else.
-pub(super) fn judge_server(
-    common: &ClientCommon,
-    name: Option<&crate::tls::ReferenceName>,
-    evidence: &ServerCertificates,
-    admit: impl FnOnce(&AnyPublicKey) -> Result<(), Error>,
-) -> Result<AnyPublicKey, Error> {
-    let (judgement, finish) = Judgement::handshake();
-    let verdict = server_verdict(common, name, evidence, admit, judgement);
-    finish.settle(TlsRole::Client, verdict)
-}
-
-fn server_verdict(
-    common: &ClientCommon,
-    name: Option<&crate::tls::ReferenceName>,
-    evidence: &ServerCertificates,
-    admit: impl FnOnce(&AnyPublicKey) -> Result<(), Error>,
-    judgement: Judgement,
-) -> Result<AnyPublicKey, Error> {
-    let policy = &common.signature_policy;
-    let chain = &evidence.chain;
-    let stapled = Stapled {
-        ocsp: &evidence.ocsp,
-        crl: evidence.crl.as_deref(),
-    };
-    let now = crate::tls::pki::verification_time(common.verification_time.as_ref(), &*common.clock);
-    let key = if let Some(roots) = common.verification.roots() {
-        let trust = Trust::resolved(roots, &common.crls, policy, Some(&common.issuer_policy));
-        verify_server(
-            &trust,
-            chain.as_slice(),
-            stapled,
-            ServerIdentityCheck::Named(
-                name.ok_or(Error::MissingServerName)?,
-                common.verification.names(),
-            ),
-            now.as_ref().map_err(Clone::clone)?,
-            judgement,
-        )?
-    } else {
-        leaf_key(chain, policy)?
-    };
-    admit(&key)?;
-    run_certificate_verifier(
-        common.verification.verifier(),
-        &crate::tls::PeerCertificates {
-            chain,
-            role: PeerRole::Server(crate::tls::config::ServerEvidence {
-                name,
-                check: common.verification.names(),
-                verification: common.verification.established(),
-                stapled,
-                time: now.as_ref().ok(),
-            }),
-            judgement,
-        },
-    )?;
-    Ok(key)
-}
-
-/// The one judgement of a client's certificate chain (RFC 8446 §4.4.2.4 / RFC
-/// 5246 §7.4.6), for both versions: the built-in checks against the
-/// client-auth `roots`, then the caller's verifier, at one reading of the
-/// clock. Returns the leaf key its `CertificateVerify` is then checked under.
-///
-/// Whatever refuses the certificate once its list was taken, it is told here and nowhere else.
-pub(super) fn judge_client(
-    common: &ServerCommon,
-    roots: &RootCertStore,
-    chain: &crate::tls::CertChain,
-) -> Result<AnyPublicKey, Error> {
-    let (judgement, finish) = Judgement::handshake();
-    let verdict = client_verdict(common, roots, chain, judgement);
-    finish.settle(TlsRole::Server, verdict)
-}
-
-fn client_verdict(
-    common: &ServerCommon,
-    roots: &RootCertStore,
-    chain: &crate::tls::CertChain,
-    judgement: Judgement,
-) -> Result<AnyPublicKey, Error> {
-    let now =
-        crate::tls::pki::verification_time(common.verification_time.as_ref(), &*common.clock)?;
-    let trust = Trust::resolved(
-        roots,
-        &common.crls,
-        &common.signature_policy,
-        Some(&common.issuer_policy),
-    );
-    let key = verify_client(&trust, chain.as_slice(), &now, judgement)?;
-    run_certificate_verifier(
-        common.peer_verifier.as_ref(),
-        &crate::tls::PeerCertificates {
-            chain,
-            role: PeerRole::Client(&now),
-            judgement,
-        },
-    )?;
-    Ok(key)
-}
-
-/// The key of the peer's leaf, which is held to the well-formedness every mode
-/// requires, verified or not.
-fn leaf_key(
-    chain: &crate::tls::CertChain,
-    policy: &SignaturePolicy,
-) -> Result<AnyPublicKey, Error> {
-    let at_leaf = |reason| Error::from(Fault::at(reason, 0));
-    let key = decode_peer(chain.leaf()).map_err(at_leaf)?.key;
-    policy
-        .admit_key(Use::Handshake, &key)
-        .map_err(|error| at_leaf(CertificateReason::of_key(error)))?;
-    Ok(key)
-}
-
-/// What a TLS 1.3 client takes from a `CertificateRequest` (RFC 8446
-/// §4.3.2), as parsed by [`parse_certificate_request_13`].
-pub(crate) struct CertificateRequest13 {
-    /// The `signature_algorithms` the client's `CertificateVerify` scheme is
-    /// chosen from (§4.4.3).
-    pub(crate) signature_algorithms: Vec<crate::tls::codec::SignatureScheme>,
-}
-
-/// Parses a TLS 1.3 `CertificateRequest` body received during the
-/// handshake (RFC 8446 §4.3.2).
-///
-/// `certificate_request_context` MUST be empty in handshake authentication
-/// (a non-empty one belongs to post-handshake authentication, which no
-/// client of this crate opts into via `post_handshake_auth`), and "the
-/// signature_algorithms extension MUST be specified"; a missing list is
-/// [`ExtensionRule::Missing`]. "There MUST NOT be more than one extension
-/// of the same type" (§4.2): a duplicated `signature_algorithms` or
-/// `compress_certificate` is [`ExtensionRule::Twice`], and an
-/// extension we know that does not belong here is [`ExtensionRule::Misplaced`]. Others that ask for something
-/// we do not do (`status_request`, `compress_certificate`, `oid_filters`, ...)
-/// are skipped, whatever their body.
-pub(crate) fn parse_certificate_request_13(body: &[u8]) -> Result<CertificateRequest13, Error> {
-    use crate::tls::codec::{Cursor, ExtensionType, extension as ext};
-    const THIS: HandshakeMessage = HandshakeMessage::CertificateRequest;
-    let mut c = Cursor::new(body);
-    if !c
-        .vec_u8(THIS.field(HandshakeField::RequestContext))?
-        .is_empty()
-    {
-        return Err(ProtocolFault::RequestContext(THIS).into());
-    }
-    let exts = c.vec_u16(THIS.field(HandshakeField::Extensions))?;
-    c.end(THIS.field(HandshakeField::Body))?;
-    let mut sig_algs = None;
-    for (ty, body) in crate::tls::codec::parse_extensions(exts, THIS)? {
-        ext::check_request(ty, THIS)?;
-        if ty == ExtensionType::SIGNATURE_ALGORITHMS {
-            sig_algs = Some(ext::parse_signature_algorithms(&body, THIS.extension(ty))?);
-        } else if ty == ExtensionType::SIGNATURE_ALGORITHMS_CERT {
-            ext::parse_signature_algorithms(&body, THIS.extension(ty))?;
-        }
-    }
-    let missing = ProtocolFault::Extension(
-        THIS,
-        ExtensionType::SIGNATURE_ALGORITHMS,
-        ExtensionRule::Missing,
-    );
-    Ok(CertificateRequest13 {
-        signature_algorithms: sig_algs.ok_or(missing)?,
-    })
-}
-
-/// Runs the caller's [`CertificateVerifier`](crate::tls::CertificateVerifier)
-/// (when one is installed) on the peer's X.509 chain, and applies its settled verdict.
-pub(crate) fn run_certificate_verifier(
-    verifier: Option<&alloc::sync::Arc<dyn crate::tls::CertificateVerifier>>,
-    peer: &crate::tls::PeerCertificates<'_>,
-) -> Result<(), Error> {
-    let Some(verifier) = verifier else {
-        return Ok(());
-    };
-    verifier.verify(peer).map_err(VerifierError::verdict)
 }

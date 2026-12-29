@@ -15,6 +15,24 @@ use crate::tls::{
 };
 use alloc::vec::Vec;
 
+/// Validate the complete retry cookie before cloning it for the second hello.
+pub(crate) fn retry_cookie(extensions: &[RawExtension]) -> Result<Option<RawExtension>, Error> {
+    let Some(cookie) = extensions
+        .iter()
+        .find(|(ty, _)| *ty == ExtensionType::COOKIE)
+    else {
+        return Ok(None);
+    };
+    crate::tls::limits::MAX_HRR_COOKIE_LEN.check(cookie.1.len())?;
+    let place = Message::HelloRetryRequest.extension(ExtensionType::COOKIE);
+    let mut c = Cursor::new(&cookie.1);
+    if c.vec_u16(place)?.is_empty() {
+        return Err(place.breaks(FormRule::Empty));
+    }
+    c.end(place)?;
+    Ok(Some(cookie.clone()))
+}
+
 /// `CertificateStatusType` for one OCSP response (RFC 6066 §8).
 const OCSP: u8 = 1;
 

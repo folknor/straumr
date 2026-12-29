@@ -16,7 +16,7 @@ use super::record13::ConnectionCore;
 use crate::tls::Offer;
 use crate::tls::codec::extension as ext;
 use crate::tls::codec::{
-    CertificateFormat, CertificateList, CertificateVerify, CipherSuite, ClientHello, Cursor,
+    CertificateFormat, CertificateList, CertificateVerify, CipherSuite, ClientHello,
     EncryptedExtensions, ExtensionType, NamedGroup, Random, RawExtension, ServerHello,
     SignatureScheme, hs_type, validate_new_session_ticket,
 };
@@ -26,12 +26,12 @@ use crate::tls::crypto::{
     KeySchedule, Secret, SuiteParams, TrafficSecret, Transcript, certificate_verify_content,
     lookup_suite,
 };
-use crate::tls::limits::MAX_HRR_COOKIE_LEN;
 use crate::tls::opts::{ClientCommon, EngineIdentity};
+#[cfg(test)]
+use crate::tls::{CertChain, FormRule, HandshakeField as Field};
 use crate::tls::{
-    CertChain, CertificateMessageLimit, Due, Error, ExtensionRule, FormRule,
-    HandshakeField as Field, HandshakeMessage as Message, InternalFault, ProtocolFault as Fault,
-    ProtocolVersion, ReferenceName, RetryRequest, VersionFault, Versions,
+    CertificateMessageLimit, Due, Error, ExtensionRule, HandshakeMessage as Message, InternalFault,
+    ProtocolFault as Fault, ProtocolVersion, ReferenceName, RetryRequest, VersionFault, Versions,
 };
 #[cfg(test)]
 use crate::tls::{RootCertStore, crypto::default_suites};
@@ -675,23 +675,7 @@ fn on_hello_retry_request(
     // If neither a new group nor a cookie is present, the HRR makes no
     // change and per RFC §4.1.4 the client MUST abort with
     // illegal_parameter (otherwise we'd loop).
-    let cookie = hrr
-        .extensions
-        .iter()
-        .find(|(t, _)| *t == ExtensionType::COOKIE)
-        .cloned();
-    // RFC 8446 §4.2.2: the cookie is echoed verbatim in CH2. Bound it
-    // (see `MAX_HRR_COOKIE_LEN`) so a pre-auth peer cannot hand us a
-    // cookie no ClientHello could carry.
-    if let Some((_, body)) = cookie.as_ref() {
-        MAX_HRR_COOKIE_LEN.check(body.len())?;
-        let place = THIS.extension(ExtensionType::COOKIE);
-        let mut c = Cursor::new(body);
-        if c.vec_u16(place)?.is_empty() {
-            return Err(place.breaks(FormRule::Empty));
-        }
-        c.end(place)?;
-    }
+    let cookie = ext::retry_cookie(&hrr.extensions)?;
     let mut exchange = offered.exchange;
     let request = match (selected_group, cookie.is_some()) {
         (None, false) => return Err(Fault::EmptyRetry.into()),
@@ -796,7 +780,7 @@ fn on_certificate(
         if asked {
             return Err(Fault::Repeated(Message::CertificateRequest).into());
         }
-        let request = super::peer::parse_certificate_request_13(message.body())?;
+        let request = crate::tls::codec::parse_certificate_request_13(message.body())?;
         let answer = cx.side.config.common.identity.as_ref().and_then(|own| {
             let scheme = own.negotiate(
                 crate::tls::version::Version::Tls13,
@@ -819,39 +803,11 @@ fn on_certificate(
         Due::CertificateOrRequest
     };
     message.require(hs_type::CERTIFICATE, due)?;
-    let role = straumr_diagnostics::TlsRole::Client;
-    let format = CertificateFormat::Tls13Server;
-    let entries = super::peer::certificate_list(message.body(), format, role)?;
-    // Staples are kept as they came, with the certificate they came with:
-    // only the judgement knows whether and against what they are judged.
-    let mut crl: Option<Vec<u8>> = None;
-    let mut ocsp: Vec<Option<Vec<u8>>> = Vec::with_capacity(entries.len());
-    for (index, extensions) in entries.extensions().enumerate() {
-        check_responses(&keyed.extensions, extensions, Message::Certificate)?;
-        let mut response = None;
-        for (ty, data) in extensions {
-            match *ty {
-                // RFC 8446 §4.4.2.1 allows an OCSP response on every
-                // certificate.
-                ExtensionType::STATUS_REQUEST => {
-                    let whole = Message::Certificate.extension(*ty);
-                    response = Some(ext::parse_certificate_status(data, whole)?);
-                }
-                ExtensionType::STAPLED_CRL if index == 0 => crl = Some(data.clone()),
-                ExtensionType::STAPLED_CRL => return Err(Fault::CrlAboveLeaf.into()),
-                // `check_responses` lets no other through.
-                _ => return Err(Error::Internal(InternalFault::UnreadExtension)),
-            }
-        }
-        ocsp.push(response);
-    }
-    // RFC 8446 §4.4.2.4: an empty list from a server is `decode_error`.
-    let Some(chain) = CertChain::new(entries.into_chain()) else {
-        let list = Message::Certificate.field(Field::Certificates);
-        return Err(list.breaks(FormRule::Empty));
-    };
+    let certificates = Box::new(ServerCertificates::tls13(
+        message.body(),
+        &keyed.extensions,
+    )?);
     keyed.transcript.update(message.raw());
-    let certificates = Box::new(ServerCertificates { chain, ocsp, crl });
     let next = ClientState::CertificateVerify(keyed, answer, certificates);
     Ok(Progress::Continue(next))
 }

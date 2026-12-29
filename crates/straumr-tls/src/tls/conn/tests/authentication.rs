@@ -854,11 +854,7 @@ fn ed25519_is_refused_from_either_role() {
         let mut config = client_config(roots.clone());
         config.options().verification_time = Some(fixture_time());
         let common = &config.options().clone();
-        let evidence = ServerCertificates {
-            chain,
-            ocsp: Vec::new(),
-            crl: None,
-        };
+        let evidence = ServerCertificates::bare(chain);
         let server = judge_server(common, loopback().as_ref(), &evidence, |_| Ok(()));
         assert_eq!(why_err(server.err().unwrap()), expected);
         let client = judge_client(
@@ -867,7 +863,7 @@ fn ed25519_is_refused_from_either_role() {
                 ..Default::default()
             },
             &roots,
-            &evidence.chain,
+            evidence.chain(),
         );
         assert_eq!(why_err(client.err().unwrap()), expected);
     }

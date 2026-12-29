@@ -227,15 +227,15 @@ fn a_list_that_is_refused_unread_is_told_once() {
 /// No server of this crate can be made to send that.
 #[test]
 fn a_tls12_server_without_a_certificate_is_told() {
-    use crate::tls::conn::peer::server_chain12;
-    let (result, events) = observed(|| server_chain12(&[0, 0, 0]));
-    let error = result.unwrap_err();
+    use crate::tls::conn::peer::ServerCertificates;
+    let (result, events) = observed(|| ServerCertificates::tls12(&[0, 0, 0]));
+    let error = result.err().unwrap();
     assert_eq!(refused_once(&events, TlsRole::Client, &error), []);
     let refusal = error.certificate().unwrap();
     assert_eq!(refusal.reason().diagnostic(), Cause::Missing);
     // What is no list is no certificate that was refused either.
-    let (result, events) = observed(|| server_chain12(&[0, 0]));
-    assert!(result.unwrap_err().certificate().is_none());
+    let (result, events) = observed(|| ServerCertificates::tls12(&[0, 0]));
+    assert!(result.err().unwrap().certificate().is_none());
     assert_eq!(events, []);
 }
 

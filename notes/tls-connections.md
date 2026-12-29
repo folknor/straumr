@@ -114,18 +114,6 @@ Hybrid component order is separately expressed by `Reserved::share`, `ClientExch
 
 `crypto/suite.rs` already has a good single row per supported suite. Its result loses information again. `SuiteParams` is a bundle of independently constructible fields, `sig_kind: Option<SigKind>` doubles as the version, `lookup_tls12` and `lookup` return the same type, and `KeySchedule::new` takes any supported ID. Generate `Suite12` with a required authentication family and `Suite13` with its schedule parameters from those rows. Let the common public ID project to one of them. Carry them into `Hello12`, `Asked`, `Round::Retried`, server plans and the schedule. Generate uniqueness checks for wire codes at compile time. `implemented_suites_round_trip_and_partition_by_version` currently exercises the reverse lookup.
 
-## HND-056 - A chain and its OCSP responses are two lists that go by position
-
-*Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`ServerCertificates`, `Stapled` and `completion::Shown` rely on positional correspondence between a chain and a separate OCSP vector. TLS 1.3 builds one slot per entry, TLS 1.2 builds zero or one, and missing trailing slots mean absence. Make a presented chain own that relationship from `codec/certificate.rs::CertificateList` onward. Provide iterators and indexed views for PKI and reporting. Keep the CRL attached to the leaf and preserve the distinction between an empty client answer, a missing required certificate and an empty server list.
-
-## HND-059 - Framing, offers and proof share modules
-
-*Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-**Separate framing, offer semantics and proof.** Move TLS 1.3 CertificateRequest framing out of `conn/peer.rs` beside its encoder, as TLS 1.2 already does. Move retry cookie framing out of `client::on_hello_retry_request` into the codec. Keep the ordered retry snapshot and negotiation choices in the hello layer. Split `peer.rs` into presented credentials, evaluation of trust and callbacks, and proof of possession. Preserve `Judgement` boundaries, the single clock reading and verifier ordering exercised by `conn/tests/authentication.rs`. The codec currently imports PKI count and size limits directly. Pass the shared certificate bounds through a small common interface and still check before copying or parsing entry extensions.
-
 ## HND-060 - What a handshake state waits for is spread over four matches
 
 *Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*

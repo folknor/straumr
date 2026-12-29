@@ -521,11 +521,9 @@ fn chain_verification_without_a_clock_fails_closed() {
         };
         let mut rng = crate::test_util::drbg(b"no-clock-13", b"nonce");
         let mut client = ClientConnection::new(config, loopback(), &mut rng).unwrap();
-        let certificates = Box::new(ServerCertificates {
-            chain: CertChain::new(alloc::vec![der.clone()]).unwrap(),
-            ocsp: Vec::new(),
-            crl: None,
-        });
+        let certificates = Box::new(ServerCertificates::bare(
+            CertChain::new(alloc::vec![der.clone()]).unwrap(),
+        ));
         client.pass_hello(|keyed| {
             ClientState::CertificateVerify(keyed, CertificateAnswer::NotAsked, certificates)
         });
@@ -665,7 +663,7 @@ fn a_stapled_crl_is_taken_from_an_x509_leaf_that_was_asked() {
         let raw = message(hs_type::CERTIFICATE, &certificate(2, at));
         let result = client.handle_handshake_for_test(&raw);
         assert_eq!(
-            result.map(|()| client.shown().crl.as_deref()),
+            result.map(|()| client.shown().stapled().crl),
             expected,
             "{asked} {at:?}"
         );
@@ -770,7 +768,7 @@ fn every_extension_of_a_server_certificate_is_judged() {
         let raw = message(hs_type::CERTIFICATE, &certificate_body(entries));
         let result = client.handle_handshake_for_test(&raw);
         assert_eq!(
-            result.map(|()| client.shown().ocsp.clone()),
+            result.map(|()| client.shown().responses().to_vec()),
             expected
                 .clone()
                 .map(|staples| staples.iter().map(|s| s.map(|b| alloc::vec![b])).collect()),
@@ -790,7 +788,7 @@ fn requests_and_tickets_refuse_only_misplaced_extensions() {
         extensions.extend_from_slice(extra);
         let mut body = alloc::vec![0u8];
         body.extend_from_slice(&extension_block(&extensions));
-        super::super::peer::parse_certificate_request_13(&body).map(|_| ())
+        crate::tls::codec::parse_certificate_request_13(&body).map(|_| ())
     };
     let ticket = |extensions: &[(ExtensionType, &[u8])]| {
         let mut body = alloc::vec![0, 0, 0, 60, 0, 0, 0, 0, 1, 7, 0, 1, 9];
