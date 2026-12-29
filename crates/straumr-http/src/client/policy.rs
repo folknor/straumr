@@ -455,7 +455,9 @@ impl RedirectPolicy {
             Transition::Preserve(body) => (
                 sent.head.method.clone(),
                 body,
-                sent.head.upload.is_some_and(|plan| plan.expect_continue),
+                sent.head
+                    .upload
+                    .is_some_and(|plan| plan.expect == straumr_http_core::ContinueState::Waiting),
             ),
             Transition::Get => {
                 // The GET has no upload. Its fields must not describe or
@@ -531,7 +533,9 @@ mod tests {
             let retry = hop.again().unwrap();
             assert!(Arc::ptr_eq(&hop.head, &retry.head));
             assert_eq!(
-                hop.head.upload.is_some_and(|plan| plan.expect_continue),
+                hop.head
+                    .upload
+                    .is_some_and(|plan| plan.expect == straumr_http_core::ContinueState::Waiting),
                 !data.is_empty()
             );
             assert!(hop.submit(false).1.retry.is_none());

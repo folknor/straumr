@@ -11,8 +11,10 @@ pub use roots::RootPool;
 use futures_lite::{AsyncRead, AsyncWrite};
 use std::{fmt, io, sync::Arc};
 pub use straumr_tls::TlsStream;
+#[cfg(test)]
+use straumr_tls::tls::RootCertStore;
 use straumr_tls::tls::{
-    ClientConfig, ClientConfigBuilder, ClientPolicy, Connection, NoTrustYet, RootCertStore, Trust,
+    ClientConfig, ClientConfigBuilder, ClientPolicy, Connection, NoTrustYet, Trust,
 };
 
 /// Whose TLS an error is about. A connection can have both: TLS with an `https`
@@ -32,7 +34,7 @@ type Make = dyn Fn(&str, &[&[u8]]) -> io::Result<ClientConfig> + Send + Sync;
 /// Where the configuration comes from, and with it who is trusted.
 #[derive(Clone)]
 enum Source {
-    /// [`RootCertStore::configured`], once it is needed.
+    /// [`straumr_tls::tls::RootCertStore::configured`], once it is needed.
     Configured(Arc<roots::Configured>),
     Trust(Trust),
     /// All of it is the caller's.
@@ -42,7 +44,7 @@ enum Source {
 }
 /// How a TLS peer is authenticated. The default trusts the root sets that
 /// are compiled in, see the `webpki-roots` and `native-roots` features and
-/// [`RootCertStore::configured`]. This policy and its clones share the first successful
+/// [`straumr_tls::tls::RootCertStore::configured`]. This policy and its clones share the first successful
 /// load. One that fails is the failure of every connection that waited for it, and the next
 /// connection after that loads again, without a pause.
 #[derive(Clone)]
