@@ -78,14 +78,6 @@ fn public_key_of(secret: &SecretOn) -> EcPublicKey {
     EcPublicKey(on_curve!(with SecretOn(secret) => PointOn, |c, d| d.public_point(c)))
 }
 
-/// The compressed form of an uncompressed SEC1 point.
-fn compressed(mut point: Vec<u8>) -> Vec<u8> {
-    let width = point.len() / 2;
-    point[0] = 2 | (point[2 * width] & 1);
-    point.truncate(1 + width);
-    point
-}
-
 impl EcPublicKey {
     /// Parses a SEC1 point on `curve`, accepting both the uncompressed form
     /// (`0x04 || X || Y`, `1 + 2·field_len` bytes) and the **compressed** form
@@ -114,7 +106,10 @@ impl EcPublicKey {
     /// The same with the compressed point, the second RFC 5480 representation that a
     /// reader accepts.
     pub fn compressed_spki_der(&self) -> Vec<u8> {
-        self.spki_with_point(&compressed(self.to_sec1()))
+        self.spki_with_point(&self.compressed_sec1())
+    }
+    fn compressed_sec1(&self) -> Vec<u8> {
+        on_curve!(with PointOn(&self.0), |point| point.compressed_sec1())
     }
 
     fn spki_with_point(&self, point: &[u8]) -> Vec<u8> {
@@ -330,8 +325,8 @@ fn check_embedded_public_key(
 fn check_public_point(key: &EcdsaPrivateKey, bits: &[u8]) -> Result<(), Error> {
     // A point has these two encodings and no other, so whatever else is there is not
     // the public key of this scalar, be it a point or not.
-    let point = key.public_key().to_sec1();
-    if bits == point || bits == compressed(point) {
+    let point = key.public_key();
+    if bits == point.to_sec1() || bits == point.compressed_sec1() {
         Ok(())
     } else {
         Err(Error::PublicKeyMismatch)

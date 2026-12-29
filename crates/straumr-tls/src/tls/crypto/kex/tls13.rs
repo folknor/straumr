@@ -295,7 +295,7 @@ fn answer(
     }
 }
 
-const P384_POINT: usize = 1 + 2 * CurveId::P384.field_len();
+const P384_POINT: usize = CurveId::P384.uncompressed_point_len();
 
 /// The TLS vector was framed correctly. A wrong component length is
 /// illegal_parameter for the selected hybrid (RFC 10024 §4.2).

@@ -183,6 +183,10 @@ fn from_sec1_compressed_roundtrip() {
             let y_odd = uncompressed[1 + 2 * flen - 1] & 1;
             let mut compressed = alloc::vec![0x02 | y_odd];
             compressed.extend_from_slice(x);
+            assert_eq!(pk.compressed_sec1(), compressed);
+            assert_eq!(curve.uncompressed_point_len(), uncompressed.len());
+            assert!(curve.is_uncompressed_point_encoding(&uncompressed));
+            assert!(!curve.is_uncompressed_point_encoding(&compressed));
             let parsed = EcPublicKey::from_sec1(curve, &compressed).unwrap();
             assert_eq!(parsed.to_sec1(), uncompressed);
         }
@@ -254,7 +258,11 @@ fn ec_private_key_of_any_width_is_read_in_both_containers() {
                 assert_eq!(*key.to_sec1_der(), *expected.to_sec1_der());
             }
             for parsed in parse(&d, &public(5)) {
-                assert_eq!(parsed.err(), Some(Error::InvalidKey), "{curve:?} {len}");
+                assert_eq!(
+                    parsed.err(),
+                    Some(Error::PublicKeyMismatch),
+                    "{curve:?} {len}"
+                );
             }
         }
         // Zero, the order, and a value just above the order's width.
@@ -399,7 +407,13 @@ fn a_refused_key_says_why() {
     let point = |octets: &[u8]| encode_context::<1>(&encode_bit_string(octets));
     let public = sk.public_key().to_sec1();
     assert!(key(scalar(), &[curve(), point(&public)]).is_ok());
-    assert!(key(scalar(), &[curve(), point(&compressed(public.clone()))]).is_ok());
+    assert!(
+        key(
+            scalar(),
+            &[curve(), point(&sk.public_key().compressed_sec1())]
+        )
+        .is_ok()
+    );
 
     let tag_of_the_scalar = DerError::UnexpectedTag {
         expected: tag::OCTET_STRING,
@@ -414,7 +428,7 @@ fn a_refused_key_says_why() {
     off_curve[64] ^= 1;
     let mut hybrid = public.clone();
     hybrid[0] = 6 | (public[64] & 1);
-    let mut other_root = compressed(public);
+    let mut other_root = sk.public_key().compressed_sec1();
     other_root[0] ^= 1;
     for octets in [&other_root[..], &[], &off_curve, &hybrid] {
         let refused = key(scalar(), &[curve(), point(octets)]);

@@ -16,6 +16,43 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::marker::PhantomData;
 
+/// Geometry only. The coordinates still need to be checked on their curve.
+pub(super) enum Sec1Point<'a> {
+    Compressed { odd: bool, x: &'a [u8] },
+    Uncompressed { x: &'a [u8], y: &'a [u8] },
+}
+impl<'a> Sec1Point<'a> {
+    const UNCOMPRESSED: u8 = 4;
+    const fn full_len(width: usize) -> usize {
+        1 + 2 * width
+    }
+    pub(super) fn split(bytes: &'a [u8], width: usize) -> Result<Self, Error> {
+        match bytes {
+            [tag @ (2 | 3), x @ ..] if x.len() == width => {
+                Ok(Self::Compressed { odd: *tag == 3, x })
+            }
+            [Self::UNCOMPRESSED, xy @ ..] if bytes.len() == Self::full_len(width) => {
+                let (x, y) = xy.split_at(width);
+                Ok(Self::Uncompressed { x, y })
+            }
+            _ => Err(Error::Malformed),
+        }
+    }
+}
+impl super::CurveId {
+    /// Encoded length of an uncompressed SEC 1 point on this curve.
+    pub const fn uncompressed_point_len(self) -> usize {
+        Sec1Point::full_len(self.field_len())
+    }
+    /// Checks the framing only. Use EcPublicKey::from_sec1 to validate the point.
+    pub fn is_uncompressed_point_encoding(self, bytes: &[u8]) -> bool {
+        matches!(
+            Sec1Point::split(bytes, self.field_len()),
+            Ok(Sec1Point::Uncompressed { .. })
+        )
+    }
+}
+
 /// Octets of the widest [`Uint`] here.
 pub(super) const MAX_BYTES: usize = MAX_LIMBS * 8;
 
@@ -175,19 +212,18 @@ impl<C: CurveParams<L>, const L: usize> Affine<C, L> {
     pub(super) fn from_sec1(bytes: &[u8]) -> Result<Self, Error> {
         let len = C::P_BITS.div_ceil(8);
         let engine = Engine::<C, L>::new();
-        let (x, y) = match bytes {
-            [tag @ (2 | 3), x @ ..] if x.len() == len => engine
-                .decompress(&Uint::from_be_bytes(x), *tag == 3)
+        let (x, y) = match Sec1Point::split(bytes, len)? {
+            Sec1Point::Compressed { x, odd } => engine
+                .decompress(&Uint::from_be_bytes(x), odd)
                 .ok_or(Error::InvalidPoint)?,
-            [4, xy @ ..] if xy.len() == 2 * len => {
-                let x = Uint::from_be_bytes(&xy[..len]);
-                let y = Uint::from_be_bytes(&xy[len..]);
+            Sec1Point::Uncompressed { x, y } => {
+                let x = Uint::from_be_bytes(x);
+                let y = Uint::from_be_bytes(y);
                 if !engine.is_on_curve(&x, &y) {
                     return Err(Error::InvalidPoint);
                 }
                 (x, y)
             }
-            _ => return Err(Error::Malformed),
         };
         Ok(Self {
             x,
@@ -196,10 +232,16 @@ impl<C: CurveParams<L>, const L: usize> Affine<C, L> {
         })
     }
 
+    pub(super) fn compressed_sec1(&self) -> Vec<u8> {
+        let mut out = vec![0; 1 + C::P_BITS.div_ceil(8)];
+        out[0] = 2 | u8::from(self.y.is_odd().declassify());
+        self.x.write_low_be_bytes(&mut out[1..]);
+        out
+    }
     /// The uncompressed SEC 1 form.
     pub(super) fn to_sec1(&self) -> Vec<u8> {
         let len = C::P_BITS.div_ceil(8);
-        let mut out = vec![4; 1 + 2 * len];
+        let mut out = vec![Sec1Point::UNCOMPRESSED; Sec1Point::full_len(len)];
         let (x, y) = out[1..].split_at_mut(len);
         self.x.write_low_be_bytes(x);
         self.y.write_low_be_bytes(y);

@@ -96,13 +96,12 @@ impl CurveId {
         }
         curve.finish()?;
         let base = seq.read_octet_string()?;
-        let (gx, gy) = match base {
-            [0x04, xy @ ..] if xy.len() == 2 * flen => (
-                Parameter::from_be_bytes(&xy[..flen]),
-                Parameter::from_be_bytes(&xy[flen..]),
-            ),
-            _ => return Err(Error::Malformed),
+        let super::values::Sec1Point::Uncompressed { x, y } =
+            super::values::Sec1Point::split(base, flen)?
+        else {
+            return Err(Error::Malformed);
         };
+        let (gx, gy) = (Parameter::from_be_bytes(x), Parameter::from_be_bytes(y));
         let n = bounded_uint(seq.read_unsigned_integer()?.body(), MAX_BITS)
             .ok_or(Error::UnsupportedCurve)?;
         let cofactor = (seq.peek_tag() == Some(tag::INTEGER))

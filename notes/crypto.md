@@ -45,14 +45,6 @@ Use one declaration per curve with marker, limb count, parameter data, OID, natu
 
 The fixed-width side has the same representation issue. `ec/values.rs` distinguishes `Scalar<C,L>`, `Affine<C,L>`, `Product<C,L>` and `Signature<C,L>`. At `ec/ecdsa.rs::CurveArith` this becomes `Uint<L>`, pairs of them, and five same-typed arguments to `double_mul_x_eq_vartime`. Both P-256 modules alias `Fe` to `Uint<4>`, including for order arithmetic. The generic engine's `Point<L>` carries width alone. Carry curve, field versus order and plain versus Montgomery form through the engine interface. Keep a residue that may be zero distinct from a checked nonzero scalar. The double multiplication should take public verification inputs and an affine point. Keep the raw words inside the specialization.
 
-## ALG-032 - The form of a SEC 1 point is worked out in many places
-
-*Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-**Same geometry, intentionally different permitted forms.** `ec/values.rs::Affine::{from_sec1,to_sec1}` own ordinary point parsing and uncompressed output. `ec/key.rs::compressed` infers coordinate width from a completed vector and rewrites it. `check_public_point` enumerates both encodings for embedded keys. `ec/parameters.rs::from_ec_parameters_der` splits an uncompressed generator using the supplied prime width. TLS `crypto/kex/ecdhe.rs::EcdheKey::agree` calculates the uncompressed length and checks the tag. TLS `crypto/kex/tls13.rs::P384_POINT` calculates the length again for hybrid framing.
-
-Put length, tag and coordinate splitting on a SEC 1 form and field width in crypto. Let `CurveId` expose the const length for TLS. Encode compressed points directly from affine coordinates, avoiding creation and truncation of the full vector. Preserve TLS's uncompressed-only policy and error classification, explicit-parameter parsing before identification, and the cheap embedded-key comparison against the derived point. The latter need not decompress an untrusted point. `ec/key/tests.rs` covers compressed round trips and optional fields, and TLS tests exercise bad shares.
-
 ## ALG-034 - The curve engine is tied to the protocols and the containers that use it
 
 *Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*

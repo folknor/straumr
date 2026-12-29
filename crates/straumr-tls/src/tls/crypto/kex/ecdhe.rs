@@ -107,10 +107,10 @@ impl EcdheKey {
                 // `from_sec1` also takes the compressed forms, which TLS does not have. So
                 // the form and the length come first.
                 let curve = key.curve();
-                if peer.len() != 1 + 2 * curve.field_len() {
+                if peer.len() != curve.uncompressed_point_len() {
                     return Err(refuse(KeyShareRule::Length).into());
                 }
-                if peer[0] != 0x04 {
+                if !curve.is_uncompressed_point_encoding(peer) {
                     return Err(refuse(KeyShareRule::Form).into());
                 }
                 let peer =
