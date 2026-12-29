@@ -173,44 +173,6 @@ The same completeness issue appears in `hash/mod.rs::HashId::{oid,from_oid}`, `e
 
 Move the raw compression optimizations behind a prepared-MAC implementation. Today `hash/mod.rs::sealed::FastPaths` makes every digest participate in a PBKDF2-specific iteration interface, the SHA wrappers forward it to `MdBuffer`, and the buffer calls back into HMAC with callbacks for compression, output and length writing. The simpler direction is a prepared MAC using either ordinary digest operations or a block implementation with access to its own padding and compression. Keep PBKDF2 in charge of indexing, iteration counts and output truncation. Keep the existing fast-versus-generic HMAC tests across already-fed prefixes and fallback digests.
 
-## ALG-015 - The limit on how much a stream may hash is not stated
-
-*Hygiene hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-**Streaming length policy is implicit.** `hash/block.rs::MdBuffer` wraps the byte count and bit conversion and copies only the low LENGTH_BYTES. For SHA-1 and SHA-256 the encoded bit count rolls over at 2^61 accumulated bytes. Digest::update explicitly permits repeated calls and gives no indication of a domain limit. This is a representation boundary, not growing memory. Specify the length contract per digest family, keeping intentional modulo semantics separate. If enforcing a limit, use a checked accumulator and a fallible streaming boundary propagated through keyed callers. Test the counter and length encoding near the boundary with injected counts, without processing an enormous stream.
-
-## ALG-016 - The largest output of HKDF is computed in three places
-
-*Hygiene hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-**HKDF's output ceiling has three production spellings.** `kdf/hkdf.rs::try_hkdf_expand` uses 255 times the digest output length. TLS `tls/crypto/schedule.rs` repeats that in the fixed-size expansion assertion and uses the exporter secret length in its dynamic check. Current lengths agree. TLS has a separate 16-bit encoding limit and a reason to reject early. Expose the HKDF limit as a const function of digest length or a digest-associated constant, and retain the TLS encoding check. Keep the independent exporter boundary tests and Wycheproof invalid cases. A source rule can confine the production multiplier to the KDF.
-
-*Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`kdf/hkdf.rs::try_hkdf_expand`, TLS `crypto/schedule.rs::expand_label` and `tls_exporter` each spell out 255 times the digest length. They agree. The checks have different jobs, including compile-time validation of fixed lengths and giving output length precedence over label errors. Keep all three checks. Put the arithmetic in a crypto-owned const operation such as `Prk::<D>::MAX_OUTPUT_LEN`, available inside TLS digest dispatch. The separate TLS two-byte length constraint belongs to TLS. Retain the independent boundary expectations in the exporter tests.
-
-## ALG-017 - The short name of HKDF expansion panics on a size that the caller chose
-
-*Hygiene hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-**The shorter public HKDF name panics on caller-selected size.** `hkdf_expand` calls expect on the fallible form. This is documented and the fixed-size TLS caller has a compile-time bound. A general caller supplying an oversized slice gets a panic, potentially a process abort under panic-abort. Use one Result-returning dynamic API and a const-checked fixed-array form where useful. Enforce by removing the infallible slice signature and testing that an oversized request leaves prefilled output untouched. Keep the failure distinguishable from a TLS label error.
-
-*Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-Make variable-length HKDF expansion fallible by default. Today the shorter public name panics for a request for which the sibling function has a typed error.
-
-## ALG-018 - The inputs of HKDF and PBKDF2 can be swapped
-
-*Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`hkdf_extract(salt, ikm)` and `pbkdf2(password, salt, ...)` accept interchangeable slices. Use role-specific views or named request fields. Keep the empty HKDF salt and empty output cases expressible. PBKDF2 has its own nonempty output rule.
-
-## ALG-019 - PBKDF2 iterations are a plain number that can be zero
-
-*Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-Convert PBKDF2 iterations to `NonZeroU32` at validation. Carry that through `derive_block` and the validated PBES2 parameters. Name the remaining repetitions after the first PRF call separately. Zero is valid there. Keep `ZeroIterations` for raw callers and the envelope's richer range failure at its boundary. The creation floor, reading floor and primitive minimum are three distinct policies.
-
 ## ALG-020 - A keyed HMAC and a message under way have one type
 
 *Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*

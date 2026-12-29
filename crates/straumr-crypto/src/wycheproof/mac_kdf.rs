@@ -2,7 +2,7 @@ use super::common::{Fields, Outcome, check, check_at_every_level, check_eq, load
 use crate::{
     cipher::{Aes128, Aes256, AesKey, Cbc},
     hash::{Digest, Hmac, Sha1, Sha3_256, Sha3_512, Sha256, Sha384, Sha512},
-    kdf::{hkdf_extract, pbkdf2, try_hkdf_expand},
+    kdf::{Salt, hkdf_expand, hkdf_extract, pbkdf2},
 };
 use std::prelude::rust_2021::*;
 // ---- HMAC --------------------------------------------------------------
@@ -71,8 +71,8 @@ hmac_tests! {
 /// entry point refuses.
 fn hkdf_case<D: Digest>(case: &Fields) -> Outcome {
     let mut out = vec![0u8; usize::try_from(case.int("size")).unwrap()];
-    let prk = hkdf_extract::<D>(&case.hex("salt"), &case.hex("ikm"));
-    match try_hkdf_expand::<D>(&prk, &case.hex("info"), &mut out) {
+    let prk = hkdf_extract::<D>(Salt(&case.hex("salt")), &case.hex("ikm"));
+    match hkdf_expand::<D>(&prk, &case.hex("info"), &mut out) {
         Ok(()) => check_eq(&out, &case.hex("okm"), "okm"),
         Err(_) => Outcome::Rejected,
     }
@@ -104,7 +104,7 @@ fn pbkdf2_case<D: Digest>(case: &Fields) -> Outcome {
     let mut out = vec![0u8; usize::try_from(case.int("dkLen")).unwrap()];
     match pbkdf2::<D>(
         &case.hex("password"),
-        &case.hex("salt"),
+        Salt(&case.hex("salt")),
         iterations,
         &mut out,
     ) {
@@ -190,7 +190,7 @@ fn pbes2_case<D: Digest, const N: usize>(new: fn(&[u8; N]) -> AesKey, case: &Fie
     let mut key = [0u8; N];
     if pbkdf2::<D>(
         &case.hex("password"),
-        &case.hex("salt"),
+        Salt(&case.hex("salt")),
         iterations,
         &mut key,
     )

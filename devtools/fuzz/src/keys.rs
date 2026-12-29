@@ -14,7 +14,7 @@ use straumr_crypto::{
     ec::{CurveId, EcPublicKey, EcdsaPrivateKey, EcdsaSignature, X25519PrivateKey},
     hash::{HashId, Sha256, Sha512, sha256},
     jose::Ps256Signer,
-    kdf::pbkdf2,
+    kdf::{Salt, pbkdf2},
     keys::{AnyPrivateKey, AnyPublicKey, PrivateKeyReadOptions, PssParams, PssRestriction},
     mldsa::{self, ParameterSet},
     rsa::{RsaPolicy, RsaPrivateKey, RsaPublicKey},
@@ -513,10 +513,12 @@ fn seal(plain: &[u8], iterations: u32, rng: &mut Rng) -> Vec<u8> {
     let nonce = [(); 12].map(|()| rng.byte());
     let mut key = AeadKey::zeroed(AeadAlgorithm::Aes256Gcm);
     let hash = if rng.below(2) == 0 {
-        pbkdf2::<Sha256>(PASSWORD, &salt, iterations, key.bytes_mut()).expect("some iterations");
+        pbkdf2::<Sha256>(PASSWORD, Salt(&salt), iterations, key.bytes_mut())
+            .expect("some iterations");
         id::HMAC_WITH_SHA256
     } else {
-        pbkdf2::<Sha512>(PASSWORD, &salt, iterations, key.bytes_mut()).expect("some iterations");
+        pbkdf2::<Sha512>(PASSWORD, Salt(&salt), iterations, key.bytes_mut())
+            .expect("some iterations");
         id::HMAC_WITH_SHA512
     };
     let mut sealed = plain.to_vec();

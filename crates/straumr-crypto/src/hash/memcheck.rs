@@ -38,9 +38,9 @@ fn macs<D: Digest>() {
             }
         }
     }
-    let prk = kdf::hkdf_extract::<D>(b"salt", &bytes(48, true));
+    let prk = kdf::hkdf_extract::<D>(kdf::Salt(b"salt"), &bytes(48, true));
     let mut okm = [0; 150];
-    kdf::hkdf_expand(&prk, b"info", &mut okm);
+    kdf::hkdf_expand(&prk, b"info", &mut okm).unwrap();
     assert!(all_hidden(&okm));
 }
 
@@ -68,7 +68,7 @@ fn passwords() {
             let password = bytes(20, true);
             let mut key = [0; 48];
             assert_eq!(hidden(&key), 0);
-            kdf::pbkdf2::<Sha256>(&password, b"salt", 3, &mut key).unwrap();
+            kdf::pbkdf2::<Sha256>(&password, kdf::Salt(b"salt"), 3, &mut key).unwrap();
             assert!(all_hidden(&key));
         });
     });

@@ -39,7 +39,7 @@ use alloc::vec::Vec;
 use straumr_crypto::Zeroizing;
 use straumr_crypto::cipher::AeadKey;
 use straumr_crypto::hash::{Digest, HashId, Hmac, HmacKey, IdentifiedDigest};
-use straumr_crypto::kdf::{Prk, hkdf_expand, hkdf_extract, try_hkdf_expand};
+use straumr_crypto::kdf::{Prk, Salt, hkdf_expand, hkdf_extract};
 
 /// One output of the hash of a suite, held inline: a secret of the key schedule, or a
 /// transcript hash. It is never of another length, so there is no empty one either: a secret
@@ -130,7 +130,7 @@ impl Secret {
     /// HKDF-Extract with this as the salt.
     fn extract(&self, ikm: &[u8]) -> Self {
         with_secret!(self, |D, salt| {
-            Self::from(hkdf_extract::<D>(&salt[..], ikm).into_output())
+            Self::from(hkdf_extract::<D>(Salt(&salt[..]), ikm).into_output())
         })
     }
 
@@ -138,7 +138,7 @@ impl Secret {
     /// 8446 §7.1 puts where there is no input.
     fn extract_nothing(&self) -> Self {
         with_secret!(self, |D, salt| {
-            Self::from(hkdf_extract::<D>(&salt[..], &[0; D::OUTPUT_LEN]).into_output())
+            Self::from(hkdf_extract::<D>(Salt(&salt[..]), &[0; D::OUTPUT_LEN]).into_output())
         })
     }
 }
@@ -219,12 +219,13 @@ fn expand_label<D: Digest, const N: usize>(
     context: Option<&Secret>,
 ) -> Zeroizing<[u8; N]> {
     const {
-        assert!(N <= 255 * D::OUTPUT_LEN && N <= 0xffff);
+        assert!(N <= Prk::<D>::MAX_OUTPUT_LEN && N <= 0xffff);
     }
     let [.., high, low] = N.to_be_bytes();
     let mut out = Zeroizing::new([0; N]);
     let prk = Prk::<D>::from_output(secret.clone());
-    hkdf_expand::<D>(&prk, &label.info([high, low], context), &mut out[..]);
+    hkdf_expand::<D>(&prk, &label.info([high, low], context), &mut out[..])
+        .expect("fixed length checked at compile time");
     out
 }
 
@@ -474,18 +475,18 @@ pub(crate) fn tls_exporter(
 ) -> Result<(), Error> {
     const TOO_LONG: Error = Error::Exporter(ExporterFault::OutputLength);
     let length = u16::try_from(out.len()).map_err(|_| TOO_LONG)?;
-    if out.len() > 255 * usize::from(exporter_master_secret.len()) {
-        return Err(TOO_LONG);
-    }
-    let label = Label::checked(label).ok_or(Error::Exporter(ExporterFault::LabelLength))?;
     with_secret!(exporter_master_secret, |D, secret| {
+        if out.len() > Prk::<D>::MAX_OUTPUT_LEN {
+            return Err(TOO_LONG);
+        }
+        let label = Label::checked(label).ok_or(Error::Exporter(ExporterFault::LabelLength))?;
         // Secret_export = HKDF-Expand-Label(EMS, label, Hash(""), Hash.length)
         let nothing = Secret::from(D::digest(&[]));
         let export = expand_label::<D, { D::OUTPUT_LEN }>(secret, label, Some(&nothing));
         // Output = HKDF-Expand-Label(Secret_export, "exporter", Hash(context), L)
         let context = Secret::from(D::digest(context));
         let info = Label::EXPORTER.info(length.to_be_bytes(), Some(&context));
-        try_hkdf_expand::<D>(&Prk::from_output(export), &info, out).map_err(|_| TOO_LONG)
+        hkdf_expand::<D>(&Prk::from_output(export), &info, out).map_err(|_| TOO_LONG)
     })
 }
 

@@ -221,7 +221,13 @@ pub trait Digest: Clone + sealed::FastPaths<<Self as Digest>::Output> {
     /// fixed-size state generically (e.g. HMAC-DRBG's `K`/`V`).
     fn zeroed_output() -> Self::Output;
 
-    /// Feeds `data` into the hasher. May be called any number of times.
+    /// Feeds `data` into the hasher. Across all calls, keep SHA-1 and SHA-256
+    /// inputs below 2^61 bytes and SHA-384 and SHA-512 inputs below 2^125
+    /// bytes. Include any HMAC pad block in these totals. This infallible
+    /// interface encodes the low 64 or 128 bits of the bit count even outside
+    /// that domain, where the result is no longer a standard SHA digest.
+    /// Legacy digests with eight-byte lengths encode the count modulo 2^64.
+    /// SHA-3 absorbs blocks without a length field.
     fn update(&mut self, data: &[u8]);
 
     /// Consumes the hasher and returns the final digest.

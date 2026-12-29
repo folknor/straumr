@@ -143,3 +143,42 @@ impl<const B: usize, S: Compress<B>> MdBuffer<B, S> {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Return the last padded block so the length field can be observed directly.
+    #[derive(Clone)]
+    struct Capture<const N: usize>;
+
+    impl<const N: usize> Compress<128> for Capture<N> {
+        type State = [u8; 128];
+        const LENGTH_BYTES: usize = N;
+
+        fn blocks(state: &mut Self::State, data: &[u8]) {
+            state.copy_from_slice(data.last_chunk::<128>().unwrap());
+        }
+
+        fn output(state: &Self::State, out: &mut [u8]) {
+            out.copy_from_slice(&state[128 - N..]);
+        }
+    }
+
+    fn length<const N: usize>(limit: u128) {
+        let mut buffer = MdBuffer::<128, Capture<N>>::new([0; 128]);
+        buffer.msg_len = limit - 128;
+        buffer.update(&[0; 127]);
+        let mut last = [0xff; N];
+        last[N - 1] = 0xf8;
+        assert_eq!(buffer.clone().finalize::<N>(), last);
+        buffer.update(&[0]);
+        assert_eq!(buffer.finalize::<N>(), [0; N]);
+    }
+
+    #[test]
+    fn streaming_length_at_encoding_boundary() {
+        length::<8>(1 << 61);
+        length::<16>(1 << 125);
+    }
+}

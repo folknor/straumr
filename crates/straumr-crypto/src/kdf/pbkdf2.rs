@@ -1,5 +1,6 @@
 //! PBKDF2 - Password-Based Key Derivation Function 2 (RFC 8018 §5.2).
 
+use super::Salt;
 use crate::hash::{Digest, Hmac};
 
 /// Error returned by [`pbkdf2`].
@@ -45,24 +46,22 @@ impl core::error::Error for Error where Self: Send + Sync + 'static {}
 ///
 /// ```
 /// use straumr_crypto::hash::Sha256;
-/// use straumr_crypto::kdf::{Pbkdf2Error, pbkdf2};
+/// use straumr_crypto::kdf::{Salt, Pbkdf2Error, pbkdf2};
 ///
 /// let mut key = [0u8; 32];
 /// assert_eq!(
-///     pbkdf2::<Sha256>(b"password", b"salt", 0, &mut key),
+///     pbkdf2::<Sha256>(b"password", Salt(b"salt"), 0, &mut key),
 ///     Err(Pbkdf2Error::ZeroIterations)
 /// );
-/// assert!(pbkdf2::<Sha256>(b"password", b"salt", 4096, &mut key).is_ok());
+/// assert!(pbkdf2::<Sha256>(b"password", Salt(b"salt"), 4096, &mut key).is_ok());
 /// ```
 pub fn pbkdf2<D: Digest>(
     password: &[u8],
-    salt: &[u8],
+    Salt(salt): Salt<'_>,
     iterations: u32,
     out: &mut [u8],
 ) -> Result<(), Error> {
-    if iterations == 0 {
-        return Err(Error::ZeroIterations);
-    }
+    let iterations = core::num::NonZeroU32::new(iterations).ok_or(Error::ZeroIterations)?;
     if out.is_empty() {
         return Err(Error::EmptyOutput);
     }
@@ -104,7 +103,7 @@ fn block_counters() -> core::ops::RangeInclusive<u32> {
 fn derive_block<D: Digest>(
     prf: &Hmac<D>,
     salt: &[u8],
-    iterations: u32,
+    iterations: core::num::NonZeroU32,
     index: u32,
     out: &mut [u8],
 ) {
@@ -120,7 +119,8 @@ fn derive_block<D: Digest>(
     let mut acc = u.clone(); // running XOR, starts at U_1
     // U_j = PRF(password, U_{j-1}) for j = 2..=c, XORed into `acc` - on bare
     // compressions over a pre-padded block for SHA-1/SHA-2.
-    prf.iterate_xor(&mut u, &mut acc, iterations - 1);
+    let remaining = iterations.get() - 1;
+    prf.iterate_xor(&mut u, &mut acc, remaining);
 
     let n = out.len().min((*acc).as_ref().len());
     out[..n].copy_from_slice(&(*acc).as_ref()[..n]);
@@ -155,7 +155,7 @@ mod tests {
     #[test]
     fn sha256_c1() {
         let mut out = [0u8; 32];
-        pbkdf2::<Sha256>(b"password", b"salt", 1, &mut out).unwrap();
+        pbkdf2::<Sha256>(b"password", Salt(b"salt"), 1, &mut out).unwrap();
         assert_eq!(
             out,
             from_hex::<32>("120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b")
@@ -165,7 +165,7 @@ mod tests {
     #[test]
     fn sha256_c2() {
         let mut out = [0u8; 32];
-        pbkdf2::<Sha256>(b"password", b"salt", 2, &mut out).unwrap();
+        pbkdf2::<Sha256>(b"password", Salt(b"salt"), 2, &mut out).unwrap();
         assert_eq!(
             out,
             from_hex::<32>("ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43")
@@ -175,7 +175,7 @@ mod tests {
     #[test]
     fn sha256_c4096() {
         let mut out = [0u8; 32];
-        pbkdf2::<Sha256>(b"password", b"salt", 4096, &mut out).unwrap();
+        pbkdf2::<Sha256>(b"password", Salt(b"salt"), 4096, &mut out).unwrap();
         assert_eq!(
             out,
             from_hex::<32>("c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a")
@@ -188,7 +188,7 @@ mod tests {
         let mut out = [0u8; 40];
         pbkdf2::<Sha256>(
             b"passwordPASSWORDpassword",
-            b"saltSALTsaltSALTsaltSALTsaltSALTsalt",
+            Salt(b"saltSALTsaltSALTsaltSALTsaltSALTsalt"),
             4096,
             &mut out,
         )
@@ -205,11 +205,11 @@ mod tests {
     #[test]
     fn request_boundary_requires_positive_key_length() {
         assert_eq!(
-            pbkdf2::<Sha256>(b"pw", b"salt", 1, &mut []),
+            pbkdf2::<Sha256>(b"pw", Salt(b"salt"), 1, &mut []),
             Err(Error::EmptyOutput)
         );
         let mut byte = [0];
-        pbkdf2::<Sha256>(b"password", b"salt", 1, &mut byte).unwrap();
+        pbkdf2::<Sha256>(b"password", Salt(b"salt"), 1, &mut byte).unwrap();
         assert_eq!(byte, [0x12]);
     }
 
@@ -217,9 +217,9 @@ mod tests {
     fn partial_block_output() {
         // Output shorter than one digest must match the prefix of a full block.
         let mut full = [0u8; 32];
-        pbkdf2::<Sha256>(b"pw", b"salt", 10, &mut full).unwrap();
+        pbkdf2::<Sha256>(b"pw", Salt(b"salt"), 10, &mut full).unwrap();
         let mut short = [0u8; 20];
-        pbkdf2::<Sha256>(b"pw", b"salt", 10, &mut short).unwrap();
+        pbkdf2::<Sha256>(b"pw", Salt(b"salt"), 10, &mut short).unwrap();
         assert_eq!(short, full[..20]);
     }
 
@@ -228,7 +228,7 @@ mod tests {
     fn rejects_zero_iterations_untouched() {
         let mut out = [0xAAu8; 32];
         assert_eq!(
-            pbkdf2::<Sha256>(b"pw", b"salt", 0, &mut out),
+            pbkdf2::<Sha256>(b"pw", Salt(b"salt"), 0, &mut out),
             Err(Error::ZeroIterations)
         );
         assert_eq!(out, [0xAAu8; 32], "output must be untouched on error");
@@ -236,7 +236,7 @@ mod tests {
 
     #[test]
     fn zero_iterations_error_message() {
-        let e = pbkdf2::<Sha256>(b"pw", b"salt", 0, &mut [0u8; 32]).unwrap_err();
+        let e = pbkdf2::<Sha256>(b"pw", Salt(b"salt"), 0, &mut [0u8; 32]).unwrap_err();
         assert!(alloc::format!("{e}").contains("at least one iteration"));
     }
 }

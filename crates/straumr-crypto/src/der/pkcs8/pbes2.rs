@@ -45,9 +45,10 @@ use crate::der::{
     encode_integer, encode_octet_string, encode_sequence, pem_decode_secret, pem_encode,
 };
 use crate::hash::{Sha256, Sha512};
-use crate::kdf::pbkdf2;
+use crate::kdf::{Salt, pbkdf2};
 use crate::rng::{CryptoRng, RngCore, RngError};
 use crate::zeroize::{SecretBytes, Zeroizing};
+use core::num::NonZeroU32;
 
 /// PBKDF2 pseudorandom function and iteration count for the outer envelope.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -63,6 +64,11 @@ pub enum KdfChoice {
         /// Iteration count fed to PBKDF2.
         iterations: u32,
     },
+}
+
+enum ValidatedKdf {
+    Sha256(NonZeroU32),
+    Sha512(NonZeroU32),
 }
 
 /// Choice of cipher for the outer envelope.
@@ -157,17 +163,16 @@ impl Pbes2Limits {
         Ok(())
     }
 
-    fn validate_iterations(&self, iterations: u32) -> Result<(), Error> {
+    fn validate_iterations(&self, iterations: u32) -> Result<NonZeroU32, Error> {
         let min = self.min_iterations.max(1);
         let max = self.max_iterations;
-        if !(min..=max).contains(&iterations) {
-            return Err(Error::IterationsOutOfRange {
+        NonZeroU32::new(iterations)
+            .filter(|count| (min..=max).contains(&count.get()))
+            .ok_or(Error::IterationsOutOfRange {
                 iterations,
                 min,
                 max,
-            });
-        }
-        Ok(())
+            })
     }
 }
 
@@ -289,12 +294,14 @@ pub fn encrypt(
         ..Pbes2Limits::DEFAULT
     };
     limits.validate_salt_len(params.salt_len)?;
-    let iterations = match params.kdf {
-        KdfChoice::Pbkdf2HmacSha256 { iterations } | KdfChoice::Pbkdf2HmacSha512 { iterations } => {
-            iterations
+    let kdf = match params.kdf {
+        KdfChoice::Pbkdf2HmacSha256 { iterations } => {
+            ValidatedKdf::Sha256(limits.validate_iterations(iterations)?)
+        }
+        KdfChoice::Pbkdf2HmacSha512 { iterations } => {
+            ValidatedKdf::Sha512(limits.validate_iterations(iterations)?)
         }
     };
-    limits.validate_iterations(iterations)?;
 
     // 1. Salt.
     let mut salt = alloc::vec![0u8; params.salt_len];
@@ -302,7 +309,7 @@ pub fn encrypt(
 
     // 2. Derive a 32-byte AES-256 key.
     let mut key = Zeroizing::new([0u8; 32]);
-    derive_key(password, &salt, &params.kdf, &mut key)?;
+    derive_key(password, &salt, &kdf, &mut key)?;
 
     // 3. Encrypt.
     let (cipher_algid, ciphertext) = match params.cipher {
@@ -487,7 +494,7 @@ fn parameter_sequence<'a>(algorithm: &AlgorithmIdentifier<'a>) -> Result<Reader<
 fn parse_kdf<'a>(
     algorithm: &AlgorithmIdentifier<'a>,
     limits: &Pbes2Limits,
-) -> Result<(KdfChoice, &'a [u8]), Error> {
+) -> Result<(ValidatedKdf, &'a [u8]), Error> {
     if algorithm.oid() != algorithm_oid::PBKDF2 {
         return Err(Error::UnsupportedAlgorithm);
     }
@@ -500,7 +507,7 @@ fn parse_kdf<'a>(
     limits.validate_salt_len(salt.len())?;
     let iter_bytes = p.read_integer_bytes()?;
     let iterations = iteration_count_to_u32(iter_bytes)?;
-    limits.validate_iterations(iterations)?;
+    let iterations = limits.validate_iterations(iterations)?;
 
     // Optional keyLength: skip if present (we always derive 32 bytes for
     // AES-256). If declared, sanity-check it.
@@ -521,9 +528,9 @@ fn parse_kdf<'a>(
     let prf = AlgorithmIdentifier::read(&mut p)?;
     p.finish()?;
     let kdf = if prf.oid() == algorithm_oid::HMAC_WITH_SHA256 {
-        KdfChoice::Pbkdf2HmacSha256 { iterations }
+        ValidatedKdf::Sha256(iterations)
     } else if prf.oid() == algorithm_oid::HMAC_WITH_SHA512 {
-        KdfChoice::Pbkdf2HmacSha512 { iterations }
+        ValidatedKdf::Sha512(iterations)
     } else {
         return Err(Error::UnsupportedAlgorithm);
     };
@@ -610,15 +617,15 @@ fn integer_to_u32_or(bytes: &[u8], too_big: Error) -> Result<u32, Error> {
 fn derive_key(
     password: &[u8],
     salt: &[u8],
-    kdf: &KdfChoice,
+    kdf: &ValidatedKdf,
     out: &mut [u8; 32],
 ) -> Result<(), Error> {
     match *kdf {
-        KdfChoice::Pbkdf2HmacSha256 { iterations } => {
-            pbkdf2::<Sha256>(password, salt, iterations, out)
+        ValidatedKdf::Sha256(iterations) => {
+            pbkdf2::<Sha256>(password, Salt(salt), iterations.get(), out)
         }
-        KdfChoice::Pbkdf2HmacSha512 { iterations } => {
-            pbkdf2::<Sha512>(password, salt, iterations, out)
+        ValidatedKdf::Sha512(iterations) => {
+            pbkdf2::<Sha512>(password, Salt(salt), iterations.get(), out)
         }
     }
     .map_err(Error::Kdf)

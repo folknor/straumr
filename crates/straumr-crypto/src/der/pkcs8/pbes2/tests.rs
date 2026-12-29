@@ -118,7 +118,12 @@ fn envelope_defaults_and_boundaries() {
     assert_eq!(Pbes2Limits::DEFAULT, limits);
     assert_eq!(Pbes2Limits::default(), limits);
     // Check the inclusive ceiling without deriving a key at that cost.
-    assert_eq!(Pbes2Limits::DEFAULT.validate_iterations(10_000_000), Ok(()));
+    assert_eq!(
+        Pbes2Limits::DEFAULT
+            .validate_iterations(10_000_000)
+            .map(NonZeroU32::get),
+        Ok(10_000_000)
+    );
     assert_eq!(Pbes2Limits::DEFAULT.validate_salt_len(8), Ok(()));
     assert_eq!(Pbes2Limits::DEFAULT.validate_salt_len(1024), Ok(()));
 }

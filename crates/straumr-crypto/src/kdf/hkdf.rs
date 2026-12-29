@@ -1,9 +1,10 @@
 //! HKDF - HMAC-based Extract-and-Expand KDF (RFC 5869).
 
+use super::Salt;
 use crate::hash::{Digest, Hmac};
 use crate::zeroize::Zeroizing;
 
-/// Error returned by the fallible HKDF entry point [`try_hkdf_expand`].
+/// Error returned by the fallible HKDF entry point [`hkdf_expand`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
@@ -27,6 +28,9 @@ impl core::error::Error for Error where Self: Send + Sync + 'static {}
 pub struct Prk<D: Digest>(Zeroizing<D::Output>);
 
 impl<D: Digest> Prk<D> {
+    /// Maximum number of bytes addressable by the single-octet block counter.
+    pub const MAX_OUTPUT_LEN: usize = 255 * D::OUTPUT_LEN;
+
     /// Imports an existing pseudorandom secret that is one digest output long, such as a
     /// TLS 1.3 derived secret. The caller is responsible for the secret's provenance.
     pub fn from_output(secret: Zeroizing<D::Output>) -> Self {
@@ -47,7 +51,7 @@ impl<D: Digest> Prk<D> {
 /// HKDF-Extract: derives a pseudorandom key from input keying material `ikm`
 /// and an optional `salt`. HMAC's key padding makes an empty salt equivalent
 /// to the `HashLen` zero bytes specified by RFC 5869.
-pub fn hkdf_extract<D: Digest>(salt: &[u8], ikm: &[u8]) -> Prk<D> {
+pub fn hkdf_extract<D: Digest>(Salt(salt): Salt<'_>, ikm: &[u8]) -> Prk<D> {
     Prk(Zeroizing::new(Hmac::<D>::mac(
         crate::hash::HmacKey::new(salt),
         ikm,
@@ -57,20 +61,11 @@ pub fn hkdf_extract<D: Digest>(salt: &[u8], ikm: &[u8]) -> Prk<D> {
 /// HKDF-Expand: expands a pseudorandom key `prk` into output keying material of
 /// length `out.len()`, bound to the context `info`.
 ///
-/// # Panics
-/// Panics if `out.len() > 255 * HashLen` (the RFC 5869 maximum). Callers that
-/// derive the output length from untrusted input should use the fallible
-/// [`try_hkdf_expand`] instead.
-pub fn hkdf_expand<D: Digest>(prk: &Prk<D>, info: &[u8], out: &mut [u8]) {
-    try_hkdf_expand::<D>(prk, info, out).expect("HKDF output too long (> 255 * HashLen)");
-}
-
-/// Fallible HKDF-Expand: like [`hkdf_expand`], but returns
-/// [`Error::OutputTooLong`] instead of panicking when
-/// `out.len() > 255 * HashLen` (the RFC 5869 maximum). Behaviour is otherwise
-/// byte-for-byte identical for valid lengths.
-pub fn try_hkdf_expand<D: Digest>(prk: &Prk<D>, info: &[u8], out: &mut [u8]) -> Result<(), Error> {
-    if out.len() > 255 * D::OUTPUT_LEN {
+/// # Errors
+/// Returns [`Error::OutputTooLong`] without modifying the destination if
+/// it exceeds [`Prk::MAX_OUTPUT_LEN`].
+pub fn hkdf_expand<D: Digest>(prk: &Prk<D>, info: &[u8], out: &mut [u8]) -> Result<(), Error> {
+    if out.len() > Prk::<D>::MAX_OUTPUT_LEN {
         return Err(Error::OutputTooLong);
     }
 
@@ -108,19 +103,27 @@ mod tests {
     use straumr_test_support::from_hex;
 
     #[test]
+    fn oversized_expansion_preserves_output() {
+        let prk = hkdf_extract::<Sha256>(Salt(b"salt"), b"ikm");
+        let mut out = [0xa5; 255 * 32 + 1];
+        assert_eq!(hkdf_expand(&prk, b"", &mut out), Err(Error::OutputTooLong));
+        assert!(out.iter().all(|&b| b == 0xa5));
+    }
+
+    #[test]
     fn rfc5869_case1() {
         let ikm = from_hex::<22>("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b");
         let salt = from_hex::<13>("000102030405060708090a0b0c");
         let info = from_hex::<10>("f0f1f2f3f4f5f6f7f8f9");
 
-        let prk = hkdf_extract::<Sha256>(&salt, &ikm);
+        let prk = hkdf_extract::<Sha256>(Salt(&salt), &ikm);
         assert_eq!(
             prk.as_bytes(),
             &from_hex::<32>("077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5")
         );
 
         let mut okm = [0u8; 42];
-        hkdf_expand::<Sha256>(&prk, &info, &mut okm);
+        hkdf_expand::<Sha256>(&prk, &info, &mut okm).unwrap();
         assert_eq!(
             okm,
             from_hex::<42>(
@@ -134,7 +137,7 @@ mod tests {
     fn rfc5869_case3_empty_salt_info() {
         let ikm = from_hex::<22>("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b");
         let mut okm = [0u8; 42];
-        hkdf_expand::<Sha256>(&hkdf_extract::<Sha256>(&[], &ikm), &[], &mut okm);
+        hkdf_expand::<Sha256>(&hkdf_extract::<Sha256>(Salt(&[]), &ikm), &[], &mut okm).unwrap();
         assert_eq!(
             okm,
             from_hex::<42>(
@@ -148,24 +151,24 @@ mod tests {
     #[test]
     fn a_key_goes_out_and_comes_back() {
         let [mut direct, mut around] = [[0u8; 42]; 2];
-        let prk = hkdf_extract::<Sha256>(b"salt", b"ikm");
-        hkdf_expand::<Sha256>(&prk, b"info", &mut direct);
+        let prk = hkdf_extract::<Sha256>(Salt(b"salt"), b"ikm");
+        hkdf_expand::<Sha256>(&prk, b"info", &mut direct).unwrap();
         let output = prk.into_output();
         assert_eq!(
             Prk::<Sha256>::from_output(output.clone()).as_bytes(),
             &output[..]
         );
-        hkdf_expand::<Sha256>(&Prk::from_output(output), b"info", &mut around);
+        hkdf_expand::<Sha256>(&Prk::from_output(output), b"info", &mut around).unwrap();
         assert_eq!(direct, around);
     }
 
     #[test]
     fn short_and_zero_length_output() {
-        let prk = hkdf_extract::<Sha256>(b"salt", b"ikm");
+        let prk = hkdf_extract::<Sha256>(Salt(b"salt"), b"ikm");
         let mut one = [0u8; 1];
-        hkdf_expand::<Sha256>(&prk, b"", &mut one);
+        hkdf_expand::<Sha256>(&prk, b"", &mut one).unwrap();
         // Zero-length output is a no-op (and must not panic).
         let mut none = [0u8; 0];
-        hkdf_expand::<Sha256>(&prk, b"", &mut none);
+        hkdf_expand::<Sha256>(&prk, b"", &mut none).unwrap();
     }
 }
