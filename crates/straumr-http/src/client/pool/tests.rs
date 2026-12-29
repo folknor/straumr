@@ -21,7 +21,7 @@ fn two_ways() -> [RouteId; 2] {
 async fn granted(checkout: impl Future<Output = Result<Checkout>>) -> Result<Checkout> {
     let checkout = checkout.await?;
     if let Checkout::Dial(ticket) = &checkout {
-        ticket.slot().await;
+        ticket.slot().await?;
     }
     Ok(checkout)
 }
