@@ -59,6 +59,8 @@ fn pausable_runtime_clocks_keep_distinct_identities() {
     assert!(Driver::Tokio.try_clock().is_none());
     let runtime = || {
         tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
             .build()
             .unwrap()
     };
