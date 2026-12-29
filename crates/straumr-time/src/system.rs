@@ -22,8 +22,8 @@ use straumr_base::{
 /// so they end for every thread and executor. If the system has no thread to give, whoever
 /// polls a sleep waits for it a millisecond at a time until there is one.
 ///
-/// A waker that a sleep is polled with runs on that thread, so it must not wait for another
-/// sleep of this clock.
+/// A waker that a sleep is polled with runs on that thread, so it must return promptly.
+/// A blocking callback delays all other timers.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemClock;
 
@@ -100,6 +100,8 @@ enum Keeper {
     /// Somebody is at it. A refusal is reported meanwhile, to a logger that may want to
     /// sleep as well.
     Starting,
+    // The thread ended before its parent published the result of spawn.
+    Exited,
     Running,
     /// It was refused, and nobody tries again before that.
     Refused(Instant),
@@ -121,20 +123,23 @@ impl Timers {
     /// Whether the thread sees to it.
     fn enter(&self, sleep: &mut Option<(Instant, u64)>, at: Instant, waker: Waker) -> bool {
         let mut state = self.state.lock();
+        if state.keeper != Keeper::Running {
+            drop(state);
+            discard(waker);
+            return false;
+        }
         let key = *sleep.get_or_insert_with(|| {
             state.ids += 1;
             (at, state.ids)
         });
         let old = state.due.insert(key, waker);
         let first = state.due.first_key_value().is_some_and(|(k, _)| *k == key);
-        let running = state.keeper == Keeper::Running;
         drop(state);
-        // Also while the thread is only starting: it may have seen the others and wait already.
         if first && old.is_none() {
             self.changed.notify_one();
         }
         let_go(old);
-        running
+        true
     }
 
     fn leave(&self, key: (Instant, u64)) {
@@ -146,38 +151,67 @@ impl Timers {
     /// runs.
     fn start(&'static self, now: Instant) -> bool {
         /// Also if the start panics, in whoever is told of a refusal.
-        struct Claim(&'static Timers, Keeper);
+        struct Claim(&'static Timers);
         impl Drop for Claim {
             fn drop(&mut self) {
-                self.0.state.lock().keeper = self.1;
+                // real-time: cooldown starts after the refusal and its report.
+                let until = Instant::now() + RETRY;
+                self.0.state.lock().keeper = Keeper::Refused(until);
             }
         }
         {
             let mut state = self.state.lock();
             match state.keeper {
                 Keeper::Running => return true,
-                Keeper::Starting => return false,
+                Keeper::Starting | Keeper::Exited => return false,
                 Keeper::Refused(until) if now < until => return false,
                 Keeper::None | Keeper::Refused(_) => state.keeper = Keeper::Starting,
             }
         }
-        let mut claim = Claim(self, Keeper::Refused(now + RETRY));
-        let started = (self.spawn)(Box::new(|| self.keep())).is_ok();
-        if started {
-            claim.1 = Keeper::Running;
+        let claim = Claim(self);
+        if (self.spawn)(Box::new(|| self.keep())).is_err() {
+            return false;
         }
-        started
+        let mut state = self.state.lock();
+        if state.keeper == Keeper::Exited {
+            drop(state);
+            return false;
+        }
+        state.keeper = Keeper::Running;
+        std::mem::forget(claim);
+        true
     }
 
-    /// The thread: wakes whoever is due, then sleeps until the next one or a new one.
+    /// No successor can start until this thread relinquishes its claim.
+    fn exited(&self) {
+        let mut state = self.state.lock();
+        state.keeper = if state.keeper == Keeper::Starting {
+            Keeper::Exited
+        } else {
+            Keeper::None
+        };
+        let due = std::mem::take(&mut state.due);
+        drop(state);
+        wake_all(due.into_values());
+    }
+
+    /// The thread wakes whoever is due, then sleeps until the next one or a new one.
     fn keep(&self) {
+        struct Running<'a>(&'a Timers);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                self.0.exited();
+            }
+        }
+        let _running = Running(self);
         KEEPER.set(true);
         let mut state = self.state.lock();
         loop {
             // real-time: this keeps the system's.
             let now = Instant::now();
             let mut wakers = Vec::new();
-            while let Some(first) = state.due.first_entry()
+            while wakers.len() < 64
+                && let Some(first) = state.due.first_entry()
                 && first.key().0 <= now
             {
                 wakers.push(first.remove());
@@ -231,11 +265,16 @@ impl Future for SystemSleep {
         let now = Instant::now();
         let left = at.saturating_duration_since(now);
         if left.is_zero() {
+            if let Some(key) = key.take() {
+                timers.leave(key);
+            }
             return Poll::Ready(());
         }
-        let kept = timers.enter(key, *at, waker_of(cx));
-        if !KEEPER.get() && (kept || timers.start(now)) {
+        if !KEEPER.get() && timers.start(now) && timers.enter(key, *at, waker_of(cx)) {
             return Poll::Pending;
+        }
+        if let Some(key) = key.take() {
+            timers.leave(key);
         }
         // real-time: as above.
         thread::sleep(left.min(STEP));
@@ -337,6 +376,49 @@ mod tests {
         watched(patience(), move || {
             block_on(SystemSleep::on(timers, Instant::now() + SHORT));
         });
+    }
+
+    #[test]
+    fn fallback_and_completion_release_registrations() {
+        let timers = timers(|_| Err(io::ErrorKind::WouldBlock.into()));
+        let mut sleep = Box::pin(SystemSleep::on(timers, Instant::now() + BEYOND));
+        assert!(block_on(poll_once(&mut sleep)).is_none());
+        assert!(timers.state.lock().due.is_empty());
+        timers.state.lock().keeper = Keeper::Running;
+        assert!(block_on(poll_once(&mut sleep)).is_none());
+        assert_eq!(timers.state.lock().due.len(), 1);
+        sleep.at = Instant::now();
+        assert!(block_on(poll_once(&mut sleep)).is_some());
+        assert!(timers.state.lock().due.is_empty());
+    }
+
+    #[test]
+    fn early_exit_and_slow_refusal_get_a_full_pause() {
+        static TIMERS: Timers = Timers::new(|_| {
+            TIMERS.exited();
+            Ok(())
+        });
+        let before = Instant::now();
+        assert!(!TIMERS.start(before - RETRY));
+        assert!(matches!(TIMERS.state.lock().keeper, Keeper::Refused(at) if at >= before + RETRY));
+    }
+
+    #[test]
+    fn an_exit_releases_waiters_to_try_again() {
+        struct Count(AtomicUsize);
+        impl Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let timers = timers(threads);
+        timers.state.lock().keeper = Keeper::Running;
+        let count = Arc::new(Count(AtomicUsize::new(0)));
+        assert!(timers.enter(&mut None, Instant::now() + BEYOND, count.clone().into()));
+        timers.exited();
+        assert_eq!(count.0.load(Ordering::Relaxed), 1);
+        assert!(timers.state.lock().due.is_empty());
+        assert!(timers.start(Instant::now()));
     }
 
     /// Without a thread, and with one that comes later.

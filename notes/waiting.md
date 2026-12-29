@@ -382,29 +382,13 @@ base/src/lock.rs creates rank types, then erases R from RankedGuard. Signal::wai
 
 # Threads and processes
 
-## WAIT-035 - The keeper of timers is taken to live for ever
+## WAIT-035 - An unexpected timer thread exit needs a diagnostic
 
-*Hygiene hunt, `time`; paths relative to `crates/straumr-time/src/`.*
+The keeper now relinquishes its claim and wakes registered tasks on exit. Report the unexpected exit through diagnostics outside the lock, without a second panic during unwind.
 
-`system.rs::TIMERS` drops the thread handle. `Timers::start` sets `Running` after successful spawn and nothing clears it on thread exit. `NamedThread` catches an escaping panic and the detached result has no joiner. Ordinary waker panics are already contained by `wake_all`. If the loop itself exits unexpectedly, existing sleepers can remain parked and new polls trust a stale state. A blocking waker also delays every later timer. The keeper flag prevents waiting on itself by making nested polls sleep in 1 ms steps, which still occupies the only keeper. The test `the_thread_does_not_wait_for_itself` explicitly exercises this despite the type documentation warning against it.
+## WAIT-037 - Timer fallback and recovery have no transition events
 
-Give each keeper generation an exit guard that invalidates only its own claim, handles exit before spawn returns, and arranges for registered tasks to retry outside the lock. Report unexpected exit and recovery through diagnostics. Test an injected early exit, a later exit with sleepers and a delayed callback. A nonblocking waker contract still needs documentation unless wake execution is isolated.
-
-## WAIT-036 - The queue of timers keeps entries while no keeper can start
-
-*Hygiene hunt, `time`; paths relative to `crates/straumr-time/src/`.*
-
-`Timers::enter` registers before knowing whether a keeper exists. If spawning is refused, polling sleeps and self-wakes, yet keeps the registration. A later ready poll returns without removing its key. If a caller retains completed futures while refusal continues, their wakers stay in the static map until drop or a later keeper drains it. This is conditional growth, one entry per retained registered sleep. Repeated polling of one sleep replaces its entry. Normal cancellation removes it. An arbitrarily large due batch also moves into a second, unbounded vector under the lock before the first wake.
-
-Deregister on ready, avoid retaining a registration when the fallback owns the next wake, and drain due entries in bounded batches. Use the existing injected spawn function to test permanent refusal, retained completed futures, replacement, cancellation and recovery. Assert queue size and waker release. The family should control live timer admission at the workload owner. An arbitrary global cap that silently drops wakes would break the contract.
-
-## WAIT-037 - A slow refusal of a thread uses up the pause that follows it
-
-*Hygiene hunt, `time`; paths relative to `crates/straumr-time/src/`.*
-
-`Timers::start` computes retry from the poll's earlier `now`, before spawning and reporting. A slow refusal or logger can spend all 100 ms before `Refused` is published. The next poll can retry immediately. `NamedThread` already emits `ThreadStartFailed` with name and error kind. There is no corresponding indication of how long the fallback blocked polling threads or when normal service resumed.
-
-Measure the cooldown from completion of the failed attempt, retain the unwind guard and report fallback transitions through the existing channel without logging every poll. Inject the reading and pause alongside spawn. Test a slow refusal, reentrant logger and one recovery event. Keep this backend on system time in production.
+The cooldown now starts after the refusal report. Report time spent in fallback and one recovery event through diagnostics. ThreadStartFailed already records the refusal.
 
 ## WAIT-038 - The crew of TLS has no limit on its threads
 
