@@ -16,16 +16,13 @@ mod static_files;
 #[cfg(any(feature = "compression", all(feature = "files", any(unix, windows))))]
 use futures_lite::AsyncReadExt;
 use futures_lite::{future::block_on, io::Cursor};
-use std::{
-    io::{Read as _, Write as _},
-    net::{TcpListener, TcpStream},
-    sync::Arc,
-};
+use std::sync::Arc;
 use straumr_http_core::{ServerConn, ServerEvent};
 use straumr_server::{
     BodyLimit, OwnedRequestHead, Response,
     web::{forwarded::*, headers::*, *},
 };
+use support::Running;
 fn fails() -> Response {
     panic!("test handler panic")
 }
@@ -42,18 +39,11 @@ fn head(fields: &str) -> OwnedRequestHead {
 fn wire(app: &Arc<App>, msg: &str) -> String {
     let out = block_on(app.exchange(msg.as_bytes(), Config::default())).unwrap();
     let out = String::from_utf8(out).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let mut server = blocking::Server::new(App::default()).tcp(listener);
-    server.app = std::sync::Arc::<_>::clone(app);
-    let stop = server.shutdown_handle();
-    let task = std::thread::spawn(move || server.serve().unwrap());
-    peer.write_all(msg.as_bytes()).unwrap();
-    peer.shutdown(std::net::Shutdown::Write).unwrap();
-    let mut live = String::new();
-    peer.read_to_string(&mut live).unwrap();
-    stop.shutdown();
-    assert_eq!(task.join().unwrap(), 0);
+    let mut server = blocking::Server::new(App::default());
+    server.app = Arc::clone(app);
+    let running = Running::start(server);
+    let live = running.ask(msg);
+    running.finish();
     let undated = |s: &str| {
         let lines = s.split_inclusive("\r\n");
         lines
@@ -508,26 +498,21 @@ fn synchronous_tile_requests_reuse_the_only_worker_slot() {
 
 #[test]
 fn blocking_web_handler_panic_reports_connection_identity() {
-    use std::sync::mpsc;
+    use std::{io::Write as _, sync::mpsc};
     use straumr_server::{ListenerEvent, Phase};
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
     let mut app = App::default();
     app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
         fails()
     });
     let (tx, rx) = mpsc::sync_channel(4);
-    let server = blocking::Server::new(app).tcp(listener).with_events(tx);
-    let stop = server.shutdown_handle();
-    let task = std::thread::spawn(move || server.serve().unwrap());
-    let mut conn = TcpStream::connect(addr).unwrap();
+    let running = Running::start(blocking::Server::new(app).with_events(tx));
+    let mut conn = running.connect();
     let peer_addr = conn.local_addr().unwrap();
     conn.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
         .unwrap();
     let result = support::next(&rx);
-    stop.shutdown();
-    assert_eq!(task.join().unwrap(), 0);
+    running.finish();
     assert!(matches!(
         result,
         ListenerEvent::Panicked {
@@ -544,8 +529,6 @@ fn blocking_shutdown_counts_the_accepted_peer_waiting_for_admission() {
     use std::sync::mpsc;
     use straumr_server::ListenerEvent;
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
     let (started, ready) = mpsc::channel();
     let (release, released) = mpsc::channel();
     let released = std::sync::Mutex::new(released);
@@ -556,25 +539,22 @@ fn blocking_shutdown_counts_the_accepted_peer_waiting_for_admission() {
         Response::new(straumr_server::FinalStatus::NO_CONTENT)
     });
     let (events, received) = mpsc::sync_channel(16);
-    let mut server = blocking::Server::new(app).tcp(listener).with_events(events);
+    let mut server = blocking::Server::new(app).with_events(events);
     server.admission.max_connections = 1;
     server.admission.max_pending = 1;
     server.admission.admission_timeout = support::BEYOND;
-    let stop = server.shutdown_handle();
-    let task = std::thread::spawn(move || server.serve().unwrap());
-    let mut active = TcpStream::connect(address).unwrap();
-    active
-        .write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
-        .unwrap();
+    let running = Running::start(server);
+    let stats = running.stop.stats();
+    let _active = running.send(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     ready
         .recv_timeout(straumr_test_support::patience())
         .unwrap();
-    let _queued = TcpStream::connect(address).unwrap();
-    let _extra = TcpStream::connect(address).unwrap();
+    let _queued = running.connect();
+    let _extra = running.connect();
     let rejected = support::next(&received);
-    stop.shutdown();
+    running.stop();
     release.send(()).unwrap();
-    assert_eq!(task.join().unwrap(), 0);
+    assert_eq!(running.ended(), 0);
     let ListenerEvent::Rejected {
         id: extra,
         total: 1,
@@ -583,7 +563,7 @@ fn blocking_shutdown_counts_the_accepted_peer_waiting_for_admission() {
     else {
         panic!("{rejected:?}")
     };
-    assert_eq!(stop.stats().rejected(), 2);
+    assert_eq!(stats.rejected(), 2);
     assert!(matches!(
         received.try_recv().unwrap(),
         ListenerEvent::Rejected { id: queued, total: 2, .. } if queued < extra

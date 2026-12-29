@@ -6,6 +6,7 @@
     feature = "form",
     feature = "multipart"
 ))]
+mod support;
 use futures_lite::future::{block_on, yield_now};
 use serde::{
     Deserialize, Deserializer,
@@ -733,8 +734,6 @@ fn synchronous_arguments_are_made_where_the_handler_runs() {
     impl FromRequestParts<()> for Thread {
         type Rejection = FinalStatus;
         async fn from_request_parts(_: &mut Parts<'_>, (): &()) -> Result<Self, FinalStatus> {
-            // real-time: it blocks its thread, which is what a synchronous handler's may.
-            std::thread::sleep(Duration::from_millis(1));
             Ok(Self(std::thread::current().id()))
         }
     }
@@ -782,11 +781,7 @@ fn synchronous_arguments_are_made_where_the_handler_runs() {
 /// argument has asked for.
 #[test]
 fn typed_handlers_on_both_servers() {
-    use std::{
-        io::{Read as _, Write as _},
-        net::{TcpListener, TcpStream},
-        thread::spawn,
-    };
+    use std::io::{Read as _, Write as _};
     use straumr_test_support::read_head;
     /// It has no way of its own for synchronous handlers.
     struct Awaits(u8);
@@ -821,7 +816,7 @@ fn typed_handlers_on_both_servers() {
         app
     };
     let ask = |address: SocketAddr, path: &str| {
-        let mut peer = TcpStream::connect(address).unwrap();
+        let mut peer = support::connect(address);
         // Whoever reads the body says so, and has to wait for it then.
         let waits = path != "/unread";
         let expect = if waits {
@@ -848,40 +843,24 @@ fn typed_handlers_on_both_servers() {
     };
     let paths = ["/async", "/sync", "/awaits", "/unread"];
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = straumr_server::web::blocking::Server::new(app()).tcp(listener);
-    let stop = server.shutdown_handle();
-    let task = spawn(move || server.serve().unwrap());
+    let running = support::Running::start(straumr_server::web::blocking::Server::new(app()));
     for path in paths {
-        ask(address, path);
+        ask(running.addr, path);
     }
-    stop.shutdown();
-    task.join().unwrap();
+    running.finish();
 
     #[cfg(feature = "tokio")]
     {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-            let server = tokio::spawn(async move {
-                let server = straumr_server::web::runtime::Server::new(app());
-                server.tcp(listener, async { drop(stopped.await) }).await
-            });
-            let asked = tokio::task::spawn_blocking(move || {
-                for path in paths {
-                    ask(address, path);
-                }
-            });
-            asked.await.unwrap();
-            drop(stop);
-            server.await.unwrap().unwrap();
+        let (listener, addr) = support::loopback();
+        let running = support::Running::on_runtime(addr, move |stopped| async move {
+            straumr_server::web::runtime::Server::new(app())
+                .tcp(support::on_tokio(listener), stopped)
+                .await
         });
+        for path in paths {
+            ask(running.addr, path);
+        }
+        running.finish();
     }
 }
 

@@ -4,7 +4,7 @@
 use std::{
     fmt::Debug,
     io::{ErrorKind, Read, Write},
-    net::{Shutdown, SocketAddr, TcpListener},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::mpsc::Receiver,
     thread::{self, JoinHandle},
     time::Duration,
@@ -81,7 +81,7 @@ impl<S: Stop> Running<S> {
     }
 
     pub fn connect(&self) -> Peer {
-        Peer::connect(self.addr, patience())
+        connect(self.addr)
     }
 
     /// A client that has sent this.
@@ -150,6 +150,23 @@ impl Running<tokio::sync::watch::Sender<bool>> {
             0
         })
     }
+}
+
+/// Bound the connect itself as well as later reads and writes.
+pub fn connect(addr: SocketAddr) -> Peer {
+    Peer::new(
+        TcpStream::connect_timeout(&addr, patience()).unwrap(),
+        patience(),
+    )
+}
+
+/// A client and the stream for a driver that takes one connection.
+pub fn connection() -> (Peer, TcpStream) {
+    let (listener, addr) = loopback();
+    let peer = connect(addr);
+    let deadline = std::time::Instant::now() + patience();
+    let stream = straumr_test_support::accept_until(&listener, deadline).unwrap();
+    (peer, stream)
 }
 
 pub fn loopback() -> (TcpListener, SocketAddr) {

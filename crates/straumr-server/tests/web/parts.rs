@@ -92,8 +92,21 @@ fn a_part_is_read_whole_or_piece_by_piece_or_not_at_all() {
 #[cfg(feature = "multipart")]
 #[test]
 fn a_form_can_be_read_in_both_ways_by_turns() {
-    use std::{sync::mpsc, time::Duration};
+    use std::{
+        cell::Cell,
+        io::{Read as _, Write as _},
+        sync::mpsc,
+    };
+    use straumr_test_support::{AskedClock, patience};
+
+    // Only a clock query inside next_blocking on the handler thread counts.
+    // Each piece ends exactly at the end of the headers, so the upload pump
+    // has no bytes left when it consults the clock for the next read.
+    thread_local! {
+        static READING: Cell<bool> = const { Cell::new(false) };
+    }
     let (asked, asks) = mpsc::channel();
+    let blocking = asked.clone();
     let mut app = App::default();
     app.blocking_route(
         straumr_server::Method::POST,
@@ -103,11 +116,16 @@ fn a_form_can_be_read_in_both_ways_by_turns() {
             let mut form = req.multipart(multipart::Limits::default())?;
             let mut names = String::new();
             for turn in 0.. {
-                asked.send(()).unwrap();
                 let part = if turn % 2 == 0 {
-                    form.next_blocking()?
+                    READING.set(true);
+                    let part = form.next_blocking()?;
+                    assert!(!READING.get());
+                    part
                 } else {
-                    block_on(form.next())?
+                    let mut next = std::pin::pin!(form.next());
+                    assert!(block_on(futures_lite::future::poll_once(next.as_mut())).is_none());
+                    asked.send(()).unwrap();
+                    block_on(next)?
                 };
                 let Some(part) = part else { break };
                 names.push_str(&part.name);
@@ -118,14 +136,22 @@ fn a_form_can_be_read_in_both_ways_by_turns() {
             ))
         },
     );
-    let part =
-        |name: &str| format!("--abc\r\nContent-Disposition: form-data; name={name}\r\n\r\nx\r\n");
-    let pieces = [part("a"), part("b"), part("c"), part("d"), "--abc--".into()];
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let server = blocking::Server::new(app).tcp(listener);
-    let stop = server.shutdown_handle();
-    let task = std::thread::spawn(move || server.serve().unwrap());
+    let part = |name: &str| format!("--abc\r\nContent-Disposition: form-data; name={name}\r\n\r\n");
+    let pieces = [
+        part("a"),
+        format!("x\r\n{}", part("b")),
+        format!("x\r\n{}", part("c")),
+        format!("x\r\n{}", part("d")),
+        "x\r\n--abc--".into(),
+    ];
+    let mut server = blocking::Server::new(app);
+    server.config.transport.clocks.monotonic = Some(AskedClock::new(move || {
+        if READING.replace(false) {
+            blocking.send(()).unwrap();
+        }
+    }));
+    let running = Running::start(server);
+    let mut peer = running.connect();
     let length: usize = pieces.iter().map(String::len).sum();
     write!(
         peer,
@@ -134,9 +160,7 @@ fn a_form_can_be_read_in_both_ways_by_turns() {
     )
     .unwrap();
     for piece in pieces {
-        asks.recv_timeout(straumr_test_support::patience()).unwrap();
-        // real-time: nothing tells that the read waits by now. The answer is the same.
-        std::thread::sleep(Duration::from_millis(30));
+        asks.recv_timeout(patience()).unwrap();
         peer.write_all(piece.as_bytes()).unwrap();
     }
     let mut out = String::new();
@@ -145,8 +169,7 @@ fn a_form_can_be_read_in_both_ways_by_turns() {
         out.starts_with("HTTP/1.1 200 ") && out.ends_with("\r\n\r\nabcd"),
         "{out}"
     );
-    stop.shutdown();
-    assert_eq!(task.join().unwrap(), 0);
+    running.finish();
 }
 /// The head and the captures are still there beside the form.
 #[cfg(feature = "multipart")]

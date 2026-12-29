@@ -129,26 +129,44 @@ fn disk_variants_and_traversal() {
     std::fs::write(root.join("a"), b"original").unwrap();
     std::fs::write(root.join("a.br"), b"brotli").unwrap();
     #[cfg(unix)]
-    std::os::unix::fs::symlink("..", root.join("link")).unwrap();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink("../Cargo.toml", root.join("a.gz")).unwrap();
+    let links = {
+        std::os::unix::fs::symlink("..", root.join("link")).unwrap();
+        std::os::unix::fs::symlink("../Cargo.toml", root.join("a.gz")).unwrap();
+        [true, true]
+    };
     #[cfg(windows)]
-    for link in [
+    let links = [
         std::os::windows::fs::symlink_dir(scratch.path(), root.join("link")),
         std::os::windows::fs::symlink_file(scratch.path().join("Cargo.toml"), root.join("a.gz")),
-    ] {
-        if let Err(error) = link {
-            // Windows requires Developer Mode or SeCreateSymbolicLinkPrivilege.
-            assert_eq!(error.raw_os_error(), Some(1314), "{error}");
+    ]
+    .map(|result| match result {
+        Ok(()) => true,
+        // The Windows workflow requires both links. Local accounts may lack
+        // Developer Mode and SeCreateSymbolicLinkPrivilege.
+        Err(error)
+            if error.raw_os_error() == Some(1314)
+                && std::env::var_os("GITHUB_ACTIONS").is_none() =>
+        {
+            false
         }
-    }
+        Err(error) => panic!("creating traversal fixture: {error}"),
+    });
+    let linked_paths = links
+        .into_iter()
+        .zip(["link/Cargo.toml", "a.gz"])
+        .filter_map(|(made, path)| {
+            if !made {
+                straumr_test_support::skipped(format!("no privilege to create symlink for {path}"));
+                return None;
+            }
+            assert_eq!(std::fs::read(root.join(path)).unwrap(), b"private");
+            Some(path)
+        });
     let dir = Directory::open(&root).unwrap();
     for path in [
         "..",
         "../Cargo.toml",
-        "a.gz",
         "%2e%2e/Cargo.toml",
-        "link/Cargo.toml",
         "%00",
         "%2f",
         "a%5cb",
@@ -156,7 +174,10 @@ fn disk_variants_and_traversal() {
         "/a",
         "a/",
         "%ff",
-    ] {
+    ]
+    .into_iter()
+    .chain(linked_paths)
+    {
         assert_eq!(
             dir.serve(&head("").view(), RawPath::new(path), "text/plain", NOW)
                 .response()
@@ -313,7 +334,36 @@ fn short_names_and_what_is_no_file_are_not_found() {
 #[test]
 fn web_contract_file_names_at_the_filesystem_limit() {
     let root = straumr_test_support::Scratch::new("file-name");
-    let name = "x".repeat(255);
+    // Probe a single component relative to the directory, as Directory does.
+    // A full path could run into a different limit first.
+    use rustix::fs::{Mode, OFlags, openat};
+    use rustix::io::Errno;
+    let parent = std::fs::File::open(root.path()).unwrap();
+    let fits = |length| {
+        let name = "x".repeat(length);
+        match openat(&parent, name.as_str(), OFlags::RDONLY, Mode::empty()) {
+            Err(Errno::NOENT) => true,
+            Err(Errno::NAMETOOLONG) => false,
+            other => panic!("unexpected lookup for {length} bytes: {other:?}"),
+        }
+    };
+    let (mut low, mut high) = (0, 1);
+    while fits(high) {
+        low = high;
+        high *= 2;
+    }
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        if fits(mid) {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    let name = "x".repeat(low);
+    let sibling = format!("{name}.gz");
+    let too_long = openat(&parent, sibling.as_str(), OFlags::RDONLY, Mode::empty()).unwrap_err();
+    assert_eq!(too_long, Errno::NAMETOOLONG);
     let path = root.path().join(&name);
     std::fs::write(&path, b"file").unwrap();
     let error = files::Directory::open(&path).err().unwrap();

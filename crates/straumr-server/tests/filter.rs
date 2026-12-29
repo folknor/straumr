@@ -1,10 +1,10 @@
 //! Filters around reply bodies, apart from what they look like on the wire,
 //! which `conformance.rs` compares between the drivers.
 #![cfg(feature = "web")]
+mod support;
 use futures_lite::{AsyncReadExt as _, future::block_on, io::Cursor};
 use std::{
     io::{self, ErrorKind, Read, Write},
-    net::TcpListener,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -585,14 +585,21 @@ fn a_writer_on_a_worker_hears_that_it_has_said_too_much() {
 /// source gives never gets as far as the reader.
 #[test]
 fn a_silent_filter_does_not_keep_a_worker() {
-    /// Says so when it is read.
-    struct Endless(mpsc::Sender<()>);
+    // Hold the worker for the busy check once the silent filter has
+    // consumed a byte. For the unfiltered source hold the first read,
+    // since its second byte would immediately end the worker.
+    struct Endless {
+        first: bool,
+        gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    }
     impl Read for Endless {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let _started = self.0.send(());
-            // It goes on for as long as anybody reads.
-            // real-time: at a pace that others can live with.
-            thread::sleep(Duration::from_millis(1));
+            if self.first {
+                self.first = false;
+            } else if let Some((started, resume)) = self.gate.take() {
+                started.send(()).map_err(io::Error::other)?;
+                resume.recv_timeout(patience()).map_err(io::Error::other)?;
+            }
             buf[0] = b'x';
             Ok(1)
         }
@@ -601,11 +608,16 @@ fn a_silent_filter_does_not_keep_a_worker() {
     // the worker is free all the same.
     for kind in 0..3 {
         let (tx, started) = mpsc::channel();
+        let (resume, released) = mpsc::channel();
+        let first = Mutex::new(Some((tx, released)));
         let mut app = App::default();
         app.max_workers(1);
         app.route(Method::GET, "/", BodyLimit(0), move |_| {
             let (silent, _) = filter(nothing, done, unknown);
-            let mut endless = Endless(tx.clone());
+            let mut endless = Endless {
+                first: kind != 2,
+                gate: first.lock().unwrap().take(),
+            };
             let reply = match kind {
                 0 => Reply::writer(ok(), None, move |out| {
                     loop {
@@ -625,6 +637,7 @@ fn a_silent_filter_does_not_keep_a_worker() {
         started.recv_timeout(patience()).unwrap();
         let busy = call().err().unwrap();
         assert!(busy.get_ref().unwrap().is::<NoWorker>());
+        resume.send(()).unwrap();
         if kind == 2 {
             assert!(mismatched(
                 &block_on(reader.read_to_end(&mut Vec::new())).unwrap_err()
@@ -703,38 +716,31 @@ fn a_head_does_not_wait_for_what_a_filter_takes_away() {
 }
 
 /// A connection to the server, or to a driver that needs a worker.
-fn serve(app: App, server: bool, config: Config) -> (Peer, impl FnOnce()) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let peer = Peer::connect(listener.local_addr().unwrap(), patience());
-    let mut stop = None;
-    let task = if server {
-        let mut server = Server::new(app).tcp(listener);
+fn serve(app: App, server: bool, config: Config) -> (Peer, Box<dyn FnOnce()>) {
+    if server {
+        let mut server = Server::new(app);
         server.config = config;
-        stop = Some(server.shutdown_handle());
-        thread::spawn(move || server.serve().map(drop))
-    } else {
-        thread::spawn(move || {
-            let (stream, _) = listener.accept()?;
-            let socket = straumr_server::blocking::Socket::new(stream)?;
-            let info = ContextInfo::default();
-            // What ends a connection is for the peer to see here.
-            drop(web::serve_connection(
-                socket,
-                &app,
-                config,
-                info,
-                Default::default(),
-            ));
-            Ok(())
-        })
-    };
+        let running = support::Running::start(server);
+        let peer = running.connect();
+        return (peer, Box::new(move || running.finish()));
+    }
+    let (peer, stream) = support::connection();
+    let task = thread::spawn(move || {
+        let socket = straumr_server::blocking::Socket::new(stream).unwrap();
+        // What ends a connection is for the peer to see here.
+        drop(web::serve_connection(
+            socket,
+            &app,
+            config,
+            ContextInfo::default(),
+            Default::default(),
+        ));
+    });
     let finish = move || {
-        if let Some(stop) = stop {
-            stop.shutdown();
-        }
-        task.join().unwrap().unwrap();
+        eventually("the end of the connection driver", || task.is_finished());
+        task.join().unwrap();
     };
-    (peer, finish)
+    (peer, Box::new(finish))
 }
 
 /// The next read may wait for somebody who has to see these bytes first.

@@ -337,7 +337,10 @@ mod disk {
 
     #[test]
     fn local_tags_are_opaque_and_repeatable() {
-        let meta = std::fs::metadata(std::env::current_exe().unwrap()).unwrap();
+        let root = straumr_test_support::Scratch::new("local-tag");
+        let path = root.path().join("index.html");
+        std::fs::write(&path, b"page").unwrap();
+        let meta = std::fs::metadata(path).unwrap();
         let tag = local_tag(&meta, "identity");
         assert_eq!(tag, local_tag(&meta, "identity"));
         assert!(tag.starts_with("W/\"identity-local-"));

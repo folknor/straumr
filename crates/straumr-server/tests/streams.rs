@@ -5,7 +5,6 @@ mod support;
 use futures_lite::stream::{self, Stream, StreamExt as _};
 use std::{
     io::{self, ErrorKind, Read, Write},
-    net::TcpListener,
     pin::Pin,
     sync::mpsc,
     task::{Context, Poll},
@@ -77,10 +76,7 @@ fn get_seen(
         let reply = reply();
         async { reply }
     });
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut peer = Peer::connect(listener.local_addr().unwrap(), patience());
-    peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
-        .unwrap();
+    let request = b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
     let (info, events) = (ContextInfo::default(), EventSink::default());
     let mut out = Vec::new();
     let mut read = |peer: &mut Peer| {
@@ -98,21 +94,18 @@ fn get_seen(
     };
     let ended = if driver == Driver::Threads {
         let (tx, events) = mpsc::sync_channel(8);
-        let mut server = web::blocking::Server::new(app)
-            .tcp(listener)
-            .with_events(tx);
+        let mut server = web::blocking::Server::new(app).with_events(tx);
         server.config = config;
-        let stop = server.shutdown_handle();
-        let serving = std::thread::spawn(move || server.serve());
-        read(&mut peer);
-        stop.shutdown();
-        serving.join().unwrap().unwrap();
+        let running = support::Running::start(server);
+        read(&mut running.send(request));
+        running.finish();
         events.iter().find_map(|event| match event {
             ListenerEvent::Failure { cause, error, .. } => Some((cause, error.kind())),
             _ => None,
         })
     } else {
-        let stream = listener.accept().unwrap().0;
+        let (mut peer, stream) = support::connection();
+        peer.write_all(request).unwrap();
         let serving = std::thread::spawn(move || {
             #[cfg(feature = "tokio")]
             if driver == Driver::Tokio {
@@ -134,6 +127,9 @@ fn get_seen(
             served.err().map(|ended| (ended.cause, ended.error.kind()))
         });
         read(&mut peer);
+        straumr_test_support::eventually("the end of the connection driver", || {
+            serving.is_finished()
+        });
         serving.join().unwrap()
     };
     let (body, whole) = body(&out);
@@ -399,18 +395,11 @@ fn a_heartbeat_notices_that_the_client_is_gone() {
         let source = Quiet(tx.clone());
         async { Reply::sse(source) }
     });
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
     let (events_tx, events) = mpsc::sync_channel(8);
-    let mut server = web::blocking::Server::new(app)
-        .tcp(listener)
-        .with_events(events_tx);
+    let mut server = web::blocking::Server::new(app).with_events(events_tx);
     server.config = config(Duration::MAX, SHORT);
-    let stop = server.shutdown_handle();
-    let serving = std::thread::spawn(move || server.serve());
-    let mut peer = Peer::connect(addr, patience());
-    peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
-        .unwrap();
+    let running = support::Running::start(server);
+    let mut peer = running.send(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     let mut out = Vec::new();
     while !String::from_utf8_lossy(&out).contains(beat()) {
         let mut byte = [0];
@@ -432,8 +421,7 @@ fn a_heartbeat_notices_that_the_client_is_gone() {
         ),
         "{failed:?}"
     );
-    stop.shutdown();
-    serving.join().unwrap().unwrap();
+    running.finish();
 }
 
 #[test]
