@@ -826,7 +826,8 @@ fn web_contract_forwarded_element_grammar() {
 
 #[test]
 fn web_contract_conditional_fields_are_one_list() {
-    use conditional::{EntityTag, Plan, plan};
+    use conditional::{Plan, plan};
+    use straumr_http_core::EntityTag;
     let evaluate = |fields: &str| {
         plan(
             &head(fields).view(),

@@ -39,24 +39,6 @@ Core `status.rs::Status::is_redirect` lists 301, 302, 303, 307 and 308. `Redirec
 
 The rewrite bit then drives several consequences in `next` including cross-origin body checks, selection of a body, removal of representation fields, method and Expect. Make the result a transition carrying either the preserved request content or a GET with no content. Preserve today's refusal ordering, including malformed Location before the hop budget and cross-origin body before unreplayability. The repeated `well_formed` at admission checks the same parser and determines a different refusal context. It is a useful recheck.
 
-## MSG-004 - The grammar of an entity tag is written on either side
-
-*Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**Strong tag syntax has two implementations.** `resume::tag` and `straumr-server/src/web/conditional.rs::EntityTag::parse` express the same opaque byte set by exclusion and inclusion respectively. The server also recognizes weak tags. The client API takes a string even though the parser and response comparison use bytes, so a valid non-UTF-8 opaque value cannot round-trip through that API. Put the borrowed parser in HTTP core and require a strong tag when building a download. Test every byte inside quotes, weak prefixes and a tag containing a non-UTF-8 byte.
-
-*Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-A strong validator belongs in a byte-backed type. `tag` and `single` operate on bytes but the public functions require &str and Download stores String. A quoted tag containing a lone byte 0x80 passes the byte predicate and cannot be supplied through that API. The non-ASCII test uses UTF-8 é, which does not exercise this difference. Accept a checked HeaderValue and compare exactly. Construct sized and unsized pins in one operation instead of modifying an Option through unwrap. Preserve the exact end-of-body check in BodyBudget independently of response head validation.
-
-*Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Entity tag syntax lives on either side of HTTP core.** `conditional.rs::EntityTag::parse` and `straumr-http/src/resume.rs::tag` independently check the quotes and opaque octets. They agree for strong tags. The resume client needs only strong ones, and the server also uses weak ones. Put the borrowed byte parser and strength in core, with a strong-only accessor. Check all 256 possible interior bytes, weak prefixes and empty tags on both paths. Keep the special list walk in `conditional::tags` since backslashes there are literal.
-
-*Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-`conditional::EntityTag::parse` and `straumr-http/src/resume.rs::tag` independently spell the opaque-byte grammar. The strong subset agrees, including high bytes and literal backslash. Put the byte parser and strong refinement in HTTP core. Keep resume's exact pin check and conditional list parsing local. `conditional::plan` passes a field name and an independent strong bool to `tags`, while If-Range calls `matches` with true directly. Bind If-Match, If-None-Match and If-Range to their own comparison and cardinality rules. The existing choices are correct for the policies in this code. A generic quoted-string list walker would change opaque-tag semantics.
-
 ## MSG-005 - Which codings exist, and in what order, is listed by hand
 
 *Design hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*

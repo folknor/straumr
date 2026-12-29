@@ -3,43 +3,7 @@
 use super::headers::unique;
 use crate::{Method, RequestHead};
 use std::time::SystemTime;
-use straumr_http_core::{Hidden, HttpDate};
-
-/// An HTTP entity tag, borrowing its opaque bytes without the quotes.
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub struct EntityTag<'a> {
-    weak: bool,
-    opaque: &'a [u8],
-}
-
-/// With the length of the tag alone, as every field value.
-impl std::fmt::Debug for EntityTag<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EntityTag")
-            .field("weak", &self.weak)
-            .field("opaque", &Hidden(self.opaque))
-            .finish()
-    }
-}
-
-impl<'a> EntityTag<'a> {
-    /// Parse an entity tag field value without surrounding whitespace.
-    pub fn parse(value: &'a [u8]) -> Option<Self> {
-        let (weak, value) = match value.strip_prefix(b"W/") {
-            Some(value) => (true, value),
-            None => (false, value),
-        };
-        let opaque = value.strip_prefix(b"\"")?.strip_suffix(b"\"")?;
-        opaque
-            .iter()
-            .all(|b| matches!(b, 0x21 | 0x23..=0x7e | 0x80..=0xff))
-            .then_some(Self { weak, opaque })
-    }
-
-    fn matches(self, other: Self, strong: bool) -> bool {
-        (!strong || !(self.weak || other.weak)) && self.opaque == other.opaque
-    }
-}
+use straumr_http_core::{EntityTag, HttpDate};
 
 /// A satisfiable byte range in the selected representation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -83,7 +47,7 @@ pub fn plan(
             .and_then(|value| HttpDate::parse_unix_seconds(value, now))
     };
     let precondition_failed = if h.header("if-match").is_some() {
-        tags(h, "if-match", tag, true) != Some(true)
+        tags(h, Condition::Match, tag) != Some(true)
     } else {
         modified
             .zip(date("if-unmodified-since"))
@@ -95,7 +59,7 @@ pub fn plan(
 
     let retrieval = matches!(h.method(), Method::GET | Method::HEAD);
     if h.header("if-none-match").is_some() {
-        match tags(h, "if-none-match", tag, false) {
+        match tags(h, Condition::NoneMatch, tag) {
             Some(true) if retrieval => return Plan::NotModified,
             Some(true) | None if !retrieval => return Plan::PreconditionFailed,
             _ => {}
@@ -117,7 +81,7 @@ pub fn plan(
         // tag authorizes combining bytes from separate responses.
         let matches = tag
             .zip(EntityTag::parse(value))
-            .is_some_and(|(tag, candidate)| tag.matches(candidate, true));
+            .is_some_and(|(tag, candidate)| tag.strong_eq(candidate));
         if !matches || if_range.next().is_some() {
             return Plan::Full;
         }
@@ -180,12 +144,16 @@ fn range(value: &str, len: u64) -> Option<Result<ByteRange, ()>> {
     })
 }
 
-fn tags(
-    h: &RequestHead<'_>,
-    field: &str,
-    tag: Option<EntityTag<'_>>,
-    strong: bool,
-) -> Option<bool> {
+enum Condition {
+    Match,
+    NoneMatch,
+}
+
+fn tags(h: &RequestHead<'_>, condition: Condition, tag: Option<EntityTag<'_>>) -> Option<bool> {
+    let field = match condition {
+        Condition::Match => "if-match",
+        Condition::NoneMatch => "if-none-match",
+    };
     // RFC 9110 sections 13.1.1 and 13.1.2. All lines form one field.
     // A wildcard must stand alone, and a matching tag does not make a
     // malformed list into a list of entity tags.
@@ -213,7 +181,10 @@ fn tags(
                 continue;
             }
             let candidate = EntityTag::parse(value)?;
-            matched |= tag.is_some_and(|tag| tag.matches(candidate, strong));
+            matched |= tag.is_some_and(|tag| match condition {
+                Condition::Match => tag.strong_eq(candidate),
+                Condition::NoneMatch => tag.weak_eq(candidate),
+            });
         }
     }
     Some(matched)

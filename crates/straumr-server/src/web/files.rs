@@ -4,12 +4,13 @@
 use super::{
     Reply,
     coding::{ranked, unavailable},
-    conditional::{self, ByteRange, EntityTag, Plan},
+    conditional::{self, ByteRange, Plan},
 };
 use crate::{Method, MethodSet, RequestHead, Response};
 use std::io::{self, Read, Seek};
 use std::time::{SystemTime, UNIX_EPOCH};
 use straumr_http_core::ContentCoding;
+use straumr_http_core::EntityTag;
 
 // Check the method before choosing a coding. The resource supports the
 // same methods even when none of its representations is acceptable.

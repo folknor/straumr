@@ -7,14 +7,6 @@
 use super::*;
 use crate::error::Unbuilt;
 
-fn tag(value: &[u8]) -> bool {
-    value.len() >= 2
-        && value[0] == b'"'
-        && value[value.len() - 1] == b'"'
-        && value[1..value.len() - 1]
-            .iter()
-            .all(|b| *b > 32 && *b != 127 && *b != b'"')
-}
 fn failed(reason: ResumeError) -> Error {
     Error::with_source(ErrorKind::Resume, reason)
 }
@@ -46,36 +38,45 @@ fn is_identity(headers: &HeaderMap, name: HeaderName) -> bool {
 pub(crate) struct Download {
     url: Url,
     offset: u64,
-    etag: String,
+    etag: HeaderValue,
     total: Option<u64>,
 }
 /// Also pin the complete length learned from the original response.
-pub fn download_sized(url: &str, offset: u64, etag: &str, total: u64) -> Result<Request> {
+pub fn download_sized(
+    url: &str,
+    offset: u64,
+    etag: impl HeaderInput,
+    total: u64,
+) -> Result<Request> {
     if offset >= total {
         return Err(Unbuilt::Invalid(InvalidRequest::ResumeOffset).into());
     }
-    let mut req = download(url, offset, etag)?;
-    req.resume.as_mut().unwrap().total = Some(total);
-    Ok(req)
+    pinned(url, offset, etag, Some(total))
 }
 /// Reject a 200 restart before returning any bytes to an appending caller.
-pub fn download(url: &str, offset: u64, etag: &str) -> Result<Request> {
-    if !tag(etag.as_bytes()) {
-        return Err(Unbuilt::Invalid(InvalidRequest::EntityTag).into());
-    }
+/// Supply the strong ETag as received, including quotes and any non-text bytes.
+pub fn download(url: &str, offset: u64, etag: impl HeaderInput) -> Result<Request> {
+    pinned(url, offset, etag, None)
+}
+fn pinned(url: &str, offset: u64, etag: impl HeaderInput, total: Option<u64>) -> Result<Request> {
+    let etag = etag
+        .header_value()
+        .ok()
+        .filter(|v| straumr_http_core::EntityTag::strong(v.as_bytes()).is_some())
+        .ok_or(Unbuilt::Invalid(InvalidRequest::EntityTag))?;
     let mut r = Request::get(url)?
         .range(offset, None)?
         .header(
             "accept-encoding",
             straumr_http_core::ContentCoding::Identity.token(),
         )?
-        .header("if-range", etag)?;
+        .header("if-range", &etag)?;
     r.url.set_fragment(None);
     r.resume = Some(Download {
         url: r.url.clone(),
         offset,
-        etag: etag.to_owned(),
-        total: None,
+        etag,
+        total,
     });
     r.redirects = Some(Redirect::Manual);
     Ok(r)
@@ -210,6 +211,22 @@ mod tests {
         h.insert(RANGE, HeaderValue::from_bytes(&[255]).unwrap());
         assert!(acknowledged(&h, 3).is_err());
     }
+    #[test]
+    fn resume_preserves_non_text_tags() {
+        let raw = b"\"\x80\"";
+        let req = download("https://a/", 1, raw).unwrap();
+        let pin = req.resume.as_ref().unwrap();
+        pin.validate(&req).unwrap();
+        let mut fields = HeaderMap::new();
+        fields.insert(ETAG, HeaderValue::from_bytes(raw).unwrap());
+        fields.insert(CONTENT_RANGE, HeaderValue::from_static("bytes 1-2/3"));
+        assert_eq!(
+            pin.length(straumr_http_core::status::PARTIAL_CONTENT, &fields),
+            Ok(2)
+        );
+        assert!(download("https://a/", 1, b"W/\"\x80\"").is_err());
+    }
+
     proptest::proptest! {
         #[test]
         fn intervals_require_exact_coverage(a in 0u64..u64::MAX, b in proptest::num::u64::ANY,

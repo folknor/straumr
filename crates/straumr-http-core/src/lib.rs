@@ -48,7 +48,9 @@ mod body;
 mod buffer;
 mod chunked;
 mod coding;
+mod entity_tag;
 pub use coding::ContentCoding;
+pub use entity_tag::EntityTag;
 #[cfg(feature = "client")]
 mod client;
 mod date;
