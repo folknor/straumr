@@ -81,6 +81,7 @@ struct Setup {
     config: Config,
     admission: Admission,
     expect_expiry: bool,
+    send_buffer: Option<usize>,
 }
 
 impl Setup {
@@ -107,13 +108,22 @@ fn start_with((kind, tls): At, app: App, set: impl Fn(&mut Setup)) -> Served {
         config,
         admission: Admission::default(),
         expect_expiry: false,
+        send_buffer: None,
     };
     set(&mut setup);
     let Setup {
         config,
         admission,
         expect_expiry,
+        send_buffer,
     } = setup;
+    if let Some(size) = send_buffer {
+        // Accepted sockets inherit this on both drivers.
+        #[expect(clippy::disallowed_methods, reason = "there is no peer yet")]
+        socket2::SockRef::from(&listener)
+            .set_send_buffer_size(size)
+            .unwrap();
+    }
     let stats;
     let running = match kind {
         Kind::Threads => {

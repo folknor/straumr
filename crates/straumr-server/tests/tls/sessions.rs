@@ -77,13 +77,20 @@ fn a_parked_session_over_tls_leaves_its_output_to_the_server() {
             })
         })
     });
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
+    // Bound the inherited send buffer as well as the client's receive
+    // window so the records cannot all leave the session at once.
+    let (listener, addr) = support::loopback();
+    #[expect(clippy::disallowed_methods, reason = "there is no peer yet")]
+    socket2::SockRef::from(&listener)
+        .set_send_buffer_size(1 << 16)
+        .unwrap();
     let server = web::blocking::Server::new(app).tls(listener, Acceptor::new(id.clone()).unwrap());
     let stop = server.shutdown_handle();
     let join = thread::spawn(move || server.serve());
     for version in [TLSv1_2, TLSv1_3] {
-        let mut peer = connect(addr, support::trusting(only(version), &id)).unwrap();
+        let socket = Peer::connect_with_buffer(addr, 1 << 16, patience());
+        let config = support::trusting(only(version), &id).build().unwrap();
+        let mut peer = TlsStream::new(socket, Connection::client(&config).unwrap()).unwrap();
         peer.write_all(
             b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n",
         )

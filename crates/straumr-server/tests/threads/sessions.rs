@@ -207,8 +207,20 @@ fn parked_sessions_echo_hear_news_and_drain() {
     assert_eq!(server.ended(), 0);
 }
 
-/// Sixteen megabytes, more than the buffers of any socket between the two.
+/// Fits in the default session queue and exceeds the buffers set at both ends.
 const FLOOD: usize = 16 << 20;
+
+/// Bound the send buffer inherited by accepted sockets as well as the
+/// receive window of each client. A small window alone still lets the
+/// server hand the entire reply to its own system.
+fn small_buffers(server: Server) -> Running {
+    let (listener, addr) = support::loopback();
+    #[expect(clippy::disallowed_methods, reason = "there is no peer yet")]
+    socket2::SockRef::from(&listener)
+        .set_send_buffer_size(1 << 16)
+        .unwrap();
+    Running::serving(addr, server.tcp(listener))
+}
 
 /// A server of parked sessions, and connections that have switched to one.
 fn demo<S: straumr_server::web::blocking::Session>(
@@ -222,7 +234,6 @@ fn demo<S: straumr_server::web::blocking::Session>(
     let mut server = Server::new(app);
     configure(&mut server);
     let connect = |server: &Running| {
-        // A small window that stays so, or there may be room for it all.
         let mut peer = Client::connect_with_buffer(server.addr, 1 << 16, patience());
         peer.write_all(
             b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n",
@@ -231,7 +242,7 @@ fn demo<S: straumr_server::web::blocking::Session>(
         assert!(read_head(&mut peer).starts_with("HTTP/1.1 101"));
         peer
     };
-    (Running::start(server), connect)
+    (small_buffers(server), connect)
 }
 
 #[test]
@@ -622,9 +633,9 @@ fn a_parked_session_ends_when_its_peer_takes_nothing_for_the_write_timeout() {
 /// come with the end of the big one or be refused until that is answered.
 #[test]
 fn a_parked_websocket_answers_a_peer_that_sends_first() {
-    let server = Running::start(Server::new(parked(std::sync::Arc::default())));
-    let mut peer =
-        straumr_ws::blocking::connect(server.connect().into_timed(), "a", "/ws").unwrap();
+    let server = small_buffers(Server::new(parked(std::sync::Arc::default())));
+    let socket = Client::connect_with_buffer(server.addr, 1 << 16, patience());
+    let mut peer = straumr_ws::blocking::connect(socket.into_timed(), "a", "/ws").unwrap();
     let big = vec![7; FLOOD / 2];
     for round in 0..3 {
         peer.send_binary(&big).unwrap();

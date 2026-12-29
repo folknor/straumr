@@ -4,12 +4,12 @@ use super::{
 };
 use crate::clock::system;
 use crate::{blocking::endpoint::Security, time::is_expired};
-use std::{io::Read, net::TcpListener, sync::mpsc};
-use straumr_test_support::{AskedClock, HandClock, Peer, eventually, patience};
+use std::{io::Read, sync::mpsc};
+use straumr_test_support::{AskedClock, Connection, HandClock, Peer, eventually, patience};
 
 const SHORT: Duration = Duration::from_millis(100);
 const KEY: u64 = 7;
-/// More than the system keeps for a peer.
+/// Leave a queue even after both socket buffers have filled.
 const LOTS: usize = 16 << 20;
 
 struct Rig {
@@ -32,11 +32,27 @@ impl Rig {
         Self::retrying(clock, limit, timeout, retry)
     }
     fn retrying(clock: Arc<dyn Clock>, limit: usize, timeout: Duration, retry: Duration) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        // A small window that stays so, or there may be room for it all.
-        let address = listener.local_addr().unwrap();
-        let peer = Peer::connect_with_buffer(address, 1 << 16, patience());
-        let socket = listener.accept().unwrap().0;
+        // On Unix a full socket stays full until the peer reads. Where
+        // only TCP is available, bound both buffers before the first write.
+        #[cfg(unix)]
+        let ends = Connection::held();
+        #[cfg(not(unix))]
+        let ends = Connection::tcp();
+        let Connection {
+            near: socket, far, ..
+        } = ends;
+        #[cfg(not(unix))]
+        {
+            #[expect(clippy::disallowed_methods, reason = "both ends are still here")]
+            socket2::SockRef::from(&far)
+                .set_recv_buffer_size(1 << 16)
+                .unwrap();
+        }
+        #[expect(clippy::disallowed_methods, reason = "both ends are still here")]
+        socket2::SockRef::from(&socket)
+            .set_send_buffer_size(1 << 16)
+            .unwrap();
+        let peer = Peer::new(far, patience());
         socket.set_nonblocking(true).unwrap();
         let socket = Endpoint::Tcp(Arc::new(socket), Security::Plain);
         let threads = Threads::default();
@@ -158,6 +174,10 @@ fn a_unix_peer_that_reads_no_more_is_found_without_any_timeout() {
     let last = if cfg!(target_os = "linux") { 3 } else { 2 };
     for end in 0..last {
         let (near, mut far) = UnixStream::pair().unwrap();
+        #[expect(clippy::disallowed_methods, reason = "both ends are still here")]
+        socket2::SockRef::from(&near)
+            .set_send_buffer_size(1 << 16)
+            .unwrap();
         near.set_nonblocking(true).unwrap();
         let socket = Endpoint::Unix(Arc::new(near));
         let mut rig = Rig::new(usize::MAX, Duration::MAX);

@@ -40,15 +40,25 @@ fn a_stream_that_is_not_read_holds_up_no_other() {
     });
 }
 
+/// Keep both TCP buffers small so even the shorter run of replies leaves
+/// the server waiting for room while the HTTP/2 windows are still open.
+fn small_buffers(at: At, set: impl Fn(&mut Setup)) -> (Served, Box<dyn Stream>) {
+    let server = start_with(at, app(), |setup| {
+        setup.send_buffer = Some(1 << 16);
+        set(setup);
+    });
+    let socket = Peer::connect_with_buffer(server.addr, 1 << 14, patience());
+    let stream = server.stream_on(socket, &[b"h2", b"http/1.1"]);
+    (server, stream)
+}
+
 /// It reads nothing at all, not even with its system.
 #[test]
 fn a_client_that_takes_nothing_is_cut_off() {
     everywhere(|at| {
-        let server = start_with(at, app(), |setup| {
+        let (server, stream) = small_buffers(at, |setup| {
             setup.config.transport.write_timeout = MOMENT;
         });
-        let socket = Peer::connect_with_buffer(server.addr, 1 << 14, patience());
-        let stream = server.stream_on(socket, &[b"h2", b"http/1.1"]);
         let mut client = Client::new(
             stream,
             conn::Config::default()
@@ -74,9 +84,7 @@ fn a_client_that_takes_nothing_is_cut_off() {
 #[test]
 fn a_slow_client_gets_all_of_it() {
     everywhere(|at| {
-        let server = start(at, app());
-        let socket = Peer::connect_with_buffer(server.addr, 1 << 14, patience());
-        let stream = server.stream_on(socket, &[b"h2", b"http/1.1"]);
+        let (server, stream) = small_buffers(at, |_| {});
         let config = conn::Config::default()
             .try_stream_window(1 << 30)
             .unwrap()

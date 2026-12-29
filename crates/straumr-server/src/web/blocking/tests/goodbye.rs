@@ -128,24 +128,6 @@ fn the_close_timeout_ends_the_wait_of_a_stream() {
     });
 }
 
-std::thread_local! {
-    /// How often a goodbye that this thread says has asked for the time, while it does.
-    static ASKED: Cell<Option<usize>> = const { Cell::new(None) };
-}
-
-/// Once a goodbye has asked for the time so often that it has to be waiting, all of
-/// [`CLOSE_TIME`] is over at once.
-fn impatient() -> Arc<HandClock> {
-    const TURNS: usize = 20;
-    HandClock::asked(|clock| {
-        let Some(asked) = ASKED.get() else { return };
-        ASKED.set(Some(asked + 1));
-        if asked == TURNS {
-            clock.advance(CLOSE_TIME);
-        }
-    })
-}
-
 /// Over TCP there can be room for the goodbye after all, and then it has to be there.
 fn without_room<S: Read + Write>(
     accept: fn(&Acceptor, std::net::TcpStream, &Arc<HandClock>) -> S,
@@ -163,18 +145,29 @@ fn without_room<S: Read + Write>(
     for Ends { near, far, held } in Ends::each() {
         let client = Tls::client(&client).unwrap();
         let connecting = thread::spawn(move || TlsStream::new(far, client).unwrap());
-        let clock = impatient();
+        let clock = HandClock::new();
         let stream = accept(&acceptor, near, &clock);
         let mut client = connecting.join().unwrap();
         let goodbye = Goodbye::say(stream, &clock, |stream| {
             set_write_timeout(stream, Duration::ZERO);
             let full = io::copy(&mut io::repeat(7), stream).unwrap_err();
             assert_eq!(full.kind(), ErrorKind::WouldBlock);
+            // A blocked write need not mean a blocked goodbye. Try the goodbye
+            // itself without waiting. Only WouldBlock leaves it to be resumed.
+            match close(stream) {
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                done => return done,
+            }
             set_write_timeout(stream, Duration::MAX);
-            ASKED.set(Some(0));
-            let closed = close(stream);
-            ASKED.set(None);
-            closed
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    // The deadline also holds if the thread resumes later.
+                    // real-time: give the resumed close a poll with time left.
+                    thread::sleep(endpoint::SAMPLE);
+                    clock.advance(CLOSE_TIME);
+                });
+                close(stream)
+            })
         });
         if !goodbye.was_stuck() {
             assert!(!held, "there is room");

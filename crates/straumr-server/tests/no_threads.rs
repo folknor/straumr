@@ -70,7 +70,7 @@ fn refuses(events: &Receiver<ListenerEvent>, stats: &ServerStats, addr: SocketAd
     let listening = events.recv_timeout(patience()).unwrap();
     assert!(matches!(listening, ListenerEvent::Listening { .. }));
     let Some(limit) = NoThreads::begin() else {
-        eprintln!("skipped: the limit on threads does not hold for this user");
+        straumr_test_support::skipped("the limit on threads does not hold for this user");
         return;
     };
     *ASKED.lock().unwrap() = Some(stats.clone());

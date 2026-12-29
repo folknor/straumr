@@ -4,6 +4,11 @@ use straumr_server::{
     Response,
     stub::{Reply, Rule, Stub},
 };
+use straumr_test_support::{HandClock, Peer, eventually, patience, read_head};
+
+mod support;
+use support::connect;
+
 #[test]
 fn retry_fixtures() {
     let server = Stub::start(vec![
@@ -24,7 +29,7 @@ fn retry_fixtures() {
     .unwrap();
     assert!(!server.verified());
     for status in [429, 200] {
-        let mut s = std::net::TcpStream::connect(server.addr).unwrap();
+        let mut s = connect(server.addr);
         s.write_all(b"GET /fetch?q=3 HTTP/1.1\r\nHost: stub\r\n\r\n")
             .unwrap();
         let mut out = String::new();
@@ -48,7 +53,7 @@ fn retention_limit_preserves_rule_matching() {
     )
     .unwrap();
     for path in ["/first", "/second"] {
-        let mut client = std::net::TcpStream::connect(stub.addr).unwrap();
+        let mut client = connect(stub.addr);
         write!(client, "GET {path} HTTP/1.1\r\nHost: stub\r\n\r\n").unwrap();
         let mut reply = String::new();
         client.read_to_string(&mut reply).unwrap();
@@ -72,10 +77,10 @@ fn failed_fixture_is_not_a_completed_expectation() {
             |_| panic!("fixture reply failed"),
         )])
         .unwrap();
-        let mut s = std::net::TcpStream::connect(stub.addr).unwrap();
+        let mut s = connect(stub.addr);
         s.write_all(b"GET / HTTP/1.1\r\nHost: stub\r\n\r\n")
             .unwrap();
-        drop(s.read_to_end(&mut vec![]));
+        drop(support::until_over(&mut s));
         assert!(!stub.verified());
         assert_eq!(stub.calls().len(), 1);
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(stub))).is_err());
@@ -118,7 +123,7 @@ fn streamed_and_cut_off_responses() {
             },
         )])
         .unwrap();
-        let mut client = std::net::TcpStream::connect(stub.addr).unwrap();
+        let mut client = connect(stub.addr);
         client
             .write_all(b"POST /?q=3 HTTP/1.1\r\nHost: stub\r\nX-Test: yes\r\nContent-Length: 4\r\n\r\ndata")
             .unwrap();
@@ -135,7 +140,7 @@ fn streamed_and_cut_off_responses() {
 #[test]
 fn disconnect_before_reply() {
     let stub = Stub::start(vec![Rule::scripted(1, |_| true, |_| Reply::disconnect())]).unwrap();
-    let mut client = std::net::TcpStream::connect(stub.addr).unwrap();
+    let mut client = connect(stub.addr);
     client
         .write_all(b"GET / HTTP/1.1\r\nHost: stub\r\n\r\n")
         .unwrap();
@@ -159,7 +164,7 @@ fn reset_instead_of_a_fin() {
             },
         )])
         .unwrap();
-        let mut client = std::net::TcpStream::connect(stub.addr).unwrap();
+        let mut client = connect(stub.addr);
         client
             .write_all(b"GET / HTTP/1.1\r\nHost: stub\r\n\r\n")
             .unwrap();
@@ -179,45 +184,52 @@ fn reset_instead_of_a_fin() {
     }
 }
 
+/// Observe the actual sleep before checking the wire. A worker that has yet
+/// to run would also leave the socket empty.
+fn advance_delay(clock: &HandClock, client: &mut Peer, delay: std::time::Duration) {
+    eventually("the scripted wait", || clock.waits(delay));
+    client.set_read_timeout(Some(std::time::Duration::ZERO));
+    let error = client.peek(&mut [0]).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    client.set_read_timeout(Some(patience()));
+    clock.advance(delay);
+}
+
 #[test]
 fn delays_head_and_each_chunk() {
-    use std::{
-        io::{BufRead, BufReader},
-        time::{Duration, Instant},
-    };
+    use std::time::Duration;
+    use straumr_server::blocking::Config;
 
-    let delay = Duration::from_millis(10);
-    let stub = Stub::start(vec![Rule::scripted(
+    let clock = HandClock::new();
+    let mut config = Config::default();
+    config.transport.clocks.monotonic = Some(clock.handle());
+    let head = Duration::from_millis(37);
+    let chunk = Duration::from_millis(53);
+    let rule = Rule::scripted(
         1,
         |_| true,
         move |_| {
             Reply::new(Response::new(straumr_server::FinalStatus::OK))
                 .stream(Some(2), [vec![b'a'], vec![b'b']])
-                .head_delay(delay)
-                .chunk_delay(delay)
+                .head_delay(head)
+                .chunk_delay(chunk)
         },
-    )])
-    .unwrap();
-    let mut client = std::net::TcpStream::connect(stub.addr).unwrap();
-    let start = Instant::now();
+    );
+    let stub = Stub::start_with_config(vec![rule], config).unwrap();
+    let mut client = connect(stub.addr);
     client
         .write_all(b"GET / HTTP/1.1\r\nHost: stub\r\n\r\n")
         .unwrap();
-    let mut client = BufReader::new(client);
-    loop {
-        let mut line = String::new();
-        assert_ne!(client.read_line(&mut line).unwrap(), 0);
-        if line == "\r\n" {
-            break;
-        }
-    }
-    assert!(start.elapsed() >= delay);
-    for (index, expected) in b"ab".iter().copied().enumerate() {
+
+    advance_delay(&clock, &mut client, head);
+    assert!(read_head(&mut client).starts_with("HTTP/1.1 200 "));
+    for &expected in b"ab" {
+        advance_delay(&clock, &mut client, chunk);
         let mut byte = [0];
         client.read_exact(&mut byte).unwrap();
         assert_eq!(byte, [expected]);
-        assert!(start.elapsed() >= delay * (u32::try_from(index).unwrap() + 2));
     }
+    assert_eq!(client.read(&mut [0]).unwrap(), 0);
 }
 
 #[test]
@@ -238,7 +250,7 @@ fn configured_head_errors_apply_before_fixture_matching() {
                 ..Config::default()
             };
             let stub = Stub::start_with_config(vec![], config).unwrap();
-            let mut client = std::net::TcpStream::connect(stub.addr).unwrap();
+            let mut client = connect(stub.addr);
             client.write_all(input).unwrap();
             let mut out = String::new();
             client.read_to_string(&mut out).unwrap();
@@ -281,7 +293,7 @@ fn close_delimited_stream_and_invalid_head_use_only_the_selected_body() {
     )
     .unwrap();
     for (path, status, expected) in [("/", 200, "payload"), ("/bad", 500, "Invalid response")] {
-        let mut peer = std::net::TcpStream::connect(stub.addr).unwrap();
+        let mut peer = connect(stub.addr);
         write!(peer, "POST {path} HTTP/1.0\r\nContent-Length: 2\r\n\r\nok").unwrap();
         let mut out = String::new();
         peer.read_to_string(&mut out).unwrap();
@@ -316,7 +328,7 @@ fn stub_uses_driver_expectation_policy_and_date() {
                 },
                 transport: straumr_server::TransportConfig {
                     clocks: Clocks {
-                        wall: straumr_test_support::HandClock::dated(std::time::Duration::ZERO),
+                        wall: HandClock::dated(std::time::Duration::ZERO),
                         ..Clocks::default()
                     },
                     ..Default::default()
@@ -325,7 +337,7 @@ fn stub_uses_driver_expectation_policy_and_date() {
             },
         )
         .unwrap();
-        let mut client = std::net::TcpStream::connect(stub.addr).unwrap();
+        let mut client = connect(stub.addr);
         client
             .write_all(b"GET / HTTP/1.1\r\nHost: test\r\nExpect: custom\r\n\r\n")
             .unwrap();
@@ -356,8 +368,7 @@ fn stub_keeps_alive_and_sends_continue_before_collection() {
         },
     )
     .unwrap();
-    let mut client =
-        straumr_test_support::Peer::connect(stub.addr, straumr_test_support::patience());
+    let mut client = connect(stub.addr);
     client
         .write_all(
             b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nExpect: 100-continue\r\n\r\n",
@@ -381,7 +392,6 @@ fn stub_keeps_alive_and_sends_continue_before_collection() {
 fn connection_deadline_bounds_scripted_delay() {
     use std::time::Duration;
     use straumr_server::blocking::Config;
-    use straumr_test_support::{HandClock, eventually};
     let (clock, total) = (HandClock::new(), Duration::from_millis(100));
     let mut config = Config::default();
     config.transport.connection_timeout = total;
@@ -398,12 +408,12 @@ fn connection_deadline_bounds_scripted_delay() {
         config,
     )
     .unwrap();
-    let mut client = std::net::TcpStream::connect(stub.addr).unwrap();
+    let mut client = connect(stub.addr);
     client
         .write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
         .unwrap();
     eventually("the request", || stub.verified());
-    clock.advance(total);
+    advance_delay(&clock, &mut client, total);
     assert_eq!(client.read(&mut [0]).unwrap(), 0);
 }
 
@@ -416,8 +426,7 @@ fn web_contract_inspection_does_not_block_the_next_call() {
     )])
     .unwrap();
     let before = stub.calls();
-    let mut client =
-        straumr_test_support::Peer::connect(stub.addr, straumr_test_support::patience());
+    let mut client = connect(stub.addr);
     client
         .write_all(b"GET / HTTP/1.1\r\nHost: stub\r\n\r\n")
         .unwrap();
@@ -445,8 +454,7 @@ fn web_contract_zero_cut_off_closes_even_without_a_payload() {
         },
     )
     .unwrap();
-    let mut client =
-        straumr_test_support::Peer::connect(stub.addr, straumr_test_support::patience());
+    let mut client = connect(stub.addr);
     client
         .write_all(b"GET / HTTP/1.1\r\nHost: stub\r\n\r\n")
         .unwrap();
@@ -460,7 +468,7 @@ fn web_contract_zero_cut_off_closes_even_without_a_payload() {
 fn a_stub_is_dropped_during_a_scripted_delay() {
     use std::time::Duration;
     use straumr_server::{Clocks, blocking::Config};
-    use straumr_test_support::{HandClock, eventually, patience, watched};
+    use straumr_test_support::watched;
     const HOUR: Duration = Duration::from_secs(3600);
     for stands_still in [false, true] {
         watched(patience(), move || {
@@ -483,7 +491,7 @@ fn a_stub_is_dropped_during_a_scripted_delay() {
                 },
             );
             let stub = Stub::start_with_config(vec![rule], config).unwrap();
-            let mut client = std::net::TcpStream::connect(stub.addr).unwrap();
+            let mut client = connect(stub.addr);
             client
                 .write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
                 .unwrap();
@@ -505,7 +513,6 @@ fn a_stub_is_dropped_during_a_scripted_delay() {
 #[test]
 fn a_server_that_knows_no_time_sends_no_date() {
     use straumr_server::blocking::Config;
-    use straumr_test_support::HandClock;
     for unix in [None, Some(std::time::Duration::ZERO)] {
         let clock = HandClock::new();
         clock.date(unix);
@@ -517,7 +524,7 @@ fn a_server_that_knows_no_time_sends_no_date() {
             |_| Response::new(straumr_server::FinalStatus::NO_CONTENT),
         );
         let stub = Stub::start_with_config(vec![rule], config).unwrap();
-        let mut client = std::net::TcpStream::connect(stub.addr).unwrap();
+        let mut client = connect(stub.addr);
         client
             .write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
             .unwrap();

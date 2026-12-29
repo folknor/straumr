@@ -851,8 +851,15 @@ fn early_close_signals_cap_after_half_close_and_bounds_slow_uploads() {
 
 #[test]
 fn force_ends_an_in_progress_write() {
-    let server = Server::bind(
-        "127.0.0.1:0",
+    // Leave part of the body with the writer even after the client
+    // takes the head and the first 4096 bytes.
+    let (listener, addr) = support::loopback();
+    #[expect(clippy::disallowed_methods, reason = "there is no peer yet")]
+    socket2::SockRef::from(&listener)
+        .set_send_buffer_size(1 << 16)
+        .unwrap();
+    let server = Server::from_listener(
+        listener,
         Config {
             transport: straumr_server::TransportConfig {
                 write_timeout: Duration::from_secs(30),
@@ -862,7 +869,6 @@ fn force_ends_an_in_progress_write() {
         },
     )
     .unwrap();
-    let addr = server.local_addr().unwrap();
     let stop = server.shutdown_handle();
     let (tx, rx) = mpsc::sync_channel(4);
     let join = thread::spawn(move || {
@@ -875,7 +881,7 @@ fn force_ends_an_in_progress_write() {
             })
             .unwrap()
     });
-    let mut c = connect(addr);
+    let mut c = Peer::connect_with_buffer(addr, 1 << 16, patience());
     c.write_all(GET).unwrap();
     assert!(read_head(&mut c).starts_with("HTTP/1.1 200 "));
     c.read_exact(&mut [0; 4096]).unwrap();
@@ -940,11 +946,9 @@ fn late_reader_after_upload_over_discard_limit() {
         Ok(_) => {
             assert!(out.starts_with(b"HTTP/1.1 403 "));
             assert!(out.ends_with(b"\r\n\r\ndenied"));
-            eprintln!("over-cap upload received the complete refusal");
         }
         Err(e) => {
             assert_eq!(e.kind(), io::ErrorKind::ConnectionReset);
-            eprintln!("over-cap upload reset after {} bytes", out.len());
         }
     }
     stop.shutdown();
