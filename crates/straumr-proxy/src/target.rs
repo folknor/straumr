@@ -230,13 +230,7 @@ impl Target {
 }
 impl fmt::Debug for Target {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "Target({}://{}:{})",
-            self.scheme().as_str(),
-            self.host,
-            self.port
-        )
+        f.write_str("Target(..)")
     }
 }
 

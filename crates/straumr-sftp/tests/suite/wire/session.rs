@@ -30,6 +30,23 @@ fn replies_may_come_in_any_order() {
 #[test]
 fn debug_shows_no_file_contents() {
     let secret = b"sent1nel";
+    let hidden = decoded(secret);
+    let name = Answer::OneName(secret.to_vec());
+    let extension = straumr_sftp::ExtensionRecord {
+        name: secret.to_vec(),
+        data: secret.to_vec(),
+    };
+    let status = straumr_sftp::proto::Status {
+        code: straumr_sftp::proto::StatusCode::from_raw(4),
+        message: secret.to_vec(),
+    };
+    for value in [&hidden as &dyn std::fmt::Debug, &name, &extension, &status] {
+        let text = format!("{value:?} {value:#?}");
+        assert!(
+            !text.contains("sent1nel") && !text.contains("115"),
+            "{text}"
+        );
+    }
     let file = decoded(b"h");
     let write = calls::write(&file, 0, secret);
     let mut session = ready();

@@ -65,7 +65,7 @@ impl fmt::Debug for Secret {
 }
 
 /// How to log in.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 #[non_exhaustive]
 pub enum Auth {
     /// Whatever `ssh` finds without asking: the agent, the user's default
@@ -116,7 +116,7 @@ pub const ISOLATED_ENVIRONMENT: &[&str] = &[
 ];
 
 /// Which configuration files `ssh` reads.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SshConfigFile {
     /// No configuration file. Inherits present entries from [`ISOLATED_ENVIRONMENT`]
@@ -131,6 +131,36 @@ pub enum SshConfigFile {
     User,
     /// This one, under the same terms as [`SshConfigFile::User`].
     File(PathBuf),
+}
+
+impl std::fmt::Debug for Auth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Default => "Default",
+            Self::Password(_) => "Password(..)",
+            Self::Key { .. } => "Key(..)",
+        })
+    }
+}
+
+impl std::fmt::Debug for SshConfigFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Isolated => "Isolated",
+            Self::User => "User",
+            Self::File(_) => "File(..)",
+        })
+    }
+}
+
+#[test]
+fn standalone_settings_hide_paths() {
+    let key = Auth::Key {
+        path: "secret-path".into(),
+        passphrase: None,
+    };
+    let file = SshConfigFile::File("secret-path".into());
+    assert!(!format!("{key:?}{key:#?}{file:?}{file:#?}").contains("secret-path"));
 }
 
 /// A minimum-version option named in a diagnostic on shared standard error.

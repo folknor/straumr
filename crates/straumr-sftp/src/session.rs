@@ -64,7 +64,7 @@ impl fmt::Debug for Answer {
             Self::Handle(handle) => f.debug_tuple("Handle").field(handle).finish(),
             Self::Data(data) => f.debug_tuple("Data").field(&Hidden(data.len())).finish(),
             Self::Name(names) => f.debug_tuple("Name").field(names).finish(),
-            Self::OneName(name) => f.debug_tuple("OneName").field(name).finish(),
+            Self::OneName(name) => f.debug_tuple("OneName").field(&Hidden(name.len())).finish(),
             Self::Attrs(attrs) => f.debug_tuple("Attrs").field(attrs).finish(),
             Self::StatVfs(stats) => f.debug_tuple("StatVfs").field(stats).finish(),
             Self::Limits(limits) => f.debug_tuple("Limits").field(limits).finish(),

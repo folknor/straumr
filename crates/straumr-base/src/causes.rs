@@ -22,10 +22,10 @@ use std::{error::Error, fmt};
 /// handler or body reader, a TLS factory, a login provider, or a certificate verifier that could
 /// not do its check. That one says whatever its author wrote. An `io::Error` around such an error
 /// has the same text. Print the chain only where all of that may go. The outer error of straumr alone,
-/// as `{error}`, quotes nobody else.
+/// as `{error}`, can include escaped SSH or SFTP messages.
 ///
 /// What an error has beside its sources is not in here, such as the origin of an HTTP request or
-/// the routes that a proxy connector tried before. An SFTP error names no host.
+/// the routes that a proxy connector tried before. An SFTP error can quote SSH output that identifies a host or account.
 ///
 /// The chain has to end, as every correct `source()` sees to.
 ///

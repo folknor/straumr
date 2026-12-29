@@ -153,7 +153,9 @@ impl fmt::Display for ProxyAddress {
 }
 impl fmt::Debug for ProxyAddress {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ProxyAddress({self})")
+        f.debug_struct("ProxyAddress")
+            .field("scheme", &self.scheme)
+            .finish_non_exhaustive()
     }
 }
 
@@ -349,7 +351,7 @@ impl fmt::Display for Proxy {
 }
 impl fmt::Debug for Proxy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Proxy({self}")?;
+        write!(f, "Proxy({:?}", self.scheme)?;
         if self.credentials.is_some() {
             f.write_str(", credentials ***")?;
         }

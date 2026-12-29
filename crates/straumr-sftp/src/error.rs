@@ -678,6 +678,18 @@ impl PipeFailure {
     }
 }
 
+#[test]
+fn metadata_omits_ssh_output() {
+    let mut failure = Failure::of(37);
+    failure.message = ForeignText::new(b"user@host".to_vec());
+    let error = Error::Authentication(failure);
+    assert!(error.to_string().contains("user@host"));
+    assert_eq!(
+        error.metadata().to_string(),
+        "Authentication session=Some(37) status=None"
+    );
+}
+
 impl Failure {
     /// Nothing is known yet but whose failure it is.
     pub(crate) fn of(session: u64) -> Self {
@@ -1079,6 +1091,57 @@ impl Error {
     /// Whether the server denied permission.
     pub fn is_permission_denied(&self) -> bool {
         self.status().is_some_and(StatusCode::denied)
+    }
+
+    /// Bounded log metadata without paths, server messages, SSH output or foreign errors.
+    /// Use [`crate::WithCauses`] only where those details may be disclosed.
+    pub fn metadata(&self) -> impl std::fmt::Display + '_ {
+        let category = match self {
+            Self::InvalidConfig(..) => "InvalidConfig",
+            Self::InvalidPath(..) => "InvalidPath",
+            Self::ForeignHandle => "ForeignHandle",
+            Self::CheckpointMismatch => "CheckpointMismatch",
+            Self::NotReady => "NotReady",
+            Self::Internal(..) => "Internal",
+            Self::RandomUnavailable(..) => "RandomUnavailable",
+            Self::TemporaryNameCollision => "TemporaryNameCollision",
+            Self::Spawn { .. } => "Spawn",
+            Self::Pipes { .. } => "Pipes",
+            Self::WorkerSpawn { .. } => "WorkerSpawn",
+            Self::Connect(..) => "Connect",
+            Self::HostKey(..) => "HostKey",
+            Self::Authentication(..) => "Authentication",
+            Self::TimedOut { .. } => "TimedOut",
+            Self::Closed(..) => "Closed",
+            Self::Disconnected => "Disconnected",
+            Self::Protocol { .. } => "Protocol",
+            Self::UnsafeName(..) => "UnsafeName",
+            Self::Status { .. } => "Status",
+            Self::Unconfirmed { .. } => "Unconfirmed",
+            Self::DirectoryCheck { .. } => "DirectoryCheck",
+            Self::PartialWrite { .. } => "PartialWrite",
+            Self::Unsettled { .. } => "Unsettled",
+            Self::NotADirectory { .. } => "NotADirectory",
+            Self::Unsupported(..) => "Unsupported",
+            Self::LimitExceeded(..) => "LimitExceeded",
+            Self::Changed(..) => "Changed",
+            Self::SizeMismatch { .. } => "SizeMismatch",
+            Self::Local { .. } => "Local",
+            Self::LocalFile { .. } => "LocalFile",
+            Self::CommitUnknown { .. } => "CommitUnknown",
+        };
+        std::fmt::from_fn(move |f| {
+            write!(
+                f,
+                "{category} session={:?} status={:?}",
+                self.session(),
+                self.status()
+            )?;
+            if let Self::Unsettled { dropped, .. } = self {
+                write!(f, " {dropped:?}")?;
+            }
+            Ok(())
+        })
     }
 
     /// The number of the session that this error ended or kept from opening, as the diagnostic

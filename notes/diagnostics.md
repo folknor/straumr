@@ -405,18 +405,6 @@ Use opaque Debug for each public wrapper, including directly extractable variant
 
 Use a bounded structural debug view for both wrappers. Test connected named sockets with a distinctive path component and assert it is absent in both debug formats. Keep explicit address or peer credential access separate.
 
-## DIAG-059 - Errors, addresses and login policies of proxies print hosts
-
-*Hygiene hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-**Debug exposes endpoint inventories.** `route.rs::ConnectError` deliberately prints the route and every failed alternative, and `http_error` passes it as a plain source. `ProxyAddress` prints scheme, host and port. Derived Debug on `LoginPolicy` includes every exact host and wildcard suffix, inherited by `Ntlm` and `Sspi`. These can identify internal networks or personal machines and make large debug records. This is separate from the host-free event channel. No password or login token was seen in those formatters. Default to counts, schemes and route positions, with explicit endpoint access for trusted inspection. Test sentinel names through nested HTTP errors, both providers and policy Debug.
-
-## DIAG-060 - Targets, routes and settings of the proxy search print hosts
-
-*Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-**Debug exposure differs by entry point.** Resolver, builder, Bypass and PAC sources redact values. `Target::Debug` prints the destination and port, and derived Debug on SystemSettings traverses ManualProxies, ProxySlot and Proxy to show internal addresses. Route and ProxyAddress do too. This can disclose private hostnames in application debug logs. Proxy Display deliberately renders an address. No credential value or raw script was found in the structured discovery events, and no direct production stdout or stderr writes were found. Use redacted Debug across these containers and an explicit opt-in address view. Extend the sentinel checks in `tests/config.rs` to nested settings, routes and target formatting. Keep skipped entries available only through the explicit accessor.
-
 ## DIAG-063 - Addresses, policies and keys of WebSocket print by different rules
 
 *Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
@@ -428,33 +416,3 @@ Use a bounded structural debug view for both wrappers. Test connected named sock
 *Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
 
 **Endpoint disclosure in Debug.** `Dialer::fmt` prints the full address override, including IP and port. This may identify a person or internal endpoint when applications print configuration. It omits the attempt delay and whether the route was customized. Print presence and safe policy fields, and test with a sentinel address. I found no direct production stdout/stderr or logging of message contents in these drivers. The scope of this observation is Debug, not automatic event dispatch.
-
-## DIAG-065 - Handles, names and messages of SFTP print all their bytes
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**Debug protection stops at particular variants.** Request WRITE, Reply DATA, Answer DATA and raw extended replies use Hidden. Derived Debug on Handle, Status, Name and ExtensionRecord prints the full byte vectors. This also reaches RemoteFile, decoded attributes, messages, calls and `Mutation::SetAttrs` inside errors. Opaque handles, filenames, server messages and extended metadata can contain identifying or private bytes. `Answer::OneName` prints the full byte array as well. This is a formatting surface, not evidence that the structured logger emits those values. Give opaque fields length-only Debug and use the bounded escaped representation where peer text is deliberately shown. Extend `tests/suite/wire/session.rs::debug_shows_no_file_contents` with sentinels in nested fields and both ordinary and pretty Debug, checking decimal byte output too.
-
-## DIAG-066 - A path from the server prints like one from the caller
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**Caller and peer path provenance is lost.** `reference/error-model.md` intentionally allows whole caller paths and shortened server names. `RemoteName` uses Line while a path returned by REALPATH or READLINK becomes a RemotePath with whole Display and Debug, including when embedded in later requests. The quick-start README prints the raw `as_local()` string, which can include Unicode line separators or directional marks that `text::escaped` would escape. Keep exact bytes for operations, use an explicit display policy at the diagnostic boundary, and print the escaped name in the example. Test long returned paths, directional controls and invalid UTF-8. A check can cover formatter behavior but cannot infer provenance after a caller reconstructs a path.
-
-## DIAG-067 - Text from ssh can name the host
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**A raw SSH message can name the host.** The README and timeout guide say no error names it. The Tokio process test explicitly expects the authentication failure text to contain u@h. Login strips marks while preserving that text. Failure and ForeignText Display and Debug quote it, including possible account, host, key path or helper output. Even a pending unterminated mark can be copied verbatim by ProcessFailure::failure. Escaping and excerpting are not redaction. The error model deliberately allows foreign messages, but the guide also says the outer error quotes nobody else. Distinguish absence of a structured host field from absence of personal data. Offer a metadata-only log view and make foreign text opt-in there. Test sentinels in complete, pending and custom process output across Display, Debug, WithCauses and structured events. Automatic identification of every secret in arbitrary text is infeasible.
-
-## DIAG-068 - Settings of SFTP print a path when they stand alone
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**Standalone Debug differs from the prepared configuration.** Secret, SshConfig, ValidatedSshConfig and SshCommand redact themselves, while derived Debug of Auth::Key and SshConfigFile::File prints the configured path. Error::LocalFile prints a whole caller path by design. The README's report example directly interpolates host, which may be the very string refused by validation. Use redacted Debug for setting-bearing enums and a validated caller label or session ID in examples. Extend the invalid-setting sentinel tests to these standalone values. No direct production stdout or stderr printing surfaced in this scope. The diagnostics events carry IDs and kinds, and the stderr and wait warning levels match the guide.
-
-## DIAG-069 - The list of unsettled changes is short in one form and whole in the other
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**Display size and Debug size have different bounds.** Unsettled shows up to three changes plus three uploads and prints full paths. Derived Debug traverses the entire retained DroppedChanges. The test of a thousand changes uses only short paths and Display. A count limit cannot bound a log line with caller paths of arbitrary length. Preserve lossless access and the reference model's whole-path user display, give logs a total escaped byte budget and omission counts, and test mixed long paths, invalid UTF-8, changes, uploads and forgotten entries.

@@ -544,7 +544,8 @@ fn report(error: &straumr_http::Error) {
 `: `. For a `Box<dyn Error>`, write `WithCauses(&*boxed)`. Every straumr crate with
 errors of its own has the same type at its root. It is `straumr_base::WithCauses`. What is not a cause is not in the text: the origin of an
 HTTP request (`origin()`), other attempts and routes (`lost_attempts()`,
-`others()`), and the host of an SFTP session, which no error has.
+`others()`). SFTP has no structured host field in the error, but SSH messages
+can name the account, host and key files. Use `error.metadata()` for a log without this text.
 
 - **A chain can hold text that is not straumr's.** Messages of straumr omit URLs, header
   values, credentials, and bodies. Those of `straumr-sftp` have operation paths and escaped
@@ -553,9 +554,9 @@ HTTP request (`origin()`), other attempts and routes (`lost_attempts()`,
   factory, a login provider, or a certificate verifier that could not do its check. Such an
   error prints whatever its author wrote, line breaks included, and an `io::Error` around it
   prints the same. Print the chain only where all of that may go. The outer straumr
-  error alone, as `{error}`, quotes nobody else.
-- **`Debug` of a straumr error stays safe for logs.** It omits the same, and shows a foreign
-  payload inside an `io::Error`, however deep, as its `io::ErrorKind` only, unless you have vouched for it
+  error alone, as `{error}`, can include escaped SSH and SFTP messages.
+- **Review the destination before logging errors.** SFTP Debug can include SSH text. The shared formatter shows a foreign
+  payload inside an `io::Error` (up to sixteen levels), as its `io::ErrorKind` only, unless you have vouched for it
   with `straumr_http::Error::with_plain_source`. `source()` keeps the original error. The
   `Debug` of an `io::Error` itself shows its payload.
 - **Branch on types and accessors, not strings.**
@@ -983,6 +984,13 @@ who runs the connection knows which one it was. `tls::Error::diagnostic()` gives
 error of your own connection. `TlsFailure::class()` says of either what it is evidence of: that it did
 not work out with the peer, that this side could not do its part, or that the connection was cut. A failure of this side, such as a signer that did not answer, makes
 the event a warning, and one of its key or of the TLS engine an error.
+Local TLS limits warn, as do HTTP local and TLS setup failures and proxy local socket,
+login capacity and entropy failures. Each affected connection reports its own failure,
+even when the underlying resource emitted a separate warning. Proxy and server invariant
+failures are errors. A proxy being marked down always warns.
+
+The log adapter prints `Event::line()`, at most 512 bytes with the subject first when
+known. An observer gets the complete event.
 
 An SFTP driver reports `SftpStarted` when the session is ready for use and `SftpEnded` once
 when it ends. Every event of a session has its number, `session`, which is unique in the process.

@@ -467,12 +467,21 @@ pub fn init() -> Vec<u8> {
 }
 
 /// One entry in a [`Reply::Name`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Name {
     /// The name as the server sent it, unchecked.
     pub filename: Vec<u8>,
     /// The entry's attributes.
     pub attrs: Attrs,
+}
+
+impl std::fmt::Debug for Name {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Name")
+            .field("filename", &crate::proto::Hidden(self.filename.len()))
+            .field("attrs", &self.attrs)
+            .finish()
+    }
 }
 
 /// A reply from the server.

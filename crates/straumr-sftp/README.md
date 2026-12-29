@@ -20,11 +20,11 @@ fn exchange() -> Result<()> {
     let inbox = RemotePath::new("/inbox")?;
     for entry in sftp.read_dir(&inbox)? {
         // A server can send any name. This refuses those unsafe as a file here.
-        let (true, Some(name)) = (entry.attrs.is_file(), entry.name.as_local()) else {
+        let (true, Some(_)) = (entry.attrs.is_file(), entry.name.as_local()) else {
             continue;
         };
         let data = sftp.read(inbox.join(&entry.name), 10_000_000)?;
-        println!("{name}: {} bytes", data.len());
+        println!("{}: {} bytes", entry.name, data.len());
     }
     let order = RemotePath::new("/outbox/order.edi")?;
     sftp.upload_atomic(order, &b"UNA:+.? '"[..], &UploadOptions::default())?;
@@ -155,11 +155,12 @@ setting values. The first session-ending error is returned once; subsequent
 calls return `Error::Disconnected`.
 
 Each error's `Display` describes its own layer; `WithCauses` prints it with every
-cause behind it. No error names the host, so add that yourself:
+cause behind it. SSH output can include account names, hosts and paths. For logs
+that should omit this text, use the error's metadata alone.
 
 ```rust
-fn report(host: &str, error: &straumr_sftp::Error) {
-    eprintln!("{host}: {}", straumr_sftp::WithCauses(error));
+fn report(error: &straumr_sftp::Error) {
+    eprintln!("{}", error.metadata());
 }
 ```
 

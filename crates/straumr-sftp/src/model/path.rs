@@ -12,6 +12,7 @@ pub struct RemotePath {
     // Share storage so keeping all missing ancestors costs linear space.
     bytes: Arc<[u8]>,
     end: usize,
+    peer: bool,
 }
 
 impl PartialEq for RemotePath {
@@ -31,11 +32,18 @@ impl RemotePath {
         if bytes.contains(&0) {
             return Err(Error::InvalidPath(crate::PathFault::Nul));
         }
-        Ok(Self::from_valid(bytes.into()))
+        Ok(Self::from_valid(bytes.into(), false))
     }
 
-    fn from_valid(bytes: Arc<[u8]>) -> Self {
+    pub(crate) fn from_server(bytes: impl AsRef<[u8]>) -> Result<Self> {
+        let mut path = Self::new(bytes)?;
+        path.peer = true;
+        Ok(path)
+    }
+
+    fn from_valid(bytes: Arc<[u8]>, peer: bool) -> Self {
         Self {
+            peer,
             end: bytes.len(),
             bytes,
         }
@@ -61,6 +69,7 @@ impl RemotePath {
             .rposition(|&b| b != b'/')
             .map_or(separator + 1, |at| at + 1);
         Some(Self {
+            peer: self.peer,
             bytes: Arc::clone(&self.bytes),
             end,
         })
@@ -86,7 +95,7 @@ impl RemotePath {
             bytes.push(b'/');
         }
         bytes.extend_from_slice(name.as_bytes());
-        Self::from_valid(bytes.into())
+        Self::from_valid(bytes.into(), self.peer)
     }
 
     pub(crate) fn temporary(&self, entropy: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<Self> {
@@ -103,19 +112,40 @@ impl RemotePath {
         }
         let mut bytes = self.as_bytes()[..self.end - file.len()].to_vec();
         bytes.extend_from_slice(tag.as_bytes());
-        Ok(Self::from_valid(bytes.into()))
+        Ok(Self::from_valid(bytes.into(), self.peer))
     }
 }
 
 impl fmt::Display for RemotePath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        WholeLine(self.as_bytes()).fmt(f)
+        if self.peer {
+            Line(self.as_bytes()).fmt(f)
+        } else {
+            WholeLine(self.as_bytes()).fmt(f)
+        }
     }
 }
 
 impl fmt::Debug for RemotePath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}", String::from_utf8_lossy(self.as_bytes()))
+        fmt::Debug::fmt(&Line(self.as_bytes()), f)
+    }
+}
+
+#[test]
+fn returned_path_keeps_bytes_and_bounds_display() {
+    let mut bytes = "dir/\u{202e}".as_bytes().to_vec();
+    bytes.extend(vec![b'x'; 16384]);
+    bytes.extend([255, b'/', b'a']);
+    let path = RemotePath::from_server(&bytes).unwrap();
+    assert_eq!(path.as_bytes(), bytes);
+    assert_eq!(path, RemotePath::new(&bytes).unwrap());
+    for text in [
+        path.to_string(),
+        format!("{path:#?}"),
+        path.parent().unwrap().to_string(),
+    ] {
+        assert!(text.contains("bytes omitted") && !text.contains('\u{202e}'));
     }
 }
 

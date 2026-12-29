@@ -227,7 +227,7 @@ impl DroppedChange {
 }
 
 /// What dropped calls have left behind.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DroppedChanges {
     /// Single changes, the oldest first.
@@ -238,6 +238,16 @@ pub struct DroppedChanges {
     /// first lets go of changes that were made, and of uploads that were
     /// published or cleaned up without a trace.
     pub forgotten: u64,
+}
+
+impl std::fmt::Debug for DroppedChanges {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DroppedChanges")
+            .field("changes_omitted", &self.changes.len())
+            .field("uploads_omitted", &self.uploads.len())
+            .field("forgotten", &self.forgotten)
+            .finish()
+    }
 }
 
 impl DroppedChanges {
@@ -680,6 +690,8 @@ mod tests {
             source: None,
         };
         let message = error.to_string();
+        let log = error.metadata().to_string();
+        assert!(log.contains("uploads_omitted: 2") && !log.contains("/retained"));
         assert!(message.contains("/retained"));
         assert!(!message.contains("/clean"), "{message}");
     }
@@ -694,6 +706,8 @@ mod tests {
         }
         let dropped = changes.take();
         assert_eq!((dropped.changes.len(), dropped.forgotten), (MOST_KEPT, 1));
+        assert!(!format!("{dropped:#?}").contains("/first"));
+        assert!(format!("{dropped:?}").len() < 160);
         assert_eq!(*dropped.changes[0].change.path(), path("/first"));
         assert_eq!(changes.take(), DroppedChanges::default());
 

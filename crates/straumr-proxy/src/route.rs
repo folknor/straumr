@@ -46,7 +46,7 @@ impl Way {
 /// opened.
 ///
 /// The `source()` is [`Self::error`], what ended the attempt. `Display` names no
-/// host, and `Debug` prints the addresses of the proxies, but no login.
+/// host. Inspect the routes explicitly for proxy addresses.
 pub struct ConnectError(Box<Inner>);
 
 struct Inner {
@@ -104,7 +104,7 @@ impl fmt::Debug for ConnectError {
         f.debug_struct("ConnectError")
             .field("error", &self.0.error)
             .field("route", &self.0.route)
-            .field("others", &self.0.others)
+            .field("other_attempts", &self.0.others.len())
             .finish()
     }
 }

@@ -5,11 +5,35 @@ use crate::{
 
 /// Which proxies may be logged in to with a system identity. Empty by
 /// default: a token for the user's own account goes only where it is told to.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct LoginPolicy {
     hosts: Vec<HostPattern>,
     plain: bool,
 }
+impl std::fmt::Debug for LoginPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginPolicy")
+            .field("hosts", &self.hosts.len())
+            .field("plain", &self.plain)
+            .finish()
+    }
+}
+
+#[test]
+fn endpoint_debug_is_private() {
+    let marker = "private.example";
+    let p = Proxy::parse("https://private.example:29491").unwrap();
+    let target = crate::Target::new("https", marker, 29491).unwrap();
+    let policy = LoginPolicy::new([marker, "*.private.example"]).unwrap();
+    let address = p.address();
+    let route = crate::Route::Proxy(p);
+    let shown = format!(
+        "{policy:?}{policy:#?}{target:?}{target:#?}{address:?}{address:#?}{route:?}{route:#?}"
+    );
+    assert!(!shown.contains(marker) && !shown.contains("29491"));
+    assert_eq!(address.host(), marker);
+}
+
 impl LoginPolicy {
     /// Hosts, or `*.suffix` for every host below a domain. A host is a name or an
     /// address, with no port, and is read as that of a proxy's URL is: `B\u{fc}cher.example`,

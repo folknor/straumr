@@ -72,8 +72,16 @@ impl OpenOptions {
 }
 
 /// An opaque, bounded server handle obtained from a decoded handle reply.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Handle(pub(crate) Vec<u8>);
+
+impl std::fmt::Debug for Handle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Handle")
+            .field("bytes", &crate::proto::Hidden(self.0.len()))
+            .finish()
+    }
+}
 
 impl Handle {
     /// The server's exact handle bytes.

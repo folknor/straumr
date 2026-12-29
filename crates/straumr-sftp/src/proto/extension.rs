@@ -40,12 +40,21 @@ impl Extension {
 pub struct Extensions(Vec<ExtensionRecord>);
 
 /// An extension name and its opaque wire data.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ExtensionRecord {
     /// The wire name.
     pub name: Vec<u8>,
     /// The wire data.
     pub data: Vec<u8>,
+}
+
+impl std::fmt::Debug for ExtensionRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtensionRecord")
+            .field("name", &crate::proto::Hidden(self.name.len()))
+            .field("data", &crate::proto::Hidden(self.data.len()))
+            .finish()
+    }
 }
 
 impl Extensions {
