@@ -48,9 +48,7 @@ impl From<Async<UnixStream>> for AsyncIoUnixStream {
 }
 impl fmt::Debug for AsyncIoUnixStream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("AsyncIoUnixStream")
-            .field(&self.socket)
-            .finish()
+        f.write_str("AsyncIoUnixStream(..)")
     }
 }
 
@@ -179,6 +177,10 @@ mod tests {
     async fn full() -> (AsyncIoUnixStream, Async<UnixStream>, usize) {
         let (near, far) = Async::<UnixStream>::pair().unwrap();
         let mut near = AsyncIoUnixStream::from(near);
+        assert_eq!(
+            format!("{near:?} {near:#?}"),
+            "AsyncIoUnixStream(..) AsyncIoUnixStream(..)"
+        );
         let mut sent = 0;
         while let Some(n) = poll_once(near.write(&[1; 1 << 16])).await {
             sent += n.unwrap();

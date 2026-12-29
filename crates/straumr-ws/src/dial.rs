@@ -62,6 +62,7 @@ use crate::{
 #[derive(Clone)]
 pub struct Dialer {
     connector: Arc<dyn Connector>,
+    custom_connector: bool,
     clock: Option<Arc<dyn Clock>>,
     entropy: Arc<dyn EntropySource>,
     timeout: Duration,
@@ -74,9 +75,21 @@ impl fmt::Debug for Dialer {
         f.debug_struct("Dialer")
             .field("timeout", &self.timeout)
             .field("tcp_keepalive", &self.options.keepalive)
-            .field("address", &self.address)
+            .field("address_override", &self.address.is_some())
+            .field("attempt_delay", &self.options.attempt_delay)
+            .field("custom_connector", &self.custom_connector)
             .finish_non_exhaustive()
     }
+}
+
+#[test]
+fn dialer_debug_hides_override() {
+    let dialer = Dialer::new()
+        .with_address(([192, 0, 2, 7], 29741).into())
+        .with_connector(Arc::new(Direct::default()));
+    let text = format!("{dialer:?} {dialer:#?}");
+    assert!(text.contains("custom_connector: true") && text.contains("attempt_delay"));
+    assert!(!text.contains("192.0.2.7") && !text.contains("29741"));
 }
 
 impl Default for Dialer {
@@ -98,6 +111,7 @@ impl Dialer {
     pub fn new() -> Self {
         Self {
             connector: Arc::new(Direct::default()),
+            custom_connector: false,
             clock: None,
             entropy: Arc::new(OsRng),
             timeout: Self::DEFAULT_TIMEOUT,
@@ -165,6 +179,7 @@ impl Dialer {
     #[must_use]
     pub fn with_tls(mut self, policy: TlsPolicy) -> Self {
         self.connector = Arc::new(Direct(policy));
+        self.custom_connector = false;
         self
     }
 
@@ -214,6 +229,7 @@ impl Dialer {
     #[must_use]
     pub fn with_connector(mut self, connector: Arc<dyn Connector>) -> Self {
         self.connector = connector;
+        self.custom_connector = true;
         self
     }
 

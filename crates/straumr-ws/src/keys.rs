@@ -67,7 +67,7 @@ impl AcceptKey {
 
 impl fmt::Debug for AcceptKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("AcceptKey").field(&self.as_str()).finish()
+        f.write_str("AcceptKey(..)")
     }
 }
 

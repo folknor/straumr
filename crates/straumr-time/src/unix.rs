@@ -16,7 +16,7 @@ use tokio::{
 ///
 /// Linux tells nobody who waits for room that the write side was shut down, or that the peer
 /// has shut down reading and keeps the socket. A write to Tokio's own waits for ever then,
-/// unless a timeout ends it. One to this looks again every tenth of a second, and fails with
+/// unless a timeout ends it. One to this looks again at intervals of [crate::SAMPLE], and fails with
 /// [`BrokenPipe`](io::ErrorKind::BrokenPipe).
 ///
 /// Only what holds the socket itself can look. So put a Unix socket into this before anything
@@ -98,7 +98,7 @@ impl AsFd for UnixStream {
 }
 impl std::fmt::Debug for UnixStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("UnixStream").field(&self.socket).finish()
+        f.write_str("UnixStream(..)")
     }
 }
 impl AsyncRead for UnixStream {
@@ -177,6 +177,10 @@ mod tests {
     async fn full() -> (UnixStream, tokio::net::UnixStream, usize) {
         let (near, far) = tokio::net::UnixStream::pair().unwrap();
         let mut near = UnixStream::from(near);
+        assert_eq!(
+            format!("{near:?} {near:#?}"),
+            "UnixStream(..) UnixStream(..)"
+        );
         let mut sent = 0;
         while let Some(n) = futures_lite::future::poll_once(near.write(&[1; 1 << 16])).await {
             sent += n.unwrap();

@@ -469,14 +469,12 @@ impl ClientHandshake {
 /// `Cookie`).
 impl fmt::Debug for ClientHandshake {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // budget: caller: the header names the caller configured
-        let names: Vec<&str> = self.headers.iter().map(|h| h.name.as_str()).collect();
         f.debug_struct("ClientHandshake")
             .field("has_nonce", &self.opening.is_some())
             // Their number: some servers take a token that way.
             .field("protocols", &self.protocols.len())
             .field("origin_bytes", &self.origin.as_ref().map(|o| o.0.len()))
-            .field("headers", &names)
+            .field("headers", &self.headers.len())
             .finish_non_exhaustive()
     }
 }

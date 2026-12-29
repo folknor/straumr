@@ -38,13 +38,18 @@ pub enum Driver {
     #[cfg(feature = "tokio")]
     Tokio,
 }
-#[derive(Debug)]
 pub enum Socket {
     #[cfg(feature = "blocking")]
     AsyncIo(AsyncIoStream),
     #[cfg(feature = "tokio")]
     Tokio(tokio_util::compat::Compat<tokio::net::TcpStream>),
 }
+impl std::fmt::Debug for Socket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Socket(..)")
+    }
+}
+
 macro_rules! each {
     ($socket:expr, $cx:expr, $s:ident => $do:expr) => {
         match $socket.get_mut() {

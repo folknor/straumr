@@ -56,11 +56,21 @@ pub struct OriginPolicy {
     allow_missing: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum OriginRule {
     SameOrigin,
     AllowList(std::sync::Arc<[WebOrigin<Vec<u8>>]>),
     Any,
+}
+
+impl core::fmt::Debug for OriginRule {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::SameOrigin => f.write_str("SameOrigin"),
+            Self::Any => f.write_str("Any"),
+            Self::AllowList(origins) => f.debug_tuple("AllowList").field(&origins.len()).finish(),
+        }
+    }
 }
 
 impl Default for OriginPolicy {
@@ -222,7 +232,7 @@ impl OriginPolicy {
         host: Option<HostPort<'_>>,
         endpoint: Endpoint,
     ) -> bool {
-        let Some(host) = host.filter(|h| !h.empty_port) else {
+        let Some(host) = host.filter(|h| !h.empty_port()) else {
             return false;
         };
         let Some(origin) = origin else {
@@ -233,7 +243,7 @@ impl OriginPolicy {
             OriginRule::SameOrigin => WebOrigin::parse(origin).is_some_and(|o| {
                 !matches!(endpoint, Endpoint::Known(t) if t != o.transport)
                     && o.host.eq_ignore_ascii_case(&host.host)
-                    && o.port == host.port.unwrap_or(o.transport.default_port())
+                    && o.port == host.port().unwrap_or(o.transport.default_port())
             }),
             OriginRule::AllowList(origins) => WebOrigin::parse(origin)
                 .is_some_and(|o| origins.iter().any(|allowed| o.matches(allowed))),
@@ -283,7 +293,7 @@ impl core::fmt::Debug for AcceptPolicy {
             .field("require_protocol", &self.require_protocol)
             .field("max_request_head", &self.max_request_head)
             .field("settings", &self.settings)
-            .field("hosts", &self.hosts)
+            .field("hosts", &self.hosts.len())
             .field("endpoint", &self.endpoint)
             .finish()
     }
@@ -748,7 +758,7 @@ impl AcceptPolicy {
         let mut list = Vec::with_capacity(hosts.len());
         for entry in hosts {
             match straumr_http_core::grammar::OwnedAuthority::parse(entry.to_string()) {
-                Some(host) if !host.view().endpoint().empty_port => list.push(host),
+                Some(host) if !host.view().endpoint().empty_port() => list.push(host),
                 _ => return Err(ConfigError::InvalidHost),
             }
         }
@@ -813,7 +823,7 @@ impl AcceptPolicy {
         if self.hosts.is_empty() {
             return true;
         }
-        if got.empty_port {
+        if got.empty_port() {
             return false;
         }
         let default = match self.endpoint {
@@ -823,7 +833,7 @@ impl AcceptPolicy {
         self.hosts.iter().any(|entry| {
             let want = entry.view().endpoint();
             want.host.eq_ignore_ascii_case(&got.host)
-                && want.port.or(default) == got.port.or(default)
+                && want.port().or(default) == got.port().or(default)
         })
     }
 

@@ -1150,6 +1150,11 @@ fn test_driver_opening_debug_omits_wire_values() {
     for text in [
         format!("{client:?}"),
         format!("{accepted:?}"),
+        format!(
+            "{:?} {:#?}",
+            accepted.handshake.accept_key(),
+            accepted.handshake.accept_key()
+        ),
         format!("{decision:?}"),
         format!("{:?}", decision.response_fields()),
         format!("{answer:?}"),

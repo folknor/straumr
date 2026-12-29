@@ -391,28 +391,3 @@ Use a common bounded list formatter and show scan progress, field count and outc
 
 **Debug output has no field-count bound.** `request::DebugHeaders` prints each name once per value. Request, builder and response Debug use it, even before admission. Error Debug prints the entire lost-attempt vector. Values, origins and bodies are intentionally omitted. A large set of repeated fields or a long history can still dominate a diagnostic line. Limit the summary by count and output bytes, state the omitted count and keep structured accessors complete. Test long individual names, repetitions and multiple losses with marker values. I found no direct stdout or stderr channel in the production scope. The absence of per-request refusal events follows the explicit caller-reporting rule in `docs/timeouts-and-errors.md`.
 
-## DIAG-058 - Sockets print addresses and paths
-
-*Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
-
-`Unix` hides its path, but `AsyncIoUnixStream::fmt` includes the Async socket. async-io 2.7.0 derives Debug over its inner standard stream. `Socket` and `AsyncIoStream` derive Debug too. async-net 2.0.0 delegates to its inner Async, and Tokio's Compat and TcpStream delegate through Mio to the underlying stream. These paths can include local and remote IPs, ports or Unix socket paths with user or service names. The Tokio Unix wrapper in straumr-time also prints its socket. This concerns formatting the public stream, including in assertion failures. I found no production event here printing those streams. DialError separately uses SafeDebug correctly.
-
-Use opaque Debug for each public wrapper, including directly extractable variants where the crate owns the type. Exercise normal and alternate Debug with connected peers and a marker in a scratch Unix path. Require no path, addresses or raw handles. A field/type lint against derived Debug on socket owners can supplement the tests.
-
-*Hygiene hunt, `time`; paths relative to `crates/straumr-time/src/`.*
-
-`unix.rs::UnixStream::fmt` prints the Tokio socket. Tokio 1.55.1 forwards to Mio 1.2.6, whose Unix stream and `IoSource` forward to the inner socket. The HTTP async-io wrapper also prints its socket. This makes diagnostic detail depend on foreign formatting, potentially including local or peer pathnames containing account names. `TimedSocket` deliberately omits the socket. I found no direct emission of a pathname by the time crate's logger.
-
-Use a bounded structural debug view for both wrappers. Test connected named sockets with a distinctive path component and assert it is absent in both debug formats. Keep explicit address or peer credential access separate.
-
-## DIAG-063 - Addresses, policies and keys of WebSocket print by different rules
-
-*Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
-
-**Debug detail depends on the entry point.** WsUrl prints the full hostname or IP and port. Its test explicitly requires that output. ServerHandshake prints host length and HTTP core hides Host and OwnedAuthority. A user-specific hostname or literal address can therefore appear when an application logs the URL object. AcceptPolicy prints entire host and origin lists through nested Debug even though host contents there are hidden. ClientHandshake allocates and prints all configured extra header names. Prefer counts and lengths and make endpoint detail explicit opt-in. Extend test_driver_opening_debug_omits_wire_values to URLs, long lists and both Debug modes. AcceptKey's own Debug prints the entire public handshake answer while enclosing objects hide it. Keep Display for explicit serialization and align Debug if the intent is to hide wire values. I saw no message bodies, credential values or close reasons in the inspected production event payloads, and no direct production console logging.
-
-## DIAG-064 - The dialer prints an address and leaves out settings
-
-*Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-**Endpoint disclosure in Debug.** `Dialer::fmt` prints the full address override, including IP and port. This may identify a person or internal endpoint when applications print configuration. It omits the attempt delay and whether the route was customized. Print presence and safe policy fields, and test with a sentinel address. I found no direct production stdout/stderr or logging of message contents in these drivers. The scope of this observation is Debug, not automatic event dispatch.

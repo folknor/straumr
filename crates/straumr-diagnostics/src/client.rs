@@ -54,7 +54,7 @@ fn next_number() -> NonZeroU64 {
 pub fn allocate(last: &std::sync::atomic::AtomicU64) -> NonZeroU64 {
     use std::sync::atomic::Ordering::Relaxed;
     let previous = last
-        .fetch_update(Relaxed, Relaxed, |n| n.checked_add(1))
+        .try_update(Relaxed, Relaxed, |n| n.checked_add(1))
         .expect("diagnostic identifiers exhausted");
     NonZeroU64::new(previous + 1).expect("checked increment")
 }

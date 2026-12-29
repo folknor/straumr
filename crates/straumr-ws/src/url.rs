@@ -101,8 +101,6 @@ impl std::fmt::Debug for WsUrl {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WsUrl")
             .field("scheme", &self.scheme)
-            .field("host", &self.host())
-            .field("port", &self.port)
             .field("target_bytes", &self.target.len())
             .finish()
     }
@@ -193,7 +191,7 @@ impl WsUrl {
             // including brackets on IPv6. All acceptance stays in HostPort.
             if let Some((host, _)) = authority.rsplit_once(':')
                 && HostPort::parse(host.as_bytes())
-                    .is_some_and(|part| part.port.is_none() && !part.empty_port)
+                    .is_some_and(|part| part.port().is_none() && !part.empty_port())
             {
                 UrlError::InvalidPort
             } else {
@@ -349,11 +347,12 @@ mod tests {
             let bytes = url.target().len();
             assert_eq!(
                 format!("{url:?}"),
-                format!(
-                    "WsUrl {{ scheme: Wss, host: \"a.example\", port: 8443, target_bytes: {bytes} }}"
-                )
+                format!("WsUrl {{ scheme: Wss, target_bytes: {bytes} }}")
             );
-            assert!(!format!("{url:#?}").contains("s3cret"));
+            let text = format!("{url:#?}");
+            assert!(
+                !text.contains("s3cret") && !text.contains("a.example") && !text.contains("8443")
+            );
         }
     }
 
