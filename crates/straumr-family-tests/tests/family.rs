@@ -193,7 +193,9 @@ fn family_blocking_http1_and_connect() {
     for through_proxy in [false, true] {
         let (address, roots, server) = blocking_origin();
         let proxy = through_proxy.then(|| tunnel(address, 1));
-        let client = http::BlockingClient::new(client_config(roots, proxy.as_ref().map(|p| p.0)));
+        let client =
+            http::BlockingClient::try_new(client_config(roots, proxy.as_ref().map(|p| p.0)))
+                .unwrap();
         let response = client.send(Request::get(&url(address)).unwrap()).unwrap();
         assert_eq!(response.protocol, Protocol::Http1);
         assert_eq!(response.status, 200);
@@ -209,7 +211,7 @@ fn family_blocking_http1_and_connect() {
 #[test]
 fn family_blocking_streaming() {
     let (address, roots, server) = blocking_origin();
-    let client = http::BlockingClient::new(client_config(roots, None));
+    let client = http::BlockingClient::try_new(client_config(roots, None)).unwrap();
     let request = Request::new(Method::POST, &format!("{}/echo", url(address)))
         .unwrap()
         .body(Body::reader(PAYLOAD, None));
@@ -306,7 +308,8 @@ mod asynchronous {
             let (address, roots, server) = origin(protocol).await;
             let proxy = through_proxy.then(|| tunnel(address, 1));
             let client =
-                http::Client::tokio(newer(client_config(roots, proxy.as_ref().map(|p| p.0))));
+                http::Client::try_tokio(newer(client_config(roots, proxy.as_ref().map(|p| p.0))))
+                    .unwrap();
             let response = client
                 .send(Request::get(&url(address)).unwrap())
                 .await
@@ -326,7 +329,7 @@ mod asynchronous {
     async fn family_streaming() {
         for protocol in [Protocol::Http1, Protocol::Http2] {
             let (address, roots, server) = origin(protocol).await;
-            let client = http::Client::tokio(newer(client_config(roots, None)));
+            let client = http::Client::try_tokio(newer(client_config(roots, None))).unwrap();
             let request = Request::new(Method::POST, &format!("{}/echo", url(address)))
                 .unwrap()
                 .body(Body::tokio(PAYLOAD, None));
@@ -397,7 +400,8 @@ mod asynchronous {
             let stop = async { stopped.await.unwrap() };
             let task = tokio::spawn(server.tls(listener, acceptor, stop));
 
-            let client = http::Client::tokio(newer(client_config(roots.clone(), None)));
+            let client =
+                http::Client::try_tokio(newer(client_config(roots.clone(), None))).unwrap();
             let response = client
                 .send(Request::get(&url(address)).unwrap())
                 .await
@@ -737,10 +741,11 @@ fn client_consumes_server_framing() {
             }
             bytes
         });
-        let client = http::BlockingClient::new(http::Config {
+        let client = http::BlockingClient::try_new(http::Config {
             total_timeout: patience(),
             ..http::Config::default()
-        });
+        })
+        .unwrap();
         let response = client
             .send(Request::new(method, &format!("http://{addr}/")).unwrap())
             .unwrap();
@@ -775,7 +780,8 @@ fn connect_refusals_reach_the_client_with_the_proxy_cause() {
             assert!(request.starts_with("CONNECT example.invalid:443 HTTP/1.1\r\n"));
             format!("HTTP/1.1 {status} Refused\r\nProxy-Authenticate: Basic realm=test\r\nContent-Length: 0\r\n\r\n").into_bytes()
         });
-        let client = http::BlockingClient::new(client_config(identity().1, Some(addr)));
+        let client =
+            http::BlockingClient::try_new(client_config(identity().1, Some(addr))).unwrap();
         let error = client
             .send(Request::get("https://example.invalid/").unwrap())
             .err()
@@ -810,7 +816,7 @@ fn family_http2_without_a_runtime() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let client = http::Client::tokio(newer(client_config(roots, None)));
+        let client = http::Client::try_tokio(newer(client_config(roots, None))).unwrap();
         let asked = (0..20).map(|n| {
             let (client, url) = (client.clone(), url(address));
             tokio::spawn(async move {

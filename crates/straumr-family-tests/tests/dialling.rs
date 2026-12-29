@@ -189,7 +189,9 @@ fn every_connector_asks_the_clients_resolver_and_keeps_its_delay() {
                 };
                 config.limits.attempt_delay = DELAY;
                 let url = format!("http://origin.test:{}/", address.port());
-                let sent = BlockingClient::new(config).send(Request::get(&url).unwrap());
+                let sent = BlockingClient::try_new(config)
+                    .unwrap()
+                    .send(Request::get(&url).unwrap());
                 assert_eq!(sent.unwrap().status, 204, "{}", way.name);
                 &way.request
             };
@@ -309,7 +311,9 @@ fn every_connector_waits_for_the_clients_pool() {
             ..Config::default()
         };
         config.limits.dns = pool.clone();
-        let sent = BlockingClient::new(config).send(Request::get("http://a.invalid/").unwrap());
+        let sent = BlockingClient::try_new(config)
+            .unwrap()
+            .send(Request::get("http://a.invalid/").unwrap());
         let error = sent.err().unwrap();
         assert_eq!(error.kind(), ErrorKind::ConnectTimeout, "{}", way.name);
         assert_eq!(error.connect_stage(), Some(ConnectStage::Resolve));

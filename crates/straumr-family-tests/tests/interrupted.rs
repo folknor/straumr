@@ -452,7 +452,7 @@ impl straumr_http::Connector for Connector {
 async fn http_goes_on() {
     use straumr_http::{Client, Config, ErrorKind, Protocol, ProtocolPolicy, Request};
     let client = |protocol, clock: &Arc<HandClock>, open| {
-        Client::tokio(Config {
+        Client::try_tokio(Config {
             clock: Some(clock.handle()),
             protocol: match protocol {
                 Protocol::Http1 => ProtocolPolicy::Http1,
@@ -461,6 +461,7 @@ async fn http_goes_on() {
             connector: Arc::new(Connector(protocol, open)),
             ..Config::default()
         })
+        .unwrap()
     };
     for protocol in [Protocol::Http1, Protocol::Http2] {
         let clock = HandClock::new();
@@ -652,7 +653,7 @@ async fn a_stray_response_behind_a_read_that_was_put_off_answers_nothing() {
             let held = Arc::<AtomicUsize>::default();
             let stray = Stray::default();
             let peers = Peers::default();
-            let client = Client::tokio(Config {
+            let client = Client::try_tokio(Config {
                 protocol: ProtocolPolicy::Http1,
                 connector: Arc::new(Layered {
                     layers,
@@ -663,7 +664,8 @@ async fn a_stray_response_behind_a_read_that_was_put_off_answers_nothing() {
                     stray: std::sync::Mutex::new(Some(stray.clone())),
                 }),
                 ..Config::default()
-            });
+            })
+            .unwrap();
             let request = || Request::get("http://o.test/").unwrap();
             let first = client.send(request()).await.unwrap();
             assert_eq!(first.text().await.unwrap(), "ok");

@@ -30,10 +30,11 @@ fn fetch(coding: &str, content: &[u8]) -> Option<(ErrorKind, ClientConnection)> 
         drop(peer.shutdown(Shutdown::Write));
         drop(io::copy(&mut peer, &mut io::sink()));
     });
-    let client = BlockingClient::new(Config {
+    let client = BlockingClient::try_new(Config {
         total_timeout: patience(),
         ..Config::default()
-    });
+    })
+    .unwrap();
     let read = client
         .send(Request::get(&url).unwrap())
         .and_then(BlockingResponse::bytes);

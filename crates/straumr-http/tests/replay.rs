@@ -66,7 +66,7 @@ impl Origin {
         }
     }
     fn client(&self) -> BlockingClient {
-        BlockingClient::new(self.config())
+        BlockingClient::try_new(self.config()).unwrap()
     }
     /// Every script ran to its end, and there was a connection for each.
     fn done(self, client: BlockingClient, dials: usize) {
@@ -231,11 +231,12 @@ fn a_second_attempt_that_fails_is_the_last() {
                     }
                 }),
             ]);
-            let client = BlockingClient::new(Config {
+            let client = BlockingClient::try_new(Config {
                 clock: Some(clock.handle()),
                 total_timeout: HEAD * 2,
                 ..origin.config()
-            });
+            })
+            .unwrap();
             warm(&client, &origin.url);
             let mut request = client.get(&origin.url);
             if silent {
@@ -278,7 +279,7 @@ fn a_redirect_can_be_made_again_too() {
         redirects: Redirect::Follow(NonZeroUsize::MIN),
         ..origin.config()
     };
-    let client = BlockingClient::new(config.clone());
+    let client = BlockingClient::try_new(config.clone()).unwrap();
     warm(&client, &origin.url);
     let url = format!("{}a", origin.url);
     let response = client.get(&url).send().unwrap();
@@ -291,10 +292,11 @@ fn a_redirect_can_be_made_again_too() {
 
     // The client would, and this request does not, behind the redirect either.
     let origin = Origin::new(vec![redirect("GET /a ")]);
-    let client = BlockingClient::new(Config {
+    let client = BlockingClient::try_new(Config {
         connector: Arc::new(Counted(Arc::clone(&origin.dials))),
         ..config
-    });
+    })
+    .unwrap();
     let request = client.get(&format!("{}a", origin.url));
     let request = request.edit(|request| request.replay = Some(Replay::Never));
     let error = request.send().err().unwrap();
@@ -356,10 +358,11 @@ fn streams_lost_together_share_one_new_connection() {
             drop(io::copy(s, &mut io::sink()));
         }),
     ]);
-    let client = BlockingClient::new(Config {
+    let client = BlockingClient::try_new(Config {
         protocol: H2,
         ..origin.config()
-    });
+    })
+    .unwrap();
     client.get(&origin.url).send().unwrap();
     thread::scope(|scope| {
         for _ in 0..CALLERS {
@@ -395,10 +398,11 @@ fn a_goaway_and_a_partial_answer_are_about_their_streams() {
             drop(io::copy(s, &mut io::sink()));
         }),
     ]);
-    let client = BlockingClient::new(Config {
+    let client = BlockingClient::try_new(Config {
         protocol: H2,
         ..origin.config()
-    });
+    })
+    .unwrap();
     client.get(&origin.url).send().unwrap();
     let post = client.post(&origin.url).json(&["a"]).send().unwrap();
     let [lost] = post.lost_attempts() else {
@@ -416,10 +420,11 @@ fn a_goaway_and_a_partial_answer_are_about_their_streams() {
         // HEADERS without END_HEADERS, and nothing after them.
         s.write_all(&frame(1, 0, stream, b"\x88")).unwrap();
     })]);
-    let client = BlockingClient::new(Config {
+    let client = BlockingClient::try_new(Config {
         protocol: H2,
         ..origin.config()
-    });
+    })
+    .unwrap();
     client.get(&origin.url).send().unwrap();
     let error = client.get(&origin.url).send().err().unwrap();
     assert_eq!(error.kind(), ErrorKind::Truncated);
@@ -460,10 +465,11 @@ fn a_caller_that_hears_late_of_a_loss_uses_the_connection_there_is() {
     ]);
     let runtime = runtime();
     runtime.block_on(async {
-        let client = Client::tokio(Config {
+        let client = Client::try_tokio(Config {
             protocol: H2,
             ..origin.config()
-        });
+        })
+        .unwrap();
         drop(client.get(&origin.url).send().await.unwrap());
         let mut late = Box::pin(client.get(&origin.url).send());
         let polled = futures_lite::future::poll_once(&mut late).await;
@@ -501,11 +507,12 @@ fn both_attempts_share_one_total() {
     ]);
     let runtime = runtime();
     let error = runtime.block_on(async {
-        let client = Client::tokio(Config {
+        let client = Client::try_tokio(Config {
             clock: Some(clock.handle()),
             total_timeout: SHARE * 2 - Duration::from_secs(1),
             ..origin.config()
-        });
+        })
+        .unwrap();
         let first = client.get(&origin.url).send().await.unwrap();
         assert_eq!(first.bytes().await.unwrap(), b"ok");
         client.get(&origin.url).send().await.err().unwrap()

@@ -123,7 +123,7 @@ fn driver_timeouts_can_be_off_or_huge() {
             } else {
                 late_h2_peer(Arc::clone(&clock))
             };
-            let client = BlockingClient::new(patient(protocol, timeout, &clock));
+            let client = BlockingClient::try_new(patient(protocol, timeout, &clock)).unwrap();
             let mut request = first_request(protocol, &url);
             request.timeout = Some(timeout);
             request.head_timeout = Some(timeout);
@@ -154,7 +154,7 @@ fn tokio_timeouts_can_be_off_or_huge() {
                 late_h2_peer(Arc::clone(&clock))
             };
             runtime.block_on(async {
-                let client = Client::tokio(patient(protocol, timeout, &clock));
+                let client = Client::try_tokio(patient(protocol, timeout, &clock)).unwrap();
                 let response = client.send(first_request(protocol, &url)).await.unwrap();
                 assert_eq!(response.bytes().await.unwrap(), b"ok");
                 clock.step();
@@ -191,13 +191,14 @@ fn driver_callers_share_a_dial_and_its_timeout() {
 fn callers_share_a_dial(protocol: ProtocolPolicy, url: &str) {
     let never = Arc::new(Never(AtomicUsize::new(0)));
     let clock = HandClock::new();
-    let c = BlockingClient::new(Config {
+    let c = BlockingClient::try_new(Config {
         protocol,
         connector: Arc::<Never>::clone(&never),
         connect_timeout: NonZeroDuration::new(T).unwrap(),
         clock: Some(clock.handle()),
         ..setup()
-    });
+    })
+    .unwrap();
     let end = clock.now() + T;
     thread::scope(|s| {
         let callers = [(); 4].map(|()| {
@@ -256,13 +257,14 @@ fn driver_a_timeout_is_shared_only_if_it_is_the_connectors_own() {
             own,
         });
         let clock = HandClock::new();
-        let c = BlockingClient::new(Config {
+        let c = BlockingClient::try_new(Config {
             protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
             connector: Arc::<Slow>::clone(&slow),
             connect_timeout: NonZeroDuration::new(T).unwrap(),
             clock: Some(clock.handle()),
             ..setup()
-        });
+        })
+        .unwrap();
         let send = || {
             let error = c
                 .send(Request::get("http://dummy/").unwrap())
@@ -325,13 +327,14 @@ fn driver_a_failure_behind_the_total_is_shared_as_it_was() {
         dials: AtomicUsize::new(0),
         fail,
     });
-    let c = BlockingClient::new(Config {
+    let c = BlockingClient::try_new(Config {
         protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
         connector: Arc::<Refused>::clone(&route),
         connect_timeout: NonZeroDuration::MAX,
         clock: Some(clock.handle()),
         ..setup()
-    });
+    })
+    .unwrap();
     let send = |total| {
         let mut request = Request::get("http://dummy/").unwrap();
         request.timeout = Some(total);
@@ -375,13 +378,14 @@ fn driver_a_failure_behind_the_total_is_shared_as_it_was() {
 fn driver_a_total_timeout_says_what_it_ended() {
     let never = Arc::new(Never(AtomicUsize::new(0)));
     let clock = HandClock::new();
-    let c = BlockingClient::new(Config {
+    let c = BlockingClient::try_new(Config {
         protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
         connector: Arc::<Never>::clone(&never),
         connect_timeout: NonZeroDuration::MAX,
         clock: Some(clock.handle()),
         ..setup()
-    });
+    })
+    .unwrap();
     let send = |total, stage| {
         let mut request = Request::get("http://dummy/").unwrap();
         request.timeout = Some(total);
@@ -454,13 +458,14 @@ fn driver_admission_to_the_pool_counts_against_the_deadlines() {
         hold: std::sync::Mutex::default(),
         dials: AtomicUsize::new(0),
     });
-    let client = BlockingClient::new(Config {
+    let client = BlockingClient::try_new(Config {
         clock: Some(clock.handle()),
         connector: Arc::<Asked>::clone(&route),
         addresses: [("a.test".into(), address)].into(),
         connect_timeout: NonZeroDuration::new(T).unwrap(),
         ..setup()
-    });
+    })
+    .unwrap();
     let ask = |hold, total| {
         *route.hold.lock().unwrap() = hold;
         let mut request = Request::get("http://a.test/").unwrap();
@@ -497,12 +502,13 @@ fn driver_total_deadline_holds_while_the_peer_goes_on() {
             .unwrap();
         s
     });
-    let mut response = BlockingClient::new(Config {
+    let mut response = BlockingClient::try_new(Config {
         clock: Some(clock.handle()),
         total_timeout: T * 2,
         idle_timeout: T,
         ..setup()
     })
+    .unwrap()
     .send(Request::get(&url).unwrap())
     .unwrap();
     let mut peer = peer.join().unwrap();
@@ -530,11 +536,12 @@ fn driver_deadlines() {
             .unwrap();
         hold(&mut s);
     });
-    let client = BlockingClient::new(Config {
+    let client = BlockingClient::try_new(Config {
         clock: Some(clock.handle()),
         idle_timeout: T,
         ..setup()
-    });
+    })
+    .unwrap();
     let mut response = client.send(Request::get(&url).unwrap()).unwrap();
     let mut first = [0];
     response.read_exact(&mut first).unwrap();
@@ -601,10 +608,11 @@ fn driver_head_and_idle_are_separate() {
     });
     let mut req = Request::get(&url).unwrap();
     req.head_timeout = Some(T);
-    let client = BlockingClient::new(Config {
+    let client = BlockingClient::try_new(Config {
         clock: Some(clock),
         ..setup()
-    });
+    })
+    .unwrap();
     assert_eq!(
         client.send(req).err().map(|e| e.kind()),
         Some(ErrorKind::HeadTimeout)
@@ -629,12 +637,13 @@ fn driver_deadline_reaches_connector_and_late_success_is_dropped() {
         }
     }
     let clock = HandClock::new();
-    let c = BlockingClient::new(Config {
+    let c = BlockingClient::try_new(Config {
         connector: Arc::new(Slow(Arc::clone(&clock))),
         clock: Some(clock),
         connect_timeout: NonZeroDuration::new(T).unwrap(),
         ..setup()
-    });
+    })
+    .unwrap();
     assert_eq!(
         c.send(Request::get("http://a/").unwrap())
             .err()

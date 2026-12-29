@@ -189,10 +189,11 @@ fn the_proxy_and_the_origin_are_told_apart() {
         let route = format!("https://localhost:{}", proxy.port());
         let connector = through(&route, &only(ProtocolVersion::TLSv1_2, &trust))
             .with_origin_tls(only(ProtocolVersion::TLSv1_3, &origin_trust));
-        let client = BlockingClient::new(Config {
+        let client = BlockingClient::try_new(Config {
             connector: Arc::new(HttpConnector::new(connector).forward_http()),
             ..Config::default()
-        });
+        })
+        .unwrap();
         let (response, mut told) = observed(|| client.send(Request::get(&url).unwrap()));
         assert_eq!(response.unwrap().text().unwrap(), "origin");
         told.retain(|event| event.handshake().is_some());

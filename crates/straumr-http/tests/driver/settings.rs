@@ -226,7 +226,7 @@ fn driver_smallest_response_heads_fit() {
             ..setup()
         };
         cfg.limits.h2_response_header_list_size = 42;
-        let client = BlockingClient::new(cfg);
+        let client = BlockingClient::try_new(cfg).unwrap();
         let result = client.send(Request::get(&url).unwrap());
         if fits {
             assert_eq!(result.unwrap().status, 204);
@@ -341,10 +341,11 @@ fn rejected_pin_is_available_only_on_request() {
 #[test]
 fn documented_defaults_reach_the_peer_directly() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let client = BlockingClient::new(Config {
+    let client = BlockingClient::try_new(Config {
         addresses: [("example.test".into(), listener.local_addr().unwrap())].into(),
         ..Config::default()
-    });
+    })
+    .unwrap();
     let peer = thread::spawn(move || {
         let mut s = accept(&listener);
         assert!(head(&mut s).starts_with("get /here http/1.1\r\n"));

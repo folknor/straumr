@@ -51,13 +51,14 @@ fn two_requests(policy: ServerPolicy, trusted: bool) {
         }
     });
     let tls = TlsPolicy::with_trust(Trust::roots(roots).unwrap());
-    let client = BlockingClient::new(Config {
+    let client = BlockingClient::try_new(Config {
         connector: Arc::new(Direct(tls)),
         protocol: ProtocolPolicy::NegotiateHttp2OverTls,
         addresses: [("localhost".into(), address)].into(),
         total_timeout: patience(),
         ..Config::default()
-    });
+    })
+    .unwrap();
     for _ in 0..2 {
         let response = client.send(Request::get("https://localhost/").unwrap());
         if !trusted {

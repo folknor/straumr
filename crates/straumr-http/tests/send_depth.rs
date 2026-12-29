@@ -19,6 +19,6 @@ async fn two(client: Client, request: Request) -> Result<Vec<u8>> {
 #[test]
 fn a_request_can_be_spawned() {
     fn spawned<F: Future + Send + 'static>(_: F) {}
-    let client = Client::tokio(straumr_http::Config::default());
+    let client = Client::try_tokio(straumr_http::Config::default()).unwrap();
     spawned(two(client, Request::get("http://a.test/").unwrap()));
 }

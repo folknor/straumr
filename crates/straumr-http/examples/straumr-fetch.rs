@@ -13,10 +13,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let url = args
         .next()
         .ok_or("usage: straumr-fetch [--h2 | --h2-prior-knowledge] URL")?;
-    let client = BlockingClient::new(Config {
+    let client = BlockingClient::try_new(Config {
         protocol,
         ..Config::default()
-    });
+    })?;
     let mut response = client.send(Request::get(&url)?)?;
     eprintln!("{:?} {}", response.protocol, response.status);
     std::io::copy(&mut response, &mut std::io::stdout().lock())?;

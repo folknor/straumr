@@ -77,7 +77,8 @@ fn exchange(cfg: Config, serve: impl FnOnce(&mut Peer) + Send + 'static) -> Resu
         head(&mut s);
         serve(&mut s);
     });
-    let result = BlockingClient::new(cfg)
+    let result = BlockingClient::try_new(cfg)
+        .unwrap()
         .send(Request::get(&url).unwrap())
         .and_then(BlockingResponse::bytes);
     t.join().unwrap();
@@ -152,11 +153,12 @@ fn driver_expect() {
             .unwrap()
             .body(Body::bytes(b"test"));
         req.expect_continue = true;
-        let c = BlockingClient::new(Config {
+        let c = BlockingClient::try_new(Config {
             clock: Some(clock),
             continue_timeout: T,
             ..setup()
-        });
+        })
+        .unwrap();
         let r = c.send(req).unwrap();
         assert_eq!(r.status, if mode == 1 { 417 } else { 200 });
         r.bytes().unwrap();
@@ -215,7 +217,8 @@ fn debug_output_has_header_names_and_no_values() {
         )
         .unwrap();
     });
-    let response = BlockingClient::new(setup())
+    let response = BlockingClient::try_new(setup())
+        .unwrap()
         .send(Request::get(&url).unwrap())
         .unwrap();
     t.join().unwrap();
@@ -270,10 +273,11 @@ fn driver_policy() {
     let request = Request::get("http://localhost").unwrap();
     assert!(request.multipart(form).is_err());
     let closed = straumr_test_support::ClosedPort::new();
-    let error = BlockingClient::new(Config {
+    let error = BlockingClient::try_new(Config {
         addresses: [("localhost".into(), closed.address())].into(),
         ..Config::default()
     })
+    .unwrap()
     .send(Request::get("https://localhost").unwrap())
     .err()
     .unwrap();
@@ -334,10 +338,11 @@ fn h2_result(data: Vec<u8>) -> Result<Vec<u8>> {
         drop(s.write_all(&data));
         until_closed(s);
     });
-    let result = BlockingClient::new(Config {
+    let result = BlockingClient::try_new(Config {
         protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
         ..setup()
     })
+    .unwrap()
     .send(Request::get(&url).unwrap())
     .and_then(BlockingResponse::bytes);
     t.join().unwrap();
@@ -359,10 +364,11 @@ fn driver_trust_boundary_and_deadline_after_headers() {
     let mut request = Request::get(&url).unwrap();
     request.timeout = Some(T * 2);
     let clock = HandClock::new();
-    let response = BlockingClient::new(Config {
+    let response = BlockingClient::try_new(Config {
         clock: Some(clock.handle()),
         ..setup()
     })
+    .unwrap()
     .send(request)
     .unwrap();
     t.join().unwrap();
@@ -371,10 +377,11 @@ fn driver_trust_boundary_and_deadline_after_headers() {
         response.bytes().unwrap_err().kind(),
         ErrorKind::TotalTimeout
     );
-    let secure = BlockingClient::new(Config {
+    let secure = BlockingClient::try_new(Config {
         scheme_policy: straumr_http::SchemePolicy::HttpsOnly,
         ..setup()
-    });
+    })
+    .unwrap();
     assert!(matches!(
         secure.send(Request::get(&url).unwrap()),
         Err(e) if e.kind() == ErrorKind::Invalid
@@ -400,7 +407,8 @@ fn driver_auth_and_form() {
         .form(&[("field", "a b")])
         .unwrap();
     assert!(
-        BlockingClient::new(setup())
+        BlockingClient::try_new(setup())
+            .unwrap()
             .send(request)
             .unwrap()
             .json::<bool>()
@@ -412,12 +420,13 @@ fn driver_auth_and_form() {
 #[test]
 fn driver_loopback_is_direct_and_cannot_be_overridden_off_host() {
     let never = Arc::new(Never(AtomicUsize::new(0)));
-    let c = BlockingClient::new(Config {
+    let c = BlockingClient::try_new(Config {
         connector: std::sync::Arc::<Never>::clone(&never),
         scheme_policy: straumr_http::SchemePolicy::HttpsOrLoopback,
         addresses: [("localhost".into(), "192.0.2.1:80".parse().unwrap())].into(),
         ..setup()
-    });
+    })
+    .unwrap();
     for url in ["http://localhost/", "http://a.test/"] {
         assert_eq!(
             c.send(Request::get(url).unwrap()).err().map(|e| e.kind()),
@@ -478,10 +487,11 @@ fn forwarding_checks_credentials_only_while_writing_the_head() {
         }
     }
     let revoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let c = BlockingClient::new(Config {
+    let c = BlockingClient::try_new(Config {
         connector: Arc::new(Route(std::sync::Arc::<_>::clone(&revoked))),
         ..setup()
-    });
+    })
+    .unwrap();
     let (url, t) = server(move |mut s| {
         assert!(head(&mut s).starts_with("put http://"));
         revoked.store(true, Ordering::SeqCst);
@@ -513,10 +523,11 @@ fn resolver_failure_keeps_its_cause_and_origin() {
         }
     }
 
-    let client = BlockingClient::new(Config {
+    let client = BlockingClient::try_new(Config {
         resolver: Some(Arc::new(Missing)),
         ..setup()
-    });
+    })
+    .unwrap();
     let error = client
         .send(Request::get("http://example.invalid/test?secret=value").unwrap())
         .err()
@@ -558,10 +569,11 @@ fn a_resolver_says_whose_failure_it_was() {
             "Local",
         ),
     ] {
-        let client = BlockingClient::new(Config {
+        let client = BlockingClient::try_new(Config {
             resolver: Some(Arc::new(Fixed(answer))),
             ..setup()
-        });
+        })
+        .unwrap();
         let error = client
             .send(Request::get("http://a.test/").unwrap())
             .err()

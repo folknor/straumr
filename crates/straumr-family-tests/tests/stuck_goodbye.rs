@@ -160,11 +160,12 @@ async fn no_request_begins_behind_a_goodbye_whose_answer_is_stuck() {
             dials: AtomicUsize::new(0),
             ended: Arc::default(),
         });
-        let client = Client::tokio(Config {
+        let client = Client::try_tokio(Config {
             protocol: ProtocolPolicy::Http1,
             connector: Arc::<Connector>::clone(&connector),
             ..Config::default()
-        });
+        })
+        .unwrap();
         for dials in 1..=2 {
             let request = Request::get("http://o.test/").unwrap();
             let response = client.send(request).await.unwrap();

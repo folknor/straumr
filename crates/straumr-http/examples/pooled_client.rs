@@ -5,10 +5,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let url = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "https://example.com/".into());
-    let client = Client::tokio(Config {
+    let client = Client::try_tokio(Config {
         max_connections_per_host: 4,
         ..Config::default()
-    });
+    })?;
     for _ in 0..2 {
         let response = client.send(Request::get(&url)?).await?;
         println!("{}", response.text().await?);

@@ -55,10 +55,10 @@ with IO and time drivers enabled):
 # #[cfg(feature = "tokio")]
 async fn fetch() -> straumr_http::Result<()> {
     use straumr_http::{Client, Config, Method, ProtocolPolicy, Request};
-    let client = Client::tokio(Config {
+    let client = Client::try_tokio(Config {
         protocol: ProtocolPolicy::NegotiateHttp2OverTls,
         ..Config::default()
-    });
+    })?;
     let request = Request::new(Method::POST, "https://example.com/events")?
         .json(&["one", "two"])?;
     let mut response = client.send(request).await?;
@@ -77,7 +77,7 @@ async fn fetch() -> straumr_http::Result<()> {
 | `high-level-client` | yes | Pooled client, request/response builders, JSON/form/multipart, decompression, and `resume`. Requires `blocking` or `tokio` |
 | `webpki-roots` | yes | Bundled Mozilla root certificates |
 | `public-suffix` | yes | Wildcard certificates do not match names directly under a public suffix (such as `co.uk`) |
-| `tokio` | no | Tokio driver. With `high-level-client`, adds `Client::tokio`, `Client::try_tokio`, and `Body::tokio` |
+| `tokio` | no | Tokio driver. With `high-level-client`, adds `Client::try_tokio`, and `Body::tokio` |
 | `native-roots` | no | System root bundle and certificate directories on Unix (elsewhere, only `SSL_CERT_FILE` / `SSL_CERT_DIR`; does not read the Windows certificate store) |
 | `system-trust` | no | `straumr_tls::tls::Trust::system`, for `TlsPolicy::with_trust` (OS verification on Windows and macOS, installed root bundle elsewhere) |
 
@@ -89,8 +89,7 @@ engines live in `straumr-http-core`.
 ## Configuration and TLS
 
 Use `BlockingClient::try_new` or `Client::try_tokio` (or `Config::validate`) to
-check settings at construction; `BlockingClient::new` and `Client::tokio` panic
-on invalid settings.
+check settings at construction. Invalid settings return an error.
 
 - **TLS roots and policy**: Enabled root features combine across the dependency
   graph. Without any root source, the default `TlsPolicy` fails every TLS

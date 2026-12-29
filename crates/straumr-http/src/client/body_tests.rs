@@ -70,11 +70,12 @@ fn a_probed_empty_reader_is_not_retried_on_a_stale_connection() {
         peer.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
         assert!(read_head(&mut peer).starts_with("PUT / "));
     });
-    let client = BlockingClient::new(Config {
+    let client = BlockingClient::try_new(Config {
         replay: Replay::StaleConnection,
         total_timeout: patience(),
         ..Config::default()
-    });
+    })
+    .unwrap();
     let warm = client.send(Request::get(&url).unwrap()).unwrap();
     assert!(warm.bytes().unwrap().is_empty());
     let request = Request::new(Method::PUT, &url)

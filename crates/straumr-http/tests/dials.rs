@@ -34,7 +34,7 @@ fn client(change: impl FnOnce(&mut Config)) -> Client {
         ..Config::default()
     };
     change(&mut config);
-    Client::tokio(config)
+    Client::try_tokio(config).unwrap()
 }
 
 fn get(url: &str) -> Request {

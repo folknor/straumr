@@ -69,7 +69,7 @@ fn an_expired_connection_says_goodbye_over_tls() {
             rest
         });
         let clock = HandClock::new();
-        let client = BlockingClient::new(Config {
+        let client = BlockingClient::try_new(Config {
             connector: Arc::new(Direct(TlsPolicy::with_trust(own.trust()))),
             addresses: [("localhost".into(), address)].into(),
             protocol: if http2 {
@@ -85,7 +85,8 @@ fn an_expired_connection_says_goodbye_over_tls() {
             ping_interval: NonZeroDuration::MAX,
             clock: Some(clock.handle()),
             ..Config::default()
-        });
+        })
+        .unwrap();
         let request = Request::get("https://localhost/").unwrap();
         drop(client.send(request).unwrap());
         eventually("the wait for the idle time", || clock.waits(IDLE));

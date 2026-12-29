@@ -244,7 +244,7 @@ fn a_client_waits_for_a_late_refusal_through_tls_and_not_for_ever() {
                 .unwrap()
                 .body(Body::stream(upload, None));
             let sent = async move {
-                let answer = Client::tokio(config).send(request).await?;
+                let answer = Client::try_tokio(config).unwrap().send(request).await?;
                 Ok::<_, straumr_http::Error>((answer.status, answer.text().await?))
             };
             let case = format!("{secure} {proxied} {finds:?}");

@@ -53,10 +53,11 @@ fn told(count: usize, last: fn(&Event) -> bool) -> Vec<Event> {
     }
 }
 fn client(connector: ProxyConnector) -> BlockingClient {
-    BlockingClient::new(Config {
+    BlockingClient::try_new(Config {
         connector: Arc::new(HttpConnector::new(connector)),
         ..Config::default()
     })
+    .unwrap()
 }
 fn only(version: ProtocolVersion, trust: &TlsPolicy) -> TlsPolicy {
     let policy = ClientPolicy::public().versions(&[version]);

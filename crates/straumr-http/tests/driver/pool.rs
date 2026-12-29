@@ -17,14 +17,15 @@ fn driver_pool_expiry_and_unread_drop() {
                 .unwrap();
         });
         let clock = HandClock::new();
-        let c = BlockingClient::new(Config {
+        let c = BlockingClient::try_new(Config {
             clock: Some(clock.handle()),
             idle_pool: Some(straumr_http::IdlePool {
                 timeout: straumr_http::NonZeroDuration::new(T).unwrap(),
                 ..Config::default().idle_pool.unwrap()
             }),
             ..setup()
-        });
+        })
+        .unwrap();
         let r = c.send(Request::get(&url).unwrap()).unwrap();
         if unread {
             drop(r);
@@ -62,12 +63,13 @@ fn driver_reuses_the_only_connection_as_soon_as_a_response_ends() {
                 .unwrap();
         }
     });
-    let c = BlockingClient::new(Config {
+    let c = BlockingClient::try_new(Config {
         max_connections_per_host: 1,
         redirects: Redirect::SameOrigin(std::num::NonZeroUsize::MIN),
         total_timeout: Duration::from_secs(60),
         ..setup()
-    });
+    })
+    .unwrap();
     for _ in 0..ROUNDS {
         drop(c.send(Request::get(&url).unwrap()).unwrap());
         let r = c.send(Request::get(&url).unwrap()).unwrap();
@@ -103,7 +105,7 @@ fn driver_an_abandoned_response_makes_room_for_the_next_request() {
             ..setup()
         };
         cfg.limits.connections = total;
-        let c = BlockingClient::new(cfg);
+        let c = BlockingClient::try_new(cfg).unwrap();
         for _ in 0..ROUNDS {
             let r = c.send(Request::get(&url).unwrap()).unwrap();
             assert_eq!(r.status, 204);
@@ -133,7 +135,7 @@ fn driver_an_abandoned_response_makes_room_for_the_next_request() {
         ..setup()
     };
     cfg.limits.h2_streams = 1;
-    let c = BlockingClient::new(cfg);
+    let c = BlockingClient::try_new(cfg).unwrap();
     for _ in 0..200 {
         let r = c.send(Request::get(&url).unwrap()).unwrap();
         assert_eq!(r.status, 204);
@@ -223,7 +225,7 @@ fn driver_waits_for_the_slot_of_a_connection_that_is_closing() {
         ..setup()
     };
     cfg.limits.connections = 1;
-    let c = BlockingClient::new(cfg);
+    let c = BlockingClient::try_new(cfg).unwrap();
     let get = || Request::get("http://a.test/").unwrap();
     c.send(get()).unwrap();
     closing.recv().unwrap();
@@ -257,7 +259,7 @@ fn driver_a_response_outlives_its_client() {
         s.write_all(&vec![b'x'; LEN]).unwrap();
         assert_eq!(s.read(&mut [0]).unwrap(), 0);
     });
-    let c = BlockingClient::new(setup());
+    let c = BlockingClient::try_new(setup()).unwrap();
     let r = c.send(Request::get(&url).unwrap()).unwrap();
     drop(c);
     assert_eq!(r.bytes().unwrap().len(), LEN);
@@ -311,7 +313,7 @@ fn driver_shares_connections_between_paths_that_go_the_same_way() {
         connector: Arc::new(ways.clone()),
         ..setup()
     };
-    let client = BlockingClient::new(config.clone());
+    let client = BlockingClient::try_new(config.clone()).unwrap();
     let send_by = |client: &BlockingClient, path: &str| {
         let url = format!("http://{}/{path}", server.address());
         let sent = client.send(Request::get(&url).unwrap());
@@ -333,10 +335,11 @@ fn driver_shares_connections_between_paths_that_go_the_same_way() {
     let lost = send("nowhere").unwrap_err();
     assert_eq!(lost.kind(), ErrorKind::Proxy);
     assert!(lost.unprocessed());
-    let hurried = BlockingClient::new(Config {
+    let hurried = BlockingClient::try_new(Config {
         connect_timeout: NonZeroDuration::new(T).unwrap(),
         ..config
-    });
+    })
+    .unwrap();
     let late = send_by(&hurried, "stuck").unwrap_err();
     assert_eq!(late.kind(), ErrorKind::ConnectTimeout);
     assert_eq!(late.connect_stage(), Some(ConnectStage::Connector));

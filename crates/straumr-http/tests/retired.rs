@@ -109,13 +109,14 @@ fn a_connection_that_fails_while_idle_tells_why() {
             // It stays, so that nothing else ends the connection.
             assert!(done.recv_timeout(patience()).is_err());
         });
-        let client = BlockingClient::new(Config {
+        let client = BlockingClient::try_new(Config {
             protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
             total_timeout: patience(),
             ping_interval,
             ping_timeout: NonZeroDuration::new(Duration::from_millis(500)).unwrap(),
             ..Config::default()
-        });
+        })
+        .unwrap();
         let body = client
             .send(Request::get(&url).unwrap())
             .and_then(BlockingResponse::bytes)
@@ -153,10 +154,11 @@ fn a_connection_that_fails_while_idle_tells_why() {
         // The connection ends with it.
         assert_eq!(peer.read(&mut [0]).unwrap(), 0);
     });
-    let client = BlockingClient::new(Config {
+    let client = BlockingClient::try_new(Config {
         total_timeout: patience(),
         ..Config::default()
-    });
+    })
+    .unwrap();
     let error = client.send(Request::get(&url).unwrap()).err().unwrap();
     assert_eq!(error.kind(), ErrorKind::Protocol);
     assert_eq!(
@@ -258,12 +260,13 @@ fn a_failed_write_that_nobody_waits_for() {
     *EVENTS.lock().unwrap() = Some(tx);
     let wire = Wire::default();
     wire.say(&frame(4, 0, 0, &[]));
-    let client = BlockingClient::new(Config {
+    let client = BlockingClient::try_new(Config {
         connector: Arc::new(wire.clone()),
         protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
         total_timeout: patience(),
         ..Config::default()
-    });
+    })
+    .unwrap();
     let request = Request::get("http://a.test/").unwrap();
     assert!(client.send(request).unwrap().bytes().unwrap().is_empty());
     wire.0.lock().unwrap().cut = true;

@@ -167,10 +167,11 @@ fn failures_before_and_after_route_attempts() {
         },
     });
     let client = |connector| {
-        BlockingClient::new(Config {
+        BlockingClient::try_new(Config {
             connector: Arc::new(connector),
             ..Config::default()
         })
+        .unwrap()
     };
     let failed_read = Resolver::builder()
         .environment([] as [(&str, &str); 0])

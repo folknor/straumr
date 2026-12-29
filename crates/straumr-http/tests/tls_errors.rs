@@ -71,7 +71,7 @@ fn an_answer_cut_off_is_truncated_with_and_without_tls() {
                 let session = Connection::server(&server);
                 answer(&mut TlsStream::new(socket, session).unwrap(), reply);
             });
-            let client = BlockingClient::new(config(Direct(policy), address));
+            let client = BlockingClient::try_new(config(Direct(policy), address)).unwrap();
             let scheme = if secure { "https" } else { "http" };
             let request = Request::get(&format!("{scheme}://localhost/")).unwrap();
             let mut response = client.send(request).unwrap();
@@ -122,10 +122,11 @@ fn a_refused_client_certificate_is_the_same_failure_in_both_versions() {
                 assert!(TlsStream::new(socket, session).is_err());
                 drop(io::copy(&mut open, &mut io::sink()));
             });
-            let client = BlockingClient::new(Config {
+            let client = BlockingClient::try_new(Config {
                 protocol,
                 ..config(Direct(policy), address)
-            });
+            })
+            .unwrap();
             let request = Request::get("https://localhost/").unwrap();
             let error = client.send(request).err().unwrap();
             assert_eq!(error.kind(), ErrorKind::OriginTls, "{version:?} {error:?}");
@@ -153,7 +154,7 @@ fn an_upload_brings_no_tls_error_of_another_connection() {
     let request = Request::new(Method::PUT, "http://localhost/")
         .unwrap()
         .body(Body::chunks(chunks, None));
-    let client = BlockingClient::new(config(Direct::default(), address));
+    let client = BlockingClient::try_new(config(Direct::default(), address)).unwrap();
     let error = client.send(request).err().unwrap();
     assert_eq!(error.kind(), ErrorKind::RequestBody);
     assert_eq!(error.tls(), None);

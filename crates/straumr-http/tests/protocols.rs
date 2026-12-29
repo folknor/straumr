@@ -78,10 +78,11 @@ fn an_http_server_is_spoken_to_in_http1_unless_http2_is_known() {
                 s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
                     .unwrap();
             });
-            let client = BlockingClient::new(Config {
+            let client = BlockingClient::try_new(Config {
                 scheme_policy,
                 ..config(policy)
-            });
+            })
+            .unwrap();
             let request = Request::get(&format!("http://{address}/")).unwrap();
             let response = client.send(request).unwrap();
             assert_eq!(response.protocol, Protocol::Http1);
@@ -94,10 +95,11 @@ fn an_http_server_is_spoken_to_in_http1_unless_http2_is_known() {
             answer_h2(&mut s, b"\x88");
             drop(io::copy(&mut s, &mut io::sink()));
         });
-        let client = BlockingClient::new(Config {
+        let client = BlockingClient::try_new(Config {
             scheme_policy,
             ..config(ProtocolPolicy::Http2PriorKnowledgeOnHttp)
-        });
+        })
+        .unwrap();
         let request = Request::get(&format!("http://{address}/")).unwrap();
         assert_eq!(client.send(request).unwrap().protocol, Protocol::Http2);
         drop(client);
@@ -154,11 +156,12 @@ fn an_https_server_selects_from_the_offer() {
                     .build()
                     .map_err(io::Error::other)
             });
-            let client = BlockingClient::new(Config {
+            let client = BlockingClient::try_new(Config {
                 connector: Arc::new(Direct(tls)),
                 addresses: [("localhost".into(), address)].into(),
                 ..config(policy)
-            });
+            })
+            .unwrap();
             let response = client
                 .send(Request::get("https://localhost/").unwrap())
                 .unwrap();
@@ -214,7 +217,7 @@ fn one_client_changes_the_version_with_the_scheme() {
     });
     let direct = Direct(TlsPolicy::with_trust(Trust::roots(roots).unwrap()));
     let asked = Arc::new(Asked(direct, Mutex::default()));
-    let client = BlockingClient::new(Config {
+    let client = BlockingClient::try_new(Config {
         connector: Arc::<Asked>::clone(&asked),
         addresses: [
             ("first.test".into(), first_address),
@@ -224,7 +227,8 @@ fn one_client_changes_the_version_with_the_scheme() {
         .into(),
         redirects: Redirect::Follow(NonZeroUsize::new(5).unwrap()),
         ..config(ProtocolPolicy::NegotiateHttp2OverTls)
-    });
+    })
+    .unwrap();
     let mut expected = vec![
         ("first.test".to_owned(), Protocol::Http1),
         ("secure.test".to_owned(), Protocol::Http2),
@@ -277,10 +281,11 @@ fn requests_to_an_http_server_dial_at_once() {
                 .unwrap();
         }
     });
-    let client = BlockingClient::new(Config {
+    let client = BlockingClient::try_new(Config {
         connector: Arc::new(Both(AtomicUsize::new(0))),
         ..config(ProtocolPolicy::NegotiateHttp2OverTls)
-    });
+    })
+    .unwrap();
     let url = format!("http://{address}/");
     thread::scope(|s| {
         for _ in 0..2 {

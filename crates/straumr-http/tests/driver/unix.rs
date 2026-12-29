@@ -28,11 +28,12 @@ fn unix_socket_carries_host_and_keeps_deadlines() {
         }
         heads
     });
-    let c = BlockingClient::new(Config {
+    let c = BlockingClient::try_new(Config {
         connector: Arc::new(Unix::new(&path).unwrap()),
         clock: Some(clock),
         ..setup()
-    });
+    })
+    .unwrap();
     let url = "http://local-tailscaled.sock/localapi/v0/status";
     let body = c
         .send(Request::get(url).unwrap())
@@ -59,10 +60,11 @@ fn unix_socket_carries_host_and_keeps_deadlines() {
     );
     // A path with nobody listening fails to connect.
     std::fs::remove_file(&path).unwrap();
-    let c = BlockingClient::new(Config {
+    let c = BlockingClient::try_new(Config {
         connector: Arc::new(Unix::new(&path).unwrap()),
         ..setup()
-    });
+    })
+    .unwrap();
     let error = c.send(Request::get(url).unwrap()).err().unwrap();
     assert_eq!(error.kind(), ErrorKind::Connect);
     assert_eq!(error.connect_stage(), Some(ConnectStage::Dial));
@@ -132,14 +134,20 @@ fn a_full_unix_listener_is_not_waited_for() {
             socket::DialError::Unreachable(e) if e.kind() == io::ErrorKind::WouldBlock
         ));
     };
-    full(BlockingClient::new(config()).send(request()).err().unwrap());
+    full(
+        BlockingClient::try_new(config())
+            .unwrap()
+            .send(request())
+            .err()
+            .unwrap(),
+    );
     #[cfg(feature = "tokio")]
     {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let sent = async { Client::tokio(config()).send(request()).await };
+        let sent = async { Client::try_tokio(config()).unwrap().send(request()).await };
         full(runtime.block_on(sent).err().unwrap());
     }
 }
@@ -162,10 +170,11 @@ fn unix_socket_on_tokio() {
         .build()
         .unwrap();
     let body = runtime.block_on(async {
-        let c = Client::tokio(Config {
+        let c = Client::try_tokio(Config {
             connector: Arc::new(Unix::new(&path).unwrap()),
             ..setup()
-        });
+        })
+        .unwrap();
         let r = c.send(Request::get("http://daemon/v1").unwrap()).await?;
         r.bytes().await
     });
@@ -234,11 +243,15 @@ fn an_upload_ends_if_a_unix_server_reads_no_more() {
                     .enable_all()
                     .build()
                     .unwrap();
-                let sent = async { Client::tokio(config).send(request).await };
+                let sent = async { Client::try_tokio(config).unwrap().send(request).await };
                 return runtime.block_on(sent).err().unwrap();
             }
             assert!(!on_tokio);
-            BlockingClient::new(config).send(request).err().unwrap()
+            BlockingClient::try_new(config)
+                .unwrap()
+                .send(request)
+                .err()
+                .unwrap()
         });
         assert_eq!(error.kind(), ErrorKind::Transport, "{error:?}");
         let cause = std::error::Error::source(&error).unwrap();
@@ -285,12 +298,19 @@ fn a_refusal_that_comes_after_a_failed_write_is_the_answer() {
                     .build()
                     .unwrap();
                 return runtime.block_on(async {
-                    let answer = Client::tokio(config).send(request).await.unwrap();
+                    let answer = Client::try_tokio(config)
+                        .unwrap()
+                        .send(request)
+                        .await
+                        .unwrap();
                     (answer.status, answer.bytes().await.unwrap())
                 });
             }
             assert!(!on_tokio);
-            let answer = BlockingClient::new(config).send(request).unwrap();
+            let answer = BlockingClient::try_new(config)
+                .unwrap()
+                .send(request)
+                .unwrap();
             (answer.status, answer.bytes().unwrap())
         });
         assert_eq!(status, 413);

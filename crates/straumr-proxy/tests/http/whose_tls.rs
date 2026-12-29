@@ -64,14 +64,15 @@ fn fails(route: &Route, forward: bool, origin: TlsPolicy, url: &str) -> straumr_
         .with_proxy_tls(route.policy.clone())
         .with_origin_tls(origin);
     let connector = HttpConnector::new(routes);
-    let client = BlockingClient::new(Config {
+    let client = BlockingClient::try_new(Config {
         connector: Arc::new(if forward {
             connector.forward_http()
         } else {
             connector
         }),
         ..Config::default()
-    });
+    })
+    .unwrap();
     client
         .send(Request::get(url).unwrap())
         .and_then(straumr_http::BlockingResponse::bytes)

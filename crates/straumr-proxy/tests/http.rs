@@ -24,10 +24,11 @@ use straumr_proxy::{
 use support::*;
 
 fn client(c: ProxyConnector) -> BlockingClient {
-    BlockingClient::new(Config {
+    BlockingClient::try_new(Config {
         connector: Arc::new(HttpConnector::new(c)),
         ..Config::default()
     })
+    .unwrap()
 }
 fn explicit(proxy: &str) -> Resolver {
     Resolver::explicit(&ProxyConfig {
@@ -193,13 +194,14 @@ fn origin_certificates_and_address_overrides() {
     // The address goes to the proxy while the certificate still has to match
     // the name.
     proxy_log.lock().unwrap().clear();
-    let c = BlockingClient::new(Config {
+    let c = BlockingClient::try_new(Config {
         connector: Arc::new(HttpConnector::new(
             ProxyConnector::new(explicit(&route)).with_origin_tls(policy),
         )),
         addresses: [("localhost".to_string(), https)].into(),
         ..Config::default()
-    });
+    })
+    .unwrap();
     let page = c.send(Request::get(&url).unwrap()).unwrap().text();
     assert_eq!(page.unwrap(), "origin");
     assert!(contains(&proxy_log, &format!("CONNECT {https} ")));
@@ -234,11 +236,12 @@ fn http2_is_negotiated_with_the_origin() {
     let (addr, _) = proxy(Rules::default());
     let connector =
         ProxyConnector::new(explicit(&format!("http://{addr}"))).with_origin_tls(policy);
-    let c = BlockingClient::new(Config {
+    let c = BlockingClient::try_new(Config {
         protocol: straumr_http::ProtocolPolicy::NegotiateHttp2OverTls,
         connector: Arc::new(HttpConnector::new(connector)),
         ..Config::default()
-    });
+    })
+    .unwrap();
     let url = format!("https://localhost:{}/", https.port());
     match c.send(Request::get(&url).unwrap()) {
         Ok(r) => assert_eq!(r.protocol, straumr_http::Protocol::Http1),
@@ -253,20 +256,22 @@ async fn the_tokio_client() {
     let (addr, _) = proxy(Rules::default());
     let connector =
         ProxyConnector::new(explicit(&format!("http://{addr}"))).with_origin_tls(policy);
-    let c = straumr_http::Client::tokio(Config {
+    let c = straumr_http::Client::try_tokio(Config {
         connector: Arc::new(HttpConnector::new(connector)),
         ..Config::default()
-    });
+    })
+    .unwrap();
     let url = format!("https://localhost:{}/", https.port());
     let page = c.send(Request::get(&url).unwrap()).await.unwrap();
     assert_eq!(page.text().await.unwrap(), "origin");
 }
 
 fn forward(routes: ProxyConnector) -> BlockingClient {
-    BlockingClient::new(Config {
+    BlockingClient::try_new(Config {
         connector: Arc::new(HttpConnector::new(routes).forward_http()),
         ..Config::default()
     })
+    .unwrap()
 }
 
 #[cfg(all(feature = "pac", not(windows), not(target_os = "macos")))]
@@ -277,13 +282,14 @@ fn pac_path_changes_do_not_reuse_direct_connections() {
     let script = format!(
         "function FindProxyForURL(url,host) {{ return url.endsWith('/direct') ? 'DIRECT' : 'PROXY {proxy}'; }}"
     );
-    let c = BlockingClient::new(Config {
+    let c = BlockingClient::try_new(Config {
         max_connections_per_host: 1,
         connector: Arc::new(HttpConnector::new(ProxyConnector::new(
             Resolver::pac_script(&script),
         ))),
         ..Config::default()
-    });
+    })
+    .unwrap();
     for path in ["direct", "tunnel"] {
         let r = c
             .send(Request::get(&format!("http://{origin}/{path}")).unwrap())
@@ -435,11 +441,12 @@ fn public_https_through_local_tunnels() {
             let connector =
                 HttpConnector::new(ProxyConnector::new(explicit(&format!("{scheme}://{addr}"))))
                     .forward_http();
-            let c = BlockingClient::new(Config {
+            let c = BlockingClient::try_new(Config {
                 connector: Arc::new(connector),
                 protocol: policy,
                 ..Config::default()
-            });
+            })
+            .unwrap();
             let r = c.send(Request::get(url).unwrap()).unwrap();
             eprintln!("{scheme} {url} {:?} {}", r.protocol, r.status);
             assert_eq!(r.protocol, protocol);
@@ -550,10 +557,11 @@ fn a_dial_that_fails_is_named_as_without_a_proxy() {
         through(Some(format!("http://{}", closed.address()))),
         through(Some(format!("socks5://{}", closed.address()))),
     ] {
-        let c = BlockingClient::new(Config {
+        let c = BlockingClient::try_new(Config {
             connector,
             ..Config::default()
-        });
+        })
+        .unwrap();
         let error = c.send(Request::get(&url).unwrap()).err().unwrap();
         assert_eq!(error.kind(), ErrorKind::Connect, "{error:?}");
         assert_eq!(error.connect_stage(), Some(ConnectStage::Dial));
@@ -565,13 +573,14 @@ fn a_dial_that_fails_is_named_as_without_a_proxy() {
 #[test]
 fn plain_http_never_runs_out_of_time_in_tls() {
     use straumr_proxy::{ConnectStep, Error};
-    let c = BlockingClient::new(Config {
+    let c = BlockingClient::try_new(Config {
         connector: Arc::new(HttpConnector::new(
             ProxyConnector::new(explicit("http://127.0.0.1:9"))
                 .with_timeout(std::time::Duration::ZERO),
         )),
         ..Config::default()
-    });
+    })
+    .unwrap();
     for (url, expected) in [
         ("http://o.test/", ConnectStep::Routes),
         ("https://o.test/", ConnectStep::OriginTls),
@@ -602,10 +611,11 @@ fn a_response_has_the_handshake_of_its_origin() {
         Arc::new(HttpConnector::new(routes)),
     ];
     for connector in connectors {
-        let c = BlockingClient::new(Config {
+        let c = BlockingClient::try_new(Config {
             connector,
             ..Config::default()
-        });
+        })
+        .unwrap();
         let get = |url: String| c.send(Request::get(&url).unwrap()).unwrap();
         let response = get(format!("http://localhost:{}/", plain.port()));
         assert_eq!(response.handshake, None);

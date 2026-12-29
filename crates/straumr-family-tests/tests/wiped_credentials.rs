@@ -66,7 +66,7 @@ fn exercise() {
     let plain = || drop(get().header("authorization", TOKEN).unwrap());
     assert_eq!(search(markers(), plain), Some(2));
 
-    let client = BlockingClient::new(Config::default());
+    let client = BlockingClient::try_new(Config::default()).unwrap();
     let work = || {
         // One replaces the other, and a clone outlives the request.
         let request = get().basic(USER, PASSWORD).unwrap().bearer(TOKEN).unwrap();

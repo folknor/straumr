@@ -85,10 +85,11 @@ fn driver_h2_a_server_is_told_why_the_connection_ends() {
         }
         until_closed(s);
     });
-    let client = BlockingClient::new(Config {
+    let client = BlockingClient::try_new(Config {
         protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
         ..setup()
-    });
+    })
+    .unwrap();
     let error = client.send(Request::get(&url).unwrap()).err().unwrap();
     assert_eq!(error.kind(), ErrorKind::Protocol);
     peer.join().unwrap();
@@ -110,11 +111,12 @@ fn driver_h2_redirect_distinguishes_refusal_from_response_limit() {
             s.write_all(&reply).unwrap();
             until_closed(s);
         });
-        let client = BlockingClient::new(Config {
+        let client = BlockingClient::try_new(Config {
             protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
             redirects: Redirect::SameOrigin(std::num::NonZeroUsize::new(1).unwrap()),
             ..setup()
-        });
+        })
+        .unwrap();
         let error = client.send(Request::get(&url).unwrap()).err().unwrap();
         assert_eq!(error.origin(), Some(&Url::parse(&url).unwrap().origin()));
         assert_eq!(error.stream(), h2::frame::StreamId::new(3));
@@ -146,12 +148,13 @@ fn driver_h2_total_deadline_keeps_the_assigned_stream() {
             }
             hold(s);
         });
-        let client = BlockingClient::new(Config {
+        let client = BlockingClient::try_new(Config {
             clock: Some(clock.handle()),
             protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
             total_timeout: T * 2,
             ..setup()
-        });
+        })
+        .unwrap();
         let req = Request::get(&format!("{url}private?secret")).unwrap();
         let result = client.send(req);
         assert_eq!(result.is_ok(), answered);
@@ -191,13 +194,14 @@ fn driver_h2_ping_timeout() {
         }
         hold(s);
     });
-    let c = BlockingClient::new(Config {
+    let c = BlockingClient::try_new(Config {
         protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
         clock: Some(clock),
         ping_timeout: NonZeroDuration::new(T).unwrap(),
         ping_interval: NonZeroDuration::new(T).unwrap(),
         ..setup()
-    });
+    })
+    .unwrap();
     let error = c.send(Request::get(&url).unwrap()).err().unwrap();
     assert_eq!(error.kind(), ErrorKind::PingTimeout);
     assert_eq!(error.origin(), Some(&Url::parse(&url).unwrap().origin()));
@@ -217,10 +221,11 @@ fn driver_h2_expect_rejected_and_cancel() {
             }
         }
     });
-    let c = BlockingClient::new(Config {
+    let c = BlockingClient::try_new(Config {
         protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
         ..setup()
-    });
+    })
+    .unwrap();
     let mut r = Request::new(Method::PUT, &url)
         .unwrap()
         .body(Body::bytes(b"secret"));
@@ -296,10 +301,11 @@ fn driver_h2_a_reset_keeps_the_code_of_the_goaway() {
             s.write_all(&frame(6, 0, 0, &[8; 8])).unwrap();
             assert_eq!(s.peek(&mut [0]).unwrap(), 1);
         });
-        let error = BlockingClient::new(Config {
+        let error = BlockingClient::try_new(Config {
             protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
             ..setup()
         })
+        .unwrap()
         .send(Request::get(&url).unwrap())
         .and_then(BlockingResponse::bytes)
         .unwrap_err();

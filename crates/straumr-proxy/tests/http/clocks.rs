@@ -36,10 +36,11 @@ fn a_fresh_deadline_is_not_taken_for_a_late_one() {
     let clock = HandClock::new();
     // real-time: this has to pass there.
     std::thread::sleep(timeout * 2);
-    let c = BlockingClient::new(Config {
+    let c = BlockingClient::try_new(Config {
         clock: Some(clock.handle()),
         ..config(explicit(&format!("http://{addr}")), timeout)
-    });
+    })
+    .unwrap();
     let url = format!("http://localhost:{}/", origin.port());
     let page = c.send(Request::get(&url).unwrap()).unwrap();
     assert_eq!(page.text().unwrap(), "origin");
@@ -57,10 +58,11 @@ fn a_silent_proxy_leaves_time_on_the_clients_clock() {
     let routes = [silent(&clock, second), live.address()]
         .map(|a| Route::Proxy(Proxy::parse(&format!("http://{a}")).unwrap()))
         .to_vec();
-    let c = BlockingClient::new(Config {
+    let c = BlockingClient::try_new(Config {
         clock: Some(clock.handle()),
         ..config(Resolver::routes(routes), second * 2)
-    });
+    })
+    .unwrap();
     let url = format!("http://localhost:{}/", origin.port());
     let page = c.send(Request::get(&url).unwrap()).unwrap();
     assert_eq!(page.text().unwrap(), "origin");
@@ -78,11 +80,12 @@ fn a_deadline_of_the_client_is_reported_with_its_cause() {
     let log = Arc::clone(&seen);
     let routes = ProxyConnector::new(explicit(&format!("http://{silent}")))
         .on_failure(move |_, e| log.lock().unwrap().push(format!("{e:?}")));
-    let c = BlockingClient::new(Config {
+    let c = BlockingClient::try_new(Config {
         clock: Some(clock.handle()),
         connector: Arc::new(HttpConnector::new(routes)),
         ..config(Resolver::direct(), second)
-    });
+    })
+    .unwrap();
     let error = c.send(Request::get("http://o.x/").unwrap()).err().unwrap();
     assert_eq!(error.kind(), straumr_http::ErrorKind::ConnectTimeout);
     use straumr_proxy::{ConnectStep, TimeLimit};
@@ -122,13 +125,14 @@ fn only_the_connectors_own_limit_ends_the_wait_of_others() {
         let accepted = |count| until(&|| held.lock().unwrap().len() >= count);
         let clock = HandClock::new();
         let routes = ProxyConnector::new(explicit(&format!("http://{silent}")));
-        let c = BlockingClient::new(Config {
+        let c = BlockingClient::try_new(Config {
             clock: Some(clock.handle()),
             connector: Arc::new(HttpConnector::new(routes.with_timeout(own))),
             protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
             connect_timeout: straumr_http::NonZeroDuration::new(client).unwrap(),
             ..Config::default()
-        });
+        })
+        .unwrap();
         let send = || {
             let request = Request::get("http://o.test/").unwrap();
             let error = c.send(request).err().unwrap();
@@ -168,7 +172,8 @@ async fn the_runtimes_clock_need_not_be_the_systems() {
     tokio::time::pause();
     // real-time: this has to pass there.
     std::thread::sleep(timeout * 2);
-    let c = straumr_http::Client::tokio(config(explicit(&format!("http://{addr}")), timeout));
+    let c = straumr_http::Client::try_tokio(config(explicit(&format!("http://{addr}")), timeout))
+        .unwrap();
     let url = format!("http://localhost:{}/", origin.port());
     let page = c.send(Request::get(&url).unwrap()).await.unwrap();
     assert_eq!(page.text().await.unwrap(), "origin");

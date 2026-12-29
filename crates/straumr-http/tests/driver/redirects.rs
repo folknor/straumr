@@ -42,7 +42,12 @@ fn driver_override_redirect() {
         .header("cookie", "session=x")
         .unwrap();
     assert_eq!(
-        BlockingClient::new(cfg).send(r).unwrap().text().unwrap(),
+        BlockingClient::try_new(cfg)
+            .unwrap()
+            .send(r)
+            .unwrap()
+            .text()
+            .unwrap(),
         "ok"
     );
     t.join().unwrap();
@@ -87,10 +92,11 @@ fn driver_manual_redirect_and_cross_origin_secrets() {
             )
             .unwrap();
         });
-        let c = BlockingClient::new(Config {
+        let c = BlockingClient::try_new(Config {
             redirects: policy,
             ..setup()
-        });
+        })
+        .unwrap();
         let body = if refusal == Some(RedirectRefusal::UnreplayableBody) {
             Body::stream(futures_lite::io::Cursor::new(b"secret"), Some(6))
         } else {
@@ -134,11 +140,12 @@ fn driver_duplicate_locations_are_refused_only_for_followed_statuses() {
             )
             .unwrap();
         });
-        let client = BlockingClient::new(Config {
+        let client = BlockingClient::try_new(Config {
             redirects: policy,
             total_timeout: Duration::from_secs(1),
             ..setup()
-        });
+        })
+        .unwrap();
         let result = client.send(Request::get(&url).unwrap());
         peer.join().unwrap();
         let response = result.unwrap();
@@ -168,11 +175,12 @@ fn driver_a_redirect_that_cannot_be_followed_is_the_response() {
             )
             .unwrap();
         });
-        let c = BlockingClient::new(Config {
+        let c = BlockingClient::try_new(Config {
             redirects: one,
             scheme_policy: straumr_http::SchemePolicy::HttpsOrLoopback,
             ..setup()
-        });
+        })
+        .unwrap();
         let response = c.send(Request::new(Method::POST, &url).unwrap()).unwrap();
         assert_eq!(response.status, 303);
         let reason = if location == "/%zz" {
@@ -196,7 +204,11 @@ fn driver_a_redirect_that_cannot_be_followed_is_the_response() {
             .unwrap();
     });
     let pinned = resume::download(&url, 3, "\"one\"").unwrap();
-    let error = BlockingClient::new(setup()).send(pinned).err().unwrap();
+    let error = BlockingClient::try_new(setup())
+        .unwrap()
+        .send(pinned)
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), ErrorKind::Resume);
     assert_eq!(error.dispatch(), Some(Dispatch::Sent));
     assert!(!error.unprocessed());
@@ -222,11 +234,12 @@ fn driver_a_failure_behind_a_redirect_is_about_the_whole_call() {
             })
         }
     }
-    let c = BlockingClient::new(Config {
+    let c = BlockingClient::try_new(Config {
         redirects: Redirect::Follow(std::num::NonZeroUsize::MIN),
         resolver: Some(Arc::new(Missing)),
         ..setup()
-    });
+    })
+    .unwrap();
     let error = c
         .send(Request::new(Method::POST, &url).unwrap())
         .err()
@@ -324,10 +337,11 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
             });
             (url, Some(t))
         };
-        let c = BlockingClient::new(Config {
+        let c = BlockingClient::try_new(Config {
             connector: Arc::new(Foreign(refused.clone(), at)),
             ..setup()
-        });
+        })
+        .unwrap();
         let error = c
             .send(Request::new(Method::POST, &url).unwrap())
             .err()
@@ -362,7 +376,10 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
                 .unwrap();
         });
         let post = Request::new(Method::POST, &url).unwrap();
-        let mut response = BlockingClient::new(setup()).send(post).unwrap();
+        let mut response = BlockingClient::try_new(setup())
+            .unwrap()
+            .send(post)
+            .unwrap();
         let error: Error = io::copy(&mut response, &mut Sink(foreign.clone()))
             .unwrap_err()
             .into();
@@ -380,7 +397,11 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
     let request = Request::new(Method::POST, &url)
         .unwrap()
         .body(Body::chunks(failing, None));
-    let error = BlockingClient::new(setup()).send(request).err().unwrap();
+    let error = BlockingClient::try_new(setup())
+        .unwrap()
+        .send(request)
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), ErrorKind::RequestBody);
     assert_eq!(error.dispatch(), Some(Dispatch::MaybeSent));
     assert!(!error.unprocessed());
@@ -426,12 +447,13 @@ fn tokio_a_shared_dial_failure_says_of_each_request_what_is_its_own() {
         .unwrap()
         .block_on(async {
             let gate = Arc::new(Gate::default());
-            let c = Client::tokio(Config {
+            let c = Client::try_tokio(Config {
                 protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
                 connector: Arc::new(Shared(Arc::clone(&gate))),
                 redirects: Redirect::Follow(std::num::NonZeroUsize::MIN),
                 ..setup()
-            });
+            })
+            .unwrap();
             // Each by its own wakes from the start, or the one would hear of the failure as the
             // other is woken.
             let mut post = when_woken(c.send(Request::new(Method::POST, &url).unwrap()));
@@ -499,11 +521,12 @@ fn driver_redirect_proxy_setup_failure_reports_prior_dispatch() {
             head(&mut stream);
             stream.write_all(b"HTTP/1.1 303 See Other\r\nLocation: http://other.invalid/\r\nContent-Length: 0\r\n\r\n").unwrap();
         });
-        let client = BlockingClient::new(Config {
+        let client = BlockingClient::try_new(Config {
             connector: Arc::new(Route(failure)),
             redirects: Redirect::Follow(std::num::NonZeroUsize::new(1).unwrap()),
             ..setup()
-        });
+        })
+        .unwrap();
         let error = client
             .send(Request::new(Method::GET, &url).unwrap())
             .err()
@@ -624,11 +647,12 @@ fn driver_redirect_forward_failure_depends_on_bytes_written() {
             head(&mut s);
             s.write_all(b"HTTP/1.1 303 See Other\r\nLocation: http://other.invalid/\r\nContent-Length: 0\r\n\r\n").unwrap();
         });
-        let client = BlockingClient::new(Config {
+        let client = BlockingClient::try_new(Config {
             connector: Arc::new(fail),
             redirects: Redirect::Follow(std::num::NonZeroUsize::new(1).unwrap()),
             ..setup()
-        });
+        })
+        .unwrap();
         let error = client.send(Request::get(&url).unwrap()).err().unwrap();
         assert_eq!(
             error.kind(),

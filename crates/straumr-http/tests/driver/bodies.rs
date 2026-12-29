@@ -44,11 +44,12 @@ fn driver_a_failed_body_never_reads_as_complete() {
             head(&mut s);
             s.write_all(reply.as_bytes()).unwrap();
         });
-        let mut response = BlockingClient::new(Config {
+        let mut response = BlockingClient::try_new(Config {
             clock: Some(clock.handle()),
             wire_limit: WireBytes(wire),
             ..setup()
         })
+        .unwrap()
         .send(ask(&url))
         .unwrap();
         t.join().unwrap();
@@ -93,10 +94,11 @@ fn driver_a_complete_body_stays_complete() {
         s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
             .unwrap();
     });
-    let mut response = BlockingClient::new(Config {
+    let mut response = BlockingClient::try_new(Config {
         clock: Some(clock.handle()),
         ..setup()
     })
+    .unwrap()
     .send(Request::get(&url).unwrap())
     .unwrap();
     t.join().unwrap();
@@ -124,7 +126,7 @@ fn tokio_byte_stream_gives_a_failure_once() {
                 .unwrap();
         });
         runtime.block_on(async {
-            let client = Client::tokio(setup());
+            let client = Client::try_tokio(setup()).unwrap();
             let mut response = client.send(Request::get(&url).unwrap()).await.unwrap();
             if failed_before {
                 while let Ok(chunk) = response.chunk().await {
@@ -162,7 +164,11 @@ fn driver_bad_upload() {
         let r = Request::new(Method::PUT, &url)
             .unwrap()
             .body(Body::reader(io::Cursor::new(*b"abcd"), Some(length)));
-        let error = BlockingClient::new(setup()).send(r).err().unwrap();
+        let error = BlockingClient::try_new(setup())
+            .unwrap()
+            .send(r)
+            .err()
+            .unwrap();
         assert_eq!(error.kind(), ErrorKind::RequestBody);
         let source = std::error::Error::source(&error).unwrap();
         assert_eq!(source.downcast_ref::<BodyMismatch>(), Some(&mismatch));
@@ -240,7 +246,7 @@ fn driver_continue_exact_length_and_late_excess() {
         s.read_to_end(&mut request).unwrap();
         assert!(!request.ends_with(b"abcd"));
     });
-    let result = BlockingClient::new(setup()).send(
+    let result = BlockingClient::try_new(setup()).unwrap().send(
         Request::new(Method::PUT, &url)
             .unwrap()
             .body(Body::stream(reader, Some(4))),
@@ -331,12 +337,13 @@ fn early_success_preserves_status_and_reports_unsent_upload() {
             .unwrap()
             .body(Body::bytes(b"not sent"));
         request.expect_continue = true;
-        let response = BlockingClient::new(Config {
+        let response = BlockingClient::try_new(Config {
             protocol: spoken(protocol),
             // However slow the peer is, the upload does not start without it.
             continue_timeout: Duration::MAX,
             ..setup()
         })
+        .unwrap()
         .send(request)
         .unwrap();
         assert_eq!(response.status, 204);
@@ -371,7 +378,8 @@ fn buffered_helpers_have_a_separate_limit() {
         head(&mut s);
         reply(&mut s);
     });
-    let mut response = BlockingClient::new(cfg)
+    let mut response = BlockingClient::try_new(cfg)
+        .unwrap()
         .send(Request::get(&url).unwrap())
         .unwrap();
     let mut data = Vec::new();
@@ -403,7 +411,7 @@ fn driver_a_body_that_cannot_be_read_says_where() {
         })
     };
     let get = |url: &str| {
-        let client = BlockingClient::new(setup());
+        let client = BlockingClient::try_new(setup()).unwrap();
         client.send(Request::get(url).unwrap()).unwrap()
     };
     for (body, fault, line, column) in [

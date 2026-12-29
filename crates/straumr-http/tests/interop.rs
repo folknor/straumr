@@ -71,7 +71,7 @@ fn both(f: impl Fn(&Peer)) {
 #[test]
 fn interop_streams() {
     both(|p| {
-        let c = BlockingClient::new(p.config());
+        let c = BlockingClient::try_new(p.config()).unwrap();
         for length in [None, Some(400000)] {
             let data = vec![42; 400000];
             let request = p
@@ -103,7 +103,7 @@ fn interop_streams() {
 #[test]
 fn interop_payloads() {
     both(|p| {
-        let c = BlockingClient::new(p.config());
+        let c = BlockingClient::try_new(p.config()).unwrap();
         let part = Body::reader(Cursor::new(vec![65; 50000]), Some(50000));
         let form =
             Multipart::new()
@@ -134,7 +134,7 @@ fn interop_payloads() {
 #[test]
 fn interop_compression() {
     both(|p| {
-        let c = BlockingClient::new(p.config());
+        let c = BlockingClient::try_new(p.config()).unwrap();
         for encoding in ["gzip", "br", "zstd"] {
             let r = c.send(p.get(&format!("/{encoding}"))).unwrap();
             assert!(!r.headers.contains_key("content-length"));
@@ -171,10 +171,11 @@ fn interop_pool_race_keepalive() {
         return;
     };
     let p = Peer::new(&node, Protocol::Http2);
-    let c = BlockingClient::new(Config {
+    let c = BlockingClient::try_new(Config {
         ping_interval: NonZeroDuration::new(Duration::from_millis(30)).unwrap(),
         ..p.config()
-    });
+    })
+    .unwrap();
     let barrier = std::sync::Barrier::new(8);
     std::thread::scope(|s| {
         let mut threads = Vec::new();
@@ -206,7 +207,7 @@ fn interop_tokio() {
             .build()
             .unwrap()
             .block_on(async {
-                let c = Client::tokio(p.config());
+                let c = Client::try_tokio(p.config()).unwrap();
                 let r = c
                     .send(
                         p.post("/echo")
@@ -231,7 +232,7 @@ fn interop_byte_streams() {
             .build()
             .unwrap()
             .block_on(async {
-                let client = Client::tokio(p.config());
+                let client = Client::try_tokio(p.config()).unwrap();
                 let body = Body::chunks(
                     futures_lite::stream::iter([
                         Ok(Bytes::from_static(b"one")),
@@ -276,7 +277,8 @@ fn interop_public_https() {
             total_timeout: Duration::from_secs(20),
             ..Config::default()
         };
-        let response = BlockingClient::new(cfg.clone())
+        let response = BlockingClient::try_new(cfg.clone())
+            .unwrap()
             .send(Request::get(host).unwrap())
             .unwrap();
         eprintln!(
@@ -291,7 +293,8 @@ fn interop_public_https() {
             .build()
             .unwrap()
             .block_on(async {
-                let r = Client::tokio(cfg)
+                let r = Client::try_tokio(cfg)
+                    .unwrap()
                     .send(Request::get(host).unwrap())
                     .await
                     .unwrap();
@@ -344,7 +347,8 @@ fn interop_curl_and_node() {
             .output()
             .unwrap();
         assert!(output.status.success(), "{:?}", output.stderr);
-        let r = BlockingClient::new(peer.config())
+        let r = BlockingClient::try_new(peer.config())
+            .unwrap()
             .send(peer.post("/echo").body(Body::bytes(b"hello")))
             .unwrap();
         assert_eq!(r.bytes().unwrap(), output.stdout);
@@ -406,14 +410,16 @@ lines.on("close",()=>process.exit(0))
             straumr_tls::tls::Trust::roots(RootCertStore::mozilla()).unwrap(),
         );
         cfg.connector = Arc::new(Direct(mozilla));
-        let refused = BlockingClient::new(cfg.clone()).send(peer.get("/"));
+        let refused = BlockingClient::try_new(cfg.clone())
+            .unwrap()
+            .send(peer.get("/"));
         let alert = |error: Error| {
             assert_eq!(error.kind(), ErrorKind::OriginCertificate);
             error.tls().unwrap().1.certificate().unwrap().alert()
         };
         assert_eq!(refused.err().map(alert), Some(AlertDescription::UnknownCa));
         cfg.connector = Arc::new(Direct(TlsPolicy::with_trust(own.trust())));
-        let c = BlockingClient::new(cfg.clone());
+        let c = BlockingClient::try_new(cfg.clone()).unwrap();
         let wrong = c.send(Request::get("https://wrong.invalid/").unwrap());
         assert_eq!(
             wrong.err().map(alert),
@@ -428,7 +434,11 @@ lines.on("close",()=>process.exit(0))
             .build()
             .unwrap()
             .block_on(async {
-                let r = Client::tokio(cfg).send(peer.get("/")).await.unwrap();
+                let r = Client::try_tokio(cfg)
+                    .unwrap()
+                    .send(peer.get("/"))
+                    .await
+                    .unwrap();
                 assert_eq!(r.protocol, protocol);
                 assert_eq!(r.text().await.unwrap(), "hello");
             });

@@ -205,10 +205,11 @@ fn digest_on_forwarded_requests() {
     use straumr_http::{BlockingClient, Config, ErrorKind, Request};
     use straumr_proxy::HttpConnector;
     let client = |c: ProxyConnector| {
-        BlockingClient::new(Config {
+        BlockingClient::try_new(Config {
             connector: Arc::new(HttpConnector::new(c).forward_http()),
             ..Config::default()
         })
+        .unwrap()
     };
     let (addr, proxy) = DigestProxy::start("pw", false);
     let c = client(through(&format!("http://u:pw@{addr}")));
@@ -265,10 +266,11 @@ fn forwarding_reports_a_login_basic_cannot_encode() {
             .unwrap();
     });
     let routes = through(&format!("http://u%3Av:pw@{addr}"));
-    let client = BlockingClient::new(Config {
+    let client = BlockingClient::try_new(Config {
         connector: Arc::new(HttpConnector::new(routes).forward_http()),
         ..Config::default()
-    });
+    })
+    .unwrap();
     for _ in 0..2 {
         let err = client
             .send(Request::get("http://example.invalid/").unwrap())

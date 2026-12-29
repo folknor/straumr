@@ -37,7 +37,9 @@ fn start_the_reactor() {
         peer.write_all(answer).unwrap();
     });
     let request = Request::get(&format!("http://{address}/")).unwrap();
-    let response = BlockingClient::new(Config::default()).send(request);
+    let response = BlockingClient::try_new(Config::default())
+        .unwrap()
+        .send(request);
     assert_eq!(response.unwrap().status, 204);
     served.join().unwrap();
 }
@@ -78,8 +80,17 @@ fn exercise() {
 
     without_descriptors(|| {
         let direct = [
-            BlockingClient::new(Config::default()).send(get()).err(),
-            runtime.block_on(async { Client::tokio(Config::default()).send(get()).await.err() }),
+            BlockingClient::try_new(Config::default())
+                .unwrap()
+                .send(get())
+                .err(),
+            runtime.block_on(async {
+                Client::try_tokio(Config::default())
+                    .unwrap()
+                    .send(get())
+                    .await
+                    .err()
+            }),
         ];
         for error in direct.map(Option::unwrap) {
             assert_eq!(error.kind(), LOCAL, "{error:?}");
@@ -91,7 +102,11 @@ fn exercise() {
                 "{error:?}"
             );
         }
-        let error = BlockingClient::new(through()).send(get()).err().unwrap();
+        let error = BlockingClient::try_new(through())
+            .unwrap()
+            .send(get())
+            .err()
+            .unwrap();
         assert_eq!(error.kind(), LOCAL, "{error:?}");
 
         // However often it is asked: the proxy is not marked as down.

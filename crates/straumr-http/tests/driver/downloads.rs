@@ -15,7 +15,10 @@ fn manual_if_range_allows_a_full_response() {
         .unwrap()
         .header("if-range", "\"one\"")
         .unwrap();
-    let response = BlockingClient::new(setup()).send(request).unwrap();
+    let response = BlockingClient::try_new(setup())
+        .unwrap()
+        .send(request)
+        .unwrap();
     assert_eq!(response.status, StatusCode::OK);
     assert_eq!(&response.bytes().unwrap()[..], b"abcdef");
     t.join().unwrap();
@@ -37,7 +40,8 @@ fn driver_resume_rejects_unverified_responses() {
             assert!(h.contains("if-range: \"one\""));
             write!(s,"HTTP/1.1 {status} Status\r\nETag: {tag}\r\nContent-Range: bytes {range}\r\nConnection: close\r\n\r\n{body}").unwrap();
         });
-        let result = BlockingClient::new(setup())
+        let result = BlockingClient::try_new(setup())
+            .unwrap()
             .send(resume::download(&url, 3, "\"one\"").unwrap())
             .and_then(BlockingResponse::bytes);
         assert_eq!(result.unwrap_err().kind(), ErrorKind::Resume);
@@ -57,7 +61,8 @@ fn driver_resume_pins_size_and_representation() {
         });
         let request = resume::download_sized(&url, 3, "\"a\"", size).unwrap();
         assert_eq!(
-            BlockingClient::new(setup())
+            BlockingClient::try_new(setup())
+                .unwrap()
                 .send(request)
                 .err()
                 .map(|e| e.kind()),
@@ -70,10 +75,11 @@ fn driver_resume_pins_size_and_representation() {
 #[test]
 fn zero_length_and_mutated_resume_are_checked_before_dial() {
     let never = Arc::new(Never(AtomicUsize::new(0)));
-    let c = BlockingClient::new(Config {
+    let c = BlockingClient::try_new(Config {
         connector: std::sync::Arc::<Never>::clone(&never),
         ..setup()
-    });
+    })
+    .unwrap();
     let request = Request::new(Method::POST, "http://a/")
         .unwrap()
         .body(Body::reader(io::Cursor::new(b"extra"), Some(0)));
@@ -115,11 +121,12 @@ fn driver_a_range_that_goes_on_is_no_limit() {
             head(&mut s);
             s.write_all(reply.as_bytes()).unwrap();
         });
-        let client = BlockingClient::new(Config {
+        let client = BlockingClient::try_new(Config {
             wire_limit: WireBytes(wire),
             decoded_limit: DecodedBytes(decoded),
             ..setup()
-        });
+        })
+        .unwrap();
         let request = resume::download(&url, 3, "\"one\"").unwrap();
         let error = client.send(request).unwrap().bytes().unwrap_err();
         assert_eq!(error.kind(), kind);

@@ -75,12 +75,6 @@ Keep the typed reasons in reason.rs and the redacted foreign-error behavior in s
 
 # Settings
 
-## CLI-024 - Constructors panic on a bad configuration
-
-*Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**Three constructor paths panic on configuration.** `Client::tokio`, `BlockingClient::new` and hidden public `BlockingClient::for_pac_script` repeat the same expect text. The first two have fallible equivalents. The PAC entry has none. The PAC fetcher constructs its own settings and uses an `Unchecked` connector, so I have no evidence that arbitrary script text causes this panic. Make construction fallible for every purpose and propagate setup failure through the fetcher's result. Enforce with the constructor signatures and a bad connector test. Keep infallible default construction only where validity follows from construction.
-
 ## CLI-025 - A refused setting is a text, and the limits of the core are lost
 
 ClientSetting now identifies refused limits and InvalidSetting retains the protocol reason. Driver capacities and window sizes still share primitive integer types. OriginHost constructors still collapse URL and identity failures into None.

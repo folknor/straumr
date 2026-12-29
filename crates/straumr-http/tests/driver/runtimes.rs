@@ -33,7 +33,7 @@ fn tokio_client_does_not_wait_for_a_runtime_that_stands_still() {
         tokio::time::advance(long).await;
         tokio::time::resume();
     });
-    let client = Client::tokio(setup());
+    let client = Client::try_tokio(setup()).unwrap();
     let get = || Request::get(&url).unwrap();
     let ask = |runtime: &tokio::runtime::Runtime| runtime.block_on(client.send(get())).unwrap();
     let text = |runtime: &tokio::runtime::Runtime, response: Response| {
@@ -89,10 +89,11 @@ fn tokio_socket_belongs_to_the_runtime_of_its_connection() {
     let other = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
-    let client = Client::tokio(Config {
+    let client = Client::try_tokio(Config {
         resolver: Some(Arc::new(Slow(([127, 0, 0, 1], port).into()))),
         ..setup()
-    });
+    })
+    .unwrap();
     let mut send = Box::pin(client.send(Request::get("http://o.test/").unwrap()));
     assert!(home.block_on(poll_once(&mut send)).is_none());
     // It resolves and dials here.
@@ -110,12 +111,13 @@ fn driver_cancellation_releases_dial_and_task_loss_wakes_body() {
         .build()
         .unwrap();
     let never = Arc::new(Never(AtomicUsize::new(0)));
-    let c = Client::tokio(Config {
+    let c = Client::try_tokio(Config {
         connector: std::sync::Arc::<Never>::clone(&never),
         protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
         max_connections_per_host: 1,
         ..setup()
-    });
+    })
+    .unwrap();
     runtime.block_on(async {
         for _ in 0..3 {
             assert!(
@@ -133,7 +135,11 @@ fn driver_cancellation_releases_dial_and_task_loss_wakes_body() {
         assert_eq!(s.read(&mut [0]).unwrap(), 0);
     });
     let response = runtime
-        .block_on(Client::tokio(setup()).send(Request::get(&url).unwrap()))
+        .block_on(
+            Client::try_tokio(setup())
+                .unwrap()
+                .send(Request::get(&url).unwrap()),
+        )
         .unwrap();
     drop(runtime);
     assert_eq!(

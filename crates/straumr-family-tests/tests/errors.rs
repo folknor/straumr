@@ -63,11 +63,12 @@ fn through(
 
 /// The failure of a request, and that of a WebSocket to the same place.
 fn failures(connector: &Arc<dyn straumr_http::Connector>, http: &str) -> (Error, ws::DialError) {
-    let client = BlockingClient::new(Config {
+    let client = BlockingClient::try_new(Config {
         connector: Arc::clone(connector),
         total_timeout: patience(),
         ..Config::default()
-    });
+    })
+    .unwrap();
     let request = Request::get(&format!("{http}/{SECRET}")).unwrap();
     let failure = client.send(request).err().unwrap();
     let dialer = ws::Dialer::new()
@@ -347,10 +348,11 @@ fn an_alert_reads_well() {
 fn a_printed_chain_has_every_cause() {
     let secret = || io::Error::other(SECRET);
     let policy = TlsPolicy::custom(move |_, _| Err(secret()));
-    let client = BlockingClient::new(Config {
+    let client = BlockingClient::try_new(Config {
         connector: Arc::new(Direct(policy)),
         ..Config::default()
-    });
+    })
+    .unwrap();
     let request = Request::get("https://origin.test/").unwrap();
     let error = client.send(request).err().unwrap();
     let mut links = Vec::new();
@@ -568,11 +570,12 @@ fn a_proxy_that_wants_a_login() {
             )
         });
         let (way, connector) = through(proxy, TlsPolicy::default(), forward);
-        let client = BlockingClient::new(Config {
+        let client = BlockingClient::try_new(Config {
             connector,
             total_timeout: patience(),
             ..Config::default()
-        });
+        })
+        .unwrap();
         let url = format!("http://origin.test/{SECRET}");
         let request = Request::new(straumr_http::Method::POST, &url).unwrap();
         let failure = client.send(request).err().unwrap();
@@ -614,10 +617,11 @@ fn a_tls_policy_that_cannot_be_used() {
         unproxied(policy()),
         through(closed.address(), policy(), false),
     ] {
-        let client = BlockingClient::new(Config {
+        let client = BlockingClient::try_new(Config {
             connector: Arc::clone(&connector),
             ..Config::default()
-        });
+        })
+        .unwrap();
         let request = Request::get("https://origin.test/").unwrap();
         let failure = client.send(request).err().unwrap();
         let dialer = ws::Dialer::new().with_connector(connector);

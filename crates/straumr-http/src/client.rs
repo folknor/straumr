@@ -598,12 +598,6 @@ pub struct Client {
 pub struct BlockingClient(Client);
 
 impl Client {
-    /// Construct a client, to be used inside a Tokio runtime. Panics if the
-    /// configuration is invalid.
-    #[cfg(feature = "tokio")]
-    pub fn tokio(cfg: Config) -> Self {
-        Self::try_tokio(cfg).expect("invalid HTTP client configuration")
-    }
     /// Construct a Tokio client after validating the configuration.
     #[cfg(feature = "tokio")]
     pub fn try_tokio(cfg: Config) -> Result<Self> {
@@ -1107,21 +1101,15 @@ impl AsyncRead for Response {
 
 #[cfg(feature = "blocking")]
 impl BlockingClient {
-    /// Construct a client. Panics if the configuration is invalid.
-    pub fn new(config: Config) -> Self {
-        Self::try_new(config).expect("invalid HTTP client configuration")
-    }
     /// Construct a blocking client after validating the configuration.
     pub fn try_new(config: Config) -> Result<Self> {
         Client::new(config, Driver::Blocking).map(Self)
     }
-    /// As [`Self::new`], for the fetch of a PAC script by straumr-proxy, which the diagnostics are
+    /// As [`Self::try_new`], for the fetch of a PAC script by straumr-proxy, which the diagnostics are
     /// to tell from the application's own requests.
     #[doc(hidden)]
-    pub fn for_pac_script(config: Config) -> Self {
-        Client::for_purpose(config, Driver::Blocking, ClientPurpose::PacScript)
-            .map(Self)
-            .expect("invalid HTTP client configuration")
+    pub fn for_pac_script(config: Config) -> Result<Self> {
+        Client::for_purpose(config, Driver::Blocking, ClientPurpose::PacScript).map(Self)
     }
     pub fn send(&self, r: Request) -> Result<BlockingResponse> {
         block_on(self.0.send(r)).map(BlockingResponse)
@@ -1139,10 +1127,40 @@ impl BlockingClient {
         block_on(self.0.send_within(r, cutoff)).map(BlockingResponse)
     }
 }
+#[cfg(all(test, feature = "blocking"))]
+#[test]
+fn every_client_purpose_checks_the_connector() {
+    struct Rejected;
+    impl Connector for Rejected {
+        fn check(&self) -> Result<()> {
+            Err(Error::invalid(InvalidRequest::Host))
+        }
+        fn connect(&self, _: Target) -> Connect<'_> {
+            panic!("invalid connector was dialed")
+        }
+    }
+    let cfg = || Config {
+        connector: Arc::new(Rejected),
+        ..Config::default()
+    };
+    assert_eq!(
+        BlockingClient::for_pac_script(cfg()).err().unwrap().kind(),
+        ErrorKind::Invalid
+    );
+    assert_eq!(
+        BlockingClient::try_new(cfg()).err().unwrap().kind(),
+        ErrorKind::Invalid
+    );
+    #[cfg(feature = "tokio")]
+    assert_eq!(
+        Client::try_tokio(cfg()).err().unwrap().kind(),
+        ErrorKind::Invalid
+    );
+}
 #[cfg(feature = "blocking")]
 impl Default for BlockingClient {
     fn default() -> Self {
-        Self::new(Config::default())
+        Self::try_new(Config::default()).expect("built-in HTTP defaults are valid")
     }
 }
 #[cfg(feature = "blocking")]

@@ -70,11 +70,12 @@ fn only_prior_knowledge_keeps_plain_http_in_a_tunnel() {
             }
         });
         let routes = ProxyConnector::new(explicit(&format!("http://{addr}")));
-        let c = BlockingClient::new(Config {
+        let c = BlockingClient::try_new(Config {
             protocol: policy,
             connector: Arc::new(HttpConnector::new(routes).forward_http()),
             ..Config::default()
-        });
+        })
+        .unwrap();
         let response = c.send(Request::get("http://o.test/a").unwrap());
         if policy == ProtocolPolicy::Http2PriorKnowledgeOnHttp {
             assert!(response.is_err());
@@ -435,10 +436,11 @@ fn a_forwarded_407_can_be_the_response() {
         let routes = ProxyConnector::new(explicit(&format!("http://{login}{proxy}")))
             .on_failure(move |_, e| told.lock().unwrap().push(format!("{:?}", e.error())));
         let connector = HttpConnector::new(routes).forward_http();
-        let c = BlockingClient::new(Config {
+        let c = BlockingClient::try_new(Config {
             connector: Arc::new(connector.refusals_as_responses()),
             ..Config::default()
-        });
+        })
+        .unwrap();
         let response = c.send(Request::get("http://o.test/").unwrap()).unwrap();
         assert_eq!(response.status, 407);
         assert_eq!(response.headers["x-why"], "this");
@@ -475,10 +477,11 @@ fn forwarded_requests_use_their_connection_again() {
     });
     let routes = ProxyConnector::new(explicit(&format!("http://u:p@{addr}")));
     let connector = HttpConnector::new(routes).forward_http();
-    let c = BlockingClient::new(Config {
+    let c = BlockingClient::try_new(Config {
         connector: Arc::new(connector.refusals_as_responses()),
         ..Config::default()
-    });
+    })
+    .unwrap();
     let send = |url: &str| {
         let response = c.send(Request::get(url).unwrap()).unwrap();
         let status = response.status.as_u16();

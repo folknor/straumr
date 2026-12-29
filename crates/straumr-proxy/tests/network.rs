@@ -193,10 +193,11 @@ fn why<T>(result: Result<T, straumr_proxy::ConnectError>) -> Error {
     }
 }
 fn client(connector: HttpConnector) -> BlockingClient {
-    BlockingClient::new(Config {
+    BlockingClient::try_new(Config {
         connector: Arc::new(connector),
         ..Config::default()
     })
+    .unwrap()
 }
 fn get(url: &str) -> Request {
     Request::get(url).unwrap()
@@ -425,12 +426,13 @@ fn silence_until_the_clients_deadline_counts() {
             })
         });
         let routes = through(&["http://a.test", "http://b.test"], &fake);
-        let c = BlockingClient::new(Config {
+        let c = BlockingClient::try_new(Config {
             connector: Arc::new(HttpConnector::new(routes)),
             clock: Some(clock.handle()),
             connect_timeout: straumr_http::NonZeroDuration::new(share * 2).unwrap(),
             ..Config::default()
-        });
+        })
+        .unwrap();
         for n in 0..=waits_for_it {
             let mut order = BOTH;
             if n == waits_for_it {
@@ -647,11 +649,12 @@ fn the_clients_resolver_says_whose_failure_a_lookup_is() {
         let routes = ["http://a.test", "http://b.test"].map(|p| Proxy::parse(p).unwrap());
         let routes = Resolver::routes(routes.map(Route::Proxy).into());
         let log = Arc::default();
-        let c = BlockingClient::new(Config {
+        let c = BlockingClient::try_new(Config {
             connector: Arc::new(HttpConnector::new(ProxyConnector::new(routes))),
             resolver: Some(Arc::new(Says(answer, Arc::clone(&log)))),
             ..Config::default()
-        });
+        })
+        .unwrap();
         for expected in [asked, again] {
             let error = c.send(get("http://o.test/")).err().unwrap();
             assert_eq!(error.connect_stage(), Some(ConnectStage::Resolve));

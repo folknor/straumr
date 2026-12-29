@@ -401,7 +401,8 @@ fn receive(script: &Script<'_>, answers: &[u8], size: usize) -> (Vec<u8>, Result
         .on_thread_park(move || sees.see())
         .build()
         .expect("a runtime without drivers");
-    let got = runtime.block_on(idle.or(call(Client::tokio(config), script.limit, size)));
+    let got =
+        runtime.block_on(idle.or(call(Client::try_tokio(config).unwrap(), script.limit, size)));
     let got = got.expect("the caller waits for something that never comes");
     let rest = runtime.block_on(idle.or(std::future::pending::<()>()));
     assert!(rest.is_none());

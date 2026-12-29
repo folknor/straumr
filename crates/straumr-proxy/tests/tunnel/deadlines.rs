@@ -381,12 +381,13 @@ fn a_timeout_can_be_off_or_huge() {
                     .unwrap();
             });
             let c = through(&[&routes[0], &format!("http://{proxy}")]).with_timeout(timeout);
-            let client = BlockingClient::new(Config {
+            let client = BlockingClient::try_new(Config {
                 connector: Arc::new(straumr_proxy::HttpConnector::new(c)),
                 connect_timeout: straumr_http::NonZeroDuration::new(timeout).unwrap(),
                 total_timeout: timeout,
                 ..Config::default()
-            });
+            })
+            .unwrap();
             let request = Request::get("http://example.invalid/").unwrap();
             assert_eq!(client.send(request).unwrap().text().unwrap(), "ok");
         }

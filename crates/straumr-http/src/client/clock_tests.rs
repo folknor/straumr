@@ -69,11 +69,12 @@ fn assert_late(error: &Error, cause: ErrorKind) {
 #[test]
 fn total_keeps_the_failure_of_a_late_upload_probe() {
     let clock = HandClock::new();
-    let client = BlockingClient::new(Config {
+    let client = BlockingClient::try_new(Config {
         clock: Some(clock.handle()),
         total_timeout: Duration::from_secs(1),
         ..Config::default()
-    });
+    })
+    .unwrap();
     let request = Request::get("http://a.test/")
         .unwrap()
         .body(Body::stream(LateFailure(clock), Some(0)));
@@ -145,12 +146,13 @@ fn a_request_within_a_cutoff_ends_with_it() {
     let start = Instant::now();
     let clock = HandClock::at(start);
     let asked = Arc::new(Asked(Mutex::default()));
-    let client = BlockingClient::new(Config {
+    let client = BlockingClient::try_new(Config {
         clock: Some(clock.handle()),
         connector: Arc::<Asked>::clone(&asked),
         connect_timeout: NonZeroDuration::MAX,
         ..Config::default()
-    });
+    })
+    .unwrap();
     let send = |timeout, cutoff: &Cutoff| {
         let mut request = Request::get("http://a.test/").unwrap();
         request.timeout = Some(timeout);

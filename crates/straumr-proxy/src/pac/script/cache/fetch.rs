@@ -246,7 +246,8 @@ fn fetch(location: &str, budget: &Cutoff, tls: &TlsPolicy) -> Result<Document, F
         limits: usual.limits,
         max_connections_per_host: usual.max_connections_per_host,
         wire_limit: usual.wire_limit,
-    });
+    })
+    .map_err(|error| judge(error, false))?;
     let request = Request::get(location).map_err(|_| Failed(PacFetchFailure::Location))?;
     let response = client.send_within(request, budget).map_err(|error| {
         let hung_up = error.connection_ended_without_input();
