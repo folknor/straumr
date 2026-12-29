@@ -103,6 +103,12 @@ pub use straumr_diagnostics::{
 pub enum LocalOp {
     /// Opening the file to upload.
     OpenSource,
+    /// Opening or checking the download destination.
+    OpenTarget,
+    /// Positioning a local file at the checkpoint.
+    Seek,
+    /// Truncating the destination to the checkpoint.
+    Resize,
     /// Reading the source of an upload.
     ReadSource,
     /// Writing to the sink of a download. A local file is opened by the first
@@ -116,6 +122,9 @@ impl fmt::Display for LocalOp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::OpenSource => "opening the upload source",
+            Self::OpenTarget => "opening the download target",
+            Self::Seek => "seeking to the local checkpoint",
+            Self::Resize => "resizing the download target",
             Self::ReadSource => "reading the upload source",
             Self::WriteSink => "writing the download sink",
             Self::FlushSink => "flushing the download sink",
@@ -1027,13 +1036,30 @@ impl Error {
         matches!(self, Self::Changed(_) | Self::SizeMismatch { .. })
     }
 
+    pub(crate) fn target_error(source: io::Error, path: &std::path::Path) -> Self {
+        Self::LocalFile {
+            path: path.to_owned(),
+            operation: LocalOp::OpenTarget,
+            source: source.into(),
+        }
+    }
+
     pub(crate) fn with_local_path(self, path: &std::path::Path) -> Self {
         match self {
-            Self::Local { operation, source } => Self::LocalFile {
-                path: path.to_owned(),
-                operation,
-                source,
-            },
+            Self::Local { operation, source } => {
+                let (operation, source) = match source
+                    .get_ref()
+                    .and_then(|cause| cause.downcast_ref::<crate::local::Step>())
+                {
+                    Some(step) => (step.operation, step.source.clone()),
+                    None => (operation, source),
+                };
+                Self::LocalFile {
+                    path: path.to_owned(),
+                    operation,
+                    source,
+                }
+            }
             error => error,
         }
     }

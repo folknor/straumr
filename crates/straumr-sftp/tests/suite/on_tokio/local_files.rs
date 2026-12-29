@@ -2,6 +2,52 @@ use super::*;
 use straumr_test_support::{WhenWoken, patience, when_woken, woken_within};
 
 #[test]
+fn named_transfer_preflight_precedes_io() {
+    run(async {
+        let scratch = Scratch::new();
+        let mut sftp = connect().await;
+        let remote = scratch.remote("remote");
+        let mut checkpoint = UploadCheckpoint::resume(scratch.remote("other"), 1, false);
+        let result = sftp
+            .upload_file(
+                scratch.path("absent"),
+                &remote,
+                &UploadOptions::default(),
+                &mut checkpoint,
+            )
+            .await;
+        assert!(matches!(result, Err(Error::CheckpointMismatch)));
+        for content in [None, Some(&b""[..]), Some(&b"x"[..])] {
+            let local = if let Some(data) = content {
+                sftp.upload(&remote, data).await.unwrap();
+                scratch.path("missing/target")
+            } else {
+                std::path::PathBuf::new()
+            };
+            let error = sftp
+                .download_file(
+                    &remote,
+                    local,
+                    &DownloadOptions::default(),
+                    &mut DownloadCheckpoint::default(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    Error::LocalFile {
+                        operation: straumr_sftp::LocalOp::OpenTarget,
+                        ..
+                    }
+                ),
+                "{error}"
+            );
+        }
+    });
+}
+
+#[test]
 fn local_files_resume_and_preserve_unopened_destination() {
     run(async {
         let scratch = Scratch::new();

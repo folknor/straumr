@@ -417,13 +417,19 @@ impl UploadCheckpoint {
         &mut self.offset
     }
 
-    pub(crate) fn bind(&mut self, path: &RemotePath, exclusive: bool) -> Result<()> {
-        if self.exclusive.is_some_and(|bound| bound != exclusive)
+    pub(crate) fn check_binding(&self, path: &RemotePath, exclusive: bool) -> Result<()> {
+        if self.path.as_ref().is_some_and(|bound| bound != path)
+            || self.exclusive.is_some_and(|bound| bound != exclusive)
             || (exclusive && self.offset != 0 && !self.created())
         {
             return Err(Error::CheckpointMismatch);
         }
-        bind_path(&mut self.path, path)?;
+        Ok(())
+    }
+
+    pub(crate) fn bind(&mut self, path: &RemotePath, exclusive: bool) -> Result<()> {
+        self.check_binding(path, exclusive)?;
+        self.path.get_or_insert_with(|| path.clone());
         self.exclusive = Some(exclusive);
         Ok(())
     }

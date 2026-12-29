@@ -167,12 +167,6 @@ A single slot table keyed by RequestId can express Awaiting with disposition or 
 
 **Cleanup deliberately defers some failures but drops the details of others.** `Client::finish` discards settlement results to preserve the primary result. A session-ending fault is kept for the next call. `release` and `Session::discard` also dispose of CLOSE status for transient handles. That includes a direct upload interrupted before `send_file` submits its tracked CLOSE. A refusal then has only a session-level warning, even for a writable file. A dropped writable RemoteFile has a much richer account. Atomic REMOVE refusal becomes a leftover classification in `move_on`, losing code and text from the public record. Keep primary-result precedence, but carry handle purpose and path through transient cleanup and retain consequential secondary failures with the checkpoint or cleanup account. Test a failed source followed by a refused CLOSE, a cancelled upload before CLOSE, and a failed REMOVE after a refused rename. Ensure ordinary read-only closes still do not crowd out changes.
 
-## SFT-019 - A bad local name is refused after remote work
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**Validation of named downloads is delayed beyond a known failure.** `BlockingFile::new` and `TokioFile::new` store an error from `Place::new` until a write or flush. An empty local path is already known to be invalid but remote open, metadata and reads can run first, and a remote error can mask it. The blocking implementation replaces a stored error with NotFound, so an Interrupted error retried there loses its reason. Named uploads instead open the source before checkpoint binding or checking FSYNC support. Return path-resolution errors at the boundary, keep creation and truncation lazy, and separate pure preflight from settling and opening. Test no remote work for a bad local name and no local open for an incompatible checkpoint, preserving the existing untouched-destination cases.
-
 ## SFT-023 - The state of an upload is optional fields and booleans
 
 *Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
@@ -267,12 +261,6 @@ Keep one operation coordinator over that driver. It owns begin, settlement, admi
 
 # Local files
 
-## SFT-037 - The table of paths in use keeps its largest size
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**The process-wide path registry pays for its high-water mark.** `local::gate::Gate::of` scans the shared HashMap on every lookup under GatesLock. Stale weak entries and path keys remain until another lookup, and retain does not shrink the allocation. Concurrent distinct paths can make registration expensive even for unrelated sessions. Reclaim entries by identity on last release or use amortized pruning with a shrink policy. Check that an old release cannot remove a new gate for the same key. The ranked map lock is released before filesystem work. The per-path Held token deliberately spans blocking open and write to order a cancelled step. Simply releasing it earlier would break that guarantee.
-
 ## SFT-038 - Work on local files goes on after its session
 
 *Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
@@ -308,16 +296,6 @@ Keep one operation coordinator over that driver. It owns begin, settlement, admi
 *Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
 
 **Timestamp equality is limited evidence.** `Times` and download comparison use whole Unix seconds and optional size. Same-size edits within one timestamp tick can pass and a server that omits the initial size can switch the default download to EOF mode with no final comparison. The checkpoint docs already warn about the former. The README's statement about detecting changes omits these conditions. Describe the actual comparison matrix and expose which evidence was available. Test absent fields appearing and disappearing, same-second equality and changes between checkpoints. A test cannot prove file identity from these fields. Separately `local::open_tests::a_file_is_cut_only_if_it_is_too_long` relies on a writable, exactly round-trippable timestamp and truncation changing it. Test the decision through a recorded set-length action and leave timestamp behavior to a host capability test.
-
-## SFT-044 - An error of a local file names the wrong step
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**The local-file operation named in an error can be misleading.** A download opens, seeks and cuts the destination inside the first write or flush. The outer local operation is WriteSink or FlushSink even on an open error, so the same bad destination gets a different operation for an empty file. Preserve a typed OpenTarget, Seek or Resize stage through the deferred sink. Test the same missing parent and short local checkpoint for empty and nonempty transfers.
-
-*Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-The local file adapters in both drivers add a path after the operation using `with_local_path`. `Local` and `LocalFile` repeat operation and source in display, cause and I/O conversion. Carry one local failure with an origin of caller stream or named file, captured where the adapter is built. Preserve `WholeLine`, `ForeignText`, redacted debug and the separation between display and source tested in `src/error/tests.rs`.
 
 ## SFT-045 - Local file work and the policy of transfers are mixed
 

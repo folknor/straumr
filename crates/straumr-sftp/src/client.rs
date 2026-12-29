@@ -1207,6 +1207,10 @@ impl<T: Transport> Client<T> {
         options: &UploadOptions,
         checkpoint: &mut UploadCheckpoint,
     ) -> Res<u64> {
+        if self.is_usable() {
+            checkpoint.check_binding(path, options.exclusive)?;
+            self.check_sync(options)?;
+        }
         let file = self.before_settling(open).await?;
         self.upload(path, &mut source(file), options, checkpoint)
             .await

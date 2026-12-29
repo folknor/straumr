@@ -689,7 +689,8 @@ impl Sftp {
         checkpoint: &mut DownloadCheckpoint,
     ) -> Result<u64> {
         let local = local.as_ref();
-        let mut sink = TokioFile::new(local, checkpoint.offset);
+        let mut sink = TokioFile::new(local, checkpoint.offset)
+            .map_err(|source| crate::Error::target_error(source, local))?;
         wait!(
             self.client,
             download(path.borrow(), &mut sink, options, checkpoint)

@@ -1122,7 +1122,8 @@ impl Sftp {
         checkpoint: &mut DownloadCheckpoint,
     ) -> Result<u64> {
         let local = local.as_ref();
-        let sink = BlockingFile::new(local, checkpoint.offset);
+        let sink = BlockingFile::new(local, checkpoint.offset)
+            .map_err(|source| crate::Error::target_error(source, local))?;
         self.download_with(path, sink, options, checkpoint)
             .map_err(|error| error.with_local_path(local))
     }

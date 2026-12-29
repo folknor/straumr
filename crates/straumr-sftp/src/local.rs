@@ -37,6 +37,40 @@ pub(crate) fn open_regular(
     Ok(meta.is_file().then_some((file, meta.len())))
 }
 
+/// Preserve the opening step across the stream adapter, which only carries I/O errors.
+#[derive(Debug)]
+pub(crate) struct Step {
+    pub(crate) operation: crate::LocalOp,
+    pub(crate) source: crate::IoCause,
+}
+
+impl std::fmt::Display for Step {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.operation.fmt(f)
+    }
+}
+
+impl std::error::Error for Step {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.source)
+    }
+}
+
+fn at(operation: crate::LocalOp) -> impl FnOnce(io::Error) -> io::Error {
+    move |error| {
+        if error.get_ref().is_some_and(|cause| cause.is::<Step>()) {
+            return error;
+        }
+        io::Error::new(
+            error.kind(),
+            Step {
+                operation,
+                source: error.into(),
+            },
+        )
+    }
+}
+
 /// A regular file that goes on at `offset`, and its length.
 fn open_at(path: &Path, options: &mut OpenOptions, offset: u64) -> io::Result<(File, u64)> {
     let (mut file, length) = open_regular(path, options)?.ok_or_else(|| {
@@ -49,7 +83,8 @@ fn open_at(path: &Path, options: &mut OpenOptions, offset: u64) -> io::Result<(F
         ));
     }
     if offset != 0 {
-        file.seek(SeekFrom::Start(offset))?;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(at(crate::LocalOp::Seek))?;
     }
     Ok((file, length))
 }
@@ -60,11 +95,12 @@ fn open_source(path: &Path, offset: u64) -> io::Result<File> {
 
 fn open_target(path: &Path, offset: u64) -> io::Result<File> {
     let options = &mut OpenOptions::new();
-    let (file, length) = open_at(path, options.write(true).create(offset == 0), offset)?;
+    let (file, length) = open_at(path, options.write(true).create(offset == 0), offset)
+        .map_err(at(crate::LocalOp::OpenTarget))?;
     // Only where there is something to cut off. ext4 as it is usually mounted writes a file out
     // as it is closed if it was cut to nothing, also one that had just been made.
     if length > offset {
-        file.set_len(offset)?;
+        file.set_len(offset).map_err(at(crate::LocalOp::Resize))?;
     }
     Ok(file)
 }
@@ -131,26 +167,17 @@ mod blocking {
 
     /// A local file that is opened by the first write or flush.
     pub(crate) enum BlockingFile {
-        /// With what was wrong with the path, for whoever opens it.
-        Closed(io::Result<Place>, u64),
+        Closed(Place, u64),
         Open(File),
     }
 
     impl BlockingFile {
-        pub(crate) fn new(path: &Path, offset: u64) -> Self {
-            Self::Closed(Place::new(path), offset)
+        pub(crate) fn new(path: &Path, offset: u64) -> io::Result<Self> {
+            Ok(Self::Closed(Place::new(path)?, offset))
         }
 
         fn file(&mut self) -> io::Result<&mut File> {
             if let Self::Closed(place, offset) = self {
-                // This is asked again if opening is interrupted.
-                let place = match place {
-                    Ok(place) => place,
-                    Err(error) => {
-                        let gone = io::ErrorKind::NotFound.into();
-                        return Err(std::mem::replace(error, gone));
-                    }
-                };
                 place.let_pass_blocking();
                 *self = Self::Open(super::open_target(&place.path, *offset)?);
             }
@@ -191,7 +218,7 @@ mod blocking {
 #[cfg(feature = "tokio")]
 mod gate {
     use crate::locks::GatesLock;
-    use std::collections::HashMap;
+    use std::collections::BTreeMap;
     use std::future::Future;
     use std::io;
     use std::path::{Path, PathBuf};
@@ -203,8 +230,8 @@ mod gate {
 
     use ::tokio::sync::Notify;
 
-    #[derive(Default)]
     pub(super) struct Gate {
+        name: PathBuf,
         held: AtomicBool,
         released: Notify,
     }
@@ -223,10 +250,13 @@ mod gate {
         pub(super) fn of(path: &Path) -> io::Result<Arc<Self>> {
             let name = std::path::absolute(path)?;
             let mut gates = GATES.lock();
-            gates.retain(|_, gate| gate.strong_count() != 0);
             let known = gates.get(&name).and_then(Weak::upgrade);
             Ok(known.unwrap_or_else(|| {
-                let gate = Arc::default();
+                let gate = Arc::new(Self {
+                    name: name.clone(),
+                    held: AtomicBool::new(false),
+                    released: Notify::new(),
+                });
                 gates.insert(name, Arc::downgrade(&gate));
                 gate
             }))
@@ -277,9 +307,34 @@ mod gate {
         }
     }
 
+    impl Drop for Gate {
+        fn drop(&mut self) {
+            // Another lookup can replace a dead weak pointer before Drop gets the lock.
+            let mut gates = GATES.lock();
+            if gates
+                .get(&self.name)
+                .is_some_and(|entry| std::ptr::eq(entry.as_ptr(), self))
+            {
+                gates.remove(&self.name);
+            }
+        }
+    }
+
+    #[test]
+    fn releasing_an_old_gate_preserves_its_replacement() {
+        let name = std::path::absolute("gate-replacement").unwrap();
+        let old = Gate::of(&name).unwrap();
+        GATES.lock().remove(&name);
+        let new = Gate::of(&name).unwrap();
+        drop(old);
+        assert!(Arc::ptr_eq(&new, &Gate::of(&name).unwrap()));
+        drop(new);
+        assert!(!GATES.lock().contains_key(&name));
+    }
+
     /// Gates that somebody has. Two of them for one path cannot be: they are only
     /// looked up and made under this lock.
-    static GATES: LazyLock<GatesLock<HashMap<PathBuf, Weak<Gate>>>> =
+    static GATES: LazyLock<GatesLock<BTreeMap<PathBuf, Weak<Gate>>>> =
         LazyLock::new(GatesLock::default);
 }
 
@@ -360,28 +415,27 @@ mod tokio {
     pub(crate) struct TokioFile {
         /// Its steps do nothing once this is gone.
         call: Arc<()>,
-        idle: Option<io::Result<Work>>,
+        idle: Option<Work>,
         running: Option<Running>,
     }
 
     impl TokioFile {
-        pub(crate) fn new(path: &Path, offset: u64) -> Self {
-            let work = Place::new(path).map(|place| Work {
-                place,
+        pub(crate) fn new(path: &Path, offset: u64) -> io::Result<Self> {
+            let work = Work {
+                place: Place::new(path)?,
                 offset,
                 file: None,
                 data: Vec::new(),
-            });
-            Self {
+            };
+            Ok(Self {
                 call: Arc::new(()),
                 idle: Some(work),
                 running: None,
-            }
+            })
         }
 
         fn poll(&mut self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
-            if let Some(work) = self.idle.take() {
-                let mut work = work?;
+            if let Some(mut work) = self.idle.take() {
                 work.data.clear();
                 work.data.extend_from_slice(data);
                 self.running = Some(Box::pin(work.run(Arc::downgrade(&self.call))));
@@ -392,7 +446,7 @@ mod tokio {
             let ended = ready!(running.as_mut().poll(cx));
             self.running = None;
             let (work, result) = ended?;
-            self.idle = Some(Ok(work));
+            self.idle = Some(work);
             Poll::Ready(result)
         }
     }
@@ -508,7 +562,7 @@ mod tests {
                 if upload {
                     open_blocking_upload(&to, 0).map(drop).unwrap();
                 } else {
-                    let mut file = BlockingFile::new(&to, 0);
+                    let mut file = BlockingFile::new(&to, 0).unwrap();
                     file.write_all(b"new").unwrap();
                 }
             });
@@ -530,7 +584,7 @@ mod tests {
 
         runtime().block_on(async {
             let held = gate.try_hold().unwrap();
-            let mut sink = TokioFile::new(&path, 0);
+            let mut sink = TokioFile::new(&path, 0).unwrap();
             let mut rest = Box::pin(at_rest(&path));
             let mut upload = Box::pin(open_tokio_upload(path.clone(), 0));
             // Whatever one of them had handed to a thread is done the second time.
@@ -562,7 +616,7 @@ mod tests {
         let runtime = runtime();
         let (go, wait) = std::sync::mpsc::channel::<()>();
         drop(runtime.spawn_blocking(move || wait.recv().is_err()));
-        let mut sink = TokioFile::new(&path, 0);
+        let mut sink = TokioFile::new(&path, 0).unwrap();
         runtime.block_on(async {
             // Past the gate, and behind the other job for the only thread.
             let polled = poll_fn(|cx| Poll::Ready(sink.poll_write(cx, b"new"))).await;
