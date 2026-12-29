@@ -318,10 +318,17 @@ mod tests {
         // As many CRLs as there may be signatures, for the refused root.
         let (weak, strong) = (party("weak root", P256), party("strong root", P384));
         let mut crls = CrlStore::new();
-        for serial in 100..162 {
+        for index in 0..crate::x509::limits::VERIFY_LIMITS.signatures {
+            let serial = u8::try_from(index + 100).unwrap();
             crls.add_der(weak.crl(Some(serial))).unwrap();
         }
         let sent = [ca.leaf(&leaf), weak.ca(&ca), strong.ca(&ca)];
+        // Control: checking this issuer really would exhaust the allowance.
+        let allowed = policy(IssuerPolicy::default(), &[weak.root()]).with_crls(crls.clone());
+        assert_eq!(
+            why(judge(&allowed, &sent[..2])),
+            Fault::from(Reason::Limit(PathLimit::Signatures))
+        );
         let both = strict(&[weak.root(), strong.root()]).with_crls(crls);
         assert_eq!(judge(&both, &sent), Ok(()));
 

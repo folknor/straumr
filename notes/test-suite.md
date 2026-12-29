@@ -250,18 +250,6 @@ In `memcheck.rs`, `RELEASED` is a rolling pair of counts. `ec/memcheck.rs` inter
 
 # TLS and certificates
 
-## TST-133 - A test takes any error of the server as the refusal of a small RSA key
-
-*Found while the handshake pumps became one, 2026-12-29; read, not run.*
-
-The negative case of `min_rsa_key_bits_applies_to_client_certificates` in `crates/straumr-tls/src/tls/tests/options.rs` looks only at `out.server.is_ok()`. A server that refuses the handshake for another reason, or a client that fails first and is only heard of by its alert, still passes, and the floor for client certificates is not shown. `Outcome::refused_by(End::Server, alert)` of `tests/pair.rs` gives the error to compare.
-
-## TST-134 - The count of refused CRLs is not tied to the signature budget
-
-*Found while the PKI limits were tested at their boundaries, 2026-12-29; read, not run.*
-
-`refused_issuers_cost_the_others_nothing` in `crates/straumr-tls/src/tls/pki/issuers.rs` says in a comment that it supplies as many CRLs for the refused root as there may be signatures. The literal range supplies fewer than `VERIFY_LIMITS.signatures`, and the test only checks that the other path succeeds. A verifier that spent work on the refused issuer could still have enough left to pass, more so if the allowance rises. Derive the count from the limit and confirm that the test fails when a refused root's CRLs are checked.
-
 ## TST-137 - The Limbo comparison needs a feature that nothing says
 
 *Found while the Limbo corpus was pinned, 2026-12-29; not run without the feature.*

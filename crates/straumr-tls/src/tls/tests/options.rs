@@ -186,14 +186,13 @@ fn min_rsa_key_bits_applies_to_client_certificates() {
             let mut client = Connection::client(&client_cfg).unwrap();
             let mut server = Connection::server(&server_cfg);
             let out = run(&mut client, &mut server);
-            assert_eq!(
-                out.server.is_ok(),
-                ok,
-                "{v:?} relax={relax}: {:?}",
-                out.server
-            );
             if ok {
+                out.server.unwrap();
+                out.client.unwrap();
                 assert!(server.is_handshake_complete());
+            } else {
+                let refusal = out.refused_by(End::Server, AlertDescription::BadCertificate);
+                assert_eq!(why_err(refusal), Fault::at(Reason::DisallowedKey, 0), "{v:?}");
             }
         }
     }
