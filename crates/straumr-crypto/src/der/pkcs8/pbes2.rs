@@ -449,14 +449,17 @@ pub fn decrypt_with_limits(
     clippy::map_err_ignore,
     reason = "a wrong password and damaged ciphertext or plaintext must look alike"
 )]
-pub(crate) fn decrypt_private_key(
+pub(crate) fn decrypt_private_key<T>(
     encrypted_pkcs8_der: &[u8],
     password: &[u8],
     limits: &Pbes2Limits,
-) -> Result<SecretBytes, Error> {
+    import: impl FnOnce(&super::PrivateKeyInfo<'_>) -> T,
+) -> Result<T, Error> {
     let plain = decrypt_with_limits(encrypted_pkcs8_der, password, limits)?;
-    super::PrivateKeyInfo::parse(&plain).map_err(|_| Error::Decryption)?;
-    Ok(plain)
+    let info = super::PrivateKeyInfo::parse(&plain).map_err(|_| Error::Decryption)?;
+    // Import while the guard owns the plaintext. Only framing errors above
+    // are indistinguishable from an incorrect password.
+    Ok(import(&info))
 }
 
 /// PEM-wrapped variant of [`encrypt`] using the RFC 7468 §11

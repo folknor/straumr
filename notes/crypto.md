@@ -381,16 +381,6 @@ Use closed reasons for the public parameter or policy involved, retain these cau
 * `keys/private.rs::decrypt_pkcs8` flattens unsupported protection into the same `UnsupportedAlgorithm` as an unknown plaintext key or unsupported curve. `parse_cipher`, `parse_kdf`, the outer scheme check and the CBC policy gate also conflate unsupported scheme, PRF, key length, tag profile and local policy. Preserve a typed outer reason, including a distinct policy refusal. Keep the single decryption failure for wrong passwords, damaged ciphertext and unreadable inner framing. `keys/envelope_tests.rs::encryption_hides_only_a_broken_envelope` captures the boundary.
 * `Ps256Verifier::new` maps both a non-RSA key and an incompatible PSS restriction to `PublicKeyError::UnsupportedAlgorithm`. A JOSE suitability error can distinguish family, restriction and RSA policy without pretending a key failed parsing. Preserve the tested precedence of restriction over size.
 
-## ALG-065 - The decrypted key is parsed twice
-
-*Hygiene hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`.*
-
-`pbes2::decrypt_private_key` parses `PrivateKeyInfo` to apply the common decryption error and returns only the bytes. `AnyPrivateKey::load` parses them again, as do the RSA and EC paths through their DER readers. That repeats the attribute walk and leaves two stages dependent on using exactly the same parser. Use a scoped callback receiving the parsed view while the guarded plaintext lives. Map only the first framing error there and pass the typed key error through. The borrow enforces lifetime, and `encryption_hides_only_a_broken_envelope` in `keys/envelope_tests.rs` is the contract to keep. A test counter can check one parse per load.
-
-*Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*
-
-**Parse decrypted framing once.** `pbes2::decrypt_private_key` parses and discards a `PrivateKeyInfo`, then `AnyPrivateKey::load` parses those same bytes again. This repeats attribute scans and ordering checks. It is one decision used twice. Let the import layer own the decrypted guard, parse once under its borrow, remap only that parse failure, then dispatch. No self-referential buffer is needed.
-
 ## ALG-066 - Which algorithms and sizes PBES2 has is written in both directions, and again when a key is derived
 
 *Hygiene hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`.*

@@ -36,8 +36,15 @@ pub(crate) struct PrivateKeyInfo<'a> {
     pub(crate) public_key: Option<&'a [u8]>,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static PARSES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 impl<'a> PrivateKeyInfo<'a> {
     pub(crate) fn parse(der: &'a [u8]) -> Result<Self, Error> {
+        #[cfg(test)]
+        PARSES.set(PARSES.get() + 1);
         let mut seq = Reader::only_sequence(der)?;
         let v2 = match seq.read_unsigned_integer_bytes()? {
             [0] => false,

@@ -233,33 +233,40 @@ impl AnyPrivateKey {
         encrypted: bool,
         opts: &PrivateKeyReadOptions,
     ) -> Result<Self, PrivateKeyError> {
-        let decrypted;
-        let plain: &[u8] = if encrypted {
+        if encrypted {
             let password = opts.password.ok_or(PrivateKeyError::PasswordRequired)?;
-            decrypted = decrypt_pkcs8(der, password, &opts.limits)?;
-            &decrypted
-        } else {
-            der
-        };
+            return pbes2::decrypt_private_key(der, password, &opts.limits, |info| {
+                Self::import(info, opts)
+            })
+            .map_err(|error| match error {
+                pbes2::Error::UnsupportedAlgorithm => PrivateKeyError::UnsupportedAlgorithm,
+                cause => PrivateKeyError::Decryption(cause),
+            })?;
+        }
+        Self::import(&PrivateKeyInfo::parse(der)?, opts)
+    }
 
-        let info = PrivateKeyInfo::parse(plain)?;
+    fn import(
+        info: &PrivateKeyInfo<'_>,
+        opts: &PrivateKeyReadOptions,
+    ) -> Result<Self, PrivateKeyError> {
         let alg = info.algorithm.oid();
         if alg == algorithm_oid::RSA_ENCRYPTION {
             Ok(AnyPrivateKey::Rsa(RsaPrivateKey::from_pkcs8_info(
-                &info,
+                info,
                 &opts.rsa_policy,
             )?))
         } else if alg == algorithm_oid::EC_PUBLIC_KEY {
             Ok(AnyPrivateKey::Ecdsa(
-                EcdsaPrivateKey::from_pkcs8_info(&info).map_err(ec_error)?,
+                EcdsaPrivateKey::from_pkcs8_info(info).map_err(ec_error)?,
             ))
         } else if crate::mldsa::ParameterSet::from_oid(alg).is_some() {
             Ok(Self::MlDsa(crate::mldsa::PrivateKey::from_pkcs8_info(
-                &info,
+                info,
             )?))
         } else if alg == algorithm_oid::ID_X25519 {
             Ok(AnyPrivateKey::X25519(X25519PrivateKey::from_pkcs8_info(
-                &info,
+                info,
             )?))
         } else {
             Err(PrivateKeyError::UnsupportedAlgorithm)
@@ -339,18 +346,6 @@ fn is_encrypted_pkcs8(der: &[u8]) -> Result<bool, PrivateKeyError> {
         Some(tag::SEQUENCE) => Ok(true),
         _ => Err(PrivateKeyError::Pkcs8FirstTag),
     }
-}
-
-/// Decrypts a PBES2 `EncryptedPrivateKeyInfo` to its inner PKCS#8 DER.
-fn decrypt_pkcs8(
-    der: &[u8],
-    password: &[u8],
-    limits: &Pbes2Limits,
-) -> Result<SecretBytes, PrivateKeyError> {
-    pbes2::decrypt_private_key(der, password, limits).map_err(|error| match error {
-        pbes2::Error::UnsupportedAlgorithm => PrivateKeyError::UnsupportedAlgorithm,
-        cause => PrivateKeyError::Decryption(cause),
-    })
 }
 
 #[cfg(test)]

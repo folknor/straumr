@@ -441,7 +441,11 @@ fn encryption_hides_only_a_broken_envelope() {
             ] {
                 let plain = sample.wrapped(V2, tail);
                 let sealed = pbes2::encrypt(&plain, b"p", &params, &mut rng).unwrap();
+                use crate::der::pkcs8::PARSES;
+                PARSES.set(0);
                 assert_eq!(read_any(&sealed), expected, "{kind:?} {cipher:?}");
+                assert_eq!(PARSES.get(), 1);
+                PARSES.set(0);
                 let typed = match kind {
                     Kind::Rsa => RsaPrivateKey::from_pkcs8_der_encrypted(&sealed, b"p")
                         .map(|key| key.to_pkcs8_der().to_vec())
@@ -458,6 +462,7 @@ fn encryption_hides_only_a_broken_envelope() {
                     Kind::X25519 | Kind::MlDsa => continue,
                 };
                 assert_eq!(typed, expected, "{kind:?} {cipher:?}");
+                assert_eq!(PARSES.get(), 1);
             }
         }
     }

@@ -319,8 +319,9 @@ impl RsaPrivateKey {
         policy: &RsaPolicy,
     ) -> Result<Self, super::Error> {
         use crate::der::pkcs8::pbes2::{Pbes2Limits, decrypt_private_key};
-        let inner = decrypt_private_key(der, password, &Pbes2Limits::DEFAULT)
-            .map_err(super::Error::Decryption)?;
-        Self::from_pkcs8_der_with_policy(&inner, policy)
+        decrypt_private_key(der, password, &Pbes2Limits::DEFAULT, |info| {
+            Self::from_pkcs8_info(info, policy)
+        })
+        .map_err(super::Error::Decryption)?
     }
 }
