@@ -401,14 +401,14 @@ impl Drop for Pipes {
 
 /// The clock of a new session and the end of its connect timeout, from before
 /// anything else is done.
-fn begin(options: &SessionOptions) -> (Timer, Deadline) {
-    let clock = options
-        .clock
-        .clone()
-        .unwrap_or_else(|| Arc::new(TokioClock::current()));
+fn begin(options: &SessionOptions) -> Result<(Timer, Deadline)> {
+    let clock = match &options.clock {
+        Some(clock) => Arc::clone(clock),
+        None => Arc::new(TokioClock::try_current().map_err(|e| PipeStage::Launch.error(e))?),
+    };
     let timer = Timer::new(clock);
     let deadline = Deadline::after(timer.now(), options.connect_timeout.get());
-    (timer, deadline)
+    Ok((timer, deadline))
 }
 
 struct Async<T>(T);
@@ -489,7 +489,7 @@ impl Sftp {
 
     /// Connect with `ssh`.
     pub async fn connect_with(config: &SshConfig, options: SessionOptions) -> Result<Self> {
-        let (timer, deadline) = begin(&options);
+        let (timer, deadline) = begin(&options)?;
         let config = config.clone();
         let timeout = options.connect_timeout;
         Self::from_process(
@@ -506,7 +506,7 @@ impl Sftp {
         config: &ValidatedSshConfig,
         options: SessionOptions,
     ) -> Result<Self> {
-        let (timer, deadline) = begin(&options);
+        let (timer, deadline) = begin(&options)?;
         let command = config.command(options.connect_timeout);
         Self::from_process(
             move || Ok(Launch::Ssh(command.launch())),
@@ -523,7 +523,7 @@ impl Sftp {
     /// When the session ends or does not come about, the process is killed, but not
     /// what it has started.
     pub async fn from_command(command: Command, options: SessionOptions) -> Result<Self> {
-        let (timer, deadline) = begin(&options);
+        let (timer, deadline) = begin(&options)?;
         Self::from_process(
             move || Ok(Launch::Custom(command, None)),
             options,
@@ -549,7 +549,7 @@ impl Sftp {
         stderr: std::fs::File,
         options: SessionOptions,
     ) -> Result<Self> {
-        let (timer, deadline) = begin(&options);
+        let (timer, deadline) = begin(&options)?;
         Self::from_process(
             move || Ok(Launch::Custom(command, Some(stderr))),
             options,
@@ -566,6 +566,8 @@ impl Sftp {
         deadline: Deadline,
     ) -> Result<Self> {
         let session = next_id();
+        ::tokio::runtime::Handle::try_current()
+            .map_err(|e| PipeStage::Launch.error(io::Error::other(e)))?;
         let opening = super::Opening::new(session);
         let mut timer = timer;
         let setup = Self::prepare_process(
@@ -663,14 +665,14 @@ impl Sftp {
             PipeStage::Missing(Stream::Stdout).error(io::Error::other("pipe missing"))
         })?;
 
-        let stdin =
-            ChildStdin::from_std(stdin).map_err(|e| PipeStage::Register(Stream::Stdin).error(e))?;
-        let stdout = ChildStdout::from_std(stdout)
+        let stdin = TokioClock::register(|| ChildStdin::from_std(stdin))
+            .map_err(|e| PipeStage::Register(Stream::Stdin).error(e))?;
+        let stdout = TokioClock::register(|| ChildStdout::from_std(stdout))
             .map_err(|e| PipeStage::Register(Stream::Stdout).error(e))?;
         #[cfg(not(windows))]
         let stderr = stdio
             .stderr
-            .map(::tokio::process::ChildStderr::from_std)
+            .map(|pipe| TokioClock::register(|| ::tokio::process::ChildStderr::from_std(pipe)))
             .transpose()
             .map_err(|e| PipeStage::Register(Stream::Stderr).error(e))?;
         if collects != stderr.is_some() {
@@ -703,7 +705,7 @@ impl Sftp {
         write: impl AsyncWrite + Send + 'static,
         options: SessionOptions,
     ) -> Result<Self> {
-        let (timer, deadline) = begin(&options);
+        let (timer, deadline) = begin(&options)?;
         Self::start(
             Box::pin(read),
             Box::pin(write),
@@ -838,7 +840,7 @@ mod tests {
             clock: Some(clock.handle()),
             ..SessionOptions::default()
         };
-        let (timer, deadline) = begin(&options);
+        let (timer, deadline) = begin(&options).unwrap();
         let budget = options.connect_timeout.get();
         let polling = std::thread::current().id();
         let result = Sftp::from_process(

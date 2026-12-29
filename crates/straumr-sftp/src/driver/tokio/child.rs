@@ -59,8 +59,7 @@ impl Child {
         mut command: Command,
         session: u64,
     ) -> io::Result<(Self, Stdio)> {
-        // Panics outside a runtime, so it comes first.
-        let runtime = Handle::current();
+        let runtime = Handle::try_current().map_err(io::Error::other)?;
         let mut process = command.spawn()?;
         let stdio = Stdio {
             pid: process.id(),

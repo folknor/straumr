@@ -394,22 +394,73 @@ pub struct TokioClock {
 impl TokioClock {
     /// # Panics
     ///
-    /// Outside a runtime.
+    /// Outside a live runtime with time enabled.
     #[must_use]
     #[track_caller]
     pub fn current() -> Self {
-        tokio::runtime::Handle::current().into()
+        Self::try_current().expect("Tokio clock requires a live timer driver")
+    }
+
+    /// Refuse absent runtimes and missing timers before starting work.
+    pub fn try_current() -> std::io::Result<Self> {
+        Self::try_new(tokio::runtime::Handle::try_current().map_err(std::io::Error::other)?)
+    }
+
+    /// Probe the timer driver once. The caller must keep this runtime
+    /// running for the lifetime of its timers. Shutdown can still race a sleep.
+    pub fn try_new(runtime: tokio::runtime::Handle) -> std::io::Result<Self> {
+        {
+            let _entered = runtime.enter();
+            Self::register(|| {
+                // A stopped driver can construct a sleep but fail at registration.
+                let mut timer = pin!(tokio::time::sleep(Duration::from_secs(1)));
+                let _probe = timer
+                    .as_mut()
+                    .poll(&mut Context::from_waker(std::task::Waker::noop()));
+                Ok(())
+            })?;
+        }
+        Ok(Self {
+            pausable: runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread,
+            runtime,
+        })
+    }
+
+    /// Only for Tokio registrations whose API panics for a missing driver.
+    /// Tokio exposes no fallible capability query. Panic hooks still run,
+    /// so builds with aborting panics must supply a suitable runtime.
+    #[doc(hidden)]
+    pub fn register<T>(operation: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+        tokio::runtime::Handle::try_current().map_err(std::io::Error::other)?;
+        let mut result = None;
+        straumr_base::panics::contain(|| result = Some(operation()));
+        result.unwrap_or_else(|| Err(std::io::Error::other("Tokio driver unavailable")))
     }
 }
 
 #[cfg(feature = "tokio")]
 impl From<tokio::runtime::Handle> for TokioClock {
     fn from(runtime: tokio::runtime::Handle) -> Self {
-        Self {
-            pausable: runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread,
-            runtime,
-        }
+        Self::try_new(runtime).expect("Tokio clock requires a live timer driver")
     }
+}
+
+#[cfg(all(test, feature = "tokio", panic = "unwind"))]
+#[test]
+fn tokio_clock_refuses_missing_disabled_and_stopped_timers() {
+    assert!(TokioClock::try_current().is_err());
+    let bare = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    assert!(TokioClock::try_new(bare.handle().clone()).is_err());
+    let live = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let handle = live.handle().clone();
+    TokioClock::try_new(handle.clone()).unwrap();
+    drop(live);
+    assert!(TokioClock::try_new(handle).is_err());
 }
 
 // Tokio finds the time and the timer driver through the thread, so both are

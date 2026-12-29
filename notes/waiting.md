@@ -27,26 +27,6 @@ place is said in the hygiene accounts.
 
 # Clocks, deadlines and sleeps
 
-## WAIT-008 - That a Tokio runtime has no timers or is not there is found by a panic
-
-*Hygiene hunt, `time`; paths relative to `crates/straumr-time/src/`.*
-
-`TokioClock::current` requires a runtime and `From<Handle>` records its flavor. Neither establishes that the runtime has a time driver. In locked Tokio 1.55.1, `runtime/driver.rs` expects the time handle and panics when timers are disabled. A runtime with I/O alone can therefore supply a clock, support reads of now and pass through unlimited work, then panic on the first finite sleep. The current rustdoc mentions missing or stopped runtimes but omits this case. This is a panic, with process termination dependent on panic policy.
-
-Require a timer-capable runtime at driver construction, validate there where possible, and document the precondition for external handles. Where Tokio exposes no fallible check, use a controlled initialization probe under the project's panic handling rules or require a supplied clock. Test a runtime built without time, outside-runtime construction and shutdown separately. An initial probe cannot ensure the runtime outlives every future.
-
-*Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
-
-Tokio registration in `on_tokio!` calls TCP or Unix `from_std`. The locked Tokio 1.55.1 source documents a panic outside an I/O-enabled runtime. A Driver enum alone proves no runtime capability. The high-level client documents this and checks for a current runtime, but standalone DialContext with an independently supplied clock can reach registration directly. Bind the driver to a checked runtime where possible and return a local error for absent context. Explicitly document the remaining I/O-driver precondition where no capability check exists. Test outside Tokio and on a runtime without I/O. The client convenience constructors also use expect on invalid Config despite fallible variants. Prefer fallible construction for application settings, tested with an invalid limit.
-
-*Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-**Host requirements occur at different times.** `own_clock` reaches TokioClock::current, which uses Handle::current and panics outside a runtime. A runtime without timers can fail only when sleep is needed. Dial documents IO and time, standalone opening docs emphasize runtime presence. The explicit Cutoff and clock paths already supply an alternative. Make the default runtime acquisition fallible where the API returns Result and document timer support at construction. Check absent runtime, a runtime without time and explicit clock cases. A handle alone cannot prove all driver facilities are enabled. Similarly `Dialer::check` validates only the connector and deliberately cannot run a target-specific TLS factory. Keep cleartext usable and offer a checked route configuration for applications that require TLS at startup. Test a bad static policy before the first request and distinguish a deferred factory. I found no production environment-resolution copies, filesystem writes, working-directory or CPU layout assumptions in scope.
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**Runtime availability is a panic contract.** Tokio's begin uses TokioClock::current by default. Child::spawn calls Handle::current even with a supplied clock. Missing runtime or drivers are documented prerequisites, and registration can happen after launch. Use try_current for a typed refusal where available, make runtime ownership explicit and keep the post-spawn guard. Test no runtime, stopped runtime and missing facilities separately. The existing dead-runtime registration test covers only one case. I found no explicit production process abort on malformed SSH settings.
-
 # What a wait proves
 
 ## WAIT-022 - Timekeeping and the protocol of streams are one crate

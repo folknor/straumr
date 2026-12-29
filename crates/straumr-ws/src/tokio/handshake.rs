@@ -53,8 +53,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RefusingIo for TokioIo<'_, S> {
 /// [`connect`] and [`connect_with`]. Use [`accept_until`] or [`connect_until`] for any other
 /// time, or for none.
 ///
-/// These four run on the clock of the runtime they are called in, and panic outside
-/// one. [`accept_until`] and [`connect_until`] run on that of their deadline.
+/// These four run on the clock of the runtime they are called in, and return an I/O error
+/// without a runtime with timers. [`accept_until`] and [`connect_until`] run on that of their deadline.
 ///
 /// After a refusal this shuts `stream` down and throws away what still comes, until the
 /// client closes too. Otherwise the system could reset the connection, and the client might
@@ -113,7 +113,7 @@ pub async fn accept_with<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    accept_until(stream, policy, &by_default()).await
+    accept_until(stream, policy, &by_default()?).await
 }
 
 /// Accepts an upgrade within one absolute deadline, including the reply. The
@@ -177,8 +177,8 @@ where
     Ok((ws, accepted.handshake))
 }
 
-fn by_default() -> Cutoff {
-    Cutoff::after(own_clock(), crate::OPENING_TIMEOUT)
+fn by_default() -> Result<Cutoff, Error> {
+    Ok(Cutoff::after(own_clock()?, crate::OPENING_TIMEOUT))
 }
 
 /// Opens a WebSocket over `stream` as a client: writes the request for `path`
@@ -223,7 +223,7 @@ pub async fn connect_with<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    connect_until(stream, host, path, handshake, &by_default()).await
+    connect_until(stream, host, path, handshake, &by_default()?).await
 }
 
 async fn connect_on<S>(

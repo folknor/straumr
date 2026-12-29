@@ -666,9 +666,9 @@ mod handshake;
 pub use handshake::{accept, accept_until, accept_with, connect, connect_until, connect_with};
 
 /// That of the runtime this is called in.
-fn own_clock() -> Arc<dyn Clock> {
+fn own_clock() -> io::Result<Arc<dyn Clock>> {
     // budget: fixed: one clock handle
-    Arc::new(TokioClock::current())
+    Ok(Arc::new(TokioClock::try_current()?))
 }
 
 // ---------------------------------------------------------------------------
@@ -745,7 +745,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     ///
     /// # Panics
     ///
-    /// Outside a runtime.
+    /// Outside a live runtime with timers.
     ///
     /// # Examples
     ///
@@ -763,7 +763,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     /// # }
     /// ```
     pub fn from_upgraded(stream: S, leftover: &[u8], connection: Connection) -> Self {
-        Self::from_upgraded_with_clock(stream, leftover, connection, own_clock())
+        Self::from_upgraded_with_clock(
+            stream,
+            leftover,
+            connection,
+            own_clock().expect("a Tokio runtime with timers"),
+        )
     }
 
     /// Continues an upgraded stream with a caller-supplied [`Clock`] for

@@ -118,6 +118,20 @@ impl TlsPolicy {
         checked.map_err(unusable)
     }
 
+    /// Validate a route that requires TLS. Root loading and any per-host
+    /// factory remain deferred. See [`Self::uses_factory`].
+    pub fn check_required(&self) -> io::Result<()> {
+        if matches!(self.source, Source::Disabled) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, TlsDisabled));
+        }
+        self.check()
+    }
+
+    /// Whether final configuration is built only when a host is known.
+    pub fn uses_factory(&self) -> bool {
+        matches!(self.source, Source::Factory(_))
+    }
+
     fn settings(&self) -> ClientConfigBuilder<NoTrustYet> {
         ClientConfig::builder_without_trust(self.client.clone().unwrap_or_default())
     }
@@ -436,7 +450,11 @@ mod tests {
     /// Nothing is looked for or asked, whatever else was set, and a client can still be made.
     #[test]
     fn a_policy_without_tls_says_so_before_a_dial() {
+        let deferred = TlsPolicy::custom(|_, _| panic!("factory must wait for a target"));
+        deferred.check_required().unwrap();
+        assert!(deferred.uses_factory());
         let off = TlsPolicy::disabled();
+        assert!(off.check_required().is_err());
         for policy in [off.clone(), off.require_extended_master_secret(false)] {
             policy.check().unwrap();
             futures_lite::future::block_on(policy.preload()).unwrap();

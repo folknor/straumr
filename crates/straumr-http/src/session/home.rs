@@ -46,10 +46,10 @@ impl Home {
     }
 
     /// The driver's own clock, that of this runtime.
-    pub(crate) fn clock(&self) -> Arc<dyn Clock> {
+    pub(crate) fn clock(&self) -> Option<Arc<dyn Clock>> {
         match self {
             #[cfg(feature = "blocking")]
-            Self::Thread => Driver::Blocking.clock(),
+            Self::Thread => Driver::Blocking.try_clock(),
             #[cfg(feature = "tokio")]
             Self::Runtime(runtime) => crate::clock::runtime_clock(runtime),
         }

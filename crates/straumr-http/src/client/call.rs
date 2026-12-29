@@ -177,7 +177,15 @@ impl Client {
         // Once for the whole request: what it leaves with a connection is
         // judged there, on the same time.
         let home = Home::current(self.driver).map_err(|error| call.hop.failure(error))?;
-        let clock = self.cfg.clock.clone().unwrap_or_else(|| home.clock());
+        let clock = self
+            .cfg
+            .clock
+            .clone()
+            .or_else(|| home.clock())
+            .ok_or_else(|| {
+                call.hop
+                    .failure(crate::Error::invalid(crate::InvalidRequest::Runtime))
+            })?;
         let timeout = req.timeout.unwrap_or(self.cfg.total_timeout);
         let total = match outer {
             None => Cutoff::after(clock, timeout),

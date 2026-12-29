@@ -34,7 +34,7 @@ use crate::{
 /// Failure of one dial, correlated with connector and WebSocket events.
 #[derive(Debug)]
 pub struct DialFailure {
-    /// Absent only when the destination failed validation before context creation.
+    /// Absent when the runtime or destination failed validation before context creation.
     pub connection: Option<core::num::NonZeroU64>,
     /// The operation that failed and its original error.
     pub reason: DialError,
@@ -188,6 +188,16 @@ impl Dialer {
         self.connector.check().map_err(DialError::from)
     }
 
+    /// Configure a direct route and require usable static TLS settings at
+    /// startup. A per-host factory is checked for conflicting settings and
+    /// runs only on a TLS request. Cleartext URLs remain usable.
+    pub fn with_direct_tls(self, policy: crate::TlsPolicy) -> Result<Self, DialError> {
+        policy
+            .check_required()
+            .map_err(|e| DialError::TlsSetup(HttpError::with_source(ErrorKind::TlsSetup, e)))?;
+        Ok(self.with_connector(Arc::new(Direct(policy))))
+    }
+
     /// Opens streams through `connector`, such as the `HttpConnector` of
     /// `straumr-proxy`, which finds the proxy and tunnels through it. TLS is
     /// the connector's then, and so is the trust. For a direct route with
@@ -331,7 +341,17 @@ impl Dialer {
         handshake: &crate::ClientOptions,
         driver: Driver,
     ) -> Result<Opening, DialFailure> {
-        let clock = self.clock.clone().unwrap_or_else(|| driver.clock());
+        let clock = self
+            .clock
+            .clone()
+            .or_else(|| driver.try_clock())
+            .ok_or_else(|| DialFailure {
+                connection: None,
+                reason: DialError::Connector(HttpError::with_source(
+                    ErrorKind::Invalid,
+                    InvalidRequest::Runtime,
+                )),
+            })?;
         let deadline = Cutoff::after(clock, self.timeout);
         // All that can be wrong with the request, before anything is dialled.
         let url = WsUrl::parse(url).map_err(|e| DialFailure {

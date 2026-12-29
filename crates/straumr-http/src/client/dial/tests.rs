@@ -146,7 +146,7 @@ impl Scene {
         let client = self.client.clone();
         Box::pin(async move {
             let home = Home::current(Driver::Tokio).unwrap();
-            let total = Cutoff::after(home.clock(), total);
+            let total = Cutoff::after(home.clock().unwrap(), total);
             let host = OriginHost::from_parts(h2::conn::Scheme::Http, host, "/").unwrap();
             let mut call = Connecting {
                 hop: History {
@@ -240,7 +240,7 @@ fn a_wake_during_the_last_poll_is_heard() {
         let home = Home::Runtime(runtime.handle().clone());
         let pool = Pool::new(&Config::default(), ClientPurpose::Application);
         let key = Arc::new(Url::parse("http://a.test/").unwrap().origin());
-        let end = Cutoff::after(home.clock(), Duration::MAX);
+        let end = Cutoff::after(home.clock().unwrap(), Duration::MAX);
         let checkout = || {
             pool.checkout(
                 &key,

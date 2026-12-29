@@ -473,7 +473,8 @@ macro_rules! on_async_io {
 #[cfg(feature = "tokio")]
 macro_rules! on_tokio {
     ($stream:expr, $type:ty) => {{
-        let s = <$type>::from_std($stream).map_err(local(Op::Register))?;
+        let s = straumr_time::TokioClock::register(|| <$type>::from_std($stream))
+            .map_err(local(Op::Register))?;
         let peer = s
             .async_io(tokio::io::Interest::WRITABLE, || settled(&(&s).into()))
             .await
@@ -756,4 +757,21 @@ mod tests {
             );
         }
     }
+}
+
+#[cfg(all(test, feature = "tokio", panic = "unwind"))]
+#[test]
+fn tokio_registration_needs_an_io_driver() {
+    let register = || {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        straumr_time::TokioClock::register(|| tokio::net::UdpSocket::from_std(socket))
+    };
+    assert!(register().is_err());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    assert!(register().is_err());
 }

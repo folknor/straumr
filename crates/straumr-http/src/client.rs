@@ -91,7 +91,7 @@ impl Client {
     /// [`InvalidRequest::Runtime`].
     ///
     /// # Panics
-    /// Tokio can panic if its runtime lacks the time or I/O driver.
+    /// Enable time and I/O on the runtime and keep it running until the request ends.
     pub async fn send(&self, req: Request) -> Result<Response> {
         self.send_until(req, None).await
     }
@@ -102,7 +102,7 @@ impl Client {
     /// clock. Independent pausable clocks give [`InvalidRequest::Clock`].
     ///
     /// # Panics
-    /// Tokio can panic if its runtime lacks the time or I/O driver.
+    /// Enable time and I/O on the runtime and keep it running until the request ends.
     pub async fn send_within(&self, req: Request, cutoff: &Cutoff) -> Result<Response> {
         self.send_until(req, Some(cutoff)).await
     }
