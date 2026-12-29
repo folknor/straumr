@@ -56,7 +56,10 @@ fn the_listener_never_calls_the_clock_under_the_registry_lock() {
 
 #[cfg(test)]
 fn busy(socket: TcpStream) -> Entry {
-    Entry::new(&Endpoint::Tcp(Arc::new(socket), Security::Plain))
+    Entry::new(
+        &Endpoint::Tcp(Arc::new(socket), Security::Plain),
+        Whose::default(),
+    )
 }
 /// As a server that listens nowhere has it.
 #[cfg(test)]

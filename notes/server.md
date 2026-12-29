@@ -27,12 +27,6 @@ place is said in the hygiene accounts.
 
 # Admission and shutdown
 
-## SRV-007 - A failed wake-up under the registry lock cannot be reported
-
-*Hygiene hunt, `server-core`; paths relative to `crates/straumr-server/`.*
-
-**Wake failures under the registry lock have no reporting path.** `Hall::tell` and `Hall::evict` call `Blocking::wake` under the registry lock. `Endpoint::wake` drops the read-side shutdown result, and `Endpoint::end` reduces both-direction shutdown and its write fallback to a boolean. An unexpected system failure is indistinguishable to the caller from still owing a goodbye. The lock currently orders shutdown against `Slot::called_back`, so simply moving shutdown after unlock would change attribution. Preserve that ordering and return a deferred report via the existing driver call list. Test expected disconnects separately from unexpected syscall failures, and assert reporting occurs unlocked. The bell write under `accept_wake` is explicitly nonblocking, though `send_wakeup` retries interruptions without a bound. Clone the bell under the lock and ring outside it if preserving the late-ring semantics. No suspension under a lock was evident.
-
 ## SRV-008 - Connections, listeners, tickets and workers are all plain numbers
 
 *Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*

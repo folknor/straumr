@@ -84,7 +84,7 @@ fn server(
         admission,
         Duration::MAX,
         (7, sockets.collect()),
-        |_| (),
+        |_, _| (),
     );
     let server = Server {
         hall,

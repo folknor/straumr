@@ -1260,7 +1260,7 @@ impl Server {
             self.admission,
             self.config.transport.connection_timeout,
             (self.listener, listeners),
-            |_| Arc::default(),
+            |_, _| Arc::default(),
         );
         let threads = Threads::of_server(self.worker_idle_timeout, self.events.weak());
         let mut alarm = alarm_of(&clock);

@@ -142,6 +142,54 @@ impl Security {
     }
 }
 
+/// A read-side interruption still owes the peer a goodbye. macOS may
+/// refuse Both after a half close, so always try Write then as well.
+fn interrupt(
+    how: Option<Shutdown>,
+    mut shutdown: impl FnMut(Shutdown) -> io::Result<()>,
+) -> io::Result<bool> {
+    let expected = |error: io::Error| {
+        if error.kind() == io::ErrorKind::NotConnected {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    };
+    match how {
+        None => Ok(false),
+        Some(Shutdown::Both) => {
+            if let Err(first) = shutdown(Shutdown::Both) {
+                let write = shutdown(Shutdown::Write).or_else(expected);
+                expected(first)?;
+                write?;
+            }
+            Ok(true)
+        }
+        Some(side) => shutdown(side).or_else(expected).map(|()| false),
+    }
+}
+#[test]
+fn wake_keeps_unexpected_shutdown_errors() {
+    use io::ErrorKind::{NotConnected, PermissionDenied};
+    assert!(interrupt(Some(Shutdown::Both), |_| Err(NotConnected.into())).unwrap());
+    for side in [Shutdown::Both, Shutdown::Write, Shutdown::Read] {
+        let how = if side == Shutdown::Read {
+            side
+        } else {
+            Shutdown::Both
+        };
+        let result = interrupt(Some(how), |at| {
+            Err(if at == side {
+                PermissionDenied
+            } else {
+                NotConnected
+            }
+            .into())
+        });
+        assert_eq!(result.unwrap_err().kind(), PermissionDenied);
+    }
+}
+
 /// A connected socket. Clones share one descriptor.
 #[derive(Clone)]
 pub(crate) enum Endpoint {
@@ -176,31 +224,13 @@ impl Endpoint {
     }
     /// End what the connection waits for. Whether both sides are shut now. If
     /// not, there is still a goodbye to say.
-    pub fn wake(&self, force: bool) -> bool {
-        match self.security().wake(force) {
-            Some(Shutdown::Both) => self.end(),
-            Some(how) => {
-                drop(self.shutdown(how));
-                false
-            }
-            None => false,
-        }
+    pub fn wake(&self, force: bool) -> io::Result<bool> {
+        interrupt(self.security().wake(force), |how| self.shutdown(how))
     }
-    /// Shut both sides. If the peer has closed its own, macOS refuses to shut
-    /// the two together and leaves the other one open, and with it whoever
-    /// waits for room. Whether both are shut now, by whomever.
-    pub fn end(&self) -> bool {
-        let shut = |result: io::Result<()>| match result {
-            Ok(()) => true,
-            Err(error) => error.kind() == io::ErrorKind::NotConnected,
-        };
-        match self.shutdown(Shutdown::Both) {
-            Ok(()) => true,
-            Err(error) => {
-                let write = shut(self.shutdown(Shutdown::Write));
-                shut(Err(error)) && write
-            }
-        }
+    /// Best effort when the connection has already ended.
+    #[cfg(feature = "web")]
+    pub fn end(&self) {
+        let _ended = self.wake(true);
     }
 
     pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
@@ -857,12 +887,12 @@ mod tests {
         // It waits at the socket by then, and ends the same if not.
         // real-time: nothing tells when it does.
         std::thread::sleep(Duration::from_millis(50));
-        assert!(socket.wake(true));
+        assert!(socket.wake(true).unwrap());
         let error = waiting.join().unwrap();
         assert!(!crate::time::is_expired(&error), "{error:?}");
         assert!((&socket).write_within(b"x", Duration::ZERO).is_err());
         // Whoever comes second finds it done.
-        assert!(socket.wake(true));
+        assert!(socket.wake(true).unwrap());
     }
 
     /// Linux tells nobody who waits for room in a Unix socket that this side was shut

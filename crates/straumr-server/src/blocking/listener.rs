@@ -29,6 +29,7 @@ use straumr_time::{Clock, Timer, Watched};
 pub(crate) use crate::admission::Origin;
 
 pub(crate) struct Entry {
+    whose: Whose,
     socket: Endpoint,
     /// The connection says goodbye itself, and is told that it has to by the
     /// poller. Only force shuts its socket.
@@ -51,8 +52,9 @@ impl Entry {
             true
         }
     }
-    fn new(socket: &Endpoint) -> Self {
+    fn new(socket: &Endpoint, whose: Whose) -> Self {
         Self {
+            whose,
             socket: socket.clone(),
             #[cfg(feature = "web")]
             polite: false,
@@ -60,12 +62,13 @@ impl Entry {
             waiting: None,
         }
     }
-    fn wake(&mut self, force: bool) {
+    fn wake(&mut self, force: bool) -> io::Result<()> {
         #[cfg(feature = "web")]
         if self.polite && !force {
-            return;
+            return Ok(());
         }
-        self.shut |= self.socket.wake(force);
+        self.shut |= self.socket.wake(force)?;
+        Ok(())
     }
 }
 
@@ -99,11 +102,10 @@ impl Blocking {
     }
 }
 /// What is left to do for a connection once the registry is free.
-pub(crate) enum Call {
-    /// This one has to make room.
-    Evicted(u64),
-    /// Its handler waits for an answer, and has less time now, or none.
-    Waiting(Waker),
+pub(crate) struct Call {
+    evicted: Option<u64>,
+    waiting: Option<Waker>,
+    failure: Option<(Whose, io::Error)>,
 }
 
 impl Reaches for Blocking {
@@ -112,23 +114,32 @@ impl Reaches for Blocking {
     fn handle(_: &Entry) {}
     type Call = Call;
     fn wake(entry: &mut Entry, id: u64, why: Why, reading: bool) -> Option<Call> {
-        match why {
-            // The others have the drain time.
-            Why::Stop if !reading => {}
+        let wake = match why {
+            Why::Stop if !reading => Ok(()),
             Why::Stop | Why::Evict => entry.wake(false),
             Why::Cut => entry.wake(true),
-        }
-        match why {
-            Why::Evict => Some(Call::Evicted(id)),
-            Why::Stop | Why::Cut => entry.waiting.clone().map(Call::Waiting),
-        }
+        };
+        let failure = wake.err().map(|error| (entry.whose.clone(), error));
+        let evicted = (why == Why::Evict).then_some(id);
+        let waiting = if evicted.is_none() {
+            entry.waiting.clone()
+        } else {
+            None
+        };
+        (evicted.is_some() || waiting.is_some() || failure.is_some()).then_some(Call {
+            evicted,
+            waiting,
+            failure,
+        })
     }
     fn call(&self, calls: Vec<Call>) {
         let (mut evicted, mut waiting) = (Vec::new(), Vec::new());
         for call in calls {
-            match call {
-                Call::Evicted(id) => evicted.push(id),
-                Call::Waiting(waker) => waiting.push(waker),
+            evicted.extend(call.evicted);
+            waiting.extend(call.waiting);
+            if let Some((whose, error)) = call.failure {
+                straumr_base::nothing_locked();
+                whose.failure(Phase::Connection, crate::failure::Failed::wire(error));
             }
         }
         wake_all(waiting);
@@ -563,7 +574,11 @@ impl Slot {
         let seat = events
             .stop
             .0
-            .enter((1, 0), Instant::now(), Entry::new(&socket))
+            .enter(
+                (1, 0),
+                Instant::now(),
+                Entry::new(&socket, Whose::default()),
+            )
             .expect("nobody has stopped it");
         if !reading_head {
             assert!(seat.claim());
@@ -589,7 +604,7 @@ impl Slot {
             Fate::Forced => self.stop().abort(),
             Fate::Evicted => {
                 self.seat.force_eviction();
-                self.seat.update(|entry| entry.wake(false));
+                self.seat.update(|entry| entry.wake(false)).unwrap();
             }
         }
     }
@@ -974,18 +989,8 @@ where
         door: &Door<Source, Endpoint, Blocking>,
     ) {
         let Events { stop, sink } = &self.events;
+        let whose = arrival.whose(sink);
         let Arrival { id, socket, origin } = arrival;
-        let whose = Whose {
-            stream: None,
-            id,
-            peer: origin.peer,
-            listener: origin.listener,
-            events: sink.weak(),
-            #[cfg(feature = "web")]
-            busy: None,
-            #[cfg(feature = "web")]
-            exchange: None,
-        };
         let slot = Slot {
             whose,
             panicked: AtomicBool::new(false),

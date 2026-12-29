@@ -33,6 +33,18 @@ pub(crate) struct Arrival<S> {
     pub origin: Origin,
 }
 
+impl<S> Arrival<S> {
+    pub fn whose(&self, sink: &EventSink) -> crate::events::Whose {
+        crate::events::Whose {
+            id: self.id,
+            listener: self.origin.listener,
+            peer: self.origin.peer,
+            events: sink.weak(),
+            ..Default::default()
+        }
+    }
+}
+
 /// One that is to be served, for as long as the seat is there.
 pub(crate) struct Admitted<S, D: Driver> {
     pub arrival: Arrival<S>,
@@ -91,7 +103,7 @@ pub(crate) struct Door<L, S, D: Driver> {
     /// The last listener has failed with this.
     failed: Option<io::Error>,
     /// How a connection is reached by its socket.
-    holder: fn(&S) -> D::Holder,
+    holder: fn(&S, crate::events::Whose) -> D::Holder,
 }
 
 impl<L, S, D: Driver> Door<L, S, D> {
@@ -100,7 +112,7 @@ impl<L, S, D: Driver> Door<L, S, D> {
         admission: Admission,
         connection_timeout: Duration,
         (first, listeners): (usize, Vec<L>),
-        holder: fn(&S) -> D::Holder,
+        holder: fn(&S, crate::events::Whose) -> D::Holder,
     ) -> Self {
         let listeners = listeners.into_iter().map(|socket| {
             Some(Listener {
@@ -305,7 +317,7 @@ impl<L, S, D: Driver> Door<L, S, D> {
     /// None if the server has been stopped meanwhile.
     fn enter(&self, arrival: Arrival<S>, now: Instant) -> Option<Admitted<S, D>> {
         let (id, listener) = (arrival.id, arrival.origin.listener);
-        let holder = (self.holder)(&arrival.socket);
+        let holder = (self.holder)(&arrival.socket, arrival.whose(&self.sink));
         let Some(seat) = self.hall.enter((id, listener), now, holder) else {
             reject(&self.sink, &arrival, Reason::StoppedBeforeEntry);
             return None;
