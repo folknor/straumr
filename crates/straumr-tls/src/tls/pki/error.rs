@@ -142,7 +142,11 @@ pub enum CertificateReason {
     /// found. Not every algorithm tells a malformed signature from one by another key or over
     /// other data. A system or another verifier may give no cause.
     InvalidSignature(Option<crate::x509::Error>),
-    /// It is outside its validity period: expired, or not valid yet.
+    /// The verifier did not specify which end of validity was exceeded.
+    OutsideValidity,
+    /// The evaluation time precedes the validity period.
+    NotYetValid,
+    /// The evaluation time follows the validity period.
     Expired,
     /// An OCSP response stapled on it does not vouch for it.
     OcspResponse(OcspRefusal),
@@ -248,7 +252,9 @@ impl core::fmt::Display for CertificateReason {
                 "the signature algorithm is not allowed by the signature policy"
             }
             Self::InvalidSignature(_) => "the signature on the certificate does not verify",
-            Self::Expired => "the certificate has expired or is not yet valid",
+            Self::Expired => "the certificate has expired",
+            Self::NotYetValid => "the certificate is not yet valid",
+            Self::OutsideValidity => "the certificate is outside its validity period",
             Self::OcspResponse(_) => "a stapled OCSP response does not vouch for the certificate",
             Self::Revoked => "the certificate is revoked",
             Self::UnknownIssuer => "the issuer is unknown",
@@ -280,6 +286,15 @@ where
     }
 }
 
+impl From<crate::x509::ValidityError> for CertificateReason {
+    fn from(error: crate::x509::ValidityError) -> Self {
+        match error {
+            crate::x509::ValidityError::Expired => Self::Expired,
+            crate::x509::ValidityError::NotYetValid => Self::NotYetValid,
+        }
+    }
+}
+
 impl CertificateReason {
     /// Failed issuer matches are less informative than a verified self
     /// signature. Neither can displace an actual path constraint failure. A
@@ -293,7 +308,7 @@ impl CertificateReason {
             | Self::ExactAnchorRequired
             | Self::RejectedIssuerCandidate(_) => 1,
             Self::SelfSigned => 2,
-            Self::Expired => 4,
+            Self::Expired | Self::NotYetValid | Self::OutsideValidity => 4,
             Self::OcspResponse(_) | Self::P256Issuer => 5,
             Self::Revoked => 6,
             Self::Limit(_) => 7,
@@ -359,6 +374,8 @@ impl CertificateReason {
             | Self::DisallowedAlgorithm
             | Self::InvalidSignature(_)
             | Self::Expired
+            | Self::NotYetValid
+            | Self::OutsideValidity
             | Self::OcspResponse(_)
             | Self::Revoked
             | Self::UnknownIssuer
@@ -428,7 +445,7 @@ impl CertificateReason {
             Self::UnsupportedAlgorithm => Cause::UnsupportedAlgorithm,
             Self::DisallowedAlgorithm => Cause::DisallowedAlgorithm,
             Self::InvalidSignature(_) => Cause::InvalidSignature,
-            Self::Expired => Cause::Expired,
+            Self::Expired | Self::NotYetValid | Self::OutsideValidity => Cause::Expired,
             Self::OcspResponse(_) => Cause::OcspResponse,
             Self::Revoked => Cause::Revoked,
             Self::UnknownIssuer => Cause::UnknownIssuer,

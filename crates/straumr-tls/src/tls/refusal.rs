@@ -137,7 +137,9 @@ impl From<Fault> for CertificateError {
         use AlertDescription as A;
         let alert = match &fault.reason {
             CertificateReason::UnknownIssuer | CertificateReason::SelfSigned => A::UnknownCa,
-            CertificateReason::Expired => A::CertificateExpired,
+            CertificateReason::Expired
+            | CertificateReason::NotYetValid
+            | CertificateReason::OutsideValidity => A::CertificateExpired,
             CertificateReason::Revoked => A::CertificateRevoked,
             CertificateReason::OcspResponse(_) => A::BadCertificateStatusResponse,
             CertificateReason::Malformed(_)

@@ -137,7 +137,7 @@ pub(super) fn refusal(code: u32) -> CertificateError {
         code: Some(code.into()),
     };
     let reason = match code {
-        code::EXPIRED => Reason::Expired,
+        code::EXPIRED => Reason::OutsideValidity,
         // Valid periods need not nest even if all certificates are current.
         code::VALIDITY_NESTING => {
             return CertificateError::new(other).with_alert(Alert::CertificateExpired);
@@ -147,7 +147,8 @@ pub(super) fn refusal(code: u32) -> CertificateError {
             Reason::UnknownIssuer
         }
         code::WRONG_USAGE | code::WRONG_PURPOSE => {
-            return CertificateError::new(Reason::Purpose).with_alert(Alert::UnsupportedCertificate);
+            return CertificateError::new(Reason::Purpose)
+                .with_alert(Alert::UnsupportedCertificate);
         }
         code::NAME_MISMATCH => Reason::NameMismatch,
         code::EXPLICIT_DISTRUST => Reason::Distrusted,

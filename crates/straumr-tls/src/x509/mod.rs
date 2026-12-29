@@ -74,7 +74,7 @@ pub use sct::{CheckedScts, CtLog, CtLogError, ListedSct, MAX_SCTS, Sct, SctVerif
 pub use serial::{CrlNumber, SerialNumber};
 pub use sigalg::{SignatureAlgorithmIdentifier, SignatureParams};
 pub use signer::{CertSigner, SignatureAlgId};
-pub use time::{Time, Validity};
+pub use time::{Time, Validity, ValidityError};
 
 use alloc::sync::Arc;
 use straumr_crypto::der::{Oid, OidBuf};

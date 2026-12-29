@@ -43,10 +43,11 @@ pub(super) fn anchors<'a, T>(
         if !may_supply_anchor(|domain| settings(&anchor, domain)) {
             continue;
         }
-        if exact && !extra.validity.accepts(time) {
-            return Err(CertificateError::new(CertificateReason::Expired)
-                .at(0)
-                .into());
+        if exact {
+            extra
+                .validity
+                .check(time)
+                .map_err(|e| CertificateError::new(CertificateReason::from(e)).at(0))?;
         }
         anchors.push((extra, anchor));
     }
@@ -267,7 +268,8 @@ fn refusal(code: Option<isize>) -> CertificateError {
         code: code.and_then(|code| i64::try_from(code).ok()),
     };
     let reason = match code {
-        Some(CERTIFICATE_EXPIRED | CERTIFICATE_NOT_VALID_YET) => Reason::Expired,
+        Some(CERTIFICATE_EXPIRED) => Reason::Expired,
+        Some(CERTIFICATE_NOT_VALID_YET) => Reason::NotYetValid,
         Some(CERTIFICATE_REVOKED) => Reason::Revoked,
         Some(NOT_TRUSTED) => {
             return CertificateError::new(raw).with_alert(AlertDescription::UnknownCa);
@@ -329,9 +331,12 @@ mod tests {
         for now in [10, 20] {
             assert_eq!(select(0, now, NO_TRUST_SETTINGS).unwrap(), [1, 0]);
         }
-        for now in [9, 21] {
+        for (now, reason) in [
+            (9, CertificateReason::NotYetValid),
+            (21, CertificateReason::Expired),
+        ] {
             for leaf in [0, 1] {
-                let expired = CertificateError::new(CertificateReason::Expired).at(0);
+                let expired = CertificateError::new(reason.clone()).at(0);
                 assert_eq!(select(leaf, now, ITEM_NOT_FOUND), Err(expired.into()));
                 assert!(select(leaf, now, 0).unwrap().is_empty());
             }
@@ -472,7 +477,7 @@ mod tests {
         let other = |code| Reason::Verifier { code };
         for (code, reason, alert) in [
             (Some(-67818), Reason::Expired, 45),
-            (Some(-67819), Reason::Expired, 45),
+            (Some(-67819), Reason::NotYetValid, 45),
             (Some(-67820), Reason::Revoked, 44),
             (Some(-67843), other(Some(-67843)), 48),
             (Some(-25318), Reason::UnknownIssuer, 48),

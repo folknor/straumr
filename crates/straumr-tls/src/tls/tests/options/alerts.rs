@@ -65,7 +65,7 @@ fn client_verification_failures_send_matching_alerts() {
             key: young_key,
             roots: ca.roots(),
             crls: None,
-            local: refused(Reason::Expired),
+            local: refused(Reason::NotYetValid),
             alert: AlertDescription::CertificateExpired,
         },
         Case {

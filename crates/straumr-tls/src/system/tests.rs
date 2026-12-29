@@ -258,7 +258,7 @@ fn a_system_is_asked_about_servers_only_that_it_can_judge() {
 fn system_rejections_read_the_same_everywhere() {
     for (code, built_in) in [
         (code::CHAINING, Reason::UnknownIssuer),
-        (code::EXPIRED, Reason::Expired),
+        (code::EXPIRED, Reason::OutsideValidity),
         (code::REVOKED, Reason::Revoked),
         (code::NAME_MISMATCH, Reason::NameMismatch),
     ] {

@@ -331,12 +331,6 @@ Use a shared checked path collector that charges counts and lengths before reser
 
 **Offline and live policy construction disagree about contradictory settings.** `verify::CertificatePolicy::new` selects modern signatures and the default issuer rule. Its two setters replace fields independently and always succeed. In `src/tls/policy.rs`, `Requested::resolved_issuers` derives a refusal rule when chain signatures exclude P-256 and rejects an explicit incompatible issuer rule. The offline API can represent that combination without warning. This is a difference in configuration feedback, not evidence that a signature check is skipped. Move resolution into a shared constructor for the pair, preserve the distinction between default and explicit, and require the resolved pair in `Trust`. Table-test both setter orders and both entry points, including an empty private set. Keep the ability to ask an offline policy about an empty store, which the integration tests use.
 
-## CERT-057 - An expired certificate and one that is not valid yet are the same answer
-
-*Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*
-
-`CertificateReason::Expired` covers both ends of validity. A caller deciding whether to renew or investigate the clock cannot distinguish them. Expose a validity verdict at the validity owner, with an unspecified time failure for platforms lacking detail. Keep alert selection separate.
-
 ## CERT-058 - Undetermined revocation loses why each list was skipped
 
 *Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*

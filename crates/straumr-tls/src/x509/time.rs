@@ -229,7 +229,27 @@ pub struct Validity {
     pub not_after: Time,
 }
 
+/// Which bound excludes the evaluation time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidityError {
+    /// Before the inclusive start.
+    NotYetValid,
+    /// After the inclusive end.
+    Expired,
+}
+
 impl Validity {
+    /// Check both inclusive bounds and distinguish early from late.
+    pub fn check(&self, now: &Time) -> Result<(), ValidityError> {
+        if now.seconds < self.not_before.seconds {
+            Err(ValidityError::NotYetValid)
+        } else if now.seconds > self.not_after.seconds {
+            Err(ValidityError::Expired)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Creates a validity period.
     pub fn new(not_before: Time, not_after: Time) -> Self {
         Validity {
@@ -240,7 +260,7 @@ impl Validity {
 
     /// Whether `now` falls within `[not_before, not_after]` (inclusive).
     pub fn accepts(&self, now: &Time) -> bool {
-        self.not_before.current_through(Some(&self.not_after), now)
+        self.check(now).is_ok()
     }
 
     pub(crate) fn is_ordered(&self) -> bool {

@@ -111,7 +111,7 @@ fn drivers_close_notify_mid_handshake_fails_the_constructor() {
 #[test]
 fn drivers_reject_bad_name_and_dates() {
     use straumr_tls::{tls::CertificateReason, x509::Time};
-    // Both endpoints are valid. Either side of the interval reports Expired.
+    // Both endpoints are valid. Each side of the interval has its own refusal.
     for (name, seconds, reason) in [
         ("other.example", VALID_FROM, CertificateReason::NameMismatch),
         (
@@ -119,7 +119,7 @@ fn drivers_reject_bad_name_and_dates() {
             VALID_UNTIL,
             CertificateReason::NameMismatch,
         ),
-        ("localhost", VALID_FROM - 1, CertificateReason::Expired),
+        ("localhost", VALID_FROM - 1, CertificateReason::NotYetValid),
         ("localhost", EXPIRED, CertificateReason::Expired),
     ] {
         let (cfg, roots) = local();

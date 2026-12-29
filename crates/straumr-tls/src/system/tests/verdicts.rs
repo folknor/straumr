@@ -192,7 +192,7 @@ fn system_codes_names_and_sizes() {
         code: Some(code.into()),
     };
     for (code, reason, alert) in [
-        (code::EXPIRED, Reason::Expired, 45),
+        (code::EXPIRED, Reason::OutsideValidity, 45),
         (code::VALIDITY_NESTING, other(code::VALIDITY_NESTING), 45),
         (code::REVOKED, Reason::Revoked, 44),
         (code::REVOKED_BY_ISSUER, Reason::Revoked, 44),

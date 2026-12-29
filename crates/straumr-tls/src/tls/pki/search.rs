@@ -695,9 +695,7 @@ impl Verifier<'_> {
         };
         role.check_critical_extensions(&cert)
             .map_err(CertificateReason::UnsupportedCritical)?;
-        if !cert.validity.accepts(self.rules.time) {
-            return Err(CertificateReason::Expired);
-        }
+        cert.validity.check(self.rules.time)?;
         let constraints = &cert.constraints;
         let usage = cert.usage;
         if index != 0 && !constraints.status.permits(usage, CaRole::Intermediate) {
