@@ -35,14 +35,14 @@ impl Life {
     }
     /// The time, and the end by what is known now, from one clock sample.
     pub(crate) fn budget(&self) -> Result<(Instant, Deadline), Cancelled> {
-        let (now, drain) = match &self.slot {
-            Some(slot) => slot.check(|| straumr_time::now(self.clock.as_ref()))?,
-            None => (straumr_time::now(self.clock.as_ref()), Deadline::NEVER),
-        };
-        if self.total.passed(now) {
-            return Err(Cancelled::ConnectionDeadline);
-        }
-        Ok((now, self.total.min(drain)))
+        let sample = || straumr_time::now(self.clock.as_ref());
+        crate::time::budget(
+            self.total,
+            match &self.slot {
+                Some(slot) => slot.check(sample),
+                None => Ok((sample(), Deadline::NEVER)),
+            },
+        )
     }
 }
 
@@ -156,11 +156,7 @@ impl Conn {
 
     /// Take one clock sample for all the deadlines on an operation.
     pub(super) fn budget(&self) -> Result<(Instant, Deadline), Cancelled> {
-        self.life.budget().inspect_err(|reason| {
-            if *reason == Cancelled::ConnectionDeadline {
-                self.phase(Phase::Connection);
-            }
-        })
+        self.life.budget()
     }
     #[cfg(feature = "web")]
     pub(crate) fn life(&self) -> &Life {

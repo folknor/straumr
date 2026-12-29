@@ -265,7 +265,7 @@ async fn a_reply_that_waits_for_its_end_is_not_over() {
             .await
             .unwrap();
         assert_eq!(phase, expected);
-        assert_eq!(waits(phase), expected == Phase::Linger);
+        assert_eq!(phase.waits(), expected == Phase::Linger);
     }
 }
 
@@ -982,7 +982,7 @@ async fn a_server_says_that_it_has_drained_once_it_has_ended_everything() {
                     cause: crate::FailureCause::Cancelled(Cancelled::DrainExpired),
                     ..
                 } => "failure",
-                ListenerEvent::Drained { survivors: 1,.. } => "drained",
+                ListenerEvent::Drained { survivors: 1, .. } => "drained",
                 other => panic!("{other:?}"),
             })
             .collect();

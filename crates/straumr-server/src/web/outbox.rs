@@ -531,11 +531,8 @@ impl Outbox {
     /// What is left of the time that ends the connection however fast the peer
     /// reads.
     fn cutoff(&self, now: Instant) -> Result<Duration, Cancelled> {
-        let (now, drain) = self.stop.check(|| now)?;
-        if self.total.passed(now) {
-            return Err(Cancelled::ConnectionDeadline);
-        }
-        Ok(drain.min(self.total).left(now))
+        let (now, end) = crate::time::budget(self.total, self.stop.check(|| now))?;
+        Ok(end.left(now))
     }
 
     /// Offer the socket the queue but for the last `keep` bytes, once. There are

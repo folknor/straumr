@@ -34,7 +34,6 @@
 use super::{
     App, Config, ContextInfo, Handoff, Peer, Reader, Resources, Threads, Upgrade, Upgraded, Whose,
     ahead::Ahead,
-    blocking::waits,
     drive::{self, Cut, Wire},
     h2,
     quiet::{self, Patience, Wait},
@@ -335,10 +334,7 @@ fn alarm_of(clock: &Arc<dyn Clock>) -> Alarm {
     Cutoff::after(Arc::clone(clock), Duration::MAX).alarm()
 }
 fn connected(total: Deadline, now: Instant) -> Result<(), Cancelled> {
-    if total.passed(now) {
-        return Err(Cancelled::ConnectionDeadline);
-    }
-    Ok(())
+    crate::time::budget(total, Ok((now, Deadline::NEVER))).map(drop)
 }
 
 async fn timed<T>(
@@ -424,11 +420,6 @@ async fn bounded<T>(
         return Err(Unfinished::Over);
     };
     match done {
-        Err(failed)
-            if failed.cause == crate::FailureCause::Cancelled(Cancelled::ConnectionDeadline) =>
-        {
-            Err(Unfinished::Failed(failed.at(Phase::Connection)))
-        }
         Ok(done) if !settled(&done) && end.passed(straumr_time::now(clock.as_ref())) => {
             Err(Unfinished::Over)
         }
@@ -465,11 +456,8 @@ impl Unfinished {
     /// hear of it. There is none then.
     fn failure(self, phase: Phase, called_back: bool) -> Option<Failed> {
         match self {
-            Self::Over if called_back && waits(phase) => None,
-            Self::Over => {
-                let over = Failed::from(Cancelled::ConnectionDeadline);
-                Some(over.at(Phase::Connection))
-            }
+            Self::Over if called_back && phase.waits() => None,
+            Self::Over => Some(Cancelled::ConnectionDeadline.into()),
             Self::Failed(failed) => Some(failed),
         }
     }
@@ -1056,7 +1044,7 @@ struct Running {
 }
 impl Drop for Running {
     fn drop(&mut self) {
-        if !self.done && self.ended.is_none() && !waits(self.phase) {
+        if !self.done && self.ended.is_none() && !self.phase.waits() {
             let cut = Cut::Task(Arc::clone(&self.ends));
             self.whose.failure(self.phase, cut.reason().into());
         }

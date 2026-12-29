@@ -129,6 +129,24 @@ pub enum ServerPhase {
     Upgrade,
 }
 
+impl ServerPhase {
+    /// A recall during setup, a head wait or cleanup abandons no application work.
+    #[must_use]
+    pub const fn waits(self) -> bool {
+        match self {
+            Self::Setup | Self::Handshake | Self::Head | Self::Linger => true,
+            Self::Spawn
+            | Self::Handler
+            | Self::Continue
+            | Self::Body
+            | Self::Completion
+            | Self::Response
+            | Self::Connection
+            | Self::Upgrade => false,
+        }
+    }
+}
+
 /// What a test fixture is waiting for during shutdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StubPhase {

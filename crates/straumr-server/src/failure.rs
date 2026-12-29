@@ -393,6 +393,8 @@ pub enum Cancelled {
     /// The server was aborted, or its listener was dropped or panicked.
     Forced,
     ConnectionDeadline,
+    /// The callback deliberately abandoned the exchange.
+    Abandoned,
     /// The input ended while monitoring the client.
     InputEnded,
     /// A transport operation reported a departure.
@@ -407,6 +409,7 @@ impl fmt::Display for Cancelled {
         f.write_str(match self {
             Self::DrainExpired => "the server has stopped and waits no longer",
             Self::Forced => "the server was aborted",
+            Self::Abandoned => "the application abandoned the exchange",
             Self::ConnectionDeadline => "the time of the connection is up",
             #[cfg(feature = "web")]
             Self::MailboxClosed => "the stream mailbox closed",
@@ -426,7 +429,7 @@ impl From<Cancelled> for io::Error {
             Cancelled::PeerReset(_) => io::ErrorKind::ConnectionReset,
             #[cfg(feature = "web")]
             Cancelled::MailboxClosed => io::ErrorKind::BrokenPipe,
-            Cancelled::InputEnded => io::ErrorKind::ConnectionAborted,
+            Cancelled::Abandoned | Cancelled::InputEnded => io::ErrorKind::ConnectionAborted,
             Cancelled::DrainExpired | Cancelled::Forced => io::ErrorKind::ConnectionAborted,
         };
         Self::new(kind, reason)
@@ -727,7 +730,8 @@ pub(crate) struct Failed {
 impl Failed {
     pub fn new(cause: FailureCause, error: io::Error) -> Self {
         Self {
-            phase: None,
+            phase: (cause == FailureCause::Cancelled(Cancelled::ConnectionDeadline))
+                .then_some(Phase::Connection),
             cause,
             error,
         }
@@ -761,6 +765,9 @@ impl Failed {
         }
     }
     pub fn at(self, phase: Phase) -> Self {
+        if self.phase == Some(Phase::Connection) {
+            return self;
+        }
         Self {
             phase: Some(phase),
             ..self
@@ -769,8 +776,7 @@ impl Failed {
     /// Pin the phase in which this ended the connection. If its time was up,
     /// that is the phase, whatever it was doing.
     pub fn during(self, phase: Phase) -> Self {
-        let over = self.cause == FailureCause::Cancelled(Cancelled::ConnectionDeadline);
-        self.at(if over { Phase::Connection } else { phase })
+        self.at(phase)
     }
     /// Also `tell` whoever still reads a body that this has ended. Both sides
     /// get the same error.

@@ -446,14 +446,6 @@ fn park_key(slot: &Slot) -> Key {
     }
 }
 
-/// Whether nothing is lost with a connection in this phase: it waits for a
-/// request, or is closing.
-pub(super) fn waits(phase: Phase) -> bool {
-    matches!(
-        phase,
-        Phase::Setup | Phase::Handshake | Phase::Head | Phase::Linger
-    )
-}
 /// Reports a connection that is dropped before its own end. Whoever is parked when
 /// the server ends has a last run instead, which knows more. So this is for one
 /// that is not over after that either.
@@ -466,7 +458,7 @@ impl Drop for Ending<'_> {
     fn drop(&mut self) {
         // A panic is reported as one.
         let phase = self.slot.current();
-        if !self.done && !thread::panicking() && !waits(phase) {
+        if !self.done && !thread::panicking() && !phase.waits() {
             let failed = Failed::from(self.cut.reason()).during(phase);
             self.slot.failure(failed);
         }
@@ -512,13 +504,7 @@ async fn parked(
                 .then_some(Event::Notified)
         }
     };
-    let in_time = || {
-        slot.remaining()?;
-        if end.passed(straumr_time::now(clock)) {
-            return Err(Cancelled::ConnectionDeadline);
-        }
-        Ok(())
-    };
+    let in_time = || crate::time::budget(end, slot.check(|| straumr_time::now(clock))).map(drop);
     // Everything the session has sent, also while it was opened or dropped. It
     // is not called before that is out, as if it had waited for it itself.
     let sent = async || loop {

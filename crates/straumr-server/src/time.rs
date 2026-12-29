@@ -14,6 +14,20 @@ use std::{
 };
 pub(crate) use straumr_time::{Deadline, MAX_WAIT};
 
+/// Resolve a fresh observation. The hall checks drain expiry before and
+/// after the clock call. A reason already recorded by an outer timer remains
+/// with that timer and is never re-arbitrated here.
+pub(crate) fn budget(
+    total: Deadline,
+    observed: Result<(Instant, Deadline), Cancelled>,
+) -> Result<(Instant, Deadline), Cancelled> {
+    let (now, drain) = observed?;
+    if total.passed(now) {
+        return Err(Cancelled::ConnectionDeadline);
+    }
+    Ok((now, total.min(drain)))
+}
+
 /// Marks an error as a budget of the driver's that ran out on its own clock.
 /// The system says [`TimedOut`](io::ErrorKind::TimedOut) too, of a connection
 /// that is dead, and nobody is left there to answer.

@@ -542,14 +542,14 @@ impl Slot {
     }
 
     /// See [`ShutdownHandle::check`].
-    pub(super) fn check(
+    pub(crate) fn check(
         &self,
         clock: impl FnOnce() -> Instant,
     ) -> Result<(Instant, Deadline), Cancelled> {
         self.stop().check(clock)
     }
 
-    #[cfg(any(feature = "tls", feature = "web"))]
+    #[cfg(feature = "tls")]
     pub fn remaining(&self) -> Result<Duration, Cancelled> {
         let (now, end) = self.check(|| self.stop().now())?;
         Ok(end.left(now))

@@ -35,16 +35,6 @@ place is said in the hygiene accounts.
 
 # Exchanges and failures
 
-## SRV-019 - What ends the budget of a connection, and in which phase, is decided in several places
-
-*Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-`blocking/transport.rs::Life::budget`, `web/outbox.rs::Outbox::cutoff` and the `in_time` closure in `web/blocking.rs` all check drain before total expiry. The first two also compute the earlier end. The closure samples time again. `web/runtime.rs::connected` checks total inside operations while the surrounding task and hall supply the other end. `Ends::known` prefers an already recorded outer expiry over a hall reason. These models are not interchangeable in a race. Keep a recorded winner separate from choosing between two newly observed deadlines.
-
-The phase rule appears in `Conn::budget` by mutating current phase, `failure.rs::Failed::during` by overriding a failure, and `web/runtime.rs` in the match returning Unfinished and in `Unfinished::failure`. All choose Connection for the server's own total expiry. They do not cover identical paths. `From<Cancelled> for Failed` leaves the phase unset. A callback returning `Err(Cancelled::ConnectionDeadline)` directly from completion exits through `complete(...)?` and skips the following check. It can be reported as Completion. A deadline detected by `ctx.check()` sets Connection. The callback can construct that reason without observing any deadline.
-
-Extract a connection lifetime value with a clock, total end and a drain source, usable without retaining a Slot in the outbox. Have it produce the sampled time and effective end together or a typed end reason. Keep `Hall::check` as owner of drain expiry and notification, including the recheck after sampling a caller clock. Resolve the phase of a proven end once when materialising a failure for either `Whose::failure` or `Failed::ended`. Preserve a separate application error path. A caller may want to abandon work but should not have to impersonate a server timer. The checks before and after I/O themselves are necessary.
-
 ## SRV-020 - Failures and connection errors are built and read apart from their origin
 
 *Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*

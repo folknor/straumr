@@ -504,3 +504,17 @@ fn head_and_body_report_the_same_wire_limit() {
     );
     assert_ne!(body.cause(), BodyError::TooLarge.cause());
 }
+
+#[test]
+fn completion_cancellation_keeps_its_origin() {
+    for (reason, expected) in [
+        (Cancelled::Abandoned, Phase::Completion),
+        (Cancelled::ConnectionDeadline, Phase::Connection),
+    ] {
+        let failed = Failed::from(reason)
+            .at(Phase::Completion)
+            .ended(Phase::Handler);
+        assert_eq!(failed.phase, expected);
+        assert_eq!(failed.cause, FailureCause::Cancelled(reason));
+    }
+}
