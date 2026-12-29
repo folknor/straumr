@@ -201,7 +201,7 @@ impl Exchange for Client {
             self,
             challenge,
             client,
-            filetime(straumr_time::unix(self.clock.as_ref())),
+            straumr_time::unix(self.clock.as_ref()).map(filetime),
         )?;
         self.state = State::ProofIssued;
         Ok(crate::LoginOutput {
@@ -255,14 +255,8 @@ fn negotiate() -> Vec<u8> {
     m
 }
 
-fn filetime(unix: Option<std::time::Duration>) -> u64 {
-    let since = unix.unwrap_or_default();
-    // 100 ns ticks since 1601.
-    since
-        .as_secs()
-        .saturating_add(11_644_473_600)
-        .saturating_mul(10_000_000)
-        .saturating_add(u64::from(since.subsec_nanos() / 100))
+fn filetime(unix: std::time::Duration) -> u64 {
+    straumr_base::calendar::filetime(unix).unwrap_or(u64::MAX)
 }
 
 struct Parsed<'a> {
@@ -368,7 +362,12 @@ fn pairs(info: &[u8]) -> Result<Vec<(u16, &[u8])>> {
 }
 
 /// The AUTHENTICATE message, MS-NLMP sections 2.2.1.3 and 3.1.5.1.2.
-fn authenticate(c: &Client, challenge: &[u8], client: [u8; 8], now: u64) -> Result<LoginToken> {
+fn authenticate(
+    c: &Client,
+    challenge: &[u8],
+    client: [u8; 8],
+    now: Option<u64>,
+) -> Result<LoginToken> {
     let p = parse_challenge(challenge)?;
     let mut pairs = pairs(p.info)?;
     let stamp = pairs
@@ -379,7 +378,12 @@ fn authenticate(c: &Client, challenge: &[u8], client: [u8; 8], now: u64) -> Resu
         Some(v) => v.try_into().map_err(|_| {
             Error::Protocol(crate::ProxyViolation::Ntlm(crate::NtlmViolation::Timestamp))
         })?,
-        None => now.to_le_bytes(),
+        None => now
+            .unwrap_or_else(|| {
+                straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyClockUnavailable);
+                filetime(std::time::Duration::ZERO)
+            })
+            .to_le_bytes(),
     };
     // With the server's time the client proves the whole exchange with a MIC.
     let mic = stamp.is_some();
@@ -515,7 +519,7 @@ mod tests {
     fn ms_nlmp_4_2_4_ntlmv2() {
         let c = spec_client();
         assert_eq!(hex(&*c.key), "0c868a403bfd7a93a3001ef22ef02e3f");
-        let m = authenticate(&c, &spec_challenge(), [0xaa; 8], 0).unwrap();
+        let m = authenticate(&c, &spec_challenge(), [0xaa; 8], Some(0)).unwrap();
         let field = |at: usize| {
             let len = usize::from(u16::from_le_bytes([m[at], m[at + 1]]));
             let off = u32::from_le_bytes(m[at + 4..at + 8].try_into().unwrap()) as usize;
@@ -550,7 +554,14 @@ mod tests {
         ch.extend_from_slice(&from_hex_vec("0700 0800 0102030405060708 00000000"));
         ch[40] += 12;
         ch[42] += 12;
-        let m = authenticate(&c, &ch, [0xaa; 8], 0).unwrap();
+        let (m, events) =
+            straumr_diagnostics::gather(|| authenticate(&c, &ch, [0xaa; 8], None).unwrap());
+        assert!(events.is_empty());
+        let (_, events) = straumr_diagnostics::gather(|| {
+            authenticate(&c, &spec_challenge(), [0xaa; 8], None).unwrap()
+        });
+        assert_eq!(events, [straumr_diagnostics::Event::ProxyClockUnavailable]);
+        assert_eq!(filetime(std::time::Duration::MAX), u64::MAX);
         let lm_off = u32::from_le_bytes(m[16..20].try_into().unwrap()) as usize;
         assert_eq!(&m[lm_off..lm_off + 24], &[0; 24]);
         assert_ne!(&m[72..88], &[0; 16]);
@@ -571,21 +582,21 @@ mod tests {
     fn broken_challenges_are_refused() {
         let c = spec_client();
         let ch = spec_challenge();
-        assert!(authenticate(&c, &ch[..47], [0; 8], 0).is_err());
+        assert!(authenticate(&c, &ch[..47], [0; 8], Some(0)).is_err());
         let mut oem = ch.clone();
         oem[20] &= !1;
         assert!(matches!(
-            authenticate(&c, &oem, [0; 8], 0),
+            authenticate(&c, &oem, [0; 8], Some(0)),
             Err(Error::Unsupported(_))
         ));
         let mut long = ch.clone();
         long[40] = 0xff;
-        assert!(authenticate(&c, &long, [0; 8], 0).is_err());
+        assert!(authenticate(&c, &long, [0; 8], Some(0)).is_err());
         let mut no_eol = ch.clone();
         no_eol.truncate(no_eol.len() - 4);
         no_eol[40] -= 4;
         no_eol[42] -= 4;
-        assert!(authenticate(&c, &no_eol, [0; 8], 0).is_err());
+        assert!(authenticate(&c, &no_eol, [0; 8], Some(0)).is_err());
     }
     #[test]
     fn a_failed_challenge_gives_out_no_proof() {
@@ -638,7 +649,7 @@ mod tests {
         ch.truncate(68);
         ch.extend_from_slice(&list);
         (ch[40], ch[42]) = (10, 10);
-        let message = authenticate(&spec_client(), &ch, [0; 8], 0).unwrap();
+        let message = authenticate(&spec_client(), &ch, [0; 8], Some(0)).unwrap();
         assert!(message.windows(list.len()).any(|w| w == list));
     }
 
@@ -673,7 +684,7 @@ mod tests {
         let mut ch = spec_challenge();
         ch[23] &= !2;
         ch[48..56].fill(0);
-        let message = authenticate(&spec_client(), &ch, [0; 8], 0).unwrap();
+        let message = authenticate(&spec_client(), &ch, [0; 8], Some(0)).unwrap();
         assert_eq!(&message[64..72], &[0; 8]);
     }
 

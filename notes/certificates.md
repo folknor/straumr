@@ -239,16 +239,6 @@ macOS `Owned` represents strings, data, policies, dates, certificates, arrays an
 
 `system/macos.rs` and `straumr-proxy/src/system/cfnetwork.rs` both declare Core Foundation handles, release, string creation, type and collection access and UTF-8 value `0x0800_0100`. Put the common declarations and ownership rules in one macOS-only lower layer. Enforce with a dependency rule and a ban on duplicate extern declarations. Keep framework-specific policy in each adapter.
 
-## CERT-088 - The conversion of Windows file times is in two crates
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-`system/decide.rs::filetime` and `straumr-proxy/src/auth/ntlm.rs::filetime` repeat the 11,644,473,600-second offset and 10,000,000 ticks per second. Their input precision and overflow policies differ. Share the epoch and conversion in the base calendar, retaining checked whole seconds and saturating subsecond callers. Preserve the independent Windows word vectors and add cross-caller equality at whole seconds.
-
-*Hygiene hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-**Windows time conversion is duplicated.** `auth/ntlm.rs::filetime` and `straumr-tls/src/system/decide.rs::filetime` independently know the 11,644,473,600 second epoch offset and 10,000,000 ticks per second. The TLS version has checked whole seconds and splits words. NTLM keeps subsecond ticks, saturates and substitutes 1970 for missing wall time. The missing-time policy is documented but gives no local indication if a peer subsequently refuses. Put checked tick conversion in the shared calendar layer, leave policies at the boundaries and test the epoch, fractional truncation and range ends. Test a missing wall clock with and without a supplied timestamp. Emit a diagnostic only if the substitute time is used.
-
 ## CERT-091 - An answer of the system, a usable path and a verdict are close to one type
 
 *Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*

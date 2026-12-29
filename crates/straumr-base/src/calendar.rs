@@ -7,6 +7,31 @@ pub const SECONDS_PER_DAY: u64 = 86_400;
 /// Last Unix second with a four-digit Gregorian year.
 pub const LAST_FOUR_DIGIT_SECOND: u64 = 253_402_300_799;
 
+/// Windows FILETIME ticks since 1601, truncating fractions of 100 ns.
+/// The caller chooses how to handle readings beyond the unsigned range.
+pub const fn filetime(unix: core::time::Duration) -> Option<u64> {
+    let ticks = (unix.as_secs() as u128 + 11_644_473_600) * 10_000_000
+        + (unix.subsec_nanos() / 100) as u128;
+    if ticks > u64::MAX as u128 {
+        None
+    } else {
+        Some(ticks as u64)
+    }
+}
+
+#[test]
+fn filetime_bounds_and_precision() {
+    use core::time::Duration;
+    let epoch = 116_444_736_000_000_000;
+    assert_eq!(filetime(Duration::ZERO), Some(epoch));
+    assert_eq!(filetime(Duration::new(1, 199)), Some(epoch + 10_000_001));
+    let delta = u64::MAX - epoch;
+    let last = Duration::new(delta / 10_000_000, ((delta % 10_000_000) as u32) * 100);
+    assert_eq!(filetime(last), Some(u64::MAX));
+    assert_eq!(filetime(last + Duration::from_nanos(100)), None);
+    assert_eq!(filetime(Duration::MAX), None);
+}
+
 /// Days in 400 years.
 const ERA: i64 = 146_097;
 /// From the first of March of the year 0 to 1970-01-01.

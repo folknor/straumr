@@ -13,7 +13,7 @@ pub enum EventSubject {
     /// A connection of a client or of a server, which count together.
     Connection(u64),
     /// An SFTP session.
-    SftpSession(u64),
+    SftpSession(crate::SessionId),
     /// The judgement of a peer's certificate in one handshake.
     Judgement(crate::JudgementId),
     /// A server as a whole, or one of its listeners.
@@ -67,10 +67,10 @@ impl Event {
     /// connection and not its server. `None` too if that is not known, for which some fields
     /// have a zero.
     pub const fn subject(self) -> Option<EventSubject> {
-        use EventSubject::{Connection, Server, SftpSession};
+        use EventSubject::{Connection, Server};
         let about = self.parts().about;
         match about {
-            None | Some(About::Other(Connection(0) | SftpSession(0) | Server(0))) => None,
+            None | Some(About::Other(Connection(0) | Server(0))) => None,
             Some(About::Other(subject)) => Some(subject),
             Some(About::Client(connection)) => Some(Connection(connection.id.get())),
         }
@@ -356,6 +356,7 @@ impl Event {
                 ..
             }
             | Self::EntropyUnavailable
+            | Self::ProxyClockUnavailable
             | Self::ProxyBypassEntrySkipped { .. }
             | Self::ProxyDiscovery { .. }
             | Self::ProxyHelperFailed { .. }
@@ -595,8 +596,11 @@ mod tests {
             pid: 1,
             count: 1,
         };
-        let session = late(ProcessOwner::SftpSession(4));
-        assert_eq!(session.subject(), Some(EventSubject::SftpSession(4)));
+        let session = late(ProcessOwner::SftpSession(crate::SessionId::TEST));
+        assert_eq!(
+            session.subject(),
+            Some(EventSubject::SftpSession(crate::SessionId::TEST))
+        );
         assert_eq!(
             late(ProcessOwner::ProxyHelper(crate::HelperInvocation {
                 query: crate::ProxyHelperQuery::GnomeSettings,

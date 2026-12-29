@@ -267,6 +267,9 @@ events! {
     },
     /// A login can make no further answer for its proxy, which has refused nothing.
     ProxyLoginExhausted { route: ProxyRoute, },
+    /// Neither the proxy nor the wall clock provided a timestamp. The
+    /// NTLM client used the Unix epoch.
+    ProxyClockUnavailable,
     /// An open failed before it could attempt a route, possibly after
     /// earlier routes failed. Standalone settings and lookup calls are separate.
     ProxyLookupFailed {
@@ -563,21 +566,21 @@ events! {
     /// Every event of a session has its number, which is unique in the process and counts from
     /// one. The session says it too, and so does an error that ended one.
     SftpCloseRefused {
-        session: u64,
+        session: SessionId,
         request: u32,
         status: u32,
         abandoned: bool,
     },
     /// Temporary upload name generation failed before any remote change.
-    SftpUploadEntropyUnavailable { session: u64, },
+    SftpUploadEntropyUnavailable { session: SessionId, },
     /// The caller collected a bounded change history with these omissions.
     SftpChangesForgotten {
-        session: u64,
+        session: SessionId,
         count: u64,
     },
     /// `ssh` has taken a host key that it did not know.
     SftpHostKeyAccepted {
-        session: u64,
+        session: SessionId,
     },
     /// `ssh` has warned that the connection has no post-quantum key exchange, so that whoever
     /// records it may be able to read it one day.
@@ -585,37 +588,37 @@ events! {
     /// Without this event nothing is known: an older `ssh` does not warn, and neither does one
     /// whose options or configuration choose the key exchange or turn the warning off.
     SftpKeyExchangeWarned {
-        session: u64,
+        session: SessionId,
     },
     /// A driver finished opening a usable session.
     SftpStarted {
-        session: u64,
+        session: SessionId,
     },
     /// The first end of a session, including an opening that failed or was given up.
     SftpEnded {
-        session: u64,
+        session: SessionId,
         reason: SftpEnd,
     },
     /// The session asked the system to kill its process. A refusal is reported separately
     /// as [`ProcessStopFailed`](Self::ProcessStopFailed). The process may still be running.
     SftpProcessStopRequested {
-        session: u64,
+        session: SessionId,
         /// The number that the system gave the process.
         pid: u32,
     },
     /// A child exited unsuccessfully after the server answered all requests.
     SftpUnsuccessfulExit {
-        session: u64,
+        session: SessionId,
         code: Option<i32>,
         signal: Option<i32>,
     },
     /// A background worker went away while it still had work.
     SftpWorkerLost {
-        session: u64,
+        session: SessionId,
         role: ThreadRole,
     },
     SftpPipeFailed {
-        session: u64,
+        session: SessionId,
         op: SftpPipeOp,
         kind: std::io::ErrorKind,
     },
@@ -623,12 +626,12 @@ events! {
     /// all the same. Every request had its answer by then. A process that still runs is told to
     /// end.
     SftpShutdownTimedOut {
-        session: u64,
+        session: SessionId,
         timeout: std::time::Duration,
     },
     /// An interrupted upload may have left its temporary file on the server.
     SftpUploadTemporaryRetained {
-        session: u64,
+        session: SessionId,
         upload: u64,
         /// The client knows the temporary file remains.
         confirmed: bool,

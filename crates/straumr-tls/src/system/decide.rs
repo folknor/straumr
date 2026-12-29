@@ -171,12 +171,13 @@ pub(super) fn malformed(code: u32) -> bool {
 /// first: 100 ns ticks since 1601-01-01 UTC. Those of the last second of 9999 fit the
 /// signed number that Windows reads them as.
 pub(super) fn filetime(time: CheckedTime<'_>) -> (u32, u32) {
-    const FROM_1601: u64 = 11_644_473_600;
-    const TICKS: u64 = 10_000_000;
+    use core::time::Duration;
+    use straumr_base::calendar::filetime as checked_ticks;
     const _: () = assert!(
-        (crate::x509::Time::LAST_UTC_SECOND + FROM_1601) * TICKS <= i64::MAX.cast_unsigned()
+        checked_ticks(Duration::from_secs(crate::x509::Time::LAST_UTC_SECOND)).unwrap()
+            <= i64::MAX.cast_unsigned()
     );
-    let ticks = (time.unix() + FROM_1601) * TICKS;
+    let ticks = checked_ticks(Duration::from_secs(time.unix())).expect("checked platform time");
     let [a, b, c, d, high @ ..] = ticks.to_le_bytes();
     (u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes(high))
 }
