@@ -26,9 +26,9 @@ include = [
 # `parallel` runs the prebuilt test binaries concurrently under one budget of
 # tests in flight, instead of cargo running them one after another; without
 # it the test phase is the sum over binaries of each binary's slowest tail.
-# The budget follows the host's physical cores rather than naming one
-# machine's number. See docs/check-time.md for the measurement and the rules
-# that keep the check short.
+# Socket and timer waits count towards each binary's share. With 16 slots
+# that left crypto running serially. See docs/check-time.md for the warm
+# measurements behind the budget.
 [[check]]
 name = "all"
 packages = [
@@ -80,7 +80,7 @@ features = [
     "straumr-ws/native-roots", "straumr-ws/system-trust",
     "straumr-ws/public-suffix",
 ]
-parallel = { budget = "cores" }
+parallel = { budget = 32 }
 # Explicit native flags for local builds. CI builds for the baseline CPU, where
 # straumr-crypto's `build_stays_within_sandy_bridge` holds them to it.
 rustflags = ["-Ctarget-cpu=native"]

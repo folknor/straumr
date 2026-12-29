@@ -121,6 +121,17 @@ The remaining verification concerns the scheduler's decisions and recorded reaso
 
 # Gate, lints and CI
 
-## KIT-068 - The full gate runs over its runtime budget
+## KIT-068 - Closed after measuring the full gate on bygg
 
-The previous full gate exceeded its runtime baseline while running more tests. The HTTP/2 shutdown tests now advance a HandClock for deadline cases. The remaining wall waits include observing real shutdown and quiet periods, and suite/streams.rs deliberately waits for live 100 ms heartbeats with no other wake source. The shared full pass must remeasure this changed suite. If it still exceeds the budget, the owner needs to decide whether to accept a new baseline.
+The 27.72 s warm baseline came from `6476f02a` (2,677 executions in
+`all`). Already at `2f5eed33`, before `1ac5fce2`, a warm run took 66.64 s
+with 6,162. At `e10c6e0c` it took 67.58 s with 6,629. Crypto had one slot
+and ran alone for 13.0 s.
+
+With 32 slots the same ten test sweeps took 24.4 s instead of 48.5 s and
+the full check took 43.4 s. At 40 slots the check took 42.9 s. Keep 32
+and all the coverage, including real waits that check idle behaviour.
+The old test phase alone took 23.8 s. The remaining growth pays for
+checks outside it, including rustdoc across feature combinations, text
+conventions, scripts and standalone member builds. Start a new warm
+baseline for this workload with brokkr's usual warning margin.

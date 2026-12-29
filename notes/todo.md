@@ -236,3 +236,70 @@ straumr-tls and straumr-sftp give the reasons. We might want to reconsider each 
   agent, configuration and jump hosts come with `ssh`, and version 3 is what
   OpenSSH speaks.
   Bench: N/A
+
+## To evaluate: the findings round of 2026-12-29
+
+Taken from the closing reports of the agents that worked through the findings, in
+the commits after `1ac5fce2`. The claims have not been checked against the code,
+and changes that a report did not mention are missing here.
+
+### Decisions for the owner
+
+- [ ] **SHR-051, certificate-expiry warnings** (`hygiene-shared.md`): when should an
+  identity that is not in use warn, and should clones with different clocks share
+  the suppression of repeated warnings?
+- [x] **KIT-068, runtime baseline of the full gate** (`tooling.md`). Raised
+  concurrency and accepted a fresh warm baseline on bygg.
+- [ ] **Open fuzz tooling and coverage findings** (same files): the agent left them
+  alone without saying why. Fix, drop, or give to someone else?
+
+### Behavior changes: keep, adjust or revert?
+
+- [ ] Private-key input is limited by default to 16 MiB encoded and 8 MiB decoded;
+  both are configurable.
+- [ ] Ordinary X.509 documents are limited to 16 MiB, large CRLs to 256 MiB.
+- [ ] Loopback host inputs are limited to 4,096.
+- [ ] Filtering the response to a failed upload collects at most 1 MiB.
+  Application callbacks can still allocate on their own.
+- [ ] Publishing a local file hashes the complete file, also for HEAD and range
+  requests. What does that cost for large files?
+- [ ] Binding a Tokio filesystem (Unix socket) listener is asynchronous and uses a
+  dedicated thread per listener.
+- [ ] Crypto: typed cipher, hash and KDF APIs, digest-tagged prehashes, checked
+  lengths, consistent PSS restrictions, and separate deterministic and
+  entropy-backed generators.
+- [ ] SFTP: handles are bound to their session, local files are created
+  exclusively, the SSH configuration is validated, and collection of inherited
+  stderr is bounded.
+- [ ] Server: admission, shutdown and worker deadlines changed (`3a054dba`,
+  `4aab0d76`, `fbc2c121`).
+- [ ] TLS: server key lifetime after an identity reload changed (`dddf2e26`).
+- [ ] WebSocket: strict URL validation that matches the server is available beside
+  the general outbound grammar.
+- [ ] HTTP client: new `connector` feature. Stream coordination and process
+  supervision also sit behind new optional features (`waiting` agent).
+
+### Judgment calls the agents made: agree?
+
+- [ ] WebSocket: double-slash URLs stay valid for outbound connections.
+- [ ] WebSocket: blocking shutdown keeps its final attempt, reachable through
+  `shutdown_with`.
+- [ ] TLS: constructor failure semantics kept as intentional, and documented.
+- [ ] Certificates: raw extension issuance kept as deliberate; no further module
+  splitting.
+- [ ] Crypto: ALG-028, ALG-029, ALG-034 and CRY-068 closed without change; the
+  independent P-256 formulas stay for differential testing (`448109ee`).
+- [ ] HTTP client: no separate transport crate; the `connector` feature instead.
+- [ ] HTTP client: default ports and offload settlement were tightened without a
+  demonstrated defect. Worth keeping?
+- [ ] Diagnostics: no separate diagnostics package (`15d4f019`).
+- [ ] Tooling: no universal timing framework (KIT-006), no more crate splitting
+  (KIT-023).
+- [ ] Server: the last proposals closed as structural preferences or already
+  covered (`5d566dd0`).
+- [ ] Test suite: broader reorganizations left out where tests already covered the
+  behavior.
+- [ ] Waiting: socket low-water behavior and Apple error classification are
+  documented assumptions, not checked in code.
+- [ ] SFTP: the limits of inherited stderr and of SSH's diagnostic wording are
+  documented, not solved.

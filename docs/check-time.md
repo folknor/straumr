@@ -40,16 +40,19 @@ or a slow test in a library's unit tests.
   Tests that wait for a timer take about as long everywhere. A peer that has to
   outlast such a wait keeps its socket until the test has judged, not for a time
   of its own, which the test would have to sit out.
-- **The test binaries run concurrently.** `parallel = { budget = "cores" }`
-  on the sweep. Without it cargo runs the binaries one after another, and the
-  test phase is the sum of every binary's slowest tail. The budget follows the
-  host's physical cores rather than naming one machine's number.
-- **A lane ends on its pole.** brokkr fixes each binary's slot claim when it
-  starts, in proportion to its recorded serial cost (`brokkr man sweeps`, the
-  parallel section). A library's unit tests cannot be split into targets: the
-  lever is making a slow test cheaper, or moving one that needs only the
-  public API into an integration target. Raising the budget past the cores
-  does not move a pole.
+- **The test binaries run concurrently.** `parallel = { budget = 32 }`
+  limits the whole all-features sweep to 32 tests in flight on every host.
+  brokkr assigns each binary a fixed share of the slots when it starts,
+  proportional to the sum of its recorded test durations, rounded down
+  with a minimum of one. Time waiting for sockets and timers counts too.
+  On bygg (16 physical cores), a budget of 16 left crypto one slot and
+  the lane spent its last 13 seconds running that binary alone.
+- **Measure the whole sweep when tuning concurrency.** With the same 6,629
+  expected executions on bygg, the warm all-features sweep fell from 41.4 s
+  at 16 slots to 17.4 s at 32. Going to 40 saved less than a second on
+  the full check. A wider budget can help a binary get more slots, but
+  cannot shorten a single test. Check for contention on smaller hosts
+  and compare repeated warm runs with settled per-test timings.
 - **Instruments are `#[ignore]`d at the source.** Benchmarks, CPU
   measurements, table generators, soaks and million-iteration vectors carry
   `#[ignore = "..."]` with the reason and stay runnable by name, e.g.
