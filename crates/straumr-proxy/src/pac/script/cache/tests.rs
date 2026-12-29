@@ -8,7 +8,7 @@ use std::time::Instant;
 use straumr_test_support::{HandClock, Server};
 
 // Runs the search corpus against the same controlled origins as the cache.
-#[path = "../../load/discovery_tests.rs"]
+#[path = "../load/discovery_tests.rs"]
 mod discovery;
 mod execution;
 
