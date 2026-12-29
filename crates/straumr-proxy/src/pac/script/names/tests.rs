@@ -70,7 +70,7 @@ struct Answered {
 fn ask(script: &PacScript) -> Answered {
     let target = Target::parse("http://a.x/").unwrap();
     let budget = Cutoff::after(Arc::clone(&script.clock), SCRIPT_TIME);
-    let (answer, events) = gather(|| block_on(script.worker.enter()).ask(&target, &budget));
+    let (answer, events) = gather(|| block_on(script.shared.worker.enter()).ask(&target, &budget));
     Answered { answer, events }
 }
 /// The answer, or how the failure is called: it can hold an error, which nothing compares.
@@ -450,7 +450,7 @@ fn a_load_without_an_answer_is_done_again_with_it() {
     // A thread that begins anew tells of its load and of the question.
     let slow = Slow::new();
     let script = slow.script(&asks_again);
-    block_on(script.worker.enter()).state =
+    block_on(script.shared.worker.enter()).state =
         super::super::State::Stuck(Cutoff::after(slow.clock.handle(), Duration::ZERO));
     // Only the resolver moves the clock. By another hand the time could run out before the
     // lookup has begun, and then none is pending for the question.
@@ -866,7 +866,7 @@ fn a_script_without_a_place_is_refused_until_one_is_free() {
     drop(place);
 
     // The thread before it is gone, and somebody else has its place.
-    block_on(script.worker.enter()).state = super::super::State::Lost;
+    block_on(script.shared.worker.enter()).state = super::super::State::Lost;
     let place = eventually_some("the end of the script", || ONE.scripts.try_acquire());
     assert!(full(ask(&script).answer.map(drop)));
     drop(place);

@@ -173,17 +173,17 @@ fn an_abandoned_caller_leaves_the_queue() {
     let target = Target::parse("https://example.test/").unwrap();
     let pool = Runner::apart();
     block_on(async {
-        let turn = Runner::Caller.claim_turn(&script.worker).await;
+        let turn = Runner::Caller.claim_turn(&script.shared.worker).await;
         for _ in 0..3 {
             let mut time = time();
             assert!(
-                poll_once(script.find_on(&target, &pool, &mut time))
+                poll_once(script.shared.find_on(&target, &pool, &mut time))
                     .await
                     .is_none()
             );
         }
         drop(turn);
-        let answer = script.find_on(&target, &pool, &mut time()).await;
+        let answer = script.shared.find_on(&target, &pool, &mut time()).await;
         assert_eq!(answer.unwrap(), "1");
     });
 }
@@ -212,16 +212,16 @@ fn an_abandoned_caller_leaves_the_queue_behind_a_synchronous_one() {
     thread::scope(|scope| {
         let first = scope.spawn(|| {
             let mut time = Allowance::new(held.handle(), limit);
-            block_on(script.find_on(&target, &Runner::Caller, &mut time))
+            block_on(script.shared.find_on(&target, &Runner::Caller, &mut time))
         });
         entered.recv().unwrap();
         block_on(async {
             let mut own = time();
-            let ask = script.find_on(&target, &pool, &mut own);
+            let ask = script.shared.find_on(&target, &pool, &mut own);
             assert!(poll_once(ask).await.is_none());
             release.send(()).unwrap();
             assert_eq!(first.join().unwrap().unwrap(), "1");
-            let answer = script.find_on(&target, &pool, &mut time()).await;
+            let answer = script.shared.find_on(&target, &pool, &mut time()).await;
             assert_eq!(answer.unwrap(), "2");
         });
     });
@@ -605,7 +605,7 @@ fn whoever_is_told_of_a_quarantine_can_ask_again() {
     let script = Arc::new(script);
     // A worker that hangs.
     let (hung, questions) = mpsc::channel();
-    block_on(script.worker.enter()).state = State::Running(hung);
+    block_on(script.shared.worker.enter()).state = State::Running(hung);
     let target = Target::parse("http://a.x/").unwrap();
     let pool = Runner::with_places(1);
     let Runner::Apart(places) = &pool else {
@@ -614,7 +614,7 @@ fn whoever_is_told_of_a_quarantine_can_ask_again() {
     let budget = Cutoff::after(clock.handle(), SCRIPT_TIME);
     let (told_tx, told) = mpsc::channel();
     let _question = block_on(async {
-        let claim = pool.claim_turn(&script.worker).await;
+        let claim = pool.claim_turn(&script.shared.worker).await;
         let (again, free) = (Arc::clone(&script), places.clone());
         let asked = target.clone();
         let mut lookup = Box::pin(claim.run_then(
@@ -676,7 +676,7 @@ fn a_panic_ends_one_question() {
         assert_eq!(ask("a.x").unwrap(), "n1");
     }
     // One that ended before it got the question.
-    block_on(script.worker.enter()).state = State::Running(mpsc::channel().0);
+    block_on(script.shared.worker.enter()).state = State::Running(mpsc::channel().0);
     assert!(is_gone(ask("a.x")));
     assert_eq!(ask("a.x").unwrap(), "n1");
 }
@@ -688,7 +688,7 @@ fn a_thread_that_was_left_with_a_question_gets_no_other() {
     let text = "function FindProxyForURL(u, h) { return 'DIRECT'; }";
     let script = PacScript::new(text, SCRIPT_TIME).unwrap();
     let (busy, questions) = mpsc::channel();
-    block_on(script.worker.enter()).state = State::Running(busy);
+    block_on(script.shared.worker.enter()).state = State::Running(busy);
     let target = Target::parse("http://a.x/").unwrap();
     struct Broken;
     // own clock: whoever would sleep on it panics.
@@ -702,7 +702,7 @@ fn a_thread_that_was_left_with_a_question_gets_no_other() {
     }
     let budget = Cutoff::after(Arc::new(Broken), SCRIPT_TIME);
     let asked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        block_on(script.worker.enter()).ask(&target, &budget)
+        block_on(script.shared.worker.enter()).ask(&target, &budget)
     }));
     assert!(asked.is_err());
     assert_eq!(questions.iter().count(), 1);

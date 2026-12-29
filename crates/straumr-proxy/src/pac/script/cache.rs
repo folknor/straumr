@@ -2,7 +2,7 @@
 #[cfg(any(test, not(any(windows, target_os = "macos"))))]
 mod fetch;
 
-use super::{PacScript, Runtime};
+use super::{Runtime, Shared};
 use crate::{
     Error, PacFailureCause as Cause, Result, ScriptFailure, Target, TlsPolicy,
     error::Says,
@@ -22,7 +22,7 @@ struct Judged {
 }
 
 enum Loaded {
-    Script(PacScript),
+    Script(Shared),
     /// A search came to no script.
     #[cfg(any(test, not(any(windows, target_os = "macos"))))]
     Absent,
@@ -310,7 +310,7 @@ fn load_source(
     }
 }
 fn load_text(text: &str, budget: &Cutoff, runtime: &Runtime) -> Loaded {
-    match PacScript::load(text, budget.left(), budget, runtime.clone()) {
+    match Shared::load(text, budget, runtime.clone()) {
         Ok(script) => Loaded::Script(script),
         Err(Error::Script(why)) => Loaded::failed(Cause::Evaluate(why)),
         Err(_) => Loaded::failed(Cause::Evaluate(ScriptFailure::Engine)),

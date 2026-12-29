@@ -42,7 +42,8 @@ fn script_dates_use_the_same_sources_on_load_calls_and_restart() {
         script.find_proxy(&target).unwrap(),
         "1640973599000 1640973600000 false false true true true true true true -420 -420"
     );
-    block_on(script.worker.enter()).state = State::Stuck(Cutoff::after(clock, Duration::ZERO));
+    block_on(script.shared.worker.enter()).state =
+        State::Stuck(Cutoff::after(clock, Duration::ZERO));
     assert_eq!(
         script.find_proxy(&target).unwrap(),
         "1640973600000 1640973600000 false false true true true true true true -420 -420"
@@ -147,7 +148,7 @@ fn a_call_waits_for_its_turn_no_longer_than_its_time() {
     let target = Target::parse("http://a.x/").unwrap();
     let text = "function FindProxyForURL(u, h) { return 'DIRECT'; }";
     let mut script = PacScript::new(text, SCRIPT_TIME).unwrap();
-    let held = block_on(script.worker.enter());
+    let held = block_on(script.shared.worker.enter());
     script.timeout = Duration::from_millis(20);
     assert!(matches!(
         script.find_proxy(&target),
@@ -175,7 +176,7 @@ fn script_limits_can_be_off_or_huge() {
         // A worker that hangs. A script that loops can reach its iteration
         // limit first, and that is an answer.
         let (hung, _questions) = mpsc::channel();
-        block_on(script.worker.enter()).state = State::Running(hung);
+        block_on(script.shared.worker.enter()).state = State::Running(hung);
         for expected in ["NoAnswer", "Quarantined"] {
             let Err(Error::Script(why)) = script.find_proxy(&target) else {
                 panic!("a slow script answered");

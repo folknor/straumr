@@ -27,22 +27,6 @@ place is said in the hygiene accounts.
 
 # Choosing a proxy
 
-## PXY-003 - What a valid script location is differs by place, and known faults come out late
-
-Static inspection and execution now share location admission and portable inline size checks. A resolver can require clean static inspection. Live snapshots still carry raw strings until the script stage. Compile those inputs at refresh into redacted checked values while preserving the order of discovery, named script and manual routing. Keep lease syntax and redirect checks separate.
-
-## PXY-004 - The outcomes of a script and the permission to go on are not separate types
-
-*Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-**Unreachable representations.** Only `pac_url` and `pac_script` construct `Kind::Pac`, with Location and Text. The `Kind::Pac(Source::Detect)` arm in `fetches_scripts` has no producer. Detection enters through `Inner::detected`. Conversely `Inner::named` needs an unreachable arm for a search that found nothing. Use separate named source and search types with distinct outcomes. Exhaustive matches enforce the distinction. Likewise `load_text` supplies a standalone timeout to cached `PacScript::load` but cached calls use `find_on` with the resolver allowance. Split the common worker from standalone waiting policy so no cached timeout looks effective.
-
-*Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-The public `PacSource` includes Unreadable. Internal `pac::Source` duplicates Text and Location and adds Detect. `SystemSettings` combines an auto_detect bool and an optional source. Both stages can legitimately coexist. `Kind::Pac` can internally hold Detect even though `Inner::named` treats Absent as impossible. `Inner::detected` uses a wildcard to turn every future non-route success into permission to continue.
-
-Use an ordered plan with optional discovery, optional configured script and a manual tail. Use distinct named and search outcomes. A named request returns routes, a typed unreachable reason or a hard error. A search returns routes, absence with evidence or a hard error. Keep missing-engine behavior specific to discovery. Only a configured system location gets the configurable unreachable policy. A direct PAC resolver has no successor. Make each transition exhaustive.
-
 ## PXY-008 - An invalid setting loses its reason and its place
 
 *Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*

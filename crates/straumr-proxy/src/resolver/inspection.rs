@@ -194,11 +194,9 @@ impl Resolver {
             }
             Kind::Pac(source) => {
                 match source {
-                    Source::Location(url) => location(url, &mut issues),
-                    Source::Text(text) => inline(text, &mut issues),
-                    #[cfg(target_os = "macos")]
-                    Source::Apple(_) => {}
-                    Source::Detect => {}
+                    Named::Location(None) => issues.push(InvalidPacLocation),
+                    Named::Text(None) => issues.push(InlineScriptTooLong),
+                    Named::Location(Some(_)) | Named::Text(Some(_)) => {}
                 }
                 if scripts.missing {
                     issues.push(MissingPacEngine);

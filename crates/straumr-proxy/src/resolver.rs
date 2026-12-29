@@ -137,11 +137,64 @@ struct Table {
     bypass: Bypass,
 }
 
+/// A configured script is checked when its settings arrive. Report its fault
+/// only when discovery and bypass have actually selected this stage.
+#[derive(Clone, Debug)]
+enum Named {
+    Location(Option<Source>),
+    Text(Option<Source>),
+}
+impl Named {
+    fn location(raw: &str) -> Self {
+        Self::Location(
+            crate::pac::location(raw, ScriptKind::Location.backend())
+                .map(|_| Source::Location(raw.into())),
+        )
+    }
+    fn text(raw: &str) -> Self {
+        Self::Text(
+            (ScriptKind::Text.backend() != Backend::Portable || crate::pac::inline_fits(raw))
+                .then(|| Source::Text(raw.into())),
+        )
+    }
+    fn checked(&self) -> Result<&Source> {
+        match self {
+            Self::Text(Some(s)) | Self::Location(Some(s)) => Ok(s),
+            Self::Text(None) => Err(crate::PacDiscovery::Inline.failure(
+                crate::PacFailureCause::Evaluate(crate::ScriptFailure::TooLong),
+            )),
+            Self::Location(None) => match ScriptKind::Location.backend() {
+                Backend::Missing => Err(Error::MissingEngine),
+                Backend::Portable => Err(crate::PacDiscovery::Named.failure(
+                    crate::PacFailureCause::Fetch(crate::PacFetchFailure::Location),
+                )),
+                Backend::CfNetwork | Backend::WinHttp => Err(crate::PacDiscovery::Named.failure(
+                    crate::PacFailureCause::Native(crate::NativePacFailure::ScriptLocation),
+                )),
+            },
+        }
+    }
+}
+#[derive(Clone)]
+struct Snapshot {
+    settings: SystemSettings,
+    named: Option<std::result::Result<Named, crate::Origin>>,
+}
+impl Snapshot {
+    fn new(settings: SystemSettings) -> Self {
+        let named = settings.pac.as_ref().map(|source| match source {
+            PacSource::Location(url) => Ok(Named::location(url)),
+            PacSource::Text(text) => Ok(Named::text(text)),
+            PacSource::Unreadable => Err(settings.origin),
+        });
+        Self { settings, named }
+    }
+}
 enum Kind {
     Fixed(std::result::Result<Vec<Route>, crate::InvalidInput>),
     Table(Box<Table>),
     /// Given by the application, so a failure is never papered over.
-    Pac(Source),
+    Pac(Named),
     System(Box<System>),
 }
 type SettingsReader = dyn Fn(&Cutoff) -> Result<Option<SystemSettings>> + Send + Sync;
@@ -150,7 +203,7 @@ type SettingsRead = Flight<Reading>;
 use crate::work::{Budget, Retention};
 struct Reading {
     retention: Retention,
-    result: std::result::Result<Option<SystemSettings>, Arc<Error>>,
+    result: std::result::Result<Option<Snapshot>, Arc<Error>>,
     ttl: Option<Duration>,
 }
 
@@ -174,7 +227,7 @@ struct System {
 }
 
 enum Settings {
-    Fixed(Box<SystemSettings>),
+    Fixed(Box<Snapshot>),
     Live {
         reader: Arc<SettingsReader>,
         read: crate::locks::SettingsLock<Arc<SettingsRead>>,
@@ -184,7 +237,7 @@ enum Settings {
 impl System {
     fn given(&self) -> Option<&SystemSettings> {
         match &self.source {
-            Settings::Fixed(s) => Some(s),
+            Settings::Fixed(s) => Some(&s.settings),
             Settings::Live { .. } => None,
         }
     }
@@ -240,10 +293,11 @@ impl Scripts {
         let mut plan = Self::default();
         match kind {
             Kind::Fixed(_) | Kind::Table(_) => {}
-            Kind::Pac(Source::Location(url)) => plan.location(url, false),
-            Kind::Pac(source) => {
-                plan.add(source.kind(), source.kind() == ScriptKind::Detect, false)
+            Kind::Pac(Named::Location(location)) => {
+                let web=location.as_ref().is_some_and(|s| matches!(s,Source::Location(url) if crate::pac::location(url,ScriptKind::Location.backend()).is_some_and(|u|matches!(u.scheme(),"http"|"https"))));
+                plan.add(ScriptKind::Location, web, false);
             }
+            Kind::Pac(Named::Text(_)) => plan.add(ScriptKind::Text, false, false),
             Kind::System(system) => {
                 if let Some(settings) = system.given() {
                     return Self::settings(settings);
@@ -514,10 +568,12 @@ impl Resolver {
                     Error::InvalidEnvironment(selected.expect("invalid slot").1)
                 },
             )?,
-            Kind::Pac(source) => inner
-                .named(source, target, runner, &mut time)
+            Kind::Pac(named) => inner
+                .named(named, target, runner, &mut time)
                 .await?
-                .map_err(|why| source.failure(crate::PacFailureCause::Unreachable(why)))?,
+                .map_err(|(source, why)| {
+                    source.failure(crate::PacFailureCause::Unreachable(why))
+                })?,
             Kind::System(s) if s.bypass.matches(target) => vec![Route::Direct],
             Kind::System(_) => match self.settings_with(runner, &mut time).await? {
                 Some(s) => {
@@ -567,13 +623,14 @@ impl Resolver {
     pub fn settings(&self) -> Result<Option<SystemSettings>> {
         let _caller = self.0.callers.enter()?;
         block_on(self.settings_with(&Runner::Caller, &mut self.allowance()))
+            .map(|s| s.map(|s| s.settings))
     }
 
     async fn settings_with(
         &self,
         runner: &Runner,
         time: &mut Allowance,
-    ) -> Result<Option<SystemSettings>> {
+    ) -> Result<Option<Snapshot>> {
         let Kind::System(system) = &self.0.kind else {
             return Ok(None);
         };
@@ -603,7 +660,9 @@ impl Resolver {
         let failure_ttl = self.0.options.failure_ttl();
         let (seen, told) = (Arc::clone(news), Arc::clone(news));
         let work = move |end: &Cutoff| {
-            let (result, events) = straumr_diagnostics::gather(|| reader(end).map_err(Arc::new));
+            let (result, events) = straumr_diagnostics::gather(|| {
+                reader(end).map(|s| s.map(Snapshot::new)).map_err(Arc::new)
+            });
             let (retention, ttl) = match &result {
                 Ok(_) => (Retention::Keep, straumr_time::limit(refresh)),
                 Err(error) => (
@@ -623,7 +682,12 @@ impl Resolver {
         // They go out in the order of the reads, with what there is to say of the result.
         let keep = move |reading: &Reading, events| {
             let result = reading.result.as_ref();
-            seen.read(events, result.map(Option::as_ref).map_err(|e| &**e))
+            seen.read(
+                events,
+                result
+                    .map(|s| s.as_ref().map(|s| &s.settings))
+                    .map_err(|e| &**e),
+            )
         };
         let read = entry.join_then(runner, time, work, keep, move |read| told.deliver(read));
         match &read
@@ -670,16 +734,17 @@ impl Inner {
     /// The routes of a script that somebody named, or why there is no way to it.
     async fn named(
         &self,
-        source: &Source,
+        named: &Named,
         target: &Target,
         runner: &Runner,
         time: &mut Allowance,
-    ) -> Result<std::result::Result<Vec<Route>, crate::PacUnreachable>> {
+    ) -> Result<std::result::Result<Vec<Route>, (crate::PacDiscovery, crate::PacUnreachable)>> {
+        let source = named.checked()?;
         match self.ask(source, target, runner, time).await? {
             Pac::Routes(routes) => Ok(Ok(routes)),
-            Pac::Unreachable(why) => Ok(Err(why)),
+            Pac::Unreachable(why) => Ok(Err((source.discovery(), why))),
             #[cfg(all(feature = "pac", any(test, not(any(windows, target_os = "macos")))))]
-            Pac::Absent => unreachable!("only a search comes to no script"),
+            Pac::Absent => Err(Error::Internal(crate::Invariant::NamedSearch)),
         }
     }
     /// The routes of the script of this network, or `None` if it has none.
@@ -712,7 +777,7 @@ impl Inner {
     }
     async fn system(
         &self,
-        mut s: SystemSettings,
+        Snapshot { settings: s, named }: Snapshot,
         target: &Target,
         failure: PacFailure,
         runner: &Runner,
@@ -736,15 +801,11 @@ impl Inner {
                 Err(e) => return Err(e),
             }
         }
-        if let Some(named) = s.pac.take() {
-            let source = match named {
-                PacSource::Location(url) => Source::Location(url),
-                PacSource::Text(script) => Source::Text(script),
-                PacSource::Unreadable => return Err(Error::InvalidSystemSettings(s.origin)),
-            };
-            match self.named(&source, target, runner, time).await? {
+        if let Some(named) = named {
+            let named = named.map_err(Error::InvalidSystemSettings)?;
+            match self.named(&named, target, runner, time).await? {
                 Ok(routes) => return Ok(routes),
-                Err(why) if failure == PacFailure::Error => {
+                Err((source, why)) if failure == PacFailure::Error => {
                     return Err(source.failure(crate::PacFailureCause::Unreachable(why)));
                 }
                 Err(_) => {
@@ -1023,13 +1084,12 @@ impl ResolverBuilder {
     /// Use only this script, with the selected clock, login defaults and budgets.
     /// Environment bypass and system fallback do not apply.
     pub fn pac_url(self, url: &str) -> Resolver {
-        self.options
-            .build(Kind::Pac(Source::Location(url.trim().into())))
+        self.options.build(Kind::Pac(Named::location(url.trim())))
     }
 
     /// Use only this inline script with the selected runtime options.
     pub fn pac_script(self, text: &str) -> Resolver {
-        self.options.build(Kind::Pac(Source::Text(text.into())))
+        self.options.build(Kind::Pac(Named::text(text)))
     }
 
     /// Nothing is read from the system until the first lookup.
@@ -1057,7 +1117,7 @@ impl ResolverBuilder {
                 SettingsSource::Fixed(s) => {
                     let list = ProxyBypassList::System(s.origin.into());
                     s.bypass.report_skipped(list);
-                    Settings::Fixed(s)
+                    Settings::Fixed(Box::new(Snapshot::new(*s)))
                 }
                 SettingsSource::Reader(reader) => live(reader),
                 SettingsSource::Desktop => {

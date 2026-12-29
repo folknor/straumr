@@ -344,6 +344,9 @@ pub struct PacScript {
     callers: crate::work::Callers,
     timeout: Duration,
     clock: Arc<dyn straumr_http::Clock>,
+    shared: Shared,
+}
+struct Shared {
     /// Held by a call, so that the next one waits for the script no longer than
     /// it has time, and one of the resolver without a thread.
     worker: Turn<Worker>,
@@ -399,16 +402,11 @@ impl PacScript {
             return Err(Error::Script(crate::ScriptFailure::TooLong));
         }
         let budget = Cutoff::after(Arc::clone(&runtime.clock), timeout);
-        Self::load(text, timeout, &budget, runtime)
-    }
-
-    fn load(text: &str, timeout: Duration, budget: &Cutoff, runtime: Runtime) -> Result<Self> {
-        let clock = Arc::clone(&runtime.clock);
         Ok(Self {
-            timeout,
-            clock,
+            clock: Arc::clone(&runtime.clock),
             callers: Default::default(),
-            worker: Turn::new(Worker::load(text, budget, runtime)?),
+            timeout,
+            shared: Shared::load(text, &budget, runtime)?,
         })
     }
     /// What the script answers, such as `PROXY a:1; DIRECT`. It sees no
@@ -420,13 +418,19 @@ impl PacScript {
             let _caller = self.callers.enter()?;
             let budget = Cutoff::after(Arc::clone(&self.clock), self.timeout);
             // Those calls have as much time each, and more can get in between.
-            let turn = async { Ok(self.worker.enter().await) };
+            let turn = async { Ok(self.shared.worker.enter().await) };
             let late = Error::Script(crate::ScriptFailure::BudgetSpent);
             let mut worker = futures_lite::future::block_on(budget.race(turn, late))?;
             worker.ask(target, &budget)
         })
     }
-
+}
+impl Shared {
+    fn load(text: &str, budget: &Cutoff, runtime: Runtime) -> Result<Self> {
+        Ok(Self {
+            worker: Turn::new(Worker::load(text, budget, runtime)?),
+        })
+    }
     #[cfg(any(test, not(target_os = "macos")))]
     async fn find_on(
         &self,

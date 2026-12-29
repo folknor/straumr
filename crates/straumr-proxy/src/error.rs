@@ -598,6 +598,7 @@ reasons! {
 reasons! {
     /// Internal states that should be impossible.
     Invariant {
+        NamedSearch => "search result for a configured script",
         UnexpectedForward => "forwarding on a tunnel-only route",
         EmptyPlan => "no route or address to try",
         HttpEvent => "unexpected HTTP client event",
