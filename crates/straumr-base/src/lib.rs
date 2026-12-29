@@ -10,10 +10,10 @@ mod line;
 mod lock;
 #[doc(hidden)]
 pub mod panics;
-#[doc(hidden)]
-pub mod wakers;
 mod peer;
 mod shown;
+#[doc(hidden)]
+pub mod wakers;
 #[doc(hidden)]
 pub mod wipe;
 
@@ -46,7 +46,9 @@ pub mod wipe;
 #[cfg(doctest)]
 struct ErrorsCrossThreads;
 
+mod count;
 pub use causes::WithCauses;
+pub use count::{BadCount, Transfer};
 #[doc(hidden)]
 pub use line::Line;
 #[doc(hidden)]

@@ -1065,7 +1065,11 @@ impl<E: Engine> Session<E> {
         time: &dyn Fn() -> Instant,
     ) -> Poll<Offer> {
         self.offered = true;
-        match Pin::new(io).poll_write(cx, self.wire.output()) {
+        let bytes = self.wire.output();
+        match Pin::new(io)
+            .poll_write(cx, bytes)
+            .map(|result| straumr_base::Transfer::Write.count(bytes.len(), result))
+        {
             Poll::Pending => {
                 self.offered = false;
                 Poll::Pending
@@ -1447,7 +1451,13 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
             // TLS can find out in a read that it can send nothing any more. It goes on to give
             // what comes, and the times here are what ends the wait for that.
             let (read, lost) = (room > 0)
-                .then(|| ask_past_loss(cx, |cx| Pin::new(&mut *io).poll_read(cx, &mut buf[..room])))
+                .then(|| {
+                    ask_past_loss(cx, |cx| {
+                        Pin::new(&mut *io)
+                            .poll_read(cx, &mut buf[..room])
+                            .map(|result| straumr_base::Transfer::Read.count(room, result))
+                    })
+                })
                 .unzip();
             let lost = lost.flatten();
             let now = straumr_time::now(clock.as_ref());
@@ -1694,26 +1704,29 @@ async fn farewell<E: Engine>(
             if writing {
                 let mut io = Pin::new(&mut *io);
                 let output = wire.output();
-                let step = if !output.is_empty() {
-                    match plain(io.as_mut().poll_write(cx, output)) {
-                        Poll::Ready(Ok(0)) => return Poll::Ready(()),
-                        Poll::Ready(Ok(n)) => {
-                            // No request counts these bytes: all were answered.
-                            wire.consume(n, straumr_time::now(clock.as_ref()));
-                            Poll::Ready(Ok(()))
+                let step =
+                    if !output.is_empty() {
+                        match plain(io.as_mut().poll_write(cx, output).map(|result| {
+                            straumr_base::Transfer::Write.count(output.len(), result)
+                        })) {
+                            Poll::Ready(Ok(0)) => return Poll::Ready(()),
+                            Poll::Ready(Ok(n)) => {
+                                // No request counts these bytes: all were answered.
+                                wire.consume(n, straumr_time::now(clock.as_ref()));
+                                Poll::Ready(Ok(()))
+                            }
+                            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                            Poll::Pending => Poll::Pending,
                         }
-                        Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-                        Poll::Pending => Poll::Pending,
-                    }
-                } else if !flushed {
-                    let step = plain(io.as_mut().poll_flush(cx));
-                    flushed = step.is_ready() && !interrupted(&step);
-                    step
-                } else {
-                    let step = plain(io.as_mut().poll_close(cx));
-                    writing = step.is_pending() || interrupted(&step);
-                    step
-                };
+                    } else if !flushed {
+                        let step = plain(io.as_mut().poll_flush(cx));
+                        flushed = step.is_ready() && !interrupted(&step);
+                        step
+                    } else {
+                        let step = plain(io.as_mut().poll_close(cx));
+                        writing = step.is_pending() || interrupted(&step);
+                        step
+                    };
                 match step {
                     Poll::Ready(Ok(())) => progress = true,
                     step if interrupted(&step) => progress = true,
@@ -1726,7 +1739,11 @@ async fn farewell<E: Engine>(
                     return Poll::Ready(());
                 }
                 let room = left.min(buf.len());
-                match plain(Pin::new(&mut *io).poll_read(cx, &mut buf[..room])) {
+                match plain(
+                    Pin::new(&mut *io)
+                        .poll_read(cx, &mut buf[..room])
+                        .map(|result| straumr_base::Transfer::Read.count(room, result)),
+                ) {
                     read if interrupted(&read) => progress = true,
                     Poll::Ready(Ok(n)) => {
                         reading = n > 0;

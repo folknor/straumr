@@ -164,6 +164,9 @@ impl<S> TlsStream<S> {
                 return Ok(());
             }
             let n = port.write(&mut self.io, self.wire.pending())?;
+            let n = straumr_base::Transfer::Write
+                .check(self.wire.pending().len(), n)
+                .map_err(|e| Stop::Failed(e.into()))?;
             if n == 0 {
                 return Err(Stop::Failed(ErrorKind::WriteZero.into()));
             }
@@ -215,7 +218,11 @@ impl<S> TlsStream<S> {
     /// more to say, whatever the transport says of its end. If it only has nothing yet, a caller
     /// may wait for more.
     fn look<P: Port<S>>(&mut self, port: &mut P, buf: &mut [u8]) -> Result<usize, Stop<P::Halt>> {
-        let read = port.read(&mut self.io, buf);
+        let read = port.read(&mut self.io, buf).and_then(|n| {
+            straumr_base::Transfer::Read
+                .check(buf.len(), n)
+                .map_err(|e| Stop::Failed(e.into()))
+        });
         if matches!(read, Ok(n) if n > 0) {
             // The next look can find nothing for the same reasons as the first: Tokio holds
             // back a task that has read much in one poll, and forgets that a socket is readable

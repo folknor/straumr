@@ -76,21 +76,9 @@ tls/src/x509/time.rs Time::from_calendar, calendar, encode and Display and http-
 
 ## WAIT-023 - A count beyond the buffer is trusted, clamped or refused, by crate
 
-*Hygiene hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-`Guarded` and `Apart` independently refuse a count beyond the supplied buffer. Both checks are needed across the blocking pipe boundary. In `session.rs`, the pump offers `buf[..room]` to a public `Transport::io` and then uses `buf[..n]`. A faulty implementation returning more than room but within the allocation passes along bytes outside the offered slice. Beyond the allocation the task panics. On write, `Session::written` advances dispatch and upload completion before the engine consumes the count. HTTP/1's `Output::consume` subtracts the cursor from the length and HTTP/2's core clamps the count. The two paths disagree on a broken connector. Farewell also trusts the counts. This concerns custom Rust implementations violating the I/O contract.
-
-Introduce checked read and write operations at the transport boundary, including shutdown. Reject a bad count as a local contract error before using the bytes or advancing any span. Keep dispatch conservative after an attempted write. Share the count check with both upload guards. Test a scripted connector returning one beyond a small offered slice, one beyond the allocation and an oversized write for both protocols.
-
 *Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
 
 `buffer.rs::commit` takes the minimum of the reported count and available space. Both connections document this and the unit test fixes the behavior. Drivers get no signal when the count is inconsistent. Return a local usage error without advancing on an excessive count, or issue a borrowed writable region with a consuming checked commit. Require handling the result and test that the prior buffered input survives a rejected count. Retain the bound in all cases.
-
-*Hygiene hunt, `tls-streams`; paths relative to `crates/straumr-tls/`.*
-
-`blocking::await_signer` checks the reported count against the offered slice and returns an ad hoc `InvalidInput` message. It silently filters out any input report when room is zero. `drive::receive` slices directly with the result, `exchange` and `await_signer_async` truncate a vector, and `WireQueue::advance` adds the write count unchecked. An over-report from a faulty transport can therefore panic, be silently clamped, or leave an invalid cursor. This concerns the caller's I/O implementation. A conforming transport never reports such a count.
-
-Validate counts at the adapter boundary with a common checked operation that names read, write or signer input, the offered length and the count. Define the empty-buffer callback contract explicitly. Pass checked progress to the queue and test all adapters with an over-report. Preserve the primary failure when a best-effort alert cannot be delivered.
 
 *Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
 
@@ -105,14 +93,6 @@ This concerns a misbehaving local I/O implementation. Make the adapter produce a
 *Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
 
 **Separate calls maintain transport accounting.** read_buf and commit, and output and advance_output, communicate by convention. Both counts clamp to available space. advance_output clears the stall clock on a positive argument before determining how many bytes actually moved. `tests/backpressure.rs` pins saturation of huge counts. Use borrowed read/write windows with checked completion and update the clock from the actual delta. Keep a separate successful flush signal. Test overcounts, empty output and zero progress. This is an invariant across calls on one mutable connection. I saw no shared protocol mutex held across a suspension. The lock classes in locks.rs belong to dial and split drivers.
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**Local count and interruption rules have diverged.** `transport::checked_write` distinguishes over-reporting from WriteZero. `Client::deliver_to` labels both WriteZero and converts an unexpected watch stop to zero. `upload::fill` checks the read count again with different error text from `checked_read`. Blocking local `retry` loops indefinitely on Interrupted inside a single poll. Blocking pipe `attempt` checks stop between attempts and Tokio `poll_again` returns control to the poller. An always-interrupted local adapter can keep the deadline from being checked even though every call returns. Reuse the count checks and distinguish watch cancellation in the type. Make retry return to the deadline owner between interrupted attempts. Test zero, over-reporting and repeated interruptions with a hand clock on both drivers.
-
-*Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
-
-`transport::checked_read/checked_write` serve the blocking pipes and the latter also serves Tokio output. `Client::fill` in transfer/upload.rs separately rejects an excessive source count. `Client::deliver_to` folds an excessive sink count and zero into WriteZero, while checked_write distinguishes Other from WriteZero. `Session::consume_output` silently clamps excess. These are observably different accounts of an impossible count. Use checked counts at the adapter boundary, preserving zero as EOF for reads. Make the core accept a validated advance or return an explicit error. Keep blocking retry and asynchronous wake behavior separate.
 
 ## WAIT-024 - A prepared socket relies on options that nobody looks at
 

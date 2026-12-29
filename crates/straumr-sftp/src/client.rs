@@ -823,13 +823,14 @@ impl<T: Transport> Client<T> {
         }
         let hard = self.deadline;
         let limited = hard != Deadline::NEVER;
-        let result = {
-            let mut wait = Wait {
-                client: self,
-                since: None,
-                over: false,
-            };
-            let result = poll_fn(|cx| {
+        let result =
+            {
+                let mut wait = Wait {
+                    client: self,
+                    since: None,
+                    over: false,
+                };
+                let result = poll_fn(|cx| loop {
                 let client = &mut *wait.client;
                 if limited && hard.passed(client.transport.now()) {
                     return Poll::Ready(Err(Over::Late));
@@ -851,6 +852,11 @@ impl<T: Transport> Client<T> {
                     }
                 }
                 if let Poll::Ready(local) = poll(cx) {
+                    // Blocking drivers poll once. Retry here so each interrupt
+                    // passes through the deadline and watch checks again.
+                    if matches!(&local, Err(e) if e.kind() == std::io::ErrorKind::Interrupted) {
+                        continue;
+                    }
                     return Poll::Ready(Ok(LocalResult::Ready(local)));
                 }
                 // Last, so that what is ready at once needs no timer. The process
@@ -862,12 +868,12 @@ impl<T: Transport> Client<T> {
                 {
                     return Poll::Ready(Err(Over::Late));
                 }
-                Poll::Pending
+                return Poll::Pending;
             })
             .await;
-            wait.over = true;
-            result
-        };
+                wait.over = true;
+                result
+            };
         match result {
             Ok(local) => Ok(local),
             Err(Over::Late) if self.is_usable() => {
@@ -1232,6 +1238,7 @@ impl<T: Transport> Client<T> {
         let limit = self
             .limits()
             .read
+            .map(|value| value.0.get())
             .unwrap_or(u64::from(UNSTATED_LIMIT))
             .min(most);
         // At most MAX_PACKET, so it fits.
@@ -1239,13 +1246,18 @@ impl<T: Transport> Client<T> {
     }
 
     pub(crate) fn write_chunk(&self) -> usize {
-        let packet = self.limits().packet.unwrap_or(MAX_PACKET as u64);
+        let packet = self
+            .limits()
+            .packet
+            .map(|value| value.0.get())
+            .unwrap_or(MAX_PACKET as u64);
         let packet = packet
             .saturating_sub(OVERHEAD)
             .min(u64::from(crate::limits::MAX_CHUNK));
         let limit = self
             .limits()
             .write
+            .map(|value| value.0.get())
             .unwrap_or(u64::from(UNSTATED_LIMIT))
             .min(packet);
         usize::try_from(u64::from(self.options.chunk_size.get()).min(limit.max(1)))
@@ -1283,14 +1295,13 @@ impl<T: Transport> Client<T> {
             let count = self
                 .local(operation, |_| false, |cx| sink.poll_write(cx, data))
                 .await?
-                .unwrap_or(0);
-            if count == 0 || count > data.len() {
-                return Err(Error::Local {
+                .expect("a sink write never requests a watch stop");
+            let count = crate::transport::checked_write(count, data.len()).map_err(|source| {
+                Error::Local {
                     operation,
-                    source: std::io::ErrorKind::WriteZero.into(),
+                    source: source.into(),
                 }
-                .into());
-            }
+            })?;
             *offset += count as u64;
             data = &data[count..];
         }

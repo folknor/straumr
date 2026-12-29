@@ -560,7 +560,7 @@ impl<S> TlsStream<S> {
             .await;
             if let Some(result) = read {
                 match result {
-                    Ok(n) => storage.truncate(n),
+                    Ok(n) => storage.truncate(straumr_base::Transfer::SignerInput.check(room, n)?),
                     Err(error) => {
                         let error = self.not_heard(error);
                         return Err(self.never_opened(error));

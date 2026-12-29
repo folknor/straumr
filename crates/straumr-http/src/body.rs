@@ -205,7 +205,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for Guarded<R> {
         nothing_locked();
         let n = std::task::ready!(Pin::new(&mut *self.0).poll_read(cx, buf))?;
         // Checked and the upload pump both account for exactly this many bytes.
-        if n > buf.len() {
+        if straumr_base::Transfer::Read.check(buf.len(), n).is_err() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 ImpossibleCount,
@@ -235,7 +235,7 @@ impl<R: io::Read> io::Read for Apart<R> {
         }
         // panic: goes on in `Blocking`, where the read is waited for.
         let failed = match catch_unwind(AssertUnwindSafe(|| self.reader.read(buf))) {
-            Ok(Ok(n)) if n <= buf.len() => {
+            Ok(Ok(n)) if straumr_base::Transfer::Read.check(buf.len(), n).is_ok() => {
                 self.ended = n == 0;
                 return Ok(n);
             }

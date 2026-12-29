@@ -176,17 +176,17 @@ pub(crate) struct Blocking<T>(pub(crate) T);
 
 impl<T: Read> Source for Blocking<T> {
     fn poll_read(&mut self, _: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
-        Poll::Ready(retry(|| self.0.read(buf)))
+        Poll::Ready(self.0.read(buf))
     }
 }
 
 impl<T: Write> Sink for Blocking<T> {
     fn poll_write(&mut self, _: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        Poll::Ready(retry(|| self.0.write(buf)))
+        Poll::Ready(self.0.write(buf))
     }
 
     fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(retry(|| self.0.flush()))
+        Poll::Ready(self.0.flush())
     }
 }
 
@@ -216,6 +216,7 @@ pub(crate) fn checked_read(count: usize, room: usize) -> io::Result<usize> {
     Ok(count)
 }
 
+#[cfg(feature = "tokio")]
 pub(crate) fn retry<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     loop {
         match call() {

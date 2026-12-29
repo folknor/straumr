@@ -280,14 +280,11 @@ impl<T: Transport> Client<T> {
             let Some(count) = read.await? else {
                 return Ok(None);
             };
-            if count > room {
-                let text = "the source claims to have read more than it was asked for";
-                return Err(Error::Local {
+            let count =
+                crate::transport::checked_read(count, room).map_err(|source| Error::Local {
                     operation,
-                    source: std::io::Error::other(text).into(),
-                }
-                .into());
-            }
+                    source: source.into(),
+                })?;
             if count == 0 {
                 break;
             }
