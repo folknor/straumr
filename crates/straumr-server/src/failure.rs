@@ -1116,7 +1116,9 @@ ours! {
         #[cfg(feature = "extract")]
         crate::web::extract::PathError,
         #[cfg(feature = "tls")]
-        crate::tls::Wrong;
+        crate::tls::GenerationError,
+        #[cfg(feature="tls")]
+        straumr_tls::tls::NotSigningKey;
     whole:
         ConnectionError,
         ListenerError,

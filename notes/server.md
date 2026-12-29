@@ -174,12 +174,6 @@ Have the shared upload pump accept a read outcome with its wait origin and retur
 
 # TLS of the listener
 
-## SRV-031 - An identity refuses with errors of a whole configuration
-
-*Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-`tls.rs::Identity::checked` converts AnyPrivateKey to SigningKey itself and supplies a private Wrong string for a non-signing key. Put the fallible conversion beside SigningKey in straumr-tls. Identity construction returns the whole ConfigError universe, so a wildcard maps anything unfamiliar to Certificate(0). IdentityKeyUsage currently reaches that wildcard and does concern the leaf. Future errors need not. Return a closed identity construction error carrying the field, including absent chain and leaf usage, and project it into ConfigError there. The current source chain does preserve the TLS error. The clock-unavailable and expiry-overflow cases in self_signed_with_sources are plain Other strings and merit distinct generation errors.
-
 # Routes and requests
 
 ## SRV-035 - That a route lacks a capture is found at the first request

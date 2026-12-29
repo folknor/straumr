@@ -13,7 +13,7 @@ use crate::x509::{Certificate, Fault, KeyUsageBit, OcspResponse};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use straumr_crypto::ec::EcdsaPrivateKey;
-use straumr_crypto::keys::AnyPublicKey;
+use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey};
 use straumr_crypto::rsa::RsaPrivateKey;
 
 /// A signing key for the local endpoint (server certificate signing, or
@@ -62,6 +62,45 @@ pub enum SigningKey {
     },
 }
 
+/// A private key intended for key agreement cannot sign a handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotSigningKey;
+impl core::fmt::Display for NotSigningKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("a key of this kind cannot sign")
+    }
+}
+impl core::error::Error for NotSigningKey {}
+impl TryFrom<AnyPrivateKey> for SigningKey {
+    type Error = NotSigningKey;
+    fn try_from(key: AnyPrivateKey) -> Result<Self, Self::Error> {
+        Ok(match key {
+            AnyPrivateKey::Ecdsa(key) => Self::Ecdsa(key),
+            AnyPrivateKey::Rsa(key) => Self::Rsa(key),
+            AnyPrivateKey::MlDsa(key) => Self::MlDsa(key),
+            AnyPrivateKey::X25519(_) => return Err(NotSigningKey),
+        })
+    }
+}
+/// The input rejected when constructing a local signing identity.
+#[derive(Debug)]
+pub enum IdentityProblem {
+    MissingChain,
+    Chain(ConfigError),
+    Certificate { index: usize, cause: ConfigError },
+    LeafUsage,
+    Mismatch,
+}
+impl From<IdentityProblem> for ConfigError {
+    fn from(problem: IdentityProblem) -> Self {
+        match problem {
+            IdentityProblem::MissingChain => Self::IdentityChainEmpty,
+            IdentityProblem::Chain(e) | IdentityProblem::Certificate { cause: e, .. } => e,
+            IdentityProblem::LeafUsage => Self::IdentityKeyUsage,
+            IdentityProblem::Mismatch => Self::IdentityKeyMismatch,
+        }
+    }
+}
 impl SigningKey {
     /// The public half of this key as an algorithm-agnostic [`AnyPublicKey`], or
     /// `None` for [`SigningKey::External`], which holds no key material in-process.
@@ -172,6 +211,10 @@ impl Identity {
     /// in a message 128 KiB unless [more is
     /// configured](super::ClientConfigBuilder::max_certificate_message).
     pub fn new(chain: Vec<Vec<u8>>, key: SigningKey) -> Result<Self, ConfigError> {
+        Self::from_signing_key(chain, key).map_err(ConfigError::from)
+    }
+    /// Construct an identity retaining the field that failed validation.
+    pub fn from_signing_key(chain: Vec<Vec<u8>>, key: SigningKey) -> Result<Self, IdentityProblem> {
         let public = key.public_key();
         Self::checked(chain, key, None, public.as_ref())
     }
@@ -201,7 +244,7 @@ impl Identity {
         let key = SigningKey::External {
             schemes: signer.schemes(),
         };
-        Self::checked(chain, key, Some(signer), declared.as_ref())
+        Self::checked(chain, key, Some(signer), declared.as_ref()).map_err(ConfigError::from)
     }
 
     fn checked(
@@ -209,35 +252,43 @@ impl Identity {
         key: SigningKey,
         signer: Option<Arc<dyn HandshakeSigner>>,
         public: Option<&AnyPublicKey>,
-    ) -> Result<Self, ConfigError> {
+    ) -> Result<Self, IdentityProblem> {
+        let unreadable = |index| {
+            move |cause| IdentityProblem::Certificate {
+                index,
+                cause: ConfigError::IdentityCertificate { index, cause },
+            }
+        };
         let maximum = super::limits::MAX_OWN_CERTIFICATES;
         if chain.len() > maximum {
-            return Err(ConfigError::IdentityEntries {
+            return Err(IdentityProblem::Chain(ConfigError::IdentityEntries {
                 count: chain.len(),
                 maximum,
-            });
+            }));
         }
         // Reject empty entries before allocating or checking issuer links.
         if let Some(index) = chain.iter().position(Vec::is_empty) {
-            return Err(ConfigError::IdentityCertificate {
-                index,
-                cause: straumr_crypto::der::Error::Truncated.into(),
-            });
+            return Err(unreadable(index)(
+                straumr_crypto::der::Error::Truncated.into(),
+            ));
         }
         // Each has three bytes of length, and two for its extensions in TLS 1.3.
         let size = chain.iter().map(|der| der.len().saturating_add(5));
         let size = size.fold(0, usize::saturating_add);
         let maximum = super::limits::MAX_OWN_CHAIN;
         if size > maximum {
-            return Err(ConfigError::IdentityChainTooLarge { size, maximum });
+            return Err(IdentityProblem::Chain(ConfigError::IdentityChainTooLarge {
+                size,
+                maximum,
+            }));
         }
-        let chain = CertChain::new(chain).ok_or(ConfigError::IdentityChainEmpty)?;
-        let unreadable = |index| move |cause| ConfigError::IdentityCertificate { index, cause };
+        let chain = CertChain::new(chain).ok_or(IdentityProblem::MissingChain)?;
+
         let mut tls12_exclusion = None;
         // The one strict reading. What it refuses above the leaf is no fault by itself, so
         // each certificate is also asked for just what is judged of it here.
         let mut read = read_chain(chain.as_slice());
-        let shown = ShownChain::of(&read)?;
+        let shown = ShownChain::of(&read).map_err(IdentityProblem::Chain)?;
         for (index, (der, strict)) in chain.as_slice().iter().zip(&read).enumerate() {
             let certificate = Certificate::from_der(der.clone()).map_err(unreadable(index))?;
             // The two readers differ over the size of RSA keys, which is no matter here.
@@ -252,10 +303,9 @@ impl Identity {
                 Some(key @ AnyPublicKey::MlDsa(_)) => {
                     let usage = certificate.key_usage().map_err(unreadable(index))?;
                     if usage.forbidden_for(key).is_some() {
-                        return Err(ConfigError::IdentityCertificate {
-                            index,
-                            cause: crate::x509::Error::Malformed(Fault::MlDsaKeyUsage),
-                        });
+                        return Err(unreadable(index)(crate::x509::Error::Malformed(
+                            Fault::MlDsaKeyUsage,
+                        )));
                     }
                 }
                 // Nothing is forbidden to these by their kind, and what the peer makes of an
@@ -277,16 +327,19 @@ impl Identity {
             }
             let broken = certificate.signed_with_broken_hash();
             if broken.map_err(unreadable(index))? && !shown.is_self_signed(index) {
-                return Err(ConfigError::IdentityWeakSignature { index });
+                return Err(IdentityProblem::Certificate {
+                    index,
+                    cause: ConfigError::IdentityWeakSignature { index },
+                });
             }
         }
         // There is a leaf. The others have been judged before it, whatever is wrong with it.
         let ParsedCert { key: leaf, fields } = read.swap_remove(0).map_err(unreadable(0))?;
         if !fields.usage.permits(KeyUsageBit::DigitalSignature) {
-            return Err(ConfigError::IdentityKeyUsage);
+            return Err(IdentityProblem::LeafUsage);
         }
         if public.is_some_and(|public| !certifies(&leaf, public)) {
-            return Err(ConfigError::IdentityKeyMismatch);
+            return Err(IdentityProblem::Mismatch);
         }
         // Retain only usable codes, once each, in the device's preference order.
         // Rebuild the vector so a long caller list does not set its capacity.

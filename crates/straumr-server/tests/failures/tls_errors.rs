@@ -122,7 +122,7 @@ fn an_identity_says_which_part_is_wrong() {
     let ((leaf, key), (another, _)) = (pair(), pair());
     assert!(Identity::from_der(vec![leaf.clone()], &key).is_ok());
     for (chain, field) in [
-        (Vec::new(), IdentityField::Certificate(0)),
+        (Vec::new(), IdentityField::MissingChain),
         (
             vec![leaf.clone(), leaf.clone(), Vec::new()],
             IdentityField::Certificate(2),

@@ -78,8 +78,9 @@ pub struct IdentityError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum IdentityField {
-    /// The certificate at this place in the chain. The leaf is at zero, also
-    /// where there is none.
+    MissingChain,
+    LeafUsage,
+    /// The certificate at this place in the chain. The leaf is at zero.
     Certificate(usize),
     /// The chain as a whole exceeds the message limit.
     CertificateChain,
@@ -109,11 +110,13 @@ impl std::fmt::Debug for IdentityError {
 impl std::fmt::Display for IdentityError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.field {
+            IdentityField::MissingChain => f.write_str("the identity has no certificate"),
+            IdentityField::LeafUsage => f.write_str("the leaf does not permit signing"),
             IdentityField::Certificate(index) => {
                 write!(f, "the certificate at index {index} cannot be used")
             }
             IdentityField::CertificateChain => {
-                f.write_str("the certificate chain is too large for a TLS message")
+                f.write_str("the certificate chain exceeds a TLS limit")
             }
             IdentityField::PrivateKey => f.write_str("the private key cannot be used"),
             IdentityField::LeafAndKey => {
@@ -132,15 +135,21 @@ where
     }
 }
 
-/// What is wrong with an [`Identity`] that no parser has judged.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Wrong(&'static str);
-impl std::fmt::Display for Wrong {
+/// The validity interval for a generated identity cannot be computed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GenerationError {
+    ClockUnavailable,
+    ExpiryOverflow,
+}
+impl std::fmt::Display for GenerationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+        f.write_str(match self {
+            Self::ClockUnavailable => "certificate clock unavailable",
+            Self::ExpiryOverflow => "certificate expiry is out of range",
+        })
     }
 }
-impl Error for Wrong where Self: Send + Sync + 'static {}
+impl Error for GenerationError {}
 
 fn identity_input(
     field: IdentityField,
@@ -200,28 +209,18 @@ impl Identity {
     }
 
     fn checked(chain: Vec<Vec<u8>>, key: AnyPrivateKey) -> io::Result<Self> {
-        let key = match key {
-            AnyPrivateKey::Ecdsa(key) => SigningKey::Ecdsa(key),
-            AnyPrivateKey::Rsa(key) => SigningKey::Rsa(key),
-            AnyPrivateKey::MlDsa(key) => SigningKey::MlDsa(key),
-            AnyPrivateKey::X25519(_) => {
-                let error = Wrong("a key of this kind cannot sign");
-                return Err(identity_input(IdentityField::PrivateKey, error));
-            }
-        };
-        let identity = tls::Identity::new(chain, key).map_err(|error| {
-            let field = match error {
-                tls::ConfigError::IdentityKeyMismatch => IdentityField::LeafAndKey,
-                tls::ConfigError::IdentityChainEmpty => IdentityField::Certificate(0),
-                tls::ConfigError::IdentityChainTooLarge { .. } => IdentityField::CertificateChain,
-                tls::ConfigError::IdentityCertificate { index, .. }
-                | tls::ConfigError::IdentityWeakSignature { index } => {
-                    IdentityField::Certificate(index)
-                }
-                // The leaf may not sign.
-                _ => IdentityField::Certificate(0),
+        let key = SigningKey::try_from(key)
+            .map_err(|error| identity_input(IdentityField::PrivateKey, error))?;
+        let identity = tls::Identity::from_signing_key(chain, key).map_err(|error| {
+            use tls::IdentityProblem;
+            let field = match &error {
+                IdentityProblem::MissingChain => IdentityField::MissingChain,
+                IdentityProblem::LeafUsage => IdentityField::LeafUsage,
+                IdentityProblem::Mismatch => IdentityField::LeafAndKey,
+                IdentityProblem::Certificate { index, .. } => IdentityField::Certificate(*index),
+                IdentityProblem::Chain(_) => IdentityField::CertificateChain,
             };
-            identity_input(field, error)
+            identity_input(field, tls::ConfigError::from(error))
         })?;
         Ok(Self(identity))
     }
@@ -242,11 +241,11 @@ impl Identity {
         rng: &mut (impl RngCore + CryptoRng),
     ) -> io::Result<Self> {
         let now = straumr_time::unix(clock)
-            .ok_or_else(|| io::Error::other("certificate clock unavailable"))?
+            .ok_or_else(|| io::Error::other(GenerationError::ClockUnavailable))?
             .as_secs();
         let expires = now
             .checked_add(LIFETIME)
-            .ok_or_else(|| io::Error::other("certificate expiry is out of range"))?;
+            .ok_or_else(|| io::Error::other(GenerationError::ExpiryOverflow))?;
         let validity = Validity::new(
             Time::from_unix(now.saturating_sub(BACKDATE)),
             Time::from_unix(expires),
@@ -775,8 +774,22 @@ mod tests {
         let der = leaf.to_der();
         let key = key.to_pkcs8_der();
         Identity::from_der(vec![der.to_vec()], &key).unwrap();
-        let chain = vec![der.to_vec(); (1 << 24) / der.len() + 1];
-        let size = chain.len() * (der.len() + 5);
+        let none = Identity::from_der(vec![], &key).err().unwrap();
+        assert_eq!(
+            IdentityError::of(&none).unwrap().field(),
+            IdentityField::MissingChain
+        );
+        let many = Identity::from_der(vec![der.to_vec(); 257], &key)
+            .err()
+            .unwrap();
+        let error = IdentityError::of(&many).unwrap();
+        assert_eq!(error.field(), IdentityField::CertificateChain);
+        assert!(matches!(
+            error.source().unwrap().downcast_ref(),
+            Some(tls::ConfigError::IdentityEntries { count: 257, .. })
+        ));
+        let chain = vec![vec![0u8; 1 << 24]];
+        let size = chain[0].len() + 5;
         let error = Identity::from_der(chain, &key).err().unwrap();
         let error = IdentityError::of(&error).unwrap();
         assert_eq!(error.field(), IdentityField::CertificateChain);
