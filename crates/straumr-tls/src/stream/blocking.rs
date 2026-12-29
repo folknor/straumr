@@ -230,18 +230,22 @@ impl<S: Read + Write> TlsStream<S> {
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                 Err(error) => return Err(self.not_heard(error)),
             };
-            if let Some(n) = filled {
-                let result = Accepted::new(&storage[..n]).feed(&mut self.conn);
-                self.told(port, result)?;
-            }
-            match awaited {
-                Awaited::Failed(error) => return Ok(Err(error)),
-                Awaited::Ready => return Ok(Ok(())),
-                Awaited::Waiting if matches!(schedule.remaining(clock), SignerWait::Pause(d) if d.is_zero()) =>
-                {
-                    return Ok(Ok(()));
+            let signed = match awaited {
+                Awaited::Failed(e) => Some(Err(e)),
+                Awaited::Ready => Some(Ok(())),
+                Awaited::Waiting => None,
+            };
+            for news in Shaking::news(filled, signed) {
+                match news {
+                    drive::News::Peer(n) => {
+                        let result = Accepted::new(&storage[..n]).feed(&mut self.conn);
+                        self.told(port, result)?;
+                    }
+                    drive::News::Signer(result) => return Ok(result),
                 }
-                Awaited::Waiting => {}
+            }
+            if matches!(schedule.remaining(clock), SignerWait::Pause(d) if d.is_zero()) {
+                return Ok(Ok(()));
             }
         }
     }

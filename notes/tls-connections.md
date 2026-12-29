@@ -232,16 +232,6 @@ Hybrid component order is separately expressed by `Reserved::share`, `ClientExch
 
 # Streams
 
-## HND-074 - The two drivers each order the news of the signer and of the peer
-
-*Design hunt, `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
-
-`blocking::shake_hands` and `asynchronous::shake_hands_async` independently allocate backoff, interpret every `Next`, and convert a failed signer wait via `signer_lost` and `unsigned`. `blocking::await_signer` and `asynchronous::await_signer_async` each decide to take available peer input before acting on a simultaneous signer result. They agree, including when the peer ends the handshake. The async path has to save the result across an awaited verifier job. The tests `a_blocking_wait_hears_an_alert_beside_the_signer`, `an_alert_beside_a_signature_ends_the_handshake` and `input_beside_a_signature_loses_neither` sample this agreement.
-
-Put the ordering in `Shaking`. A completed wait supplies both events. Pending input processing owns the saved signer result until the input succeeds or ends the handshake. Only then may it resume or fail the signer. Keep the difference in scheduling. The default blocking constructor waits solely for the signer, the server callback can also hear the socket, and the async adapter polls both. The async single attempt on Interrupted beside a ready signer has its own test and should survive.
-
-Also narrow the saved `Shaking.step`. `shake` extracts WantSigner early, but `exchange` still accepts any `Step` and classifies everything except Complete and WantRead as Again after a successful send. A new step would silently join that group. Exhaustively translate Step into signer wait or a pending exchange with an explicit continuation after drain. Preserve the saved exchange across a stopped write, as exercised by `a_handshake_finishes_what_the_transport_has_stopped`.
-
 ## HND-080 - The state of a stream is changed far from where it lives
 
 *Design hunt, `tls-streams`; paths relative to `crates/straumr-tls/src/`.*

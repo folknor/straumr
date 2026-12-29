@@ -563,7 +563,11 @@ impl<S> TlsStream<S> {
                 }
             })
             .await;
-            if let Some(result) = read {
+            for news in Shaking::news(read, signed.take()) {
+                let result = match news {
+                    drive::News::Peer(result) => result,
+                    drive::News::Signer(result) => return Ok((self, result)),
+                };
                 match result {
                     Ok(n) => storage.truncate(straumr_base::Transfer::SignerInput.check(room, n)?),
                     Err(error) => {
@@ -574,9 +578,6 @@ impl<S> TlsStream<S> {
                 self = self
                     .take_in_async::<W>(Accepted::new(core::mem::take(storage)), storage)
                     .await?;
-            }
-            if let Some(signed) = signed.take() {
-                return Ok((self, signed));
             }
         }
     }

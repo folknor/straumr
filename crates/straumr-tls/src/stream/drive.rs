@@ -117,6 +117,23 @@ pub(super) struct Shaking {
     pub(super) storage: Vec<u8>,
 }
 
+pub(super) enum News<T> {
+    Peer(T),
+    Signer(io::Result<()>),
+}
+impl Shaking {
+    /// A simultaneous signer result stays in the iterator across the verifier job.
+    /// If peer input ends the handshake, dropping the iterator discards that result.
+    pub(super) fn news<T>(
+        peer: Option<T>,
+        signed: Option<io::Result<()>>,
+    ) -> impl Iterator<Item = News<T>> {
+        peer.map(News::Peer)
+            .into_iter()
+            .chain(signed.map(News::Signer))
+    }
+}
+
 enum AfterSend {
     Done,
     Read,
