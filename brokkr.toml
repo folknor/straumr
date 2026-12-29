@@ -1459,6 +1459,15 @@ test_code = "skip"
 message = "use straumr_base::base64"
 
 [[textlint]]
+name = "core-foundation-owner"
+pattern = '\bfn\s+(?:CFArrayGetCount|CFArrayGetTypeID|CFArrayGetValueAtIndex|CFDataCreate|CFDictionaryGetCount|CFDictionaryGetValue|CFEqual|CFErrorGetCode|CFErrorGetDomain|CFGetTypeID|CFNumberGetTypeID|CFPropertyListCreateWithData|CFRelease|CFStringCreateWithBytes)\s*\('
+require_live_paths = true
+paths = ["crates/*/src/**/*.rs"]
+exclude = ["crates/straumr-base/src/cf.rs"]
+region = "code"
+message = "use straumr_base::cf"
+
+[[textlint]]
 name = "calendar-owner"
 pattern = '\b(?:146_?09[67]|719_?468)\b'
 require_live_paths = true

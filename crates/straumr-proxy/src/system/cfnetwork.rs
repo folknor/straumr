@@ -15,8 +15,7 @@ use crate::{
 use std::{ffi::c_void, ptr};
 use straumr_crypto::Zeroizing;
 
-type Ref = *const c_void;
-const UTF8: u32 = 0x0800_0100;
+use straumr_base::cf::*;
 const SINT32: isize = 3;
 const SINT64: isize = 4;
 /// The run loop has nothing left to wait for.
@@ -42,15 +41,6 @@ type Execute = unsafe extern "C" fn(Ref, Ref, Callback, *mut ClientContext) -> R
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     static kCFRunLoopDefaultMode: Ref;
-    fn CFRelease(value: Ref);
-    fn CFEqual(a: Ref, b: Ref) -> u8;
-    fn CFStringCreateWithBytes(
-        allocator: Ref,
-        bytes: *const u8,
-        len: isize,
-        encoding: u32,
-        external: u8,
-    ) -> Ref;
     fn CFStringGetBytes(
         string: Ref,
         range: Range,
@@ -61,13 +51,9 @@ unsafe extern "C" {
         size: isize,
         used: *mut isize,
     ) -> isize;
-    fn CFGetTypeID(value: Ref) -> usize;
     fn CFStringGetLength(string: Ref) -> isize;
     fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
     fn CFStringGetTypeID() -> usize;
-    fn CFNumberGetTypeID() -> usize;
-    fn CFErrorGetDomain(error: Ref) -> Ref;
-    fn CFErrorGetCode(error: Ref) -> isize;
     fn CFDictionaryCreate(
         allocator: Ref,
         keys: *const Ref,
@@ -79,11 +65,6 @@ unsafe extern "C" {
     fn CFURLGetTypeID() -> usize;
     fn CFURLGetString(url: Ref) -> Ref;
     fn CFURLCreateWithString(allocator: Ref, string: Ref, base: Ref) -> Ref;
-    fn CFArrayGetTypeID() -> usize;
-    fn CFArrayGetCount(array: Ref) -> isize;
-    fn CFArrayGetValueAtIndex(array: Ref, index: isize) -> Ref;
-    fn CFDictionaryGetValue(dictionary: Ref, key: Ref) -> Ref;
-    fn CFDictionaryGetCount(dictionary: Ref) -> isize;
     fn CFDictionaryGetKeysAndValues(dictionary: Ref, keys: *mut Ref, values: *mut Ref);
     fn CFNumberGetValue(number: Ref, kind: isize, out: *mut c_void) -> u8;
     fn CFRunLoopGetCurrent() -> Ref;
@@ -122,17 +103,14 @@ unsafe extern "C" {
 }
 
 /// One owned reference.
-struct Owned(Ref);
+struct Owned(Retained<()>);
 impl Owned {
     fn new(value: Ref) -> Option<Self> {
-        // Built only when owned: dropping a null one would release it.
-        (!value.is_null()).then(|| Self(value))
+        // SAFETY: the adapter passes only Create and Copy results.
+        unsafe { Retained::adopt(value).map(Self) }
     }
-}
-impl Drop for Owned {
-    fn drop(&mut self) {
-        // SAFETY: this value owns one reference to a live object.
-        unsafe { CFRelease(self.0) }
+    fn get(&self) -> Ref {
+        self.0.get()
     }
 }
 fn string(text: &str) -> Option<Owned> {
@@ -143,7 +121,7 @@ fn string(text: &str) -> Option<Owned> {
 fn url(text: &str) -> Option<Owned> {
     let string = string(text)?;
     // SAFETY: the string is live and a null base is allowed.
-    Owned::new(unsafe { CFURLCreateWithString(ptr::null(), string.0, ptr::null()) })
+    Owned::new(unsafe { CFURLCreateWithString(ptr::null(), string.get(), ptr::null()) })
 }
 /// The text of a string or a URL. None for anything else. It can be a setting with a
 /// login, so what is read is wiped, also where it cannot be used.
@@ -243,14 +221,14 @@ struct Scheduled(Owned);
 impl Scheduled {
     fn new(source: Owned) -> Self {
         // SAFETY: the source is live and the run loop is that of this thread.
-        unsafe { CFRunLoopAddSource(CFRunLoopGetCurrent(), source.0, kCFRunLoopDefaultMode) };
+        unsafe { CFRunLoopAddSource(CFRunLoopGetCurrent(), source.get(), kCFRunLoopDefaultMode) };
         Self(source)
     }
 }
 impl Drop for Scheduled {
     fn drop(&mut self) {
         // SAFETY: the source is live. The callback cannot run after this.
-        unsafe { CFRunLoopSourceInvalidate(self.0.0) }
+        unsafe { CFRunLoopSourceInvalidate(self.0.get()) }
     }
 }
 
@@ -300,8 +278,14 @@ unsafe fn run(
     };
     // SAFETY: the script is what this function takes, as the caller says. It and
     // the target are live, and the context is copied by the call.
-    let source =
-        Owned::new(unsafe { execute(script.0, target.0, answered, ptr::from_mut(&mut context)) });
+    let source = Owned::new(unsafe {
+        execute(
+            script.get(),
+            target.get(),
+            answered,
+            ptr::from_mut(&mut context),
+        )
+    });
     let Some(source) = source else {
         return Outcome::Silent;
     };
@@ -364,13 +348,13 @@ unsafe fn value(value: Ref) -> Value {
 unsafe fn decode(dictionary: &Owned) -> Result<Settings> {
     let unreadable = || Error::MacOsSettings(NativeSettingsFailure::Unreadable);
     // SAFETY: the dictionary is live.
-    let count = unsafe { CFDictionaryGetCount(dictionary.0) };
+    let count = unsafe { CFDictionaryGetCount(dictionary.get()) };
     let count = usize::try_from(count).map_err(|_| unreadable())?;
     let (mut keys, mut values) = (vec![ptr::null(); count], vec![ptr::null(); count]);
     // SAFETY: both have room for every entry. What is put there lives as long as
     // the dictionary, which nobody else has and which outlives this function.
     unsafe {
-        CFDictionaryGetKeysAndValues(dictionary.0, keys.as_mut_ptr(), values.as_mut_ptr());
+        CFDictionaryGetKeysAndValues(dictionary.get(), keys.as_mut_ptr(), values.as_mut_ptr());
         keys.into_iter()
             .zip(values)
             .map(|(key, entry)| Ok((text(key).ok_or_else(unreadable)?.to_string(), value(entry))))
@@ -388,14 +372,14 @@ pub(super) fn settings() -> Result<Settings> {
     // no error.
     // SAFETY: the name is live, and neither a callback nor its context is needed.
     let store = Owned::new(unsafe {
-        SCDynamicStoreCreate(ptr::null(), name.0, ptr::null(), ptr::null_mut())
+        SCDynamicStoreCreate(ptr::null(), name.get(), ptr::null(), ptr::null_mut())
     });
     // SAFETY: this reads a number that is kept for this thread.
     let status = || unsafe { SCError() };
     let store =
         store.ok_or_else(|| Error::MacOsSettings(NativeSettingsFailure::Store(status().into())))?;
     // SAFETY: the store is live.
-    let proxies = unsafe { SCDynamicStoreCopyProxies(store.0) };
+    let proxies = unsafe { SCDynamicStoreCopyProxies(store.get()) };
     // Before any other call, which could leave a status of its own.
     let status = status();
     let settings = match Owned::new(proxies) {
@@ -416,7 +400,10 @@ fn prepare(target: &Owned) {
         let none = ptr::null();
         let empty = CFDictionaryCreate(none, ptr::null(), ptr::null(), 0, none, none);
         if let Some(empty) = Owned::new(empty) {
-            drop(Owned::new(CFNetworkCopyProxiesForURL(target.0, empty.0)));
+            drop(Owned::new(CFNetworkCopyProxiesForURL(
+                target.get(),
+                empty.get(),
+            )));
         }
     }
 }
@@ -743,14 +730,6 @@ mod tests {
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         fn CFCopyDescription(value: Ref) -> Ref;
-        fn CFDataCreate(allocator: Ref, bytes: *const u8, len: isize) -> Ref;
-        fn CFPropertyListCreateWithData(
-            allocator: Ref,
-            data: Ref,
-            options: usize,
-            format: *mut isize,
-            error: *mut Ref,
-        ) -> Ref;
     }
 
     /// A dictionary with these entries, or why there is none.
@@ -767,7 +746,7 @@ mod tests {
         // SAFETY: the data is live, the format may be null, and the error is
         // written to a local.
         let list = Owned::new(unsafe {
-            CFPropertyListCreateWithData(ptr::null(), data.0, 0, ptr::null_mut(), &mut error)
+            CFPropertyListCreateWithData(ptr::null(), data.get(), 0, ptr::null_mut(), &mut error)
         });
         // An error is ours to release.
         let error = Owned::new(error);
@@ -802,12 +781,12 @@ mod tests {
             return ("unclear", "no URL for the target".into());
         };
         // SAFETY: the URL is live, and so is the dictionary.
-        let list = Owned::new(unsafe { CFNetworkCopyProxiesForURL(target.0, settings.0) });
+        let list = Owned::new(unsafe { CFNetworkCopyProxiesForURL(target.get(), settings.get()) });
         let Some(list) = list else {
             return ("unclear", "no list of proxies".into());
         };
         // SAFETY: the list is a live array of proxy dictionaries.
-        let routes = unsafe { routes(list.0) };
+        let routes = unsafe { routes(list.get()) };
         let way = match routes.as_deref() {
             Ok([Route::Direct]) => "direct",
             // What follows is for when the proxy cannot be reached.
@@ -819,9 +798,9 @@ mod tests {
     /// What Core Foundation prints for a value, on one line.
     fn description(value: &Owned) -> String {
         // SAFETY: the value is live, and the description is owned.
-        let said = Owned::new(unsafe { CFCopyDescription(value.0) });
+        let said = Owned::new(unsafe { CFCopyDescription(value.get()) });
         // SAFETY: the description is live.
-        let said = said.and_then(|said| unsafe { text(said.0) });
+        let said = said.and_then(|said| unsafe { text(said.get()) });
         said.map_or_else(
             || "<no description>".into(),
             |said| said.split_whitespace().collect::<Vec<_>>().join(" "),

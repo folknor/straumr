@@ -6,6 +6,9 @@ pub mod base64;
 #[doc(hidden)]
 pub mod calendar;
 mod causes;
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub mod cf;
 mod line;
 mod lock;
 #[doc(hidden)]

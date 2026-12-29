@@ -182,12 +182,6 @@ macOS `Owned` represents strings, data, policies, dates, certificates, arrays an
 
 `windows::check` silently skips a malformed non-leaf and consequently never attaches its response. macOS skips an unreadable intermediate but passes responses for all sent positions. The statement in `docs/tls-trust.md` that both receive all responses is too broad for Windows. A null macOS certificate also carries no independent cause. Give the shared judgement a bounded detail for omitted positions and whether a response was handed over. Test the adapter decisions with a fake importer and update the guide. Keep the ability to use another issuer. Built-in searches already have `TlsCertificateRejected` with a search number, which these imports lack.
 
-## CERT-087 - Two crates declare the same parts of Core Foundation
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-`system/macos/binding.rs` and `straumr-proxy/src/system/cfnetwork.rs` both declare Core Foundation handles, release, string creation, type and collection access and UTF-8 value `0x0800_0100`. Put the common declarations and ownership rules in one macOS-only lower layer. Enforce with a dependency rule and a ban on duplicate extern declarations. Keep framework-specific policy in each adapter.
-
 ## CERT-093 - The exceptions of macOS are read as counts and optional flags
 
 *Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*

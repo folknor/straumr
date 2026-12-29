@@ -8,14 +8,10 @@ use crate::system::{
 use crate::tls::{CertificateError, CertificateReason, VerifierError};
 use alloc::string::ToString;
 use alloc::vec::Vec;
-use core::{
-    ffi::c_void,
-    ptr::{self, NonNull},
-};
-
-type Ref = *const c_void;
+use core::ptr;
+use straumr_base::cf::*;
 const NULL: Ref = ptr::null();
-const UTF8_ENCODING: u32 = 0x0800_0100;
+
 // CFAbsoluteTime counts from 2001-01-01 UTC.
 const CF_EPOCH_UNIX_SECONDS: f64 = 978_307_200.0;
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -27,37 +23,13 @@ unsafe extern "C" {
         count: isize,
         callbacks: *const ArrayCallbacks,
     ) -> Ref;
-    fn CFDataCreate(allocator: Ref, bytes: *const u8, count: isize) -> Ref;
-    fn CFStringCreateWithBytes(
-        allocator: Ref,
-        bytes: *const u8,
-        count: isize,
-        encoding: u32,
-        external: u8,
-    ) -> Ref;
     fn CFDateCreate(allocator: Ref, seconds: f64) -> Ref;
-    fn CFRelease(value: Ref);
-    fn CFErrorGetCode(error: Ref) -> isize;
-    fn CFGetTypeID(value: Ref) -> usize;
-    fn CFArrayGetTypeID() -> usize;
-    fn CFArrayGetCount(array: Ref) -> isize;
-    fn CFArrayGetValueAtIndex(array: Ref, index: isize) -> Ref;
     fn CFDictionaryGetTypeID() -> usize;
-    fn CFDictionaryGetCount(dictionary: Ref) -> isize;
-    fn CFDictionaryGetValue(dictionary: Ref, key: Ref) -> Ref;
     fn CFDataGetTypeID() -> usize;
     fn CFDataGetLength(data: Ref) -> isize;
     fn CFDataGetBytePtr(data: Ref) -> *const u8;
     fn CFBooleanGetTypeID() -> usize;
     fn CFBooleanGetValue(value: Ref) -> u8;
-    fn CFNumberGetTypeID() -> usize;
-    fn CFPropertyListCreateWithData(
-        allocator: Ref,
-        data: Ref,
-        options: usize,
-        format: *mut isize,
-        error: *mut Ref,
-    ) -> Ref;
 }
 
 #[repr(C)]
@@ -89,7 +61,17 @@ unsafe extern "C" {
 
 /// A Core Foundation reference that is released on drop. It is never null:
 /// `CFRelease` aborts the process for one that is.
-struct Owned(NonNull<c_void>);
+struct Owned<T>(Retained<T>);
+enum Data {}
+enum Text {}
+enum Array {}
+enum Trust {}
+enum Cert {}
+enum Policy {}
+enum Date {}
+enum Settings {}
+enum Failure {}
+enum Plist {}
 
 /// A call that should not fail did. Not a statement about the certificate.
 fn failed(operation: PlatformOperation) -> VerifierError {
@@ -108,38 +90,36 @@ fn succeeded(operation: PlatformOperation, status: i32) -> Result<(), VerifierEr
     }
 }
 
-impl Owned {
+impl<T> Owned<T> {
     // Only pass an owned reference from a Create call. `None` for a null one.
     fn created(value: Ref) -> Option<Self> {
-        NonNull::new(value.cast_mut()).map(Self)
+        // SAFETY: the binding passes only owned Create/Copy results.
+        unsafe { Retained::adopt(value).map(Self) }
     }
 
     fn get(&self) -> Ref {
-        self.0.as_ptr()
+        self.0.get()
     }
-
+}
+impl Owned<Data> {
     fn data(bytes: &[u8]) -> Result<Self, VerifierError> {
         // SAFETY: CF copies the bytes from the live slice.
         Self::created(unsafe { CFDataCreate(NULL, bytes.as_ptr(), bytes.len().cast_signed()) })
             .ok_or_else(|| failed(PlatformOperation::CFDataCreate))
     }
-
+}
+impl Owned<Text> {
     fn string(text: &str) -> Result<Self, VerifierError> {
         // SAFETY: CF copies the UTF-8 bytes from the live slice.
         Self::created(unsafe {
-            CFStringCreateWithBytes(
-                NULL,
-                text.as_ptr(),
-                text.len().cast_signed(),
-                UTF8_ENCODING,
-                0,
-            )
+            CFStringCreateWithBytes(NULL, text.as_ptr(), text.len().cast_signed(), UTF8, 0)
         })
         .ok_or_else(|| failed(PlatformOperation::CFStringCreateWithBytes))
     }
-
-    fn array(items: &[Self]) -> Result<Self, VerifierError> {
-        let refs: Vec<_> = items.iter().map(Self::get).collect();
+}
+impl Owned<Array> {
+    fn array<T>(items: &[Owned<T>]) -> Result<Self, VerifierError> {
+        let refs: Vec<_> = items.iter().map(Owned::get).collect();
         // SAFETY: the array copies the reference list and retains the live
         // objects through the CoreFoundation callbacks.
         Self::created(unsafe {
@@ -155,7 +135,7 @@ impl Owned {
 }
 
 /// `None` if Security.framework cannot read it.
-fn certificate(der: &[u8]) -> Result<Option<Owned>, VerifierError> {
+fn certificate(der: &[u8]) -> Result<Option<Owned<Cert>>, VerifierError> {
     let data = Owned::data(der)?;
     // SAFETY: data is a live CFData.
     Ok(Owned::created(unsafe {
@@ -164,26 +144,26 @@ fn certificate(der: &[u8]) -> Result<Option<Owned>, VerifierError> {
 }
 
 /// A certificate the caller supplied, which was read when it was handed over.
-fn extra_certificate(der: &[u8]) -> Result<Owned, VerifierError> {
+fn extra_certificate(der: &[u8]) -> Result<Owned<Cert>, VerifierError> {
     certificate(der)?
         .ok_or_else(|| failed(PlatformOperation::SecCertificateCreateWithDataExtraRoot))
 }
 
-fn settings_status(cert: &Owned, domain: u32) -> i32 {
+fn settings_status(cert: &Owned<Cert>, domain: u32) -> i32 {
     let mut settings = NULL;
     // SAFETY: cert is a live SecCertificate and settings is writable.
     let status =
         unsafe { SecTrustSettingsCopyTrustSettings(cert.get(), domain, &raw mut settings) };
-    drop(Owned::created(settings));
+    drop(Owned::<Settings>::created(settings));
     status
 }
 
 /// The names under which [`SecTrustCopyExceptions`] records what is read here.
 struct Names {
-    digest: Owned,
-    hostname: Owned,
-    reset_count: Owned,
-    anchor: Owned,
+    digest: Owned<Text>,
+    hostname: Owned<Text>,
+    reset_count: Owned<Text>,
+    anchor: Owned<Text>,
 }
 
 impl Names {
@@ -199,14 +179,14 @@ impl Names {
 
 /// Decode what [`SecTrustCopyExceptions`] returned. `None` if it does not have
 /// the expected structure.
-fn faults(exceptions: &Owned, names: &Names) -> Option<macos_decide::Faults> {
+fn faults(exceptions: &Owned<Data>, names: &Names) -> Option<macos_decide::Faults> {
     // SAFETY: exceptions is a live CFData, and NULL stands for the default
     // allocator and the results that are not wanted. Every value is checked
     // against its type before it is used as one, and those borrowed from the
     // list are read while `list` keeps them alive. A CFData's pointer is valid
     // for its length, and is not read when that is zero.
     unsafe {
-        let list = Owned::created(CFPropertyListCreateWithData(
+        let list = Owned::<Plist>::created(CFPropertyListCreateWithData(
             NULL,
             exceptions.get(),
             0,
@@ -224,12 +204,12 @@ fn faults(exceptions: &Owned, names: &Names) -> Option<macos_decide::Faults> {
             let one = CFArrayGetValueAtIndex(list.get(), index);
             (!one.is_null() && CFGetTypeID(one) == CFDictionaryGetTypeID()).then_some(one)
         };
-        let entry = |one: Ref, key: &Owned, kind: usize| {
+        let entry = |one: Ref, key: &Owned<Text>, kind: usize| {
             let value = CFDictionaryGetValue(one, key.get());
             (!value.is_null() && CFGetTypeID(value) == kind).then_some(value)
         };
         let leaf = of(0)?;
-        let get = |key: &Owned, kind: usize| entry(leaf, key, kind);
+        let get = |key: &Owned<Text>, kind: usize| entry(leaf, key, kind);
         Some(macos_decide::Faults {
             certificates,
             entries: usize::try_from(CFDictionaryGetCount(leaf)).ok()?,
@@ -255,12 +235,12 @@ fn faults(exceptions: &Owned, names: &Names) -> Option<macos_decide::Faults> {
 }
 
 /// Asks for the verdict on `trust`.
-fn evaluate(trust: &Owned) -> Evaluation {
+fn evaluate(trust: &Owned<Trust>) -> Evaluation {
     let mut error = NULL;
     // SAFETY: trust is a live SecTrust and error is writable. It is owned, or null.
     let (trusted, error) = unsafe {
         let trusted = SecTrustEvaluateWithError(trust.get(), &raw mut error);
-        (trusted, Owned::created(error))
+        (trusted, Owned::<Failure>::created(error))
     };
     if trusted {
         return Evaluation::Trusted;
@@ -272,7 +252,7 @@ fn evaluate(trust: &Owned) -> Evaluation {
 
 /// The exceptions that would let `trust`, just refused, pass: one for every fault
 /// found.
-fn exceptions(trust: &Owned) -> Option<Owned> {
+fn exceptions(trust: &Owned<Trust>) -> Option<Owned<Data>> {
     // SAFETY: trust is a live, evaluated SecTrust. The copy is an owned CFData,
     // or null.
     Owned::created(unsafe { SecTrustCopyExceptions(trust.get()) })
@@ -289,7 +269,10 @@ fn exceptions(trust: &Owned) -> Option<Owned> {
 ///
 /// The exceptions macOS recorded are used unchanged or not at all: they hold
 /// every fault found, and only a list with the name alone is given back.
-fn without_the_name(trust: &Owned, leaf: &[u8]) -> Result<Option<Evaluation>, VerifierError> {
+fn without_the_name(
+    trust: &Owned<Trust>,
+    leaf: &[u8],
+) -> Result<Option<Evaluation>, VerifierError> {
     let names = Names::new()?;
     let Some(exceptions) = exceptions(trust) else {
         return Ok(None);
@@ -304,13 +287,13 @@ fn without_the_name(trust: &Owned, leaf: &[u8]) -> Result<Option<Evaluation>, Ve
 
 /// What macOS recorded about the path of `trust`. Asked only to make a refusal
 /// more precise, so whatever fails here is no more than not knowing.
-fn recorded(trust: &Owned) -> Option<macos_decide::Faults> {
+fn recorded(trust: &Owned<Trust>) -> Option<macos_decide::Faults> {
     faults(&exceptions(trust)?, &Names::new().ok()?)
 }
 
 /// The certificates of the path of an evaluated `trust`, from the leaf up. The
 /// server was accepted, so what fails here is ours.
-fn evaluated(trust: &Owned, server: &Server<'_>) -> Result<Vec<Vec<u8>>, VerifierError> {
+fn evaluated(trust: &Owned<Trust>, server: &Server<'_>) -> Result<Vec<Vec<u8>>, VerifierError> {
     // SAFETY: trust is a live, evaluated SecTrust. A certificate got from it is
     // borrowed and used while `trust` lives. Its data is an owned CFData, whose
     // pointer is valid for its length. A certificate is never empty.
@@ -323,12 +306,14 @@ fn evaluated(trust: &Owned, server: &Server<'_>) -> Result<Vec<Vec<u8>>, Verifie
         meter.room(count as usize).map_err(CertificateError::from)?;
         (0..count)
             .map(|index| {
-                let cert = SecTrustGetCertificateAtIndex(trust.get(), index);
-                if cert.is_null() {
-                    return Err(failed(PlatformOperation::SecTrustGetCertificateAtIndex));
-                }
+                let cert = Borrowed::<Cert>::from_owner(
+                    &trust.0,
+                    SecTrustGetCertificateAtIndex(trust.get(), index),
+                )
+                .ok_or_else(|| failed(PlatformOperation::SecTrustGetCertificateAtIndex))?;
                 let unread = || failed(PlatformOperation::SecCertificateCopyData);
-                let data = Owned::created(SecCertificateCopyData(cert)).ok_or_else(unread)?;
+                let data = Owned::<Data>::created(SecCertificateCopyData(cert.get()))
+                    .ok_or_else(unread)?;
                 let length = usize::try_from(CFDataGetLength(data.get())).map_err(|_| unread())?;
                 let bytes = CFDataGetBytePtr(data.get());
                 if length == 0 || bytes.is_null() {
@@ -341,13 +326,6 @@ fn evaluated(trust: &Owned, server: &Server<'_>) -> Result<Vec<Vec<u8>>, Verifie
                 Ok(der.to_vec())
             })
             .collect()
-    }
-}
-
-impl Drop for Owned {
-    fn drop(&mut self) {
-        // SAFETY: the constructor requires an owned CF reference, never null.
-        unsafe { CFRelease(self.get()) };
     }
 }
 
@@ -385,14 +363,14 @@ impl PathVerifier for Verifier {
         let hostname = Owned::string(&server.name().to_string())?;
         // SAFETY: every call receives live objects of the indicated types.
         unsafe {
-            let policy = Owned::created(SecPolicyCreateSSL(1, hostname.get()))
+            let policy = Owned::<Policy>::created(SecPolicyCreateSSL(1, hostname.get()))
                 .ok_or_else(|| failed(PlatformOperation::SecPolicyCreateSSL))?;
             let mut trust = NULL;
             let status = SecTrustCreateWithCertificates(certs.get(), policy.get(), &raw mut trust);
             succeeded(PlatformOperation::SecTrustCreateWithCertificates, status)?;
-            let trust = Owned::created(trust)
+            let trust = Owned::<Trust>::created(trust)
                 .ok_or_else(|| failed(PlatformOperation::SecTrustCreateWithCertificates))?;
-            let date = Owned::created(CFDateCreate(
+            let date = Owned::<Date>::created(CFDateCreate(
                 NULL,
                 time.unix() as f64 - CF_EPOCH_UNIX_SECONDS,
             ))
