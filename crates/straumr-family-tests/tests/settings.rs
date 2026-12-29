@@ -173,7 +173,7 @@ fn guide_http() {
             bytes(lines.max_start_line())
         ),
     );
-    let dns = include_str!("../../straumr-http/src/socket/tuning.rs");
+    let dns = include_str!("../../straumr-http/src/socket/dns.rs");
     assert_eq!(straumr_http::socket::DnsPool::default().capacity(), 16);
     contains_once(dns, "standalone socket lookups share 16 permits.");
     // The socket delay now lives on DialOptions, not in dial's prose.
