@@ -8,15 +8,15 @@ use super::{
 };
 use crate::tuning::web as tuning;
 use crate::{
-    BodyError, BodyPlan, BodyToken, Cancelled, ConnectionError, EventSink, FailureCause,
-    InvalidSetting, Phase, Progress, ServerConn,
+    BodyError, BodyPlan, BodyToken, Cancelled, ConnectionError, EventSink, InvalidSetting, Phase,
+    Progress, ServerConn,
     blocking::{
         Stream,
         transport::{Conn, Life, Socket},
     },
     exchange::{
-        Exchange, Head, HeadFailure, UploadNeed, UploadPump, UploadState, UploadStep, Waiting,
-        instead, prepare,
+        Exchange, Head, HeadFailure, ReadFailure, ReadOrigin, UploadNeed, UploadPump, UploadState,
+        UploadStep, Waiting, instead, prepare,
     },
     failure::{Failed, departed},
     goodbye::Goodbye,
@@ -722,15 +722,8 @@ async fn receive(
             crate::DriverFault::ParserFull,
         )));
     }
-    let n = straumr_base::Transfer::Read
-        .count(dest.len(), w.read(dest, d).await)
-        .map_err(Failed::wire)?;
-    if n == 0 {
-        c.feed_eof();
-    } else {
-        c.commit(n).map_err(|e| Failed::wire(e.into()))?;
-    }
-    Ok(())
+    let read = straumr_base::Transfer::Read.count(dest.len(), w.read(dest, d).await);
+    UploadPump::feed(c, read)
 }
 
 /// What a wait for the peer ended with.
@@ -848,16 +841,30 @@ impl Upload {
         if buf.is_empty() {
             return Ok(false);
         }
-        match w.read_arrived(buf).await {
+        let read = match w.read_arrived(buf).await {
             None => return Ok(false),
-            Some(Ok(0)) => c.feed_eof(),
-            Some(Ok(n)) => c
-                .commit(n)
-                .map_err(|e| self.state.lose_wire(Phase::Body, e.into()))?,
             Some(Err(error)) if error.kind() == io::ErrorKind::Interrupted => return Ok(false),
-            Some(Err(error)) => return Err(self.state.lose_wire(Phase::Body, error)),
+            Some(read) => straumr_base::Transfer::Read.count(buf.len(), read),
+        };
+        match UploadPump::feed(c, read) {
+            Ok(()) => Ok(true),
+            Err(e) => {
+                self.read_failure(e, ReadOrigin::Gather)?;
+                Ok(false)
+            }
         }
-        Ok(true)
+    }
+    fn read_failure(&self, e: Failed, origin: ReadOrigin) -> Result<(), Failed> {
+        match UploadPump::failed(origin, e) {
+            ReadFailure::Fault(failed) => Err(self.astray(failed.at(Phase::Body))),
+            ReadFailure::Wire(failed) => {
+                Err(self.state.lose_wire(Phase::Body, failed.into_error()))
+            }
+            ReadFailure::Body(error) => {
+                self.fail(error);
+                Ok(())
+            }
+        }
     }
     /// A driver that is dropped while it gets what the handler has asked for was
     /// at the body, or at the interim response while it sent that. After each of
@@ -994,16 +1001,7 @@ impl Upload {
                                 self.pump.waited(start, cfg.transport.clocks.now());
                             }
                             Waited::Received(Err(e)) => {
-                                if matches!(
-                                    e.cause,
-                                    FailureCause::Internal | FailureCause::Invariant
-                                ) {
-                                    return Err(self.astray(e.at(Phase::Body)));
-                                }
-                                if !crate::exchange::phase_timeout(&e.error) {
-                                    return Err(self.state.lose_wire(Phase::Body, e.into_error()));
-                                }
-                                self.fail(BodyError::Timeout(limit));
+                                self.read_failure(e, ReadOrigin::Waited(limit))?;
                                 return self.attend(w, c, false, task.as_mut()).await;
                             }
                         }

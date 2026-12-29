@@ -1,22 +1,11 @@
 //! Per-request decisions shared by the server drivers.
 #[cfg(feature = "web")]
-use crate::failure::Kept;
+use crate::{BodyError, BodyFraming, UploadLimit, failure::Kept};
+use crate::{BodyPlan, HttpDate, PeerError, PreparedResponse, Progress, Response, ServerConn};
 use crate::{
-    BodyError, ExchangeConfig, RequestHead, ServerEvent, UploadLimit,
-    failure::Failed,
-    goodbye::Goodbye,
-    pace::{self, Pace},
-    time::Deadline,
+    ExchangeConfig, RequestHead, ServerEvent, failure::Failed, goodbye::Goodbye, time::Deadline,
 };
-use crate::{
-    BodyFraming, BodyLimit, BodyPlan, HttpDate, PeerError, PreparedResponse, Progress, Response,
-    ServerConn,
-};
-use std::{
-    io,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{io, sync::Arc, time::Instant};
 #[cfg(feature = "web")]
 use std::{
     sync::{
@@ -57,95 +46,8 @@ impl From<HandoffRefused> for io::Error {
     }
 }
 
-/// How much of one body may be read, counted from its first byte whoever reads
-/// it. `consumed` exceeds `ceiling` only after a refusal.
-pub(crate) struct BodyBudget {
-    ceiling: u64,
-    consumed: u64,
-}
-
-#[derive(Debug)]
-pub(crate) struct TooLarge;
-
-/// The most that one Vec can hold, also on a narrow target.
-pub(crate) struct CollectionCapacity(u64);
-impl CollectionCapacity {
-    pub(crate) fn new(limit: BodyLimit) -> Self {
-        Self(limit.0.min(isize::MAX as u64))
-    }
-    #[cfg(feature = "multipart")]
-    pub(crate) fn remaining(self, used: usize) -> usize {
-        usize::try_from(self.0)
-            .unwrap_or(usize::MAX)
-            .saturating_sub(used)
-    }
-}
-
-impl BodyBudget {
-    pub(crate) fn collection(limit: BodyLimit) -> BodyBudget {
-        BodyBudget {
-            ceiling: CollectionCapacity::new(limit).0,
-            consumed: 0,
-        }
-    }
-    #[cfg(feature = "web")]
-    pub(crate) fn unlimited() -> BodyBudget {
-        BodyBudget {
-            ceiling: u64::MAX,
-            consumed: 0,
-        }
-    }
-
-    /// Refuse a body that is known to be too long. This spends nothing.
-    pub(crate) fn admit(&self, length: Option<u64>) -> Result<(), TooLarge> {
-        if length.is_some_and(|n| n > self.ceiling) {
-            Err(TooLarge)
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Hold the body to one more limit, or refuse it if it is known to be, or
-    /// has already been, longer. A second time changes nothing, and a body that
-    /// was refused stays so under a wider limit.
-    #[cfg(feature = "web")]
-    pub(crate) fn restrict(
-        &mut self,
-        limit: BodyLimit,
-        length: Option<u64>,
-    ) -> Result<(), TooLarge> {
-        self.ceiling = self.ceiling.min(limit.0);
-        self.admit(Some(self.consumed))?;
-        self.admit(length)
-    }
-
-    pub(crate) fn take(&mut self, n: usize) -> Result<(), TooLarge> {
-        let consumed = self.consumed.checked_add(n as u64);
-        self.consumed = consumed.filter(|n| *n <= self.ceiling).ok_or(TooLarge)?;
-        Ok(())
-    }
-
-    /// The cap is on what is still to be read.
-    #[cfg(feature = "web")]
-    pub(crate) fn restrict_collection(&mut self, cap: BodyLimit) {
-        let end = self.consumed.saturating_add(CollectionCapacity::new(cap).0);
-        self.ceiling = self.ceiling.min(end);
-    }
-
-    /// Bytes that can still be delivered into the caller's buffer.
-    #[cfg(feature = "web")]
-    pub(crate) fn read_size(&self, available: usize) -> usize {
-        let left = self.ceiling.saturating_sub(self.consumed);
-        available.min(usize::try_from(left).unwrap_or(usize::MAX))
-    }
-}
-
-pub(crate) fn declared_length(framing: BodyFraming) -> Option<u64> {
-    match framing {
-        BodyFraming::Length(n) => Some(n),
-        _ => None,
-    }
-}
+mod upload;
+pub(crate) use upload::*;
 
 /// Handling of invalid heads, before the application sees a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -903,85 +805,6 @@ impl UploadState {
 }
 
 pub use crate::tuning::BLOCK;
-
-/// The parser and the upload timer advance together. Continue is asked for
-/// only once input is needed: content that came with the head answers the
-/// expectation by itself (RFC 9110 section 10.1.1).
-pub(crate) struct UploadPump {
-    pace: Pace,
-    total: Deadline,
-    write: Duration,
-    expect: bool,
-}
-pub(crate) enum UploadStep<'a> {
-    Need(UploadNeed),
-    Data(&'a [u8]),
-    End,
-}
-/// What has to happen before the parser can go on.
-pub(crate) enum UploadNeed {
-    Continue(Deadline),
-    Read(Deadline, UploadLimit),
-}
-
-impl UploadPump {
-    pub fn new(total: Deadline, window: Duration, write: Duration, expect: bool) -> Self {
-        Self {
-            pace: Pace::new(window),
-            total,
-            write,
-            expect,
-        }
-    }
-    pub fn poll<'a>(
-        &mut self,
-        conn: &'a mut ServerConn,
-        now: Instant,
-    ) -> Result<UploadStep<'a>, BodyError> {
-        if self.total.passed(now) {
-            return Err(BodyError::Timeout(UploadLimit::Total));
-        }
-        match conn.poll().map_err(BodyError::from)? {
-            ServerEvent::Body(bytes) => {
-                self.expect = false;
-                self.pace.moved(bytes.len());
-                Ok(UploadStep::Data(bytes))
-            }
-            ServerEvent::NeedInput => self.need(now).map(UploadStep::Need),
-            ServerEvent::RequestEnd => Ok(UploadStep::End),
-            _ => Err(BodyError::Invariant),
-        }
-    }
-    /// What to do for the parser once it has asked for input, with its time
-    /// counted from now. Asking changes nothing, so whoever may not wait can
-    /// leave it to somebody else.
-    pub fn need(&self, now: Instant) -> Result<UploadNeed, BodyError> {
-        if self.total.passed(now) {
-            return Err(BodyError::Timeout(UploadLimit::Total));
-        }
-        Ok(if self.expect {
-            UploadNeed::Continue(Deadline::after(now, self.write).min(self.total))
-        } else {
-            let (end, limit) = pace::first(self.pace.from(now), self.total);
-            UploadNeed::Read(end, limit)
-        })
-    }
-    /// The interim response, to be sent now. It is asked for no more. That the engine
-    /// refuses it is no failure of the connection.
-    pub fn interim(&mut self, conn: &mut ServerConn) -> Result<Vec<u8>, Failed> {
-        self.expect = false;
-        let mut out = Vec::new();
-        let made = conn.send_continue(&mut out);
-        made.map_err(|error| Failed::internal(io::Error::other(error)))?;
-        Ok(out)
-    }
-    /// The client was waited for, from `start` until `now`.
-    #[cfg(feature = "web")]
-    pub fn waited(&mut self, start: Instant, now: Instant) {
-        self.pace.watch(true, start);
-        self.pace.watch(false, now);
-    }
-}
 
 #[cfg(all(test, feature = "web"))]
 mod tests {

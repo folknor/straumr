@@ -1469,17 +1469,14 @@ impl Upload {
         self.received(result, limit);
     }
     fn received(&mut self, result: io::Result<usize>, limit: crate::UploadLimit) {
-        match result {
-            Ok(0) => self.conn.feed_eof(),
-            Ok(n) => {
-                if let Err(error) = self.conn.commit(n) {
-                    self.lost(Phase::Body, error.into())
-                }
-            }
-            Err(e) if crate::exchange::phase_timeout(&e) => {
-                drop(self.fail(BodyError::Timeout(limit)));
-            }
-            Err(e) => self.lost(Phase::Body, e),
+        use crate::exchange::{ReadFailure, ReadOrigin};
+        let Err(failed) = UploadPump::feed(&mut self.conn, result) else {
+            return;
+        };
+        match UploadPump::failed(ReadOrigin::Waited(limit), failed) {
+            ReadFailure::Fault(failed) => self.astray(failed.at(Phase::Body)),
+            ReadFailure::Body(error) => drop(self.fail(error)),
+            ReadFailure::Wire(failed) => self.lost(Phase::Body, failed.into_error()),
         }
     }
 }

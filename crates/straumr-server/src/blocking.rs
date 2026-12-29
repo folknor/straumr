@@ -366,15 +366,10 @@ impl Driver {
             )));
         }
         let read = self.io.read(stream, deadline, &mut buf[..n]);
-        let n = straumr_base::Transfer::Read
-            .count(n, self.io.settle(read))
-            .map_err(Failed::wire)?;
-        if n == 0 {
-            conn.feed_eof();
-        } else {
-            conn.commit(n).map_err(|e| Failed::wire(e.into()))?;
-        }
-        Ok(())
+        UploadPump::feed(
+            conn,
+            straumr_base::Transfer::Read.count(n, self.io.settle(read)),
+        )
     }
 
     fn collect(
@@ -670,22 +665,11 @@ impl Driver {
 /// What the application hears of an upload whose `receive` failed, or the failure if
 /// that ends the connection.
 fn cut_off(failed: Failed, limit: UploadLimit) -> Result<BodyError, Failed> {
-    // This server's own fault is nothing that the client did to its upload.
-    if matches!(
-        failed.cause,
-        crate::FailureCause::Internal | crate::FailureCause::Invariant
-    ) {
-        return Err(failed);
+    use crate::exchange::{ReadFailure, ReadOrigin};
+    match UploadPump::failed(ReadOrigin::Callback(limit), failed) {
+        ReadFailure::Body(error) => Ok(error),
+        ReadFailure::Wire(failed) | ReadFailure::Fault(failed) => Err(failed),
     }
-    // A phase deadline can still get a final response. A system timeout may have
-    // killed the socket. EOF alone still permits a response on the write half.
-    let kind = crate::time::said(&failed.error).kind();
-    if !crate::exchange::phase_timeout(&failed.error)
-        && (crate::failure::is_gone(kind) || kind == io::ErrorKind::TimedOut)
-    {
-        return Err(failed);
-    }
-    Ok(BodyError::read(failed.into_error(), limit))
 }
 
 #[test]

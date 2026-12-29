@@ -69,14 +69,6 @@ A callback can return a streaming Response although it cannot supply the produce
 
 **Keep events about reporting.** `events.rs::Whose` is both a connection observer and a holder of an optional web exchange and worker count. Its methods can claim a refusal, break off writers and keep the channel open. Split a connection observer from a web request observer that owns these obligations. Keep an explicit channel loan for late worker panics. Preserve the distinction between a full channel and a disconnected receiver. `failure.rs` likewise houses JSON and form parsing, failure classification, shared I/O replay and safe formatting. Put deserialization with the decoders, retain the public content error data, and isolate replay and safe rendering together so adding a recognised payload still requires a deliberate disclosure decision.
 
-## SRV-029 - What follows a failed read of an upload is decided in several places
-
-*Design hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-`drive::receive`, `Upload::run`'s Received arm and `Upload::gather` decide how to feed the parser, recognize an internal fault, charge a phase timeout or lose the wire. The lent path uses `blocking::Upload::{arrived,wait,receive,received,full}`. They agree for ordinary waited reads. The opportunistic channel gather has no progress deadline and a real error there ends the connection. The lent read can already be operating under a deadline. The callback server's `../blocking::cut_off` additionally allows some non-departure I/O errors to reach the application as `BodyError::Io`. That is a real policy difference. `../failure::BodyError::read` and `../exchange::phase_timeout` already own parts of the answer.
-
-Have the shared upload pump accept a read outcome with its wait origin and return a typed next action. Use explicit policy for recoverable callback errors. Keep the special case of a read abandoned by the handler separate from a socket failure. Keep the timing of notifying workers of an internal fault distinct in the lent path, where the handler can still panic. The simultaneous read, cancellation and handler scheduling machinery need not be shared.
-
 # TLS of the listener
 
 # Routes and requests

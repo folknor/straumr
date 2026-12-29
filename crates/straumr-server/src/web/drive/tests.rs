@@ -1,6 +1,6 @@
 use super::{memory::Memory, *};
 use crate::clock::hand;
-use crate::{BodyLimit, FinalStatus, ListenerEvent, Method, Response};
+use crate::{BodyLimit, FailureCause, FinalStatus, ListenerEvent, Method, Response};
 
 #[test]
 fn parser_failure_reaches_the_body_and_stays_internal() {
