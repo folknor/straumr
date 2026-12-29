@@ -36,31 +36,16 @@ impl Layers {
     }
 }
 
-/// What is left of the layers of one request: those of the app, and then those
-/// of the route, if one was found.
-pub(super) struct Chain {
-    layers: Layers,
-    at: usize,
-    route: Option<Layers>,
+impl Layers {
+    pub(super) fn get(&self, index: usize) -> Option<Layer> {
+        self.0.get(index).cloned()
+    }
 }
-impl Chain {
-    pub fn new(app: Layers, route: Option<Layers>) -> Self {
-        Self {
-            layers: app,
-            at: 0,
-            route,
-        }
-    }
-    pub fn next(&mut self) -> Option<Layer> {
-        loop {
-            if let Some(layer) = self.layers.0.get(self.at) {
-                self.at += 1;
-                return Some(Arc::clone(layer));
-            }
-            self.layers = self.route.take()?;
-            self.at = 0;
-        }
-    }
+
+#[derive(Clone, Copy)]
+pub(super) enum CodingPolicy {
+    Identity,
+    Any,
 }
 
 /// A route that was just registered, to give it layers of its own. They run
@@ -84,11 +69,12 @@ impl Chain {
 /// app.blocking_route(Method::POST, "/news", BodyLimit(1024), |_| Response::new(FinalStatus::OK))
 ///     .sync_layer(key("admin"));
 /// ```
+#[derive(Clone)]
 pub struct Route {
     pub(super) limit: BodyLimit,
     pub(super) layers: Layers,
     pub(super) handler: Handler,
-    pub(super) any_coding: bool,
+    pub(super) coding: CodingPolicy,
 }
 impl Route {
     pub(super) fn new(limit: BodyLimit, handler: Handler) -> Self {
@@ -96,7 +82,7 @@ impl Route {
             limit,
             layers: Layers::default(),
             handler,
-            any_coding: false,
+            coding: CodingPolicy::Identity,
         }
     }
     /// Let the handler have content in any coding, such as gzip, for one that stores the
@@ -190,7 +176,7 @@ impl Route {
     /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn any_content_coding(&mut self) -> &mut Self {
-        self.any_coding = true;
+        self.coding = CodingPolicy::Any;
         self
     }
     /// Add a layer around this route alone, see [`App::layer`](super::App::layer).

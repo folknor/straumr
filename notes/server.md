@@ -238,12 +238,6 @@ Put a closed HTTP protocol enum and ordered offer policy next to `tls::Offers`. 
 
 **Two connection identities can be visible in one request.** In `../web.rs`, public mutable `Request::info` supplies the IDs for Debug and handlers. Driver-created requests also have a private `whose`, which wins in `Request::whose`. A layer editing info before an inner app can change what the inner handler reports while events still identify the original connection. In-process requests derive the event identity from info instead. Keep immutable driver identity in one shared object with read-only accessors and give synthetic requests a constructor for it. Test nested calls and match the handler's identity to the listener event. Keep the existing per-exchange `claim_refusal` guard in `../events.rs` when doing this. Multiple calls in `Next::run` do not imply multiple counts.
 
-## SRV-038 - A matched route is a tuple with side effects
-
-*Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-`App::dispatch` returns a tuple of endpoint, budget and layers, installs captures by side effect and copies `Route::any_coding`. `App::serve` turns two of those into independent options. `Next::run` may replace the endpoint while retaining both. Introduce a matched route carrying captures, limits, coding policy, layers and handler, distinct from a miss. Model a matched route's terminal action as callable or refused for an upload. This makes "run every matched layer but never call the handler" explicit. A miss clears captures and runs app layers alone. Preflight is a separate early answer. Keep the limit check on **each** entry because a layer can supply a different body.
-
 ## SRV-039 - Head, body and framing of a request can be changed apart
 
 *Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*

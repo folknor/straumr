@@ -1,18 +1,6 @@
-use super::{
-    Params, Reply, Request, Route, Routes, Threads, cors,
-    routes::{Chain, Handler, Layers},
-    sync,
-};
-use crate::{
-    BodyError, BodyLimit, OwnedRequestHead, Response, UsageError, exchange::UploadState,
-    router::is_path,
-};
-use std::{
-    borrow::Cow,
-    future::Future,
-    pin::Pin,
-    sync::{Arc, Weak},
-};
+use super::{Params, Reply, Request, Route, Routes, Threads, cors, sync};
+use crate::{BodyLimit, OwnedRequestHead, Response, UsageError, router::is_path};
+use std::{borrow::Cow, future::Future, pin::Pin, sync::Arc};
 
 pub(super) type Task<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 type Rewrite = Box<dyn for<'a> Fn(&'a str) -> Cow<'a, str> + Send + Sync>;
@@ -54,120 +42,10 @@ impl Miss {
         }
     }
 }
-/// What is behind the last layer.
-enum Endpoint {
-    Route {
-        handler: Handler,
-        any_coding: bool,
-    },
-    Miss(Miss),
-    /// The first body over the limit puts this in the place of the route, for good. So
-    /// whatever a layer passes on after that, neither the handler nor the check of the
-    /// content coding sees it.
-    TooLarge(Weak<UploadState>),
-}
-impl Endpoint {
-    /// The coding is judged here and not where the route is found, by the request as the
-    /// layers have left it: one of them can have decoded the body, and those that ask who
-    /// the client is come first. Nothing was read for it, and no place or worker taken.
-    fn call(self, req: Request, leave: sync::Leave, offload: &sync::Offload) -> Task<Reply> {
-        let reply = match self {
-            Self::Route {
-                handler,
-                any_coding,
-            } => {
-                let taken = any_coding || req.body.is_empty() || !super::is_coded(&req.head.view());
-                if taken {
-                    return handler(req, leave, offload);
-                }
-                BodyError::UnsupportedCoding.into()
-            }
-            Self::Miss(miss) => miss.reply(),
-            Self::TooLarge(upload) => Reply::too_large(upload),
-        };
-        drop(req);
-        Box::pin(async move { reply })
-    }
-}
-/// The remainder of the middleware chain: the layers of the app, those of each set
-/// that the route is in from the outermost to the innermost, those of the route, and
-/// its handler. In each of these the first registered layer runs first.
-///
-/// It keeps layers that have run alive as well: what one of the app has captured until
-/// the last of the app has run, and what one of a set or the route has until this is gone.
-pub struct Next {
-    layers: Chain,
-    endpoint: Endpoint,
-    /// Of the route that was found, for every body on its way there.
-    limit: Option<BodyLimit>,
-    /// Where the rest of the chain may block. It belongs to the chain and not
-    /// to the request, which a layer may replace, or give to another app with
-    /// a limit of its own.
-    pub(super) leave: sync::Leave,
-    /// That of the driver, whatever a layer has made of the request's.
-    #[cfg(feature = "tokio")]
-    pub(super) clock: Arc<dyn straumr_time::Clock>,
-    /// Where a synchronous body of the reply runs if somebody has to start it
-    /// on a worker. It belongs to the chain for the same reason.
-    pub(super) offload: sync::Offload,
-}
-impl Next {
-    /// If the upload has failed by the time the reply is there, that has the
-    /// status the client is going to get, unless a layer further out makes
-    /// another, was given another upload that has failed itself, or the reply
-    /// turns out to be one that cannot be sent. See
-    /// [`Reply::upload_failure`].
-    ///
-    /// The request may be another one than the layer was given. Its body is held
-    /// to the limit of the route all the same, see [`App::route`].
-    pub fn run(mut self, mut req: Request) -> impl Future<Output = Reply> + Send {
-        // The request moves into the boxed task now, so the returned future
-        // holds a pointer rather than a second copy of the request.
-        let upload = Arc::clone(&req.body.state);
-        // The only way in for any body, be it the first or one that a layer has
-        // put in its place. One that was let in before is so again.
-        if let Some(limit) = self.limit
-            && req.body.enter(limit).is_err()
-        {
-            // Logging and request taps also see this. No layer may demand an
-            // upload we refused, and whatever they pass on instead, the
-            // handler is out of reach.
-            req.body.refuse();
-            self.endpoint = Endpoint::TooLarge(Arc::downgrade(&upload));
-        }
-        // A layer may have chosen other threads, or replaced the request with
-        // one that has none.
-        match &req.threads {
-            Some(threads) => self.offload.workers.threads = threads.clone(),
-            None => req.threads = Some(self.offload.workers.threads.clone()),
-        }
-        let (task, offload) = match self.layers.next() {
-            Some(layer) => {
-                let offload = self.offload.clone();
-                (layer(req, self), offload)
-            }
-            None => {
-                let task = self.endpoint.call(req, self.leave, &self.offload);
-                (task, self.offload)
-            }
-        };
-        async move {
-            let mut reply = task.await;
-            // Before any layer sees it, since one may start the body itself.
-            // And one that turns this into a page of its own must not hide that there was no
-            // room.
-            if let Some(refusal) = reply.refusal() {
-                offload.whose.refused(refusal);
-            }
-            reply.attach(offload);
-            let failure = upload.failure().cloned();
-            match reply.settled(upload, failure) {
-                Ok(reply) => reply,
-                Err(task) => task.await,
-            }
-        }
-    }
-}
+mod dispatch;
+use dispatch::Matched;
+pub use dispatch::Next;
+
 /// An application: [`Routes`], with the settings and layers for all of its requests.
 /// A server or [`call`](Self::call) runs it.
 #[derive(Default)]
@@ -468,26 +346,14 @@ impl App {
                     Err(task) => task.await,
                 };
             }
-            let (endpoint, limit, layers) =
-                match refusal.map_or_else(|| self.dispatch(&mut req), Err) {
-                    Ok((endpoint, limit, layers)) => (endpoint, Some(limit), Some(layers)),
-                    Err(miss) => {
-                        // A nested call may still carry the outer route's captures.
-                        req.params = Params::default();
-                        // Logging and request taps also see misses. No layer may
-                        // demand an upload we refused at its head.
-                        req.body.refuse();
-                        (Endpoint::Miss(miss), None, None)
-                    }
-                };
-            let next = Next {
-                layers: Chain::new(self.routes.layers.clone(), layers),
-                endpoint,
-                limit,
+            let matched = refusal.map_or_else(|| self.dispatch(&req), Err);
+            let next = Next::new(
+                self.routes.layers.clone(),
+                matched,
                 leave,
                 #[cfg(feature = "tokio")]
-                clock: Arc::clone(req.info.clocks.clock()),
-                offload: sync::Offload {
+                Arc::clone(req.info.clocks.clock()),
+                sync::Offload {
                     workers: sync::Workers {
                         permits: Arc::clone(&self.workers),
                         threads: req.threads.clone().unwrap_or_else(Threads::shared),
@@ -495,7 +361,8 @@ impl App {
                     whose: req.whose(),
                     ambient: sync::Ambient::here(),
                 },
-            };
+                &mut req,
+            );
             let reply = next.run(req).await;
             // Everything below, and the driver after it, goes by the upload as it is
             // now, whoever still holds the body.
@@ -518,21 +385,16 @@ impl App {
         }
         reply
     }
-    fn dispatch(&self, req: &mut Request) -> Result<(Endpoint, BodyLimit, Layers), Miss> {
+    fn dispatch(&self, req: &Request) -> Result<Matched, Miss> {
         let head = req.head.view();
-        let matched = self.routes.table.resolve(&head);
-        let matched = matched.map_err(|response| Miss::Answer(Box::new(response)))?;
-        let Route {
-            limit,
-            layers,
-            handler,
-            any_coding,
-        } = matched.value;
-        req.params = Params::from_captures(matched.params);
-        let endpoint = Endpoint::Route {
-            handler: Arc::clone(handler),
-            any_coding: *any_coding,
-        };
-        Ok((endpoint, *limit, layers.clone()))
+        let matched = self
+            .routes
+            .table
+            .resolve(&head)
+            .map_err(|response| Miss::Answer(Box::new(response)))?;
+        Ok(Matched {
+            params: Params::from_captures(matched.params),
+            route: matched.value.clone(),
+        })
     }
 }
