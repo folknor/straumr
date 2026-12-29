@@ -350,7 +350,7 @@ unsafe fn value(value: Ref) -> Value {
             }
         } else if kind == CFArrayGetTypeID() {
             let items = (0..CFArrayGetCount(value)).map(|i| CFArrayGetValueAtIndex(value, i));
-            return Value::List(items.filter_map(|item| text(item)).collect());
+            return Value::List(items.map(|item| text(item)).collect());
         }
     }
     Value::Other

@@ -129,7 +129,7 @@ impl SystemSettings {
     }
     /// Something is chosen here and what it is cannot be read, so every
     /// target that these settings decide for is refused.
-    #[cfg(any(all(unix, not(target_os = "macos")), test))]
+    #[cfg(any(unix, test))]
     fn unreadable(origin: Origin) -> Self {
         let mut s = Self::new(origin);
         // Unset slots use this one.

@@ -85,6 +85,7 @@ pub(crate) enum Context {
 /// Which part of a bypass entry was unreadable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BypassProblem {
+    Unreadable,
     Scheme,
     Network,
     HostOrPort,
@@ -169,13 +170,29 @@ impl Bypass {
         )
     }
     pub fn from_entries<'a>(entries: impl IntoIterator<Item = &'a str>, dialect: Dialect) -> Self {
+        Self::native(entries.into_iter().map(Some), dialect)
+    }
+    pub(crate) fn native<'a>(
+        entries: impl IntoIterator<Item = Option<&'a str>>,
+        dialect: Dialect,
+    ) -> Self {
         let syntax = dialect.syntax();
         let mut list = Self {
             reversed: syntax.reversed,
             ..Self::default()
         };
-        let entries = entries.into_iter().map(str::trim).filter(|e| !e.is_empty());
-        for (index, entry) in entries.enumerate() {
+        for (index, entry) in entries.into_iter().enumerate() {
+            let Some(entry) = entry.map(str::trim) else {
+                list.skipped.push(SkippedBypass {
+                    index,
+                    reason: BypassProblem::Unreadable,
+                    text: String::new(),
+                });
+                continue;
+            };
+            if entry.is_empty() {
+                continue;
+            }
             if entry.eq_ignore_ascii_case("<-loopback>") {
                 list.remove_loopback = true;
             } else {

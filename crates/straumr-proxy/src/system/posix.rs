@@ -22,7 +22,10 @@ fn parse_gsettings(output: &str) -> Values {
         .filter_map(|line| {
             let mut parts = line.trim().splitn(3, ' ');
             let name = (parts.next()?.to_string(), parts.next()?.to_string());
-            Some((name, Zeroizing::new(parts.next()?.trim().to_string())))
+            Some((
+                name,
+                Zeroizing::new(parts.next().unwrap_or_default().trim().to_string()),
+            ))
         })
         .collect()
 }
@@ -44,39 +47,58 @@ fn escape(chars: &mut std::str::Chars<'_>) -> Option<char> {
             *chars = chars.as_str()[count..].chars();
             value
         }
-        other => other,
+        c @ ('\\' | '\'' | '"') => c,
+        _ => return None,
     })
 }
-/// The strings of a GVariant value: one, or an array such as `['a', 'b']`.
-fn strings(value: &str) -> Vec<Zeroizing<String>> {
-    let mut out = Vec::new();
-    let mut chars = value.chars();
-    while let Some(c) = chars.next() {
-        if c != '\'' && c != '"' {
-            continue;
-        }
-        // Escaping only shortens the output. Count the raw bytes up to the
-        // closing quote so decoding never reallocates a password.
-        let mut end = chars.clone();
-        while let Some(d) = end.next() {
-            if d == c {
-                break;
+/// Decode exactly one quoted GVariant string, preserving the remaining input.
+fn quoted(input: &mut &str) -> Option<Zeroizing<String>> {
+    let mut chars = input.trim_start().chars();
+    let quote @ ('\'' | '"') = chars.next()? else {
+        return None;
+    };
+    // Count just this string. Escapes only shorten it, so a password
+    // never reallocates, even when a later escape fails.
+    let mut end = chars.clone();
+    loop {
+        match end.next()? {
+            '\\' => {
+                end.next()?;
             }
-            if d == '\\' {
-                end.next();
-            }
+            c if c == quote => break,
+            _ => {}
         }
-        let mut text = String::with_capacity(chars.as_str().len() - end.as_str().len());
-        while let Some(d) = chars.next() {
-            match d {
-                '\\' => text.extend(escape(&mut chars)),
-                d if d == c => break,
-                d => text.push(d),
-            }
-        }
-        out.push(Zeroizing::new(text));
     }
-    out
+    let mut text = Zeroizing::new(String::with_capacity(
+        chars.as_str().len() - end.as_str().len(),
+    ));
+    loop {
+        match chars.next()? {
+            '\\' => text.push(escape(&mut chars)?),
+            c if c == quote => break,
+            c => text.push(c),
+        }
+    }
+    *input = chars.as_str().trim_start();
+    Some(text)
+}
+
+fn strings(value: &str) -> Option<Vec<Zeroizing<String>>> {
+    let mut rest = value
+        .strip_prefix("@as ")
+        .unwrap_or(value)
+        .trim()
+        .strip_prefix('[')?
+        .trim_start();
+    let mut out = Vec::new();
+    while rest != "]" {
+        out.push(quoted(&mut rest)?);
+        if rest == "]" {
+            break;
+        }
+        rest = rest.strip_prefix(',')?.trim_start();
+    }
+    Some(out)
 }
 /// None when the schema is missing. A mode that is not known is no choice to
 /// go direct.
@@ -84,18 +106,22 @@ fn gsettings(values: &Values) -> Option<SystemSettings> {
     let raw = |schema: &str, key: &str| {
         values
             .get(&(schema.to_string(), key.to_string()))
-            .map_or("", |value| value.as_str())
+            .map(|value| value.as_str())
     };
-    let text = |schema: &str, key: &str| strings(raw(schema, key)).pop().unwrap_or_default();
-    if raw(SCHEMA, "mode").is_empty() {
+    let text = |schema: &str, key: &str| {
+        let mut rest = raw(schema, key).unwrap_or("''");
+        let parsed = quoted(&mut rest)?;
+        rest.is_empty().then_some(parsed)
+    };
+    if values.is_empty() {
         return None;
     }
     let mut s = SystemSettings::new(Origin::Gnome);
-    match text(SCHEMA, "mode").as_str() {
+    match text(SCHEMA, "mode").unwrap_or_default().as_str() {
         "none" => {}
         "auto" => {
             let url = text(SCHEMA, "autoconfig-url");
-            s.pac = PacSource::location(&url);
+            s.pac = url.map_or(Some(PacSource::Unreadable), |url| PacSource::location(&url));
             s.auto_detect = s.pac.is_none();
         }
         "manual" => {
@@ -106,21 +132,37 @@ fn gsettings(values: &Values) -> Option<SystemSettings> {
                 ("socks", RouteSlot::Fallback),
             ] {
                 let child = format!("{SCHEMA}.{key}");
-                let host = text(&child, "host");
+                let Some(host) = text(&child, "host") else {
+                    s.proxies.set(slot, crate::ProxySlot::Unreadable);
+                    continue;
+                };
                 // A zero port disables a slot even when it retains the
                 // previous host.
-                let port = raw(&child, "port");
+                let port = raw(&child, "port").unwrap_or("");
+                if port.is_empty() && raw(&child, "port").is_some() {
+                    s.proxies.set(slot, crate::ProxySlot::Unreadable);
+                    continue;
+                }
                 let enabled = !host.trim().is_empty() && port != "0";
                 let endpoint = enabled.then_some((host.as_str(), port));
                 s.set_at(slot, endpoint, Vocabulary::GSettings);
             }
             let http = format!("{SCHEMA}.http");
-            if raw(&http, "use-authentication") == "true"
+            let auth = raw(&http, "use-authentication").unwrap_or("false");
+            let same = raw(SCHEMA, "use-same-proxy").unwrap_or("true");
+            if !matches!(auth, "true" | "false") || !matches!(same, "true" | "false") {
+                return Some(SystemSettings::unreadable(Origin::Gnome));
+            }
+            if auth == "true"
                 && let crate::ProxySlot::Proxies(list) = &s.proxies.http
                 && let [proxy] = list.as_slice()
             {
-                let user = text(&http, "authentication-user");
-                let password = text(&http, "authentication-password");
+                let (Some(user), Some(password)) = (
+                    text(&http, "authentication-user"),
+                    text(&http, "authentication-password"),
+                ) else {
+                    return Some(SystemSettings::unreadable(Origin::Gnome));
+                };
                 // A login the endpoint cannot carry makes the entry unusable,
                 // as an endpoint Proxy::parse refuses is.
                 s.store(
@@ -141,14 +183,16 @@ fn gsettings(values: &Values) -> Option<SystemSettings> {
                 s.proxies.https.clone_from(&s.proxies.http);
             }
             // On by default, so also where the key is not listed.
-            if s.proxies.fallback.is_unset() && raw(SCHEMA, "use-same-proxy") != "false" {
+            if s.proxies.fallback.is_unset() && same == "true" {
                 s.proxies.fallback.clone_from(&s.proxies.http);
             }
-            let ignored = strings(raw(SCHEMA, "ignore-hosts"));
-            s.bypass = Bypass::from_entries(
-                ignored.iter().map(|value| value.as_str()),
-                Dialect::GSettings,
-            );
+            s.bypass = match strings(raw(SCHEMA, "ignore-hosts").unwrap_or("[]")) {
+                Some(ignored) => Bypass::from_entries(
+                    ignored.iter().map(|value| value.as_str()),
+                    Dialect::GSettings,
+                ),
+                None => Bypass::native([None], Dialect::GSettings),
+            };
         }
         _ => return Some(SystemSettings::unreadable(Origin::Gnome)),
     }
@@ -205,7 +249,12 @@ fn merge_kde<E>(
                 lock_section |= inside && locks(rest);
             } else if line.starts_with('[') {
                 inside = false;
-            } else if inside && let Some((key, value)) = line.split_once('=') {
+            } else if inside && !line.is_empty() && !line.starts_with(['#', ';']) {
+                let Some((key, value)) = line.split_once('=') else {
+                    // No key can repair or override an unidentifiable entry.
+                    values.insert(String::new(), (Zeroizing::default(), true));
+                    continue;
+                };
                 // A key may carry options too, such as `ProxyType[$e]`.
                 let (key, options) = key.split_once('[').unwrap_or((key, ""));
                 let key = key.trim().to_ascii_lowercase();
@@ -225,8 +274,11 @@ fn merge_kde<E>(
 fn kde(values: &KdeValues, env: &KdeEnvironment) -> Option<SystemSettings> {
     let get = |key: &str| values.get(key).map_or("", |(value, _)| value.as_str());
     let mut s = SystemSettings::new(Origin::Kde);
+    if values.contains_key("") {
+        return Some(SystemSettings::unreadable(Origin::Kde));
+    }
     match get("proxytype") {
-        "" | "0" => {}
+        "0" => {}
         mode @ ("1" | "4") => {
             // Plasma saves the variable name, including after Auto-Detect.
             // Resolve it only after merging all files and applying locks.
@@ -271,9 +323,12 @@ fn kde(values: &KdeValues, env: &KdeEnvironment) -> Option<SystemSettings> {
                 // this one. The key stays in the file when the mode changes,
                 // and would send every host but the exceptions past the proxy.
                 if !exceptions.is_empty()
-                    && let Some(list) = lookup(exceptions)
+                    && let Some(bytes) = env.get(exceptions)
                 {
-                    s.bypass = Bypass::parse(list, Dialect::Kde);
+                    s.bypass = match std::str::from_utf8(bytes) {
+                        Ok(list) => Bypass::parse(list, Dialect::Kde),
+                        Err(_) => Bypass::native([None], Dialect::Kde),
+                    };
                 }
             } else {
                 // KConfig takes for true whatever does not say false. The wrong

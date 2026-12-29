@@ -11,7 +11,7 @@ pub(super) enum Value {
     Number(i64),
     Text(SecretText),
     /// The texts of an array.
-    List(Vec<SecretText>),
+    List(Vec<Option<SecretText>>),
     /// Something else, such as the settings of each interface, or a value that
     /// cannot be read.
     Other,
@@ -76,6 +76,23 @@ pub(super) fn settings(values: &Settings) -> Option<SystemSettings> {
     if values.0.is_empty() {
         return None;
     }
+    let flags = [
+        "HTTPEnable",
+        "HTTPSEnable",
+        "FTPEnable",
+        "SOCKSEnable",
+        "ProxyAutoDiscoveryEnable",
+        "ProxyAutoConfigEnable",
+        "ExcludeSimpleHostnames",
+    ];
+    if flags
+        .iter()
+        .any(|key| !matches!(values.0.get(*key), None | Some(Value::Number(_))))
+        || (values.0.contains_key("__SCOPED__")
+            && !flags[..6].iter().any(|key| values.0.contains_key(*key)))
+    {
+        return Some(SystemSettings::unreadable(Origin::MacOs));
+    }
     let mut s = SystemSettings::new(Origin::MacOs);
     for (name, key) in [
         ("HTTP", RouteSlot::Http),
@@ -126,13 +143,15 @@ pub(super) fn settings(values: &Settings) -> Option<SystemSettings> {
     }
     let exceptions = match values.0.get("ExceptionsList") {
         Some(Value::List(list)) => list.as_slice(),
-        _ => &[],
+        None => &[],
+        Some(_) => &[None][..],
     };
-    s.bypass = Bypass::from_entries(
-        exceptions
-            .iter()
-            .map(|entry| &**entry)
-            .chain(values.on("ExcludeSimpleHostnames").then_some("<local>")),
+    s.bypass = Bypass::native(
+        exceptions.iter().map(Option::as_deref).chain(
+            values
+                .on("ExcludeSimpleHostnames")
+                .then_some(Some("<local>")),
+        ),
         Dialect::MacOs,
     );
     Some(s)
@@ -191,8 +210,29 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn malformed_native_settings_retain_their_positions() {
+        for key in ["__SCOPED__", "HTTPEnable", "ProxyAutoDiscoveryEnable"] {
+            let s = settings(&of([(key, Value::Other)])).unwrap();
+            assert_eq!(s.proxies.fallback, crate::ProxySlot::Unreadable);
+        }
+        let list = Value::List(vec![Some("".into()), None, Some("bad:port".into())]);
+        let s = settings(&of([("ExceptionsList", list)])).unwrap();
+        assert_eq!(
+            s.bypass
+                .skipped()
+                .iter()
+                .map(|e| e.index)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        let s = settings(&of([("ExceptionsList", Value::Other)])).unwrap();
+        assert_eq!(s.bypass.skipped().len(), 1);
+    }
+
+    #[test]
     fn system_configuration() {
-        let list = |entries: &[&str]| Value::List(entries.iter().map(|&e| e.into()).collect());
+        let list =
+            |entries: &[&str]| Value::List(entries.iter().map(|&e| Some(e.into())).collect());
         let s = settings(&of([
             ("ExceptionsList", list(&["*.local", "169.254/16"])),
             ("ExcludeSimpleHostnames", Number(1)),

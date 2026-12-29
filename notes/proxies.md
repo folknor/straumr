@@ -123,16 +123,6 @@ Embed `ProxyAddress` in Proxy. Its derived equality and hash drive down tracking
 
 proxy/src/system/posix.rs read_with singles out nmcli 10, active_proxy recognises Exit(Some(10)) to retry and emits literal 10 after the second attempt. proxy/src/pac/wpad.rs leases treats 1 and 8 as absence. diagnostics/src/lib.rs Event::level separately recognises both NetworkManager queries with 8 as service inactive. These agree about 8. The settings path accepts more codes as absence, and lease code 1 still warns. Fallback and severity are different questions. Give ProxyHelperQuery one exit decoder retaining the raw code and naming service inactive, vanished profile and other outcomes. The retry, fallback and reporting policies should consume that classification. Keep the existing log tests distinguishing GNOME 8, lease 1 and NetworkManager 8 and proxy/tests/diagnostics.rs coverage of 10.
 
-## PXY-020 - Broken settings of GNOME, KDE and macOS turn into defaults
-
-*Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-**GNOME and KDE readers turn malformed fields into defaults.** `parse_gsettings` discards incomplete lines, `strings` accepts an unterminated quote and drops failed escapes, and `text` substitutes empty for no decoded string. A manual host with no readable quoted value disables a slot, while unreadable auto URL text can start WPAD. KDE `merge_kde` ignores lines without an equals sign, and a missing ProxyType acts as off. KDE mode 4 treats a non-UTF-8 exceptions variable as missing with no skipped-entry evidence. Use distinct absent, blank, malformed and parsed values, preserve field identifiers and test damaged fields alongside valid empty ones. Enforce that only explicit absence paths reach defaults.
-
-*Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-The macOS adapter treats a wrong-typed enable value as off in `Settings::on`, while an enabled endpoint with a wrong-typed port becomes unreadable. CF array conversion filters out unconvertible members before bypass can count them. GNOME `strings` accepts an unterminated quoted value and drops a failed escape through Option iteration. These are lossy conversions. Distinguish missing, malformed and present at the provider boundary. I did not establish which malformed shapes real providers emit.
-
 ## PXY-021 - An unknown desktop or an unusable root is passed over silently
 
 *Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
@@ -144,12 +134,6 @@ The macOS adapter treats a wrong-typed enable value as off in `Settings::on`, wh
 *Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
 
 **WPAD opens the display text of an error subject.** `pac/wpad.rs::read_name` calls File::open on `HostFile::to_string()`. The actual paths live in the reasons macro in `error.rs`. A wording change redirects I/O. Give HostFile a typed path in the host adapter and derive its label from that. Inject the opener into the production path and forbid opening formatted display text. Test the exact kernel, hostname and resolver paths, missing versus denied files and the BSD call. Outside the BSD list, lack of both Linux-style hostname sources yields no guesses. A short name also needs resolv.conf, ignores LOCALDOMAIN and selects only one domain. Distinguish missing host data from a completed empty search in diagnostics. The source comment promising never to reach a public suffix overstates the no-list length heuristic, as the guide acknowledges. Test the feature matrix and qualify that claim.
-
-## PXY-023 - macOS and Windows lose parts of their settings on the way
-
-*Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-**Native settings have other silent losses.** `system/cfnetwork.rs::value` filters failed array conversions before `macos::settings` sees ExceptionsList. A non-list also becomes empty. This loses skipped counts and shifts later indices. Non-numeric enable flags count as off and only top-level settings count. Windows `winhttp::copy` substitutes U+FFFD for malformed UTF-16 even for URL and login data. Keep per-field decode outcomes and original array positions, distinguish invalid flags from absent ones, and test malformed native values against the pure settings parsers plus native conversion fixtures. Report unsupported scoped-only settings. System defaults may intentionally differ, so selecting a different interface's policy requires a product decision.
 
 ## PXY-024 - Reading the settings of Windows ignores the time limit
 

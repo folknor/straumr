@@ -343,6 +343,9 @@ fn an_unknown_mode_is_not_an_absent_one() {
     for (settings, origin) in [
         (gnome(&format!("{SCHEMA} mode 'other'")), Origin::Gnome),
         (gnome(&format!("{SCHEMA} mode ''")), Origin::Gnome),
+        (gnome(&format!("{SCHEMA} mode")), Origin::Gnome),
+        (kde("[Proxy Settings]\nhttpProxy=p"), Origin::Kde),
+        (kde("[Proxy Settings]\nProxyType=0\nhttpProxy"), Origin::Kde),
         (kde("[Proxy Settings]\nProxyType=5"), Origin::Kde),
         (kde("[Proxy Settings]\nProxyType=manual"), Origin::Kde),
         (network_manager("other\n\n\n"), Origin::NetworkManager),
@@ -399,6 +402,7 @@ fn discovery_kde_looks_up_the_merged_names_once() {
     }
     // ReversedException is left over from the manual mode, and is not
     // taken for a list of the only hosts that use the proxy.
+    assert_eq!(settings("INVALID").bypass.skipped().len(), 1);
     let s = settings("ONLY");
     assert!(direct(&s, "http://inside.example/"));
     assert!(!direct(&s, "http://outside.example/"));
@@ -519,7 +523,7 @@ fn kde_directories_end_with_the_users_own() {
 
 #[test]
 fn discovery_gsettings_preserves_escaped_values() {
-    let values = strings(r#"['a\tb', 'c\\d', 'x\ny', 'a\u0007b']"#);
+    let values = strings(r#"['a\tb', 'c\\d', 'x\ny', 'a\u0007b']"#).unwrap();
     let decoded: Vec<_> = values.iter().map(|v| v.as_str()).collect();
     assert_eq!(decoded, ["a\tb", "c\\d", "x\ny", "a\u{7}b"]);
 }
@@ -672,7 +676,7 @@ org.gnome.system.proxy.http authentication-password 's3cret'
     let s = gnome("org.gnome.system.proxy mode 'none'").unwrap();
     assert!(!s.covers_more_than_ftp() && s.proxies.is_empty());
     assert!(gnome("").is_none());
-    assert!(strings("@as []").is_empty());
+    assert!(strings("@as []").unwrap().is_empty());
 }
 #[test]
 fn kde_settings() {
@@ -936,4 +940,23 @@ fn a_proxy_for_ftp_alone_waits_for_the_other_sources() {
         let gnome = ftp(Origin::Gnome, slot);
         assert_eq!(of(choose("", &gnome, &kde, &none)), Origin::Gnome);
     }
+}
+
+#[test]
+fn damaged_strings_never_enable_discovery_or_disable_a_proxy() {
+    for bad in ["", "raw", "'open", "'\\uZZZZ'", "'x' 'y'", "['x']"] {
+        let auto = gnome(&format!(
+            "{SCHEMA} mode 'auto'\n{SCHEMA} autoconfig-url {bad}"
+        ))
+        .unwrap();
+        assert!(!auto.auto_detect);
+        assert_eq!(auto.pac, Some(PacSource::Unreadable));
+        let manual = gnome(&format!("{SCHEMA} mode 'manual'\n{SCHEMA}.http host {bad}")).unwrap();
+        assert_eq!(manual.proxies.http, crate::ProxySlot::Unreadable);
+    }
+    assert!(
+        gnome(&format!("{SCHEMA} mode 'auto'\n{SCHEMA} autoconfig-url ''"))
+            .unwrap()
+            .auto_detect
+    );
 }

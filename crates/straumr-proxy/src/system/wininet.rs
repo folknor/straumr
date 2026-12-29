@@ -2,6 +2,23 @@
 use super::{Origin, PacSource, SystemSettings};
 use crate::{Bypass, Dialect, Proxy, ProxySlot, Scheme, SecretText, proxy::Vocabulary};
 
+/// Reject unpaired surrogates. A replacement character could change a
+/// destination or a password. Wipe even the prefix on a decoding failure.
+pub(super) fn decoded(units: &[u16]) -> crate::Result<SecretText> {
+    let mut text = straumr_crypto::Zeroizing::new(String::with_capacity(units.len() * 3));
+    for c in char::decode_utf16(units.iter().copied()) {
+        text.push(c.map_err(|_| crate::Error::InvalidSystemSettings(Origin::Windows))?);
+    }
+    Ok(std::mem::take(&mut *text).into())
+}
+
+#[test]
+fn native_strings_require_complete_surrogate_pairs() {
+    assert!(decoded(&[65, 0xd800]).is_err());
+    assert!(decoded(&[0xdc00]).is_err());
+    assert_eq!(&*decoded(&[0xd83d, 0xde00]).unwrap(), "😀");
+}
+
 // No Debug: any of these can hold a login.
 #[derive(Default)]
 pub(crate) struct InternetOptions {

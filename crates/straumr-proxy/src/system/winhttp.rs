@@ -35,23 +35,19 @@ unsafe fn units(p: *const u16) -> usize {
 ///
 /// # Safety
 /// `p` is null or points at a NUL-terminated string.
-unsafe fn copy(p: *const u16) -> Option<SecretText> {
+unsafe fn copy(p: *const u16) -> Result<Option<SecretText>> {
     if p.is_null() {
-        return None;
+        return Ok(None);
     }
     // SAFETY: the string is readable up to its NUL.
     let units = unsafe { std::slice::from_raw_parts(p, units(p)) };
-    // A unit takes at most three bytes, so the text never grows, which would leave a copy.
-    let mut text = String::with_capacity(units.len() * 3);
-    let chars = char::decode_utf16(units.iter().copied());
-    text.extend(chars.map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)));
-    Some(text.into())
+    wininet::decoded(units).map(Some)
 }
 /// Copy, wipe and free a string that WinHTTP allocated.
 ///
 /// # Safety
 /// As for `copy`, and a non-null `p` is a `GlobalAlloc` block the caller owns.
-unsafe fn take(p: *mut u16) -> Option<SecretText> {
+unsafe fn take(p: *mut u16) -> Result<Option<SecretText>> {
     // SAFETY: as the caller promises.
     let text = unsafe { copy(p) };
     if !p.is_null() {
@@ -93,9 +89,9 @@ pub(super) fn read() -> Result<Option<SystemSettings>> {
     };
     Ok(Some(wininet::settings(&InternetOptions {
         auto_detect: config.fAutoDetect != 0,
-        pac_url,
-        proxy,
-        bypass,
+        pac_url: pac_url?,
+        proxy: proxy?,
+        bypass: bypass?,
     })))
 }
 
@@ -331,7 +327,7 @@ unsafe fn route(entry: &WINHTTP_PROXY_RESULT_ENTRY) -> Option<Route> {
     }
     let scheme = Scheme::from_winhttp(entry.ProxyScheme)?;
     // SAFETY: the string belongs to the result.
-    let host = unsafe { copy(entry.pwszProxy) }?;
+    let host = unsafe { copy(entry.pwszProxy) }.ok()??;
     let port = match entry.ProxyPort {
         0 => scheme.default_port(),
         port => port,
