@@ -349,15 +349,9 @@ pub(crate) async fn held_to<T>(
     }
 }
 
-#[cfg(all(test, feature = "blocking"))]
-mod tests {
+#[cfg(test)]
+mod policy_tests {
     use crate::*;
-    use futures_lite::future;
-    use std::{
-        sync::Arc,
-        task::Poll,
-        time::{Duration, Instant},
-    };
     #[test]
     fn worker_start_after_expiration_cannot_erase_local_wait() {
         use socket::DialWait;
@@ -481,7 +475,17 @@ mod tests {
             &[Protocol::Http2, Protocol::Http1]
         );
     }
+}
 
+#[cfg(all(test, feature = "blocking"))]
+mod tests {
+    use crate::*;
+    use futures_lite::future;
+    use std::{
+        sync::Arc,
+        task::Poll,
+        time::{Duration, Instant},
+    };
     fn run(connector: &dyn Connector, target: Target) -> Result<Transport> {
         future::block_on(target.connect(connector))
     }

@@ -77,10 +77,6 @@ Most useful additions would be a table of terminal transitions asserting code, e
 
 Split client/pool/tests.rs by path learning, scheduling, eviction, runtime isolation and hostile wake/drop behavior.
 
-## TST-089 - Transport tests are gated by drivers that they do not use
-
-Run the pure origin normalization and ALPN selection tests in straumr-http/src/transport.rs independently of the blocking reactor.
-
 # Proxies
 
 ## TST-093 - Tests of proxies should use one set of scenarios
