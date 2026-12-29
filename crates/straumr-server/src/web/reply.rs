@@ -292,11 +292,21 @@ impl Trailers {
         }
         self
     }
-    pub(super) fn checked(&self) -> io::Result<Vec<(&str, &[u8])>> {
+    pub(super) fn checked(self) -> io::Result<CheckedTrailers> {
         match self.error {
             Some(error) => Err(error.into()),
-            None => Ok(self.fields.iter().map(|(n, v)| (&n[..], &v[..])).collect()),
+            None => Ok(CheckedTrailers(self.fields)),
         }
+    }
+}
+#[derive(Default)]
+pub(super) struct CheckedTrailers(Vec<(String, Vec<u8>)>);
+impl CheckedTrailers {
+    pub(super) fn nonempty(self) -> Option<Self> {
+        (!self.0.is_empty()).then_some(self)
+    }
+    pub(super) fn fields(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        self.0.iter().map(|(n, v)| (&n[..], &v[..]))
     }
 }
 /// Shows the names of the fields and the lengths of the values.

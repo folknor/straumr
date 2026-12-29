@@ -6,10 +6,11 @@ use crate::{
     exchange::{BLOCK, UploadFailure, UploadState},
     failure::Failed,
     web::{
-        App, Config, Reader, Reply, ReplyBody, Request, Trailers, Whose,
+        App, Config, Reader, Reply, ReplyBody, Request, Whose,
         blocks::{Block, Blocks},
         drive::{self, Runs, Unsent, disagree},
         quiet::{self, Patience, Wait},
+        reply::CheckedTrailers,
         stage::{Stage, Started, furnish},
         sync,
     },
@@ -269,13 +270,12 @@ async fn answer(
 async fn trailing(
     page: &mut Page<'_>,
     trailers: Option<super::super::reply::Pending>,
-) -> Result<Option<Trailers>, Failed> {
+) -> Result<Option<CheckedTrailers>, Failed> {
     let Some(trailers) = trailers else {
         return Ok(None);
     };
     let trailers = drive::ended(page, trailers).await?;
-    let none = trailers.checked().map_err(Failed::application)?.is_empty();
-    Ok((!none).then_some(trailers))
+    Ok(trailers.nonempty())
 }
 
 async fn buffered(

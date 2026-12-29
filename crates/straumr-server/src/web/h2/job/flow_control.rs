@@ -1,4 +1,5 @@
 use super::*;
+use crate::web::Trailers;
 use crate::{BodyFraming, FinalStatus, Response, time::Deadline};
 use std::{
     sync::atomic::{AtomicUsize, Ordering},

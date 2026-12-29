@@ -139,18 +139,6 @@ Give the answer an origin such as application, handler failure, capacity refusal
 
 `Reply::settled` returns `Result<Reply, Task<Reply>>` where the error arm means work is pending. Use a ready-or-deferred settlement with one await operation. It should take a single observation pairing an upload with its failure. Today an arbitrary `Arc<UploadState>` and an unrelated `Option<BodyError>` type-check together. Keep the distinction between observing a layer return and calling `UploadState::answer` at the application boundary, particularly for duplex uploads.
 
-## SRV-048 - Trailers are checked, thrown away and checked again
-
-*Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Trailer validity is established, discarded and checked again.** `h2/job.rs::trailing` calls `Trailers::checked`, allocates a borrowed field vector to ask whether it is empty and hands the original object back. `h2.rs::Stream::send` repeats the conversion and defaults an error to an empty list. The object is unchanged in transit, so I found no present invalid trailer accepted this way. `drive::ended` also defaults a missing Closing result to empty. Have Closing return its result directly and move a checked owned trailer type through End. Only the truly empty variant should mean no fields. Test invalid, empty and nonempty trailers in both protocols including the existing last-block and flow-control cases.
-
-*Design hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-`h2/mail::Part` is the product of an optional head, possibly empty bytes and an optional end. `End::Whole(Option<Trailers>)` holds an unchecked builder again. `h2/job::trailing` calls `checked`, allocates a vector just to test emptiness, then passes the builder. `Stream::send` calls `checked().unwrap_or_default()` and collects a further vector of header fields. Today's immutable value has passed the check. This is a repeated check of one rule, not two independent trailer policies. But the type forgets the result and the last consumer would silently substitute no fields on failure.
-
-Consume the builder into checked owned fields once, represent empty separately and pass only checked fields to the sender. Preserve the HTTP core's validation at encoding. Split the producer interface into first publication and continuation, with an explicit finish or reported failure. Retain the ability to send head, bytes and end together. Give `Stream::send` named outcomes for more, complete, already reported and engine error in place of `Result<bool, Option<SendError>>`. Distinguish mailbox capacity from passage through both windows. `Mail::collect` frees the slot before `flushed` can acknowledge a nonempty block. The latter still says nothing about socket flush or peer receipt.
-
 ## SRV-050 - Filters can produce any amount
 
 *Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*

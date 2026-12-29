@@ -1106,11 +1106,16 @@ impl<W: Wire> filter::BodySink for Sink<'_, W> {
 }
 
 /// Wait for the trailers of a body that has ended, under the terms of its source.
-pub(super) async fn ended(w: &mut impl Runs, trailers: reply::Pending) -> Result<Trailers, Failed> {
+pub(super) async fn ended(
+    w: &mut impl Runs,
+    trailers: reply::Pending,
+) -> Result<reply::CheckedTrailers, Failed> {
     let (mut reader, done) = reply::Closing::watch(trailers);
     w.source(&mut reader, &mut [0]).await?;
     let done = done.lock().take();
-    Ok(done.unwrap_or_default())
+    done.ok_or_else(|| disagree(crate::DriverFault::MissingTrailers))?
+        .checked()
+        .map_err(Failed::application)
 }
 
 /// Why a reply's head did not go out.
@@ -1450,9 +1455,9 @@ async fn answer<W: Wire>(
             }
             let trailers = match trailers {
                 Some(trailers) => ended(w, trailers).await?,
-                None => Trailers::default(),
+                None => reply::CheckedTrailers::default(),
             };
-            let trailers = trailers.checked().map_err(Failed::application)?;
+            let trailers: Vec<_> = trailers.fields().collect();
             out.clear();
             c.end_body_with_trailers(token, &trailers, out)
                 .map_err(engine)?;

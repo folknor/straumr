@@ -10,7 +10,7 @@ use crate::{
     locks::{BellLock, MailLock},
     pace::{self, Pace},
     time::Deadline,
-    web::{Trailers, body::Feed},
+    web::{body::Feed, reply::CheckedTrailers},
 };
 use std::{
     sync::Arc,
@@ -68,7 +68,7 @@ pub(super) struct Part {
 }
 pub(super) enum End {
     /// All of it is there.
-    Whole(Option<Trailers>),
+    Whole(Option<CheckedTrailers>),
     /// There will be no more, and what there was is not all.
     Broken,
 }

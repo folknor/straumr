@@ -2015,9 +2015,8 @@ impl Stream<'_> {
             None => Ok(false),
             Some(End::Whole(None)) => Ok(true),
             Some(End::Whole(Some(trailers))) => {
-                let fields = trailers.checked().unwrap_or_default();
-                let fields: Vec<_> = fields
-                    .into_iter()
+                let fields: Vec<_> = trailers
+                    .fields()
                     .map(|(name, value)| HeaderField::new(name.as_bytes(), value))
                     .collect();
                 engine.send_trailers(stream, &fields).map_err(Some)?;

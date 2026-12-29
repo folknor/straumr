@@ -987,6 +987,7 @@ impl From<CutShort> for io::Error {
 #[cfg(feature = "web")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DriverFault {
+    MissingTrailers,
     MissingSource,
     MissingBody,
     HandoffMismatch,
@@ -1003,6 +1004,7 @@ pub enum DriverFault {
 impl fmt::Display for DriverFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::MissingTrailers => "trailer future ended without a result",
             Self::MissingSource => "a reply declares a body it has not",
             Self::MissingBody => "the engine waits for a body",
             Self::HandoffMismatch => "a handoff that only one side knows of",
