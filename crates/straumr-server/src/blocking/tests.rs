@@ -637,7 +637,9 @@ fn half_close_never_outlives_the_write_or_connection_budget_unnoticed() {
         let failed = driver.drive(&mut stream, &reject).unwrap_err();
         assert!(stream.finished);
         if total != Duration::MAX {
-            assert_eq!(driver.io.current(), Phase::Connection);
+            // The operation is the half-close. The failure pins the overriding deadline.
+            assert_eq!(driver.io.current(), Phase::Linger);
+            assert_eq!(failed.phase, Some(Phase::Connection));
             assert_eq!(
                 failed.cause,
                 crate::FailureCause::Cancelled(Cancelled::ConnectionDeadline)

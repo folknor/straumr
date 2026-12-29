@@ -20,9 +20,19 @@ impl io::Write for Limited {
         if b.len() > self.limit - self.bytes.len() {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
-        self.bytes
-            .try_reserve_exact(b.len())
-            .map_err(io::Error::other)?;
+        let needed = self.bytes.len() + b.len();
+        if needed > self.bytes.capacity() {
+            // Grow geometrically for streamed replies without reserving past the wire limit.
+            let capacity = self
+                .bytes
+                .capacity()
+                .saturating_mul(2)
+                .max(needed)
+                .min(self.limit);
+            self.bytes
+                .try_reserve_exact(capacity - self.bytes.len())
+                .map_err(io::Error::other)?;
+        }
         self.bytes.extend_from_slice(b);
         Ok(b.len())
     }
