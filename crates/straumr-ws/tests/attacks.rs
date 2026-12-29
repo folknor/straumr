@@ -217,7 +217,7 @@ fn test_attack_pong_flood_output_stays_empty() {
 
 #[test]
 fn test_attack_close_reason_control_characters_delivered_verbatim() {
-    let mut conn = common::masks::client([9; 32]);
+    let mut conn = straumr_test_ws::client([9; 32]);
     let mut payload = 1000u16.to_be_bytes().to_vec();
     payload.extend_from_slice("bye\n\u{1b}[31mred".as_bytes());
     let _feed_result = conn.feed(&server_frame(0x8, true, &payload));
@@ -362,7 +362,7 @@ fn test_attack_os_masking_keys_distinct_across_connections() {
 #[test]
 fn test_attack_injected_masks_follow_source_across_refills() {
     // With a zero seed the source emits consecutive little-endian words.
-    let mut conn = common::masks::client([0; 32]);
+    let mut conn = straumr_test_ws::client([0; 32]);
     for word in 0_u32..1_000 {
         conn.send_binary(b"x").unwrap();
         let [a, b, c, d] = word.to_le_bytes();
@@ -378,7 +378,7 @@ fn test_attack_injected_masks_follow_source_across_refills() {
 
 #[test]
 fn test_attack_masked_server_frame_fails_1002() {
-    let mut conn = common::masks::client([1; 32]);
+    let mut conn = straumr_test_ws::client([1; 32]);
     let _feed_result = conn.feed(&client_frame(0x1, true, b"x"));
     assert_eq!(conn.poll().unwrap_err(), WsError::MaskedFrame);
 }
@@ -485,7 +485,7 @@ fn test_attack_compressed_frame_fails_1002_from_its_header() {
     ]
     .concat();
     for opcode in [0x1, 0x2] {
-        for mut conn in [Connection::server(), common::masks::client([3; 32])] {
+        for mut conn in [Connection::server(), straumr_test_ws::client([3; 32])] {
             let masked = conn.role() == straumr_ws::Role::Server;
             let wire = common::raw(0x80 | 0x40 | opcode, masked, &bomb);
             // The header alone is enough: no payload is read or kept.

@@ -114,7 +114,7 @@ async fn test_async_every_cut_of_a_transcript() {
                 let conn = if role == 0 {
                     Connection::server()
                 } else {
-                    common::masks::client([9; 32])
+                    straumr_test_ws::client([9; 32])
                 };
                 let (first, second) = wire.split_at(cut);
                 let mut ws = if leftover {

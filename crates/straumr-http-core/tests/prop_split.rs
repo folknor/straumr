@@ -1,5 +1,3 @@
-#![cfg(feature = "client")]
-
 //! Split invariance where the default drivers do not reach, and every
 //! budget at its limit and one over at every split.
 //!

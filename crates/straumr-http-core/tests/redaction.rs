@@ -1,5 +1,3 @@
-#![cfg(feature = "client")]
-
 //! Secrets leaked through logs.
 //!
 //! `Debug` of a message, and of whatever holds or processes one, shows

@@ -127,7 +127,7 @@ async fn test_async_finish_reports_a_failed_shutdown() {
         s.eof = true;
         s.fail_shutdown = Some(io::ErrorKind::ConnectionAborted);
     });
-    let conn = common::masks::client([1; 32]);
+    let conn = straumr_test_ws::client([1; 32]);
     let mut ws = WebSocket::from_upgraded(stream.clone(), &[], conn);
     assert!(next(&mut ws).await.is_close());
     assert!(matches!(ws.finish().await, Err(Error::Io(_))));

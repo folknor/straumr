@@ -1,5 +1,3 @@
-#![cfg(feature = "client")]
-
 //! The Tier-3 writer and the standalone chunked decoder against the paths
 //! they share code with.
 //!

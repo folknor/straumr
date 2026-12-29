@@ -1,5 +1,3 @@
-#![cfg(feature = "client")]
-
 //! Differential test against `httparse` (dev-dependency only).
 //!
 //! For every input on which `ServerConn` accepts a complete request head,

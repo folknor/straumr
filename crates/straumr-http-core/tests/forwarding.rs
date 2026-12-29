@@ -1,5 +1,3 @@
-#![cfg(feature = "client")]
-
 //! Proxy-side helpers, hop-by-hop removal and `Request::forward_from`, and two
 //! rules of a connection: HTTP/2 preface detection and the opt-in client
 //! obs-fold tolerance.

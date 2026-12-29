@@ -1,5 +1,3 @@
-#![cfg(feature = "client")]
-
 //! Property tests for the invariants of the engines.
 //!
 //! - Round trip: a request serialized by `ClientConn` and parsed by

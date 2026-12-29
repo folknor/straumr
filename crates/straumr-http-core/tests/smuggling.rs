@@ -1,5 +1,3 @@
-#![cfg(feature = "client")]
-
 //! Request smuggling vectors. Each one is a message that two HTTP
 //! implementations have been known to frame differently (CL.TE, TE.CL,
 //! TE.TE obfuscation, line-ending confusion). Every vector must be refused

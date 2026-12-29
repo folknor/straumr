@@ -1,5 +1,3 @@
-#![cfg(feature = "client")]
-
 //! The stateless parsers (`parse_request_head`, `parse_response_head`) and
 //! the connections run the same scanner and interpretation code; these
 //! properties check that they also give the same answer, for arbitrary

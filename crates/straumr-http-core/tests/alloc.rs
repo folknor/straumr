@@ -1,5 +1,3 @@
-#![cfg(feature = "client")]
-
 //! Allocation proofs, with a counting global allocator.
 //!
 //! The core claims that steady-state parsing allocates nothing (the input

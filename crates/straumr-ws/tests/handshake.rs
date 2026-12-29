@@ -910,7 +910,7 @@ fn http_upgrade_pairs_the_negotiated_fields_with_policy_limits() {
             .is::<straumr_ws::WrongUpgradeState>()
     );
     assert!(Upgrade::recover(Box::new(())).is_err());
-    assert!(Upgrade::recover(Box::new(common::masks::client([7; 32]))).is_err());
+    assert!(Upgrade::recover(Box::new(straumr_test_ws::client([7; 32]))).is_err());
 }
 
 #[test]

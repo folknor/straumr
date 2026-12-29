@@ -1,5 +1,3 @@
-#![cfg(feature = "client")]
-
 //! Differential test against a reference parser.
 //!
 //! The reference (`straumr_test_http1::reference`, shared with the fuzz

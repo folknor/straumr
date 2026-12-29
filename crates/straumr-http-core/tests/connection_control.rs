@@ -1,5 +1,3 @@
-#![cfg(feature = "client")]
-
 //! What a driver controls and observes on a live connection, the
 //! per-line field budget, and the 0.4 reserved field names.
 

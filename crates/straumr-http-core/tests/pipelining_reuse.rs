@@ -1,5 +1,3 @@
-#![cfg(feature = "client")]
-
 //! Client pipelining, connection reuse and buffer pooling.
 
 use proptest::prelude::*;

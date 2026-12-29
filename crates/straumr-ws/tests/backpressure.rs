@@ -195,7 +195,7 @@ fn test_prepared_message_broadcast_and_refusals() {
     b.send_prepared(&msg).unwrap();
     assert_eq!(a.output(), b.output());
     // A client reading it gets the whole text.
-    let mut client = common::masks::client([3; 32]);
+    let mut client = straumr_test_ws::client([3; 32]);
     let (events, _) = drive(&mut client, &[a.output()], false);
     assert_eq!(events, [common::Ev::Text("x".repeat(300))]);
     // Refused for a client, during fragments, past the budget.
@@ -289,7 +289,7 @@ fn test_stats_count_both_directions() {
 
 #[test]
 fn test_wipe_zeroes_and_fails() {
-    let mut conn = common::masks::client([4; 32]);
+    let mut conn = straumr_test_ws::client([4; 32]);
     conn.send_text("secret").unwrap();
     let _feed_result = conn.feed(&common::server_frame(0x1, false, b"half a secr"));
     drop(conn.poll());
@@ -384,7 +384,7 @@ fn exact_fragment_budgets_match_prepared_and_masked_wire() {
             let expected = len + headers + if masked { count * 4 } else { 0 };
             let endpoint = || {
                 if masked {
-                    common::masks::client([4; 32])
+                    straumr_test_ws::client([4; 32])
                 } else {
                     Connection::server()
                 }
@@ -527,7 +527,8 @@ fn test_pong_behind_user_frame_kept() {
 fn test_client_full_output_fits_masked_pong_and_close() {
     // A client's masked Pong and Close are 131 bytes each: both must fit
     // above a full output budget.
-    let mut conn = common::masks::client([7; 32]).with_limits(Limits::new().with_max_output(1000));
+    let mut conn =
+        straumr_test_ws::client([7; 32]).with_limits(Limits::new().with_max_output(1000));
     conn.send_binary(&[0; 992]).unwrap();
     assert_eq!(conn.buffered_output(), 1000);
     let mut ping = vec![0x89, 125];

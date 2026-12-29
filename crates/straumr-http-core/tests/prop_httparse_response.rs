@@ -1,5 +1,3 @@
-#![cfg(feature = "client")]
-
 //! Differential test against `httparse` (dev-dependency only), response side.
 //!
 //! For every input on which `parse_response_head` (the stateless parser,

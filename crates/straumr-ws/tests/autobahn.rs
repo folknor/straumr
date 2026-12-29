@@ -627,7 +627,7 @@ fn cases() -> Vec<Case> {
 
 fn run(case: &Case, pieces: &[&[u8]]) -> (Vec<Ev>, Vec<(Opcode, Vec<u8>)>) {
     let mut conn = if case.client {
-        common::masks::client([3; 32])
+        straumr_test_ws::client([3; 32])
     } else {
         Connection::server()
     }

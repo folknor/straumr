@@ -129,7 +129,6 @@ fn components_cannot_inject_lines_or_hide_fields() {
     );
 }
 
-#[cfg(feature = "client")]
 #[test]
 fn response_status_line_and_empty_fields() {
     for (line, status) in [

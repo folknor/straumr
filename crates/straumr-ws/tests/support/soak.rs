@@ -10,9 +10,6 @@
 //! advance its clock. A round is as many steps as there are pairs. Nothing depends on the
 //! speed of the machine, so a run with the same settings does the same again.
 
-#[path = "../common/masks.rs"]
-mod masks;
-
 use std::time::Duration;
 
 use straumr_ws::{
@@ -238,7 +235,7 @@ impl Pair {
         let mut s = [0; 32];
         s[..8].copy_from_slice(&seed.to_le_bytes());
         Self {
-            client: End::new(masks::client(s)),
+            client: End::new(straumr_test_ws::client(s)),
             server: End::new(Connection::server()),
             clock: 0,
         }

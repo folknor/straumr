@@ -1,5 +1,3 @@
-#![cfg(feature = "client")]
-
 //! RFC 9112 / RFC 9110 conformance table.
 //!
 //! Each row is one MUST or SHOULD statement relevant to this layer

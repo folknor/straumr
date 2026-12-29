@@ -239,16 +239,6 @@ One provably redundant branch is the empty-seed guard in `devtools/fuzz-engine/s
 
 `devtools/fuzz/src/gzip.rs` uses its own 65,535 in an output bound based on the number of blocks and cuts. `straumr-server/src/web/compress/deflate/mod.rs` publishes the same `BLOCK` to the module already compiled by that harness. Use the encoder's block capacity for that implementation-dependent bound. Keep independent decompression with zlib-rs and independently chosen boundary cases.
 
-## KIT-041 - Tests take the shared masks and drivers through what was left behind
-
-*Paths relative to `crates/`.*
-
-The engine, the runner and the shared test code of the fuzzers have places of their own. Two leftovers wait for files that other work had when that landed.
-
-`straumr-ws/tests/common/masks.rs` only passes on to `straumr_test_ws::client`. Its users are `async_model.rs`, `blocking.rs`, `handshake.rs` and `support/soak.rs`, which import it by path, and every test that says `common::masks::client`. Name the crate in all of them, and remove the file and `pub mod masks` from `tests/common/mod.rs`.
-
-The integration tests of `straumr-http-core` begin with `#![cfg(feature = "client")]`, and one item of `upgrade.rs` has the same condition. `straumr-test-http1` turns the feature on in every build of those tests, so the condition is never false. Remove it there. The conditions in `straumr-http-core/src` are for builds without the tests and stay.
-
 # Shared test crates and family tests
 
 ## KIT-042 - Programs of the host are looked up and judged apart

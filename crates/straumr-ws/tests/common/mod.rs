@@ -4,8 +4,6 @@
 
 #![allow(dead_code)]
 
-pub mod masks;
-
 use straumr_ws::{
     Connection, Event, WsError,
     frame::{FrameHeader, Opcode, apply_mask},

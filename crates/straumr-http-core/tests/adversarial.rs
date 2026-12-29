@@ -1,5 +1,3 @@
-#![cfg(feature = "client")]
-
 //! Adversarial review cases (RFC 9110 / RFC 9112), sans-IO.
 //!
 //! Each test pins one behaviour a hostile or merely unusual peer can

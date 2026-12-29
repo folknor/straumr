@@ -1,5 +1,3 @@
-#![cfg(feature = "client")]
-
 //! RFC 9112 cases as data: requests and responses that must parse, with
 //! what they must parse to, and malformed messages with the exact error
 //! each must produce. Every case is run fed whole and fed one byte at a

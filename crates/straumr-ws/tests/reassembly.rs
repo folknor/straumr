@@ -43,7 +43,7 @@ fn implicit_frame_budget_tracks_messages_in_both_directions() {
     let limits = Limits::new().with_max_message(126);
     assert_eq!(limits.max_frame(), 126);
     assert_eq!(limits.with_max_message(1 << 30).max_frame(), 1 << 30);
-    let mut client = common::masks::client([4; 32]).with_limits(limits);
+    let mut client = straumr_test_ws::client([4; 32]).with_limits(limits);
     let mut wire = vec![0x82, 126, 0, 126];
     wire.extend_from_slice(&[7; 126]);
     client.feed_all(&wire);
@@ -54,7 +54,7 @@ fn implicit_frame_budget_tracks_messages_in_both_directions() {
         .unwrap()
         .with_max_message(126);
     assert_eq!(explicit, limits.try_with_max_frame(125).unwrap());
-    let mut client = common::masks::client([4; 32]).with_limits(explicit);
+    let mut client = straumr_test_ws::client([4; 32]).with_limits(explicit);
     client.feed_all(&wire);
     assert_eq!(client.poll().unwrap_err(), WsError::FrameTooLarge);
 }

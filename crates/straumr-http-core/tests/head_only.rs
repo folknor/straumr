@@ -1,5 +1,3 @@
-#![cfg(feature = "client")]
-
 //! The head from `ServerConn::respond_head_only` and the body the caller
 //! sends after a `Raw` plan match the output of `respond` byte for byte.
 //! Both methods leave the connection in the same state.

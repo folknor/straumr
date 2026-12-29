@@ -1,5 +1,3 @@
-#![cfg(feature = "client")]
-
 use straumr_http_core::{Limits, ServerConn, ServerEvent};
 
 fn head(size: usize) -> Vec<u8> {

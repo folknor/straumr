@@ -1,5 +1,3 @@
-#![cfg(feature = "client")]
-
 //! Trailer sections, both directions, and quote-aware list splitting.
 //!
 //! Incoming trailers are validated with the header rules and their own

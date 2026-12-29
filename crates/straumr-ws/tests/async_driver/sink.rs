@@ -294,7 +294,7 @@ async fn feed_admits_exact_wire_size_without_writing() {
     for masked in [false, true] {
         let (stream, _peer) = duplex(1);
         let conn = if masked {
-            common::masks::client([5; 32])
+            straumr_test_ws::client([5; 32])
         } else {
             Connection::server()
         };

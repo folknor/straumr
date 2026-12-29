@@ -1,5 +1,3 @@
-#![cfg(feature = "client")]
-
 //! Interim (1xx) responses and `Expect: 100-continue`, both sides.
 
 use straumr_http_core::{

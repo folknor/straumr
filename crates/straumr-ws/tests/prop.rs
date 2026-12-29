@@ -231,7 +231,7 @@ proptest! {
         frame_limit in prop_oneof![Just(1u64 << 20), 125u64..400],
     ) {
         let limits = Limits::new().try_with_max_frame(frame_limit).unwrap().try_with_send_frame(frame_limit).unwrap();
-        let mut client = common::masks::client(seed).with_limits(limits);
+        let mut client = straumr_test_ws::client(seed).with_limits(limits);
         let wire = send_all(&mut client, &msgs);
         let mut server = Connection::server().with_limits(limits);
         let (events, _) = drive(&mut server, &split(&wire, &cuts), false);
@@ -245,7 +245,7 @@ proptest! {
     ) {
         let mut server = Connection::server();
         let wire = send_all(&mut server, &msgs);
-        let mut client = common::masks::client([9; 32]);
+        let mut client = straumr_test_ws::client([9; 32]);
         let (events, _) = drive(&mut client, &split(&wire, &cuts), false);
         prop_assert_eq!(events, expected(&msgs));
     }
@@ -363,7 +363,7 @@ proptest! {
             // Lifted entirely: a hostile length must still cost nothing.
             _ => Limits::new().try_with_max_frame(u64::MAX).unwrap().with_max_message(u64::MAX),
         };
-        let mut conn = if client { common::masks::client([1; 32]) } else { Connection::server() }
+        let mut conn = if client { straumr_test_ws::client([1; 32]) } else { Connection::server() }
             .with_limits(limits);
         let _ = drive(&mut conn, &split(&input, &cuts), eof);
     }
@@ -404,7 +404,7 @@ proptest! {
 #[test]
 fn test_receive_hundred_thousand_frames_delivered() {
     // Scale check: 100,000 masked messages in 64 KiB reads.
-    let mut client = common::masks::client([5; 32]);
+    let mut client = straumr_test_ws::client([5; 32]);
     for i in 0..100_000u32 {
         if i % 2 == 0 {
             client.send_text("message").unwrap();
@@ -428,7 +428,7 @@ fn test_receive_hundred_thousand_frames_delivered() {
 fn test_receive_sixteen_mib_in_one_mib_frames_delivered() {
     // The largest default message, streamed through the 64 KiB input buffer.
     let data: Vec<u8> = (0..16 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
-    let mut client = common::masks::client([6; 32]);
+    let mut client = straumr_test_ws::client([6; 32]);
     client.send_binary(&data).unwrap();
     let wire = client.output().to_vec();
     let mut server = Connection::server();
@@ -583,7 +583,7 @@ proptest! {
     ) {
         let limits = Limits::new().with_max_output(budget);
         let mut conn = if client {
-            common::masks::client([8; 32])
+            straumr_test_ws::client([8; 32])
         } else {
             Connection::server()
         }
@@ -657,7 +657,7 @@ proptest! {
         let keepalive = straumr_ws::Keepalive::new()
             .with_ping_interval(straumr_ws::NonZeroDuration::new(core::time::Duration::from_millis(20)).unwrap());
         let mut conn = if client {
-            common::masks::client([8; 32])
+            straumr_test_ws::client([8; 32])
         } else {
             Connection::server()
         }
@@ -694,7 +694,7 @@ proptest! {
 
     #[test]
     fn prop_detach_message_matches_event(msgs in prop::collection::vec(msg(), 1..8), cuts in prop::collection::vec(1usize..300, 1..6)) {
-        let mut client = common::masks::client([9; 32]);
+        let mut client = straumr_test_ws::client([9; 32]);
         let wire = send_all(&mut client, &msgs);
         let mut server = Connection::server();
         let mut got = Vec::new();
