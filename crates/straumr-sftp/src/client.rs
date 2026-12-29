@@ -904,7 +904,7 @@ impl<T: Transport> Client<T> {
             options,
             attrs: Box::new(attrs.clone()),
         };
-        let cell = creates_for.is_some().then(CreationCell::default);
+        let cell = creates_for.as_deref().map(UploadCheckpoint::witness);
         let request = calls::open(path, options, attrs);
         let id = self.ask(change, cell.clone(), request).await?;
         if let (Some(checkpoint), Some(cell)) = (creates_for, cell) {

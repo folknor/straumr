@@ -275,18 +275,9 @@ impl From<Status> for Fate {
     }
 }
 
-/// How the exclusive creation of a file ended. A checkpoint shares it with the
-/// entry of the request that asked for it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Creation {
-    Created,
-    /// Refused, or not sent.
-    NotCreated,
-    /// Nobody will ever know from here.
-    Lost,
-}
-
-pub(crate) type CreationCell = Arc<OnceLock<Creation>>;
+/// Monotonic evidence shared by all exclusive attempts on one bound checkpoint.
+/// A refusal or an unanswered open cannot disprove another attempt's success.
+pub(crate) type CreationCell = Arc<OnceLock<()>>;
 
 /// The steps of an atomic upload that move it on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -353,14 +344,10 @@ impl Entry {
                 Fate::Refused(..) | Fate::Unknown => {}
             }
         }
-        if let Some(cell) = &self.cell {
-            let creation = match fate {
-                Fate::Done => Creation::Created,
-                Fate::Refused(..) | Fate::NotSent => Creation::NotCreated,
-                Fate::Unknown => Creation::Lost,
-            };
-            // Nobody else sets it, and an entry ends once.
-            let _first = cell.set(creation);
+        if let Some(cell) = self.cell.take()
+            && matches!(fate, Fate::Done)
+        {
+            cell.get_or_init(|| ());
         }
         self.state = State::Final(fate);
     }

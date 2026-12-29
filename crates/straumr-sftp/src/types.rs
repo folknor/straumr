@@ -7,7 +7,7 @@ use straumr_crypto::rng::{EntropySource, OsRng};
 use straumr_time::Clock;
 
 use crate::RemotePath;
-use crate::change::{Creation, CreationCell, DroppedFile, DroppedFiles};
+use crate::change::{CreationCell, DroppedFile, DroppedFiles};
 use crate::error::{Error, Result, Setting, SettingFault};
 use crate::limits::{DEFAULT_CHUNK, DEFAULT_MAX_ENTRIES, DEFAULT_WINDOW, MAX_TIMEOUT};
 use crate::model::{Attrs, Handle, Mode, OpenOptions, RemoteName};
@@ -358,7 +358,9 @@ impl DownloadCheckpoint {
 /// after the call was dropped: the session tells every clone of the checkpoint
 /// when it reads the answer, which its next operation does. As long as nobody
 /// has said that the file was made, each attempt asks for a new one, and fails
-/// if there is one.
+/// if there is one. Clones made before the first admitted exclusive open
+/// remain independent. Later clones share evidence from subsequent opens
+/// too, until the checkpoint is reset.
 ///
 /// [`Error::Changed`] and [`Error::SizeMismatch`] reset it to a new one. Both are
 /// signs that somebody else writes the file or has put another in its place, so
@@ -377,8 +379,8 @@ pub struct UploadCheckpoint {
     offset: u64,
     /// The caller says that the file is the one this upload made.
     created: bool,
-    /// The creations that were asked for and may still have an answer.
-    creations: Vec<CreationCell>,
+    /// Shared from the first admitted exclusive open until reset.
+    creation: Option<CreationCell>,
 }
 
 impl UploadCheckpoint {
@@ -409,8 +411,11 @@ impl UploadCheckpoint {
     /// caller to [`resume`](Self::resume). That upload then continues in it. This
     /// can become true without another attempt, when a session reads the answer to an earlier one.
     pub fn created(&self) -> bool {
-        let made = |cell: &CreationCell| cell.get() == Some(&Creation::Created);
-        self.created || self.creations.iter().any(made)
+        self.created
+            || self
+                .creation
+                .as_ref()
+                .is_some_and(|cell| cell.get().is_some())
     }
 
     pub(crate) fn offset_mut(&mut self) -> &mut u64 {
@@ -434,24 +439,26 @@ impl UploadCheckpoint {
         Ok(())
     }
 
-    /// Remember a creation that was asked for. One that is still open stays: a
-    /// session that lives can tell yet that it was made.
+    pub(crate) fn witness(&self) -> CreationCell {
+        self.creation.clone().unwrap_or_default()
+    }
+
     pub(crate) fn asked(&mut self, cell: CreationCell) {
-        let open = |cell: &CreationCell| matches!(cell.get(), None | Some(Creation::Created));
-        self.creations.retain(open);
-        self.creations.push(cell);
+        self.creation = Some(cell);
     }
 }
 
-/// Whether they are at the same point of the same upload. What a session has yet
-/// to say of the file does not matter, since it says it to both.
+/// Equality includes the identity of shared evidence. Independent attempts
+/// can still receive different answers even when their offsets agree.
 impl PartialEq for UploadCheckpoint {
     fn eq(&self, other: &Self) -> bool {
-        let same = |(a, b): (&CreationCell, &CreationCell)| Arc::ptr_eq(a, b);
         (&self.path, self.exclusive, self.offset, self.created)
             == (&other.path, other.exclusive, other.offset, other.created)
-            && self.creations.len() == other.creations.len()
-            && self.creations.iter().zip(&other.creations).all(same)
+            && match (&self.creation, &other.creation) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
     }
 }
 
@@ -622,4 +629,25 @@ mod tests {
             ));
         }
     }
+}
+
+#[test]
+fn exclusive_attempts_share_one_witness_until_reset() {
+    let mut checkpoint = UploadCheckpoint::default();
+    let before = checkpoint.clone();
+    let first = checkpoint.witness();
+    checkpoint.asked(first.clone());
+    let bound = checkpoint.clone();
+    for _ in 0..2048 {
+        let next = checkpoint.witness();
+        assert!(Arc::ptr_eq(&first, &next));
+        checkpoint.asked(next);
+    }
+    assert_eq!(bound, checkpoint);
+    checkpoint = UploadCheckpoint::default();
+    first.set(()).unwrap();
+    assert!(bound.created());
+    assert!(!before.created());
+    assert!(!checkpoint.created());
+    assert_eq!(before, checkpoint);
 }

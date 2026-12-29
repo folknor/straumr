@@ -223,12 +223,6 @@ Keep one operation coordinator over that driver. It owns begin, settlement, admi
 
 **Dropped handles have no independent admission budget.** Each returned RemoteFile can later enqueue a cloned handle and path in `DroppedFiles`. Neither that Vec nor queued entries in `Changes` are limited by the number of requests currently on the wire. Tokio `close_file` even queues synchronously before its future is polled. Growth requires the application to accumulate files, and the server to keep granting opens. Give each opened file a session permit that survives through queued cleanup, and drain in bounded batches. Test many held files, simultaneous drops, never-polled closes, and shutdown with outstanding permits. Avoid dropping evidence merely because the queue is full.
 
-## SFT-033 - The history of a created file grows with each session
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**Exclusive creation history can grow across sessions.** `UploadCheckpoint::asked` retains every unresolved cell and every successful one. The cross-session test in `tests/suite/changes/publication.rs` requires an earlier answer to remain visible. Repeating the pattern with more live sessions and dropped futures has no fixed bound. Each clone copies the vector and `created()` scans it. Equality compares cell addresses, so two checkpoints with the same visible progress can compare unequal. Consider one shared monotonic creation witness for attempts in the same binding, with a new identity on reset and an explicit rule for clones made before a later attempt. Test late success, many unresolved attempts, clone timing, reset and equality. Do not erase pending evidence to impose a count cap.
-
 ## SFT-034 - The ledger of changes relies on calls in the right order
 
 *Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
