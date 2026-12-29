@@ -250,18 +250,29 @@ impl RootCertStore {
     /// What Windows or macOS itself trusts or distrusts does not count, for
     /// the compiled-in roots either. `SystemTrust`, with the `system-trust`
     /// feature, asks the system.
-    #[cfg_attr(not(feature = "native-roots"), allow(unused_mut))]
     pub fn configured() -> Result<Self, RootsError> {
-        #[cfg(feature = "webpki-roots")]
-        let mut roots = Self::mozilla();
-        #[cfg(not(feature = "webpki-roots"))]
-        let mut roots = Self::new();
+        Self::configured_loader()()
+    }
+
+    /// Capture the sources of [Self::configured] now, without opening files.
+    /// Each call reads those locations anew, even after a previous failure.
+    pub fn configured_loader() -> impl Fn() -> Result<Self, RootsError> + Send + Sync + 'static {
         #[cfg(feature = "native-roots")]
-        native::add_if_expected(&mut roots, &native::RootPlan::from_env())?;
-        if roots.is_empty() {
-            return Err(RootsError::NoSource);
+        let plan = native::RootPlan::from_env();
+        move || {
+            #[cfg(feature = "webpki-roots")]
+            #[allow(unused_mut)]
+            let mut roots = Self::mozilla();
+            #[cfg(not(feature = "webpki-roots"))]
+            #[allow(unused_mut)]
+            let mut roots = Self::new();
+            #[cfg(feature = "native-roots")]
+            native::add_if_expected(&mut roots, &plan)?;
+            if roots.is_empty() {
+                return Err(RootsError::NoSource);
+            }
+            Ok(roots)
         }
-        Ok(roots)
     }
 
     /// Adds the bundled Mozilla server roots, and says which of them this crate
