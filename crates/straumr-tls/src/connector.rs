@@ -400,7 +400,7 @@ mod tests {
             Some(UreqFailure::Io(_))
         ));
         for mark in [looked_up, dialled] {
-            let error = mark(Error::Timeout(Timeout::Global));
+            let error = mark(Error::Timeout(Timeout::Global), UreqRole::Origin);
             assert!(matches!(error, Error::Timeout(Timeout::Global)));
         }
     }
