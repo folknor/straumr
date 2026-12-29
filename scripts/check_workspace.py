@@ -260,6 +260,16 @@ def instrument_errors(path, source):
         yield f"{path}: resolve isolation helpers before building the command or script"
     if path.name != "process.rs" and re.search(r"\.spawn\(\s*\)", source):
         yield f"{path}: spawn instrument peers with SpawnPeer"
+    if re.search(r"\b(?:temp_dir|set_current_dir)\s*\(", source) or (
+            path.name != "fixtures.rs" and re.search(r"\bcreate_dir_all\s*\(", source)):
+        yield f"{path}: create workload scratch with Iteration"
+    if path.name != "process.rs":
+        # A bounded network read is distinct from a child control pipe.
+        unbounded = re.sub(r"\.take\([^()]+\)\s*\.read_line\(", "", source)
+        if re.search(r"\.stdout\.take\(|\.read_line\(", unbounded):
+            yield f"{path}: read child controls with bounded records"
+    if re.search(r"\.lock\(\)(?:\.unwrap\(\))?\s*\.(?:call|invoke|notify|callback)\(", source):
+        yield f"{path}: extract callbacks before invoking them"
 
 
 def bench_errors(config):

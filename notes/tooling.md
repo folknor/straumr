@@ -155,12 +155,6 @@ Move private-default checks beside their crate's constructors. `tests/settings.r
 
 # Gate, lints and CI
 
-## KIT-061 - The lints for production leave the tools without rules
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-The build's lock, thread, process and panic ownership rules intentionally exclude much of this tooling. A blanket application of production diagnostics would interfere with tests of observers and measured allocation windows. Add narrower rules for subprocess guards, scratch creation, control output and callbacks under locks in these directories. Use negative examples in script tests for each rule. Protocol-specific expected answers, measurement validity on a new host and the usefulness of operator prose still require human review.
-
 ## KIT-068 - The full gate runs over its runtime budget
 
 *Found when the tree was brought to green, 2026-12-29.*

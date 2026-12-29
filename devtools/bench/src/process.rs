@@ -105,7 +105,7 @@ impl Drop for Process {
 }
 
 const LIMIT: usize = 16 * 1024;
-fn record(reader: &mut impl io::BufRead) -> io::Result<Option<String>> {
+pub(crate) fn record(reader: &mut impl io::BufRead) -> io::Result<Option<String>> {
     let mut line = String::new();
     let n = reader.take(LIMIT as u64 + 1).read_line(&mut line)?;
     if n == 0 {

@@ -5,7 +5,7 @@ use super::wire::{Conn, Got, MOVED, Prepared, Progress, Target, alpn};
 use super::{Shape, pin, size, within};
 use crate::common::{Args, Failure, Outcome, millis, read_fixture};
 use std::collections::HashMap;
-use std::io::{BufRead as _, Write as _};
+use std::io::Write as _;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -131,12 +131,10 @@ fn say(word: &str) -> Outcome {
 }
 
 fn hear(word: &str) -> Outcome {
-    let mut line = String::new();
-    std::io::stdin()
-        .lock()
-        .read_line(&mut line)
-        .map_err(|e| format!("hearing the server's process: {e}"))?;
-    if line.trim_end() == word {
+    let line = crate::process::record(&mut std::io::stdin().lock())
+        .map_err(|e| format!("hearing the server's process: {e}"))?
+        .ok_or("server control pipe closed")?;
+    if line == word {
         Ok(())
     } else {
         Err(format!("the server's process said {line:?}, not {word}"))

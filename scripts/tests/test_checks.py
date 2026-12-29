@@ -259,6 +259,9 @@ class Checks(unittest.TestCase):
     def test_instrument_guards(self):
         for text in ("const PATIENCE: Duration = duration();", "command.spawn()", "#!/bin/sh", "ip link set lo up"):
             self.assertTrue(list(workspace.instrument_errors(Path("peer.rs"), text)))
+        for text in ("std::env::temp_dir()", "fs::create_dir_all(path)", "child.stdout.take()",
+                     "stdin().lock().read_line(&mut s)", "observer.lock().unwrap().notify(event)"):
+            self.assertTrue(list(workspace.instrument_errors(Path("peer.rs"), text)), text)
         self.assertFalse(list(workspace.instrument_errors(Path("process.rs"), "command.spawn()")))
 
     def test_registry(self):
