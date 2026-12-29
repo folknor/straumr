@@ -113,7 +113,7 @@ use fields::ResponseFraming;
 pub use fields::{Scheme, StatusField};
 use ordered::Ordered;
 use outgoing::Section;
-pub use priority::PriorityParams;
+pub use priority::{PriorityParams, Urgency};
 
 use crate::h2::error::{ErrorCode, FrameError};
 use crate::h2::frame::{

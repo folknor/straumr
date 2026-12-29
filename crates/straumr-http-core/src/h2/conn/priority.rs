@@ -5,6 +5,37 @@
 //! gets the next window is the scheduler's decision, and the scheduler is
 //! the driver's.
 
+/// RFC 9218 urgency in scheduling order, highest priority first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Urgency(u8);
+
+impl Urgency {
+    pub const COUNT: usize = 8;
+    #[must_use]
+    pub const fn new(value: u8) -> Option<Self> {
+        if (value as usize) < Self::COUNT {
+            Some(Self(value))
+        } else {
+            None
+        }
+    }
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+#[test]
+fn urgency_indexes_are_bounded() {
+    for value in 0..=255u8 {
+        let parsed = PriorityParams::parse(format!("u={value}").as_bytes());
+        assert_eq!(
+            parsed.urgency.index(),
+            if value < 8 { usize::from(value) } else { 3 }
+        );
+    }
+}
+
 /// A request's priority (RFC 9218 section 4): urgency `0` (highest) to `7`
 /// (lowest), default `3`, and whether the response can be delivered
 /// incrementally, default no.
@@ -12,19 +43,19 @@
 /// # Examples
 ///
 /// ```
-/// use straumr_http_core::h2::conn::PriorityParams;
+/// use straumr_http_core::h2::conn::{PriorityParams, Urgency};
 ///
-/// assert_eq!(PriorityParams::parse(b"u=1, i"), PriorityParams { urgency: 1, incremental: true });
+/// assert_eq!(PriorityParams::parse(b"u=1, i"), PriorityParams { urgency: Urgency::new(1).unwrap(), incremental: true });
 /// assert_eq!(PriorityParams::parse(b"i=?0"), PriorityParams::default());
 /// // Not a dictionary: the defaults.
 /// assert_eq!(PriorityParams::parse(b"u=1,,"), PriorityParams::default());
 /// // An urgency out of range is ignored; the rest still applies.
-/// assert_eq!(PriorityParams::parse(b"u=9, i"), PriorityParams { urgency: 3, incremental: true });
+/// assert_eq!(PriorityParams::parse(b"u=9, i"), PriorityParams { urgency: Urgency::new(3).unwrap(), incremental: true });
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PriorityParams {
     /// `u`: 0 (highest) to 7 (lowest).
-    pub urgency: u8,
+    pub urgency: Urgency,
     /// `i`: the response is useful in pieces.
     pub incremental: bool,
 }
@@ -32,7 +63,7 @@ pub struct PriorityParams {
 impl Default for PriorityParams {
     fn default() -> Self {
         Self {
-            urgency: 3,
+            urgency: Urgency(3),
             incremental: false,
         }
     }
@@ -68,8 +99,11 @@ impl PriorityParams {
             };
             s.params()?;
             match (key, item) {
-                (b"u", Item::Int(u)) if (0..=7).contains(&u) => {
-                    p.urgency = u8::try_from(u).expect("urgency is between zero and seven");
+                (b"u", Item::Int(u)) => {
+                    p.urgency = u8::try_from(u)
+                        .ok()
+                        .and_then(Urgency::new)
+                        .unwrap_or(Self::default().urgency);
                 }
                 (b"i", Item::Bool(i)) => p.incremental = i,
                 // A dictionary retains only the last occurrence. If it is
@@ -278,7 +312,7 @@ mod tests {
 
     fn p(u: u8, i: bool) -> PriorityParams {
         PriorityParams {
-            urgency: u,
+            urgency: Urgency::new(u).unwrap(),
             incremental: i,
         }
     }
@@ -330,7 +364,7 @@ mod tests {
         assert_eq!(
             PriorityParams::try_parse(b"u=0, other=(1;a \"b\" ?1);x, i"),
             Some(PriorityParams {
-                urgency: 0,
+                urgency: Urgency::new(0).unwrap(),
                 incremental: true
             })
         );

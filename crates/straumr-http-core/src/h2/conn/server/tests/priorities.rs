@@ -19,7 +19,7 @@ fn priorities(conn: &mut ServerConn, wire: &[u8]) -> Vec<(u32, PriorityParams, b
 
 fn pp(urgency: u8, incremental: bool) -> PriorityParams {
     PriorityParams {
-        urgency,
+        urgency: Urgency::new(urgency).unwrap(),
         incremental,
     }
 }

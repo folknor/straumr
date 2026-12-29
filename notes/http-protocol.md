@@ -69,24 +69,6 @@ Give core one exhaustive coding definition with token, aliases and a typed codin
 
 `parse/interpret.rs::scan_fields` has a hand-written length mask, maximum 17, string comparisons and a second length check to tell Proxy-Connection from Connection. The mask currently covers the recognized names. A new comparison can compile while its length is silently skipped. `fields.rs::ReservedHeader::for_name` and the web RequestBuilder independently identify Content-Length and Transfer-Encoding as framing. `check_request_field`, `interpret_request` via scan_fields and `raw::validate` recognize Host and check uniqueness. A static field-name classification in `fields.rs` should generate the length dispatch and return a known role or Other. Project the overlapping properties independently. Transfer-Encoding is both framing and hop-by-hop. Keep the existing shared HOP_BY_HOP and trailer predicates as one decision each, and keep the independent validation of foreign storage.
 
-## MSG-011 - How urgent a stream is has no type, and three places treat a wrong value differently
-
-*Hygiene hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-**Urgency has no range-bearing type.** `conn/priority.rs` admits 0 through 7 and exposes a public `u8`. In `straumr-server/src/web/h2.rs` initial admission clamps to 7, updates assign directly, and scheduling indexes arrays of length 8. Events from the current parser are in range. Represent urgency as a checked value with a count and an index conversion. Use that for admission, updates, turns and queues. Test all legal values and the default on invalid input. The public incremental flag reaches the core caller, even though this scheduler uses only urgency.
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-FrameHeader.len is a 24-bit length, max_frame_size is a negotiated ceiling with a different minimum, Priority.weight is the wire byte, and `conn/priority.rs::PriorityParams.urgency` is a public u8 despite the parser's 0 through 7 domain. Give urgency a checked type with a scheduler index. The web driver clamps it on admission, assigns it directly on updates, and converts it to an index in the scheduler. Parsed updates are in range today. Keep incremental separate from the old PRIORITY weight.
-
-*Design hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-`Conn::track` clamps initial urgency to 7, `digest` directly assigns updates, and `fill` indexes eight buckets. The core parser in `straumr-http-core/src/h2/conn/priority.rs` accepts 0 through 7 and otherwise defaults the member to 3. Valid parsed events agree. An arbitrary public `PriorityParams` can carry any u8. Put a bounded urgency with a bucket count and index in the core and pass it unchanged. The scheduler currently ignores incremental and rotates equals. Document that as scheduler policy.
-
-*Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Priority range is represented three ways.** HTTP core's `h2/conn/priority.rs` parses urgency in 0 through 7 and defaults invalid values. `h2.rs::track` clamps to 7, later priority updates assign directly, and `Conn::fill` indexes arrays of eight using the value. A hypothetical out-of-range value would be handled differently at all three sites. The parser currently bounds it. Make urgency a checked core type with an index and a count used by turns and queues. Test initial priority and updates against the same table. This is a wire range, outside the chosen-number lint's purpose.
-
 ## MSG-012 - A web host is checked for its dots in two crates
 
 *Design hunt, `http-transport`; paths relative to `crates/straumr-http/src/`.*

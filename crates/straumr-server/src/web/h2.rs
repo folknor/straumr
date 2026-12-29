@@ -43,7 +43,7 @@ use straumr_http_core::{
         ErrorCode,
         conn::{
             ConnError, Event, OversizedHead, PriorityParams, Probe, Receiving, ResetCause,
-            ResponseHead, ResponsePlan, SendError, ServerConn,
+            ResponseHead, ResponsePlan, SendError, ServerConn, Urgency,
         },
         frame::StreamId,
         hpack::HeaderField,
@@ -447,7 +447,7 @@ struct Stream<'a> {
     received: u64,
     /// It wants to be told to send its body.
     expects: bool,
-    urgency: u8,
+    urgency: Urgency,
     head: Option<ResponseHead>,
     block: Vec<u8>,
     at: usize,
@@ -630,7 +630,7 @@ struct Conn<'a> {
     buffered_reply: bool,
     stall: Pace,
     /// The last stream served of each urgency.
-    turns: [u32; 8],
+    turns: [u32; Urgency::COUNT],
     round: usize,
     eof: bool,
     draining: bool,
@@ -714,7 +714,7 @@ impl<'a> Conn<'a> {
             flushed: true,
             buffered_reply: false,
             stall,
-            turns: [0; 8],
+            turns: [0; Urgency::COUNT],
             round: 0,
             eof: false,
             draining: false,
@@ -1177,7 +1177,7 @@ impl<'a> Conn<'a> {
             complete,
             received: 0,
             expects: false,
-            urgency: priority.urgency.min(7),
+            urgency: priority.urgency,
             head: None,
             block: Vec::new(),
             at: 0,
@@ -1306,6 +1306,7 @@ impl<'a> Conn<'a> {
 
     /// Put into the output what fits, one block of each stream at a time. The
     /// more urgent come first, and those of one urgency take turns.
+    /// The incremental preference does not change this rotation.
     ///
     /// All of them are looked at once. Until this returns, only sending something of a stream
     /// can give it more to send: nothing is read meanwhile, and windows only shrink.
@@ -1315,10 +1316,10 @@ impl<'a> Conn<'a> {
             return false;
         }
         // For each urgency those above the last one that was served, and then the others.
-        let mut queues = [[Queue::default(); 2]; 8];
+        let mut queues = [[Queue::default(); 2]; Urgency::COUNT];
         for (&number, stream) in self.streams.iter_mut().rev() {
             if stream.is_ready(number, &self.engine) {
-                let urgency = usize::from(stream.urgency);
+                let urgency = stream.urgency.index();
                 let served = usize::from(number <= self.turns[urgency]);
                 let queue = &mut queues[urgency][served];
                 stream.next = queue.first;
