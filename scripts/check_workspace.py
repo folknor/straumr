@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check the package and feature inventory of the sweeps against Cargo manifests."""
 
+import os
 from pathlib import Path
 import re
 import sys
@@ -14,6 +15,8 @@ FULL_SWEEPS = ("all", "doctests", "windows-all", "macos-all")
 # Every published crate alone, with all its features. brokkr gives each crate those of
 # the listed features that it has.
 ALONE_SWEEP = "alone"
+# The variables of tests that are unset or 1, and nothing else.
+SWITCHES = ("STRAUMR_NATIVE_BUILD",)
 
 
 def tokio_errors(pkg, inventory):
@@ -113,6 +116,23 @@ def entropy_errors(pkg):
             yield f"{pkg['name']}: draw from straumr_crypto::rng::OsRng, not from getrandom"
 
 
+def leaf_errors(inventory):
+    # What this crate depended on would be built twice for the unit tests of that crate, with types
+    # and statics of its own each time. Metadata lists dependencies of every kind and target.
+    for dep in inventory["straumr-test-wait"]["dependencies"]:
+        if dep["name"] in inventory:
+            yield f"straumr-test-wait: must not depend on {dep['name']}, whose tests can use it"
+
+
+def patience_errors(value):
+    # As straumr-test-wait reads it, but before any test runs: most need no patience and would pass.
+    if value is None:
+        return
+    digits = re.fullmatch(r"\+?0*([1-9][0-9]{0,9})", value)
+    if not digits or int(digits[1]) >= 1 << 32:
+        yield f"STRAUMR_TEST_PATIENCE: expected a positive whole number of seconds, got {value!r}"
+
+
 def version_errors(package):
     version = package["version"]
     dependency = re.compile(r"""\bstraumr-[\w-]+\s*=\s*(?:\{\s*version\s*=\s*)?["']([^"']+)["']""")
@@ -195,17 +215,35 @@ def fuzz_errors():
             yield f"devtools/fuzz and devtools/fuzz-ws differ in {name}"
 
 
-def environment_errors(rules):
+def environment_errors(config, read_text=lambda path: (ROOT / path).read_text(encoding="utf-8")):
     # Nobody but these files may name a variable in code: see the rule itself.
-    rule = next(rule for rule in rules if rule["name"] == "test-environment-owners")
+    rule = next(rule for rule in config["textlint"] if rule["name"] == "test-environment-owners")
     used = set()
     for path in rule["exclude"]:
-        used.update(re.findall(r'"(STRAUMR_[A-Z_]+)"', (ROOT / path).read_text(encoding="utf-8")))
+        used.update(re.findall(r'"(STRAUMR_[A-Z0-9_]+)"', read_text(path)))
     page = "docs/test-environment.md"
-    listed = set(re.findall(r"^\| `(STRAUMR_[A-Z_]+)` \|", (ROOT / page).read_text(encoding="utf-8"), re.M))
-    for label, names in (("missing", used - listed), ("stale", listed - used)):
+    rows = re.findall(r"^\| `(STRAUMR_[A-Z0-9_]+)` \|[^|]*\| (.*)", read_text(page), re.M)
+    listed = {name for name, _ in rows}
+    twice = {name for name in listed if [row for row, _ in rows].count(name) > 1}
+    for label, names in (("missing", used - listed), ("stale", listed - used), ("repeated", twice)):
         if names:
             yield f"{page}: {label} variables: {', '.join(sorted(names))}"
+    for name, meaning in rows:
+        if name in SWITCHES and not meaning.startswith("Unset or `1`. "):
+            yield f"{page}: {name} has to begin with: Unset or `1`."
+
+    # A test that a lane leaves out cannot find a wrong value there.
+    levels = set(re.findall(r'\blevel\(\s*"([\w-]+)"', read_text("crates/straumr-crypto/src/cpu/levels.rs")))
+    for lane in config["check"] + config["lint_sweep"]:
+        for name, value in lane.get("env", {}).items():
+            if name.startswith("STRAUMR_") and name not in listed:
+                yield f"{lane['name']} sweep: unknown variable {name}"
+            elif name in SWITCHES and value != "1":
+                yield f"{lane['name']} sweep: {name} is unset or 1, not {value!r}"
+            elif name == "STRAUMR_TEST_CPU" and value not in levels:
+                yield f"{lane['name']} sweep: no CPU level {value!r}"
+            elif name == "STRAUMR_EXPECT_CPU":
+                yield f"{lane['name']} sweep: {name} is for a run by hand on one machine"
 
 
 def main():
@@ -221,7 +259,9 @@ def main():
     errors = list(version_errors(package_info))
     errors.extend(ci_errors(package_info["rust-version"]))
     errors.extend(fuzz_errors())
-    errors.extend(environment_errors(config["textlint"]))
+    errors.extend(environment_errors(config))
+    errors.extend(leaf_errors(inventory))
+    errors.extend(patience_errors(os.environ.get("STRAUMR_TEST_PATIENCE")))
     for filename in LICENSES:
         if not (ROOT / filename).is_file():
             errors.append(f"missing {filename}")

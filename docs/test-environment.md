@@ -32,7 +32,11 @@ some `SystemTrust` bring the roots. Most run again in a process of their own, wh
 root is checked in. `straumr_test_support::on_test_machine` does that, and the trust is that of
 `crates/straumr-tls/tests/support/trust.rs`. The unit tests of `straumr-tls` can also hand that
 root to the verifier without a process, and the test of the shared proxy connector has a process
-whose bundle it makes, installs and removes. On Windows and macOS the tests ask the system.
+whose bundle it makes, installs and removes. On Windows and macOS the tests of
+`SystemTrust` ask the system. The tests of `RootCertStore::configured` with
+`native-roots` use files on every platform. They set both `SSL_CERT_FILE` and
+`SSL_CERT_DIR` in child processes to select a checked-in bundle or an unusable
+file and disable the default certificate directories.
 `brokkr test -p straumr-tls native_bundle` loads the roots of a Linux host. The gate
 leaves it out.
 
@@ -47,20 +51,33 @@ directories and sockets need up to about 50 of them, whatever the test is called
 | Variable | Owner | Meaning |
 |---|---|---|
 | `STRAUMR_TEST_ROOT` | Test support fixtures resolver | Nonempty directory containing `testdata/wycheproof` and `testdata/mldsa`. Defaults to the directory of `straumr-crypto`. |
-| `STRAUMR_LIMBO_JSON` | Test support | Required path to the external x509-limbo JSON corpus for `compare_limbo`. |
+| `STRAUMR_LIMBO_JSON` | Test support | Required path to the external x509-limbo JSON corpus for `compare_limbo`, `limbo_unpinned` and `limbo_live`. |
 | `STRAUMR_SURVEY_HOSTS` | Test support | Required path to the server list for the ignored public internet surveys. |
 | `STRAUMR_SURVEY_GROUPS` | Test support | Comma-separated UTF-8 group names for the custom survey. Unset uses the public policy. |
 | `STRAUMR_TEST_MACHINE` | Test support | Set by `on_test_machine` alone, for the process it starts: the name of the test that runs there. Never set it by hand. |
-| `STRAUMR_TEST_PATIENCE` | Test support | Positive whole number of seconds that a test waits for what has to happen before it calls it stuck, default 10. Some wait a multiple of it. Raise it on a slow or busy machine. No limit that is itself under test depends on it. |
-| `STRAUMR_TEST_CPU` | CPU probes of `straumr-crypto` | Capability level for the unit tests of `straumr-crypto`, for builds that tests look into from outside (`--cfg straumr_probe`, the `tls-probe` lanes of `brokkr.toml`) and for bench builds (`--cfg straumr_bench`, see `brokkr.d/benches.toml`). Unset uses the host. Use a name from `LEVELS` in `crates/straumr-crypto/src/cpu/levels.rs` to cap detected features. Unknown names fail. The shared `crypto_mask` in `brokkr.d/benches-crypto.toml` offers a subset across architectures. Its `none` unsets the variable. Outside x86-64 its x86 masks select portable paths. Other builds ignore it, those of the unit tests of `straumr-tls` included. The unit tests of `straumr-crypto` and the probe also walk levels by themselves, and never above this one. |
-| `STRAUMR_EXPECT_XMM` | CPU probes of `straumr-crypto` | Only `1` enables the assertion, in the unit test `a_long_message_takes_the_stitched_kernel_of_each_level`, that this CPU has the 128-bit AES-GCM kernels and nothing wider. |
-| `STRAUMR_NATIVE_BUILD` | CPU probes of `straumr-crypto` | Only `1` declares the test build native, so the baseline-CPU unit test accepts target features beyond Sandy Bridge (AVX2, BMI, SHA, AVX-512 and the others it lists). The full gate sets it because the owner's cargo config builds with `-Ctarget-cpu=native`; leave it unset for builds that ship. |
-| `STRAUMR_WS_MODEL_SEEDS` | WebSocket test environment | Number of async model seeds, default 3000. |
-| `STRAUMR_WS_SOAK_PAIRS` | WebSocket test environment | Number of pairs in the ignored soak, default 10000. |
-| `STRAUMR_WS_SOAK_SECS` | WebSocket test environment | Duration of the ignored soak in seconds, default 60. |
+| `STRAUMR_TEST_PATIENCE` | `straumr-test-wait` | Positive whole number of seconds that a test waits for what has to happen before it calls it stuck, default 10. Some wait a multiple of it. Raise it on a slow or busy machine. No limit that is itself under test depends on it. `brokkr check` refuses any other value before it runs a test. Otherwise the first test that needs the number fails. |
+| `STRAUMR_TEST_CPU` | CPU probes of `straumr-crypto` | Capability level for the unit tests of `straumr-crypto`, for builds that tests look into from outside (`--cfg straumr_probe`, the `tls-probe` lanes of `brokkr.toml`) and for bench builds (`--cfg straumr_bench`, see `brokkr.d/benches.toml`). Unset uses the host. Use a name from `LEVELS` in `crates/straumr-crypto/src/cpu/levels.rs` to cap detected features. Unknown names fail, whatever asks for the CPU first, and so does an empty value. The Memcheck checks take `haswell` if it is unset and refuse a level that has more. The shared `crypto_mask` in `brokkr.d/benches-crypto.toml` offers a subset across architectures. Its `none` unsets the variable. Outside x86-64 its x86 masks select portable paths. Other builds ignore it, those of the unit tests of `straumr-tls` included. The unit tests of `straumr-crypto` and the probe also walk levels by themselves, and never above this one. |
+| `STRAUMR_EXPECT_CPU` | CPU probes of `straumr-crypto` | For a run by hand on a real machine: the level, from the same `LEVELS`, that its CPU is. The unit tests of `straumr-crypto` and the builds with `--cfg straumr_probe` read it, bench builds do not. What it asks for is below. |
+| `STRAUMR_NATIVE_BUILD` | CPU probes of `straumr-crypto` | Unset or `1`. `1` declares the test build native, so the baseline-CPU unit test accepts target features beyond Sandy Bridge (AVX2, BMI, SHA, AVX-512 and the others it lists). The full gate sets it because the owner's cargo config builds with `-Ctarget-cpu=native`; leave it unset for builds that ship. |
+| `STRAUMR_WS_MODEL_SEEDS` | WebSocket test environment | Number of async model seeds, default 3000 and at least 6, one for each test that shares them. |
+| `STRAUMR_WS_SOAK_PAIRS` | WebSocket test environment | Number of pairs in the ignored soak, default and least 1000. |
+| `STRAUMR_WS_SOAK_ROUNDS` | WebSocket test environment | Length of the ignored soak in rounds of as many steps as there are pairs, default 1000 and at least 500. The first hundred or so warm up and are not compared. It goes by steps and not by time, so that a run can be repeated exactly. |
 
-On x86-64 leave the two CPU flags unset or set them to `1`. Any other value
-(including empty or `0`) fails the corresponding test.
+A process reads its CPU settings together, when something first asks what the CPU has. If one
+of them is wrong, every test that asks fails. An empty value is wrong, and so is `0` for
+`STRAUMR_NATIVE_BUILD`, which the unit tests read on x86-64 alone. A run whose filter leaves
+out all tests that ask checks none of them.
+
+`STRAUMR_EXPECT_CPU` fails the same tests unless the CPU shows exactly the features that the
+level lists, no fewer and no more. `STRAUMR_TEST_CPU` has to be unset. The build may use no
+optional feature that the detector looks for, nor one of the others that the test of the
+baseline lists, or the choice of a kernel would not be put to the test. `host` and `portable` are
+refused, as they say nothing. On a Sandy Bridge:
+
+`STRAUMR_EXPECT_CPU=sandybridge RUSTFLAGS=-Ctarget-cpu=x86-64 brokkr test --sweep all -p straumr-crypto a_long_message_takes_the_stitched_kernel_of_each_level`
+
+A pass means that the 128-bit AES-GCM kernel ran on a CPU with those features. That it was
+that model, and no guest or other CPU with the same features, is for whoever ran it to say.
 
 ## TLS comparisons
 
@@ -69,12 +86,30 @@ and runs mutated chains. It also connects to public hosts, so it needs the Inter
 
 `compare_limbo` holds the verifier to the x509-limbo corpus and needs no network. Download
 [limbo.json](https://raw.githubusercontent.com/C2SP/x509-limbo/5a527272010712a5f27ba70eaacb3cc3e72f30cd/limbo.json)
-to a place outside the source tree. Its SHA-256 is
-`5251fb2c621b3d3e46fb2ed618ee4a93097751479eb2d234306d487d99fac540`. Then run
-`STRAUMR_LIMBO_JSON=/path/to/limbo.json brokkr test -p straumr-tls compare_limbo`. The test checks
-every outcome. `crates/straumr-tls/tests/limbo-policy.txt` has each divergence by ID,
-direction and reason. A new difference fails the comparison, so does one that is gone, and
-so does a change in which of the corpus's roots and CRLs a store refuses to load.
+to a place outside the source tree. Then run
+`STRAUMR_LIMBO_JSON=/path/to/limbo.json brokkr test -p straumr-tls compare_limbo`. The test takes
+no other file than this one: `PIN` in `crates/straumr-tls/tests/limbo/corpus.rs` has its SHA-256.
+It also has the instant at which the test judges the cases that leave the time to the clock, so the
+date of the run changes nothing.
+
+The test checks every outcome. `crates/straumr-tls/tests/limbo-policy.txt` has each divergence by
+ID, direction and reason, and `crates/straumr-tls/tests/limbo/ledger.rs` has the rest: the inputs that
+do not get to the verifier, such as a root that a store refuses or a name that is none, the cases
+with a request that the verifier has no option for, the cases that have to be refused for a
+certain reason, and how many are refused for which reason. A new difference from any of these
+fails the comparison, and so does one that is gone. So does a case that lacks a field, has an unknown
+one or one of another type, or asks for something that the test cannot put to the verifier.
+
+Two more tests take the same variable. Neither is evidence for a release, and both say so in what
+they print:
+
+- `limbo_unpinned` compares a file of any revision, to see what another one would change. It holds
+  it to the ledgers of the pinned one, so new cases that are rightly refused show as other numbers
+  of refusals, and any change in the text of a case that a ledger names shows as well. To
+  change over to it, read the cases it names, then update the ledgers, `PIN`, the URL above and
+  `crates/straumr-tls/NOTICE`. A test of the gate holds the last two to `PIN`.
+- `limbo_live` compares the pinned file and judges the cases that leave the time to the clock at the
+  present time of the machine, read once for the run.
 
 ## External WebSocket conformance suite
 

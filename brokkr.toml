@@ -43,8 +43,11 @@ packages = [
     "straumr-proxy",
     "straumr-server",
     "straumr-sftp",
+    "straumr-test-http1",
     "straumr-test-support",
     "straumr-test-tls",
+    "straumr-test-wait",
+    "straumr-test-ws",
     "straumr-time",
     "straumr-tls",
     "straumr-ws",
@@ -66,7 +69,7 @@ features = [
     "straumr-server/files", "straumr-server/compression", "straumr-server/extract",
     "straumr-server/stub",
     "straumr-sftp/tokio",
-    "straumr-test-support/tokio", "straumr-test-support/observer",
+    "straumr-test-support/tokio", "straumr-test-support/observer", "straumr-test-wait/tokio",
     "straumr-time/socket", "straumr-time/tcp", "straumr-time/tokio",
     "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
@@ -101,8 +104,11 @@ packages = [
     "straumr-proxy",
     "straumr-server",
     "straumr-sftp",
+    "straumr-test-http1",
     "straumr-test-support",
     "straumr-test-tls",
+    "straumr-test-wait",
+    "straumr-test-ws",
     "straumr-time",
     "straumr-tls",
     "straumr-ws",
@@ -124,7 +130,7 @@ features = [
     "straumr-server/files", "straumr-server/compression", "straumr-server/extract",
     "straumr-server/stub",
     "straumr-sftp/tokio",
-    "straumr-test-support/tokio", "straumr-test-support/observer",
+    "straumr-test-support/tokio", "straumr-test-support/observer", "straumr-test-wait/tokio",
     "straumr-time/socket", "straumr-time/tcp", "straumr-time/tokio",
     "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
@@ -469,7 +475,7 @@ name = "wipe-owner"
 pattern = '\b(?:write_volatile|write_bytes|black_box)\s*\('
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs"]
-exclude = ["crates/straumr-base/src/wipe.rs", "crates/straumr-crypto/src/cpu.rs", "crates/straumr-crypto/src/ct/barrier.rs", "crates/straumr-crypto/src/memcheck.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**"]
+exclude = ["crates/straumr-base/src/wipe.rs", "crates/straumr-crypto/src/cpu.rs", "crates/straumr-crypto/src/ct/barrier.rs", "crates/straumr-crypto/src/memcheck.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**", "crates/straumr-test-wait/src/**"]
 region = "code"
 test_code = "skip"
 allow_marker = "// opaque:"
@@ -526,7 +532,7 @@ message = "use pem_decode_secret or base64_decode_secret"
 name = "no-allow-dead-code"
 pattern = '\ballow\(\s*dead_code\b'
 require_live_paths = true
-paths = ["crates/*/src/**/*.rs"]
+paths = ["crates/*/src/**/*.rs", "crates/straumr-sftp/tests/**/*.rs"]
 message = "use a per-item, cfg-scoped expect(dead_code, reason = ...)"
 
 # A review's number for a finding means nothing to whoever reads the comment later.
@@ -544,7 +550,8 @@ message = "say what the code has to do and why, without the label of an old revi
 name = "no-module-wide-casts"
 pattern = '#!\[\s*(?:cfg_attr\([^\]]*)?(?:allow|expect)\([^\]]*\bclippy::(?:cast_|pedantic\b)'
 require_live_paths = true
-paths = ["crates/straumr-crypto/src/der/**/*.rs", "crates/straumr-crypto/src/keys/**/*.rs", "crates/straumr-tls/src/x509/**/*.rs", "crates/straumr-tls/src/tls/**/*.rs", "crates/straumr-sftp/src/**/*.rs"]
+paths = ["crates/straumr-crypto/src/der/**/*.rs", "crates/straumr-crypto/src/keys/**/*.rs", "crates/straumr-crypto/src/mldsa/**/*.rs", "crates/straumr-tls/src/x509/**/*.rs", "crates/straumr-tls/src/tls/**/*.rs", "crates/straumr-sftp/src/**/*.rs"]
+exclude = ["crates/straumr-crypto/src/mldsa/poly.rs"]
 region = "code"
 multiline = true
 message = "use try_from, or an expect with its proof on the one statement or function"
@@ -576,6 +583,17 @@ exclude = ["crates/straumr-tls/tests/support/trust.rs"]
 region = "code"
 allow_marker = "// machine trust"
 message = "take the trust from test_trust in crates/straumr-tls/tests/support/trust.rs, within straumr_test_support::on_test_machine"
+
+# Feature unification can make configured read the installed roots too.
+[[textlint]]
+name = "test-trust-owner-roots"
+pattern = '\bRootCertStore::(?:native|configured)\b|\badd_native_roots(?:_reporting)?\('
+require_live_paths = true
+paths = ["crates/**/*.rs"]
+region = "code"
+test_code = "only"
+allow_marker = "// machine trust"
+message = "use explicit test roots or control both SSL_CERT_FILE and SSL_CERT_DIR in an isolated process"
 
 # The shared connectors load SystemTrust internally. Production code may delegate to them.
 [[textlint]]
@@ -706,8 +724,11 @@ packages = [
     "straumr-proxy",
     "straumr-server",
     "straumr-sftp",
+    "straumr-test-http1",
     "straumr-test-support",
     "straumr-test-tls",
+    "straumr-test-wait",
+    "straumr-test-ws",
     "straumr-time",
     "straumr-tls",
     "straumr-ws",
@@ -729,7 +750,7 @@ features = [
     "straumr-server/files", "straumr-server/compression", "straumr-server/extract",
     "straumr-server/stub",
     "straumr-sftp/tokio",
-    "straumr-test-support/tokio", "straumr-test-support/observer",
+    "straumr-test-support/tokio", "straumr-test-support/observer", "straumr-test-wait/tokio",
     "straumr-time/socket", "straumr-time/tcp", "straumr-time/tokio",
     "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
@@ -771,8 +792,11 @@ packages = [
     "straumr-proxy",
     "straumr-server",
     "straumr-sftp",
+    "straumr-test-http1",
     "straumr-test-support",
     "straumr-test-tls",
+    "straumr-test-wait",
+    "straumr-test-ws",
     "straumr-time",
     "straumr-tls",
     "straumr-ws",
@@ -794,7 +818,7 @@ features = [
     "straumr-server/files", "straumr-server/compression", "straumr-server/extract",
     "straumr-server/stub",
     "straumr-sftp/tokio",
-    "straumr-test-support/tokio", "straumr-test-support/observer",
+    "straumr-test-support/tokio", "straumr-test-support/observer", "straumr-test-wait/tokio",
     "straumr-time/socket", "straumr-time/tcp", "straumr-time/tokio",
     "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
@@ -916,22 +940,31 @@ message = "resolve host programs through straumr_test_support"
 
 [[textlint]]
 name = "test-environment-owners"
-pattern = '"STRAUMR_[A-Z_]+"'
+pattern = '"STRAUMR_[A-Z0-9_]+"'
 require_live_paths = true
 paths = ["crates/**/*.rs"]
-exclude = ["crates/straumr-crypto/src/cpu.rs", "crates/straumr-test-support/src/lib.rs", "crates/straumr-test-support/src/machine.rs", "crates/straumr-test-support/src/wait.rs", "crates/straumr-ws/tests/support/test_env.rs"]
+exclude = ["crates/straumr-crypto/src/cpu/process.rs", "crates/straumr-test-support/src/lib.rs", "crates/straumr-test-support/src/machine.rs", "crates/straumr-test-wait/src/patience.rs", "crates/straumr-ws/tests/support/test_env.rs"]
 message = "declare the variable in its test environment owner and document it in docs/test-environment.md"
 
 # CI lists what a run has skipped, and goes by how such a line begins. One helper writes
-# it to where libtest does not swallow it.
+# it to where libtest does not swallow it. Ignore format arguments like {skipped:?}.
 [[textlint]]
 name = "test-skip-owner"
-pattern = 'SKIPPED:'
+pattern = 'SKIPPED:|(?i:(?:^|[^\w{])skip(?:ped)?\s*:)'
 require_live_paths = true
 paths = ["crates/**/*.rs", "devtools/**/*.rs"]
 exclude = ["crates/straumr-test-support/src/lib.rs"]
 region = "string"
 message = "report it with straumr_test_support::skipped"
+
+[[textlint]]
+name = "server-stub-peer"
+pattern = '\b(?:TcpStream|Peer)\s*::\s*connect\b'
+require_live_paths = true
+paths = ["crates/straumr-server/tests/stub.rs"]
+region = "code"
+multiline = true
+message = "use support::connect to bound stub connection setup, reads and writes"
 
 [[textlint]]
 name = "diagnostic-facade-owner"
@@ -957,7 +990,7 @@ name = "thread-start-owner"
 pattern = '\bthread::(?:Builder|spawn|scope)\b'
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs"]
-exclude = ["crates/straumr-diagnostics/src/thread.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**"]
+exclude = ["crates/straumr-diagnostics/src/thread.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**", "crates/straumr-test-wait/src/**"]
 region = "code"
 test_code = "skip"
 message = "start it with straumr_diagnostics::NamedThread, under a name that no other thread has"
@@ -969,7 +1002,7 @@ name = "process-kill-owner"
 pattern = '\bChild::kill\b|\.kill\(\)'
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs"]
-exclude = ["crates/straumr-diagnostics/src/process.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**"]
+exclude = ["crates/straumr-diagnostics/src/process.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**", "crates/straumr-test-wait/src/**"]
 region = "code"
 test_code = "skip"
 message = "end it with straumr_diagnostics::process::Reaper::stop"
@@ -983,12 +1016,28 @@ name = "panic-stop-owner"
 pattern = '\b(?:catch|resume)_unwind\s*\('
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs"]
-exclude = ["crates/straumr-base/src/panics.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**"]
+exclude = ["crates/straumr-base/src/panics.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**", "crates/straumr-test-wait/src/**"]
 region = "code"
 test_code = "skip"
 allow_marker = "// panic:"
 allow_marker_above = 1
 message = "use contain, discard, run_both or to_each of straumr_base::panics, or say with // panic: on the line above what becomes of the panic"
+
+# `Waker::wake` drops the waker while it unwinds from a panic of it, and if the drop panics as
+# well the process ends. What is excepted wakes a type of our own, or a task of our own.
+[[textlint]]
+name = "waker-owner"
+pattern = '\.\s*wake\s*\(\s*\)|\bWake(?:r)?\s*::\s*wake\b'
+except = ['\b(?:callers|(?:cap|self)\.wake)\.wake\(\)']
+require_live_paths = true
+paths = ["crates/*/src/**/*.rs"]
+exclude = ["crates/straumr-base/src/panics.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**", "crates/straumr-test-wait/src/**"]
+region = "code"
+multiline = true
+test_code = "skip"
+allow_marker = "// own wake:"
+allow_marker_above = 1
+message = "use wake or wake_all of straumr_base::panics, or say with // own wake: on the line above why this runs no code of others"
 
 # A lock that is poisoned turns one panic into one of everybody who comes after it. `Lock`
 # takes no notice, which is right for what these crates keep in one. The one place where
@@ -999,7 +1048,7 @@ pattern = '(?:^|[^:\w])(?:Mutex|RwLock|Condvar|PoisonError)\b|\bsync::(?:Mutex|R
 except = ['\bMutex as Gate\b']
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs"]
-exclude = ["crates/straumr-base/src/lock.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**"]
+exclude = ["crates/straumr-base/src/lock.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**", "crates/straumr-test-wait/src/**"]
 region = "code"
 test_code = "skip"
 allow_marker = "// poison:"
@@ -1014,7 +1063,7 @@ pattern = '\b(?:Lock|Mutex|RwLock|lock_classes)\b|\bRank\s+for\b'
 except = ['\bMutex as Gate\b']
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs"]
-exclude = ["crates/*/src/locks.rs", "crates/straumr-base/src/lock.rs", "crates/straumr-base/src/lib.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**"]
+exclude = ["crates/*/src/locks.rs", "crates/straumr-base/src/lock.rs", "crates/straumr-base/src/lib.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**", "crates/straumr-test-wait/src/**"]
 region = "code"
 test_code = "skip"
 allow_marker = "// unranked:"
@@ -1059,7 +1108,7 @@ message = "show it with straumr_base::Shown and the crate's known"
 name = "tests-no-sleep"
 pattern = '\b(?:thread|time)::sleep\b|\bsleep\s*\(|\bsleep\s+as\b'
 require_live_paths = true
-paths = ["crates/*/tests/**/*.rs", "crates/straumr-family-tests/src/**/*.rs", "crates/straumr-test-support/src/**/*.rs", "crates/straumr-test-tls/src/**/*.rs"]
+paths = ["crates/*/tests/**/*.rs", "crates/straumr-family-tests/src/**/*.rs", "crates/straumr-test-support/src/**/*.rs", "crates/straumr-test-tls/src/**/*.rs", "crates/straumr-test-wait/src/**/*.rs"]
 exclude = ["crates/straumr-sftp/tests/**"]
 region = "code"
 allow_marker = "// real-time:"
@@ -1073,7 +1122,7 @@ pattern = '\b(?:thread|time)::sleep\b|\bsleep\s*\(|\bsleep\s+as\b'
 except = ['\bsleeper\.sleep\(']
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs"]
-exclude = ["crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**", "crates/straumr-sftp/src/**"]
+exclude = ["crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**", "crates/straumr-test-wait/src/**", "crates/straumr-sftp/src/**"]
 region = "code"
 test_code = "only"
 allow_marker = "// real-time:"
@@ -1099,7 +1148,6 @@ name = "tests-no-own-wait"
 pattern = '\b(?:recv_timeout|park_timeout|woken_within)\s*\(\s*[^\s,)][^,)]*[,)]'
 except = [
     '\b(?:recv_timeout|park_timeout|woken_within)\((?:\d+ \* )?(?:\w+::)*(?:patience\(\)|PROMPT)(?: \* \d+)?[,)]',
-    '\b(?:recv_timeout|park_timeout)\(PATIENCE[,)]',
     '^\s*(?:\w+::)*(?:patience\(\)|PROMPT),$',
 ]
 require_live_paths = true
@@ -1113,11 +1161,11 @@ message = "wait for patience(), take straumr_test_support::paused, or say why wi
 
 # Tokio's timeout polls the work once more as the time runs out, so the test passes, only late, though
 # nobody woke the work. That holds for every limit, a patience too. A method `timeout` is a setting, and
-# `Error::timeout` an error. PATIENCE is that of the crates that straumr-test-support is built on.
+# `Error::timeout` an error.
 [[textlint]]
 name = "tests-no-bare-timeout"
 pattern = '(?:\btime::timeout(?:_at)?|(?:^|[^.:\w])timeout(?:_at)?)\s*\(\s*[^\s,)][^,)]*[,)]'
-except = ['\btimeout\(PATIENCE[,)]', '\bfn timeout\(']
+except = ['\bfn timeout\(']
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs", "crates/*/tests/**/*.rs"]
 region = "code"
@@ -1148,7 +1196,7 @@ pattern = '(?:\.\s*|\b(?:Wall)?Clock\s*::\s*)(?:now|unix|keeps_system_time|sleep
 except = ['\b(?:self|clocks|hall|io|link|outbox|stop(?:\(\))?|wire|conn|timer|transport|watch|sleeper|steps|again|monotonic|0|1)\.now\(', '\b(?:time|self)\.unix\(', '\bSystemClock\.(?:now|sleep_until)\(']
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs"]
-exclude = ["crates/straumr-time/src/clock.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**"]
+exclude = ["crates/straumr-time/src/clock.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**", "crates/straumr-test-wait/src/**"]
 region = "code"
 multiline = true
 test_code = "skip"
@@ -1163,7 +1211,7 @@ pattern = '\b(?:Instant|SystemTime)\s*::\s*now\b|\.elapsed\(\)'
 except = ['\b(?:self|core)\.elapsed\(\)']
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs"]
-exclude = ["crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**"]
+exclude = ["crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**", "crates/straumr-test-wait/src/**"]
 region = "code"
 test_code = "skip"
 allow_marker = "// real-time:"
@@ -1206,7 +1254,7 @@ name = "one-way-off"
 pattern = '\bpub\s+(?:(?:const|async)\s+)*(?:fn\s+\w+[^{};]*?\b)?\w+\s*:\s*(?:impl\s+Into\s*<\s*)?(?:Option\s*<\s*)+(?:\w+\s*::\s*)*(?:NonZero)?Duration\b'
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs"]
-exclude = ["crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**"]
+exclude = ["crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**", "crates/straumr-test-wait/src/**"]
 region = "code"
 multiline = true
 test_code = "skip"
@@ -1222,7 +1270,7 @@ pattern = '\bimpl\b[^{;]*\b(?:Clock|WallClock)\s+for\b'
 except = ['\bboa_engine::context::Clock for\b']
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs"]
-exclude = ["crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**", "crates/straumr-time/src/**"]
+exclude = ["crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**", "crates/straumr-test-wait/src/**", "crates/straumr-time/src/**"]
 region = "code"
 test_code = "skip"
 message = "use SystemClock or TokioClock of straumr_time"
@@ -1242,9 +1290,8 @@ allow_marker_above = 1
 message = "use HandClock of straumr_test_support, or say with // own clock: on the line above what it cannot do"
 
 # How long a test waits before it calls something stuck is one setting for all of them. The rule goes by
-# the names that such times had, and by the one name that `tests-no-own-wait` takes for a patience. A time
-# that is itself under test, or set to never come, has a name that says so. The marker is for the crates
-# that straumr-test-support is built on.
+# the names that such times had, and by that of the constant which patience() took the place of. A time
+# that is itself under test, or set to never come, has a name that says so.
 [[textlint]]
 name = "test-patience-owner"
 pattern = '\bconst\s+(?:TIME|LONG|LIMIT|TEN|WATCHDOG)\s*:\s*(?:\w+::)*Duration\s*=\s*(?:\w+::)*Duration::from_secs\(|\b(?:const|static|let|as)\s+(?:mut\s+)?PATIENCE\b'
@@ -1252,9 +1299,20 @@ require_live_paths = true
 paths = ["crates/*/src/**/*.rs", "crates/*/tests/**/*.rs"]
 region = "code"
 test_code = "only"
-allow_marker = "// own patience:"
-allow_marker_above = 1
-message = "wait for patience() of straumr_test_support, or name the time after what it is a setting of"
+message = "wait for patience() of straumr_test_support or straumr_test_wait, or name the time after what it is a setting of"
+
+# The same for the time that a test gives an agent of ureq for a whole request. In the file that is left
+# out the limit is under test: a transport of its own looks at what is left of it.
+[[textlint]]
+name = "test-agent-patience"
+pattern = '\btimeout_global\s*\(\s*Some\s*\(\s*(?:\w+\s*::\s*)*Duration\s*::\s*from_'
+require_live_paths = true
+paths = ["crates/*/src/**/*.rs", "crates/*/tests/**/*.rs"]
+exclude = ["crates/straumr-tls/tests/drivers/http.rs"]
+region = "code"
+multiline = true
+test_code = "only"
+message = "give it patience() of straumr_test_support"
 
 # The other name that `tests-no-own-wait` lets pass.
 [[textlint]]
@@ -1266,6 +1324,18 @@ exclude = ["crates/straumr-server/tests/support/mod.rs"]
 region = "code"
 test_code = "only"
 message = "PROMPT is that of the server's tests/support, and no other time has its name"
+
+# Unit tests decode fixture bytes directly so a length error points at the fixture.
+# Match private byte helpers and the two-digit radix loop, leaving integer readers alone.
+[[textlint]]
+name = "test-hex-owner"
+pattern = '^\s*fn\s+(?:unhex|from_hex(?:_vec)?|hex\d*|be32)\s*\(\s*\w+\s*:\s*&str\s*\)\s*->\s*(?:Vec<u8>|\[u8;)|\bu8::from_str_radix\(\s*&\w+\[\w+\.\.\w+\s*\+\s*2\]\s*,\s*16\)'
+require_live_paths = true
+paths = ["crates/*/src/**/*.rs"]
+exclude = ["crates/straumr-test-support/src/hex.rs"]
+region = "code"
+test_code = "only"
+message = "decode fixture bytes directly with straumr_test_support::from_hex or from_hex_vec"
 
 # The certificates of tests are valid for the same years, so that none of them is the first to run out.
 # The tests of the calendar itself have dates of their own.
@@ -1279,6 +1349,33 @@ region = "code"
 multiline = true
 test_code = "only"
 message = "take validity() of straumr_test_tls, or within straumr-tls that of test_dates or tests/support/dates.rs"
+
+# `pair` runs two ends of TLS against each other. It says how that ended, and of whom an error is, which a
+# loop in a test leaves open again. This finds loops that begin by taking a flight, also with one within the
+# other. A `for` over cases is none, and neither is a test that hands over single flights.
+[[textlint]]
+name = "tls-tests-one-pump"
+pattern = '\b(?:for\s+\w+\s+in\s+\d+\.\.[^{;]*|while\b[^{;]*|loop\s*)\{\s*(?:loop\s*\{\s*)?(?:(?:let\s+(?:mut\s+)?\w+\s*=|drop\(|match)\s*)?\w+\.(?:write_tls|pop|drive|outgoing)\(\)'
+require_live_paths = true
+paths = ["crates/straumr-tls/src/**/*.rs"]
+exclude = ["crates/straumr-tls/src/tls/tests/pair.rs"]
+region = "code"
+multiline = true
+test_code = "only"
+message = "run both ends with tls::pair, and put what has to be seen or changed into its hook or an Endpoint"
+
+# The error of an end that nobody looks at is missing where the test then fails, or is why it passes.
+[[textlint]]
+name = "tls-tests-keep-errors"
+pattern = '\b(?:drop\(|let\s+_\s*=)\s*[\w.\[\]]+\.(?:process_new_packets|feed|drive|incoming)\s*\(|\.(?:process_new_packets|feed|drive|incoming)\([^;{}]*\)\s*\.ok\(\)\s*;'
+require_live_paths = true
+paths = ["crates/straumr-tls/src/**/*.rs"]
+region = "code"
+multiline = true
+test_code = "only"
+allow_marker = "// dropped:"
+allow_marker_above = 1
+message = "unwrap it or compare it, or say with // dropped: on the line above why any result will do"
 
 [[textlint]]
 name = "test-rsa-key-owner"
@@ -1297,6 +1394,23 @@ paths = ["crates/straumr-server/tests/**/*.rs"]
 exclude = ["crates/straumr-server/tests/support/**"]
 region = "code"
 message = "use Running of tests/support"
+
+# The web suites also use the harness for a single caller-owned stream.
+[[textlint]]
+name = "server-web-test-sockets"
+pattern = '\b(?:TcpListener\s*::\s*bind|TcpStream\s*::\s*connect|Peer\s*::\s*connect)\s*\('
+require_live_paths = true
+paths = [
+    "crates/straumr-server/tests/web.rs",
+    "crates/straumr-server/tests/web/**/*.rs",
+    "crates/straumr-server/tests/extract.rs",
+    "crates/straumr-server/tests/streams.rs",
+    "crates/straumr-server/tests/filter.rs",
+    "crates/straumr-server/tests/filter/**/*.rs",
+]
+region = "code"
+multiline = true
+message = "use Running, loopback, connect or connection from tests/support"
 
 # Shared code is a module, with a path of its own if need be. An included text takes its names from wherever
 # it lands.
@@ -1441,7 +1555,7 @@ pattern = '^\s*(?:pub(?:\([^)]*\))? )?(?:const|static) \w+: (?:u8|u16|u32|u64|us
 except = ['\bconst (?:LIVE|STOPPED|ABANDONED): u8 =', '\bconst (?:RUNG|BELL): (?:u64|usize) =', '\bconst DAY: u64 =', '\bconst LONGEST: Duration = Duration::from_millis\(i32::MAX as u64\)', '\bconst MOST: usize = BLOCK\b', '\bconst (?:FILE_\w+|SHARE_ALL|OBJ_CASE_INSENSITIVE): u32 =']
 require_live_paths = true
 paths = ["crates/straumr-server/src/**/*.rs"]
-exclude = ["crates/straumr-server/src/tuning.rs", "crates/straumr-server/src/web/compress/*.rs"]
+exclude = ["crates/straumr-server/src/tuning.rs", "crates/straumr-server/src/web/compress/**/*.rs"]
 region = "code"
 test_code = "skip"
 message = "declare it in crates/straumr-server/src/tuning.rs, or except it here if a format or a system gives it"
@@ -1469,7 +1583,7 @@ pattern = '\b(?:max|min|new|at_least|BodyLimit|with_capacity|saturating_mul)\((?
 except = ['\[u8; (?:24|29)\]', '\blet mut digits = \[0u8; (?:16|20)\]', '\bline\.len\(\)\.min\(13\)', '\bend: end\.min\(12\)', '\bconst PSEUDO: usize = 198 \+ 5 \+ 4 \+ 28 \+ PROTOCOL_ROOM;', '\bsaturating_mul\(10\)', '^\s*\(1 << 4\) \| \(1 << 6\)']
 require_live_paths = true
 paths = ["crates/straumr-http-core/src/**/*.rs", "crates/straumr-server/src/**/*.rs"]
-exclude = ["crates/straumr-http-core/src/tuning.rs", "crates/straumr-server/src/tuning.rs", "crates/straumr-http-core/src/h2/hpack/huffman.rs", "crates/straumr-http-core/src/h2/hpack/tables.rs", "crates/straumr-http-core/src/grammar/class.rs", "crates/straumr-server/src/web/compress/*.rs"]
+exclude = ["crates/straumr-http-core/src/tuning.rs", "crates/straumr-server/src/tuning.rs", "crates/straumr-http-core/src/h2/hpack/huffman.rs", "crates/straumr-http-core/src/h2/hpack/tables.rs", "crates/straumr-http-core/src/grammar/class.rs", "crates/straumr-server/src/web/compress/**/*.rs"]
 region = "code"
 test_code = "skip"
 message = "give the size a name in the tuning.rs of the crate, or except it here if a format gives it"
@@ -1539,14 +1653,39 @@ test_code = "skip"
 allow_marker = "// no HTTP/2 initial value"
 message = "use INITIAL_WINDOW_SIZE or INITIAL_HEADER_TABLE_SIZE of h2::frame, or mark a number that is neither"
 
-# The names and codes of SFTP come from the crate's own tables. tests/wire.rs and
-# tests/wire/session.rs spell them out, as vectors that depend on none of them.
+# Match connection fixture constructors only. Numerical expectations, HPACK
+# vectors and the frame codec's boundary cases need independent values.
+[[textlint]]
+name = "http2-fixture-codecs"
+pattern = '\b(?:Encoder|Decoder)::new\(\s*4_?096(?:usize)?\s*\)'
+require_live_paths = true
+paths = ["crates/straumr-http-core/src/h2/conn/**/*.rs"]
+region = "code"
+multiline = true
+test_code = "only"
+message = "use initial_encoder or initial_decoder from crate::h2::tests for the initial HPACK table"
+
+# In session tests check fixture arguments only. Wire vectors and independent
+# expectations can still spell out the protocol values.
+[[textlint]]
+name = "http2-initial-values-owner-session-tests"
+pattern = '\b(?:(?:Encoder|Decoder)::new\(\s*4_?096|(?:chunks\(|frame::(?:encode|decode|settings_frame)\([^,;{}]+,)\s*16_?384|(?:try_stream_window|try_connection_window)\(\s*65_?535)(?:[iu](?:8|16|32|64|128|size))?\b'
+require_live_paths = true
+paths = ["crates/straumr-http/src/session/http2.rs", "crates/straumr-http/src/session/tests.rs", "crates/straumr-http/src/session/tests/**/*.rs"]
+region = "code"
+multiline = true
+test_code = "only"
+allow_marker = "// no HTTP/2 initial value"
+message = "use DEFAULT_MAX_FRAME_SIZE, INITIAL_WINDOW_SIZE or INITIAL_HEADER_TABLE_SIZE from h2::frame for session fixtures"
+
+# The names and codes of SFTP come from the crate's own tables. tests/suite/wire.rs and
+# tests/suite/wire/session.rs spell them out, as vectors that depend on none of them.
 [[textlint]]
 name = "sftp-extension-name-owner"
 pattern = '@openssh\.com'
 require_live_paths = true
 paths = ["crates/straumr-sftp/src/**/*.rs", "crates/straumr-sftp/tests/**/*.rs"]
-exclude = ["crates/straumr-sftp/src/proto/extension.rs", "crates/straumr-sftp/tests/wire.rs", "crates/straumr-sftp/tests/wire/session.rs"]
+exclude = ["crates/straumr-sftp/src/proto/extension.rs", "crates/straumr-sftp/tests/suite/wire.rs", "crates/straumr-sftp/tests/suite/wire/session.rs"]
 region = "string"
 message = "use the name of a straumr_sftp::Extension"
 
@@ -1555,10 +1694,24 @@ name = "sftp-message-kind-names"
 pattern = '\.message\(\s*[0-9]'
 require_live_paths = true
 paths = ["crates/straumr-sftp/tests/**/*.rs"]
-exclude = ["crates/straumr-sftp/tests/wire.rs", "crates/straumr-sftp/tests/wire/session.rs"]
+exclude = ["crates/straumr-sftp/tests/suite/wire.rs", "crates/straumr-sftp/tests/suite/wire/session.rs"]
 region = "code"
 multiline = true
 message = "use straumr_sftp::proto::kinds"
+
+# A thread or task that a test lets go can panic without failing it. The servers that tests play
+# belong to a `Peer` or to `Peers`, which wait for their end. Whoever joins one by hand says where.
+[[textlint]]
+name = "sftp-test-spawn-owner"
+pattern = '\b(?:thread|tokio|task)::(?:spawn\w*|Builder)\b|\buse\s+(?:std::thread|tokio(?:::task)?)::(?:spawn\w*|\{[^}]*\bspawn)'
+require_live_paths = true
+paths = ["crates/straumr-sftp/tests/**/*.rs"]
+exclude = ["crates/straumr-sftp/tests/suite/common/peer.rs"]
+region = "code"
+multiline = true
+allow_marker = "// joined:"
+allow_marker_above = 1
+message = "start it with Peer or Peers of tests/suite/common/peer.rs, or say with // joined: on the line above who waits for it"
 
 [[textlint]]
 name = "sftp-temporary-name-entropy"
@@ -1579,6 +1732,23 @@ exclude = ["crates/straumr-sftp/src/limits.rs"]
 region = "code"
 test_code = "skip"
 message = "declare the limit in crates/straumr-sftp/src/limits.rs"
+
+# Only the parent-side scratch helpers change the shared connector's trust files.
+[[textlint]]
+name = "proxy-trust-files"
+pattern = '\b(?:fs|remove_file|rename|OpenOptions|File)\b'
+require_live_paths = true
+paths = ["crates/straumr-proxy/tests/shared.rs"]
+region = "code"
+message = "change trust files through the parent's Scratch in shared/files.rs"
+
+[[textlint]]
+name = "proxy-trust-paths"
+pattern = '\b(?:env|var_os|var)\b'
+require_live_paths = true
+paths = ["crates/straumr-proxy/tests/shared/files.rs"]
+region = "code"
+message = "only the retained Scratch supplies paths for trust file changes"
 
 # The exceptions name NTLM flags, WinHTTP errors and the CFString encoding.
 [[textlint]]

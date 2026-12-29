@@ -313,15 +313,15 @@ One provably redundant branch is the empty-seed guard in `engine/src/lib.rs::fuz
 
 `devtools/fuzz/src/gzip.rs` uses its own 65,535 in an output bound based on the number of blocks and cuts. `straumr-server/src/web/compress/deflate.rs` publishes the same `BLOCK` to the module already compiled by that harness. Use the encoder's block capacity for that implementation-dependent bound. Keep independent decompression with zlib-rs and independently chosen boundary cases.
 
-## KIT-041 - The engine belongs to one of the packages that use it
+## KIT-041 - Tests take the shared masks and drivers through what was left behind
 
-*Design hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench; names of test crates are folders under `crates/`.*
+*Paths relative to `crates/`.*
 
-Move the shared engine and Python runner to sibling tooling locations. Today `devtools/fuzz-ws/run_all.py` imports its sibling package's runner and both use an engine nested under the general fuzzer. The general package directory includes the engine and runner in its source identity while the WebSocket source walk reaches the engine through Cargo but omits the imported runner. Decide explicitly whether a runner protocol change invalidates evidence. Give it a version independent of the target source list. Split engine execution and seed contracts, coverage capture, corpus storage/minimization and CLI reporting. The timer and verdict belong to execution.
+The engine, the runner and the shared test code of the fuzzers have places of their own. Two leftovers wait for files that other work had when that landed.
 
-Reduce both binary roots to registration and entry points. In particular `devtools/fuzz/src/main.rs` mixes DER, PEM, ClientHello, HPACK, H2 client/server driving, proxy properties and seed creation. Put seeds and properties beside their respective target definitions. The WS root similarly embeds frame and event observation. Keep `engine/src/wire.rs` as a shared simulation primitive, with driver-specific scheduling and expectations in each suite.
+`straumr-ws/tests/common/masks.rs` only passes on to `straumr_test_ws::client`. Its users are `async_model.rs`, `blocking.rs`, `handshake.rs` and `soak.rs`, which import it by path, and every test that says `common::masks::client`. Name the crate in all of them, and remove the file and `pub mod masks` from `tests/common/mod.rs`.
 
-Replace cross-tree Rust source imports with explicit test APIs. `fuzz/src/http1.rs` compiles HTTP-core's integration test common module and `fuzz-ws/src/main.rs` compiles WS test masks. Extract only the shared test vocabulary into unpublished helper libraries. `fuzz/src/gzip.rs` recompiles private deflate and Huffman files with a dead-code exception. Give low-level construction a narrow test instrumentation entry in the owning crate and keep the public reply exercise alongside it. The build's `no-included-code` pattern addresses `include!` and gives no inventory of these path dependencies.
+The integration tests of `straumr-http-core` begin with `#![cfg(feature = "client")]`, and one item of `upgrade.rs` has the same condition. `straumr-test-http1` turns the feature on in every build of those tests, so the condition is never false. Remove it there. The conditions in `straumr-http-core/src` are for builds without the tests and stay.
 
 # Shared test crates and family tests
 
@@ -350,18 +350,6 @@ Keep `brokkr.toml` as assembly and separate dependency/feature policy, platform 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
 
 The proxy guide reader takes a table until the first non-row and only requires it to be nonempty. A blank line can silently drop later cases. It ignores text outside backticks and removes a handwritten list of proxy environment spellings. Validate the complete section and variable inventory, including case behavior on Windows, and test an interrupted table and stray assignment. The two resolver results are independent evidence and should remain so.
-
-## KIT-045 - Helpers of peers poll and wait without a common rule
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-`eventually`, its async counterpart, peer accept/peek, server next and clock run_out repeat 1 ms polling. Server retries interruptions and aborted accepts, accept_until returns them. Peer connect/connect_as block before installing the limit and accept inherits listener behavior. A caller can mistake a per-read guard for an establishment bound. Give test peers explicit establishment and operation deadlines, share polling and transient-error handling, keep an intentional unbounded API visibly separate. Test expired-but-queued, interrupted and silent cases. `arrived` in full.rs sees only a 1024-byte prefix, so a larger expected message can only time out. Accept an explicit expected bound and report the observed size.
-
-## KIT-046 - Guards of tests can leave their thread behind
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-`watched` sends completion before joining the worker. Thread-local destruction can still block the join after success. On timeout it deliberately detaches the worker. `guarded` depends on a successful interrupt and skips joining on work panic. `HandClock::run_out` detaches and prints on expiry without failing its caller. Use owned guards with failure propagation and explicit cancellation, and subprocess isolation for genuinely uninterruptible work. Test a stuck destructor, failed interrupt, worker panic and a missing sleep. No in-process timeout can forcibly join arbitrary Rust code.
 
 ## KIT-047 - The test server and the family's own end in different ways
 
@@ -508,12 +496,6 @@ Move workspace configuration parsing in `workspace_cpu_masks_resolve` to workspa
 *Hygiene hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
 
 **The baseline guard has a second feature inventory.** The generated COMPILED_IN covers the dispatch table. `build_stays_within_sandy_bridge` adds a hand list of unprobed features. The source and `CPU.md` acknowledge the limit. A newly enabled compiler feature outside both lists escapes this test. A native binary can execute unsupported instructions before any dispatch decision. Keep the unit test and have the distributable build check the compiler's full target-feature cfg under the effective build flags against an approved baseline for that target. Exercise the check with an extra feature outside the token table. A runtime mask cannot enforce build flags.
-
-## KIT-065 - The lint exceptions for casts cover too much
-
-*Hygiene hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-**Lint scope.** `docs/lints.md` lists arithmetic modules with broad cast exceptions and omits ML-DSA. `mldsa/mod.rs` allows truncation for the whole subtree, including the DER code alongside polynomial packing in `mldsa/encoding.rs`. The packing cast there has an arithmetic purpose. Split packing from DER or scope the allowance to packing and arithmetic only. Enforce with a module-allowance inventory and a deny on the DER reader. No incorrect cast is claimed.
 
 ## KIT-066 - What a redesign of the tools should show
 

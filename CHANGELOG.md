@@ -56,6 +56,10 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-tls**: A signer without a descriptor to wait for is noticed sooner. The pauses of `SignerPause` grow by an eighth each time
   and do not double, so a signature is found late by about an eighth of the time it took, and not by up to the whole of it. With a
   signer that takes 1 ms that is 0.04 to 0.07 ms where it was 0.8 ms. The signer is asked more often for it, nine times and not six.
+- **straumr-proxy**: Each piece of blocking work of an asynchronous lookup runs on a thread of its own, `straumr-lookup`, and no
+  longer on the pool of the `blocking` crate. A lookup could wait for ever if all threads of that pool waited for one: in a logger that
+  asked for a proxy, or in a blocking client with a `ProxyConnector`. A thread that the system refuses is an error of
+  that lookup, `Error::SettingsThread`, `ScriptFailure::WorkerStart` or `NativePacFailure::Worker`, the last on Windows too.
 - **straumr-time**: **Breaking change**: `Backoff::new` also takes the part by which each pause is longer than the last one. 1 doubles them, as before.
 - **straumr-tls**: `ServerConfig::with_alpn` gives the same configuration with other ALPN protocols, and builds nothing.
 - **straumr-server**: An `Acceptor` serves the configuration that it is given and no longer builds two more from it, and
@@ -109,6 +113,8 @@ breaking: raise the requirements on all straumr crates together.
   thread in between. A waker never drops the application's clock any more, which it could where it outlived the server.
 - **straumr-server**: An HTTP/2 connection of the blocking web server that is aborted while it reads says so. It could take the server's own
   shutdown of the socket for the end of the client.
+- **straumr-server**: An HTTP/2 connection reports no head timeout if the server has stopped, or given its place to another peer, by the
+  time that the head is found to be late. After a stop it says goodbye with a `PING` then, as at any other stop.
 - **straumr-diagnostics**: **Breaking change**: `NamedThread::spawn_with` is gone, since nothing here uses it.
 - **straumr-http-core**: The head of an HTTP/2 response takes two allocations, however many fields it has.
 - **straumr-http**: A connection that is idle beyond `IdlePool::max_per_host` stays for a second and is not closed at once, so bursts
@@ -125,6 +131,9 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-proxy**: With a single active profile of NetworkManager its proxy settings take two starts of `nmcli` and not three. If a
   profile loses its settings while they are read, the next profile that has some counts. The answer was that there are none.
 - **straumr-diagnostics**: **Breaking change**: `HttpRetirement::ForwardProxy` is gone, since no connection ends for that.
+- **straumr-ws**, **straumr-tls**, **straumr-sftp**: A waker of your executor that panics as it is woken, and again as it is dropped,
+  no longer ends the process. Neither panic comes out of a poll or of the wake by the stream below any more. The panic of a waker whose
+  task was gone could end a TLS connection that was in order.
 
 ## 0.0.2 - 2026-12-28
 

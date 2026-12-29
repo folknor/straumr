@@ -12,15 +12,15 @@ import unittest
 from unittest.mock import MagicMock, Mock, mock_open, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.path.insert(1, str(Path(__file__).resolve().parents[2] / "devtools"))
+sys.path.insert(1, str(Path(__file__).resolve().parents[2] / "devtools/fuzz-runner"))
 import check_package_files as package
 import check_release as release
 import check_workspace as workspace
 import ci_doctest_runner as runner
 import ci_required_tests as required
-from check_vectors import crypto
+import fuzz_runner as fuzz
+from check_vectors import crypto, mldsa_pin_errors
 import vectors
-from fuzz import run_all as fuzz
 
 
 def scratch():
@@ -30,6 +30,17 @@ def scratch():
 
 
 class Checks(unittest.TestCase):
+    def test_mldsa_pins_are_bound_to_filenames(self):
+        sample, full = "a" * 64, "b" * 64
+        expected = {"mldsa/sample.bin": sample, "mldsa/full.bin": full}
+        source = (f'const SAMPLE: Fixture = Fixture {{ file: "sample.bin", digest: "{sample}", }};\n'
+                  f'const FULL: Fixture = Fixture {{ file: "full.bin", digest: "{full}", }};\n')
+        self.assertEqual(list(mldsa_pin_errors(source, expected)), [])
+        swapped = {"mldsa/sample.bin": full, "mldsa/full.bin": sample}
+        self.assertEqual(len(list(mldsa_pin_errors(source, swapped))), 2)
+        self.assertEqual(len(list(mldsa_pin_errors("", expected))), 2)
+        self.assertEqual(len(list(mldsa_pin_errors(source * 2, expected))), 2)
+
     def test_converter_checkout(self):
         with patch.object(subprocess, "run") as git:
             git.return_value.returncode = 0
@@ -68,6 +79,49 @@ class Checks(unittest.TestCase):
         for name, expected in (("straumr-crypto", 0), ("app", 1)):
             pkg = dict(name=name, dependencies=[dict(dep, name="libc"), dep])
             self.assertEqual(len(list(workspace.entropy_errors(pkg))), expected)
+
+    def test_leaf_of_the_test_crates(self):
+        inventory = {"straumr-test-wait": {"dependencies": [
+            {"name": "tokio", "kind": None}, {"name": "straumr-base", "rename": "base", "kind": "dev"},
+        ]}, "straumr-base": {}}
+        self.assertEqual(len(list(workspace.leaf_errors(inventory))), 1)
+
+    def test_patience_of_the_environment(self):
+        for value in (None, "1", "+5", "007", "4294967295", "0" * 9999 + "1"):
+            with self.subTest(value=value):
+                self.assertEqual(list(workspace.patience_errors(value)), [])
+        for value in ("", "0", "00", "-1", "1.5", " 1", "1\n", "1s", "4294967296", "\u0661", "\udcff"):
+            with self.subTest(value=value):
+                self.assertEqual(len(list(workspace.patience_errors(value))), 1)
+
+    def test_environment_of_lanes_and_guide(self):
+        rows = {"STRAUMR_NATIVE_BUILD": "Unset or `1`. Text.", "STRAUMR_TEST_CPU": "A level.", "STRAUMR_EXPECT_CPU": "A level."}
+        source = "".join(f'"{name}"' for name in rows) + ' level("portable", &[]), level(\n        "haswell",'
+
+        def errors(rows, env):
+            guide = "".join(f"| `{name}` | Owner | {meaning} |\n" for name, meaning in rows)
+            config = {
+                "textlint": [{"name": "test-environment-owners", "exclude": ["owner.rs"]}],
+                "check": [{"name": "plain"}, {"name": "lane", "env": env}], "lint_sweep": [],
+            }
+            return list(workspace.environment_errors(config, lambda path: guide if path.endswith(".md") else source))
+
+        for env, wrong in [
+            ({}, 0), ({"STRAUMR_NATIVE_BUILD": "1", "STRAUMR_TEST_CPU": "haswell", "CARGO_TERM_COLOR": "0"}, 0),
+            ({"STRAUMR_NATIVE_BUILD": "0"}, 1), ({"STRAUMR_NATIVE_BUILD": ""}, 1),
+            ({"STRAUMR_TEST_CPU": ""}, 1), ({"STRAUMR_TEST_CPU": "none"}, 1), ({"STRAUMR_TEST_CPU2": "haswell"}, 1),
+            ({"STRAUMR_EXPECT_CPU": "haswell"}, 1),
+        ]:
+            with self.subTest(env=env):
+                self.assertEqual(len(errors(rows.items(), env)), wrong)
+        for changed in [
+            [*rows.items(), ("STRAUMR_TEST_CPU", "Again.")],
+            [*rows.items(), ("STRAUMR_OTHER_2", "Stale.")],
+            list(rows.items())[:-1],
+            (rows | {"STRAUMR_NATIVE_BUILD": "Only `1` does."}).items(),
+        ]:
+            with self.subTest(rows=changed):
+                self.assertEqual(len(errors(changed, {})), 1)
 
     def test_package_contents(self):
         files = dict.fromkeys(package.GENERATED)
@@ -218,7 +272,7 @@ class Checks(unittest.TestCase):
             ("rx.recv_timeout(patience())", 0), ("rx.recv_timeout(straumr_test_support::patience())", 0),
             ("woken_within(patience() * 2, work)", 0), ("woken_within(3 * patience(), work)", 0),
             ("woken_within(\n    patience(),\n    work,\n)", 0), ("rx.recv_timeout(support::PROMPT)", 0),
-            ("rx.recv_timeout(PATIENCE)", 0), ("thread::park_timeout(PATIENCE)", 0),
+            ("rx.recv_timeout(PATIENCE)", 1), ("thread::park_timeout(PATIENCE)", 1),
             ("rx.recv_timeout(PATIENCE_OF_A_PEER)", 1),
             ("paused::within(second, work).await", 0),
             # One line of an argument excuses the others.
@@ -229,7 +283,7 @@ class Checks(unittest.TestCase):
             ("timeout(\n    Duration::from_millis(5),\n    work,\n)", 1), ("time::timeout_at(end, work)", 1),
             ("timeout(patience(), work)", 1), ("timeout(\n    patience(),\n    work,\n)", 1),
             ("tokio::time::timeout(support::PROMPT, work)", 1),
-            ("timeout(PATIENCE, work)", 0), ("woken_within(patience(), work)", 0),
+            ("timeout(PATIENCE, work)", 1), ("woken_within(patience(), work)", 0),
             # Settings and errors.
             ("request.timeout(second)", 0), ("Error::timeout(stage, end)", 0), ("fn timeout(limit: Duration) {}", 0),
         ]
@@ -242,6 +296,11 @@ class Checks(unittest.TestCase):
             ("let PATIENCE = limit();", 1), ("use other::LIMIT as PATIENCE;", 1),
             ("const LONG: Duration = Duration::from_secs(10);", 1),
             ("const LONG: &[u8] = b\"x\";", 0), ("rx.recv_timeout(PATIENCE)", 0),
+        ]
+        agents = [
+            (".timeout_global(Some(Duration::from_secs(10)))", 1),
+            (".timeout_global(\n    Some(std::time::Duration::from_millis(5)),\n)", 1),
+            (".timeout_global(Some(patience()))", 0), (".timeout_global(None)", 0),
         ]
         prompt = [("pub const PROMPT: Duration = MS;", 1), ("use a::B as PROMPT;", 1), ("use support::PROMPT;", 0)]
         real = [
@@ -270,20 +329,48 @@ class Checks(unittest.TestCase):
             ("request.timeout(second)", 0), ("return Err(timeout());", 0), ("use tokio::time::Sleep;", 0),
             ("use straumr_time::sockets::{timespec, wait};", 0),
         ]
+        spawns = [
+            ("std::thread::spawn(move || peer());", 1), ("let _task = tokio::spawn(peer);", 1),
+            ("tokio::task::spawn_local(peer);", 1), ("thread::Builder::new()", 1),
+            ("use tokio::spawn;", 1), ("use std::thread::{self, spawn};", 1),
+            ("peers.start(async { Ok(()) });", 0), ("Command::new(ssh).spawn()", 0), ("use std::thread::{self, JoinHandle};", 0),
+        ]
         for names, examples in [
             (["real-clock-wait"], real),
+            (["sftp-test-spawn-owner"], spawns),
             (["tests-no-sleep", "unit-tests-no-sleep"], sleeps),
             (["sftp-bans-have-no-module-wide-exception"], module),
             (["tests-no-own-wait"], waits),
             (["tests-no-bare-timeout"], timeouts),
             (["tests-no-bare-join"], joins),
             (["test-patience-owner"], patience),
+            (["test-agent-patience"], agents),
             (["test-prompt-owner"], prompt),
         ]:
             for name in names:
                 for text, count in examples:
                     with self.subTest(rule=name, text=text):
                         self.assertEqual(found(rules[name], text), count)
+
+    def test_handshakes_that_the_text_rules_find(self):
+        config = tomllib.loads((release.ROOT / "brokkr.toml").read_text(encoding="utf-8"))
+        rules = {rule["name"]: rule["pattern"] for rule in config["textlint"]}
+        pumps = [
+            ("for _ in 0..16 {\n    let c = client.write_tls();", 1), ("loop {\n    let mut out = client.pop();", 1),
+            ("for _ in 0..32 {\n    loop {\n        let out = client.pop();", 1), ("while !done {\n    drop(client.drive());", 1),
+            ("loop {\n    match server.drive().unwrap() {", 1), ("for _ in 0..8 {\n    let flight = client.outgoing();", 1),
+            ("for mut peer in peers {\n    peer.pop();", 0), ("for _ in 0..3 {\n    client.send(b\"x\");", 0),
+            ("let c = client.write_tls();", 0),
+        ]
+        drops = [
+            ("drop(client.process_new_packets());", 1), ("drop(ends[from].drive());", 1), ("drop(\n    auto.feed(X),\n);", 1),
+            ("let _ = client.feed(&wire);", 1), ("client.feed(&wire).ok();", 1),
+            ("drop(client.pop());", 0), ("client.feed(&wire).unwrap();", 0), ("let error = client.feed(&wire).err();", 0),
+        ]
+        for name, examples in [("tls-tests-one-pump", pumps), ("tls-tests-keep-errors", drops)]:
+            for text, count in examples:
+                with self.subTest(rule=name, text=text):
+                    self.assertEqual(len(re.findall(rules[name], text)), count)
 
     def test_doctest_exit_and_timeout(self):
         with patch.object(sys, "argv", ["runner", "doc"]), \
@@ -305,16 +392,46 @@ class Checks(unittest.TestCase):
 
     def test_fuzz_sources(self):
         for directory, inside, outside in [
-            ("devtools/fuzz", {"crates/straumr-tls", "crates/straumr-base", "crates/straumr-http-core"},
-             {"crates/straumr-ws", "crates/straumr-sftp", "devtools/fuzz-ws"}),
-            ("devtools/fuzz-ws", {"crates/straumr-ws", "crates/straumr-http", "devtools/fuzz/engine"},
-             {"crates/straumr-sftp", "devtools/fuzz"}),
+            ("devtools/fuzz", {"crates/straumr-tls", "crates/straumr-base", "crates/straumr-http-core", "devtools/fuzz-engine",
+                               "crates/straumr-test-http1"},
+             {"crates/straumr-ws", "crates/straumr-sftp", "devtools/fuzz-ws", "crates/straumr-test-ws"}),
+            ("devtools/fuzz-ws", {"crates/straumr-ws", "crates/straumr-http", "devtools/fuzz-engine",
+                                  "crates/straumr-test-ws"},
+             {"crates/straumr-sftp", "devtools/fuzz", "crates/straumr-test-http1"}),
         ]:
             paths = set(fuzz.sources(fuzz.ROOT / directory))
             with self.subTest(directory=directory):
-                self.assertLessEqual(inside | {directory, "Cargo.toml", "Cargo.lock"}, paths)
+                self.assertLessEqual(inside | {directory, "Cargo.toml", "Cargo.lock", fuzz.RULES_FILE}, paths)
+                self.assertNotIn("devtools/fuzz-runner", paths)
                 self.assertFalse(outside & paths)
                 self.assertNotIn(fuzz.LOG, paths)
+
+    def test_fuzz_rules_have_one_number(self):
+        self.assertEqual((fuzz.ROOT / fuzz.RULES_FILE).read_text(encoding="utf-8"), f"{fuzz.RULES}\n")
+
+    def test_what_fuzzers_take_by_path_is_among_their_sources(self):
+        """Modules and data of other packages. Cargo knows none of these, so a run would not be known to be old."""
+        site = re.compile(r"^\s*#\[path\s*=\s*([^\]]*)\]|\binclude(?:_str|_bytes)?!\(\s*((?:[^()]|\([^()]*\))*?)\s*\)", re.MULTILINE)
+        macro = re.compile(r'crypto_data!\("([^"]+)"\)')
+        outside = 0
+        for directory in ("devtools/fuzz", "devtools/fuzz-ws"):
+            paths = fuzz.sources(fuzz.ROOT / directory)
+            tracked = set(fuzz.git("ls-files", "--cached", "--others", "--exclude-standard", "--", *paths).stdout.splitlines())
+            own = [path for path in paths if path.startswith(("devtools/", "crates/straumr-test-http1", "crates/straumr-test-ws"))]
+            for path in own:
+                for source in (fuzz.ROOT / path).glob("src/**/*.rs"):
+                    for match in site.finditer(source.read_text(encoding="utf-8")):
+                        argument = match[1] or match[2]
+                        with self.subTest(source=source, argument=argument):
+                            if data := macro.fullmatch(argument):
+                                file = fuzz.ROOT / "crates/straumr-crypto/testdata" / data[1]
+                            else:
+                                self.assertRegex(argument, r'^"[^"]+"$', "a form that this test does not know")
+                                file = (source.parent / argument.strip('"')).resolve()
+                            self.assertIn(file.relative_to(fuzz.ROOT).as_posix(), tracked)
+                            outside += not file.is_relative_to(fuzz.ROOT / path)
+        # The encoder of the server, and test data of straumr-crypto and straumr-tls.
+        self.assertGreaterEqual(outside, 3)
 
     def test_fuzz_log_reads_back(self):
         text = (fuzz.ROOT / fuzz.LOG).read_text(encoding="utf-8")
@@ -337,9 +454,10 @@ class Checks(unittest.TestCase):
                 redirect_stdout(StringIO()) as printed:
             root = Path(name)
             files = {
-                "Cargo.toml": '[workspace.dependencies]\nparser = { path = "parser" }\n',
+                "Cargo.toml": '[workspace.dependencies]\nparser = { path = "parser" }\nlate = { path = "late" }\n',
                 "target/Cargo.toml": "[dependencies]\nparser.workspace = true\n",
                 "parser/Cargo.toml": "", "parser/lib.rs": "one", "other.rs": "one",
+                "late/Cargo.toml": "", "late/lib.rs": "one", fuzz.RULES_FILE: f"{fuzz.RULES}\n",
                 fuzz.LOG: "| Ended |\n|---|\n", ".gitignore": "/target/corpus\n",
             }
             for path, content in files.items():
@@ -422,6 +540,41 @@ class Checks(unittest.TestCase):
             last = fuzz.git("rev-parse", "--short=12", "HEAD").stdout.strip()
             log.write_text(log.read_text(encoding="utf-8").replace(last, "0123456789ab"), encoding="utf-8")
             self.assertEqual(run("20", "-", "x")[1], "passed")
+
+            # The number of the rules is a source like any other, committed or not.
+            rules = root / fuzz.RULES_FILE
+            before = len(list(fuzz.entries()))
+            rules.write_text(f"{fuzz.RULES + 1}\n", encoding="utf-8")
+            with patch.object(fuzz, "RULES", fuzz.RULES + 1):
+                self.assertEqual(run("20", "-", "x")[0], "yes")
+                commit()
+                self.assertEqual(run("20", "-", "x")[0], "no")
+                self.assertIsNone(run("20", "-", "x"))
+            # A runner that was loaded before neither skips by the pass of the new one nor adds one.
+            with self.assertRaisesRegex(SystemExit, "start it again"):
+                run("20", "-", "x")
+            self.assertEqual(len(list(fuzz.entries())), before + 2)
+            rules.write_text(f"{fuzz.RULES}\n", encoding="utf-8")
+            commit()
+
+            def raise_rules():
+                rules.write_text(f"{fuzz.RULES + 1}\n", encoding="utf-8")
+                commit()
+            self.assertEqual(run("--again", "20", "-", "x", meanwhile=raise_rules)[0], "unknown")
+            rules.write_text(f"{fuzz.RULES}\n", encoding="utf-8")
+            commit()
+
+            # A commit that brings a dependency while the sources are being listed.
+            def sources(directory, list_them=fuzz.sources):
+                found = list_them(directory)
+                with (root / "target/Cargo.toml").open("a", encoding="utf-8") as file:
+                    file.write("late.workspace = true\n")
+                commit()
+                (root / "late/lib.rs").write_text("two", encoding="utf-8")
+                patched.side_effect = list_them
+                return found
+            with patch.object(fuzz, "sources", side_effect=sources) as patched:
+                self.assertEqual(run("30", "-", "x")[0], "yes")
 
             with self.assertRaises(KeyboardInterrupt):
                 run("--again", "20", "-", "x", meanwhile=Mock(side_effect=KeyboardInterrupt))

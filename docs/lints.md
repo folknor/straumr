@@ -158,13 +158,37 @@ the function, whatever its name in the file, but see only what is compiled on th
 expectation of its own with the reason, and `sftp-bans-have-no-module-wide-exception` finds one that
 covers a module or a whole test.
 
+A thread or task that a test starts and lets go can panic, or fail, and the test passes. In the
+tests of `straumr-sftp` the server that a test plays therefore belongs to a `Peer`, or on Tokio to
+the `Peers` of `with_peers`, and the test ends only once that has ended and was well.
+`sftp-test-spawn-owner` finds every other thread and task there. One that is joined by hand says
+where in a comment `// joined:` on the line above.
+
 A test that only waits so as not to hang waits for `patience()`, which
 [a variable](test-environment.md) sets for all of them. A limit under test, or one that must never be reached
 beside it, is a number of its own, under a name that says what it is: were it to follow the variable, a
 slow machine would test something else. `test-patience-owner` knows such waits by the names they had
-before. The crates that `straumr-test-support` itself needs have a `PATIENCE` of their own, which
-these rules let pass and whose definition says `// own patience:`. The tests of the server also have `PROMPT`, and
-`test-prompt-owner` keeps that name to them.
+before, and `test-agent-patience` finds a time that is written out for a whole request of ureq. The tests of the
+server also have `PROMPT`, and `test-prompt-owner` keeps that name to them.
+
+`patience`, the guards and `paused` are in `straumr-test-wait`, which depends on no crate of the workspace.
+`check_workspace.py` holds it to that. So the unit tests of the crates that `straumr-test-support` is built on use it
+as well: with `straumr-test-support` itself they would be linked with a second build of their own crate, whose
+types are not theirs. All others get it through `straumr-test-support`.
+
+A guard promises no more than it can do, since nothing in a process ends a thread that is stuck. `watched`
+gives work on a thread of its own a time for all of it, up to the drop of its thread-local values. After that the
+test fails, and the thread stays behind until the process ends. `guarded` is for work that borrows. It interrupts
+the work, and if that does not help it aborts the process and says so, where the test would hang. `run_out` of
+`HandClock` fails whoever goes by the clock if no wait comes that it is there for. An operation that waits for something
+else needs one of the other two around it.
+
+For hex fixtures use `straumr_test_support::from_hex` for an array of known
+width and `from_hex_vec` for variable lengths or ASCII whitespace. Calling
+them directly keeps length errors at the fixture. In unit tests under `src/`,
+`test-hex-owner` checks for private byte decoders under the usual names and
+for two-digit slices passed to `u8::from_str_radix`. Helpers that build
+integers and the hex module in test support are outside the rule.
 
 ## Times that can be off
 
@@ -209,7 +233,11 @@ The same happens to code of others where a check stands before it. A new place t
 asks `straumr_base::nothing_locked()` first, unless one of these does so already:
 
 - The waker of a caller is kept as a `CallerWaker`, or cloned with `panics::waker_of` and dropped
-  with `panics::let_go`, and woken with `panics::wake`. `let_go` is also for an error that may have a
+  with `panics::let_go`, and woken with `panics::wake` or `wake_all`. They keep a panic of it to
+  themselves. `Waker::wake` would drop the waker as it unwinds, and the process ends if that panics
+  too, so `waker-owner` finds each `.wake()`. A comment `// own wake:` on the line above says why one runs no code of
+  others. The asynchronous `TlsStream` of `straumr-tls` lends its wakers and wakes them more than once, so it
+  has a type of its own with the same rules. `let_go` is also for an error that may have a
   cause of somebody else's.
 - `report!` and `emit` of `straumr-diagnostics` ask even if no observer is set, or the events are
   gathered to be told later. So no event is reported with a lock held.
@@ -245,13 +273,16 @@ it: the statement or the function. `expect` rather than `allow`, so the
 exception fails once it stops matching anything. The one wider scope is a
 module whose whole job is what the lint objects to: the cast lints in the
 `straumr-crypto` arithmetic modules (bignum, ec, mlkem, cipher, hash, ct, rng,
-rsa, kdf), where taking the low bits of a `u128` product or reinterpreting a
+rsa, kdf, mldsa/poly), where taking the low bits of a `u128` product or reinterpreting a
 mask is the algorithm. Those take a module-level `#![allow(..., reason = ...)]`
 naming only the cast lints that file fires; `allow`, because a module's casts
 can sit under `cfg(test)` or one architecture, where an `expect` would fire as
 unfulfilled on the other build. Never on a crate. Protocol and parsing code
 (TLS records, X.509, SFTP) gets no module scope: a length that wraps there is
 a bug, so each cast is a `try_from` or a sited `expect` with its proof.
+In ML-DSA, `no-module-wide-casts` exempts only `poly.rs`. The DER reader
+shares `encoding.rs` with polynomial packing, so the file forbids truncating
+casts and the packer takes the low byte explicitly.
 
 ## Dependencies: deny.toml
 
@@ -293,7 +324,10 @@ feature (`all`, `doctests`, `windows-all`, `macos-all`, and any other that names
 packages) list every package and feature.
 
 The `fixtures` script compares the test data of `straumr-crypto` and of `straumr-tls` with their
-lists of SHA-256 sums, and checks that some test of the same crate names each file. Whether the vectors are those of the
+lists of SHA-256 sums, and checks that some test of the same crate names each file.
+For both ML-DSA binaries it also checks the digest in the Rust tests against the
+checkout's list by filename. This keeps the expected digest independent of
+`STRAUMR_TEST_ROOT` even when the package omits the list. Whether the vectors are those of the
 upstream projects is checked by hand, with the converters that
 `crates/straumr-crypto/testdata/README.md` describes. The `script-tests` script runs the tests
 of the scripts themselves.
@@ -346,7 +380,7 @@ Not adopted:
   READMEs. What `SshConfig` requires is stated there. The versions in `login.rs` are
   history: they say since when a line of the log has the form that is parsed next to them.
   A rule could not tell the two apart, or `10.0` from the start of an address.
-- A rule against `elapsed() <` in `tests/hostile.rs` of `straumr-sftp`, whose time limits run
+- A rule against `elapsed() <` in `tests/suite/hostile.rs` of `straumr-sftp`, whose time limits run
   on a clock moved by hand. The tests beside it use the same bound rightly, to show that
   something did not wait in real time, and a rule for a single file would miss the same
   bound written in another way.

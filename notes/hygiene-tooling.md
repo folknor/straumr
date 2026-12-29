@@ -105,24 +105,6 @@ the same read, the handshake fails, and data between the two is not given.
 
 Bench: N/A
 
-## TOOL-067 - The WebSocket tests of a late answer can pass without one having come late
-
-*Paths relative to the repository. From reading, not run.*
-
-In `crates/straumr-ws/tests/last_answers.rs` the peer's thread (`say`) sleeps a fixed time from its own start, not from
-the write that fails, before it says anything. If the thread of the test is not scheduled for that long, the answer is
-there before the write fails, and the case passes without having shown that a late one is heard. The test cannot fail
-through this.
-
-Move: release the peer after the failure, as `crates/straumr-server/tests/last_answers.rs` does, in the cases that write
-first. A failure that is found in a read or in the opening needs a stream that tells of its first failed write.
-
-Bench: N/A
-
-*Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-**Real-time margins encode machine assumptions.** `tests/last_answers.rs` uses a 200 ms peer delay and a four-second ceiling against LAST_ANSWER_TIME, and `tests/dial/deadlines.rs` sleeps SHORT to infer that timers have been armed. A delayed worker can miss the intended ordering or fail on elapsed time alone. Replace inferred ordering with explicit barriers or a clock that records arming. Retain real socket checks for OS behavior, use shared patience for hang guards and derive policy-relative intervals from the policy. The Unix-only mute helper already records the Linux/macOS difference and shuts down the local write side deliberately.
-
 ## TOOL-068 - The fuzz target `bodies` accepts "ends early" for a body that is one byte over the decoded limit
 
 *Paths relative to the repository. From reading, not run.*
@@ -134,36 +116,5 @@ has to say `Limit(DecodedBody)`. A client that said "ends early" there would pas
 target does refuse it (`taken_up`).
 
 Move: in that arm, ask for the second reading to be within the limit.
-
-Bench: N/A
-
-## TOOL-069 - Some tests take it that a TCP connection cannot hold 16 MiB or more
-
-*Paths relative to `crates/straumr-server`. From reading; no run of any system has shown it.*
-
-These tests queue a fixed amount and go on as if part of it had to wait, since the peer does not read:
-
-- `src/web/outbox/tests.rs` (`LOTS`), over TCP to a peer with a small receive buffer;
-- `tests/threads/sessions.rs` and `tests/tls/sessions.rs` (`FLOOD`);
-- `force_ends_an_in_progress_write` in `tests/blocking.rs`, whose peer has no small buffer at all;
-- tests of the flow control of HTTP/2, which were not told apart by name.
-
-A system that takes all of it in makes such a test fail, or pass without what it is there for. No run of CI is known to
-have done that.
-
-Move: a socket that stays full until the other end reads, as the tests of a write without room use.
-
-Bench: N/A
-
-## TOOL-070 - A test of the close timeout counts readings of the clock to tell that a close waits
-
-*Paths relative to the repository. From reading, not run.*
-
-For the two real streams, `crates/straumr-server/src/web/blocking/tests/goodbye.rs` (`impatient`) moves the clock by all
-of the close time once a goodbye has asked for the time a fixed number of times. That stands for "it is waiting". Code
-that asks for the time more often before it waits, or waits without asking that often, makes the test move the clock at
-the wrong moment or not at all.
-
-Move: move the clock when the close is seen to wait, not after a number of readings.
 
 Bench: N/A
