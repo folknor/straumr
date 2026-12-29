@@ -284,6 +284,7 @@ struct Selection {
     options: Options,
     kind: Kind,
     scripts: Scripts,
+    callers: crate::work::Callers,
     apart: Runner,
 }
 
@@ -431,6 +432,7 @@ impl Resolver {
     }
 
     async fn lookup_with(&self, target: &Target, runner: &Runner) -> Result<Vec<Route>> {
+        let _caller = self.0.callers.enter()?;
         let mut routes = self.select(target, runner).await?;
         self.0.options.logins.apply(&mut routes);
         Ok(routes)
@@ -547,6 +549,7 @@ impl Resolver {
 
     /// The system settings in use, read again once they are old enough.
     pub fn settings(&self) -> Result<Option<SystemSettings>> {
+        let _caller = self.0.callers.enter()?;
         block_on(self.settings_with(&Runner::Caller, &mut self.allowance()))
     }
 
@@ -597,7 +600,17 @@ impl Resolver {
             seen.read(events, result.map(Option::as_ref).map_err(|e| &**e))
         };
         let read = entry.join_then(runner, time, work, keep, move |read| told.deliver(read));
-        match &read.await.map_err(Error::SettingsThread)?.result {
+        match &read
+            .await
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::QuotaExceeded {
+                    Error::LookupCapacity
+                } else {
+                    Error::SettingsThread(e)
+                }
+            })?
+            .result
+        {
             Ok(settings) => Ok(settings.clone()),
             Err(error) => Err(Error::SystemRead(Arc::clone(error))),
         }
@@ -752,6 +765,7 @@ impl Options {
             selection: Arc::new(Selection {
                 scripts,
                 kind,
+                callers: Default::default(),
                 apart: Runner::apart(),
                 clock,
                 options: self,

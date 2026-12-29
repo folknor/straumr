@@ -17,6 +17,8 @@ use straumr_time::tcp::exhausted;
 /// [`ConnectError`](crate::ConnectError) around it.
 #[non_exhaustive]
 pub enum Error {
+    /// Lookup caller or worker capacity exhausted.
+    LookupCapacity,
     /// A setting, a target or a credential that cannot be used.
     Invalid(InvalidInput),
     /// The CONNECT authority or a field cannot be written.
@@ -210,6 +212,7 @@ impl Error {
             | Self::AuthenticationRejected { .. }
             | Self::LoginDenied(_)
             | Self::DigestCountExhausted
+            | Self::LookupCapacity
             | Self::LoginCapacity
             | Self::Refused { .. }
             | Self::Socks(_)
@@ -1275,6 +1278,7 @@ impl fmt::Debug for Error {
             Self::LoginDenied(_) => f.write_str("LoginDenied(..)"),
             Self::LoginProvider(_) => f.write_str("LoginProvider(..)"),
             Self::DigestCountExhausted => f.write_str("DigestCountExhausted"),
+            Self::LookupCapacity => f.write_str("LookupCapacity"),
             Self::LoginCapacity => f.write_str("LoginCapacity"),
             Self::Refused { status } => f.debug_struct("Refused").field("status", status).finish(),
             Self::Socks(code) => one(f, "Socks", code),
@@ -1339,6 +1343,7 @@ impl fmt::Display for Error {
             Self::Entropy(_) => f.write_str("there are no random numbers for the login"),
             Self::AuthenticationRequired => f.write_str("the proxy requires authentication"),
             Self::DigestCountExhausted => f.write_str("the Digest nonce count is exhausted"),
+            Self::LookupCapacity => f.write_str("proxy lookup capacity exhausted"),
             Self::LoginCapacity => f.write_str("proxy login capacity exhausted"),
             Self::AuthenticationRejected { remembered: false } => {
                 f.write_str("the proxy refused the login")
@@ -1416,6 +1421,7 @@ where
             | Self::AuthenticationRequired
             | Self::AuthenticationRejected { .. }
             | Self::DigestCountExhausted
+            | Self::LookupCapacity
             | Self::LoginCapacity
             | Self::Refused { .. }
             | Self::Socks(_)
@@ -1448,7 +1454,9 @@ impl Error {
             | Self::AuthenticationRejected { .. }
             | Self::LoginDenied(_) => io::ErrorKind::PermissionDenied,
             Self::Refused { .. } | Self::Socks(_) => io::ErrorKind::ConnectionRefused,
-            Self::DigestCountExhausted | Self::LoginCapacity => io::ErrorKind::QuotaExceeded,
+            Self::DigestCountExhausted | Self::LookupCapacity | Self::LoginCapacity => {
+                io::ErrorKind::QuotaExceeded
+            }
             // The detail is in the wrapped error; io has no kind for these.
             Self::SettingsProgram { .. }
             | Self::KdeSettings(_)

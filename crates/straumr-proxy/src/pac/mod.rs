@@ -305,9 +305,10 @@ impl Engine {
                 };
                 session.evaluate(&asked, &target, this.auto_logon, budget)
             };
-            return runner
-                .claim()
+            return time
+                .admit(runner, runner.claim())
                 .await
+                .map_err(|_| Error::LookupCapacity)?
                 .run(time, ask)
                 .await
                 .unwrap_or_else(|error| Err(source.no_thread(error)))
@@ -318,9 +319,9 @@ impl Engine {
         #[cfg(target_os = "macos")]
         {
             let (asked, target) = (source.clone(), target.clone());
-            runner
-                .claim()
+            time.admit(runner, runner.claim())
                 .await
+                .map_err(|_| Error::LookupCapacity)?
                 .run(time, move |_, budget| {
                     crate::system::cfnetwork::evaluate(&asked, &target, budget)
                 })

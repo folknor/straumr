@@ -5,6 +5,7 @@ use crate::{
     locks::{Admission, Outcome, OwnedLock},
     tuning::{LOOKUP_CAPACITY, LOOKUP_PLACES},
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     io,
     ops::{
@@ -84,6 +85,71 @@ impl Allowance {
         if let Some(left) = straumr_time::limit(self.left) {
             self.left = left.saturating_sub(spent);
         }
+    }
+}
+
+/// A caller owns both counts across every wake until cancellation or completion.
+#[derive(Default)]
+pub(crate) struct Callers(AtomicUsize);
+pub(crate) struct Ticket<'a>(&'a Callers);
+static TOTAL: AtomicUsize = AtomicUsize::new(0);
+impl Callers {
+    pub(crate) fn enter(&self) -> crate::Result<Ticket<'_>> {
+        let charge = |count: &AtomicUsize, limit| {
+            count
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    (used < limit).then_some(used + 1)
+                })
+                .is_ok()
+        };
+        if !charge(&self.0, 256) {
+            return Err(crate::Error::LookupCapacity);
+        }
+        if !charge(&TOTAL, 4096) {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+            return Err(crate::Error::LookupCapacity);
+        }
+        Ok(Ticket(self))
+    }
+}
+impl Drop for Ticket<'_> {
+    fn drop(&mut self) {
+        self.0.0.fetch_sub(1, Ordering::Relaxed);
+        TOTAL.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Allowance {
+    // A reader can itself make an HTTP request through a proxy. At process
+    // saturation there may be no independent worker that could release a place.
+    pub(crate) async fn admit<T>(
+        &self,
+        runner: &Runner,
+        work: impl Future<Output = T>,
+    ) -> io::Result<T> {
+        let mut work = std::pin::pin!(work);
+        let mut alarm: Option<straumr_time::Alarm> = None;
+        std::future::poll_fn(|cx| {
+            if alarm.as_mut().is_some_and(|a| a.poll(cx).is_ready()) {
+                return Poll::Ready(Err(io::ErrorKind::QuotaExceeded.into()));
+            }
+            if let Poll::Ready(value) = work.as_mut().poll(cx) {
+                return Poll::Ready(Ok(value));
+            }
+            if matches!(runner, Runner::Apart(_)) && ADMISSION.with(|free| free.0 == 0) {
+                return Poll::Ready(Err(io::ErrorKind::QuotaExceeded.into()));
+            }
+            if alarm.is_some() {
+                return Poll::Pending;
+            }
+            let timer = alarm.get_or_insert_with(|| {
+                Cutoff::after(self.clock.clone(), Duration::from_secs(120)).alarm()
+            });
+            timer
+                .poll(cx)
+                .map(|_| Err(io::ErrorKind::QuotaExceeded.into()))
+        })
+        .await
     }
 }
 
@@ -438,14 +504,18 @@ impl<T: Send + Sync + 'static> Flight<T> {
         let joined = straumr_time::now(time.clock.as_ref());
         // One watch for both the result and the claim. Publishing while holding the
         // turn cannot race another claim, and the board isolates each waiter's wake.
-        let claim = admitted(|free| {
-            if self.done.get().is_some() {
-                Some(None)
-            } else {
-                runner.take_turn(free, &self.turn).map(Some)
-            }
-        })
-        .await;
+        let claim = time
+            .admit(
+                runner,
+                admitted(|free| {
+                    if self.done.get().is_some() {
+                        Some(None)
+                    } else {
+                        runner.take_turn(free, &self.turn).map(Some)
+                    }
+                }),
+            )
+            .await?;
         if let Some(claim) = claim {
             let (this, own) = (Arc::clone(self), time.clone());
             let fill = move |_: &mut Held<()>| {
@@ -895,6 +965,20 @@ mod tests {
     /// Waiting for a place is free for everyone who joined.
     /// The work itself is charged, from when the caller joined it.
     #[test]
+    fn waiting_for_admission_has_its_own_end() {
+        let clock = HandClock::new();
+        let time = Allowance::new(clock.handle(), Duration::MAX);
+        let mut waiting = Box::pin(time.admit(&Runner::Caller, std::future::pending::<()>()));
+        assert!(block_on(poll_once(&mut waiting)).is_none());
+        clock.advance(Duration::from_secs(120));
+        assert_eq!(
+            block_on(waiting).unwrap_err().kind(),
+            io::ErrorKind::QuotaExceeded
+        );
+        assert!(time.is_whole());
+    }
+
+    #[test]
     fn only_work_is_charged() {
         let clock = HandClock::new();
         let seconds = Duration::from_secs;
@@ -936,4 +1020,14 @@ mod tests {
         assert_eq!(times.map(|t| t.left), [seconds(6), seconds(6)]);
         assert_eq!(late.left, seconds(9));
     }
+}
+
+#[test]
+fn unpolled_callers_hold_their_ticket_until_drop() {
+    let owner = Callers::default();
+    let mut held: Vec<_> = (0..256).map(|_| owner.enter().unwrap()).collect();
+    assert!(matches!(owner.enter(), Err(crate::Error::LookupCapacity)));
+    drop(held.pop());
+    let _last = owner.enter().unwrap();
+    assert!(owner.enter().is_err());
 }

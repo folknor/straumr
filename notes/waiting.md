@@ -344,15 +344,3 @@ Give the pool an explicit waiting budget with a typed pool refusal and index off
 
 The executor resolves `BLOCKING_MAX_THREADS` lazily, on first growth unless already set. Missing, non-Unicode, empty, malformed and overflowing values fall back to 500. Parsed values clamp to 1 through 10,000. The programmatic setter can preempt or replace this decision and does not apply the same clamp. The README's range describes the variable only. The child test in `body.rs` needs a separate process to set one worker. Avoid a second environment parser. Hand in the reader service with explicit nonzero running and waiting limits, charge before allocating a pipe, release running capacity on actual return, and refuse excess work locally. Test saturation, queued cancellation and recovery with one held reader and a second client. Check the documented limits against the settings as in commit `75be4664`.
 
-## WAIT-057 - Callers of a proxy lookup queue without a limit
-
-*Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-**Admission bounds workers but leaves waiters open.** `board.rs` retains a waker per pending Watch and linearly searches it on re-poll. Global ADMISSION wakes all waiters on unrelated changes. `Allowance` excludes admission and script turns, while standalone `find_proxy` races the turn against its cutoff. A stalled reader can leave arbitrary callers queued, even after a resolver's nominal lookup interval. Connector deadlines and Drop cleanup help but standalone lookup has no equivalent queue deadline. Add bounded admission per owner, a separate caller wait cutoff and a typed overload outcome. Test saturation, cancellation and an unpolled woken waiter using the existing board tests. Keep work allowance distinct from queue time.
-
-## WAIT-064 - Settings readers can take every place for lookups and wait for themselves
-
-*Found while lookups got threads of their own, 2026-12-29; read, not run.*
-
-A place for blocking work of a lookup in `crates/straumr-proxy/src/work.rs` is one of `LOOKUP_CAPACITY` per process and is held for as long as the work runs. A `SettingsSource::reader` may use an HTTP client, and if that has a `ProxyConnector`, its lookup is an asynchronous one and needs a place too. When as many resolvers as there are places run such readers at once, and each nested lookup has something to read or a script to ask and no time limit, every place belongs to a reader that waits for a place. With a limit they fail when it ends. A direct `lookup` of another resolver inside a reader needs no place. A reserve of places only moves this to deeper nesting. Possible answers are an error at once for work that is nested in admitted work, or a place that is inherited. Whichever it is, the guide in `docs/proxy-discovery.md` does not warn of this today.
-

@@ -254,6 +254,7 @@ impl Worker {
 /// Loops, recursion and the time of each call are bounded. Memory is not:
 /// Boa offers no limit, so a hostile script can exhaust it.
 pub struct PacScript {
+    callers: crate::work::Callers,
     timeout: Duration,
     clock: Arc<dyn straumr_http::Clock>,
     /// Held by a call, so that the next one waits for the script no longer than
@@ -338,6 +339,7 @@ impl PacScript {
         Ok(Self {
             timeout,
             clock,
+            callers: Default::default(),
             worker: Turn::new(Worker::load(text, budget, runtime)?),
         })
     }
@@ -347,6 +349,7 @@ impl PacScript {
     /// Waiting for the calls before this one takes of its time too.
     pub fn find_proxy(&self, target: &Target) -> Result<String> {
         told_after(|| {
+            let _caller = self.callers.enter()?;
             let budget = Cutoff::after(Arc::clone(&self.clock), self.timeout);
             // Those calls have as much time each, and more can get in between.
             let turn = async { Ok(self.worker.enter().await) };
@@ -363,7 +366,10 @@ impl PacScript {
         runner: &Runner,
         time: &mut Allowance,
     ) -> Result<String> {
-        let claim = runner.claim_turn(&self.worker).await;
+        let claim = time
+            .admit(runner, runner.claim_turn(&self.worker))
+            .await
+            .map_err(|_| Error::LookupCapacity)?;
         let target = target.clone();
         claim
             .run(time, move |worker, budget| worker.ask(&target, budget))

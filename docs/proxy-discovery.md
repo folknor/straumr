@@ -302,6 +302,14 @@ Credentials in a proxy URL are percent-decoded. In a username or password:
 These limits apply across resolvers in a process. A worker can still hold
 its place after the caller gives up.
 
+- Each resolver (including its clones) or standalone script admits 256 concurrent callers,
+  with 4096 across the process. Admission to a shared read, script load or script turn
+  waits at most two minutes independently of the work allowance. Standalone script calls
+  use the script timeout for the turn and evaluation together. A new asynchronous claim
+  that would wait when all 16 process places are occupied fails immediately. This also
+  applies to an HTTP request made inside a settings reader, so nested readers cannot
+  wait indefinitely for the places they hold. Avoid using a resolver to read its own settings.
+  Caller exhaustion and settings admission refusal return `Error::LookupCapacity`.
 - Asynchronous lookups wait for admission to work on threads of their own, with 16 places per
   process and 4 per resolver. Waiting uses the connection deadline but leaves
   the lookup allowance intact. Synchronous work on the calling thread takes
