@@ -155,7 +155,7 @@ fn a_file_that_shrinks_or_changes_is_reported() {
         Err(Error::Changed(Change::DuringTransfer))
     ));
     let options = DownloadOptions {
-        allow_changes: true,
+        changes: straumr_sftp::ChangePolicy::Allow,
         ..DownloadOptions::default()
     };
     let size = changing()

@@ -1,44 +1,63 @@
 //! Write window and in-order checkpoint accounting.
 use super::super::*;
+use crate::types::StartUpload;
 use std::collections::VecDeque;
+
+#[derive(Clone, Copy)]
+struct PendingWrite {
+    ticket: Ticket<()>,
+    bytes: u64,
+}
+
+enum Stop {
+    Running,
+    LaterRefusal,
+    Refused(Status),
+    Projection(Error),
+}
+
+impl Stop {
+    fn final_failure(&self) -> bool {
+        matches!(self, Self::Refused(_) | Self::Projection(_))
+    }
+}
 
 /// The writes on their way. Their replies are taken in the poll that brought
 /// them, so that a dropped upload has them in its checkpoint too.
 struct Writes<'a> {
     window: usize,
-    pending: VecDeque<(Ticket<()>, u64)>,
+    pending: VecDeque<PendingWrite>,
     next: u64,
     /// The source has no more.
     ended: bool,
     acknowledged: &'a mut u64,
-    /// The first refusal after the acknowledged prefix, or a projection
-    /// failure saved by the synchronous progress callback for the caller.
-    refused: Option<Result<Status>>,
-    /// Whether any is refused. Then nothing more is worth sending.
-    stopped: bool,
+    stop: Stop,
     /// Replies the session had completed at the last look.
     seen: u64,
 }
 
 impl Writes<'_> {
     fn can_queue(&self) -> bool {
-        !self.ended && !self.stopped && self.pending.len() < self.window
+        !self.ended && matches!(self.stop, Stop::Running) && self.pending.len() < self.window
     }
 
     /// Take in what has arrived, in order. Returns whether to stop sending.
     fn absorb(&mut self, session: &mut Session) -> bool {
         let completed = session.completed();
-        if self.refused.is_some() || self.seen == completed {
-            return self.stopped;
+        if self.stop.final_failure() || self.seen == completed {
+            return !matches!(self.stop, Stop::Running);
         }
         self.seen = completed;
-        while let Some(&(id, len)) = self.pending.front() {
+        while let Some(&PendingWrite {
+            ticket: id,
+            bytes: len,
+        }) = self.pending.front()
+        {
             let reply = match session.take_reply(id) {
                 Ok(None) => break,
                 Ok(Some(reply)) => reply,
                 Err(error) => {
-                    self.refused = Some(Err(error));
-                    self.stopped = true;
+                    self.stop = Stop::Projection(error);
                     return true;
                 }
             };
@@ -46,31 +65,42 @@ impl Writes<'_> {
             match reply {
                 Ok(()) => *self.acknowledged += len,
                 Err(status) => {
-                    self.refused = Some(Ok(status));
+                    self.stop = Stop::Refused(status);
                     break;
                 }
             }
         }
-        self.stopped =
-            self.refused.is_some() || self.pending.iter().any(|&(id, _)| session.was_refused(id));
-        self.stopped
+        if !self.stop.final_failure()
+            && self
+                .pending
+                .iter()
+                .any(|write| session.was_refused(write.ticket))
+        {
+            self.stop = Stop::LaterRefusal;
+        }
+        !matches!(self.stop, Stop::Running)
     }
 
     /// The first refusal there is, even with writes in front of it that will
     /// never be answered.
     fn refusal(&mut self, session: &mut Session) -> Result<Option<Status>> {
         self.absorb(session);
-        if let Some(result) = self.refused.take() {
-            return result.map(Some);
+        match std::mem::replace(&mut self.stop, Stop::Running) {
+            Stop::Projection(error) => return Err(error),
+            Stop::Refused(status) => return Ok(Some(status)),
+            Stop::Running => return Ok(None),
+            Stop::LaterRefusal => {}
         }
-        let Some(&(id, _)) = self
+        let Some(write) = self
             .pending
             .iter()
-            .find(|&&(id, _)| session.was_refused(id))
+            .find(|write| session.was_refused(write.ticket))
         else {
             return Ok(None);
         };
-        Ok(session.take_reply(id)?.and_then(std::result::Result::err))
+        Ok(session
+            .take_reply(write.ticket)?
+            .and_then(std::result::Result::err))
     }
 }
 
@@ -81,12 +111,13 @@ impl<T: Transport> Client<T> {
         source: &mut S,
         options: &UploadOptions,
         checkpoint: &mut UploadCheckpoint,
+        start: StartUpload,
     ) -> Res<u64> {
         // Nothing may be acknowledged yet, but an exclusive open cannot be
         // repeated. This is asked after settling, which can bring the answer to
         // an open whose call was dropped. One without an answer counts for
         // nothing: the file may be somebody else's.
-        let resumed = checkpoint.offset() > 0 || (options.exclusive && checkpoint.created());
+        let resumed = start == StartUpload::Resume;
         let attrs = options.mode.creation_attrs();
         let access = OpenOptions::write();
         if resumed {
@@ -96,7 +127,7 @@ impl<T: Transport> Client<T> {
                 (_, Ok(handle)) => self.transient.push(handle),
                 (op, Err(status)) => return Err(refused(op, &status, path)),
             }
-        } else if options.exclusive {
+        } else if start == StartUpload::Exclusive {
             self.open_changing(path, access.create_new(), &attrs, Some(checkpoint))
                 .await?;
         } else {
@@ -151,8 +182,7 @@ impl<T: Transport> Client<T> {
             next: *acknowledged,
             ended: false,
             acknowledged,
-            refused: None,
-            stopped: false,
+            stop: Stop::Running,
             seen: self.session.completed(),
         };
         let result = self.send_data(handle, source, &mut writes).await;
@@ -209,10 +239,13 @@ impl<T: Transport> Client<T> {
                     let end = advance(writes.next, filled as u64)?;
                     let request = calls::write(handle, writes.next, &buf[..filled]);
                     let id = self.admit(request).await?;
-                    writes.pending.push_back((id, filled as u64));
+                    writes.pending.push_back(PendingWrite {
+                        ticket: id,
+                        bytes: filled as u64,
+                    });
                     writes.next = end;
                 }
-            } else if writes.refused.is_some() || writes.pending.is_empty() {
+            } else if writes.stop.final_failure() || writes.pending.is_empty() {
                 return Ok(());
             } else {
                 self.step_watched(|session| {

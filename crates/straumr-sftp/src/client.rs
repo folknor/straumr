@@ -1217,9 +1217,11 @@ impl<T: Transport> Client<T> {
         checkpoint: &mut UploadCheckpoint,
     ) -> Res<u64> {
         self.settle().await?;
-        checkpoint.bind(path, options.exclusive)?;
+        let start = checkpoint.bind(path, options.exclusive)?;
         self.check_sync(options)?;
-        let result = self.upload_inner(path, source, options, checkpoint).await;
+        let result = self
+            .upload_inner(path, source, options, checkpoint, start)
+            .await;
         if invalidates(&result) {
             // That an exclusive upload made the file goes too. Keeping it would let
             // the next attempt open the path and empty what is there, just after

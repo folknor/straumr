@@ -1,6 +1,41 @@
 //! Read window and in-order delivery.
 use super::super::*;
+use crate::types::Snapshot;
 use std::collections::VecDeque;
+
+impl Snapshot {
+    fn reported(attrs: &Attrs) -> Self {
+        Self {
+            size: attrs.size,
+            mtime: attrs.mtime(),
+        }
+    }
+
+    fn learn(&mut self, now: Self) {
+        self.size = self.size.or(now.size);
+        self.mtime = self.mtime.or(now.mtime);
+    }
+
+    fn differs(self, now: Self) -> bool {
+        self.size.zip(now.size).is_some_and(|(a, b)| a != b)
+            || self.mtime.zip(now.mtime).is_some_and(|(a, b)| a != b)
+    }
+}
+
+enum ReadEnd {
+    Known(u64),
+    Unstated,
+    RequestedEof,
+}
+
+impl ReadEnd {
+    fn size(&self) -> Option<u64> {
+        match self {
+            Self::Known(size) => Some(*size),
+            Self::Unstated | Self::RequestedEof => None,
+        }
+    }
+}
 
 struct Slot {
     offset: u64,
@@ -47,24 +82,25 @@ impl<T: Transport> Client<T> {
         };
         self.transient.push(handle.clone());
 
-        let resumed = checkpoint.offset > 0 && !options.allow_changes;
-        let known = (checkpoint.size, checkpoint.mtime);
-        let attrs = if resumed && known != (None, None) {
+        let resumed = checkpoint.offset > 0 && options.changes == crate::ChangePolicy::Verify;
+        let known = checkpoint.snapshot;
+        let attrs = if resumed && known != Snapshot::default() {
             self.compare(path, &handle, known, checkpoint, Change::CheckpointMismatch)
                 .await?
         } else {
             self.fstat_if_possible(&handle, path).await?
         };
-        let now = (attrs.size, attrs.mtime());
+        let now = Snapshot::reported(&attrs);
         if checkpoint.offset == 0 {
-            (checkpoint.size, checkpoint.mtime) = now;
+            checkpoint.snapshot = now;
         } else {
-            learn(checkpoint, &attrs);
+            checkpoint.snapshot.learn(now);
         }
         let end = match options.length {
-            Length::Stat => attrs.size,
-            Length::UntilEof => None,
-        };
+            Length::Stat => attrs.size.map_or(ReadEnd::Unstated, ReadEnd::Known),
+            Length::UntilEof => ReadEnd::RequestedEof,
+        }
+        .size();
         let limit = options.max_size.unwrap_or(u64::MAX);
         if end.unwrap_or(checkpoint.offset) > limit {
             return Err(Error::LimitExceeded(Limit::MaxSize { limit }).into());
@@ -104,7 +140,7 @@ impl<T: Transport> Client<T> {
             let data = match self.wait(slot.id).await? {
                 (_, Ok(Some(data))) => data,
                 (_, Ok(None)) => {
-                    if end.is_some() && !options.allow_changes {
+                    if end.is_some() && options.changes == crate::ChangePolicy::Verify {
                         return Err(Error::Changed(Change::EarlyEof).into());
                     }
                     break;
@@ -138,7 +174,7 @@ impl<T: Transport> Client<T> {
             self.session.recycle(data);
             reads.window = crate::limits::ramp(reads.window, reads.maximum_window);
         }
-        if end.is_some() && !options.allow_changes {
+        if end.is_some() && options.changes == crate::ChangePolicy::Verify {
             self.compare(path, &handle, now, checkpoint, Change::DuringTransfer)
                 .await?;
         }
@@ -155,7 +191,7 @@ impl<T: Transport> Client<T> {
         &mut self,
         path: &RemotePath,
         handle: &Handle,
-        known: (Option<u64>, Option<u32>),
+        known: Snapshot,
         checkpoint: &mut DownloadCheckpoint,
         change: Change,
     ) -> Res<Attrs> {
@@ -163,26 +199,18 @@ impl<T: Transport> Client<T> {
             (_, Ok(attrs)) => attrs,
             (op, Err(status)) => return Err(refused(op, &status, path)),
         };
-        let differs = |a: Option<u64>, b: Option<u64>| a.zip(b).is_some_and(|(a, b)| a != b);
-        let (size, mtime) = (known.0, known.1.map(u64::from));
-        let now = attrs.mtime().map(u64::from);
-        if differs(size, attrs.size) || differs(mtime, now) {
+        let now = Snapshot::reported(&attrs);
+        if known.differs(now) {
             return Err(Error::Changed(change).into());
         }
         // It can say one thing for the first time and leave out another.
-        learn(checkpoint, &attrs);
-        if size.is_some() && attrs.size.is_none() {
+        checkpoint.snapshot.learn(now);
+        if known.size.is_some() && now.size.is_none() {
             return Err(Error::Unsupported(Capability::OpenFileSize).into());
         }
-        if mtime.is_some() && now.is_none() {
+        if known.mtime.is_some() && now.mtime.is_none() {
             return Err(Error::Unsupported(Capability::OpenFileTimes).into());
         }
         Ok(attrs)
     }
-}
-
-/// What the server says only now is compared from the next time on.
-fn learn(checkpoint: &mut DownloadCheckpoint, attrs: &Attrs) {
-    checkpoint.size = checkpoint.size.or(attrs.size);
-    checkpoint.mtime = checkpoint.mtime.or(attrs.mtime());
 }

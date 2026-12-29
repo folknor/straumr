@@ -201,6 +201,16 @@ pub enum Length {
     UntilEof,
 }
 
+/// Which changes a download accepts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ChangePolicy {
+    /// Check saved attributes on resume and compare again after a sized download.
+    #[default]
+    Verify,
+    /// Skip comparisons and accept early EOF.
+    Allow,
+}
+
 /// Options for a download.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DownloadOptions {
@@ -208,10 +218,8 @@ pub struct DownloadOptions {
     pub length: Length,
     /// Fail if the file is larger than this, counted from its first byte.
     pub max_size: Option<u64>,
-    /// Accept a file whose size or modification time changes during the
-    /// transfer or since the checkpoint. Otherwise that is [`Error::Changed`].
-    /// Files read with [`Length::UntilEof`] are checked only when resuming.
-    pub allow_changes: bool,
+    /// Whether to check for changes during transfer and on resume.
+    pub changes: ChangePolicy,
 }
 
 /// The permissions of an uploaded file.
@@ -298,6 +306,11 @@ pub struct UploadOptions {
 pub struct DownloadCheckpoint {
     path: Option<RemotePath>,
     pub(crate) offset: u64,
+    pub(crate) snapshot: Snapshot,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Snapshot {
     pub(crate) size: Option<u64>,
     pub(crate) mtime: Option<u32>,
 }
@@ -316,8 +329,7 @@ impl DownloadCheckpoint {
         Self {
             path: Some(path),
             offset,
-            size,
-            mtime,
+            snapshot: Snapshot { size, mtime },
         }
     }
 
@@ -333,12 +345,12 @@ impl DownloadCheckpoint {
 
     /// The first reported file size.
     pub fn size(&self) -> Option<u64> {
-        self.size
+        self.snapshot.size
     }
 
     /// The first reported modification time in Unix epoch seconds.
     pub fn mtime(&self) -> Option<u32> {
-        self.mtime
+        self.snapshot.mtime
     }
 
     pub(crate) fn bind(&mut self, path: &RemotePath) -> Result<()> {
@@ -382,13 +394,30 @@ impl DownloadCheckpoint {
 /// before the reset is not reset, and must not be used.
 #[derive(Debug, Clone, Default)]
 pub struct UploadCheckpoint {
-    path: Option<RemotePath>,
-    exclusive: Option<bool>,
+    binding: Binding,
     offset: u64,
     /// The caller says that the file is the one this upload made.
     created: bool,
     /// Shared from the first admitted exclusive open until reset.
     creation: Option<CreationCell>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum Binding {
+    #[default]
+    Unbound,
+    Restored(RemotePath),
+    Bound {
+        path: RemotePath,
+        exclusive: bool,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartUpload {
+    Resume,
+    Exclusive,
+    Truncate,
 }
 
 impl UploadCheckpoint {
@@ -398,7 +427,7 @@ impl UploadCheckpoint {
     /// offset requires `created`, or it fails with [`Error::CheckpointMismatch`].
     pub fn resume(path: RemotePath, offset: u64, created: bool) -> Self {
         Self {
-            path: Some(path),
+            binding: Binding::Restored(path),
             offset,
             created,
             ..Self::default()
@@ -407,7 +436,10 @@ impl UploadCheckpoint {
 
     /// The remote path. Unset until the first attempt.
     pub fn path(&self) -> Option<&RemotePath> {
-        self.path.as_ref()
+        match &self.binding {
+            Binding::Unbound => None,
+            Binding::Restored(path) | Binding::Bound { path, .. } => Some(path),
+        }
     }
 
     /// Bytes the server has acknowledged.
@@ -431,8 +463,8 @@ impl UploadCheckpoint {
     }
 
     pub(crate) fn check_binding(&self, path: &RemotePath, exclusive: bool) -> Result<()> {
-        if self.path.as_ref().is_some_and(|bound| bound != path)
-            || self.exclusive.is_some_and(|bound| bound != exclusive)
+        if self.path().is_some_and(|bound| bound != path)
+            || matches!(self.binding, Binding::Bound { exclusive: bound, .. } if bound != exclusive)
             || (exclusive && self.offset != 0 && !self.created())
         {
             return Err(Error::CheckpointMismatch);
@@ -440,11 +472,19 @@ impl UploadCheckpoint {
         Ok(())
     }
 
-    pub(crate) fn bind(&mut self, path: &RemotePath, exclusive: bool) -> Result<()> {
+    pub(crate) fn bind(&mut self, path: &RemotePath, exclusive: bool) -> Result<StartUpload> {
         self.check_binding(path, exclusive)?;
-        self.path.get_or_insert_with(|| path.clone());
-        self.exclusive = Some(exclusive);
-        Ok(())
+        self.binding = Binding::Bound {
+            path: path.clone(),
+            exclusive,
+        };
+        Ok(if self.offset > 0 || (exclusive && self.created()) {
+            StartUpload::Resume
+        } else if exclusive {
+            StartUpload::Exclusive
+        } else {
+            StartUpload::Truncate
+        })
     }
 
     pub(crate) fn witness(&self) -> CreationCell {
@@ -460,8 +500,7 @@ impl UploadCheckpoint {
 /// can still receive different answers even when their offsets agree.
 impl PartialEq for UploadCheckpoint {
     fn eq(&self, other: &Self) -> bool {
-        (&self.path, self.exclusive, self.offset, self.created)
-            == (&other.path, other.exclusive, other.offset, other.created)
+        (&self.binding, self.offset, self.created) == (&other.binding, other.offset, other.created)
             && match (&self.creation, &other.creation) {
                 (None, None) => true,
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),

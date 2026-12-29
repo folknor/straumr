@@ -114,7 +114,7 @@ configuration file; supply your own program with `SshConfig::askpass` there.
   nonzero offset it checks the fields saved in `DownloadCheckpoint` before
   reading. Its `size()` and `mtime()` show the evidence available. Times have
   whole-second resolution, so edits of equal size within a second can pass.
-  `allow_changes` disables the comparisons.
+  `ChangePolicy::Allow` disables the comparisons.
 - Keep `DownloadCheckpoint` or `UploadCheckpoint` to resume across attempts or
   sessions (`UploadCheckpoint::resume` reconstructs one from saved state).
   `UploadOptions` controls permissions (`UploadMode::ServerDefault`, `OnCreate`,

@@ -123,30 +123,6 @@ A single slot table keyed by RequestId can express Awaiting with disposition or 
 
 **Cleanup deliberately defers some failures but drops the details of others.** `Client::finish` discards settlement results to preserve the primary result. A session-ending fault is kept for the next call. `release` and `Session::discard` also dispose of CLOSE status for transient handles. That includes a direct upload interrupted before `send_file` submits its tracked CLOSE. A refusal then has only a session-level warning, even for a writable file. A dropped writable RemoteFile has a much richer account. Atomic REMOVE refusal becomes a leftover classification in `move_on`, losing code and text from the public record. Keep primary-result precedence, but carry handle purpose and path through transient cleanup and retain consequential secondary failures with the checkpoint or cleanup account. Test a failed source followed by a refused CLOSE, a cancelled upload before CLOSE, and a failed REMOVE after a refused rename. Ensure ordinary read-only closes still do not crowd out changes.
 
-## SFT-023 - The state of an upload is optional fields and booleans
-
-*Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
-
-Where: `UploadCheckpoint`, `UploadOptions`, `upload_inner`
-
-Representation and proposed invariant: Replace optional exclusive, caller-created bool and independent path with unbound, restored and bound states. Distinguish caller-vouched ownership from a confirmed creation and outstanding CreationCells. Have bind return a decision to create exclusively, truncate or resume. Today bind validates a nonzero exclusive offset and upload_inner separately decides whether ownership allows a zero-offset resume. Keep late answers visible to clones. An unchanged path alone proves no server or account identity.
-
-## SFT-024 - The state of a download is two optional numbers
-
-*Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
-
-Where: `DownloadCheckpoint`, `download_inner/compare/learn`
-
-Representation and proposed invariant: Replace the pair of optional size and mtime with a remote snapshot supporting compare and learn. Preserve mismatch precedence, learning a newly reported field even when another required field disappears, and the optional first probe. Express the effective end as KnownSize or UntilEof with a reason for fallback. Replace allow_changes with a policy naming when validation is required.
-
-## SFT-025 - Pending writes and their stop are unnamed values
-
-*Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
-
-Where: `Writes`, `Reads`
-
-Representation and proposed invariant: Name the pending write ticket and byte count as the read side names Slot. Separate source exhaustion from a refusal observed out of order and a final prefix failure. `Option<Result<Status>>` currently uses Ok for a refused write. Model the stop reason directly, preserving acknowledgment of earlier contiguous writes and the existing precedence of local errors.
-
 ## SFT-026 - What to wait for is an option, an enum and a callback
 
 *Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*

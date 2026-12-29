@@ -47,7 +47,7 @@ pub use straumr_crypto;
 pub use straumr_time::{Clock, Sleep};
 pub use text::ForeignText;
 pub use types::{
-    ChunkSize, DirEntry, DownloadCheckpoint, DownloadOptions, InterruptedUpload, Leftover, Length,
-    LimitNegotiation, Publication, RemoteFile, SessionOptions, SessionTimeout, TransferLimits,
-    TransferWindow, UploadCheckpoint, UploadMode, UploadOptions,
+    ChangePolicy, ChunkSize, DirEntry, DownloadCheckpoint, DownloadOptions, InterruptedUpload,
+    Leftover, Length, LimitNegotiation, Publication, RemoteFile, SessionOptions, SessionTimeout,
+    TransferLimits, TransferWindow, UploadCheckpoint, UploadMode, UploadOptions,
 };
