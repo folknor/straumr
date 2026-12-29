@@ -201,26 +201,6 @@ Proposed contract: A wire CertID, a responder naming enum, request and response 
 
 **Separate OCSP wire data, construction and judgement.** `ocsp.rs` currently spans DER, mutable builders, freshness, matching, nonce binding, signer discovery and error classification. Public checking methods are implemented in `tls/pki/revocation.rs` alongside path-specific work. Move the reusable verifier with its public methods, candidate selection and authenticated outcome into an OCSP verification module. Leave trust-store checks, path work and platform reporting in adapters. Keep CRL framing and entry indexing together but separate issuance. Preserve the serial index's lexicographic order. `SortedSerial` sorts by a padded head then magnitude while `lists` searches by magnitude alone. They agree because the prefix ordering is monotonic. Encapsulate construction and lookup in one index with that invariant.
 
-## CERT-040 - An SCT consists of plain numbers and bytes
-
-*Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-Current representation: `Sct` carries milliseconds as u64, hash and signature bytes independently, log identity as a 32-byte array. `signed_data` uses optional SPKI to select the meaning of another slice.
-
-Proposed contract: Log ID, millisecond timestamp and a CT signature scheme retaining unknown wire pairs. Use an entry enum for complete certificate or precertificate with issuer SPKI and TBS. Distinguish a TLS list from the OCTET STRING around it.
-
-## CERT-041 - A list of SCTs loses its bound when it leaves the parser
-
-*Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-**Standalone SCT collection.** `parse_sct_list` and `serialize_sct_list` enforce MAX_SCTS. `verify_standalone_scts` takes any slice of ListedSct and its documentation relies on the parser's bound. Callers can combine parsed lists. `check_all` reserves one result per supplied item and scans prior successful log IDs, and verification searches the supplied trusted logs. Make a bounded parsed list the input for single-list verification, or require an explicit aggregate allowance for multiple lists. Preserve the separate operation of uniting successful log IDs across sources. Test a combined collection above the per-list cap and duplicate logs across lists.
-
-*Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-Current representation: `parse_sct_list` yields a vector, `verify_standalone_scts` accepts any slice, and `CheckedScts` has two independently mutable vectors.
-
-Proposed contract: A bounded list with checked construction and borrowed iteration. Keep successful distinct log IDs private and tied to results. The parser's count guarantee currently ends at the vector boundary. Preserve the rule that only a valid result reserves a log ID.
-
 ## CERT-042 - An algorithm identifier can lack the parameters that it needs
 
 *Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*

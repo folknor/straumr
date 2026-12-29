@@ -199,8 +199,8 @@ pub fn certificate(data: &[u8], marks: &mut Marks) {
         marks.reached("scts");
         // It fails for what has nothing to do with the list.
         if let Ok(checked) = results {
-            assert_eq!(checked.results.len(), list.len());
-            if checked.logs == [*LOG.log_id()] {
+            assert_eq!(checked.results().len(), list.len());
+            if checked.logs() == [*LOG.log_id()] {
                 marks.reached("vouched");
             }
         }
@@ -592,9 +592,9 @@ fn scts(data: &[u8], marks: &mut Marks) {
     let leaf = CERTIFICATES.leaf.to_der();
     let logs = std::slice::from_ref(&*LOG);
     let checked = verify_standalone_scts(&list, leaf, logs, &fixtures::now());
-    assert_eq!(checked.results.len(), list.len());
+    assert_eq!(checked.results().len(), list.len());
     let mut vouching = Vec::new();
-    for (entry, result) in list.iter().zip(&checked.results) {
+    for (entry, result) in list.iter().zip(checked.results()) {
         let ListedSct::V1(sct) = entry else {
             assert_eq!(*result, SctVerification::UnsupportedVersion);
             marks.reached("unsupported");
@@ -613,7 +613,7 @@ fn scts(data: &[u8], marks: &mut Marks) {
         }
     }
     // Each log counts once, and only the one that is trusted.
-    assert_eq!(checked.logs, vouching);
+    assert_eq!(checked.logs(), vouching);
     assert!(vouching.is_empty() || vouching == [*LOG.log_id()]);
 }
 

@@ -35,10 +35,9 @@ fn sign_sct(log: &TestLog, timestamp: u64, signed_data: &[u8]) -> Sct {
 fn unsigned(log: &TestLog, timestamp: u64) -> Sct {
     Sct {
         log_id: *log.log.log_id(),
-        timestamp,
+        timestamp: CtTimestamp(timestamp),
         extensions: Vec::new(),
-        sig_hash: 4, // sha256
-        sig_alg: 3,  // ecdsa
+        scheme: CtScheme([4, 3]),
         signature: Vec::new(),
     }
 }
@@ -61,7 +60,12 @@ fn v1(entries: &[ListedSct]) -> Vec<&Sct> {
 
 /// What becomes of a single SCT over the whole certificate.
 fn standalone(sct: &Sct, leaf: &[u8], logs: &[CtLog], now: &Time) -> SctVerification {
-    let checked = verify_standalone_scts(&[ListedSct::V1(sct.clone())], leaf, logs, now);
+    let checked = verify_standalone_scts(
+        &SctList::try_from(vec![ListedSct::V1(sct.clone())]).unwrap(),
+        leaf,
+        logs,
+        now,
+    );
     let valid = checked.results == [SctVerification::Valid];
     assert_eq!(checked.logs, if valid { vec![sct.log_id] } else { vec![] });
     checked.results[0].clone()
@@ -131,7 +135,10 @@ fn sct_list_count_limit() {
     // One that is passed over takes its place too.
     let unknown = [[0, 1, 9]; MAX_SCTS + 1].concat();
     let of = |n: usize| list_of(&unknown[..3 * n]);
-    assert_eq!(parse_sct_list(&of(MAX_SCTS)).unwrap().len(), MAX_SCTS);
+    let full = parse_sct_list(&of(MAX_SCTS)).unwrap();
+    assert_eq!(full.len(), MAX_SCTS);
+    let combined = full.iter().chain(&full).cloned().collect::<Vec<_>>();
+    assert_eq!(SctList::try_from(combined).unwrap_err(), too_many);
     assert_eq!(parse_sct_list(&of(MAX_SCTS + 1)).unwrap_err(), too_many);
     assert_eq!(
         serialize_sct_list(&[]),
@@ -255,7 +262,7 @@ fn a_log_has_a_key_that_can_be_used() {
     let p256 = make_test_log(b"key").sk.public_key();
     let plain = AnyPublicKey::Ecdsa(p256.clone()).to_spki_der();
     let log = CtLog::from_spki_der(&plain).unwrap();
-    assert_eq!(log.log_id(), &Sha256::digest(&plain));
+    assert_eq!(log.log_id().0, Sha256::digest(&plain));
     let rsa = rsa_test_key_a().public_key().clone();
     CtLog::from_spki_der(&AnyPublicKey::Rsa(rsa.clone()).to_spki_der()).unwrap();
 
@@ -468,7 +475,7 @@ fn standalone_x509_sct_accepts_and_rejects() {
     // Tampered timestamp → signature no longer matches (BadSignature),
     // because the timestamp is part of the signed structure.
     let mut tampered = sct.clone();
-    tampered.timestamp = ts + 5;
+    tampered.timestamp = CtTimestamp(ts + 5);
     assert_eq!(
         standalone(&tampered, &leaf_der, core::slice::from_ref(&log.log), now),
         SctVerification::BadSignature
@@ -603,7 +610,8 @@ fn duplicate_log_id_counts_once() {
 
     // With one beside the certificate it is a union, by the names of the logs.
     let whole = unsigned(&log_a, ts).signed_data_for_x509(two.to_der());
-    let beside = [ListedSct::V1(sign_sct(&log_a, ts, &whole.unwrap()))];
+    let beside =
+        SctList::try_from(vec![ListedSct::V1(sign_sct(&log_a, ts, &whole.unwrap()))]).unwrap();
     let beside = verify_standalone_scts(&beside, two.to_der(), &logs, now);
     assert_eq!(beside.logs, [a]);
     let union: alloc::collections::BTreeSet<_> = embedded.logs.iter().chain(&beside.logs).collect();

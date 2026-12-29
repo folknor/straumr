@@ -269,14 +269,14 @@ fn sct(data: impl Fn(&Sct) -> Vec<u8>) -> Vec<u8> {
     let timestamp = 1_700_000_000_000u64.to_be_bytes();
     // Without extensions, by ECDSA with SHA-256, and still without a signature.
     let rest = [0, 0, 4, 3, 0, 0];
-    let unsigned = [&[0][..], LOG.log_id(), &timestamp, &rest].concat();
+    let unsigned = [&[0][..], &LOG.log_id().0, &timestamp, &rest].concat();
     signed_sct(&unsigned, data).expect("one of version 1")
 }
 
 /// The timestamp in `entry` with a new signature by [`LOG`], if it can be read.
 pub fn signed_sct(entry: &[u8], data: impl Fn(&Sct) -> Vec<u8>) -> Option<Vec<u8>> {
-    let mut list = parse_sct_list(&framed(&framed(entry))).ok()?;
-    let ListedSct::V1(mut sct) = list.pop()? else {
+    let list = parse_sct_list(&framed(&framed(entry))).ok()?;
+    let ListedSct::V1(mut sct) = list.first()?.clone() else {
         return None;
     };
     sct.signature = KEYS.log.sign_natural(&data(&sct)).ok()?.to_der();

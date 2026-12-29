@@ -70,7 +70,10 @@ pub use ocsp::{
     OcspRequestBuilder, OcspResponse, OcspResponseBuilder, OcspResponseType, OcspSigner,
     OcspSingleResponse, PreparedOcsp, VerifiedStaple,
 };
-pub use sct::{CheckedScts, CtLog, CtLogError, ListedSct, MAX_SCTS, Sct, SctVerification};
+pub use sct::{
+    CheckedScts, CtLog, CtLogError, CtScheme, CtTimestamp, ListedSct, LogId, MAX_SCTS, Sct,
+    SctList, SctVerification,
+};
 pub use serial::{CrlNumber, SerialNumber};
 pub use sigalg::{SignatureAlgorithmIdentifier, SignatureParams};
 pub use signer::{CertSigner, SignatureAlgId};
