@@ -4,7 +4,7 @@ mod fetch;
 
 use super::{PacScript, Runtime};
 use crate::{
-    Error, PacFailureCause as Cause, Result, ScriptFailure, Target, TlsPolicy, WpadCandidate,
+    Error, PacFailureCause as Cause, Result, ScriptFailure, Target, TlsPolicy,
     error::Says,
     pac::{Pac, Source, parse_pac_result},
     system::HelperEnvironment,
@@ -17,7 +17,7 @@ use straumr_http::Cutoff;
 /// What became of a source, and at which candidate if it was searched for.
 struct Judged {
     retention: Retention,
-    candidate: Option<WpadCandidate>,
+    discovery: crate::PacDiscovery,
     loaded: Loaded,
 }
 
@@ -218,7 +218,7 @@ impl Cache {
         let mut time = Allowance::new(Arc::clone(&self.runtime.clock), Duration::MAX);
         let loaded = move |_: &Cutoff| Judged {
             retention: Retention::Keep,
-            candidate: None,
+            discovery: crate::PacDiscovery::Wpad(None),
             loaded: failure.map_or(Loaded::Absent, Loaded::failed),
         };
         futures_lite::future::block_on(entry.join(&Runner::Caller, &mut time, loaded)).unwrap();
@@ -267,14 +267,14 @@ impl Cache {
                 .and_then(|answer| parse_pac_result(&answer))
                 .map(Pac::Routes)
                 .map_err(|error| match error {
-                    Error::Script(why) => source.failure_at(judged.candidate, Cause::Evaluate(why)),
+                    Error::Script(why) => judged.discovery.failure(Cause::Evaluate(why)),
                     other => other,
                 }),
             #[cfg(any(test, not(any(windows, target_os = "macos"))))]
             Loaded::Absent => Ok(Pac::Absent),
             #[cfg(any(test, not(any(windows, target_os = "macos"))))]
             Loaded::Unreachable(why) => Ok(Pac::Unreachable(why.clone())),
-            Loaded::Failed(why) => Err(source.failure_at(judged.candidate, Arc::clone(why))),
+            Loaded::Failed(why) => Err(judged.discovery.failure(Arc::clone(why))),
         }
     }
 }
@@ -305,7 +305,7 @@ fn load_source(
     };
     Judged {
         retention: Retention::Keep,
-        candidate: None,
+        discovery: source.discovery(),
         loaded,
     }
 }

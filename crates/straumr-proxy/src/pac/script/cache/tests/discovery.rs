@@ -1,4 +1,5 @@
 use super::*;
+use crate::WpadCandidate;
 use crate::pac::wpad::Candidate;
 
 fn search(
@@ -10,16 +11,10 @@ fn search(
 }
 
 fn lease(url: String) -> Candidate {
-    Candidate {
-        at: WpadCandidate::Lease { index: 0 },
-        url,
-    }
+    Candidate::fixture(WpadCandidate::Lease { index: 0 }, url)
 }
 fn guess(url: String) -> Candidate {
-    Candidate {
-        at: WpadCandidate::Guess { index: 0 },
-        url,
-    }
+    Candidate::fixture(WpadCandidate::Guess { index: 0 }, url)
 }
 
 /// What a server says is judged by who named the address. A guess may meet
@@ -180,7 +175,7 @@ fn an_answer_is_judged_by_who_named_the_address() {
         let url = format!("http://{}/{path}", server.address());
         for (candidate, expected) in [(guess(url.clone()), guessed), (lease(url.clone()), leased)] {
             let (budget, runtime) = within(SCRIPT_TIME);
-            let at = candidate.at;
+            let at = candidate.at();
             let judged = search([Ok(candidate)], &budget, &runtime);
             // What is not there is passed over, however that is known.
             let expected = match *expected {
@@ -189,7 +184,11 @@ fn an_answer_is_judged_by_who_named_the_address() {
             };
             assert_eq!(verdict(&judged.loaded), expected, "{path}, {at:?}");
             let decided = (expected != "absent").then_some(at);
-            assert_eq!(judged.candidate, decided, "{path}");
+            assert_eq!(
+                judged.discovery,
+                crate::PacDiscovery::Wpad(decided),
+                "{path}"
+            );
         }
         // A script that somebody named is judged as a leased one.
         let (budget, runtime) = within(SCRIPT_TIME);
@@ -212,7 +211,7 @@ fn a_failed_answer_names_the_candidate_that_gave_the_script() {
     let target = Target::parse("https://example.test/").unwrap();
     let at = WpadCandidate::Guess { index: 2 };
     let runtime = cache.runtime.clone();
-    let load = move |budget: &Cutoff| search([Ok(Candidate { at, url })], budget, &runtime);
+    let load = move |budget: &Cutoff| search([Ok(Candidate::fixture(at, url))], budget, &runtime);
     let mut time = Allowance::new(Arc::clone(&clock), SCRIPT_TIME);
     let entry = cache.entry(&Source::Detect).unwrap();
     block_on(entry.join(&Runner::Caller, &mut time, load)).unwrap();

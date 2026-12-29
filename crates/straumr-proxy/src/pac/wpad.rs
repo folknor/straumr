@@ -315,9 +315,40 @@ fn guesses(name: Option<&str>) -> Vec<String> {
 
 /// An address that may have the script. It stays in here: what is told of it is who
 /// named it, and as which one.
-pub(super) struct Candidate {
-    pub at: WpadCandidate,
-    pub url: String,
+pub(super) enum Candidate {
+    Lease(Location),
+    Guess(Location),
+}
+pub(super) struct Location {
+    index: usize,
+    url: String,
+}
+impl Location {
+    pub(super) fn url(&self) -> &str {
+        &self.url
+    }
+}
+impl Candidate {
+    fn lease(index: usize, url: String) -> Self {
+        Self::Lease(Location { index, url })
+    }
+    // Only the domain generator supplies guesses. Tests substitute loopback.
+    fn guess(index: usize, url: String) -> Self {
+        Self::Guess(Location { index, url })
+    }
+    #[cfg(test)]
+    pub(super) fn fixture(at: WpadCandidate, url: String) -> Self {
+        match at {
+            WpadCandidate::Lease { index } => Self::lease(index, url),
+            WpadCandidate::Guess { index } => Self::guess(index, url),
+        }
+    }
+    pub(super) fn at(&self) -> WpadCandidate {
+        match self {
+            Self::Lease(l) => WpadCandidate::Lease { index: l.index },
+            Self::Guess(l) => WpadCandidate::Guess { index: l.index },
+        }
+    }
 }
 pub(super) type Found = Result<Candidate, WpadFailure>;
 
@@ -348,7 +379,7 @@ fn in_order(
 ) -> impl Iterator<Item = Found> {
     fn each(
         read: impl FnOnce() -> Result<Vec<String>, WpadFailure>,
-        at: fn(usize) -> WpadCandidate,
+        make: fn(usize, String) -> Candidate,
     ) -> impl Iterator<Item = Found> {
         std::iter::once_with(read).flat_map(move |list| {
             let (list, failure) = match list {
@@ -357,12 +388,11 @@ fn in_order(
             };
             list.into_iter()
                 .enumerate()
-                .map(move |(index, url)| Ok(Candidate { at: at(index), url }))
+                .map(move |(index, url)| Ok(make(index, url)))
                 .chain(failure)
         })
     }
-    each(leases, |index| WpadCandidate::Lease { index })
-        .chain(each(guesses, |index| WpadCandidate::Guess { index }))
+    each(leases, Candidate::lease).chain(each(guesses, Candidate::guess))
 }
 
 #[cfg(test)]
@@ -381,8 +411,10 @@ mod tests {
             },
         );
         let mut next = || {
-            let Candidate { at, url } = found.next().unwrap().unwrap();
-            (at, url)
+            let candidate = found.next().unwrap().unwrap();
+            let at = candidate.at();
+            let (Candidate::Lease(l) | Candidate::Guess(l)) = candidate;
+            (at, l.url)
         };
         let leased = |index| WpadCandidate::Lease { index };
         assert_eq!(next(), (leased(0), lease.into()));

@@ -69,12 +69,6 @@ Replace `Table.explicit`, `Table.invalid` and the parallel `ProxySlot::Unreadabl
 
 # Scripts and search
 
-## PXY-031 - Where a candidate of the search is from is an index
-
-*Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-In `pac/wpad.rs`, Candidate pairs a public diagnostic index with an arbitrary String. In `cache/fetch.rs` that index variant decides which validation and response rules apply. `cache.rs::Judged` then carries an independent optional candidate beside Loaded, and `Source::failure_at` silently ignores it for other sources. Use Lease and Guess variants with private constructors, a verified guessed host or a lease location and the corresponding ordinal. Carry provenance on the loaded program and on candidate failures. Keep the strategy lazy. A lease that answers must not trigger hostname reads. The guessed-host status and undeclared non-script exceptions in `load_guessed` are deliberate differences from a named fetch. WinHTTP's download error can include a 404 where a portable named HTTP status is final. Preserve native evidence instead of pretending all backends know the status.
-
 ## PXY-036 - The modules of discovery depend on each other in circles
 
 *Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*

@@ -2,7 +2,7 @@
 use super::super::ENTRY_POINT;
 use super::{Cause, Judged, Loaded, Runtime, ScriptFailure, limits, load_text, own_error, ran_out};
 use crate::{
-    Error, FileFailure, PacFetchFailure, PacUnreachable, TlsPolicy, WpadCandidate,
+    Error, FileFailure, PacFetchFailure, PacUnreachable, TlsPolicy,
     aside::{aside, bounded::read_within},
     pac::wpad::{self, Candidate},
 };
@@ -39,13 +39,14 @@ pub(super) fn search(
     for found in candidates {
         let (candidate, loaded) = match found {
             Err(why) => (None, Loaded::failed(Cause::Discovery(why))),
-            Ok(Candidate { at, url }) => {
-                let loaded = match at {
-                    WpadCandidate::Lease { .. } if !wpad::fetchable(&url) => {
+            Ok(candidate) => {
+                let at = candidate.at();
+                let loaded = match candidate {
+                    Candidate::Lease(place) if !wpad::fetchable(place.url()) => {
                         Loaded::failed(Cause::Fetch(PacFetchFailure::Location))
                     }
-                    WpadCandidate::Lease { .. } => load_named(&url, budget, runtime, tls),
-                    WpadCandidate::Guess { .. } => load_guessed(&url, budget, runtime, tls),
+                    Candidate::Lease(place) => load_named(place.url(), budget, runtime, tls),
+                    Candidate::Guess(place) => load_guessed(place.url(), budget, runtime, tls),
                 };
                 (Some(at), loaded)
             }
@@ -59,14 +60,14 @@ pub(super) fn search(
         }
         return Judged {
             retention: super::Retention::Keep,
-            candidate,
+            discovery: crate::PacDiscovery::Wpad(candidate),
             loaded,
         };
     }
     // Every candidate is judged, so the time does not matter any more.
     Judged {
         retention: super::Retention::Keep,
-        candidate: None,
+        discovery: crate::PacDiscovery::Wpad(None),
         loaded: Loaded::Absent,
     }
 }

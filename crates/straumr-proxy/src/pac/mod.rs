@@ -256,28 +256,28 @@ impl Source {
     }
 
     pub(crate) fn failure(&self, cause: impl Into<Arc<PacFailureCause>>) -> Error {
-        self.failure_at(None, cause)
+        self.discovery().failure(cause)
     }
 
-    /// With the candidate at which a search ended.
-    pub(crate) fn failure_at(
-        &self,
-        candidate: Option<crate::WpadCandidate>,
-        cause: impl Into<Arc<PacFailureCause>>,
-    ) -> Error {
-        let discovery = match self {
+    pub(crate) fn discovery(&self) -> crate::PacDiscovery {
+        match self {
             Self::Location(_) => crate::PacDiscovery::Named,
             Self::Text(_) => crate::PacDiscovery::Inline,
             #[cfg(target_os = "macos")]
             Self::Apple(_) => crate::PacDiscovery::Wpad(None),
-            Self::Detect => crate::PacDiscovery::Wpad(candidate),
-        };
+            Self::Detect => crate::PacDiscovery::Wpad(None),
+        }
+    }
+}
+impl crate::PacDiscovery {
+    pub(crate) fn failure(self, cause: impl Into<Arc<PacFailureCause>>) -> Error {
         Error::PacLookup {
-            discovery,
+            discovery: self,
             cause: cause.into(),
         }
     }
-
+}
+impl Source {
     #[cfg(any(windows, target_os = "macos", test))]
     pub(crate) fn native_failure(&self, why: crate::NativePacFailure) -> Error {
         self.failure(crate::PacFailureCause::Native(why))
