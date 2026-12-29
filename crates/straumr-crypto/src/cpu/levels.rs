@@ -441,29 +441,10 @@ mod harness {
         assert_eq!(portable, Features(0));
         let sandy = super::named("sandybridge").features;
 
-        // Read the workspace at test time so packaged crates can run without it.
-        let benches = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../brokkr.d/benches-crypto.toml");
-        if benches.try_exists().unwrap() {
-            let config = std::fs::read_to_string(benches).unwrap();
-            let (_, section) = config.split_once("[bench_params.crypto_mask]").unwrap();
-            let choices = section
-                .trim_start()
-                .strip_prefix("mask = { choices = [")
-                .unwrap()
-                .split_once(']')
-                .unwrap()
-                .0;
-            for choice in choices.split(',') {
-                let name = choice.trim().trim_matches('"');
-                if name != "none" {
-                    let level = super::named(name);
-                    #[cfg(not(target_arch = "x86_64"))]
-                    assert_eq!(level.features, portable);
-                    #[cfg(target_arch = "x86_64")]
-                    assert_eq!(level.name, name);
-                }
-            }
+        // The workspace checker verifies the configured subset against both tables.
+        #[cfg(not(target_arch = "x86_64"))]
+        for name in ["westmere", "sandybridge", "haswell", "alderlake"] {
+            assert_eq!(super::named(name).features, portable);
         }
         #[cfg(target_arch = "x86_64")]
         assert!(sandy.contains(super::super::WideXmm::REQUIRED));

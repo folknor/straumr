@@ -152,16 +152,43 @@ def version_errors(package):
         yield f"expected {workflow} in workflows and release instructions"
 
 
+def stage_errors(label, source):
+    stages = re.findall(r"^ +python3? scripts/ci_required_tests.py --run (\w+) (\S+)$", source, re.M)
+    platform = "linux" if label.startswith("rust-") else label.removesuffix(".yml")
+    if stages != [(kind, f"{platform}-logs") for kind in ("workspace", "probe")]:
+        yield f"{label}: missing or misordered nextest stages"
+    if not re.search(r"^ +cargo test --doc --locked --workspace --all-features ", source, re.M):
+        yield f"{label}: missing workspace doctests"
+    for action, pin in (("checkout", "3d3c42e5aac5ba805825da76410c181273ba90b1"),
+                        ("upload-artifact", "cf430e030ddbb5b0abf93d22962f4752f3646cd9")):
+        if set(re.findall(rf"^ +- uses: actions/{action}@(\S+)", source, re.M)) != {pin}:
+            yield f"{label}: wrong {action} pin"
+    pins = {
+        "linux": ("x86_64-unknown-linux-gnu.tar.gz", "4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31"),
+        "macos": ("universal-apple-darwin.tar.gz", "0418664e66de28e13d9e2cf8c3e0db947b2f59c6d5133c593538aef4e23f4ca8"),
+        "windows": ("x86_64-pc-windows-msvc.zip", "5e12f72b603894c6e0a2b2b8c4421e1a3009633ff6ef49be8c85be61f43a9e83"),
+    }
+    archive, digest = pins[platform]
+    if (re.findall(r"^ +VERSION: (\S+)", source, re.M) != ["0.9.154"]
+            or re.findall(r"^ +SHA256: (\S+)", source, re.M) != [digest]
+            or f"VERSION-{archive}" not in source):
+        yield f"{label}: wrong nextest version, archive or checksum"
+
+
 def ci_errors(rust):
     # The workflows use block jobs and steps at fixed indentation. Require
     # explicit integer budgets so an omitted limit cannot count as zero.
-    limit = read(ROOT / ".config/nextest.toml")["profile"]["ci"]["global-timeout"]
+    profile = read(ROOT / ".config/nextest.toml")["profile"]["ci"]
+    if profile.get("junit") != {"path": "junit.xml", "store-success-output": True}:
+        yield "nextest must retain successful output in junit.xml"
+    limit = profile["global-timeout"]
     if not re.fullmatch(r"\d+m", limit):
         yield "expected nextest global-timeout in minutes"
         return
     versions = set()
     for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
         source = path.read_text(encoding="utf-8")
+        yield from stage_errors(path.name, source)
         if path.stem.startswith("rust-") and source.splitlines()[0] != f"name: Rust {rust}":
             yield f"{path.name}: expected Rust {rust} workflow title"
         pins = re.findall(r"^ +VERSION: (\S+)", source, re.M)
@@ -188,7 +215,7 @@ def ci_errors(rust):
                     yield f"{label}/{title}: expected one step timeout"
                     continue
                 total += int(minutes[0])
-                if "cargo nextest run" in step and int(minutes[0]) <= int(limit[:-1]):
+                if ("cargo nextest run" in step or "ci_required_tests.py --run" in step) and int(minutes[0]) <= int(limit[:-1]):
                     yield f"{label}/{title}: step must exceed nextest {limit}"
             if len(budget) != 1 or int(budget[0]) <= total:
                 yield f"{label}: job timeout must exceed {total} minutes"
@@ -196,23 +223,58 @@ def ci_errors(rust):
         yield f"expected one shared nextest version, found {sorted(versions)}"
 
 
-def fuzz_errors():
-    # Cargo and brokkr read these from the directory a run starts in, so each fuzz
-    # package has its own. They may differ in the package's name, its target
-    # directory and comments.
-    for name in (".cargo/config.toml", "brokkr.toml"):
-        configs = []
-        for directory, package in (("fuzz", "straumr-fuzz"), ("fuzz-ws", "straumr-ws-fuzz")):
-            config = read(ROOT / "devtools" / directory / name)
-            if "project" in config and config["project"] != package:
-                yield f"devtools/{directory}/{name}: expected project {package}"
-            config.pop("project", None)
-            build = config.get("build", {})
-            if "target-dir" in build and build.pop("target-dir") != f"../../target/{directory}":
-                yield f"devtools/{directory}/{name}: expected target-dir ../../target/{directory}"
-            configs.append(config)
-        if configs[0] != configs[1]:
-            yield f"devtools/fuzz and devtools/fuzz-ws differ in {name}"
+def fuzz_errors(load=read):
+    target = "x86_64-unknown-linux-gnu"
+    flags = ["-Cpasses=sancov-module", "-Cllvm-args=-sanitizer-coverage-level=3",
+             "-Cllvm-args=-sanitizer-coverage-inline-8bit-counters", "-Ccodegen-units=1"]
+    profile = load(ROOT / "Cargo.toml").get("profile", {}).get("fuzz", {})
+    if profile != {"inherits": "release", "debug-assertions": True, "overflow-checks": True}:
+        yield "Cargo.toml: expected fuzz profile with assertions and overflow checks"
+    for directory in ("fuzz", "fuzz-ws"):
+        base = ROOT / "devtools" / directory
+        package = load(base / "Cargo.toml")["package"]["name"]
+        if load(base / "brokkr.toml") != {"project": package, "bin": {"profile": "fuzz"}}:
+            yield f"{directory}: expected project {package} and fuzz profile"
+        expected = {"build": {"target": target, "target-dir": f"../../target/{directory}"},
+                    "target": {target: {"rustflags": flags}}}
+        if load(base / ".cargo/config.toml") != expected:
+            yield f"{directory}: wrong coverage target, directory or instrumentation"
+
+
+def bench_errors(config):
+    common = read(ROOT / "brokkr.d/benches.toml")
+    crypto = read(ROOT / "brokkr.d/benches-crypto.toml")
+    builds = common["data"]["build"]
+    for params, default in ((common["bench_params"]["build"], "native"),
+                            (crypto["bench_params"]["crypto_build"], "sandybridge")):
+        if params["build"].get("from") != "data.build" or params["build"].get("default") != default:
+            yield f"expected shared bench builds with default {default}"
+    for cpu in ("native", "sandybridge", "x86-64", "allocations"):
+        flags = ["--cfg", "straumr_bench"]
+        if cpu == "allocations":
+            flags.extend(["--cfg", "straumr_bench_allocations"])
+        if cpu in ("native", "allocations"):
+            name = "bench-timing" if cpu == "native" else "bench-allocations"
+            expected = {"name": name, "packages": ["straumr-bench"], "rustflags": flags}
+            lanes = config["lint_sweep"]
+            if cpu == "allocations":
+                expected["only"] = ["installed_allocator_sees_a_known_block"]
+                lanes = config["check"]
+            if [lane for lane in lanes if lane["name"] == name] != [expected]:
+                yield f"{name}: expected bench recipe cfgs"
+        if builds.get(cpu) != flags + ["-Ctarget-cpu=" + ("native" if cpu == "allocations" else cpu)]:
+            yield f"{cpu}: wrong bench recipe"
+    mask = crypto["bench_params"]["crypto_mask"]["mask"]
+    levels = (ROOT / "crates/straumr-crypto/src/cpu/levels.rs").read_text(encoding="utf-8")
+    tables = re.findall(r"const LEVELS: .*?= &\[(.*?)\n\];", levels, re.S)
+    choices = mask["choices"]
+    if (len(tables) != 2 or mask.get("default") != "sandybridge" or "sandybridge" not in choices
+            or choices.count("none") != 1 or len(set(choices)) != len(choices)):
+        yield "invalid bench CPU mask catalogue or default"
+    for table in tables:
+        names = set(re.findall(r'level\(\s*"([\w-]+)"', table))
+        if not set(choices) <= names | {"none"} or "HOST," not in table:
+            yield "bench masks must resolve on every architecture"
 
 
 def environment_errors(config, read_text=lambda path: (ROOT / path).read_text(encoding="utf-8")):
@@ -259,6 +321,7 @@ def main():
     errors = list(version_errors(package_info))
     errors.extend(ci_errors(package_info["rust-version"]))
     errors.extend(fuzz_errors())
+    errors.extend(bench_errors(config))
     errors.extend(environment_errors(config))
     errors.extend(leaf_errors(inventory))
     errors.extend(patience_errors(os.environ.get("STRAUMR_TEST_PATIENCE")))

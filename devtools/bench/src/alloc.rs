@@ -5,12 +5,6 @@
 //! compiles and lints it, and a timing build runs on the system's allocator
 //! with nothing in between.
 
-// Not in the workspace's list of known cfgs: nothing outside this file reads it.
-#![expect(
-    unexpected_cfgs,
-    reason = "passed only by the rustflags of the allocations recipe"
-)]
-
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -327,6 +321,16 @@ unsafe impl GlobalAlloc for Counting {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(straumr_bench_allocations)]
+    #[test]
+    fn installed_allocator_sees_a_known_block() {
+        open_window();
+        let block = std::hint::black_box(vec![0u8; 8192]);
+        let result = close_window();
+        assert!(result.allocations >= 1 && result.bytes >= 8192);
+        drop(block);
+    }
 
     /// An allocator of its own, since the other tests of this binary allocate.
     #[test]

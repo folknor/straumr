@@ -24,8 +24,11 @@ import vectors
 
 
 def scratch():
-    directory = release.ROOT / "target"
-    directory.mkdir(exist_ok=True)
+    directory = Path(tempfile.gettempdir()).resolve(strict=True)
+    build = Path(workspace.os.environ.get("CARGO_TARGET_DIR", release.ROOT / "target"))
+    for excluded in (release.ROOT, build):
+        if directory.is_relative_to(excluded.resolve()):
+            raise ValueError(f"scratch directory inside {excluded}")
     return directory
 
 
@@ -219,6 +222,63 @@ class Checks(unittest.TestCase):
                     patch.object(sys, "stdout", Mock()), patch.object(sys, "stderr", StringIO()):
                 self.assertEqual(required.main(), 2)
 
+    def test_scratch_excludes_build_and_checkout(self):
+        with patch.object(tempfile, "gettempdir", return_value=str(release.ROOT)):
+            with self.assertRaises(ValueError):
+                scratch()
+        with patch.dict(workspace.os.environ, CARGO_TARGET_DIR=tempfile.gettempdir()):
+            with self.assertRaises(ValueError):
+                scratch()
+
+    def test_bench_recipes(self):
+        config = workspace.read(release.ROOT / "brokkr.toml")
+        self.assertEqual(list(workspace.bench_errors(config)), [])
+        lane = next(lane for lane in config["check"] if lane["name"] == "bench-allocations")
+        lane["rustflags"].pop()
+        self.assertTrue(list(workspace.bench_errors(config)))
+
+    def test_coverage_builds(self):
+        self.assertEqual(list(workspace.fuzz_errors()), [])
+        for key in ("project", "target-dir", "rustflags", "profile", "overflow-checks"):
+            for both in (False, True):
+                def load(path):
+                    config = workspace.read(path)
+                    if both or "fuzz-ws" not in path.parts:
+                        for table in (config, config.get("build", {}), config.get("bin", {}),
+                                      *config.get("target", {}).values(), config.get("profile", {}).get("fuzz", {})):
+                            table.pop(key, None)
+                    return config
+                with self.subTest(key=key, both=both):
+                    self.assertTrue(list(workspace.fuzz_errors(load)))
+
+    def test_stage_contract(self):
+        label = "windows.yml"
+        source = (release.ROOT / ".github/workflows" / label).read_text(encoding="utf-8")
+        self.assertEqual(list(workspace.ci_errors(workspace.read(release.ROOT / "Cargo.toml")["workspace"]["package"]["rust-version"])), [])
+        for token in ("--run probe", "actions/checkout@", "SHA256:", "cargo test --doc"):
+            with self.subTest(token=token):
+                self.assertTrue(list(workspace.stage_errors(label, source.replace(token, ""))))
+
+    def test_stage_never_reuses_a_report(self):
+        with tempfile.TemporaryDirectory(dir=scratch()) as name, patch.object(subprocess, "Popen") as spawn, \
+                patch.object(required, "validate", return_value=0) as validate:
+            root = Path(name)
+            report = root / "target/nextest/ci/junit.xml"
+            report.parent.mkdir(parents=True)
+            report.write_bytes(b"stale")
+            child = spawn.return_value.__enter__.return_value
+            child.wait.return_value = 0
+            with patch.object(sys, "stderr", StringIO()):
+                self.assertEqual(required.run_stage("probe", root, root), 1)
+            validate.assert_not_called()
+            def finish():
+                report.write_bytes(b"fresh")
+                return 7
+            child.wait.side_effect = finish
+            self.assertEqual(required.run_stage("probe", root, root), 7)
+            validate.assert_called_once_with("probe", root / "probe-junit.xml")
+            self.assertEqual((root / "probe-junit.xml").read_bytes(), b"fresh")
+
     def test_probe_names(self):
         self.assertEqual(list(required.check_probe(release.ROOT)), [])
         source = (release.ROOT / "crates/straumr-tls/tests/probe.rs").read_text(encoding="utf-8")
@@ -228,6 +288,9 @@ class Checks(unittest.TestCase):
             (source + "\n#[test]\nfn also_tls_gcm_dispatch() {}\n", config, 2),
             (source + "\nmod more {\n    #[test]\n    fn within() {}\n}\n", config, 2),
             (source, config.replace('    "tls_gcm_dispatch",\n', "", 1), 1),
+            (source, config.replace('tests = ["probe"]', 'tests = ["other"]', 1), 1),
+            (source, config.replace('STRAUMR_TEST_CPU = "portable"', 'STRAUMR_TEST_CPU = "sandybridge"'), 2),
+            (source, config.replace('STRAUMR_TEST_CPU = "portable"', '', 1), 1),
             (source, config.replace('rustflags = ["--cfg", "straumr_probe"]\n', "", 1), 1),
         ]:
             root = MagicMock()

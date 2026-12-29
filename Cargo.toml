@@ -109,6 +109,7 @@ unfulfilled_lint_expectations = "deny"
 # straumr-crypto. The two exclude one another.
 unexpected_cfgs = { level = "warn", check-cfg = [
     "cfg(straumr_bench)",
+    "cfg(straumr_bench_allocations)",
     "cfg(straumr_probe)",
 ] }
 

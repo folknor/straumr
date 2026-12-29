@@ -80,8 +80,8 @@ end
 -- CPU mask the bench's `mask` param names (nil or "none" for no mask).
 function M.options(mask, extra)
     local options = { measured = true }
-    if mask ~= nil and mask ~= "none" then
-        options.env = { STRAUMR_TEST_CPU = mask }
+    if mask ~= nil then
+        options.env = { STRAUMR_TEST_CPU = mask == "none" and "host" or mask }
     end
     for key, value in pairs(extra or {}) do
         options[key] = value

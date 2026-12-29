@@ -45,22 +45,6 @@ The same SFTP driver, transport, clock, server override, RTT and chunk/window de
 
 The registry is split between the root include list, family TOMLs, Lua paths and `FAMILIES` with first-match wins. `ws-idle` lives with HTTP in TOML and Lua and with WS in Rust. `sftp-files` uses the transfer instrument. A directory-name comparison alone would be wrong. Record the mapping including aliases, internal peers and feature requirements. Check uniqueness, referenced scripts, orphan tables, recipe coverage and an explicit exception for helpers against a dispatch inventory. Keep the Lua checks of negotiated results independent.
 
-## KIT-004 - What "none" does to the CPU mask is not known, and builds and masks are repeated
-
-*Hygiene hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-**Omitting an override and unsetting it are different contracts.** The test environment guide says none unsets the mask. `benches/lib/result.lua::options` omits the environment entry, and `benches/tests/crypto.lua` checks absence in that options table. Neither establishes what the child inherits. I did not establish whether the external runner clears it. Verify with an inherited portable mask and a child reporting its resolved setting. If the runner inherits, explicitly remove it or pass the already supported host level and document the semantics. An end-to-end runner check can enforce this.
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-`bench_params.build` and `crypto_build` repeat the choices in prose with deliberately different defaults. `crypto_mask` is a subset of crypto's CPU levels, also named by the portable and Sandy Bridge lanes. `benches/lib/result.lua::options` omits the variable for none, whereas the test environment guide says it unsets it. Omission depends on the launcher's inherited environment policy. I did not establish that an inherited value survives brokkr. Test the actual child environment with a pre-existing mask, require explicit clearing or a documented clean environment, and check the subset and recipe flags against the CPU owner. Keep the different defaults explicit.
-
-## KIT-005 - Whether allocations are really counted is not tested
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-The gate's `bench-timing` sweep selects `straumr_bench`. The allocation recipe alone adds `straumr_bench_allocations`. The allocator body is compiled normally, but the installed global allocator and the recipe itself are different evidence. `alloc.rs` expects unexpected cfgs for the whole file. Give both cfg names checked declarations and compile a recipe-derived sweep. Require a small known-allocation control from the installed allocator. Lua's COUNTED check verifies numeric fields, not that counting worked.
-
 ## KIT-006 - The times of the benches have no plan
 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
@@ -205,12 +189,6 @@ Move host discovery to a leaf test utility without diagnostics. The bench curren
 
 # Files and scratch space
 
-## KIT-024 - The script tests write into the build directory
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-The root `script-tests` rule explicitly permits writes under target. `scripts/tests/test_checks.py::scratch` creates the checkout's target directory and uses it for temporary directories including a test Git repository. Cargo owns that directory, can clean it, and can even be configured to build elsewhere. Use a private TemporaryDirectory under a test-owned scratch root outside checkout and build trees, with cleanup on exceptions. Keep writes declared. Extend test-scratch-outside-build-dir beyond two Rust spellings to Python and devtools file creation, and check resolved scratch parents. Cargo's own instrumented build outputs and nextest's own JUnit report are legitimate uses of their output trees.
-
 ## KIT-025 - Scratch trusts the folder that it is given
 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
@@ -230,12 +208,6 @@ SFTP ops and transfer assume cwd is brokkr's iteration directory. A direct call 
 Proxy isolation writes resolv.conf and nsswitch.conf before making home, roots-load writes numbered files, and settings appends starts. Reusing a supplied scratch directory can overwrite files, retain extra roots or count old starts. Give each a freshly created private subdirectory under the runner's iteration root and exclusive file creation. Validate the resolved root before covering /run. Check reuse and a symlinked parent. The fixture generator's explicit output belongs to the fixture maintainer. Stage a complete set beside that destination and validate before replacing existing files, with a failure test that preserves the original.
 
 # Fuzzers
-
-## KIT-028 - The configuration of the fuzz packages is compared loosely
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-Directory-local cargo configs must be repeated for coverage and separate build directories, as must the brokkr project/profile files. `scripts/check_workspace.py::fuzz_errors` compares normalized TOML. Its checks for project and target-dir are conditional on presence. Deleting one such key can disappear in normalization, and matching wrong profiles pass equality. Require the keys, package names from manifests, distinct directories, coverage flags and the assertion/overflow profile. Keep the runtime counter check. Test missing keys on one and both sides. The host restriction is x86-64 GNU Linux for timed coverage, distinct from portable seed replay.
 
 ## KIT-029 - Which sources a pass covers is approximated
 
@@ -439,28 +411,6 @@ Cargo manifests determine workspace membership and available features. `brokkr.t
 
 `devtools/{fuzz,fuzz-ws}/.cargo/config.toml` and their Brokkr configs repeat the instrumented build. `check_workspace.py::fuzz_errors` compares them after removing project and target directory. It validates those keys only when present. Removing a key from just one file can pass normalization, and losing coverage flags from both would preserve equality. Generate from one coverage specification with required per-package paths. Keep the engine's runtime check for actual coverage. The two thin Python entry points should obtain package identity from their manifests.
 
-## KIT-057 - Probe lanes do not have to be different
-
-*Design hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench; names of test crates are folders under `crates/`.*
-
-`brokkr.toml` names the same probe tests in three lanes. `scripts/ci_required_tests.py` splits PROBE and PROBE_X86_64, maps architectures to reports and recognizes source cfgs by regex. `check_probe` checks three lists and substring uniqueness. It does not require the three distinct CPU environments, correct package or test binary. Three copies with the same mask could satisfy that check. The two crypto mask lanes separately repeat their own pair of filters. Define a lane as suite, binary, cfg, CPU profile, architecture predicate and evidence requirements. Expand the profile matrix once. Keep checking actual per-platform execution through JUnit. Source presence alone cannot prove it.
-
-## KIT-058 - The workflows repeat their steps, and checks go by indentation
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-All three workflows repeat checkout and upload pins, Rust toolchains, nextest installation, peer setup, workspace/probe tests, artifact locations and timeout policy. OS archives and hashes necessarily differ. `ci_errors` already checks Rust version, a single nextest version across workflows, step versus global timeout and total job budget. It relies on indentation and does not bind the hashes to version/target, check action pin equality or verify that each job still invokes required-test validation. Check a per-platform manifest or generate the common steps, preserving native shell status handling. Test a missing validation step and a divergent pin. A checksum mismatch is currently caught only during installation.
-
-*Design hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench; names of test crates are folders under `crates/`.*
-
-`.github/workflows/{macos,windows,rust-1.95}.yml` independently sequence workspace build, nextest, report copy and validation, probe build and validation, doctests and artifact collection. macOS and Windows separately schedule the ignored proxy settings test. The report location is shared by successive invocations, with workspace and probe distinguished by when the copy happens. `.config/nextest.toml` supplies the path and success-output retention. `scripts/check_workspace.py::ci_errors` checks indentation-shaped budgets, toolchain and nextest pin agreement. It cannot establish that each required step still runs. Use a common stage runner that owns command, environment, fresh result destination, validation and archive as one operation. Keep OS provisioning and shell adapters in workflows. Test that a missing fresh report cannot reuse the preceding one. No failed CI run is inferred here.
-
-## KIT-059 - Reports of two lanes have one path
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-The workflows copy the same target/nextest/ci/junit.xml twice, relying on order and removal before the probe despite a separate probe Cargo directory. Windows suppresses every removal error. Linux and macOS use rm -f, which can still fail. Nextest config and the workflow paths must agree. Use distinct report paths per lane or verify removal and freshness before copying. Keep nextest as owner of its report and CI as owner of the archived copy. Check report paths against the profile and test stale, missing and wrong-lane reports.
-
 ## KIT-060 - That a test was skipped is known from its output
 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
@@ -476,16 +426,6 @@ Passing output is retained so `ci_required_tests.py` can find the exact SKIPPED 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
 
 The build's lock, thread, process and panic ownership rules intentionally exclude much of this tooling. A blanket application of production diagnostics would interfere with tests of observers and measured allocation windows. Add narrower rules for subprocess guards, scratch creation, control output and callbacks under locks in these directories. Use negative examples in script tests for each rule. Protocol-specific expected answers, measurement validity on a new host and the usefulness of operator prose still require human review.
-
-## KIT-062 - Names of CPU masks are checked by the layout of a file
-
-*Hygiene hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-**Mask names cross a packaging boundary through a formatting-dependent test.** `cpu/levels.rs` lists common names twice because x86 profiles have to resolve to portable elsewhere. `brokkr.toml` spells the two sweep masks again. `brokkr.d/benches-crypto.toml` offers a subset plus the Lua sentinel none. The current subset agrees. `workspace_cpu_masks_resolve` splits on exact TOML layout and silently skips the file if absent, intentionally allowing a packaged crate to run. It checks choices in one direction and never reads the actual sweep declarations. Generate the common profile names once with per-architecture features. Move workspace conformance to a required repository check using a TOML reader, checking sweep values, default, choices and sentinel handling on every target. Leave the packaged crate independent. The Lua tests already check the options constructed for none and named masks.
-
-*Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-Move workspace configuration parsing in `workspace_cpu_masks_resolve` to workspace test tooling. It currently depends on literal TOML formatting and silently has no workspace file to inspect in a packaged crate. Expose a test/probe catalogue for that integration check. Keep the architecture-specific mask assertions in crypto.
 
 ## KIT-063 - The comparison with the compiler assumes one
 

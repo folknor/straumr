@@ -685,11 +685,17 @@ features = [
 ]
 
 # The shape the script benches build (brokkr.d/benches.toml), with the CPU
-# mask and the kernel report. No other sweep compiles code behind that cfg.
+# mask and the kernel report. The allocation variant also tests installation.
 [[lint_sweep]]
 name = "bench-timing"
 packages = ["straumr-bench"]
 rustflags = ["--cfg", "straumr_bench"]
+
+[[check]]
+name = "bench-allocations"
+only = ["installed_allocator_sees_a_known_block"]
+packages = ["straumr-bench"]
+rustflags = ["--cfg", "straumr_bench", "--cfg", "straumr_bench_allocations"]
 
 [[lint_sweep]]
 name = "tls-ureq"
@@ -879,7 +885,7 @@ expect = "fixtures ok"
 match = "last-line"
 stage = "pre-test"
 
-# The tests make directories and files to check under target/.
+# The script tests create private temporary directories outside the checkout.
 [[script_check]]
 name = "script-tests"
 command = "python3 -IB scripts/tests/test_checks.py"
@@ -912,9 +918,9 @@ expect = "package files ok"
 
 [[textlint]]
 name = "test-scratch-outside-build-dir"
-pattern = 'CARGO_TARGET_TMPDIR|\.\./\.\./target'
+pattern = 'CARGO_TARGET_TMPDIR|\.\./\.\./target|ROOT / "target".*mkdir'
 require_live_paths = true
-paths = ["crates/**/*.rs"]
+paths = ["crates/**/*.rs", "devtools/**/*.rs", "scripts/tests/**/*.py"]
 message = "use the test support Scratch directory for test output"
 
 # macOS refuses a timeout on a socket whose peer has gone, so a test that sets one

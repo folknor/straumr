@@ -1,5 +1,5 @@
 -- The crypto benches: each builds the argv its instrument reads, passes the
--- mask as STRAUMR_TEST_CPU (and none for --mask none), and parses the
+-- mask as STRAUMR_TEST_CPU (and host for --mask none), and parses the
 -- instrument's key=value block into record.child, refusing a block that
 -- does not answer what was asked.
 
@@ -91,7 +91,7 @@ test("tls-bulk defaults --bytes per suite to whole records", function()
     local f = flags(r.calls[1].argv)
     assert(f.bytes == tostring(bytes), tostring(f.bytes))
     assert(f["record-bytes"] == "16384", tostring(f["record-bytes"]))
-    assert(r.calls[1].env.STRAUMR_TEST_CPU == nil, "mask none set STRAUMR_TEST_CPU")
+    assert(r.calls[1].env.STRAUMR_TEST_CPU == "host", "mask none must override inherited masks")
 end)
 
 test("tls-bulk refuses a TLS 1.2 ECDSA suite with the RSA identity", function()

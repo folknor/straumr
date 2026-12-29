@@ -2,6 +2,7 @@
 """Fail unless the tests that count on this platform ran once and passed.
 
     ci_required_tests.py workspace|probe REPORT
+    ci_required_tests.py --run workspace|probe LOG_DIRECTORY
     ci_required_tests.py --check-sources
 
 REPORT is nextest's JUnit report of the whole workspace, or of the probe of
@@ -12,7 +13,9 @@ its path. Also lists the tests that said they skipped something, since nextest
 does not show the output of a test that passed.
 """
 
+import os
 import platform
+import subprocess
 import re
 from pathlib import Path
 import sys
@@ -136,12 +139,31 @@ def check_probe(root):
     if ordinary != set(names) - set(behind):
         yield f"tests/probe.rs: not the tests listed for the workspace: {sorted(ordinary ^ (set(names) - set(behind)))}"
     config = tomllib.loads((root / "brokkr.toml").read_text(encoding="utf-8"))
-    lanes = [check for check in config["check"] if "straumr_probe" in check.get("rustflags", [])]
-    if len(lanes) != 3:
-        yield f"brokkr.toml: {len(lanes)} lanes with straumr_probe, not 3"
+    profiles = {"tls-probe": {}}
+    for cpu in ("portable", "sandybridge"):
+        profiles[f"tls-probe-{cpu}-cpu"] = {"STRAUMR_TEST_CPU": cpu}
+    lanes = [lane for lane in config["check"]
+             if lane["name"] in profiles or "straumr_probe" in lane.get("rustflags", [])]
+    if sorted(lane["name"] for lane in lanes) != sorted(profiles):
+        yield "brokkr.toml: expected exactly one TLS probe per CPU profile"
     for lane in lanes:
-        if sorted(lane.get("only", [])) != sorted(probed):
-            yield f"brokkr.toml: {lane['name']} does not name the probe's tests"
+        name = lane["name"]
+        if (lane.get("packages") != ["straumr-tls"] or lane.get("tests") != ["probe"]
+                or lane.get("rustflags") != ["--cfg", "straumr_probe"]
+                or lane.get("env", {}) != profiles.get(name)
+                or sorted(lane.get("only", [])) != sorted(probed)):
+            yield f"brokkr.toml: wrong probe configuration for {name}"
+
+    filters = ["a_long_message_takes_the_stitched_kernel_of_each_level", "cpu_profile_tier"]
+    for name, env in profiles.items():
+        if env:
+            crypto = name.replace("tls-probe", "crypto")
+            matches = [lane for lane in config["check"] if lane["name"] == crypto]
+            if (len(matches) != 1 or matches[0].get("env") != env
+                    or matches[0].get("packages") != ["straumr-crypto"]
+                    or matches[0].get("lib_tests") is not True
+                    or sorted(matches[0].get("only", [])) != filters):
+                yield f"brokkr.toml: wrong CPU sweep for {crypto}"
 
 
 def check_sources():
@@ -174,15 +196,50 @@ def check_sources():
     return report(errors, "ci test names ok")
 
 
+def run_stage(kind, logs, root=Path(".")):
+    """Own nextest's single report slot from cleanup to validation."""
+    report = root / "target/nextest/ci/junit.xml"
+    archive = logs / ("probe-junit.xml" if kind == "probe" else "junit.xml")
+    archive.unlink(missing_ok=True)
+    report.unlink(missing_ok=True)
+    env = os.environ.copy()
+    args = ["cargo", "nextest", "run", "--profile", "ci", "--locked"]
+    if kind == "probe":
+        env.update(CARGO_TARGET_DIR=str((root / "target/probe").resolve()),
+                   RUSTFLAGS="--cfg straumr_probe")
+        args.extend(["-p", "straumr-tls", "--test", "probe"])
+    else:
+        args.extend(["--workspace", "--all-features"])
+    with (logs / f"{kind}.txt").open("wb") as log:
+        with subprocess.Popen(args, cwd=root, env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT) as child:
+            for line in child.stdout:
+                log.write(line)
+                sys.stdout.buffer.write(line)
+                sys.stdout.buffer.flush()
+            status = child.wait()
+    if not report.is_file():
+        print(f"{kind}: nextest left no fresh report", file=sys.stderr)
+        return 1
+    report.replace(archive)
+    evidence = validate(kind, archive)
+    return status or evidence
+
+
 def main():
     if sys.argv[1:] == ["--check-sources"]:
         return check_sources()
     # The Windows console encoding cannot hold everything a test may print.
     sys.stdout.reconfigure(errors="backslashreplace")
+    if len(sys.argv) == 4 and sys.argv[1] == "--run" and sys.argv[2] in KINDS:
+        return run_stage(sys.argv[2], Path(sys.argv[3]))
     if len(sys.argv) != 3 or sys.argv[1] not in KINDS:
         print(__doc__, file=sys.stderr)
         return 2
-    kind, report = sys.argv[1:]
+    return validate(*sys.argv[1:])
+
+
+def validate(kind, report):
     machine = platform.machine()
     here = sys.platform, ARCHITECTURES.get(machine, machine)
     if here not in KINDS[kind]:
