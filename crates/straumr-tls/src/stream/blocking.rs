@@ -2,12 +2,9 @@
 //! again.
 use super::drive::{BlockingReadMode, Next, Port, Search, Shaking, Stop};
 use super::*;
-use core::time::Duration;
-use std::{
-    io::{Read, Write},
-    time::Instant,
-};
+use std::io::{Read, Write};
 use straumr_time::{BoundedIo, news_of_loss, without_waiting};
+use straumr_time::{Clock, SystemClock};
 
 /// A transport that keeps the thread waiting, or says `WouldBlock`.
 #[derive(Default)]
@@ -99,7 +96,8 @@ fn settle<T>(result: Result<T, Stop<io::Error>>) -> io::Result<T> {
 }
 
 /// Waits for a signer and for input: see [`TlsStream::new_awaiting`].
-type Wait<'a, S> = dyn FnMut(&mut S, &SignerWait<'_>, &mut [u8]) -> io::Result<Awaited> + 'a;
+type Wait<'a, S> =
+    dyn FnMut(&mut S, &SignerWait<'_>, Option<SignerInput<'_>>) -> io::Result<Awaited> + 'a;
 
 impl<S: Read + Write> TlsStream<S> {
     /// Complete the handshake, flushing all flights before returning.
@@ -130,10 +128,7 @@ impl<S: Read + Write> TlsStream<S> {
                     Ok(())
                 }
             };
-            Ok(Awaited {
-                signer: Some(signer),
-                input: None,
-            })
+            Ok(signer.into())
         })
     }
 
@@ -141,10 +136,10 @@ impl<S: Read + Write> TlsStream<S> {
     /// has to touch it. While it works, `wait` is called with the transport to wait for it
     /// and for the peer at once.
     ///
-    /// The buffer is for input. If a read of the transport would not wait, `wait` reads
-    /// into it and says how much, and the handshake ends if the peer has given up. The
+    /// The optional slot is for one read with [`SignerInput::read_with`]. If a read of the transport would not wait, `wait` reads
+    /// into it, and the handshake ends if the peer has given up. The
     /// operation of the signer is dropped then. A peer that sends much before it has our
-    /// signature is not listened to for ever: with an empty buffer nothing is to be read,
+    /// signature is not listened to for ever: when the slot is absent nothing is to be read,
     /// and only the signer is waited for.
     ///
     /// `wait` alone knows what else ends the handshake, such as a deadline or a stop, and
@@ -161,18 +156,27 @@ impl<S: Read + Write> TlsStream<S> {
     pub fn new_awaiting(
         io: S,
         conn: Connection,
-        mut wait: impl FnMut(&mut S, &SignerWait<'_>, &mut [u8]) -> io::Result<Awaited>,
+        wait: impl FnMut(&mut S, &SignerWait<'_>, Option<SignerInput<'_>>) -> io::Result<Awaited>,
+    ) -> io::Result<Self> {
+        Self::new_awaiting_on(io, conn, &SystemClock, wait)
+    }
+    /// [`Self::new_awaiting`] with the clock for the signer's retry schedule.
+    pub fn new_awaiting_on(
+        io: S,
+        conn: Connection,
+        clock: &dyn Clock,
+        mut wait: impl FnMut(&mut S, &SignerWait<'_>, Option<SignerInput<'_>>) -> io::Result<Awaited>,
     ) -> io::Result<Self> {
         let mut stream = Self::start(io, conn);
-        match stream.shake_hands(&mut wait) {
+        match stream.shake_hands(clock, &mut wait) {
             Ok(()) => Ok(stream),
             Err(error) => Err(stream.never_opened(error)),
         }
     }
-    fn shake_hands(&mut self, wait: &mut Wait<'_, S>) -> io::Result<()> {
+    fn shake_hands(&mut self, clock: &dyn Clock, wait: &mut Wait<'_, S>) -> io::Result<()> {
         let mut port = Blocking::default();
         let mut shaking = Shaking::default();
-        let mut backoff = SignerPause::default();
+
         loop {
             match settle(self.shake(&mut port, &mut shaking))? {
                 Next::Done => return Ok(()),
@@ -182,8 +186,8 @@ impl<S: Read + Write> TlsStream<S> {
                     let storage = &mut shaking.storage;
                     if let Err(error) = self.await_signer(
                         &mut port,
-                        readiness.as_ref(),
-                        &mut backoff,
+                        signing::Schedule::new(readiness, &mut shaking.backoff, clock),
+                        clock,
                         wait,
                         storage,
                     )? {
@@ -199,8 +203,8 @@ impl<S: Read + Write> TlsStream<S> {
     fn await_signer(
         &mut self,
         port: &mut Blocking,
-        readiness: Option<&Readiness>,
-        backoff: &mut SignerPause,
+        schedule: signing::Schedule,
+        clock: &dyn Clock,
         wait: &mut Wait<'_, S>,
         storage: &mut Vec<u8>,
     ) -> io::Result<io::Result<()>> {
@@ -208,39 +212,30 @@ impl<S: Read + Write> TlsStream<S> {
         storage.clear();
         storage.resize(DRIVER_READ_CHUNK, 0);
         // Input ends a wait early, and is no reason to ask the signer again.
-        let until = match readiness {
-            Some(_) => None,
-            // real-time: the signer is a device, and this is how often to ask it.
-            None => Some(Instant::now() + backoff.pause()),
-        };
         loop {
-            let signer = match (readiness, until) {
-                (Some(readiness), _) => SignerWait::Descriptor(readiness),
-                (None, until) => SignerWait::Pause(until.map_or(Duration::ZERO, |until| {
-                    // real-time: as above.
-                    until.saturating_duration_since(Instant::now())
-                })),
-            };
+            let signer = schedule.remaining(clock);
             let room = self.signer_room();
-            let awaited = match wait(&mut self.io, &signer, &mut storage[..room]) {
+            let mut filled = None;
+            let slot = (room != 0).then_some(SignerInput {
+                buf: &mut storage[..room],
+                filled: &mut filled,
+            });
+            let awaited = match wait(&mut self.io, &signer, slot) {
                 Ok(awaited) => awaited,
                 // It has not looked yet whether the handshake may go on.
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                 Err(error) => return Err(self.not_heard(error)),
             };
-            if let Some(n) = awaited.input.filter(|_| room > 0) {
-                let Some(input) = storage[..room].get(..n) else {
-                    let error = "more input than the buffer holds";
-                    return Err(io::Error::new(ErrorKind::InvalidInput, error));
-                };
-                self.told(port, |s| s.take_in(input))?;
+            if let Some(n) = filled {
+                self.told(port, |s| s.take_in(&storage[..n]))?;
             }
-            if let Some(signer) = awaited.signer {
-                return Ok(signer);
-            }
-            // real-time: as above.
-            if until.is_some_and(|until| until <= Instant::now()) {
-                return Ok(Ok(()));
+            match awaited {
+                Awaited::Failed(error) => return Ok(Err(error)),
+                Awaited::Ready => return Ok(Ok(())),
+                Awaited::Waiting if matches!(schedule.remaining(clock), SignerWait::Pause(d) if d.is_zero()) => {
+                    return Ok(Ok(()));
+                }
+                Awaited::Waiting => {}
             }
         }
     }

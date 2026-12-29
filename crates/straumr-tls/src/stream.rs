@@ -9,7 +9,7 @@ pub(crate) use failure::known;
 use failure::{Failure, Latch, unmistaken};
 pub use failure::{StreamDirection, StreamFailure, failure_cause, transport_error};
 mod signing;
-pub use signing::{Awaited, SignerPause, SignerWait};
+pub use signing::{Awaited, SignerInput, SignerPause, SignerWait};
 
 /// The driver's share of the quiet-peer bounds; see `tls::limits` for why
 /// it counts bytes and how it relates to the engine's own counts.

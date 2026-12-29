@@ -14,23 +14,63 @@ pub enum SignerWait<'a> {
     Pause(Duration),
 }
 
-/// What the callback of [`TlsStream::new_awaiting`](crate::TlsStream::new_awaiting)
-/// has found. With neither it is called again.
+/// The signer result, independent of any simultaneous peer input.
 #[derive(Default)]
-pub struct Awaited {
-    /// The signer can go on, or cannot be waited for, which is then
-    /// [`Error::SignerFailed`](crate::tls::Error::SignerFailed).
-    pub signer: Option<io::Result<()>>,
-    /// How many bytes were read into the buffer. 0 is the end of the peer's input.
-    pub input: Option<usize>,
+pub enum Awaited {
+    /// No news from the signer.
+    #[default]
+    Waiting,
+    /// The signer can be polled again.
+    Ready,
+    /// Waiting on the signing device failed.
+    Failed(io::Error),
 }
 
-impl Awaited {
-    /// The signer can go on.
-    pub fn signer() -> Self {
-        Self {
-            signer: Some(Ok(())),
-            input: None,
+impl From<io::Result<()>> for Awaited {
+    fn from(result: io::Result<()>) -> Self {
+        match result {
+            Ok(()) => Self::Ready,
+            Err(e) => Self::Failed(e),
+        }
+    }
+}
+
+/// One optional read beside a signer. Only offered while listening to the peer.
+pub struct SignerInput<'a> {
+    pub(super) buf: &'a mut [u8],
+    pub(super) filled: &'a mut Option<usize>,
+}
+impl SignerInput<'_> {
+    /// Store a single read, including EOF. Leaving the slot unused records no input.
+    pub fn read_with(self, read: impl FnOnce(&mut [u8]) -> io::Result<usize>) -> io::Result<()> {
+        let offered = self.buf.len();
+        let reported = read(self.buf)?;
+        *self.filled = Some(straumr_base::Transfer::SignerInput.check(offered, reported)?);
+        Ok(())
+    }
+}
+
+pub(super) enum Schedule {
+    Descriptor(Readiness),
+    RetryAt(std::time::Instant),
+}
+impl Schedule {
+    pub(super) fn new(
+        readiness: Option<Readiness>,
+        backoff: &mut SignerPause,
+        clock: &dyn straumr_time::Clock,
+    ) -> Self {
+        match readiness {
+            Some(r) => Self::Descriptor(r),
+            None => Self::RetryAt(straumr_time::now(clock) + backoff.pause()),
+        }
+    }
+    pub(super) fn remaining(&self, clock: &dyn straumr_time::Clock) -> SignerWait<'_> {
+        match self {
+            Self::Descriptor(r) => SignerWait::Descriptor(r),
+            Self::RetryAt(at) => {
+                SignerWait::Pause(at.saturating_duration_since(straumr_time::now(clock)))
+            }
         }
     }
 }
@@ -70,6 +110,35 @@ impl SignerPause {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_overreported_read_never_fills_a_slot() {
+        let mut filled = None;
+        let error = SignerInput {
+            buf: &mut [0; 3],
+            filled: &mut filled,
+        }
+        .read_with(|_| Ok(4))
+        .unwrap_err();
+        let count = error
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<straumr_base::BadCount>()
+            .unwrap();
+        assert_eq!((count.offered, count.reported, filled), (3, 4, None));
+    }
+
+    #[test]
+    fn a_retry_keeps_its_deadline_across_short_waits() {
+        let clock = straumr_test_support::HandClock::new();
+        let schedule = Schedule::new(None, &mut SignerPause::default(), clock.as_ref());
+        for (advance, left) in [(0, 50), (49, 1), (1, 0)] {
+            clock.advance(Duration::from_micros(advance));
+            assert!(
+                matches!(schedule.remaining(clock.as_ref()),SignerWait::Pause(d) if d==Duration::from_micros(left))
+            );
+        }
+    }
 
     #[test]
     fn a_signature_is_found_an_eighth_late_at_most() {

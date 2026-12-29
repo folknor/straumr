@@ -742,17 +742,19 @@ fn nobody_signed(
 }
 
 /// Waits for nothing, and reads what is there.
-fn look(pipe: &mut Lent, signer: &SignerWait<'_>, buf: &mut [u8]) -> io::Result<Awaited> {
+fn look(
+    pipe: &mut Lent,
+    signer: &SignerWait<'_>,
+    buf: Option<SignerInput<'_>>,
+) -> io::Result<Awaited> {
     assert!(matches!(signer, SignerWait::Pause(_)));
-    let input = match pipe.read(buf) {
-        _ if buf.is_empty() => None,
-        Err(e) if e.kind() == ErrorKind::WouldBlock => None,
-        read => Some(read?),
-    };
-    Ok(Awaited {
-        signer: None,
-        input,
-    })
+    if let Some(slot) = buf {
+        match slot.read_with(|buf| pipe.read(buf)) {
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            other => other?,
+        }
+    }
+    Ok(Awaited::Waiting)
 }
 
 #[test]
@@ -791,10 +793,7 @@ fn a_blocking_wait_for_a_signer_can_be_given_up() {
 
     let (conn, pipe) = unsigned(Fault::Waits, false, false);
     let error = TlsStream::new_awaiting(pipe, conn, |_, _, _| {
-        Ok(Awaited {
-            signer: Some(Err(ErrorKind::TimedOut.into())),
-            input: None,
-        })
+        Ok(Awaited::Failed(ErrorKind::TimedOut.into()))
     });
     let error = error.unwrap_err();
     assert!(matches!(Error::of(&error), Some(Error::SignerFailed(_))));
@@ -810,30 +809,30 @@ fn what_comes_beside_a_signer_is_bounded() {
     let watch: Arc<Watch> = Arc::default();
     let (conn, pipe) = watched(Fault::Waits, false, false, &watch);
     let (mut calls, mut pieces) = (0, 0);
-    let mut stream = TlsStream::new_awaiting(Lent(Rc::new(RefCell::new(pipe))), conn, {
-        |pipe, _, buf| {
-            if calls == 0 {
-                pipe.0.borrow_mut().go_on();
+    let clock = HandClock::new();
+    let mut stream =
+        TlsStream::new_awaiting_on(Lent(Rc::new(RefCell::new(pipe))), conn, clock.as_ref(), {
+            |pipe, _, buf| {
+                if calls == 0 {
+                    pipe.0.borrow_mut().go_on();
+                }
+                calls += 1;
+                let Some(slot) = buf else {
+                    watch.go.store(true, Ordering::Relaxed);
+                    return Ok(Awaited::Ready);
+                };
+                pieces += 1;
+                slot.read_with(|buf| {
+                    let limit = if pieces < 100 { 1 } else { buf.len() };
+                    pipe.read(&mut buf[..limit])
+                })?;
+                Ok(Awaited::Waiting)
             }
-            calls += 1;
-            if buf.is_empty() {
-                watch.go.store(true, Ordering::Relaxed);
-                return Ok(Awaited::signer());
-            }
-            // The first pause is over sooner or later.
-            pieces += 1;
-            let limit = if pieces < 100 { 1 } else { buf.len() };
-            let input = Some(pipe.read(&mut buf[..limit])?);
-            Ok(Awaited {
-                signer: None,
-                input,
-            })
-        }
-    })
-    .unwrap();
+        })
+        .unwrap();
     assert_eq!(stream.connection().wire_received(), SIGNER_LISTEN_BYTES);
     assert!(pieces > 100);
-    assert!(watch.resumed.load(Ordering::Relaxed) < pieces);
+    assert_eq!(watch.resumed.load(Ordering::Relaxed), 2);
     let mut data = vec![0; EARLY];
     stream.read_exact(&mut data).unwrap();
     assert!(data.iter().all(|byte| *byte == 7));
@@ -921,13 +920,11 @@ fn a_blocking_wait_hears_an_alert_beside_the_signer() {
                 let alert = AlertDescription::HandshakeFailure;
                 pipe.0.borrow_mut().peer.abort_with_alert(alert);
                 pipe.0.borrow_mut().collect();
-                Ok(Awaited {
-                    signer: Some(if lost {
-                        Err(ErrorKind::TimedOut.into())
-                    } else {
-                        Ok(())
-                    }),
-                    input: Some(pipe.read(buf)?),
+                buf.unwrap().read_with(|buf| pipe.read(buf))?;
+                Ok(if lost {
+                    Awaited::Failed(ErrorKind::TimedOut.into())
+                } else {
+                    Awaited::Ready
                 })
             });
             let (error, (room, resumed)) = (error.unwrap_err(), before.unwrap());
@@ -943,7 +940,10 @@ fn a_blocking_wait_hears_an_alert_beside_the_signer() {
 fn a_wait_for_a_signer_begins_with_an_empty_buffer() {
     let (conn, pipe) = unsigned(Fault::Waits, true, false);
     let failed = TlsStream::new_awaiting(pipe, conn, |_, _, buf| {
-        assert!(!buf.is_empty() && buf.iter().all(|byte| *byte == 0));
+        buf.unwrap().read_with(|buf| {
+            assert!(!buf.is_empty() && buf.iter().all(|byte| *byte == 0));
+            Ok(0)
+        })?;
         Err(io::Error::new(ErrorKind::TimedOut, "seen"))
     });
     assert_eq!(failed.unwrap_err().to_string(), "seen");

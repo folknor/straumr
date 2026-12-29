@@ -73,7 +73,8 @@ mod stream;
 #[doc(hidden)]
 pub use stream::failure_cause;
 pub use stream::{
-    Awaited, SignerPause, SignerWait, StreamDirection, StreamFailure, TlsStream, transport_error,
+    Awaited, SignerInput, SignerPause, SignerWait, StreamDirection, StreamFailure, TlsStream,
+    transport_error,
 };
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
 pub use stream::{VerifierLimit, VerifierStats};

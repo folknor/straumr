@@ -242,16 +242,6 @@ There is no type difference between already charged, exempt, and unaccounted inp
 
 Give the read planner a private `QuietBudget` with methods for room, acceptance and reset on obtaining plaintext. Have it issue a normal read or a signer read with bounded storage. Completing that read produces EOF or a nonempty accepted input, consuming the right to charge it. A signer read can only be made through the listening check. Move the accepted buffer into the verifier job and return a named completion containing connection, reusable storage and result. Use the same completion handler inline. This also removes the obligation to remember that an empty slice passed to the stream means truncation while an empty engine feed is a different operation.
 
-## HND-073 - The wait for a signer has two results and loose arguments
-
-*Design hunt, `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
-
-`stream/signing.rs::Awaited` allows neither, either or both results. All four combinations are useful. Keep that product. The weak part is `input: Option<usize>` beside a separate buffer and a separate decision about whether reading was allowed. In `blocking::await_signer` an excessive count with room becomes a prose-only InvalidInput error, while **any** count with no room is silently ignored by the filter. An empty read request and a read that returned EOF should be distinct by construction.
-
-Pass a disabled input or a writable input slot that records its own filled prefix or EOF. Let the callback mark it through a checked method, with a typed count error carrying offered and reported lengths. Keep an unfilled slot for the server's early return after a time slice. Make the signer's result a separate ready or failed event. This would simplify `straumr-server/src/tls/stream.rs::Wire::await_signer`, which currently infers permission from slice length and writes the count elsewhere. Keep a failure of the wait operation distinct from a failure of the signing device. Both currently travel in nested `io::Result` values whose meaning depends on the nesting order.
-
-Represent the ongoing wait as a descriptor or an absolute next attempt. The blocking loop's pair of optional readiness and optional deadline permits both or neither, and the missing deadline becomes a zero pause. Construct the plan once from `Step::WantSigner` and the handshake's `SignerPause`. Project the remaining duration for a blocking callback and a sleep or a readiness job for async.
-
 ## HND-074 - The two drivers each order the news of the signer and of the peer
 
 *Design hunt, `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
@@ -277,14 +267,6 @@ Have the connection return a failure disposition alongside the typed error on in
 Keep `Port`, `Stop`, `WireQueue` and the shared order of operations in `drive.rs`. Factor a handshake controller out of the async and blocking constructors. Move established direction transitions, first failures, close obligations and the predicate for forgetting secrets together. Currently `failure.rs` is both error encoding and a second implementation block for session lifetime. `forget_if_over` depends on calls from feed, close and latch transitions. Have the transition owner derive a named status before and after a change, with projections for forgetting, waking and reporting. Keep two clean goodbyes exportable and a failed, fully ended session forgotten. The existing tests for failed reads followed by close and panic during destruction make these real constraints.
 
 Split `asynchronous.rs` by responsibility. The Tokio and futures-io adapters already share the right mechanism. Separate those adapters, polling and interruption budgets, split-task wake coordination, and handshake job execution. `attend` computes a three-boolean tuple for change detection and indexes a waiter array by enum discriminant, then destructures the same array in reader-writer order during panic recovery. A named pair indexed through an exhaustive Side method and a named observable status would remove the positional contract. Replace the independently mutable `reader`, `alone` and `last_words` flags with explicit output contexts for shared progress, writer-only transport operations and a final best-effort alert. Preserve the distinction tested by `only_the_writer_hears_of_a_flush_or_a_close_of_the_transport`. An async explicit flush can be abandoned and must not pay for a later flush. Its difference from the blocking flush is deliberate.
-
-## HND-081 - The wait for a signer uses the system's clock also if one is given
-
-*Hygiene hunt, `tls-streams`; paths relative to `crates/straumr-tls/`.*
-
-`blocking::await_signer` computes and rechecks the deadline with `Instant::now`. `new_awaiting` delegates the wait but cannot delegate elapsed time. The server's `src/tls/stream.rs::await_signer` uses its supplied clock for the handshake deadline and the driver's real remaining pause for the device. Async `wait_for_signer` hardwires `SystemClock`. These are deliberate real-time exceptions. A test advancing the connection clock cannot advance the device schedule. The blocking test `what_comes_beside_a_signer_is_bounded` compares resume and piece counts while real time passes.
-
-Give a handshake one signer schedule with an injectable monotonic clock, defaulting to the system clock independently of the application deadline. Use the same schedule for the blocking remaining time and async sleep. Test early input, interruption and exact expiry with `HandClock`. Keep real descriptor tests for the OS boundary. The existing clock rules can confine real-time exceptions to that adapter.
 
 # Key logs
 

@@ -21,7 +21,7 @@ use straumr_time::{
     BoundedIo, Clock, TransportWaits,
     sockets::{at_once, write_failed},
 };
-use straumr_tls::{Awaited, SignerWait, TlsStream, tls::Connection};
+use straumr_tls::{Awaited, SignerInput, SignerWait, TlsStream, tls::Connection};
 
 /// One TLS operation can take many socket operations, and a read can write.
 /// They share two deadlines, so a trickling peer gains nothing. A read that
@@ -134,7 +134,11 @@ impl Wire {
     /// Wait for the signer and for the peer at once, for a while. Nothing shuts the
     /// signer's descriptor for a stop or an eviction, so there is a look for them now and
     /// then. Neither the signer nor the peer goes on once the time is up.
-    fn await_signer(&self, signer: &SignerWait<'_>, buf: &mut [u8]) -> io::Result<Awaited> {
+    fn await_signer(
+        &self,
+        signer: &SignerWait<'_>,
+        buf: Option<SignerInput<'_>>,
+    ) -> io::Result<Awaited> {
         let mut step = straumr_time::wait_step(self.may_wait()?).min(self.step());
         if let SignerWait::Pause(length) = signer {
             step = step.min(*length);
@@ -142,7 +146,7 @@ impl Wire {
         let mut awaited = Awaited::default();
         let mut fds = Vec::with_capacity(2);
         // Without room for input it would only end every wait at once.
-        let listens = !buf.is_empty();
+        let listens = buf.is_some();
         if listens {
             fds.push(PollFd::new(&*self.socket, endpoint::READABLE));
         }
@@ -153,7 +157,7 @@ impl Wire {
         #[cfg(not(unix))]
         if let SignerWait::Descriptor(_) = signer {
             // There are none.
-            awaited.signer = Some(Ok(()));
+            awaited = Awaited::Ready;
         }
         // Winsock refuses to wait for nothing.
         if fds.is_empty() {
@@ -170,11 +174,13 @@ impl Wire {
         }
         let ready = |fd: Option<&PollFd<'_>>| fd.is_some_and(|fd| !fd.revents().is_empty());
         if ready(fds.get(usize::from(listens))) {
-            awaited.signer = Some(Ok(()));
+            awaited = Awaited::Ready;
         }
-        if listens && ready(fds.first()) {
-            match (&*self.socket).read(buf) {
-                Ok(n) => awaited.input = Some(n),
+        if let Some(slot) = buf
+            && ready(fds.first())
+        {
+            match slot.read_with(|buf| (&*self.socket).read(buf)) {
+                Ok(()) => {}
                 Err(error)
                     if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
                 Err(error) => return Err(error),
@@ -440,7 +446,7 @@ impl Channel {
         clock: Arc<dyn Clock>,
     ) -> io::Result<Self> {
         let wire = Wire {
-            clock,
+            clock: clock.clone(),
             socket: std::sync::Arc::<_>::clone(&socket),
             slot,
             read_end: end,
@@ -452,7 +458,7 @@ impl Channel {
             #[cfg(feature = "web")]
             outbox: None,
         };
-        let tls = TlsStream::new_awaiting(wire, conn, |wire, signer, buf| {
+        let tls = TlsStream::new_awaiting_on(wire, conn, clock.as_ref(), |wire, signer, buf| {
             wire.await_signer(signer, buf)
         });
         let tls = tls.map_err(handshake_error)?;

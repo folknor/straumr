@@ -111,9 +111,16 @@ pub(super) struct Shaking {
     /// The transport has stopped this, and it goes on. The engine is not asked again before
     /// that: a session that has ended has nothing to say but its last output, and once that is
     /// in our hands it only gives an error.
-    step: Option<Step>,
+    step: Option<AfterSend>,
+    pub(super) backoff: SignerPause,
     /// Input that was read, for [`Next::Input`].
     pub(super) storage: Vec<u8>,
+}
+
+enum AfterSend {
+    Done,
+    Read,
+    Again,
 }
 
 /// What a handshake goes on with.
@@ -388,7 +395,9 @@ impl<S> TlsStream<S> {
             Some(step) => step,
             None => match self.conn.drive() {
                 Ok(Step::WantSigner(readiness)) => return Ok(Next::Signer(readiness)),
-                Ok(step) => step,
+                Ok(Step::Complete) => AfterSend::Done,
+                Ok(Step::WantRead) => AfterSend::Read,
+                Ok(Step::WantWrite) => AfterSend::Again,
                 Err(error) => return Err(self.unsigned(port, error).into()),
             },
         };
@@ -406,13 +415,15 @@ impl<S> TlsStream<S> {
     fn exchange<P: Port<S>>(
         &mut self,
         port: &mut P,
-        step: &Step,
+        step: &AfterSend,
         storage: &mut Vec<u8>,
     ) -> Result<Next, Stop<P::Halt>> {
         match self.send_queued(port) {
-            Ok(()) if matches!(step, Step::Complete) => return Ok(Next::Done),
-            Ok(()) if !matches!(step, Step::WantRead) => return Ok(Next::Again),
-            Ok(()) => {}
+            Ok(()) => match step {
+                AfterSend::Done => return Ok(Next::Done),
+                AfterSend::Again => return Ok(Next::Again),
+                AfterSend::Read => {}
+            },
             // If the peer has closed, reading cannot help, and only the output can still make
             // progress.
             Err(Stop::Later(_)) if !P::BLOCKS && !self.conn.received_close_notify() => {}

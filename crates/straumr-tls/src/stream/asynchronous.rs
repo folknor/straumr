@@ -4,8 +4,8 @@
 //! tokio's traits and one over a futures-io transport implements those.
 use super::crew::{Reserved, wait_ready};
 use super::drive::{AsyncReadMode, Next, Port, Search, Shaking, Stop};
+use super::signing::Schedule;
 use super::*;
-use crate::tls::Readiness;
 use core::{
     future::poll_fn,
     marker::PhantomData,
@@ -433,19 +433,13 @@ impl Turn {
 
 /// Waits as a signer has it: a pause if it gives nothing to wait on, or for its
 /// descriptor, which takes a thread for as long.
-async fn wait_for_signer(
-    readiness: Option<Readiness>,
-    backoff: &mut SignerPause,
-) -> io::Result<()> {
-    match readiness {
-        None => {
-            // real-time: the signer is a device, and this is how often to ask it.
-            let next = SystemClock.now() + backoff.pause();
-            // real-time: as above.
-            SystemClock.sleep_until(next).await;
+async fn wait_for_signer(schedule: Schedule, clock: &dyn Clock) -> io::Result<()> {
+    match schedule {
+        Schedule::RetryAt(next) => {
+            clock.sleep_until(next).await;
             Ok(())
         }
-        Some(readiness) => wait_ready(readiness, straumr_time::SAMPLE).await,
+        Schedule::Descriptor(readiness) => wait_ready(readiness, straumr_time::SAMPLE).await,
     }
 }
 
@@ -468,14 +462,25 @@ impl<S> TlsStream<S> {
     /// Dropping the future drops the stream, and with it an operation of the signer. A
     /// session that is on a thread for a verifier that blocks goes once the check ends.
     pub(super) async fn handshake<W: Wire<S>>(io: S, conn: Connection) -> io::Result<Self> {
+        Self::handshake_on::<W>(io, conn, &SystemClock).await
+    }
+    async fn handshake_on<W: Wire<S>>(
+        io: S,
+        conn: Connection,
+        clock: &dyn Clock,
+    ) -> io::Result<Self> {
         let turn = Turn::default();
-        let handshake = Self::start(io, conn).shake_hands_async::<W>(&turn);
+        let handshake = Self::start(io, conn).shake_hands_async::<W>(&turn, clock);
         turn.poll_by_poll(handshake).await
     }
 
-    async fn shake_hands_async<W: Wire<S>>(self, turn: &Turn) -> io::Result<Self> {
+    async fn shake_hands_async<W: Wire<S>>(
+        self,
+        turn: &Turn,
+        clock: &dyn Clock,
+    ) -> io::Result<Self> {
         let mut stream = self;
-        let mut backoff = SignerPause::default();
+
         let mut shaking = Shaking::default();
         loop {
             let next = poll_fn(|cx| {
@@ -493,7 +498,10 @@ impl<S> TlsStream<S> {
                     stream = stream.take_in_async::<W>(&mut shaking.storage).await?;
                 }
                 Ok(Next::Signer(readiness)) => {
-                    let wait = wait_for_signer(readiness, &mut backoff);
+                    let wait = wait_for_signer(
+                        Schedule::new(readiness, &mut shaking.backoff, clock),
+                        clock,
+                    );
                     let signed;
                     (stream, signed) = stream
                         .await_signer_async::<W>(wait, turn, &mut shaking.storage)
@@ -788,6 +796,14 @@ mod tokio_io {
         pub async fn new_async(io: S, conn: Connection) -> io::Result<Self> {
             Self::handshake::<Tokio>(io, conn).await
         }
+        /// Like [`Self::new_async`] with a supplied clock for signer retries.
+        pub async fn new_async_on(
+            io: S,
+            conn: Connection,
+            clock: &dyn straumr_time::Clock,
+        ) -> io::Result<Self> {
+            Self::handshake_on::<Tokio>(io, conn, clock).await
+        }
     }
 
     impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<S> {
@@ -840,6 +856,14 @@ mod futures_impl {
         /// the data. Only a successfully constructed stream can deliver buffered data.
         pub async fn new_futures(io: S, conn: Connection) -> io::Result<Self> {
             Self::handshake::<Futures>(io, conn).await
+        }
+        /// Like [`Self::new_futures`] with a supplied clock for signer retries.
+        pub async fn new_futures_on(
+            io: S,
+            conn: Connection,
+            clock: &dyn straumr_time::Clock,
+        ) -> io::Result<Self> {
+            Self::handshake_on::<Futures>(io, conn, clock).await
         }
     }
 
