@@ -23,7 +23,7 @@ async fn refuses_closes(peers: &Peers) -> (Sftp, Arc<Mutex<Vec<u8>>>) {
         seen.lock().unwrap().push(r.kind);
         async move {
             Some(match r.kind {
-                CLOSE => status(r.id, StatusCode::Failure.as_raw()),
+                CLOSE => status(r.id, StatusCode::Failure),
                 kind => done(kind, r.id),
             })
         }
@@ -129,7 +129,7 @@ fn an_outcome_survives_until_its_call_has_returned() {
                 }
                 Some(match r.kind {
                     OPEN => handle(r.id, name),
-                    CLOSE => status(r.id, StatusCode::Failure.as_raw()),
+                    CLOSE => status(r.id, StatusCode::Failure),
                     kind => done(kind, r.id),
                 })
             }
@@ -207,9 +207,9 @@ fn closes_of_dropped_files_are_told_one_by_one() {
         for last in ["/fine", "/end"] {
             let mut sftp = closing(peers, |id, name| match name {
                 b"/late" => Some(Vec::new()),
-                b"/refused" => Some(status(id, StatusCode::Failure.as_raw())),
+                b"/refused" => Some(status(id, StatusCode::Failure)),
                 b"/end" => None,
-                _ => Some(status(id, 0)),
+                _ => Some(status(id, StatusCode::Ok)),
             })
             .await;
             let mut files = Vec::new();
@@ -266,10 +266,10 @@ fn a_close_batch_straddles_the_last_byte_sent() {
             }
             drop(files);
             replies
-                .write_all(&status(6, StatusCode::Failure.as_raw()))
+                .write_all(&status(6, StatusCode::Failure))
                 .await
                 .unwrap();
-            replies.write_all(&status(5, 0)).await.unwrap();
+            replies.write_all(&status(5, StatusCode::Ok)).await.unwrap();
             drop(replies);
             let dropped = if shutdown {
                 let Err(Error::Unsettled { dropped, .. }) = sftp.close().await else {
@@ -296,7 +296,7 @@ fn a_close_batch_straddles_the_last_byte_sent() {
 #[test]
 fn file_capacity_returns_after_queued_closes_settle() {
     with_peers(async |peers| {
-        let mut sftp = closing(peers, |id, _| Some(status(id, 0))).await;
+        let mut sftp = closing(peers, |id, _| Some(status(id, StatusCode::Ok))).await;
         let mut files = Vec::new();
         for _ in 0..straumr_sftp::session::MAX_OPEN_FILES {
             files.push(open_named(&mut sftp, "/held").await);
@@ -324,7 +324,7 @@ fn many_files_that_close_well_hide_no_refusal_and_are_no_failure() {
                 } else {
                     StatusCode::Ok
                 };
-                Some(status(id, code.as_raw()))
+                Some(status(id, code))
             })
             .await;
             let mut files = Vec::new();
@@ -360,7 +360,7 @@ fn a_file_dropped_while_another_is_closed_is_told_by_itself() {
                 } else {
                     StatusCode::Ok
                 };
-                Some(status(id, code.as_raw()))
+                Some(status(id, code))
             })
             .await;
             let one = open_named(&mut sftp, "/one").await;

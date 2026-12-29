@@ -5,7 +5,7 @@ fn a_fresh_download_without_fstat_reads_to_eof() {
     let mut serve = file(b"content".to_vec(), 7);
     let mut sftp = answering(quick(), &[], move |r| {
         if r.kind == FSTAT {
-            return Some(status(r.id, StatusCode::OpUnsupported.as_raw()));
+            return Some(status(r.id, StatusCode::OpUnsupported));
         }
         serve(r)
     });
@@ -239,7 +239,7 @@ fn an_empty_file_that_grows_does_not_empty_the_local_one() {
                 size += 1;
                 attrs(r.id, size - 1, 1)
             }
-            _ => status(r.id, StatusCode::Ok.as_raw()),
+            _ => status(r.id, StatusCode::Ok),
         })
     });
     let options = DownloadOptions::default();
@@ -265,12 +265,12 @@ fn until_eof_respects_the_last_representable_offset() {
                 READ => {
                     assert_eq!(r.range(), (u64::MAX, 1));
                     if at_end {
-                        status(r.id, StatusCode::Eof.as_raw())
+                        status(r.id, StatusCode::Eof)
                     } else {
                         data(r.id, b"x")
                     }
                 }
-                CLOSE => status(r.id, 0),
+                CLOSE => status(r.id, StatusCode::Ok),
                 kind => panic!("request {kind}"),
             })
         });
@@ -301,13 +301,13 @@ fn the_last_deliverable_byte_is_separate_from_the_eof_probe() {
                 let (offset, len) = r.range();
                 assert_eq!(len, 1);
                 if offset == u64::MAX {
-                    status(r.id, 1)
+                    status(r.id, StatusCode::Eof)
                 } else {
                     assert_eq!(offset, u64::MAX - 1);
                     data(r.id, b"x")
                 }
             }
-            CLOSE => status(r.id, 0),
+            CLOSE => status(r.id, StatusCode::Ok),
             kind => panic!("request {kind}"),
         })
     });

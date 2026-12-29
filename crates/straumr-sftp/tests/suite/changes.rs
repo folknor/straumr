@@ -39,10 +39,10 @@ use straumr_test_support::{eventually, paused};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, mpsc};
 
-const EXTENSIONS: &[(&str, &str)] = &[
-    (Extension::POSIX_RENAME.name, "1"),
-    (Extension::HARDLINK.name, "1"),
-    (Extension::FSYNC.name, "1"),
+const EXTENSIONS: &[Extension] = &[
+    Extension::POSIX_RENAME,
+    Extension::HARDLINK,
+    Extension::FSYNC,
 ];
 
 /// A message of no bytes, which ends every session.
@@ -64,8 +64,8 @@ fn done(kind: u8, id: u32) -> Vec<u8> {
     match kind {
         OPEN => handle(id, b"h"),
         STAT => attrs(id, 1, 1),
-        FSTAT => status(id, StatusCode::OpUnsupported.as_raw()),
-        _ => status(id, 0),
+        FSTAT => status(id, StatusCode::OpUnsupported),
+        _ => status(id, StatusCode::Ok),
     }
 }
 
@@ -102,7 +102,7 @@ async fn staged(peers: &Peers, act: Act) -> (Sftp, Arc<Stage>) {
             }
             stage.asked.notify_one();
             stage.go.notified().await;
-            let refused = status(r.id, StatusCode::Failure.as_raw());
+            let refused = status(r.id, StatusCode::Failure);
             match act {
                 Act::Answer => Some(done(r.kind, r.id)),
                 Act::Refuse => Some(refused),
@@ -395,10 +395,8 @@ fn closing_tells_what_nobody_has_asked_about() {
 fn a_status_no_server_may_send_confirms_nothing() {
     with_peers(async |peers| {
         for code in [StatusCode::NoConnection, StatusCode::ConnectionLost] {
-            let mut sftp = scripted_async(peers, &[], move |r| async move {
-                Some(status(r.id, code.as_raw()))
-            })
-            .await;
+            let mut sftp =
+                scripted_async(peers, &[], move |r| async move { Some(status(r.id, code)) }).await;
             let error = sftp.remove_file(remote("/a")).await.unwrap_err();
             let Error::Unconfirmed { source, .. } = error else {
                 panic!("{error}");
@@ -417,8 +415,8 @@ fn directories_made_before_the_end_do_not_hide_it() {
     with_peers(async |peers| {
         let mut sftp = scripted_async(peers, &[], |r| async move {
             Some(match r.kind {
-                STAT => status(r.id, StatusCode::NoSuchFile.as_raw()),
-                MKDIR => [status(r.id, 0), BROKEN.to_vec()].concat(),
+                STAT => status(r.id, StatusCode::NoSuchFile),
+                MKDIR => [status(r.id, StatusCode::Ok), BROKEN.to_vec()].concat(),
                 kind => panic!("request {kind}"),
             })
         })
@@ -436,7 +434,7 @@ fn a_session_that_ends_with_its_first_answer_is_not_connected() {
         let (read, write) = tokio::io::split(client);
         peers.start(async move {
             common::take_opening_async(&mut server).await?;
-            let version = common::version(&[(Extension::LIMITS.name, "1")]);
+            let version = common::version(&[Extension::LIMITS]);
             common::send_async(&mut server, &version).await?;
             let request = common::read_request_async(&mut server).await?;
             assert_eq!(request.map(|r| (r.kind, r.id)), Some((EXTENDED, 0)));

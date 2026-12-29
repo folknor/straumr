@@ -13,10 +13,7 @@ use straumr_sftp::{
     Error, Leftover, Mode, Mutation, Op, Publication, UploadCheckpoint, UploadMode, UploadOptions,
 };
 
-const EXTENSIONS: &[(&str, &str)] = &[
-    (Extension::POSIX_RENAME.name, "1"),
-    (Extension::FSYNC.name, "1"),
-];
+const EXTENSIONS: &[Extension] = &[Extension::POSIX_RENAME, Extension::FSYNC];
 
 // With a special bit, which has to get through as well.
 const WANTED: Mode = Mode::new(0o1444);
@@ -102,11 +99,11 @@ impl Server {
         }
         Some(match r.kind {
             _ if self.refuses.contains(&kind.as_str()) => {
-                status(r.id, StatusCode::PermissionDenied.as_raw())
+                status(r.id, StatusCode::PermissionDenied)
             }
             OPEN => handle(r.id, b"h"),
             FSTAT => attrs(r.id, self.size, 1),
-            _ => status(r.id, StatusCode::Ok.as_raw()),
+            _ => status(r.id, StatusCode::Ok),
         })
     }
 

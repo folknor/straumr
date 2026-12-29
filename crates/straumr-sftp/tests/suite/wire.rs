@@ -9,9 +9,38 @@ use crate::common;
 
 mod session;
 
+fn version(extensions: &[(&str, &str)]) -> Vec<u8> {
+    let mut body = fields().u32(3);
+    for (name, data) in extensions {
+        body = body.bytes(name.as_bytes()).bytes(data.as_bytes());
+    }
+    body.message(2)
+}
+
+fn status(id: u32, code: u32) -> Vec<u8> {
+    fields()
+        .u32(id)
+        .u32(code)
+        .bytes(b"text")
+        .bytes(b"en")
+        .message(101)
+}
+
+#[test]
+fn scripted_opening_and_status_match_the_wire() {
+    assert_eq!(
+        common::version(&[Extension::LIMITS]),
+        version(&[("limits@openssh.com", "1")])
+    );
+    assert_eq!(
+        common::status(7, straumr_sftp::proto::StatusCode::Failure),
+        status(7, 4)
+    );
+}
+
 use std::collections::BTreeSet;
 
-use common::{Fields, attrs, data, fields, handle, names, status, version};
+use common::{Fields, attrs, data, fields, handle, names};
 use proptest::prelude::*;
 use straumr_sftp::proto::{Decoder, Extension, MAX_PACKET, Message, Reply, Request, init};
 use straumr_sftp::session::{Answer, Call, Session, calls};
@@ -629,7 +658,12 @@ fn extension_payloads_must_fit_exactly() {
     let limits = fields().u64(262_144).u64(0).u64(261_120).u64(1019).0;
     let decoded = Limits::decode(&limits).unwrap();
     assert_eq!(
-        (decoded.packet, decoded.read, decoded.write, decoded.handles),
+        (
+            decoded.packet.map(|x| x.get().get()),
+            decoded.read.map(|x| x.get().get()),
+            decoded.write.map(|x| x.get().get()),
+            decoded.handles.map(|x| x.get().get())
+        ),
         (Some(262_144), None, Some(261_120), Some(1019))
     );
     assert!(Limits::decode(&limits[1..]).is_err());

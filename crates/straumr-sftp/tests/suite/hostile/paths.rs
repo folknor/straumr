@@ -32,7 +32,7 @@ fn listing_budget_includes_the_filename() {
         Some(match r.kind {
             OPENDIR => handle(r.id, b"d"),
             READDIR => names(r.id, &[b"a"]),
-            _ => status(r.id, StatusCode::Ok.as_raw()),
+            _ => status(r.id, StatusCode::Ok),
         })
     });
     assert!(matches!(
@@ -54,7 +54,7 @@ fn an_endless_listing_is_cut_off() {
             Some(match r.kind {
                 OPENDIR => handle(r.id, b"d"),
                 READDIR => names(r.id, entries),
-                _ => status(r.id, StatusCode::Ok.as_raw()),
+                _ => status(r.id, StatusCode::Ok),
             })
         });
         let error = sftp.read_dir(common::remote("/")).unwrap_err();
@@ -75,8 +75,8 @@ fn listing_of(name: &'static [u8]) -> straumr_sftp::Result<Vec<straumr_sftp::Dir
         Some(match r.kind {
             OPENDIR => handle(r.id, b"d"),
             READDIR if !std::mem::replace(&mut sent, true) => names(r.id, &[b".", name, b".."]),
-            READDIR => status(r.id, StatusCode::Eof.as_raw()),
-            _ => status(r.id, StatusCode::Ok.as_raw()),
+            READDIR => status(r.id, StatusCode::Eof),
+            _ => status(r.id, StatusCode::Ok),
         })
     });
     let result = sftp.read_dir(common::remote("/in"));
@@ -133,8 +133,8 @@ fn an_error_in_the_middle_of_a_listing_is_not_its_end() {
         Some(match r.kind {
             OPENDIR => handle(r.id, b"d"),
             READDIR if std::mem::take(&mut first) => names(r.id, &[b"a"]),
-            READDIR => status(r.id, StatusCode::Failure.as_raw()),
-            _ => status(r.id, StatusCode::Ok.as_raw()),
+            READDIR => status(r.id, StatusCode::Failure),
+            _ => status(r.id, StatusCode::Ok),
         })
     });
     assert_eq!(
@@ -208,7 +208,7 @@ fn attributes_without_content_count_against_a_listing() {
                 body.0.extend(&attrs.0);
                 body.message(straumr_sftp::proto::kinds::NAME)
             }
-            _ => status(r.id, StatusCode::Ok.as_raw()),
+            _ => status(r.id, StatusCode::Ok),
         })
     });
     assert!(matches!(
@@ -222,7 +222,7 @@ fn mkdir_all_checks_directory_type_when_stat_omits_it() {
     let mut sftp = answering(quick(), &[], |r| {
         Some(match r.kind {
             STAT => fields().u32(r.id).u32(0).message(kind::ATTRS),
-            OPENDIR => status(r.id, StatusCode::Failure.as_raw()),
+            OPENDIR => status(r.id, StatusCode::Failure),
             _ => panic!("unexpected request {}", r.kind),
         })
     });
@@ -237,8 +237,8 @@ fn mkdir_all_checks_directory_type_when_stat_omits_it() {
         Some(match r.kind {
             STAT => fields().u32(r.id).u32(0).message(kind::ATTRS),
             OPENDIR if r.field().0 == b"/parent" => handle(r.id, b"d"),
-            OPENDIR => status(r.id, StatusCode::NoSuchFile.as_raw()),
-            CLOSE | MKDIR => status(r.id, StatusCode::Ok.as_raw()),
+            OPENDIR => status(r.id, StatusCode::NoSuchFile),
+            CLOSE | MKDIR => status(r.id, StatusCode::Ok),
             _ => panic!("unexpected request {}", r.kind),
         })
     });
@@ -255,12 +255,12 @@ fn mkdir_all_takes_a_mode_without_a_type_for_no_answer() {
             STAT if r.field().0 == b"/parent" => {
                 fields().u32(r.id).u32(4).u32(0o755).message(kind::ATTRS)
             }
-            STAT => status(r.id, StatusCode::NoSuchFile.as_raw()),
+            STAT => status(r.id, StatusCode::NoSuchFile),
             OPENDIR => {
                 assert_eq!(r.field().0, b"/parent");
                 handle(r.id, b"d")
             }
-            CLOSE | MKDIR => status(r.id, StatusCode::Ok.as_raw()),
+            CLOSE | MKDIR => status(r.id, StatusCode::Ok),
             _ => panic!("unexpected request {}", r.kind),
         })
     });
@@ -289,16 +289,16 @@ fn mkdir_all_retains_both_failures_and_delivers_the_end_once() {
         let mut refused = false;
         let mut sftp = answering(quick(), &[], move |r| {
             Some(match r.kind {
-                STAT if !refused => status(r.id, 2),
+                STAT if !refused => status(r.id, StatusCode::NoSuchFile),
                 MKDIR => {
                     refused = true;
-                    status(r.id, 4)
+                    status(r.id, StatusCode::Failure)
                 }
                 STAT => match reply {
                     0 => fields().u32(r.id).u32(4).u32(0o40755).message(kind::ATTRS),
-                    1 => status(r.id, 2),
-                    2 => status(r.id, 3),
-                    _ => status(r.id + 1, 3),
+                    1 => status(r.id, StatusCode::NoSuchFile),
+                    2 => status(r.id, StatusCode::PermissionDenied),
+                    _ => status(r.id + 1, StatusCode::PermissionDenied),
                 },
                 _ => panic!("unexpected request {}", r.kind),
             })

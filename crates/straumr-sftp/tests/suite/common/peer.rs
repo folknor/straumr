@@ -97,7 +97,7 @@ fn check_opening(first: Option<Seen>) -> io::Result<()> {
     match first {
         Some(Seen {
             kind: kind::INIT,
-            id: 3,
+            id: kind::PROTOCOL_VERSION,
             body,
         }) if body.is_empty() => Ok(()),
         first => Err(invalid(format!("no opening message: {first:?}"))),
@@ -270,7 +270,7 @@ pub fn silent(options: SessionOptions) -> Result<Served> {
 /// sent when it went are put to `answer` as well.
 pub fn answering(
     options: SessionOptions,
-    extensions: &'static [(&'static str, &'static str)],
+    extensions: &'static [straumr_sftp::Extension],
     answer: impl FnMut(&Seen) -> Option<Vec<u8>> + Send + 'static,
 ) -> Served {
     scripted(options, move |read, write| {
@@ -282,7 +282,7 @@ pub fn answering(
 fn answers(
     read: &mut PipeReader,
     write: &mut PipeWriter,
-    extensions: &[(&str, &str)],
+    extensions: &[straumr_sftp::Extension],
     mut answer: impl FnMut(&Seen) -> Option<Vec<u8>>,
 ) -> io::Result<()> {
     let mut heard = send(write, &version(extensions))?;
@@ -390,7 +390,7 @@ mod on_tokio {
     /// answer: one that waits for ever keeps the test from ending.
     pub async fn scripted_async<F: Future<Output = Option<Vec<u8>>> + Send + 'static>(
         peers: &Peers,
-        extensions: &'static [(&'static str, &'static str)],
+        extensions: &'static [straumr_sftp::Extension],
         answer: impl FnMut(Seen) -> F + Send + 'static,
     ) -> Sftp {
         scripted_async_with(peers, quick(), extensions, answer).await
@@ -399,7 +399,7 @@ mod on_tokio {
     pub async fn scripted_async_with<F: Future<Output = Option<Vec<u8>>> + Send + 'static>(
         peers: &Peers,
         options: SessionOptions,
-        extensions: &'static [(&'static str, &'static str)],
+        extensions: &'static [straumr_sftp::Extension],
         answer: impl FnMut(Seen) -> F + Send + 'static,
     ) -> Sftp {
         let (client, server) = tokio::io::duplex(100);
@@ -410,7 +410,7 @@ mod on_tokio {
 
     pub(super) async fn answers<F: Future<Output = Option<Vec<u8>>> + Send>(
         mut server: DuplexStream,
-        extensions: &[(&str, &str)],
+        extensions: &[straumr_sftp::Extension],
         mut answer: impl FnMut(Seen) -> F + Send,
     ) -> io::Result<()> {
         take_opening_async(&mut server).await?;

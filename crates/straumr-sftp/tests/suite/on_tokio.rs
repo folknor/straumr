@@ -155,7 +155,7 @@ fn chunks_are_sent_while_the_source_waits() {
             async move {
                 Some(match r.kind {
                     OPEN => handle(r.id, b"h"),
-                    FSTAT => status(r.id, StatusCode::OpUnsupported.as_raw()),
+                    FSTAT => status(r.id, StatusCode::OpUnsupported),
                     // Far more than the pipe holds: the server takes the next
                     // chunk only once this has been read.
                     _ => {

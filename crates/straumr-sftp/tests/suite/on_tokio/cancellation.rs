@@ -121,27 +121,27 @@ fn a_dropped_atomic_upload_is_cleaned_up_and_accounted_for() {
 #[test]
 fn a_rename_outlives_the_future_that_asked_for_it() {
     for (reply, expected) in [
-        (Some(0), Publication::Published),
-        (Some(4), Publication::NotPublished),
+        (Some(StatusCode::Ok), Publication::Published),
+        (Some(StatusCode::Failure), Publication::NotPublished),
         (None, Publication::Unknown),
     ] {
         with_peers(async |peers| {
             let asked = Arc::new(Notify::new());
             let gate = Arc::new(Notify::new());
             let (at_rename, go) = (Arc::clone(&asked), Arc::clone(&gate));
-            let mut sftp = scripted(peers, &[(Extension::POSIX_RENAME.name, "1")], move |r| {
+            let mut sftp = scripted(peers, &[Extension::POSIX_RENAME], move |r| {
                 let (asked, gate) = (Arc::clone(&asked), Arc::clone(&gate));
                 async move {
                     match r.kind {
                         OPEN => Some(handle(r.id, b"h")),
-                        FSTAT => Some(status(r.id, StatusCode::OpUnsupported.as_raw())),
+                        FSTAT => Some(status(r.id, StatusCode::OpUnsupported)),
                         STAT => Some(attrs(r.id, 1, 1)),
                         EXTENDED => {
                             asked.notify_one();
                             gate.notified().await;
                             reply.map(|code| status(r.id, code))
                         }
-                        _ => Some(status(r.id, StatusCode::Ok.as_raw())),
+                        _ => Some(status(r.id, StatusCode::Ok)),
                     }
                 }
             })
@@ -229,7 +229,7 @@ impl Wire {
         let answer = match request.kind {
             OPEN => handle(id, b"h"),
             STAT => attrs(id, 1, 1),
-            _ => status(id, StatusCode::Ok.as_raw()),
+            _ => status(id, StatusCode::Ok),
         };
         self.replies.write_all(&answer).await.unwrap();
     }

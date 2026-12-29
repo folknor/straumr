@@ -114,7 +114,7 @@ fn a_deadline_days_away_is_met_when_it_comes() {
         let mut sftp = scripted(peers, &[], |r| async move {
             Some(match r.kind {
                 OPEN => handle(r.id, b"h"),
-                _ => status(r.id, StatusCode::OpUnsupported.as_raw()),
+                _ => status(r.id, StatusCode::OpUnsupported),
             })
         })
         .await;
@@ -156,7 +156,7 @@ async fn mute(peers: &Peers, options: SessionOptions) -> Sftp {
         Some(match r.kind {
             OPEN => handle(r.id, b"h"),
             STAT => Vec::new(),
-            _ => status(r.id, StatusCode::OpUnsupported.as_raw()),
+            _ => status(r.id, StatusCode::OpUnsupported),
         })
     })
     .await
@@ -422,10 +422,10 @@ fn a_reply_alone_gives_the_idle_time_back() {
                 OPEN => handle(r.id, b"h"),
                 WRITE => {
                     paused::pass(second * 9 / 2).await;
-                    status(r.id, StatusCode::Ok.as_raw())
+                    status(r.id, StatusCode::Ok)
                 }
                 STAT => attrs(r.id, 1, 1),
-                _ => status(r.id, StatusCode::Ok.as_raw()),
+                _ => status(r.id, StatusCode::Ok),
             })
         })
         .await;

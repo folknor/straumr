@@ -63,14 +63,14 @@ fn a_reader_that_claims_more_than_the_buffer_holds_is_not_believed() {
     assert_eq!(failure.io.unwrap().operation, PipeOp::ReadOutput);
 }
 
-const POSIX_RENAME: &[(&str, &str)] = &[(Extension::POSIX_RENAME.name, "1")];
+const POSIX_RENAME: &[Extension] = &[Extension::POSIX_RENAME];
 
 /// Serves `content` as any file, with `chunk` bytes per reply at most.
 fn file(content: Vec<u8>, chunk: usize) -> impl FnMut(&Seen) -> Option<Vec<u8>> + Send {
     move |r| {
         Some(match r.kind {
             OPEN => handle(r.id, b"h"),
-            CLOSE => status(r.id, StatusCode::Ok.as_raw()),
+            CLOSE => status(r.id, StatusCode::Ok),
             FSTAT => attrs(r.id, content.len() as u64, 1),
             READ => {
                 let (offset, len) = r.range();
@@ -78,7 +78,7 @@ fn file(content: Vec<u8>, chunk: usize) -> impl FnMut(&Seen) -> Option<Vec<u8>> 
                     .get(usize::try_from(offset).unwrap_or(usize::MAX)..)
                     .unwrap_or_default();
                 match rest.len().min(len as usize).min(chunk) {
-                    0 => status(r.id, StatusCode::Eof.as_raw()),
+                    0 => status(r.id, StatusCode::Eof),
                     n => data(r.id, &rest[..n]),
                 }
             }
@@ -97,7 +97,7 @@ fn a_protocol_error_during_startup_is_reported_as_such() {
             fields().u32(2).message(straumr_sftp::proto::kinds::VERSION),
             "version 2",
         ),
-        (status(0, StatusCode::Ok.as_raw()), "unknown request"),
+        (status(0, StatusCode::Ok), "unknown request"),
     ] {
         let error = scripted(quick(), move |_, write| write.write_all(&reply)).unwrap_err();
         assert!(
@@ -130,9 +130,7 @@ fn a_server_that_says_nothing_hits_the_connect_timeout() {
 
 #[test]
 fn a_reply_to_an_unknown_request_ends_the_session() {
-    let mut sftp = answering(quick(), &[], |r| {
-        Some(status(r.id + 1, StatusCode::Ok.as_raw()))
-    });
+    let mut sftp = answering(quick(), &[], |r| Some(status(r.id + 1, StatusCode::Ok)));
     assert!(matches!(
         sftp.stat(common::remote("/a")),
         Err(Error::Protocol { .. })
@@ -175,12 +173,12 @@ fn the_deadline_holds_against_a_busy_server() {
     let mut sftp = answering(on(&clock), &[], move |r| {
         Some(match r.kind {
             OPEN => handle(r.id, b"h"),
-            FSTAT => status(r.id, StatusCode::OpUnsupported.as_raw()),
+            FSTAT => status(r.id, StatusCode::OpUnsupported),
             READ => {
                 clock.advance(Duration::from_millis(10));
                 data(r.id, b"x")
             }
-            _ => status(r.id, StatusCode::Ok.as_raw()),
+            _ => status(r.id, StatusCode::Ok),
         })
     });
     sftp.set_deadline(Duration::from_millis(300));
@@ -238,7 +236,7 @@ fn both_sides_writing_at_once_do_not_deadlock() {
     let mut sftp = answering(quick(), &[], move |r| {
         Some(match r.kind {
             OPEN => handle(r.id, b"h"),
-            FSTAT => status(r.id, StatusCode::OpUnsupported.as_raw()),
+            FSTAT => status(r.id, StatusCode::OpUnsupported),
             _ => padded(r.id),
         })
     });
@@ -252,10 +250,16 @@ fn both_sides_writing_at_once_do_not_deadlock() {
 #[test]
 fn limits_preserve_the_reason_for_fallback() {
     use straumr_sftp::LimitNegotiation as Outcome;
-    const V1: &[(&str, &str)] = &[(Extension::LIMITS.name, "1")];
+    const V1: &[Extension] = &[Extension::LIMITS];
     for (extensions, expected) in [
         (&[][..], Outcome::Absent),
-        (&[(Extension::LIMITS.name, "2")][..], Outcome::OtherVersion),
+        (
+            &[Extension {
+                version: b"2",
+                ..Extension::LIMITS
+            }][..],
+            Outcome::OtherVersion,
+        ),
     ] {
         let sftp = answering(quick(), extensions, |_| panic!("unexpected query"));
         assert_eq!(sftp.limit_negotiation(), &expected);
@@ -265,7 +269,7 @@ fn limits_preserve_the_reason_for_fallback() {
         StatusCode::OpUnsupported,
         StatusCode::PermissionDenied,
     ] {
-        let sftp = answering(quick(), V1, move |r| Some(status(r.id, code.as_raw())));
+        let sftp = answering(quick(), V1, move |r| Some(status(r.id, code)));
         assert!(matches!(sftp.limit_negotiation(), Outcome::Declined(s) if s.code == code));
         assert_eq!(sftp.limits(), Default::default());
     }

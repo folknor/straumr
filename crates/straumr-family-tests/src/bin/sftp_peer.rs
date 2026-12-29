@@ -179,7 +179,19 @@ fn sftp_peer_requires_complete_frames() {
     }
     let mut out = Vec::new();
     refuse_everything(&init[..], &mut out).unwrap();
-    assert_eq!(&out, VERSION);
+    assert_eq!(out, [0, 0, 0, 5, 2, 0, 0, 0, 3]);
+    out.clear();
+    refuse_everything(
+        &[0, 0, 0, 10, 17, 1, 2, 3, 4, 0, 0, 0, 1, b'p'][..],
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        [
+            0, 0, 0, 17, 101, 1, 2, 3, 4, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0
+        ]
+    );
 }
 
 /// The connection of a descendant to the test, whose side is `Line` in `tests/sftp_process.rs`.

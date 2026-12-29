@@ -34,7 +34,7 @@ async fn third_write(
 #[test]
 fn a_write_that_fails_halfway_says_how_far_it_came() {
     with_peers(async |peers| {
-        let refuse = |id| Some(status(id, StatusCode::PermissionDenied.as_raw()));
+        let refuse = |id| Some(status(id, StatusCode::PermissionDenied));
         let (mut sftp, stage) = third_write(peers, refuse).await;
         stage.go.notify_one();
         let file = open_for_writing(&mut sftp).await;
@@ -70,7 +70,7 @@ fn a_write_that_fails_halfway_says_how_far_it_came() {
         );
 
         // The third is confirmed, and the fourth cannot be sent any more.
-        let end = |id| Some([status(id, 0), BROKEN.to_vec()].concat());
+        let end = |id| Some([status(id, StatusCode::Ok), BROKEN.to_vec()].concat());
         let (mut sftp, stage) = third_write(peers, end).await;
         stage.go.notify_one();
         let file = open_for_writing(&mut sftp).await;
@@ -91,7 +91,7 @@ fn a_write_that_fails_halfway_says_how_far_it_came() {
 #[test]
 fn a_dropped_write_stops_where_it_was() {
     with_peers(async |peers| {
-        let (mut sftp, stage) = third_write(peers, |id| Some(status(id, 0))).await;
+        let (mut sftp, stage) = third_write(peers, |id| Some(status(id, StatusCode::Ok))).await;
         let append = OpenOptions::write().append();
         let file = sftp.open(remote("/a"), append, &AttrPatch::default()).await;
         let file = file.unwrap();
@@ -223,12 +223,13 @@ fn a_refused_write_ends_the_wait_for_the_source() {
                 if r.kind == WRITE {
                     writes.push(r.id);
                     if let [a, b, c] = writes[..] {
-                        reply = [status(b, 0), status(c, 4)].concat();
+                        reply =
+                            [status(b, StatusCode::Ok), status(c, StatusCode::Failure)].concat();
                         // With the end behind it the first is never answered.
                         reply.extend(if breaks {
                             BROKEN.to_vec()
                         } else {
-                            status(a, 0)
+                            status(a, StatusCode::Ok)
                         });
                     }
                 } else {
@@ -325,7 +326,7 @@ fn a_download_that_cannot_be_checked_keeps_its_checkpoint() {
             async move {
                 Some(match r.kind {
                     FSTAT if first => attrs(r.id, 3, 1),
-                    FSTAT => status(r.id, StatusCode::Failure.as_raw()),
+                    FSTAT => status(r.id, StatusCode::Failure),
                     READ => data(r.id, b"abc"),
                     kind => done(kind, r.id),
                 })

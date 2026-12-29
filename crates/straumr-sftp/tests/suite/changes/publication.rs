@@ -21,7 +21,10 @@ fn a_publication_that_was_answered_is_known_whatever_follows() {
 
 #[test]
 fn a_dropped_atomic_upload_outlives_the_next_one() {
-    for (code, publication) in [(0, Publication::Published), (4, Publication::NotPublished)] {
+    for (code, publication) in [
+        (StatusCode::Ok, Publication::Published),
+        (StatusCode::Failure, Publication::NotPublished),
+    ] {
         with_peers(async |peers| {
             let asked = Arc::new(Notify::new());
             let gate = Arc::new(Notify::new());
@@ -83,11 +86,11 @@ fn a_refused_rename_can_become_unknown_after_its_call_was_dropped() {
                 let (asked, gate) = (Arc::clone(&asked), Arc::clone(&gate));
                 async move {
                     Some(match r.kind {
-                        EXTENDED => status(r.id, StatusCode::Failure.as_raw()),
+                        EXTENDED => status(r.id, StatusCode::Failure),
                         REMOVE => {
                             asked.notify_one();
                             gate.notified().await;
-                            status(r.id, StatusCode::NoSuchFile.as_raw())
+                            status(r.id, StatusCode::NoSuchFile)
                         }
                         kind => done(kind, r.id),
                     })
@@ -144,7 +147,7 @@ fn an_atomic_upload_that_begins_too_late_keeps_the_last_record() {
     with_peers(async |peers| {
         let mut sftp = scripted_async(peers, EXTENSIONS, |r| async move {
             Some(match r.kind {
-                EXTENDED => status(r.id, StatusCode::Failure.as_raw()),
+                EXTENDED => status(r.id, StatusCode::Failure),
                 kind => done(kind, r.id),
             })
         })
@@ -193,7 +196,7 @@ async fn creates(peers: &Peers, made: bool) -> (Sftp, Arc<Stage>, Arc<Mutex<Vec<
                 stage.go.notified().await;
             }
             Some(match r.kind {
-                _ if refused => status(r.id, StatusCode::Failure.as_raw()),
+                _ if refused => status(r.id, StatusCode::Failure),
                 FSTAT => attrs(r.id, 0, 1),
                 kind => done(kind, r.id),
             })
@@ -290,7 +293,7 @@ fn an_open_creation_on_another_session_permits_no_ordinary_open_and_is_not_forgo
         let mut two = scripted_async(peers, &[], move |r| {
             assert_eq!(r.kind, OPEN);
             flags.lock().unwrap().push(r.field().1[3]);
-            async move { Some(status(r.id, StatusCode::Failure.as_raw())) }
+            async move { Some(status(r.id, StatusCode::Failure)) }
         })
         .await;
         two.upload_with(&path, &b""[..], &options, &mut checkpoint)
@@ -316,7 +319,7 @@ fn reused_temporary_names_have_distinct_attempts() {
         };
         let mut sftp = common::scripted_async_with(peers, settings, EXTENSIONS, |r| async move {
             Some(if r.kind == EXTENDED {
-                status(r.id, 4)
+                status(r.id, StatusCode::Failure)
             } else {
                 done(r.kind, r.id)
             })

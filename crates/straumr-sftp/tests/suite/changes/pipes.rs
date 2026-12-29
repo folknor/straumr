@@ -219,7 +219,7 @@ fn a_failed_flush_is_not_forgotten() {
         peers.start(async move {
             server.write_all(&common::version(&[])).await?;
             at_failure.notified().await;
-            server.write_all(&status(0, 0)).await?;
+            server.write_all(&status(0, StatusCode::Ok)).await?;
             // It does not hang up before the client does.
             common::until_gone(&mut server).await
         });
@@ -289,7 +289,7 @@ fn a_flush_that_fails_while_closing_is_told() {
         server.write_all(&common::version(&[])).await.unwrap();
         let mut sftp = Sftp::from_io(read, SlowFlush(0), quick()).await.unwrap();
         // The reply waits already when the request is made.
-        server.write_all(&status(0, 0)).await.unwrap();
+        server.write_all(&status(0, StatusCode::Ok)).await.unwrap();
         sftp.remove_file(remote("/a")).await.unwrap();
         let result = sftp.close().await;
         let Err(Error::Closed(failure)) = result else {

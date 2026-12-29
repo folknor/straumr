@@ -1079,8 +1079,8 @@ fn text_after_the_server_has_spoken_is_not_about_the_login() {
     // Says VERSION with the limits extension, then poses as ssh. The request for
     // the limits shows that the client has read VERSION, and the opening message
     // is taken first, or the client could find the process gone before either.
-    let limits = straumr_sftp::proto::Extension::LIMITS.name;
-    fs::write(world.dir.path("version"), common::version(&[(limits, "1")])).unwrap();
+    let limits = straumr_sftp::proto::Extension::LIMITS;
+    fs::write(world.dir.path("version"), common::version(&[limits])).unwrap();
     let body = format!(
         "{}\ntake 9 >/dev/null\ncat {}\ntake 1 >/dev/null\n\
          echo \"sshconnect2.c:verify_host_key_callback():1 (pid=$$): Host key\" >&2\nexit 255",

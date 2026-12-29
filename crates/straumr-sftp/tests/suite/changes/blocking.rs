@@ -7,7 +7,7 @@ fn the_blocking_driver_tells_the_same() {
     let mut sftp = answering(quick(), &[], move |r| {
         asked += 1;
         assert_eq!(r.kind, REMOVE);
-        (asked == 1).then(|| [status(r.id, 0), BROKEN.to_vec()].concat())
+        (asked == 1).then(|| [status(r.id, StatusCode::Ok), BROKEN.to_vec()].concat())
     });
     sftp.remove_file(remote("/a")).unwrap();
     assert!(broken(sftp.remove_file(remote("/a"))));
@@ -115,7 +115,7 @@ fn a_blocking_session_waits_for_the_answer_to_what_was_written() {
     // joined: below, where it gives the pipe back.
     let answer = std::thread::spawn(move || {
         failed.recv().unwrap();
-        io::Write::write_all(&mut server, &status(0, 0)).unwrap();
+        io::Write::write_all(&mut server, &status(0, StatusCode::Ok)).unwrap();
         server
     });
     let mut sftp = straumr_sftp::Sftp::from_io(read, Written(0, failing), None, quick()).unwrap();
@@ -251,7 +251,11 @@ fn a_blocking_session_sends_nothing_behind_a_known_end() {
     let reader = Answers {
         written,
         waited_for,
-        answers: vec![common::version(&[]), handle(0, b"h"), status(1, 0)],
+        answers: vec![
+            common::version(&[]),
+            handle(0, b"h"),
+            status(1, StatusCode::Ok),
+        ],
     };
     let writes = Arc::new(AtomicUsize::new(0));
     let writer = Counted {

@@ -10,12 +10,12 @@ fn read_at_accepts_only_eof_at_the_largest_file_size() {
                 READ => {
                     assert_eq!(r.range(), (u64::MAX, 1));
                     if eof {
-                        status(r.id, StatusCode::Eof.as_raw())
+                        status(r.id, StatusCode::Eof)
                     } else {
                         data(r.id, b"b")
                     }
                 }
-                CLOSE => status(r.id, 0),
+                CLOSE => status(r.id, StatusCode::Ok),
                 kind => panic!("request {kind}"),
             })
         });
@@ -54,9 +54,9 @@ fn write_at_checks_the_whole_range_before_sending_any_chunk() {
                 WRITE => {
                     assert_eq!(r.range(), (u64::MAX - 1, 1));
                     assert_eq!(r.written(), b"a");
-                    status(r.id, 0)
+                    status(r.id, StatusCode::Ok)
                 }
-                CLOSE => status(r.id, 0),
+                CLOSE => status(r.id, StatusCode::Ok),
                 kind => panic!("request {kind}"),
             })
         },
@@ -86,11 +86,11 @@ fn a_dropped_file_is_closed_before_the_next_operation() {
                 assert!(!closed);
                 assert_eq!(r.field().0, b"h");
                 closed = true;
-                status(r.id, 0)
+                status(r.id, StatusCode::Ok)
             }
             REMOVE => {
                 assert!(closed);
-                status(r.id, 0)
+                status(r.id, StatusCode::Ok)
             }
             kind => panic!("request {kind}"),
         })
@@ -120,7 +120,7 @@ fn a_refused_close_of_a_dropped_file_is_told_if_it_was_open_for_writing() {
         let mut sftp = answering(quick(), &[], |r| {
             Some(match r.kind {
                 OPEN => handle(r.id, b"h"),
-                CLOSE => status(r.id, StatusCode::Failure.as_raw()),
+                CLOSE => status(r.id, StatusCode::Failure),
                 kind => panic!("request {kind}"),
             })
         });

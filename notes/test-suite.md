@@ -247,12 +247,6 @@ Outside the suites covered by `server-web-test-sockets`, direct TCP binds and co
 
 # SFTP
 
-## TST-117 - Wire vectors are needed, and other copies of numbers are not
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**Independent wire vectors are necessary, incidental numeric copies are not.** The exemptions for `tests/suite/wire.rs` and `tests/suite/wire/session.rs` preserve independent layout evidence. But those tests also use `tests/suite/common/mod.rs` builders that read production kind constants, so a shared builder alone cannot pin a number. Keep literal complete vectors in the wire suite. Ordinary scripted tests use a mixture of StatusCode and raw 0, 4 and 8, extension names paired with handwritten version strings, and a literal 3 in the common version builder and INIT check. Examples include `tests/suite/hostile/uploads.rs`, `tests/suite/changes/transfers.rs`, `tests/suite/upload_mode.rs` and `tests/suite/on_tokio/cancellation.rs`. Change fixture signatures to accept StatusCode and Extension, with distinct raw helpers for malformed or deliberately different versions. Extend the existing kind and extension text rules to those raw helpers. The separate family process peer in `crates/straumr-family-tests/src/bin/sftp_peer.rs` also handwrites VERSION and STATUS. Check its bytes against the independent vectors at that process boundary.
-
 ## TST-120 - Timeouts and sleeps of the SFTP tests are guesses
 
 *Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*

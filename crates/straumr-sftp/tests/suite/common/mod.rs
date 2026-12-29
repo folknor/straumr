@@ -49,18 +49,18 @@ pub fn fields() -> Fields {
     Fields::default()
 }
 
-pub fn version(extensions: &[(&str, &str)]) -> Vec<u8> {
-    let mut body = fields().u32(3);
-    for (name, data) in extensions {
-        body = body.bytes(name.as_bytes()).bytes(data.as_bytes());
+pub fn version(extensions: &[straumr_sftp::Extension]) -> Vec<u8> {
+    let mut body = fields().u32(kind::PROTOCOL_VERSION);
+    for ext in extensions {
+        body = body.bytes(ext.name.as_bytes()).bytes(ext.version);
     }
     body.message(kind::VERSION)
 }
 
-pub fn status(id: u32, code: u32) -> Vec<u8> {
+pub fn status(id: u32, code: straumr_sftp::proto::StatusCode) -> Vec<u8> {
     fields()
         .u32(id)
-        .u32(code)
+        .u32(code.as_raw())
         .bytes(b"text")
         .bytes(b"en")
         .message(kind::STATUS)
