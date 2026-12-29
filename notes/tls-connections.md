@@ -41,12 +41,6 @@ Compile one engine trust enum with roots in the built-in case, a mandatory deleg
 
 Carry a compiled server verification plan with three variants through `opts.rs` into `conn/peer.rs::server_verdict`. Built-in owns an anchored store and name rule, delegated owns a mandatory verifier and name rule, explicitly unchecked permits an absent name. Keep an additional check only on variants allowing one. Derive the public built-in policy, OCSP request rule, required name, callback blocking hint and evidence of built-in checks from that plan. Preserve the distinction between explicitly exempt names and dangerous trust with no exemption. A subsequent `verify_server_with` cares about it.
 
-## HND-005 - A chain or a staple that is too large is refused without its size
-
-*Hygiene hunt, `tls-config`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`IdentityChainTooLarge` omits the framed size and `MAX_OWN_CHAIN`. `StaplesTooLarge` covers a single CRL, a TLS 1.2 status message and the combined TLS 1.3 extension block. The last can fail only when building the config. Carry the container, measured size and maximum out of the existing size helpers. Test the same OCSP size with TLS 1.2, 1.3 and both, and the combined boundary. Keep DER out of diagnostics.
-
 ## HND-006 - A refused list of versions, groups or suites does not say which entry failed
 
 *Hygiene hunt, `tls-config`; paths relative to `crates/straumr-tls/src/tls/`.*

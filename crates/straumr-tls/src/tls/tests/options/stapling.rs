@@ -219,7 +219,7 @@ fn a_crl_is_stapled_on_request_only() {
 #[test]
 fn staples_are_checked_before_there_is_a_client() {
     use crate::tls::ConfigError;
-    use crate::tls::codec::extension::staples_fit;
+    use crate::tls::codec::extension::check_staples;
     struct Platform;
     impl crate::tls::CertificateVerifier for Platform {
         fn verify(
@@ -231,7 +231,7 @@ fn staples_are_checked_before_there_is_a_client() {
     }
     let der = vec![0u8; 65535];
     let fits = |ocsp: Option<usize>, crl: Option<usize>| {
-        staples_fit(ocsp.map(|n| &der[..n]), crl.map(|n| &der[..n]))
+        check_staples(ocsp.map(|n| &der[..n]), crl.map(|n| &der[..n])).is_ok()
     };
     assert!(fits(None, None));
     assert!(fits(None, Some(65531)) && !fits(None, Some(65532)));
@@ -241,25 +241,41 @@ fn staples_are_checked_before_there_is_a_client() {
     let s = Stapling::new(b"build-crl-ca");
     let tls12 = ProtocolVersion::TLSv1_2;
     let server = |max| server_builder(tls12, max, vec![s.leaf.clone()], s.key.clone());
-    let large = Some(ConfigError::StaplesTooLarge);
+    let large = |size| {
+        Some(ConfigError::StaplesTooLarge {
+            size,
+            maximum: 65535,
+        })
+    };
     let own = || ServerIdentity::new(Identity::new(vec![s.leaf.clone()], s.key.clone()).unwrap());
     // Its size comes first: this is no CRL either.
-    assert_eq!(own().stapled_crl(der.clone()).err(), large);
+    assert_eq!(own().stapled_crl(der.clone()).err(), large(65539));
     let ocsp = |max| {
         let own = own().with_ocsp_size(der.len());
         server(max).identity(own).build()
     };
-    assert_eq!(ocsp(V13).err(), large);
+    assert_eq!(ocsp(V13).err(), large(65543));
     // A message of its own there, with a longer length.
     ocsp(tls12).unwrap();
     // Each fits, and both do not. TLS 1.2 alone does not send the CRL.
+    let crl = s.crl(9);
     let both = |max, ocsp: usize| {
-        let own = own().stapled_crl(s.crl(9)).unwrap();
+        let own = own().stapled_crl(crl.clone()).unwrap();
         let own = own.with_ocsp_size(ocsp);
         server(max).identity(own).build().err()
     };
     assert_eq!(both(V13, 5000), None);
-    assert_eq!(both(V13, 65527), large);
+    assert_eq!(both(V13, 65527), large(65539 + crl.len()));
+    let boundary = 65535 - 12 - crl.len();
+    assert_eq!(both(V13, boundary), None);
+    assert_eq!(both(V13, boundary + 1), large(65536));
+    let paired = own().stapled_crl(crl.clone()).unwrap().with_ocsp_size(500);
+    let no_status = paired.clone().without_ocsp_response();
+    assert_eq!(no_status.crl(), Some(crl.as_slice()));
+    assert!(no_status.ocsp_response().is_none());
+    let no_crl = paired.clone().without_crl();
+    assert_eq!(no_crl.ocsp_response(), paired.ocsp_response());
+    assert!(no_crl.crl().is_none());
     assert_eq!(both(tls12, 65527), None);
     // One that vouches for nobody.
     let undated = own().stapled_crl(s.undated_crl(9)).err();

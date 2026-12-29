@@ -422,17 +422,30 @@ pub(crate) fn stapled_crl_request() -> RawExtension {
 /// Whether the leaf's extensions fit their `u16` length with these staples:
 /// four bytes of header each, and four of `CertificateStatus` around the OCSP
 /// response.
-pub(crate) fn staples_fit(ocsp: Option<&[u8]>, crl: Option<&[u8]>) -> bool {
+pub(crate) fn check_staples(
+    ocsp: Option<&[u8]>,
+    crl: Option<&[u8]>,
+) -> Result<(), crate::tls::ConfigError> {
     let block = |staple: Option<&[u8]>, framing: usize| {
         staple.map_or(0, |der| der.len().saturating_add(framing))
     };
-    block(ocsp, 8).saturating_add(block(crl, 4)) <= usize::from(u16::MAX)
+    let size = block(ocsp, 8).saturating_add(block(crl, 4));
+    let maximum = usize::from(u16::MAX);
+    if size > maximum {
+        return Err(crate::tls::ConfigError::StaplesTooLarge { size, maximum });
+    }
+    Ok(())
 }
 
 /// The same for TLS 1.2, which has a message for an OCSP response, with a type before it, and
 /// 24 bits for either length.
-pub(crate) fn status_fits(ocsp: Option<&[u8]>) -> bool {
-    ocsp.is_none_or(|der| der.len() < (1 << 24) - 4)
+pub(crate) fn check_status(ocsp: &[u8]) -> Result<(), crate::tls::ConfigError> {
+    let size = ocsp.len().saturating_add(4);
+    let maximum = (1 << 24) - 1;
+    if size > maximum {
+        return Err(crate::tls::ConfigError::StatusTooLarge { size, maximum });
+    }
+    Ok(())
 }
 
 /// `status_request` for a TLS 1.2 ServerHello (RFC 6066 §8): an empty body

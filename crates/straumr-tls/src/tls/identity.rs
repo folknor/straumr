@@ -184,8 +184,10 @@ impl Identity {
         }
         // Each has three bytes of length, and two for its extensions in TLS 1.3.
         let size = chain.iter().map(|der| der.len().saturating_add(5));
-        if size.fold(0, usize::saturating_add) > super::limits::MAX_OWN_CHAIN {
-            return Err(ConfigError::IdentityChainTooLarge);
+        let size = size.fold(0, usize::saturating_add);
+        let maximum = super::limits::MAX_OWN_CHAIN;
+        if size > maximum {
+            return Err(ConfigError::IdentityChainTooLarge { size, maximum });
         }
         let chain = CertChain::new(chain).ok_or(ConfigError::IdentityChainEmpty)?;
         let unreadable = |index| move |cause| ConfigError::IdentityCertificate { index, cause };
@@ -428,16 +430,14 @@ impl ServerIdentity {
     /// the leaf cert (RFC 6066 §8). The server only emits it when the
     /// client opted in by sending `status_request` in its ClientHello.
     ///
-    /// One that is too large for any version of TLS is [`ConfigError::StaplesTooLarge`],
+    /// One that is too large for any version of TLS is [`ConfigError::StatusTooLarge`],
     /// whatever it says. A responder error or any other failure of
     /// [`OcspResponse::from_der`] gives [`ConfigError::StapledOcsp`]. The client still checks
     /// the signature, dates and status for the leaf. TLS 1.3 has less room, which is for the
     /// `build` of the server to say.
     pub fn stapled_ocsp_response(mut self, der: Vec<u8>) -> Result<Self, ConfigError> {
         // Size first: it bounds what is parsed.
-        if !super::codec::extension::status_fits(Some(&der)) {
-            return Err(ConfigError::StaplesTooLarge);
-        }
+        super::codec::extension::check_status(&der)?;
         let response = OcspResponse::from_der(der).map_err(ConfigError::StapledOcsp)?;
         self.ocsp_response = Some(response.into_der());
         Ok(self)
@@ -447,7 +447,7 @@ impl ServerIdentity {
     #[cfg(test)]
     pub(super) fn with_ocsp_size(mut self, size: usize) -> Self {
         let der = alloc::vec![0; size];
-        assert!(super::codec::extension::status_fits(Some(&der)));
+        super::codec::extension::check_status(&der).unwrap();
         self.ocsp_response = Some(der);
         self
     }
@@ -464,9 +464,7 @@ impl ServerIdentity {
     /// certificates the issuer signed.
     pub fn stapled_crl(mut self, der: Vec<u8>) -> Result<Self, ConfigError> {
         // Size first: it bounds what is parsed.
-        if !super::codec::extension::staples_fit(None, Some(&der)) {
-            return Err(ConfigError::StaplesTooLarge);
-        }
+        super::codec::extension::check_staples(None, Some(&der))?;
         let staple = StapledCrl::from_der(&der).map_err(ConfigError::StapledCrl)?;
         if !staple.is_dated() {
             return Err(ConfigError::StapledCrlUndated);
@@ -589,7 +587,10 @@ mod tests {
         }
         assert_eq!(
             of(vec![leaf.clone(), vec![0; 1 << 24]], &right),
-            Some(ConfigError::IdentityChainTooLarge)
+            Some(ConfigError::IdentityChainTooLarge {
+                size: leaf.len() + (1 << 24) + 10,
+                maximum: crate::tls::limits::MAX_OWN_CHAIN
+            })
         );
         assert!(matches!(
             of(vec![vec![0x30, 0]], &right),

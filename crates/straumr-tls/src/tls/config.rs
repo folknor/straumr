@@ -210,15 +210,11 @@ impl ServerSettings {
             return Ok(());
         }
         let (ocsp, crl) = (self.identity.ocsp_response(), self.identity.crl());
-        let fits = match versions {
+        match versions {
             // The response has a message of its own, and the CRL is not sent.
-            Versions::Tls12 => true,
-            Versions::Tls13 | Versions::Both => super::codec::extension::staples_fit(ocsp, crl),
-        };
-        if !fits {
-            return Err(ConfigError::StaplesTooLarge);
+            Versions::Tls12 => Ok(()),
+            Versions::Tls13 | Versions::Both => super::codec::extension::check_staples(ocsp, crl),
         }
-        Ok(())
     }
 }
 
@@ -929,11 +925,13 @@ pub enum ConfigError {
     /// framing for the CRL and 8 for the response. A server for TLS 1.2 alone has room for a
     /// response of 16777211 bytes. [`ServerIdentity`] refuses a CRL or a response that is too
     /// large for every version, and `build` what is too large for those of the server.
-    StaplesTooLarge,
+    StaplesTooLarge { size: usize, maximum: usize },
+    /// Framed TLS 1.2 CertificateStatus message body exceeds its 24-bit length.
+    StatusTooLarge { size: usize, maximum: usize },
     /// The certificate list of the [`Identity`] is empty.
     IdentityChainEmpty,
     /// The certificates of the [`Identity`] do not fit into a message.
-    IdentityChainTooLarge,
+    IdentityChainTooLarge { size: usize, maximum: usize },
     /// A certificate of the [`Identity`], counted from the leaf at zero, cannot be read.
     /// For issuers this covers the signature identifier and the key usage
     /// of a recognized ML-DSA public key.
@@ -981,7 +979,12 @@ impl core::fmt::Display for ConfigError {
             ConfigError::StapledCrlUndated => "stapled_crl does not say when it expires",
             ConfigError::StapledOcsp(_) => "stapled_ocsp_response cannot be used",
             ConfigError::IdentityChainEmpty => "the identity has no certificate",
-            ConfigError::IdentityChainTooLarge => "the certificates of the identity are too large",
+            ConfigError::IdentityChainTooLarge { size, maximum } => {
+                return write!(
+                    f,
+                    "framed certificate list has {size} bytes, maximum {maximum}"
+                );
+            }
             ConfigError::IdentityCertificate { index, .. } => {
                 return write!(f, "certificate {index} of the identity cannot be read");
             }
@@ -1011,7 +1014,18 @@ impl core::fmt::Display for ConfigError {
             ConfigError::IdentityKeyMismatch => {
                 "the signing key does not match the public key of the leaf certificate"
             }
-            ConfigError::StaplesTooLarge => "what is stapled does not fit the TLS message",
+            ConfigError::StaplesTooLarge { size, maximum } => {
+                return write!(
+                    f,
+                    "TLS 1.3 leaf extensions have {size} bytes, maximum {maximum}"
+                );
+            }
+            ConfigError::StatusTooLarge { size, maximum } => {
+                return write!(
+                    f,
+                    "TLS 1.2 CertificateStatus has {size} bytes, maximum {maximum}"
+                );
+            }
             ConfigError::InvalidServerName => "invalid TLS server name",
             ConfigError::NoUsableGroups => "no usable key-exchange group",
             ConfigError::NoUsableVersions => "no TLS version is left",

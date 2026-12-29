@@ -687,7 +687,13 @@ fn an_ocsp_response_is_held_to_the_versions_that_send_it() {
 
     let own = ServerIdentity::new(ecdsa(CurveId::P384));
     let refused = |size| own.clone().stapled_ocsp_response(vec![0; size]).err();
-    assert_eq!(refused((1 << 24) - 4), Some(ConfigError::StaplesTooLarge));
+    assert_eq!(
+        refused((1 << 24) - 4),
+        Some(ConfigError::StatusTooLarge {
+            size: 1 << 24,
+            maximum: (1 << 24) - 1
+        })
+    );
     assert!(matches!(
         refused((1 << 24) - 5),
         Some(ConfigError::StapledOcsp(_))
@@ -705,11 +711,24 @@ fn an_ocsp_response_is_held_to_the_versions_that_send_it() {
         .to_der()
         .to_vec();
     assert!(response.len() > 1 << 16);
+    let size = response.len() + 8;
     let own = own.stapled_ocsp_response(response).unwrap();
     for (versions, expected) in [
         (&[TLSv1_2][..], None),
-        (&[TLSv1_3], Some(ConfigError::StaplesTooLarge)),
-        (&[TLSv1_2, TLSv1_3], Some(ConfigError::StaplesTooLarge)),
+        (
+            &[TLSv1_3],
+            Some(ConfigError::StaplesTooLarge {
+                size,
+                maximum: 65535,
+            }),
+        ),
+        (
+            &[TLSv1_2, TLSv1_3],
+            Some(ConfigError::StaplesTooLarge {
+                size,
+                maximum: 65535,
+            }),
+        ),
     ] {
         let policy = ServerPolicy::public().versions(versions);
         let server = ServerConfig::builder(policy, own.clone()).build();
@@ -737,7 +756,10 @@ fn what_cannot_be_used_is_no_configuration() {
             .build()
             .err()
     };
-    let large = Some(ConfigError::StaplesTooLarge);
+    let large = Some(ConfigError::StaplesTooLarge {
+        size: (1 << 16) + 8,
+        maximum: 65535,
+    });
     for versions in [&[TLSv1_2][..], &[TLSv1_3], &[TLSv1_2, TLSv1_3]] {
         assert_eq!(staple(versions, 1), None);
         let old = versions == [TLSv1_2];

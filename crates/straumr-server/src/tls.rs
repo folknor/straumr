@@ -213,7 +213,7 @@ impl Identity {
             let field = match error {
                 tls::ConfigError::IdentityKeyMismatch => IdentityField::LeafAndKey,
                 tls::ConfigError::IdentityChainEmpty => IdentityField::Certificate(0),
-                tls::ConfigError::IdentityChainTooLarge => IdentityField::CertificateChain,
+                tls::ConfigError::IdentityChainTooLarge { .. } => IdentityField::CertificateChain,
                 tls::ConfigError::IdentityCertificate { index, .. }
                 | tls::ConfigError::IdentityWeakSignature { index } => {
                     IdentityField::Certificate(index)
@@ -721,12 +721,16 @@ mod tests {
         let key = key.to_pkcs8_der();
         Identity::from_der(vec![der.to_vec()], &key).unwrap();
         let chain = vec![der.to_vec(); (1 << 24) / der.len() + 1];
+        let size = chain.len() * (der.len() + 5);
         let error = Identity::from_der(chain, &key).err().unwrap();
         let error = IdentityError::of(&error).unwrap();
         assert_eq!(error.field(), IdentityField::CertificateChain);
         assert_eq!(
             error.source().unwrap().downcast_ref(),
-            Some(&tls::ConfigError::IdentityChainTooLarge)
+            Some(&tls::ConfigError::IdentityChainTooLarge {
+                size,
+                maximum: (1 << 24) - (1 << 17)
+            })
         );
     }
 
