@@ -457,6 +457,12 @@ mod tests {
             assert!(Prefix::new(network, width).unwrap().contains(network));
             assert!(Prefix::new(network, 0).unwrap().contains(network));
         }
+        for (list, url) in [
+            ("0.0.0.0/0", "http://[2001:db8::1]/"),
+            ("::/0", "http://192.0.2.1/"),
+        ] {
+            assert!(!hits(list, Dialect::NoProxy, url));
+        }
         for bits in [0, 95, 96, 97, 128] {
             let mapped = "::ffff:192.0.2.1";
             let prefix = Prefix::new(mapped.parse().unwrap(), bits).unwrap();

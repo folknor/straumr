@@ -241,16 +241,19 @@ pub(crate) enum Backend {
 }
 impl ScriptKind {
     pub fn backend(self) -> Backend {
+        self.select(
+            cfg!(target_os = "macos"),
+            cfg!(windows),
+            cfg!(feature = "pac"),
+        )
+    }
+
+    pub(crate) fn select(self, apple: bool, windows: bool, portable: bool) -> Backend {
         match self {
-            _ if cfg!(target_os = "macos") => Backend::CfNetwork,
-            Self::Location | Self::Detect if cfg!(windows) => Backend::WinHttp,
-            Self::Text | Self::Location | Self::Detect => {
-                if cfg!(feature = "pac") {
-                    Backend::Portable
-                } else {
-                    Backend::Missing
-                }
-            }
+            _ if apple => Backend::CfNetwork,
+            Self::Location | Self::Detect if windows => Backend::WinHttp,
+            _ if portable => Backend::Portable,
+            _ => Backend::Missing,
         }
     }
 }

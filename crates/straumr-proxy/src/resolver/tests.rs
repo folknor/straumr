@@ -811,3 +811,42 @@ fn a_script_without_an_engine() {
 fn direct_routes_need_no_pac_engine() {
     assert!(Resolver::direct().0.engine.is_none());
 }
+
+/// The same selection used to dispatch a lookup determines which knobs can
+/// affect it. Exercise platforms absent from this binary too.
+#[test]
+fn script_backends_and_the_options_they_use() {
+    use Backend::{CfNetwork, Missing, Portable, WinHttp};
+    use ScriptKind::{Detect, Location, Text};
+    for (apple, windows, pac, expected) in [
+        (false, false, false, [Missing; 3]),
+        (false, false, true, [Portable; 3]),
+        (false, true, false, [Missing, WinHttp, WinHttp]),
+        (false, true, true, [Portable, WinHttp, WinHttp]),
+        (true, false, false, [CfNetwork; 3]),
+        (true, false, true, [CfNetwork; 3]),
+    ] {
+        for (kind, want) in [Text, Location, Detect].into_iter().zip(expected) {
+            let backend = kind.select(apple, windows, pac);
+            assert!(backend == want);
+            for web in [false, true] {
+                for system in [false, true] {
+                    let mut plan = Scripts::default();
+                    plan.add_backend(kind, web, system, backend);
+                    assert_eq!(plan.runs, want != Missing);
+                    assert_eq!(plan.missing, want == Missing);
+                    assert_eq!(plan.portable, want == Portable);
+                    assert_eq!(plan.web, want == Portable && web);
+                    assert_eq!(plan.helpers, want == Portable && kind == Detect);
+                    assert_eq!(plan.auto_logon, want == WinHttp);
+                    assert_eq!(
+                        plan.fallback,
+                        system
+                            && kind == Location
+                            && (matches!(want, CfNetwork | WinHttp) || want == Portable && web)
+                    );
+                }
+            }
+        }
+    }
+}

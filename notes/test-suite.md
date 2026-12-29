@@ -89,12 +89,6 @@ Run the pure origin normalization and ALPN selection tests in straumr-http/src/t
 
 Use the same scenario data for custom, anonymous, Basic, Digest, late challenge, write failure and refusal across CONNECT and forwarding. Assert the request, remembered state, next admission time and observer outcome separately. Preserve independent wire tests and the intentional difference in replay. Add a provider that changes its answer between calls with a remembered winner, and assert one selection per candidate. Exercise route policy with resolver order different from launch and completion order, including duplicate endpoints, through the existing fake network and hand clock. Current coverage is divided among `tests/logins.rs`, `tests/http/forwarding.rs`, `tests/network/forwarding.rs`, `tests/network/failover.rs`, `tests/tunnel/socks.rs`, `down/tests.rs` and inline tests. Keep socket, TLS and cancellation cases at those boundaries. Move the policy matrices to the owners so each row specifies the external outcome independently of adapter layout.
 
-## TST-095 - Tests of plans should be independent of the build
-
-*Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-Add plan-level tests independent of the implementation's availability constants. Cover Windows text with and without pac, Apple detection with two snapshots, portable file versus web options, unreadable versus absent, live versus fixed, outer bypass and actual URL disclosure. Assert both the plan projection and the backend actually called. Keep `tests/config.rs`, `tests/http/pac.rs` and `resolver/tests.rs` for external effects. Keep the candidate order and provenance tests now under `pac/script/cache/tests/discovery.rs` with search, and leave cancellation, overlapping budgets and eviction with Flight and cache. Add explicit cross-family prefix expectations and localhost-subdomain cases. Preserve the Board tests for parked callers, equal wakers and reentrant drops. Agreement tests remain useful for vendor examples after the compiler enforces completeness.
-
 # Server
 
 ## TST-100 - Server tests to keep and to move

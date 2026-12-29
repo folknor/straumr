@@ -255,7 +255,9 @@ struct Scripts {
 }
 impl Scripts {
     fn add(&mut self, kind: ScriptKind, web: bool, system: bool) {
-        let backend = kind.backend();
+        self.add_backend(kind, web, system, kind.backend());
+    }
+    fn add_backend(&mut self, kind: ScriptKind, web: bool, system: bool, backend: Backend) {
         self.missing |= backend == Backend::Missing;
         self.runs |= backend != Backend::Missing;
         self.portable |= backend == Backend::Portable;
