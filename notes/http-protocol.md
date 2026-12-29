@@ -174,12 +174,6 @@ Use one structured field failure with section, insertion or input index and caus
 
 `PeerError::UnexpectedUpgrade` covers incomplete upload, absent Connection option, no selection, invalid selection and unoffered protocol. `UsageError::InterimNotAllowed` merges wrong version, final already started, already continued and body started or finished. Use nested reason enums without retaining field values. `BodyLengthMismatch` loses whether a write exceeded the remainder or finish came early. `BodyLength::consume/finish` know the remainder and attempted size.
 
-## MSG-042 - A remaining budget travels apart from its name
-
-*Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
-
-`LineScan::within_head` receives a number and a function naming the limit, and `advance` assembles two such pairs for bytes and counts. Bind each remaining budget to its original `OverLimit` at the getter and distinguish byte budgets from field counts. Make the operation selecting the tighter budget preserve today's tie precedence. Keep explicit overrides distinct from inherited limits. `limits/tests.rs` exercises this difference. `BodyLimit` is a useful precedent.
-
 ## MSG-043 - The identity of a body comes from one counter of the process
 
 *Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
@@ -258,12 +252,6 @@ Model never-indexing as a property of the value that moves. `RequestMarks::recei
 *Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
 
 DATA length checks live in handle and send_data. Completion with trailers checks the totals again in send_trailers, response_block and `server.rs::receive_trailers`. Use a remaining-length transition with separate offer, commit and finish operations. The two receive paths already disagree on precedence. An oversized trailer section lacking END_STREAM yields OverLimit on the client and TrailersWithoutEnd on the server. Server-only HTTP/1 trailer limits are an additional intentional step. Put shared trailer sequencing and precedence in one validator parameterized by the role's field and budget rules. Keep the send prohibition and receive filtering of forbidden trailer fields distinct.
-
-## MSG-053 - Two copies of the scanner's budgets have to break ties alike
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-`fields::check_trailer_limits` and `../parse/scanner.rs::advance` both choose the smaller line/section budget, favor the section on that tie, reserve the final CRLF and then check field count. `fields::over_budget` separately mirrors advance_start_line and within_head's start-line tie. These agree in the code read. Extract a shared line-budget object accepting measured lengths or scanner progress. The scanner should retain ownership of incremental byte parsing. `fields.rs` tests already exercise first-failure ordering.
 
 ## MSG-054 - Mapping fields relies on a count made by hand
 

@@ -171,9 +171,9 @@ pub(super) fn over_budget(list: &HeaderList, limits: &Limits, most: u32) -> Reje
         method.map_or(1, |m| m.len)
     };
     let line = target.map_or(0, |n| crate::wire::request_line_len(method, n));
-    let start_line = limits.max_start_line();
-    if line > start_line && start_line <= limits.max_head_bytes() {
-        return refusal(limits.over_start_line());
+    let budget = crate::parse::scanner::start_budget(limits, 0, true);
+    if line > budget.left && budget.error.limit() == Some(crate::LimitKind::StartLine) {
+        return refusal(budget.error);
     }
     Rejection::OverLimit(OverLimit::header_list(most))
 }
@@ -182,21 +182,16 @@ pub(super) fn over_budget(list: &HeaderList, limits: &Limits, most: u32) -> Reje
 /// there and in the order that the scanner has there. Those that are dropped later
 /// count as well.
 pub(super) fn check_trailer_limits(list: &HeaderList, limits: &Limits) -> Result<(), Rejection> {
+    let budget = crate::parse::scanner::SectionBudget::new(limits, true);
     let mut section = 0;
     for (n, field) in list.iter().enumerate() {
         let line = crate::wire::field_line_len(field.name, field.value);
-        let left = limits.max_trailer_bytes() - section;
-        if limits.max_field_line() < left && line > limits.max_field_line() {
-            return Err(refusal(limits.over_field_line()));
-        }
-        // With the blank line that ends the section.
-        if line + 2 > left {
-            return Err(refusal(limits.over_trailer_bytes()));
-        }
-        if n >= limits.max_trailer_fields() {
-            return Err(refusal(limits.over_trailer_fields()));
+        let allowance = budget.line(section);
+        if line > allowance.left {
+            return Err(refusal(allowance.error));
         }
         section += line;
+        budget.check(section, n).map_err(refusal)?;
     }
     Ok(())
 }

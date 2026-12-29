@@ -320,8 +320,79 @@ impl HeadScanner {
     }
 }
 
-/// What a line over its budget is refused with.
-type Over = fn(&Limits) -> PeerError;
+/// A remaining allowance always reports the original bound.
+#[derive(Clone, Copy)]
+pub(crate) struct ByteBudget {
+    pub(crate) left: usize,
+    pub(crate) error: PeerError,
+}
+
+impl ByteBudget {
+    fn new(error: PeerError) -> Self {
+        let PeerError::OverLimit(over) = error else {
+            unreachable!()
+        };
+        Self {
+            left: usize::try_from(over.max()).expect("local byte budget"),
+            error,
+        }
+    }
+    fn after(self, used: usize) -> Self {
+        Self {
+            left: self.left.saturating_sub(used),
+            ..self
+        }
+    }
+    /// The receiver wins a tie.
+    fn tighter(self, other: Self) -> Self {
+        if self.left <= other.left { self } else { other }
+    }
+}
+
+pub(crate) struct SectionBudget {
+    bytes: ByteBudget,
+    line: ByteBudget,
+    count: crate::OverLimit,
+}
+
+impl SectionBudget {
+    pub(crate) fn new(limits: &Limits, trailer: bool) -> Self {
+        let (bytes, count) = if trailer {
+            (limits.over_trailer_bytes(), limits.over_trailer_fields())
+        } else {
+            (limits.over_header_bytes(), limits.over_headers())
+        };
+        let PeerError::OverLimit(count) = count else {
+            unreachable!()
+        };
+        Self {
+            bytes: ByteBudget::new(bytes),
+            line: ByteBudget::new(limits.over_field_line()),
+            count,
+        }
+    }
+    pub(crate) fn line(&self, used: usize) -> ByteBudget {
+        self.bytes.after(used).tighter(self.line)
+    }
+    pub(crate) fn check(&self, bytes: usize, previous: usize) -> Result<(), PeerError> {
+        if bytes.saturating_add(2) > self.bytes.left {
+            return Err(self.bytes.error);
+        }
+        if previous as u64 >= self.count.max() {
+            return Err(PeerError::OverLimit(self.count));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn start_budget(limits: &Limits, skipped: usize, whole: bool) -> ByteBudget {
+    let start = ByteBudget::new(limits.over_start_line()).after(skipped);
+    if whole {
+        start.tighter(ByteBudget::new(limits.over_head()).after(skipped))
+    } else {
+        start
+    }
+}
 
 /// The line-by-line state of a head scan: where the search stopped and
 /// what has been counted. Shared by the connections and the stateless
@@ -417,35 +488,15 @@ impl LineScan {
         {
             return Ok(Scan::Partial);
         }
-        let (section_bytes, over_section, section_fields, over_fields): (_, Over, _, Over) =
-            if kind == HeadKind::Trailer {
-                (
-                    limits.max_trailer_bytes(),
-                    Limits::over_trailer_bytes,
-                    limits.max_trailer_fields(),
-                    Limits::over_trailer_fields,
-                )
-            } else {
-                (
-                    limits.max_header_bytes(),
-                    Limits::over_header_bytes,
-                    limits.max_headers(),
-                    Limits::over_headers,
-                )
-            };
+        let section = SectionBudget::new(limits, kind == HeadKind::Trailer);
         loop {
-            // One line may not exceed the field-line budget, nor what is
-            // left of the section; whichever is smaller decides the error.
-            let section = section_bytes.saturating_sub(self.field_bytes);
-            let (budget, too_long) = self.within_head(
-                limits,
-                kind,
-                if limits.max_field_line() < section {
-                    (limits.max_field_line(), Limits::over_field_line)
-                } else {
-                    (section, over_section)
-                },
-            );
+            let mut allowance = section.line(self.field_bytes);
+            if kind == HeadKind::Head {
+                allowance = allowance.tighter(
+                    ByteBudget::new(limits.over_head()).after(self.skipped + self.line_start),
+                );
+            }
+            let budget = allowance.left;
             let start = self.line_start;
             // A line is read at once when its search has not begun, which is
             // nearly always. Otherwise it is read when its end is found, so
@@ -460,7 +511,7 @@ impl LineScan {
             let next = if let FieldScan::Complete(_, next) = seen {
                 next
             } else {
-                let too_long = || too_long(limits);
+                let too_long = || allowance.error;
                 let Some(end) = find_line(msg, start, &mut self.scan, budget, too_long)? else {
                     return Ok(Scan::Partial);
                 };
@@ -473,12 +524,7 @@ impl LineScan {
             // Every field line must leave room for the blank line that ends
             // the section, so the section as a whole fits the budget.
             let field_bytes = self.field_bytes + (next - start);
-            if field_bytes + 2 > section_bytes {
-                return Err(over_section(limits).into());
-            }
-            if self.count >= section_fields {
-                return Err(over_fields(limits).into());
-            }
+            section.check(field_bytes, self.count)?;
             let field = if let FieldScan::Complete(field, _) = seen {
                 field
             } else {
@@ -498,15 +544,9 @@ impl LineScan {
         limits: &Limits,
         kind: HeadKind,
     ) -> Result<bool, PeerError> {
-        let (budget, too_long) = self.within_head(
-            limits,
-            kind,
-            (
-                limits.max_start_line().saturating_sub(self.skipped),
-                Limits::over_start_line,
-            ),
-        );
-        let too_long = || too_long(limits);
+        let allowance = start_budget(limits, self.skipped, kind == HeadKind::Head);
+        let budget = allowance.left;
+        let too_long = || allowance.error;
         let Some(end) = find_line(msg, 0, &mut self.scan, budget, too_long)? else {
             return Ok(false);
         };
@@ -527,21 +567,6 @@ impl LineScan {
     fn step_over(&mut self, next: usize) {
         self.scan = next;
         self.line_start = next;
-    }
-
-    /// The line budget `own`, or what is left of the budget of a head
-    /// as a whole when that is smaller. The empty lines before the head use
-    /// that up too. A separate line limit wins a tie.
-    #[inline]
-    fn within_head(&self, limits: &Limits, kind: HeadKind, own: (usize, Over)) -> (usize, Over) {
-        if kind == HeadKind::Head {
-            let used = self.skipped + self.line_start;
-            let left = limits.max_head_bytes().saturating_sub(used);
-            if left < own.0 {
-                return (left, Limits::over_head);
-            }
-        }
-        own
     }
 }
 
