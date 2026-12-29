@@ -160,6 +160,7 @@ pub enum HeadErrors {
 /// Whether it is one is only settled when the connection leaves the stage in
 /// which it waits for a head, and the server may have called it back by then.
 /// What the client sent is told all the same.
+#[derive(Clone, Copy)]
 pub(crate) enum HeadFailure {
     Parse(PeerError),
     /// No failure if the place is lost by then: the server waited no longer.
@@ -286,7 +287,63 @@ pub(crate) enum Head<'a> {
     Failed(HeadFailure),
 }
 
+pub(crate) enum Turn<H> {
+    Dispatch(H),
+    Refuse(HeadFailure),
+    Close,
+}
+
 impl Exchange {
+    /// The parser has the first word even if the connection has since expired.
+    /// A recalled place silences a timeout, never a parse failure. Claim and
+    /// publish the new phase before sampling time or calling application code.
+    pub fn decide<H, D>(
+        driver: &mut D,
+        head: Result<H, HeadFailure>,
+        claim: impl FnOnce(&mut D, crate::Phase) -> bool,
+        alive: impl Fn(&D) -> Result<(), crate::Cancelled>,
+        report: impl FnOnce(Failed),
+    ) -> Result<Turn<H>, Failed> {
+        let phase = if head.is_ok() {
+            crate::Phase::Handler
+        } else {
+            crate::Phase::Response
+        };
+        if !claim(driver, phase) {
+            if let Err(parse @ HeadFailure::Parse(_)) = head {
+                report(parse.failed());
+            }
+            return Ok(Turn::Close);
+        }
+        if let Err(failure) = head {
+            if matches!(failure, HeadFailure::Timeout) {
+                alive(driver)?;
+            }
+            report(failure.failed());
+        }
+        alive(driver)?;
+        Ok(match head {
+            Ok(head) => Turn::Dispatch(head),
+            Err(failure) => Turn::Refuse(failure),
+        })
+    }
+
+    /// A cut-short read still owes the peer a goodbye. Only a phase timeout
+    /// may turn into an HTTP answer.
+    pub fn after_read(error: Failed) -> Result<Option<HeadFailure>, Failed> {
+        if error.cut_short() {
+            Ok(None)
+        } else if phase_timeout(&error.error) {
+            Ok(Some(HeadFailure::Timeout))
+        } else {
+            Err(error)
+        }
+    }
+
+    pub fn resumed(since: Option<Instant>, read: &Result<(), Failed>, conn: &ServerConn) -> bool {
+        since.is_some() && read.is_ok() && conn.progress() != Progress::Idle
+    }
+
     /// Call it when the connection is ready to be served: the time for its
     /// first head starts here.
     pub fn new(cfg: ExchangeConfig, clock: &Arc<dyn Clock>) -> (Self, ServerConn) {
@@ -1224,5 +1281,39 @@ mod tests {
         }
         state.close();
         assert_eq!(driver.0.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
+fn a_claimed_head_checks_time_before_dispatch_and_reports_parse_errors_first() {
+    use crate::{Cancelled, Phase};
+    for (head, phase, report) in [
+        (Ok(()), Phase::Handler, false),
+        (Err(HeadFailure::Timeout), Phase::Response, false),
+        (
+            Err(HeadFailure::Parse(PeerError::ObsFold)),
+            Phase::Response,
+            true,
+        ),
+    ] {
+        for kept in [true, false] {
+            let mut told = false;
+            let result = Exchange::decide(
+                &mut None,
+                head,
+                |current, entering| {
+                    *current = Some(entering);
+                    kept
+                },
+                |current| {
+                    assert_eq!(*current, Some(phase));
+                    Err(Cancelled::ConnectionDeadline)
+                },
+                |_| told = true,
+            );
+            assert_eq!(report, told);
+            assert_eq!(matches!(result, Ok(Turn::Close)), !kept);
+            assert_eq!(result.is_err(), kept);
+        }
     }
 }

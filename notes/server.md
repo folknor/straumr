@@ -35,19 +35,6 @@ place is said in the hygiene accounts.
 
 # Exchanges and failures
 
-## SRV-015 - What happens after a head is decided by both drivers
-
-*Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-Compare `blocking.rs` (`Driver::drive`, `waits`, `head_error`) with `web/drive.rs` (`http1`). `exchange.rs` already supplies `Exchange::poll`, `HeadFailure::failed` and `HeadErrors::response`. Those answer what the parser saw, how to name it and which response to make. The two loops independently decide whether any of these answers should be used.
-
-* Both turn a cut-short read into a close, the driver's expiry into a head timeout, and other read errors into terminal failures.
-* Both try to leave the head stage before answering. On losing the place they report a parse error but suppress a timeout. With the place kept they check the connection budget before reporting a timeout, report a parse error even if the budget is gone, and check the budget before sending either answer. They independently mark unread input for the goodbye according to whether there was an answer.
-* Both record idle time on a reused connection, then resume the grace period only when a successful read has moved the parser out of idle. The web driver additionally has buffered input outside the parser and can transfer the HTTP/2 preface. Those are real driver differences.
-* The ordering already differs. For a successful head the callback loop samples the budget in `waits` before `transition(false)`, then calls the handler before `ctx.check()`. Web claims the turn, sets the phase and calls `alive` before dispatch. For a failed head web changes phase to Response as soon as it wins the turn, even for silence. The callback remains in Head until it has an answer to send. The explicit head failure is still labelled Head on both. A panic during reporting or a concurrent end can see different current phases. This is an ordering difference, not evidence of an incorrect wire response.
-
-Make the outcome of a head read a shared input to the exchange. Give the exchange a synchronous operation that claims the turn and orders the budget checks and reporting through a small driver interface. Return an exhaustive action such as Dispatch, RefuseAndClose, Close or TransferPreface, with terminal failure in the result. Preserve borrowed heads for callbacks. Split the head policy from the parser borrow if necessary. Let the driver perform the read, decorate a reply, or move the extra bytes. Retain tests for malformed input winning over a late clock, a recalled head, and a silent timeout. Run the same decision cases through both adapters.
-
 ## SRV-018 - When a write half counts as closed differs by adapter
 
 *Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*

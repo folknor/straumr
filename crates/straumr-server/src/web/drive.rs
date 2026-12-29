@@ -1634,8 +1634,7 @@ fn http1<W: Wire>(
                             });
                             // Empty lines are nothing, and leave it as idle as
                             // before.
-                            let begun = fed.is_ok() && c.progress() != Progress::Idle;
-                            if since.is_some() && begun {
+                            if Exchange::resumed(since, &fed, &c) {
                                 w.resume();
                             }
                             fed
@@ -1643,15 +1642,11 @@ fn http1<W: Wire>(
                             receive(&mut w, &mut c, d, cap).await
                         };
                         if let Err(e) = result {
-                            if e.cut_short() {
-                                // TLS peers are owed a close_notify.
-                                close(&mut w, Goodbye::default()).await?;
-                                return Ok(Next::Over);
+                            if let Some(failure) = Exchange::after_read(e)? {
+                                break Err(failure);
                             }
-                            if !crate::exchange::phase_timeout(&e.error) {
-                                return Err(e);
-                            }
-                            break Err(HeadFailure::Timeout);
+                            close(&mut w, Goodbye::default()).await?;
+                            return Ok(Next::Over);
                         }
                     }
                     Head::Failed(HeadFailure::Parse(crate::PeerError::Http2Preface))
@@ -1667,30 +1662,27 @@ fn http1<W: Wire>(
                     Head::Failed(error) => break Err(error),
                 }
             };
-            if !w.head(false) {
-                // There is no answer, but what the client sent did fail.
-                if let Err(failure @ HeadFailure::Parse(_)) = head {
-                    whose.failure(Phase::Head, failure.failed());
-                }
-                close(&mut w, Goodbye::default()).await?;
-                return Ok(Next::Over);
-            }
-            // At once: a connection that only waits for a head may have ended
-            // without a failure, and this one does so no more.
-            w.phase(match head {
-                Ok(_) => Phase::Handler,
-                Err(_) => Phase::Response,
-            });
-            let head = match head {
-                Ok(head) => head,
-                Err(failure) => {
-                    if matches!(failure, HeadFailure::Timeout) {
-                        // If the connection's own time is up as well, that alone
-                        // is told.
-                        w.alive()?;
+            use crate::exchange::Turn;
+            let turn = Exchange::decide(
+                &mut w,
+                head,
+                |w, phase| {
+                    if !w.head(false) {
+                        return false;
                     }
-                    whose.failure(Phase::Head, failure.failed());
-                    w.alive()?;
+                    w.phase(phase);
+                    true
+                },
+                |w| w.alive(),
+                |failed| whose.failure(Phase::Head, failed),
+            )?;
+            let head = match turn {
+                Turn::Dispatch(head) => head,
+                Turn::Close => {
+                    close(&mut w, Goodbye::default()).await?;
+                    return Ok(Next::Over);
+                }
+                Turn::Refuse(failure) => {
                     let mut unread = false;
                     if let Some(response) = cfg.exchange.head_errors.response(&mut c, failure) {
                         unread = true;
@@ -1711,7 +1703,6 @@ fn http1<W: Wire>(
                     return Ok(Next::Over);
                 }
             };
-            w.alive()?;
             let done = Box::pin(request(w, &mut c, site, head, (info, threads), &mut bufs)).await?;
             let Done {
                 wire,

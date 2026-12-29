@@ -472,29 +472,34 @@ impl Driver {
         left.map(|_| true)
     }
 
+    fn decide<H>(&self, head: Result<H, HeadFailure>) -> Result<crate::exchange::Turn<H>, Failed> {
+        Exchange::decide(
+            &mut &self.io,
+            head,
+            |io, phase| {
+                if io.slot().is_some_and(|slot| !slot.transition(false)) {
+                    return false;
+                }
+                io.phase(phase);
+                true
+            },
+            |io| io.remaining().map(drop),
+            |error| self.io.failure(Phase::Head, error),
+        )
+    }
+
     fn head_error(
         &self,
         stream: &mut impl Stream,
         conn: &mut ServerConn,
         error: HeadFailure,
     ) -> Result<(), Failed> {
-        let kept = self.io.slot().is_none_or(|s| s.transition(false));
-        let late = matches!(error, HeadFailure::Timeout);
-        if kept && late {
-            // If the connection's own time is up as well, that alone is told.
-            self.io.remaining()?;
-        }
-        if kept || !late {
-            self.io.failure(Phase::Head, error.failed());
-        }
-        if !kept {
+        let crate::exchange::Turn::Refuse(error) = self.decide::<()>(Err(error))? else {
             return self.close(stream, Goodbye::default());
-        }
-        self.io.remaining()?;
+        };
         let Some(response) = self.config.exchange.head_errors.response(conn, error) else {
             return self.close(stream, Goodbye::default());
         };
-        self.io.phase(Phase::Response);
         self.send(stream, conn, response)?;
         self.close(stream, Goodbye::unread(true))
     }
@@ -557,15 +562,14 @@ impl Driver {
                 // connection since. A stop then ends the next read, or keeps
                 // the request from the handler.
                 let event = exchange.poll(&mut conn).map_err(Failed::internal)?;
-                if !matches!(event, Head::Failed(_)) && !self.waits()? {
+                if !matches!(event, Head::Failed(_) | Head::Call(_)) && !self.waits()? {
                     return self.close(stream, Goodbye::default());
                 }
                 match event {
                     Head::Call(head) => {
-                        if self.io.slot().is_some_and(|s| !s.transition(false)) {
+                        let crate::exchange::Turn::Dispatch(head) = self.decide(Ok(head))? else {
                             return self.close(stream, Goodbye::default());
-                        }
-                        self.io.phase(Phase::Handler);
+                        };
                         let ctx = Context::new(self, false);
                         let decision = if let Some(response) =
                             expectation_refusal(&head, config.exchange.route_unknown_expectations)
@@ -587,19 +591,15 @@ impl Driver {
                         let received = self.receive(stream, &mut conn, head_deadline, cap);
                         // Empty lines are nothing, and leave it as idle as before.
                         if let Some((slot, _)) = slot
-                            && received.is_ok()
-                            && conn.progress() != crate::Progress::Idle
+                            && Exchange::resumed(idle, &received, &conn)
                         {
                             slot.resume();
                         }
                         if let Err(e) = received {
-                            if e.cut_short() {
-                                return self.close(stream, Goodbye::default());
-                            }
-                            if !crate::exchange::phase_timeout(&e.error) {
-                                return Err(e);
-                            }
-                            return self.head_error(stream, &mut conn, HeadFailure::Timeout);
+                            return match Exchange::after_read(e)? {
+                                None => self.close(stream, Goodbye::default()),
+                                Some(error) => self.head_error(stream, &mut conn, error),
+                            };
                         }
                     }
                     Head::Again => continue,
