@@ -330,12 +330,6 @@ Hybrid component order is separately expressed by `Reserved::share`, `ClientExch
 
 **Make the two directions of record protection own their keys.** In `record13.rs` the read crypter lives in `ReadEpoch`, the write crypter in an option on `ConnectionCore`, application secrets in another optional structure, and the server's active write secret spends time in `server::Flown`. `install_application` takes an optional write secret and checks only that some writer exists. Model read and write epochs separately, with each application direction owning its secret and live crypter. Keep the request/reply state between them. A client awaiting an external signature can already read application records and follow updates while withholding delivery. A server can already have switched its writer while waiting for proof. Neither state is captured by one established flag. Preserve `Engine::take_received_into` as a delivery gate and the sequence continuity tested in `record13/tests.rs`.
 
-## HND-066 - Whether a KeyUpdate answers ours is decided twice
-
-*Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`conn/record13.rs::next_message` matches the entire encoded no-request update while `traffic.asked` to exempt it from the quiet budget. `receive_key_update` decodes the body and consumes `asked` to decide whether to exempt it from the consecutive count. They agree on well-formed replies. A simultaneous request clears the outstanding request but counts against both budgets. Classify once against the pre-message state as reply, request or unsolicited update. Let the budget inspect the classification before dispatch and commit the transition only at the existing processing point. Preserve the current charge for malformed messages and the no-refund behavior at the limit. The iterator in `updates_for_write` already gives sizing and emission one schedule.
-
 # Streams
 
 ## HND-069 - What a read brought in, and who has counted it, is not in a type

@@ -826,7 +826,7 @@ fn split_key_updates_end_at_the_quiet_budget() {
     fn take(core: &mut ConnectionCore, wire: &[u8]) -> Result<(), Error> {
         core.read_tls(wire);
         match core.next_message(AT)? {
-            Some(Incoming::Handshake(message)) => core.receive_key_update(&message[4..]),
+            Some(Incoming::KeyUpdated) => Ok(()),
             _ => panic!("a whole update"),
         }
     }

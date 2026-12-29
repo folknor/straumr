@@ -442,10 +442,12 @@ impl Side for Client13 {
     /// * `KeyUpdate` (type 24) rolls the read key forward and, if requested,
     ///   the write key plus an outgoing reply (`update_not_requested`).
     /// * Anything else fails with `unexpected_message`.
-    fn on_post_handshake(records: &mut ConnectionCore, message: Received<'_>) -> Result<(), Error> {
+    fn on_post_handshake(
+        _records: &mut ConnectionCore,
+        message: Received<'_>,
+    ) -> Result<(), Error> {
         match message.kind() {
             hs_type::NEW_SESSION_TICKET => validate_new_session_ticket(message.body()),
-            hs_type::KEY_UPDATE => records.receive_key_update(message.body()),
             _ => Err(Fault::AfterFinished(message.name()).into()),
         }
     }

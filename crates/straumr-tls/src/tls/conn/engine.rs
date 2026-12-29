@@ -25,6 +25,8 @@ use alloc::vec::Vec;
 pub(crate) enum Incoming {
     /// A complete handshake message, including its 4-byte header.
     Handshake(Vec<u8>),
+    /// The record layer applied an authenticated application key change.
+    KeyUpdated,
     /// Application data arrived and is buffered for the reader. The read
     /// epoch already decided it was allowed.
     ApplicationData,
@@ -445,7 +447,9 @@ impl<S: Side> Engine<S> {
                     let handled = self.on_handshake(&message);
                     handled.map_err(|error| self.fail(error))?;
                 }
-                Incoming::ApplicationData | Incoming::Alerts(AlertAction::Continue) => {}
+                Incoming::KeyUpdated
+                | Incoming::ApplicationData
+                | Incoming::Alerts(AlertAction::Continue) => {}
                 // An update requested just before it gets the same answer whether the records
                 // arrived together or separately.
                 Incoming::Alerts(AlertAction::Close) => {

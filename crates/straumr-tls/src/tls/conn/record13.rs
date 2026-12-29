@@ -683,8 +683,16 @@ impl ConnectionCore {
     /// One update that may be the answer to a request of ours counts in neither.
     /// A stream in one direction can rekey for as long as it lasts, with nothing
     /// but answers from the peer.
-    pub(crate) fn receive_key_update(&mut self, body: &[u8]) -> Result<(), Error> {
-        let ku = KeyUpdate::decode(body)?;
+    fn receive_key_update(&mut self, body: &[u8]) -> Result<(), Error> {
+        let decoded = KeyUpdate::decode(body);
+        // Charge malformed messages and simultaneous requests before any
+        // state transition. A refund at the limit would come too late.
+        let reply = decoded.as_ref().is_ok_and(|ku| !ku.request_update)
+            && self.traffic.as_ref().is_some_and(|traffic| traffic.asked);
+        if !reply {
+            self.io.budget.control()?;
+        }
+        let ku = decoded?;
         let under_retired_key = self.read.crypter().map_or(0, RecordCrypter::seq);
         let traffic = self.traffic.as_mut().ok_or(Error::Internal(
             crate::tls::InternalFault::MissingTrafficSecrets,
@@ -692,7 +700,8 @@ impl ConnectionCore {
         if under_retired_key > 1 {
             traffic.consecutive = 0;
         }
-        if !core::mem::take(&mut traffic.asked) || ku.request_update {
+        traffic.asked = false;
+        if !reply {
             traffic.consecutive = traffic.consecutive.saturating_add(1);
         }
         MAX_CONSECUTIVE_KEY_UPDATES.check(traffic.consecutive)?;
@@ -1153,17 +1162,13 @@ impl RecordLayer for ConnectionCore {
         loop {
             // A complete buffered handshake message takes priority.
             if let Some(msg) = self.io.hs_pending.pop(at.certificate)? {
-                // A refund would come too late at the quiet limit. Match the
-                // entire encoding so a request or malformed reply still counts.
-                let answer = self.traffic.as_ref().is_some_and(|traffic| traffic.asked)
-                    && msg.as_slice()
-                        == (KeyUpdate {
-                            request_update: false,
-                        })
-                        .encode();
-                if !answer {
-                    self.io.budget.control()?;
+                if self.reads_application()
+                    && msg.first() == Some(&crate::tls::codec::hs_type::KEY_UPDATE)
+                {
+                    self.receive_key_update(super::engine::Received::read(&msg)?.body())?;
+                    return Ok(Some(Incoming::KeyUpdated));
                 }
+                self.io.budget.control()?;
                 return Ok(Some(Incoming::Handshake(msg)));
             }
             if !at.handshake {

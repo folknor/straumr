@@ -434,11 +434,12 @@ impl<R: RngCore + CryptoRng> Side for Server13<R> {
 
     /// RFC 8446 §4.6: only `KeyUpdate` is accepted from the client. Anything else, including
     /// post-handshake `Certificate` / `CertificateVerify`, is unexpected.
-    fn on_post_handshake(records: &mut ConnectionCore, message: Received<'_>) -> Result<(), Error> {
-        match message.kind() {
-            hs_type::KEY_UPDATE => records.receive_key_update(message.body()),
-            _ => Err(Fault::AfterFinished(message.name()).into()),
-        }
+    fn on_post_handshake(
+        _records: &mut ConnectionCore,
+        message: Received<'_>,
+    ) -> Result<(), Error> {
+        // The record layer already handled KeyUpdate in both roles.
+        Err(Fault::AfterFinished(message.name()).into())
     }
 
     fn unsigned(state: &ServerState) -> Option<&Unsigned> {
