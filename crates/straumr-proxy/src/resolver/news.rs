@@ -168,7 +168,7 @@ pub(super) fn failure(error: &Error) -> (ProxySettingsOrigin, Failure) {
             };
             (origin, of_program(cause))
         }
-        Error::KdeSettings(cause) => (Origin::Kde, of_file(cause)),
+        Error::KdeSettings { cause, .. } => (Origin::Kde, of_file(cause)),
         Error::MacOsSettings(cause) => (Origin::MacOs, of_native(cause)),
         Error::WinHttpSettings(cause) => (Origin::Windows, of_native(cause)),
         _ => (Origin::Application, Failure::Other),

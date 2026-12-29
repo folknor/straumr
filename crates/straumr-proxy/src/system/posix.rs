@@ -418,7 +418,8 @@ pub(crate) struct DesktopEnvironment {
     desktop: String,
     variables: KdeEnvironment,
     /// Where KDE keeps its files, the least important directory first.
-    config_dirs: Vec<std::path::PathBuf>,
+    config_dirs: Vec<(crate::DesktopRoot, std::path::PathBuf)>,
+    pub(crate) issues: Vec<crate::DesktopIssue>,
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -433,25 +434,55 @@ impl DesktopEnvironment {
     }
 
     pub(crate) fn from_snapshot(vars: crate::resolver::EnvironmentSnapshot) -> Self {
-        use std::{ffi::OsStr, path::PathBuf};
+        use crate::{DesktopIssue as Issue, DesktopRoot as Root};
+        use std::path::PathBuf;
         let get = |key| vars.get(key);
-        let shared = get("XDG_CONFIG_DIRS")
-            .filter(|dirs| !dirs.is_empty())
-            .unwrap_or(OsStr::new("/etc/xdg"));
-        // The variable has the most important one first.
-        let mut config_dirs: Vec<_> = std::env::split_paths(shared)
-            .filter(|dir| dir.is_absolute())
-            .collect();
-        config_dirs.reverse();
-        // Relative roots would let the working directory supply proxy settings.
-        let absolute = |key| get(key).map(PathBuf::from).filter(|dir| dir.is_absolute());
-        config_dirs.extend(
-            absolute("XDG_CONFIG_HOME").or_else(|| absolute("HOME").map(|h| h.join(".config"))),
-        );
-        let desktop = get("XDG_CURRENT_DESKTOP")
-            .and_then(|value| value.to_str())
-            .unwrap_or_default()
-            .to_owned();
+        let mut issues = Vec::new();
+        let desktop = match get("XDG_CURRENT_DESKTOP").map(|s| s.to_str()) {
+            Some(None) => {
+                issues.push(Issue::InvalidDesktopEncoding);
+                String::new()
+            }
+            Some(Some(name)) => name.to_owned(),
+            None => String::new(),
+        };
+        let mut config_dirs = Vec::new();
+        if desktop.is_empty() || names_kde(&desktop) {
+            if let Some(shared) = get("XDG_CONFIG_DIRS").filter(|dirs| !dirs.is_empty()) {
+                for (i, path) in std::env::split_paths(shared).enumerate() {
+                    if path.is_absolute() {
+                        config_dirs.push((Root::Shared(i), path));
+                    } else {
+                        issues.push(Issue::Relative(Root::Shared(i)));
+                    }
+                }
+                config_dirs.reverse();
+            } else {
+                config_dirs.push((Root::DefaultShared, PathBuf::from("/etc/xdg")));
+            }
+            let mut absolute = |key, kind| {
+                let path = PathBuf::from(get(key).filter(|s| !s.is_empty())?);
+                if path.is_absolute() {
+                    Some((kind, path))
+                } else {
+                    issues.push(Issue::Relative(kind));
+                    None
+                }
+            };
+            let user = absolute("XDG_CONFIG_HOME", Root::ConfigHome).or_else(|| {
+                absolute("HOME", Root::Home).map(|(root, h)| (root, h.join(".config")))
+            });
+            if let Some(user) = user {
+                config_dirs.push(user);
+            } else {
+                issues.push(Issue::MissingUserRoot);
+            }
+        } else if !desktop
+            .split(':')
+            .any(|name| name.eq_ignore_ascii_case("GNOME") || name.eq_ignore_ascii_case("MATE"))
+        {
+            issues.push(Issue::UnknownDesktop);
+        }
         let variables = if desktop.is_empty() || names_kde(&desktop) {
             kde_variables(vars)
         } else {
@@ -459,6 +490,7 @@ impl DesktopEnvironment {
         };
         Self {
             desktop,
+            issues,
             config_dirs,
             variables,
         }
@@ -472,9 +504,9 @@ static KDE_READS: async_lock::Semaphore = async_lock::Semaphore::new(crate::tuni
 /// left behind, since nothing interrupts the read of a file whose server is gone.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn read_kde(
-    dirs: &[std::path::PathBuf],
+    dirs: &[(crate::DesktopRoot, std::path::PathBuf)],
     end: &straumr_http::Cutoff,
-) -> std::result::Result<Option<KdeValues>, crate::FileFailure> {
+) -> Result<Option<KdeValues>> {
     use crate::{
         FileFailure as Failure,
         aside::{aside, bounded::read_within},
@@ -483,7 +515,10 @@ fn read_kde(
         return Ok(None);
     }
     if end.expired() {
-        return Err(Failure::Deadline);
+        return Err(crate::Error::KdeSettings {
+            root: None,
+            cause: Failure::Deadline,
+        });
     }
     let (dirs, until) = (dirs.to_vec(), end.clone());
     aside(end, &KDE_READS, move |_slot| {
@@ -503,9 +538,21 @@ fn read_kde(
             let text = std::str::from_utf8(&bytes).map_err(|_| Failure::InvalidUtf8)?;
             Ok(Some(Zeroizing::new(text.to_owned())))
         };
-        merge_kde(dirs.iter().filter_map(|dir| text(dir).transpose()))
+        merge_kde(dirs.iter().filter_map(|(root, dir)| {
+            text(dir)
+                .map_err(|cause| crate::Error::KdeSettings {
+                    root: Some(*root),
+                    cause,
+                })
+                .transpose()
+        }))
     })
-    .unwrap_or_else(|why| Err(why.into()))
+    .unwrap_or_else(|why| {
+        Err(crate::Error::KdeSettings {
+            root: None,
+            cause: why.into(),
+        })
+    })
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -553,7 +600,7 @@ fn read_with(
         Ok(output.and_then(|out| gsettings(&parse_gsettings(&out))))
     };
     let kioslaverc = || {
-        let values = read_kde(&env.config_dirs, end).map_err(crate::Error::KdeSettings)?;
+        let values = read_kde(&env.config_dirs, end)?;
         Ok(values.and_then(|values| kde(&values, &env.variables)))
     };
     let network = || {

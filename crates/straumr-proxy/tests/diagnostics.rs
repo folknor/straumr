@@ -369,7 +369,12 @@ fn settings_that_change(target: &Target, events: impl Fn() -> Vec<Event>) {
         reversed: false,
         index,
     };
-    let kde = |kind: std::io::ErrorKind| Err(Error::KdeSettings(FileFailure::Open(kind.into())));
+    let kde = |kind: std::io::ErrorKind| {
+        Err(Error::KdeSettings {
+            root: None,
+            cause: FileFailure::Open(kind.into()),
+        })
+    };
     let failed = |kind| Event::ProxySettingsReadFailed {
         origin: ProxySettingsOrigin::Kde,
         cause: ProxySettingsFailure::Io(kind),

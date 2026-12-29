@@ -26,7 +26,7 @@ pub(super) fn selection_failure(
             Error::SystemRead(_)
             | Error::SettingsThread(_)
             | Error::SettingsProgram { .. }
-            | Error::KdeSettings(_)
+            | Error::KdeSettings { .. }
             | Error::MacOsSettings(_)
             | Error::WinHttpSettings(_) => Cause::SettingsRead,
             Error::MissingEngine => Cause::MissingEngine,
@@ -131,7 +131,7 @@ pub(super) fn route_failure(error: &Error) -> Option<straumr_diagnostics::ProxyR
         | Error::InvalidEnvironment(_)
         | Error::InvalidSystemSettings(_)
         | Error::SettingsProgram { .. }
-        | Error::KdeSettings(_)
+        | Error::KdeSettings { .. }
         | Error::MacOsSettings(_)
         | Error::SystemRead(_)
         | Error::LookupCapacity

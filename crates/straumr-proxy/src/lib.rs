@@ -74,7 +74,7 @@ pub use crate::resolver::{
 };
 pub use crate::route::{ConnectError, FailedRoute, RouteTaken};
 pub use crate::secret::{LoginToken, SecretText};
-pub use crate::system::{Origin, PacSource, SystemSettings};
+pub use crate::system::{DesktopIssue, DesktopRoot, Origin, PacSource, SystemSettings};
 pub use crate::target::{OtherScheme, Target, TargetScheme};
 pub use crate::tls::{TlsPeer, TlsPolicy, TlsStream};
 pub use straumr_base::WithCauses;

@@ -47,7 +47,10 @@ pub enum Error {
         cause: SettingsProgramFailure,
     },
     /// The `kioslaverc` files of KDE could not be read.
-    KdeSettings(FileFailure),
+    KdeSettings {
+        root: Option<crate::DesktopRoot>,
+        cause: FileFailure,
+    },
     /// System Configuration of macOS did not give its proxy settings.
     MacOsSettings(NativeSettingsFailure),
     /// A shared system settings read failure.
@@ -199,7 +202,7 @@ impl Error {
             | Self::InvalidEnvironment(_)
             | Self::InvalidSystemSettings(_)
             | Self::SettingsProgram { .. }
-            | Self::KdeSettings(_)
+            | Self::KdeSettings { .. }
             | Self::MacOsSettings(_)
             | Self::WinHttpSettings(_)
             | Self::SystemRead(_)
@@ -1245,7 +1248,7 @@ impl fmt::Debug for Error {
                 .field("program", program)
                 .field("cause", cause)
                 .finish(),
-            Self::KdeSettings(e) => one(f, "KdeSettings", e),
+            Self::KdeSettings { root, cause } => one(f, "KdeSettings", &(root, cause)),
             Self::MacOsSettings(why) => one(f, "MacOsSettings", why),
             Self::SystemRead(e) => one(f, "SystemRead", e),
             Self::SettingsThread(e) => one(f, "SettingsThread", &SafeDebug(e)),
@@ -1308,7 +1311,12 @@ impl fmt::Display for Error {
             Self::SettingsThread(_) => {
                 f.write_str("there was no thread to read the proxy settings of the system")
             }
-            Self::KdeSettings(cause) => write!(f, "kioslaverc: {cause}"),
+            Self::KdeSettings { root, cause } => {
+                if let Some(root) = root {
+                    write!(f, "{root:?} ")?;
+                }
+                write!(f, "kioslaverc: {cause}")
+            }
             Self::MacOsSettings(cause) => write!(f, "the proxy settings of macOS: {cause}"),
             Self::WinHttpSettings(cause) => write!(f, "Windows Internet Options: {cause}"),
             Self::InvalidSystemSettings(origin) => {
@@ -1407,7 +1415,7 @@ where
             Self::LoginProvider(error) | Self::LoginDenied(error) => Some(&**error),
             Self::PacLookup { cause, .. } => Some(cause.as_ref()),
             Self::SettingsProgram { cause, .. } => cause.source(),
-            Self::KdeSettings(cause) => cause.source(),
+            Self::KdeSettings { cause, .. } => cause.source(),
             Self::MacOsSettings(cause) | Self::WinHttpSettings(cause) => cause.source(),
             Self::Script(why) => why.source(),
             Self::Dial { source, .. } => Some(source),
@@ -1464,7 +1472,7 @@ impl Error {
             }
             // The detail is in the wrapped error; io has no kind for these.
             Self::SettingsProgram { .. }
-            | Self::KdeSettings(_)
+            | Self::KdeSettings { .. }
             | Self::MacOsSettings(_)
             | Self::WinHttpSettings(_)
             | Self::SystemRead(_)

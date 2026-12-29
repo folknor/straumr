@@ -119,7 +119,10 @@ fn foreign_text_is_in_no_debug_and_no_display() {
             program: SettingsHelper::Nmcli,
             cause: SettingsProgramFailure::Spawn(foreign()),
         })),
-        Error::KdeSettings(FileFailure::Read(foreign())),
+        Error::KdeSettings {
+            root: None,
+            cause: FileFailure::Read(foreign()),
+        },
         Error::SettingsThread(foreign()),
         lookup(PacFailureCause::Discovery(WpadFailure::Lease(
             SettingsProgramFailure::Wait(foreign()),
@@ -168,7 +171,10 @@ fn a_refused_thread_keeps_its_cause() {
     let worker = || WorkerFailure::Start(refused());
     let native = || NativePacFailure::Worker(worker());
     for error in [
-        Error::KdeSettings(FileFailure::Worker(worker())),
+        Error::KdeSettings {
+            root: None,
+            cause: FileFailure::Worker(worker()),
+        },
         Error::SettingsThread(refused()),
         Error::MacOsSettings(NativeSettingsFailure::Worker(worker())),
         Error::SettingsProgram {
@@ -209,7 +215,10 @@ fn a_failure_of_a_worker_reads_well_wherever_it_is() {
         "discovery: the domain of this host cannot be read (/etc/resolv.conf got no turn, \
              as too many others are not over)"
     );
-    let stopped = Error::KdeSettings(FileFailure::Worker(WorkerFailure::Stopped));
+    let stopped = Error::KdeSettings {
+        root: None,
+        cause: FileFailure::Worker(WorkerFailure::Stopped),
+    };
     assert_eq!(
         stopped.to_string(),
         "kioslaverc: was broken off, as its thread is gone"
@@ -233,7 +242,10 @@ fn a_message_does_not_repeat_its_source() {
         Error::SystemRead(std::sync::Arc::new(Error::WinHttpSettings(
             NativeSettingsFailure::Store(5),
         ))),
-        Error::KdeSettings(FileFailure::Read(io::ErrorKind::TimedOut.into())),
+        Error::KdeSettings {
+            root: None,
+            cause: FileFailure::Read(io::ErrorKind::TimedOut.into()),
+        },
         Error::Entropy(straumr_crypto::rng::RngError::Unavailable),
         lookup(PacFailureCause::Unreachable(PacUnreachable::WinHttp(12180))),
         lookup(PacFailureCause::Discovery(WpadFailure::Lease(

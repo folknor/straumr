@@ -122,6 +122,23 @@ impl std::fmt::Debug for SystemSettings {
             .finish_non_exhaustive()
     }
 }
+/// Where the KDE file came from, without disclosing a path. Shared
+/// ordinals count from zero in the original XDG_CONFIG_DIRS order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesktopRoot {
+    DefaultShared,
+    Shared(usize),
+    ConfigHome,
+    Home,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesktopIssue {
+    UnknownDesktop,
+    InvalidDesktopEncoding,
+    Relative(DesktopRoot),
+    MissingUserRoot,
+}
+
 impl SystemSettings {
     pub fn new(origin: Origin) -> Self {
         Self {

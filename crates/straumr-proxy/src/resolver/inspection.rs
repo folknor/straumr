@@ -37,6 +37,7 @@ pub enum ConfigIssue {
     InlineScriptTooLong,
     MissingHelperPath,
     UnsupportedDesktop,
+    Desktop(crate::DesktopIssue),
     MissingPacEngine,
     ZeroTimeout(ConfigOption),
     Ignored(ConfigOption),
@@ -246,6 +247,7 @@ impl Resolver {
         }
         let lookup = live || scripts.runs;
         // The desktop is read through them, and a lease for a search of our own.
+        issues.extend(o.desktop_issues.iter().copied().map(Desktop));
         let desktop = o.requested_source.unwrap_or(SourceKind::Desktop) == SourceKind::Desktop;
         if cfg!(not(any(unix, windows))) && live && desktop {
             issues.push(UnsupportedDesktop);

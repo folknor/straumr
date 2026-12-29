@@ -314,7 +314,13 @@ fn a_kioslaverc_that_cannot_be_read_in_time_is_left_behind() {
         panic!("a pipe without a writer has no settings");
     };
     assert!(
-        matches!(*why, Error::KdeSettings(Failure::Deadline)),
+        matches!(
+            *why,
+            Error::KdeSettings {
+                cause: Failure::Deadline,
+                ..
+            }
+        ),
         "{why:?}"
     );
     drop(done);
@@ -335,19 +341,39 @@ fn kde_files_share_one_limit() {
         std::fs::create_dir_all(&dirs[dir]).unwrap();
         std::fs::write(dirs[dir].join("kioslaverc"), bytes).unwrap();
     };
+    let roots =
+        std::array::from_fn::<_, 3, _>(|i| (crate::DesktopRoot::Shared(i), dirs[i].clone()));
     let mut half = b"[Proxy Settings]\nProxyType=3\n".to_vec();
     half.resize(files::BYTES / 2, b' ');
     write(0, &half);
     write(1, &half);
-    assert!(read_kde(&dirs, &end).unwrap().is_some());
+    assert!(read_kde(&roots, &end).unwrap().is_some());
     half.push(b' ');
     write(1, &half);
-    assert!(matches!(read_kde(&dirs, &end), Err(Failure::TooLong)));
+    assert!(matches!(
+        read_kde(&roots, &end),
+        Err(crate::Error::KdeSettings {
+            root: Some(crate::DesktopRoot::Shared(1)),
+            cause: Failure::TooLong
+        })
+    ));
     write(1, b"\xff");
-    assert!(matches!(read_kde(&dirs, &end), Err(Failure::InvalidUtf8)));
+    assert!(matches!(
+        read_kde(&roots, &end),
+        Err(crate::Error::KdeSettings {
+            root: Some(crate::DesktopRoot::Shared(1)),
+            cause: Failure::InvalidUtf8
+        })
+    ));
     std::fs::remove_file(dirs[1].join("kioslaverc")).unwrap();
     std::fs::create_dir(dirs[1].join("kioslaverc")).unwrap();
-    assert!(matches!(read_kde(&dirs, &end), Err(Failure::Read(_))));
+    assert!(matches!(
+        read_kde(&roots, &end),
+        Err(crate::Error::KdeSettings {
+            root: Some(crate::DesktopRoot::Shared(1)),
+            cause: Failure::Read(_)
+        })
+    ));
 }
 
 /// Only a mode that says so means that there is nothing here.
@@ -512,7 +538,7 @@ fn kde_directories_end_with_the_users_own() {
         let vars: Vec<(std::ffi::OsString, std::ffi::OsString)> =
             vars.iter().map(|(k, v)| (k.into(), v.into())).collect();
         let env = DesktopEnvironment::from_vars(vars);
-        let shown = env.config_dirs.iter().map(|dir| dir.to_str().unwrap());
+        let shown = env.config_dirs.iter().map(|(_, dir)| dir.to_str().unwrap());
         shown.collect::<Vec<_>>().join(" ")
     };
     for (vars, expected) in [
@@ -529,6 +555,7 @@ fn kde_directories_end_with_the_users_own() {
             &[("HOME", "/h"), ("XDG_CONFIG_DIRS", "/first:relative:/last")],
             "/last /first /h/.config",
         ),
+        (&[("XDG_CONFIG_DIRS", "one:two")], ""),
         (&[("XDG_CONFIG_DIRS", "")], "/etc/xdg"),
     ] {
         assert_eq!(dirs(vars), expected);
@@ -975,4 +1002,30 @@ fn damaged_strings_never_enable_discovery_or_disable_a_proxy() {
             .unwrap()
             .auto_detect
     );
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn ignored_desktop_inputs_keep_only_kind_and_ordinal() {
+    use crate::{DesktopIssue as Issue, DesktopRoot as Root};
+    use std::os::unix::ffi::OsStringExt;
+    let plan = DesktopEnvironment::from_vars([
+        (
+            "XDG_CURRENT_DESKTOP".into(),
+            std::ffi::OsString::from_vec(vec![255]),
+        ),
+        ("XDG_CONFIG_DIRS".into(), "a:/b:c".into()),
+    ]);
+    assert_eq!(
+        plan.issues,
+        [
+            Issue::InvalidDesktopEncoding,
+            Issue::Relative(Root::Shared(0)),
+            Issue::Relative(Root::Shared(2)),
+            Issue::MissingUserRoot
+        ]
+    );
+    assert_eq!(plan.config_dirs[0].0, Root::Shared(1));
+    let plan = DesktopEnvironment::from_vars([("XDG_CURRENT_DESKTOP".into(), "unknown".into())]);
+    assert_eq!(plan.issues, [Issue::UnknownDesktop]);
 }

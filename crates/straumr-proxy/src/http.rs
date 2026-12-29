@@ -408,7 +408,7 @@ pub(crate) fn http_error(error: ConnectError) -> HttpError {
         | Error::DigestCountExhausted
         | Error::LoginCapacity
         | Error::SettingsProgram { .. }
-        | Error::KdeSettings(_)
+        | Error::KdeSettings { .. }
         | Error::MacOsSettings(_)
         | Error::SystemRead(_)
         | Error::LookupCapacity

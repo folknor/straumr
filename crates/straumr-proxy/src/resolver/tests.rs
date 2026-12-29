@@ -258,7 +258,10 @@ fn a_short_deadline_is_only_shared_with_the_current_readers() {
     assert_eq!(cache_settings_error(&late, Budget::Whole), Retention::Keep);
     let start = || crate::WorkerFailure::Start(std::io::Error::other("thread"));
     for here in [
-        Error::KdeSettings(crate::FileFailure::Worker(start())),
+        Error::KdeSettings {
+            root: None,
+            cause: crate::FileFailure::Worker(start()),
+        },
         Error::MacOsSettings(crate::NativeSettingsFailure::Worker(start())),
     ] {
         assert_eq!(cache_settings_error(&here, Budget::Whole), Retention::Retry);
@@ -273,7 +276,10 @@ fn a_busy_reader_does_not_poison_the_settings_cache() {
         .settings(SettingsSource::reader(move |_| {
             if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
                 let full = crate::WorkerFailure::Capacity;
-                return Err(Error::KdeSettings(crate::FileFailure::Worker(full)));
+                return Err(Error::KdeSettings {
+                    root: None,
+                    cause: crate::FileFailure::Worker(full),
+                });
             }
             Ok(None)
         }))
@@ -315,7 +321,10 @@ fn lookups_do_not_pile_up_behind_readers_that_hang() {
                 });
                 match read {
                     Ok(()) => Ok(None),
-                    Err(why) => Err(Error::KdeSettings(why.into())),
+                    Err(why) => Err(Error::KdeSettings {
+                        root: None,
+                        cause: why.into(),
+                    }),
                 }
             }))
             .build()
@@ -329,7 +338,13 @@ fn lookups_do_not_pile_up_behind_readers_that_hang() {
     for hung in 1..=PLACES {
         for _ in 0..5 {
             let why = failure(&resolvers[0]);
-            assert!(matches!(*why, Error::KdeSettings(Failure::Deadline)));
+            assert!(matches!(
+                *why,
+                Error::KdeSettings {
+                    cause: Failure::Deadline,
+                    ..
+                }
+            ));
             assert_eq!(begun.load(SeqCst), hung);
         }
         clock.advance(crate::tuning::SETTINGS_FAILURE_TTL);
@@ -339,7 +354,11 @@ fn lookups_do_not_pile_up_behind_readers_that_hang() {
         for resolver in resolvers.iter().cycle().take(40) {
             scope.spawn(|| {
                 let why = failure(resolver);
-                let Error::KdeSettings(Failure::Worker(why)) = &*why else {
+                let Error::KdeSettings {
+                    cause: Failure::Worker(why),
+                    ..
+                } = &*why
+                else {
                     panic!("{why:?}");
                 };
                 assert!(matches!(why, WorkerFailure::Capacity));

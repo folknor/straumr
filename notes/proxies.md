@@ -29,12 +29,6 @@ place is said in the hygiene accounts.
 
 # What the desktop and the system say
 
-## PXY-021 - An unknown desktop or an unusable root is passed over silently
-
-*Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-**Desktop and root selection degrades silently.** `DesktopEnvironment::from_snapshot` treats non-UTF-8 desktop as unnamed, any named non-KDE desktop as GNOME-compatible, and drops relative XDG roots. A nonempty all-relative XDG_CONFIG_DIRS yields no shared roots, unlike empty which selects /etc/xdg. Missing absolute HOME and XDG_CONFIG_HOME means no user file. Missing files are skipped, permission failures stop the read, but `KdeSettings` loses which root failed. Represent the chosen search plan and report ignored roots and read failures by root kind and ordinal without home paths. Extend the directory table in `system/posix/tests.rs` with all-relative, mixed and invalid desktop cases and failures at each position, retaining lock short-circuiting.
-
 # Scripts and search
 
 ## PXY-036 - The modules of discovery depend on each other in circles

@@ -220,7 +220,7 @@ struct Reading {
 fn cache_settings_error(error: &Error, budget: Budget) -> Retention {
     match error {
         Error::SettingsProgram { cause, .. } => cause.says().retention(budget),
-        Error::KdeSettings(cause) => cause.says().retention(budget),
+        Error::KdeSettings { cause, .. } => cause.says().retention(budget),
         Error::MacOsSettings(cause) | Error::WinHttpSettings(cause) => {
             cause.says().retention(budget)
         }
@@ -857,6 +857,7 @@ impl Inner {
 
 #[derive(Default)]
 struct Options {
+    desktop_issues: Vec<crate::DesktopIssue>,
     requested_source: Option<SourceKind>,
     refresh: Option<Duration>,
     failure_ttl: Option<Duration>,
@@ -1160,6 +1161,7 @@ impl ResolverBuilder {
                     #[cfg(all(unix, not(target_os = "macos")))]
                     {
                         let desktop = crate::system::DesktopEnvironment::from_snapshot(vars);
+                        self.options.desktop_issues = desktop.issues.clone();
                         let helpers = self.options.helpers.clone();
                         live(Arc::new(move |end| {
                             crate::system::read_posix(end, &desktop, &helpers)
